@@ -4,205 +4,164 @@
 title: Router Design
 ---
 
-This document describes the internal architecture of the Dynamo KV Router, including block tracking mechanisms, the KV cache optimization system, event handling, and transport modes.
+This page explains how the Dynamo KV router works inside: how it scores workers, how it learns what each worker has cached, and how router replicas share state. Settings are in [Configuration and Tuning](configuration-and-tuning.md) and the [Frontend Configuration Reference](../../../../reference/components/frontend-configuration.mdx#router).
 
 ## KV Router Architecture
 
-The KV Router tracks three key metrics for each worker:
+LLMs cache the keys and values they compute for a prompt (the [KV cache](https://developer.nvidia.com/blog/mastering-llm-techniques-inference-optimization/#key-value_caching)) and reuse them for later tokens. A worker that already holds a prompt's prefix skips that part of prefill. The KV router sends each request to the worker where cache reuse and current load give the lowest cost.
 
-1. **Potential Decode Blocks**: The number of blocks that would be used for decoding if a request is routed to a worker. This includes both existing active blocks and new blocks from the incoming request.
+For each worker, the router tracks:
 
-2. **Potential New Prefill Blocks**: The number of tokens that need to be computed from scratch on a worker, calculated as:
-   - New prefill tokens = Total input tokens - (Overlap blocks × Block size)
-   - Potential prefill blocks = New prefill tokens / Block size
+| Signal | Meaning | Source |
+|---|---|---|
+| Potential prefill blocks | Prompt blocks the worker would have to compute: active prompt load plus the new request's tokens, minus cached overlap, divided by the block size | Active prompt load updates when the first output token signals prefill completion |
+| Potential decode blocks | Blocks the worker would hold for decoding: its active blocks plus the new request's | Updates as requests finish and free their blocks |
+| Active requests | Requests already assigned to the worker | Same worker-load snapshot as prefill and decode load |
+| Cached blocks | Which prefix blocks the worker holds, on device, in host memory or on disk | The KV indexer, built from worker KV events |
 
-3. **Active Requests**: The number of requests already assigned to the worker. An optional block-equivalent weight can include this count in the routing cost.
+The router tracks active blocks itself: it adds them when it routes a request, updates them as tokens are generated, and removes them when the request ends. Cached blocks come from the workers.
 
-### Block Tracking Mechanisms
-
-The router maintains block information through two complementary systems:
-
-- **Active Decoding Blocks**: Tracked locally by the router throughout the request lifecycle:
-  - Incremented when adding a new request
-  - Updated during token generation
-  - Decremented upon request completion
-
-- **Cached Blocks**: Maintained globally by the KvIndexer using a prefix tree built from worker-reported KV events. This provides accurate overlap information for routing decisions.
-
-## KV Cache Router
-
-The leading Large Language Models (LLMs) today are auto-regressive and based off of the [transformer architecture](https://arxiv.org/abs/1706.03762). One key inference optimization technique is to cache the already computed keys and values and to reuse them for the future tokens. This is called the [KV Cache](https://developer.nvidia.com/blog/mastering-llm-techniques-inference-optimization/#key-value_caching).
-
-### KV Cache Routing and Load Balancing
+### Cost Calculation
 
 ![A request of 10 prompt blocks reaches the router, which scores three backend workers. Worker 1 has 2 blocks cached, so 8 prefill blocks plus 10 decode blocks cost 18. Worker 2 has 5 blocks cached, so 5 prefill plus 5 decode blocks cost 10. Worker 3 has 8 blocks cached, so 2 prefill plus 9 decode blocks cost 11. The router sends the request to worker 2, the lowest cost. Workers 1 and 3 are scored but not selected.](../../../../../assets/img/router-cost-example.svg)
 
-The router uses a cost function that combines cache-aware prefill cost, potential decode blocks, and an optional active-request cost.
+```text
+effective_device_credit = overlap_score_credit * overlap_score_credit_decay_factor
+adjusted_prefill_blocks = max(0, (
+    prefill_blocks
+    - effective_device_credit * device_overlap_blocks
+    - host_cache_hit_weight * host_overlap_blocks
+    - disk_cache_hit_weight * disk_overlap_blocks
+    - shared_cache_multiplier * (shared_beyond_blocks + fetchable_blocks)
+))
+active_request_blocks = decode_active_request_weight * active_requests
+cost = (
+    prefill_load_scale * adjusted_prefill_blocks
+    + potential_decode_blocks
+    + active_request_blocks
+)
+```
 
-#### Cost Calculation
+- Lower cost is better. Higher overlap credit favors cache reuse and TTFT; lower credit favors even load and ITL.
+- `overlap_score_credit_decay_factor` is `1 / (1 + decay * normalized_excess_prefill)`. It is `1` when decay is off or the worker has no excess prefill load.
+- `fetchable_blocks` are prompt blocks a worker could fetch from a peer through a [KV fetch hint](topology-aware-kv-transfer.md#kv-fetch-hints), beyond what it holds. Only the `kvcr` policy credits them.
+- The combined cache credit is clamped, so adjusted prefill blocks never go below zero.
+- `decode_active_request_weight` defaults to `0`. Use a positive value only when decode step latency depends on batch size.
+- In experimental conditional disaggregation, a decode worker that does not track prefill tokens, with positive overlap credit, scores `max(0, potential_decode_blocks - overlap_credit_blocks) + active_request_blocks`, without the prefill term.
 
-1. **Prefill blocks**: Calculated from active prompt-side token load plus the incoming request's input tokens, divided by the block size. The system updates active prompt load when the first output token signals prefill completion.
+The router picks the lowest-cost worker. With a nonzero `router_temperature`, it samples with softmax over the normalized costs instead, which spreads load. In the example above, with `overlap_score_credit = 1.0`, worker 2 costs `5 + 5 = 10` and wins over worker 3 (`2 + 9 = 11`) and worker 1 (`8 + 10 = 18`).
 
-2. **Potential decode blocks**: Estimated from the request's input tokens and each worker's active sequences. The count updates when requests complete and their blocks are freed.
+## How the Router Learns Cache State
 
-3. **Active requests**: Read from the same worker-load snapshot as prefill and decode load. Set `decode_active_request_weight` above `0` to charge a block-equivalent cost for each active request.
+Engines such as [vLLM](https://docs.vllm.ai/en/latest/design/automatic_prefix_caching.html#design-automatic-prefix-caching) (PagedAttention), [SGLang](https://lmsys.org/blog/2024-01-17-sglang/) (RadixAttention) and [TensorRT-LLM](https://developer.nvidia.com/blog/introducing-new-kv-cache-reuse-optimizations-in-nvidia-tensorrt-llm/) split each prompt into fixed-size blocks, hash each block, and reuse a cached block when the hash matches. With a LoRA adapter, the adapter name is part of the hash, so blocks cached under different adapters stay distinct. When memory runs out, the engine evicts blocks, or offloads them to CPU memory.
 
-4. **Cost formula**:
-   ```text
-   effective_device_credit = overlap_score_credit * overlap_score_credit_decay_factor
-   adjusted_prefill_blocks = max(0, (
-       prefill_blocks
-       - effective_device_credit * device_overlap_blocks
-       - host_cache_hit_weight * host_overlap_blocks
-       - disk_cache_hit_weight * disk_overlap_blocks
-       - shared_cache_multiplier * (shared_beyond_blocks + fetchable_blocks)
-   ))
-   active_request_blocks = decode_active_request_weight * active_requests
-   cost = (
-       prefill_load_scale * adjusted_prefill_blocks
-       + potential_decode_blocks
-       + active_request_blocks
-   )
-   ```
-   - Lower costs indicate better routing choices
-   - `overlap_score_credit` is a finite, nonnegative device-local prefix-overlap credit multiplier
-   - `overlap_score_credit_decay_factor` is `1 / (1 + decay * normalized_excess_prefill)`; it is `1` when decay is disabled or the worker has no excess prefill load
-   - `fetchable_blocks` are the prompt blocks a worker could fetch from a peer through a [KV fetch hint](topology-aware-kv-transfer.md#kv-fetch-hints), beyond the blocks it holds on device, in host memory, or on disk. Only the [`kvcr` policy](configuration-and-tuning.md#worker-selection-policies) credits them; for the default policy they are `0`
-   - The combined cache credit is clamped so adjusted prefill blocks cannot become negative
-   - `prefill_load_scale` controls adjusted prompt-side load relative to potential decode blocks
-   - `decode_active_request_weight` defaults to `0`; use a positive value only when decode step latency depends materially on active batch size
-   - Higher overlap credits favor cache reuse (improving TTFT), while lower credits prioritize even load distribution (improving ITL)
+A KV publisher in each worker, available through the Python bindings, reports these changes as events:
 
-   The experimental conditional-disaggregation path has a decode-worker exception. When the decode worker does not track prefill tokens and a positive overlap credit permits conditional prefill bypass, its score is `max(0, potential_decode_blocks - overlap_credit_blocks) + active_request_blocks`; it does not add the ordinary prefill term.
+- **Stored**: the engine computed and stored new blocks.
+- **Removed**: the engine evicted blocks.
 
-#### Worker Selection
+The router's KV indexer keeps a prefix tree of these events, with the worker ID on each node, so one lookup (`find_matches_for_request`) returns how many blocks of a request each worker holds.
 
-The router selects the worker with the lowest cost. When `router_temperature` is set to a non-zero value, the router uses softmax sampling on the normalized cost logits to introduce randomness in the selection, which can help with load distribution.
+| Indexer | When | Behavior |
+|---|---|---|
+| Concurrent radix tree | `--router-event-threads` above `1` (default `4`) | A thread-safe compressed tree with a pool of worker threads. Each worker rank's writes go to one thread, in order; lookups (`find_matches`) run alongside writes. |
+| Single-threaded radix tree | `--router-event-threads 1` | Events are processed on one dedicated thread. |
 
-Example calculation with `overlap_score_credit = 1.0` and the default `decode_active_request_weight = 0`:
-- Worker 1: raw prefill 10 blocks, device overlap 2 blocks, decode 10 blocks => cost = 8 + 10 = 18
-- **Worker 2: raw prefill 10 blocks, device overlap 5 blocks, decode 5 blocks => cost = 5 + 5 = 10** (selected - lowest cost)
-- Worker 3: raw prefill 10 blocks, device overlap 8 blocks, decode 9 blocks => cost = 2 + 9 = 11
-
-### KV Cache Optimizations
-
-Every inference framework will have a KV Cache for each worker. A popular inference framework library is [vLLM](https://github.com/vllm-project/vllm) where a key contribution was [PagedAttention](https://arxiv.org/abs/2309.06180), which allowed them to manage KV Cache in an efficient way by chunking requests into blocks.
-
-Another popular inference framework, [SGLang](https://github.com/sgl-project/sglang), contributed [RadixAttention](https://arxiv.org/abs/2312.07104) which introduced a prefix tree which allows for efficient matching, inserting and eviction of KV Cache blocks. The prefix tree structure popularized KV Cache reuse.
-
-In Dynamo, we introduce a KVPublisher which emits KV Cache events that occur at each worker and a KVIndexer which keeps track of these events globally.
-
-### KV Block Management Flow
-
-To get a feel for how KV Cache management works on a single worker with KV Cache reuse turned on and where the KVPublisher gets plugged in, we can walk through the KV Block management flow:
-
-1. **Request tokenization**: The incoming prompt is converted into tokens
-2. **Block partitioning**: The token sequence is divided into fixed-size blocks (e.g., 16 or 64 tokens per block)
-3. **Block hashing**: Each block of tokens is hashed to create a unique identifier. When a LoRA adapter is active, the adapter name is incorporated into the hash so that blocks cached under different adapters produce distinct identifiers.
-4. **Cache lookup**:
-    - For each block, the system checks if a matching block already exists in the KV cache
-    - If a match is found, the existing KV cache block is reused
-    - If no match is found, the system proceeds to the next step
-5. **Resource allocation**:
-    - For blocks without matches, the system attempts to allocate new memory space
-    - If sufficient memory is available, allocate memory space and proceed to step 7
-    - If memory is constrained, proceed to step 6
-6. **Cache eviction** (when necessary):
-    - The system applies an eviction policy (e.g., LRU, LFU) to identify blocks for removal
-    - Selected blocks are evicted from the cache
-    - **KVPublisher emits a KV removed event notifying KVIndexer about the removed block.**
-    - Alternatively, some systems may offload less-frequently used blocks to CPU memory.
-7. **KV computation**:
-    - For new blocks, the model computes key and value tensors
-    - These tensors are stored in the newly allocated cache blocks
-    - **KVPublisher emits a kv stored event notifying KVIndexer about newly stored blocks**.
-
-Further details can be found for: [SGLang](https://lmsys.org/blog/2024-01-17-sglang/), [TRT-LLM](https://developer.nvidia.com/blog/introducing-new-kv-cache-reuse-optimizations-in-nvidia-tensorrt-llm/) and [vLLM](https://docs.vllm.ai/en/latest/design/automatic_prefix_caching.html#design-automatic-prefix-caching).
-
-## Events
-
-### KVPublisher
-
-The KVPublisher can be initialized and then called in the inference framework where blocks are allocated and removed.
-
-The two types of events are:
-- KV stored event
-- KV removed event
-
-The publisher can be initialized and used through Python bindings.
+Both support TTL retention, and the experimental per-rank LRU retention, for approximate routing with `--no-router-kv-events`.
 
 ### Deterministic Event IDs
 
-Engines do not need to emit deterministic block identifiers in KV events, as the router uses local block hashes (computed from token content) for tracking and matching blocks across workers. However, it is strongly preferred that engines do emit deterministic block identifiers, as this keeps the KvIndexer's internal lookup table smaller and more efficient. To ensure deterministic behavior, all workers should use identical engine versions/configuration. If your engine relies on Python's built-in `hash()` for any event IDs, set `PYTHONHASHSEED=0`; otherwise this setting has no effect.
+The router matches blocks by hashes it computes from token content, so engines do not have to emit deterministic block IDs. Deterministic IDs are still preferred, because they keep the indexer's lookup table smaller. Use the same engine version and configuration on every worker. If the engine uses Python's built-in `hash()` for event IDs, set `PYTHONHASHSEED=0`.
 
-### KVIndexer
+### Event Transport and Recovery
 
-The KVIndexer builds and maintains a global view of cached blocks in a prefix tree. We modify the original prefix tree by also storing the worker id on each node. This is so we can return the number of matched blocks for each worker.
-
-The KVIndexer has a method `find_matches_for_request`, which takes in tokens and returns a dictionary with keys of worker id and values of the number of matched KV Blocks.
-
-The KVIndexer supports two backend implementations, selected via `--router-event-threads`:
-
-- **Single-threaded RadixTree** (`--router-event-threads 1`): Events are processed in a dedicated single-threaded tokio runtime via channel-based dispatch. Also supports TTL retention and experimental per-rank capacity-bounded LRU retention for `--no-router-kv-events` approximate mode.
-
-- **ConcurrentRadixTreeCompressed** (default, `--router-event-threads N` where N > 1): A thread-safe compressed radix tree with a pool of N worker threads for event processing and approximate routing-decision writes (default: 4). Uses sticky worker-rank routing so request acquire, output materialization, release, capacity update, and reset operations share one FIFO. Read operations (`find_matches`) execute concurrently with writes.
-
-### Inter-Router Communication
-
-In distributed deployments with multiple routers, each router initially sees only the active requests it routed. With replica sync enabled, routers exchange three best-effort lifecycle event types to improve that view:
-
-1. **AddRequest**: Notifies peer routers when a request is assigned to a worker. It carries the request ID, worker ID and DP rank, token sequence, whether to track prefill tokens, the expected output length, and the prefill load hint.
-
-2. **MarkPrefillCompleted**: Signals when a request moves from prefill to decode phase, allowing routers to update their worker load calculations by excluding completed prefill tokens.
-
-3. **Free**: Indicates request completion and resource release, enabling accurate block reference counting across all routers.
-
-Each event carries a unique router ID to prevent self-event processing. Publication is fire-and-forget and the bounded outbound publisher queue drops the newest event when full. These events improve cross-replica active-load estimates; they do not synchronize prefix-cache state or guarantee identical routing decisions. Output-block growth is tracked locally rather than published as a lifecycle event. The embedded `KvRouter` runs one CLOCK reaper and expires idle request leases after roughly one to two scans; configure its scan interval with `DYN_ROUTER_ACTIVE_REQUEST_EXPIRY_SECS` (default `300` seconds). Each router expires local and mirrored lease copies independently. Expiry removes only local scheduler state and any local approximate-LRU references; it never publishes `Free`. Explicit finish, abort, drop, or free operations publish `Free`, and remain idempotent if another router already expired its mirror. Peer leases refresh only on replicated lifecycle events, not output chunks.
-
-## Event Transport Modes
-
-KV cache events use fire-and-forget pub/sub through the configured event plane. Workers maintain local radix trees, and routers rebuild state by querying workers on startup. The event plane supports both NATS Core and ZMQ.
-
-### Event Plane with Local Indexers
-
-By default, workers have local indexer enabled. Each worker maintains its own local radix tree (local indexer) and publishes events over the generic event plane (NATS Core or ZMQ, depending on `--event-plane`). Each worker assigns monotonically increasing event IDs to its events. The router detects gaps in event sequences and recovers missed events by querying the worker's local indexer directly.
-
-- **Best for**: Low-latency event delivery, multi-router deployments, and deployments without NATS (using the ZMQ event plane)
-- **Tradeoffs**: State persists on workers (not centralized); recovery depends on workers being available
+Events are fire-and-forget on the event plane, ZMQ by default or NATS Core. Each worker also keeps a local indexer of its own blocks, on by default, so a router can recover missed events and rebuild its view after a restart. State lives on the workers, so recovery needs the worker to be up.
 
 ![Three backend workers each keep a local KV indexer and publish KV events (block stored, removed, or cleared, each with an increasing event ID) on the event plane, which uses ZMQ by default or NATS. Each router replica subscribes and keeps its own KV indexer. When a router sees a gap in a worker's event IDs, or discovers a new worker, it queries that worker's local indexer and receives the missed events or a full dump.](../../../../../assets/img/router-kv-events-local-indexers.svg)
 
-**How gap detection works:**
-1. Each worker assigns monotonically increasing event IDs starting from 0
-2. The router tracks the last received event ID per worker
-3. If an event arrives with `event_id > last_id + 1`, the router detects a gap
-4. The router keeps the existing index entries for that worker rank and requests events from the next expected ID (`start_event_id=last_id + 1`, `end_event_id=None`)
-5. The worker replies with its buffered events if its event buffer still holds that ID, or with a full tree dump that replaces the rank if the buffer no longer holds it
-6. On worker discovery (Added event), the router dumps the worker's entire local indexer state
+1. Each worker numbers its events from 0, and the router remembers the last ID it saw per worker.
+2. If an event arrives with `event_id > last_id + 1`, the router keeps its entries for that rank and asks the worker for events from `start_event_id=last_id + 1` (`end_event_id=None`).
+3. The worker replies with its buffered events, or with a full tree dump that replaces the rank if its buffer no longer holds that ID.
+4. When a worker is discovered, the router loads its full local index. When a worker is removed, the router drops all its blocks.
 
-**Startup behavior:**
-- When a worker is discovered, the router queries and ingests its full local indexer state
-- When a worker is removed, the router removes all its blocks from the global radix tree
+### Predict-on-Route Side Index
 
-> [!NOTE]
-> Workers enable their local indexer by default so routers can recover missed events and rebuild state after a restart.
+`--router-predicted-ttl-secs` adds a short-lived index of the router's own decisions next to the event-driven one, so a burst of requests sharing a new prefix follows the first. The main index is not touched, because engines hash blocks with salts and digests the router cannot reproduce; router-computed hashes would key one block twice. Side entries expire once events catch up. The side index always uses TTL retention and stays local: it is never served to, or read from, another router.
 
-### Local Active Block Management with Replica Sync
+## Active Load Across Router Replicas
 
-In addition to cached blocks, each router replica needs to track active blocks (blocks being used for ongoing generation) as load metrics. Since this information is highly time-sensitive, it should be predicted immediately when:
-- The router receives and routes a request
-- The first token is generated (prefill complete)
-- The response ends (request freed)
+Each router tracks the requests it routed. It records a request when it routes it, when its first token arrives, and when it ends. With `--router-replica-sync`, replicas also exchange these lifecycle events through the event plane:
 
-This is managed locally in each router via a "slot manager". With `--router-replica-sync`, router replicas exchange lifecycle predictions through the configured Runtime event plane (ZMQ by default, with NATS Core available by configuration).
+| Event | Sent when | Carries |
+|---|---|---|
+| `AddRequest` | A request is assigned | Request ID, worker ID and DP rank, token sequence, whether to track prefill tokens, expected output length, and prefill load hint |
+| `MarkPrefillCompleted` | Prefill finishes | Peers stop counting the prompt tokens |
+| `Free` | The request ends | Peers release its blocks |
 
 ![Client 1 sends request A to router 1, which routes it to a backend worker and sends AddRequest(A) to router 2. Client 2 sends request B to router 2, which routes it and sends AddRequest(B) to router 1. When the worker returns A's first token, router 1 sends MarkPrefillCompleted(A) to router 2 and streams the response to client 1. When A finishes, router 1 sends Free(A). Router 2 does the same for B. Sync events are best effort: each router gets a more complete view of active load, not an exact one.](../../../../../assets/img/router-replica-sync.svg)
 
-This dual-layer approach—worker-recoverable KV cache state and ephemeral, best-effort active-block synchronization across router replicas—balances cache reuse with current load without treating router lifecycle events as authoritative storage.
+Each event carries its router's ID, so a router ignores its own. Publishing is fire-and-forget, and a full outbound queue drops the newest event. Output-block growth stays local. Sync improves each replica's load estimate; it does not share prefix-cache state or make routing decisions identical. Cache state is recoverable from workers, and active load is best effort, so router events are never treated as authoritative storage.
+
+### Active Request Expiry
+
+`DYN_ROUTER_ACTIVE_REQUEST_EXPIRY_SECS` (default `300`) bounds how long a request with no progress stays in load tracking:
+
+| Tracker | Expiry |
+|---|---|
+| Embedded `KvRouter` | One CLOCK reaper scans at this interval, and output progress gives a request a second chance, so idle cleanup happens five to ten minutes after the last progress. |
+| Legacy selection service and standalone slot tracker | By absolute age, about five to six minutes after admission, whatever the progress. |
+
+Each router expires its local and mirrored copies on its own, removing only its scheduler state and local approximate-LRU references. Expiry never publishes `Free`; an explicit finish, abort or drop still does, and is safe after a peer has expired its copy. Peer copies refresh only on synced lifecycle events, not output chunks. This is separate from approximate-cache TTL.
+
+### Tracking Hash Derivation
+
+With `--router-tracking-hash keyed-xxh3-v1`, the router derives block and chain XXH3 seeds from one keyed BLAKE3 digest per request scope: algorithm version, key ID, model, routing group, block size, normalized `cache_salt`, LoRA adapter and Eagle mode. Multimodal identity stays in each block's bytes. Seeded XXH3 is not a pseudorandom function or a MAC, so keep tracking hashes, and APIs that accept them, on a trusted internal plane.
+
+| Uses keyed hashes | Unchanged |
+|---|---|
+| Active tracking, reservations, prompt membership and projected load | Public block hashes for indexer lookups, engine hashes, universal positional lineage hashes, KV events and standalone indexer APIs |
+
+`--no-router-assume-kv-reuse` still uses random tracking identities. Precomputed sequence hashes passed to selection or the slot tracker remain trusted inputs; Dynamo does not attach or negotiate an algorithm or key epoch in requests, selection payloads, tracker events or replica messages.
+
+## Worker-Set Admission
+
+A worker set is the replicas with the same namespace, component, endpoint, model and worker type. Every replica must have the same model deployment card (MDC) checksum, after discovery normalization and tokenizer overrides, and the first valid card a frontend sees reserves the set.
+
+| Rule | Behavior |
+|---|---|
+| Incumbent | Keeps its reservation while any matching worker remains, including through queued, failed and retried construction. |
+| Mismatch | Forms a rejected cohort that gets no traffic and cannot change the incumbent's admissions, serving state, routing configuration or retries; size gives it no priority. The frontend logs each new rejected cohort at `ERROR`. |
+| Checksum | Stricter than equal behavior: different router settings, an explicit default, or a different model `source_path` can change it. Supported legacy cards still join when normalization gives matching checksums; there is no further equivalence check. |
+| Succession | When the last incumbent worker leaves, the frontend withdraws its pipeline and starts a fresh one for the oldest remaining cohort. Duplicate events keep cohort order; a cohort that leaves and returns joins the end. Old pipelines cannot route through the successor. |
+| Routing hops | Applies to every discovery-managed hop, including prefill and encoder. Each hop takes its routing mode and KV block size from its committed card. Compatible replicas join without rebuilding the hop; succession replaces its configuration. |
+| Rolling updates | Versioned namespaces such as `dgd-name-v1` and `dgd-name-v2` are separate sets whose cards need not match. |
+
+Each frontend chooses on its own, so frontends that see cards in a different order can pick different incumbents; there is no shared election, which favors serving something over serving nothing. Frontend readiness reflects committed membership. The Pool Relay evaluates discovery separately and may stay conservative while a frontend serves; the shared readiness evaluator agrees only for equivalent inputs.
+
+## Policy-Class Queue Internals
+
+Keys are in [Policy Classes](../../../../reference/components/frontend-configuration.mdx#policy-classes).
+
+- **Lanes.** Each class has a shared heap and one heap per lane, all in the class's queue order. A classifier can give requests a lane key; same-key requests share a lane, so ThunderAgent keys by session and a held session delays only its own turns. Without a key, a pinned request waits in its worker's lane and every other request in the shared heap. A new arrival cannot pass an existing backlog in its class.
+- **Class lookup.** The router picks a class only from the requested name, never from cache state. A classifier can still decide from cache-derived inputs. Cached tokens set the default scheduling cost, and overlap still guides worker selection.
+- **Limits.** The class limit is the per-worker value times the discovered endpoints, checked before the request is added: the request that crosses a limit is accepted, and the next gets HTTP 529 with the effective total. Removing a worker does not evict queued requests.
+- **DRR.** DRR charges the uncached tokens captured at enqueue. See [Deficit Round Robin](deficit-round-robin.md).
+- **Due times.** Classification and queue waits spend a request's budget; a capacity recheck or cache refresh does not restart it. A classifier's explicit deadline wins over `slo_ttft_ms`, earlier or later, and expires the request in every class. `fcfs`, `lcfs` and `wspt` classes neither order nor expire on `slo_ttft_ms`.
+- **Controlled delay.** An `edf` class with `controlled_delay: true` rejects a waiting request at its due time with the router's queue-deadline error, without spending the class's credit. A request whose client already disconnected is dropped uncounted. The router wakes at the earliest due time, so expiry is on time with no arrivals.
+- **Busy thresholds.** The decode threshold uses active-block tracking, which covers prompts unless output blocks are tracked. A worker that does not report `total_kv_blocks` skips it. vLLM with data parallelism reports the process total divided by the rank count, so the threshold is approximate there.
+- **What classes replaced.** The global admission cap for requests without an ISL is gone. Limits are now per class and scaled by workers, rejection returns the policy-class HTTP 529 instead of 429, and a full class no longer excludes the whole router.
+
+## Session Affinity Synchronization
+
+Settings are in [Turn On Session Affinity](configuration-and-tuning.md#session-affinity).
+
+- **Bindings.** Concurrent requests can share a binding, and versioned updates stop an older request from replacing a newer soft rebind. Active requests prevent expiry; the idle timer restarts when a request ends for any reason. A missing hard-bound worker, or a hard-mode selection, setup, dispatch or target-validation failure other than cancellation, invalidates the binding. The session ID is also available to tracing and other configured consumers. Without an active prefill router, only the decode or aggregated binding exists.
+- **Subagent groups** (**Experimental**, since v1.6). A parent group's binding commits only after a successful dispatch, is version-checked, and shares the TTL and entry limit. A request with an explicit worker target keeps its own session. In `hard` mode the group stays on its first worker until that worker becomes unusable or dispatch fails. A concurrent fan-out waits for the first sibling's dispatch; this is a known limitation.
+- **Between replicas.** Routers sync bindings through the event plane, in the same component scope as active-request sync. The origin publishes after dispatch and again when the request ends, so peers restart their timers. Each replica owns its TTL and rejects targets outside its own workers. A matching update refreshes the local deadline, an expired binding can be replaced, and a conflicting live binding is ignored. Received bindings are not authoritative storage, and stronger cross-model or worker-role isolation is future work. Lost or reordered events only reduce affinity for a while: a long request can outlive a peer's TTL, and a lost end-of-request update leaves peer timers out of step until a later request republishes the binding. Agent-native session IDs are normalized inside the frontend, so an ingress hash must use the raw session header, not the internal `session_id`.
 
 ## See Also
 
-- **[Router README](overview.md)**: Quick start guide for the KV Router
-- **[Configuration and Tuning](configuration-and-tuning.md)**: Router flags, tuning, and production setup
-- **[Router Examples](router-examples.md)**: Python API usage and custom routing patterns
-- **[KV Event Publishing for Custom Engines](../../../advanced-customizations/writing-custom-backends/publish-kv-events.md)**: Integrate custom inference engines with KV-aware routing
+- [Router Overview](overview.md)
+- [Configuration and Tuning](configuration-and-tuning.md)
+- [Router Examples](router-examples.md)
+- [KV Event Publishing for Custom Engines](../../../advanced-customizations/writing-custom-backends/publish-kv-events.md)

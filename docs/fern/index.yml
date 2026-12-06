@@ -1012,6 +1012,9 @@ navigation:
               - page: Write Custom Routing Strategies
                 path: pages/developer-guide/knowledge-base/modular-components/router/custom-worker-selection.mdx
                 slug: write-custom-routing-strategies
+              - page: Custom Routing API Reference
+                path: pages/developer-guide/knowledge-base/modular-components/router/custom-routing-api-reference.md
+                slug: custom-routing-api-reference
               - page: Write an Admission Control Plugin
                 path: pages/developer-guide/knowledge-base/modular-components/router/custom-admission-control.md
                 slug: write-an-admission-control-plugin

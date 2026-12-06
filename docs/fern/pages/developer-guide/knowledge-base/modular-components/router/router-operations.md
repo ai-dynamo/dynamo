@@ -5,51 +5,51 @@ title: Router Operations
 subtitle: Replica topology, state management, recovery, and remote indexers
 ---
 
-This page covers day-2 operational topics for router deployments. For flags and tuning guidance, see [Configuration and Tuning](configuration-and-tuning.md).
+This page covers running the router in production: several replicas, what state each one keeps, how it recovers, and sharing one indexer. For flags and tuning, see [Configuration and Tuning](configuration-and-tuning.md).
 
 ## Serving Multiple Router Replicas
 
-For improved fault tolerance, you can launch multiple frontend-plus-router replicas. If multiple `dynamo.frontend` processes share the same host or network namespace, give each instance a different HTTP port. In Kubernetes or on separate hosts, replicas can usually reuse the same container port. Alternatively, you can deploy the router separately as the standalone `python -m dynamo.router` service.
+Run several frontend-plus-router replicas for fault tolerance. Replicas on the same host or network namespace need different HTTP ports; in Kubernetes or on separate hosts they can share the container port. You can also run the router on its own with `python -m dynamo.router`.
 
 ## Router State Management
 
-The KV router maintains two independent state families with different synchronization, persistence, and recovery behavior:
+The KV router keeps two kinds of state, and they behave differently:
 
-1. **Prefix cache state**: The global view of cached KV prefix blocks on workers. This state drives cache-overlap scoring.
-2. **Active block state**: The router's view of KV blocks currently assigned to in-flight requests. This state drives active-load balancing.
+| State | What it tracks | Shared between replicas | After a restart |
+|---|---|---|---|
+| **Prefix cache** | Which KV prefix blocks each worker holds. Drives cache-overlap scoring. | Yes, every replica reads the same worker events | Rebuilt from the workers |
+| **Active blocks** | Blocks assigned to in-flight requests. Drives load balancing. | Only with `--router-replica-sync` | Starts empty and fills as requests arrive |
 
-For the architecture behind these states, see [Router Design](router-design.md).
+The design behind both is in [Router Design](router-design.md).
 
 ### Prefix Cache State
 
-Prefix cache state is maintained by the KV indexer in each router or frontend. In event-driven mode, workers publish KV `Stored` and `Removed` events, and each router replica consumes those events to update its radix tree. Because KV events are distributed through the event plane, multiple router replicas naturally receive the same prefix-cache updates; they do not need router-to-router synchronization for prefix blocks.
+Each router's KV indexer builds the prefix view. In event-driven mode, workers publish KV `Stored` and `Removed` events on the event plane, and every replica receives them, so replicas need no router-to-router sync for prefixes.
 
-When `--no-router-kv-events` is used, the router does not consume worker KV events. It instead predicts cache state from its own routing decisions. The default `ttl` policy expires predictions with `--router-ttl-secs`. Experimental `--router-approximate-cache-policy lru` bounds each local worker-rank view by that rank's advertised `total_kv_blocks`, tracks request references and complete output blocks, and evicts unreferenced copies under pressure. This approximate mode is useful for development or for backends whose KV events are not yet reliable, but it is not the recommended production path.
+With `--no-router-kv-events`, the router ignores worker events and predicts cache state from its own routing decisions. The default `ttl` policy expires predictions after `--router-ttl-secs`. The experimental `--router-approximate-cache-policy lru` bounds each worker rank's view by its advertised `total_kv_blocks`, tracks request references and complete output blocks, and evicts unreferenced copies under pressure. Approximate mode suits development or backends whose events are not reliable yet. It is not the recommended production path.
 
 #### Prefix Cache Persistence and Recovery
 
-Prefix cache recovery matters because stale or missing prefix state directly affects cache-hit routing decisions. Dynamo recovers state from worker-local indexers:
+Workers keep their own local indexer, so prefix state survives a router restart even though events are fire-and-forget. When a router starts:
 
-- Prefix state persists on workers. Events are fire-and-forget, but workers retain their local indexer state.
-- On startup, each router queries each worker's local indexer to rebuild prefix state.
-- Recovery depends on workers being available. If a worker is down, its blocks cannot be recovered until the worker returns.
+1. It queries each worker's local indexer.
+2. It rebuilds its prefix view from the answers.
+3. A worker that is down cannot be recovered until it returns.
 
-For more on gap detection and replay, see [KV Event Replay — Dynamo vs vLLM](kv-event-replay-comparison.md).
+Gap detection and replay are in [KV Event Replay: Dynamo vs vLLM](kv-event-replay-comparison.md).
 
 ### Active Block State
 
-Active block state tracks in-flight request load. It is derived from the request lifecycle: the router records a request when it is assigned to a worker, updates prefill completion and optional output-block growth as responses arrive, and frees the request when it finishes.
+The router records a request when it assigns a worker, updates it when prefill finishes (and, optionally, as output blocks grow), and frees it when the request ends. This state is not saved. A restarted replica starts with no active-block view, which is usually fine: old requests finish and the view becomes accurate as new ones arrive.
 
-This state is deliberately ephemeral. If a router replica restarts, it starts with no active-block knowledge. That is usually acceptable for fault tolerance because active requests are short lived relative to prefix cache state: old active blocks leave the system as requests complete, and the router's view becomes accurate again as it handles new requests.
-
-The operational concern is replica synchronization. Active blocks are tracked locally by the router that routed a request, so multiple frontend or router replicas do not automatically share the same active-load view.
+Each replica only sees the requests it routed, unless you turn on replica sync.
 
 #### Active Block Replica Synchronization
 
-There are two operating modes for active blocks:
-
-- **Local-only tracking**: Leave replicas unsynchronized. Each router balances using the subset of active requests it routed itself. This is simpler and may be acceptable when traffic is already well distributed across replicas or when active-load precision is less important.
-- **Replica sync**: Enable `--router-replica-sync` so replicas publish and subscribe to component-scoped active-sequence lifecycle events through the Runtime event plane. This gives each replica a more complete active-load view across the router fleet.
+| Mode | How to set it | Behavior |
+|---|---|---|
+| **Local only** (default) | Nothing | Each replica balances on the requests it routed. Simpler; fine when traffic is already spread evenly or precise load is less important, but balancing can be worse. |
+| **Replica sync** | `--router-replica-sync` on every replica | Replicas exchange request add, prefill-complete and free events through the Runtime event plane, so each sees load from the whole fleet. |
 
 ```bash
 # Router replica 1
@@ -59,54 +59,73 @@ python -m dynamo.frontend --router-mode kv --http-port 8000 --router-replica-syn
 python -m dynamo.frontend --router-mode kv --http-port 8001 --router-replica-sync
 ```
 
-With replica sync enabled, a new router still starts with zero active-block knowledge, but its view improves through live request handling and active-sequence events from other replicas. The channel is fire-and-forget and its bounded outbound publisher queue drops the newest event when full, so replicas can temporarily disagree. Add, prefill-complete, and explicit free lifecycle events are synchronized; output-block growth remains local. A router-owned CLOCK reaper scans at `DYN_ROUTER_ACTIVE_REQUEST_EXPIRY_SECS` (default `300` seconds) and reclaims quiet entries roughly 5–10 minutes after their latest progress touch. Lease expiry is isolated to each router: it removes that router's local scheduler state and any local approximate-LRU references without publishing `Free`. A later explicit `Free` remains safe and idempotent. Without replica sync, each replica keeps an isolated active-block view, which can lead to suboptimal load balancing.
+Replica sync is best effort:
 
-To keep long-running streams from being reclaimed on other replicas, the router that owns a request re-sends its prefill-complete event every `DYN_ROUTER_ACTIVE_REQUEST_EXPIRY_SECS / 2` seconds (150 by default) once the request is past prefill. Each replica counts that event as progress on its copy. The event only keeps an existing copy alive: a replica that missed the request's add event, or already reclaimed its copy, has no copy until the request ends. Set the same `DYN_ROUTER_ACTIVE_REQUEST_EXPIRY_SECS` on every replica: a replica whose interval is less than half of another's can reclaim its copy of that router's long-running streams between two of these events.
+- The channel is fire-and-forget, and a full outbound queue drops the newest event, so replicas can briefly disagree.
+- Output-block growth is not synced; it stays on the replica that routed the request.
+- A new replica still starts empty and fills from live requests and its peers' events.
+- Each router reclaims quiet entries on its own, scanning every `DYN_ROUTER_ACTIVE_REQUEST_EXPIRY_SECS` (default `300`), about five to ten minutes after their last progress. Expiry does not publish `Free`, and a later `Free` is still safe.
+- To keep long streams alive on other replicas, the owning router re-sends a request's prefill-complete event every `DYN_ROUTER_ACTIVE_REQUEST_EXPIRY_SECS / 2` seconds (150 by default) after prefill. A replica that missed the request's add event, or already reclaimed it, has no copy until the request ends.
+- **Set the same `DYN_ROUTER_ACTIVE_REQUEST_EXPIRY_SECS` on every replica.** A replica whose interval is less than half of another's can reclaim that router's long streams between two refreshes.
 
-Session-affinity synchronization starts automatically when
-`--router-session-affinity-ttl-secs` is set. That path is best effort: each replica
-owns its local idle TTL, rejects targets outside its local worker membership, and
-keeps the first live binding it observes. The origin publishes after dispatch for
-concurrent visibility and again when the lease ends to restart peer idle timers.
-Long requests and dropped completion updates can temporarily desynchronize those
-timers. Use ingress stickiness or authoritative storage when affinity must be strict.
+Session-affinity bindings sync separately and start when `--router-session-affinity-ttl-secs` is set. Each replica owns its idle TTL, rejects targets outside its own workers, and keeps the first live binding it sees. The origin publishes a binding after dispatch and again when the request ends. Long requests and lost updates can put timers out of step for a while, so use ingress stickiness or an external store when affinity must be strict. Details are in [Session Affinity Synchronization](router-design.md#session-affinity-synchronization).
 
 ## Dynamo-Native Remote Indexer
 
-For Dynamo-native deployments, the remote indexer is served by `dynamo.frontend` or `dynamo.router`, not by `dynamo.indexer`.
+One set of routers can serve the prefix index to others, so consumers do not keep their own. In Dynamo deployments this is served by `dynamo.frontend` or `dynamo.router`, not `dynamo.indexer`.
 
-- Use `--serve-indexer` on router or frontend replicas that should expose `kv_indexer_query` from the worker component.
-- Use `--use-remote-indexer` on consumer routers or frontends that should query that served endpoint instead of maintaining a local overlap indexer.
-- `dynamo.indexer` remains the standalone HTTP plus ZMQ microservice for non-Dynamo or direct-ZMQ deployments.
-
-Frontend example:
+| Flag | Set on | What it does |
+|---|---|---|
+| `--serve-indexer` | Router or frontend replicas that hold the index | Exposes `kv_indexer_query` on the worker component. |
+| `--use-remote-indexer` | Consumer routers or frontends | Queries that endpoint instead of keeping a local overlap indexer. |
 
 ```bash
-# Serving anchors
+# Serving replicas
 python -m dynamo.frontend --router-mode kv --serve-indexer
 
 # Consumer frontend
 python -m dynamo.frontend --router-mode kv --use-remote-indexer
 ```
 
-The served service is request-plane only. Each serving router or frontend keeps its normal local KV event ingestion, gap detection, and worker-query recovery path; remote consumers only issue hash-based overlap queries.
-
-Approximate mode (`--no-router-kv-events`) is singleton-only for remote serving: only one `--serve-indexer` replica may exist for a given worker component. Event-driven mode allows multiple serving replicas behind the same worker component.
+- The served index is request-plane only. Serving replicas keep their own event ingestion, gap detection and worker-query recovery; consumers only send hash-based overlap queries.
+- Event-driven mode allows several serving replicas per worker component. Approximate mode (`--no-router-kv-events`) allows only one.
+- `dynamo.indexer` is the standalone HTTP and ZMQ service for non-Dynamo or direct-ZMQ deployments.
 
 ![Backend workers publish KV events on the event plane. Two serving routers or frontends, started with --serve-indexer, subscribe and each keep a local KV indexer. They expose the kv_indexer_query endpoint on the worker component over the request plane. A consumer router or frontend started with --use-remote-indexer sends overlap queries to that endpoint, which any serving replica answers, instead of keeping its own indexer.](../../../../../assets/img/router-remote-indexer.svg)
 
 ## Additional Notes
 
-Request-plane transport is independent of KV event transport. The request plane (`DYN_REQUEST_PLANE` or `--request-plane`) controls how requests reach workers. ZMQ is the default event plane for every discovery backend, including etcd. Set `--event-plane nats` or `DYN_EVENT_PLANE=nats` to opt into NATS Core. With the default ZMQ event plane, the router does not require NATS; the selected discovery backend still determines whether etcd is required. When using the NATS event plane, NATS is initialized automatically; set `NATS_SERVER=nats://...` to override the default `localhost:4222`.
+### Request Plane and Event Plane
 
-The worker-selection policy's `WorkerInputs::CACHE` declaration controls whether the router creates a routing indexer. Setting `--router-kv-overlap-score-credit` to 0 changes device-cache scoring but does not disable indexing. When the policy requests `CACHE` and `--no-router-kv-events` is set, the router creates an approximate indexer without an event subscriber and predicts cache state from its own routing decisions. A policy without `CACHE` starts neither an indexer nor an event subscriber.
+The request plane (`DYN_REQUEST_PLANE` or `--request-plane`) carries requests to workers and is independent of the event plane. ZMQ is the default event plane with every discovery backend, including etcd, so the router does not need NATS; the discovery backend decides whether etcd is needed. To use NATS Core, set `--event-plane nats` or `DYN_EVENT_PLANE=nats`. NATS then starts automatically; set `NATS_SERVER=nats://...` to override `localhost:4222`.
 
-Backend KV event publishing is independent of the frontend's `--no-router-kv-events` flag. The frontend flag controls whether the router consumes events; backend flags control whether workers publish them. If the router is not consuming events, workers that still publish will waste resources but cause no harm.
+### When the Router Builds an Index
 
-- **vLLM**: Pass `--kv-events-config '{"enable_kv_cache_events": false}'` to disable, or `'{"enable_kv_cache_events": true, "publisher": "zmq", "endpoint": "tcp://*:5557"}'` to enable.
-- **SGLang**: Pass `--kv-events-config` with a JSON config to enable, or omit it to keep publishing disabled.
-- **TRT-LLM**: Pass `--publish-kv-events` to enable, or omit it to keep publishing disabled. The legacy `--publish-events-and-metrics` alias is accepted but deprecated.
+The policy's `WorkerInputs::CACHE` declaration decides whether the router builds an indexer. Setting `--router-kv-overlap-score-credit` to 0 changes scoring but does not turn indexing off.
 
-The CLI arg `--router-ttl-secs` controls local cache prediction lifetime when the router operates without receiving events from workers and the approximate cache policy is `ttl`. The experimental `lru` policy is local to one router replica and does not synchronize releases with other replicas. A missing or zero per-rank `total_kv_blocks` value clears that rank's LRU state and pins it to TTL until the worker rank is removed and re-registered. When workers publish KV events and the router is configured to consume them, the exact event index becomes primary and the selected approximate primary policy is inactive. An explicitly configured predicted side index remains active and is always TTL-based. Worker publication alone does not disable approximate indexing.
+| Policy asks for `CACHE` | `--no-router-kv-events` | Result |
+|---|---|---|
+| Yes | No | Event-driven indexer |
+| Yes | Yes | Approximate indexer with no event subscriber, predicting from routing decisions |
+| No | Either | No indexer and no event subscriber |
 
-`--router-queue-threshold` and the busy thresholds (`--active-decode-blocks-threshold`, `--active-prefill-tokens-threshold`, `--active-prefill-tokens-threshold-frac`) serve different purposes. Busy thresholds reject a worker entirely from the candidate set when it exceeds a utilization limit. In contrast, `--router-queue-threshold` defers the entire routing decision while every eligible worker exceeds `threshold * max_num_batched_tokens`, so the request is routed with the freshest load metrics once capacity is available. `nvext.agent_hints.strict_priority` selects the primary pending-queue tier, and `nvext.agent_hints.priority` adjusts the configured policy score within that tier. The busy thresholds can be updated at runtime without restarting the frontend via the [`/busy_threshold` admin endpoint](../../../../reference/components/frontend-configuration.mdx#admin). For the eligibility and backpressure distinction, see [Router Filtering](worker-filtering.md). For rejection behavior details, see [Request Rejection](../../../../kubernetes/fault-tolerance/request-rejection.md) and [Priority Scheduling](../../../../use-cases/agents/priority-scheduling.mdx).
+When workers publish events and the router consumes them, the event index is primary and the approximate policy is inactive. A configured predict-on-route side index stays active and is always TTL. Workers publishing events does not by itself turn approximate indexing off. The `lru` policy is local to one replica and does not sync releases. A missing or zero `total_kv_blocks` for a rank clears its LRU state and pins it to TTL until the rank re-registers.
+
+### Turn Worker KV Events On or Off
+
+The frontend's `--no-router-kv-events` only controls whether the router consumes events. Workers publish according to their own flags; publishing with nobody consuming wastes some work but does no harm.
+
+| Engine | Turn on | Turn off |
+|---|---|---|
+| vLLM | `--kv-events-config '{"enable_kv_cache_events": true, "publisher": "zmq", "endpoint": "tcp://*:5557"}'` | `--kv-events-config '{"enable_kv_cache_events": false}'` |
+| SGLang | `--kv-events-config` with a JSON config | Omit it |
+| TensorRT-LLM | `--publish-kv-events` (the legacy `--publish-events-and-metrics` still works but is deprecated) | Omit it |
+
+### Queue Threshold vs Busy Thresholds
+
+| Setting | Effect |
+|---|---|
+| Busy thresholds (`--active-decode-blocks-threshold`, `--active-prefill-tokens-threshold`, `--active-prefill-tokens-threshold-frac`) | Remove a worker from the candidates while it is over the limit. Change them at runtime with the [`/busy_threshold` admin endpoint](../../../../reference/components/frontend-configuration.mdx#admin). |
+| `--router-queue-threshold` | Holds the whole routing decision while every eligible worker exceeds `threshold * max_num_batched_tokens`, so the request is routed on fresh load once there is room. `nvext.agent_hints.strict_priority` picks the queue tier; `nvext.agent_hints.priority` adjusts order within it. |
+
+See [Router Filtering](worker-filtering.md), [Request Rejection](../../../../kubernetes/fault-tolerance/request-rejection.md) and [Priority Scheduling](../../../../use-cases/agents/priority-scheduling.mdx).

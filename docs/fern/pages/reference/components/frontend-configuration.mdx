@@ -10,7 +10,7 @@ This page documents the configuration options for the Dynamo Frontend (`python -
 Every CLI argument has a corresponding environment variable. The CLI argument takes precedence; the environment variable is the fallback.
 
 <Note>
-  These are the frontend-specific flags. The frontend also parses the shared Dynamo runtime flags (namespace, discovery, planes, parsing) — see [Runtime Configuration](runtime-configuration.mdx). For the router cost model and tuning guidance behind the router flags below, see [Configuration and Tuning](../../developer-guide/knowledge-base/modular-components/router/configuration-and-tuning.md).
+  These are the frontend-specific flags. The frontend also parses the shared Dynamo runtime flags (namespace, discovery, planes, parsing); see [Runtime Configuration](runtime-configuration.mdx). For the router cost model and tuning guidance behind the router flags below, see [Configuration and Tuning](../../developer-guide/knowledge-base/modular-components/router/configuration-and-tuning.md).
 </Note>
 
 ## Decision APIs
@@ -188,10 +188,21 @@ router. See [Router Guide](../../developer-guide/knowledge-base/modular-componen
   Environment variable: `DYN_ROUTER_MIN_INITIAL_WORKERS`
 </ParamField>
 
+<ParamField path="DYN_ENCODER_CUDA_TO_CPU_RATIO" type="integer" default="8">
+  Environment only. For `--router-mode device-aware-weighted`, the throughput of one non-CPU worker
+  relative to one CPU worker. Values below `1` fall back to the default.
+</ParamField>
+
+<ParamField path="DYN_ROUTER_WORKER_SELECTION_POLICY" type="string" default="null">
+  Environment only. Overrides the worker-selection policy for every role with a policy type, run
+  with its default parameters, or `default`. See [Worker selection](#worker-selection).
+</ParamField>
+
 <ParamField path="--router-session-affinity-ttl-secs" type="integer" default="null">
   Enable session affinity with this router-local idle TTL in seconds. Bindings synchronize across
   router replicas on a best-effort basis. Valid values are `1` through `31536000`; omit the option
-  to disable session affinity. See [Session affinity](../../developer-guide/knowledge-base/modular-components/router/configuration-and-tuning.md#session-affinity).
+  to disable session affinity. Independent of `--router-ttl-secs` and `--router-predicted-ttl-secs`.
+  See [Session affinity](../../developer-guide/knowledge-base/modular-components/router/configuration-and-tuning.md#session-affinity).
 
   Environment variable: `DYN_ROUTER_SESSION_AFFINITY_TTL_SECS`
 </ParamField>
@@ -202,9 +213,31 @@ router. See [Router Guide](../../developer-guide/knowledge-base/modular-componen
   limit fails as resource exhausted (HTTP 529 by default) until an idle session expires. Replica
   sync copies bindings to every frontend, so size the limit for the sessions live across all
   frontends; sync is best effort, so it is not a hard fleet-wide cap. Has no effect unless
-  `--router-session-affinity-ttl-secs` is set.
+  `--router-session-affinity-ttl-secs` is set. Available since v1.7.
 
   Environment variable: `DYN_ROUTER_SESSION_AFFINITY_MAX_ENTRIES`
+</ParamField>
+
+<ParamField path="--router-session-affinity-mode" type="string" default="hard">
+  How a session binding takes part in worker selection. `hard` sends the request to the bound worker
+  and rank; if they are gone, the binding is dropped and normal selection runs once. When the class
+  queues and the target is full, a hard-bound request waits in its target's lane. `soft` passes the
+  binding to the policy as a preference; a changed binding commits once dispatch returns a response
+  stream, a failure before that keeps the old binding, and a later stream error or cancellation does
+  not roll it back. Explicit worker targets stay exact in both modes; direct mode still needs the
+  explicit worker ID on every request.
+
+  Soft-mode hits log `Selected worker` with `router_mode="kv"` and `selection="session_affinity"`
+  (this replaced `Selected pinned worker`). Hard-mode hits and explicit targets log `Selected worker`
+  without a `selection` field; other KV selections log `selection="kv"`, or `selection="pinned"`
+  when the selector is given one pinned worker.
+
+  With `DYN_LORA_ENABLED`, affinity works in KV mode; random and round-robin with affinity fail
+  startup. Affinity keeps no backend session and has no explicit unbind.
+
+  <span className="enum-values"><span className="enum-label">Allowed values:</span> <Badge intent="note" minimal>hard</Badge> <Badge intent="note" minimal>soft</Badge></span>
+
+  Environment variable: `DYN_ROUTER_SESSION_AFFINITY_MODE`
 </ParamField>
 
 <ParamField path="--decode-fallback / --no-decode-fallback" type="boolean" default="false">
@@ -215,7 +248,7 @@ router. See [Router Guide](../../developer-guide/knowledge-base/modular-componen
 
 ### KV scoring and cache locality
 
-Configure scoring through [default policy parameters](../../developer-guide/knowledge-base/modular-components/router/configuration-and-tuning.md#configure-the-default-policy) in `--router-policy-config`. Deprecated flags and their environment variables remain accepted until removal in v1.7.
+Configure scoring through [default policy parameters](../../developer-guide/knowledge-base/modular-components/router/configuration-and-tuning.md#configure-the-default-policy) in `--router-policy-config`. Deprecated flags and their environment variables are still accepted with a warning.
 
 <ParamField path="--load-aware / --no-load-aware" type="boolean" default="false">
   **Deprecated.** Use [policy parameters and explicit tracking settings](../../developer-guide/knowledge-base/modular-components/router/configuration-and-tuning.md#replace-the-load-aware-preset).
@@ -228,7 +261,8 @@ Configure scoring through [default policy parameters](../../developer-guide/know
 <ParamField path="--router-kv-overlap-score-credit" type="float" default="1.0">
   **Deprecated.** Set `overlap_score_credit` in the default policy parameters.
 
-  Credit multiplier for device-local prefix overlap. The value must be finite and nonnegative. Cache setup follows the policy’s input requirements; the default policy skips cache inputs at zero overlap credit.
+  Credit multiplier for device-local prefix overlap; the main cache-reuse knob. Lower values spread
+  load and reduce ITL. The value must be finite and nonnegative. Cache setup follows the policy’s input requirements; the default policy skips cache inputs at zero overlap credit.
   Values greater than `1.0` give device overlap extra credit, but adjusted prefill cost is
   clamped at zero. See [Configuration and Tuning](../../developer-guide/knowledge-base/modular-components/router/configuration-and-tuning.md#tuning-guidelines).
 
@@ -239,8 +273,10 @@ Configure scoring through [default policy parameters](../../developer-guide/know
   **Deprecated.** Set `overlap_score_credit_decay` in the default policy parameters.
 
   Decay rate for device-local overlap credit as active prefill load rises above the least-loaded
-  eligible worker. `0` disables decay; `1` halves the credit at one request-equivalent of excess
-  active prefill load.
+  eligible worker. Device credit is multiplied by `1 / (1 + decay * normalized_excess)`, where the
+  excess is per request size. `0` disables decay; `1` halves the credit at one request-equivalent of
+  excess active prefill load. Host, disk and shared-cache credit are unchanged. Needs prefill-token
+  tracking.
 
   Environment variable: `DYN_ROUTER_KV_OVERLAP_SCORE_CREDIT_DECAY`
 </ParamField>
@@ -249,13 +285,20 @@ Configure scoring through [default policy parameters](../../developer-guide/know
   **Deprecated.** Set `prefill_load_scale` in the default policy parameters.
 
   Scale applied to adjusted prompt-side prefill load after overlap and lower-tier cache-hit credits
-  are subtracted. The minimum is `0.0`; there is no hard maximum.
+  are subtracted. The minimum is `0.0`; there is no hard maximum. The older
+  `--router-kv-overlap-score-weight` and `--kv-overlap-score-weight` aliases (`DYN_ROUTER_KV_OVERLAP_SCORE_WEIGHT`
+  or `DYN_OVERLAP_SCORE_WEIGHT`) also map to `prefill_load_scale`; a legacy value of `0` also needs
+  `overlap_score_credit: 0`.
 
   Environment variable: `DYN_ROUTER_PREFILL_LOAD_SCALE`
 </ParamField>
 
 <ParamField path="--router-host-cache-hit-weight" type="float" default="0.75">
-  Credit multiplier from `0.0` through `1.0` for host-pinned, CPU-tier prefix-cache hits.
+  Credit multiplier from `0.0` through `1.0` for host-pinned, CPU-tier prefix-cache hits, for
+  backends with a lower tier through a KV connector, such as vLLM's `OffloadingConnector`. A full
+  prefix in CPU memory earns `host_cache_hit_weight * matched_blocks`. This weight and the disk weight
+  also feed the cached-token estimates used for prefill load and queue order, even with a custom
+  selector.
 
   Environment variable: `DYN_ROUTER_HOST_CACHE_HIT_WEIGHT`
 </ParamField>
@@ -269,7 +312,9 @@ Configure scoring through [default policy parameters](../../developer-guide/know
 <ParamField path="--shared-cache-multiplier" type="float">
   **Deprecated.** Set `shared_cache_multiplier` in the default policy parameters. The policy defaults to `0.5` when shared cache is enabled.
 
-  **Experimental.** Credit multiplier from `0.0` through `1.0` for external shared-cache hits.
+  **Experimental.** Credit multiplier from `0.0` through `1.0` for external shared-cache hits. An explicit `0` turns
+  shared-cache credit off. The default policy does not credit blocks a worker could fetch from a
+  peer; select `kvcr` for that.
 
   Environment variable: `DYN_SHARED_CACHE_MULTIPLIER`
 </ParamField>
@@ -295,7 +340,9 @@ Configure scoring through [default policy parameters](../../developer-guide/know
 
 <ParamField path="--router-kv-events / --no-router-kv-events" type="boolean" default="true">
   Consume KV cache state events from workers. Disable this option to predict cache state from routing
-  decisions instead.
+  decisions instead (approximate routing), for development or backends whose events are not reliable
+  yet. This only controls whether the router consumes events; workers publish according to their own
+  flags.
 
   Environment variable: `DYN_ROUTER_USE_KV_EVENTS`
 </ParamField>
@@ -306,9 +353,27 @@ Configure scoring through [default policy parameters](../../developer-guide/know
   Environment variable: `DYN_ROUTER_TTL_SECS`
 </ParamField>
 
+<ParamField path="--router-approximate-cache-policy" type="string" default="ttl">
+  **Experimental.** Retention policy for the local primary approximate indexer used with
+  `--no-router-kv-events`. `ttl` expires predictions after `--router-ttl-secs`. `lru` bounds each
+  worker rank's predicted cache by its advertised `total_kv_blocks`, tracks request references and
+  complete output blocks, and evicts the least recently used unreferenced blocks under pressure.
+  `lru` is local to one replica and does not sync releases; a missing or zero `total_kv_blocks` for a
+  rank clears its LRU state and pins it to TTL until the rank re-registers. Remote and served
+  approximate indexers fall back to TTL, and the predict-on-route side index is always TTL. LRU uses
+  unbounded queues for now; bounded backpressure waits until it leaves experimental status.
+
+  <span className="enum-values"><span className="enum-label">Allowed values:</span> <Badge intent="note" minimal>ttl</Badge> <Badge intent="note" minimal>lru</Badge></span>
+
+  Environment variable: `DYN_ROUTER_APPROXIMATE_CACHE_POLICY`
+</ParamField>
+
 <ParamField path="--router-predicted-ttl-secs" type="float" default="null">
   Enable a local predict-on-route side indexer with this TTL in seconds. This option requires KV
-  events and is independent of `--router-ttl-secs`, which configures pure approximate mode.
+  events and is independent of `--router-ttl-secs`, which configures pure approximate mode. The router
+  scores each worker with the larger overlap from the main and side indexes, so a burst of requests
+  that share a prefix follows the first one. Keep it short, such as `5`, so unconfirmed decisions age
+  out. With `--use-remote-indexer`, the side index stays local to each router.
 
   Environment variable: `DYN_ROUTER_PREDICTED_TTL_SECS`
 </ParamField>
@@ -336,13 +401,19 @@ Configure scoring through [default policy parameters](../../developer-guide/know
 
 <ParamField path="--router-replica-sync / --no-router-replica-sync" type="boolean" default="false">
   Enable best-effort active-sequence synchronization through the Runtime event plane.
+  Session-affinity sync is separate and starts with `--router-session-affinity-ttl-secs`. See
+  [Router Operations](../../developer-guide/knowledge-base/modular-components/router/router-operations.md#active-block-replica-synchronization).
 
   Environment variable: `DYN_ROUTER_REPLICA_SYNC`
 </ParamField>
 
 <ParamField path="--router-tracking-hash" type="string" default="public-xxh3-v1">
-  Hash function for router-derived active-sequence identities. `keyed-xxh3-v1` is experimental and
-  requires both a tracking key file and key ID.
+  Hash function for router-derived active-sequence identities. `public-xxh3-v1` keeps the public XXH3
+  identities. `keyed-xxh3-v1` is experimental, makes identities depend on a private key, and requires
+  both a tracking key file and key ID; a bad or unreadable key stops startup. Every producer must use
+  the same algorithm, key and key ID; mixed epochs are not detected. To rotate, change the key and key
+  ID together, restart all producers, and flush or recreate tracker state before resuming traffic. See
+  [Tracking Hash Derivation](../../developer-guide/knowledge-base/modular-components/router/router-design.md#tracking-hash-derivation).
 
   <span className="enum-values"><span className="enum-label">Allowed values:</span> <Badge intent="note" minimal>public-xxh3-v1</Badge> <Badge intent="note" minimal>keyed-xxh3-v1</Badge></span>
 
@@ -364,20 +435,24 @@ Configure scoring through [default policy parameters](../../developer-guide/know
 ### Active load and queueing
 
 <ParamField path="--router-track-active-blocks / --no-router-track-active-blocks" type="boolean" default="true">
-  Track blocks used by in-progress requests for load balancing.
+  Track blocks used by in-progress requests for load balancing. Turn it off for prefill-only workers;
+  the decode busy threshold then never fires. The prefill KV router always runs this way.
 
   Environment variable: `DYN_ROUTER_TRACK_ACTIVE_BLOCKS`
 </ParamField>
 
 <ParamField path="--router-assume-kv-reuse / --no-router-assume-kv-reuse" type="boolean" default="true">
-  Assume KV cache reuse when tracking active blocks.
+  Assume KV cache reuse when tracking active blocks. Turn it off in disaggregated setups where decode
+  does not deduplicate transferred blocks; otherwise the router undercounts decode blocks.
 
   Environment variable: `DYN_ROUTER_ASSUME_KV_REUSE`
 </ParamField>
 
 <ParamField path="--router-track-output-blocks / --no-router-track-output-blocks" type="boolean" default="false">
-  Track output blocks during generation. With `nvext.agent_hints.osl`, fractional decay applies
-  to output blocks and the structurally exclusive prompt suffix; shared prompt blocks retain full weight.
+  **Experimental.** Track output blocks during generation; useful for output-heavy traffic and for a
+  decode busy threshold aimed at long decodes. With `nvext.agent_hints.osl`, fractional decay applies
+  to output blocks and the structurally exclusive prompt suffix as the request nears its end; shared
+  prompt blocks retain full weight.
 
   Environment variable: `DYN_ROUTER_TRACK_OUTPUT_BLOCKS`
 </ParamField>
@@ -386,14 +461,17 @@ Configure scoring through [default policy parameters](../../developer-guide/know
   **Deprecated.** Set `decode_active_request_weight` in the default policy parameters.
 
   **Experimental.** Finite, nonnegative block-equivalent decode cost added for each active request on
-  a candidate worker. Tune this value only when decode step latency depends materially on active batch
-  size.
+  a candidate worker; `32` makes four requests cost as much as 128 decode blocks. Tune this value only
+  when decode step latency depends materially on active batch size, such as near a compute-bound
+  roofline in some MLA or MTP setups; it can hurt when decode is memory-bound. Start small.
 
   Environment variable: `DYN_ROUTER_DECODE_ACTIVE_REQUEST_WEIGHT`
 </ParamField>
 
 <ParamField path="--router-track-prefill-tokens / --no-router-track-prefill-tokens" type="boolean" default="true">
-  Track prompt-side prefill tokens in worker load accounting.
+  Track prompt-side prefill tokens in worker load accounting. Keep it on for queue thresholds,
+  `active_prefill_tokens` and AIS prefill decay. Turn it off for decode-only routing, where prefill
+  already happened, so prompt tokens are not charged to the decode worker after handoff.
 
   Environment variable: `DYN_ROUTER_TRACK_PREFILL_TOKENS`
 </ParamField>
@@ -408,19 +486,27 @@ Configure scoring through [default policy parameters](../../developer-guide/know
 </ParamField>
 
 <ParamField path="--router-queue-threshold" type="float" default="null">
-  **Deprecated; removal in v1.7.** Set `policy_classes[].prefill_busy_threshold_frac` in `--router-policy-config`.
+  **Deprecated; still accepted with a warning.** Set `policy_classes[].prefill_busy_threshold_frac` in `--router-policy-config`.
 
-  Queue threshold fraction of prefill capacity. Setting a nonnegative numeric value enables queueing;
-  priority hints affect only requests waiting in this queue.
+  Queue threshold fraction of prefill capacity. Setting a nonnegative numeric value enables queueing:
+  the router holds the whole routing decision while every eligible worker exceeds
+  `threshold * max_num_batched_tokens`, then routes on fresh load. Lower values queue sooner; `0.0`
+  queues once every worker has any active prefill. Priority hints affect only requests waiting in
+  this queue. This delays dispatch; it does not remove workers.
+
+  Since v1.1.0, an SGLang worker reports `--max-prefill-tokens` as `max_num_batched_tokens` when that
+  flag is set. Without it, the worker reports `max_total_num_tokens` from SGLang's `scheduler_info`,
+  the whole KV pool in tokens, so a threshold such as `1.0` may never queue. Set
+  `--max-prefill-tokens` on the worker, or use a much smaller threshold such as `0.1`.
 
   Environment variable: `DYN_ROUTER_QUEUE_THRESHOLD`
 </ParamField>
 
 <ParamField path="--router-queue-policy" type="string" default="fcfs">
-  **Deprecated; removal in v1.7.** Set `policy_classes[].queue_policy` in `--router-policy-config`.
+  **Deprecated; still accepted with a warning.** Set `policy_classes[].queue_policy` in `--router-policy-config`.
 
   Queue scheduling policy. `fcfs` optimizes tail Time To First Token (TTFT); `wspt` optimizes average
-  TTFT.
+  TTFT. The CLI accepts only these two; a policy class also accepts `edf` and `lcfs`.
 
   <span className="enum-values"><span className="enum-label">Allowed values:</span> <Badge intent="note" minimal>fcfs</Badge> <Badge intent="note" minimal>wspt</Badge></span>
 
@@ -438,7 +524,7 @@ Configure scoring through [default policy parameters](../../developer-guide/know
 </ParamField>
 
 <ParamField path="--router-prefill-policy" type="string" default="null">
-  **Deprecated; removal in v1.7.** Set `worker_selection.prefill` in `--router-policy-config`.
+  **Deprecated; still accepted with a warning.** Set `worker_selection.prefill` in `--router-policy-config`.
 
   Worker-selection policy type for disaggregated prefill workers in the current router process,
   run with its default parameters. This option overrides `worker_selection.prefill` from
@@ -449,7 +535,7 @@ Configure scoring through [default policy parameters](../../developer-guide/know
 </ParamField>
 
 <ParamField path="--router-decode-policy" type="string" default="null">
-  **Deprecated; removal in v1.7.** Set `worker_selection.decode` in `--router-policy-config`.
+  **Deprecated; still accepted with a warning.** Set `worker_selection.decode` in `--router-policy-config`.
 
   Worker-selection policy type for decode workers in the current router process, run with its
   default parameters. This option overrides `worker_selection.decode` from `--router-policy-config`.
@@ -459,6 +545,168 @@ Configure scoring through [default policy parameters](../../developer-guide/know
 
   Environment variable: `DYN_ROUTER_DECODE_POLICY`
 </ParamField>
+
+<ParamField path="--router-conditional-disagg / --no-router-conditional-disagg" type="boolean" default="false">
+  **Experimental.** Conditional disaggregation for frontend-embedded disaggregated serving: the router
+  may skip remote prefill and send a request straight to a decode worker when the configured policy
+  prefers local prefill. Needs `--router-mode kv`, `--router-kv-events`, separate prefill and decode
+  pools, and decode workers that publish KV events. Not supported by `dynamo.router`. See
+  [Conditional Disaggregation](../../developer-guide/advanced-customizations/conditional-disaggregation.md).
+
+  Environment variable: `DYN_ROUTER_CONDITIONAL_DISAGG`
+</ParamField>
+
+<ParamField path="--router-conditional-disagg-config" type="JSON object" default="null">
+  **Experimental.** Policy settings for conditional disaggregation, as a JSON object with any of
+  `policy`, `eff_isl_threshold` (integer, `0` or more), `eff_isl_ratio_threshold` (`0.0` to `1.0`),
+  `prefill_busy_threshold` and `decode_busy_threshold` (`0` or more). Unknown fields are rejected.
+  Requires `--router-conditional-disagg`.
+
+  Environment variable: `DYN_ROUTER_CONDITIONAL_DISAGG_CONFIG`
+</ParamField>
+
+<ParamField path="DYN_ROUTER_ACTIVE_REQUEST_EXPIRY_SECS" type="integer" default="300">
+  Environment only. How long an in-flight request with no progress stays in load tracking. The
+  embedded router uses it as its scan interval, so idle cleanup runs about five to ten minutes after
+  the last progress. Set the same value on every router replica. See
+  [Active Request Expiry](../../developer-guide/knowledge-base/modular-components/router/router-design.md#active-request-expiry).
+</ParamField>
+
+<ParamField path="DYN_ROUTER_OVERLAP_REFRESH_AFTER_SECS" type="float" default="10">
+  Environment only. A queued request that has waited longer than this refreshes its overlap scores
+  before dispatch. `0` turns it off; an invalid value falls back to the default. The request stays
+  queued meanwhile: arrivals, capacity changes and deadlines are handled, but no other queued request
+  dispatches until the refresh ends. A refresh over 250 ms is abandoned and the old scores are kept.
+  If a suitable worker still has room, the request dispatches; if not, it waits and refreshes again
+  once the scores age past the threshold. If its due time passes first it is rejected; if its client
+  disconnects it is dropped.
+</ParamField>
+
+## Router policy file
+
+`--router-policy-config` names a YAML file that the frontend reads once at startup. Each top-level key is optional, but the file must set at least one, and unknown keys are rejected. For task guidance, see [Configuration and Tuning](../../developer-guide/knowledge-base/modular-components/router/configuration-and-tuning.md).
+
+| Key | What it holds |
+|---|---|
+| `worker_selection` | One worker-selection policy per role. |
+| `router` | Cache and tracking settings shared by every policy in the process. |
+| `policy_classes` | The root profile's named queues. |
+| `default_policy_class` | The class for requests that name none. Needs `policy_classes`. |
+| `models` | Per-model profiles, each with its own `policy_classes` and `default_policy_class`. |
+| `request_classifier` | A registered classifier's `type` and `parameters`. |
+
+Workers that advertise `--router-policy-config` publish only the path, and each frontend reads its own copy. Keep the file compatible with the oldest frontend that reads it: earlier releases read an omitted `queue_policy` as `fcfs` and reject `edf`, and older frontends reject `controlled_delay` even when it is `false`.
+
+### Worker selection
+
+The roles are `aggregated`, `prefill`, `decode` and `encode`. A role's value is a policy type, which runs with default parameters, or a `type` with `parameters`.
+
+- An omitted role uses the built-in selector. Roles never inherit from each other, and there is no file-wide default role.
+- `encode` applies only to an encode worker set that builds the standard KV chooser. The multimodal encoder hop, where `EncoderRouter` picks workers round-robin, ignores it.
+- With a policy file, pass no `--router-mode`, or `--router-mode kv`. Any other mode is an error.
+- The policies come from the catalog linked into the Python bindings by default. A build without default features, and the standalone EPP, link no catalog and reject a configured policy at startup.
+- A configured policy that is not linked into the build fails startup with a list of the policies that are. The router never falls back silently.
+- A policy validates its own `parameters` at startup. An unknown key or an out-of-range value stops the process and names the key.
+- The older `instances` form, named instances that roles reference, still loads with a deprecation warning. Move each instance's `type` and `parameters` under its role.
+- Role selections are startup settings. They can also be set with the flags below or the Python `KvRouterConfig` constructor, but they are not part of serialized `KvRouterConfig` JSON, and `KvRouterConfig.from_json` rejects those keys.
+
+For each role, the first match wins:
+
+1. `--router-prefill-policy` or `--router-decode-policy` (deprecated).
+2. `DYN_ROUTER_PREFILL_POLICY` or `DYN_ROUTER_DECODE_POLICY` (deprecated).
+3. `DYN_ROUTER_WORKER_SELECTION_POLICY`, for every role.
+4. The role's entry in `worker_selection`.
+5. The built-in selector.
+
+Steps 1 and 2 exist only for prefill and decode. An override value is a policy type, run with default parameters, or `default`.
+
+#### Built-in policies
+
+| Type | Behavior |
+|---|---|
+| `default` | Dynamo's built-in selector and cost model. Always available. |
+| `round-robin` | One shared rotation over the eligible workers. |
+| `random` | A uniformly random eligible worker. |
+| `least-loaded` | The eligible worker with the fewest active requests; ties break at random. |
+| `dynamo-default-cost-fn` | The default cost model with tunable parameters. |
+| `kvcr` | The default cost model plus credit, at `shared_cache_multiplier`, for blocks a worker could copy from a peer through a KV fetch hint. |
+| `thunderagent` | Follows the paired ThunderAgent classifier's worker and rank choice, else the least-loaded worker. |
+| `dynamo-two-tier-cost-fn` | Ranks by active requests first, then device prefix overlap. Ported from the experimental SGLang router's `cache_aware_zmq` policy; the defaults reproduce it. |
+| `dynamo-sticky-min-load` | Binds a session's first request to the least-loaded worker and keeps later requests with the same `X-Dynamo-Session-ID` there, ignoring cache and load, until the worker leaves the candidate set. Inspired by SMG's `manual` policy with `assignment_mode: min_load`. |
+
+#### Default policy parameters
+
+`dynamo-default-cost-fn` and `kvcr` take these parameters. Values must be finite and non-negative. Explicit parameters win over flags and environment variables.
+
+| Parameter | Default | Replaces |
+|---|---|---|
+| `overlap_score_credit` | `1.0` | `--router-kv-overlap-score-credit` |
+| `overlap_score_credit_decay` | `0.0` | `--router-kv-overlap-score-credit-decay` |
+| `prefill_load_scale` | `1.0` | `--router-prefill-load-scale` |
+| `decode_active_request_weight` | `0.0` | `--router-decode-active-request-weight` |
+| `shared_cache_multiplier` | `0.5` with shared cache, else `0` | `--shared-cache-multiplier` |
+| `router_temperature` | `0.0` | `--router-temperature` |
+| `host_cache_hit_weight` | `0.75` | Changes only this policy's scoring |
+| `disk_cache_hit_weight` | `0.25` | Changes only this policy's scoring |
+
+- An omitted parameter inherits the router configuration. When the resolved `overlap_score_credit` is zero, omitted host, disk and shared-cache weights resolve to zero.
+- Any nonzero cache-scoring weight needs cache inputs. An explicit nonzero host, disk or shared-cache weight therefore turns cache inputs on even with `overlap_score_credit: 0`, which changed startup for older YAML that used zero device credit to suppress them. Set all four weights to zero to keep a policy load-only.
+- Plain disaggregated decode resolves all four cache weights to zero and skips cache inputs.
+- Per-request score and temperature overrides do not apply to this policy.
+
+#### Two-tier and sticky parameters
+
+| Policy | Parameter | Default | Meaning |
+|---|---|---|---|
+| `dynamo-two-tier-cost-fn` | `cache_threshold` | `0.5` | Fraction, `[0.0, 1.0]`, of the request's blocks that must be on the best worker's device before the cache tier applies. Compared strictly. |
+| `dynamo-two-tier-cost-fn` | `balance_abs_threshold` | `32` | Minimum spread in active requests before the load tier applies. |
+| `dynamo-two-tier-cost-fn` | `balance_rel_threshold` | `1.1` | Minimum ratio, at least `1.0`, of the largest to the smallest active-request count before the load tier applies. |
+| `dynamo-sticky-min-load` | `max_idle_secs` | `14400` | Seconds, greater than `0`, a binding can go unused before it is dropped. |
+| `dynamo-sticky-min-load` | `eviction_interval_secs` | `60` | Minimum seconds between sweeps for idle bindings. |
+
+Both two-tier load gates must hold before load wins over cache. The sticky policy keeps separate bindings per worker pool, so prefill and decode bind sessions separately. Its table holds at most 65,536 bindings and ignores session IDs longer than 256 bytes; requests it cannot bind go to the least-loaded worker.
+
+### Shared router settings
+
+The `router` section's values override the matching flags and environment variables; omitted keys keep their settings. Values and defaults match the flags above.
+
+| Settings | Keys |
+|---|---|
+| Cache indexing | `use_kv_events`, `router_ttl_secs`, `router_approximate_cache_policy`, `router_event_threads`, `router_predicted_ttl_secs` |
+| External and session caches | `use_remote_indexer`, `serve_indexer`, `enable_session_prefix_index`, `shared_cache_type` |
+| Load tracking | `router_track_active_blocks`, `router_track_output_blocks`, `router_assume_kv_reuse`, `router_track_prefill_tokens`, `router_prefill_load_model` |
+| Replica sync and identity | `router_replica_sync`, `router_tracking_hash`, `router_tracking_key_file`, `router_tracking_key_id` |
+| Cache-tier accounting | `host_cache_hit_weight`, `disk_cache_hit_weight` |
+
+### Policy classes
+
+| Key | Required | Meaning |
+|---|---|---|
+| `name` | yes | Unique, metric-safe name (`[A-Za-z0-9_.-]+`). |
+| `quantum` | yes | Positive integer DRR share, in uncached input tokens. |
+| `queue_policy` | no | `edf` (default), `fcfs`, `lcfs` or `wspt`. |
+| `slo_ttft_ms` | no | TTFT budget in whole milliseconds, `1` to `4294967295`; `0` is rejected. |
+| `controlled_delay` | no | `edf` only, default `false`. Rejects a waiting request when its due time passes; `true` with another policy fails startup. |
+| `prefill_busy_threshold_frac` | no | A worker is busy when its active prefill tokens exceed this fraction of `max_num_batched_tokens`. |
+| `decode_busy_threshold_frac` | no | A worker is busy when its active requests' KV blocks exceed this fraction of `total_kv_blocks`. |
+| `prefill_busy_threshold` | no | Absolute token threshold. Deprecated; still accepted with a warning. |
+| `request_queue_limit_per_worker`, `raw_isl_token_queue_limit_per_worker`, `cached_token_queue_limit_per_worker` | no | Per-worker queue limits, multiplied by the discovered endpoints. Past a limit, new requests get HTTP 529; `0` means the class never queues. |
+
+| Queue policy | Orders by | Optimizes |
+|---|---|---|
+| `edf` | The classifier's explicit deadline, else router ingress plus `slo_ttft_ms`; requests with neither go last, in arrival order. | Per-class TTFT budgets |
+| `fcfs` | `priority_jump - arrival_offset` | Tail TTFT |
+| `lcfs` | `priority_jump + arrival_offset`, newest first | Short waits for the newest requests |
+| `wspt` | `(1 + priority_jump) / scheduling_cost_tokens`, where `scheduling_cost_tokens = max(1, raw_isl_tokens - cached_tokens)` | Average TTFT |
+
+- Clients pick a class with its exact name in `x-dynamo-meta-policy-class`; without it, a request uses `default_policy_class`. An unknown name fails the request with HTTP 400. A request classifier can set the class with `set_policy_class` before that check.
+- `default_policy_class` is required with more than one class and optional with one.
+- Profiles resolve as the model's profile, then the root profile, then a synthetic `default` class. A model profile replaces the root profile completely. Without a file, the `default` class queues only when `--router-queue-threshold` is set.
+- A class queues only when it has a busy threshold and every eligible worker is busy, or when a dispatch gate holds the request. Absolute and fractional thresholds combine with OR.
+- The queue key is `(strict_priority, due_at, policy_key)`, where `due_at` is only a classifier's explicit deadline, so a higher strict tier always wins. For `fcfs`, `lcfs` and `wspt`, `nvext.agent_hints.strict_priority` selects the tier and `nvext.agent_hints.priority` adjusts order within the policy. `edf` ignores both. The soft `priority` can still affect a backend engine with priority scheduling on.
+- The TTFT budget counts from router ingress and bounds only the wait for admission. It does not limit an admitted request or predict its TTFT.
+- Expired requests count in `dynamo_frontend_router_admission_rejected_total` with `reason="due_time_passed"`. In every class, a classifier's explicit deadline expires a waiting request.
+- `default_policy_family`, `uncached_isl_buckets`, `policy_family` and `cache_bucket` are removed. A profile that sets any of them, even to `null` or an empty value, fails to load and names the field.
 
 ## AIS prefill load model
 
@@ -478,9 +726,14 @@ When enabled, the frontend's embedded KV router predicts one expected prefill du
 
   The router takes the `prefill` config or the `aggregated` config of the value. A relative file
   path starts at the working directory. Relative paths inside a file start at the folder of that
-  file. For the keys of a config, see
-  [Unified perf-model input](https://github.com/ai-dynamo/aisimulate/blob/main/docs/perf-model/configuration.md#unified-perf-model-input)
-  in the AISimulate documentation.
+  file. Set `worker_type` to the modeled role. A config holds AISimulate `ForwardPassPerfModelConfig`
+  keys, including `worker_type`, ordered `systems_paths`, `estimation_mode`, `fallback_policy` and
+  nested `estimator_config`, or `from` to load them from a template, a dataset or a state snapshot.
+  See [Unified perf-model input](https://github.com/ai-dynamo/aisimulate/blob/main/docs/perf-model/configuration.md#unified-perf-model-input)
+  in the AISimulate documentation. The default is `estimation_mode: auto` with `fallback_policy: deny`:
+  try op-level data, then FPM interpolation, then FPM regression. The router needs a ready model and
+  rejects cold regression. The Python SDK accepts one config without `from` as
+  `dynamo.llm.AisPerfConfig(config=payload)`.
 
   The flag without `--router-prefill-load-model ais` is an error:
   `--ais-perf-model requires --router-prefill-load-model=ais`. The environment variable alone is
@@ -506,7 +759,7 @@ The inputs below are deprecated. They still work and print one warning that name
 use, for example
 `--ais-backend, --ais-system and --ais-model-path are deprecated and will be removed in v1.9; use --ais-perf-model.`
 A flat flag is named with the spelling that was typed, `--ais-` or `--aic-`, and a value from
-the environment is named by its variable.
+the environment is named by its variable. Giving both spellings of one flat flag is an error.
 A deprecated input together with `--ais-perf-model` or `DYN_AIS_PERF_MODEL` is an error, for
 example `--ais-perf-model cannot be combined with --ais-backend`.
 
@@ -772,7 +1025,7 @@ export DYN_METRICS_OUTPUT_SEQUENCE_MAX=131072
 export DYN_METRICS_OUTPUT_SEQUENCE_COUNT=12
 ```
 
-Rounding can move the top edge either way, so pick a `MAX` that is already two significant figures if you need an exact ceiling. Prometheus buckets are inclusive, so `MAX=123` exports `le=120` and only observations *greater than* 120 and up to 123 fall into `+Inf` — a value of exactly 120 still lands in the `le=120` bucket. `MAX=131072` exports `le=130000`. Two of the defaults above are affected: request duration is set to `512` but exports `510`, and input sequence is set to `128000` but exports `130000`.
+Rounding can move the top edge either way, so pick a `MAX` that is already two significant figures if you need an exact ceiling. Prometheus buckets are inclusive, so `MAX=123` exports `le=120` and only observations *greater than* 120 and up to 123 fall into `+Inf`; a value of exactly 120 still lands in the `le=120` bucket. `MAX=131072` exports `le=130000`. Two of the defaults above are affected: request duration is set to `512` but exports `510`, and input sequence is set to `128000` but exports `130000`.
 
 `dynamo_frontend_cached_tokens` shares the input sequence buckets, so `DYN_METRICS_INPUT_SEQUENCE_*` changes both histograms.
 
@@ -788,13 +1041,13 @@ The explicit list takes precedence over `DYN_METRICS_ITL_MIN`, `DYN_METRICS_ITL_
 
 Matching frontend and backend bucket boundaries reduces differences in quantile interpolation. It does not make their ITL measurement boundaries or observed samples identical.
 
-A histogram's configuration is validated as a set: `MIN` must be above zero, below `MAX`, and `COUNT` must be between 1 and 512. If any part fails, the frontend warns and reverts **all three** values for that histogram together — setting `DYN_METRICS_ITL_MIN=100` against the default `MAX` of `80.0` also discards a perfectly valid `DYN_METRICS_ITL_COUNT=20`.
+A histogram's configuration is validated as a set: `MIN` must be above zero, below `MAX`, and `COUNT` must be between 1 and 512. If any part fails, the frontend warns and reverts **all three** values for that histogram together: setting `DYN_METRICS_ITL_MIN=100` against the default `MAX` of `80.0` also discards a perfectly valid `DYN_METRICS_ITL_COUNT=20`.
 
 A value that cannot be parsed at all is handled per variable, not as a set: it warns, that one variable falls back to its default, and the others still apply.
 
 Use `COUNT` of at least 2. `COUNT=1` passes validation but produces the leading `0` edge and nothing else, which ignores `MIN` and `MAX` and puts every *positive* observation in `+Inf`; only a zero-valued observation is counted, in the `le=0` bucket. Because rounding to two significant figures can collapse neighboring edges, a high `COUNT` over a narrow range also yields fewer buckets than requested; the frontend warns when that removes more than a tenth of them.
 
-Bucket edges appear directly in the `le` label, which is the only reliable way to confirm a setting took effect. These histograms are labeled by `model`, so a series exists only after a request has populated it — on a freshly restarted frontend the command below prints nothing, which means "no data yet", not "the setting was ignored". Send a request first:
+Bucket edges appear directly in the `le` label, which is the only reliable way to confirm a setting took effect. These histograms are labeled by `model`, so a series exists only after a request has populated it, so on a freshly restarted frontend the command below prints nothing, which means "no data yet", not "the setting was ignored". Send a request first:
 
 ```bash
 curl -s localhost:8000/v1/chat/completions -H 'Content-Type: application/json' \
@@ -1201,6 +1454,34 @@ only that check. The router reevaluates workers on the next worker-load or runti
 update, or with `--router-mode kv` at the next worker selection; the call does not synchronously
 recompute the busy set and does not change startup-only router options such as `--router-mode kv` or
 `--router-track-output-blocks`.
+
+#### Router policy updates
+
+**Experimental.** `/router_policy` changes one router instance's worker-selection parameters without a restart; `/router_policy/busy_threshold` changes the busy thresholds of every worker set for a model in this frontend.
+
+`GET /router_policy?model=<name>` lists router instances. Each entry has `router_id`, `model`, `namespace`, `component`, `endpoint`, `worker_type` and `configuration`, which holds a `revision` and the resolved `parameters`. A null `configuration` means the policy does not support runtime updates. Non-KV routers are not listed, and routers that have stopped or do not answer within five seconds are left out.
+
+`PATCH /router_policy` takes `router_id`, `expected_revision`, and either `parameters` or `reset: true`. The default policy accepts finite, non-negative `overlap_score_credit`, `overlap_score_credit_decay`, `prefill_load_scale`, `decode_active_request_weight`, `host_cache_hit_weight`, `disk_cache_hit_weight`, `shared_cache_multiplier` and `router_temperature`.
+
+- Omitted parameters keep their values, `null` restores a parameter's startup value, and `reset: true` restores all of them. Each success advances the revision and returns the target and its applied configuration.
+- The new scorer applies between routing decisions. Requests that already have a worker keep it; later selections, including queued requests, use the new values. The queue, KV index, active bookings, host-owned load accounting and queue settings do not change.
+- An update cannot add worker signals the router was not started with. Any nonzero device, host, disk or shared-cache weight needs cache inputs, so a cache-free router rejects it without advancing its revision. Under `kvcr`, a nonzero `shared_cache_multiplier` also needs KV copy inputs. A router with cache inputs can set device credit to zero and keep another tier, and can later restore a weight it set to zero.
+- Load-only configurations start with zero effective cache weights unless policy parameters enable a tier, and plain disaggregated decode resolves all four cache weights to zero. Snapshots and resets use these effective values.
+
+| Status | Meaning |
+|---|---|
+| `200` | The query succeeded, or the whole update was applied. |
+| `400` | Invalid JSON or query, an empty patch, or both `reset` and `parameters`. |
+| `404` | Unknown or expired router ID. |
+| `409` | `expected_revision` does not match. Query again before retrying. |
+| `413` | Body over 16 KiB. |
+| `415` | Body not sent as `application/json`. |
+| `422` | Unknown field, missing revision, unsupported policy, unknown parameter, invalid value, or a change that needs unavailable signals. Nothing changes. |
+| `503` | The router stopped or did not answer within five seconds. Query before retrying. |
+
+`/router_policy/busy_threshold` takes `model` and any of `active_decode_blocks_threshold` (KV block utilization, 0 to 1), `active_prefill_tokens_threshold` (a non-negative integer) and `active_prefill_tokens_threshold_frac` (a finite, non-negative fraction of `max_num_batched_tokens`). `GET` lists the values. A `POST` with only `model` queries that model; omitted or null fields keep their values, and the response returns all three. An undiscovered model returns 404, an invalid range 400 and a wrong type 422, without changes. In `--router-mode direct` the frontend ignores busy thresholds, so a write returns 409. The older `/busy_threshold` routes share the same state, keep their model scope, and have no revision or reset. Updating thresholds and selection parameters together is not atomic.
+
+Updates are per process and not saved. A rebuilt router gets a new ID and its startup values, so a controller must call each frontend replica directly and reapply its settings; a load-balanced request updates only one replica. With the default loopback bind, the port is reachable only inside the pod or through `kubectl port-forward`; an out-of-pod controller needs `DYN_FRONTEND_ADMIN_HOST` set to a reachable address, such as the pod IP, and a network policy that limits the port to that controller. The standalone Python router has no HTTP API; Rust hosts can use `KvRouter::policy_control()` or `LocalScheduler::policy_control()` for the same control handle.
 
 ### Frontend feature switches
 
