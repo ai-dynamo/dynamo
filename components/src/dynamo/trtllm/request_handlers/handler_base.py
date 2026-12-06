@@ -98,6 +98,71 @@ logger = logging.getLogger(__name__)
 _decode_token_cap_warned = False
 
 BYPASS_REMOTE_PREFILL_ANNOTATION = "x-bypass-remote-prefill"
+_PROFILE_PARAMETERS = frozenset(
+    {
+        "output_dir",
+        "num_steps",
+        "start_step",
+        "activities",
+        "with_stack",
+        "record_shapes",
+        "profile_memory",
+        "profile_prefix",
+    }
+)
+_PROFILE_ACTIVITIES = frozenset({"CPU", "GPU", "CUDA", "MEM", "CUDA_PROFILER"})
+
+
+def _validate_profile_parameters(kwargs: dict) -> None:
+    output_dir = kwargs.get("output_dir")
+    if output_dir is not None and (
+        not isinstance(output_dir, str) or not output_dir or "\0" in output_dir
+    ):
+        raise ValueError("output_dir must be a non-empty string without NUL")
+
+    num_steps = kwargs.get("num_steps")
+    if num_steps is not None and (
+        not isinstance(num_steps, int) or isinstance(num_steps, bool) or num_steps < 1
+    ):
+        raise ValueError("num_steps must be an integer greater than or equal to 1")
+
+    start_step = kwargs.get("start_step", 0)
+    if (
+        not isinstance(start_step, int)
+        or isinstance(start_step, bool)
+        or start_step < 0
+    ):
+        raise ValueError("start_step must be a non-negative integer")
+
+    activities = kwargs.get("activities")
+    if activities is not None and (
+        not isinstance(activities, list)
+        or not activities
+        or any(
+            not isinstance(activity, str) or activity.upper() not in _PROFILE_ACTIVITIES
+            for activity in activities
+        )
+    ):
+        raise ValueError(
+            "activities must be a non-empty list of CPU, GPU, CUDA, MEM, or "
+            "CUDA_PROFILER strings"
+        )
+
+    for name in ("with_stack", "record_shapes", "profile_memory"):
+        if name in kwargs and not isinstance(kwargs[name], bool):
+            raise ValueError(f"{name} must be a boolean")
+
+    prefix = kwargs.get("profile_prefix")
+    if prefix is not None and (
+        not isinstance(prefix, str)
+        or not prefix
+        or any(fragment in prefix for fragment in ("/", "\\", "..", "\0"))
+        or len(prefix.encode("utf-8")) > 200
+    ):
+        raise ValueError(
+            "profile_prefix must be a non-empty string of at most 200 UTF-8 bytes "
+            "without '/', '\\', '..', or NUL"
+        )
 
 
 @functools.lru_cache(maxsize=1)
@@ -504,6 +569,103 @@ class HandlerBase(BaseGenerativeHandler):
             except Exception as exc:
                 logger.error("resume_memory_occupation failed: %s", exc)
                 return {"status": "error", "message": str(exc)}
+
+    async def start_profile(self, body: dict) -> dict:
+        """Start runtime profiling with the supplied TensorRT-LLM options."""
+        kwargs = {} if body is None else body
+        if not isinstance(kwargs, dict):
+            return {"status": "error", "message": "Expected a JSON object"}
+
+        unknown = kwargs.keys() - _PROFILE_PARAMETERS
+        if unknown:
+            names = ", ".join(sorted(map(str, unknown)))
+            return {
+                "status": "error",
+                "message": f"Unsupported profiling parameter(s): {names}",
+            }
+
+        # Validation errors inside the executor can terminate the IPC worker.
+        try:
+            _validate_profile_parameters(kwargs)
+        except ValueError as exc:
+            return {"status": "error", "message": str(exc)}
+
+        try:
+            if self.engine is None:
+                raise RuntimeError("Engine not initialized")
+            llm = self.engine.llm
+            start_fn = getattr(llm, "start_profile", None)
+            if not callable(start_fn):
+                raise RuntimeError(
+                    "start_profile is unavailable in the installed TensorRT-LLM version"
+                )
+
+            try:
+                parameters = inspect.signature(start_fn).parameters
+            except (TypeError, ValueError):
+                parameters = None
+            accepted = {
+                name
+                for name, param in (parameters or {}).items()
+                if param.kind
+                in (
+                    inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                    inspect.Parameter.KEYWORD_ONLY,
+                )
+            }
+            if "profile_memory" not in accepted and any(
+                activity.upper() == "MEM"
+                for activity in (kwargs.get("activities") or ())
+            ):
+                return {
+                    "status": "error",
+                    "message": (
+                        "Unsupported profiling activity in the installed "
+                        "TensorRT-LLM version: MEM"
+                    ),
+                }
+
+            if parameters is not None and not any(
+                param.kind is inspect.Parameter.VAR_KEYWORD
+                for param in parameters.values()
+            ):
+                unsupported = kwargs.keys() - accepted
+                if unsupported:
+                    return {
+                        "status": "error",
+                        "message": (
+                            "Unsupported profiling parameter(s) in the installed "
+                            f"TensorRT-LLM version: {', '.join(sorted(unsupported))}"
+                        ),
+                    }
+
+            # The synchronous profiler can block on executor acknowledgments.
+            await asyncio.to_thread(start_fn, **kwargs)
+            return {"status": "ok", "message": "Profiling started"}
+        except Exception as exc:
+            logger.error("Failed to start profiling: %s", exc)
+            return {"status": "error", "message": str(exc)}
+
+    async def stop_profile(self, body: dict) -> dict:
+        """Stop runtime profiling and flush traces."""
+        if body is not None and not isinstance(body, dict):
+            return {"status": "error", "message": "Expected a JSON object"}
+
+        try:
+            if self.engine is None:
+                raise RuntimeError("Engine not initialized")
+            llm = self.engine.llm
+            stop_fn = getattr(llm, "stop_profile", None)
+            if not callable(stop_fn):
+                raise RuntimeError(
+                    "stop_profile is unavailable in the installed TensorRT-LLM version"
+                )
+
+            await asyncio.to_thread(stop_fn)
+            return {"status": "ok", "message": "Profiling stopped"}
+        except Exception as exc:
+            logger.error("Failed to stop profiling: %s", exc)
+            return {"status": "error", "message": str(exc)}
 
     @staticmethod
     def _extract_logprobs(
