@@ -160,6 +160,7 @@ fn fresh_decode_router_with_mode(mode: RouterMode) -> Arc<PrefillRouter> {
 }
 
 struct CountingClassifier {
+    delay: std::time::Duration,
     classifications: Arc<AtomicUsize>,
     aborts: Arc<AtomicUsize>,
     completions: Arc<AtomicUsize>,
@@ -175,6 +176,9 @@ impl dynamo_kv_router::plugins::request_classifier::RequestClassifier for Counti
         dynamo_kv_router::plugins::request_classifier::ClassifyRequest,
         Box<dynamo_kv_router::plugins::request_classifier::RequestClassifierError>,
     > {
+        if !self.delay.is_zero() {
+            std::thread::sleep(self.delay);
+        }
         self.classifications.fetch_add(1, Ordering::Relaxed);
         Ok(request)
     }
@@ -214,6 +218,21 @@ impl ConditionalFixture {
     }
 
     async fn with_cancellation(namespace: &str, supports_cancellation: bool) -> Self {
+        Self::with_policy(
+            namespace,
+            supports_cancellation,
+            None,
+            std::time::Duration::ZERO,
+        )
+        .await
+    }
+
+    async fn with_policy(
+        namespace: &str,
+        supports_cancellation: bool,
+        policy: Option<String>,
+        delay: std::time::Duration,
+    ) -> Self {
         use crate::KvRouter;
         use crate::LlmDispatch;
         use dynamo_runtime::{DistributedRuntime, Runtime, distributed::DistributedConfig};
@@ -235,6 +254,7 @@ impl ConditionalFixture {
         let (workers_tx, workers) =
             watch::channel(HashMap::from([(worker_id, ModelRuntimeConfig::default())]));
         let config = KvRouterConfig {
+            router_policy_config: policy,
             skip_initial_worker_wait: true,
             use_kv_events: false,
             router_track_active_blocks: false,
@@ -262,6 +282,7 @@ impl ConditionalFixture {
         let completions = Arc::new(AtomicUsize::new(0));
         let chooser = chooser
             .with_request_classifier(CountingClassifier {
+                delay,
                 classifications: classifications.clone(),
                 aborts: aborts.clone(),
                 completions: completions.clone(),
@@ -623,6 +644,44 @@ async fn cancelled_encoder_handoff_never_starts_independent_prefill() {
         );
         assert_eq!(host.requests.load(Ordering::Relaxed), 0);
     }
+}
+
+#[tokio::test]
+async fn queue_budget_expiry_stops_conditional_prefill_fallback() {
+    let policy = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(policy.path(), "default_policy_class: interactive\npolicy_classes:\n  - name: interactive\n    quantum: 1\n    slo_ttft_ms: 1\n    controlled_delay: true\n").unwrap();
+    // Classification spends the queue budget before admission sees the request.
+    let fixture = ConditionalFixture::with_policy(
+        "conditional-budget",
+        false,
+        Some(policy.path().to_str().unwrap().to_owned()),
+        std::time::Duration::from_millis(15),
+    )
+    .await;
+    fixture
+        .router
+        .set_test_binding(Some(fixture.binding(false)));
+    fixture
+        .router
+        .set_target(Some(WorkerSetTarget::Legacy(fixture.endpoint.clone())));
+    let downstream = Arc::new(CountingDecodeHost::default());
+    let error = fixture
+        .router
+        .generate(SingleIn::new(inference_request()), downstream.clone())
+        .await
+        .unwrap_err();
+    assert!(
+        dynamo_error::queue_budget_error(error.as_ref()).is_some(),
+        "{error:#}"
+    );
+    assert_eq!(
+        fixture.classifications.load(Ordering::Relaxed),
+        1,
+        "fallback would attempt admission again"
+    );
+    assert!(fixture.dispatch.phases.lock().is_empty());
+    assert_eq!(downstream.requests.load(Ordering::Relaxed), 0);
+    fixture.runtime.shutdown();
 }
 
 #[tokio::test]

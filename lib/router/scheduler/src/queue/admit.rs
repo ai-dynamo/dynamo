@@ -279,7 +279,7 @@ impl<
             .due_at
             .is_some_and(|due_at| due_at <= Instant::now())
         {
-            self.reject_due_time_passed(context.class_index, request);
+            self.reject_due_time_passed(context.class_index, context.class_budget, request);
             return Admission::Refused;
         }
         let mut selected = match self.select_worker_for_request(
@@ -304,7 +304,7 @@ impl<
                 .due_at
                 .is_some_and(|due_at| due_at <= Instant::now())
             {
-                self.reject_due_time_passed(context.class_index, request);
+                self.reject_due_time_passed(context.class_index, context.class_budget, request);
                 return Admission::Refused;
             }
             return if request.respond(Ok(response)) {
@@ -360,6 +360,7 @@ impl<
         let AdmissionContext {
             class_index,
             due_at,
+            class_budget,
             attempt_tx,
             lifecycle_transfer,
             eligibility_refresh: _,
@@ -374,7 +375,7 @@ impl<
 
         let admitted_at = Instant::now();
         if due_at.is_some_and(|due_at| due_at <= admitted_at) {
-            self.reject_due_time_passed(class_index, request);
+            self.reject_due_time_passed(class_index, class_budget, request);
             return Admission::Refused;
         }
         let request_id = sequence_request.request_id.clone();
