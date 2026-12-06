@@ -9,7 +9,8 @@ use crate::{
     openai::stream_aggregator::{StreamAggregable, aggregate_stream},
 };
 
-use dynamo_runtime::{engine::DataStream, error::DynamoError};
+use crate::DataStream;
+use dynamo_error::DynamoError;
 use futures::Stream;
 
 impl StreamAggregable for NvCreateEmbeddingResponse {
@@ -44,7 +45,7 @@ impl NvCreateEmbeddingResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dynamo_runtime::error::{BackendError, ErrorType};
+    use dynamo_error::{BackendError, ErrorType};
     use futures::stream;
 
     fn create_test_embedding_response(

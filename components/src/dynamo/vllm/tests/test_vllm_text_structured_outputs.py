@@ -259,7 +259,8 @@ async def test_text_handler_delivers_schema_and_translates_native_rejection(
             outputs=[SimpleNamespace(index=0, text="ok", finish_reason=None)]
         )
 
-    handler = SimpleNamespace(
+    handler = handlers.DecodeWorkerHandler.__new__(handlers.DecodeWorkerHandler)
+    handler.__dict__.update(
         input_param_manager=SimpleNamespace(get_input_param=lambda *a, **kw: "prompt"),
         default_sampling_params={},
         engine_client=SimpleNamespace(generate=generate),

@@ -24,10 +24,10 @@
 
 use std::sync::{Arc, LazyLock, OnceLock};
 
+use dynamo_metrics::format_instance_id_label;
 use dynamo_runtime::component::Component;
 use dynamo_runtime::metrics::MetricsHierarchy;
 use dynamo_runtime::metrics::prometheus_names::{frontend_service, labels, name_prefix, router};
-use dynamo_runtime::traits::DistributedRuntimeProvider;
 use dynamo_slot_tracker::host::LocalWorkerLoad;
 use prometheus::{IntCounter, IntCounterVec, IntGauge, IntGaugeVec, Opts};
 
@@ -387,7 +387,7 @@ impl WorkerLoadMetrics {
     }
 
     pub fn observe(&self, worker_id: u64, dp_rank: u32, worker_type: &str, load: LocalWorkerLoad) {
-        let worker_id = worker_id.to_string();
+        let worker_id = format_instance_id_label(worker_id);
         let dp_rank = dp_rank.to_string();
         let labels = [worker_id.as_str(), dp_rank.as_str(), worker_type];
         self.active_decode_blocks
@@ -409,18 +409,19 @@ impl WorkerLoadMetrics {
 
     /// Remove every load series for one worker/dp_rank.
     pub fn remove(&self, worker_id: u64, dp_rank: u32, worker_type: &str) {
-        let worker_id = worker_id.to_string();
+        let worker_id = format_instance_id_label(worker_id);
         let dp_rank = dp_rank.to_string();
-        let labels = [worker_id.as_str(), dp_rank.as_str(), worker_type];
-        let _ = self.active_decode_blocks.remove_label_values(&labels);
-        let _ = self.active_prefill_tokens.remove_label_values(&labels);
+        self.remove_by_labels(&[&worker_id, &dp_rank, worker_type]);
+    }
+
+    pub(crate) fn remove_by_labels(&self, labels: &[&str; 3]) {
+        let _ = self.active_decode_blocks.remove_label_values(labels);
+        let _ = self.active_prefill_tokens.remove_label_values(labels);
+        let [worker_id, dp_rank, worker_type] = *labels;
         for phase in [REQUEST_PHASE_PREFILL, REQUEST_PHASE_DECODE] {
-            let _ = self.active_requests.remove_label_values(&[
-                worker_id.as_str(),
-                dp_rank.as_str(),
-                worker_type,
-                phase,
-            ]);
+            let _ =
+                self.active_requests
+                    .remove_label_values(&[worker_id, dp_rank, worker_type, phase]);
         }
     }
 }
@@ -442,9 +443,9 @@ impl RemoteIndexerMetrics {
     pub fn from_component(component: &Component) -> Arc<Self> {
         REMOTE_INDEXER_METRICS
             .get_or_init(|| {
-                let instance_id = component.drt().discovery().instance_id();
-                let router_id = instance_id.to_string();
-                let extra_labels: &[(&str, &str)] = &[(labels::ROUTER_ID, &router_id)];
+                let router_id = component.connection_id().map(format_instance_id_label);
+                let router_label = router_id.as_deref().map(|id| (labels::ROUTER_ID, id));
+                let extra_labels = router_label.as_slice();
 
                 let metrics = component.metrics();
                 let query_failures_total = metrics
@@ -519,14 +520,14 @@ mod tests {
         let expected = "\
 # HELP dynamo_frontend_worker_active_decode_blocks Active KV cache decode blocks per worker
 # TYPE dynamo_frontend_worker_active_decode_blocks gauge
-dynamo_frontend_worker_active_decode_blocks{dp_rank=\"0\",worker_id=\"123\",worker_type=\"decode\"} 42
+dynamo_frontend_worker_active_decode_blocks{dp_rank=\"0\",worker_id=\"7b\",worker_type=\"decode\"} 42
 # HELP dynamo_frontend_worker_active_prefill_tokens Active prefill tokens queued per worker
 # TYPE dynamo_frontend_worker_active_prefill_tokens gauge
-dynamo_frontend_worker_active_prefill_tokens{dp_rank=\"0\",worker_id=\"123\",worker_type=\"decode\"} 100
+dynamo_frontend_worker_active_prefill_tokens{dp_rank=\"0\",worker_id=\"7b\",worker_type=\"decode\"} 100
 # HELP dynamo_frontend_worker_active_requests Active requests booked per worker, by request phase
 # TYPE dynamo_frontend_worker_active_requests gauge
-dynamo_frontend_worker_active_requests{dp_rank=\"0\",request_phase=\"decode\",worker_id=\"123\",worker_type=\"decode\"} 3
-dynamo_frontend_worker_active_requests{dp_rank=\"0\",request_phase=\"prefill\",worker_id=\"123\",worker_type=\"decode\"} 2
+dynamo_frontend_worker_active_requests{dp_rank=\"0\",request_phase=\"decode\",worker_id=\"7b\",worker_type=\"decode\"} 3
+dynamo_frontend_worker_active_requests{dp_rank=\"0\",request_phase=\"prefill\",worker_id=\"7b\",worker_type=\"decode\"} 2
 ";
         assert_eq!(
             output, expected,
@@ -599,7 +600,7 @@ dynamo_frontend_worker_active_requests{dp_rank=\"0\",request_phase=\"prefill\",w
         let output = gather_pef(&registry);
         assert!(
             output.contains(
-                "dynamo_component_router_worker_registered{dp_rank=\"0\",router_worker_id=\"123\",worker_type=\"decode\"} 1"
+                "dynamo_component_router_worker_registered{dp_rank=\"0\",router_worker_id=\"7b\",worker_type=\"decode\"} 1"
             ),
             "\nActual PEF:\n{output}"
         );
@@ -619,7 +620,7 @@ dynamo_frontend_worker_active_requests{dp_rank=\"0\",request_phase=\"prefill\",w
         workers_tx.send(std::collections::HashMap::new()).unwrap();
         let output = gather_pef(&registry);
         assert!(
-            !output.contains("router_worker_id=\"123\""),
+            !output.contains("router_worker_id=\"7b\""),
             "\nActual PEF after remove:\n{output}"
         );
     }

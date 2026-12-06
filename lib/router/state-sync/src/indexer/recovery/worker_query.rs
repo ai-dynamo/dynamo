@@ -70,6 +70,28 @@ struct SourceSlot {
     rejected_source: Option<KvSourceId>,
 }
 
+/// What the recovery task does after one response has been handled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RecoveryOutcome {
+    /// Nothing was applied: the task is stale, or the snapshot failed and a
+    /// later live event has to start the recovery again.
+    Deferred,
+    /// The response was handled: applied, degraded to live events, or fenced.
+    Settled,
+    /// The response was applied, but live events were seen past a missing ID:
+    /// ask the worker again from `start_event_id`.
+    Requery { start_event_id: u64 },
+}
+
+/// Which query of a recovery task a response answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RecoveryRound {
+    /// The query that started the recovery, with up to `RECOVERY_MAX_RETRIES` attempts.
+    First,
+    /// The one re-query from the first ID still missing after `First`, with one attempt.
+    Requery,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TargetFaultDisposition {
     Recovering,
@@ -786,25 +808,84 @@ impl<T: RecoveryTarget> WorkerQueryClient<T> {
                 let jitter_us = rand::rng().random_range(0..3000u64);
                 tokio::time::sleep(Duration::from_micros(jitter_us)).await;
             }
-            let recovery =
-                client.fetch_recovery_response(key, target, start_event_id, end_event_id);
-            let result = tokio::select! {
-                biased;
-                _ = task_cancel.cancelled() => return,
-                result = recovery => result,
-            };
-            if task_cancel.is_cancelled() {
+            let Some(outcome) = client
+                .recovery_round(
+                    key,
+                    &binding,
+                    &target,
+                    &task_cancel,
+                    (start_event_id, end_event_id),
+                    RecoveryRound::First,
+                )
+                .await
+            else {
                 return;
-            }
-            let complete_initial = client
-                .clone()
-                .finish_recovery(key, binding, task_cancel, result)
-                .await;
-            if initial_recovery && complete_initial {
+            };
+            let complete = match outcome {
+                RecoveryOutcome::Deferred => false,
+                RecoveryOutcome::Settled => true,
+                // NOTE: KV RECOVERY CONTRACT: One re-query per recovery, issued from this
+                // task (spawn_recovery would cancel the task that calls it). Without a new
+                // loss it covers every ID seen so far; the cap also keeps a pending-buffer
+                // overflow to one extra snapshot. Initial recovery completes only after it,
+                // whatever its outcome short of cancellation: never before the missing IDs
+                // are admitted, and never left waiting on a failed re-query.
+                RecoveryOutcome::Requery { start_event_id } => client
+                    .recovery_round(
+                        key,
+                        &binding,
+                        &target,
+                        &task_cancel,
+                        (Some(start_event_id), None),
+                        RecoveryRound::Requery,
+                    )
+                    .await
+                    .is_some(),
+            };
+            if initial_recovery && complete {
                 client.target.complete_initial_recovery(key.0, key.1).await;
             }
         });
         self.recovery_lane.insert(key, cancel, handle);
+    }
+
+    /// Send one recovery query and apply its answer. `None` means the task was cancelled.
+    async fn recovery_round(
+        self: &Arc<Self>,
+        key: RecoveryKey,
+        binding: &Arc<SourceBinding>,
+        target: &Instance,
+        cancel: &CancellationToken,
+        (start_event_id, end_event_id): (Option<u64>, Option<u64>),
+        round: RecoveryRound,
+    ) -> Option<RecoveryOutcome> {
+        // The worker answered the first query moments before the re-query, so the re-query
+        // gets one attempt: retrying it would hold every live event for the rank behind up to
+        // RECOVERY_MAX_RETRIES timeouts.
+        let max_attempts = match round {
+            RecoveryRound::First => RECOVERY_MAX_RETRIES,
+            RecoveryRound::Requery => 1,
+        };
+        let recovery = self.fetch_recovery_response(
+            key,
+            target.clone(),
+            start_event_id,
+            end_event_id,
+            max_attempts,
+        );
+        let result = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return None,
+            result = recovery => result,
+        };
+        if cancel.is_cancelled() {
+            return None;
+        }
+        Some(
+            self.clone()
+                .finish_recovery(key, binding.clone(), cancel.clone(), round, result)
+                .await,
+        )
     }
 
     async fn finish_recovery(
@@ -812,13 +893,14 @@ impl<T: RecoveryTarget> WorkerQueryClient<T> {
         key: RecoveryKey,
         binding: Arc<SourceBinding>,
         cancel: CancellationToken,
+        round: RecoveryRound,
         result: Result<WorkerKvQueryResponse>,
-    ) -> bool {
+    ) -> RecoveryOutcome {
         if cancel.is_cancelled() {
-            return false;
+            return RecoveryOutcome::Deferred;
         }
         let Some(slot) = self.slots.get(&key).map(|entry| entry.clone()) else {
-            return false;
+            return RecoveryOutcome::Deferred;
         };
         let mut slot = slot.lock().await;
         if cancel.is_cancelled()
@@ -827,14 +909,41 @@ impl<T: RecoveryTarget> WorkerQueryClient<T> {
                 .as_ref()
                 .is_some_and(|active| Arc::ptr_eq(active, &binding))
         {
-            return false;
+            return RecoveryOutcome::Deferred;
         }
 
         // NOTE: KV RECOVERY CONTRACT: The server selects the response. Events updates the
         // existing index; only a successful TreeDump replaces the rank. Do not move a reset
         // ahead of this decision. See retained_gap_replays_without_reset and
         // expired_gap_uses_server_selected_snapshot.
+        let applicable = matches!(
+            result,
+            Ok(WorkerKvQueryResponse::Events { .. }
+                | WorkerKvQueryResponse::TreeDump {
+                    reset_scope: ResetScope::All,
+                    ..
+                })
+        );
         let (recovered_events, recovered_cursor) = match result {
+            // NOTE: KV RECOVERY CONTRACT: A re-query that fails or returns nothing applicable
+            // gives up on the missing IDs: the advisory catch-up below names each one it skips.
+            // See failed_requery_completes_recovery_without_fencing.
+            result if round == RecoveryRound::Requery && !applicable => {
+                match result {
+                    Err(error) => {
+                        tracing::warn!(%error, worker_id = key.0, dp_rank = key.1, publisher_id = binding.source.publisher_id, "KV recovery re-query failed; catching up without the missing event IDs");
+                    }
+                    Ok(_) => {
+                        tracing::warn!(
+                            worker_id = key.0,
+                            dp_rank = key.1,
+                            publisher_id = binding.source.publisher_id,
+                            "KV recovery re-query returned no applicable state; catching up without the missing event IDs"
+                        );
+                    }
+                }
+                (Vec::new(), slot.rank.cursor)
+            }
             Ok(WorkerKvQueryResponse::Events {
                 events,
                 last_event_id,
@@ -848,7 +957,7 @@ impl<T: RecoveryTarget> WorkerQueryClient<T> {
                     );
                     self.fence_corrupt_recovery_locked(key, &binding.source_id, &mut slot)
                         .await;
-                    return true;
+                    return RecoveryOutcome::Settled;
                 }
                 (
                     events,
@@ -870,7 +979,7 @@ impl<T: RecoveryTarget> WorkerQueryClient<T> {
                         "Ignoring unsupported domain-scoped recovery snapshot"
                     );
                     slot.rank.retry_after_failed_snapshot();
-                    return false;
+                    return RecoveryOutcome::Deferred;
                 }
                 if !recovery_events_match_source(key, &events) {
                     tracing::error!(
@@ -881,7 +990,7 @@ impl<T: RecoveryTarget> WorkerQueryClient<T> {
                     );
                     self.fence_corrupt_recovery_locked(key, &binding.source_id, &mut slot)
                         .await;
-                    return true;
+                    return RecoveryOutcome::Settled;
                 }
                 if let Err(error) = self
                     .target
@@ -890,7 +999,7 @@ impl<T: RecoveryTarget> WorkerQueryClient<T> {
                 {
                     slot.fence_for_reset(binding.source_id.clone());
                     tracing::error!(%error, worker_id = key.0, dp_rank = key.1, "Failed to transactionally replace rank from recovery tree dump; rank remains fenced");
-                    return true;
+                    return RecoveryOutcome::Settled;
                 }
                 (Vec::new(), CursorState::Initial.advance_to(last_event_id))
             }
@@ -906,7 +1015,7 @@ impl<T: RecoveryTarget> WorkerQueryClient<T> {
                     "Worker tree dump failed; leaving authoritative state and cursor unchanged"
                 );
                 slot.rank.retry_after_failed_snapshot();
-                return false;
+                return RecoveryOutcome::Deferred;
             }
             Ok(response) => {
                 tracing::warn!(
@@ -917,45 +1026,53 @@ impl<T: RecoveryTarget> WorkerQueryClient<T> {
                 );
                 self.finish_degraded_locked(key, &binding.source_id, &mut slot)
                     .await;
-                return true;
+                return RecoveryOutcome::Settled;
             }
             Err(error) if error.is::<NonAuthoritativeRecoveryError>() => {
                 tracing::warn!(%error, worker_id = key.0, dp_rank = key.1, publisher_id = binding.source.publisher_id, "Authoritative KV recovery snapshot remained unavailable after bounded retries; leaving state and cursor unchanged");
                 slot.rank.retry_after_failed_snapshot();
-                return false;
+                return RecoveryOutcome::Deferred;
             }
             Err(error) => {
                 tracing::warn!(%error, worker_id = key.0, dp_rank = key.1, publisher_id = binding.source.publisher_id, "KV recovery failed; continuing with degraded live events");
                 self.finish_degraded_locked(key, &binding.source_id, &mut slot)
                     .await;
-                return true;
+                return RecoveryOutcome::Settled;
             }
         };
 
-        // NOTE: KV RECOVERY CONTRACT: Catch up from the local pending buffer only. Warn and
-        // continue through missing IDs, including buffer overflow; never recursively query
-        // tail holes. This intentionally permits stale/missing advisory hints without relaxing
-        // source fencing or clear ordering. See local_catchup_warns_through_gaps_without_rpc.
+        // NOTE: KV RECOVERY CONTRACT: Catch up from the local pending buffer. While the
+        // re-query is unspent, admit only the events contiguous with the response and ask the
+        // worker again from the first missing ID: it still holds an event the router lost.
+        // After that, warn and continue through missing IDs, including buffer overflow. This
+        // permits stale/missing advisory hints without relaxing source fencing or clear
+        // ordering. See event_lost_during_recovery_is_requeried and
+        // second_loss_during_requery_warns_and_continues.
         // Plan against a clone so the cursor advances only after the entire group's admission
-        // (see RankState::cursor). The state-agent also uses this drain helper independently.
+        // (see RankState::cursor). The state-agent also uses the advisory drain independently.
         let mut rank_after_admission = slot.rank.clone();
         let recovered_through = recovered_cursor.last_applied_id().unwrap_or(0);
-        let tail_watermark = rank_after_admission
-            .pending_live_watermark()
-            .unwrap_or(recovered_through)
-            .max(recovered_through);
-        let buffered_tail = rank_after_admission.drain_advisory_tail_after(recovered_through);
-        let mut last_available = recovered_through;
-        for event in &buffered_tail {
-            self.warn_skipped_recovery_ids(
-                &binding.source_id,
-                last_available,
-                event.event.event_id - 1,
-            );
-            last_available = event.event.event_id;
-        }
-        // Arrival-order eviction can drop the highest observed ID before an older suffix.
-        self.warn_skipped_recovery_ids(&binding.source_id, last_available, tail_watermark);
+        let (buffered_tail, requery_from) = if round == RecoveryRound::First {
+            rank_after_admission.drain_contiguous_tail_after(recovered_through)
+        } else {
+            let tail_watermark = rank_after_admission
+                .pending_live_watermark()
+                .unwrap_or(recovered_through)
+                .max(recovered_through);
+            let buffered_tail = rank_after_admission.drain_advisory_tail_after(recovered_through);
+            let mut last_available = recovered_through;
+            for event in &buffered_tail {
+                self.warn_skipped_recovery_ids(
+                    &binding.source_id,
+                    last_available,
+                    event.event.event_id - 1,
+                );
+                last_available = event.event.event_id;
+            }
+            // Arrival-order eviction can drop the highest observed ID before an older suffix.
+            self.warn_skipped_recovery_ids(&binding.source_id, last_available, tail_watermark);
+            (buffered_tail, None)
+        };
 
         if let Err(error) = self
             .admit_events(
@@ -966,10 +1083,13 @@ impl<T: RecoveryTarget> WorkerQueryClient<T> {
         {
             slot.fence_for_reset(binding.source_id.clone());
             tracing::error!(%error, worker_id = key.0, dp_rank = key.1, "KV indexer rejected a recovery event; rank remains fenced");
-            return true;
+            return RecoveryOutcome::Settled;
         }
         slot.rank = rank_after_admission;
-        true
+        match requery_from {
+            Some(start_event_id) => RecoveryOutcome::Requery { start_event_id },
+            None => RecoveryOutcome::Settled,
+        }
     }
 
     fn warn_skipped_recovery_ids(&self, source: &KvSourceId, after: u64, through: u64) {
@@ -1023,11 +1143,12 @@ impl<T: RecoveryTarget> WorkerQueryClient<T> {
         target: Instance,
         start_event_id: Option<u64>,
         end_event_id: Option<u64>,
+        max_attempts: u32,
     ) -> Result<WorkerKvQueryResponse> {
         let started = Instant::now();
         let mut last_error = None;
         let mut saw_non_authoritative_failure = false;
-        for attempt in 0..RECOVERY_MAX_RETRIES {
+        for attempt in 0..max_attempts {
             let result = {
                 // Limit only the in-flight RPC. The shared permit is deliberately released
                 // before retry backoff so unresponsive targets cannot starve unrelated pools.
@@ -1094,11 +1215,11 @@ impl<T: RecoveryTarget> WorkerQueryClient<T> {
                     worker_id = key.0,
                     dp_rank = key.1,
                     attempt = attempt + 1,
-                    max_attempts = RECOVERY_MAX_RETRIES,
+                    max_attempts,
                     "KV recovery attempt failed"
                 );
             }
-            if attempt + 1 < RECOVERY_MAX_RETRIES {
+            if attempt + 1 < max_attempts {
                 let backoff_ms = RECOVERY_INITIAL_BACKOFF_MS * 2_u64.pow(attempt);
                 tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
             }
@@ -1201,6 +1322,7 @@ mod tests {
     #[derive(Clone, Default)]
     struct RecordingTarget {
         calls: Arc<Mutex<Vec<TargetCall>>>,
+        initial_completions: Arc<AtomicUsize>,
         indexer: Option<IndexerRecoveryTarget>,
         reject_event_id: Option<u64>,
     }
@@ -1283,6 +1405,10 @@ mod tests {
             }
             Ok(())
         }
+
+        async fn complete_initial_recovery(&self, _worker_id: WorkerId, _dp_rank: DpRank) {
+            self.initial_completions.fetch_add(1, Ordering::SeqCst);
+        }
     }
 
     impl RecoveryTarget for BlockingTarget {
@@ -1353,6 +1479,8 @@ mod tests {
         snapshots: Mutex<Vec<bool>>,
         response_ready: Notify,
         release_response: Semaphore,
+        /// Answers the next query in place of the worker, without waiting for release.
+        next_answer: Mutex<Option<Result<WorkerKvQueryResponse>>>,
     }
 
     impl LocalIndexerTransport {
@@ -1368,6 +1496,7 @@ mod tests {
                 snapshots: Mutex::new(Vec::new()),
                 response_ready: Notify::new(),
                 release_response: Semaphore::new(0),
+                next_answer: Mutex::new(None),
             }
         }
 
@@ -1393,6 +1522,9 @@ mod tests {
                 .lock()
                 .await
                 .push((start_event_id, end_event_id));
+            if let Some(answer) = self.next_answer.lock().await.take() {
+                return answer;
+            }
             // Use production classification, then hold delivery so tests can inject live arrivals.
             let response = self
                 .indexer
@@ -1856,6 +1988,7 @@ mod tests {
                 (worker.worker_id, worker.dp_rank),
                 old_binding,
                 CancellationToken::new(),
+                RecoveryRound::First,
                 Ok(WorkerKvQueryResponse::TreeDump {
                     events: vec![store(100)],
                     last_event_id: 100,
@@ -2053,14 +2186,20 @@ mod tests {
         let slow_client = client.clone();
         let slow = tokio::spawn(async move {
             slow_client
-                .fetch_recovery_response((1, 0), slow_target, None, None)
+                .fetch_recovery_response((1, 0), slow_target, None, None, RECOVERY_MAX_RETRIES)
                 .await
         });
         transport.slow_started.notified().await;
 
         let response = tokio::time::timeout(
             Duration::from_millis(100),
-            client.fetch_recovery_response((2, 0), healthy_target, None, None),
+            client.fetch_recovery_response(
+                (2, 0),
+                healthy_target,
+                None,
+                None,
+                RECOVERY_MAX_RETRIES,
+            ),
         )
         .await
         .expect("healthy recovery remained blocked behind another target's retry backoff")
@@ -2091,7 +2230,7 @@ mod tests {
         let target = source(&kv_endpoint, 1).recovery_target.unwrap();
 
         let response = client
-            .fetch_recovery_response((1, 0), target, None, None)
+            .fetch_recovery_response((1, 0), target, None, None, RECOVERY_MAX_RETRIES)
             .await
             .unwrap();
 
@@ -2126,7 +2265,7 @@ mod tests {
         let target = source(&kv_endpoint, 1).recovery_target.unwrap();
 
         let error = client
-            .fetch_recovery_response((1, 0), target, None, None)
+            .fetch_recovery_response((1, 0), target, None, None, RECOVERY_MAX_RETRIES)
             .await
             .unwrap_err();
 
@@ -2394,19 +2533,20 @@ mod tests {
         client.handle_live_batch(100, vec![store(1)]).await;
         let binding = client.publisher_bindings.get(&100).unwrap().binding.clone();
 
-        let complete_initial = client
+        let outcome = client
             .clone()
             .finish_recovery(
                 (worker.worker_id, worker.dp_rank),
                 binding,
                 CancellationToken::new(),
+                RecoveryRound::First,
                 Ok(WorkerKvQueryResponse::Events {
                     events: vec![clear_for(WorkerWithDpRank::new(99, 4), 2)],
                     last_event_id: 2,
                 }),
             )
             .await;
-        assert!(complete_initial);
+        assert_eq!(outcome, RecoveryOutcome::Settled);
 
         let events = kv_indexer.dump_events().await.unwrap();
         assert!(!contains_block(&events, 1));
@@ -2444,12 +2584,13 @@ mod tests {
         kv_indexer.shutdown();
         kv_indexer.event_sender().closed().await;
 
-        let complete_initial = client
+        let outcome = client
             .clone()
             .finish_recovery(
                 (worker.worker_id, worker.dp_rank),
                 binding,
                 CancellationToken::new(),
+                RecoveryRound::First,
                 Ok(WorkerKvQueryResponse::TreeDump {
                     events: vec![clear_for(worker, 2)],
                     last_event_id: 2,
@@ -2457,7 +2598,7 @@ mod tests {
                 }),
             )
             .await;
-        assert!(complete_initial);
+        assert_eq!(outcome, RecoveryOutcome::Settled);
 
         let slot = client
             .slots
@@ -2492,19 +2633,20 @@ mod tests {
         client.handle_live_batch(100, vec![store(2)]).await;
         let binding = client.publisher_bindings.get(&100).unwrap().binding.clone();
 
-        let complete_initial = client
+        let outcome = client
             .clone()
             .finish_recovery(
                 (worker.worker_id, worker.dp_rank),
                 binding,
                 CancellationToken::new(),
+                RecoveryRound::First,
                 Err(NonAuthoritativeRecoveryError {
                     message: "snapshot unavailable".to_string(),
                 }
                 .into()),
             )
             .await;
-        assert!(!complete_initial);
+        assert_eq!(outcome, RecoveryOutcome::Deferred);
 
         assert!(target.calls.lock().await.is_empty());
         let slot = client
@@ -2520,7 +2662,9 @@ mod tests {
         client.shutdown().await;
     }
 
-    async fn start_local_recovery(
+    /// Activate rank (42, 4) on a worker holding events 1 and 2, and wait until the worker
+    /// has answered the initial recovery query. The answer is held until the test releases it.
+    async fn activate_local_source(
         buffer_size: usize,
         reject_event_id: Option<u64>,
     ) -> (
@@ -2558,6 +2702,20 @@ mod tests {
         let client = WorkerQueryClient::new_target_for_test(target.clone(), rx, transport.clone());
         client.reconcile_view(view).await;
         transport.wait_for_response().await;
+        (client, transport, kv_indexer, target)
+    }
+
+    async fn start_local_recovery(
+        buffer_size: usize,
+        reject_event_id: Option<u64>,
+    ) -> (
+        Arc<WorkerQueryClient<RecordingTarget>>,
+        Arc<LocalIndexerTransport>,
+        KvIndexer,
+        RecordingTarget,
+    ) {
+        let (client, transport, kv_indexer, target) =
+            activate_local_source(buffer_size, reject_event_id).await;
         finish_local_response(&client, &transport).await;
         assert_eq!(*transport.requests.lock().await, vec![(None, None)]);
         assert_eq!(*transport.snapshots.lock().await, vec![true]);
@@ -2682,7 +2840,69 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn local_catchup_warns_through_gaps_without_rpc() {
+    async fn event_lost_during_recovery_is_requeried() {
+        // A worker buffer of 2 makes the gap response a snapshot through 5.
+        let (client, transport, kv_indexer, target) = start_local_recovery(2, None).await;
+        for id in 3..=5 {
+            transport
+                .indexer
+                .apply_event_with_buffer(store(id))
+                .await
+                .unwrap();
+        }
+        client.handle_live_batch(100, vec![store(5)]).await;
+        transport.wait_for_response().await;
+
+        // While that response is in flight the worker removes block 5 (event 6) and stores
+        // block 7. The remove is lost in transit; the store arrives live.
+        let mut remove = store(6);
+        remove.event.data = KvCacheEventData::Removed(KvCacheRemoveData {
+            block_hashes: vec![ExternalSequenceBlockHash(5)],
+        });
+        for event in [remove, store(7)] {
+            transport
+                .indexer
+                .apply_event_with_buffer(event)
+                .await
+                .unwrap();
+        }
+        client.handle_live_batch(100, vec![store(7)]).await;
+
+        transport.release_response.add_permits(1);
+        transport.wait_for_response().await;
+        assert_eq!(
+            *transport.requests.lock().await,
+            vec![(None, None), (Some(3), None), (Some(6), None)]
+        );
+        assert_eq!(
+            *target.calls.lock().await,
+            vec![TargetCall::Replace(100)],
+            "7 must wait behind the missing 6"
+        );
+        let slot = client.slots.get(&(42, 4)).unwrap().clone();
+        assert_eq!(slot.lock().await.rank.last_admitted_id(), Some(5));
+
+        finish_local_response(&client, &transport).await;
+        assert_eq!(
+            *target.calls.lock().await,
+            vec![
+                TargetCall::Replace(100),
+                TargetCall::Admit(100, 6),
+                TargetCall::Admit(100, 7),
+            ]
+        );
+        let events = kv_indexer.dump_events().await.unwrap();
+        assert!(
+            !contains_block(&events, 5),
+            "the lost remove must be recovered"
+        );
+        assert!(contains_block(&events, 7));
+        assert_eq!(slot.lock().await.rank.last_admitted_id(), Some(7));
+        client.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn second_loss_during_requery_warns_and_continues() {
         let logs = CapturedLogs::default();
         let writer = logs.clone();
         let _interest_guard = tracing_interest_guard();
@@ -2695,11 +2915,11 @@ mod tests {
                 .finish(),
         );
         for (pending, expected_tail, final_cursor, skipped_end) in [
-            (vec![7, 6, 7, 4], vec![6, 7], 7, 5),
-            // Arrival-order eviction drops 5 and 6 beyond the response watermark of 4.
-            ((5..=1030).collect(), (7..=1030).collect(), 1030, 6),
+            (vec![9, 8, 9, 6], vec![8, 9], 9, 7),
+            // Arrival-order eviction drops 7 and 8 beyond the re-query watermark of 6.
+            ((7..=1032).collect(), (9..=1032).collect(), 1032, 8),
             // Even the highest observed event can be evicted by older duplicate arrivals.
-            ([vec![2000], vec![6; 1024]].concat(), vec![6], 6, 5),
+            ([vec![2000], vec![8; 1024]].concat(), vec![8], 8, 7),
         ] {
             logs.0.lock().unwrap().clear();
             let (client, transport, kv_indexer, target) = start_local_recovery(16, None).await;
@@ -2712,13 +2932,25 @@ mod tests {
             }
             client.handle_live_batch(100, vec![store(4)]).await;
             transport.wait_for_response().await;
+            // 5 is lost while the first response (through 4) is in flight: the one re-query
+            // asks for it and returns 5 and 6.
+            for id in [5, 6] {
+                transport
+                    .indexer
+                    .apply_event_with_buffer(store(id))
+                    .await
+                    .unwrap();
+            }
+            client.handle_live_batch(100, vec![store(6)]).await;
+            transport.release_response.add_permits(1);
+            transport.wait_for_response().await;
+            // Events lost while the re-query is in flight are skipped with a warning.
             client
                 .handle_live_batch(100, pending.into_iter().map(store).collect())
                 .await;
             finish_local_response(&client, &transport).await;
 
-            let expected_calls: Vec<_> = [3, 4]
-                .into_iter()
+            let expected_calls: Vec<_> = (3..=6)
                 .chain(expected_tail.iter().copied())
                 .map(|id| TargetCall::Admit(100, id))
                 .collect();
@@ -2733,43 +2965,163 @@ mod tests {
                 Some(final_cursor)
             );
             assert!(!slot.lock().await.rank.recovery_inflight);
-            assert_eq!(transport.requests.lock().await.len(), 2);
+            assert_eq!(
+                *transport.requests.lock().await,
+                vec![(None, None), (Some(3), None), (Some(5), None)],
+                "only one re-query per recovery"
+            );
             let captured = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
             assert!(
                 captured.contains("KV recovery local catch-up skipped event IDs"),
                 "{captured}"
             );
             assert!(captured.contains("publisher_id: 100"), "{captured}");
-            assert!(captured.contains("skipped_start=5"), "{captured}");
+            assert!(captured.contains("skipped_start=7"), "{captured}");
             assert!(
                 captured.contains(&format!("skipped_end={skipped_end}")),
                 "{captured}"
             );
-            if final_cursor == 6 {
+            if final_cursor == 8 {
                 assert!(
-                    captured.contains("skipped_start=7 skipped_end=2000 skipped_count=1994"),
+                    captured.contains("skipped_start=9 skipped_end=2000 skipped_count=1992"),
                     "{captured}"
                 );
             }
+            client.shutdown().await;
+        }
+    }
 
-            if final_cursor == 7 {
-                // A later independent live gap still issues the ordinary next-ID request.
-                for id in 5..=9 {
-                    transport
-                        .indexer
-                        .apply_event_with_buffer(store(id))
-                        .await
-                        .unwrap();
-                }
-                client.handle_live_batch(100, vec![store(9)]).await;
-                transport.wait_for_response().await;
-                finish_local_response(&client, &transport).await;
-                assert_eq!(
-                    *transport.requests.lock().await,
-                    vec![(None, None), (Some(3), None), (Some(8), None),]
-                );
-                assert_eq!(slot.lock().await.rank.last_admitted_id(), Some(9));
+    async fn wait_for_initial_completion(target: &RecordingTarget) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while target.initial_completions.load(Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
             }
+        })
+        .await
+        .expect("initial recovery should complete");
+    }
+
+    #[tokio::test]
+    async fn initial_recovery_completes_after_requery() {
+        let (client, transport, kv_indexer, target) = activate_local_source(16, None).await;
+        // The initial snapshot covers 1 and 2. Event 3 stores block 3 before the router's
+        // subscription takes effect, so only event 4, a store on block 3, arrives live.
+        for event in [store(3), dependent_store(4, 3)] {
+            transport
+                .indexer
+                .apply_event_with_buffer(event)
+                .await
+                .unwrap();
+        }
+        client
+            .handle_live_batch(100, vec![dependent_store(4, 3)])
+            .await;
+
+        transport.release_response.add_permits(1);
+        transport.wait_for_response().await;
+        assert_eq!(
+            *transport.requests.lock().await,
+            vec![(None, None), (Some(3), None)]
+        );
+        assert_eq!(
+            target.initial_completions.load(Ordering::SeqCst),
+            0,
+            "initial recovery must not complete before the missing IDs are recovered"
+        );
+
+        finish_local_response(&client, &transport).await;
+        wait_for_initial_completion(&target).await;
+        assert_eq!(
+            *target.calls.lock().await,
+            vec![
+                TargetCall::Replace(100),
+                TargetCall::Admit(100, 3),
+                TargetCall::Admit(100, 4),
+            ]
+        );
+
+        // A later store on the recovered block is indexed.
+        client
+            .handle_live_batch(100, vec![dependent_store(5, 3)])
+            .await;
+        let events = kv_indexer.dump_events().await.unwrap();
+        for block in [3, 4, 5] {
+            assert!(contains_block(&events, block), "missing block {block}");
+        }
+        assert_eq!(target.initial_completions.load(Ordering::SeqCst), 1);
+        client.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn failed_requery_completes_recovery_without_fencing() {
+        let logs = CapturedLogs::default();
+        let writer = logs.clone();
+        let _interest_guard = tracing_interest_guard();
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .without_time()
+                .with_ansi(false)
+                .with_max_level(tracing::Level::WARN)
+                .with_writer(move || writer.clone())
+                .finish(),
+        );
+        let failures: [fn() -> Result<WorkerKvQueryResponse>; 2] = [
+            || Err(anyhow::anyhow!("injected re-query failure")),
+            || {
+                Ok(WorkerKvQueryResponse::TreeDumpFailed {
+                    last_event_id: 4,
+                    message: "injected snapshot failure".to_string(),
+                })
+            },
+        ];
+        for failure in failures {
+            logs.0.lock().unwrap().clear();
+            let (client, transport, kv_indexer, target) = activate_local_source(16, None).await;
+            // Event 3 is lost while the initial query is in flight, and the re-query for it
+            // fails.
+            for id in [3, 4] {
+                transport
+                    .indexer
+                    .apply_event_with_buffer(store(id))
+                    .await
+                    .unwrap();
+            }
+            client.handle_live_batch(100, vec![store(4)]).await;
+            *transport.next_answer.lock().await = Some(failure());
+            transport.release_response.add_permits(1);
+            wait_for_initial_completion(&target).await;
+
+            assert_eq!(
+                *transport.requests.lock().await,
+                vec![(None, None), (Some(3), None)],
+                "the re-query gets one attempt"
+            );
+            assert_eq!(
+                *target.calls.lock().await,
+                vec![TargetCall::Replace(100), TargetCall::Admit(100, 4)]
+            );
+            let slot = client.slots.get(&(42, 4)).unwrap().clone();
+            {
+                let slot = slot.lock().await;
+                assert!(slot.pending_reset.is_none());
+                assert!(!slot.rank.recovery_inflight);
+                assert_eq!(slot.rank.last_admitted_id(), Some(4));
+            }
+            let captured = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+            assert!(
+                captured.contains("skipped_start=3 skipped_end=3 skipped_count=1"),
+                "{captured}"
+            );
+
+            // The rank is not fenced: the next live event is admitted.
+            client.handle_live_batch(100, vec![store(5)]).await;
+            assert_eq!(
+                target.calls.lock().await.last(),
+                Some(&TargetCall::Admit(100, 5))
+            );
+            let events = kv_indexer.dump_events().await.unwrap();
+            assert!(contains_block(&events, 4));
+            assert!(contains_block(&events, 5));
             client.shutdown().await;
         }
     }
@@ -2843,6 +3195,7 @@ mod tests {
                 (worker.worker_id, worker.dp_rank),
                 binding,
                 CancellationToken::new(),
+                RecoveryRound::First,
                 Ok(WorkerKvQueryResponse::TreeDump {
                     events: vec![store(1), store(2)],
                     last_event_id: 1,
@@ -2983,6 +3336,7 @@ mod tests {
                 (rank_4.worker_id, rank_4.dp_rank),
                 binding,
                 CancellationToken::new(),
+                RecoveryRound::First,
                 Ok(WorkerKvQueryResponse::Events {
                     events: vec![clear_for(rank_4, 2)],
                     last_event_id: 2,

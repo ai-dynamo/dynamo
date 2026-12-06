@@ -15,7 +15,7 @@ Two rules apply, and a type can be under both.
 | `worker` | The frontend-to-worker contract: `PreprocessedRequest`, `LLMEngineOutput`, `BackendOutput`, sampling, stop and output options, routing hints, `AgentContext`, `RoutingData`, `TimingInfo`, metadata upload, decoded media; and what builds or checks it (the option provider traits, guided-decoding validation) | Dynamo workers and standalone routers at other versions |
 | `request_state` | `RequestTracker`, `RequestPhase`, `MigrationState` | None. Messages carry these in `#[serde(skip)]` fields |
 | `annotations` | `LLMMetricAnnotation`, exchanged between the frontend's own stages on the response stream | None |
-| `agents`, `types`, `unified`, `systemone`, `response_merge` | Agent header capture and input-trigger classification, engine type aliases, the unified request view, SystemOne messages | As the messages they describe |
+| `agents`, `types`, `unified`, `systemone`, `response_merge` | Agent header capture and input-trigger classification, each API's request and response types (their engine aliases are in `dynamo_discovery::types`), the unified request view, SystemOne messages | As the messages they describe |
 
 ## Changing a type a worker reads or writes
 

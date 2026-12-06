@@ -33,11 +33,11 @@ Kubernetes frontend env equivalents:
 
 CLI equivalents:
 
-```bash
-python3 -m dynamo.frontend --router-mode kv --http-port 8000
-python3 -m dynamo.frontend --router-mode kv --no-router-kv-events --http-port 8000
-python3 -m dynamo.frontend --router-mode least-loaded --http-port 8000
-```
+| Purpose | Command |
+| --- | --- |
+| KV router with worker KV events | `python3 -m dynamo.frontend --router-mode kv --http-port 8000` |
+| Approximate KV router (no worker KV events) | `python3 -m dynamo.frontend --router-mode kv --no-router-kv-events --http-port 8000` |
+| Least-loaded router | `python3 -m dynamo.frontend --router-mode least-loaded --http-port 8000` |
 
 ## Success Signals
 

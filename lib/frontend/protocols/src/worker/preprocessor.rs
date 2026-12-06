@@ -640,9 +640,7 @@ pub struct PreprocessedRequest {
 /// worker decodes the blob through rmp-serde's `deserialize_seq`, one token per
 /// byte, with no error.
 static TOKEN_IDS_AS_BYTES: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-    dynamo_runtime::config::env_is_truthy(
-        dynamo_runtime::config::environment_names::request_plane::DYN_TOKEN_IDS_AS_BYTES,
-    )
+    dynamo_truthy::env_is_truthy(dynamo_env_names::request_plane::DYN_TOKEN_IDS_AS_BYTES)
 });
 
 /// Readers decode the packed form as signed int32 (the engines' token type), so
@@ -1074,34 +1072,6 @@ mod tests {
 
     fn le_bytes(ids: &[TokenIdType]) -> Vec<u8> {
         ids.iter().flat_map(|id| id.to_le_bytes()).collect()
-    }
-
-    #[test]
-    fn worker_extension_numbers_remain_native_for_independent_receivers() {
-        use dynamo_runtime::pipeline::network::RequestPlanePayloadCodec;
-        #[derive(Deserialize)]
-        struct BackendSettings {
-            temperature: f64,
-            ranks: Vec<u64>,
-        }
-        #[derive(Deserialize)]
-        struct BackendRequest {
-            extra_args: BackendSettings,
-        }
-        let request: PreprocessedRequest = serde_json::from_value(serde_json::json!({
-            "model": "m", "token_ids": [1, 2, 3], "stop_conditions": {},
-            "sampling_options": {}, "output_options": {},
-            "extra_args": {"temperature": 0.7, "ranks": [0, 5]}
-        }))
-        .unwrap();
-        for codec in [
-            RequestPlanePayloadCodec::Json,
-            RequestPlanePayloadCodec::Msgpack,
-        ] {
-            let received: BackendRequest = codec.decode(&codec.encode(&request).unwrap()).unwrap();
-            assert_eq!(received.extra_args.temperature, 0.7);
-            assert_eq!(received.extra_args.ranks, vec![0, 5]);
-        }
     }
 
     #[test]

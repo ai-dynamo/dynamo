@@ -674,8 +674,8 @@ impl NvExtResponseFieldSelection {
         if (result.is_some() || finish_reason.is_some()) && !valid {
             let message =
                 "backend did not provide the requested generation_artifact delivery result";
-            return Err(dynamo_runtime::error::DynamoError::builder()
-                .error_type(dynamo_runtime::error::ErrorType::BackendProtocol)
+            return Err(dynamo_error::DynamoError::builder()
+                .error_type(dynamo_error::ErrorType::BackendProtocol)
                 .message(message)
                 .public_message(message)
                 .build()
@@ -1111,10 +1111,10 @@ mod tests {
             .unwrap_err();
         assert_eq!(
             error
-                .downcast_ref::<dynamo_runtime::error::DynamoError>()
+                .downcast_ref::<dynamo_error::DynamoError>()
                 .unwrap()
                 .class(),
-            dynamo_runtime::error::ErrorType::BackendProtocol
+            dynamo_error::ErrorType::BackendProtocol
         );
         assert!(
             selection

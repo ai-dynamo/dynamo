@@ -91,6 +91,25 @@ pub fn configured_family(
     }
 }
 
+/// The tool-call and reasoning parsers a model is configured with.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ConfiguredParsers<'a> {
+    pub tool_call_parser: Option<&'a str>,
+    pub reasoning_parser: Option<&'a str>,
+}
+
+impl ConfiguredParsers<'_> {
+    /// The unified family the two parsers select, by [`configured_family`].
+    pub fn family(&self) -> Option<&'static str> {
+        configured_family(self.tool_call_parser, self.reasoning_parser)
+    }
+
+    /// Whether the configured grammar can replay distinct Responses phases.
+    pub fn preserves_response_message_phases(&self) -> bool {
+        self.family() == Some(MUSE_SPARK_UNIFIED_FAMILY)
+    }
+}
+
 /// Every selectable unified family name, aliases included.
 pub fn unified_family_names() -> &'static [&'static str] {
     &FAMILY_NAMES
