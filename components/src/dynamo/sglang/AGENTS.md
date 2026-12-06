@@ -36,8 +36,8 @@ more reliable since SGLang's internal layout doesn't always match the version st
 
 **When you bump SGLang**: the frontend joins native `/generate` responses (streamed
 chunks into one unary response, prefill's prompt-side outputs into decode's) with rules
-in `lib/generate-formats/sglang/src/merge_rules.json`. Those rules copy SGLang code listed
-in the header of `lib/generate-formats/sglang/src/merge.rs`. Re-check that code, and run
+in `lib/backends/sglang/src/generate_format/merge_rules.json`. Those rules copy SGLang code listed
+in the header of `lib/backends/sglang/src/generate_format/merge.rs`. Re-check that code, and run
 `tests/test_sglang_generate_merge_contract.py`, which fails on any unclassified response
 field or request flag.
 
@@ -280,7 +280,7 @@ capture SGLang's internal signal registrations and defer them. On SIGTERM/SIGINT
 ## Request Flow
 
 ```text
-Frontend (Rust, lib/llm/)
+Frontend (Rust, lib/frontend/llm/)
   -> Preprocessor (tokenizes, builds PreprocessedRequest with token_ids + sampling + stop + output_options)
   -> Dynamo RPC to endpoint (dyn://{namespace}.{component}.{endpoint})
   -> Python handler.generate(request_dict, context)
@@ -305,7 +305,7 @@ tokenization.
 
 `DecodeWorkerHandler` supports logprob passthrough, matching the vLLM and TRT-LLM backends.
 Controlled by `output_options` in the preprocessed request (from Rust `OutputOptions` struct
-in `lib/llm/src/protocols/common.rs`).
+in `lib/frontend/protocols/src/worker.rs`).
 
 **Mapping from OutputOptions to SGLang kwargs** (`_build_logprob_kwargs`):
 

@@ -9,7 +9,7 @@
 # into a hermetic mocker-backed pytest.
 #
 # Goal (regression guard for the /v1/messages per-chunk usage fix in
-# lib/llm/src/protocols/anthropic/stream_converter.rs): in stream mode, 100% of
+# lib/frontend/protocols/src/anthropic/stream_converter.rs): in stream mode, 100% of
 # the token-bearing chunks must carry a token-usage triple — input, output and
 # total tokens — not only the final chunk.
 #
@@ -62,14 +62,10 @@ def anthropic_frontend_with_mocker(
     dynamo_dynamic_ports,
     predownload_tokenizers,
 ):
-    """Start an HTTP frontend with the Anthropic Messages API enabled, backed by
-    a mocker worker.
+    """Start a default HTTP frontend backed by a mocker worker.
 
-    The stock ``start_services_with_mocker`` fixture does not enable
-    ``/v1/messages``; this variant sets ``DYN_ENABLE_ANTHROPIC_API`` on the
-    frontend so the Anthropic SSE path is exercised. Function-scoped for
-    xdist-parallel execution — each test gets its own frontend + mocker on
-    unique ports.
+    Function-scoped for xdist-parallel execution — each test gets its own
+    frontend + mocker on unique ports.
 
     Yields:
         frontend_port: Port where the frontend is listening.
@@ -82,7 +78,6 @@ def anthropic_frontend_with_mocker(
         request,
         frontend_port=frontend_port,
         terminate_all_matching_process_names=False,
-        extra_env={"DYN_ENABLE_ANTHROPIC_API": "1"},
     ):
         with MockerWorkerProcess(request, TEST_MODEL, frontend_port, system_port):
             wait_for_http_completions_ready(
