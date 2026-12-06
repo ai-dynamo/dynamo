@@ -37,6 +37,7 @@ async-trait = { workspace = true }
 axum = { workspace = true }
 base64 = "0.22"
 futures = { workspace = true }
+pep440_rs = "0.7"
 proptest = { version = "1.5", optional = true }
 rand = { workspace = true }
 reqwest = { workspace = true }

@@ -669,6 +669,7 @@ mod tests {
             bootstrap_port: port,
             prefill_rank: None,
             global_dp_size: 1,
+            applies_video_sampling: true,
         }
     }
 
@@ -747,6 +748,7 @@ mod tests {
             bootstrap_port: Some(31_003),
             prefill_rank: Some(3),
             global_dp_size: 4,
+            applies_video_sampling: true,
         };
         let native = request(&canonical, "rid", DisaggregationMode::Prefill, ranked)
             .unwrap()

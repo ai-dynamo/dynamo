@@ -42,6 +42,7 @@ pub(crate) struct Listener {
     pub native_http: Option<NativeHttp>,
     /// Its prefill bootstrap registry's port (its HTTP port).
     pub bootstrap_port: Option<u16>,
+    pub applies_video_sampling: bool,
 }
 
 /// Each running dispatch's listener index and rid suffix, keyed by the
@@ -265,6 +266,7 @@ mod tests {
                     pool: Pool::lazy(&endpoint),
                     native_http: None,
                     bootstrap_port: None,
+                    applies_video_sampling: true,
                 }
             })
             .collect();
