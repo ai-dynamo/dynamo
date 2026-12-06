@@ -9,7 +9,10 @@ from types import SimpleNamespace
 
 import pytest
 
-from dynamo.vllm.schedulers.work_step_telemetry import WorkStepTelemetryCollector
+from dynamo.vllm.schedulers.work_step_telemetry import (
+    WorkStepTelemetryCollector,
+    WorkStepTelemetryMixin,
+)
 
 pytestmark = [
     pytest.mark.unit,
@@ -84,3 +87,47 @@ def test_work_step_telemetry_captures_prefill_decode_and_preempted():
     assert by_id["req-decode"].accepted is True
 
     assert by_id["req-preempted"].accepted is False
+
+
+def test_work_step_telemetry_mixin_activates_when_subclassed():
+    emitted = []
+
+    class _FakeBaseScheduler:
+        def __init__(self) -> None:
+            self._fpm_worker_id = "worker-mixin"
+            self._publisher = SimpleNamespace(_dp_rank=1)
+            self._bench_active = False
+            self.requests = {"r1": _req("r1", 128, 128)}
+            self.waiting = []
+            self.shutdown_called = False
+
+        def schedule(self, throttle_prefills: bool = False):
+            return SimpleNamespace(
+                total_num_scheduled_tokens=64,
+                num_scheduled_tokens={"r1": 64},
+                scheduled_cached_reqs=None,
+            )
+
+        def update_from_output(self, scheduler_output, model_runner_output):
+            return "ok"
+
+        def shutdown(self) -> None:
+            self.shutdown_called = True
+
+    class _SubScheduler(WorkStepTelemetryMixin, _FakeBaseScheduler):
+        pass
+
+    sched = _SubScheduler(work_step_sink=emitted.append)
+    out = sched.schedule()
+    assert sched.update_from_output(out, SimpleNamespace(rejected_req_ids=())) == "ok"
+    sched.shutdown()
+
+    assert sched.shutdown_called is True
+    assert len(emitted) == 1
+    assert emitted[0].worker_id == "worker-mixin"
+    assert emitted[0].dp_rank == 1
+    assert emitted[0].steps[0].request_id == "r1"
+    assert emitted[0].steps[0].phase == "prefill"
+    assert emitted[0].steps[0].scheduled_tokens == 64
+    assert emitted[0].steps[0].computed_tokens == 64
+    assert emitted[0].steps[0].accepted is True

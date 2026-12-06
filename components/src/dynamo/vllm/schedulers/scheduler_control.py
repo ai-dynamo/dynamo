@@ -36,6 +36,15 @@ def scheduler_control_enabled() -> bool:
     }
 
 
+def _scheduler_control_explicitly_disabled() -> bool:
+    return os.environ.get(ENV_ENABLE_SCHEDULER_CONTROL, "").strip().lower() in {
+        "0",
+        "false",
+        "no",
+        "off",
+    }
+
+
 class SchedulerControlReceiver:
     """Thread-safe receiver maintaining latest-seq live priority overrides."""
 
@@ -201,3 +210,42 @@ class SchedulerControlReceiver:
         self._stopped.set()
         if self._thread is not None:
             self._thread.join(timeout=1.0)
+
+
+class SchedulerControlMixin:
+    """Cooperative mixin adding live waiting-queue priority control to InstrumentedScheduler."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        control_endpoint = kwargs.pop("scheduler_control_endpoint", None)
+        super().__init__(*args, **kwargs)
+        worker_id = str(getattr(self, "_fpm_worker_id", "") or "")
+        dp_rank = int(getattr(getattr(self, "_publisher", None), "_dp_rank", 0) or 0)
+        if _scheduler_control_explicitly_disabled():
+            self._scheduler_control: SchedulerControlReceiver | None = None
+        else:
+            self._scheduler_control = SchedulerControlReceiver(
+                worker_id=worker_id,
+                dp_rank=dp_rank,
+                endpoint=control_endpoint,
+            )
+
+    def schedule(self, *args: Any, **kwargs: Any) -> Any:
+        if self._scheduler_control is not None and not getattr(
+            self, "_bench_active", False
+        ):
+            self._scheduler_control.reorder_waiting_in_place(self.waiting)
+        return super().schedule(*args, **kwargs)
+
+    def finish_requests(self, request_ids: Any, finished_status: Any) -> Any:
+        aborted = super().finish_requests(request_ids, finished_status)
+        if self._scheduler_control is not None:
+            for req in aborted or ():
+                self._scheduler_control.evict_request(
+                    str(getattr(req, "request_id", ""))
+                )
+        return aborted
+
+    def shutdown(self) -> None:
+        if self._scheduler_control is not None:
+            self._scheduler_control.shutdown()
+        super().shutdown()
