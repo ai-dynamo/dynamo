@@ -806,6 +806,63 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_chat_top_logprobs_candidates_carry_token_id() {
+        let mut request = create_test_request();
+        request.inner.logprobs = Some(true);
+        request.inner.top_logprobs = Some(2);
+        let mut generator = request.response_generator("req-logprob-candidate-ids".to_string());
+        let mut output = final_backend_output();
+        output.log_probs = Some(vec![-0.5]);
+        output.top_logprobs = Some(vec![vec![
+            worker::llm_backend::TopLogprob {
+                rank: 1,
+                token_id: 2,
+                token: Some("hi".to_string()),
+                logprob: -0.25,
+                bytes: Some(b"hi".to_vec()),
+            },
+            worker::llm_backend::TopLogprob {
+                rank: 2,
+                token_id: 7,
+                token: Some("hi".to_string()),
+                logprob: -1.0,
+                bytes: Some(b"hi".to_vec()),
+            },
+        ]]);
+
+        let response = generator
+            .choice_from_postprocessor(output)
+            .expect("choice generation");
+        let wire = serde_json::to_value(response).expect("serialize response");
+        let entry = &wire["choices"][0]["logprobs"]["content"][0];
+        // Both candidates decode to the same string. The selected token is appended.
+        assert_eq!(
+            entry["top_logprobs"],
+            serde_json::json!([
+                {"token": "hi", "token_id": 2, "logprob": -0.25, "bytes": [104, 105]},
+                {"token": "hi", "token_id": 7, "logprob": -1.0, "bytes": [104, 105]},
+                {"token": "hello", "token_id": 1, "logprob": -0.5, "bytes": [104, 101, 108, 108, 111]},
+            ])
+        );
+        let decoded: dynamo_protocols::types::ChatCompletionTokenLogprob =
+            serde_json::from_value(entry.clone()).expect("deserialize native logprobs");
+        assert_eq!(serde_json::to_value(decoded).unwrap(), *entry);
+    }
+
+    #[test]
+    fn test_chat_top_logprobs_openai_shape_without_token_ids() {
+        let wire = serde_json::json!({
+            "token": "a",
+            "logprob": -0.5,
+            "bytes": [97],
+            "top_logprobs": [{"token": "b", "logprob": -1.0, "bytes": [98]}],
+        });
+        let decoded: dynamo_protocols::types::ChatCompletionTokenLogprob =
+            serde_json::from_value(wire.clone()).expect("deserialize OpenAI logprobs");
+        assert_eq!(serde_json::to_value(decoded).unwrap(), wire);
+    }
+
     fn create_test_request_with_extra_fields(fields: Vec<String>) -> NvCreateChatCompletionRequest {
         let messages = vec![ChatCompletionRequestMessage::User(
             ChatCompletionRequestUserMessage {
