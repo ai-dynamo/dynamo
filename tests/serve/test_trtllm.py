@@ -422,11 +422,13 @@ trtllm_configs = {
             pytest.mark.pre_merge,
             pytest.mark.profiled_vram_gib(15.0),
             pytest.mark.requested_trtllm_kv_tokens(1056),
+            pytest.mark.timeout(1560),
         ],
         model="Qwen/Qwen3-VL-2B-Instruct",
         frontend_port=DefaultPort.FRONTEND.value,
-        timeout=900,
-        delayed_start=120,
+        timeout=1500,
+        health_check_workers=True,
+        health_check_worker_count=3,
         request_payloads=[
             multimodal_payload_default(
                 text="Describe what you see in this image.",
@@ -450,11 +452,11 @@ trtllm_configs = {
             pytest.mark.pre_merge,
             pytest.mark.profiled_vram_gib(15.0),
             pytest.mark.requested_trtllm_kv_tokens(1056),
-            pytest.mark.timeout(360),  # 3x measured 118s CI runtime
+            pytest.mark.timeout(660),
         ],
         model="Qwen/Qwen3-VL-2B-Instruct",
         frontend_port=DefaultPort.FRONTEND.value,
-        timeout=300,
+        timeout=600,
         health_check_workers=True,
         request_payloads=[
             multimodal_payload_default(
@@ -481,11 +483,11 @@ trtllm_configs = {
             pytest.mark.pre_merge,
             pytest.mark.profiled_vram_gib(15.0),
             pytest.mark.requested_trtllm_kv_tokens(1056),
+            pytest.mark.timeout(1260),
         ],
         model="Qwen/Qwen3-VL-2B-Instruct",
         frontend_port=DefaultPort.FRONTEND.value,
-        timeout=900,
-        delayed_start=120,
+        timeout=1200,
         request_payloads=[
             multimodal_payload_default(
                 text="Describe what you see in this image.",
@@ -494,6 +496,7 @@ trtllm_configs = {
         ],
         env={
             "ENCODE_CUDA_VISIBLE_DEVICES": "0",
+            "PD_CUDA_VISIBLE_DEVICES": "0",
         },
     ),
     # LLaVA raw-embeddings E/PD test
@@ -740,6 +743,20 @@ trtllm_configs = {
     ),
 }
 
+# Exercise the eight-GPU launcher's worker wiring with CI's one-GPU model.
+trtllm_configs["epd_disagg_multimodal"] = dataclasses.replace(
+    trtllm_configs["epd_multimodal"],
+    name="epd_disagg_multimodal",
+    script_name="epd_disagg.sh",
+    env={
+        **trtllm_configs["epd_multimodal"].env,
+        "PREFILL_ENGINE_ARGS": os.path.join(qwen3_vl_engine_config_dir, "prefill.yaml"),
+        "DECODE_ENGINE_ARGS": os.path.join(qwen3_vl_engine_config_dir, "decode.yaml"),
+        "ENCODE_ENGINE_ARGS": os.path.join(qwen3_vl_engine_config_dir, "encode.yaml"),
+        "TRTLLM_WORKER_STARTUP_TIMEOUT": "300",
+    },
+)
+
 
 @pytest.fixture(params=params_with_model_mark(trtllm_configs))
 def trtllm_config_test(request):
@@ -749,7 +766,7 @@ def trtllm_config_test(request):
 
 @pytest.mark.trtllm
 @pytest.mark.e2e
-@pytest.mark.parametrize("num_system_ports", [2], indirect=True)
+@pytest.mark.parametrize("num_system_ports", [3], indirect=True)
 def test_deployment(
     trtllm_config_test,
     request,

@@ -305,7 +305,9 @@ class SGLangProcess(ManagedEngineProcessMixin):
                 health_check_urls=[
                     (f"http://localhost:{system_port}/health", check_health_ready)
                 ],
-                log_dir=request.node.name,
+                log_dir=os.path.join(
+                    request.node.name, f"{self.component_name}_worker{worker_idx}"
+                ),
                 terminate_all_matching_process_names=False,
             )
             self.worker_processes.append(process)
