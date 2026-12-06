@@ -146,6 +146,7 @@ fn log_env_config(config: &KvRouterConfig) {
         router_prefill_policy = ?config.router_prefill_policy,
         router_decode_policy = ?config.router_decode_policy,
         conditional_disagg_enabled = config.conditional_disagg_enabled,
+        conditional_disagg_media_requires_prefill = config.conditional_disagg_media_requires_prefill,
         conditional_disagg_policy = ?config.conditional_disagg_policy,
         conditional_disagg_eff_isl_threshold = config.conditional_disagg_eff_isl_threshold,
         conditional_disagg_eff_isl_ratio_threshold = config.conditional_disagg_eff_isl_ratio_threshold,
@@ -406,6 +407,7 @@ struct KvRouterConfigSerde {
     shared_cache_type: SharedCacheType,
     router_predicted_ttl_secs: Option<f64>,
     conditional_disagg_enabled: bool,
+    conditional_disagg_media_requires_prefill: bool,
     conditional_disagg_policy: ConditionalDisaggPolicyKind,
     conditional_disagg_eff_isl_threshold: usize,
     conditional_disagg_eff_isl_ratio_threshold: f64,
@@ -451,6 +453,8 @@ impl Default for KvRouterConfigSerde {
             shared_cache_type: config.shared_cache_type,
             router_predicted_ttl_secs: config.router_predicted_ttl_secs,
             conditional_disagg_enabled: config.conditional_disagg_enabled,
+            conditional_disagg_media_requires_prefill: config
+                .conditional_disagg_media_requires_prefill,
             conditional_disagg_policy: config.conditional_disagg_policy,
             conditional_disagg_eff_isl_threshold: config.conditional_disagg_eff_isl_threshold,
             conditional_disagg_eff_isl_ratio_threshold: config
@@ -620,6 +624,10 @@ pub struct KvRouterConfig {
     #[serde(default, skip_serializing_if = "is_default")]
     pub conditional_disagg_enabled: bool,
 
+    /// Keep media on remote prefill when block-level media routing metadata is absent.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub conditional_disagg_media_requires_prefill: bool,
+
     /// Which conditional-disagg policy to run.
     #[serde(default, skip_serializing_if = "is_default")]
     pub conditional_disagg_policy: ConditionalDisaggPolicyKind,
@@ -695,6 +703,7 @@ impl Default for KvRouterConfig {
             shared_cache_type: SharedCacheType::default(),
             router_predicted_ttl_secs: None,
             conditional_disagg_enabled: false,
+            conditional_disagg_media_requires_prefill: false,
             conditional_disagg_policy: ConditionalDisaggPolicyKind::default(),
             conditional_disagg_eff_isl_threshold: default_conditional_disagg_eff_isl_threshold(),
             conditional_disagg_eff_isl_ratio_threshold:
@@ -760,6 +769,8 @@ impl TryFrom<KvRouterConfigSerde> for KvRouterConfig {
             shared_cache_type: compat.shared_cache_type,
             router_predicted_ttl_secs: compat.router_predicted_ttl_secs,
             conditional_disagg_enabled: compat.conditional_disagg_enabled,
+            conditional_disagg_media_requires_prefill: compat
+                .conditional_disagg_media_requires_prefill,
             conditional_disagg_policy: compat.conditional_disagg_policy,
             conditional_disagg_eff_isl_threshold: compat.conditional_disagg_eff_isl_threshold,
             conditional_disagg_eff_isl_ratio_threshold: compat
@@ -2214,6 +2225,7 @@ worker_selection:
             "router_tracking_key_file",
             "router_tracking_key_id",
             "conditional_disagg_enabled",
+            "conditional_disagg_media_requires_prefill",
             "conditional_disagg_policy",
             "conditional_disagg_eff_isl_threshold",
             "conditional_disagg_eff_isl_ratio_threshold",
