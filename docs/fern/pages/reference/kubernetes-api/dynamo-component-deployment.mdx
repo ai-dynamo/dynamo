@@ -449,11 +449,11 @@ The operator maintains observed state under `status`.
 </ParamField>
 
 <ParamField path="status.observedGeneration" type="integer">
-  Most recent `metadata.generation` the controller has reconciled. A component is up to date when this equals `metadata.generation`.
+  Most recent `metadata.generation` whose Deployment or LeaderWorkerSet the controller has synced. It advances in the same status update as `Available` even when a later reconcile step fails, for example resolving the GPU shape from a missing `ResourceClaimTemplate`; `Available` is then `False` and its message names the failure. A component is up to date and serving when this equals `metadata.generation` and `Available` is `True`.
 </ParamField>
 
 <ParamField path="status.component" type="ComponentReplicaStatus">
-  Replica status for this component: desired, ready, and available counts. Shares the shape documented on the [DGD Reference](dynamo-graph-deployment.mdx#componentreplicastatus).
+  Replica status for this component: desired, ready, and available counts. Shares the shape documented on the [DGD Reference](dynamo-graph-deployment.mdx#componentreplicastatus). The counts come from the Deployment or LeaderWorkerSet as of `status.observedGeneration`, also when a later reconcile step failed. After a failed reconcile, `gpusPerEngine`, `gpusPerReplica`, and the other resolved projections are omitted.
 </ParamField>
 
 ## Additional Types
