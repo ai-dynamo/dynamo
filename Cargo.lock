@@ -2473,6 +2473,7 @@ version = "1.9.0"
 dependencies = [
  "dynamo-custom-policy-example-adaptive-imbalance",
  "dynamo-custom-policy-example-disagg-filter-score-pick",
+ "dynamo-custom-policy-example-hotspot-progress",
  "dynamo-custom-policy-example-simple-filter-score-pick",
  "dynamo-custom-policy-example-simple-stacked-score-pick",
  "dynamo-custom-policy-example-soft-pin-repin",
@@ -2495,6 +2496,19 @@ dependencies = [
  "dynamo-custom-policy-example-catalog",
  "dynamo-ext-proc",
  "dynamo-kv-router",
+ "tokio",
+]
+
+[[package]]
+name = "dynamo-custom-policy-example-hotspot-progress"
+version = "1.8.0"
+dependencies = [
+ "dynamo-kv-router",
+ "dynamo-router-policies",
+ "dynamo-scheduler",
+ "dynamo-session-affinity",
+ "dynamo-slot-tracker",
+ "serde",
  "tokio",
 ]
 
