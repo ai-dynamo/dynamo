@@ -99,6 +99,10 @@ _decode_token_cap_warned = False
 
 BYPASS_REMOTE_PREFILL_ANNOTATION = "x-bypass-remote-prefill"
 
+# TensorRT-LLM's decode-only benchmark switch. The engine reads it too and then skips
+# the KV receive of generation_only requests; trtllm-serve fakes the prefill handoff.
+GEN_ONLY_BENCHMARK_ENV = "TRTLLM_DISAGG_BENCHMARK_GEN_ONLY"
+
 
 @functools.lru_cache(maxsize=1)
 def _trtllm_accepts_token_id_arrays() -> bool:
@@ -364,6 +368,17 @@ class HandlerBase(BaseGenerativeHandler):
         self.max_seq_len = config.max_seq_len
         self.disagg_machine_id = config.disagg_machine_id
         self.first_token_source = config.first_token_source
+        # Operator-only (worker environment), never per request.
+        self.gen_only_benchmark = (
+            self.disaggregation_mode == DisaggregationMode.DECODE
+            and os.getenv(GEN_ONLY_BENCHMARK_ENV) == "1"
+        )
+        if self.gen_only_benchmark:
+            logger.warning(
+                "%s=1: benchmark-only decode. Requests skip prefill and decode on "
+                "unfilled KV with ignore_eos; outputs are not meaningful.",
+                GEN_ONLY_BENCHMARK_ENV,
+            )
         # Sleep/wake state
         self._pause_lock = asyncio.Lock()
         self._inflight_lock = asyncio.Lock()
@@ -819,6 +834,20 @@ class HandlerBase(BaseGenerativeHandler):
         if use_request_disagg_params and request.get("disaggregated_params"):
             return (
                 LlmDisaggregatedParams(**request["disaggregated_params"]),
+                ep_disaggregated_params,
+                {},
+            )
+
+        # Same handoff trtllm-serve injects in this mode (openai_disagg_service.py
+        # _check_gen_only_disagg): every request decodes to its full max_tokens.
+        if self.gen_only_benchmark:
+            request.setdefault("stop_conditions", {})["ignore_eos"] = True
+            return (
+                LlmDisaggregatedParams(
+                    request_type="generation_only",
+                    first_gen_tokens=[7],
+                    ctx_request_id=1,
+                ),
                 ep_disaggregated_params,
                 {},
             )

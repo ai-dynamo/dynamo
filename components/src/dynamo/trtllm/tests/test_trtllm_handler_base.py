@@ -37,6 +37,7 @@ from dynamo.trtllm.health_check import HEALTH_CHECK_CACHE_SALT, TrtllmHealthChec
 from dynamo.trtllm.multimodal_processor import MultimodalRequestProcessor
 from dynamo.trtllm.request_handlers.handler_base import (
     BYPASS_REMOTE_PREFILL_ANNOTATION,
+    GEN_ONLY_BENCHMARK_ENV,
     HandlerBase,
     _abort_unless_finished,
 )
@@ -956,6 +957,82 @@ class TestDisaggRequestId:
         assert getattr(params, "orig_elapsed_s", None) == expected
 
 
+class TestGenOnlyBenchmark:
+    """TRTLLM_DISAGG_BENCHMARK_GEN_ONLY=1 on a decode worker fakes the prefill handoff
+    the way trtllm-serve does, so decode can be measured with no prefill workers."""
+
+    @staticmethod
+    def _make_handler(monkeypatch, mode, env_value) -> HandlerBase:
+        if env_value is None:
+            monkeypatch.delenv(GEN_ONLY_BENCHMARK_ENV, raising=False)
+        else:
+            monkeypatch.setenv(GEN_ONLY_BENCHMARK_ENV, env_value)
+        config = MagicMock()
+        config.shutdown_event = None
+        config.disaggregation_mode = mode
+        config.disagg_machine_id = 0
+        config.conversation_affinity = False
+        return _ConcreteHandler(config)
+
+    @pytest.mark.parametrize(
+        ("mode", "env_value", "expected"),
+        [
+            (DisaggregationMode.DECODE, "1", True),
+            (DisaggregationMode.DECODE, None, False),
+            (DisaggregationMode.DECODE, "0", False),
+            (DisaggregationMode.PREFILL, "1", False),
+            (DisaggregationMode.AGGREGATED, "1", False),
+        ],
+    )
+    def test_enabled_only_on_decode_workers_by_env(
+        self, monkeypatch, mode, env_value, expected
+    ):
+        handler = self._make_handler(monkeypatch, mode, env_value)
+        assert handler.gen_only_benchmark is expected
+
+    def test_decode_without_prefill_result_gets_trtllm_serve_handoff(self, monkeypatch):
+        handler = self._make_handler(monkeypatch, DisaggregationMode.DECODE, "1")
+        request = {"stop_conditions": {"max_tokens": 64}}
+
+        params, _, epd_metadata = handler._setup_disaggregated_params_for_mode(
+            request=request, ep_disaggregated_params=None
+        )
+
+        assert isinstance(params, DisaggregatedParams)
+        assert params.request_type == "generation_only"
+        assert params.first_gen_tokens == [7]
+        assert params.ctx_request_id == 1
+        assert params.opaque_state is None
+        # Left unset so the engine keys the request by its own unique request id.
+        assert params.disagg_request_id is None
+        assert request["stop_conditions"] == {"max_tokens": 64, "ignore_eos": True}
+        assert epd_metadata == {}
+
+    def test_overrides_a_real_prefill_result(self, monkeypatch):
+        """The engine skips the KV receive in this mode, so a real handoff is unusable."""
+        handler = self._make_handler(monkeypatch, DisaggregationMode.DECODE, "1")
+        handler._decode_disaggregated_params_from_prefill = MagicMock()
+
+        params, _, _ = handler._setup_disaggregated_params_for_mode(
+            request={"prefill_result": {"disaggregated_params": {}}},
+            ep_disaggregated_params=None,
+        )
+
+        assert params.ctx_request_id == 1
+        handler._decode_disaggregated_params_from_prefill.assert_not_called()
+
+    def test_bypass_and_canary_keep_their_full_request(self, monkeypatch):
+        handler = self._make_handler(monkeypatch, DisaggregationMode.DECODE, "1")
+        params, _, _ = handler._setup_disaggregated_params_for_mode(
+            request={
+                "annotations": [BYPASS_REMOTE_PREFILL_ANNOTATION],
+                "disaggregated_params": {"request_type": "context_and_generation"},
+            },
+            ep_disaggregated_params=None,
+        )
+        assert params.request_type == "context_and_generation"
+
+
 class TestGenerateLocally:
     """Verify generate_locally forwards request options to generate_async.
 
@@ -1137,6 +1214,33 @@ class TestGenerateLocally:
         ]
 
         assert chunks[-1].get("engine_data", {}).get("kv_cache_hit") == expected
+
+    @pytest.mark.asyncio
+    async def test_gen_only_benchmark_decode_runs_without_prefill_result(self):
+        """With no prefill workers the frontend passes the request straight to decode."""
+        handler = self._make_handler()
+        handler.disaggregation_mode = DisaggregationMode.DECODE
+        handler.gen_only_benchmark = True
+        handler.engine.llm.generate_async = MagicMock(
+            return_value=self._make_mock_generation_result()
+        )
+        request = {
+            "token_ids": [1, 2, 3],
+            "stop_conditions": {"max_tokens": 10},
+            "sampling_options": {},
+        }
+
+        chunks = [
+            c async for c in handler.generate_locally(request, self._make_context())
+        ]
+
+        assert chunks
+        kwargs = handler.engine.llm.generate_async.call_args.kwargs
+        params = kwargs["disaggregated_params"]
+        assert params.request_type == "generation_only"
+        assert (params.first_gen_tokens, params.ctx_request_id) == ([7], 1)
+        assert kwargs["sampling_params"].ignore_eos is True
+        assert kwargs["sampling_params"].max_tokens == 10
 
     @pytest.mark.multimodal
     @pytest.mark.asyncio
