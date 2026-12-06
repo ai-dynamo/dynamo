@@ -49,6 +49,7 @@ def systemone_sglang_server(
     dynamo_dynamic_ports,
     predownload_models,
 ):
+    """Start a frontend and an opted-in serial SGLang decision worker."""
     assert re.fullmatch(
         r"(?:0\.5\.(?:19|22|23)|1\.0\.0)(?:\+cu[0-9]+)?", version("sglang")
     ), (
@@ -92,6 +93,7 @@ def systemone_sglang_server(
                 "1",
                 "--pp-size",
                 "1",
+                "--systemone-serial",
             ],
             env=env,
             health_check_urls=[
