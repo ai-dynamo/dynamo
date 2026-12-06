@@ -1806,6 +1806,33 @@ def test_build_sampling_params_maps_min_tokens_for_sglang_tokenizer_requests():
     assert sampling_params["max_new_tokens"] == 64
 
 
+@pytest.mark.parametrize(
+    ("limits", "expected"),
+    [
+        ({"max_completion_tokens": 64}, 64),
+        ({"max_tokens": 64}, 64),
+        ({"max_completion_tokens": 32, "max_tokens": 64}, 32),
+        ({"max_completion_tokens": None, "max_tokens": 64}, 64),
+        ({}, None),
+    ],
+)
+def test_build_sampling_params_maps_chat_token_limits_for_sglang_tokenizer(
+    limits, expected
+):
+    handler = _new_decode_handler(use_sglang_tokenizer=True)
+    request = {
+        "model": "test-model",
+        "messages": [{"role": "user", "content": "hi"}],
+        **limits,
+    }
+
+    sampling_params = handler._build_sampling_params(request)
+
+    # None stays in the params so SGLang generates to EOS or the context limit.
+    assert "max_new_tokens" in sampling_params
+    assert sampling_params["max_new_tokens"] == expected
+
+
 def test_build_sampling_params_omits_min_new_tokens_when_min_tokens_absent():
     handler = _new_decode_handler(
         use_sglang_tokenizer=False,
