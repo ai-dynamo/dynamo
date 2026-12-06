@@ -234,7 +234,14 @@ pub fn build_response_header_response() -> ProcessingResponse {
 
 /// Build chunked body responses for request path.
 pub fn build_request_body_responses(body: &[u8]) -> Vec<ProcessingResponse> {
-    build_chunked_body_responses(body, true)
+    build_request_body_responses_with_eos(body, true)
+}
+
+pub(crate) fn build_request_body_responses_with_eos(
+    body: &[u8],
+    set_eos: bool,
+) -> Vec<ProcessingResponse> {
+    build_chunked_body_responses(body, set_eos)
         .into_iter()
         .map(|common_resp| ProcessingResponse {
             response: Some(
@@ -274,6 +281,18 @@ pub fn build_response_body_responses(
     }
 
     responses
+}
+
+/// Acknowledge request trailers without changing them.
+pub(crate) fn build_request_trailer_response() -> ProcessingResponse {
+    ProcessingResponse {
+        response: Some(
+            crate::proto::envoy::service::ext_proc::v3::processing_response::Response::RequestTrailers(
+                TrailersResponse::default(),
+            ),
+        ),
+        ..Default::default()
+    }
 }
 
 /// Build a response-trailer response.
