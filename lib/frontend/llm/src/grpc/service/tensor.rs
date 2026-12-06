@@ -27,7 +27,8 @@ use dynamo_metrics::request::{CancellationLabels, Endpoint};
 
 use dynamo_frontend_protocols::tensor;
 use dynamo_frontend_protocols::tensor::{
-    NvCreateTensorRequest, NvCreateTensorResponse, RequestedOutput, Tensor,
+    NvCreateTensorRequest, NvCreateTensorResponse, RequestedOutput,
+    TENSOR_MODEL_VERSION_METADATA_KEY, Tensor,
 };
 use dynamo_model_card::tensor_model::{self, TensorMetadata};
 
@@ -62,6 +63,16 @@ pub async fn tensor_response_stream(
     streaming: bool,
     metadata: &MetadataMap,
 ) -> Result<impl Stream<Item = Annotated<NvCreateTensorResponse>>, Status> {
+    tensor_response_stream_with_model_version(state, request, streaming, metadata, None).await
+}
+
+pub(super) async fn tensor_response_stream_with_model_version(
+    state: Arc<kserve::State>,
+    request: NvCreateTensorRequest,
+    streaming: bool,
+    metadata: &MetadataMap,
+    model_version: Option<String>,
+) -> Result<impl Stream<Item = Annotated<NvCreateTensorResponse>>, Status> {
     // Client ids remain in the payload; only a server-minted id may key in-flight state.
     let request_id = uuid::Uuid::new_v4().to_string();
     let model_name = request.model.clone();
@@ -70,8 +81,11 @@ pub async fn tensor_response_stream(
         endpoint: Endpoint::Tensor.to_string(),
         request_type: if streaming { "stream" } else { "unary" }.to_string(),
     };
-    let metadata = extract_metadata_from_grpc(metadata)
+    let mut metadata = extract_metadata_from_grpc(metadata)
         .map_err(|err| Status::invalid_argument(err.to_string()))?;
+    if let Some(version) = model_version {
+        metadata.insert(TENSOR_MODEL_VERSION_METADATA_KEY.to_string(), version);
+    }
     let request = Context::with_id_and_metadata(request, request_id.clone(), metadata);
     let context = request.context();
 
@@ -586,7 +600,7 @@ impl TryFrom<ExtendedNvCreateTensorResponse> for inference::ModelInferResponse {
 
         let mut infer_response = inference::ModelInferResponse {
             model_name: response.model,
-            model_version: "1".to_string(),
+            model_version: response.model_version.unwrap_or_else(|| "1".to_string()),
             id: response.id.unwrap_or_default(),
             outputs: vec![],
             parameters,

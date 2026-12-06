@@ -71,7 +71,7 @@ use crate::grpc::service::dispatch_error_status;
 use crate::grpc::service::openai::completion_response_stream;
 use crate::grpc::service::tensor::{
     ExtendedNvCreateTensorResponse, data_type_to_kserve, kserve_metadata_shape,
-    tensor_response_stream,
+    tensor_response_stream, tensor_response_stream_with_model_version,
 };
 use std::convert::{TryFrom, TryInto};
 use tonic::{Request, Response, Status, transport::Server};
@@ -520,6 +520,7 @@ enum InferRequest {
     Tensor {
         request: NvCreateTensorRequest,
         set_raw_output_contents: bool,
+        model_version: String,
     },
     /// OpenAI Completions model request, with any request-template defaults applied.
     Completions(NvCreateCompletionRequest),
@@ -537,18 +538,20 @@ impl InferRequest {
     #[allow(clippy::result_large_err)]
     fn from_model_infer(
         state: &State,
-        request: ModelInferRequest,
+        mut request: ModelInferRequest,
         template: Option<&RequestTemplate>,
     ) -> Result<Self, Status> {
         let model = request.model_name.clone();
 
         if state.is_tensor_model(&model) {
             let set_raw_output_contents = !request.raw_input_contents.is_empty();
+            let model_version = std::mem::take(&mut request.model_version);
             let request = NvCreateTensorRequest::try_from(request)
                 .map_err(|e| Status::invalid_argument(format!("Failed to parse request: {}", e)))?;
             return Ok(InferRequest::Tensor {
                 request,
                 set_raw_output_contents,
+                model_version,
             });
         }
 
@@ -584,15 +587,30 @@ impl InferRequest {
             InferRequest::Tensor {
                 request,
                 set_raw_output_contents,
+                model_version,
             } => {
-                let stream = tensor_response_stream(state, request, false, metadata).await?;
+                let explicit_version = !model_version.is_empty();
+                let stream = tensor_response_stream_with_model_version(
+                    state,
+                    request,
+                    false,
+                    metadata,
+                    Some(model_version),
+                )
+                .await?;
+                let response = NvCreateTensorResponse::from_annotated_stream(stream)
+                    .await
+                    .map_err(|e| {
+                        tracing::error!("Failed to fold tensor stream: {:?}", e);
+                        dispatch_error_status(e.as_ref(), "Failed to fold tensor stream")
+                    })?;
+                if explicit_version && response.model_version.as_deref().is_none_or(str::is_empty) {
+                    return Err(Status::unimplemented(
+                        "The selected tensor worker did not report support for model_version",
+                    ));
+                }
                 let tensor_response = ExtendedNvCreateTensorResponse {
-                    response: NvCreateTensorResponse::from_annotated_stream(stream)
-                        .await
-                        .map_err(|e| {
-                            tracing::error!("Failed to fold completions stream: {:?}", e);
-                            dispatch_error_status(e.as_ref(), "Failed to fold completions stream")
-                        })?,
+                    response,
                     set_raw_output_contents,
                 };
                 tensor_response.try_into().map_err(|e| {
@@ -639,6 +657,7 @@ impl InferRequest {
             InferRequest::Tensor {
                 request,
                 set_raw_output_contents,
+                ..
             } => {
                 let stream = tensor_response_stream(state, request, true, metadata).await?;
                 let output = async_stream::try_stream! {

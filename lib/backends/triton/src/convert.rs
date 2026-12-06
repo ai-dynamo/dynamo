@@ -13,6 +13,7 @@ use dynamo_backend_common::transport::protocol_error;
 pub(crate) fn to_triton_request(
     request: NvCreateTensorRequest,
     model: &str,
+    model_version: Option<&str>,
 ) -> Result<inference::ModelInferRequest, DynamoError> {
     request
         .validate()
@@ -43,7 +44,7 @@ pub(crate) fn to_triton_request(
 
     Ok(inference::ModelInferRequest {
         model_name: model.to_string(),
-        model_version: String::new(),
+        model_version: model_version.unwrap_or_default().to_string(),
         id: request.id.unwrap_or_default(),
         parameters: request
             .parameters
@@ -86,6 +87,7 @@ fn raw_input_contents(tensors: &[Tensor]) -> Result<Vec<Vec<u8>>, DynamoError> {
 
 pub(crate) fn from_triton_response(
     response: inference::ModelInferResponse,
+    include_model_version: bool,
 ) -> Result<NvCreateTensorResponse, DynamoError> {
     if !response.raw_output_contents.is_empty()
         && response.outputs.len() != response.raw_output_contents.len()
@@ -100,9 +102,9 @@ pub(crate) fn from_triton_response(
         ));
     }
 
+    let model_version = include_model_version.then_some(response.model_version);
     let request = inference::ModelInferRequest {
         model_name: response.model_name,
-        model_version: response.model_version,
         id: response.id,
         parameters: response.parameters,
         inputs: response
@@ -116,8 +118,8 @@ pub(crate) fn from_triton_response(
                 contents: output.contents,
             })
             .collect(),
-        outputs: Vec::new(),
         raw_input_contents: response.raw_output_contents,
+        ..Default::default()
     };
     let request = NvCreateTensorRequest::try_from(request).map_err(|status| {
         protocol_error("Triton", format!("invalid inference response: {status}"))
@@ -125,6 +127,7 @@ pub(crate) fn from_triton_response(
     Ok(NvCreateTensorResponse {
         id: request.id,
         model: request.model,
+        model_version,
         tensors: request.tensors,
         parameters: request.parameters,
     })
@@ -156,7 +159,7 @@ mod tests {
             parameters: Default::default(),
             nvext: None,
         };
-        let triton = to_triton_request(request, "identity").unwrap();
+        let triton = to_triton_request(request, "identity", None).unwrap();
         assert_eq!(triton.inputs.len(), 1);
         assert!(triton.inputs[0].contents.is_none());
         assert_eq!(triton.raw_input_contents[0].len(), 8);
@@ -179,7 +182,7 @@ mod tests {
             }],
             ..Default::default()
         };
-        let dynamo = from_triton_response(response).unwrap();
+        let dynamo = from_triton_response(response, false).unwrap();
         assert_eq!(dynamo.model, "identity");
         assert_eq!(dynamo.tensors[0].data, FlattenTensor::Int32(vec![3, 4]));
     }

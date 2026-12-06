@@ -211,7 +211,10 @@ pub mod kserve_test {
         }
     }
 
-    struct TensorEngine {}
+    #[derive(Default)]
+    struct TensorEngine {
+        default_model_version: Option<&'static str>,
+    }
 
     #[async_trait]
     impl
@@ -232,6 +235,18 @@ pub mod kserve_test {
             assert!(uuid::Uuid::parse_str(ctx.id()).is_ok());
             assert_ne!(Some(ctx.id()), request.id.as_deref());
 
+            let model_version = self.default_model_version.and_then(|default| {
+                context
+                    .metadata()
+                    .get(tensor::TENSOR_MODEL_VERSION_METADATA_KEY)
+                    .map(|requested| {
+                        if requested.is_empty() {
+                            default.to_string()
+                        } else {
+                            requested.clone()
+                        }
+                    })
+            });
             let repeat_count = request
                 .tensors
                 .iter()
@@ -250,6 +265,7 @@ pub mod kserve_test {
                     yield Annotated::from_data(NvCreateTensorResponse {
                         id: request.id.clone(),
                         model: request.model.clone(),
+                        model_version: model_version.clone(),
                         tensors: request.tensors.clone(),
                         parameters: Default::default(),
                     });
@@ -1294,7 +1310,7 @@ pub mod kserve_test {
             }],
             triton_model_config: None,
         });
-        let tensor = Arc::new(TensorEngine {});
+        let tensor = Arc::new(TensorEngine::default());
         service_with_engines
             .0
             .model_manager()
@@ -1309,7 +1325,6 @@ pub mod kserve_test {
         let inputs = vec![int_input.clone()];
         let request = tonic::Request::new(ModelInferRequest {
             model_name: model_name.into(),
-            model_version: "1".into(),
             id: "1234".into(),
             inputs: inputs.clone(),
             ..Default::default()
@@ -1382,7 +1397,7 @@ pub mod kserve_test {
             triton_model_config: Some(buf.clone()),
             ..Default::default()
         });
-        let tensor = Arc::new(TensorEngine {});
+        let tensor = Arc::new(TensorEngine::default());
         service_with_engines
             .0
             .model_manager()
@@ -1520,7 +1535,7 @@ pub mod kserve_test {
         let mut card = ModelDeploymentCard::with_name_only("tensor");
         card.model_type = ModelType::TensorBased;
         card.model_input = ModelInput::Tensor;
-        let tensor = Arc::new(TensorEngine {});
+        let tensor = Arc::new(TensorEngine::default());
         service_with_engines
             .0
             .model_manager()
@@ -1667,13 +1682,19 @@ pub mod kserve_test {
         let inputs = vec![text_input.clone()];
         let request = tonic::Request::new(ModelInferRequest {
             model_name: model_name.into(),
-            model_version: "1".into(),
             id: client_id.clone(),
             inputs: inputs.clone(),
             ..Default::default()
         });
 
         let request = request.into_inner();
+        let versioned_request = ModelInferRequest {
+            model_version: "2".into(),
+            ..request.clone()
+        };
+        let error = client.model_infer(versioned_request).await.unwrap_err();
+        assert_eq!(error.code(), tonic::Code::Unimplemented);
+
         let mut second_client = client.clone();
         let (first, second) = timeout(
             Duration::from_secs(5),
@@ -1696,6 +1717,33 @@ pub mod kserve_test {
             );
         }
 
+        let versioned_model = "versioned-tensor";
+        let card = ModelDeploymentCard::with_name_only(versioned_model);
+        service_with_engines
+            .0
+            .model_manager()
+            .add_tensor_model(
+                versioned_model,
+                card.mdcsum(),
+                Arc::new(TensorEngine {
+                    default_model_version: Some("2"),
+                }),
+            )
+            .unwrap();
+        for (requested, used) in [("1", "1"), ("", "2")] {
+            let response = client
+                .model_infer(ModelInferRequest {
+                    model_name: versioned_model.into(),
+                    model_version: requested.into(),
+                    inputs: vec![text_input.clone()],
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(response.model_version, used);
+        }
+
         // streaming response in model_infer(), expect failure
         let repeat = inference::model_infer_request::InferInputTensor {
             name: "repeat".into(),
@@ -1710,7 +1758,6 @@ pub mod kserve_test {
         let inputs = vec![text_input.clone(), repeat.clone()];
         let request = tonic::Request::new(ModelInferRequest {
             model_name: model_name.into(),
-            model_version: "1".into(),
             id: "1234".into(),
             inputs: inputs.clone(),
             ..Default::default()
@@ -2025,7 +2072,7 @@ pub mod kserve_test {
             .add_tensor_model(
                 "test_tensor_model",
                 tensor_card.mdcsum(),
-                Arc::new(TensorEngine {}),
+                Arc::new(TensorEngine::default()),
             )
             .unwrap();
         manager
@@ -2069,7 +2116,6 @@ pub mod kserve_test {
         grpc_client
             .model_infer(Request::new(ModelInferRequest {
                 model_name: "test_tensor_model".into(),
-                model_version: "1".into(),
                 id: "test-tensor-metrics".into(),
                 inputs: vec![inference::model_infer_request::InferInputTensor {
                     name: "input".into(),
@@ -2163,7 +2209,7 @@ pub mod kserve_test {
             }],
             triton_model_config: None,
         });
-        let tensor = Arc::new(TensorEngine {});
+        let tensor = Arc::new(TensorEngine::default());
         service
             .model_manager()
             .add_tensor_model("tensor", card.mdcsum(), tensor.clone())

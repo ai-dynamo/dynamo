@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use dynamo_backend_common::error::invalid_argument;
 use dynamo_backend_common::transport::{GrpcEndpoint, GrpcTransportConfig, HttpEndpoint};
 use dynamo_backend_common::{DynamoError, EngineConfig, GenerateContext, RawEngine, WorkerConfig};
-use dynamo_frontend_protocols::tensor::NvCreateTensorRequest;
+use dynamo_frontend_protocols::tensor::{NvCreateTensorRequest, TENSOR_MODEL_VERSION_METADATA_KEY};
 use dynamo_model_card::tensor_model::TensorModelConfig;
 use futures::stream::BoxStream;
 
@@ -137,7 +137,13 @@ impl RawEngine for TritonModelEngine {
                 "invalid Dynamo tensor request: {error}"
             ))
         })?;
-        let request = to_triton_request(request, &self.model)?;
+        let model_version = ctx
+            .metadata()
+            .get(TENSOR_MODEL_VERSION_METADATA_KEY)
+            .map(String::as_str);
+        // Frontends before version negotiation reject unknown tensor response fields.
+        let include_model_version = model_version.is_some();
+        let request = to_triton_request(request, &self.model, model_version)?;
         let client = self.client.clone();
         let context = ctx.inner_arc();
         Ok(Box::pin(async_stream::stream! {
@@ -146,7 +152,7 @@ impl RawEngine for TritonModelEngine {
                 _ = context.killed() => return,
                 response = client.infer(request) => response,
             };
-            match response.and_then(from_triton_response) {
+            match response.and_then(|response| from_triton_response(response, include_model_version)) {
                 Ok(response) => match serde_json::to_value(response) {
                     Ok(response) => yield Ok(response),
                     Err(error) => yield Err(dynamo_backend_common::transport::protocol_error(
@@ -172,8 +178,10 @@ impl RawEngine for TritonModelEngine {
 mod tests {
     use dynamo_backend_common::{BackendError, ErrorType, GenerateContext, RawEngine};
     use dynamo_frontend_protocols::tensor::{
-        FlattenTensor, NvCreateTensorRequest, NvCreateTensorResponse, Tensor,
+        FlattenTensor, NvCreateTensorRequest, NvCreateTensorResponse,
+        TENSOR_MODEL_VERSION_METADATA_KEY, Tensor,
     };
+    use dynamo_llm::grpc::service::{kserve::inference, tensor::ExtendedNvCreateTensorResponse};
     use dynamo_model_card::tensor_model::{DataType, TensorMetadata};
     use futures::StreamExt;
     use serde_json::json;
@@ -333,6 +341,59 @@ mod tests {
         let header = String::from_utf8_lossy(&requests[1].1);
         assert!(header.contains(r#""id":"request-1""#), "{header}");
         assert!(requests[1].1.ends_with(&5_i32.to_le_bytes()));
+    }
+
+    #[tokio::test]
+    async fn generates_with_requested_version_and_returns_used_version() {
+        let reply = || {
+            Reply::json(
+                "200 OK",
+                json!({
+                    "model_name": "model",
+                    "model_version": "2",
+                    "outputs": [{"name": "OUTPUT0", "datatype": "INT32", "shape": [1], "data": [9]}],
+                }),
+            )
+        };
+        let (client, server) = triton(vec![reply(), reply(), reply()]).await;
+        let engine = engine(client);
+        let mut used_versions = Vec::new();
+        for requested_version in ["2", ""] {
+            let context = GenerateContext::with_metadata(
+                dynamo_backend_common::testing::mock_context(),
+                None,
+                [(
+                    TENSOR_MODEL_VERSION_METADATA_KEY.to_string(),
+                    requested_version.to_string(),
+                )]
+                .into(),
+            );
+            let mut stream = engine.generate(request("model"), context).await.unwrap();
+            let response =
+                inference::ModelInferResponse::try_from(ExtendedNvCreateTensorResponse {
+                    response: serde_json::from_value(stream.next().await.unwrap().unwrap())
+                        .unwrap(),
+                    set_raw_output_contents: true,
+                })
+                .unwrap();
+            assert_eq!(response.raw_output_contents, [9_i32.to_le_bytes().to_vec()]);
+            assert!(stream.next().await.is_none());
+            used_versions.push(response.model_version);
+        }
+
+        // An older frontend does not negotiate version-aware tensor responses.
+        let mut stream = engine.generate(request("model"), context()).await.unwrap();
+        let legacy_response = stream.next().await.unwrap().unwrap();
+        assert!(legacy_response.get("model_version").is_none());
+        assert!(stream.next().await.is_none());
+
+        let requests = server.await.unwrap();
+        assert_eq!(
+            requests[1].0,
+            "POST /triton/v2/models/model/versions/2/infer HTTP/1.1"
+        );
+        assert_eq!(requests[2].0, "POST /triton/v2/models/model/infer HTTP/1.1");
+        assert_eq!(used_versions, ["2", "2"]);
     }
 
     #[tokio::test]
