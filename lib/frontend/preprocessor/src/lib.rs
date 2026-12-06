@@ -1209,16 +1209,14 @@ fn runtime_has_vllm_generate_capability(
         .unwrap_or(false)
 }
 
+/// vLLM applies EXIF orientation when it loads an image URL, so count image
+/// tokens from the shown size for every model family.
 #[cfg(feature = "mm-routing")]
 fn routing_image_dimension_policy(
     runtime_config: &dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig,
     frontend_decoding: bool,
-    prompt_layout: Option<RoutingImagePromptLayout>,
 ) -> RoutingImageDimensionPolicy {
-    if runtime_has_vllm_generate_capability(runtime_config)
-        && !frontend_decoding
-        && matches!(prompt_layout, Some(RoutingImagePromptLayout::KimiK3 { .. }))
-    {
+    if runtime_has_vllm_generate_capability(runtime_config) && !frontend_decoding {
         RoutingImageDimensionPolicy::ExifTransposed
     } else {
         RoutingImageDimensionPolicy::Encoded
@@ -2163,8 +2161,8 @@ pub struct OpenAIPreprocessor {
     /// `None` disables exact MM routing.
     #[cfg(feature = "mm-routing")]
     routing_image_prompt_layout: Option<RoutingImagePromptLayout>,
-    /// Dimension semantics used by URL-passthrough routing. Kimi-K3's vLLM
-    /// processor applies EXIF transpose before rendering its dimension block.
+    /// Dimension semantics used by URL-passthrough routing. vLLM applies EXIF
+    /// transpose when it loads an image URL.
     #[cfg(feature = "mm-routing")]
     routing_image_dimension_policy: RoutingImageDimensionPolicy,
     /// BOS token id to prepend to the routing-side sequence so per-block
@@ -3390,11 +3388,8 @@ impl OpenAIPreprocessor {
         }
 
         #[cfg(feature = "mm-routing")]
-        let routing_image_dimension_policy = routing_image_dimension_policy(
-            &runtime_config,
-            media_loader.is_some(),
-            routing_image_prompt_layout,
-        );
+        let routing_image_dimension_policy =
+            routing_image_dimension_policy(&runtime_config, media_loader.is_some());
 
         // Force the dim-fetch HTTP client to build at startup for any
         // MM-countable or routable preprocessor, so TLS / env-var / reqwest-init
@@ -21111,19 +21106,14 @@ mod tests {
 
     #[cfg(feature = "mm-routing")]
     #[test]
-    fn exif_dimension_policy_is_limited_to_kimi_k3_vllm_url_passthrough() {
+    fn exif_dimension_policy_is_limited_to_vllm_url_passthrough() {
         use dynamo_model_card::local_model::runtime_config::{
             ModelRuntimeConfig, SGLANG_GENERATE_CAPABILITY, VLLM_INFERENCE_V1_GENERATE_CAPABILITY,
         };
 
-        let kimi_k3 = Some(RoutingImagePromptLayout::KimiK3 {
-            media_begin: 1,
-            media_content: 2,
-            media_end: 3,
-        });
         let mut runtime_config = ModelRuntimeConfig::default();
         assert_eq!(
-            routing_image_dimension_policy(&runtime_config, false, kimi_k3),
+            routing_image_dimension_policy(&runtime_config, false),
             RoutingImageDimensionPolicy::Encoded
         );
 
@@ -21132,7 +21122,7 @@ mod tests {
             .set_engine_specific(SGLANG_GENERATE_CAPABILITY, true)
             .unwrap();
         assert_eq!(
-            routing_image_dimension_policy(&sglang_config, false, kimi_k3),
+            routing_image_dimension_policy(&sglang_config, false),
             RoutingImageDimensionPolicy::Encoded
         );
 
@@ -21140,19 +21130,11 @@ mod tests {
             .set_engine_specific(VLLM_INFERENCE_V1_GENERATE_CAPABILITY, true)
             .unwrap();
         assert_eq!(
-            routing_image_dimension_policy(&runtime_config, false, kimi_k3),
+            routing_image_dimension_policy(&runtime_config, false),
             RoutingImageDimensionPolicy::ExifTransposed
         );
         assert_eq!(
-            routing_image_dimension_policy(&runtime_config, true, kimi_k3),
-            RoutingImageDimensionPolicy::Encoded
-        );
-        assert_eq!(
-            routing_image_dimension_policy(
-                &runtime_config,
-                false,
-                Some(RoutingImagePromptLayout::RepeatedPad),
-            ),
+            routing_image_dimension_policy(&runtime_config, true),
             RoutingImageDimensionPolicy::Encoded
         );
     }
@@ -21199,9 +21181,10 @@ mod tests {
         );
     }
 
+    /// A black JPEG stored as `width`x`height` with EXIF orientation 6
+    /// (shown rotated 90°, so as `height`x`width`).
     #[cfg(feature = "mm-routing")]
-    #[test]
-    fn exif_transposed_dimensions_match_vllm_image_loading() {
+    fn rotated_jpeg(width: u32, height: u32) -> Vec<u8> {
         use image::{ExtendedColorType, ImageEncoder, codecs::jpeg::JpegEncoder};
 
         // Little-endian TIFF with one orientation entry set to 6 (rotate 90°).
@@ -21213,8 +21196,20 @@ mod tests {
         let mut encoder = JpegEncoder::new(&mut jpeg);
         encoder.set_exif_metadata(exif).unwrap();
         encoder
-            .encode(&[255, 0, 0, 0, 255, 0], 2, 1, ExtendedColorType::Rgb8)
+            .encode(
+                &vec![0; (width * height * 3) as usize],
+                width,
+                height,
+                ExtendedColorType::Rgb8,
+            )
             .unwrap();
+        jpeg
+    }
+
+    #[cfg(feature = "mm-routing")]
+    #[test]
+    fn exif_transposed_dimensions_match_vllm_image_loading() {
+        let jpeg = rotated_jpeg(2, 1);
 
         assert_eq!(
             OpenAIPreprocessor::dimensions_from_image_bytes(
@@ -21232,6 +21227,38 @@ mod tests {
             .unwrap(),
             (1, 2)
         );
+    }
+
+    /// vLLM applies EXIF orientation before Nemotron counts image tokens, so a
+    /// 3120x1072 photo with orientation 6 is counted as 1072x3120 (#19868).
+    #[cfg(feature = "mm-routing")]
+    #[test]
+    fn vllm_url_passthrough_counts_nemotron_tokens_from_the_shown_size() {
+        use dynamo_model_card::local_model::runtime_config::{
+            ModelRuntimeConfig, VLLM_INFERENCE_V1_GENERATE_CAPABILITY,
+        };
+
+        let model_dir = tempfile::tempdir().unwrap();
+        mm_routing::image::tests::write_nemotron_omni_configs(model_dir.path());
+        let counter = mm_routing::image::ImageRoutingProcessor::try_new_for_runtime(
+            "nvidia/Nemotron-3-Nano-Omni-30B-A3B-Reasoning-FP8",
+            Some(mm_routing::nemotron::MODEL_TYPE),
+            model_dir.path(),
+            mm_routing::image::ImageRoutingRuntime::VllmNativeGenerate,
+        )
+        .unwrap();
+        assert_eq!(counter.count_tokens(3120, 1072).unwrap(), 3298);
+
+        let mut runtime_config = ModelRuntimeConfig::default();
+        runtime_config
+            .set_engine_specific(VLLM_INFERENCE_V1_GENERATE_CAPABILITY, true)
+            .unwrap();
+        let policy = routing_image_dimension_policy(&runtime_config, false);
+
+        let (width, height) =
+            OpenAIPreprocessor::dimensions_from_image_bytes(&rotated_jpeg(3120, 1072), policy)
+                .unwrap();
+        assert_eq!(counter.count_tokens(width, height).unwrap(), 3234);
     }
 
     /// Rotating S3 / GCS / Azure SAS signatures change the URL and
