@@ -17,6 +17,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 import torch
+from vllm.multimodal.media import MEDIA_CONNECTOR_REGISTRY
 from vllm.v1.engine.exceptions import EngineGenerateError
 
 import dynamo.llm as dynamo_llm
@@ -833,6 +834,37 @@ def test_should_register_model_fetch_weights_for_default_load_format():
     )
 
     assert should_register_model_ignore_weights(config) is False
+
+
+def test_embedding_engine_selects_media_connector_before_config(tmp_path, monkeypatch):
+    vllm_main = _load_vllm_main()
+    monkeypatch.setattr(vllm_main, "setup_multiprocess_prometheus", lambda: None)
+
+    def create_engine_config(**_kwargs):
+        name = os.environ["VLLM_MEDIA_CONNECTOR"]
+        assert name == "dynamo"
+        assert name in MEDIA_CONNECTOR_REGISTRY.name2class
+        raise RuntimeError("stop before model load")
+
+    config = SimpleNamespace(
+        embedding_worker=True,
+        engine_args=SimpleNamespace(
+            enable_lora=False,
+            load_format="auto",
+            create_engine_config=create_engine_config,
+        ),
+        route_to_encoder=False,
+        multimodal_embedding_cache_capacity_gb=0,
+        namespace="dynamo",
+        component="backend",
+    )
+    stat_logger = vllm_main.StatLoggerFactory(endpoint=None, embedding_worker=True)
+    with patch.dict(
+        os.environ,
+        {"PROMETHEUS_MULTIPROC_DIR": str(tmp_path), "VLLM_MEDIA_CONNECTOR": "http"},
+    ):
+        with pytest.raises(RuntimeError, match="stop before model load"):
+            vllm_main.setup_vllm_engine(config, stat_logger)
 
 
 @pytest.mark.parametrize(

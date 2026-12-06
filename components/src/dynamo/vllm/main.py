@@ -696,6 +696,14 @@ def setup_vllm_engine(
     stat_logger: Optional[StatLoggerFactory] = None,
     fpm_worker_id: Optional[str] = None,
 ) -> tuple[AsyncLLM, VllmConfig, Any, Any, Optional[LLMBackendMetrics]]:
+    if config.embedding_worker:
+        # Chat-style embedding input loads media in this worker. Use Dynamo's
+        # media connector, as the frontend does, so DYN_MM_ALLOW_REMOTE_URLS
+        # applies here too: vLLM's default HTTP connector fetches any URL.
+        # Select it before engine creation so snapshot capture uses it too.
+        os.environ["VLLM_MEDIA_CONNECTOR"] = "dynamo"
+        import dynamo.common.multimodal.media_connector  # noqa: F401
+
     # vLLM v0.11.0 bug: vllm/v1.metrics/prometheus.py:79 passes TemporaryDirectory object
     # instead of .name string, causing false error on exit. Set PROMETHEUS_MULTIPROC_DIR
     # ourselves to avoid this and handle cleanup properly.
