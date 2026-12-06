@@ -133,6 +133,16 @@ Successful consumption adds no cleanup wait.
   set or the policy file's `router` section configures: prefill load is prompt-side.
 - `into_decode_request` writes the handoff into the decode request: `bootstrap_info` or
   `prefill_result`, `routing.prefill_worker_id`, `migration_link`, and `staged_kv_cleanup = true`.
+- With a `required` KV-transfer domain, and when both hops route on the KV plane, prefill
+  selection skips workers whose domain has no available decode worker: the hop narrows
+  `routing.allowed_worker_ids` for selection only, never to an empty set; the dispatched
+  request keeps the caller's allowlist. Requests that pin a prefill worker, through
+  `prefill_worker_id` or `backend_instance_id`, or belong to a session already hard-bound to
+  one, are not narrowed; a session's first request is. The conditional-disagg prefill-busy
+  probe sees the same narrowed set. The hop caches that set until the prefill configs, the decode configs, or decode availability
+  change. Before dispatch it checks the chosen worker again and fails with `WorkerUnavailable`
+  if its domain has lost its last available decode worker. Migration can retry that error
+  unless the request pins its prefill worker.
 - Merges the prefill worker's KV-transfer topology constraints into the decode request's
   `routing_constraints`.
 - Rewrites the decode request's `router_config_override`. `assume_kv_reuse` and
@@ -173,6 +183,7 @@ errors, which return to the client.
 | Scoring and accounting overrides | `PreprocessedRequest::router_config_override` |
 | Aggregated prompt-logprob cache credit | `output_options.prompt_logprobs`: when present, including zero, selection conservatively counts the full prompt without cache credit |
 | Excluded workers, parked classifier lifecycle | `PreprocessedRequest::migration_state` |
+| Decode reachability for a `required` KV-transfer domain (prefill hop) | The decode `RoutingHost`'s worker configs and availability, applied as `routing.allowed_worker_ids`. The Runtime EPP supplies none. |
 | Staged KV that only this decode can release | `PreprocessedRequest::staged_kv_cleanup` |
 | Encoder handoff / mandatory prefill | `PreprocessedRequest::encoder_result` and `requires_encoder_result` from the admitted prefill card |
 | Query-only selection (KV plane) | annotation `query_instance_id` in `PreprocessedRequest::annotations` |

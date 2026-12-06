@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock};
 
@@ -11,6 +12,9 @@ use tokio::sync::{OwnedSemaphorePermit, watch};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use dynamo_kv_hints::KvTransferEnforcement;
+use dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig;
+use dynamo_router_protocol::worker::WorkerId;
 use dynamo_runtime::{
     engine::AsyncEngineContext,
     error::{DynamoError, ErrorClass, ErrorType, match_error_chain},
@@ -21,11 +25,12 @@ use dynamo_runtime::{
     protocols::{EndpointId, annotated::Annotated},
 };
 use dynamo_scheduler::host::{PrefillLoadEstimator, RouterConfigOverride, RoutingConstraints};
+use dynamo_state_sync::runtime_configs::RuntimeConfigWatch;
 use dynamo_worker_selection::host::ConditionalDisaggPolicy;
 use futures::{StreamExt, stream};
 
 use crate::{
-    RoutingHost, SelectionPolicySource,
+    KvRouter, RoutingHost, SelectionPolicySource,
     encoder_router::EncoderResultReleaseSupported,
     routing_host::{PrefillDispatch, cancelled_error},
     session_affinity::{AffinityTarget, SessionAffinityMode},
@@ -39,7 +44,9 @@ use dynamo_frontend_protocols::{
     request_state::tracker::RequestPhase,
     worker::{
         llm_backend::{LLMEngineOutput, PreprocessedRequest},
-        preprocessor::{BootstrapInfo, ENCODER_RESULT_RELEASE_SUPPORTED, PrefillResult, TraceLink},
+        preprocessor::{
+            BootstrapInfo, ENCODER_RESULT_RELEASE_SUPPORTED, PrefillResult, RoutingHints, TraceLink,
+        },
     },
 };
 
@@ -277,6 +284,8 @@ pub struct PrefillRouter {
     /// Decode routing owns conditional-disagg planning and dispatch. This is
     /// installed after the frontend constructs its one decode `RoutingHost`.
     decode_routing_host: OnceLock<Arc<RoutingHost>>,
+    /// The last prefill steering set; see [`DecodeReachability`].
+    decode_reachability: ArcSwapOption<DecodeReachability>,
     selection_policy: Option<SelectionPolicySource>,
     /// Owner of the prefill endpoint's shared state: the model manager, in production.
     provider: Arc<dyn PrefillEndpointProvider>,
@@ -641,6 +650,9 @@ impl PrefillRouter {
             supports_cancel_anytime,
             kv_transfer_constraints,
         } = self.provider.prefill_worker_info(endpoint_id, worker_id)?;
+        if let Some(constraints) = kv_transfer_constraints.as_ref() {
+            self.ensure_decode_can_satisfy(worker_id, constraints)?;
+        }
 
         let bootstrap_info = disaggregated_endpoint.and_then(|endpoint| {
             let host = endpoint.bootstrap_host?;
@@ -666,6 +678,180 @@ impl PrefillRouter {
             topology_constraints: kv_transfer_constraints,
             supports_cancel_anytime,
         })
+    }
+
+    /// The decode set's `RoutingHost` and its `KvRouter`; only the KV plane tracks decode
+    /// worker taints.
+    fn decode_kv_host(&self) -> Option<(&RoutingHost, &Arc<KvRouter>)> {
+        let host = self.decode_routing_host.get()?;
+        Some((host, host.kv_router_if_enabled()?))
+    }
+
+    /// Whether prefill selection must keep the request's own candidates: it pins its prefill
+    /// worker, or its session is already hard-bound to one. The binding is applied after
+    /// narrowing, so the dispatch check, rather than an empty allowlist, reports a stranded
+    /// worker. A session's first request is steered like any other.
+    fn skips_steering(
+        &self,
+        request: &SingleIn<PreprocessedRequest>,
+        binding: &PrefillBinding,
+    ) -> bool {
+        pins_prefill_worker(request.routing.as_ref())
+            || binding
+                .router
+                .hard_bound_target(request, RequestPhase::Prefill)
+                .is_some()
+    }
+
+    /// The allowlist that keeps prefill selection on workers whose required KV-transfer domain
+    /// has an available decode worker, or `None` to leave the request as it is. Only KV
+    /// prefill selection reads it.
+    fn steered_allowlist(
+        &self,
+        request: &SingleIn<PreprocessedRequest>,
+        binding: &PrefillBinding,
+    ) -> Option<HashSet<WorkerId>> {
+        if self.skips_steering(request, binding) {
+            return None;
+        }
+        let prefill_router = binding.router.kv_router_if_enabled()?;
+        let reachable = self.decode_reachable_prefill_workers(
+            &binding.endpoint_id,
+            &prefill_router.workers_with_configs,
+        )?;
+        narrowed_allowlist(request.routing.as_ref(), &reachable)
+    }
+
+    /// The prefill workers of `endpoint_id` with an available decode worker for their KV,
+    /// or `None` when none is excluded. Recomputed only after the prefill configs, the
+    /// decode configs, or decode availability change.
+    fn decode_reachable_prefill_workers(
+        &self,
+        endpoint_id: &EndpointId,
+        prefill_configs: &RuntimeConfigWatch,
+    ) -> Option<Arc<HashSet<WorkerId>>> {
+        let (decode_host, decode_router) = self.decode_kv_host()?;
+        let cached = self.decode_reachability.load();
+        let cached = cached
+            .as_ref()
+            .filter(|cached| cached.prefill_is_current(prefill_configs));
+        if cached.is_some_and(|cached| !cached.required) {
+            return None;
+        }
+        let decode_available = decode_host.available_instance_ids();
+        if let Some(cached) = cached
+            && cached.decode_is_current(decode_available.as_ref())
+        {
+            return cached.reachable.clone();
+        }
+
+        let mut prefill_configs = prefill_configs.clone();
+        let mut decode_configs = decode_router.workers_with_configs.clone();
+        // Mark both watches seen before reading them: a change made during the computation
+        // then invalidates the entry rather than being missed.
+        prefill_configs.mark_unchanged();
+        decode_configs.mark_unchanged();
+        // Copy what is needed out of each watch and release it before the next read. If both
+        // were the same watch, a nested borrow could deadlock against a writer.
+        let prefill_workers = {
+            let configs = prefill_configs.borrow();
+            has_required_kv_transfer_policy(&configs)
+                .then(|| configs.keys().copied().collect::<Vec<_>>())
+        };
+        let required = prefill_workers.is_some();
+        let decode_taints = if required {
+            available_peer_taints(&decode_configs.borrow(), decode_available.as_deref())
+        } else {
+            HashSet::new()
+        };
+        let reachable = prefill_workers
+            .and_then(|workers| {
+                self.kv_transfer_reachable_workers(endpoint_id, workers, &decode_taints)
+            })
+            .map(Arc::new);
+        self.decode_reachability
+            .store(Some(Arc::new(DecodeReachability {
+                prefill_configs,
+                required,
+                decode_configs,
+                decode_available,
+                decode_taints,
+                reachable: reachable.clone(),
+            })));
+        reachable
+    }
+
+    /// The prefill `workers` whose required KV-transfer taints are all in `peer_taints`, or
+    /// `None` when none is excluded. Exact while each worker requires at most one taint, as
+    /// topology policies do; the dispatch check covers the general case.
+    fn kv_transfer_reachable_workers(
+        &self,
+        endpoint_id: &EndpointId,
+        workers: Vec<WorkerId>,
+        peer_taints: &HashSet<String>,
+    ) -> Option<HashSet<WorkerId>> {
+        let mut reachable = HashSet::with_capacity(workers.len());
+        let mut excluded_any = false;
+        for worker_id in workers {
+            match self.provider.prefill_worker_info(endpoint_id, worker_id) {
+                Ok(PrefillWorkerInfo {
+                    kv_transfer_constraints: Some(constraints),
+                    ..
+                }) if !constraints.is_compatible_with_worker_taints(peer_taints) => {
+                    excluded_any = true;
+                }
+                // Misconfigured workers stay eligible; the dispatch check reports them.
+                _ => {
+                    reachable.insert(worker_id);
+                }
+            }
+        }
+        excluded_any.then_some(reachable)
+    }
+
+    /// Refuse dispatch when no available decode worker carries every required taint;
+    /// otherwise prefill holds its KV until the engine's bootstrap timeout.
+    fn ensure_decode_can_satisfy(
+        &self,
+        prefill_worker_id: WorkerId,
+        constraints: &RoutingConstraints,
+    ) -> anyhow::Result<()> {
+        if !constraints.has_hard_constraints() {
+            return Ok(());
+        }
+        let Some((decode_host, decode_router)) = self.decode_kv_host() else {
+            return Ok(());
+        };
+        let available = decode_host.available_instance_ids();
+        let cached = self.decode_reachability.load();
+        let satisfied = match cached.as_ref() {
+            // The steering set's decode taints answer a one-taint check without a scan.
+            Some(cached)
+                if cached.required
+                    && constraints.required_taints.len() == 1
+                    && cached.decode_is_current(available.as_ref()) =>
+            {
+                constraints.is_compatible_with_worker_taints(&cached.decode_taints)
+            }
+            _ => has_kv_transfer_peer(
+                &decode_router.workers_with_configs.borrow(),
+                available.as_deref(),
+                constraints,
+            ),
+        };
+        if satisfied {
+            return Ok(());
+        }
+        // WorkerUnavailable (503) so the request can migrate: another domain may serve it.
+        let error = DynamoError::builder()
+            .class(ErrorClass::WorkerUnavailable)
+            .message(format!(
+                "no available decode worker satisfies the KV-transfer constraints {:?} of \
+                 prefill worker {prefill_worker_id}; not dispatching prefill",
+                constraints.required_taints
+            ))
+            .build();
+        Err(anyhow::Error::new(error.clone()).context(DecodeDomainUnavailable(error)))
     }
 }
 
@@ -883,15 +1069,27 @@ impl PrefillRouter {
 
     async fn dispatch_prefill(
         &self,
-        prefill_context: SingleIn<PreprocessedRequest>,
+        mut prefill_context: SingleIn<PreprocessedRequest>,
         binding: &Arc<PrefillBinding>,
         handoff: EncoderHandoff,
         client: Arc<dyn AsyncEngineContext>,
     ) -> Result<PrefillDispatch<PreparedPrefill>> {
+        // The narrowed allowlist only steers selection: the worker gets the caller's.
+        let callers_allowlist = self
+            .steered_allowlist(&prefill_context, binding)
+            .map(|steered| {
+                prefill_context
+                    .routing_mut()
+                    .allowed_worker_ids
+                    .replace(steered)
+            });
         let prefill_ctx = prefill_context.context();
         binding
             .router
             .select_and_dispatch_prefill(prefill_context, |request, target| {
+                if let Some(allowed) = callers_allowlist {
+                    request.routing_mut().allowed_worker_ids = allowed;
+                }
                 if handoff != EncoderHandoff::None {
                     handoff.check_cancellation(client.as_ref())?;
                     if !matches!(self.activation_snapshot(), ActivationSnapshot::Active(current)
@@ -981,6 +1179,10 @@ impl PrefillRouter {
 }
 
 fn log_prefill_failure(error: &anyhow::Error) {
+    if error.downcast_ref::<DecodeDomainUnavailable>().is_some() {
+        tracing::warn!(%error, "Remote prefill not dispatched: no available decode worker for its KV");
+        return;
+    }
     match classify_prefill_dispatch_error(error.as_ref()) {
         PrefillDispatchErrorClass::Cancelled => {
             tracing::debug!(%error, "Remote prefill cancelled");
@@ -991,6 +1193,115 @@ fn log_prefill_failure(error: &anyhow::Error) {
         PrefillDispatchErrorClass::Failed => {
             tracing::error!(%error, "Remote prefill failed, failing request");
         }
+    }
+}
+
+/// Context marking a prefill dispatch refused because no available decode worker can take the
+/// prefill worker's KV. It wraps the unchanged `DynamoError` and displays as it, so hosts see
+/// the same class and status; logging recognizes the refusal by type.
+#[derive(Debug)]
+struct DecodeDomainUnavailable(DynamoError);
+
+impl std::fmt::Display for DecodeDomainUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+/// Whether the request pins its prefill worker. Prefill selection falls back to
+/// `backend_instance_id` when `prefill_worker_id` is unset.
+fn pins_prefill_worker(routing: Option<&RoutingHints>) -> bool {
+    routing.is_some_and(|routing| {
+        routing
+            .prefill_worker_id
+            .or(routing.backend_instance_id)
+            .is_some()
+    })
+}
+
+/// The request's allowlist intersected with `reachable`, or `None` to leave it unchanged when
+/// that would leave no candidate; the dispatch check then rejects the pick.
+fn narrowed_allowlist(
+    routing: Option<&RoutingHints>,
+    reachable: &HashSet<WorkerId>,
+) -> Option<HashSet<WorkerId>> {
+    let narrowed = match routing.and_then(|routing| routing.allowed_worker_ids.as_ref()) {
+        Some(allowed) => allowed.intersection(reachable).copied().collect(),
+        None => reachable.clone(),
+    };
+    (!narrowed.is_empty()).then_some(narrowed)
+}
+
+/// Whether some worker in `configs` requires its KV-transfer domain.
+fn has_required_kv_transfer_policy(configs: &HashMap<WorkerId, ModelRuntimeConfig>) -> bool {
+    configs.values().any(|config| {
+        matches!(
+            config.kv_transfer_enforcement,
+            Some(KvTransferEnforcement::Required)
+        )
+    })
+}
+
+/// The taints carried by the workers in `peers` that are in `available` (when known).
+fn available_peer_taints(
+    peers: &HashMap<WorkerId, ModelRuntimeConfig>,
+    available: Option<&HashSet<WorkerId>>,
+) -> HashSet<String> {
+    let mut taints = HashSet::new();
+    for (_, config) in peers
+        .iter()
+        .filter(|(worker_id, _)| available.is_none_or(|ids| ids.contains(worker_id)))
+    {
+        for taint in &config.taints {
+            if !taints.contains(taint) {
+                taints.insert(taint.clone());
+            }
+        }
+    }
+    taints
+}
+
+/// Whether a worker in `peers` that is in `available` (when known) carries every required
+/// taint in `constraints`.
+fn has_kv_transfer_peer(
+    peers: &HashMap<WorkerId, ModelRuntimeConfig>,
+    available: Option<&HashSet<WorkerId>>,
+    constraints: &RoutingConstraints,
+) -> bool {
+    peers.iter().any(|(worker_id, config)| {
+        available.is_none_or(|ids| ids.contains(worker_id))
+            && constraints.is_compatible_with_worker_taints(&config.taints)
+    })
+}
+
+/// The prefill workers that have an available decode worker for their KV, and the inputs
+/// they were computed from. Reused until one of those inputs changes.
+struct DecodeReachability {
+    prefill_configs: RuntimeConfigWatch,
+    /// Whether some prefill worker requires its KV-transfer domain. Without one, the decode
+    /// inputs cannot change the answer.
+    required: bool,
+    decode_configs: RuntimeConfigWatch,
+    decode_available: Option<Arc<HashSet<WorkerId>>>,
+    /// The taints of the available decode workers; empty unless `required`.
+    decode_taints: HashSet<String>,
+    /// `None` when no prefill worker is excluded.
+    reachable: Option<Arc<HashSet<WorkerId>>>,
+}
+
+impl DecodeReachability {
+    fn prefill_is_current(&self, prefill_configs: &RuntimeConfigWatch) -> bool {
+        // A closed watch reports an error: recompute rather than trust the entry.
+        self.prefill_configs.same_channel(prefill_configs)
+            && matches!(self.prefill_configs.has_changed(), Ok(false))
+    }
+
+    fn decode_is_current(&self, decode_available: Option<&Arc<HashSet<WorkerId>>>) -> bool {
+        matches!(self.decode_configs.has_changed(), Ok(false))
+            && match (self.decode_available.as_ref(), decode_available) {
+                (Some(cached), Some(current)) => Arc::ptr_eq(cached, current),
+                (cached, current) => cached.is_none() && current.is_none(),
+            }
     }
 }
 
@@ -1031,6 +1342,7 @@ mod tests {
             timing::RoutingData,
         },
     };
+    use dynamo_model_card::local_model::runtime_config::topology_taint;
 
     const MAX_ROOM: u64 = i64::MAX as u64;
 
@@ -1071,10 +1383,20 @@ mod tests {
     }
 
     fn active_conditional_router_with(config: KvRouterConfig) -> Arc<PrefillRouter> {
+        active_conditional_router_with_provider(
+            config,
+            Arc::new(provider::TestEndpointProvider::default()),
+        )
+    }
+
+    fn active_conditional_router_with_provider(
+        config: KvRouterConfig,
+        provider: Arc<dyn PrefillEndpointProvider>,
+    ) -> Arc<PrefillRouter> {
         let (_activation_tx, activation_rx) = oneshot::channel();
         let router = PrefillRouter::new(
             activation_rx,
-            Arc::new(provider::TestEndpointProvider::default()),
+            provider,
             RouterMode::KV,
             16,
             Some(config),
@@ -1436,10 +1758,229 @@ mod tests {
         }
     }
 
+    #[test]
+    fn prefill_steering_intersects_the_allowlist_and_never_empties_it() {
+        let routing = |allowed: Option<HashSet<WorkerId>>| RoutingHints {
+            allowed_worker_ids: allowed,
+            ..Default::default()
+        };
+        assert_eq!(
+            narrowed_allowlist(None, &HashSet::from([1, 2])),
+            Some(HashSet::from([1, 2]))
+        );
+        assert_eq!(
+            narrowed_allowlist(
+                Some(&routing(Some(HashSet::from([2, 3])))),
+                &HashSet::from([1, 2])
+            ),
+            Some(HashSet::from([2]))
+        );
+        // Nothing reachable, or nothing reachable inside the caller's allowlist: keep the
+        // request as it was so the dispatch check reports the missing decode.
+        assert_eq!(narrowed_allowlist(None, &HashSet::new()), None);
+        assert_eq!(
+            narrowed_allowlist(
+                Some(&routing(Some(HashSet::from([3])))),
+                &HashSet::from([1, 2])
+            ),
+            None
+        );
+    }
+
+    /// A KV prefill binding whose `RoutingHost` keeps hard session bindings.
+    async fn hard_affinity_binding() -> (
+        Arc<PrefillBinding>,
+        crate::session_affinity::AffinityCoordinator,
+    ) {
+        use dynamo_router_protocol::worker_type::WorkerType;
+        use dynamo_runtime::{DistributedRuntime, Runtime, distributed::DistributedConfig};
+
+        let runtime = Runtime::from_current().unwrap();
+        let distributed = DistributedRuntime::new(runtime, DistributedConfig::process_local())
+            .await
+            .unwrap();
+        let endpoint = distributed
+            .namespace(format!("prefill-affinity-{}", Uuid::new_v4()))
+            .unwrap()
+            .component("prefill".to_string())
+            .unwrap()
+            .endpoint("generate");
+        let endpoint_id = endpoint.id();
+        let client = endpoint.client().await.unwrap();
+        let (_workers, workers_rx) =
+            watch::channel(HashMap::from([(7, ModelRuntimeConfig::default())]));
+        let chooser = Arc::new(
+            KvRouter::new_with_worker_role(
+                endpoint,
+                client.clone(),
+                workers_rx,
+                None,
+                16,
+                SelectionPolicySource::Registry,
+                Some(KvRouterConfig {
+                    use_kv_events: false,
+                    router_track_active_blocks: false,
+                    skip_initial_worker_wait: true,
+                    ..Default::default()
+                }),
+                None,
+                Some(WorkerType::Prefill),
+                "prefill",
+                Some("prefill-affinity".to_string()),
+                false,
+                None,
+                None,
+            )
+            .await
+            .unwrap(),
+        );
+        let affinity = crate::session_affinity::AffinityCoordinator::new(
+            std::time::Duration::from_secs(60),
+            SessionAffinityMode::Hard,
+        )
+        .unwrap();
+        let router = RoutingHost::builder(client, RouterMode::KV)
+            .kv_router(chooser)
+            .affinity_coordinator(affinity.clone())
+            .build()
+            .await
+            .unwrap();
+        let binding = Arc::new(PrefillBinding {
+            target_id: WorkerSetTargetId::Legacy(endpoint_id.clone()),
+            endpoint_id,
+            router: Arc::new(router),
+            prefill_router_mode: RouterMode::KV,
+            encoder_result_requires_prefill: false,
+        });
+        (binding, affinity)
+    }
+
     #[tokio::test]
-    async fn conditional_disagg_rejects_unknown_decode_target_before_fallback() {
-        use crate::KvRouter;
-        use dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig;
+    async fn pinned_requests_and_bound_hard_sessions_are_not_steered() {
+        let router = active_conditional_router();
+        let (binding, affinity) = hard_affinity_binding().await;
+        assert!(!router.skips_steering(&SingleIn::new(inference_request()), &binding));
+        for routing in [
+            RoutingHints {
+                prefill_worker_id: Some(1),
+                ..Default::default()
+            },
+            RoutingHints {
+                backend_instance_id: Some(1),
+                ..Default::default()
+            },
+        ] {
+            let mut request = inference_request();
+            request.routing = Some(routing);
+            assert!(router.skips_steering(&SingleIn::new(request), &binding));
+        }
+        let mut request = SingleIn::new(inference_request());
+        request.insert(
+            SESSION_AFFINITY_CONTEXT_KEY,
+            SessionAffinityId::new("session"),
+        );
+        // A session's first request is steered: it has no binding yet.
+        assert!(!router.skips_steering(&request, &binding));
+        // Once bound, the binding is applied after narrowing and could empty it.
+        let hold = affinity
+            .acquire(&SessionAffinityId::new("session"), None)
+            .await
+            .unwrap();
+        let _lease = affinity.commit(hold, AffinityTarget::new(7, None)).unwrap();
+        assert!(router.skips_steering(&request, &binding));
+    }
+
+    /// Answers `prefill_worker_info` from `configs` the way the model manager does for
+    /// topology: a worker with a KV-transfer domain requires that domain's taint.
+    struct TopologyProvider {
+        configs: RuntimeConfigWatch,
+    }
+
+    #[async_trait]
+    impl PrefillEndpointProvider for TopologyProvider {
+        async fn get_or_create_runtime_config_watcher(
+            &self,
+            _: &dynamo_runtime::component::Endpoint,
+        ) -> anyhow::Result<RuntimeConfigWatch> {
+            Ok(self.configs.clone())
+        }
+
+        fn prefill_worker_info(
+            &self,
+            _: &EndpointId,
+            worker_id: WorkerId,
+        ) -> anyhow::Result<PrefillWorkerInfo> {
+            let configs = self.configs.borrow();
+            let Some(domain) = configs
+                .get(&worker_id)
+                .and_then(|config| config.kv_transfer_domain.as_deref())
+            else {
+                return Ok(PrefillWorkerInfo::default());
+            };
+            let value = configs[&worker_id]
+                .topology_domains
+                .get(domain)
+                .ok_or_else(|| anyhow::anyhow!("worker {worker_id} has no value for {domain}"))?;
+            Ok(PrefillWorkerInfo {
+                kv_transfer_constraints: Some(RoutingConstraints {
+                    required_taints: HashSet::from([topology_taint(domain, value)]),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+        }
+
+        async fn kv_chooser_for_with_policy_and_client(
+            &self,
+            args: PrefillKvRouterArgs,
+        ) -> anyhow::Result<Arc<KvRouter>> {
+            provider::TestEndpointProvider::default()
+                .kv_chooser_for_with_policy_and_client(args)
+                .await
+        }
+    }
+
+    /// A router whose prefill workers are `configs`. The returned sender changes them.
+    fn router_with_prefill_workers(
+        configs: HashMap<WorkerId, ModelRuntimeConfig>,
+    ) -> (
+        Arc<PrefillRouter>,
+        watch::Sender<HashMap<WorkerId, ModelRuntimeConfig>>,
+        RuntimeConfigWatch,
+    ) {
+        let (tx, rx) = watch::channel(configs);
+        let router = active_conditional_router_with_provider(
+            KvRouterConfig {
+                conditional_disagg_enabled: true,
+                ..Default::default()
+            },
+            Arc::new(TopologyProvider {
+                configs: rx.clone(),
+            }),
+        );
+        (router, tx, rx)
+    }
+
+    /// A KV-plane decode `RoutingHost` in a process-local runtime.
+    struct KvDecodeHost {
+        host: Arc<RoutingHost>,
+        /// Changes the registered decode workers, as discovery would.
+        workers: watch::Sender<HashMap<u64, ModelRuntimeConfig>>,
+        /// Overriding its instances changes decode availability.
+        client: dynamo_runtime::component::Client,
+        runtime: dynamo_runtime::Runtime,
+    }
+
+    async fn kv_decode_host(configs: HashMap<u64, ModelRuntimeConfig>) -> KvDecodeHost {
+        let (workers, workers_rx) = watch::channel(configs);
+        kv_decode_host_on(workers, workers_rx).await
+    }
+
+    /// A decode host whose workers are read from `workers_rx`, which may be shared.
+    async fn kv_decode_host_on(
+        workers: watch::Sender<HashMap<u64, ModelRuntimeConfig>>,
+        workers_rx: RuntimeConfigWatch,
+    ) -> KvDecodeHost {
         use dynamo_runtime::{DistributedRuntime, Runtime, distributed::DistributedConfig};
 
         let runtime = Runtime::from_current().unwrap();
@@ -1448,13 +1989,12 @@ mod tests {
                 .await
                 .unwrap();
         let endpoint = distributed
-            .namespace("conditional-invalid-worker")
+            .namespace(format!("decode-{}", Uuid::new_v4().simple()))
             .unwrap()
             .component("decode")
             .unwrap()
             .endpoint("generate");
         let client = endpoint.client().await.unwrap();
-        let (_workers_tx, workers) = watch::channel(HashMap::<u64, ModelRuntimeConfig>::new());
         let config = KvRouterConfig {
             skip_initial_worker_wait: true,
             use_kv_events: false,
@@ -1464,7 +2004,7 @@ mod tests {
         let chooser = KvRouter::new(
             endpoint,
             client.clone(),
-            workers,
+            workers_rx,
             None,
             16,
             SelectionPolicySource::Registry,
@@ -1479,14 +2019,261 @@ mod tests {
         .await
         .unwrap();
         let host = Arc::new(
-            RoutingHost::builder(client, RouterMode::KV)
+            RoutingHost::builder(client.clone(), RouterMode::KV)
                 .kv_router(Arc::new(chooser))
                 .build()
                 .await
                 .unwrap(),
         );
+        KvDecodeHost {
+            host,
+            workers,
+            client,
+            runtime,
+        }
+    }
+
+    fn decode_in(zone: &str) -> ModelRuntimeConfig {
+        let mut config = ModelRuntimeConfig {
+            topology_domains: HashMap::from([("zone".to_string(), zone.to_string())]),
+            ..Default::default()
+        };
+        config.add_topology_taints();
+        config
+    }
+
+    /// A prefill worker in zone `zone` that may hand its KV only to a decode in that zone.
+    fn required_prefill_in(zone: &str) -> ModelRuntimeConfig {
+        ModelRuntimeConfig {
+            kv_transfer_domain: Some("zone".to_string()),
+            kv_transfer_enforcement: Some(KvTransferEnforcement::Required),
+            ..decode_in(zone)
+        }
+    }
+
+    #[tokio::test]
+    async fn required_topology_without_available_decode_fails_before_prefill_dispatch() {
         let router = active_conditional_router();
-        assert!(router.decode_routing_host.set(host).is_ok());
+        let in_zone = |zone: &str| RoutingConstraints {
+            required_taints: HashSet::from([topology_taint("zone", zone)]),
+            ..Default::default()
+        };
+        // No decode host yet: nothing to check against, keep the old behavior.
+        assert!(router.ensure_decode_can_satisfy(1, &in_zone("a")).is_ok());
+
+        let decode =
+            kv_decode_host(HashMap::from([(7, decode_in("a")), (8, decode_in("b"))])).await;
+        router.set_decode_routing_host(decode.host.clone()).unwrap();
+        assert!(router.ensure_decode_can_satisfy(1, &in_zone("a")).is_ok());
+        assert!(router.ensure_decode_can_satisfy(1, &in_zone("b")).is_ok());
+        assert!(router.ensure_decode_can_satisfy(1, &in_zone("c")).is_err());
+        // Preferred-only constraints never block.
+        let preferred = RoutingConstraints {
+            preferred_taints: HashMap::from([(topology_taint("zone", "c"), 0.5)]),
+            ..Default::default()
+        };
+        assert!(router.ensure_decode_can_satisfy(1, &preferred).is_ok());
+
+        // Zone b's decode stays registered but is marked down, as after a reported failure.
+        decode.client.override_discovered_instances(vec![7, 8]);
+        decode.client.override_instance_avail(vec![7]);
+        let error = router
+            .ensure_decode_can_satisfy(1, &in_zone("b"))
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("not dispatching prefill"),
+            "{error}"
+        );
+        assert!(error.downcast_ref::<DecodeDomainUnavailable>().is_some());
+        assert!(
+            crate::migration::is_migratable(error.as_ref()),
+            "another domain can take the request: {error}"
+        );
+
+        // The zone's last decode leaves: the check reads the live worker set.
+        decode.workers.send_replace(HashMap::new());
+        assert!(router.ensure_decode_can_satisfy(1, &in_zone("a")).is_err());
+        drop(router);
+        decode.runtime.shutdown();
+    }
+
+    #[tokio::test]
+    async fn prefill_steering_follows_the_available_decode_workers() {
+        let endpoint_id = EndpointId::from("test.prefill.generate");
+        let (router, prefill_workers, prefill_configs) =
+            router_with_prefill_workers(HashMap::from([
+                (1, required_prefill_in("a")),
+                (2, required_prefill_in("b")),
+            ]));
+        let steered = || {
+            router
+                .decode_reachable_prefill_workers(&endpoint_id, &prefill_configs)
+                .and_then(|reachable| narrowed_allowlist(None, &reachable))
+        };
+
+        // No decode RoutingHost (not the KV plane): selection is left alone.
+        assert_eq!(steered(), None);
+
+        let decode = kv_decode_host(HashMap::from([(7, decode_in("a"))])).await;
+        router.set_decode_routing_host(decode.host.clone()).unwrap();
+        decode.client.override_discovered_instances(vec![7, 8]);
+
+        // Zone b has no decode: its prefill worker is not a candidate.
+        assert_eq!(steered(), Some(HashSet::from([1])));
+        let first = router.decode_reachable_prefill_workers(&endpoint_id, &prefill_configs);
+        let again = router.decode_reachable_prefill_workers(&endpoint_id, &prefill_configs);
+        assert!(
+            first.zip(again).is_some_and(|(a, b)| Arc::ptr_eq(&a, &b)),
+            "unchanged inputs reuse the computed set"
+        );
+        // The dispatch check answers from the same computation.
+        let mut request = inference_request();
+        assert!(
+            router
+                .prepare_prefill_dispatch(&mut request, AffinityTarget::worker(2), &endpoint_id)
+                .is_err()
+        );
+        let mut request = inference_request();
+        assert!(
+            router
+                .prepare_prefill_dispatch(&mut request, AffinityTarget::worker(1), &endpoint_id)
+                .is_ok()
+        );
+
+        // Zone b's decode registers: nothing is excluded, so the request is not narrowed.
+        decode
+            .workers
+            .send_replace(HashMap::from([(7, decode_in("a")), (8, decode_in("b"))]));
+        assert_eq!(steered(), None);
+
+        // Zone b's decode is marked down, then up again.
+        decode.client.override_instance_avail(vec![7]);
+        assert_eq!(steered(), Some(HashSet::from([1])));
+        decode.client.override_instance_avail(vec![7, 8]);
+        assert_eq!(steered(), None);
+
+        // A prefill worker joins zone c, which has no decode.
+        prefill_workers.send_replace(HashMap::from([
+            (1, required_prefill_in("a")),
+            (2, required_prefill_in("b")),
+            (3, required_prefill_in("c")),
+        ]));
+        assert_eq!(steered(), Some(HashSet::from([1, 2])));
+
+        // No decode anywhere: steering can't help, so the request keeps its candidates and
+        // the dispatch check refuses it.
+        decode.workers.send_replace(HashMap::new());
+        assert_eq!(steered(), None);
+        drop(router);
+        decode.runtime.shutdown();
+    }
+
+    #[tokio::test]
+    async fn prefill_steering_is_cached_per_prefill_endpoint_watch() {
+        let endpoint_id = EndpointId::from("test.prefill.generate");
+        let (router, _prefill_workers, prefill_configs) =
+            router_with_prefill_workers(HashMap::from([
+                (1, required_prefill_in("a")),
+                (2, required_prefill_in("b")),
+            ]));
+        let decode = kv_decode_host(HashMap::from([(7, decode_in("a"))])).await;
+        router.set_decode_routing_host(decode.host.clone()).unwrap();
+        assert!(
+            router
+                .decode_reachable_prefill_workers(&endpoint_id, &prefill_configs)
+                .is_some()
+        );
+
+        // A binding rebuilt on another prefill endpoint reads that endpoint's watch.
+        let (_other_workers, other_configs) =
+            watch::channel(HashMap::from([(1, ModelRuntimeConfig::default())]));
+        assert_eq!(
+            router.decode_reachable_prefill_workers(&endpoint_id, &other_configs),
+            None
+        );
+        drop(router);
+        decode.runtime.shutdown();
+    }
+
+    #[tokio::test]
+    async fn prefill_steering_keeps_workers_it_cannot_judge() {
+        let endpoint_id = EndpointId::from("test.prefill.generate");
+        // Required policy, but the domain's value is missing: constraints can't be derived.
+        let mut misconfigured = required_prefill_in("a");
+        misconfigured.topology_domains.clear();
+        let (router, _prefill_workers, prefill_configs) =
+            router_with_prefill_workers(HashMap::from([
+                (1, required_prefill_in("a")),
+                (2, required_prefill_in("b")),
+                (3, misconfigured),
+                // No transfer domain: any decode can take its KV.
+                (4, ModelRuntimeConfig::default()),
+            ]));
+        let decode = kv_decode_host(HashMap::from([(7, decode_in("a"))])).await;
+        router.set_decode_routing_host(decode.host.clone()).unwrap();
+
+        // Only worker 2 is provably stranded; the dispatch check reports worker 3.
+        assert_eq!(
+            router
+                .decode_reachable_prefill_workers(&endpoint_id, &prefill_configs)
+                .as_deref(),
+            Some(&HashSet::from([1, 3, 4]))
+        );
+        drop(router);
+        decode.runtime.shutdown();
+    }
+
+    #[tokio::test]
+    async fn prefill_dispatch_is_refused_when_its_decode_domain_is_empty() {
+        let endpoint_id = EndpointId::from("test.prefill.generate");
+        let (router, _prefill_workers, _) = router_with_prefill_workers(HashMap::from([
+            (1, required_prefill_in("a")),
+            (2, required_prefill_in("b")),
+        ]));
+        let decode = kv_decode_host(HashMap::from([(7, decode_in("a"))])).await;
+        router.set_decode_routing_host(decode.host.clone()).unwrap();
+
+        let mut request = inference_request();
+        let Err(error) =
+            router.prepare_prefill_dispatch(&mut request, AffinityTarget::worker(2), &endpoint_id)
+        else {
+            panic!("prefill worker 2 has no decode in its zone");
+        };
+        assert!(crate::migration::is_migratable(error.as_ref()), "{error}");
+        assert!(
+            error.downcast_ref::<DecodeDomainUnavailable>().is_some(),
+            "prefill never ran, so this is not logged as a prefill failure"
+        );
+        assert!(
+            request
+                .routing
+                .as_ref()
+                .is_none_or(|routing| routing.prefill_worker_id.is_none()),
+            "a refused prefill is not recorded on the request"
+        );
+
+        let prepared = router
+            .prepare_prefill_dispatch(&mut request, AffinityTarget::worker(1), &endpoint_id)
+            .unwrap();
+        assert_eq!(prepared.worker_id, 1);
+
+        // The decode leaves between prefill selection and dispatch.
+        decode.workers.send_replace(HashMap::new());
+        let mut request = inference_request();
+        assert!(
+            router
+                .prepare_prefill_dispatch(&mut request, AffinityTarget::worker(1), &endpoint_id)
+                .is_err()
+        );
+        drop(router);
+        decode.runtime.shutdown();
+    }
+
+    #[tokio::test]
+    async fn conditional_disagg_rejects_unknown_decode_target_before_fallback() {
+        let decode = kv_decode_host(HashMap::new()).await;
+        let router = active_conditional_router();
+        router.set_decode_routing_host(decode.host.clone()).unwrap();
         let downstream = Arc::new(QueryOnlyDecodeHost::default());
         let mut request = query_only_request();
         request.annotations.clear();
@@ -1505,7 +2292,7 @@ mod tests {
         ));
         assert_eq!(downstream.requests.load(Ordering::Relaxed), 0);
         drop(router);
-        runtime.shutdown();
+        decode.runtime.shutdown();
     }
 
     #[tokio::test]
