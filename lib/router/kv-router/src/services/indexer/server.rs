@@ -101,6 +101,8 @@ struct RegisterRequest {
     /// are excluded.
     #[serde(default)]
     engine_owned_mm_identity: bool,
+    #[serde(default)]
+    mm_request_cache_scope: bool,
     /// The source sends one remove per block however many times it stored the block
     /// (SGLang), so repeated stores are not counted. Otherwise each store needs its own
     /// remove before the block leaves the index (vLLM).
@@ -192,6 +194,7 @@ async fn register(
             req.block_size,
             req.replay_endpoint,
             req.engine_owned_mm_identity,
+            req.mm_request_cache_scope,
             req.idempotent_stores,
         )
         .await
@@ -486,10 +489,13 @@ async fn list_peers(State(state): State<Arc<AppState>>) -> impl IntoResponse {
 }
 
 async fn dump_events(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    (
-        StatusCode::OK,
-        Json(dump_registry(state.registry.index()).await),
-    )
+    match state.registry.dump_with_normalization().await {
+        Ok(dump) => (StatusCode::OK, Json(dump)),
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": error.to_string()})),
+        ),
+    }
 }
 
 pub(crate) async fn dump_registry(registry: &IndexRegistry) -> serde_json::Value {
@@ -752,6 +758,7 @@ mod tests {
                 None,
                 false,
                 false,
+                false,
             )
             .await
             .unwrap();
@@ -766,6 +773,7 @@ mod tests {
                 "other".to_string(),
                 8,
                 None,
+                false,
                 false,
                 false,
             )
@@ -987,6 +995,7 @@ mod tests {
                 "default".to_string(),
                 4,
                 None,
+                false,
                 false,
                 false,
             )

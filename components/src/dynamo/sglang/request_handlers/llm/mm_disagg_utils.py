@@ -15,6 +15,7 @@ from dynamo.common.http.url_validator import (
 )
 from dynamo.common.multimodal.cache_uuid import reject_unsupported_multimodal_uuids
 from dynamo.llm.exceptions import InvalidArgument
+from dynamo.sglang._compat import supports_mm_routing_labels
 
 logger = logging.getLogger(__name__)
 
@@ -261,10 +262,13 @@ def extract_mm_hashes(request: Dict[str, Any]) -> list[str] | None:
     return mm_hashes
 
 
-def build_disagg_mm_kwargs(request: Dict[str, Any]) -> Dict[str, Any]:
+def build_disagg_mm_kwargs(
+    request: Dict[str, Any], *, engine: Any = None
+) -> Dict[str, Any]:
     """Build media kwargs for a disaggregated worker's ``async_generate`` call.
 
-    All keys are always present (``None`` when absent).
+    Media keys are always present (``None`` when absent). Routing labels are
+    added only when the engine supports them and the request supplies them.
     """
     mm_data = _multi_modal_data(request)
     image_data = extract_media_urls(mm_data, IMAGE_URL_KEY)
@@ -281,8 +285,13 @@ def build_disagg_mm_kwargs(request: Dict[str, Any]) -> Dict[str, Any]:
             len(audio_data or []),
             len(video_data or []),
         )
-    return {
+    kwargs = {
         "image_data": image_data,
         "audio_data": audio_data,
         "video_data": video_data,
     }
+    if engine is not None:
+        labels = extract_mm_hashes(request)
+        if labels is not None and supports_mm_routing_labels(engine):
+            kwargs["mm_routing_labels"] = labels
+    return kwargs

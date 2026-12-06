@@ -449,6 +449,7 @@ def _new_decode_handler(*, enable_frontend_decoding: bool):
     handler._image_loader = None
     handler._video_loader = None
     handler._mm_hashes_supported = False
+    handler._mm_routing_labels_supported = False
 
     @asynccontextmanager
     async def no_cancellation_monitor(*args, **kwargs):
@@ -519,6 +520,7 @@ async def test_aggregated_fd_off_passes_media_url_strings():
 async def test_aggregated_forwards_grouped_mm_hashes_in_sglang_item_order():
     handler = _new_decode_handler(enable_frontend_decoding=False)
     handler._mm_hashes_supported = True
+    handler._mm_routing_labels_supported = False
     captured: Dict[str, Any] = {}
 
     async def fake_async_generate(**kwargs):
@@ -544,6 +546,88 @@ async def test_aggregated_forwards_grouped_mm_hashes_in_sglang_item_order():
         pass
 
     assert captured["mm_hashes"] == ["image-a", "video-a"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mode",
+    [
+        DisaggregationMode.AGGREGATED,
+        DisaggregationMode.PREFILL,
+        DisaggregationMode.DECODE,
+    ],
+)
+@pytest.mark.parametrize("labels_case", ["supported", "unsupported", "malformed"])
+async def test_handlers_forward_scoped_routing_labels(
+    mode, labels_case, unused_tcp_port
+):
+    import inspect
+
+    from dynamo.sglang._compat import supports_mm_routing_labels
+
+    handler = (
+        _new_prefill_handler()
+        if mode == DisaggregationMode.PREFILL
+        else _new_decode_handler(enable_frontend_decoding=False)
+    )
+    handler.serving_mode = mode
+    captured: Dict[str, Any] = {}
+
+    async def fake_async_generate(**kwargs):
+        if labels_case == "unsupported":
+            assert "mm_routing_labels" not in kwargs
+        captured.update(kwargs)
+        return _empty_stream()
+
+    if labels_case == "unsupported":
+        # Model an older engine's declared optional arguments; the recorder
+        # still captures the complete handler call for assertions below.
+        fake_async_generate.__signature__ = inspect.Signature(
+            [
+                inspect.Parameter(
+                    "cache_salt", inspect.Parameter.KEYWORD_ONLY, default=None
+                )
+            ]
+        )
+    handler.engine = SimpleNamespace(async_generate=fake_async_generate)
+    handler._mm_routing_labels_supported = supports_mm_routing_labels(handler.engine)
+    handler._mm_hashes_supported = False
+    salt = "dynamo-sglang-mm-v1:" + "12" * 32
+    request = {
+        "token_ids": [1, 2, 3],
+        "routing": {"cache_salt": salt},
+        "bootstrap_info": {
+            "bootstrap_host": "prefill.invalid",
+            "bootstrap_port": unused_tcp_port,
+            "bootstrap_room": 7,
+        },
+        "multi_modal_data": {
+            "image_url": ["https://example.com/a.jpg"],
+            "video_url": ["https://example.com/a.mp4"],
+        },
+        "extra_args": {
+            "mm_hashes_by_modality": {
+                "video": ["video-a"],
+                "image": ["image-a"] if labels_case != "malformed" else [12],
+            }
+        },
+    }
+    routed_request = (
+        {"request": request, "sampling_params": {}}
+        if mode == DisaggregationMode.PREFILL
+        else request
+    )
+    async for _ in handler.generate(routed_request, _Context()):
+        pass
+
+    assert captured["cache_salt"] == salt
+    assert captured["image_data"] == ["https://example.com/a.jpg"]
+    assert captured["video_data"] == ["https://example.com/a.mp4"]
+    if labels_case == "supported":
+        assert captured["mm_routing_labels"] == ["image-a", "video-a"]
+    else:
+        assert "mm_routing_labels" not in captured
+    assert "mm_hashes" not in captured
 
 
 @pytest.mark.asyncio
@@ -755,7 +839,8 @@ def _new_prefill_handler() -> PrefillWorkerHandler:
         DisaggregationMode.DECODE,
     ],
 )
-async def test_cache_salt_reaches_engine(mode, unused_tcp_port):
+@pytest.mark.parametrize("salt", ["tenant-a", "dynamo-sglang-mm-v1:" + "12" * 32])
+async def test_cache_salt_reaches_engine(mode, salt, unused_tcp_port):
     handler = (
         _new_prefill_handler()
         if mode == DisaggregationMode.PREFILL
@@ -766,7 +851,7 @@ async def test_cache_salt_reaches_engine(mode, unused_tcp_port):
     handler.engine = recorder
     request = {
         "token_ids": [1, 2, 3],
-        "routing": {"cache_salt": "tenant-a"},
+        "routing": {"cache_salt": salt},
         "extra_args": {"nvext": {"cache_salt": "body-salt"}},
         "bootstrap_info": {
             "bootstrap_host": "prefill.invalid",
@@ -784,7 +869,7 @@ async def test_cache_salt_reaches_engine(mode, unused_tcp_port):
         pass
 
     assert len(recorder.calls) == 1
-    assert recorder.calls[0]["cache_salt"] == "tenant-a"
+    assert recorder.calls[0]["cache_salt"] == salt
 
     del request["routing"]
     del request["extra_args"]

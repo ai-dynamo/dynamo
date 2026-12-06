@@ -40,6 +40,8 @@ pub mod batching;
 mod event_processor;
 pub mod metrics;
 mod multimodal_embedding_cache;
+#[cfg(test)]
+mod session_alias_tests;
 pub mod sinks;
 #[cfg(test)]
 mod tests;
@@ -87,11 +89,13 @@ pub enum KvEventSourceConfig {
         /// Expected source rank and negotiated heartbeat timeout.
         /// Cannot be combined with `recovery`.
         liveness: Option<(u32, std::time::Duration)>,
-        /// The source derives multimodal pad values from engine identities
-        /// (SGLang after sgl-project/sglang#43043), so every event token at or
-        /// above `MM_PAD_SHIFT_VALUE` is excluded from the index. Otherwise only
-        /// values that do not fit in `u32` are excluded.
+        /// The source derives multimodal pad values from engine identities.
+        /// Tokens at or above `MM_PAD_SHIFT_VALUE` are excluded unless the
+        /// separately enabled request-scope contract maps them.
         engine_owned_mm_identity: bool,
+        /// The source echoes request cache scope and routing labels, enabling
+        /// canonical IDs while retaining native aliases for transfer hints.
+        mm_request_cache_scope: bool,
         /// The source emits one remove per block however many times it stored
         /// it (SGLang), so the publisher does not count repeated Worker-domain
         /// stores on any tier. Otherwise stores are refcounted, because vLLM
@@ -161,6 +165,7 @@ impl KvEventSource {
                 expected_rank,
                 liveness,
                 engine_owned_mm_identity,
+                mm_request_cache_scope,
                 idempotent_stores: _,
                 recovery,
             } => {
@@ -186,6 +191,7 @@ impl KvEventSource {
                             expected_rank,
                             liveness,
                             engine_owned_mm_identity,
+                            mm_request_cache_scope,
                             recovery,
                         ));
                 let listener_abort_handle = listener_handle.abort_handle();
