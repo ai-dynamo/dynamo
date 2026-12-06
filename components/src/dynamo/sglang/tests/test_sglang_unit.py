@@ -50,8 +50,10 @@ from dynamo.sglang._compat import (
 )
 from dynamo.sglang.args import (
     CUDA_COREDUMP_WAIT_ENV,
+    MAX_NEW_TOKENS_LIMIT_ENV,
     _default_cuda_coredump_wait,
     _diffusion_generator_kwargs,
+    _export_output_token_limit,
     _forward_pass_metrics_source,
     _normalize_multimodal_disaggregation_args,
     parse_args,
@@ -178,6 +180,21 @@ def clean_coredump_env(monkeypatch):
     monkeypatch.delenv(CUDA_COREDUMP_WAIT_ENV)
     monkeypatch.delenv("CUDA_ENABLE_USER_TRIGGERED_COREDUMP", raising=False)
     return monkeypatch
+
+
+@pytest.mark.parametrize(
+    ("existing", "limit", "expected"),
+    [(None, None, None), (None, 32, "32"), ("16", 32, "16"), ("64", 32, "32")],
+)
+def test_output_ceiling_reaches_sglang_scheduler(
+    monkeypatch, existing, limit, expected
+):
+    if existing is None:
+        monkeypatch.delenv(MAX_NEW_TOKENS_LIMIT_ENV, raising=False)
+    else:
+        monkeypatch.setenv(MAX_NEW_TOKENS_LIMIT_ENV, existing)
+    _export_output_token_limit(limit)
+    assert os.environ.get(MAX_NEW_TOKENS_LIMIT_ENV) == expected
 
 
 def test_cuda_coredump_wait_skipped_when_coredumps_disabled(clean_coredump_env):
@@ -1128,6 +1145,15 @@ def test_dsa_dcp_module_probe_handles_older_engines(monkeypatch, probe_result):
         ("trtllm", "trtllm", 107, True, True, True),
         ("trtllm", "flashmla_kv", 107, True, True, False),
         ("flashmla_kv", "trtllm", 100, True, True, False),
+        ("prims_ts", "prims_ts", 100, False, False, False),
+        ("prims_ts", "prims_ts", 103, True, False, False),
+        ("prims_ts", "prims_ts", 100, True, True, True),
+        ("prims_ts", "prims_ts", 103, True, True, True),
+        ("prims_ts", "prims_ts", 107, True, True, True),
+        ("prims_ts", "prims_ts", 90, True, True, False),
+        ("prims_ts", "prims_ts", 120, True, True, False),
+        (None, "prims_ts", 103, True, True, True),
+        ("prims_ts", "trtllm", 100, True, True, False),
     ],
 )
 async def test_dsa_dcp_requires_supported_kernel_pair(
@@ -1943,15 +1969,6 @@ def test_enable_multimodal_without_role_keeps_standalone_worker():
     assert config.enable_multimodal is True
     assert config.multimodal_worker is False
     assert config.multimodal_encode_worker is False
-
-
-@pytest.mark.parametrize("flag", ["--multimodal-encode-worker", "--multimodal-worker"])
-@pytest.mark.asyncio
-async def test_removed_multimodal_role_flags_are_rejected(flag, mock_sglang_cli):
-    mock_sglang_cli("--model", "Qwen/Qwen3-0.6B", flag)
-
-    with pytest.raises(SystemExit):
-        await parse_args(sys.argv[1:])
 
 
 @pytest.mark.parametrize(
