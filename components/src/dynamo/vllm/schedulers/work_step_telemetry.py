@@ -15,6 +15,7 @@ import logging
 import os
 import queue
 import threading
+import time
 from dataclasses import dataclass
 from typing import Any, Callable
 
@@ -39,6 +40,15 @@ def work_steps_enabled() -> bool:
         "true",
         "yes",
         "on",
+    }
+
+
+def _work_steps_explicitly_disabled() -> bool:
+    return os.environ.get(ENV_ENABLE_WORK_STEPS, "").strip().lower() in {
+        "0",
+        "false",
+        "no",
+        "off",
     }
 
 
@@ -244,3 +254,62 @@ class WorkStepTelemetryCollector:
         self._pending.clear()
         if self._publisher is not None:
             self._publisher.shutdown()
+
+
+class WorkStepTelemetryMixin:
+    """Cooperative mixin adding per-request work-step telemetry to InstrumentedScheduler."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        work_step_sink = kwargs.pop("work_step_sink", None)
+        super().__init__(*args, **kwargs)
+        self._work_step_sched_times: dict[int, float] = {}
+        worker_id = str(getattr(self, "_fpm_worker_id", "") or "")
+        dp_rank = int(getattr(getattr(self, "_publisher", None), "_dp_rank", 0) or 0)
+        if _work_steps_explicitly_disabled():
+            self._work_step_telemetry: WorkStepTelemetryCollector | None = None
+        else:
+            self._work_step_telemetry = WorkStepTelemetryCollector(
+                worker_id=worker_id,
+                dp_rank=dp_rank,
+                sink=work_step_sink,
+            )
+
+    def schedule(self, *args: Any, **kwargs: Any) -> Any:
+        output = super().schedule(*args, **kwargs)
+        if (
+            self._work_step_telemetry is not None
+            and not getattr(self, "_bench_active", False)
+            and getattr(output, "total_num_scheduled_tokens", 0) > 0
+        ):
+            self._work_step_telemetry.capture_scheduled(self, output)
+            self._work_step_sched_times[id(output)] = time.monotonic()
+        return output
+
+    def update_from_output(
+        self,
+        scheduler_output: Any,
+        model_runner_output: Any,
+    ) -> Any:
+        result = super().update_from_output(scheduler_output, model_runner_output)
+        if (
+            self._work_step_telemetry is not None
+            and not getattr(self, "_bench_active", False)
+            and getattr(scheduler_output, "total_num_scheduled_tokens", 0) > 0
+        ):
+            started = self._work_step_sched_times.pop(id(scheduler_output), None)
+            wall_time_s = (
+                max(0.0, time.monotonic() - started) if started is not None else 0.0
+            )
+            self._work_step_telemetry.emit_completed(
+                self,
+                scheduler_output,
+                model_runner_output,
+                wall_time_s,
+            )
+        return result
+
+    def shutdown(self) -> None:
+        self._work_step_sched_times.clear()
+        if self._work_step_telemetry is not None:
+            self._work_step_telemetry.shutdown()
+        super().shutdown()
