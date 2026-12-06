@@ -58,6 +58,44 @@ pub fn system_message_content(content: &AnthropicMessageContent) -> String {
     }
 }
 
+/// `output_config.effort` grades of the Messages API. Each is also a value of the
+/// OpenAI `reasoning_effort` scale, so it is forwarded unchanged.
+const ANTHROPIC_EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+
+/// Chat-template arguments the client asked for: the explicit thinking toggle and the
+/// `output_config.effort` grade, forwarded as `reasoning_effort` (the key the Chat
+/// Completions path resolves `reasoning_effort` into). An unknown or non-string grade is
+/// ignored, and a request with thinking disabled carries no grade.
+fn anthropic_chat_template_args(
+    thinking: Option<&ThinkingConfig>,
+    output_config: Option<&serde_json::Value>,
+) -> Option<std::collections::HashMap<String, serde_json::Value>> {
+    let mut args = std::collections::HashMap::new();
+    let enabled = thinking.and_then(|thinking| match thinking.thinking_type.as_str() {
+        "enabled" => Some(true),
+        "disabled" => Some(false),
+        _ => None,
+    });
+    if let Some(enabled) = enabled {
+        args.insert(
+            "enable_thinking".to_string(),
+            serde_json::Value::Bool(enabled),
+        );
+    }
+    if enabled != Some(false)
+        && let Some(effort) = output_config
+            .and_then(|config| config.get("effort"))
+            .and_then(|value| value.as_str())
+            .filter(|effort| ANTHROPIC_EFFORTS.contains(effort))
+    {
+        args.insert(
+            "reasoning_effort".to_string(),
+            serde_json::Value::String(effort.to_string()),
+        );
+    }
+    (!args.is_empty()).then_some(args)
+}
+
 impl TryFrom<AnthropicCreateMessageRequest> for NvCreateChatCompletionRequest {
     type Error = anyhow::Error;
 
@@ -213,19 +251,10 @@ impl TryFrom<AnthropicCreateMessageRequest> for NvCreateChatCompletionRequest {
             // when a reasoning parser is configured. The conversion layer only
             // forwards the client's explicit thinking preference here; the handler
             // has access to parsing_options and makes the final decision.
-            chat_template_args: req.thinking.as_ref().and_then(|thinking| {
-                let enabled = match thinking.thinking_type.as_str() {
-                    "enabled" => true,
-                    "disabled" => false,
-                    _ => return None,
-                };
-                let mut args = std::collections::HashMap::new();
-                args.insert(
-                    "enable_thinking".to_string(),
-                    serde_json::Value::Bool(enabled),
-                );
-                Some(args)
-            }),
+            chat_template_args: anthropic_chat_template_args(
+                req.thinking.as_ref(),
+                req.output_config.as_ref(),
+            ),
             thinking: None,
             thinking_token_budget: None,
             media_io_kwargs: None,
@@ -3377,6 +3406,76 @@ mod thinking_control_tests {
             request["thinking"] = thinking;
         }
         serde_json::from_value(request).unwrap()
+    }
+
+    fn template_args(
+        request: serde_json::Value,
+    ) -> Option<std::collections::HashMap<String, serde_json::Value>> {
+        let mut base = serde_json::json!({
+            "model": "test-model",
+            "max_tokens": 2048,
+            "messages": [{"role": "user", "content": "Hello"}]
+        });
+        for (key, value) in request.as_object().unwrap() {
+            base[key] = value.clone();
+        }
+        let request: AnthropicCreateMessageRequest = serde_json::from_value(base).unwrap();
+        NvCreateChatCompletionRequest::try_from(request)
+            .unwrap()
+            .chat_template_args
+    }
+
+    #[test]
+    fn output_config_effort_becomes_reasoning_effort() {
+        for effort in ["low", "medium", "high", "xhigh", "max"] {
+            let args =
+                template_args(serde_json::json!({"output_config": {"effort": effort}})).unwrap();
+            assert_eq!(args["reasoning_effort"], effort);
+            assert!(!args.contains_key("enable_thinking"));
+        }
+        // the grade travels with an explicit or adaptive thinking block
+        let args = template_args(serde_json::json!({
+            "thinking": {"type": "enabled", "budget_tokens": 1024},
+            "output_config": {"effort": "low"}
+        }))
+        .unwrap();
+        assert_eq!(args["reasoning_effort"], "low");
+        assert_eq!(args["enable_thinking"], true);
+        let args = template_args(serde_json::json!({
+            "thinking": {"type": "adaptive"},
+            "output_config": {"effort": "max"}
+        }))
+        .unwrap();
+        assert_eq!(args["reasoning_effort"], "max");
+        // and next to a structured-output format
+        let args = template_args(serde_json::json!({"output_config": {
+            "effort": "high",
+            "format": {"type": "json_schema", "schema": {"type": "object"}}
+        }}))
+        .unwrap();
+        assert_eq!(args["reasoning_effort"], "high");
+    }
+
+    #[test]
+    fn output_config_effort_ignored_when_disabled_or_unknown() {
+        // disabled thinking has no effort to apply
+        let args = template_args(serde_json::json!({
+            "thinking": {"type": "disabled"},
+            "output_config": {"effort": "high"}
+        }))
+        .unwrap();
+        assert_eq!(args["enable_thinking"], false);
+        assert!(!args.contains_key("reasoning_effort"));
+        // unknown or non-string grades are dropped, not forwarded
+        for effort in [
+            serde_json::json!("extreme"),
+            serde_json::json!(5),
+            serde_json::json!(null),
+        ] {
+            assert!(
+                template_args(serde_json::json!({"output_config": {"effort": effort}})).is_none()
+            );
+        }
     }
 
     #[test]
