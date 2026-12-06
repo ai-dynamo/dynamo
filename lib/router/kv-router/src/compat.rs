@@ -1467,7 +1467,6 @@ pub mod scheduling {
     pub type OverlapSignals = dynamo_scheduler::OverlapSignals;
     pub use dynamo_admission::PolicyQueue;
     pub use dynamo_admission::PolicyQueueEntry;
-    pub use dynamo_scheduler::OverloadedRankProvider;
     pub use dynamo_scheduler::OverloadedWorkerProvider;
     #[deprecated(
         since = "1.8.0",

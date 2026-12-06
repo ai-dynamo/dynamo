@@ -178,6 +178,7 @@ impl<
                                 None,
                                 &request.routing_constraints,
                             )
+                            .with_overloaded_ranks(overloaded_ranks.map(|ranks| ranks.as_ref()))
                             .with_available_workers(available_worker_ids.map(|ids| ids.as_ref()))
                             .with_full_worker_ranks(&self.full_ranks);
                             if let Some(max_raw_cached_tokens) =
