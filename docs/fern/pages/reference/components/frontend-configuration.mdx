@@ -1254,6 +1254,14 @@ or `on`, case-insensitive.
   or blank value leaves protection enabled. Dynamo reads the value when the frontend process
   builds its first prompt formatter. Restart the process after changing the setting. Dynamo
   rejects rendered chat prompts containing NUL bytes before tokenization.
+
+  TensorRT-LLM, SGLang, and vLLM workers read the same variable from their own environment, by
+  the same rule, when they start. While it is enabled, a worker compares the prompt an engine
+  tokenizes again for a media request with the frontend's token IDs, and answers HTTP 400 when
+  the engine's prompt has control tokens the frontend's does not; see each backend's multimodal
+  page. A streaming request gets the error as an event after HTTP 200 unless
+  `DYN_HTTP_PRE_COMMIT_ERROR_PEEK_MS` is set; see [Streaming errors](#streaming-errors). Set it to `0`, `false`, `off`, or `no` on a worker to skip that comparison. Setting it on
+  the frontend does not set it on the workers.
 </ParamField>
 
 ### Media refusal for text-only models

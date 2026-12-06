@@ -987,6 +987,42 @@ async def test_tito_images_take_the_multimodal_path():
 
 
 @pytest.mark.asyncio
+async def test_tito_images_whose_rendered_prompt_gained_control_tokens_are_refused():
+    """A prompt the worker renders itself skips vLLM's input processing, so
+    the worker compares the rendered ids with the caller's here."""
+    handler = _make_decode_handler(disaggregation_mode="AGGREGATED")
+    tito = {"sampling_params": {"max_tokens": 2}, "return_token_ids": True}
+    request = {
+        "token_ids": [1, 99, 2],
+        "multi_modal_data": {"image_url": [{"Url": "data:image/png;base64,AAAA"}]},
+        "extra_args": {"vllm_tito": tito},
+    }
+    prompt = {
+        "prompt_token_ids": [1, 99, 2],
+        "multi_modal_data": {"image": ["loaded-image"]},
+    }
+    handler._multimodal_request_processor.prepare_input = AsyncMock(
+        return_value=PreparedMultimodalInput(request, None, None, prompt)
+    )
+    rendered = {"type": "multimodal", "prompt_token_ids": [1, 7, 7, 7, 2]}
+    handler.engine_client = SimpleNamespace(
+        vllm_config=SimpleNamespace(scheduler_config=SimpleNamespace(max_num_seqs=1)),
+        renderer=SimpleNamespace(render_cmpl_async=AsyncMock(return_value=[rendered])),
+    )
+    handler._resolve_lora_request = MagicMock(return_value=None)
+    handler.generate_tokens = MagicMock()
+    reason = AsyncMock(return_value="Request text spells control tokens of this model")
+
+    with patch.object(mod, "gained_control_tokens_reason", reason):
+        with pytest.raises(mod.InvalidArgument, match="spells control tokens"):
+            async for _ in handler._generate_token_mode(request, MagicMock(), "r"):
+                pass
+
+    reason.assert_awaited_once_with(handler.engine_client, prompt, [1, 7, 7, 7, 2])
+    handler.generate_tokens.assert_not_called()
+
+
+@pytest.mark.asyncio
 @pytest.mark.timeout(5)
 @pytest.mark.parametrize("case", ["grammar_rejected", "engine_error"])
 async def test_generate_engine_failure_status(case):

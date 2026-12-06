@@ -726,6 +726,95 @@ class TestMultimodalGuard:
         assert result["prompt_token_ids"] == [1, 2, 3]
         assert result["multi_modal_data"] is None
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "mm_result, engine_expands_token_ids, checked",
+        [
+            # Ids and media: TRT-LLM decodes the ids unless the model's input
+            # processor can expand media placeholders in them.
+            (
+                {"prompt_token_ids": [1, 2], "multi_modal_data": {"image": [0]}},
+                False,
+                True,
+            ),
+            (
+                {"prompt_token_ids": [1, 2], "multi_modal_data": {"image": [0]}},
+                True,
+                False,
+            ),
+            # Prompt text may be tokenized whatever the processor.
+            ({"prompt": "hi", "multi_modal_data": {"audio": [0]}}, True, True),
+            ({"prompt": "hi", "multi_modal_embeddings": {"image": [0]}}, True, True),
+            # The encode worker's handoff carries both. Processors differ in
+            # which one they use (LLaVA-NeXT expands ids, yet takes the text).
+            ({"prompt": "hi", "prompt_token_ids": [1, 2]}, True, True),
+            # A text request on a multimodal worker: the ids are used as they are.
+            ({"prompt_token_ids": [1, 2], "mm_processor_kwargs": {}}, False, False),
+        ],
+        ids=[
+            "ids_media_no_expansion",
+            "ids_media_expansion",
+            "prompt_audio",
+            "prompt_embeddings",
+            "prompt_and_ids",
+            "ids_text_only",
+        ],
+    )
+    async def test_checks_prompt_only_when_engine_tokenizes_it(
+        self, mm_result, engine_expands_token_ids, checked
+    ):
+        processor = MagicMock()
+        processor.process_openai_request = mock.AsyncMock(return_value=mm_result)
+        handler = self._make_handler(multimodal_processor=processor)
+        handler.engine = SimpleNamespace(
+            llm=SimpleNamespace(
+                input_processor=SimpleNamespace(
+                    supports_token_id_mm_expansion=engine_expands_token_ids
+                )
+            )
+        )
+
+        result = await self._prepare(handler, {"token_ids": [1, 2]})
+
+        assert result is mm_result
+        check = processor.reject_control_tokens_gained_by_engine
+        if checked:
+            check.assert_called_once_with(mm_result, [1, 2])
+        else:
+            check.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_gained_control_token_refuses_request(self):
+        processor = MagicMock()
+        processor.process_openai_request = mock.AsyncMock(
+            return_value={"prompt": "hi", "multi_modal_data": {"audio": [0]}}
+        )
+        processor.reject_control_tokens_gained_by_engine.side_effect = InvalidArgument(
+            "Request text spells control tokens of this model"
+        )
+        handler = self._make_handler(multimodal_processor=processor)
+
+        # InvalidArgument: the frontend answers 4xx, as for the missing
+        # `--modality multimodal` case above.
+        with pytest.raises(InvalidArgument, match="spells control tokens"):
+            await self._prepare(handler, {"token_ids": [1, 2]})
+
+    @pytest.mark.asyncio
+    async def test_prompt_is_not_checked_when_the_variable_is_off(self, monkeypatch):
+        """DYN_REQUEST_CONTROL_TOKENS_AS_TEXT=0 on the worker: the prompt that
+        would be refused goes to TRT-LLM unchecked."""
+        monkeypatch.setenv("DYN_REQUEST_CONTROL_TOKENS_AS_TEXT", "0")
+        mm_result = {"prompt": "hi", "multi_modal_data": {"audio": [0]}}
+        processor = MagicMock()
+        processor.process_openai_request = mock.AsyncMock(return_value=mm_result)
+        processor.reject_control_tokens_gained_by_engine.side_effect = InvalidArgument(
+            "Request text spells control tokens of this model"
+        )
+        handler = self._make_handler(multimodal_processor=processor)
+
+        assert await self._prepare(handler, {"token_ids": [1, 2]}) is mm_result
+        processor.reject_control_tokens_gained_by_engine.assert_not_called()
+
 
 class TestPrefillPromptMetadata:
     """Tests for prompt metadata in the legacy prefill handoff."""
