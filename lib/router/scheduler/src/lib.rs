@@ -103,7 +103,7 @@ pub use tracking_hash::{
 pub use types::{
     AdmissionAttempt, AdmittedSchedulingResponse, AdvisorySchedulingResponse, AdvisoryWorkerLoad,
     KvSchedulerError, NonMaxOverlapSelection, NonMaxOverlapSelectionObserver,
-    OverloadedWorkerProvider, RejectThresholdsProvider, ScheduleMode, ScheduleRequest,
-    SchedulingContext, SchedulingRequest, SchedulingResponse, TierOverlapBlocks,
-    WorkerAvailabilityProvider, WorkerIdSet, WorkerSelectionPolicyFactory,
+    OverloadedRankProvider, OverloadedRankSet, OverloadedWorkerProvider, RejectThresholdsProvider,
+    ScheduleMode, ScheduleRequest, SchedulingContext, SchedulingRequest, SchedulingResponse,
+    TierOverlapBlocks, WorkerAvailabilityProvider, WorkerIdSet, WorkerSelectionPolicyFactory,
 };

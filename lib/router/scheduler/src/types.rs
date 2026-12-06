@@ -29,6 +29,14 @@ pub use dynamo_router_protocol::session::{SessionContext, WorkerSelectionInputTr
 pub type OverloadedWorkerProvider =
     Arc<dyn Fn() -> Option<Arc<HashSet<WorkerId>>> + Send + Sync + 'static>;
 
+/// Supplies DP ranks under a bounded request-path overload lease.
+///
+/// The provider keeps the same [`Arc`] while membership is unchanged so callers
+/// can validate prepared candidate rows by pointer instead of comparing sets.
+pub type OverloadedRankSet = FxHashSet<WorkerWithDpRank>;
+pub type OverloadedRankProvider =
+    Arc<dyn Fn() -> Option<Arc<OverloadedRankSet>> + Send + Sync + 'static>;
+
 /// Supplies the authoritative set of workers currently available for selection.
 ///
 /// This is an inclusion set, unlike [`OverloadedWorkerProvider`]'s exclusion
