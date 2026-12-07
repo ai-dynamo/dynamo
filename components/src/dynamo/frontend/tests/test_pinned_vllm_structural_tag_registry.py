@@ -179,3 +179,66 @@ def test_dynamo_structural_tag_limits_call_count(
     assert double.accept_string(double_call) is expect_parallel
     if expect_parallel:
         assert double.accept_token(0)
+
+
+def test_dynamo_binds_ergo_markers_to_control_ids():
+    """Ergo's vocabulary hides its CONTROL pieces, so the tag must use their ids."""
+    ergo = pytest.importorskip("vllm.tool_parsers.ergo_engine_tool_parser")
+    if not hasattr(ergo, "bind_control_ids"):
+        pytest.skip("requires vLLM's bind_control_ids for Ergo")
+    control_ids = {
+        "<ctrl0>": 1,
+        "<ctrl1>": 2,
+        "<ctrl2>": 3,
+        "<ctrl3>": 4,
+        "<ctrl4>": 5,
+        "<ctrl100>": 6,
+    }
+    tokenizer = SimpleNamespace(
+        control_ids=control_ids,
+        all_special_ids=[0, *control_ids.values()],
+        eos_token_id=0,
+    )
+    compiler = xgr.GrammarCompiler(
+        # Like Ergo's vocabulary: special ids are bytes no text matches.
+        xgr.TokenizerInfo(
+            [b"\xff%d" % i for i in range(7)] + [b"x"],
+            vocab_type=xgr.VocabType.RAW,
+            stop_token_ids=[0, 6],
+        ),
+        max_threads=1,
+    )
+    request = ChatCompletionRequest(
+        model="unused",
+        messages=[{"role": "user", "content": "Weather in Paris?"}],
+        tools=[
+            {
+                "type": "function",
+                "function": {
+                    "name": "get_weather",
+                    "strict": True,
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"city": {"type": "string"}},
+                        "required": ["city"],
+                    },
+                },
+            }
+        ],
+        tool_choice="required",
+    )
+    guided = build_tool_call_guided_decoding(
+        request,
+        SimpleNamespace(structural_tag_model="ergo", model_tokenizer=tokenizer),
+        structural_tag_mode="on",
+        structural_tag_scope="always",
+    )
+    assert guided is not None
+    matcher = xgr.GrammarMatcher(
+        compiler.compile_structural_tag(json.dumps(guided["structural_tag"]))
+    )
+    assert matcher.accept_token(4)
+    assert matcher.accept_string('{"name":"get_weather","arguments":{"city":"Paris"}}')
+    assert matcher.accept_token(5)
+    assert not matcher.accept_token(2)
+    assert matcher.accept_token(6)

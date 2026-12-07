@@ -404,8 +404,17 @@ def build_tool_call_guided_decoding(
                 if starts_in_reasoning
                 else tool_parser.get_structural_tag(request_for_tag)
             )
+            if structural_tag is not None and structural_tag_model == "ergo":
+                # Ergo's vocabulary hides its CONTROL markers; match them by id.
+                # Imported here: vLLM releases before Ergo have no such module.
+                from vllm.tool_parsers.ergo_engine_tool_parser import bind_control_ids
+
+                structural_tag = bind_control_ids(
+                    structural_tag, tool_parser.model_tokenizer
+                )
         except (
             AttributeError,
+            ImportError,
             KeyError,
             NotImplementedError,
             RuntimeError,
