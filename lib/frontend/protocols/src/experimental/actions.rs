@@ -274,9 +274,6 @@ mod tests {
         );
     }
 
-    /// A string payload is base64, which only the JSON codec writes. Msgpack rejects one
-    /// instead of taking its UTF-8 bytes, so that a worker's `{"kind": "text", "data":
-    /// "ping"}` cannot be text on msgpack and three other bytes on JSON.
     #[test]
     fn a_string_payload_is_base64_on_json_and_rejected_on_msgpack() {
         let from_worker = serde_json::json!({"kind": "text", "data": "ping"});
