@@ -3,6 +3,7 @@
 
 import asyncio
 import json
+import re
 from contextlib import aclosing, asynccontextmanager
 from copy import deepcopy
 from types import SimpleNamespace
@@ -840,6 +841,40 @@ def test_engine_generate_requires_object_sampling_params_for_prefill_override():
             priority=None,
             sampling_overrides={"max_new_tokens": 1},
         )
+
+
+@pytest.mark.parametrize(
+    ("sampling_params", "label"),
+    [
+        ({"max_new_tokens": 4, "regex": {"pattern": "a+"}}, "sampling_params.regex"),
+        (
+            [{"regex": "a+"}, {"regex": {"pattern": "a+"}}],
+            "sampling_params[1].regex",
+        ),
+    ],
+    ids=["single", "batch"],
+)
+def test_native_generate_rejects_non_string_regex_sampling_param(
+    sampling_params, label
+):
+    with pytest.raises(ValueError, match=re.escape(label)):
+        build_native_generate_request(
+            {"sampling_params": sampling_params},
+            input_ids=[1],
+            request_id="request",
+            priority=None,
+        )
+
+
+def test_native_generate_forwards_string_regex_sampling_param():
+    request = {"sampling_params": {"max_new_tokens": 4, "regex": "a+"}}
+
+    native = build_native_generate_request(
+        request, input_ids=[1], request_id="request", priority=None
+    )
+
+    assert native.sampling_params == {"max_new_tokens": 4, "regex": "a+"}
+    assert request == {"sampling_params": {"max_new_tokens": 4, "regex": "a+"}}
 
 
 def test_engine_generate_allows_top_logprobs_by_default():

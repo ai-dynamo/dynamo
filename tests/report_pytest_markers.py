@@ -237,6 +237,7 @@ STUB_MODULES = [
     "sglang.srt.runtime_context",
     "sglang.srt.sampling",
     "sglang.srt.sampling.custom_logit_processor",
+    "sglang.srt.sampling.sampling_params",
     "sglang.srt.speculative",
     "sglang.srt.speculative.spec_info",
     "sglang.srt.utils",
