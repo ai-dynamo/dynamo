@@ -8,6 +8,7 @@
 //! reason, metrics and `nvext`) is built here, by the code Dynamo's own preprocessor uses.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use dynamo_protocols::types::{
@@ -31,32 +32,32 @@ use dynamo_frontend_protocols::worker::llm_backend::BackendOutput;
 type Chunk = NvCreateChatCompletionStreamResponse;
 
 /// One step of a chat processor's output: what it parsed from the engine tokens it consumed.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct ParsedOutput {
     /// The choice this step belongs to.
-    pub index: Option<u32>,
+    index: Option<u32>,
     /// The content, reasoning, refusal and tool calls parsed in this step. The role is set here.
-    pub delta: Option<ChatCompletionStreamResponseDelta>,
+    delta: Option<ChatCompletionStreamResponseDelta>,
     /// Log probabilities of the tokens behind `delta`, with the processor's token text.
-    pub logprobs: Option<ChatChoiceLogprobs>,
+    logprobs: Option<ChatChoiceLogprobs>,
     /// The generated tokens this step accounts for. A token is reported once, and not at all
     /// when it follows a stop the processor matched.
     #[serde(default)]
-    pub token_ids: Vec<TokenIdType>,
+    token_ids: Vec<TokenIdType>,
     /// Why the choice ended: the engine's reason, or `stop` for a stop the processor matched.
-    pub finish_reason: Option<FinishReason>,
+    finish_reason: Option<FinishReason>,
     /// The stop string or token that ended the choice.
-    pub stop_reason: Option<StopReason>,
+    stop_reason: Option<StopReason>,
     /// The engine's usage report, as it sent it.
-    pub completion_usage: Option<CompletionUsage>,
+    completion_usage: Option<CompletionUsage>,
     /// The engine's `engine_data`, as it sent it.
-    pub engine_data: Option<Box<serde_json::Value>>,
+    engine_data: Option<Box<serde_json::Value>>,
     /// Reasoning tokens this choice has generated so far, when the processor's parser counts
     /// them. Used where the engine reports none. The step that ends the choice is enough.
-    pub reasoning_tokens: Option<u32>,
+    reasoning_tokens: Option<u32>,
     /// The ids to return as `nvext.completion_token_ids` with this step, when they are not
     /// `token_ids`: a processor that withholds text may release its ids with a later step.
-    pub completion_token_ids: Option<Vec<TokenIdType>>,
+    completion_token_ids: Option<Vec<TokenIdType>>,
 }
 
 /// What a chat processor yields.
@@ -74,12 +75,12 @@ struct MessageParts {
     logprobs: Option<ChatChoiceLogprobs>,
     reasoning_tokens: Option<u32>,
     completion_token_ids: Option<Vec<TokenIdType>>,
-    cancelled: bool,
+    is_cancelled: bool,
 }
 
 impl ParsedOutput {
     fn split(self) -> (BackendOutput, MessageParts) {
-        let cancelled = matches!(self.finish_reason, Some(FinishReason::Cancelled));
+        let is_cancelled = matches!(self.finish_reason, Some(FinishReason::Cancelled));
         let output = BackendOutput {
             token_ids: self.token_ids,
             tokens: Vec::new(),
@@ -103,7 +104,7 @@ impl ParsedOutput {
             logprobs: self.logprobs,
             reasoning_tokens: self.reasoning_tokens,
             completion_token_ids: self.completion_token_ids,
-            cancelled,
+            is_cancelled,
         };
         (output, parts)
     }
@@ -137,7 +138,7 @@ impl MessageWriter {
             choice.logprobs = parts.logprobs;
             // A choice that called tools and then stopped ended because of the calls. A
             // cancelled choice did not, though it is reported as stopped.
-            if !parts.cancelled
+            if !parts.is_cancelled
                 && choice.finish_reason == Some(ChoiceFinishReason::Stop)
                 && self.tool_call_choices.contains(&choice.index)
             {
@@ -184,7 +185,8 @@ fn release_completion_token_ids(nvext: &mut Option<serde_json::Value>, released:
 /// What the response to one chat request is built from, when a chat processor serves it.
 pub struct ChatResponseStage {
     generator: DeltaGenerator,
-    scope: RequestScope,
+    /// Length of the prompt the processor routed. Zero until it has.
+    prompt_tokens: Arc<AtomicU32>,
     mm_counts: MultimodalCounts,
 }
 
@@ -200,7 +202,7 @@ impl ChatResponseStage {
         scope.share_tracker(generator.tracker());
         Self {
             generator,
-            scope: scope.clone(),
+            prompt_tokens: scope.prompt_tokens(),
             mm_counts: MultimodalCounts::from_messages(&request.inner.messages),
         }
     }
@@ -220,8 +222,8 @@ impl ChatResponseStage {
             let mut items = items;
             let mut sent_chunk = false;
             while let Some(item) = items.next().await {
-                let parsed = matches!(item.data, Some(ChatProcessorItem::Parsed(_)));
-                if parsed && !sent_chunk {
+                let is_parsed = matches!(item.data, Some(ChatProcessorItem::Parsed(_)));
+                if is_parsed && !sent_chunk {
                     let steps = futures::stream::once(std::future::ready(item)).chain(items);
                     let chunks = self.build(steps, context);
                     futures::pin_mut!(chunks);
@@ -237,7 +239,8 @@ impl ChatResponseStage {
                         "chat processor yielded a parsed step after a finished chunk".to_string(),
                     ),
                 });
-                if parsed {
+                if is_parsed {
+                    context.stop_generating();
                     return;
                 }
             }
@@ -253,7 +256,8 @@ impl ChatResponseStage {
         S: Stream<Item = Annotated<ChatProcessorItem>> + Send + 'static,
     {
         // The processor has routed its request by the time it yields a step.
-        if let Some(prompt_tokens) = self.scope.prompt_tokens() {
+        let prompt_tokens = self.prompt_tokens.load(Ordering::Relaxed);
+        if prompt_tokens > 0 {
             self.generator.update_isl(prompt_tokens);
         }
 
@@ -261,8 +265,12 @@ impl ChatResponseStage {
         // holds the parts of the one step whose chunk is being built. Its only other chunks,
         // the usage trailer, come after the steps end and find it empty.
         let pending = Arc::new(Mutex::new(None::<MessageParts>));
+        // Set by a finished chunk among the steps. The response ends at the error built for it.
+        let mismatched = Arc::new(AtomicBool::new(false));
         let outputs = {
             let pending = pending.clone();
+            let mismatched = mismatched.clone();
+            let context = context.clone();
             steps.map(move |step| {
                 let mut parts = None;
                 let output = step.map_data(|data| match data {
@@ -271,9 +279,12 @@ impl ChatResponseStage {
                         parts = Some(message);
                         Ok(output)
                     }
-                    ChatProcessorItem::Chunk(_) => Err(
-                        "chat processor yielded a finished chunk after a parsed step".to_string(),
-                    ),
+                    ChatProcessorItem::Chunk(_) => {
+                        mismatched.store(true, Ordering::Relaxed);
+                        context.stop_generating();
+                        Err("chat processor yielded a finished chunk after a parsed step"
+                            .to_string())
+                    }
                 });
                 *pending.lock().unwrap() = parts;
                 output
@@ -290,12 +301,16 @@ impl ChatResponseStage {
             None,
             self.mm_counts,
         )
-        .map(move |mut chunk| {
+        .scan(false, move |ended, mut chunk| {
+            if *ended {
+                return std::future::ready(None);
+            }
+            *ended = mismatched.load(Ordering::Relaxed);
             let parts = pending.lock().unwrap().take();
             if let Some(data) = chunk.data.as_mut() {
                 writer.write(data, parts);
             }
-            chunk
+            std::future::ready(Some(chunk))
         })
     }
 }
@@ -321,7 +336,7 @@ mod tests {
         items: Vec<Annotated<ChatProcessorItem>>,
     ) -> Vec<serde_json::Value> {
         let mut out = Vec::new();
-        for chunk in respond_annotated(request, items).await {
+        for chunk in respond_annotated(request, items).await.0 {
             assert!(chunk.error.is_none(), "{:?}", chunk.error);
             if let Some(data) = chunk.data {
                 out.push(serde_json::to_value(&data).unwrap());
@@ -333,7 +348,7 @@ mod tests {
     async fn respond_annotated(
         request: serde_json::Value,
         items: Vec<Annotated<ChatProcessorItem>>,
-    ) -> Vec<Annotated<Chunk>> {
+    ) -> (Vec<Annotated<Chunk>>, Arc<dyn AsyncEngineContext>) {
         let mut body = request;
         body["model"] = "m".into();
         body["messages"] = serde_json::json!([{"role": "user", "content": "hi"}]);
@@ -355,10 +370,11 @@ mod tests {
         scope.complete_request(&mut routed);
         scope.record_prompt(&routed);
 
-        stage
+        let chunks = stage
             .stream(futures::stream::iter(items), request.context())
             .collect()
-            .await
+            .await;
+        (chunks, request.context())
     }
 
     /// Parsed steps become chunks with the envelope Dynamo's preprocessor builds: one id,
@@ -522,7 +538,7 @@ mod tests {
     async fn a_stream_keeps_its_first_kind() {
         let parsed = || step(serde_json::json!({"delta": {"content": "x"}, "token_ids": [10]}));
 
-        let chunks = respond_annotated(
+        let (chunks, context) = respond_annotated(
             serde_json::json!({"stream": true}),
             vec![finished_chunk(), parsed(), parsed()],
         )
@@ -530,13 +546,16 @@ mod tests {
         assert_eq!(chunks.len(), 2, "the response ends at the error");
         assert_eq!(chunks[0].data.as_ref().unwrap().inner.id, "from-processor");
         assert!(chunks[1].data.is_none() && chunks[1].error.is_some());
+        assert!(context.is_stopped());
 
-        let chunks = respond_annotated(
+        let (chunks, context) = respond_annotated(
             serde_json::json!({"stream": true}),
-            vec![parsed(), finished_chunk()],
+            vec![parsed(), finished_chunk(), parsed()],
         )
         .await;
+        assert_eq!(chunks.len(), 2, "the response ends at the error");
         assert_eq!(chunks[0].data.as_ref().unwrap().inner.id, "chatcmpl-req-1");
         assert!(chunks[1].data.is_none() && chunks[1].error.is_some());
+        assert!(context.is_stopped());
     }
 }

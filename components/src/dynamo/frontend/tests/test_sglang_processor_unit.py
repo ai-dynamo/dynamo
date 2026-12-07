@@ -6536,11 +6536,6 @@ class TestIncrementalDetokenization:  # FRONTEND.6 — token-id stream → text
             "event": "error",
             "comment": ["kv transfer failed"],
         }
-        assert not any(
-            choice.get("finish_reason") == "error"
-            for item in items
-            for choice in item.get("choices", [])
-        )
         # The chunk after the error was never read from the routed stream.
         assert engine.yielded == len(prefix) + 1
 

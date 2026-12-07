@@ -276,17 +276,14 @@ impl RequestScope {
 
     /// Have the routed request record its timing and worker on `tracker`, the one the
     /// response reads them from.
-    pub fn share_tracker(&mut self, tracker: Arc<RequestTracker>) {
+    pub(crate) fn share_tracker(&mut self, tracker: Arc<RequestTracker>) {
         self.apply_upstream_elapsed(Some(&tracker));
         self.tracker = Some(tracker);
     }
 
-    /// Length of the prompt the processor routed, once it has.
-    pub fn prompt_tokens(&self) -> Option<u32> {
-        match self.prompt_tokens.load(Ordering::Relaxed) {
-            0 => None,
-            prompt_tokens => Some(prompt_tokens),
-        }
+    /// Length of the prompt the processor routed. Zero until [`Self::record_prompt`] runs.
+    pub(crate) fn prompt_tokens(&self) -> Arc<AtomicU32> {
+        self.prompt_tokens.clone()
     }
 
     /// Note the prompt the processor rendered, for the response's usage and, when the client
@@ -311,7 +308,7 @@ impl RequestScope {
 
     /// Start `tracker`'s arrival age from the time a gateway reports it held the request, so a
     /// backend that orders admission by arrival counts the wait in front of this process too.
-    pub fn apply_upstream_elapsed(&self, tracker: Option<&RequestTracker>) {
+    pub(crate) fn apply_upstream_elapsed(&self, tracker: Option<&RequestTracker>) {
         if let Some(tracker) = tracker
             && let Some(upstream_elapsed) = self.upstream_elapsed
         {

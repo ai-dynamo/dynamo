@@ -224,6 +224,9 @@ class TestBackendInvalidArgumentToHttpError:  # FRONTEND.8 — backend 4xx must 
         ("stop", "cancelled", "cancelled"),
         ("stop", "abort", "cancelled"),
         ("tool_calls", "abort:cancelled", "cancelled"),
+        # A prefixed content filter loses its detail (vLLM's choice, then SGLang's).
+        ("stop", "content_filter:policy", "content_filter"),
+        ("content_filter:policy", "content_filter:policy", "content_filter"),
         # The processor matched a stop itself, whatever the engine said.
         ("stop", None, "stop"),
         ("stop", "length", "stop"),

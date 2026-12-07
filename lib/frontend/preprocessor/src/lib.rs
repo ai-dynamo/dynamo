@@ -1607,7 +1607,7 @@ pub struct MultimodalCounts {
 impl MultimodalCounts {
     /// Count the `image_url` / `video_url` / `audio_url` parts of a chat request's messages.
     /// An `input_audio` part is audio, as it is once Dynamo has preprocessed the request.
-    pub fn from_messages(messages: &[ChatCompletionRequestMessage]) -> Self {
+    pub(crate) fn from_messages(messages: &[ChatCompletionRequestMessage]) -> Self {
         let mut counts = Self::default();
         for part in messages
             .iter()
