@@ -11,7 +11,6 @@ have to ask this worker for it.
 import asyncio
 import json
 import socket
-import uuid
 
 import uvloop
 
@@ -53,11 +52,9 @@ async def worker(runtime: DistributedRuntime):
 
     # 2. Publish the address in the runtime config of this worker's model card.
     #    A real decode worker already registers its model; only the
-    #    set_engine_specific call is new. The incarnation changes on every
-    #    start, so prefill workers can tell a restarted worker from the old
-    #    one: on Kubernetes, a restarted container keeps its instance ID.
+    #    set_engine_specific call is new.
     runtime_config = ModelRuntimeConfig()
-    side_channel = {"host": host, "port": port, "incarnation": uuid.uuid4().hex}
+    side_channel = {"host": host, "port": port}
     runtime_config.set_engine_specific(SIDE_CHANNEL_KEY, json.dumps(side_channel))
     await register_model(
         ModelInput.Tokens,

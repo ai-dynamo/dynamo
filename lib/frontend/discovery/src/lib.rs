@@ -29,7 +29,7 @@ mod worker_set;
 pub use worker_set::WorkerSet;
 
 mod endpoint_card;
-pub use endpoint_card::{list_endpoint_model_cards, wait_for_endpoint_model_card};
+pub use endpoint_card::wait_for_endpoint_model_card;
 
 mod pipeline;
 pub use pipeline::{

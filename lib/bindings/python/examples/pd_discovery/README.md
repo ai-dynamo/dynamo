@@ -16,15 +16,17 @@ worker. The prefill worker never asks a decode worker for its address.
   `ModelRuntimeConfig.set_engine_specific("side_channel", ...)` and
   `register_model`. A real decode worker already registers its model, so only
   the `set_engine_specific` call is new.
-- `prefill.py` serves `prefill.generate` (mock output). Every two seconds it
-  calls `runtime_configs()` on the decode endpoint, which returns the
-  `ModelRuntimeConfig` of each decode worker from discovery, keyed by instance
-  ID, and reads the address from `config.runtime_data["side_channel"]`. It
+- `prefill.py` serves `prefill.generate` (mock output). It reads
+  `watch_runtime_configs()` on a client of the decode endpoint. Each item is
+  the `ModelRuntimeConfig` of each decode worker from discovery, keyed by
+  instance ID, and comes when a decode worker joins, leaves or changes its
+  config. It reads the address with `config.get_engine_specific("side_channel")`,
   connects to each new decode worker and drops the ones that leave.
 
-`Endpoint.runtime_configs()` is new, so a released or nightly `ai-dynamo-runtime`
-may not have it yet. Build the Python bindings from this
-source tree first, as described in
+`Client.watch_runtime_configs()` is new, and `get_engine_specific` returned
+only strings before, so a released or nightly `ai-dynamo-runtime` may not
+work with this example yet. Build the Python bindings from this source tree
+first, as described in
 [Building from Source](../../../../../docs/fern/pages/developer-guide/advanced-customizations/building-from-source.md).
 
 ## Run locally
@@ -52,8 +54,8 @@ Each prefill worker connects to every decode worker, and prints:
 prefill 5a0c58c0314098a0: decode 124b86db51ca2566 at 192.168.1.242:40807 -> 'ack from decode 124b86db51ca2566'
 ```
 
-Start another decode worker and every prefill worker connects to it within one
-check. Stop one and every prefill worker prints:
+Start another decode worker and every prefill worker connects to it right
+away. Stop one and every prefill worker prints:
 
 ```text
 prefill 5a0c58c0314098a0: decode 7391da11afde812d at 192.168.1.242:38553 left
@@ -61,18 +63,21 @@ prefill 5a0c58c0314098a0: decode 7391da11afde812d at 192.168.1.242:38553 left
 
 ## Notes
 
-- Each `runtime_configs()` call lists the model cards from discovery. With Kubernetes
-  discovery it reads a local cache; with etcd it is one read of the model card
-  keys. A failed connection is retried on the next check.
+- The watch follows discovery events; nothing polls. A decode worker is listed
+  once it serves its endpoint and has registered its model. A failed
+  connection is retried every two seconds until the decode worker answers or
+  leaves.
 - A worker that shuts down gracefully leaves the list right away. A worker that
   is killed, which includes Ctrl-C in this example, leaves when its discovery
   lease expires: 10 seconds with the file backend, 30 seconds with etcd
   (`ETCD_LEASE_TTL`). With Kubernetes discovery, a worker leaves when its pod
   stops being ready, for example when the pod starts terminating.
-- Each decode worker publishes a new `incarnation` value when it starts. With
-  Kubernetes discovery, the instance ID comes from the pod name, so a container
-  that restarts in its pod keeps its ID; the new incarnation tells the prefill
-  worker to treat it as a new worker.
+- With Kubernetes discovery, the instance ID comes from the pod name, so a
+  container that restarts in its pod keeps its ID. The watch usually shows it
+  leave and come back, and the prefill workers connect again. Changes close
+  together can arrive as one item, though, so a quick restart can be missed.
+  To notice every restart, publish a value that changes on every start, such
+  as a random ID, and compare it.
 - The model card checksum that the frontend compares across the workers of a
   model ignores `runtime_data` keys such as this one, so per-worker values do
   not split the workers into separate sets.

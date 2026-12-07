@@ -281,20 +281,6 @@ class Endpoint:
         """
         ...
 
-    async def runtime_configs(self) -> Dict[int, ModelRuntimeConfig]:
-        """
-        The runtime config that each instance of this endpoint registered with
-        its model, keyed by instance ID, as discovery lists them now. LoRA
-        adapter registrations are left out.
-
-        Each config is a copy: changing it does not change what the instance
-        published. A value an instance set with
-        ``set_engine_specific(key, json_text)`` is in ``runtime_data[key]`` as
-        JSON text for the same value; whitespace can differ, so parse it with
-        ``json.loads`` rather than comparing text.
-        """
-        ...
-
     @property
     def metrics(self) -> PyRuntimeMetrics:
         """
@@ -343,6 +329,15 @@ class PyAsyncRequestStream:
 
     def __aiter__(self) -> "PyAsyncRequestStream": ...
     async def __anext__(self) -> JsonLike: ...
+
+class RuntimeConfigWatch:
+    """
+    The async iterator ``Client.watch_runtime_configs()`` returns. Each item
+    maps instance ID to ``ModelRuntimeConfig``; see that method.
+    """
+
+    def __aiter__(self) -> "RuntimeConfigWatch": ...
+    async def __anext__(self) -> Dict[int, "ModelRuntimeConfig"]: ...
 
 class TransportType:
     """
@@ -439,6 +434,32 @@ class Client:
         """
         Wait until at least min_count instances have MDC runtime_data containing the
         given string value, and return their sorted instance IDs.
+        """
+        ...
+
+    def watch_runtime_configs(self) -> RuntimeConfigWatch:
+        """
+        Watch the runtime config of each instance of this endpoint.
+
+        Returns an async iterator. Each item is a dict from instance ID to the
+        ``ModelRuntimeConfig`` that instance registered with its model. It
+        holds every instance that is available on the endpoint and has
+        registered a base model; LoRA adapter registrations are left out. This
+        is the same set the router reads. A new item comes after the dict
+        changes: an instance joins or leaves, or its config changes, for
+        example its taints. Changes close together can arrive as one item.
+
+        Instances that are already running arrive in the first items, possibly
+        over several of them. While no instance has registered, no item comes.
+        Each config is a copy: changing it does not change what the instance
+        published.
+
+        The watch stops when the runtime shuts down, or once the iterator is
+        deleted and no ``anext`` call on it is pending::
+
+            async for configs in client.watch_runtime_configs():
+                for instance_id, config in configs.items():
+                    address = config.get_engine_specific("side_channel")
         """
         ...
 
