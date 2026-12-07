@@ -1069,8 +1069,23 @@ jobs:
             exit 1
           fi
       # The AISim wheel no longer ships its operation-latency tables, and the
-      # smoke below runs offline.
+      # smoke below runs offline. The cache is the one shared-test.yml keeps.
+      - name: Read the AISim data revision
+        id: aisim-data
+        run: |
+          revision="$(python -c "from aisim_core.data.default_systems import op_latency_pin; print(op_latency_pin()[1])")"
+          echo "revision=${revision}" >> "$GITHUB_OUTPUT"
+          echo "AISIM_DATA_CACHE=${RUNNER_TEMP}/aisim-data" >> "$GITHUB_ENV"
+      - name: Restore the AISim operation-latency tables
+        id: aisim-data-cache
+        # A cache failure only costs the download in the next step.
+        continue-on-error: true
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        with:
+          path: ${{ runner.temp }}/aisim-data
+          key: aisim-data-${{ steps.aisim-data.outputs.revision }}
       - name: Fetch the AISim operation-latency tables
+        if: ${{ steps.aisim-data-cache.outputs.cache-hit != 'true' }}
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
         run: python -c "from aisim_core.data.default_systems import default_systems_path; default_systems_path()"
