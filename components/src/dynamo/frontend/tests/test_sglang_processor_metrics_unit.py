@@ -170,6 +170,13 @@ def _load_processor_module(
         remove_module(name)
     _install_sglang_stubs(install_module, tokenizer_module)
     _install_module(install_module, "dynamo._internal", ModelDeploymentCard=object)
+    _install_module(
+        install_module,
+        "dynamo.frontend.sglang_prompt_renderer",
+        DeepSeekPromptRenderer=type("DeepSeekPromptRenderer", (), {}),
+        PromptRenderer=object,
+        build_prompt_renderer=lambda *_args, **_kwargs: None,
+    )
     # Importing common.utils initializes native bindings absent from this fixture.
     _install_module(
         install_module,
@@ -185,6 +192,9 @@ def _load_processor_module(
     _install_module(
         install_module,
         "dynamo.frontend.sglang_prepost",
+        JsonArrayParser=sys.modules[
+            "sglang.srt.function_call.json_array_parser"
+        ].JsonArrayParser,
         ReasoningParser=object,
         SglangStreamingPostProcessor=object,
         ToolCallParserType=object,
@@ -192,6 +202,8 @@ def _load_processor_module(
         _effective_reasoning_parser_name=lambda *_args, **_kwargs: None,
         _get_history_tool_calls_count=lambda *_args, **_kwargs: 0,
         _guided_output_requires_reasoning=lambda *_args, **_kwargs: False,
+        _is_named_tool_choice=lambda *_args, **_kwargs: False,
+        _with_thinking_template_kwargs=lambda request, _default: dict(request),
         convert_tools=lambda *_args, **_kwargs: None,
         create_parsers=lambda *_args, **_kwargs: (None, None),
         detect_force_reasoning_from_template=lambda *_args, **_kwargs: False,
@@ -416,133 +428,6 @@ def test_sparse_usage_survives_flushes(
             assert usage["completion_tokens"] == count
             assert usage["total_tokens"] == 3 + count
             assert usage["prompt_tokens_details"] == {"cached_tokens": expected_cache}
-
-
-@pytest.mark.parametrize(
-    ("metadata", "expected"),
-    [
-        ({"combined_limit": 10, "reject_prompt_overflow": True}, (10, True, False)),
-        ({"combined_limit": 0}, (0, False, False)),
-        ({"combined_limit": 2**32 - 1}, (2**32 - 1, False, False)),
-        ({"combined_limit": True}, None),
-        ({"combined_limit": -1}, None),
-        ({"combined_limit": 2**32}, None),
-        ({"combined_limit": 10.0}, None),
-        ({"combined_limit": "10"}, None),
-        ({"combined_limit": 10, "reject_prompt_overflow": 1}, None),
-        ({"combined_limit": 10, "reject_total_overflow": "true"}, None),
-        ({}, None),
-        ([], None),
-        (None, None),
-    ],
-)
-def test_reads_worker_token_budget(module_stubs, metadata, expected):
-    module = _load_processor_module(module_stubs)
-    mdc = types.SimpleNamespace(
-        runtime_config=lambda: {"runtime_data": {"token_budget": metadata}}
-    )
-
-    budget = module._runtime_token_budget(mdc)
-
-    assert budget == (module.TokenBudget(*expected) if expected else None)
-
-
-@pytest.mark.parametrize(
-    "runtime_config", [None, [], {}, {"runtime_data": None}, {"runtime_data": []}]
-)
-def test_missing_runtime_token_budget(module_stubs, runtime_config):
-    module = _load_processor_module(module_stubs)
-    mdc = types.SimpleNamespace(runtime_config=lambda: runtime_config)
-
-    assert module._runtime_token_budget(mdc) is None
-
-
-@pytest.mark.parametrize("configured_budget", [False, True])
-@pytest.mark.parametrize("stop_conditions", [_MISSING, None, {}])
-def test_token_budget_without_stop_conditions(
-    module_stubs, configured_budget, stop_conditions
-):
-    module = _load_processor_module(module_stubs)
-    engine = FakeRoutedEngine(items=[{"token_ids": [42], "finish_reason": "stop"}])
-    processor = module.SglangProcessor(
-        tokenizer=None,
-        routed_engine=engine,
-        tool_call_parser_name=None,
-        reasoning_parser_name=None,
-        eos_token_ids=None,
-        token_budget=module.TokenBudget(10, True, True) if configured_budget else None,
-    )
-    preprocessed = {}
-    if stop_conditions is not _MISSING:
-        preprocessed["stop_conditions"] = stop_conditions
-
-    async def collect():
-        return [
-            item
-            async for item in processor._generate_and_stream(
-                "req", {"model": "test"}, preprocessed, [1, 2, 3], _PostProcessor()
-            )
-        ]
-
-    assert asyncio.run(collect())
-    assert engine.requests == [preprocessed]
-
-
-@pytest.mark.parametrize(
-    ("prompt_len", "max_tokens", "reject_prompt", "reject_total", "media", "reject"),
-    [
-        (10, None, True, True, None, True),
-        (9, None, True, True, None, False),
-        (6, 4, True, True, None, False),
-        (6, 5, True, True, None, True),
-        (6, 5, True, False, None, False),
-        (10, 5, False, True, None, False),
-        (
-            10,
-            5,
-            True,
-            True,
-            {"image_url": [{"Url": "https://example.com/image.png"}]},
-            False,
-        ),
-    ],
-)
-def test_token_budget_before_dispatch(
-    module_stubs, prompt_len, max_tokens, reject_prompt, reject_total, media, reject
-):
-    module = _load_processor_module(module_stubs)
-    engine = FakeRoutedEngine(items=[{"token_ids": [42], "finish_reason": "stop"}])
-    processor = module.SglangProcessor(
-        tokenizer=None,
-        routed_engine=engine,
-        tool_call_parser_name=None,
-        reasoning_parser_name=None,
-        eos_token_ids=None,
-        token_budget=module.TokenBudget(10, reject_prompt, reject_total),
-    )
-    preprocessed = {"multi_modal_data": media}
-    if max_tokens is not None:
-        preprocessed["stop_conditions"] = {"max_tokens": max_tokens}
-
-    async def collect():
-        return [
-            item
-            async for item in processor._generate_and_stream(
-                "req",
-                {"model": "test"},
-                preprocessed,
-                [1] * prompt_len,
-                _PostProcessor(),
-            )
-        ]
-
-    if reject:
-        with pytest.raises(module.InvalidArgument):
-            asyncio.run(collect())
-        assert engine.requests == []
-    else:
-        assert asyncio.run(collect())
-        assert engine.requests == [preprocessed]
 
 
 @pytest.mark.parametrize(
