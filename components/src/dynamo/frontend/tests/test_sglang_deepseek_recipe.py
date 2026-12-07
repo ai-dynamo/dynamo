@@ -651,6 +651,23 @@ def test_filtered_tools_leave_tool_choice_to_host_grammar(tokenizer):
     assert prompt.endswith("<｜Assistant｜></think>")
 
 
+def test_v4_recipe_rejects_image_inputs(tokenizer):
+    url = "https://example.com/image.png"
+    request = {
+        "messages": [
+            {
+                "role": "user",
+                "content": [{"type": "image_url", "image_url": {"url": url}}],
+            }
+        ]
+    }
+    with pytest.raises(
+        sglang_deepseek.RecipeRequestError,
+        match="DeepSeek-V4 does not support image inputs",
+    ):
+        render(request, tokenizer, spec="dsv4", images=[url])
+
+
 def test_v41_image_slots_match_worker_order(tokenizer):
     images = ["https://example.com/first.png", "https://example.com/second.png"]
     request = {

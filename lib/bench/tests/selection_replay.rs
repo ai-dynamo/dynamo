@@ -136,21 +136,31 @@ fn replays_every_request_through_the_frontend_lifecycle() {
 
 #[test]
 fn saturation_runs_on_while_the_router_queues() {
-    // Queue whenever every rank has prefill in flight, with few admission slots, so
-    // queued requests hold every slot while they wait on engine actions.
-    let corpus =
-        Arc::new(corpus::generate(Path::new(MOONCAKE_TRACE), &params(512, 32), 4).unwrap());
-    let result = replay(
-        &corpus,
-        Mode::Saturation {
-            admission_window: 4,
-        },
-        Some(0.0),
-    );
+    // Queue whenever every rank has prefill in flight, with fewer admission slots
+    // than the router parks requests. No warmup, so the lanes' first requests, four
+    // to a rank, are window requests.
+    let admission_window = 2;
+    let params = WorkloadParams {
+        warmup_ms: 0,
+        ..params(512, 32)
+    };
+    let corpus = Arc::new(corpus::generate(Path::new(MOONCAKE_TRACE), &params, 4).unwrap());
+    let result = replay(&corpus, Mode::Saturation { admission_window }, Some(0.0));
     assert_eq!(result.failed, 0, "{:?}", result.failure_samples);
     assert_eq!(result.admitted + result.rejected, result.window_requests);
-    // Queued admissions held every slot at least once, and trace time ran on.
-    assert!(result.stall_advances > 0, "the router never queued");
+    // A parked request waits on an engine action, which only trace time brings, and
+    // trace time moves only as requests are issued. So parked requests hold no
+    // admission slot: requests were issued with a window's worth already parked. The
+    // scheduler has at most one arrival in hand, so more than a window's worth in its
+    // queue means at least that many parked.
+    let queued = result
+        .admissions_queued
+        .expect("window requests were issued");
+    assert!(
+        queued.max > admission_window as u64,
+        "at most {} requests were queued as one was issued",
+        queued.max
+    );
 }
 
 /// Three three-turn sessions, each turn extending the last, in a temporary Mooncake

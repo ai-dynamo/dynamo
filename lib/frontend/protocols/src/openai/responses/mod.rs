@@ -22,6 +22,7 @@ pub use tool_names::ToolNameMap;
 
 use std::collections::{HashMap, HashSet};
 
+use dynamo_error::annotated::AnnotationsProvider;
 use dynamo_protocols::types::responses::{
     AssistantRole, FunctionCallOutput, FunctionToolCall, IncludeEnum, IncompleteDetails,
     InputContent, InputImageContent, InputItem, InputOutputMessageContent, InputParam, InputRole,
@@ -48,7 +49,6 @@ use dynamo_protocols::types::{
     FunctionObject, FunctionType, ImageUrl, ReasoningContent,
     ReasoningEffort as ChatReasoningEffort, ResponseFormat, ServiceTier as ChatServiceTier,
 };
-use dynamo_runtime::protocols::annotated::AnnotationsProvider;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;

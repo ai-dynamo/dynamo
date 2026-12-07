@@ -105,8 +105,9 @@ The Rust HTTP server also reads these environment variables, which are not expos
 </ParamField>
 
 <ParamField path="DYN_HTTP_GRACEFUL_SHUTDOWN_TIMEOUT_SECS" type="integer" default="5">
-  Maximum time the Frontend waits for admitted HTTP response bodies and `/v1/realtime` WebSocket
-  tasks to finish after shutdown begins. New inference requests are rejected while draining.
+  Maximum time the Frontend waits for admitted HTTP response bodies, `/v1/realtime` WebSocket
+  tasks, and KServe gRPC RPCs to finish after shutdown begins. New inference requests are rejected
+  while draining. A KServe gRPC RPC still running when the time is up is cancelled.
 </ParamField>
 
 <ParamField path="DYN_HTTP_OVERLOAD_STATUS_CODE" type="integer" default="529">
@@ -720,7 +721,7 @@ For guidance on choosing thresholds, see [Request Rejection](../../kubernetes/fa
 </ParamField>
 
 <ParamField path="--grpc-metrics-port" type="integer" default="8788">
-  HTTP metrics port for the gRPC service.
+  HTTP port for the gRPC service's system routes (`/health`, `/live`, `/metrics`). Only used with `--kserve-grpc-server`.
 
   Environment variable: `DYN_GRPC_METRICS_PORT`
 </ParamField>

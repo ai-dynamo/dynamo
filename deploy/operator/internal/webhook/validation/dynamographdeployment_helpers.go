@@ -29,6 +29,7 @@ import (
 	nvidiacomv1beta1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dra"
+	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/features"
 	grovev1alpha1 "github.com/ai-dynamo/grove/operator/api/core/v1alpha1"
 	corev1 "k8s.io/api/core/v1"
@@ -221,6 +222,44 @@ func hasIntraPodFailover(spec *nvidiacomv1beta1.DynamoGraphDeploymentSpec) bool 
 		}
 	}
 	return false
+}
+
+// backendFrameworkChangeBlockers returns the reasons a component prevents a
+// change of the graph backend framework. Old and new state both count, so one
+// update cannot drop a blocking setting and change the framework together.
+// newComponent must not be nil. oldComponent is nil for a component the old
+// graph did not have.
+func backendFrameworkChangeBlockers(
+	newComponent *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec,
+	oldComponent *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec,
+) []string {
+	states := []*nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec{newComponent}
+	if oldComponent != nil {
+		states = append(states, oldComponent)
+	}
+
+	var planner, multinode, checkpoint, failover bool
+	for _, component := range states {
+		planner = planner || component.ComponentType == nvidiacomv1beta1.ComponentTypePlanner
+		multinode = multinode || component.GetNumberOfNodes() > 1
+		checkpoint = checkpoint || dynamo.GetCheckpoint(component) != nil
+		failover = failover || failoverFor(component) != nil || gpuMemoryServiceFor(component) != nil
+	}
+
+	var blockers []string
+	if planner {
+		blockers = append(blockers, "is a planner")
+	}
+	if multinode {
+		blockers = append(blockers, "is multinode")
+	}
+	if checkpoint {
+		blockers = append(blockers, "has experimental.checkpoint enabled")
+	}
+	if failover {
+		blockers = append(blockers, "sets experimental.failover or experimental.gpuMemoryService")
+	}
+	return blockers
 }
 
 func componentsByName(

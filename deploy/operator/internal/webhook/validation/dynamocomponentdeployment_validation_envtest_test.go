@@ -1710,6 +1710,53 @@ func TestDynamoComponentDeploymentValidator_Validate(t *testing.T) {
 			oldDeployment: betaDCDForAdmission(nil),
 			deployment:    betaDCDForAdmission(nil),
 		},
+		// Backend framework resolution. Admission runs the resolution that
+		// rendering runs, so a component rendering cannot resolve is never admitted.
+		{
+			name: "backend framework that disagrees with the worker command is rejected",
+			deployment: betaDCDForAdmission(func(dcd *nvidiacomv1beta1.DynamoComponentDeployment) {
+				dcd.Spec.BackendFramework = admissionVLLMBackend
+				dcd.Spec.PodTemplate.Spec.Containers[0].Command = []string{"python3", "-m", "dynamo.sglang"}
+			}),
+			wantWebhookErrs: []string{`spec.backendFramework: Invalid value: "vllm": backend framework mismatch: detected "sglang" from command but explicitly configured as "vllm"`},
+		},
+		{
+			name: "worker command that launches two backend frameworks is rejected",
+			deployment: betaDCDForAdmission(func(dcd *nvidiacomv1beta1.DynamoComponentDeployment) {
+				dcd.Spec.BackendFramework = ""
+				dcd.Spec.PodTemplate.Spec.Containers[0].Command = []string{"sh", "-c", "python3 -m dynamo.vllm; python3 -m dynamo.sglang"}
+			}),
+			wantWebhookErrs: []string{`spec.backendFramework: Invalid value: "": could not determine backend framework: multiple backend frameworks detected from command: [sglang vllm]`},
+		},
+		{
+			name:               "unchanged stored backend framework mismatch is rejected on update",
+			seedWithoutWebhook: true,
+			oldDeployment: betaDCDForAdmission(func(dcd *nvidiacomv1beta1.DynamoComponentDeployment) {
+				dcd.Spec.BackendFramework = admissionVLLMBackend
+				dcd.Spec.PodTemplate.Spec.Containers[0].Command = []string{"python3", "-m", "dynamo.sglang"}
+			}),
+			deployment: betaDCDForAdmission(func(dcd *nvidiacomv1beta1.DynamoComponentDeployment) {
+				dcd.Spec.BackendFramework = admissionVLLMBackend
+				dcd.Spec.PodTemplate.Spec.Containers[0].Command = []string{"python3", "-m", "dynamo.sglang"}
+				dcd.Labels = map[string]string{"updated": "true"}
+			}),
+			wantWebhookErrs: []string{`spec.backendFramework: Invalid value: "vllm": backend framework mismatch: detected "sglang" from command but explicitly configured as "vllm"`},
+		},
+		{
+			name: "backend framework that matches the worker command is admitted",
+			deployment: betaDCDForAdmission(func(dcd *nvidiacomv1beta1.DynamoComponentDeployment) {
+				dcd.Spec.BackendFramework = admissionVLLMBackend
+				dcd.Spec.PodTemplate.Spec.Containers[0].Command = []string{"python3", "-m", "dynamo.vllm"}
+			}),
+		},
+		{
+			name: "v1alpha1 converted backend framework that disagrees with the worker command is rejected",
+			deployment: alphaDCDForAdmission(func(dcd *nvidiacomv1alpha1.DynamoComponentDeployment) {
+				dcd.Spec.BackendFramework = admissionVLLMBackend
+				dcd.Spec.ExtraPodSpec.MainContainer.Command = []string{"python3", "-m", "dynamo.sglang"}
+			}),
+			wantWebhookErrs: []string{`spec.backendFramework: Invalid value: "vllm": backend framework mismatch: detected "sglang" from command but explicitly configured as "vllm"`},
+		},
 		{
 			name: "v1alpha1 backend framework update reaches and is rejected by the webhook",
 			oldDeployment: alphaDCDForAdmission(func(dcd *nvidiacomv1alpha1.DynamoComponentDeployment) {

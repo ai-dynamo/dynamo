@@ -21,10 +21,11 @@ use dynamo_model_card::local_model::runtime_config::{
     VLLM_ENABLE_TOWER_CONNECTOR_LORA_RUNTIME_KEY, VLLM_GENERATE_CONTENT_PARTS_CAPABILITY,
 };
 use dynamo_model_card::model_card::ModelDeploymentCard;
+use dynamo_model_card::model_type::ModelType;
 use dynamo_model_card::router_config::LoadThresholdConfig;
 use dynamo_preprocessor::OpenAIPreprocessor;
 
-use dynamo_frontend_protocols::types::{
+use crate::types::{
     RealtimeBidirectionalEngine,
     generic::tensor::TensorStreamingEngine,
     openai::{
@@ -314,6 +315,38 @@ impl Model {
             .load()
             .values()
             .any(|worker_set| worker_set.is_prefill_set())
+    }
+
+    /// The model types some WorkerSet has an engine for, from one load of the
+    /// WorkerSets. A type is set exactly when its `has_*_engine` check is true. This
+    /// is the one table from [`ModelType`] to engines: the catalog's per-type and
+    /// all-types questions both read it.
+    pub(crate) fn engine_model_types(&self) -> ModelType {
+        let mut types = ModelType::empty();
+        for worker_set in self.worker_sets.load().values() {
+            for (has_engine, model_type) in [
+                (worker_set.has_chat_engine(), ModelType::Chat),
+                (worker_set.has_completions_engine(), ModelType::Completions),
+                (worker_set.has_embeddings_engine(), ModelType::Embedding),
+                (worker_set.has_images_engine(), ModelType::Images),
+                (worker_set.has_audios_engine(), ModelType::Audios),
+                (
+                    worker_set.has_transcriptions_engine(),
+                    ModelType::Transcriptions,
+                ),
+                (worker_set.has_videos_engine(), ModelType::Videos),
+                (worker_set.has_tensor_engine(), ModelType::TensorBased),
+                (worker_set.has_realtime_engine(), ModelType::Realtime),
+                (worker_set.has_classify_engine(), ModelType::Classify),
+                (worker_set.has_pooling_engine(), ModelType::Pooling),
+                (worker_set.has_rerank_engine(), ModelType::Rerank),
+            ] {
+                if has_engine {
+                    types |= model_type;
+                }
+            }
+        }
+        types
     }
 
     /// Check if any WorkerSet has a chat engine.
@@ -2818,7 +2851,7 @@ mod tests {
 
     /// Build a chat completions engine backed by the in-tree echo engine.
     fn make_test_chat_engine()
-    -> dynamo_frontend_protocols::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine{
+    -> crate::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine {
         Arc::new(crate::engines::StreamingEngineAdapter::new(
             crate::engines::make_echo_engine(),
         ))

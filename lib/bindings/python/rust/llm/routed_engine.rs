@@ -152,7 +152,7 @@ impl RoutedEngine {
                     .await
                     .map_err(routed_error_to_pyerr)?;
                 let task_context = stream.context();
-                let (tx, rx) = tokio::sync::mpsc::channel::<RsAnnotated<Py<PyAny>>>(32);
+                let (tx, rx) = tokio::sync::mpsc::channel::<RsAnnotated<crate::PendingPy>>(32);
 
                 tokio::spawn(async move {
                     loop {
@@ -168,15 +168,10 @@ impl RoutedEngine {
                             break;
                         };
 
-                        let py_response = Python::attach(|py| {
-                            response.map_data(|data| {
-                                pythonize(py, &data)
-                                    .map(|obj| obj.unbind())
-                                    .map_err(|e| format!("pythonize failed: {e}"))
-                            })
-                        });
+                        let response =
+                            response.map_data(|data| Ok(crate::PendingPy::EngineOutput(data)));
 
-                        if tx.send(py_response).await.is_err() {
+                        if tx.send(response).await.is_err() {
                             task_context.stop_generating();
                             break;
                         }

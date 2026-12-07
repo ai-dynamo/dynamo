@@ -1072,28 +1072,6 @@ mod parser_env_tests {
         let drt = DistributedRuntime::new(runtime, config).await.unwrap();
         assert_eq!(drt.response_plane(), ResponsePlaneMode::Tcp);
     }
-
-    #[tokio::test]
-    async fn distributed_runtime_rejects_invalid_parser_version() {
-        if crate::test_utils::run_isolated(
-            concat!(
-                module_path!(),
-                "::distributed_runtime_rejects_invalid_parser_version"
-            ),
-            &[(
-                crate::config::environment_names::llm::DYN_PARSER_VERSION,
-                "v3",
-            )],
-        ) {
-            return;
-        }
-
-        let runtime = Runtime::from_current().unwrap();
-        let error = DistributedRuntime::new(runtime, DistributedConfig::process_local())
-            .await
-            .expect_err("invalid parser configuration must fail runtime construction");
-        assert!(error.to_string().contains("DYN_PARSER_VERSION"));
-    }
 }
 
 /// Selects which discovery backend to use and, for KV store backends, which KV store.

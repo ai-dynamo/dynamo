@@ -8,7 +8,7 @@
 //! in `dynamo-discovery`, `dynamo-preprocessor`, and `dynamo-router-host`.
 
 pub mod entrypoint;
-mod frontend_load;
+pub(crate) mod frontend_input;
 pub mod grpc;
 pub mod http;
 

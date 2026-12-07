@@ -876,6 +876,55 @@ pub mod kserve_test {
         }
     }
 
+    /// A message sent on an open stream after the drain starts is a new inference,
+    /// so the frontend ends the stream instead of serving it.
+    #[rstest]
+    #[tokio::test]
+    async fn test_stream_infer_rejects_a_message_sent_after_the_drain_starts(
+        text_input: inference::model_infer_request::InferInputTensor,
+    ) {
+        let port = get_random_port().await;
+        let service = service_with_engines(port).0;
+        let lifecycle = service.http_service().state().service_observer();
+        let _running = RunningService::spawn(service);
+        let mut client = get_ready_client(port, 5).await;
+
+        let request = ModelInferRequest {
+            model_name: "split".into(),
+            model_version: "1".into(),
+            id: "1234".into(),
+            inputs: vec![text_input],
+            ..Default::default()
+        };
+        let (send_second, second) = tokio::sync::oneshot::channel::<()>();
+        let outbound = async_stream::stream! {
+            yield request.clone();
+            let _ = second.await;
+            yield request;
+        };
+        let mut inbound = client
+            .model_stream_infer(Request::new(outbound))
+            .await
+            .unwrap()
+            .into_inner();
+
+        let first = timeout(Duration::from_secs(5), inbound.message())
+            .await
+            .expect("the first message must be answered")
+            .unwrap()
+            .expect("a response to the first message");
+        assert!(first.error_message.is_empty(), "{}", first.error_message);
+
+        lifecycle.start_draining();
+        send_second.send(()).unwrap();
+
+        let status = timeout(Duration::from_secs(5), inbound.message())
+            .await
+            .expect("the stream must end once the drain has started")
+            .expect_err("a message sent while draining must not be served");
+        assert_eq!(status.code(), tonic::Code::Unavailable);
+    }
+
     #[rstest]
     #[tokio::test]
     async fn test_stream_infer_failure(

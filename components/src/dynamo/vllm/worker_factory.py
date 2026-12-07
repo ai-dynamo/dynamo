@@ -1956,6 +1956,7 @@ class WorkerFactory:
                 default_chat_template_kwargs=apply_default_thinking_mode_to_template_kwargs(
                     {}, config.dyn_default_thinking_mode
                 ),
+                output_token_limit=config.max_output_tokens,
             )
         if "realtime" in supported_tasks:
             handlers["transcription"] = RealtimeTranscriptionHandler.from_engine(

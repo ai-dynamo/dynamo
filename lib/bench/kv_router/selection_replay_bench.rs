@@ -93,7 +93,8 @@ struct Args {
     /// Fixed mode: the scale that offers this many window requests per second.
     #[arg(long)]
     target_rate: Option<f64>,
-    /// Saturation mode: admissions allowed in flight at once.
+    /// Saturation mode: a request is issued while fewer admissions than this are
+    /// unanswered and not in the router's queue.
     #[arg(long, default_value_t = 512)]
     admission_window: usize,
 

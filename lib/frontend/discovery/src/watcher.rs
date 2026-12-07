@@ -21,10 +21,8 @@ use dynamo_runtime::{
 use dynamo_scheduler::host::PrefillLoadEstimator;
 
 use crate::WorkerSet;
+use crate::types::generic::realtime::{DynamoRealtimeClientEvent, RealtimeServerEvent};
 use dynamo_frontend_protocols::request_state::tracker::WORKER_TYPE_DECODE;
-use dynamo_frontend_protocols::types::generic::realtime::{
-    DynamoRealtimeClientEvent, RealtimeServerEvent,
-};
 use dynamo_frontend_protocols::worker::preprocessor::PreprocessedEmbeddingRequest;
 use dynamo_frontend_protocols::{
     openai::{
@@ -411,6 +409,10 @@ impl ModelWatcher {
         discovery_stream: DiscoveryStream,
         namespace_filter: NamespaceFilter,
     ) {
+        // Build a worker's pipeline from its card while the worker starts. Routing still waits
+        // for its endpoint, which discovery lists only once the worker is ready.
+        self.drt.discovery().include_starting_model_cards();
+
         let dispatch_handle = self.model_update_tx.clone().map(|external_tx| {
             let (dispatch_tx, mut dispatch_rx) = tokio::sync::mpsc::unbounded_channel();
             *self.model_update_dispatch.lock() = Some(dispatch_tx);
@@ -3833,7 +3835,7 @@ request_classifier:
         watcher.chat_engine_factory = Some(Arc::new(|_, _, _| {
             Box::pin(async {
                 Ok(Arc::new(UncalledEngine)
-                    as dynamo_frontend_protocols::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine)
+                    as crate::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine)
             })
         }));
         assert!(!spec.representative.card.is_systemone_serial_eligible());
@@ -3872,7 +3874,7 @@ request_classifier:
         watcher.chat_engine_factory = Some(Arc::new(|_, _, _| {
             Box::pin(async {
                 Ok(Arc::new(UncalledEngine)
-                    as dynamo_frontend_protocols::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine)
+                    as crate::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine)
             })
         }));
 
@@ -4485,7 +4487,7 @@ request_classifier:
 
     #[tokio::test]
     async fn parser_validation_respects_engine_factory_ownership() {
-        use dynamo_frontend_protocols::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine;
+        use crate::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine;
         use std::sync::atomic::Ordering;
 
         const SCENARIO: &str = "DYNAMO_FACTORY_PARSER_SCENARIO";
