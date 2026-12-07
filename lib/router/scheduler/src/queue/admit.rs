@@ -29,6 +29,7 @@ impl SelectedWorkerForRequest {
             potential_decode_blocks: selection.potential_decode_blocks,
             selection_trace: self.selection_trace,
             log_fields: selection.log_fields,
+            backend_priority: None,
         }
     }
 }
@@ -297,7 +298,8 @@ impl<
         };
 
         let non_max_overlap_selection = selected.non_max_overlap_selection.take();
-        let response = selected.into_response(request);
+        let mut response = selected.into_response(request);
+        response.backend_priority = context.gate_backend_priority;
 
         if !request.mode.is_tracked() {
             if context
@@ -363,6 +365,7 @@ impl<
             attempt_tx,
             lifecycle_transfer,
             eligibility_refresh: _,
+            gate_backend_priority: _,
         } = context;
         if request.response_is_closed() {
             tracing::debug!(

@@ -238,7 +238,7 @@ impl DispatchGate for ThunderAgentGate {
         // sessionless head: it goes without the snapshot or the ledger lock.
         let info = head.info();
         let (Some(request_id), Some(_)) = (info.request_id(), info.session_context()) else {
-            return DispatchDecision::Go { target: None };
+            return DispatchDecision::go(None);
         };
         let capacities = self.inner.capacities();
         self.inner
@@ -378,9 +378,7 @@ mod tests {
         // a fits; b must wait for room, with a forced-dispatch time.
         assert_eq!(
             gate.check(&head("a1", &session_a, 200)),
-            DispatchDecision::Go {
-                target: Some(WorkerWithDpRank::new(1, 0))
-            }
+            DispatchDecision::go(Some(WorkerWithDpRank::new(1, 0)))
         );
         gate.dispatched(
             &head("a1", &session_a, 200),
@@ -400,7 +398,7 @@ mod tests {
                 "default",
                 Instant::now()
             )),
-            DispatchDecision::Go { target: None }
+            DispatchDecision::go(None)
         );
 
         // a's turn ends at 50 context tokens: the ledger changes and the queue is woken for b.
@@ -416,14 +414,13 @@ mod tests {
                 request_id: "a1".into(),
                 worker: WorkerWithDpRank::new(1, 0),
                 context_tokens: Some(50),
+                cached_tokens: None,
             })
             .await;
         assert!(wakes.load(Ordering::Relaxed) > before);
         assert_eq!(
             gate.check(&head("b1", &session_b, 200)),
-            DispatchDecision::Go {
-                target: Some(WorkerWithDpRank::new(1, 0))
-            }
+            DispatchDecision::go(Some(WorkerWithDpRank::new(1, 0)))
         );
     }
 
@@ -454,16 +451,14 @@ mod tests {
         assert!(classify(&mut classifier, request).is_ok());
         assert_eq!(
             gate.check(&head("a1", &session, 200)),
-            DispatchDecision::Go { target: Some(pin) }
+            DispatchDecision::go(Some(pin))
         );
 
         assert!(classify(&mut classifier, session_request("b1", "b", 200)).is_ok());
         let unpinned = SessionContext::new("b".into(), None, None, None);
         assert_eq!(
             gate.check(&head("b1", &unpinned, 200)),
-            DispatchDecision::Go {
-                target: Some(WorkerWithDpRank::new(1, 0))
-            }
+            DispatchDecision::go(Some(WorkerWithDpRank::new(1, 0)))
         );
     }
 }

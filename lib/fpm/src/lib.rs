@@ -29,6 +29,8 @@ use dynamo_runtime::transports::event_plane::EventPublisher;
 
 use dynamo_runtime::transports::zmq::sockets::{connect_sub_socket, multipart_message};
 
+pub mod work_steps;
+
 const FPM_TOPIC: &str = "forward-pass-metrics";
 const FPM_VERSION: i32 = 1;
 /// Matches Python `_FpmPublisherThread.HEARTBEAT_INTERVAL`.

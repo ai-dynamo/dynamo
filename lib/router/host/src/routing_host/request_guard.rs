@@ -865,13 +865,19 @@ impl RequestGuard {
         };
         lifecycle.responding();
         lifecycle.observe_output_tokens(new_tokens);
-        if let Some(total_tokens) = item
+        if let Some(usage) = item
             .data
             .as_ref()
             .and_then(|data| data.completion_usage.as_ref())
-            .map(|usage| usage.total_tokens as usize)
         {
-            lifecycle.observe_context_tokens(total_tokens);
+            lifecycle.observe_context_tokens(usage.total_tokens as usize);
+            if let Some(cached) = usage
+                .prompt_tokens_details
+                .as_ref()
+                .and_then(|details| details.cached_tokens)
+            {
+                lifecycle.observe_cached_tokens(cached as usize);
+            }
         }
     }
 

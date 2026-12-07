@@ -241,7 +241,7 @@ impl State {
         now: Instant,
     ) -> DispatchDecision {
         self.expire_retained_programs(now);
-        let go = |target| DispatchDecision::Go { target };
+        let go = DispatchDecision::go;
         let Some(request) = self.requests.get(request_id) else {
             // Not classified here (no session, or registered before the limit): untracked.
             return go(None);
@@ -1265,7 +1265,7 @@ mod tests {
     }
 
     fn go(target: Option<WorkerWithDpRank>) -> DispatchDecision {
-        DispatchDecision::Go { target }
+        DispatchDecision::go(target)
     }
 
     fn complete(
@@ -1289,6 +1289,7 @@ mod tests {
                 request_id: request_id.into(),
                 worker,
                 context_tokens: Some(tokens),
+                cached_tokens: None,
             },
             caps,
             now,
