@@ -11,6 +11,11 @@ fn parse_http_endpoint(raw: &str) -> Result<HttpEndpoint, String> {
     HttpEndpoint::parse(raw, "--vllm-http-endpoint").map_err(|error| error.to_string())
 }
 
+fn parse_kv_transfer_config(raw: &str) -> Result<serde_json::Value, serde_json::Error> {
+    serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(raw)
+        .map(serde_json::Value::Object)
+}
+
 #[derive(clap::Parser, Clone, Debug)]
 #[command(
     name = "dynamo-vllm-sidecar",
@@ -33,6 +38,11 @@ pub struct Args {
     /// The value includes tensor, pipeline, prefill-context, and data parallelism.
     #[arg(long, env = "DYN_VLLM_RL_WORLD_SIZE")]
     pub vllm_rl_world_size: Option<NonZeroU32>,
+
+    /// The engine's --kv-transfer-config JSON, for advertising hint sources.
+    /// Requires a vLLM build containing vllm-project/vllm#71018.
+    #[arg(long, env = "DYN_VLLM_KV_TRANSFER_CONFIG", value_parser = parse_kv_transfer_config)]
+    pub vllm_kv_transfer_config: Option<serde_json::Value>,
 }
 
 impl Args {
@@ -45,6 +55,7 @@ impl Args {
             http_endpoint: self.vllm_http_endpoint,
             rl_world_size: self.vllm_rl_world_size,
             structural_tag: common.dyn_structural_tag.take(),
+            kv_transfer_config: self.vllm_kv_transfer_config,
             worker: common.worker_config(),
         }
     }
@@ -78,6 +89,8 @@ mod tests {
             "http://worker.example:8120",
             "--vllm-rl-world-size",
             "4",
+            "--vllm-kv-transfer-config",
+            r#"{"kv_connector":"OffloadingConnector"}"#,
             "--dyn-structural-tag",
             "false",
             "--request-plane",
@@ -119,6 +132,10 @@ mod tests {
             Some(parse_http_endpoint("http://worker.example:8120").unwrap())
         );
         assert_eq!(options.rl_world_size, NonZeroU32::new(4));
+        assert_eq!(
+            options.kv_transfer_config,
+            Some(serde_json::json!({"kv_connector":"OffloadingConnector"}))
+        );
         // An explicit `false`, which the engine must not turn back on.
         assert_eq!(options.structural_tag, Some(StructuralTagFlag(None)));
 

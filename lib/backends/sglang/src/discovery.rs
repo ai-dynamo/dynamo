@@ -130,6 +130,7 @@ pub(crate) struct EngineInfo {
     pub allow_auto_truncate: bool,
     /// Host-cache tokens published as native offloading capacity.
     pub native_offloading_capacity: Option<u64>,
+    pub kv_hint_endpoints: Result<crate::kv_hints::Endpoints, DynamoError>,
     /// The engine's KV-event publishers, authoritative even when empty.
     pub kv_events: Result<NodeMetadata, DynamoError>,
 }
@@ -283,6 +284,11 @@ pub(crate) fn engine_info(discovery: Discovery) -> Result<EngineInfo, DynamoErro
             &deployment,
             &model_info.architectures,
         ),
+        kv_hint_endpoints: if deployment.enable_hierarchical_cache && deployment.nnodes == 1 {
+            crate::kv_hints::source_endpoints(&server_info.internal_states)
+        } else {
+            Ok(Default::default())
+        },
         kv_events: kv_events(&deployment),
     })
 }

@@ -608,7 +608,12 @@ impl HandoffFixture for Fixture {
             .into_iter()
             .find_map(|response| response.outputs?.finish_info?.kv_transfer_params)
             .expect("native prefill handoff");
-        let mut forwarded = decode_wire.kv.unwrap().kv_transfer_params.unwrap();
+        let Some(pb::kv_cache_parameters::KvTransferParamsEncoding::KvTransferParams(
+            mut forwarded,
+        )) = decode_wire.kv.unwrap().kv_transfer_params_encoding
+        else {
+            panic!("expected native KV handoff");
+        };
         assert_eq!(
             forwarded.fields["mocker_request_id"].kind,
             Some(prost_types_v14::value::Kind::StringValue(id.to_string()))

@@ -20,6 +20,7 @@ const SUPPORTED_API_VERSION: &str = "vllm";
 /// generation controls: the reasoning gate, thinking budgets, forbidden token
 /// sequences, and explicit sampling zeros.
 const PROTO_0_6: (u64, u64, u64) = (0, 6, 0);
+const PROTO_0_7: (u64, u64, u64) = (0, 7, 0);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct ModelIdentity {
@@ -134,6 +135,10 @@ impl DiscoveredModel {
     /// Whether vLLM confirms it reads the vllm-proto 0.5 generation controls.
     pub(crate) fn reports_proto_0_6(&self) -> bool {
         parse_proto_version(&self.server.proto_version).is_some_and(|version| version >= PROTO_0_6)
+    }
+
+    pub(crate) fn supports_lossless_hints(&self) -> bool {
+        parse_proto_version(&self.server.proto_version).is_some_and(|version| version >= PROTO_0_7)
     }
 
     /// Whether vLLM reports version 0.33 or later, including its pre-releases and

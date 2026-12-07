@@ -7,6 +7,14 @@ use dynamo_backend_common::engine::RoutingHints;
 use dynamo_backend_common::{BackendError, ErrorType, SamplingOptions, StopConditions};
 use serde_json::json;
 
+fn build_generate_request(
+    request: PreprocessedRequest,
+    request_id: String,
+    mode: DisaggregationMode,
+) -> Result<pb::GenerateRequest, DynamoError> {
+    super::build_generate_request(request, request_id, mode, false)
+}
+
 fn assert_invalid(error: DynamoError) {
     assert_eq!(
         error.error_type(),
@@ -122,7 +130,7 @@ fn plugin_projects_kv_transfer() {
         }));
         let wire = build_generate_request(request, "native".into(), mode).unwrap();
         let kv = struct_to_json_v14(
-            wire.kv.unwrap().kv_transfer_params.unwrap(),
+            wire_kv_transfer(&wire.kv.unwrap()).unwrap(),
             PEER,
             KV_TRANSFER_PARAMS,
         )
@@ -388,7 +396,7 @@ fn native_handoff_ports_and_opaque_payloads_are_preserved() {
             .unwrap();
             assert_eq!(
                 struct_to_json_v14(
-                    wire.kv.unwrap().kv_transfer_params.unwrap(),
+                    wire_kv_transfer(&wire.kv.unwrap()).unwrap(),
                     PEER,
                     KV_TRANSFER_PARAMS
                 )
@@ -412,19 +420,14 @@ fn vllm_extensions_preserve_native_fields() {
     assert_eq!(sampling.seed, Some(123));
     let decoding = sent.decoding.as_ref().unwrap();
     assert!(matches!(
-        decoding.structured_output,
-        Some(pb::decoding_parameters::StructuredOutput::Json(_))
+        decoding.legacy_structured_output,
+        Some(pb::decoding_parameters::LegacyStructuredOutput::Json(_))
     ));
     let kv = sent.kv.as_ref().unwrap();
     assert!(kv.bypass_prefix_cache);
     assert_eq!(kv.cache_salt, "dynamo-cache-salt:cache-salt");
     assert_eq!(
-        struct_to_json_v14(
-            kv.kv_transfer_params.clone().unwrap(),
-            PEER,
-            KV_TRANSFER_PARAMS
-        )
-        .unwrap(),
+        struct_to_json_v14(wire_kv_transfer(kv).unwrap(), PEER, KV_TRANSFER_PARAMS).unwrap(),
         json!({"connector_data": {"values": [1, true, null]}})
     );
 }
@@ -568,8 +571,13 @@ fn reasoning_parser_kwargs_ignore_keys_the_gate_cannot_carry() {
         .unwrap()
         .engine_reasoning_gate
         .unwrap();
+    let Some(pb::engine_reasoning_gate::ChatTemplateKwargsEncoding::ChatTemplateKwargs(kwargs)) =
+        gate.chat_template_kwargs_encoding
+    else {
+        panic!("expected legacy reasoning kwargs");
+    };
     assert_eq!(
-        gate.chat_template_kwargs.unwrap().fields["enable_thinking"].kind,
+        kwargs.fields["enable_thinking"].kind,
         Some(prost_types_v14::value::Kind::BoolValue(false))
     );
 }
@@ -592,7 +600,7 @@ fn sampling_passthrough_reaches_decoding_parameters() {
 
 #[test]
 fn guide_variants_preserve_type_and_payload() {
-    use pb::decoding_parameters::StructuredOutput;
+    use pb::decoding_parameters::LegacyStructuredOutput as StructuredOutput;
     for (guide, expected) in [
         (
             GuidedDecodingOptions {
@@ -625,7 +633,7 @@ fn guide_variants_preserve_type_and_payload() {
                 choice: Some(vec!["yes".into(), "no".into()]),
                 ..Default::default()
             },
-            StructuredOutput::Choice(pb::decoding_parameters::StringChoices {
+            StructuredOutput::Choice(pb::structured_output::StringChoices {
                 choices: vec!["yes".into(), "no".into()],
             }),
         ),
@@ -648,7 +656,10 @@ fn guide_variants_preserve_type_and_payload() {
         request.sampling_options.guided_decoding = Some(guide);
         let wire = build_generate_request(request, "guide".into(), DisaggregationMode::Aggregated)
             .unwrap();
-        assert_eq!(wire.decoding.unwrap().structured_output, Some(expected));
+        assert_eq!(
+            wire.decoding.unwrap().legacy_structured_output,
+            Some(expected)
+        );
     }
 }
 
@@ -733,7 +744,7 @@ fn decode_requires_and_preserves_valid_handoff_metadata() {
         build_generate_request(request, "decode".into(), DisaggregationMode::Decode).unwrap();
     assert_eq!(
         struct_to_json_v14(
-            wire.kv.unwrap().kv_transfer_params.unwrap(),
+            wire_kv_transfer(&wire.kv.unwrap()).unwrap(),
             PEER,
             KV_TRANSFER_PARAMS
         )
@@ -1462,8 +1473,32 @@ fn kv_hints_reach_vllm_without_inexact_actions() {
     assert_eq!(action.action_id, "a1");
     assert_eq!(action.action_type, "kv.fetch");
     assert_eq!(action.action_version, "1.0");
+    let Some(pb::kv_hint_action::PayloadEncoding::Payload(payload)) =
+        action.payload_encoding.clone()
+    else {
+        panic!("expected legacy KV hint payload");
+    };
     assert_eq!(
-        struct_to_json_v14(action.payload.clone().unwrap(), PEER, KV_HINT_PAYLOAD).unwrap(),
+        struct_to_json_v14(payload, PEER, KV_HINT_PAYLOAD).unwrap(),
         json!({"source_control_endpoint": "tcp://127.0.0.1:23280", "block_hashes": [11, 22]})
     );
+}
+
+#[test]
+fn kv_hint_json_preserves_full_width_unsigned_hashes() {
+    use prost_v14::Message;
+
+    let hashes = vec![11, (1 << 63) + 1, u64::MAX];
+    let hint = KvHint::new("msg", vec![kv_fetch("a1", hashes.clone())]);
+    let wire = kv_hint_to_proto(hint, true).encode_to_vec();
+    let decoded = pb::KvHintsEnvelope::decode(wire.as_slice()).unwrap();
+    let [action] = decoded.actions.as_slice() else {
+        panic!("expected one KV fetch");
+    };
+    let Some(pb::kv_hint_action::PayloadEncoding::PayloadJson(payload)) = &action.payload_encoding
+    else {
+        panic!("expected lossless JSON");
+    };
+    let value: serde_json::Value = serde_json::from_str(payload).unwrap();
+    assert_eq!(value["block_hashes"], json!(hashes));
 }

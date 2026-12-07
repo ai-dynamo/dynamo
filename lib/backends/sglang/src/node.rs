@@ -139,6 +139,8 @@ impl NodeInfo {
         }
         let start = infos[0];
         let mut engine = start.clone();
+        engine.kv_hint_endpoints =
+            crate::kv_hints::merge_endpoints(infos.iter().map(|info| &info.kv_hint_endpoints));
         engine.max_total_num_tokens = min_present(infos, |info| info.max_total_num_tokens);
         engine.native_offloading_capacity =
             min_present(infos, |info| info.native_offloading_capacity);

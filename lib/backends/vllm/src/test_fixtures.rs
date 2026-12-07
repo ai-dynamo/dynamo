@@ -112,6 +112,7 @@ pub(crate) fn sequence_response(
                 kv_transfer_params,
                 ec_transfer_params: None,
                 num_cached_tokens: None,
+                ..Default::default()
             }),
             ..Default::default()
         }),
@@ -163,9 +164,28 @@ pub(crate) fn encode_response(
                 kv_transfer_params: None,
                 ec_transfer_params,
                 num_cached_tokens: None,
+                ..Default::default()
             }),
             ..Default::default()
         }),
+    }
+}
+
+pub(crate) fn wire_kv_transfer(cache: &pb::KvCacheParameters) -> Option<prost_types_v14::Struct> {
+    match &cache.kv_transfer_params_encoding {
+        Some(pb::kv_cache_parameters::KvTransferParamsEncoding::KvTransferParams(value)) => {
+            Some(value.clone())
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn wire_ec_transfer(cache: &pb::KvCacheParameters) -> Option<prost_types_v14::Struct> {
+    match &cache.ec_transfer_params_encoding {
+        Some(pb::kv_cache_parameters::EcTransferParamsEncoding::EcTransferParams(value)) => {
+            Some(value.clone())
+        }
+        _ => None,
     }
 }
 

@@ -769,6 +769,36 @@ fn sglang_0521_request_controls_are_forwarded() {
 }
 
 #[test]
+fn kv_fetch_payload_keeps_unsigned_block_hashes_over_grpc() {
+    use prost_v14::Message;
+
+    let mut request = request();
+    let payload = json!({
+        "source_control_endpoint": "tcp://[2001:db8::1]:24100",
+        "block_hashes": [(1_u64 << 53) + 1, 1_u64 << 63, u64::MAX],
+    });
+    request.kv_hint = Some(KvHint::new(
+        "message",
+        vec![KvHintAction {
+            action_id: "a1".into(),
+            action_type: "kv.fetch".into(),
+            action_version: "1.0".into(),
+            payload: serde_json::from_value(payload.clone()).unwrap(),
+        }],
+    ));
+    let mapped = build(&request, DisaggregationMode::Aggregated).unwrap();
+    let decoded = pb::GenerateRequest::decode(mapped.encode_to_vec().as_slice()).unwrap();
+    let Some(pb::kv_hints_envelope_or_list::Value::One(hint)) = decoded.kv_hints.unwrap().value
+    else {
+        panic!("expected one KV-hint envelope");
+    };
+    assert_eq!(
+        serde_json::from_str::<Value>(hint.actions[0].payload.as_deref().unwrap()).unwrap(),
+        payload
+    );
+}
+
+#[test]
 fn adapter_and_cache_identity_are_forwarded_without_routed_rank() {
     let mut request = request();
     request.mdc_sum = Some("model-cache-key".to_string());

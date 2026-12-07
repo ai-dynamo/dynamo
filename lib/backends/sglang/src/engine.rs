@@ -52,6 +52,7 @@ pub struct SglangEngine {
 struct StartedState {
     listeners: NodeListeners,
     kv_event_sources: Vec<DiscoveredKvEventSource>,
+    inventory: Vec<dynamo_backend_common::state_agent::InventorySource>,
     combined_token_limit: Option<u32>,
 }
 
@@ -358,7 +359,15 @@ impl LLMEngine for SglangEngine {
         )?;
         // Before native HTTP readiness, which may spend the rest of the
         // startup deadline: the worker group's DNS lookup needs some of it.
-        let kv_event_sources = discover_kv_event_sources(&node, &mut config, deadline).await?;
+        let inventory = crate::kv_hints::inventory(&node, mode)?;
+        let kv_event_sources = if inventory.is_empty() {
+            discover_kv_event_sources(&node, &mut config, deadline).await?
+        } else {
+            config
+                .runtime_data
+                .remove(dynamo_kv_hints::KV_HINT_TRANSFER_SOURCE_CONTROL_ENDPOINTS_RUNTIME_KEY);
+            Vec::new()
+        };
         let native_http = self.native_http(&started, &endpoints, deadline).await?;
         if native_http.is_some() {
             config
@@ -401,6 +410,7 @@ impl LLMEngine for SglangEngine {
             .set(StartedState {
                 listeners,
                 kv_event_sources,
+                inventory,
                 combined_token_limit,
             })
             .map_err(|_| client::engine_shutdown("sglang sidecar already started"))?;
@@ -636,6 +646,15 @@ impl LLMEngine for SglangEngine {
             })
             .collect())
     }
+
+    async fn inventory_sources(
+        &self,
+    ) -> Result<Vec<dynamo_backend_common::state_agent::InventorySource>, DynamoError> {
+        self.state
+            .get()
+            .map(|state| state.inventory.clone())
+            .ok_or_else(|| client::engine_shutdown("sglang sidecar is not started"))
+    }
 }
 
 pub(crate) fn discovery_bootstrap_port(discovery: &EngineInfo) -> Result<Option<u16>, DynamoError> {
@@ -867,6 +886,7 @@ fn build_engine_config(
     let enable_eagle = sglang_eagle_enabled(discovery.speculative_algorithm.as_deref());
 
     let mut runtime_data = HashMap::new();
+    crate::kv_hints::register(node, mode, &mut runtime_data)?;
     runtime_data.insert(
         "grpc_service".to_string(),
         Value::String(GRPC_SERVICE.to_string()),
@@ -1750,6 +1770,104 @@ mod tests {
         // The option field for a typed caller, and the flag for the sidecar's operator.
         assert!(message.contains("set `bootstrap_host`"), "{message}");
         assert!(message.contains("`--bootstrap-host`"), "{message}");
+    }
+
+    #[test]
+    fn hicache_registers_only_complete_engine_reported_hint_sources() {
+        use dynamo_kv_hints::{
+            KV_HINT_TRANSFER_CAPABILITY_KEY, KV_HINT_TRANSFER_SOURCE_CONTROL_ENDPOINTS_RUNTIME_KEY,
+            KV_HINT_TRANSFER_WORKER_TYPE_RUNTIME_KEY,
+        };
+
+        let listener = |rank, hicache, first, second| {
+            discovery(|reported| {
+                reported.server.port = 30000 + rank;
+                reported.deployment.enable_hierarchical_cache = hicache;
+                reported.deployment.dp_size = 2;
+                reported.deployment.dp_rank = Some(rank);
+                reported.deployment.node_listeners = (0..2)
+                    .map(|offset| pb::NodeRustListener {
+                        port_offset: offset,
+                        dp_rank: offset,
+                        http_port: 30000 + offset,
+                        grpc_port: Some(30010 + offset),
+                    })
+                    .collect();
+                let source = |dp_rank, source_control_endpoint| {
+                    json!({"dp_rank": dp_rank, "source_control_endpoint": source_control_endpoint,
+                        "capabilities": ["router_hint"]})
+                };
+                let mut sources = Vec::new();
+                if first {
+                    sources.push(source(0, "tcp://worker-0:24100"));
+                }
+                if second {
+                    sources.push(source(1, "tcp://[2001:db8::1]:24132"));
+                }
+                reported.server.internal_states =
+                    vec![json!({"kv_hint_sources": sources}).to_string()];
+            })
+        };
+        let mode = DisaggregationMode::Aggregated;
+        let build = |infos: &[EngineInfo]| {
+            let node = node_of(infos, mode).unwrap();
+            super::build_engine_config(&node, mode, None, None)
+        };
+        let config = build(&[
+            listener(0, true, true, false),
+            listener(1, true, true, true),
+        ])
+        .unwrap();
+        assert_eq!(config.runtime_data[KV_HINT_TRANSFER_CAPABILITY_KEY], true);
+        assert_eq!(
+            config.runtime_data[KV_HINT_TRANSFER_WORKER_TYPE_RUNTIME_KEY],
+            "aggregated"
+        );
+        assert_eq!(
+            config.runtime_data[KV_HINT_TRANSFER_SOURCE_CONTROL_ENDPOINTS_RUNTIME_KEY],
+            json!({"0": "tcp://worker-0:24100", "1": "tcp://[2001:db8::1]:24132"})
+        );
+        assert!(
+            build(&[
+                listener(0, true, true, false),
+                listener(1, true, false, false)
+            ])
+            .is_err()
+        );
+        for hicache in [true, false] {
+            let config = build(&[
+                listener(0, hicache, !hicache, !hicache),
+                listener(1, hicache, !hicache, !hicache),
+            ])
+            .unwrap();
+            assert!(!config.runtime_data.contains_key("router_hint"));
+        }
+    }
+
+    #[test]
+    fn hicache_inventory_uses_the_engine_owned_raw_stream() {
+        let owner = "01010101010101010101010101010101:02020202020202020202020202020202/0303030303030303/00000000000000000000000000000000";
+        let report = |format| {
+            discovery(|reported| {
+                reported.deployment.enable_hierarchical_cache = true;
+                reported.server.internal_states = vec![json!({
+                "kv_hint_sources": [{"dp_rank":0,"source_control_endpoint":"tcp://worker:24100",
+                    "capabilities":["router_hint","kvcr_inventory"],"cache_owner_id":owner}],
+                "kv_event_sources": [{"dp_rank":0,"endpoint":"tcp://worker:23080",
+                    "block_size":64,"topic":"engine-incarnation","format":format}]
+            }).to_string()];
+            })
+        };
+        let mode = DisaggregationMode::Aggregated;
+        let node = node_of(&[report("dynamo")], mode).unwrap();
+        let inventory = crate::kv_hints::inventory(&node, mode).unwrap();
+        assert_eq!(inventory.len(), 1);
+        assert_eq!(inventory[0].owner.to_string(), owner);
+        assert_eq!(inventory[0].raw_topic, "engine-incarnation");
+        assert_eq!(inventory[0].block_size, 64);
+        assert!(inventory[0].process_local_inventory);
+        let wrong_format = node_of(&[report("framework")], mode).unwrap();
+        assert!(crate::kv_hints::inventory(&wrong_format, mode).is_err());
     }
 
     #[test]

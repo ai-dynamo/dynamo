@@ -467,6 +467,7 @@ pub struct Worker {
     engine_cleanup: CancellationToken,
     /// KV-aware-routing publisher handles. Drained in `cleanup_once` while NATS is alive.
     publishers: Option<PublisherHandles>,
+    inventory: Option<Arc<crate::state_agent::KvStateAttachmentOwner>>,
     /// Framework-owned lifecycle gauges. Set in `setup_publishing` after
     /// `engine.start()` succeeds; observed in `cleanup_once` and the drain
     /// step. Always present once `start()` returns Ok, independent of
@@ -502,6 +503,7 @@ impl Worker {
             engine_route_shutdown: CancellationToken::new(),
             engine_cleanup: CancellationToken::new(),
             publishers: None,
+            inventory: None,
             lifecycle: None,
             admission_gate: WorkerAdmissionGate::default(),
         }
@@ -766,12 +768,24 @@ impl Worker {
         let lifecycle =
             crate::metrics::LifecycleGauges::new(&engine_metrics, model_load_time_seconds)?;
 
+        let sources = match &self.engine {
+            EngineKind::Llm(engine) => engine.inventory_sources().await?,
+            EngineKind::Raw(_) => Vec::new(),
+        };
+        let state_agent = !sources.is_empty();
+        if state_agent && !self.config.enable_kv_routing {
+            return Err(err(
+                ErrorType::Backend(BackendError::InvalidArgument),
+                "KV state-agent inventory requires KV routing",
+            ));
+        }
         self.setup_publishing(
             &endpoint,
             &engine_config,
             &engine_metrics,
             model_load_time_seconds,
             lifecycle,
+            state_agent,
         )
         .await?;
 
@@ -785,6 +799,30 @@ impl Worker {
             return Ok(());
         }
 
+        if state_agent {
+            let state_endpoint = self
+                .config
+                .kv_state_endpoint
+                .clone()
+                .unwrap_or_else(|| endpoint.id());
+            let descriptors = sources
+                .into_iter()
+                .map(|source| source.descriptor(worker_id, state_endpoint.clone()))
+                .collect();
+            let owner = crate::state_agent::KvStateAttachmentOwner::start(
+                endpoint.clone(),
+                worker_id,
+                descriptors,
+            )
+            .await
+            .map_err(|error| {
+                err(
+                    ErrorType::Backend(BackendError::CannotConnect),
+                    format!("attach KV state-agent inventory: {error:#}"),
+                )
+            })?;
+            self.inventory = Some(owner);
+        }
         self.serve_with_orchestrator(&engine_config, endpoint, shutdown.clone())
             .await
     }
@@ -802,6 +840,7 @@ impl Worker {
         engine_metrics: &crate::metrics::EngineMetrics,
         model_load_time_seconds: f64,
         lifecycle: crate::metrics::LifecycleGauges,
+        state_agent: bool,
     ) -> Result<(), DynamoError> {
         let ctx = crate::engine::MetricsCtx {
             model: &engine_config.model,
@@ -822,7 +861,11 @@ impl Worker {
         } else {
             None
         };
-        let kv_sources = self.engine.kv_event_sources().await?;
+        let kv_sources = if state_agent {
+            Vec::new()
+        } else {
+            self.engine.kv_event_sources().await?
+        };
         if kv_sources.is_empty() && bindings.dp_ranks.is_empty() {
             tracing::debug!(
                 "engine returned no KV sources / dp_ranks; skipping KV/snapshot publishers"
@@ -831,7 +874,7 @@ impl Worker {
             self.lifecycle = Some(lifecycle);
             return Ok(());
         }
-        let enable_local_indexer = self.config.effective_enable_local_indexer();
+        let enable_local_indexer = !state_agent && self.config.effective_enable_local_indexer();
         // None for raw engines (no block-structured KV cache).
         let kv_cache_block_size = engine_config
             .llm
@@ -1028,6 +1071,11 @@ impl Worker {
         }
         let cleanup_start = std::time::Instant::now();
         self.engine_cleanup.cancel();
+        if let Some(owner) = self.inventory.take()
+            && let Err(error) = owner.close().await
+        {
+            tracing::warn!(%error, "KV state-agent inventory cleanup failed");
+        }
         match self.engine.cleanup().await {
             Ok(()) => tracing::info!("Engine cleanup complete"),
             Err(e) => tracing::error!(error = %e, "engine cleanup failed"),
@@ -1072,11 +1120,12 @@ impl Worker {
         } else {
             None
         };
-        let mut local_model = build_local_model(
+        let mut local_model = build_local_model_with_source(
             &self.config,
             engine_config,
             self.engine.is_raw(),
             self.engine.tensor_model_config(),
+            self.inventory.is_some(),
         )
         .await?;
         tracing::debug!("local model built");
@@ -2236,12 +2285,23 @@ pub(crate) async fn build_local_model(
     name_only: bool,
     tensor_model_config: Option<dynamo_model_card::tensor_model::TensorModelConfig>,
 ) -> Result<LocalModel, DynamoError> {
+    build_local_model_with_source(config, engine_config, name_only, tensor_model_config, false)
+        .await
+}
+
+async fn build_local_model_with_source(
+    config: &WorkerConfig,
+    engine_config: &EngineConfig,
+    name_only: bool,
+    tensor_model_config: Option<dynamo_model_card::tensor_model::TensorModelConfig>,
+    state_agent: bool,
+) -> Result<LocalModel, DynamoError> {
     let served_name = resolve_served_name(config, engine_config)
         .or_else(|| Some(engine_config.model.clone()))
         .filter(|s| !s.is_empty());
 
     // Use the same effective setting for publisher setup and model metadata.
-    let enable_local_indexer = config.effective_enable_local_indexer();
+    let enable_local_indexer = !state_agent && config.effective_enable_local_indexer();
 
     // None for raw engines → all-`None` fields → no KV/DP/bootstrap hints.
     let llm = engine_config.llm.clone().unwrap_or_default();
@@ -2295,6 +2355,7 @@ pub(crate) async fn build_local_model(
         exclude_tools_when_tool_choice_none: config.exclude_tools_when_tool_choice_none,
         structural_tag: config.structural_tag.clone(),
         enable_local_indexer,
+        kv_event_source_mode: state_agent.then(|| "state_agent_v2".to_string()),
         kv_state_endpoint: config.kv_state_endpoint.clone(),
         disaggregated_endpoint,
         runtime_data,

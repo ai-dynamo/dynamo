@@ -14,7 +14,9 @@ Check the versions in your deployment.
 
 The standard generation path requires one completion per request (`n=1`). It accepts image, video, and audio input. It does not accept prompt embeddings or per-request `mm_processor_kwargs`. The sidecar provides basic structured output. It supports fewer constraint controls than the in-process backend.
 
-The sidecar forwards the router's KV hint to aggregated and prefill requests. The vLLM gRPC API carries each hint action's payload as a `google.protobuf.Struct`, whose numbers are doubles. A 64-bit block hash in `kv.fetch` is an example of an integer above 2^53. If a payload holds such an integer, the sidecar drops that action with a warning. The request runs without the action.
+For KVCR peer fetch, use a vLLM build containing [vLLM #71018](https://github.com/vllm-project/vllm/pull/71018) and pass the engine's `--kv-transfer-config` JSON to the sidecar as `--vllm-kv-transfer-config` (or `DYN_VLLM_KV_TRANSFER_CONFIG`). When a secondary tier opts in with `router_capabilities: ["router_hint"]`, the sidecar advertises the configured control endpoint for each local DP rank. Aggregated and prefill requests carry hint payloads as lossless JSON, including full-width block hashes. With `dynamo_state_agent` configured, run one state agent in the worker namespace. Configure the native engine's ZMQ event topic as the first 16 hex digits of SHA-256 over the sorted canonical CacheOwner IDs joined by newlines. The state agent publishes KVCR source coordinates in this mode, not the worker's model card.
+
+Without the sidecar option, hint forwarding uses the legacy protobuf `Struct` encoding. Its numbers are doubles, so actions whose payload cannot be encoded exactly are dropped with a warning; the request still runs.
 
 Runtime weight updates require the engine to report support for weight updates. Sleep and wake controls require engine support for sleep mode. Configure speculative decoding in the native engine. Test each model, algorithm, routing, disaggregation, and telemetry combination separately.
 
@@ -31,6 +33,8 @@ SGLang's Rust server downloads HTTP and HTTPS media URLs from any host. This inc
 SGLang's Rust server does not support LoRA adapters.
 
 Configure HiCache and speculative decoding in the native engine. The sidecar reports HiCache capacity for configurations that it recognizes. It also handles EAGLE-family routing metadata and draft-token reserves; the reserves need [sgl-project/sglang#45859](https://github.com/sgl-project/sglang/pull/45859), and without it an EAGLE engine gets no token budget. Test each model, algorithm, routing, disaggregation, and telemetry combination separately.
+
+KVCR peer fetch with HiCache requires a single-node SGLang engine that reports scheduler-owned `kv_hint_sources` in gRPC `GetServerInfo.internal_states`. Engines without this discovery metadata do not advertise `router_hint`. When `publish_inventory` is enabled, the engine must also report Dynamo-format `kv_event_sources` in those states. Run one KV state agent in the worker namespace to consume those streams instead of the legacy sidecar event publisher.
 
 Request migration can retry a stream that closes early without an error. See the [shared operational limits](#operational-limits) for migration rules, observability, planning, cache offloading, and shutdown behavior.
 

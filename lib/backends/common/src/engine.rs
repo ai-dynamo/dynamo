@@ -328,6 +328,13 @@ pub trait LLMEngine: Send + Sync + 'static {
         Ok(Vec::new())
     }
 
+    /// Raw inventory streams owned by the engine and consumed by a state agent.
+    async fn inventory_sources(
+        &self,
+    ) -> Result<Vec<crate::state_agent::InventorySource>, DynamoError> {
+        Ok(Vec::new())
+    }
+
     /// Wire up Prometheus surfaces. Called once by `Worker` after
     /// [`start`](LLMEngine::start) succeeds. Default returns an empty
     /// [`MetricsBindings`] (no per-rank gauges, no foreign callbacks).

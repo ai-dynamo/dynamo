@@ -135,12 +135,14 @@ impl PreparedRequest {
                 .into());
             }
         }
-        let transfer_role = KvTransferRole::classify(
-            request
-                .kv
-                .as_ref()
-                .and_then(|kv| kv.kv_transfer_params.as_ref()),
-        )?;
+        let transfer_role = KvTransferRole::classify(request.kv.as_ref().and_then(|kv| {
+            match &kv.kv_transfer_params_encoding {
+                Some(pb::kv_cache_parameters::KvTransferParamsEncoding::KvTransferParams(
+                    params,
+                )) => Some(params),
+                _ => None,
+            }
+        }))?;
         match (config.mode, transfer_role) {
             (ServerMode::Aggregated, KvTransferRole::Prefill | KvTransferRole::Decode) => {
                 return Err(Status::failed_precondition(
@@ -351,6 +353,7 @@ impl PreparedRequest {
                 kv_transfer_params: (self.mode == ServerMode::Prefill).then(|| self.handoff()),
                 ec_transfer_params: None,
                 num_cached_tokens: None,
+                ..Default::default()
             }),
             ..Default::default()
         }

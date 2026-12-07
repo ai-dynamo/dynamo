@@ -191,7 +191,7 @@ impl pb::inference_server::Inference for FakeVllm {
         let request_kv = request
             .kv
             .as_ref()
-            .and_then(|kv| kv.kv_transfer_params.clone())
+            .and_then(crate::test_fixtures::wire_kv_transfer)
             .map(|value| struct_to_json_v14(value, "vLLM", "kv_transfer_params"))
             .transpose()
             .map_err(|error| Status::invalid_argument(error.to_string()))?;
@@ -1679,7 +1679,7 @@ async fn assert_encoder_cache_handoff(mut source_request: PreprocessedRequest) {
                 .kv
                 .as_ref()
                 .expect("encode cache parameters")
-                .ec_transfer_params
+                .ec_transfer_params_encoding
                 .is_none()
         );
     }
@@ -1717,7 +1717,7 @@ async fn assert_encoder_cache_handoff(mut source_request: PreprocessedRequest) {
             downstream_wire
                 .kv
                 .as_ref()
-                .and_then(|kv| kv.ec_transfer_params.clone())
+                .and_then(crate::test_fixtures::wire_ec_transfer)
                 .expect("forwarded EC metadata"),
             "vLLM",
             "ec_transfer_params",
@@ -1759,9 +1759,9 @@ async fn assert_encoder_cache_handoff(mut source_request: PreprocessedRequest) {
                 .expect("decode request");
             assert_eq!(wire_media(&decode_wire), expected_media);
             let decode_cache = decode_wire.kv.expect("decode cache parameters");
-            assert!(decode_cache.kv_transfer_params.is_some());
+            assert!(decode_cache.kv_transfer_params_encoding.is_some());
             let decode_ec = struct_to_json_v14(
-                decode_cache.ec_transfer_params.expect("decode EC metadata"),
+                crate::test_fixtures::wire_ec_transfer(&decode_cache).expect("decode EC metadata"),
                 "vLLM",
                 "ec_transfer_params",
             )
@@ -2572,7 +2572,7 @@ async fn prefill_decode_handoff_is_opaque_and_repeatable() {
         let requests = server.service.requests.lock().await;
         let decode_wire = requests.last().unwrap().kv.as_ref().unwrap();
         let decoded = struct_to_json_v14(
-            decode_wire.kv_transfer_params.clone().unwrap(),
+            crate::test_fixtures::wire_kv_transfer(decode_wire).unwrap(),
             "vLLM",
             "kv_transfer_params",
         )
