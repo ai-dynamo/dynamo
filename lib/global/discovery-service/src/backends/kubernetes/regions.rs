@@ -112,7 +112,8 @@ impl ClusterRegions {
 
     fn stand_in(&self, cluster: &str) -> PoolLocation {
         let mut unplaced = self.unplaced.lock().unwrap_or_else(PoisonError::into_inner);
-        if unplaced.insert(cluster.to_owned()) {
+        if !unplaced.contains(cluster) {
+            unplaced.insert(cluster.to_owned());
             tracing::warn!(
                 cluster,
                 "no region is known for this pool cluster, so its pools are listed with the \
@@ -149,8 +150,8 @@ struct KarmadaRegions {
     settled: watch::Sender<bool>,
     watching: OnceLock<()>,
     stop: CancellationToken,
-    /// Each member and `spec.region` already logged as unusable.
-    unusable: Mutex<HashSet<(String, String)>>,
+    /// Each member's `spec.region` last logged as unusable.
+    unusable: Mutex<HashMap<String, serde_json::Value>>,
 }
 
 impl KarmadaRegions {
@@ -170,7 +171,7 @@ impl KarmadaRegions {
     }
 
     /// A member's location, from its `spec.region`. A region that cannot be
-    /// used is logged once for each value.
+    /// used is logged unless it is the last one logged for the member.
     fn location(&self, cluster: &str) -> Option<PoolLocation> {
         self.ensure_watching();
         let member = self
@@ -182,20 +183,18 @@ impl KarmadaRegions {
             .get("region")
             .filter(|region| !region.is_null())?;
         let location = region.as_str().and_then(PoolLocation::in_region);
-        if location.is_none()
-            && self
-                .unusable
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .insert((cluster.to_owned(), region.to_string()))
-        {
-            tracing::warn!(
-                cluster,
-                %region,
-                "the member Cluster's spec.region cannot be a pool region: it must be a \
-                 non-empty string without surrounding whitespace or control characters; its \
-                 pools are placed as if it named none"
-            );
+        if location.is_none() {
+            let mut unusable = self.unusable.lock().unwrap_or_else(PoisonError::into_inner);
+            if unusable.get(cluster) != Some(region) {
+                unusable.insert(cluster.to_owned(), region.clone());
+                tracing::warn!(
+                    cluster,
+                    %region,
+                    "the member Cluster's spec.region cannot be a pool region: it must be a \
+                     non-empty string without surrounding whitespace or control characters; \
+                     its pools are placed as if it named none"
+                );
+            }
         }
         location
     }
@@ -361,6 +360,7 @@ mod tests {
             member("west", serde_json::json!({"region": " us-west-1"})),
             member("north", serde_json::json!({"region": 7})),
             member("south", serde_json::json!({})),
+            member("central", serde_json::json!({"region": null})),
         ]);
         let configured = [("east", "eu-west-9"), ("west", "us-west-2")].map(|(cluster, region)| {
             (cluster.to_owned(), PoolLocation::in_region(region).unwrap())
@@ -369,7 +369,8 @@ mod tests {
             karmada: Some(karmada),
             ..ClusterRegions::new(HashMap::from(configured), None)
         };
-        let mut listings = ["east", "west", "north", "south"].map(|cluster| listing(cluster, ""));
+        let mut listings =
+            ["east", "west", "north", "south", "central"].map(|cluster| listing(cluster, ""));
         regions.locate(&mut listings);
         let regions_of = |listings: &[PoolListing]| {
             listings
@@ -378,10 +379,11 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         // Karmada wins over the flag; a region that cannot be used is
-        // ignored, and a member without one falls back quietly.
+        // ignored, and a member without one, or with a null one, falls back
+        // quietly.
         assert_eq!(
             regions_of(&listings),
-            ["us-east-2", "us-west-2", "north", "south"]
+            ["us-east-2", "us-west-2", "north", "south", "central"]
         );
         let overridden = regions.overridden.lock().unwrap().clone();
         assert_eq!(overridden, HashSet::from(["east".to_owned()]));
@@ -395,15 +397,15 @@ mod tests {
             .clone();
         assert_eq!(
             unusable,
-            HashSet::from([
-                ("west".to_owned(), "\" us-west-1\"".to_owned()),
-                ("north".to_owned(), "7".to_owned()),
+            HashMap::from([
+                ("west".to_owned(), serde_json::json!(" us-west-1")),
+                ("north".to_owned(), serde_json::json!(7)),
             ])
         );
         let unplaced = regions.unplaced.lock().unwrap().clone();
         assert_eq!(
             unplaced,
-            HashSet::from(["north".to_owned(), "south".to_owned()])
+            HashSet::from(["north", "south", "central"].map(str::to_owned))
         );
     }
 

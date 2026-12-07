@@ -99,11 +99,12 @@ impl UnlistedPools {
             pool = %key,
             unlisted_secs = UNLISTED_AFTER.as_secs(),
             "a Relay streams this pool's state, but discovery lists no pool with its key, so it \
-             gets no traffic. With Global Discovery's registrations mode, check that the Relay \
-             registers the pool, which needs a region and frontends; with MCS, that the Relay's \
-             cluster ID (a DynamoPoolRelay's spec.clusterId) is MCS's name for its cluster, with \
-             Karmada the member cluster's name. Without Global Discovery, check that a --pool \
-             gives this key"
+             gets no traffic. If this router cannot list pools (see its \"cannot list pools\" \
+             warnings), that is the cause. Otherwise, with Global Discovery's registrations \
+             mode, check that the Relay registers the pool, which needs a region and frontends; \
+             with MCS, that the Relay's cluster ID (a DynamoPoolRelay's spec.clusterId) is MCS's \
+             name for its cluster, with Karmada the member cluster's name. Without Global \
+             Discovery, check that a --pool gives this key"
         );
         true
     }

@@ -25,9 +25,10 @@ rules:
   - apiGroups: ["discovery.k8s.io"]
     resources: ["endpointslices"]
     verbs: ["get", "list", "watch"]
-  # Member Clusters' regions. Only the Karmada control plane serves them: this
-  # rule is used when KUBECONFIG points the service there. Reading this
-  # cluster, it takes regions from --cluster-region.
+  # Member Clusters' regions. Only the Karmada control plane serves Clusters:
+  # here the rule gets the service a 404, not a 403 it would retry and warn
+  # about, and it takes regions from --cluster-region. With KUBECONFIG set to
+  # the control plane, the kubeconfig's identity needs this rule there.
   - apiGroups: ["cluster.karmada.io"]
     resources: ["clusters"]
     verbs: ["get", "list", "watch"]

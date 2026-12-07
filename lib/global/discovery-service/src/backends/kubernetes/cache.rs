@@ -129,10 +129,13 @@ pub(super) trait SliceIndex: Default + Send + Sync + 'static {
         entries: HashMap<SliceKey, Self::Entry>,
     ) -> Vec<Self::Item>;
 
+    /// Every listed item.
     fn items(&self) -> Vec<Self::Item>;
 
+    /// Whether an item is listed under `key`.
     fn contains(&self, key: &Self::Key) -> bool;
 
+    /// Whether no item is listed.
     fn is_empty(&self) -> bool;
 }
 

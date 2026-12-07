@@ -65,7 +65,8 @@ on the Karmada control plane. A cluster without either takes its `--cluster-regi
 region is listed with its name as the region, and the service logs a warning once per cluster. When a
 member `Cluster`'s `spec.region` and the cluster's `--cluster-region` differ, `spec.region` wins, and the
 service logs a warning once per cluster. A `spec.region` that cannot be a region, such as one with white
-space around it, counts as none, and the service logs a warning once per cluster and value.
+space around it, counts as none, and the service logs a warning for each such value that differs from the
+last one it logged for the cluster.
 
 The service needs read access to `endpointslices`, and with `karmada`, to `clusters.cluster.karmada.io`
 for regions; without that access it logs a warning and uses `--cluster-region` or the cluster's name.

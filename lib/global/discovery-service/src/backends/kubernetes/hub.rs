@@ -610,9 +610,6 @@ mod tests {
             .collect()
     }
 
-    /// Lists pools from clusters `east`, `west` and `north` through
-    /// `clusters`, with `--cluster-region` for `east` and `west`, and
-    /// returns each cluster's listed region.
     /// Pools from clusters `east`, `west` and `north`.
     fn three_clusters() -> [EndpointSlice; 3] {
         ["east", "west", "north"]
