@@ -39,11 +39,15 @@ CUDA_VISIBLE_DEVICES=0 python -m dynamo.sglang \
 
 ## DeepSeek Prompt Encoding
 
-For DeepSeek V4 and V4.1 checkpoints identified by checkpoint metadata, the processor prefers SGLang's recipe renderer when that module is available, including when the tokenizer has a chat template. An explicit `--chat-template` override takes precedence over checkpoint encoding. This path requires the checkpoint's fast tokenizer and the `deepseek-recipe` package supplied by the SGLang installation. SGLang v0.5.22 keeps the existing V4 encoder path. V4.1 checkpoints without a chat template require the recipe renderer available in SGLang v0.5.23 or newer; they cannot fall back to the V4 encoder.
+For DeepSeek V4 and V4.1 checkpoints identified by checkpoint metadata, the processor prefers SGLang's recipe renderer when that module is available, including when the tokenizer has a chat template. An explicit `--chat-template` override takes precedence over checkpoint encoding. If SGLang lacks the recipe renderer and the tokenizer supplies a chat template, Dynamo uses the tokenizer's template.
+
+SGLang's recipe renderer requires the checkpoint's fast tokenizer and the `deepseek-recipe` package supplied by the SGLang installation. SGLang v0.5.22 can use the legacy encoder for V4 checkpoints. The legacy encoder supports V4 only. For a V4.1 checkpoint without a chat template, use the recipe renderer available in SGLang v0.5.23 or newer.
 
 Recipe encoding rejects `continue_final_message=true` combined with thinking because the current output parser does not track the continued prompt's reasoning state. Continuation with thinking disabled remains supported.
 
-Dynamo continues to own sampling settings, constrained decoding, and output parsing. Image URLs must match the recipe's placeholder order; requests with a different order or UUID-only images are rejected before inference.
+Dynamo manages sampling settings and constrained decoding. For eligible DeepSeek V4 and V4.1 requests, Dynamo uses SGLang's native recipe output parser. See [Frontend Configuration](../../../../../reference/components/frontend-configuration.mdx) for the parser flags and fallback behavior.
+
+The DeepSeek V4 recipe rejects image inputs. For DeepSeek V4.1 recipe requests, image URLs reach the worker in the rendered placeholder order, including when parallel tool results arrive out of call order. Repeated URLs retain separate image slots. Requests with missing or additional images, changed image multiplicities, or UUID-only images are rejected before inference.
 
 ## Frontend Arguments
 
@@ -58,8 +62,13 @@ These arguments are passed to the **frontend** (not the worker) when using `--dy
 
 ### Environment Variables
 
+For each parser, an explicit CLI argument takes precedence over its environment variable.
+When neither is set, Dynamo reads the parser name from the worker's model card.
+
 | Variable | Default | Description |
 |----------|---------|-------------|
+| `DYN_TOOL_CALL_PARSER` | `None` | Same as `--tool-call-parser`. |
+| `DYN_REASONING_PARSER` | `None` | Same as `--reasoning-parser`. |
 | `DYN_ISOLATE_TOOL_CALL_MARKERS` | `false` | Same as `--isolate-tool-call-markers`. |
 | `DYN_SGLANG_STREAM_INTERVAL` | `20` | Number of tokens to accumulate before detokenizing. Higher values improve throughput. The first chunk always emits immediately (interval=1) to minimize time-to-first-token. |
 

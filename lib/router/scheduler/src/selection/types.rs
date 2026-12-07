@@ -868,6 +868,9 @@ pub struct ReadyResponse {
     pub workers: Vec<WorkerCatalogRecord>,
 }
 
+/// One model and routing group's load, as `SelectionCore::loads` returns it to in-process
+/// callers. `GET /loads` serializes [`ModelLoadInspection`] instead: a field that endpoint
+/// should report goes there.
 #[derive(Debug, Serialize)]
 pub struct ModelLoadResponse {
     pub model_name: String,
@@ -875,6 +878,32 @@ pub struct ModelLoadResponse {
     pub loads: Vec<PotentialLoad>,
     pub pending_count: usize,
     pub pending_isl_tokens: usize,
+}
+
+/// One model and routing group of the load inspection response (`GET /loads`): what
+/// [`ModelLoadResponse`] reports, plus the two fields that show leftover load.
+#[derive(Debug, Serialize)]
+pub struct ModelLoadInspection {
+    pub model_name: String,
+    pub routing_group: String,
+    pub loads: Vec<WorkerLoadInspection>,
+    pub pending_count: usize,
+    pub pending_isl_tokens: usize,
+    /// Requests the absolute-age expiry guard removed since the selector started. Lease
+    /// expiry is not counted, so this stays `0` on a host that owns request expiry.
+    pub expired_requests: u64,
+}
+
+/// One worker row of [`ModelLoadInspection`].
+#[derive(Debug, Serialize)]
+pub struct WorkerLoadInspection {
+    #[serde(flatten)]
+    pub load: PotentialLoad,
+    /// Seconds since the oldest request still counted on this worker was admitted. Absent
+    /// when the worker has no active request. It is read after `load`, so a request that
+    /// finishes in between leaves a row with `active_requests` above 0 and no age.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oldest_request_age_secs: Option<u64>,
 }
 
 #[cfg(test)]
