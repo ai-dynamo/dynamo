@@ -781,7 +781,7 @@ With `--router-policy affinity`, the Global Frontend also records how it keeps s
   **Experimental.** Time to select a pool for a request, in milliseconds, with either selection path (`--use-selection-core` or not) and any `--router-policy`. Counts every request that reaches selection, also one that no pool can take. No labels: a process runs one path and one policy, so compare paths across runs. Unit and buckets match the router's `dynamo_router_overhead_*_ms` histograms.
 </ParamField>
 
-When a pre-routing model selector is configured (`--model-selector` or `--model-selector-config`), the Global Frontend also exports model-selection timing, decision outcomes, and error counters (with bounded label children pre-created at startup and no request-body labels):
+When a pre-routing model selector is configured (`--model-selector` or `--model-selector-config`), the Global Frontend also exports model-selection timing, decision outcomes, and error counters. Every `outcome` and `kind` series is exported at 0 from startup, and no label value comes from the request body:
 
 | Metric | Type | Labels | Description | Status |
 |---|---|---|---|---|
