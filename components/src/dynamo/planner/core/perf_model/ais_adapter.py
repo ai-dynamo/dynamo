@@ -754,7 +754,15 @@ class PlannerEnginePerfModel:
         scheduled = fpm.scheduled_requests
         queued_tokens = float(queued.sum_prefill_tokens) * queue_scale
         queued_requests = float(queued.num_prefill_requests) * queue_scale
+        variance = queued.var_prefill_length if queued_requests else 0.0
         if add_next_request and self.avg_isl > 0:
+            if queued_requests:
+                delta = self.avg_isl - queued_tokens / queued_requests
+                combined_count = queued_requests + 1.0
+                variance = (
+                    variance * queued_requests
+                    + delta**2 * queued_requests / combined_count
+                ) / combined_count
             queued_tokens += self.avg_isl
             queued_requests += 1.0
         queued_tokens *= prefill_scale
@@ -776,6 +784,7 @@ class PlannerEnginePerfModel:
             queued=QueuedRequestMetrics(
                 num_prefill_requests=self._ceil_nonnegative(queued_requests),
                 sum_prefill_tokens=self._ceil_nonnegative(queued_tokens),
+                var_prefill_length=variance * prefill_scale**2,
             ),
         )
 
