@@ -90,6 +90,7 @@ main() {
     local pid reason watched_pid="" failures=0 probe_status="" probe_result=""
     while true; do
         pid=$(cat "${pid_file}" 2>/dev/null)
+        [[ ${pid} =~ ^[1-9][0-9]*$ ]] || pid=""
         # Count failures per process, so that a new port-forward starts afresh.
         if [[ ${pid} != "${watched_pid}" ]]; then
             watched_pid=${pid}
@@ -97,8 +98,8 @@ main() {
             probe_status=""
             probe_result=""
         fi
-        if ! running "${pid}"; then
-            reason="pid ${pid:-unknown} exited"
+        if [[ -n ${pid} ]] && ! running "${pid}"; then
+            reason="pid ${pid} exited"
             log_diagnostics "${reason}"
             start_port_forward "${reason}"
         elif probe; then
@@ -106,15 +107,19 @@ main() {
                 log "Probe succeeded after ${failures} consecutive failed probe(s)"
                 failures=0
             fi
-        elif ! running "${pid}"; then
+        elif [[ -n ${pid} ]] && ! running "${pid}"; then
             reason="pid ${pid} exited"
             log_diagnostics "${reason}"
             start_port_forward "${reason}"
         else
             failures=$((failures + 1))
-            log "Probe failed (${failures}/${failure_threshold}) with port-forward pid ${pid} running: ${probe_result}"
+            local pid_state="no recorded port-forward PID"
+            if [[ -n ${pid} ]]; then
+                pid_state="pid ${pid} running"
+            fi
+            log "Probe failed (${failures}/${failure_threshold}) with ${pid_state}: ${probe_result}"
             if ((failures >= failure_threshold)); then
-                reason="${failures} consecutive failed probes with pid ${pid} running"
+                reason="${failures} consecutive failed probes with ${pid_state}"
                 log_diagnostics "${reason}"
                 if running "${pid}"; then
                     stop_port_forward "${pid}"

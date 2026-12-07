@@ -318,7 +318,7 @@ def run_watchdog(stubs, outcomes, **settings):
     pid_file = stubs / "port-forward.pid"
     pf_log = stubs / "port-forward.log"
     pf_log.write_text("original port-forward stderr\n")
-    initial_pid = int(pid_file.read_text())
+    initial_pid = int(pid_file.read_text()) if pid_file.exists() else None
     env = shell_environment()
     env["OUTCOMES"] = json.dumps(outcomes)
     # The stub sleep returns at once, so give a port-forward that honors
@@ -332,7 +332,7 @@ def run_watchdog(stubs, outcomes, **settings):
         if not (stubs / "done").exists():
             return False
         # A replacement port-forward records its start in the background.
-        pid = int(pid_file.read_text())
+        pid = int(pid_file.read_text()) if pid_file.exists() else None
         return pid == initial_pid or pid in {
             start["pid"] for start in port_forward_starts(stubs)
         }
@@ -396,6 +396,14 @@ def test_watchdog_keeps_running_port_forward(
         for probe in probes
     )
     assert (watchdog_stubs / "delays").read_text().split() == ["3"] * len(outcomes)
+
+
+def test_watchdog_reuses_reachable_tunnel_without_pid(watchdog_stubs):
+    log = run_watchdog(watchdog_stubs, ["ok", "refused", "ok"])
+
+    assert "Watchdog restarting" not in log
+    assert port_forward_starts(watchdog_stubs) == []
+    assert not (watchdog_stubs / "port-forward.pid").exists()
 
 
 @pytest.mark.parametrize("reaped", [True, False], ids=["reaped", "zombie"])
