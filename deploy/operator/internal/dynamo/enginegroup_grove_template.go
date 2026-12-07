@@ -7,6 +7,7 @@ package dynamo
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
@@ -19,7 +20,7 @@ func ValidateGroveEngineGroupTemplate(template *corev1.PodTemplateSpec, parentEn
 	for _, container := range template.Spec.Containers {
 		environment := container.Env
 		if container.Name == consts.MainContainerName {
-			environment = MergeEnvs(parentEnv, environment)
+			environment = slices.Concat(parentEnv, environment)
 		}
 		for _, variable := range environment {
 			if strings.HasPrefix(variable.Name, "GROVE_") {

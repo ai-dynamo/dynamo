@@ -6,9 +6,9 @@ use std::process::Command;
 use std::time::Duration;
 
 use dynamo_backend_common::{BackendError, DisaggregationMode, LLMEngine, PreprocessedRequest};
-use dynamo_llm::model_card::ModelDeploymentCard;
 use dynamo_mocker::common::protocols::{EngineType, MockerConfig};
 use dynamo_mocker::scheduler::MockerMetrics;
+use dynamo_model_card::model_card::ModelDeploymentCard;
 use dynamo_sidecar_testkit::control::{Controller, Protocol, RequestHandle};
 use dynamo_sidecar_testkit::fixtures::Outputs;
 
@@ -17,6 +17,7 @@ pub mod sglang;
 pub mod trtllm;
 pub mod vllm;
 
+#[derive(Clone)]
 pub struct FixtureConfig {
     pub model: String,
     pub connections: usize,
