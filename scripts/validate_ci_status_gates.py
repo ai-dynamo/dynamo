@@ -10,7 +10,16 @@ results of every job it needs into a single jq expression:
     jq -e 'to_entries | map(.value.result)
            | all(. as $result | ["success", "skipped"] | any($result == .))'
 
-so the literal list of accepted results decides what can pass the merge gate.
+or, where the gate also reports which job broke, capture the jobs that did
+not pass and fail on them:
+
+    errors=$(jq -r 'to_entries[]
+                    | select(.value.result != "success"
+                             and .value.result != "skipped")
+                    | ...' <<< "$NEEDS_JSON")
+    if [[ -n "$errors" ]]; then ...; exit 1; fi
+
+Either way the literal list of accepted results decides what can pass the gate.
 A job killed by its own `timeout-minutes` is reported as `cancelled`, not
 `failure`; accepting `cancelled` therefore turns a matrix of tests that never
 finished into a green required check. `failure` is just as wrong, and jq's
@@ -21,7 +30,9 @@ allowlist is exactly the results that really mean nothing broke: `success`
 and `skipped` (jobs gated off by the changed-files filters). Both directions
 matter. Accepting more lets a broken job through; accepting less fails a job
 the filters legitimately skipped. The allowlist is read only from an active
-`jq -e` call that the `needs` context is actually piped into, so a gate that
+`jq -e` call that the `needs` context is actually piped into, or from a
+`select` whose output is captured from the `needs` context and fails the step
+when it is non-empty, so a gate that
 has been commented out, quoted inside an `echo`, split from its input or given
 `-n` (which makes jq ignore that input), or had its exit status swallowed by
 a trailing `|| true` or `continue-on-error` is reported as missing rather than
@@ -59,6 +70,26 @@ NULL_INPUT = "--null-input"
 # What can carry the piped context into jq: a pipeline, or an input redirect
 # (`< file`, `<<<"$results"`). Anything else between the two is not a feed.
 FEEDS_JQ = ("|", "<")
+# The other gate form captures the jobs that did not pass,
+#   errors=$(jq -r '... | select(.value.result != "success" and ...) | ...' <<< "$NEEDS_JSON")
+# and fails the step when that capture is non-empty.
+CAPTURED_JQ = re.compile(
+    r"\b(?P<var>[A-Za-z_]\w*)=\$\(\s*jq\b(?P<flags>(?:\s+-[^\s']+)*)"
+    r"\s+'(?P<program>[^']*)'"
+    r"\s*<<<\s*\"\$\{?(?P<source>[A-Za-z_]\w*)\}?\"\s*\)"
+)
+# `select(.value.result != "a" and .value.result != "b")`: the results named
+# are the ones that pass. Joined with anything but `and` it is not that list.
+REJECT_SELECT = re.compile(
+    r"select\(\s*((?:\.value\.result\s*!=\s*\"[^\"]*\"\s*(?:\band\b\s*)?)+)\)"
+)
+REJECTED_RESULT = re.compile(r"!=\s*\"([^\"]*)\"")
+# The block that acts on the capture, up to its closing `fi`/`else`.
+ON_CAPTURE = (
+    r"\bif\s+\[\[?\s+-n\s+\"\$\{?%s\}?\"\s+\]\]?\s*;?\s*then\b"
+    r"(?P<body>.*?)(?m:^\s*(?:fi|else|elif)\b)"
+)
+FAILING_EXIT = re.compile(r"(?m)^\s*exit\s+[1-9]\d*\s*$")
 
 
 def _commands(text):
@@ -154,6 +185,41 @@ def gate_allowlists(run):
     return allowlists
 
 
+def captured_gate_allowlists(run, env):
+    """Allowlists of gates in one `run:` block that fail on a captured list.
+
+    This is the form that reports which job broke: a `select` keeps the jobs
+    whose result is not in the accepted list, the output is captured in a shell
+    variable, and the step exits non-zero when that variable is non-empty. It
+    counts only when jq reads a step `env` variable holding the `needs`
+    context and the capture is followed by an `if [[ -n "$var" ]]` block that
+    exits non-zero; a capture nothing acts on gates nothing.
+    """
+    sources = {
+        key
+        for key, value in (env if isinstance(env, dict) else {}).items()
+        if isinstance(value, str) and NEEDS_CONTEXT.search(value)
+    }
+    text = COMMENT_LINE.sub("", run)
+    allowlists = []
+    for call in CAPTURED_JQ.finditer(text):
+        if call.group("source") not in sources or _quoted(text, call.start()):
+            continue
+        flags = call.group("flags").split()
+        if any(
+            f == NULL_INPUT or (SHORT_FLAGS.match(f) and "n" in f[1:]) for f in flags
+        ):
+            continue  # jq builds its own input and ignores the results
+        acts = re.search(
+            ON_CAPTURE % re.escape(call.group("var")), text[call.end() :], re.S
+        )
+        if not acts or not FAILING_EXIT.search(acts.group("body")):
+            continue  # the captured failures never fail the step
+        for conditions in REJECT_SELECT.findall(call.group("program")):
+            allowlists.append(json.dumps(REJECTED_RESULT.findall(conditions)))
+    return allowlists
+
+
 def check_workflow(name, text, errors):
     """Check one workflow's status-check gates; return how many were found."""
     try:
@@ -186,17 +252,25 @@ def check_workflow(name, text, errors):
                 f"gate does not fail the required check"
             )
             continue
-        runs = [
-            s.get("run", "")
+        active = [
+            s
             for s in steps
-            if isinstance(s, dict) and s.get("continue-on-error") is not True
+            if isinstance(s, dict)
+            and isinstance(s.get("run"), str)
+            and s.get("continue-on-error") is not True
         ]
-        allowlists = [m for run in runs for m in gate_allowlists(run)]
+        allowlists = [
+            m
+            for s in active
+            for m in gate_allowlists(s["run"])
+            + captured_gate_allowlists(s["run"], s.get("env"))
+        ]
         if not allowlists:
             errors.append(
                 f"{name}: job '{job_id}' has no parseable jq result allowlist; "
                 f"a status-check job must aggregate needs with "
-                f"\"jq -e '... | any($result == .)'\""
+                f"\"jq -e '... | any($result == .)'\" or fail on a captured "
+                f"'select(.value.result != ...)'"
             )
             continue
         for raw in allowlists:
@@ -238,8 +312,63 @@ jobs:
           # A comment above the gate must not hide it.
           echo '${{ toJson(needs) }}' | jq -e 'to_entries | map(.value.result) | all(. as $result | ["success", "skipped"] | any($result == .))'
 """
+    captured = """
+jobs:
+  deploy-status-check:
+    if: always()
+    needs: [deploy-test]
+    steps:
+      - name: Check all deploy test jobs
+        env:
+          NEEDS_JSON: ${{ toJson(needs) }}
+        run: |
+          jq -r 'to_entries[] | "| \\(.key) | \\(.value.result) |"' <<< "$NEEDS_JSON"
+
+          errors=$(jq -r '
+            to_entries[]
+            | select(.value.result != "success" and .value.result != "skipped")
+            | "::error::\\(.key) finished with result: \\(.value.result)"
+          ' <<< "$NEEDS_JSON")
+          if [[ -n "$errors" ]]; then
+            printf '%s\\n' "$errors"
+            exit 1
+          fi
+"""
     cases = [
         ("clean gate", good, []),
+        ("clean captured gate", captured, []),
+        (
+            "cancelled accepted by a captured gate",
+            captured.replace(
+                '!= "skipped"', '!= "skipped" and .value.result != "cancelled"'
+            ),
+            ["accepts 'cancelled'"],
+        ),
+        (
+            "skipped dropped from a captured gate",
+            captured.replace(' and .value.result != "skipped"', ""),
+            ["does not accept 'skipped'"],
+        ),
+        (
+            "captured failures that never fail the step",
+            captured.replace("            exit 1\n", ""),
+            ["no parseable jq result allowlist"],
+        ),
+        (
+            "exit 0 on captured failures",
+            captured.replace("exit 1", "exit 0"),
+            ["no parseable jq result allowlist"],
+        ),
+        (
+            "captured gate reading a variable that is not the needs context",
+            captured.replace("${{ toJson(needs) }}", "'{}'"),
+            ["no parseable jq result allowlist"],
+        ),
+        (
+            "captured gate joined with or rejects every result",
+            captured.replace('"success" and', '"success" or'),
+            ["no parseable jq result allowlist"],
+        ),
         (
             "cancelled accepted",
             good.replace('"skipped"', '"skipped", "cancelled"'),
