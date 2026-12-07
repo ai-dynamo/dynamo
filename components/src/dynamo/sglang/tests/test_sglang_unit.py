@@ -23,6 +23,7 @@ from safetensors.torch import save_file
 from sglang.multimodal_gen.configs.pipeline_configs.base import PipelineConfig
 from sglang.multimodal_gen.runtime.server_args import auto_tune
 from sglang.multimodal_gen.runtime.utils.precision import resolve_component_precision
+from sglang.srt.configs.model_config import AttentionArch
 from sglang.srt.disaggregation.utils import FAKE_BOOTSTRAP_HOST
 from sglang.srt.managers.io_struct import ProfileReq
 
@@ -380,21 +381,6 @@ def test_override_server_args_uses_declarative_resolution(monkeypatch):
     assert not hasattr(server_args, "enable_memory_saver")
 
 
-def test_override_server_args_supports_legacy_xpu_pin(monkeypatch):
-    monkeypatch.setattr(sglang_compat, "declare_resolution", None)
-    server_args = SimpleNamespace(enable_memory_saver=False)
-
-    override_server_args(
-        server_args,
-        "dynamo.test",
-        enable_memory_saver=True,
-        load_format="legacy-loader",
-    )
-
-    assert server_args.enable_memory_saver is True
-    assert server_args.load_format == "legacy-loader"
-
-
 def test_publish_server_args_uses_runtime_context(monkeypatch):
     calls = []
     server_args = SimpleNamespace()
@@ -461,35 +447,12 @@ def test_compat_uses_current_sglang_model_config_accessor(monkeypatch):
     assert get_sglang_model_config(server_args) is expected
 
 
-def test_compat_uses_legacy_sglang_model_config_accessor(monkeypatch):
-    expected = SimpleNamespace(is_multimodal=False)
-    server_args = SimpleNamespace(get_model_config=lambda: expected)
-    monkeypatch.setattr(
-        sglang_compat,
-        "sglang_model_config_of",
-        lambda _: pytest.fail("current accessor should not run for legacy ServerArgs"),
-    )
-
-    assert get_sglang_model_config(server_args) is expected
-
-
 def test_compat_uses_current_sglang_mla_accessor(monkeypatch):
     server_args = SimpleNamespace()
     monkeypatch.setattr(
         sglang_compat,
         "sglang_use_mla_backend",
         lambda value: value is server_args,
-    )
-
-    assert sglang_uses_mla_backend(server_args) is True
-
-
-def test_compat_uses_legacy_sglang_mla_accessor(monkeypatch):
-    server_args = SimpleNamespace(use_mla_backend=lambda: True)
-    monkeypatch.setattr(
-        sglang_compat,
-        "sglang_use_mla_backend",
-        lambda _: pytest.fail("current accessor should not run for legacy ServerArgs"),
     )
 
     assert sglang_uses_mla_backend(server_args) is True
@@ -670,7 +633,7 @@ async def test_parse_args_enables_incremental_streaming_before_resolution(
         disaggregation_mode="null",
         dllm_algorithm=None,
         kv_events_config=None,
-        get_model_config=lambda: SimpleNamespace(is_multimodal=False),
+        _model_config=_stub_model_config(),
     )
 
     def resolve(parsed_args):
@@ -703,7 +666,7 @@ async def test_parse_args_gateway_workers_sets_raw_tokenizer_worker_num(
             dllm_algorithm=None,
             kv_events_config=None,
             tokenizer_worker_num=parsed_args.tokenizer_worker_num,
-            get_model_config=lambda: SimpleNamespace(is_multimodal=False),
+            _model_config=_stub_model_config(),
         )
 
     monkeypatch.setattr("dynamo.sglang.args.ServerArgs.from_cli_args", resolve)
@@ -727,8 +690,17 @@ async def test_parse_args_gateway_workers_sets_raw_tokenizer_worker_num(
     assert not seen
 
 
-def _dcp_server_args_stub(**overrides):
+def _stub_model_config(*, mla=False, **fields):
+    """ModelConfig stand-in that SGLang's ``model_config_of`` returns as is."""
+    fields.setdefault("is_multimodal", False)
+    return SimpleNamespace(
+        attention_arch=AttentionArch.MLA if mla else AttentionArch.MHA, **fields
+    )
+
+
+def _dcp_server_args_stub(*, mla=False, hf_config=None, **overrides):
     """Minimal resolved ServerArgs surface that parse_args reads."""
+    model_config_fields = {} if hf_config is None else {"hf_config": hf_config}
     stub = SimpleNamespace(
         disaggregation_mode="null",
         dllm_algorithm=None,
@@ -739,8 +711,7 @@ def _dcp_server_args_stub(**overrides):
         decode_attention_backend=None,
         dsa_prefill_backend=None,
         dsa_decode_backend=None,
-        use_mla_backend=lambda: False,
-        get_model_config=lambda: SimpleNamespace(is_multimodal=False),
+        _model_config=_stub_model_config(mla=mla, **model_config_fields),
     )
     for name, value in overrides.items():
         setattr(stub, name, value)
@@ -906,13 +877,13 @@ async def test_prepare_snapshot_engine_rejects_dcp_before_warmup(monkeypatch):
         {
             "dcp_size": 2,
             "attention_backend": "flashinfer",
-            "use_mla_backend": lambda: True,
+            "mla": True,
         },
         {
             "dcp_size": 2,
             "attention_backend": "fa3",
             "disaggregation_mode": "prefill",
-            "use_mla_backend": lambda: True,
+            "mla": True,
         },
     ],
     ids=["dcp-capable-backend", "dcp-disabled", "mla-model", "mla-prefill-worker"],
@@ -966,9 +937,7 @@ async def test_parse_args_rejects_mla_dcp_on_backend_without_dcp_decode(
         )
     monkeypatch.setattr(
         "dynamo.sglang.args.ServerArgs.from_cli_args",
-        lambda _: _dcp_server_args_stub(
-            dcp_size=2, use_mla_backend=lambda: True, **overrides
-        ),
+        lambda _: _dcp_server_args_stub(dcp_size=2, mla=True, **overrides),
     )
     mock_sglang_cli(model=str(tmp_path), **overrides)
 
@@ -1010,10 +979,8 @@ async def test_parse_args_rejects_mla_dcp_on_dsa_backend(
         "dynamo.sglang.args.ServerArgs.from_cli_args",
         lambda _: _dcp_server_args_stub(
             dcp_size=2,
-            use_mla_backend=lambda: True,
-            get_model_config=lambda: SimpleNamespace(
-                is_multimodal=False, hf_config=hf_config
-            ),
+            mla=True,
+            hf_config=hf_config,
             **overrides,
         ),
     )
@@ -1046,10 +1013,8 @@ async def test_kimi_k3_dcp_defers_automatic_backend_until_engine_resolution(
     hf_config = SimpleNamespace(architectures=[architecture])
     server_args = _dcp_server_args_stub(
         dcp_size=2,
-        use_mla_backend=lambda: True,
-        get_model_config=lambda: SimpleNamespace(
-            is_multimodal=False, hf_config=hf_config
-        ),
+        mla=True,
+        hf_config=hf_config,
     )
     monkeypatch.setattr(
         "dynamo.sglang.args.ServerArgs.from_cli_args", lambda _: server_args
@@ -1099,13 +1064,12 @@ def _sglang_accepts_nsa_alias() -> bool:
 async def test_parse_args_accepts_sparse_mla_dcp_when_engine_supports_it(
     monkeypatch, mock_sglang_cli, tmp_path, backend
 ):
-    monkeypatch.setattr(sglang_compat, "_sglang_has_dsa_dcp_module", lambda _: True)
     monkeypatch.setattr(
         sglang_compat, "sglang_get_platform", lambda: SimpleNamespace(device_sm=100)
     )
     server_args = _dcp_server_args_stub(
         dcp_size=8,
-        use_mla_backend=lambda: True,
+        mla=True,
         attention_backend=backend,
         dsa_prefill_backend="trtllm",
         dsa_decode_backend="trtllm",
@@ -1119,54 +1083,33 @@ async def test_parse_args_accepts_sparse_mla_dcp_when_engine_supports_it(
     assert config.use_resolved_server_args(server_args).attention_backend == backend
 
 
-@pytest.mark.parametrize("probe_result", [object(), None, ModuleNotFoundError()])
-def test_dsa_dcp_module_probe_handles_older_engines(monkeypatch, probe_result):
-    def find_spec(module_name):
-        assert module_name == "sglang.srt.layers.attention.dsa.dsa_dcp"
-        if isinstance(probe_result, Exception):
-            raise probe_result
-        return probe_result
-
-    monkeypatch.setattr(sglang_compat.importlib.util, "find_spec", find_spec)
-    probe = sglang_compat._sglang_has_dsa_dcp_module
-    probe.cache_clear()
-    try:
-        assert probe("sglang.srt.layers.attention.dsa.dsa_dcp") is (
-            probe_result is not None and not isinstance(probe_result, Exception)
-        )
-    finally:
-        probe.cache_clear()
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "prefill,decode,sm,kimi_k31,sharded,supported",
+    "prefill,decode,sm,kimi_k31,supported",
     [
-        ("fa3", "fa3", 90, False, False, False),
-        ("flashmla_kv", "flashmla_kv", 90, False, False, False),
-        (None, "fa3", 90, False, False, False),
-        ("fa3", None, 90, False, False, False),
-        ("trtllm", "trtllm", 90, False, False, False),
-        (None, "trtllm", 90, False, False, False),
-        (None, "flashmla_kv", 100, False, False, False),
-        ("trtllm", "trtllm", 100, False, False, True),
-        ("trtllm", "trtllm", 103, False, False, True),
-        ("trtllm", "trtllm", 107, False, False, False),
-        ("flashmla_kv", "flashmla_kv", 107, True, False, False),
-        ("flashmla_kv", "flashmla_kv", 107, True, True, True),
-        ("flashmla_kv", "flashmla_kv", 90, True, True, True),
-        ("trtllm", "trtllm", 107, True, True, True),
-        ("trtllm", "flashmla_kv", 107, True, True, False),
-        ("flashmla_kv", "trtllm", 100, True, True, False),
-        ("prims_ts", "prims_ts", 100, False, False, False),
-        ("prims_ts", "prims_ts", 103, True, False, False),
-        ("prims_ts", "prims_ts", 100, True, True, True),
-        ("prims_ts", "prims_ts", 103, True, True, True),
-        ("prims_ts", "prims_ts", 107, True, True, True),
-        ("prims_ts", "prims_ts", 90, True, True, False),
-        ("prims_ts", "prims_ts", 120, True, True, False),
-        (None, "prims_ts", 103, True, True, True),
-        ("prims_ts", "trtllm", 100, True, True, False),
+        ("fa3", "fa3", 90, False, False),
+        ("flashmla_kv", "flashmla_kv", 90, False, False),
+        (None, "fa3", 90, False, False),
+        ("fa3", None, 90, False, False),
+        ("trtllm", "trtllm", 90, False, False),
+        (None, "trtllm", 90, False, False),
+        (None, "flashmla_kv", 100, False, False),
+        ("trtllm", "trtllm", 100, False, True),
+        ("trtllm", "trtllm", 103, False, True),
+        ("trtllm", "trtllm", 107, False, False),
+        ("flashmla_kv", "flashmla_kv", 107, True, True),
+        ("flashmla_kv", "flashmla_kv", 90, True, True),
+        ("trtllm", "trtllm", 107, True, True),
+        ("trtllm", "flashmla_kv", 107, True, False),
+        ("flashmla_kv", "trtllm", 100, True, False),
+        ("prims_ts", "prims_ts", 100, False, False),
+        ("prims_ts", "prims_ts", 100, True, True),
+        ("prims_ts", "prims_ts", 103, True, True),
+        ("prims_ts", "prims_ts", 107, True, True),
+        ("prims_ts", "prims_ts", 90, True, False),
+        ("prims_ts", "prims_ts", 120, True, False),
+        (None, "prims_ts", 103, True, True),
+        ("prims_ts", "trtllm", 100, True, False),
     ],
 )
 async def test_dsa_dcp_requires_supported_kernel_pair(
@@ -1177,14 +1120,8 @@ async def test_dsa_dcp_requires_supported_kernel_pair(
     decode,
     sm,
     kimi_k31,
-    sharded,
     supported,
 ):
-    monkeypatch.setattr(
-        sglang_compat,
-        "_sglang_has_dsa_dcp_module",
-        lambda name: not name.endswith("dsa_dcp_sharded") or sharded,
-    )
     monkeypatch.setattr(
         sglang_compat, "sglang_get_platform", lambda: SimpleNamespace(device_sm=sm)
     )
@@ -1193,13 +1130,11 @@ async def test_dsa_dcp_requires_supported_kernel_pair(
     )
     server_args = _dcp_server_args_stub(
         dcp_size=8,
-        use_mla_backend=lambda: True,
+        mla=True,
         attention_backend="dsa",
         dsa_prefill_backend=prefill,
         dsa_decode_backend=decode,
-        get_model_config=lambda: SimpleNamespace(
-            is_multimodal=False, hf_config=SimpleNamespace(architectures=[architecture])
-        ),
+        hf_config=SimpleNamespace(architectures=[architecture]),
     )
     monkeypatch.setattr(sglang_args.ServerArgs, "from_cli_args", lambda _: server_args)
     mock_sglang_cli(model=str(tmp_path), attention_backend="dsa")
@@ -1218,13 +1153,10 @@ async def test_dsa_dcp_requires_supported_kernel_pair(
 async def test_dsa_dcp_rechecks_unresolved_kernels_after_engine_selection(
     monkeypatch, mock_sglang_cli, tmp_path
 ):
-    monkeypatch.setattr(sglang_compat, "_sglang_has_dsa_dcp_module", lambda _: True)
     monkeypatch.setattr(
         sglang_compat, "sglang_get_platform", lambda: SimpleNamespace(device_sm=100)
     )
-    raw_args = _dcp_server_args_stub(
-        dcp_size=8, use_mla_backend=lambda: True, attention_backend="dsa"
-    )
+    raw_args = _dcp_server_args_stub(dcp_size=8, mla=True, attention_backend="dsa")
     monkeypatch.setattr(sglang_args.ServerArgs, "from_cli_args", lambda _: raw_args)
     mock_sglang_cli(model=str(tmp_path), attention_backend="dsa")
     config = await parse_args(sys.argv[1:])
@@ -1254,7 +1186,7 @@ async def test_parse_args_accepts_mla_dcp_when_default_backend_is_not_known_bad(
         default_backend if callable(default_backend) else lambda *_: default_backend
     )
     monkeypatch.setattr("dynamo.sglang._compat.sglang_get_default_attn_backend", helper)
-    server_args = _dcp_server_args_stub(dcp_size=2, use_mla_backend=lambda: True)
+    server_args = _dcp_server_args_stub(dcp_size=2, mla=True)
     monkeypatch.setattr(
         "dynamo.sglang.args.ServerArgs.from_cli_args", lambda _: server_args
     )
@@ -1279,7 +1211,7 @@ async def test_parse_args_applies_dynamo_defaults_before_resolution(
         enable_forward_pass_metrics=True,
         kv_events_config=None,
         max_running_requests=8,
-        get_model_config=lambda: SimpleNamespace(is_multimodal=False),
+        _model_config=_stub_model_config(),
     )
 
     def resolve(parsed_args):
@@ -1317,7 +1249,7 @@ async def test_parse_args_sets_raw_memory_saver_before_resolution(
         disaggregation_mode="null",
         dllm_algorithm=None,
         kv_events_config=None,
-        get_model_config=lambda: SimpleNamespace(is_multimodal=False),
+        _model_config=_stub_model_config(),
     )
 
     def resolve(parsed_args):
@@ -1349,7 +1281,7 @@ async def test_parse_args_disables_raw_fpm_for_snapshot_with_metric_port(
         dllm_algorithm=None,
         enable_forward_pass_metrics=False,
         kv_events_config=None,
-        get_model_config=lambda: SimpleNamespace(is_multimodal=False),
+        _model_config=_stub_model_config(),
     )
 
     def resolve(parsed_args):

@@ -995,7 +995,7 @@ async def test_every_pure_dp_scheduler_reaches_the_metrics_socket(
     """SGLang gives each pure-DP scheduler a fresh ``metrics_ipc_name`` and keeps
     only ``instance_id``; the scheduler wrapper must make every rank's metrics
     reach the PULL socket the publisher binds from the parent ``port_args``."""
-    monkeypatch.setattr(sglang_compat, "sglang_resolved_view", None)
+    monkeypatch.setattr(sglang_compat, "sglang_resolved_view", lambda sa: sa)
     instance_id = uuid.uuid4().hex[:12]
     server_args = SimpleNamespace(
         dp_size=2, enable_dp_attention=False, nnodes=1, node_rank=0, page_size=16

@@ -95,8 +95,20 @@ def cache_handler(monkeypatch) -> MultimodalEncodeWorkerHandler:
             }
             self.video_processor = SimpleNamespace(temporal_patch_size=2)
 
-        async def _encode(self, mm_items, modality):
-            return await self.encode_mock(mm_items, modality)
+        async def _prepare_encode_context(
+            self, requests, modality, *, use_global_cache
+        ):
+            grid_thw, embeddings, aux_data = await self.encode_mock(
+                requests[0]["mm_items"], modality
+            )
+            return SimpleNamespace(
+                preprocess_result=SimpleNamespace(grid_thw=grid_thw),
+                aux_data=aux_data,
+                embeddings=embeddings,
+            )
+
+        async def _compute_embedding(self, context, *, keep_on_gpu):
+            return context.embeddings
 
     handler = MultimodalEncodeWorkerHandler.__new__(MultimodalEncodeWorkerHandler)
 

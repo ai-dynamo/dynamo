@@ -6,33 +6,22 @@ registration, request routing, metrics, and disaggregated serving.
 
 ## SGLang Backwards Compatibility
 
-SGLang is pre-1.0 and regularly moves/renames internal APIs between releases. We
-support the current version plus 1 version back (N and N-1). The pattern:
+SGLang regularly moves/renames internal APIs between releases. Dynamo supports
+exactly one SGLang release: the one it pins. The pattern:
 
 1. **Only SGLang imports that have actually broken across a version upgrade go through
    `_compat.py`.** Do not preemptively route every `sglang.*` import through the shim --
    import directly until a real breakage is observed. When an upgrade breaks an import,
    move that specific symbol into `_compat.py` and replace direct imports in component
    code with the shim.
-2. `_compat.py` uses try/except ImportError: new path first, old path fallback.
-3. When SGLang introduces a new class/function that doesn't exist in older versions
-   (e.g., `NetworkAddress`), add a minimal polyfill in the except branch -- just
-   enough surface area to cover what Dynamo actually calls.
-4. Each fallback branch in `_compat.py` MUST have a comment noting which SGLang
-   version it supports and when it can be removed, e.g.:
-   `# Fallback for sglang 0.5.20. Remove when min supported version is 0.5.21+`
-5. When a new SGLang version is released and the old N-1 falls outside the support
-   window, delete the corresponding fallback branches and polyfills from `_compat.py`.
-   If `_compat.py` becomes trivial re-exports, inline the imports and delete the file.
+2. A bump moves Dynamo to the new release in one change: update `_compat.py` (and any
+   direct imports) to the new layout and delete code that only served the old release.
+   Do not add try/except fallbacks for the previous release.
+3. If `_compat.py` becomes trivial re-exports, inline the imports and delete the file.
 
-The CUDA support window is the current release plus one version back. The
-separately pinned XPU image may be older; retain only the fallbacks it needs
-until that pin is upgraded.
-
-**When you encounter a new SGLang API breakage**: add the affected imports to
-`_compat.py` following the existing pattern. Do not scatter try/except blocks across
-component files. Do not version-check with `sglang.__version__` -- import probing is
-more reliable since SGLang's internal layout doesn't always match the version string.
+**When you encounter a new SGLang API breakage**: adapt `_compat.py` to the pinned
+release. Do not scatter try/except blocks across component files. Do not version-check
+with `sglang.__version__`.
 
 **When you bump SGLang**: the frontend joins native `/generate` responses (streamed
 chunks into one unary response, prefill's prompt-side outputs into decode's) with rules
@@ -329,7 +318,7 @@ fills candidate text. Clients of the engine-native `/generate` passthrough can s
 **Streaming behavior** (`_extract_logprobs`):
 
 Dynamo forces `stream_output=True` (args.py:374), making `output_ids` disjoint per chunk.
-The pinned SGLang release and its N-1 predecessor align
+The pinned SGLang release aligns
 `meta_info["output_token_logprobs"]` and `meta_info["output_top_logprobs"]`
 with those incremental chunks, so the handler forwards each array directly.
 
