@@ -1877,11 +1877,15 @@ class StreamingPostProcessor:
         """
         skip_special_tokens = self.sampling_params.skip_special_tokens
         # A few previous tokens keep the decoding of the first token in context.
-        # A character they leave incomplete is text of this chunk.
+        # A character they leave incomplete is text of this chunk. A trailing
+        # U+FFFD the worker already sent is a literal character: keep it.
         context = self.previous_token_ids[-5:]
         decoded = self.tokenizer.decode(
             context, skip_special_tokens=skip_special_tokens
-        ).rstrip("�")
+        )
+        trailing = len(decoded) - len(decoded.rstrip("�"))
+        sent = len(self.previous_text) - len(self.previous_text.rstrip("�"))
+        decoded = decoded[: len(decoded) - max(0, trailing - sent)]
         fulls = [
             self.tokenizer.decode(
                 context + delta_token_ids[: i + 1],
