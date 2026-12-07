@@ -340,6 +340,9 @@ func TestControllerPublishesAndWithdrawsOneDGDService(t *testing.T) {
 		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/", Frontends: []string{"http:///green"}}, false},
 		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/", Frontends: []string{"http://green:8000/a,b"}}, false},
 		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/", Frontends: []string{"http://green:8000/v1 "}}, false},
+		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/", Frontends: []string{"http://green:8000/a b"}}, false},
+		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/", Frontends: []string{"http://green:8000/caf\u00e9"}}, false},
+		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/", Frontends: []string{"http://green:8000/a;b=c?d=e&f=%20"}}, true},
 		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/", Frontends: []string{"http://green:8000", "http://green:8000"}}, false},
 	} {
 		candidate := relay.DeepCopy()
@@ -349,15 +352,30 @@ func TestControllerPublishesAndWithdrawsOneDGDService(t *testing.T) {
 			t.Fatalf("globalDiscovery %+v: want valid = %v, got %v", tc.globalDiscovery, tc.valid, err)
 		}
 	}
-	t.Log("With globalDiscovery, the API server keeps slashes and control characters out of the cluster ID")
+	t.Log("The API server takes only DNS-1123 subdomains as cluster IDs")
 	for _, tc := range []struct {
 		clusterID       string
 		globalDiscovery *v1alpha1.DynamoPoolRelayGlobalDiscovery
 		valid           bool
 	}{
-		{"aws/east", nil, true},
+		{"us-east-1.prod", nil, true},
+		{"us-east-1.prod", &v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/"}, true},
+		{strings.Repeat("a", 128), nil, true},
+		{strings.Repeat("a", 129), nil, false},
+		{"aws/east", nil, false},
 		{"aws/east", &v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/"}, false},
 		{"ea\u0085st", &v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/"}, false},
+		{"East", nil, false},
+		{"aws_east", nil, false},
+		{"-east", nil, false},
+		{"east.", nil, false},
+		{"", nil, false},
+		{" ", nil, false},
+		{" east", nil, false},
+		{"east ", nil, false},
+		{"\teast", nil, false},
+		{"\u00a0east", nil, false},
+		{"\x1ceast", nil, false},
 	} {
 		candidate := relay.DeepCopy()
 		candidate.Name = "cluster-id"

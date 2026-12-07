@@ -44,8 +44,10 @@ The DGD must use Kubernetes pod-mode discovery, have at least one worker, and av
 contain only lowercase letters, digits, and hyphens, and be at most 52 characters so the operator
 can create a `<dgd>-pool-relay` Service.
 
-Save the following as `pool-relay-operator.yaml`. Replace the image and cluster ID, then match the
-transport settings to the DGD's workers. The [operator sample](https://github.com/ai-dynamo/dynamo/blob/main/deploy/operator/samples/dynamo-pool-relay.yaml)
+Save the following as `pool-relay-operator.yaml`. Replace the image and the cluster ID, then match
+the transport settings to the DGD's workers. The cluster ID is a DNS-1123 subdomain of at most 128
+characters, the format of a cluster's ID in its ClusterSet: lowercase letters, digits, `-` and `.`,
+starting and ending with a letter or digit. The [operator sample](https://github.com/ai-dynamo/dynamo/blob/main/deploy/operator/samples/dynamo-pool-relay.yaml)
 has the same fields.
 
 ```yaml
@@ -125,12 +127,14 @@ spec:
 - `frontends` are the HTTP(S) URLs that Global Routers send the pool's requests to. Only a Global
   Discovery Service run with `--pool-discovery registrations` needs them; with MCS, it finds the
   frontends through the imported frontend Services. The API server accepts only absolute `http` and
-  `https` URLs with a host, and rejects a frontend that is listed twice, contains a comma, or starts
-  or ends with white space: the operator joins the frontends with commas, and the Relay splits them
-  there and strips white space. Like `url`, the Relay parses each frontend again when it starts, and
-  does not start with one that it cannot parse, such as a URL with a port above 65535.
-- With `globalDiscovery` set, `clusterId` cannot contain `/` or control characters, because it
-  becomes the first part of the pool name. The API server rejects a relay that breaks this rule.
+  `https` URLs with a host, and rejects a frontend that is listed twice, contains a comma, or has a
+  character that RFC 3986 does not allow in a URL, such as white space or a non-ASCII letter: the
+  operator joins the frontends with commas, and the Relay splits them there. Like `url`, the Relay
+  parses each frontend again when it starts, and does not start with one that it cannot parse, such
+  as a URL with a port above 65535.
+- `clusterId` becomes the first part of the pool name. A relay that an earlier operator stored with
+  a `clusterId` outside the DNS-1123 format keeps working, but the API server rejects
+  `globalDiscovery` on it until its `clusterId` has the format.
 - With `globalDiscovery` set, `DYN_RELAY_GLOBAL_DISCOVERY_URL`, `DYN_RELAY_ROUTING_POOL`,
   `DYN_RELAY_ROUTING_POOL_REGION`, and `DYN_RELAY_ROUTING_POOL_FRONTENDS` are reserved. Without it,
   the operator sets none of them, so a relay that sets them in its `podTemplate` keeps working. To
