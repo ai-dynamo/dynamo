@@ -703,7 +703,7 @@ fn content_parts_become_the_workers_multimodal_input() {
         Some(std::collections::HashMap::from([(
             "image_url".to_string(),
             vec![
-                data_url_identity(screenshot),
+                data_url_image_identity(screenshot),
                 Some("seen-before".to_string()),
                 None,
             ],
@@ -840,7 +840,29 @@ fn content_parts_routing_matches_worker_events_and_preserves_execution_payload()
         );
     }
 
-    // These keep token-only routing and today's payload.
+    let image_identity = format!("{}{}", mm_hashes[0], "0".repeat(48));
+    let mixed = project(
+        &json!({
+            "token_ids": [10, 99, 11, 99],
+            "sampling_params": {},
+            "content_parts": [
+                {"type": "image_url", "url": image_a},
+                {"type": "image_url", "url": "https://example.com/b.png"},
+            ],
+        }),
+        &worker,
+    );
+    assert!(mixed.mm_routing_info.is_none());
+    assert_eq!(
+        mixed.multi_modal_uuids.as_ref().unwrap()["image_url"],
+        vec![Some(image_identity.clone()), None]
+    );
+    assert_eq!(
+        unrouted.multi_modal_uuids.as_ref().unwrap()["image_url"][0],
+        Some(image_identity)
+    );
+
+    // These keep token-only routing.
     let remote = "https://example.com/a.png";
     for (name, token_ids, parts, block_size, lora_name) in [
         (

@@ -1690,7 +1690,7 @@ impl ImageRoutingInputs<'_> {
         dynamo_frontend_protocols::worker::preprocessor::MmRoutingInfo,
         Vec<u64>,
     )> {
-        if data_urls.is_empty() || self.block_size == 0 || self.prepend_bos.is_some() {
+        if data_urls.is_empty() || self.block_size == 0 {
             return None;
         }
         // Kimi's structural-token span in worker KV events is unverified.
@@ -1718,7 +1718,9 @@ impl ImageRoutingInputs<'_> {
                 })
             })
             .collect::<Option<_>>()?;
-        let (mut expanded, expanded_prompt_len) = self.expand(&images, token_ids, None)?;
+        // Native Generate runs image budgeting on dummy text with no text tokens.
+        let text_prompt_len = self.counter.uses_request_context_budget().then_some(0);
+        let (mut expanded, expanded_prompt_len) = self.expand(&images, token_ids, text_prompt_len)?;
         let total_tokens = expanded.len().div_ceil(self.block_size) * self.block_size;
         expanded.resize(total_tokens, 0);
         let mm_hashes = images.iter().map(|image| image.mm_hash).collect();
@@ -5258,45 +5260,6 @@ impl OpenAIPreprocessor {
             builder.mm_routing_info(Some(info));
         }
         Ok(())
-    }
-
-    /// Exact routing for a prompt that already holds one placeholder token per
-    /// image, with the images as inline `data:` URLs in prompt order, as vLLM
-    /// Generate's `content_parts` send them. Returns the routing info and each
-    /// image's routing hash; the worker must take those hashes as the images'
-    /// cache identities for its KV events to match. `None` when exact routing
-    /// is unavailable, so the request keeps token-only routing.
-    pub fn data_url_image_routing(
-        &self,
-        token_ids: &[dynamo_frontend_protocols::TokenIdType],
-        data_urls: &[&str],
-    ) -> Option<(
-        dynamo_frontend_protocols::worker::preprocessor::MmRoutingInfo,
-        Vec<u64>,
-    )> {
-        #[cfg(not(feature = "mm-routing"))]
-        {
-            let _ = (token_ids, data_urls);
-            None
-        }
-        #[cfg(feature = "mm-routing")]
-        {
-            ImageRoutingInputs {
-                tokenizer: self.tokenizer.as_ref(),
-                counter: self.image_token_counter.as_ref()?,
-                image_token_id: self.routing_image_token_id?,
-                prompt_layout: self.routing_image_prompt_layout?,
-                prepend_bos: self.routing_prepend_bos,
-                context_length: self.context_length as usize,
-                block_size: self.kv_cache_block_size,
-                dimension_policy: routing_image_dimension_policy(
-                    &self.runtime_config,
-                    false,
-                    self.routing_image_prompt_layout,
-                ),
-            }
-            .data_url_image_routing(token_ids, data_urls)
-        }
     }
 
     #[cfg(feature = "mm-routing")]
@@ -15021,17 +14984,20 @@ mod tests {
             "extra placeholder must fail closed at the production boundary"
         );
 
-        // Generate's content_parts reach the same expansion through data URLs.
+        let routing = GenerateImageRouting {
+            tokenizer: preprocessor.tokenizer.clone(),
+            counter: preprocessor.image_token_counter.take().unwrap(),
+            image_token_id: 10,
+            prompt_layout: RoutingImagePromptLayout::RepeatedPad,
+            context_length: preprocessor.context_length as usize,
+            block_size: 16,
+            dimension_policy: RoutingImageDimensionPolicy::Encoded,
+        };
         use base64::Engine;
         let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
         let url = format!("data:image/png;base64,{png}");
-        let n = preprocessor
-            .image_token_counter
-            .as_ref()
-            .unwrap()
-            .count_tokens(1, 1)
-            .unwrap();
-        let (info, mm_hashes) = preprocessor
+        let n = routing.counter.count_tokens(1, 1).unwrap();
+        let (info, mm_hashes) = routing
             .data_url_image_routing(&[7, 10, 8], &[&url])
             .expect("data URL image routing");
         let mm_hash = xxhash_rust::xxh3::xxh3_64(url.as_bytes());
@@ -15054,7 +15020,7 @@ mod tests {
             base64::engine::general_purpose::STANDARD.encode(&bytes)
         );
         assert!(
-            preprocessor
+            routing
                 .data_url_image_routing(&[7, 10, 8], &[&long_url])
                 .is_none()
         );
@@ -15079,29 +15045,22 @@ mod tests {
             ("already expanded", &[7, 10, 10, 8], url.as_str()),
         ] {
             assert!(
-                preprocessor
+                routing
                     .data_url_image_routing(token_ids, &[url])
                     .is_none(),
                 "{name}"
             );
         }
         assert!(
-            preprocessor
+            routing
                 .data_url_image_routing(&[7, 10, 10, 8], &[&url, &url])
                 .is_none(),
             "adjacent placeholders merge into one worker image run"
         );
         assert!(
-            preprocessor
+            routing
                 .data_url_image_routing(&[7, 10, 8, 10, 9], &[&url, &url])
                 .is_some()
-        );
-        preprocessor.routing_prepend_bos = Some(1);
-        assert!(
-            preprocessor
-                .data_url_image_routing(&[7, 10, 8], &[&url])
-                .is_none(),
-            "BOS prepend is unverified for Generate"
         );
     }
 
@@ -15213,6 +15172,33 @@ mod tests {
                 .is_none(),
             "missing rendered-text length must fail closed"
         );
+
+        let url = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+        let mm_hash = OpenAIPreprocessor::hash_image_url(url);
+        let entries = [mm_hash; 3].map(|mm_hash| MmRoutingEntry::Image {
+            mm_hash,
+            width: 1,
+            height: 1,
+        });
+        let expected = preprocessor
+            .build_mm_exact_routing_info(&entries, &[7, 18, 8, 18, 9, 18, 10], Some(0))
+            .unwrap();
+        let generate = GenerateImageRouting {
+            tokenizer: preprocessor.tokenizer.clone(),
+            counter: preprocessor.image_token_counter.take().unwrap(),
+            image_token_id: 18,
+            prompt_layout: preprocessor.routing_image_prompt_layout.unwrap(),
+            context_length: 4096,
+            block_size: 16,
+            dimension_policy: RoutingImageDimensionPolicy::Encoded,
+        };
+        let (actual, hashes) = generate
+            .data_url_image_routing(&[7, 18, 8, 18, 9, 18, 10], &[url; 3])
+            .expect("native Generate uses a zero text budget");
+        assert_eq!(hashes, [mm_hash; 3]);
+        assert_eq!(actual.expanded_prompt_len, expected.expanded_prompt_len);
+        assert_eq!(actual.routing_token_ids, expected.routing_token_ids);
+        assert_eq!(actual.block_mm_infos, expected.block_mm_infos);
     }
 
     #[cfg(feature = "mm-routing")]

@@ -362,9 +362,14 @@ impl ContentMedia {
         let mut uuids = MultimodalUuidMap::new();
         let mut order = Vec::with_capacity(parts.len());
         for part in parts {
-            let uuid = part
-                .uuid
-                .or_else(|| part.url.as_deref().and_then(data_url_identity));
+            let uuid = part.uuid.or_else(|| {
+                let url = part.url.as_deref()?;
+                if part.kind == "image_url" {
+                    data_url_image_identity(url)
+                } else {
+                    data_url_identity(url)
+                }
+            });
             let slots = data.entry(part.kind.clone()).or_default();
             order.push(MultimodalItemRef {
                 modality: part.kind.clone(),
@@ -420,11 +425,17 @@ fn content_parts_image_routing(
     image_routing.project(token_ids, &data_urls)
 }
 
-/// Content-addressed identity of an inline `data:` URL. Identical payloads
-/// share vLLM's processor, encoder, and prefix caches across turns, and the
-/// worker skips hashing decoded pixels. A remote URL can change content, so
-/// vLLM keeps hashing those. Exactly routed images use their routing hash
-/// instead (see `preprocessed_from_generate`).
+/// Inline images keep the same worker identity when exact routing is unavailable.
+fn data_url_image_identity(url: &str) -> Option<String> {
+    url.starts_with("data:").then(|| {
+        dynamo_kv_hashing::multimodal::mark_mm_hash_for_extra_key(
+            xxhash_rust::xxh3::xxh3_64(url.as_bytes()),
+        )
+    })
+}
+
+/// Content-addressed identity for other inline media. Remote URLs may change,
+/// so the worker hashes their decoded content.
 fn data_url_identity(url: &str) -> Option<String> {
     url.starts_with("data:").then(|| {
         format!(
