@@ -4,6 +4,7 @@
 """Unit tests for TRTLLM backend components."""
 
 import asyncio
+import json
 import os
 import re
 import warnings
@@ -650,11 +651,14 @@ async def test_init_llm_worker_engine_args_without_overrides(
         assert sampling_params[0].return_perf_metrics is expected_request_perf_metrics
 
 
+@pytest.mark.parametrize("snapshot_enabled", [False, True])
+@pytest.mark.parametrize("override_source", ["extra", "override"])
+@pytest.mark.parametrize("publish_metrics", [False, True])
 @pytest.mark.asyncio
-async def test_init_llm_worker_engine_args_with_extra_engine_args(
-    tmp_path, monkeypatch
+async def test_init_llm_worker_engine_args_with_overrides(
+    tmp_path, monkeypatch, snapshot_enabled, override_source, publish_metrics
 ):
-    """--extra-engine-args YAML overrides are reflected in engine_args and MDC-visible config."""
+    """Overrides reach the engine, but cannot enable snapshot iteration stats."""
     monkeypatch.delenv("DYN_TRTLLM_MAX_NUM_TOKENS", raising=False)
     monkeypatch.delenv("DYN_TRTLLM_MAX_BATCH_SIZE", raising=False)
     monkeypatch.delenv("DYN_TRTLLM_MAX_SEQ_LEN", raising=False)
@@ -662,19 +666,42 @@ async def test_init_llm_worker_engine_args_with_extra_engine_args(
     yaml_file = tmp_path / "engine_config.yaml"
     yaml_file.write_text(
         "max_seq_len: 32768\nmax_num_tokens: 32768\nmax_batch_size: 512\n"
+        "enable_iter_perf_stats: true\n"
     )
 
-    config = parse_args(
-        [
-            "--model",
-            "fake-model",
-            "--max-seq-len",
-            "131072",
-            "--extra-engine-args",
-            str(yaml_file),
-        ]
+    monkeypatch.delenv("DYN_TRTLLM_PUBLISH_PER_REQUEST_METRICS", raising=False)
+    monkeypatch.delenv("DYN_TRTLLM_EXTRA_ENGINE_ARGS", raising=False)
+    monkeypatch.delenv("DYN_TRTLLM_OVERRIDE_ENGINE_ARGS", raising=False)
+    monkeypatch.setenv("DYN_FPM_TRACE", "0")
+    monkeypatch.delenv("DYN_FORWARDPASS_METRIC_PORT", raising=False)
+    monkeypatch.setattr(
+        "dynamo.trtllm.workers.llm_worker.is_snapshot_enabled",
+        lambda: snapshot_enabled,
     )
-    # CLI config should NOT reflect the YAML values
+    cli_args = ["--model", "fake-model", "--max-seq-len", "131072"]
+    if override_source == "extra":
+        cli_args.extend(["--extra-engine-args", str(yaml_file)])
+    else:
+        cli_args.extend(
+            [
+                "--override-engine-args",
+                json.dumps(
+                    {
+                        "max_seq_len": 32768,
+                        "max_num_tokens": 32768,
+                        "max_batch_size": 512,
+                        "enable_iter_perf_stats": True,
+                    }
+                ),
+            ]
+        )
+    cli_args.extend(
+        ["--publish-metrics", "--publish-per-request-metrics"]
+        if publish_metrics
+        else ["--no-publish-metrics"]
+    )
+    config = parse_args(cli_args)
+    # CLI config should not reflect the engine override values yet.
     assert config.max_seq_len != 32768
     assert config.max_num_tokens != 32768
     assert config.max_batch_size != 512
@@ -697,6 +724,14 @@ async def test_init_llm_worker_engine_args_with_extra_engine_args(
             )
 
         engine_args = exc_info.value.engine_args
+        assert engine_args["enable_iter_perf_stats"] is (not snapshot_enabled)
+        assert config.publish_metrics is (publish_metrics and not snapshot_enabled)
+        assert config.publish_per_request_metrics is (
+            publish_metrics and not snapshot_enabled
+        )
+        assert config.publish_forward_pass_metrics is (
+            publish_metrics and not snapshot_enabled
+        )
         assert engine_args["max_seq_len"] == 32768, (
             f"Expected max_seq_len=32768 from YAML override, "
             f"got {engine_args['max_seq_len']}"
