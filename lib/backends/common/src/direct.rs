@@ -1561,7 +1561,6 @@ mod tests {
 
     struct FakeActionEngine {
         state: Arc<EngineState>,
-        /// Fail every session with this error instead of opening it.
         refusal: Option<DynamoError>,
     }
 
