@@ -19,7 +19,7 @@ limitations under the License.
 
 A Helm chart for NVIDIA Dynamo Platform.
 
-![Version: 1.8.0](https://img.shields.io/badge/Version-1.8.0-informational?style=flat-square) ![Type: application](https://img.shields.io/badge/Type-application-informational?style=flat-square)
+![Version: 1.9.0](https://img.shields.io/badge/Version-1.9.0-informational?style=flat-square) ![Type: application](https://img.shields.io/badge/Type-application-informational?style=flat-square)
 
 ## 🚀 Overview
 
@@ -307,6 +307,29 @@ when that value is empty. v1beta1 Requests that set `spec.image` keep that image
 
 ### v1.8.0
 
+#### CRD and admission breaking changes
+
+##### Backend framework resolution failures rejected on admission
+
+**Change:** Admission resolves `spec.backendFramework` the same way rendering does and rejects a
+DGD or DCD that rendering cannot resolve. Previously, admission accepted the resource and the
+failure appeared later as a failed status. The error is reported on `spec.backendFramework`.
+
+**Affected:** DGDs and standalone DCDs in one of these states:
+
+- `spec.backendFramework` names a different framework than the Dynamo launcher
+  (`python -m dynamo.<backend>`) in a worker's `main` container.
+- `spec.backendFramework` is omitted and one worker command contains more than one Dynamo launcher.
+- The Pod templates of one component detect different frameworks.
+- `spec.backendFramework` is omitted and the workers of one DGD detect different frameworks.
+
+**Action:** Make `spec.backendFramework` and the worker commands name one framework. A DGD has one
+backend framework; deploy workers of different frameworks as separate DGDs.
+
+**Existing deployments:** A stored resource in one of these states already fails to render. After
+the upgrade, admission also rejects updates to it until the update corrects the field or the
+command. Deletion is not affected.
+
 #### Operator behavior breaking changes
 
 ##### Live Retune uses explicit component wiring
@@ -435,6 +458,22 @@ each consuming `main` and `runtime` container's `env`, including role templates,
 container-specific overrides. Remove root `spec.env` and verify the resulting workloads before
 downgrading. Also remove dependencies on the new ordering contract: 1.7 sorts and de-duplicates
 environment lists. Do not edit graph-generated child DCDs; configure their parent DGD instead.
+
+#### New behavior
+
+##### Opt-in backend framework change
+
+**Change:** A DGD can change `spec.backendFramework` after creation when it carries the annotation
+`nvidia.com/enable-backend-framework-change: "true"`. A change that selects a different backend
+framework rolls the workers out as a new worker generation. This is experimental.
+
+**Affected:** DGDs that set the annotation. Without it, `spec.backendFramework` stays immutable.
+Admission rejects the change for a DGD with a Planner component, a multinode component, a worker
+with `experimental.checkpoint` enabled, or a worker with `experimental.failover` or
+`experimental.gpuMemoryService`.
+
+**Action:** None. To change the backend framework of a DGD, set the annotation and change
+`spec.backendFramework` together with the worker launcher command.
 
 ### v1.7.0
 
@@ -1040,7 +1079,7 @@ Kubernetes: `>=1.30.0-0`
 
 | Repository | Name | Version |
 |------------|------|---------|
-| file://components/operator | dynamo-operator | 1.8.0 |
+| file://components/operator | dynamo-operator | 1.9.0 |
 | https://charts.bitnami.com/bitnami | etcd | 12.0.18 |
 | https://nats-io.github.io/k8s/helm/charts/ | nats | 1.3.2 |
 | oci://ghcr.io/ai-dynamo/grove | grove(grove-charts) | v0.2.0-beta1 |
@@ -1060,6 +1099,7 @@ Kubernetes: `>=1.30.0-0`
 | global.grove.install | bool | `false` | Whether this chart should install the bundled Grove subchart. When true, deploys the Grove operator cluster-wide. Integration is automatically enabled. NOTE: For production environments, it is recommended to install Grove separately. |
 | global.grove.enabled | bool | `false` | Whether to enable Grove integration (multinode orchestration via PodCliqueSets). Set to true when Grove is available in the cluster (installed externally). Automatically true when install=true. The operator uses this to decide whether to create PodCliqueSets for multinode deployments. |
 | global.snapshot.install | bool | `false` | Whether this chart should install the bundled Snapshot subchart (github.com/ai-dynamo/snapshot): its operator, node agent, and CRDs. NOTE: For production environments, it is recommended to install Snapshot separately. |
+| dynamo-operator.dgdr.outputCopierImage | string | `""` | Complete output-copier image reference for v1beta1 DGDR profiling Jobs. Empty uses the operator default; per-DGDR image overrides take precedence. See "DGDR Output-Copier Image" in the platform chart README for image requirements. |
 | dynamo-operator.grovePreflight.enabled | bool | `true` | Validate externally managed Grove before installing/upgrading the operator. Disable only with a separate compatibility gate. |
 | dynamo-operator.grovePreflight.image | string | `"docker.io/library/python:3.12-slim"` | Image containing Python 3 (standard library only). Override for an internal registry. |
 | dynamo-operator.grovePreflight.imagePullSecrets | list | `[]` | Existing pull secrets for the Grove preflight image. |
@@ -1152,6 +1192,42 @@ Kubernetes: `>=1.30.0-0`
 | kaiQueueWait.affinity | object | `{}` | Affinity for the wait Job. Tolerations are inherited from kai-scheduler.global.tolerations. |
 | kaiQueueWait.podSecurityContext | object | `nil` | Full replacement of the wait pod security context. Null defaults to runAsNonRoot=true, runAsUser=65532 and seccompProfile.type=RuntimeDefault. On OpenShift, supply a context without runAsUser for admission to assign it. |
 | etcd.image.repository | string | `"bitnamilegacy/etcd"` | following bitnami announcement for brownout - https://github.com/bitnami/charts/tree/main/bitnami/etcd#%EF%B8%8F-important-notice-upcoming-changes-to-the-bitnami-catalog, we need to use the legacy repository until we migrate to the new "secure" repository |
+
+### DGDR Output-Copier Image
+
+The v1beta1 DGDR profiling Job's `output-copier` sidecar relays profiler status and writes
+results to a ConfigMap. Configure it with `dynamo-operator.dgdr.outputCopierImage`.
+Omitting the value or setting it to `""` keeps the default `bitnami/kubectl:latest`.
+To use a private registry or another kubectl image, set a complete image reference:
+
+```yaml
+dynamo-operator:
+  dgdr:
+    outputCopierImage: registry.example.com/tools/kubectl:approved
+```
+
+Replace the example reference with your image's repository and tag or digest. If you pin by digest
+and mirror the image, copy the full manifest list so the multi-architecture digest stays the same;
+otherwise use the digest your registry reports for the copy. With the [standalone operator chart](components/operator/README.md#installation),
+use `dgdr.outputCopierImage`. Both set `OperatorConfiguration.dgdr.outputCopierImage`.
+
+Custom images must provide `/bin/sh` with `set -o pipefail` support (for example bash),
+`kubectl`, and `date`, `grep`, `awk`, `tr`, `sed`, `cat`, and `sleep`, all usable by the
+non-root UID/GID 1000 the container runs as. Choose a kubectl version compatible with your
+Kubernetes API server.
+
+For authenticated registries, create pull Secrets in the DGDR namespace and reference them through
+`spec.overrides.profilingJob.template.spec.imagePullSecrets`. The chart's `imagePullSecrets` apply
+only to the operator Pod. See the [profiler guide](https://github.com/ai-dynamo/dynamo/blob/main/docs/fern/pages/developer-guide/knowledge-base/modular-components/profiler/profiler-guide.md).
+
+A per-request `spec.overrides.profilingJob.template.spec.containers` entry named `output-copier`
+takes precedence. Only `image` and `resources` are merged for that container; other fields remain
+controller-owned.
+
+The profiling Job is created when profiling starts, and an existing Job keeps its image. To use a
+new image after profiling has started, create a new DGDR or delete and recreate the existing DGDR.
+This setting applies to v1beta1 profiling Jobs only. DGDR v1beta2 Runs use the operator image for
+their publisher, so they need no separate image.
 
 ### LPX Integration
 

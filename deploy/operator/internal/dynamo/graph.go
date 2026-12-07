@@ -3498,8 +3498,10 @@ func DetectBackendFrameworkFromArgs(command []string, args []string) (BackendFra
 		return BackendFrameworkNoop, nil
 	}
 
+	// Admission returns this error: keep the order stable and never echo the container command.
 	if len(detected) > 1 {
-		return "", fmt.Errorf("multiple backend frameworks detected from command: %v in %q", detected, fullCommand)
+		slices.Sort(detected)
+		return "", fmt.Errorf("multiple backend frameworks detected from command: %v", detected)
 	}
 
 	return detected[0], nil
