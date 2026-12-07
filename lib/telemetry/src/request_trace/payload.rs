@@ -103,21 +103,19 @@ impl RequestPayloadHandle {
     /// Pass a `drop_reason` for a missing or partial response.
     pub fn emit(
         self,
-        response: Option<Arc<NvCreateChatCompletionResponse>>,
-        drop_reason: Option<String>,
+        mut response: Option<Arc<NvCreateChatCompletionResponse>>,
+        mut drop_reason: Option<String>,
     ) {
         // Drop a tool call outside `allowed_tools`, as the HTTP layer does;
         // keep any earlier drop reason, since that is what the client saw.
-        let (response, drop_reason) = match (response, ToolAllowlist::from_request(&self.request)) {
-            (Some(response), Some(allowlist)) => match allowlist.validate_response(&response) {
-                Ok(()) => (Some(response), drop_reason),
-                Err(error) => (
-                    None,
-                    drop_reason.or_else(|| Some(format!("invalid_tool_call_output:{error}"))),
-                ),
-            },
-            (response, _) => (response, drop_reason),
-        };
+        if let (Some(response_to_validate), Some(allowlist)) = (
+            response.as_ref(),
+            ToolAllowlist::from_request(&self.request),
+        ) && let Err(error) = allowlist.validate_response(response_to_validate)
+        {
+            response = None;
+            drop_reason.get_or_insert_with(|| format!("invalid_tool_call_output:{error}"));
+        }
         let payload_complete = response.is_some() && drop_reason.is_none();
         let drop_reason = match (payload_complete, drop_reason) {
             (true, reason) => reason,
