@@ -1529,7 +1529,6 @@ class StreamingPostProcessor:
     def _process_dynamo_json_fallback_after_text_split(
         self, output: Any
     ) -> dict[str, Any] | None:
-        """Buffer reasoning and tool JSON, then split them once at the end."""
         chunks = self._dynamo_json_fallback_raw_chunks.setdefault(output.index, [])
         chunks.append(output.text or "")
         if not output.finish_reason:
