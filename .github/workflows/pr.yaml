@@ -655,6 +655,25 @@ jobs:
       actions: read
     secrets: inherit
 
+  vllm-cuda135-build:
+    name: vllm-runtime-cuda135
+    needs: [changed-files]
+    uses: $/.github/workflows/shared-build-image.yml
+    with:
+      framework: vllm
+      target: runtime
+      cuda_version: '["13.5"]'
+      platform: 'linux/amd64,linux/arm64'
+      builder_name: ${{ needs.changed-files.outputs.builder_name }}
+      build_timeout_minutes: 120
+      inline_compliance: false
+      archive_sources: false
+      image_tag_suffix: '-cuda135'
+    permissions:
+      contents: read
+      actions: read
+    secrets: inherit
+
   sglang-efa-build:
     name: sglang-runtime-efa
     needs: [changed-files]
@@ -2036,6 +2055,7 @@ jobs:
       - vllm-copy-to-acr
       - vllm-multi-gpu-test
       - vllm-efa-build
+      - vllm-cuda135-build
       - sglang-dev-build
       - sglang-local-dev-build
       - sglang-copy-to-acr
