@@ -97,9 +97,14 @@ impl RoutingHost {
     ) -> Result<(WorkerSelection, Option<Hold>), Error> {
         self.validate_explicit_worker(request.content(), phase)?;
         let select = || {
-            self.select_with_session_affinity(request, phase, is_query_only, budget, |target| {
-                self.select_request(request, phase, is_query_only, target, budget)
-            })
+            self.select_with_session_affinity(
+                request,
+                phase,
+                is_query_only,
+                None,
+                budget,
+                |target| self.select_request(request, phase, is_query_only, target, budget),
+            )
         };
         if is_query_only {
             return select().await;
@@ -218,7 +223,7 @@ impl RoutingHost {
         let phase_label = phase.to_string();
         let route_guard = StageGuard::new(STAGE_ROUTE, &phase_label);
         let (outcome, _) = self
-            .select_with_session_affinity(request, phase, true, &budget, |target| {
+            .select_with_session_affinity(request, phase, true, None, &budget, |target| {
                 self.select_request_outcome(
                     request,
                     phase,
@@ -254,6 +259,7 @@ impl RoutingHost {
         request: &SingleIn<PreprocessedRequest>,
         phase: RequestPhase,
         planned_worker: Option<WorkerWithDpRank>,
+        affinity_wait: Option<&dyn AsyncEngineContext>,
         budget: CleanupBudget,
     ) -> Result<RoutePlan, Error> {
         if self.kv_router_if_enabled().is_none() {
@@ -266,22 +272,29 @@ impl RoutingHost {
         let phase_label = phase.to_string();
         let route_guard = StageGuard::new(STAGE_ROUTE, &phase_label);
         let select = || {
-            self.select_with_session_affinity(request, phase, false, &budget, |target| {
-                let budget = &budget;
-                async move {
-                    self.select_request_outcome(
-                        request,
-                        phase,
-                        false,
-                        target,
-                        planned_worker,
-                        FindBestMatchAdmission::WithAdmission,
-                        budget,
-                    )
-                    .await?
-                    .into_result()
-                }
-            })
+            self.select_with_session_affinity(
+                request,
+                phase,
+                false,
+                affinity_wait,
+                &budget,
+                |target| {
+                    let budget = &budget;
+                    async move {
+                        self.select_request_outcome(
+                            request,
+                            phase,
+                            false,
+                            target,
+                            planned_worker,
+                            FindBestMatchAdmission::WithAdmission,
+                            budget,
+                        )
+                        .await?
+                        .into_result()
+                    }
+                },
+            )
         };
         let (mut selection, affinity) = self
             .select_with_request_lifecycle(request, phase, select)
@@ -319,6 +332,7 @@ impl RoutingHost {
             request,
             preview.phase,
             Some(preview.signals.worker),
+            None,
             preview.budget,
         )
         .await
@@ -375,17 +389,24 @@ impl RoutingHost {
         }
 
         let (outcome, _) = self
-            .select_with_session_affinity(request, RequestPhase::Prefill, true, &budget, |target| {
-                self.select_request_outcome(
-                    request,
-                    RequestPhase::Prefill,
-                    true,
-                    target,
-                    None,
-                    FindBestMatchAdmission::WithoutAdmission,
-                    &budget,
-                )
-            })
+            .select_with_session_affinity(
+                request,
+                RequestPhase::Prefill,
+                true,
+                None,
+                &budget,
+                |target| {
+                    self.select_request_outcome(
+                        request,
+                        RequestPhase::Prefill,
+                        true,
+                        target,
+                        None,
+                        FindBestMatchAdmission::WithoutAdmission,
+                        &budget,
+                    )
+                },
+            )
             .await?;
         match outcome {
             SelectionOutcome::Routed(selection) => selection
@@ -677,6 +698,7 @@ impl RoutingHost {
     pub(super) async fn select_and_dispatch_kv_prefill<M, F>(
         &self,
         mut request: SingleIn<PreprocessedRequest>,
+        affinity_wait: Option<&dyn AsyncEngineContext>,
         prepare: F,
     ) -> Result<PrefillDispatch<M>, Error>
     where
@@ -687,6 +709,7 @@ impl RoutingHost {
                 &request,
                 RequestPhase::Prefill,
                 None,
+                affinity_wait,
                 CleanupBudget::default(),
             )
             .await?;

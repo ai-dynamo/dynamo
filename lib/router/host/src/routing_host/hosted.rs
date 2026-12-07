@@ -122,6 +122,7 @@ impl RoutingHost {
         &self,
         mut request: SingleIn<PreprocessedRequest>,
         phase: RequestPhase,
+        affinity_wait: Option<&dyn AsyncEngineContext>,
         prepare: F,
     ) -> Result<(M, ManyOut<Annotated<LLMEngineOutput>>), Error>
     where
@@ -186,18 +187,25 @@ impl RoutingHost {
             )
         } else {
             self.validate_explicit_worker(request.content(), phase)?;
-            self.select_with_session_affinity(&request, phase, is_query_only, &budget, |target| {
-                let pinned_target = explicit.or(match self.session_affinity_mode {
-                    SessionAffinityMode::Hard => target,
-                    SessionAffinityMode::Soft if is_direct => target,
-                    SessionAffinityMode::Soft => None,
-                });
-                let affinity_target = match (explicit, self.session_affinity_mode) {
-                    (None, SessionAffinityMode::Soft) => target,
-                    _ => None,
-                };
-                ready(self.select_hosted_worker(&request, pinned_target, affinity_target))
-            })
+            self.select_with_session_affinity(
+                &request,
+                phase,
+                is_query_only,
+                affinity_wait,
+                &budget,
+                |target| {
+                    let pinned_target = explicit.or(match self.session_affinity_mode {
+                        SessionAffinityMode::Hard => target,
+                        SessionAffinityMode::Soft if is_direct => target,
+                        SessionAffinityMode::Soft => None,
+                    });
+                    let affinity_target = match (explicit, self.session_affinity_mode) {
+                        (None, SessionAffinityMode::Soft) => target,
+                        _ => None,
+                    };
+                    ready(self.select_hosted_worker(&request, pinned_target, affinity_target))
+                },
+            )
             .await?
         };
         let HostedSelection {

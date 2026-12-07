@@ -748,6 +748,160 @@ async fn nonreleasable_handoff_survives_late_client_cancellation() {
 }
 
 #[tokio::test]
+async fn releasable_handoff_cancels_while_waiting_for_affinity() {
+    use std::time::Duration;
+
+    let fixture = ConditionalFixture::with_cancellation("releasable-affinity", true).await;
+    let downstream = Arc::new(QueryOnlyDecodeHost::default());
+    // Requiring Prefill keeps the releasable result off the conditional bypass.
+    fixture.router.set_test_binding(Some(fixture.binding(true)));
+    fixture
+        .router
+        .set_target(Some(WorkerSetTarget::Legacy(fixture.endpoint.clone())));
+    let releasable_request = |session: &SessionAffinityId| {
+        let mut request = SingleIn::new(inference_request());
+        request.encoder_result = Some(serde_json::json!({"opaque": "releasable"}));
+        request.insert(
+            ENCODER_RESULT_RELEASE_SUPPORTED,
+            EncoderResultReleaseSupported(true),
+        );
+        request.insert(SESSION_AFFINITY_CONTEXT_KEY, session.clone());
+        request
+    };
+    let spawn = |request: SingleIn<PreprocessedRequest>| {
+        let router = fixture.router.clone();
+        let downstream = downstream.clone();
+        tokio::spawn(async move { router.generate(request, downstream).await })
+    };
+    let assert_cancelled = |result: Result<ManyOut<Annotated<LLMEngineOutput>>>| {
+        let error = result.expect_err("a stopped releasable handoff must fail");
+        assert!(
+            match_error_chain(error.as_ref(), &[ErrorType::Cancelled], &[]),
+            "{error}"
+        );
+    };
+
+    // Stopped while blocked: fails at once, never dispatches, and leaves the
+    // affinity owner's slot alone.
+    for kill in [false, true] {
+        let session = SessionAffinityId::new(format!("releasable-blocked-{kill}"));
+        let leader = fixture.affinity.acquire(&session, None).await.unwrap();
+        let request = releasable_request(&session);
+        let context = request.context();
+        let before = fixture.dispatch.phases.lock().len();
+        let task = spawn(request);
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            fixture.affinity.wait_for_initializing_waiter(),
+        )
+        .await
+        .unwrap();
+        if kill {
+            context.kill();
+        } else {
+            context.stop_generating();
+        }
+        let result = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("the affinity wait must observe the client stop while the owner holds")
+            .unwrap();
+        assert_cancelled(result);
+        assert_eq!(fixture.dispatch.phases.lock().len(), before);
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(50),
+                fixture.affinity.acquire(&session, None)
+            )
+            .await
+            .is_err(),
+            "the affinity owner must still hold its slot"
+        );
+        drop(leader);
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            fixture.affinity.acquire(&session, None),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    }
+
+    // Stop and owner release land in one step, in either order, before the
+    // waiter runs again: the stop still wins and no hold leaks.
+    for stop_first in [true, false] {
+        let session = SessionAffinityId::new(format!("releasable-simultaneous-{stop_first}"));
+        let leader = fixture.affinity.acquire(&session, None).await.unwrap();
+        let request = releasable_request(&session);
+        let context = request.context();
+        let before = fixture.dispatch.phases.lock().len();
+        let task = spawn(request);
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            fixture.affinity.wait_for_initializing_waiter(),
+        )
+        .await
+        .unwrap();
+        if stop_first {
+            context.stop_generating();
+            drop(leader);
+        } else {
+            drop(leader);
+            context.stop_generating();
+        }
+        let result = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_cancelled(result);
+        assert_eq!(fixture.dispatch.phases.lock().len(), before);
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            fixture.affinity.acquire(&session, None),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    }
+
+    // Stopped after dispatch: Prefill runs on its own context, and only the
+    // paired cancellation guard forwards the stop to it.
+    let gate = Arc::new(tokio::sync::Notify::new());
+    *fixture.dispatch.gate.lock() = Some(gate.clone());
+    let session = SessionAffinityId::new("releasable-dispatched");
+    let request = releasable_request(&session);
+    let context = request.context();
+    let before = fixture.dispatch.phases.lock().len();
+    let task = spawn(request);
+    let consumer = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(context) = fixture.dispatch.contexts.lock().get(before).cloned() {
+                break context;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        fixture.dispatch.phases.lock().get(before),
+        Some(&RequestPhase::Prefill)
+    );
+    context.stop_generating();
+    assert!(!consumer.is_killed());
+    tokio::time::timeout(Duration::from_secs(5), consumer.stopped())
+        .await
+        .expect("the paired guard must forward the client stop to the dispatched Prefill");
+    gate.notify_one();
+    // Past dispatch the outcome belongs to Prefill and Decode; the request
+    // only has to finish.
+    let _ = tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap();
+    fixture.runtime.shutdown();
+}
+
+#[tokio::test]
 async fn decode_refusal_preserves_pending_nonreleasable_encoder_consumption() {
     use dynamo_model_card::local_model::runtime_config::DisaggregatedEndpoint;
     use dynamo_runtime::discovery::DiscoverySpec;

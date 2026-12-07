@@ -5662,7 +5662,7 @@ async fn unknown_explicit_workers_are_rejected_before_builtin_dispatch() {
         content.routing =
             Some(serde_json::from_value(serde_json::json!({field: worker_id})).unwrap());
         let error = host
-            .select_and_dispatch_builtin(Context::new(content), phase, |_, _| Ok(()))
+            .select_and_dispatch_builtin(Context::new(content), phase, None, |_, _| Ok(()))
             .await
             .unwrap_err();
         assert!(match_error_chain(
@@ -5966,6 +5966,7 @@ async fn parent_group_binding_offers_siblings_the_committed_worker() {
                 request,
                 RequestPhase::Aggregated,
                 false,
+                None,
                 &CleanupBudget::default(),
                 |target| std::future::ready(Ok(target)),
             )
@@ -6020,6 +6021,7 @@ async fn child_prefill_uses_parent_worker_while_decode_keeps_group_binding() {
             &parent,
             RequestPhase::Prefill,
             false,
+            None,
             &CleanupBudget::default(),
             |target| std::future::ready(Ok(target)),
         )
@@ -6043,6 +6045,7 @@ async fn child_prefill_uses_parent_worker_while_decode_keeps_group_binding() {
             &child,
             RequestPhase::Prefill,
             false,
+            None,
             &CleanupBudget::default(),
             |target| std::future::ready(Ok(target)),
         )
@@ -6055,6 +6058,7 @@ async fn child_prefill_uses_parent_worker_while_decode_keeps_group_binding() {
             &child,
             RequestPhase::Decode,
             false,
+            None,
             &CleanupBudget::default(),
             |target| std::future::ready(Ok(target)),
         )
@@ -6106,6 +6110,7 @@ async fn hard_parent_group_recovers_when_the_bound_worker_leaves() {
             &sibling,
             RequestPhase::Aggregated,
             false,
+            None,
             &CleanupBudget::default(),
             |target: Option<AffinityTarget>| {
                 // The dead pin is rejected at dispatch time; the unbound retry is accepted.
@@ -6330,7 +6335,7 @@ async fn prefill_prepare_failure_releases_the_booking_before_the_request_counts(
     let (router, runtime) = router(None).await;
     let started_before = router.request_metrics.requests_started_total.get();
     let error = router
-        .select_and_dispatch_prefill(Context::new(request()), |_, _| -> Result<(), Error> {
+        .select_and_dispatch_prefill(Context::new(request()), None, |_, _| -> Result<(), Error> {
             Err(anyhow::anyhow!("prepare failed"))
         })
         .await
@@ -6389,6 +6394,7 @@ async fn affinity_commit_failure_after_the_send_aborts_the_attempt() {
         .plan_kv_route(
             &request,
             RequestPhase::Aggregated,
+            None,
             None,
             CleanupBudget::default(),
         )
