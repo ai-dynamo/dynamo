@@ -82,24 +82,22 @@ pub(super) async fn tensor_unary_response(
     let (stream, ctx, mut inflight_guard, stream_handle) =
         tensor_response_parts(state, request, false, metadata).await?;
     // Keep the guard alive until the KServe conversion has also finished.
-    let response = NvCreateTensorResponse::from_annotated_stream(grpc_monitor_for_disconnects(
-        stream,
-        ctx,
-        &mut inflight_guard,
-        stream_handle,
-    ))
+    let tensor_response = NvCreateTensorResponse::from_annotated_stream(
+        grpc_monitor_for_disconnects(stream, ctx, &mut inflight_guard, stream_handle),
+    )
     .await
     .map_err(|e| {
         tracing::error!(error = ?e, "Failed to fold completions stream");
         dispatch_error_status(e.as_ref(), "Failed to fold completions stream")
-    })
-    .and_then(|response| {
-        inference::ModelInferResponse::try_from(ExtendedNvCreateTensorResponse {
+    });
+    let response = match tensor_response {
+        Ok(response) => inference::ModelInferResponse::try_from(ExtendedNvCreateTensorResponse {
             response,
             set_raw_output_contents,
         })
-        .map_err(|e| Status::invalid_argument(format!("Failed to parse response: {}", e)))
-    });
+        .map_err(|e| Status::invalid_argument(format!("Failed to parse response: {}", e))),
+        Err(status) => Err(status),
+    };
     if let Err(status) = &response {
         inflight_guard.mark_error(if status.code() == tonic::Code::InvalidArgument {
             ErrorType::Validation
