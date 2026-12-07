@@ -1766,7 +1766,6 @@ class StreamingPostProcessor:
                     tool_delta = self._merge_tool_call(held, tool_delta)
                 name = tool_delta.function.name if tool_delta.function else None
                 if not name:
-                    # Hold fragments until the call is named.
                     self._unnamed_tool_call_deltas[index] = tool_delta
                     continue
                 if name != self._selected_tool_name:
