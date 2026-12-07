@@ -4,6 +4,7 @@
 """Unit tests for DynamoMediaConnector and its ImageLoader integration."""
 
 import base64
+import errno
 from io import BytesIO
 from unittest.mock import AsyncMock, MagicMock
 
@@ -51,6 +52,42 @@ async def test_connector_does_not_fallback_on_client_error(client_error, monkeyp
         await connector.fetch_image_async("https://example.com/x.jpg")
 
     assert exc_info.value is client_error
+    parent_fetch.assert_not_awaited()
+
+
+@pytest.mark.vllm
+@pytest.mark.asyncio
+@pytest.mark.timeout(5)
+@pytest.mark.parametrize(
+    ("error", "cause"),
+    [
+        (OSError(errno.ENOMEM, "Cannot allocate memory"), None),
+        (OSError(errno.EMFILE, "Too many open files"), None),
+        (OSError(errno.ENFILE, "Too many open files in system"), None),
+        (OSError("could not create decoder object"), None),
+        (OSError("out of memory when reading image file"), None),
+        (ValueError("Could not decode image"), MemoryError("allocation failed")),
+    ],
+)
+async def test_connector_does_not_fallback_on_decoder_resource_error(
+    error, cause, monkeypatch
+):
+    connector_class = getattr(media_connector_module, "DynamoMediaConnector", None)
+    if connector_class is None:
+        pytest.skip("vLLM is not installed")
+
+    error.__cause__ = cause
+    parent_fetch = AsyncMock()
+    monkeypatch.setattr(connector_class.__mro__[1], "fetch_image_async", parent_fetch)
+    connector = object.__new__(connector_class)
+    connector.allowed_media_domains = None
+    connector._image_loader = AsyncMock()
+    connector._image_loader.load_image.side_effect = error
+
+    with pytest.raises(type(error)) as caught:
+        await connector.fetch_image_async("https://example.com/x.jpg")
+
+    assert caught.value is error
     parent_fetch.assert_not_awaited()
 
 

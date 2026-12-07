@@ -30,7 +30,10 @@ from dynamo.common.http.url_validator import (
     check_remote_url_allowed,
     validate_media_url,
 )
-from dynamo.common.multimodal.image_loader import ImageLoader
+from dynamo.common.multimodal.image_loader import (
+    ImageLoader,
+    is_image_decode_server_error,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -100,6 +103,8 @@ try:
                 # another loader should retry the same rejected URL.
                 raise
             except (ValueError, FileNotFoundError, OSError) as exc:
+                if is_image_decode_server_error(exc):
+                    raise
                 # Fall back to parent for unsupported URL schemes or local
                 # file paths that ImageLoader doesn't handle.
                 logger.debug(
