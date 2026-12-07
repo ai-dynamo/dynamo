@@ -955,7 +955,7 @@ func TestRelayRegistersWithGlobalDiscovery(t *testing.T) {
 		// clusterID is the relay's clusterId; it defaults to east.
 		clusterID       string
 		globalDiscovery *v1alpha1.DynamoPoolRelayGlobalDiscovery
-		// want are the registration settings that the Relay gets.
+		// want are the registration settings in the Relay's Pod template.
 		want map[string]string
 		// wantArg is the Relay's --cluster-id argument; it defaults to the cluster ID.
 		wantArg string
@@ -989,14 +989,14 @@ func TestRelayRegistersWithGlobalDiscovery(t *testing.T) {
 			name:      "a $ reaches the Relay as it is, not as a reference to a variable such as POD_NAME",
 			clusterID: "$(POD_NAME)",
 			globalDiscovery: &v1alpha1.DynamoPoolRelayGlobalDiscovery{
-				URL: "http://discovery:8080/$(POD_NAMESPACE)/", Region: "$(POD_UID)",
-				Frontends: []string{"http://green.example.com/$(POD_UID)"},
+				URL: "http://discovery:8080/tenant$$/", Region: "$(POD_UID)",
+				Frontends: []string{"http://green.example.com/$(POD_NAMESPACE)"},
 			},
 			want: map[string]string{
-				"DYN_RELAY_GLOBAL_DISCOVERY_URL":   "http://discovery:8080/$$(POD_NAMESPACE)/",
+				"DYN_RELAY_GLOBAL_DISCOVERY_URL":   "http://discovery:8080/tenant$$$$/",
 				"DYN_RELAY_ROUTING_POOL":           "$$(POD_NAME)/inference/green",
 				"DYN_RELAY_ROUTING_POOL_REGION":    "$$(POD_UID)",
-				"DYN_RELAY_ROUTING_POOL_FRONTENDS": "http://green.example.com/$$(POD_UID)",
+				"DYN_RELAY_ROUTING_POOL_FRONTENDS": "http://green.example.com/$$(POD_NAMESPACE)",
 			},
 			wantArg: "$$(POD_NAME)",
 		},
