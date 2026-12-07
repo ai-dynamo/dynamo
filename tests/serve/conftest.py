@@ -1,17 +1,21 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import logging
 import os
 from io import BytesIO
 from pathlib import Path
 
 import pytest
 from huggingface_hub import hf_hub_download, try_to_load_from_cache
+from huggingface_hub.constants import HF_HUB_OFFLINE
 from pytest_httpserver import HTTPServer
 
 from dynamo.common.utils.paths import WORKSPACE_DIR
 from tests.serve.lora_utils import MinioLoraConfig, MinioService
 from tests.utils.port_utils import allocate_port, deallocate_port
+
+logger = logging.getLogger(__name__)
 
 
 def pytest_configure(config: pytest.Config) -> None:
@@ -63,8 +67,13 @@ HF_INPAINT_IMG_URL = f"http://localhost:{IMAGE_SERVER_PORT}/{_HF_IMAGE_PATH}"
 def pytest_runtestloop(session: pytest.Session):
     if (
         not session.config.option.collectonly
+        and not HF_HUB_OFFLINE
         and not session.config.getoption("--models-dir")
-        and any(item.get_closest_marker("hf_test_image") for item in session.items)
+        and any(
+            item.get_closest_marker("hf_test_image")
+            and not item.get_closest_marker("skip")
+            for item in session.items
+        )
         and not isinstance(
             try_to_load_from_cache(
                 _HF_IMAGE_REPO,
@@ -76,12 +85,17 @@ def pytest_runtestloop(session: pytest.Session):
         )
     ):
         # Prefetch before the GPU scheduler switches Hugging Face Hub to offline mode.
-        hf_hub_download(
-            _HF_IMAGE_REPO,
-            _HF_IMAGE_PATH,
-            repo_type="dataset",
-            revision=_HF_IMAGE_REVISION,
-        )
+        try:
+            hf_hub_download(
+                _HF_IMAGE_REPO,
+                _HF_IMAGE_PATH,
+                repo_type="dataset",
+                revision=_HF_IMAGE_REVISION,
+            )
+        except Exception as exc:
+            logger.warning(
+                "Could not prefetch %s: %s", _HF_IMAGE_PATH, type(exc).__name__
+            )
     return (yield)
 
 
