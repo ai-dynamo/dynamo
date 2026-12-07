@@ -218,7 +218,6 @@ def test_kvwarm_treats_circular_buffer_manager_as_one_block_ring():
         kv_cache_group_id=0,
         scheduler_block_size=block_size,
     )
-    # The shape vLLM builds for this manager: a spec and no admission cap.
     assert isinstance(mgr.kv_cache_spec, CircularBufferSpec)
     assert mgr.max_admission_blocks_per_request is None
 
