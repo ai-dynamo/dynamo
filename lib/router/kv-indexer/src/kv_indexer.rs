@@ -1320,7 +1320,6 @@ mod fifo_reset_tests {
             .unwrap()
     }
 
-    /// A routing decision recorded before a worker removal must not re-add the worker.
     #[tokio::test]
     async fn routing_decision_queued_before_remove_worker_does_not_resurrect_it() {
         let hashes = [11, 12, 13, 14];
