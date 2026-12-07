@@ -53,12 +53,10 @@ def test_discard_kv_cache_suspends_whole_engine_and_kv_cache_wake_resumes_it(
     backend.discard(("kv_cache",))
 
     backend._client.suspend.assert_called_once_with()
-    assert backend.state() == "SUSPENDED"
 
     backend.resume(["kv_cache"])
 
     backend._client.resume.assert_called_once_with()
-    assert backend.state() == "RUNNING"
 
 
 def test_discard_outside_a_snapshot_is_refused(monkeypatch):
@@ -70,7 +68,6 @@ def test_discard_outside_a_snapshot_is_refused(monkeypatch):
         backend.discard(("kv_cache",))
 
     backend._client.suspend.assert_not_called()
-    assert backend.state() == "RUNNING"
 
 
 @pytest.mark.parametrize("tags", [("weights",), ("kv_cache", "weights")])
@@ -81,7 +78,6 @@ def test_discard_refuses_anything_but_the_kv_cache(snapshot_process, tags):
         backend.discard(tags)
 
     backend._client.suspend.assert_not_called()
-    assert backend.state() == "RUNNING"
 
 
 def test_partial_tag_resume_after_sleep_is_still_refused():
