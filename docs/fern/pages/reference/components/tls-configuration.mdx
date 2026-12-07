@@ -23,7 +23,8 @@ encrypted only if NATS TLS is configured.
 <Note>
 The default Velo response plane has no TLS. While any `DYN_TCP_TLS_*` path is set or
 `DYN_TCP_TLS_INSECURE` is true, Dynamo runs the response stream on `tcp` instead and logs a
-warning, so these settings also encrypt responses.
+warning. Configure the server certificate and key for the TCP listener as well; selecting `tcp`
+alone does not encrypt responses.
 </Note>
 
 ## HTTP TLS and mTLS
