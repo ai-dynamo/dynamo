@@ -28,6 +28,7 @@ from tensorrt_llm.executor.request import DEFAULT_REQUEST_PRIORITY
 from tensorrt_llm.executor.utils import RequestError
 from tensorrt_llm.llmapi import DisaggregatedParams
 from tensorrt_llm.llmapi.llm import SamplingParams
+from tensorrt_llm.llmapi.llm_args import WaitingQueuePolicy
 
 from dynamo.common.backend.logprobs import extract_from_completion_output
 from dynamo.llm.exceptions import EngineShutdown
@@ -37,7 +38,9 @@ from dynamo.trtllm.multimodal_processor import MultimodalRequestProcessor
 from dynamo.trtllm.request_handlers.handler_base import (
     BYPASS_REMOTE_PREFILL_ANNOTATION,
     HandlerBase,
+    _abort_unless_finished,
 )
+from dynamo.trtllm.utils.disagg_utils import TRTLLM_HAS_ORIG_ELAPSED_S
 
 pytestmark = [
     pytest.mark.unit,
@@ -436,6 +439,7 @@ class TestDeferredAbortGuard:
 
     def _make_handler(self) -> HandlerBase:
         config = MagicMock()
+        config.max_output_tokens = None
         config.shutdown_event = None
         config.conversation_affinity = False
         return _ConcreteHandler(config)
@@ -645,6 +649,7 @@ class TestMultimodalGuard:
 
     def _make_handler(self, multimodal_processor=None) -> HandlerBase:
         config = MagicMock()
+        config.max_output_tokens = None
         config.multimodal_processor = multimodal_processor
         config.shutdown_event = None
         config.conversation_affinity = False
@@ -727,6 +732,7 @@ class TestPrefillPromptMetadata:
 
     def _make_handler(self) -> HandlerBase:
         config = MagicMock()
+        config.max_output_tokens = None
         config.multimodal_processor = MagicMock()
         config.shutdown_event = None
         config.conversation_affinity = False
@@ -794,10 +800,12 @@ class TestPrefillPromptMetadata:
 
 
 class TestDisaggRequestId:
-    """Tests for disagg_request_id population in _setup_disaggregated_params_for_mode."""
+    """Tests for _setup_disaggregated_params_for_mode: disagg_request_id population
+    and the decode handoff."""
 
     def _make_prefill_handler(self, machine_id: int = 42) -> HandlerBase:
         config = MagicMock()
+        config.max_output_tokens = None
         config.shutdown_event = None
         config.disagg_machine_id = machine_id
         config.conversation_affinity = False
@@ -807,6 +815,7 @@ class TestDisaggRequestId:
 
     def _make_decode_handler(self) -> HandlerBase:
         config = MagicMock()
+        config.max_output_tokens = None
         config.shutdown_event = None
         handler = _ConcreteHandler(config)
         handler.disaggregation_mode = DisaggregationMode.DECODE
@@ -889,18 +898,117 @@ class TestDisaggRequestId:
         )
         assert params.request_type == "context_and_generation"
 
+    @pytest.mark.parametrize(
+        ("request_extra", "has_field", "expected"),
+        [
+            ({"elapsed_since_arrival_ms": 1500.0}, True, 1.5),
+            ({}, True, None),
+            ({"elapsed_since_arrival_ms": 1500.0}, False, None),
+        ],
+        ids=["stamped", "unstamped", "older-trtllm"],
+    )
+    def test_decode_passes_frontend_elapsed_as_orig_elapsed_s(
+        self, monkeypatch, request_extra, has_field, expected
+    ):
+        """A decode leg orders by its arrival at the frontend, when the router stamped it.
+
+        A TRT-LLM build without the field keeps its params untouched: they are slotted.
+        """
+        monkeypatch.setattr(
+            "dynamo.trtllm.request_handlers.handler_base.TRTLLM_HAS_ORIG_ELAPSED_S",
+            has_field,
+        )
+        handler = self._make_decode_handler()
+        handler._decode_disaggregated_params_from_prefill = MagicMock(
+            return_value=(SimpleNamespace(request_type="generation_only"), {})
+        )
+
+        params, _, _ = handler._setup_disaggregated_params_for_mode(
+            request={"prefill_result": {"disaggregated_params": {}}, **request_extra},
+            ep_disaggregated_params=None,
+        )
+
+        assert getattr(params, "orig_elapsed_s", None) == expected
+
+    def test_decode_handoff_matches_installed_disaggregated_params(self):
+        """The real params take orig_elapsed_s only on a TRT-LLM build that defines it.
+
+        Before TRT-LLM 1.4.0rc3 the slotted dataclass has no such attribute, and
+        setting one would raise.
+        """
+        handler = self._make_decode_handler()
+        params, _, _ = handler._setup_disaggregated_params_for_mode(
+            request={
+                "elapsed_since_arrival_ms": 1500.0,
+                "prefill_result": {
+                    "disaggregated_params": {
+                        "request_type": "context_only",
+                        "ctx_request_id": 1,
+                        "first_gen_tokens": [7],
+                    }
+                },
+            },
+            ep_disaggregated_params=None,
+        )
+
+        assert params.request_type == "generation_only"
+        expected = 1.5 if TRTLLM_HAS_ORIG_ELAPSED_S else None
+        assert getattr(params, "orig_elapsed_s", None) == expected
+
 
 class TestGenerateLocally:
     """Verify generate_locally forwards request options to generate_async.
 
     Health check requests (built by TrtllmHealthCheckPayload) must reach
     the TRT-LLM engine at priority=1.0.  Regular inference requests
-    (built by the Rust frontend as PreprocessedRequest, which has no
-    priority field) must fall back to DEFAULT_REQUEST_PRIORITY (0.5).
+    (built by the Rust frontend as PreprocessedRequest, which carries a
+    priority only under routing) reach it at routing.priority mapped onto
+    TRT-LLM's scale when the engine's waiting queue orders by priority, and
+    at DEFAULT_REQUEST_PRIORITY (0.5) otherwise.
     """
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("requested", [None, 512, 131072, 131073, 1000000])
+    async def test_output_ceiling_reaches_engine(self, requested):
+        handler = self._make_handler()
+        handler.max_output_tokens = 131072
+        handler.default_sampling_params = SamplingParams(max_tokens=131072)
+        result = self._make_mock_generation_result()
+        handler.engine.llm.generate_async = MagicMock(return_value=result)
+        request = {
+            "token_ids": [1, 2, 3],
+            "stop_conditions": {"max_tokens": requested, "ignore_eos": True},
+            "sampling_options": {},
+        }
+        chunks = [
+            chunk
+            async for chunk in handler.generate_locally(request, self._make_context())
+        ]
+        assert chunks
+        params = handler.engine.llm.generate_async.call_args.kwargs["sampling_params"]
+        assert params.max_tokens == (
+            131072 if requested is None else min(requested, 131072)
+        )
+        assert params.ignore_eos is True
+
+    @pytest.mark.asyncio
+    async def test_output_ceiling_rejects_floor_before_engine_submission(self):
+        handler = self._make_handler()
+        handler.max_output_tokens = 131072
+        handler.default_sampling_params = SamplingParams(max_tokens=131072)
+        request = {
+            "token_ids": [1, 2, 3],
+            "stop_conditions": {"max_tokens": 1000000, "min_tokens": 131073},
+            "sampling_options": {},
+        }
+        with pytest.raises(InvalidArgument):
+            async for _ in handler.generate_locally(request, self._make_context()):
+                pass
+        handler.engine.llm.generate_async.assert_not_called()
 
     def _make_handler(self) -> HandlerBase:
         config = MagicMock()
+        config.max_output_tokens = None
         config.shutdown_event = None
         config.disaggregation_mode = DisaggregationMode.AGGREGATED
         config.conversation_affinity = False
@@ -919,7 +1027,10 @@ class TestGenerateLocally:
         return self._make_mock_generation_result_sequence([prompt_logprobs])
 
     def _make_mock_generation_result_sequence(
-        self, prompt_logprobs_per_chunk, cached_tokens=mock.sentinel.unset
+        self,
+        prompt_logprobs_per_chunk,
+        cached_tokens=mock.sentinel.unset,
+        prompt_token_ids=(1, 2, 3),
     ):
         """Mock GenerationResult with cumulative output across streaming chunks."""
         results = []
@@ -934,6 +1045,9 @@ class TestGenerateLocally:
 
             res = MagicMock()
             res.outputs = [output]
+            res.prompt_token_ids = (
+                None if prompt_token_ids is None else list(prompt_token_ids)
+            )
             res.finished = index == last_index
             if cached_tokens is not mock.sentinel.unset:
                 res.cached_tokens = cached_tokens
@@ -1024,6 +1138,536 @@ class TestGenerateLocally:
 
         assert chunks[-1].get("engine_data", {}).get("kv_cache_hit") == expected
 
+    @pytest.mark.multimodal
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "mode",
+        [
+            DisaggregationMode.AGGREGATED,
+            DisaggregationMode.PREFILL,
+            DisaggregationMode.DECODE,
+        ],
+    )
+    async def test_usage_counts_expanded_multimodal_prompt(self, mode):
+        handler = self._make_handler()
+        handler.disaggregation_mode = mode
+        expanded_ids = list(range(104))
+        handler._prepare_input_for_generation = mock.AsyncMock(
+            return_value={"prompt_token_ids": expanded_ids, "multi_modal_data": None}
+        )
+        params = SimpleNamespace(
+            request_type="generation_only"
+            if mode == DisaggregationMode.DECODE
+            else "context_only",
+            disagg_request_id=None,
+        )
+        handler._setup_disaggregated_params_for_mode = MagicMock(
+            return_value=(params, None, {})
+        )
+        handler._encode_and_pack_disaggregated_params = MagicMock(return_value=None)
+        handler.engine.llm.generate_async = MagicMock(
+            return_value=self._make_mock_generation_result_sequence(
+                [[]], cached_tokens=96, prompt_token_ids=expanded_ids
+            )
+        )
+        request = {
+            "token_ids": [1, 91, 2],
+            "stop_conditions": {"max_tokens": 10},
+            "sampling_options": {},
+        }
+        chunks = [
+            chunk
+            async for chunk in handler.generate_locally(request, self._make_context())
+        ]
+        usage = chunks[-1]["completion_usage"]
+        assert usage["prompt_tokens"] == 104
+        assert usage["prompt_tokens_details"]["cached_tokens"] == 96
+        assert usage["total_tokens"] == 105
+
+    @pytest.mark.core
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("request_ids", "engine_prompt_ids"),
+        [
+            ([42], [2, 0]),
+            ([11, 12, 13, 14, 15], [2, 0]),
+            ([11, 12, 13, 14, 15], [11, 12, 13, 14, 15]),
+            ([11, 12, 13, 14, 15], None),
+        ],
+        ids=["encoder-decoder-short", "encoder-decoder", "text", "no-engine-prompt"],
+    )
+    async def test_usage_keeps_request_length_for_text_prompt(
+        self, request_ids, engine_prompt_ids
+    ):
+        # An encoder-decoder engine prompt is only the decoder start tokens.
+        handler = self._make_handler()
+        cached_tokens = len(request_ids) - 1
+        handler.engine.llm.generate_async = MagicMock(
+            return_value=self._make_mock_generation_result_sequence(
+                [[]], cached_tokens=cached_tokens, prompt_token_ids=engine_prompt_ids
+            )
+        )
+        request = {
+            "token_ids": list(request_ids),
+            "stop_conditions": {"max_tokens": 10},
+            "sampling_options": {},
+        }
+        chunks = [
+            chunk
+            async for chunk in handler.generate_locally(request, self._make_context())
+        ]
+        usage = chunks[-1]["completion_usage"]
+        assert usage["prompt_tokens"] == len(request_ids)
+        assert usage["prompt_tokens_details"]["cached_tokens"] == cached_tokens
+        assert usage["total_tokens"] == len(request_ids) + 1
+
+    @pytest.mark.asyncio
+    async def test_first_chunk_carries_completion_usage_cached_tokens(self):
+        """Frontend may stop_generating before the finishing chunk (#15386)."""
+        handler = self._make_handler()
+        handler.engine.llm.generate_async = MagicMock(
+            return_value=self._make_mock_generation_result_sequence(
+                [[], []], cached_tokens=2
+            )
+        )
+        request = {
+            "token_ids": [1, 2, 3],
+            "stop_conditions": {"max_tokens": 10},
+            "sampling_options": {},
+        }
+
+        gen = handler.generate_locally(request, self._make_context())
+        first = await gen.__anext__()
+        await gen.aclose()
+
+        assert first.get("finish_reason") is None
+        usage = first.get("completion_usage")
+        assert usage is not None
+        assert usage["prompt_tokens"] == 3
+        assert usage["prompt_tokens_details"]["cached_tokens"] == 2
+
+    def _open_generation_result(self, responses):
+        generation_result = MagicMock()
+        generation_result.abort = MagicMock()
+
+        async def mock_aiter(self_mock):
+            for res in responses:
+                yield res
+
+        generation_result.__aiter__ = mock_aiter
+        return generation_result
+
+    def _engine_output(
+        self, token_ids, index=0, finish_reason=None, kv_cache_metrics=None
+    ):
+        output = MagicMock()
+        output.token_ids = list(token_ids)
+        output.index = index
+        output.finish_reason = finish_reason
+        output.stop_reason = None
+        output.prompt_logprobs = []
+        if kv_cache_metrics is None:
+            output.request_perf_metrics = None
+        else:
+            output.request_perf_metrics = SimpleNamespace(
+                kv_cache_metrics=SimpleNamespace(**kv_cache_metrics)
+            )
+        return output
+
+    def _engine_response(self, outputs, cached_tokens, finished=False):
+        res = MagicMock()
+        res.outputs = outputs
+        res.finished = finished
+        res.cached_tokens = cached_tokens
+        return res
+
+    @pytest.mark.asyncio
+    async def test_generation_only_early_cached_tokens_use_kv_reuse_metrics(self):
+        handler = self._make_handler()
+        handler.disaggregation_mode = DisaggregationMode.DECODE
+        handler._setup_disaggregated_params_for_mode = MagicMock(
+            return_value=(
+                SimpleNamespace(request_type="generation_only", disagg_request_id=None),
+                None,
+                {},
+            )
+        )
+        handler._encode_and_pack_disaggregated_params = MagicMock(return_value=None)
+        # 1 reused / 1 missed over 4 prompt tokens -> 2, not the transferred 4.
+        metrics = {"num_reused_blocks": 1, "num_missed_blocks": 1}
+        first = self._engine_response(
+            [self._engine_output([42], kv_cache_metrics=metrics)],
+            cached_tokens=4,
+            finished=False,
+        )
+        finished = self._engine_response(
+            [self._engine_output([42, 43], finish_reason="stop")],
+            cached_tokens=4,
+            finished=True,
+        )
+        handler.engine.llm.generate_async = MagicMock(
+            return_value=self._open_generation_result([first, finished])
+        )
+        request = {
+            "token_ids": [1, 2, 3, 4],
+            "stop_conditions": {"max_tokens": 10},
+            "sampling_options": {},
+        }
+
+        gen = handler.generate_locally(request, self._make_context())
+        chunk = await gen.__anext__()
+        await gen.aclose()
+
+        usage = chunk.get("completion_usage")
+        assert usage is not None
+        assert usage["prompt_tokens_details"]["cached_tokens"] == 2
+        assert "_engine_reported" not in usage["prompt_tokens_details"]
+
+    @pytest.mark.asyncio
+    async def test_early_completion_tokens_count_yielded_choices_only(self):
+        """n>1 must not floor scheduler progress with choices not yet yielded."""
+        handler = self._make_handler()
+        first = self._engine_response(
+            [
+                self._engine_output([10, 11, 12], index=0),
+                self._engine_output([20, 21], index=1),
+            ],
+            cached_tokens=1,
+            finished=False,
+        )
+        finished = self._engine_response(
+            [
+                self._engine_output([10, 11, 12, 13], index=0, finish_reason="stop"),
+                self._engine_output([20, 21, 22], index=1, finish_reason="stop"),
+            ],
+            cached_tokens=1,
+            finished=True,
+        )
+        handler.engine.llm.generate_async = MagicMock(
+            return_value=self._open_generation_result([first, finished])
+        )
+        request = {
+            "token_ids": [1, 2, 3],
+            "stop_conditions": {"max_tokens": 10},
+            "sampling_options": {},
+        }
+
+        gen = handler.generate_locally(request, self._make_context())
+        first_chunk = await gen.__anext__()
+        second_chunk = await gen.__anext__()
+        await gen.aclose()
+
+        usage = first_chunk.get("completion_usage")
+        assert usage is not None
+        assert usage["completion_tokens"] == 3
+        assert usage["total_tokens"] == 6
+        assert second_chunk.get("completion_usage") is None
+
+    @pytest.mark.asyncio
+    async def test_generation_only_attaches_when_kv_metrics_arrive_later(self):
+        handler = self._make_handler()
+        handler.disaggregation_mode = DisaggregationMode.DECODE
+        handler._setup_disaggregated_params_for_mode = MagicMock(
+            return_value=(
+                SimpleNamespace(request_type="generation_only", disagg_request_id=None),
+                None,
+                {},
+            )
+        )
+        handler._encode_and_pack_disaggregated_params = MagicMock(return_value=None)
+        metrics = {"num_reused_blocks": 1, "num_missed_blocks": 1}
+        responses = [
+            self._engine_response(
+                [self._engine_output([42])], cached_tokens=4, finished=False
+            ),
+            self._engine_response(
+                [self._engine_output([42, 43], kv_cache_metrics=metrics)],
+                cached_tokens=4,
+                finished=False,
+            ),
+            self._engine_response(
+                [self._engine_output([42, 43, 44], finish_reason="stop")],
+                cached_tokens=4,
+                finished=True,
+            ),
+        ]
+        handler.engine.llm.generate_async = MagicMock(
+            return_value=self._open_generation_result(responses)
+        )
+        request = {
+            "token_ids": [1, 2, 3, 4],
+            "stop_conditions": {"max_tokens": 10},
+            "sampling_options": {},
+        }
+
+        gen = handler.generate_locally(request, self._make_context())
+        first = await gen.__anext__()
+        second = await gen.__anext__()
+        await gen.aclose()
+
+        assert first.get("completion_usage") is None
+        usage = second.get("completion_usage")
+        assert usage is not None
+        assert usage["prompt_tokens_details"]["cached_tokens"] == 2
+        assert usage["completion_tokens"] == 2
+
+    @pytest.mark.asyncio
+    @pytest.mark.multimodal
+    async def test_audio_inputs_reach_generate_async(self):
+        handler = self._make_handler()
+        audio = object()
+        handler.multimodal_processor = MagicMock()
+        handler.multimodal_processor.process_openai_request = mock.AsyncMock(
+            return_value={
+                "prompt": "<|audio|> Transcribe this",
+                "multi_modal_data": {"audio": [(audio, 16000)]},
+            }
+        )
+        handler.engine.llm.generate_async = MagicMock(
+            return_value=self._make_mock_generation_result()
+        )
+
+        request = {
+            "token_ids": [1],
+            "multi_modal_data": {"audio_url": [{"Url": "data:audio/wav;base64,AA=="}]},
+            "stop_conditions": {"max_tokens": 10},
+            "sampling_options": {},
+        }
+        chunks = [
+            chunk
+            async for chunk in handler.generate_locally(request, self._make_context())
+        ]
+
+        assert chunks
+        inputs = handler.engine.llm.generate_async.call_args.kwargs["inputs"]
+        assert inputs["multi_modal_data"]["audio"] == [(audio, 16000)]
+        assert inputs["prompt"] == "<|audio|> Transcribe this"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        (
+            "mode",
+            "max_tokens",
+            "engine_steps",
+            "expected_tokens",
+            "expected_finish",
+            "expected_stop_reason",
+            "logprob_kind",
+        ),
+        [
+            # TensorRT-LLM 1.4.0rc2 imports the prefill token without a length
+            # check and then samples one more token.
+            (
+                DisaggregationMode.DECODE,
+                1,
+                [([11], None, None), ([11, 12], "length", None)],
+                [11],
+                "length",
+                None,
+                "flat",
+            ),
+            (
+                DisaggregationMode.DECODE,
+                1,
+                [([11, 12], "stop", 12)],
+                [11],
+                "length",
+                None,
+                "dict",
+            ),
+            (
+                DisaggregationMode.DECODE,
+                2,
+                [([11], None, None), ([11, 12], "length", None)],
+                [11, 12],
+                "length",
+                None,
+                "flat",
+            ),
+            (
+                DisaggregationMode.DECODE,
+                8,
+                [([11], None, None), (list(range(11, 19)), "length", None)],
+                list(range(11, 19)),
+                "length",
+                None,
+                "flat",
+            ),
+            (
+                DisaggregationMode.AGGREGATED,
+                1,
+                [([11], None, None), ([11, 12], "length", None)],
+                [11, 12],
+                "length",
+                None,
+                "flat",
+            ),
+            (
+                DisaggregationMode.DECODE,
+                2,
+                [([11], None, None), ([11, 12], "stop", 12)],
+                [11, 12],
+                "stop",
+                12,
+                "flat",
+            ),
+            (
+                DisaggregationMode.DECODE,
+                1,
+                [([11, 12], "stop", 12)],
+                [11],
+                "length",
+                None,
+                "dict-missing-discarded",
+            ),
+            (
+                DisaggregationMode.DECODE,
+                1,
+                [
+                    ([11], None, None),
+                    ([11, 12], None, None),
+                    ([11, 12, 13], "stop", 13),
+                ],
+                [11],
+                "length",
+                None,
+                "dict",
+            ),
+        ],
+        ids=[
+            "decode-1-extra-step",
+            "decode-1-stop-cut-off",
+            "decode-2",
+            "decode-8",
+            "aggregated-not-capped",
+            "decode-2-stop-at-cap",
+            "decode-1-missing-discarded-logprob",
+            "decode-1-drain-extra-steps",
+        ],
+    )
+    async def test_generation_only_output_is_capped_at_max_tokens(
+        self,
+        mode,
+        max_tokens,
+        engine_steps,
+        expected_tokens,
+        expected_finish,
+        expected_stop_reason,
+        logprob_kind,
+        monkeypatch,
+        caplog,
+    ):
+        """Cap decode output without finishing before the engine or losing logprobs."""
+        monkeypatch.setattr(
+            "dynamo.trtllm.request_handlers.handler_base._decode_token_cap_warned",
+            False,
+        )
+        handler = self._make_handler()
+        handler.disaggregation_mode = mode
+        params = (
+            SimpleNamespace(request_type="generation_only", disagg_request_id=None)
+            if mode == DisaggregationMode.DECODE
+            else None
+        )
+        handler._setup_disaggregated_params_for_mode = MagicMock(
+            return_value=(params, None, {})
+        )
+
+        results = []
+        for token_ids, finish_reason, stop_reason in engine_steps:
+            output = MagicMock()
+            output.index = 0
+            output.token_ids = token_ids
+            if logprob_kind == "flat":
+                output.logprobs = [-0.5] * len(token_ids)
+            else:
+                output.logprobs = [
+                    {
+                        token_id: SimpleNamespace(
+                            logprob=-0.5, rank=1, decoded_token=str(token_id)
+                        )
+                    }
+                    for token_id in token_ids
+                ]
+                if logprob_kind == "dict-missing-discarded":
+                    output.logprobs[-1] = None
+            output.finish_reason = finish_reason
+            output.stop_reason = stop_reason
+            output.request_perf_metrics = None
+            output.prompt_logprobs = []
+            res = MagicMock()
+            res.outputs = [output]
+            res.finished = finish_reason is not None
+            res.cached_tokens = None
+            results.append(res)
+
+        generation_result = MagicMock()
+        generation_result.finished = False
+        consumed = []
+
+        async def mock_aiter(self_mock):
+            """Record engine steps and set completion before yielding its final output."""
+            for res in results:
+                consumed.append(res)
+                generation_result.finished = res.finished
+                yield res
+
+        generation_result.__aiter__ = mock_aiter
+        handler.engine.llm.generate_async = MagicMock(return_value=generation_result)
+        request = {
+            "token_ids": [1, 2, 3],
+            "stop_conditions": {"max_tokens": max_tokens},
+            "sampling_options": {},
+            "output_options": {"logprobs": 0},
+        }
+        context = self._make_context()
+        chunks = []
+        with caplog.at_level(logging.WARNING):
+            async for chunk in handler.generate_locally(request, context):
+                chunks.append(chunk)
+                if "finish_reason" in chunk:
+                    assert generation_result.finished
+                    assert len(consumed) == len(engine_steps)
+                    # A client disconnect after the terminal chunk must not abort.
+                    _abort_unless_finished(generation_result, context.id())
+
+        assert [t for c in chunks for t in c["token_ids"]] == expected_tokens
+        assert [lp for c in chunks for lp in c.get("log_probs", [])] == [-0.5] * len(
+            expected_tokens
+        )
+        if logprob_kind != "flat":
+            assert [
+                entry[0]["token_id"]
+                for c in chunks
+                for entry in c.get("top_logprobs", [])
+            ] == expected_tokens
+        assert chunks[-1]["finish_reason"] == expected_finish
+        assert chunks[-1].get("stop_reason") == expected_stop_reason
+        assert chunks[-1]["completion_usage"]["completion_tokens"] == len(
+            expected_tokens
+        )
+        assert sum("finish_reason" in c for c in chunks) == 1
+        # The engine must run to completion so the KV transfer finishes.
+        assert len(consumed) == len(engine_steps)
+        generation_result.abort.assert_not_called()
+        cap_warnings = [
+            record
+            for record in caplog.records
+            if "Clamping TensorRT-LLM decode output" in record.message
+        ]
+        overshot = mode == DisaggregationMode.DECODE and any(
+            len(tokens) > max_tokens for tokens, _, _ in engine_steps
+        )
+        assert len(cap_warnings) == int(overshot)
+        if overshot:
+            assert context.id() in cap_warnings[0].message
+            first_overshoot = next(
+                len(tokens) for tokens, _, _ in engine_steps if len(tokens) > max_tokens
+            )
+            assert f"{first_overshoot} tokens exceed max_tokens={max_tokens}" in (
+                cap_warnings[0].message
+            )
+
     @pytest.mark.asyncio
     async def test_health_check_gets_priority_1(self):
         """TrtllmHealthCheckPayload → generate_locally → generate_async priority=1.0."""
@@ -1045,12 +1689,12 @@ class TestGenerateLocally:
 
     @pytest.mark.asyncio
     async def test_regular_request_gets_default_priority(self):
-        """Rust PreprocessedRequest shape (no priority key) → default 0.5."""
+        """Rust PreprocessedRequest shape (no routing priority) → default 0.5."""
         handler = self._make_handler()
         generation_result = self._make_mock_generation_result()
         handler.engine.llm.generate_async = MagicMock(return_value=generation_result)
 
-        # Mirrors the Rust PreprocessedRequest struct — no priority field.
+        # Mirrors the Rust PreprocessedRequest struct without routing hints.
         request = {
             "token_ids": [1, 2, 3],
             "stop_conditions": {"max_tokens": 10},
@@ -1064,6 +1708,49 @@ class TestGenerateLocally:
         handler.engine.llm.generate_async.assert_called_once()
         _, kwargs = handler.engine.llm.generate_async.call_args
         assert kwargs["priority"] == DEFAULT_REQUEST_PRIORITY
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("waiting_queue_policy", "expected"),
+        [
+            (WaitingQueuePolicy.PRIORITY, 0.5 + 2**-24),
+            (WaitingQueuePolicy.FCFS, DEFAULT_REQUEST_PRIORITY),
+            (None, DEFAULT_REQUEST_PRIORITY),
+        ],
+        ids=["priority-queue", "fcfs-queue", "no-scheduler-config"],
+    )
+    async def test_routing_priority_follows_engine_waiting_queue(
+        self, waiting_queue_policy, expected
+    ):
+        """routing.priority reaches a priority-queue engine on TRT-LLM's scale.
+
+        The default FCFS queue ignores priorities and warns for each request
+        that carries one, so it keeps the default. Engine args without a
+        scheduler config run that default queue.
+        """
+        handler = self._make_handler()
+        if waiting_queue_policy is None:
+            del handler.engine.llm.args.scheduler_config
+        else:
+            handler.engine.llm.args.scheduler_config.waiting_queue_policy = (
+                waiting_queue_policy
+            )
+        generation_result = self._make_mock_generation_result()
+        handler.engine.llm.generate_async = MagicMock(return_value=generation_result)
+        request = {
+            "token_ids": [1, 2, 3],
+            "stop_conditions": {"max_tokens": 10},
+            "sampling_options": {},
+            "routing": {"priority": 1},
+        }
+
+        context = self._make_context()
+        chunks = [c async for c in handler.generate_locally(request, context)]
+        assert len(chunks) > 0
+
+        handler.engine.llm.generate_async.assert_called_once()
+        _, kwargs = handler.engine.llm.generate_async.call_args
+        assert kwargs["priority"] == expected
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -1871,6 +2558,7 @@ class TestConversationAffinity:
         dp_rank_source: str = "engine",
     ) -> HandlerBase:
         config = MagicMock()
+        config.max_output_tokens = None
         config.shutdown_event = None
         config.disaggregation_mode = DisaggregationMode.AGGREGATED
         config.conversation_affinity = False
@@ -2163,6 +2851,7 @@ class TestEngineIdMapLogging:
 
     def _make_handler(self) -> HandlerBase:
         config = MagicMock()
+        config.max_output_tokens = None
         config.shutdown_event = None
         config.disaggregation_mode = DisaggregationMode.AGGREGATED
         config.conversation_affinity = False
