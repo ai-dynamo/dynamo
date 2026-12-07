@@ -11,6 +11,7 @@ import (
 	"maps"
 	"slices"
 	"strconv"
+	"strings"
 
 	v1beta1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo/lpx"
@@ -51,6 +52,25 @@ const (
 	cyborgFabricPodLabel     = "lpx.nvidia.com/fabric-pod"
 	cyborgFabricPodRankLabel = "lpx.nvidia.com/fabric-pod-rank"
 	cyborgReplicaIndexLabel  = "lpx.nvidia.com/replica-index"
+
+	// cyborgPartitionsAnnotation on a placed Cyborg PodClique has, for each Cyborg
+	// partition of the build in pipeline order, the number of partitions that the
+	// request of the workload replica has for it. A partition that runs on the
+	// Cyborg GPU has none. The render writes it, and the placement reads it there:
+	// the placement does not wait for the desired workload.
+	cyborgPartitionsAnnotation = "lpx.nvidia.com/cyborg-partitions"
+
+	// These annotations of a placed Cyborg Pod are the shape of its Cyborg pipeline,
+	// and a DGD binds Cyborg and sidecar variables to them. The Pods of one rank,
+	// one in each fabric pod of the plan, are one pipeline. The stage of a Pod is
+	// the position of its fabric pod in the plan, the stage count is the number of
+	// fabric pods of the plan, and the stages value is the number of Cyborg
+	// partitions in each stage, in stage order. The values exist only after the plan
+	// is final, so they are annotations: Kubernetes updates the downward API volume
+	// of a running Pod, and a label value cannot hold the comma of the stages value.
+	cyborgPipelineStageAnnotation      = "lpx.nvidia.com/pipeline-stage"
+	cyborgPipelineStageCountAnnotation = "lpx.nvidia.com/pipeline-stage-count"
+	cyborgPipelineStagesAnnotation     = "lpx.nvidia.com/pipeline-stages"
 
 	// grovePodGangGate is the scheduling gate that Grove sets on each Pod it creates.
 	grovePodGangGate = "grove.io/podgang-pending-creation"
@@ -125,7 +145,7 @@ func (r *graphReconciler) reconcileCyborgPlacement(
 					continue
 				}
 
-				fabricPods, settled := committedFabricPods(requests, pcsg.Name, replica)
+				fabricPods, plans, settled := committedFabricPods(requests, pcsg.Name, replica)
 				if !settled {
 					var err error
 					if fabricPods, err = eligibleFabricPods(nodes.Items, clique); err != nil {
@@ -133,7 +153,17 @@ func (r *graphReconciler) reconcileCyborgPlacement(
 						continue
 					}
 				}
-				if err := r.placeCyborgPods(ctx, clique, fabricPods, template.Spec.Replicas); err != nil {
+
+				// A plan without valid stages keeps its Cyborg Pods: their count and their
+				// positions are correct, and they get no pipeline shape.
+				var pipeline map[string]map[string]string
+				if layout, annotated := clique.Annotations[cyborgPartitionsAnnotation]; settled && annotated {
+					var err error
+					if pipeline, err = pipelineStages(layout, plans); err != nil {
+						errs = append(errs, fmt.Errorf("Cyborg PodClique %q gets no pipeline stages: %w", clique.Name, err))
+					}
+				}
+				if err := r.placeCyborgPods(ctx, clique, fabricPods, template.Spec.Replicas, pipeline); err != nil {
 					errs = append(errs, err)
 				}
 			}
@@ -143,10 +173,18 @@ func (r *graphReconciler) reconcileCyborgPlacement(
 }
 
 // committedFabricPods returns the sorted fabric pods that hold the LPUs of one
-// workload replica. settled is false until every request of that replica is
-// Bound or Degraded on a committed NodeLocal plan for its current generation,
-// with no release in progress and a fabric pod in each selected row.
-func committedFabricPods(requests map[string]*lpxv1alpha1.LPUPipelineRequest, scalingGroup string, replica int32) (fabricPods []string, settled bool) {
+// workload replica, and the partitions of the committed plan of each of its
+// requests in the order of the plan. The order of fabricPods by value gives a
+// stable list and has no meaning for the pipeline: the plans keep how many
+// partitions each fabric pod holds and in which order. settled is false until
+// every request of that replica is Bound or Degraded on a committed NodeLocal
+// plan for its current generation, with no release in progress and a fabric pod
+// in each selected row.
+func committedFabricPods(
+	requests map[string]*lpxv1alpha1.LPUPipelineRequest,
+	scalingGroup string,
+	replica int32,
+) (fabricPods []string, plans [][]lpxv1alpha1.NodeLocalPartitionSelection, settled bool) {
 	selected := make(map[string]struct{})
 	for _, request := range requests {
 		target := request.Spec.MaterializationTarget.PodCliqueScalingGroupRef
@@ -161,19 +199,97 @@ func committedFabricPods(requests map[string]*lpxv1alpha1.LPUPipelineRequest, sc
 			status.Committed.Execution.Release != nil ||
 			(status.Phase != lpxv1alpha1.RequestPhaseBound && status.Phase != lpxv1alpha1.RequestPhaseDegraded) ||
 			!isPipelineRequestDeadlineExempt(request) {
-			return nil, false
+			return nil, nil, false
 		}
 		for _, partition := range status.Committed.Plan.Placement.NodeLocal.PartitionSelections {
 			for _, row := range partition.SelectedRows {
 				// A row without a fabric pod names no position for a Pod.
 				if row.Endpoint.FabricID == "" {
-					return nil, false
+					return nil, nil, false
 				}
 				selected[row.Endpoint.FabricID] = struct{}{}
 			}
 		}
+		plans = append(plans, status.Committed.Plan.Placement.NodeLocal.PartitionSelections)
 	}
-	return slices.Sorted(maps.Keys(selected)), len(selected) > 0
+	return slices.Sorted(maps.Keys(selected)), plans, len(selected) > 0
+}
+
+// pipelineStages returns the pipeline annotations of a Cyborg Pod in each fabric
+// pod of the committed plan of one workload replica. layout is the value of
+// cyborgPartitionsAnnotation.
+//
+// A fabric ID is a name without an order, so the stage order comes from the plan:
+// the stage of a fabric pod is the position of its first partition. A stage is one
+// range of Cyborg partitions, so a plan that returns to a fabric pod has no valid
+// stages. A local partition is in the stage of the LPU partition before it, and
+// the local partitions before the first LPU partition are in the first stage. The
+// partition after a border between two stages is thus an LPU partition.
+func pipelineStages(layout string, plans [][]lpxv1alpha1.NodeLocalPartitionSelection) (map[string]map[string]string, error) {
+	// The stages are those of one plan. A hybrid workload has one model and one request.
+	if len(plans) != 1 {
+		return nil, fmt.Errorf("the workload replica has %d committed plans, and a pipeline has one", len(plans))
+	}
+	plan := plans[0]
+	mismatch := fmt.Errorf("annotation %s value %q does not agree with a plan of %d partitions", cyborgPartitionsAnnotation, layout, len(plan))
+
+	var (
+		order []string
+		split []string
+		count int
+		next  int
+	)
+	for position, entry := range strings.Split(layout, ",") {
+		partitions, err := strconv.Atoi(entry)
+		if err != nil || partitions < 0 || next+partitions > len(plan) {
+			return nil, mismatch
+		}
+		if partitions > 0 {
+			// One Cyborg partition is in one stage, so each row of its plan partitions
+			// is in one fabric pod. The request names its partitions by their position,
+			// which is the order of the LPU partitions in the build.
+			var fabricPod string
+			for ; partitions > 0; partitions, next = partitions-1, next+1 {
+				if plan[next].ModelPartitionID != int64(next) {
+					return nil, fmt.Errorf("partition %d of the plan has model partition ID %d", next, plan[next].ModelPartitionID)
+				}
+				for _, row := range plan[next].SelectedRows {
+					if fabricPod == "" {
+						fabricPod = row.Endpoint.FabricID
+					}
+					if row.Endpoint.FabricID != fabricPod {
+						return nil, fmt.Errorf("Cyborg partition %d is in fabric pods %q and %q", position, fabricPod, row.Endpoint.FabricID)
+					}
+				}
+			}
+			switch {
+			case fabricPod == "":
+				return nil, fmt.Errorf("Cyborg partition %d has no fabric pod in the plan", position)
+			case len(order) == 0:
+				order = append(order, fabricPod)
+			case order[len(order)-1] != fabricPod:
+				if slices.Contains(order, fabricPod) {
+					return nil, fmt.Errorf("the plan returns to fabric pod %q at Cyborg partition %d, so the partitions of that fabric pod are not one range", fabricPod, position)
+				}
+				order, split, count = append(order, fabricPod), append(split, strconv.Itoa(count)), 0
+			}
+		}
+		count++
+	}
+	if next != len(plan) {
+		return nil, mismatch
+	}
+	split = append(split, strconv.Itoa(count))
+
+	pipeline := make(map[string]map[string]string, len(order))
+	for stage, fabricPod := range order {
+		pipeline[fabricPod] = map[string]string{
+			cyborgPipelineStageAnnotation:      strconv.Itoa(stage),
+			cyborgPipelineStageCountAnnotation: strconv.Itoa(len(order)),
+			cyborgPipelineStagesAnnotation:     strings.Join(split, ","),
+		}
+	}
+	return pipeline, nil
 }
 
 // eligibleFabricPods returns the sorted fabric pods with a Node that the node
@@ -203,12 +319,18 @@ func eligibleFabricPods(nodes []metav1.PartialObjectMetadata, clique *grovev1alp
 // position, after it removes the Pods that have no position, and then sets the capacity.
 // A step that fails for one Pod does not stop the steps for the other Pods.
 //
+// pipeline has the pipeline annotations of a Pod in each fabric pod, and is nil
+// while no plan gives valid stages. Each Pod with a position then gets the
+// annotations of its fabric pod: a Pod that waits for them in a write of its own,
+// and a new Pod in its pin, because its containers start immediately after it.
+//
 //nolint:gocyclo // Keep the steps of one placement in order: positions, removals, pins, capacity.
 func (r *graphReconciler) placeCyborgPods(
 	ctx context.Context,
 	clique *grovev1alpha1.PodClique,
 	fabricPods []string,
 	replicas int32,
+	pipeline map[string]map[string]string,
 ) error {
 	logger := log.FromContext(ctx).WithValues("podClique", clique.Name)
 	capacity := replicas * int32(len(fabricPods))
@@ -219,8 +341,8 @@ func (r *graphReconciler) placeCyborgPods(
 	}
 
 	var (
-		live                      int32
-		placed, unplaced, surplus []*corev1.Pod
+		live                                int32
+		placed, unplaced, surplus, unstaged []*corev1.Pod
 	)
 	for i := range list.Items {
 		pod := &list.Items[i]
@@ -269,16 +391,27 @@ func (r *graphReconciler) placeCyborgPods(
 	// count also takes the position of a Pod whose rank is not below the count or
 	// whose replica index is not congruent to its rank. A new Pod then takes the
 	// free numbers.
+	//
+	// The containers of a Pod also read its pipeline annotations only when they
+	// start. A Pod with the shape of an earlier plan thus has no position in a plan
+	// with a different shape, and a new Pod takes its numbers with the new shape.
 	for _, pod := range placed {
 		fabricPod := pod.Labels[cyborgFabricPodLabel]
 		rank, rankErr := strconv.Atoi(pod.Labels[cyborgFabricPodRankLabel])
 		index, indexErr := strconv.Atoi(pod.Labels[cyborgReplicaIndexLabel])
 		valid := rankErr == nil && indexErr == nil && rank >= 0 && rank < int(replicas) && index >= 0 && index%int(replicas) == rank
+		staged := pod.Annotations[cyborgPipelineStageAnnotation] != ""
+		for annotation, value := range pipeline[fabricPod] {
+			valid = valid && (!staged || pod.Annotations[annotation] == value)
+		}
 		if !valid || open[fabricPod] == 0 || ranks[fabricPod][rank] || indexes[index] {
 			surplus = append(surplus, pod)
 			continue
 		}
 		hold(fabricPod, rank, index)
+		if !staged && pipeline[fabricPod] != nil {
+			unstaged = append(unstaged, pod)
+		}
 	}
 
 	// The removals come before the pins, because a Pod without a position runs with
@@ -307,6 +440,24 @@ func (r *graphReconciler) placeCyborgPods(
 		default:
 			unknown = true
 			errs = append(errs, fmt.Errorf("delete Cyborg Pod %q outside its placement: %w", pod.Name, err))
+		}
+	}
+
+	// The sidecar and Cyborg of a Pod that the first plan found wait for these
+	// values. A conflict or a missing Pod is not an error, as for a removal.
+	for _, pod := range unstaged {
+		staged := pod.DeepCopy()
+		if staged.Annotations == nil {
+			staged.Annotations = make(map[string]string)
+		}
+		maps.Copy(staged.Annotations, pipeline[pod.Labels[cyborgFabricPodLabel]])
+		err := r.Patch(ctx, staged, client.MergeFromWithOptions(pod, client.MergeFromWithOptimisticLock{}))
+		switch {
+		case err == nil:
+			logger.Info("Recorded the pipeline stage of Cyborg Pod", "pod", pod.Name, "fabricPod", pod.Labels[cyborgFabricPodLabel], "pipeline", pipeline[pod.Labels[cyborgFabricPodLabel]])
+		case apierrors.IsNotFound(err), apierrors.IsConflict(err):
+		default:
+			errs = append(errs, fmt.Errorf("record the pipeline stage of Cyborg Pod %q: %w", pod.Name, err))
 		}
 	}
 
@@ -359,7 +510,7 @@ func (r *graphReconciler) placeCyborgPods(
 		// A Pod with a version conflict can have a position from an earlier pass, which
 		// this pass does not know. A missing Pod holds nothing. Each other refusal keeps
 		// the position in this pass, and the pins of the other Pods continue.
-		err := r.pinCyborgPod(ctx, pod, fabricPod, rank, index)
+		err := r.pinCyborgPod(ctx, pod, fabricPod, rank, index, pipeline[fabricPod])
 		switch {
 		case apierrors.IsNotFound(err):
 			continue
@@ -401,15 +552,20 @@ func (r *graphReconciler) placeCyborgPods(
 }
 
 // pinCyborgPod records fabricPod, rank and index on the cached Pod that the
-// placement gate holds. The same write sets the node selector and removes the
-// placement gate: the Pod is never schedulable without its pin, and its
-// containers never start without the labels. A conflict or a missing Pod is the
-// wrapped error of the API server, for the caller to select.
-func (r *graphReconciler) pinCyborgPod(ctx context.Context, pod *corev1.Pod, fabricPod string, rank, index int) error {
+// placement gate holds, and the pipeline annotations when the plan is final. The
+// same write sets the node selector and removes the placement gate: the Pod is
+// never schedulable without its pin, and its containers never start without the
+// labels. A conflict or a missing Pod is the wrapped error of the API server, for
+// the caller to select.
+func (r *graphReconciler) pinCyborgPod(ctx context.Context, pod *corev1.Pod, fabricPod string, rank, index int, pipeline map[string]string) error {
 	pinned := pod.DeepCopy()
 	if pinned.Labels == nil {
 		pinned.Labels = make(map[string]string)
 	}
+	if pinned.Annotations == nil {
+		pinned.Annotations = make(map[string]string)
+	}
+	maps.Copy(pinned.Annotations, pipeline)
 	pinned.Labels[cyborgFabricPodLabel] = fabricPod
 	pinned.Labels[cyborgFabricPodRankLabel] = strconv.Itoa(rank)
 	pinned.Labels[cyborgReplicaIndexLabel] = strconv.Itoa(index)

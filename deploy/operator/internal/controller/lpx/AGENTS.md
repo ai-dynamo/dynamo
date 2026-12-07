@@ -224,6 +224,22 @@ SPDX-License-Identifier: Apache-2.0
 - A Pod keeps its position only while its rank is below the count and its
   replica index is congruent to its rank modulo the count. After a change of
   the count, each other Pod is surplus, and a new Pod takes the free numbers.
+- The Pods of one rank, one in each fabric pod of the plan, are one Cyborg
+  pipeline, and the stage of a Pod is its fabric pod. Take the stage order from
+  the committed plan and not from the fabric pod names: the stage of a fabric
+  pod is the position of its first partition. Refuse a plan that returns to a
+  fabric pod, a Cyborg partition in two fabric pods, and a workload replica
+  with more than one plan: write no pipeline annotation, keep the Pods, and
+  return an error. Do not order the fabric pods by value for the pipeline.
+- A local partition is in the stage of the LPU partition before it, and the
+  local partitions before the first LPU partition are in the first stage. Read
+  the partition layout from the annotation that the render puts on the placed
+  Cyborg PodClique, not from the desired workload.
+- Write the pipeline annotations only when the plan is final: to a Pod that
+  waits for them, and in the pin of a new Pod, whose containers start
+  immediately after it. Never change the pipeline annotations of a Pod: a Pod
+  with the shape of an earlier plan is surplus. Remove authored pipeline
+  annotations in the render, as for the labels of a pin.
 - Delete surplus Pods before a lower capacity, and write that capacity only in
   a pass that removes no Pod and finds the capacity of live Pods. If Grove
   observes the lower capacity first, it selects the Pods to remove by itself.
