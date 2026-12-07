@@ -21,6 +21,7 @@ from global_router_gym.trace_bridge import (
     write_agentic_mooncake,
 )
 from global_router_gym.validation import validate_scenario, validate_scenario_for_target
+from global_router_gym.virtual_runner import compile_sim_config, run_virtual_scenario
 
 
 def _default_scenarios_dir() -> Path:
@@ -76,12 +77,29 @@ def _cmd_run(args: argparse.Namespace) -> int:
     spec = load_scenario(args.scenario)
     target = load_execution_target(args.target)
     if target.mode == "virtual_replay":
-        print(
-            "virtual_replay execution is wired in the virtual-replay stack PR; "
-            "use validate or a live target here.",
-            file=sys.stderr,
+        if args.dry_run:
+            cfg = compile_sim_config(
+                spec,
+                target,
+                max_sessions_per_cohort=args.max_sessions,
+                duration_override_ms=args.duration_ms,
+            )
+            print(
+                f"Dry run compiled virtual_replay SimConfig: pools={len(cfg['pools'])} "
+                f"sessions={len(cfg['sessions'])} events={len(cfg['events'])} "
+                f"replicas_per_region={cfg['ingress_replicas_per_region']}"
+            )
+            return 0
+        report = run_virtual_scenario(
+            spec,
+            target,
+            output_dir=args.output,
+            max_sessions_per_cohort=args.max_sessions,
+            duration_override_ms=args.duration_ms,
         )
-        return 2
+        print(format_report_summary(report))
+        print(f"Report written to {Path(args.output) / 'report.json'}")
+        return 0 if report.passed else 1
 
     report, plans = run_live_scenario(
         spec,

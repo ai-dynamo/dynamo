@@ -6,3 +6,6 @@ runs/
 *.egg-info/
 dist/
 build/
+.venv/
+sim-engine/target/
+sim-engine/Cargo.lock

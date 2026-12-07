@@ -302,12 +302,14 @@ class AiperfCustomSource(StrictModel):
 class AiperfSyntheticSource(StrictModel):
     kind: Literal["aiperf_synthetic"] = "aiperf_synthetic"
     generator: Literal[
-        "agentic_code", "synthetic_text", "multiturn_chat"
+        "agentic_code", "synthetic_text", "multiturn_chat", "classifier"
     ] = "agentic_code"
     num_sessions: int = Field(default=100, ge=1)
     turns_per_session: int = Field(default=6, ge=1)
     prompt_tokens_mean: int = Field(default=1024, ge=1)
+    prompt_tokens_stddev: float = Field(default=0.0, ge=0.0)
     output_tokens_mean: int = Field(default=128, ge=1)
+    output_tokens_stddev: float = Field(default=0.0, ge=0.0)
     shared_prefix_ratio: float = Field(default=0.7, ge=0.0, le=1.0)
     tool_wait_ms_mean: float = Field(default=250.0, ge=0.0)
     seed: int = 42
