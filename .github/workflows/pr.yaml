@@ -1440,8 +1440,8 @@ jobs:
   # Keep the opt-in pilot out of deploy-status-check's dependency graph.
   deploy-test-dgdr-aks-pilot:
     name: DGDR Deploy Test (AKS Job pilot)
-    needs: [operator, planner-copy-to-acr]
-    if: vars.DGDR_AKS_PILOT == 'true'
+    needs: [changed-files, operator, planner-copy-to-acr]
+    if: vars.DGDR_AKS_PILOT == 'true' && needs.changed-files.outputs.run_deploy_tests == 'true'
     uses: $/.github/workflows/shared-dgdr-deploy-test.yml
     with:
       in_cluster_pilot_only: true
