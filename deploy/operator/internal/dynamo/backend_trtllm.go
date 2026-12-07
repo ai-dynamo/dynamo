@@ -3,6 +3,7 @@ package dynamo
 import (
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -11,6 +12,7 @@ import (
 	commonconsts "github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/features/compatibility"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
@@ -20,12 +22,18 @@ import (
 
 const MPISSHKeyAnnotation = "nvidia.com/mpi-ssh-key"
 
+// ErrMPISSHKeyPending means serving rendering must wait for the key's Secret watch.
+var ErrMPISSHKeyPending = errors.New("waiting for MPI SSH key")
+
 // ResolveMPISSHKeyMarker reads the public key so recreating a Secret changes every serving template.
 // reader must be non-nil and observe the DGD's namespace.
 func ResolveMPISSHKeyMarker(ctx context.Context, reader client.Reader, namespace string, dgdUID types.UID) (string, error) {
 	name := MPISSHSecretName(dgdUID)
 	identity := &corev1.Secret{}
 	if err := reader.Get(ctx, client.ObjectKey{Namespace: namespace, Name: name}, identity); err != nil {
+		if apierrors.IsNotFound(err) {
+			return "", fmt.Errorf("%w: %s/%s", ErrMPISSHKeyPending, namespace, name)
+		}
 		return "", fmt.Errorf("read MPI SSH Secret %s/%s: %w", namespace, name, err)
 	}
 

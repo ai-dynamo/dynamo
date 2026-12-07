@@ -108,6 +108,9 @@ func (r *groveWorkloadsReconciler) Reconcile(
 		workerHashTransition.hashChanged,
 	)
 	if err != nil {
+		if errors.Is(err, dynamo.ErrMPISSHKeyPending) {
+			return groveWorkloadResult{}, err
+		}
 		logger.Error(err, "failed to generate the Grove GangSet")
 		return groveWorkloadResult{}, fmt.Errorf("failed to generate the Grove GangSet: %w", err)
 	}

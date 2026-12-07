@@ -89,6 +89,9 @@ func (p *componentProgram) Reconcile(
 
 	// Classify failures from normal component reconciliation.
 	defer func() {
+		if programResult.waitForMPISSHKey(req.DGD.Generation, retErr) {
+			retErr = nil
+		}
 		if retErr == nil {
 			return
 		}

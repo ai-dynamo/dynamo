@@ -324,7 +324,8 @@ keys into `$HOME/.ssh` and sets their permissions before SSH uses them.
   the DGD. The new DGD has a new UID and Secret name; garbage collection removes
   the old Secret through its owner reference. If the Secret is deleted during
   the DGD's life, the next reconcile creates a new key. Serving templates record
-  the Secret name and public-key hash so both roles roll to the replacement key.
+  the Secret name and public-key hash so both role templates update to the
+  replacement key. Pod replacement follows the workload's update strategy.
 - DGDs created by an operator older than 1.8.0 keep their shared MPI SSH Secret,
   so an operator upgrade does not restart their Pods. Standalone DCDs also keep
   the shared Secret and their authored volumes.

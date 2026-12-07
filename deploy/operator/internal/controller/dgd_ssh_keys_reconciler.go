@@ -81,13 +81,18 @@ func (r *dgdSSHKeysReconciler) Reconcile(
 
 // requiredSecrets follows serving volumes and the authored volumes retained by automatic snapshots.
 func (r *dgdSSHKeysReconciler) requiredSecrets(dgd *nvidiacomv1beta1.DynamoGraphDeployment) (graphKey, sharedKey bool, err error) {
+	// Match serving inheritance, including the older provider-specific gates.
+	graphBackendFramework, err := dynamo.BackendFrameworkForGeneratedDCDs(dgd)
+	if err != nil {
+		return false, false, err
+	}
 	gated := compatibility.TRTLLMPerDGDMPISSHKey.Enabled(dgd.Annotations)
 	for i := range dgd.Spec.Components {
 		component := &dgd.Spec.Components[i]
 		if component.ManagedByExternalController() {
 			continue
 		}
-		backend, err := dynamo.BackendFrameworkForComponent(component, dgd)
+		backend, err := dynamo.DetermineBackendFrameworkForComponent(component, servingPathFrameworkForComponent(dgd, component, graphBackendFramework))
 		if err != nil {
 			return false, false, err
 		}

@@ -209,6 +209,17 @@ func (r *DynamoComponentDeploymentReconciler) Reconcile(ctx context.Context, req
 	} else {
 		componentReconcileResult, err = r.reconcileDeploymentResources(ctx, dynamoComponentDeployment)
 	}
+	// Cache lag after key creation waits for the Secret event without reporting a failed deployment.
+	if stderrors.Is(err, dynamo.ErrMPISSHKeyPending) {
+		_, statusErr := r.setStatusConditions(ctx, req, metav1.Condition{
+			Type:               nvidiacomv1beta1.DynamoComponentDeploymentConditionTypeAvailable,
+			Status:             metav1.ConditionFalse,
+			ObservedGeneration: dynamoComponentDeployment.Generation,
+			Reason:             "WaitingForMPISSHKey",
+			Message:            err.Error(),
+		})
+		return ctrl.Result{}, statusErr
+	}
 	if err != nil {
 		return ctrl.Result{}, fmt.Errorf("failed to reconcile the resources: %w", err)
 	}

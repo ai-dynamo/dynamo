@@ -137,6 +137,22 @@ func (r *workloadProgramResult) Fail(generation int64, reason Reason, err error)
 	})
 }
 
+// waitForMPISSHKey preserves observed workloads while the owned Secret watch unblocks rendering.
+func (r *workloadProgramResult) waitForMPISSHKey(generation int64, err error) bool {
+	if !errors.Is(err, dynamo.ErrMPISSHKeyPending) {
+		return false
+	}
+	r.Status.State = nvidiacomv1beta1.DGDStatePending
+	meta.SetStatusCondition(&r.Status.Conditions, metav1.Condition{
+		Type:               "Ready",
+		Status:             metav1.ConditionFalse,
+		ObservedGeneration: generation,
+		Reason:             "WaitingForMPISSHKey",
+		Message:            err.Error(),
+	})
+	return true
+}
+
 func (r *workloadProgramResult) applyReconcileResult(
 	generation int64,
 	result ReconcileResult,

@@ -48,6 +48,27 @@ spec:
               image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.4.0
 ```
 
+## MPI SSH Key Selection
+
+DGDs recorded as created by operator `1.8.0` or newer use an immutable
+`mpi-ssh-<DGD UID>` Secret in their namespace for rendered serving Pods that
+reference the configured shared MPI SSH Secret. This includes the generated
+TensorRT-LLM multinode volumes and plain or projected references in authored
+templates. The operator changes the Secret name and preserves selected keys,
+file modes, and volume mounts. Custom Secret references and SnapshotJob volumes
+remain as authored.
+
+Older DGDs retain the shared Secret. The recorded origin comes from the chart's
+`appVersion`; while it remains `1.7.0`, newly created DGDs also retain the shared
+key. Recreating a DGD gives it a new UID and key, and garbage collection removes
+the old owned Secret.
+
+Secret create and delete events wake the graph and its child DCDs. Rendered
+serving templates include the Secret name and public-key hash so a replacement
+key changes both role templates. While a key is absent from the cache, the graph
+reports `Pending` with `Ready=False` and reason `WaitingForMPISSHKey`; the Secret
+watch resumes rendering when the key becomes visible.
+
 ## Grove update strategy
 
 Set `metadata.annotations["nvidia.com/grove-update-strategy"]` on the DGD to select the generated Grove `PodCliqueSet` update strategy. Accepted values are `Coherent`, `RollingRecreate`, and `OnDelete`. DGDs with LPX components accept only `Coherent` and `RollingRecreate`. Under `OnDelete`, running LPX Pods keep their old templates after an update; the LPX scheduler treats that drift as a lost dependency and releases the pipeline, which cannot recover until Grove replaces the Pods. Admission rejects other updates to an existing LPX DGD that still uses `OnDelete`, so remove the annotation first. Removing it changes only the strategy and does not replace Pods that already run an old template; then set a new `spec.restart.id` with `restart.strategy.type: Parallel`, or delete those Pods. This annotation belongs to the DGD's metadata; `spec.annotations` propagates annotations to child resources instead.

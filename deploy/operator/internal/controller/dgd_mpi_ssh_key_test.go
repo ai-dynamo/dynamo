@@ -5,6 +5,7 @@ package controller
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"fmt"
 	"testing"
@@ -22,6 +23,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
@@ -365,4 +367,88 @@ func TestMapMPISSHSecretToDCDRequests(t *testing.T) {
 			require.Equal(t, tc.want, r.mapMPISSHSecretToDCDRequests(t.Context(), identity))
 		})
 	}
+}
+
+func TestDGDMPISSHSecretForInheritedBackend(t *testing.T) {
+	for _, tc := range []struct {
+		provider string
+		origin   string
+		want     string
+	}{
+		{provider: commonconsts.WorkloadProviderComponent, origin: "1.7.0", want: mpiSSHTestSecretName},
+		{provider: commonconsts.WorkloadProviderComponent, origin: "1.8.0", want: "mpi-ssh-uid-a"},
+		{provider: commonconsts.WorkloadProviderGrove, origin: "1.7.0"},
+		{provider: commonconsts.WorkloadProviderGrove, origin: "1.8.0", want: "mpi-ssh-uid-a"},
+		{provider: commonconsts.WorkloadProviderDisaggregatedSet, origin: "1.7.0"},
+		{provider: commonconsts.WorkloadProviderDisaggregatedSet, origin: "1.8.0", want: "mpi-ssh-uid-a"},
+	} {
+		t.Run(tc.provider+"_"+tc.origin, func(t *testing.T) {
+			t.Log("Create an opaque multinode prefill worker with a detectable single-node sibling")
+			dgd := newMPISSHTestDGD("team-a", "graph", "uid-a", tc.origin)
+			dgd.Spec.BackendFramework = ""
+			dgd.Annotations[commonconsts.KubeAnnotationWorkloadProvider] = tc.provider
+			prefill := &dgd.Spec.Components[0]
+			prefill.ComponentName = "prefill"
+			prefill.ComponentType = v1beta1.ComponentTypePrefill
+			decode := prefill.DeepCopy()
+			decode.ComponentName = "decode"
+			decode.ComponentType = v1beta1.ComponentTypeDecode
+			decode.Multinode = nil
+			prefill.PodTemplate.Spec.Containers[0].Command = []string{"python3", "-m", "my_custom_worker"}
+			dgd.Spec.Components = append(dgd.Spec.Components, *decode)
+			reconciler := newMPISSHTestReconciler(t, dgd)
+			sshKeys := newDGDSSHKeysReconciler(reconciler.Client, reconciler.Client, mpiSSHTestSecretName, reconciler.SSHKeyManager)
+
+			t.Log("Provision the serving path's key while preserving older provider behavior")
+			require.NoError(t, sshKeys.Reconcile(t.Context(), dgd))
+			for _, name := range []string{mpiSSHTestSecretName, "mpi-ssh-uid-a"} {
+				identity := &corev1.Secret{}
+				err := reconciler.Get(t.Context(), client.ObjectKey{Namespace: dgd.Namespace, Name: name}, identity)
+				if name == tc.want {
+					require.NoError(t, err)
+					require.NotEmpty(t, identity.Data["private.key"])
+				} else {
+					require.True(t, apierrors.IsNotFound(err))
+				}
+			}
+		})
+	}
+}
+
+func TestDGDWaitsForMPISSHKeyCacheVisibility(t *testing.T) {
+	t.Log("Keep an owned key on the API server while the serving cache cannot see it")
+	dgd := newMPISSHTestDGD("team-a", "graph", "uid-a", mpiSSHTestOriginVersion)
+	dgd.Generation = 2
+	dgd.Status.ObservedGeneration = 1
+	identity := &corev1.Secret{
+		Name: "mpi-ssh-uid-a", Namespace: "team-a",
+		OwnerReferences: []metav1.OwnerReference{{APIVersion: "nvidia.com/v1beta1", Kind: "DynamoGraphDeployment", Name: dgd.Name, UID: dgd.UID, Controller: new(true)}},
+		Data:            map[string][]byte{"private.key.pub": []byte("public-key")},
+	}
+	reconciler := newMPISSHTestReconciler(t, dgd, identity)
+	apiClient := reconciler.Client.(client.WithWatch)
+	reconciler.APIReader = apiClient
+	reconciler.Client = interceptor.NewClient(apiClient, interceptor.Funcs{
+		Get: func(ctx context.Context, cached client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, isSecret := obj.(*corev1.Secret); isSecret && key.Name == identity.Name {
+				return apierrors.NewNotFound(corev1.Resource("secrets"), key.Name)
+			}
+			return cached.Get(ctx, key, obj, opts...)
+		},
+	})
+
+	t.Log("Rendering waits without reporting failure or acknowledging the unrendered generation")
+	result, err := reconciler.newGroveProgram().Reconcile(t.Context(), workloadProgramRequest{DGD: dgd})
+	require.NoError(t, err)
+	require.Equal(t, v1beta1.DGDStatePending, result.Status.State)
+	require.Equal(t, int64(1), result.Status.ObservedGeneration)
+	ready := meta.FindStatusCondition(result.Status.Conditions, "Ready")
+	require.NotNil(t, ready)
+	require.Equal(t, "WaitingForMPISSHKey", ready.Reason)
+
+	t.Log("Once the cache sees the key, the same graph renders both serving roles")
+	reconciler.Client = apiClient
+	_, err = reconciler.newGroveProgram().Reconcile(t.Context(), workloadProgramRequest{DGD: dgd})
+	require.NoError(t, err)
+	require.Len(t, mpiSSHVolumes(t, apiClient, dgd), 2)
 }

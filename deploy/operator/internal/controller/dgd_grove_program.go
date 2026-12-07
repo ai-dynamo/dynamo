@@ -143,6 +143,9 @@ func (p *groveProgram) Reconcile(
 		return programResult, reconcile.TerminalError(err)
 	}
 	defer func() {
+		if programResult.waitForMPISSHKey(req.DGD.Generation, retErr) {
+			retErr = nil
+		}
 		if retErr != nil {
 			reason := reasonFailedToReconcileResources
 			if classified, ok := workloadProgramFailureReason(retErr); ok {
