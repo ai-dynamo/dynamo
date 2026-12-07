@@ -2646,16 +2646,16 @@ impl ModelManager {
             return Ok(existing.clone());
         }
 
-        // Slow path: create the watch (spawns a background task).
-        // If another caller raced us, the entry() below picks up the winner;
-        // the loser's background task stops once its receivers are dropped.
-        // This registry is keyed by endpoint and outlives any one WorkerSet, so
-        // the watch is scoped to the process, not to a caller's own lifecycle.
-        let rx = runtime_config_watch(endpoint, endpoint.drt().primary_token()).await?;
+        // The registry's winner lives until process shutdown; discarded attempts
+        // must stop even when discovery sends no further events.
+        let lifecycle = endpoint.drt().primary_token().child_token();
+        let guard = lifecycle.clone().drop_guard();
+        let rx = runtime_config_watch(endpoint, lifecycle).await?;
         let result = match self.runtime_configs.entry(endpoint_id) {
             Entry::Occupied(e) => e.get().clone(),
             Entry::Vacant(e) => {
                 e.insert(rx.clone());
+                guard.disarm();
                 rx
             }
         };
