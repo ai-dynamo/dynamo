@@ -168,6 +168,10 @@ class DistributedRuntime:
         """
         ...
 
+    async def shutdown_frontend(self) -> None:
+        """Wait for the HTTP drain window and subsequent transport teardown."""
+        ...
+
     @property
     def response_plane(self) -> str:
         """

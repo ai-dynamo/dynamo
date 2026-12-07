@@ -255,15 +255,7 @@ impl Worker {
         F: FnOnce(Runtime) -> Fut + Send + 'static,
         Fut: Future<Output = anyhow::Result<()>> + Send + 'static,
     {
-        let runtime = self.runtime.clone();
-        runtime.secondary().block_on(self.execute_internal(f))??;
-        // Awaited, not fire-and-forget: `shutdown` only spawns the teardown,
-        // and returning here lets `main` exit before it runs, skipping the
-        // endpoint inflight drain and leaving transports connected.
-        runtime
-            .secondary()
-            .block_on(shutdown_runtime(&runtime, remaining_shutdown_budget()))?;
-        Ok(())
+        self.runtime.secondary().block_on(self.execute_async(f))
     }
 
     pub async fn execute_async<F, Fut>(self, f: F) -> anyhow::Result<()>
@@ -272,10 +264,15 @@ impl Worker {
         Fut: Future<Output = anyhow::Result<()>> + Send + 'static,
     {
         let runtime = self.runtime.clone();
-        let task = self.execute_internal(f);
-        task.await??;
-        shutdown_runtime(&runtime, remaining_shutdown_budget()).await?;
-        Ok(())
+        let application = self
+            .execute_internal(f)
+            .await
+            .unwrap_or_else(|e| Err(e.into()));
+        let teardown = shutdown_runtime(&runtime, remaining_shutdown_budget()).await;
+        if let (Err(app_error), Err(teardown_error)) = (&application, &teardown) {
+            tracing::error!(%app_error, %teardown_error, "Application and runtime teardown both failed");
+        }
+        application.and(teardown)
     }
 
     /// Executes the provided application/closure on the [`Runtime`].

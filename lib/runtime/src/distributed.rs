@@ -132,6 +132,47 @@ mod unit_tests {
         .await;
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn frontend_uses_http_grace_then_awaits_transport_cleanup() {
+        if crate::test_utils::run_isolated(
+            concat!(
+                module_path!(),
+                "::frontend_uses_http_grace_then_awaits_transport_cleanup"
+            ),
+            &[
+                ("DYN_HTTP_GRACEFUL_SHUTDOWN_TIMEOUT_SECS", "20"),
+                ("DYN_WORKER_GRACEFUL_SHUTDOWN_TIMEOUT", "1"),
+                ("DYN_RUNTIME_GRACEFUL_SHUTDOWN_TIMEOUT_SECS", "1"),
+            ],
+        ) {
+            return;
+        }
+
+        let runtime = super::Runtime::from_current().unwrap();
+        let drt = super::DistributedRuntime::new(
+            runtime.clone(),
+            super::DistributedConfig::process_local(),
+        )
+        .await
+        .unwrap();
+        let _http_request = drt.register_graceful_task();
+        let transport = runtime.teardown_guard().unwrap();
+        let shutdown = tokio::spawn(async move { drt.shutdown_frontend().await });
+        runtime.child_token().cancelled().await;
+        tokio::time::advance(std::time::Duration::from_secs(19)).await;
+        tokio::task::yield_now().await;
+        assert!(!runtime.primary_token().is_cancelled());
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            runtime.primary_token().cancelled(),
+        )
+        .await
+        .expect("the HTTP grace period must expire at 20 seconds");
+        assert!(!shutdown.is_finished());
+        transport.send(Ok(())).unwrap();
+        shutdown.await.unwrap().unwrap();
+    }
+
     #[test]
     fn response_stream_port_trims_and_treats_empty_as_unset() {
         for value in [None, Some(""), Some(" \t ")] {
@@ -614,6 +655,12 @@ impl DistributedRuntime {
         // than either state alone.
         self.discovery_client.shutdown();
         self.runtime.shutdown_and_wait(drain_timeout).await
+    }
+
+    /// Give the frontend its full HTTP drain window, then time to close transports.
+    pub async fn shutdown_frontend(&self) -> Result<()> {
+        self.shutdown_and_wait(Some(crate::config::http_graceful_shutdown_timeout()))
+            .await
     }
 
     /// Deregister and bound the complete teardown, including transport cleanup.

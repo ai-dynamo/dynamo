@@ -502,8 +502,13 @@ impl Runtime {
         drain_timeout: Option<Duration>,
     ) -> tokio::sync::watch::Receiver<ShutdownCompletion> {
         self.mark_shutting_down();
-        let deadline =
-            tokio::time::Instant::now() + drain_timeout.unwrap_or_else(graceful_shutdown_timeout);
+        let deadline = {
+            // shutdown() can be called from outside Tokio. Use the owner's clock
+            // and Tokio's overflow handling for very long configured timeouts.
+            let primary = self.primary();
+            let _entered = primary.enter();
+            tokio::time::sleep(drain_timeout.unwrap_or_else(graceful_shutdown_timeout)).deadline()
+        };
         self.drain_deadline.send_if_modified(|current| {
             if current.is_none_or(|previous| deadline < previous) {
                 *current = Some(deadline);
@@ -548,6 +553,7 @@ impl Runtime {
 
             // Phase 1: Cancel endpoint shutdown token to stop accepting new requests
             tracing::info!("Phase 1: Cancelling endpoint shutdown token");
+            let http_drain_started = tokio::time::Instant::now();
             endpoint_token.cancel();
 
             // Phase 2: Wait for all graceful endpoints to complete
@@ -622,6 +628,7 @@ impl Runtime {
                     Duration::ZERO
                 } else {
                     config::http_graceful_shutdown_timeout()
+                        .saturating_sub(http_drain_started.elapsed())
                 };
                 velo_response_service
                     .shutdown(admission_window, VELO_RESPONSE_DRAIN_HEADROOM)

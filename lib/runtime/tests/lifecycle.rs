@@ -1,16 +1,19 @@
 // SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use anyhow::Result;
+use dynamo_runtime::worker::Worker;
 
-use dynamo_runtime::{Runtime, worker::Worker};
-
-async fn hello_world(_runtime: Runtime) -> Result<()> {
-    Ok(())
-}
-
+// Worker owns a process-global runtime, so exercise its lifecycle once in this binary.
 #[test]
-fn test_lifecycle() {
+fn application_failure_preserves_error_and_completes_teardown() {
     let worker = Worker::from_settings().unwrap();
-    worker.execute(hello_world).unwrap();
+    let stopped = worker.runtime().primary_token();
+    let err = worker
+        .execute(|_| async { anyhow::bail!("application failed") })
+        .unwrap_err();
+    assert_eq!(err.to_string(), "application failed");
+    assert!(
+        stopped.is_cancelled(),
+        "runtime teardown must finish on application error"
+    );
 }
