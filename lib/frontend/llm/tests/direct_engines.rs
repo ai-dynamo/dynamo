@@ -14,9 +14,7 @@ use dynamo_backend_common::direct::{
     DirectDispatch, DirectEngineFactory, DirectEngineSpec, instance_id_for_url,
     serve_direct_engines_with_shutdown_drain,
 };
-use dynamo_backend_common::experimental::action_engine::{
-    ActionEngine, ActionFrame, ActionResponse,
-};
+use dynamo_backend_common::experimental::actions::{ActionEngine, ActionFrame, ActionResponse};
 use dynamo_backend_common::{
     BackendError, DynamoError, EngineConfig, EngineKind, ErrorType, GenerateContext, KvEventSource,
     LLMEngine, LLMEngineOutput, LLMEngineOutputExt, LlmRegistration, PreprocessedRequest,

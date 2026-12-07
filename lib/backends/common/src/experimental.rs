@@ -8,9 +8,9 @@
 //! that a backend's dependence on it is visible where it is used:
 //!
 //! ```
-//! use dynamo_backend_common::experimental::action_engine::ActionEngine;
+//! use dynamo_backend_common::experimental::actions::ActionEngine;
 //! ```
 //!
 //! An experimental engine kind joins [`crate::engine`] when it is ready.
 
-pub mod action_engine;
+pub mod actions;

@@ -37,7 +37,7 @@ use crate::engine::{
     EngineConfig, KvEventSource, LLMEngine, MetricsBindings, MetricsCtx, RawEngine,
 };
 use crate::error::{BackendError, DynamoError, ErrorType};
-use crate::experimental::action_engine::ActionEngine;
+use crate::experimental::actions::ActionEngine;
 use crate::first_token::FirstTokenSource;
 use crate::publisher::{PublisherHandles, setup_publishers};
 
@@ -311,7 +311,7 @@ pub enum EngineKind {
     Llm(Arc<dyn LLMEngine>),
     Raw(Arc<dyn RawEngine>),
     /// Experimental; served in direct mode only. See
-    /// [`crate::experimental::action_engine`].
+    /// [`crate::experimental::actions`].
     Action(Arc<dyn ActionEngine>),
 }
 

@@ -15,7 +15,7 @@
 //!
 //! The host drives any [`EngineKind`] it can dispatch to: an [`LLMEngine`](crate::LLMEngine)
 //! through the token pipeline, and an experimental
-//! [`ActionEngine`](crate::experimental::action_engine::ActionEngine) through
+//! [`ActionEngine`](crate::experimental::actions::ActionEngine) through
 //! one bidirectional stream of opaque frames per session. A [`RawEngine`](crate::RawEngine)
 //! is not served in direct mode yet.
 //!
@@ -56,7 +56,7 @@ use crate::adapter::EngineAdapter;
 use crate::disagg::DisaggregationMode;
 use crate::engine::{EngineConfig, KvEventSource};
 use crate::error::{BackendError, DynamoError, ErrorType};
-use crate::experimental::action_engine::{ActionEngine, ActionFrame, ActionResponse};
+use crate::experimental::actions::{ActionEngine, ActionFrame, ActionResponse};
 use crate::worker::{
     EngineKind, WorkerConfig, build_local_model, resolve_model_type, resolve_worker_type_and_needs,
     validate_llm_model_input,
