@@ -84,7 +84,9 @@ def synthesize_agentic_mooncake_rows(
         )
     src = stream.source
     rng = random.Random(src.seed)
-    num_sessions = min(src.num_sessions, max_sessions) if max_sessions else src.num_sessions
+    num_sessions = (
+        min(src.num_sessions, max_sessions) if max_sessions else src.num_sessions
+    )
     session_models: dict[str, str] = {}
     rows: list[dict[str, Any]] = []
 
@@ -116,7 +118,12 @@ def synthesize_agentic_mooncake_rows(
             )
             delta_tokens = max(
                 block_size,
-                int(rng.gauss(src.prompt_tokens_mean / max(1, src.turns_per_session), block_size)),
+                int(
+                    rng.gauss(
+                        src.prompt_tokens_mean / max(1, src.turns_per_session),
+                        block_size,
+                    )
+                ),
             )
             delta_blocks = max(1, math.ceil(delta_tokens / block_size))
             for _ in range(delta_blocks):
@@ -125,7 +132,12 @@ def synthesize_agentic_mooncake_rows(
 
             input_length = len(accumulated) * block_size
             output_length = max(
-                8, int(rng.gauss(src.output_tokens_mean, max(4.0, src.output_tokens_mean * 0.25)))
+                8,
+                int(
+                    rng.gauss(
+                        src.output_tokens_mean, max(4.0, src.output_tokens_mean * 0.25)
+                    )
+                ),
             )
             tool_wait_ms = (
                 0.0
@@ -221,8 +233,12 @@ def bridge_jsonl_trace_to_agentic_mooncake(
             prev = last_req_by_session.get(session_id)
             last_req_by_session[session_id] = req_id
 
-            input_len = int(record.get("input_length") or record.get("prompt_tokens") or block_size)
-            output_len = int(record.get("output_length") or record.get("completion_tokens") or 32)
+            input_len = int(
+                record.get("input_length") or record.get("prompt_tokens") or block_size
+            )
+            output_len = int(
+                record.get("output_length") or record.get("completion_tokens") or 32
+            )
             hash_ids = record.get("hash_ids") or record.get("block_ids")
             if hash_ids is None:
                 # Synthesize deterministic block IDs preserving session prefix length
@@ -240,7 +256,9 @@ def bridge_jsonl_trace_to_agentic_mooncake(
                     "model": model,
                     "timestamp": record.get("timestamp"),
                     "depends_on": [prev] if prev else [],
-                    "tool_wait_ms": float(record.get("tool_wait_ms") or record.get("delay_ms") or 0.0),
+                    "tool_wait_ms": float(
+                        record.get("tool_wait_ms") or record.get("delay_ms") or 0.0
+                    ),
                     "input_length": input_len,
                     "output_length": output_len,
                     "hash_ids": list(hash_ids),

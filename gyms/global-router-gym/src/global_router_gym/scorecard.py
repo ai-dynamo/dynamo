@@ -89,9 +89,9 @@ def _slice_from_records(
     attributed = [r for r in records if r.ok and r.pool_region is not None]
     local_share: float | None
     if attributed:
-        local_share = sum(1 for r in attributed if r.pool_region == r.client_region) / len(
-            attributed
-        )
+        local_share = sum(
+            1 for r in attributed if r.pool_region == r.client_region
+        ) / len(attributed)
     else:
         local_share = fallback_local_share
 
@@ -220,7 +220,9 @@ def build_eval_report(
         if r.pool_id:
             by_pool[r.pool_id].append(r)
 
-    def _regional_fallbacks(recs: list[RequestRecord]) -> tuple[float | None, float | None]:
+    def _regional_fallbacks(
+        recs: list[RequestRecord],
+    ) -> tuple[float | None, float | None]:
         if not regional_deltas or not recs:
             return None, None
         regions = {r.client_region for r in recs}
@@ -276,7 +278,9 @@ def build_eval_report(
             resolved_model = (
                 meta.model
                 if meta
-                else (next(iter(models_in_reg)) if len(models_in_reg) == 1 else "unknown")
+                else (
+                    next(iter(models_in_reg)) if len(models_in_reg) == 1 else "unknown"
+                )
             )
             per_pool[pid] = PoolReportMetrics(
                 pool_id=pid,
@@ -307,12 +311,16 @@ def build_eval_report(
     for tenant_id, thresholds in spec.objectives.per_tenant.items():
         if tenant_id in per_tenant:
             objective_results.extend(
-                _evaluate_thresholds(f"tenant:{tenant_id}", thresholds, per_tenant[tenant_id])
+                _evaluate_thresholds(
+                    f"tenant:{tenant_id}", thresholds, per_tenant[tenant_id]
+                )
             )
     for stream_id, thresholds in spec.objectives.per_stream.items():
         if stream_id in per_stream:
             objective_results.extend(
-                _evaluate_thresholds(f"stream:{stream_id}", thresholds, per_stream[stream_id])
+                _evaluate_thresholds(
+                    f"stream:{stream_id}", thresholds, per_stream[stream_id]
+                )
             )
 
     event_records = list(events or [])

@@ -84,9 +84,11 @@ class ResolvedEnvironment:
 
 
 class InfrastructureAdapter(Protocol):
-    def prepare(self, spec: ScenarioSpec) -> ResolvedEnvironment: ...
+    def prepare(self, spec: ScenarioSpec) -> ResolvedEnvironment:
+        ...
 
-    def teardown(self) -> None: ...
+    def teardown(self) -> None:
+        ...
 
 
 class ExistingInfraAdapter:
@@ -125,7 +127,9 @@ class LocalProcessesInfraAdapter:
 
     def prepare(self, spec: ScenarioSpec) -> ResolvedEnvironment:
         if self._cfg is None:
-            raise ValueError("local_processes provider requires live.infrastructure.local_processes")
+            raise ValueError(
+                "local_processes provider requires live.infrastructure.local_processes"
+            )
         work_dir = Path(self._cfg.work_dir)
         work_dir.mkdir(parents=True, exist_ok=True)
 
@@ -172,7 +176,10 @@ class LocalProcessesInfraAdapter:
 
         return ResolvedEnvironment(
             provider="local_processes",
-            endpoints={name: next(iter(regional_urls.values())) for name in spec.global_router.endpoints},
+            endpoints={
+                name: next(iter(regional_urls.values()))
+                for name in spec.global_router.endpoints
+            },
             regional_endpoints=regional_urls,
             metrics_urls=metrics_urls,
         )
@@ -221,9 +228,7 @@ class AwsCdkInfraAdapter:
         self._started_bastions: list[tuple[str, str]] = []
 
     def prepare(self, spec: ScenarioSpec) -> ResolvedEnvironment:
-        regions = list(
-            dict.fromkeys([*self._cfg.regions, *spec.topology.regions])
-        )
+        regions = list(dict.fromkeys([*self._cfg.regions, *spec.topology.regions]))
         # Filter to regions configured in AwsCdkConfig when reusing existing stacks
         if self._cfg.reuse_existing:
             regions = [r for r in regions if r in self._cfg.regions]
@@ -290,7 +295,9 @@ class AwsCdkInfraAdapter:
             discovered_pools[region] = pools_in_region
 
             # 4. Discover regional bastion for SSM execution (e.g. `sachal-ohio-bastion`)
-            bastion_prefix = self._cfg.bastion_prefix or self._cfg.stack_prefix.split("-")[0]
+            bastion_prefix = (
+                self._cfg.bastion_prefix or self._cfg.stack_prefix.split("-")[0]
+            )
             instances_resp = _aws_json(
                 [
                     "ec2",
@@ -332,7 +339,9 @@ class AwsCdkInfraAdapter:
             )
             state = desc["Reservations"][0]["Instances"][0]["State"]["Name"]
             if state == "stopped":
-                _aws_json(["ec2", "start-instances", "--instance-ids", instance_id], region)
+                _aws_json(
+                    ["ec2", "start-instances", "--instance-ids", instance_id], region
+                )
                 self._started_bastions.append((region, instance_id))
 
         deadline = time.monotonic() + timeout_sec

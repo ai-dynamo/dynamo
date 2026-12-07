@@ -5,8 +5,9 @@
 
 from __future__ import annotations
 
-import pytest
+from pathlib import Path
 
+import pytest
 from global_router_gym.loaders import load_scenario
 from global_router_gym.metrics import diff_snapshots, parse_prometheus_text
 from global_router_gym.schema import EventExecutionRecord, RunProvenance
@@ -15,8 +16,6 @@ from global_router_gym.scorecard import (
     build_eval_report,
     format_report_summary,
 )
-
-from pathlib import Path
 
 GYM_ROOT = Path(__file__).resolve().parents[1]
 

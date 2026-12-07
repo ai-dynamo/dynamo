@@ -9,7 +9,6 @@ import base64
 import concurrent.futures
 import gzip
 import json
-import math
 import random
 import shutil
 import subprocess
@@ -132,7 +131,12 @@ def build_aiperf_command(
         cmd.extend(
             [
                 "--concurrency",
-                str(max(1, int(round(exec_spec.max_concurrency * region_weight_fraction)))),
+                str(
+                    max(
+                        1,
+                        int(round(exec_spec.max_concurrency * region_weight_fraction)),
+                    )
+                ),
             ]
         )
     elif exec_spec.session_arrival is not None:
@@ -221,7 +225,12 @@ def _build_worker_job_payload(
         else:
             num_sessions = max(
                 1,
-                int(round((stream.execution.num_sessions or 10) * plan.region_weight_fraction)),
+                int(
+                    round(
+                        (stream.execution.num_sessions or 10)
+                        * plan.region_weight_fraction
+                    )
+                ),
             )
             turns = 4
             prompt_tokens = 256
@@ -463,8 +472,12 @@ class DriverRunOutput:
     records: list[RequestRecord]
     before_metrics: GlobalFrontendMetricsSnapshot
     after_metrics: GlobalFrontendMetricsSnapshot
-    before_metrics_by_region: dict[str, GlobalFrontendMetricsSnapshot] = field(default_factory=dict)
-    after_metrics_by_region: dict[str, GlobalFrontendMetricsSnapshot] = field(default_factory=dict)
+    before_metrics_by_region: dict[str, GlobalFrontendMetricsSnapshot] = field(
+        default_factory=dict
+    )
+    after_metrics_by_region: dict[str, GlobalFrontendMetricsSnapshot] = field(
+        default_factory=dict
+    )
     raw_outputs: dict[str, Any] = field(default_factory=dict)
 
 
@@ -511,7 +524,9 @@ def run_cohorts_local(
     if aiperf_bin and not use_builtin_http_fallback:
         # Execute native aiperf profile per cohort in parallel after barrier
         start_at = time.time() + start_barrier_sec
-        return _run_native_aiperf_local(plans, start_at=start_at, timeout_sec=timeout_sec)
+        return _run_native_aiperf_local(
+            plans, start_at=start_at, timeout_sec=timeout_sec
+        )
 
     start_at = time.time() + start_barrier_sec
     payload = _build_worker_job_payload(
@@ -549,7 +564,10 @@ def run_cohorts_local(
         after_metrics=_merge_snapshots(after_map),
         before_metrics_by_region=before_by_region,
         after_metrics_by_region=after_by_region,
-        raw_outputs={"driver": "builtin_sse_local", "plans": [p.aiperf_command for p in plans]},
+        raw_outputs={
+            "driver": "builtin_sse_local",
+            "plans": [p.aiperf_command for p in plans],
+        },
     )
 
 
@@ -565,7 +583,9 @@ def _run_native_aiperf_local(
         if p.metrics_url and p.metrics_url not in before_raw:
             try:
                 with urllib.request.urlopen(p.metrics_url, timeout=10.0) as resp:
-                    before_raw[p.metrics_url] = resp.read().decode("utf-8", errors="replace")
+                    before_raw[p.metrics_url] = resp.read().decode(
+                        "utf-8", errors="replace"
+                    )
             except (OSError, urllib.error.URLError):
                 before_raw[p.metrics_url] = ""
 
@@ -573,7 +593,9 @@ def _run_native_aiperf_local(
     if wait_s > 0:
         time.sleep(wait_s)
 
-    def _exec_one(plan: CohortPlan) -> tuple[CohortPlan, subprocess.CompletedProcess[str]]:
+    def _exec_one(
+        plan: CohortPlan,
+    ) -> tuple[CohortPlan, subprocess.CompletedProcess[str]]:
         proc = subprocess.run(
             plan.aiperf_command,
             capture_output=True,
@@ -653,7 +675,9 @@ def run_cohorts_aws_ssm(
         )
 
     start_at = time.time() + start_barrier_sec
-    script_b64 = base64.b64encode(_REMOTE_SSE_WORKER_SCRIPT.encode("utf-8")).decode("ascii")
+    script_b64 = base64.b64encode(_REMOTE_SSE_WORKER_SCRIPT.encode("utf-8")).decode(
+        "ascii"
+    )
 
     dispatched: list[tuple[str, str, str]] = []  # (region, instance_id, command_id)
     for region, region_plans in plans_by_region.items():
@@ -668,12 +692,12 @@ def run_cohorts_aws_ssm(
         job_b64 = base64.b64encode(json.dumps(payload).encode("utf-8")).decode("ascii")
         shell_cmd = (
             f"python3 -c 'import base64,gzip,subprocess,sys; "
-            f"s=base64.b64decode(\"{script_b64}\").decode(); "
-            f"j=base64.b64decode(\"{job_b64}\"); "
-            f"p=subprocess.run([\"python3\",\"-c\",s],input=j,capture_output=True); "
-            f"open(\"/tmp/gr_gym_out.json\",\"wb\").write(p.stdout); "
+            f's=base64.b64decode("{script_b64}").decode(); '
+            f'j=base64.b64decode("{job_b64}"); '
+            f'p=subprocess.run(["python3","-c",s],input=j,capture_output=True); '
+            f'open("/tmp/gr_gym_out.json","wb").write(p.stdout); '
             f"sys.stderr.buffer.write(p.stderr); "
-            f"sys.stdout.write(\"GZIP_B64:\" + base64.b64encode(gzip.compress(p.stdout)).decode(\"ascii\")) if p.returncode == 0 else None; "
+            f'sys.stdout.write("GZIP_B64:" + base64.b64encode(gzip.compress(p.stdout)).decode("ascii")) if p.returncode == 0 else None; '
             f"sys.exit(p.returncode)'"
         )
         send_resp = subprocess.run(
@@ -707,7 +731,13 @@ def run_cohorts_aws_ssm(
     after_by_region: dict[str, GlobalFrontendMetricsSnapshot] = {}
     ssm_meta: dict[str, Any] = {}
 
-    poll_deadline = time.monotonic() + (duration_ms / 1000.0) + start_barrier_sec + timeout_sec + 120.0
+    poll_deadline = (
+        time.monotonic()
+        + (duration_ms / 1000.0)
+        + start_barrier_sec
+        + timeout_sec
+        + 120.0
+    )
     pending = list(dispatched)
     while pending and time.monotonic() < poll_deadline:
         still_pending = []
@@ -750,7 +780,9 @@ def run_cohorts_aws_ssm(
                 )
             stdout = data.get("StandardOutputContent", "").strip()
             if stdout.startswith("GZIP_B64:"):
-                raw_json = gzip.decompress(base64.b64decode(stdout[len("GZIP_B64:"):])).decode("utf-8")
+                raw_json = gzip.decompress(
+                    base64.b64decode(stdout[len("GZIP_B64:") :])
+                ).decode("utf-8")
                 parsed = json.loads(raw_json)
             else:
                 parsed = json.loads(stdout)

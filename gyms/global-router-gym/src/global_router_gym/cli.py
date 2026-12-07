@@ -136,7 +136,9 @@ def _cmd_bridge_trace(args: argparse.Namespace) -> int:
             args.input, args.output, stream=stream, block_size=args.block_size
         )
     else:
-        header, rows = synthesize_agentic_mooncake_rows(stream, block_size=args.block_size)
+        header, rows = synthesize_agentic_mooncake_rows(
+            stream, block_size=args.block_size
+        )
         out = write_agentic_mooncake(args.output, header, rows)
     print(f"Wrote Agentic Mooncake trace to {out}")
     return 0
@@ -181,11 +183,26 @@ def build_parser() -> argparse.ArgumentParser:
         help="Execute a scenario against an ExecutionTarget.",
     )
     run_p.add_argument("scenario", help="Path to scenario YAML/JSON.")
-    run_p.add_argument("--target", required=True, help="Path to ExecutionTarget YAML/JSON.")
-    run_p.add_argument("--output", default="runs/latest", help="Output directory for artifacts.")
-    run_p.add_argument("--dry-run", action="store_true", help="Resolve infra and print cohort plans without firing load.")
-    run_p.add_argument("--max-sessions", type=int, default=None, help="Cap sessions per regional cohort (smoke testing).")
-    run_p.add_argument("--duration-ms", type=float, default=None, help="Override scenario duration_ms.")
+    run_p.add_argument(
+        "--target", required=True, help="Path to ExecutionTarget YAML/JSON."
+    )
+    run_p.add_argument(
+        "--output", default="runs/latest", help="Output directory for artifacts."
+    )
+    run_p.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Resolve infra and print cohort plans without firing load.",
+    )
+    run_p.add_argument(
+        "--max-sessions",
+        type=int,
+        default=None,
+        help="Cap sessions per regional cohort (smoke testing).",
+    )
+    run_p.add_argument(
+        "--duration-ms", type=float, default=None, help="Override scenario duration_ms."
+    )
     run_p.set_defaults(func=_cmd_run)
 
     cdk_p = sub.add_parser(
@@ -194,8 +211,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     cdk_p.add_argument("scenario", help="Path to scenario YAML/JSON.")
     cdk_p.add_argument("--account", required=True, help="AWS account ID.")
-    cdk_p.add_argument("--stack-prefix", default="sachal-gr", help="Stack/table name prefix.")
-    cdk_p.add_argument("--image-tag", default="tested-revision", help="Container image tag.")
+    cdk_p.add_argument(
+        "--stack-prefix", default="sachal-gr", help="Stack/table name prefix."
+    )
+    cdk_p.add_argument(
+        "--image-tag", default="tested-revision", help="Container image tag."
+    )
     cdk_p.add_argument("--output", help="Output JSON path (stdout if omitted).")
     cdk_p.set_defaults(func=_cmd_export_cdk)
 
@@ -205,9 +226,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     bridge_p.add_argument("scenario", help="Path to scenario YAML/JSON.")
     bridge_p.add_argument("--stream", required=True, help="Stream ID in scenario.")
-    bridge_p.add_argument("--input", help="Optional source JSONL trace to convert (otherwise synthesize).")
-    bridge_p.add_argument("--output", required=True, help="Output Agentic Mooncake JSONL path.")
-    bridge_p.add_argument("--block-size", type=int, default=64, help="KV cache block size.")
+    bridge_p.add_argument(
+        "--input", help="Optional source JSONL trace to convert (otherwise synthesize)."
+    )
+    bridge_p.add_argument(
+        "--output", required=True, help="Output Agentic Mooncake JSONL path."
+    )
+    bridge_p.add_argument(
+        "--block-size", type=int, default=64, help="KV cache block size."
+    )
     bridge_p.set_defaults(func=_cmd_bridge_trace)
 
     schema_p = sub.add_parser(

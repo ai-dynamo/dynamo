@@ -9,7 +9,6 @@ import json
 from pathlib import Path
 
 import pytest
-
 from global_router_gym.loaders import load_scenario
 from global_router_gym.trace_bridge import (
     AGENTIC_MOONCAKE_SCHEMA,
@@ -43,16 +42,43 @@ def test_synthesize_agentic_mooncake_preserves_prefix_growth():
 @pytest.mark.unit
 @pytest.mark.pre_merge
 def test_bridge_jsonl_maps_multi_model_trace(tmp_path: Path):
-    spec = load_scenario(GYM_ROOT / "scenarios" / "07_isp_multi_tenant_multi_region.yaml")
-    coding_stream = spec.traffic.streams[0]  # from_trace: claude-sonnet->frontier-70b, claude-haiku->fast-8b
+    spec = load_scenario(
+        GYM_ROOT / "scenarios" / "07_isp_multi_tenant_multi_region.yaml"
+    )
+    coding_stream = spec.traffic.streams[
+        0
+    ]  # from_trace: claude-sonnet->frontier-70b, claude-haiku->fast-8b
 
     src_trace = tmp_path / "tracelab_sample.jsonl"
     src_trace.write_text(
         "\n".join(
             [
-                json.dumps({"session_id": "s1", "model": "claude-sonnet", "input_length": 512, "output_length": 64, "hash_ids": [1, 2, 3, 4]}),
-                json.dumps({"session_id": "s1", "model": "claude-haiku", "input_length": 768, "output_length": 32, "hash_ids": [1, 2, 3, 4, 5, 6]}),
-                json.dumps({"session_id": "s2", "model": "unknown-model", "input_length": 256, "output_length": 16}),
+                json.dumps(
+                    {
+                        "session_id": "s1",
+                        "model": "claude-sonnet",
+                        "input_length": 512,
+                        "output_length": 64,
+                        "hash_ids": [1, 2, 3, 4],
+                    }
+                ),
+                json.dumps(
+                    {
+                        "session_id": "s1",
+                        "model": "claude-haiku",
+                        "input_length": 768,
+                        "output_length": 32,
+                        "hash_ids": [1, 2, 3, 4, 5, 6],
+                    }
+                ),
+                json.dumps(
+                    {
+                        "session_id": "s2",
+                        "model": "unknown-model",
+                        "input_length": 256,
+                        "output_length": 16,
+                    }
+                ),
             ]
         )
         + "\n",
@@ -62,7 +88,9 @@ def test_bridge_jsonl_maps_multi_model_trace(tmp_path: Path):
     out_path = bridge_jsonl_trace_to_agentic_mooncake(
         src_trace, tmp_path / "bridged.jsonl", stream=coding_stream, block_size=64
     )
-    lines = [json.loads(line) for line in out_path.read_text(encoding="utf-8").splitlines()]
+    lines = [
+        json.loads(line) for line in out_path.read_text(encoding="utf-8").splitlines()
+    ]
     assert lines[0]["schema"] == AGENTIC_MOONCAKE_SCHEMA
     rows = lines[1:]
     assert [r["model"] for r in rows] == ["frontier-70b", "fast-8b", "frontier-70b"]

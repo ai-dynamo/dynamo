@@ -73,7 +73,9 @@ def parse_prometheus_text(text: str) -> GlobalFrontendMetricsSnapshot:
     return GlobalFrontendMetricsSnapshot(samples=samples)
 
 
-def scrape_prometheus(url: str, timeout_sec: float = 10.0) -> GlobalFrontendMetricsSnapshot:
+def scrape_prometheus(
+    url: str, timeout_sec: float = 10.0
+) -> GlobalFrontendMetricsSnapshot:
     """Scrape a Prometheus `/metrics` endpoint over HTTP."""
     with urllib.request.urlopen(url, timeout=timeout_sec) as resp:
         body = resp.read().decode("utf-8", errors="replace")

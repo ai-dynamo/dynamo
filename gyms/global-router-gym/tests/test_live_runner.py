@@ -11,7 +11,6 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
-
 from global_router_gym.infra import export_cdk_environment_config
 from global_router_gym.live_runner import run_live_scenario
 from global_router_gym.loaders import load_scenario

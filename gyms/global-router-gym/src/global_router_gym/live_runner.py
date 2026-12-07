@@ -56,14 +56,20 @@ def run_live_scenario(
         if dry_run:
             return None, plans
 
-        duration_ms = duration_override_ms if duration_override_ms is not None else spec.duration_ms
+        duration_ms = (
+            duration_override_ms
+            if duration_override_ms is not None
+            else spec.duration_ms
+        )
         aiperf_cfg = target.live.aiperf
 
         if aiperf_cfg.coordinator == "aws_ssm":
             if isinstance(adapter, AwsCdkInfraAdapter):
                 needed_regions = {p.client_region for p in plans}
                 needed_bastions = {
-                    r: bid for r, bid in env.bastion_instances.items() if r in needed_regions
+                    r: bid
+                    for r, bid in env.bastion_instances.items()
+                    if r in needed_regions
                 }
                 adapter.ensure_bastions_online(needed_bastions)
             driver_out = run_cohorts_aws_ssm(
