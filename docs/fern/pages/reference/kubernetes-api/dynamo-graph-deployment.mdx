@@ -65,11 +65,11 @@ the old owned Secret.
 
 Secret create and delete events wake the graph and its child DCDs. Rendered
 serving templates include the Secret name and public-key hash so a replacement
-key changes both role templates. While a key is absent from the cache, Grove and
-DisaggregatedSet graphs report `Pending` with `Ready=False` and reason
-`WaitingForMPISSHKey`. With the component provider, the child DCD reports
-`Available=False` with that reason. The Secret watch resumes rendering when the
-key becomes visible.
+key changes both role templates. When Grove or DisaggregatedSet rendering waits
+for a key absent from the cache, the graph reports `Pending` with `Ready=False`
+and reason `WaitingForMPISSHKey`. DCD rendering, including component-provider
+children, reports `Available=False` with that reason on the DCD. The Secret
+watch resumes rendering when the key becomes visible.
 
 ## Grove update strategy
 
