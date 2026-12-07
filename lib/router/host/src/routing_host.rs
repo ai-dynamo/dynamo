@@ -604,10 +604,8 @@ impl RoutingHost {
         }
     }
 
-    /// `affinity_wait` replaces the request's own context for the affinity
-    /// wait. A Prefill hop carrying a releasable encoder result passes the
-    /// client's context, so a client stop ends the wait instead of the
-    /// independent Prefill context outliving it.
+    /// `affinity_wait`, when set, replaces the request's context for the affinity wait,
+    /// so a releasable Prefill hop stops waiting when the client stops.
     #[allow(clippy::too_many_arguments)]
     async fn select_with_session_affinity<T, Select, SelectionFuture>(
         &self,
