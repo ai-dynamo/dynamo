@@ -1269,6 +1269,7 @@ class VllmProcessor:
                         pre.uses_dynamo_json_tool_call_fallback
                     ),
                     tool_catalog_names=tool_catalog_names,
+                    request_id=request_id,
                 )
 
             # StreamingPostProcessor keeps delta/tool/reasoning parser state, so

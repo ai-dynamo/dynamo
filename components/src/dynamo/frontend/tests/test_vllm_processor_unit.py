@@ -5027,6 +5027,67 @@ class TestToolCallGuidedDecoding:
             arguments[name] for name in expected
         ]
 
+    def test_named_choice_holds_arguments_sent_before_the_name(self, tokenizer):
+        def call(index, name=None, arguments=None):
+            return prepost_module.DeltaToolCall(
+                index=index,
+                id=f"call_{index}" if name else None,
+                type="function" if name else None,
+                function=prepost_module.DeltaFunctionCall(
+                    name=name, arguments=arguments
+                ),
+            )
+
+        # Each call's arguments start before its name arrives; index 1 calls
+        # another tool and must be dropped with its early fragment.
+        script = iter(
+            [
+                [call(0, arguments='{"city": ')],
+                [call(0, name="get_weather")],
+                [call(0, arguments='"Paris"}'), call(1, arguments='{"query": ')],
+                [call(1, name="search_books"), call(1, arguments='"x"}')],
+            ]
+        )
+
+        class ScriptedParser(_PassthroughStreamingToolParser):
+            def extract_tool_calls_streaming(self, **kwargs):
+                return prepost_module.DeltaMessage(tool_calls=next(script))
+
+        request = self._request(
+            tokenizer,
+            tool_choice={"type": "function", "function": {"name": "get_weather"}},
+        )
+        post = StreamingPostProcessor(
+            tokenizer=tokenizer,
+            request_for_sampling=request,
+            sampling_params=SamplingParams(),
+            prompt_token_ids=[],
+            tool_parser=ScriptedParser(tokenizer),
+            reasoning_parser_class=None,
+            chat_template_kwargs={},
+        )
+        emitted = []
+        for position in range(4):
+            choice = post.process_output(
+                SimpleNamespace(
+                    index=0,
+                    text="x",
+                    token_ids=[],
+                    finish_reason="stop" if position == 3 else None,
+                    logprobs=None,
+                )
+            )
+            if choice is not None:
+                emitted.extend(choice["delta"].get("tool_calls", []))
+
+        assert {tool_call["index"] for tool_call in emitted} == {0}
+        names = [tool_call["function"].get("name") for tool_call in emitted]
+        assert [name for name in names if name] == ["get_weather"]
+        arguments = "".join(
+            tool_call["function"].get("arguments") or "" for tool_call in emitted
+        )
+        assert json.loads(arguments) == {"city": "Paris"}
+
     def test_structural_tag_builder_error_uses_forced_json_fallback(self, tokenizer):
         class RaisingParser(_FakeStructuralTagParser):
             def get_structural_tag(self, request, *, reasoning=False):

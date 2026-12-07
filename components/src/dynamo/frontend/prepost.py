@@ -1313,8 +1313,10 @@ class StreamingPostProcessor:
         stream_response: bool = True,
         uses_dynamo_json_tool_call_fallback: bool = False,
         tool_catalog_names: frozenset[str] | None = None,
+        request_id: str | None = None,
     ) -> None:
         self.tokenizer = tokenizer
+        self.request_id = request_id
         self.request_for_sampling = request_for_sampling
         self.sampling_params = sampling_params
         self.tool_parser = tool_parser
@@ -1716,7 +1718,9 @@ class StreamingPostProcessor:
                 ]
                 if dropped_names:
                     logger.warning(
-                        "Dropping tool calls that do not match the named tool_choice %r: %s",
+                        "request %s: dropping tool calls that do not match the "
+                        "named tool_choice %r: %s",
+                        self.request_id,
                         self._selected_tool_name,
                         dropped_names,
                     )
@@ -1771,15 +1775,19 @@ class StreamingPostProcessor:
                 if name != self._selected_tool_name:
                     self._rejected_tool_call_indices.add(index)
                     logger.warning(
-                        "Dropping tool call that does not match the named tool_choice %r: %s",
+                        "request %s: dropping tool call that does not match the "
+                        "named tool_choice %r: %s",
+                        self.request_id,
                         self._selected_tool_name,
                         name,
                     )
                     continue
                 client_index = len(self._accepted_tool_call_indices)
                 self._accepted_tool_call_indices[index] = client_index
-            # Copy: the parser may still hold this delta by its own index.
-            admitted.append(tool_delta.model_copy(update={"index": client_index}))
+            if client_index != index:
+                # Copy: the parser may still hold this delta by its own index.
+                tool_delta = tool_delta.model_copy(update={"index": client_index})
+            admitted.append(tool_delta)
         return admitted
 
     def _merge_streaming_tool_calls(self, tool_calls: list[DeltaToolCall]) -> None:
