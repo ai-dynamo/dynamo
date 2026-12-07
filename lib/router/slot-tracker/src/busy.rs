@@ -215,13 +215,14 @@ impl FullRankCounts {
         let is_full = !self.limits.has_room(after, capacity);
         if is_full && !was_full {
             *self.full_ranks.entry(worker.worker_id).or_insert(0) += 1;
-        } else if was_full
-            && !is_full
-            && let Entry::Occupied(mut full) = self.full_ranks.entry(worker.worker_id)
-        {
-            *full.get_mut() -= 1;
-            if *full.get() == 0 {
-                full.remove();
+            self.full_rank_ids.insert(worker);
+        } else if was_full && !is_full {
+            self.full_rank_ids.remove(&worker);
+            if let Entry::Occupied(mut full) = self.full_ranks.entry(worker.worker_id) {
+                *full.get_mut() -= 1;
+                if *full.get() == 0 {
+                    full.remove();
+                }
             }
         }
     }

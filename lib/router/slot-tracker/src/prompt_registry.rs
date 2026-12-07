@@ -1017,6 +1017,8 @@ mod tests {
             Some(&mut full_ranks),
         );
         assert!(!full_ranks.worker_is_full(1, 2));
+        assert!(full_ranks.rank_counted_full(worker_a));
+        assert!(!full_ranks.rank_counted_full(worker_b));
         let mut reproject = |workers: &[WorkerWithDpRank], full_ranks: &mut FullRankCounts| {
             registry.reproject_worker_loads(
                 None,
@@ -1036,12 +1038,15 @@ mod tests {
         registry.replace_worker_load_state(worker_b, worker_load_snapshot(7));
         assert!(reproject(&[worker_b], &mut full_ranks));
         assert!(full_ranks.worker_is_full(1, 2));
+        assert!(full_ranks.rank_counted_full(worker_b));
 
         // Both drain: a worker without a full rank leaves no count behind.
         registry.replace_worker_load_state(worker_a, worker_load_snapshot(0));
         registry.replace_worker_load_state(worker_b, worker_load_snapshot(0));
         assert!(reproject(&[worker_a, worker_b], &mut full_ranks));
         assert!(full_ranks.is_empty());
+        assert!(!full_ranks.rank_counted_full(worker_a));
+        assert!(!full_ranks.rank_counted_full(worker_b));
 
         // The counts were judged against the capacity the rank reported then.
         assert!(registry.set_worker_capacity(worker_a, capacity));
