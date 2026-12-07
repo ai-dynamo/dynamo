@@ -41,7 +41,10 @@ pub struct Policy {
     pub max_rounds: u32,
     /// Time from the first survivor fault to giving up. vLLM's own recovery
     /// clock (`engine_recovery_timeout_sec`, 120 s by default) starts at that
-    /// moment too, so keep this under it.
+    /// moment too, so keep this under it. If the fault clears (every survivor
+    /// that reported it answers `healthy` again) before any round is sent and
+    /// while no rank reported `dead`, the time stops; the next fault starts it
+    /// again.
     pub recovery_deadline: Duration,
 }
 
@@ -132,6 +135,10 @@ pub enum DeadCause {
 pub struct Incident {
     started: Instant,
     faulted_at: Option<Instant>,
+    /// Survivors that reported a fault since `faulted_at`. The fault has
+    /// cleared only once each of them answers `healthy` again; one that only
+    /// went silent has not.
+    fault_ranks: BTreeSet<u32>,
     rounds_sent: u32,
     /// Ranks that reported `dead`. The mark lasts for the whole incident: a
     /// rank that then becomes unreachable stays dead, and one that answers
@@ -153,6 +160,7 @@ impl Incident {
         Self {
             started,
             faulted_at: None,
+            fault_ranks: BTreeSet::new(),
             rounds_sent: 0,
             dead: BTreeMap::new(),
             sent_to: BTreeSet::new(),
@@ -165,9 +173,12 @@ impl Incident {
         self.started
     }
 
-    /// When a survivor first reported anything but `healthy`. The recovery
-    /// deadline runs from here, as vLLM's own recovery clock does. `None`
-    /// until then; an unreachable rank never sets it.
+    /// When a survivor first reported anything but `healthy` in the current
+    /// fault. The recovery deadline runs from here, as vLLM's own recovery
+    /// clock does. `None` until then, and `None` again once that fault clears
+    /// (every survivor that reported it answers `healthy` again) before any
+    /// round is sent while no rank reported `dead`; the next survivor fault
+    /// sets it again. An unreachable rank never sets it.
     pub fn faulted_at(&self) -> Option<Instant> {
         self.faulted_at
     }
@@ -270,7 +281,9 @@ fn classify(observation: &Observation) -> Class {
 /// other state): a retry when no rank reported `dead`, otherwise a
 /// scale-down of exactly the ranks that did. The recovery deadline runs
 /// from the first survivor that reports anything but `healthy`, never from
-/// an unreachable rank.
+/// an unreachable rank, and stops if that fault clears (every survivor that
+/// reported it answers `healthy` again) before a round is sent while no rank
+/// reported `dead`.
 pub fn decide(
     observations: &BTreeMap<u32, Observation>,
     store: &StoreState,
@@ -312,9 +325,13 @@ pub fn decide(
         survivors.push(rank);
         match class {
             Class::Healthy => healthy.push(rank),
-            Class::Unhealthy => faulted = true,
+            Class::Unhealthy => {
+                faulted = true;
+                incident.fault_ranks.insert(rank);
+            }
             Class::Recovering => {
                 faulted = true;
+                incident.fault_ranks.insert(rank);
                 recovering.push(rank);
             }
             Class::Suspect { since } => {
@@ -331,6 +348,7 @@ pub fn decide(
             }
             Class::NotReady(status) => {
                 faulted = true;
+                incident.fault_ranks.insert(rank);
                 not_ready.push(format!("{rank} ({status})"));
             }
             // Handled above.
@@ -353,6 +371,22 @@ pub fn decide(
     let fault_reported = faulted
         || incident.rounds_sent > 0
         || (!incident.dead.is_empty() && suspects.len() == survivors.len());
+    // A survivor fault that cleared before any round was sent, with no rank
+    // that reported `dead`, is no fault report any more: drop the deadline it
+    // started, and the next fault starts it again. Cleared means every
+    // survivor that reported it answers `healthy` again. One that only went
+    // silent has not cleared: inside vLLM it still waits, and its own
+    // recovery clock still runs.
+    if !fault_reported
+        && incident.dead.is_empty()
+        && incident
+            .fault_ranks
+            .iter()
+            .all(|rank| healthy.contains(rank))
+    {
+        incident.faulted_at = None;
+        incident.fault_ranks.clear();
+    }
     // Nothing proves a lost rank dead: it may be alive behind a network
     // fault. No round can recover the world without it, so only a full
     // restart can. A recovery in flight that no round of this incident
@@ -1077,13 +1111,119 @@ mod tests {
             matches!(late, Decision::Escalate(ref why) if why.contains("recovery deadline") && why.contains("in flight")),
             "{late:?}"
         );
-        // Once it is over and the survivors are healthy, the deadline that
-        // its fault started still runs while rank 2 stays unreachable.
-        let over = world(vec![healthy(), healthy(), unreachable(t0)]);
-        let decision = decide(&over, &store(3), &mut incident, &policy(), t0 + 160 * S);
+    }
+
+    #[test]
+    fn a_fault_that_clears_without_a_round_stops_the_deadline() {
+        let t0 = Instant::now();
+        let p = policy();
+        let state = store(3);
+        let mut incident = Incident::new(t0);
+        // A recovery that no round of this incident started is in flight
+        // while rank 2 is out of reach: the deadline starts at 50 s.
+        let busy = after_round(ID, EngineStatus::Unhealthy, Some(FtState::Recovering));
+        let partial = world(vec![busy, unhealthy(), unreachable(t0)]);
+        let decision = decide(&partial, &state, &mut incident, &p, t0 + 50 * S);
         assert!(
-            matches!(decision, Decision::Escalate(ref why) if why.contains("recovery deadline")),
+            matches!(decision, Decision::Wait(ref why) if why.contains("in flight")),
             "{decision:?}"
+        );
+        assert_eq!(incident.faulted_at(), Some(t0 + 50 * S));
+        // vLLM finishes it and every survivor that answers is healthy again,
+        // while rank 2 stays unreachable. That is no fault report: the
+        // deadline stops, and nothing escalates long after it would have run
+        // out.
+        let over = world(vec![healthy(), healthy(), unreachable(t0)]);
+        for at in [100, 160, 400] {
+            let decision = decide(&over, &state, &mut incident, &p, t0 + at * S);
+            assert_eq!(decision, Decision::Wake(vec![0, 1]), "at {at}");
+            assert_eq!(incident.faulted_at(), None, "at {at}");
+        }
+        // Between wakes it waits, and says why.
+        incident.record_wakes(&[0, 1], t0 + 400 * S);
+        let quiet = decide(&over, &state, &mut incident, &p, t0 + 401 * S);
+        assert!(
+            matches!(quiet, Decision::Wait(ref why) if why.contains("which is no fault report")),
+            "{quiet:?}"
+        );
+        // A new fault starts the deadline again, and rank 2, unreachable far
+        // past the grace, cannot be proven dead: escalate at once.
+        let again = world(vec![unhealthy(), unhealthy(), unreachable(t0)]);
+        let decision = decide(&again, &state, &mut incident, &p, t0 + 402 * S);
+        assert!(
+            matches!(decision, Decision::Escalate(ref why) if why.contains("cannot be proven dead") && !why.contains("recovery deadline")),
+            "{decision:?}"
+        );
+        assert_eq!(incident.faulted_at(), Some(t0 + 402 * S));
+    }
+
+    #[test]
+    fn a_faulted_survivor_that_only_goes_silent_keeps_the_deadline() {
+        let t0 = Instant::now();
+        let p = policy();
+        let state = store(2);
+        let mut incident = Incident::new(t0);
+        // Rank 0 faults at 30 s while rank 1, hung, still answers healthy.
+        decide(
+            &world(vec![unhealthy(), healthy()]),
+            &state,
+            &mut incident,
+            &p,
+            t0 + 30 * S,
+        );
+        assert_eq!(incident.faulted_at(), Some(t0 + 30 * S));
+        // One status poll of rank 0 fails. Its fault has not cleared: inside
+        // vLLM it still waits, and its own 120 s clock still runs.
+        let blip = world(vec![unreachable(t0 + 100 * S), healthy()]);
+        let decision = decide(&blip, &state, &mut incident, &p, t0 + 102 * S);
+        assert!(!matches!(decision, Decision::Escalate(_)), "{decision:?}");
+        assert_eq!(incident.faulted_at(), Some(t0 + 30 * S));
+        // Every poll fails for one step: still not cleared.
+        let dark = world(vec![unreachable(t0 + 103 * S), unreachable(t0 + 103 * S)]);
+        decide(&dark, &state, &mut incident, &p, t0 + 104 * S);
+        assert_eq!(incident.faulted_at(), Some(t0 + 30 * S));
+        // The deadline still ends it 110 s after the fault, before vLLM's own
+        // exit at 120 s.
+        let late = decide(&blip, &state, &mut incident, &p, t0 + 140 * S);
+        assert!(
+            matches!(late, Decision::Escalate(ref why) if why.contains("recovery deadline")),
+            "{late:?}"
+        );
+    }
+
+    #[test]
+    fn a_cleared_fault_keeps_the_deadline_once_a_rank_reported_dead() {
+        let t0 = Instant::now();
+        // No wakes in this window, so the wait shows its reason.
+        let p = Policy {
+            wake_after: 1000 * S,
+            ..policy()
+        };
+        let state = store(3);
+        let mut incident = Incident::new(t0);
+        decide(
+            &world(vec![unhealthy(), dead(), healthy()]),
+            &state,
+            &mut incident,
+            &p,
+            t0 + 5 * S,
+        );
+        assert_eq!(incident.faulted_at(), Some(t0 + 5 * S));
+        // Rank 0 answers healthy again while rank 2 is out of reach. Rank 1
+        // reported dead, so the deadline keeps running.
+        let quiet = world(vec![healthy(), dead(), unreachable(t0 + 6 * S)]);
+        let decision = decide(&quiet, &state, &mut incident, &p, t0 + 8 * S);
+        assert!(
+            matches!(decision, Decision::Wait(ref why) if why.contains("earlier survivor fault")),
+            "{decision:?}"
+        );
+        assert_eq!(incident.faulted_at(), Some(t0 + 5 * S));
+        let before = decide(&quiet, &state, &mut incident, &p, t0 + 114 * S);
+        assert!(!matches!(before, Decision::Escalate(_)), "{before:?}");
+        let after = decide(&quiet, &state, &mut incident, &p, t0 + 115 * S);
+        assert!(
+            matches!(after, Decision::Escalate(ref why) if why.contains("recovery deadline") && why.contains("earlier survivor fault")),
+            "{after:?}"
         );
     }
 

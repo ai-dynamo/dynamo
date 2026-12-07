@@ -43,14 +43,20 @@ controller polls once per `--call-timeout`.
    An unreachable rank never starts it. While no survivor reports a fault,
    for example because the controller lost contact with some ranks or with
    all of them, nothing escalates: the controller keeps waking healthy
-   survivors and, once this has lasted `--recovery-deadline`, logs an error
-   every 30 s. (Survivors normally notice a dead peer only after a
-   collective timeout, 30 s in vLLM 0.34.0, so the first 30 s or so of
-   every incident look like this.) Two exceptions: a deadline that an
-   earlier survivor fault started keeps running, and a rank that reported
-   `dead` while every other rank is unreachable counts as a fault report
-   (see Decide). If no rank reported `dead`, the controller goes back to
-   watching once every rank answers `healthy` again.
+   survivors and, once the incident has lasted `--recovery-deadline`
+   (counted from its first evidence), logs an error every 30 s. (Survivors
+   normally notice a dead peer only after a collective timeout, 30 s in
+   vLLM 0.34.0, so the first 30 s or so of every incident look like this.)
+   Two exceptions: once a rank has reported `dead`, a deadline that an
+   earlier survivor fault started keeps running, and escalates, even after
+   that fault clears; and a rank that reported `dead` while every other rank
+   is unreachable counts as a fault report (see Decide). Otherwise, a
+   survivor fault that clears before any round is sent stops the deadline
+   it started, and the next fault starts it again. Cleared means every
+   survivor that reported the fault answers `healthy` again; one that only
+   stops answering has not cleared, because inside vLLM it still waits and
+   its own clock still runs. If no rank reported `dead`, the controller goes
+   back to watching once every rank answers `healthy` again.
 4. **Wake.** An idle survivor only notices a dead peer when a request runs.
    Survivors still `healthy` `--wake-after` after the fault was suspected (an
    unreachable rank is enough, so an idle world notices a lost node) get one

@@ -105,7 +105,9 @@ pub struct Cli {
 
     /// Escalate when the world is not recovered this long after the first
     /// survivor fault, which is when vLLM's own recovery clock starts. Keep
-    /// it under vLLM's engine_recovery_timeout_sec (120 s).
+    /// it under vLLM's engine_recovery_timeout_sec (120 s). A fault that
+    /// clears before any round, with no rank that reported dead, stops it;
+    /// the next fault starts it again.
     #[arg(long, value_parser = humantime::parse_duration, default_value = "110s")]
     pub recovery_deadline: Duration,
 

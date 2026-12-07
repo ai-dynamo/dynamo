@@ -402,7 +402,7 @@ struct Episode {
     /// The last wait reason logged, so each is logged once.
     last_note: Option<String>,
     /// Rate limit of the error logged while ranks are dead or unreachable but
-    /// no survivor has reported a fault.
+    /// no survivor reports a fault (none has yet, or the last one cleared).
     stalled: Reminder,
 }
 
@@ -428,9 +428,11 @@ impl Episode {
     }
 
     /// Logs an error, at a bounded rate, while ranks are dead or unreachable
-    /// but no survivor has reported a fault, once the incident has lasted
-    /// `grace`: the controller lost contact with ranks, or the survivors never
-    /// notice a dead peer. Before that this is the normal start of every
+    /// but no survivor reports a fault (none has yet, or a survivor fault
+    /// cleared before any round), once the incident has lasted `grace`,
+    /// counted from its first evidence: the controller lost contact with
+    /// ranks, or the survivors never notice a dead peer. Before that this is
+    /// the normal start of every
     /// incident (vLLM survivors notice a dead peer only after a collective
     /// timeout, 30 s in 0.34.0), so it is not an error. `unreachable` lists
     /// the unreachable members that did not report `dead`. Returns whether it
@@ -1113,6 +1115,47 @@ mod tests {
         let mut lost_contact = Episode::new(t0, 30 * S);
         assert!(!lost_contact.alarm_if_stalled(t0 + 60 * S, grace, &[1]));
         assert!(lost_contact.alarm_if_stalled(t0 + grace, grace, &[1]));
+
+        // A survivor fault keeps it quiet; once that fault clears before any
+        // round while rank 2 stays unreachable, it alarms again, by the
+        // incident's age.
+        let unreachable = || Observation::Unreachable {
+            since: t0,
+            error: "connection refused".to_string(),
+        };
+        let faulted: BTreeMap<u32, Observation> = [
+            (
+                0,
+                Observation::Report(EngineReport::with_status(EngineStatus::Unhealthy)),
+            ),
+            (1, healthy()),
+            (2, unreachable()),
+        ]
+        .into_iter()
+        .collect();
+        let cleared: BTreeMap<u32, Observation> =
+            [(0, healthy()), (1, healthy()), (2, unreachable())]
+                .into_iter()
+                .collect();
+        let mut recovered = Episode::new(t0, 30 * S);
+        decision::decide(
+            &faulted,
+            &store,
+            &mut recovered.incident,
+            &policy,
+            t0 + 5 * S,
+        );
+        assert!(!recovered.alarm_if_stalled(t0 + grace, grace, &[2]));
+        decision::decide(
+            &cleared,
+            &store,
+            &mut recovered.incident,
+            &policy,
+            t0 + 20 * S,
+        );
+        assert_eq!(recovered.incident.faulted_at(), None);
+        assert!(!recovered.alarm_if_stalled(t0 + 60 * S, grace, &[2]));
+        assert!(recovered.alarm_if_stalled(t0 + grace, grace, &[2]));
     }
 
     #[test]
