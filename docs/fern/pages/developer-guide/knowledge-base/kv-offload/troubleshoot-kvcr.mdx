@@ -42,7 +42,7 @@ Most KVCR problems show up in one of two ways: the worker does not start, or `ca
 - **The router has not indexed the blocks yet.** Offload, KV events, and router indexing are asynchronous. Wait 15 seconds between the two requests.
 - **The router never learns where blocks are.** The worker log shows `KV routing remains disabled`, or `dynamo_component_kv_cache_events_applied` on the frontend does not grow. Check `--kv-events-config` and `self_describing_kv_events`.
 - **No hint is sent.** The router sends a hint only when the target advertises the `router_hint` capability and a control endpoint, and an eligible source holds a longer prefix than the target. See [How KV Hints Work](kv-hints.md).
-- **The prompt is already cached on both workers.** Change the prompt in `request.json` and try again.
+- **The prompt is already cached on both workers.** Use a new prompt. The check in [Verify a Transfer](kvcr-testing-monitoring-vllm.md#verify-a-transfer) makes one on every run.
 - **The prompt is too short (SGLang).** SGLang skips the KVCR lookup for prefixes shorter than its HiCache prefetch threshold, 256 tokens by default. Use a prompt of at least 1,000 tokens.
 
 ## Transfers Fail Between Hosts

@@ -7,101 +7,166 @@ subtitle: Confirm a cross-worker KV transfer and watch KVCR in production, with 
 
 ## Verify a Transfer
 
-Send a long prompt to one worker, then the same prompt to another worker, and check that the second request reuses the first one's KV cache. The routing headers pin the worker for this test only; in normal use, omit them and let the router choose.
+The check below sends a new prompt to a source worker, then the same prompt to a target worker, and passes only if the target reused the source's KV cache and produced the same output. Three rules make it reliable:
+
+- Use a prompt no worker has seen. The script makes a new one on every run.
+- Do not send anything to the target before the test. If a run fails, rerun the script; it uses a new prompt.
+- A cache hit alone does not prove a transfer. On vLLM, the script also checks the KVCR transfer counters; on SGLang, check the target worker's log.
+
+The routing headers pin each request to a worker for this test only. In normal use, omit them and let the router choose.
+
+1. Find the worker IDs. Each response names the worker and DP rank that served it; the probes use different prompts so the router spreads them:
+
+   ```bash
+   for i in 1 2 3 4 5 6 7 8; do
+     curl -s localhost:8000/v1/completions -H 'content-type: application/json' \
+       -d "{\"model\":\"Qwen/Qwen3-0.6B\",\"prompt\":\"probe $i $RANDOM\",\"max_tokens\":1,\"nvext\":{\"extra_fields\":[\"worker_id\"]}}" \
+       | python3 -c 'import json, sys; print(json.load(sys.stdin)["nvext"]["worker_id"])'
+   done | sort -u
+   ```
+
+   Use the `decode_worker_id` values below. To pin a single request by hand, send it with `-H 'x-dynamo-worker-instance-id: <id>'`, and add `-H 'x-dynamo-dp-rank: <rank>'` for one rank of a data-parallel worker.
+
+2. Save the check as `kvcr_check.py`:
+
+   ```python
+   import json, os, re, sys, time, urllib.request, uuid
+
+   URL = os.environ.get("URL", "http://localhost:8000")
+   MODEL = os.environ.get("MODEL", "Qwen/Qwen3-0.6B")
+   BLOCK = int(os.environ.get("BLOCK", "64"))  # worker block size (vLLM) or page size (SGLang)
+   METRICS = [u for u in os.environ.get("METRICS", "").split(",") if u]  # vLLM worker /metrics URLs
+
+
+   def fail(msg):
+       sys.exit(f"FAIL: {msg}")
+
+
+   def pin(spec):  # "<worker-id>" or "<worker-id>:<dp-rank>"
+       worker, _, rank = spec.partition(":")
+       headers = {"x-dynamo-worker-instance-id": worker}
+       if rank:
+           headers["x-dynamo-dp-rank"] = rank
+       return headers
+
+
+   def complete(prompt, headers):
+       body = {"model": MODEL, "prompt": prompt, "max_tokens": 16, "temperature": 0,
+               "nvext": {"extra_fields": ["worker_id"]}}
+       request = urllib.request.Request(f"{URL}/v1/completions", json.dumps(body).encode(),
+                                        {"content-type": "application/json", **headers})
+       response = json.load(urllib.request.urlopen(request, timeout=900))
+       served = response["nvext"]["worker_id"]
+       if str(served.get("decode_worker_id")) != headers["x-dynamo-worker-instance-id"] or (
+               "x-dynamo-dp-rank" in headers
+               and str(served.get("decode_dp_rank")) != headers["x-dynamo-dp-rank"]):
+           fail(f"request was served by {served}, not {headers}")
+       details = response["usage"].get("prompt_tokens_details") or {}
+       return response["choices"][0]["text"], details.get("cached_tokens") or 0
+
+
+   def counters():  # vllm:kvcr_* counters summed over all METRICS endpoints
+       totals = {}
+       for url in METRICS:
+           for line in urllib.request.urlopen(url, timeout=10).read().decode().splitlines():
+               m = re.match(r"vllm:kvcr_(transfer_blocks_total|duration_seconds_count)\{(.*)\} (\S+)", line)
+               if m:
+                   labels = dict(re.findall(r'(\w+)="([^"]*)"', m[2]))
+                   key = labels.get("operation") or f"{labels.get('scope')}/{labels.get('result')}"
+                   totals[key] = totals.get(key, 0) + float(m[3])
+       return totals
+
+
+   source, target = pin(os.environ["SOURCE"]), pin(os.environ["TARGET"])
+   tag = uuid.uuid4().hex
+   prompt = " ".join(f"{tag} section{i} cache routing data" for i in range(80))
+   before = counters()
+
+   _, cached = complete(prompt, source)
+   if cached:
+       fail(f"the source reported {cached} cached tokens, so the prompt was not new")
+   time.sleep(15)  # offload, KV events, and router indexing are asynchronous
+   restored, cached = complete(prompt, target)
+   if cached == 0 or cached % BLOCK:
+       fail(f"target cached_tokens={cached}, expected a positive multiple of {BLOCK}")
+   replay, _ = complete(prompt, source)
+   if restored != replay:
+       fail(f"target output {restored!r} differs from the source's {replay!r}")
+   print(f"target reused {cached} tokens and its output matches the source")
+
+   if not METRICS:
+       print("Responses PASS. Now confirm the transfer in the target worker's log.")
+       sys.exit(0)
+   for _ in range(30):  # counters can lag the response by a few seconds
+       delta = {k: v - before.get(k, 0) for k, v in counters().items()}
+       if delta.get("remote_deliver", 0) > 0:
+           break
+       time.sleep(1)
+   bad = {k: v for k, v in delta.items() if k.endswith(("/partial", "/failed")) and v > 0}
+   if delta.get("remote_deliver", 0) <= 0:
+       fail(f"no remote_deliver blocks on {METRICS}")
+   if bad:
+       fail(f"failed or partial KVCR operations: {bad}")
+   print(f"remote_deliver={delta['remote_deliver']:g} blocks, source_write={delta.get('source_write', 0):g} blocks")
+   print("PASS")
+   ```
+
+   The script checks that the source had no cache hit, that the target reused a whole number of blocks, and that the target's output matches a second answer from the source, which also uses the cached prefix. At temperature 0 the two must be identical.
+
+3. Run it for your engine:
 
 <Tabs>
 <Tab title="vLLM">
 
-The steps below use one worker with two data-parallel ranks, as in [Configure KVCR for vLLM](configure-kvcr-vllm.md). With two separate workers, repeat step 1 until both worker IDs appear, send each request with its worker's ID and without the `x-dynamo-dp-rank` header, and in step 6 read both workers' metrics: ports `8081` and `8082` in the Guard example, or port `9090` of each worker Pod through `kubectl port-forward` on Kubernetes. The source worker shows `source_write` and the target worker shows `remote_deliver`.
+With one worker and two data-parallel ranks, as in [Configure KVCR for vLLM](configure-kvcr-vllm.md), pin the two ranks of the same worker and read its metrics port (`DYN_SYSTEM_PORT`, `8081` in the configure examples):
 
-1. Get the worker ID:
+```bash
+SOURCE=<worker-id>:0 TARGET=<worker-id>:1 METRICS=http://localhost:8081/metrics python3 kvcr_check.py
+```
 
-   ```bash
-   curl -s localhost:8000/v1/completions -H 'content-type: application/json' \
-     -d '{"model":"Qwen/Qwen3-0.6B","prompt":"hello","max_tokens":1,"nvext":{"extra_fields":["worker_id"]}}'
-   ```
+With two workers, use both worker IDs without ranks and list both metrics ports, `8081` and `8082` in the Guard example:
 
-   The response contains `"decode_worker_id": <id>`. Use that number as `<worker-id>` below.
+```bash
+SOURCE=<worker-0-id> TARGET=<worker-1-id> \
+  METRICS=http://localhost:8081/metrics,http://localhost:8082/metrics python3 kvcr_check.py
+```
 
-2. Create `request.json` with a prompt of at least 1,000 tokens that you have not sent before, for example a few pages of any document:
-
-   ```json
-   {"model": "Qwen/Qwen3-0.6B", "prompt": "<at least 1,000 tokens of new text>", "max_tokens": 8}
-   ```
-
-3. Send it to rank 0:
-
-   ```bash
-   curl -s localhost:8000/v1/completions -H 'content-type: application/json' \
-     -H 'x-dynamo-worker-instance-id: <worker-id>' -H 'x-dynamo-dp-rank: 0' -d @request.json
-   ```
-
-   The response shows `"cached_tokens": 0`.
-
-4. Wait 15 seconds. Offload, KV events, and router indexing are asynchronous.
-
-5. Send the same request to rank 1:
-
-   ```bash
-   curl -s localhost:8000/v1/completions -H 'content-type: application/json' \
-     -H 'x-dynamo-worker-instance-id: <worker-id>' -H 'x-dynamo-dp-rank: 1' -d @request.json
-   ```
-
-   `cached_tokens` in `usage.prompt_tokens_details` must be positive and a multiple of the block size. If it is `0`, see [Troubleshoot KVCR](troubleshoot-kvcr.mdx#no-transfer-happens).
-
-6. Confirm the transfer on the worker's metrics port (`DYN_SYSTEM_PORT`, `8081` in the configure examples):
-
-   ```bash
-   curl -s localhost:8081/metrics | grep '^vllm:kvcr_transfer_blocks_total'
-   ```
-
-   Rank 0 (`engine="0"`) shows `operation="source_write"` and rank 1 (`engine="1"`) shows `operation="remote_deliver"` with the same count. With a KVCR pool, the source also shows `local_fill`.
+The script passes only if `vllm:kvcr_transfer_blocks_total{operation="remote_deliver"}` grew and no `vllm:kvcr_duration_seconds` count with `result="partial"` or `result="failed"` grew. The source's `source_write` count normally equals the target's `remote_deliver` count. With a KVCR pool, the source also shows `local_fill`.
 
 </Tab>
 <Tab title="SGLang (Preview)">
 
-The steps below use two workers, as in [Configure KVCR for SGLang](configure-kvcr-sglang.md), [Configure KVCR Linker Mode for SGLang](configure-kvcr-sglang-linker.md), or [Run KVCR on Kubernetes with SGLang](kvcr-kubernetes-sglang.md).
+Use two workers, as in [Configure KVCR for SGLang](configure-kvcr-sglang.md), [Configure KVCR Linker Mode for SGLang](configure-kvcr-sglang-linker.md), or [Run KVCR on Kubernetes with SGLang](kvcr-kubernetes-sglang.md). SGLang does not export KVCR metrics, so leave `METRICS` unset:
 
-1. Get the two worker IDs. Each response names the worker that served it; repeat until you have seen both:
+```bash
+SOURCE=<worker-0-id> TARGET=<worker-1-id> python3 kvcr_check.py
+```
 
-   ```bash
-   curl -s localhost:8000/v1/completions -H 'content-type: application/json' \
-     -d '{"model":"Qwen/Qwen3-0.6B","prompt":"hello","max_tokens":1,"nvext":{"extra_fields":["worker_id"]}}'
-   ```
+When the responses pass, confirm the transfer in the target worker's log:
 
-   Use the `decode_worker_id` values as `<worker-0-id>` and `<worker-1-id>`.
+| Mode | Log line on the target | Meaning |
+|---|---|---|
+| HiCache | `HiCache prefetch success ... matched=0 loaded=<n>` | All `<n>` tokens came from the source through KVCR. |
+| Linker | `Prefill batch, #new-token: <a few>, #cached-token: <n>` | The target computed only the last partial page and loaded the rest from the source. |
 
-2. Create `request.json` with a prompt of at least 1,000 tokens that you have not sent before:
+For transfer counters, turn on KVCR telemetry as described in [Monitor](#monitor).
 
-   ```json
-   {"model": "Qwen/Qwen3-0.6B", "prompt": "<at least 1,000 tokens of new text>", "max_tokens": 8}
-   ```
-
-3. Send it to worker 0, wait 15 seconds, then send it to worker 1:
-
-   ```bash
-   curl -s localhost:8000/v1/completions -H 'content-type: application/json' \
-     -H 'x-dynamo-worker-instance-id: <worker-0-id>' -d @request.json
-
-   curl -s localhost:8000/v1/completions -H 'content-type: application/json' \
-     -H 'x-dynamo-worker-instance-id: <worker-1-id>' -d @request.json
-   ```
-
-4. In the second response, `cached_tokens` is greater than 0 and a multiple of 64. Worker 1's log shows where the tokens came from:
-
-   | Mode | Log line on worker 1 | Meaning |
-   |---|---|---|
-   | HiCache | `HiCache prefetch success ... matched=0 loaded=<n>` | All `<n>` tokens came from worker 0 through KVCR. |
-   | Linker | `Prefill batch, #new-token: <a few>, #cached-token: <n>` | Worker 1 computed only the last partial page and loaded the rest from worker 0. |
-
-   On Kubernetes, read the log with `kubectl logs -n "$NAMESPACE" <worker-1-pod> | grep 'HiCache prefetch success'`.
-
-SGLang skips the KVCR lookup for prefixes shorter than its HiCache prefetch threshold (256 tokens by default), so use a long prompt. The first request after a fresh start can take a minute while SGLang builds a kernel extension.
+The first request after a fresh start can take a few minutes while SGLang builds kernels; the script waits up to 15 minutes per request.
 
 </Tab>
 </Tabs>
 
-To run the check again, change the prompt in `request.json`; a prompt that is already cached on both workers does not transfer.
+On Kubernetes, port-forward the frontend and each worker's metrics port (`9090` in the Pod), then run the script as above with `BLOCK` set to the workers' block size. The vLLM Kubernetes examples set no `--block-size`, so use `BLOCK=16`:
+
+```bash
+kubectl port-forward -n "$NAMESPACE" pod/<frontend-pod> 8000 &
+kubectl port-forward -n "$NAMESPACE" pod/<worker-0-pod> 8081:9090 &
+kubectl port-forward -n "$NAMESPACE" pod/<worker-1-pod> 8082:9090 &
+```
+
+For SGLang, read the target's log with `kubectl logs -n "$NAMESPACE" <worker-1-pod> | grep 'HiCache prefetch success'`.
+
+If the target reports 0 cached tokens, see [Troubleshoot KVCR](troubleshoot-kvcr.mdx#no-transfer-happens). For the full standalone setup and more checks, see the KVCR Quick Start for [vLLM](https://github.com/ai-dynamo/kvcr/blob/v0.2.0/docs/quick-start-vllm.md) and [SGLang](https://github.com/ai-dynamo/kvcr/blob/v0.2.0/docs/quick-start-sglang.md).
 
 ## Monitor
 
