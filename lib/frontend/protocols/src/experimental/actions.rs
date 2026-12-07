@@ -296,7 +296,6 @@ mod tests {
         }
     }
 
-    /// A worker that builds a close frame with every field present writes `data` as null.
     #[test]
     fn a_null_payload_is_empty_on_both_codecs() {
         let from_worker = serde_json::json!({"kind": "close", "data": null, "code": 1000});

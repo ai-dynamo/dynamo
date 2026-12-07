@@ -1658,7 +1658,6 @@ mod tests {
         error(error_type, "policy refused the session")
     }
 
-    /// The error a session gets when its engine refuses it with `refusal`.
     async fn refused_action_session(refusal: DynamoError) -> Error {
         let dispatch = dispatch_to_refusing_action_engine(refusal);
         let Err(setup_error) = open_action_session(&dispatch, action_frames(Vec::new())).await
