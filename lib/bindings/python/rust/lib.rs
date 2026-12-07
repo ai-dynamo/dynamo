@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use dynamo_llm::admission_gate::WorkerAdmissionGate;
+use dynamo_backend_common::admission_gate::WorkerAdmissionGate;
+use dynamo_frontend_protocols::worker::llm_backend::LLMEngineOutput;
 use dynamo_model_card::local_model::{
     LocalModel, register_model_card, update_model_taints as update_model_taints_rs,
 };
@@ -39,7 +40,6 @@ use dynamo_kv_router::config::KvRouterConfig;
 use dynamo_kv_router::plugins::RouterPluginRegistry;
 use dynamo_kv_router::plugins::host::RouterPluginRegistryHostExt;
 use dynamo_kv_router::plugins::host::RouterPlugins;
-use dynamo_llm::{self as llm_rs};
 use dynamo_model_card::router_config::RouterConfig;
 
 use crate::llm::entrypoint::RouterConfig as PyRouterConfig;
@@ -379,10 +379,10 @@ fn register_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
         rs::logging::init();
     }
 
-    let mut formats = dynamo_llm::generate_format::Registry::default();
+    let mut formats = dynamo_generate_format::Registry::default();
     dynamo_generate_format_catalog::register(&mut formats)
         .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
-    if !dynamo_llm::generate_format::install(formats) {
+    if !dynamo_generate_format::install(formats) {
         return Err(PyRuntimeError::new_err(
             "generate format registry already installed",
         ));
@@ -525,7 +525,7 @@ fn register_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
 pub(crate) fn router_plugins(config: &KvRouterConfig) -> anyhow::Result<RouterPlugins> {
     #[cfg(feature = "custom-policy")]
     {
-        Ok(dynamo_llm::kv_router::plugins::router_plugin_registry().resolve_plugins(config)?)
+        Ok(dynamo_router_host::plugins::router_plugin_registry().resolve_plugins(config)?)
     }
 
     #[cfg(not(feature = "custom-policy"))]
@@ -540,7 +540,7 @@ pub(crate) fn router_plugins(config: &KvRouterConfig) -> anyhow::Result<RouterPl
                 "request_classifier is configured, but no router plugin catalog is installed; rebuild with --features custom-policy"
             );
         }
-        Ok(dynamo_llm::kv_router::plugins::router_plugin_registry().resolve_plugins(config)?)
+        Ok(dynamo_router_host::plugins::router_plugin_registry().resolve_plugins(config)?)
     }
 }
 
@@ -548,7 +548,7 @@ pub(crate) fn router_plugins(config: &KvRouterConfig) -> anyhow::Result<RouterPl
 #[test]
 fn builtin_default_does_not_require_custom_frontend() {
     let config = KvRouterConfig::default();
-    let registry = dynamo_llm::kv_router::plugins::router_plugin_registry();
+    let registry = dynamo_router_host::plugins::router_plugin_registry();
     assert!(registry.resolve(&config).unwrap().is_some());
     let plugins = router_plugins(&config).unwrap();
     assert!(plugins.worker_selection().is_some());
@@ -557,7 +557,7 @@ fn builtin_default_does_not_require_custom_frontend() {
 
 #[cfg(feature = "select-service")]
 pub(crate) fn linked_worker_selection_policy_registry() -> RouterPluginRegistry {
-    dynamo_llm::kv_router::plugins::router_plugin_registry()
+    dynamo_router_host::plugins::router_plugin_registry()
 }
 
 #[cfg(feature = "custom-policy")]
@@ -570,7 +570,7 @@ fn register_core_with_router_plugins(m: &Bound<'_, PyModule>) -> PyResult<()> {
     dynamo_worker_selection_policy_catalog::register(&mut registry)
         .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
 
-    if !dynamo_llm::kv_router::plugins::install_router_plugin_registry(registry) {
+    if !dynamo_router_host::plugins::install_router_plugin_registry(registry) {
         return Err(PyRuntimeError::new_err(
             "router plugin registry already installed",
         ));
@@ -769,15 +769,16 @@ impl NvtxRange {
 #[pyfunction]
 #[pyo3(text_signature = "(lora_name)")]
 fn lora_name_to_id(lora_name: &str) -> i32 {
-    llm_rs::utils::lora_name_to_id(lora_name)
+    dynamo_lora::lora_name_to_id(lora_name)
 }
 
 /// Resolve the routing-side image-placeholder token id for a model using the
-/// frontend's static per-family logic. Returns `chat_placeholder_token_id` —
-/// the exact id `OpenAIPreprocessor` substitutes `pad_value` over.
+/// frontend's static per-family logic. Returns the exact id
+/// `OpenAIPreprocessor` substitutes `pad_value` over.
 ///
-/// `model_id` is the HF id (used for registry matching); `model_dir` is the
-/// local directory holding the model configs. Returns `None` when the
+/// `model_id` is the HF id (used only in logs; `config.json`'s `model_type`
+/// selects the family); `model_dir` is the local directory holding the model
+/// configs. Returns `None` when the
 /// placeholder, prompt layout, or image-token counter cannot be resolved, so
 /// the worker never enables image-key normalization while the frontend is
 /// limited to text-prefix routing. Request-time frontend gates are preserved
@@ -788,7 +789,7 @@ fn lora_name_to_id(lora_name: &str) -> i32 {
 #[pyo3(text_signature = "(model_id, model_dir)")]
 fn resolve_routing_image_token_id(model_id: &str, model_dir: &str) -> Option<u32> {
     let dir = std::path::Path::new(model_dir);
-    llm_rs::preprocessor::mm_routing::image::resolve_exact_routing_image_token_id(model_id, dir)
+    dynamo_preprocessor::mm_routing::image::resolve_exact_routing_image_token_id(model_id, dir)
 }
 
 /// Create an engine and attach it to an endpoint to make it visible to the frontend.
@@ -900,7 +901,7 @@ fn register_model<'p>(
     // (see the check above). Non-Aggregated workers must declare their peers
     // explicitly — an empty `needs` would make them immediately ready with
     // no dependencies, which is only correct for Aggregated.
-    let worker_type_value: Option<llm_rs::worker_type::WorkerType> =
+    let worker_type_value: Option<dynamo_router_protocol::worker_type::WorkerType> =
         Some(worker_type_unwrapped.into());
     let raw_needs: Vec<Vec<WorkerType>> = match (worker_type_unwrapped, needs) {
         (WorkerType::Aggregated, None) => Vec::new(),
@@ -921,7 +922,7 @@ fn register_model<'p>(
         }
         (_, Some(n)) => n,
     };
-    let needs_value: Vec<Vec<llm_rs::worker_type::WorkerType>> = raw_needs
+    let needs_value: Vec<Vec<dynamo_router_protocol::worker_type::WorkerType>> = raw_needs
         .into_iter()
         .map(|alt| alt.into_iter().map(|w| w.into()).collect())
         .collect();
@@ -1266,7 +1267,7 @@ struct Endpoint {
 #[pyclass(name = "FirstTokenSource")]
 #[derive(Clone)]
 struct PyFirstTokenSource {
-    inner: llm_rs::first_token::FirstTokenSource,
+    inner: dynamo_backend_common::first_token::FirstTokenSource,
 }
 
 #[pymethods]
@@ -1501,7 +1502,7 @@ enum ModelInput {
 /// Each worker has exactly one role; values are not combinable. To express
 /// "an encode worker needs Prefill+Decode OR Aggregated", `register_model`
 /// takes `needs` in DNF form (a list of alternative AND-sets). See the Rust
-/// `WorkerType` enum in `lib/llm/src/worker_type.rs` and
+/// `WorkerType` enum in `lib/router/protocol/src/worker_type.rs` and
 /// `docs/proposals/health-disagg-readiness.md`.
 #[pyclass(eq, eq_int, from_py_object)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1528,24 +1529,24 @@ impl WorkerType {
     }
 }
 
-impl From<WorkerType> for llm_rs::worker_type::WorkerType {
+impl From<WorkerType> for dynamo_router_protocol::worker_type::WorkerType {
     fn from(w: WorkerType) -> Self {
         match w {
-            WorkerType::Prefill => llm_rs::worker_type::WorkerType::Prefill,
-            WorkerType::Decode => llm_rs::worker_type::WorkerType::Decode,
-            WorkerType::Encode => llm_rs::worker_type::WorkerType::Encode,
-            WorkerType::Aggregated => llm_rs::worker_type::WorkerType::Aggregated,
+            WorkerType::Prefill => dynamo_router_protocol::worker_type::WorkerType::Prefill,
+            WorkerType::Decode => dynamo_router_protocol::worker_type::WorkerType::Decode,
+            WorkerType::Encode => dynamo_router_protocol::worker_type::WorkerType::Encode,
+            WorkerType::Aggregated => dynamo_router_protocol::worker_type::WorkerType::Aggregated,
         }
     }
 }
 
-impl From<llm_rs::worker_type::WorkerType> for WorkerType {
-    fn from(w: llm_rs::worker_type::WorkerType) -> Self {
+impl From<dynamo_router_protocol::worker_type::WorkerType> for WorkerType {
+    fn from(w: dynamo_router_protocol::worker_type::WorkerType) -> Self {
         match w {
-            llm_rs::worker_type::WorkerType::Prefill => WorkerType::Prefill,
-            llm_rs::worker_type::WorkerType::Decode => WorkerType::Decode,
-            llm_rs::worker_type::WorkerType::Encode => WorkerType::Encode,
-            llm_rs::worker_type::WorkerType::Aggregated => WorkerType::Aggregated,
+            dynamo_router_protocol::worker_type::WorkerType::Prefill => WorkerType::Prefill,
+            dynamo_router_protocol::worker_type::WorkerType::Decode => WorkerType::Decode,
+            dynamo_router_protocol::worker_type::WorkerType::Encode => WorkerType::Encode,
+            dynamo_router_protocol::worker_type::WorkerType::Aggregated => WorkerType::Aggregated,
         }
     }
 }
@@ -1858,9 +1859,12 @@ impl Endpoint {
         let endpoint = self.inner.clone();
         crate::future_into_py(py, async move {
             Ok(
-                llm_rs::first_token::FirstTokenSource::for_endpoint(&endpoint, worker_type.into())
-                    .await
-                    .map(|inner| PyFirstTokenSource { inner }),
+                dynamo_backend_common::first_token::FirstTokenSource::for_endpoint(
+                    &endpoint,
+                    worker_type.into(),
+                )
+                .await
+                .map(|inner| PyFirstTokenSource { inner }),
             )
         })
     }
@@ -2089,7 +2093,7 @@ impl Endpoint {
                 rs::pipeline::PushRouter::<rmpv::Value, RsAnnotated<rmpv::Value>>::from_client_with_options(
                     client,
                     router_mode.into(),
-                    dynamo_llm::kv_router::plugins::push_router_options(),
+                    dynamo_router_host::plugins::push_router_options(),
                 )
                 .await
                 .map_err(to_pyerr)?;
@@ -2502,23 +2506,16 @@ impl Client {
 
 async fn process_stream(
     stream: EngineStream<RsAnnotated<rmpv::Value>>,
-    tx: tokio::sync::mpsc::Sender<RsAnnotated<Py<PyAny>>>,
+    tx: tokio::sync::mpsc::Sender<RsAnnotated<PendingPy>>,
 ) {
     let mut stream = stream;
     while let Some(response) = stream.next().await {
-        // Convert the response to a Py<PyAny> using Python's GIL
-        let annotated: RsAnnotated<rmpv::Value> = response;
-        let annotated: RsAnnotated<Py<PyAny>> = annotated.map_data(|data| {
-            Python::attach(|py| match pythonize::pythonize(py, &data) {
-                Ok(pyobj) => Ok(pyobj.into()),
-                Err(e) => Err(e.to_string()),
-            })
-        });
+        let is_error = response.is_error();
 
-        let is_error = annotated.is_error();
-
-        // Send the Py<PyAny> through the channel or log an error
-        if let Err(e) = tx.send(annotated).await {
+        if let Err(e) = tx
+            .send(response.map_data(|data| Ok(PendingPy::Value(data))))
+            .await
+        {
             tracing::error!("Failed to send response: {:?}", e);
             break;
         }
@@ -2529,9 +2526,74 @@ async fn process_stream(
     }
 }
 
+/// A response that becomes a Python object only when it is handed to Python.
+///
+/// A response stream's `__anext__` future returns it. pyo3-async-runtimes converts a future's
+/// result on a blocking task, so the conversion takes the GIL there and not on a runtime
+/// worker, which must not wait for it (see `engine::invoke_generator`).
+// Boxing the larger variant would cost an allocation per streamed item.
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum PendingPy {
+    Value(rmpv::Value),
+    EngineOutput(LLMEngineOutput),
+}
+
+impl<'py> IntoPyObject<'py> for PendingPy {
+    type Target = PyAny;
+    type Output = Bound<'py, PyAny>;
+    type Error = PyErr;
+
+    fn into_pyobject(self, py: Python<'py>) -> PyResult<Self::Output> {
+        match self {
+            Self::Value(value) => pythonize::pythonize(py, &value),
+            Self::EngineOutput(output) => pythonize::pythonize(py, &output),
+        }
+        .map_err(|e| PyValueError::new_err(e.to_string()))
+    }
+}
+
+/// What [`AsyncResponseStream`] yields: the response's data, or the whole response as an
+/// [`Annotated`].
+enum StreamItem {
+    Data(PendingPy),
+    Annotated(RsAnnotated<PendingPy>),
+}
+
+impl<'py> IntoPyObject<'py> for StreamItem {
+    type Target = PyAny;
+    type Output = Bound<'py, PyAny>;
+    type Error = PyErr;
+
+    fn into_pyobject(self, py: Python<'py>) -> PyResult<Self::Output> {
+        match self {
+            Self::Data(data) => data.into_pyobject(py),
+            Self::Annotated(response) => {
+                let RsAnnotated {
+                    data,
+                    id,
+                    event,
+                    comment,
+                    error,
+                } = response;
+                let data = data
+                    .map(|data| data.into_pyobject(py).map(Bound::unbind))
+                    .transpose()?;
+                let inner = RsAnnotated {
+                    data,
+                    id,
+                    event,
+                    comment,
+                    error,
+                };
+                Ok(Bound::new(py, Annotated { inner })?.into_any())
+            }
+        }
+    }
+}
+
 #[pyclass]
 pub(crate) struct AsyncResponseStream {
-    rx: Arc<Mutex<tokio::sync::mpsc::Receiver<RsAnnotated<Py<PyAny>>>>>,
+    rx: Arc<Mutex<tokio::sync::mpsc::Receiver<RsAnnotated<PendingPy>>>>,
     annotated: bool,
     /// The stream of a `RoutedEngine`, whose errors raise `RoutedEngineError`.
     routed_engine: bool,
@@ -2539,7 +2601,7 @@ pub(crate) struct AsyncResponseStream {
 
 impl AsyncResponseStream {
     pub(crate) fn new(
-        rx: tokio::sync::mpsc::Receiver<RsAnnotated<Py<PyAny>>>,
+        rx: tokio::sync::mpsc::Receiver<RsAnnotated<PendingPy>>,
         annotated: bool,
     ) -> Self {
         Self {
@@ -2550,7 +2612,7 @@ impl AsyncResponseStream {
     }
 
     /// The annotated response stream of a `RoutedEngine`.
-    pub(crate) fn routed_engine(rx: tokio::sync::mpsc::Receiver<RsAnnotated<Py<PyAny>>>) -> Self {
+    pub(crate) fn routed_engine(rx: tokio::sync::mpsc::Receiver<RsAnnotated<PendingPy>>) -> Self {
         Self {
             routed_engine: true,
             ..Self::new(rx, true)
@@ -2576,16 +2638,15 @@ impl AsyncResponseStream {
             loop {
                 let value = rx.lock().await.recv().await;
                 match value {
-                    Some(pyobj) => {
-                        let pyobj = crate::errors::check_response_error(pyobj, routed_engine)?;
+                    Some(response) => {
+                        let response =
+                            crate::errors::check_response_error(response, routed_engine)?;
 
                         if annotated {
-                            let object = Annotated { inner: pyobj };
-                            let object = Python::attach(|py| object.into_py_any(py))?;
-                            return Ok(object);
+                            return Ok(StreamItem::Annotated(response));
                         } else {
-                            match pyobj.data {
-                                Some(data) => return Ok(data),
+                            match response.data {
+                                Some(data) => return Ok(StreamItem::Data(data)),
                                 None => continue,
                             }
                         }

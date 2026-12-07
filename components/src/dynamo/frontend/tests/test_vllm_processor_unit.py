@@ -927,7 +927,10 @@ class TestReasoningParserMetadata:
         assert metadata.response_reasoning_ended is None
         assert metadata.parser_kwargs is None
 
-    def test_include_reasoning_false_only_marks_engine_reasoning_ended(self):
+    @pytest.mark.parametrize("backend_defers_grammar", [False, True])
+    def test_include_reasoning_false_preserves_configured_json_deferral(
+        self, backend_defers_grammar
+    ):
         from dynamo.frontend.vllm_processor import _build_reasoning_parser_metadata
 
         class FakeReasoningParser:
@@ -944,9 +947,11 @@ class TestReasoningParserMetadata:
             {"reasoning_effort": "low"},
             SimpleNamespace(include_reasoning=False),
             [1, 2, 3],
+            guided_decoding={"json": {"type": "object"}},
+            backend_defers_grammar=backend_defers_grammar,
         )
 
-        assert metadata.engine_reasoning_ended is True
+        assert metadata.engine_reasoning_ended is not backend_defers_grammar
         assert metadata.response_reasoning_ended is False
         assert metadata.parser_kwargs == {
             "chat_template_kwargs": {"reasoning_effort": "low"}
@@ -1414,11 +1419,6 @@ def cache_salt_processor(vllm_processor_module, monkeypatch):
     "fields,expected",
     [
         pytest.param({}, None, id="absent"),
-        pytest.param(
-            {"routing": {"backend_instance_id": 7, "cache_salt": "internal"}},
-            None,
-            id="internal-hint-is-not-public-salt",
-        ),
         pytest.param({"cache_salt": ""}, None, id="empty-legacy"),
         pytest.param({"nvext": {"cache_salt": ""}}, None, id="empty-canonical"),
         pytest.param({"cache_salt": "legacy"}, "legacy", id="legacy"),
@@ -1438,16 +1438,6 @@ def cache_salt_processor(vllm_processor_module, monkeypatch):
             id="canonical-precedence",
         ),
         pytest.param(
-            {"nvext": {"cache_salt": "tenant-a"}, "allowed_token_ids": [123]},
-            "tenant-a",
-            id="salt-with-sampling-options",
-        ),
-        pytest.param(
-            {"nvext": {"cache_salt": "canonical"}, "routing": None},
-            "canonical",
-            id="no-routing-hints",
-        ),
-        pytest.param(
             {"nvext": {"cache_salt": "dynamo-cache-salt:租户"}},
             "dynamo-cache-salt:租户",
             id="public-value-preserved",
@@ -1455,13 +1445,15 @@ def cache_salt_processor(vllm_processor_module, monkeypatch):
     ],
 )
 async def test_generator_preserves_cache_salt(cache_salt_processor, fields, expected):
-    """Preserve public salt precedence across local, router, and worker inputs."""
+    """Salt the local prompt with the public salt.
+
+    RoutedEngine.generate gives the router and the worker theirs.
+    """
     processor, routed_engine = cache_salt_processor()
     request = {
         "model": MODEL,
         "messages": [{"role": "user", "content": "Hello"}],
         "max_completion_tokens": 1,
-        "routing": {"backend_instance_id": 7, "priority": 2},
         **fields,
     }
     original = deepcopy(request)
@@ -1472,21 +1464,11 @@ async def test_generator_preserves_cache_salt(cache_salt_processor, fields, expe
     preprocessed = routed_engine.requests[0]
     renderer = processor.input_processor.renderer.process_for_engine_async
     local_prompt = renderer.await_args.args[0]
+    assert "routing" not in preprocessed
+    assert "extra_args" not in preprocessed
     if expected is None:
-        assert preprocessed["routing"] == original["routing"]
-        assert "extra_args" not in preprocessed
         assert "cache_salt" not in local_prompt
     else:
-        assert preprocessed["routing"] == {
-            **(original["routing"] or {}),
-            "cache_salt": expected,
-        }
-        expected_extra_args = {"nvext": {"cache_salt": expected}}
-        if "allowed_token_ids" in fields:
-            expected_extra_args["sampling_options"] = {
-                "allowed_token_ids": fields["allowed_token_ids"]
-            }
-        assert preprocessed["extra_args"] == expected_extra_args
         assert local_prompt["cache_salt"] == expected
 
 
@@ -1495,7 +1477,7 @@ async def test_generator_preserves_cache_salt(cache_salt_processor, fields, expe
 async def test_generator_cache_salt_survives_multimodal_metadata(
     cache_salt_processor, vllm_processor_module, monkeypatch
 ):
-    """Keep salt and multimodal metadata together without mutating the request."""
+    """Send multimodal metadata without the salt and without mutating the request."""
     feature = SimpleNamespace(
         modality="image",
         mm_hash="a" * 64,
@@ -1514,19 +1496,14 @@ async def test_generator_cache_salt_survives_multimodal_metadata(
         "messages": [{"role": "user", "content": "Hello"}],
         "max_completion_tokens": 1,
         "nvext": {"cache_salt": "canonical"},
-        "routing": {"backend_instance_id": 7, "cache_salt": "stale"},
     }
     original = deepcopy(request)
     assert [chunk async for chunk in processor._generator_inner(request)] == []
 
     assert request == original
     preprocessed = routed_engine.requests[0]
-    assert preprocessed["routing"] == {
-        "backend_instance_id": 7,
-        "cache_salt": "canonical",
-    }
+    assert "routing" not in preprocessed
     assert preprocessed["extra_args"] == {
-        "nvext": {"cache_salt": "canonical"},
         "mm_hashes": [feature.mm_hash],
         "mm_hashes_by_modality": {"image": [feature.mm_hash]},
         "mm_placeholders": [(0, 3)],
@@ -1710,6 +1687,47 @@ async def test_generator_vllm_validation_error_keeps_reason_for_client(
 
     with pytest.raises(InvalidArgument, match="longer than the maximum model length"):
         await anext(processor.generator({"model": "test"}))
+
+
+@pytest.mark.asyncio
+@pytest.mark.core
+@pytest.mark.parametrize(
+    ("diagnostic", "expected_message"),
+    [
+        pytest.param(
+            "Unrecognized grammar diagnostic: "
+            "[18:15:10] /private/compiler.cc:123: private schema details",
+            "Invalid structured-output constraint",
+            id="unknown_compiler_diagnostic",
+        ),
+    ],
+)
+async def test_generator_vllm_unknown_validation_error_preserves_scoped_policy(
+    vllm_processor_module, diagnostic, expected_message
+):
+    from vllm.exceptions import VLLMValidationError
+
+    error = VLLMValidationError(diagnostic)
+
+    async def _inner(request, context=None):
+        raise error
+        yield  # pragma: no cover
+
+    processor = vllm_processor_module.VllmProcessor.__new__(
+        vllm_processor_module.VllmProcessor
+    )
+    processor._generator_inner = _inner
+    request = {
+        "model": "test",
+        "response_format": {"type": "json_object"},
+    }
+
+    with pytest.raises(InvalidArgument) as rejected:
+        await anext(processor.generator(request))
+
+    assert str(rejected.value) == expected_message
+    assert rejected.value.__cause__ is error
+    assert str(rejected.value.__cause__) == diagnostic
 
 
 @pytest.mark.asyncio
@@ -1931,12 +1949,6 @@ async def test_generator_forwards_chat_logprobs_count(
         captured["dynamo_preproc"]["output_options"]["prompt_logprobs"]
         == expected_prompt_logprobs
     )
-    sampling_passthrough = (
-        captured["dynamo_preproc"].get("extra_args", {}).get("sampling_options", {})
-    )
-    assert sampling_passthrough.get("logprob_token_ids") == request_options.get(
-        "logprob_token_ids"
-    )
 
 
 @pytest.mark.asyncio
@@ -2124,6 +2136,7 @@ async def test_include_reasoning_false_keeps_response_parser_active(
         ({}, {"top_k": 5, "min_p": 0.1}, 5, 0.1),
         ({"top_k": 20}, {"top_k": -1, "min_p": 0.0}, -1, 0.0),
         ({"top_k": 20}, {"temperature": 0.0, "top_k": -1}, 0, None),
+        ({"seed": 41, "n": 2, "min_tokens": 1}, {}, None, None),
     ],
     ids=[
         "no-defaults",
@@ -2132,9 +2145,10 @@ async def test_include_reasoning_false_keeps_response_parser_active(
         "client-enabled",
         "client-disabled",
         "greedy-client-disabled",
+        "config-seed-n-min-tokens",
     ],
 )
-async def test_generator_sends_disabled_top_k_and_min_p_as_unset(
+async def test_generator_sends_the_sampling_values_vllm_resolved(
     vllm_processor_module,
     monkeypatch,
     generation_config,
@@ -2202,6 +2216,7 @@ async def test_generator_sends_disabled_top_k_and_min_p_as_unset(
         request_id, request, dynamo_preproc, *args, **kwargs
     ):
         captured["sampling_options"] = dynamo_preproc["sampling_options"]
+        captured["stop_conditions"] = dynamo_preproc["stop_conditions"]
         yield {}
 
     monkeypatch.setattr(processor, "_generate_and_stream", capture_generate_and_stream)
@@ -2213,6 +2228,13 @@ async def test_generator_sends_disabled_top_k_and_min_p_as_unset(
 
     assert captured["sampling_options"]["top_k"] == expected_top_k
     assert captured["sampling_options"]["min_p"] == expected_min_p
+    # The worker's own generation-config defaults do not carry these, so a value
+    # the config sets reaches it only from here.
+    assert captured["sampling_options"]["seed"] == generation_config.get("seed")
+    assert captured["sampling_options"]["n"] == generation_config.get("n", 1)
+    assert captured["stop_conditions"]["min_tokens"] == generation_config.get(
+        "min_tokens", 0
+    )
 
 
 @pytest.mark.core
@@ -4045,6 +4067,7 @@ class TestPreprocessRawRequestControls:
                 "messages": [{"role": "user", "content": "Hello"}],
                 "chat_template_args": {"enable_thinking": False},
             },
+            structural_tag_backend="auto",
             tokenizer=tokenizer,
             renderer=self._renderer(),
             tool_parser_class=None,
@@ -4061,6 +4084,7 @@ class TestPreprocessRawRequestControls:
                 "messages": [{"role": "user", "content": "Hello"}],
                 "thinking": True,
             },
+            structural_tag_backend="auto",
             tokenizer=tokenizer,
             renderer=self._renderer(),
             tool_parser_class=None,
@@ -4201,6 +4225,7 @@ class TestReasoningParserGuidanceForwarding:
         kwargs.setdefault("tool_parser_class", None)
         return await prepost_module.preprocess_chat_request(
             request if request is not None else self._request(),
+            structural_tag_backend="auto",
             tokenizer=tokenizer,
             renderer=self._renderer(),
             **kwargs,
@@ -4975,6 +5000,7 @@ class TestToolCallGuidedDecoding:
     ):
         result = await prepost_module.preprocess_chat_request(
             {**TOOL_REQUEST, "tool_choice": "required"},
+            structural_tag_backend="auto",
             tokenizer=tokenizer,
             renderer=SimpleNamespace(
                 render_messages_async=AsyncMock(
@@ -5001,6 +5027,7 @@ class TestToolCallGuidedDecoding:
     ):
         result = await prepost_module.preprocess_chat_request(
             {**TOOL_REQUEST, "tool_choice": "required"},
+            structural_tag_backend="auto",
             tokenizer=tokenizer,
             renderer=SimpleNamespace(
                 render_messages_async=AsyncMock(
@@ -5059,6 +5086,7 @@ class TestToolCallGuidedDecoding:
         }
         result = await prepost_module.preprocess_chat_request(
             request,
+            structural_tag_backend="auto",
             tokenizer=tokenizer,
             renderer=SimpleNamespace(
                 render_messages_async=AsyncMock(
@@ -5123,6 +5151,7 @@ class TestToolCallGuidedDecoding:
                 "tool_choice": "auto",
                 **assistant_constraint,
             },
+            structural_tag_backend="auto",
             tokenizer=tokenizer,
             renderer=SimpleNamespace(
                 render_messages_async=AsyncMock(
@@ -5215,6 +5244,7 @@ class TestToolCallGuidedDecoding:
                 "tool_choice": tool_choice,
                 "response_format": response_format,
             },
+            structural_tag_backend="auto",
             tokenizer=tokenizer,
             renderer=SimpleNamespace(
                 render_messages_async=AsyncMock(
@@ -5361,6 +5391,7 @@ class TestToolCallGuidedDecoding:
 
         result = await prepost_module.preprocess_chat_request(
             request,
+            structural_tag_backend="auto",
             tokenizer=tokenizer,
             renderer=SimpleNamespace(
                 render_messages_async=AsyncMock(
@@ -6496,10 +6527,16 @@ def _prompt_reasoning_parser(start: str | None = "<think>"):
         reasoning_end_str = None
 
         def __init__(self, tokenizer, chat_template_kwargs=None, model_config=None):
-            del tokenizer, chat_template_kwargs, model_config
+            self.tokenizer = tokenizer
 
         def adjust_request(self, request):
             return request
+
+        def is_reasoning_end(self, prompt_token_ids):
+            if start is None:
+                return True
+            prompt = self.tokenizer.decode(prompt_token_ids, skip_special_tokens=False)
+            return prompt.rfind(start) <= prompt.rfind("</think>")
 
     return PromptReasoningParser
 
@@ -6540,6 +6577,7 @@ class TestToolCallGrammarReasoningStart:
             request["chat_template_kwargs"] = chat_template_kwargs
         result = await prepost_module.preprocess_chat_request(
             request,
+            structural_tag_backend="auto",
             tokenizer=tokenizer,
             renderer=SimpleNamespace(
                 render_messages_async=AsyncMock(
@@ -6651,6 +6689,7 @@ class TestToolCallGrammarReasoningStart:
         )
         result = await prepost_module.preprocess_chat_request(
             {**TOOL_REQUEST, "tool_choice": "auto"},
+            structural_tag_backend="auto",
             tokenizer=tokenizer,
             renderer=SimpleNamespace(
                 render_messages_async=AsyncMock(
@@ -6780,6 +6819,8 @@ class TestResponseFormatReasoningStart:
         response_format=None,
         extra=None,
         extra_kwargs=None,
+        structural_tag_backend="auto",
+        backend_defers_grammar=None,
     ):
         """Preprocess a JSON request whose rendered prompt is ``prompt_text``.
 
@@ -6793,6 +6834,7 @@ class TestResponseFormatReasoningStart:
         }
         result = await prepost_module.preprocess_chat_request(
             request,
+            structural_tag_backend=structural_tag_backend,
             tokenizer=tokenizer,
             renderer=SimpleNamespace(
                 render_messages_async=AsyncMock(
@@ -6809,6 +6851,11 @@ class TestResponseFormatReasoningStart:
             tool_parser_class=None,
             reasoning_parser_class=reasoning_parser_class,
             structural_tag_excludes_reasoning=structural_tag_excludes_reasoning,
+            backend_defers_grammar=(
+                structural_tag_excludes_reasoning
+                if backend_defers_grammar is None
+                else backend_defers_grammar
+            ),
             **(extra_kwargs or {}),
         )
         return result.guided_decoding
@@ -7168,3 +7215,252 @@ class TestBufferedToolPathReasoningSplit:
 
         assert content == '{"city":"Paris"}'
         assert reasoning == "Reasoning here."
+
+
+@pytest.mark.parametrize(
+    "backend",
+    ["auto", "xgrammar", "guidance", "outlines", "lm-format-enforcer", None, "future"],
+)
+@pytest.mark.parametrize("schema", [False, True])
+@pytest.mark.parametrize("defers", [False, True])
+@pytest.mark.asyncio
+async def test_response_format_backend_support(tokenizer, backend, schema, defers):
+    response_format = (
+        {
+            "type": "json_schema",
+            "json_schema": {"name": "answer", "schema": _JSON_SCHEMA},
+        }
+        if schema
+        else {"type": "json_object"}
+    )
+    kwargs = dict(
+        prompt_text="<think>",
+        reasoning_parser_class=_prompt_reasoning_parser_with_end(),
+        response_format=response_format,
+        structural_tag_backend=backend,
+        backend_defers_grammar=defers,
+    )
+    if not defers and backend in ("guidance", "outlines", "lm-format-enforcer"):
+        with pytest.raises(InvalidArgument, match="backend.*structural tag"):
+            await TestResponseFormatReasoningStart._guided(tokenizer, **kwargs)
+    else:
+        guidance = await TestResponseFormatReasoningStart._guided(tokenizer, **kwargs)
+        assert set(guidance) == ({"json"} if defers else {"structural_tag"})
+
+
+@pytest.mark.asyncio
+async def test_reasoning_boundary_override_is_not_engine_deferral(tokenizer):
+    with pytest.raises(InvalidArgument, match="backend.*structural tag"):
+        await TestResponseFormatReasoningStart._guided(
+            tokenizer,
+            prompt_text="<think>",
+            reasoning_parser_class=_prompt_reasoning_parser_with_end(),
+            structural_tag_backend="guidance",
+            structural_tag_excludes_reasoning=True,
+            backend_defers_grammar=False,
+        )
+
+
+@pytest.mark.parametrize(
+    "backend", ["guidance", "outlines", "lm-format-enforcer", None]
+)
+@pytest.mark.asyncio
+async def test_closed_reasoning_keeps_native_json_on_incompatible_backend(
+    tokenizer, backend
+):
+    guidance = await TestResponseFormatReasoningStart._guided(
+        tokenizer,
+        prompt_text="<think>done</think>\n",
+        reasoning_parser_class=_prompt_reasoning_parser_with_end(),
+        structural_tag_backend=backend,
+    )
+    assert guidance == {"json": {"type": "object"}}
+
+
+class _BackendTestToolParser(_ReasoningRecordingToolParser):
+    supports_required_and_named = True
+
+
+class _BackendNativeToolParser(_BackendTestToolParser):
+    supports_required_and_named = False
+
+
+class _BackendBareJsonToolParser(_BackendTestToolParser):
+    def adjust_request(self, request):
+        request.structured_outputs = StructuredOutputsParams(
+            json=prepost_module.get_json_schema_from_tools(
+                request.tool_choice, request.tools
+            )
+        )
+        return request
+
+
+class _BackendDifferentJsonToolParser(_BackendTestToolParser):
+    def adjust_request(self, request):
+        request.structured_outputs = StructuredOutputsParams(json={"type": "object"})
+        return request
+
+
+@pytest.mark.parametrize(
+    "choice", ["required", {"type": "function", "function": {"name": "get_weather"}}]
+)
+@pytest.mark.parametrize(
+    "backend,prompt,defers,parser,rejected",
+    [
+        ("guidance", "Answer:", False, _BackendTestToolParser, False),
+        ("guidance", "Answer:", False, _BackendBareJsonToolParser, False),
+        ("guidance", "Answer:", False, _BackendDifferentJsonToolParser, True),
+        ("guidance", "<think>", False, _BackendTestToolParser, True),
+        ("guidance", "<think>partial reasoning", False, _BackendTestToolParser, True),
+        ("guidance", "<think>", True, _BackendTestToolParser, True),
+        ("guidance", "Answer:", False, _BackendNativeToolParser, True),
+        ("outlines", "Answer:", False, _BackendTestToolParser, True),
+        ("lm-format-enforcer", "Answer:", False, _BackendTestToolParser, True),
+        (None, "Answer:", False, _BackendTestToolParser, False),
+    ],
+)
+@pytest.mark.asyncio
+async def test_forced_tool_backend_fallback_preserves_boundary(
+    tokenizer, monkeypatch, choice, backend, prompt, defers, parser, rejected
+):
+    monkeypatch.setattr(prepost_module, "get_model_structural_tag", None)
+    request = deepcopy({**TOOL_REQUEST, "tool_choice": choice})
+    request["tools"][0]["function"]["parameters"] = {
+        "type": "object",
+        "properties": {"n": {"type": "integer", "minimum": 5}},
+        "required": ["n"],
+        "additionalProperties": False,
+    }
+    kwargs = dict(
+        tokenizer=tokenizer,
+        renderer=SimpleNamespace(
+            render_messages_async=AsyncMock(
+                return_value=(
+                    None,
+                    {
+                        "prompt_token_ids": tokenizer.encode(
+                            prompt,
+                            add_special_tokens=False,
+                        )
+                    },
+                )
+            )
+        ),
+        tool_parser_class=parser,
+        reasoning_parser_class=_prompt_reasoning_parser_with_end(),
+        structural_tag_mode="on",
+        structural_tag_backend=backend,
+        backend_defers_grammar=defers,
+        structural_tag_excludes_reasoning=defers,
+    )
+    if rejected:
+        with pytest.raises(InvalidArgument, match="backend.*structural tag"):
+            await prepost_module.preprocess_chat_request(request, **kwargs)
+    else:
+        result = await prepost_module.preprocess_chat_request(request, **kwargs)
+        if backend is None:
+            assert set(result.guided_decoding) == {"structural_tag"}
+            assert not result.uses_dynamo_json_tool_call_fallback
+            known = await prepost_module.preprocess_chat_request(
+                request, **(kwargs | {"structural_tag_backend": "auto"})
+            )
+            assert result.guided_decoding == known.guided_decoding
+            return
+        assert set(result.guided_decoding) == {"json"}
+        assert result.uses_dynamo_json_tool_call_fallback is True
+        assert result.guided_decoding[
+            "json"
+        ] == prepost_module.get_json_schema_from_tools(
+            result.request_for_sampling.tool_choice, result.request_for_sampling.tools
+        )
+
+
+@pytest.mark.parametrize("schema_mode", ["auto", "strict"])
+@pytest.mark.asyncio
+async def test_tool_fallback_respects_explicitly_relaxed_arguments(
+    tokenizer, monkeypatch, schema_mode
+):
+    monkeypatch.setattr(prepost_module, "get_model_structural_tag", None)
+    request = deepcopy({**TOOL_REQUEST, "tool_choice": "required"})
+    request["tools"][0]["function"]["strict"] = False
+    kwargs = dict(
+        tokenizer=tokenizer,
+        renderer=TestPreprocessRawRequestControls._renderer(),
+        tool_parser_class=_BackendTestToolParser,
+        structural_tag_mode="on",
+        structural_tag_schema=schema_mode,
+        structural_tag_backend="guidance",
+    )
+    if schema_mode == "auto":
+        with pytest.raises(InvalidArgument, match="'guidance'.*structural tag"):
+            await prepost_module.preprocess_chat_request(request, **kwargs)
+    else:
+        result = await prepost_module.preprocess_chat_request(request, **kwargs)
+        assert set(result.guided_decoding) == {"json"}
+        assert result.uses_dynamo_json_tool_call_fallback
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+@pytest.mark.asyncio
+async def test_backend_check_after_tool_guidance_precedence(
+    tokenizer, monkeypatch, explicit
+):
+    monkeypatch.setattr(prepost_module, "get_model_structural_tag", None)
+    request = {**TOOL_REQUEST, "tool_choice": "auto"}
+    if explicit:
+        request["guided_json"] = _JSON_SCHEMA
+    kwargs = dict(
+        tokenizer=tokenizer,
+        renderer=TestPreprocessRawRequestControls._renderer(),
+        tool_parser_class=_BackendTestToolParser,
+        structural_tag_mode="on",
+        structural_tag_scope="always",
+        structural_tag_backend="guidance",
+    )
+    if explicit:
+        result = await prepost_module.preprocess_chat_request(request, **kwargs)
+        assert result.guided_decoding == {"json": _JSON_SCHEMA}
+    else:
+        with pytest.raises(InvalidArgument, match="backend.*structural tag"):
+            await prepost_module.preprocess_chat_request(request, **kwargs)
+
+
+@pytest.mark.parametrize("backend", ["guidance", None])
+@pytest.mark.parametrize("parser_generated", [False, True])
+@pytest.mark.asyncio
+async def test_backend_checks_surviving_caller_and_parser_tags(
+    tokenizer, parser_generated, backend
+):
+    request = TestReasoningParserGuidanceForwarding._request()
+    if not parser_generated:
+        request.pop("response_format")
+        request["structured_outputs"] = {
+            "structural_tag": json.dumps(
+                {
+                    "type": "structural_tag",
+                    "format": {
+                        "type": "json_schema",
+                        "json_schema": {"type": "object"},
+                    },
+                }
+            )
+        }
+    kwargs = dict(
+        tokenizer=tokenizer,
+        renderer=TestPreprocessRawRequestControls._renderer(),
+        tool_parser_class=None,
+        reasoning_parser_class=_FakeStructuralTagReasoningParser
+        if parser_generated
+        else None,
+        structural_tag_backend=backend,
+    )
+    if backend == "guidance":
+        with pytest.raises(InvalidArgument, match="backend.*structural tag"):
+            await prepost_module.preprocess_chat_request(request, **kwargs)
+    else:
+        result = await prepost_module.preprocess_chat_request(request, **kwargs)
+        assert set(result.guided_decoding) == {"structural_tag"}
+        known = await prepost_module.preprocess_chat_request(
+            request, **(kwargs | {"structural_tag_backend": "auto"})
+        )
+        assert result.guided_decoding == known.guided_decoding

@@ -176,18 +176,58 @@ class _PassMixSample:
 _PASS_MIX_WINDOW_TICKS = 24
 
 
-class _AggLoadAverages:
+class AggPrefillWorkload:
+    """Live prefill mix used by the aggregated ITL estimate."""
+
     def __init__(self, max_observations: int) -> None:
         self._avg_num_prefill = _MovingAverage(max_observations)
         self._avg_prefill_tokens = _MovingAverage(max_observations)
+
+    def observe_iterations(
+        self, iterations: list[list[ForwardPassMetrics]], *, attention_dp_size: int
+    ) -> None:
+        expected_ranks = (
+            set(range(attention_dp_size)) if attention_dp_size > 1 else None
+        )
+        for metrics_by_rank in iterations:
+            if len(metrics_by_rank) != attention_dp_size:
+                continue
+            if (
+                expected_ranks is not None
+                and {item.dp_rank for item in metrics_by_rank} != expected_ranks
+            ):
+                continue
+            self._observe_iteration(metrics_by_rank)
+
+    def _observe_iteration(self, metrics_by_rank: list[ForwardPassMetrics]) -> None:
+        snapshot = max(
+            metrics_by_rank,
+            key=lambda item: (
+                item.scheduled_requests.sum_prefill_tokens
+                + item.scheduled_requests.sum_decode_kv_tokens
+                + item.scheduled_requests.num_decode_requests
+            ),
+        )
+        scheduled = snapshot.scheduled_requests
+        self._avg_num_prefill.add_after_first_nonzero(
+            float(scheduled.num_prefill_requests)
+        )
+        self._avg_prefill_tokens.add_after_first_nonzero(
+            float(scheduled.sum_prefill_tokens)
+        )
+
+    def typical_prefill_for_mixed_itl(self) -> tuple[int, int]:
+        tokens = _ceil_u32(self._avg_prefill_tokens.value, "avg prefill tokens")
+        requests = _ceil_u32(self._avg_num_prefill.value, "avg prefill requests")
+        return (max(requests, int(tokens > 0)), tokens)
+
+
+class _AggPassMix:
+    def __init__(self) -> None:
         # Expected-ITL inputs, one entry per load tick. They are sampled per
         # worker: the ranks of one attention-DP worker finish a pass
         # together, so their FPMs of one tick describe the same pass.
         self._pass_mix: deque[_PassMixSample] = deque(maxlen=_PASS_MIX_WINDOW_TICKS)
-
-    def observe_iterations(self, iterations: list[list[ForwardPassMetrics]]) -> None:
-        for metrics_by_rank in iterations:
-            self._observe_iteration(metrics_by_rank)
 
     def observe_load_tick(self, iterations: list[list[ForwardPassMetrics]]) -> None:
         """Sample the pass mix of one load tick: each worker's latest pass.
@@ -222,33 +262,6 @@ class _AggLoadAverages:
         )
         return (max(requests, int(tokens > 0)), tokens)
 
-    def _observe_iteration(self, metrics_by_rank: list[ForwardPassMetrics]) -> None:
-        if not metrics_by_rank:
-            return
-        snapshot = max(
-            metrics_by_rank,
-            key=lambda item: (
-                item.scheduled_requests.sum_prefill_tokens
-                + item.scheduled_requests.sum_decode_kv_tokens
-                + item.scheduled_requests.num_decode_requests
-            ),
-        )
-        scheduled = snapshot.scheduled_requests
-        if scheduled.num_prefill_requests > 0:
-            self._avg_num_prefill.add_after_first_nonzero(
-                float(scheduled.num_prefill_requests)
-            )
-        else:
-            self._avg_num_prefill.add_after_first_nonzero(0.0)
-        self._avg_prefill_tokens.add_after_first_nonzero(
-            float(scheduled.sum_prefill_tokens)
-        )
-
-    def typical_prefill_for_mixed_itl(self) -> tuple[int, int]:
-        tokens = _ceil_u32(self._avg_prefill_tokens.value, "avg prefill tokens")
-        requests = _ceil_u32(self._avg_num_prefill.value, "avg prefill requests")
-        return (max(requests, int(tokens > 0)), tokens)
-
 
 @dataclass(frozen=True)
 class _PrefillChunkPlan:
@@ -280,6 +293,7 @@ class AISCoreEnginePerfModel:
         limits: EnginePerfLimits,
         attention_dp_size: int,
         max_observations: int,
+        prefill_workload: Optional[AggPrefillWorkload] = None,
     ) -> None:
         if worker_type not in ("prefill", "decode", "aggregated"):
             raise ValueError(f"invalid worker_type {worker_type!r}")
@@ -291,7 +305,10 @@ class AISCoreEnginePerfModel:
         self._worker_type = worker_type
         self._limits = limits
         self._attention_dp_size = attention_dp_size
-        self._load_averages = _AggLoadAverages(max_observations)
+        self._prefill_workload = prefill_workload or AggPrefillWorkload(
+            max_observations
+        )
+        self._pass_mix = _AggPassMix()
 
     @classmethod
     def best_available(
@@ -302,6 +319,7 @@ class AISCoreEnginePerfModel:
         limits: EnginePerfLimits,
         max_observations: int,
         attention_dp_size: int,
+        prefill_workload: Optional[AggPrefillWorkload] = None,
     ) -> AISCoreEnginePerfModel:
         if ais_config["worker_type"] != worker_type:
             raise ValueError("AIS worker_type must match the Planner deployment role")
@@ -312,6 +330,7 @@ class AISCoreEnginePerfModel:
             limits=limits,
             attention_dp_size=attention_dp_size,
             max_observations=max_observations,
+            prefill_workload=prefill_workload,
         )
 
     def tune_with_fpms(self, iterations: list[list[ForwardPassMetrics]]) -> None:
@@ -323,11 +342,10 @@ class AISCoreEnginePerfModel:
                 for metrics_by_rank in iterations
             ]
         )
-        self._load_averages.observe_iterations(iterations)
 
     def observe_load_tick(self, iterations: list[list[ForwardPassMetrics]]) -> None:
         """Record the forward passes one load tick read, one per worker."""
-        self._load_averages.observe_load_tick(iterations)
+        self._pass_mix.observe_load_tick(iterations)
 
     def diagnostics(self) -> dict[str, Any]:
         diagnostics = self._model.diagnostics()
@@ -422,7 +440,7 @@ class AISCoreEnginePerfModel:
             return self._expected_decode_itl(metrics_by_rank, prefill_share_scale)
         return self._decode_pass_seconds(
             metrics_by_rank,
-            self._load_averages.typical_prefill_for_mixed_itl()
+            self._prefill_workload.typical_prefill_for_mixed_itl()
             if self._worker_type == "aggregated"
             else None,
         )
@@ -437,10 +455,9 @@ class AISCoreEnginePerfModel:
         (worst-case) estimate while no decode pass has been sampled in the
         window or the fit has no positive answer for either duration.
         """
-        averages = self._load_averages
-        typical = averages.typical_prefill_for_mixed_itl()
+        typical = self._prefill_workload.typical_prefill_for_mixed_itl()
         worst_case = self._decode_pass_seconds(metrics_by_rank, typical)
-        share = averages.mixed_pass_share()
+        share = self._pass_mix.mixed_pass_share()
         if share is None:
             return worst_case
 
@@ -453,7 +470,7 @@ class AISCoreEnginePerfModel:
         if scaled_share == 0.0:
             return decode_only
         mixed = self._decode_pass_seconds(
-            metrics_by_rank, averages.prefill_of_mixed_pass() or typical
+            metrics_by_rank, self._pass_mix.prefill_of_mixed_pass() or typical
         )
         if mixed is None or mixed <= 0.0:
             return worst_case

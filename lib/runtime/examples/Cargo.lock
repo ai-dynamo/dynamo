@@ -793,8 +793,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 
 [[package]]
+name = "dynamo-env-names"
+version = "1.9.0"
+
+[[package]]
 name = "dynamo-error"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -802,9 +806,10 @@ dependencies = [
 
 [[package]]
 name = "dynamo-metrics"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "anyhow",
+ "dynamo-env-names",
  "dynamo-error",
  "once_cell",
  "parking_lot",
@@ -816,8 +821,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "dynamo-router-protocol"
+version = "1.9.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
+]
+
+[[package]]
 name = "dynamo-runtime"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -835,8 +849,10 @@ dependencies = [
  "dashmap",
  "derive-getters",
  "derive_builder",
+ "dynamo-env-names",
  "dynamo-error",
  "dynamo-metrics",
+ "dynamo-router-protocol",
  "dynamo-truthy",
  "educe",
  "either",
@@ -895,11 +911,12 @@ dependencies = [
  "validator",
  "velo",
  "xxhash-rust",
+ "zmq",
 ]
 
 [[package]]
 name = "dynamo-truthy"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "anyhow",
 ]
@@ -1358,7 +1375,7 @@ checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
 name = "hello_world"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "anyhow",
  "dynamo-runtime",
@@ -3361,7 +3378,7 @@ dependencies = [
 
 [[package]]
 name = "service_metrics"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "anyhow",
  "dynamo-runtime",
@@ -3563,7 +3580,7 @@ dependencies = [
 
 [[package]]
 name = "system_metrics"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "anyhow",
  "dynamo-runtime",

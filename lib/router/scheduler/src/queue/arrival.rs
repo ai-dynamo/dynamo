@@ -20,11 +20,11 @@ impl<
     P: SequencePublisher + 'static,
     C: WorkerConfigLike + Send + Sync + 'static,
     Sel: WorkerSelector<C> + Send + 'static,
-    RF: OverlapScoresRefresh + Send + Sync + 'static,
-> SchedulerQueueActor<P, C, Sel, RF>
+> SchedulerQueueActor<P, C, Sel>
 {
     /// Returns whether ready work may have changed: the request entered the queue or was booked,
     /// or the expiry it ran exposed a class head.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn handle_enqueue(
         &mut self,
         mut request: SchedulingRequest,
@@ -33,6 +33,7 @@ impl<
         block_hashes: Option<Vec<LocalBlockHash>>,
         prepared: Option<Box<PreparedAdmission>>,
         queue_metadata: QueueMetadata,
+        eligibility_refresh: Option<crate::types::RequestEligibilityRefresh>,
     ) -> bool {
         let class_index = queue_metadata.class_index;
         self.class_counters[class_index]
@@ -49,6 +50,7 @@ impl<
             due_at,
             attempt_tx,
             lifecycle_transfer,
+            eligibility_refresh,
         };
         let class = self.profile.class(class_index);
         let mut limits_now = decay_now;
@@ -74,12 +76,13 @@ impl<
                         self.slots
                             .record_full_worker_ranks_at(decay_now, full_ranks);
                     }
-                    self.eligibility.with(
+                    self.eligibility.with_refresh(
                         &request,
                         request.affinity_target,
                         &self.workers_with_configs,
                         &self.gate_full_ranks,
                         false,
+                        context.eligibility_refresh.as_ref(),
                         |configs, eligibility, _, _, _| {
                             all_eligible_workers_full(
                                 &self.slots.worker_load_reader(decay_now),
@@ -108,22 +111,24 @@ impl<
         let AdmissionContext {
             attempt_tx,
             lifecycle_transfer,
+            eligibility_refresh,
             ..
         } = context;
         let placement = self.eligibility.lane(&request, queue_metadata.lane_key);
         let queued = QueuedRequest {
             request,
+            eligibility_refresh,
             attempt_tx,
             lifecycle_transfer: lifecycle_transfer.clone(),
             enqueue_at: decay_now,
             due_at,
-            block_hashes,
+            refresh: RefCell::new(HeadRefresh::new(block_hashes)),
             enqueue_turn: self.turn_prepared.turn(),
             gate_target: Cell::new(None),
         };
         self.turn_prepared.stash(prepared);
         if let Insertion::Refused { exposed } =
-            self.insert_arrival(queue_metadata, queued, limits_now)
+            self.insert_arrival(queue_metadata, placement, queued, limits_now)
         {
             return exposed;
         }
@@ -147,6 +152,7 @@ impl<
     fn insert_arrival(
         &mut self,
         queue_metadata: QueueMetadata,
+        placement: QueueLane,
         mut queued: QueuedRequest,
         now: Instant,
     ) -> Insertion {
@@ -156,9 +162,6 @@ impl<
         let mut exposed = self.expire_due_classes(now);
         let priority_jump = queued.request.caller_hints.priority_jump;
         let strict_priority = queued.request.caller_hints.strict_priority;
-        let placement = self
-            .eligibility
-            .lane(&queued.request, queue_metadata.lane_key);
         let worker_count = self.workers_with_configs.borrow().len();
         loop {
             if due_at.is_some_and(|due_at| due_at <= Instant::now()) {

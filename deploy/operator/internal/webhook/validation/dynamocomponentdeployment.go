@@ -169,6 +169,11 @@ func (v *dynamoComponentDeploymentValidation) validateDynamoComponentDeployment(
 		oldMeta = &oldDCD.ObjectMeta
 	}
 	allErrs := v.validateObjectMeta(&dcd.ObjectMeta, oldMeta, field.NewPath("metadata"))
+
+	// A standalone component cannot supply the graph's frontend/Planner wiring.
+	if dcd.Spec.Retune != nil && dcd.Spec.Retune.Enabled && dcd.GetGraphDeploymentController() == nil {
+		allErrs = append(allErrs, field.Forbidden(field.NewPath("spec", "retune"), "enabled Retune is supported only on DynamoGraphDeployment-managed components"))
+	}
 	return append(allErrs, v.validateDynamoComponentDeploymentSpec(
 		&dcd.Spec, oldSpec, field.NewPath("spec"),
 		dynamo.DCDUsesOrderedEnvironment(dcd), oldDCD != nil && dynamo.DCDUsesOrderedEnvironment(oldDCD),
@@ -193,8 +198,14 @@ func (v *dynamoComponentDeploymentValidation) validateDynamoComponentDeploymentS
 		oldSharedSpec = &oldSpec.DynamoComponentDeploymentSharedSpec
 	}
 
-	// Entering the semantic contract does not grandfather an ineligible legacy list.
 	var allErrs field.ErrorList
+
+	// Report the backend framework resolution failure rendering would hit, so no admitted component fails later.
+	if _, err := dynamo.DetermineBackendFrameworkForComponent(&spec.DynamoComponentDeploymentSharedSpec, spec.BackendFramework); err != nil {
+		allErrs = append(allErrs, field.Invalid(fldPath.Child("backendFramework"), spec.BackendFramework, err.Error()))
+	}
+
+	// Entering the semantic contract does not grandfather an ineligible legacy list.
 	if orderedEnvironment {
 		var oldEnv []corev1.EnvVar
 		if oldSpec != nil && oldOrderedEnvironment {

@@ -70,6 +70,7 @@ type dynamoGraphDeploymentSpecValidationOptions struct {
 	generation              int64
 	workloadProvider        string
 	componentFrameworks     map[string]string
+	backendFrameworkErr     error
 	grovePathway            bool
 	grovePathwayRequirement string
 	oldComponents           map[string]*nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec
@@ -259,6 +260,7 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeployment(
 		generation:              dgd.Generation,
 		workloadProvider:        workloadProvider,
 		componentFrameworks:     componentFrameworks,
+		backendFrameworkErr:     frameworkErr,
 		grovePathway:            grovePathway,
 		grovePathwayRequirement: grovePathwayRequirement,
 		oldComponents:           oldComponents,
@@ -359,9 +361,16 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeploymentSpec(
 
 	allErrs := field.ErrorList{}
 
-	// LPX cardinality determines the root overrides and shared draft/target contract.
-	lpxComponentCount, independentEngineCount := 0, 0
+	// Count graph-scoped owners before validating each component's local fields.
+	lpxComponentCount, independentEngineCount, frontendCount, plannerCount := 0, 0, 0, 0
 	for i := range spec.Components {
+		component := &spec.Components[i]
+		if component.ComponentType == nvidiacomv1beta1.ComponentTypeFrontend {
+			frontendCount++
+		}
+		if component.ComponentType == nvidiacomv1beta1.ComponentTypePlanner {
+			plannerCount++
+		}
 		if spec.Components[i].IsLPX() {
 			lpxComponentCount++
 			if dynamolpx.ServesEndpoint(&spec.Components[i]) {
@@ -416,6 +425,17 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeploymentSpec(
 		component := &spec.Components[i]
 		componentPath := componentsPath.Index(i)
 
+		// Ordinary Planners also attempt cleanup against the graph's Retune Leases.
+		if component.Retune != nil && component.Retune.Enabled {
+			retunePath := componentPath.Child("retune")
+			if frontendCount != 1 {
+				allErrs = append(allErrs, field.Forbidden(retunePath, "enabled Retune requires exactly one frontend component selected by type"))
+			}
+			if plannerCount != 1 {
+				allErrs = append(allErrs, field.Forbidden(retunePath, "enabled Retune requires exactly one Planner component in the DGD"))
+			}
+		}
+
 		// Draft fanout expands models; the target owns the shared endpoint and availability.
 		if lpxComponentCount == 2 && independentEngineCount == 1 && component.IsLPX() {
 			replicas := k8sptr.Deref(component.Replicas, 1)
@@ -425,6 +445,9 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeploymentSpec(
 				}
 				if component.ModelRef != nil {
 					allErrs = append(allErrs, field.Forbidden(componentPath.Child("modelRef"), "the shared target owns the serving endpoint"))
+				}
+				if component.ProviderOverride != nil {
+					allErrs = append(allErrs, field.Forbidden(componentPath.Child("providerOverride"), "shared LPX draft has no independent Grove scaling group; configure providerOverride on the target component"))
 				}
 				if k8sptr.Deref(component.MinAvailable, 1) != 1 {
 					allErrs = append(allErrs, field.Forbidden(componentPath.Child("minAvailable"), "draft minAvailable must be omitted or 1; the shared target owns minimum availability"))
@@ -525,14 +548,28 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeploymentSpec(
 			}
 		}
 	}
-	if hasLPXComponent && independentEngineCount != lpxComponentCount && !(lpxComponentCount == 2 && independentEngineCount == 1) {
-		allErrs = append(allErrs, field.Forbidden(componentsPath, fmt.Sprintf(
-			"LPX components must each declare a conductor role or an agent %q sidecar, or form a shared draft and target pair", consts.RuntimeContainerName)))
-	}
 
 	// The source-alpha recursion owns its differently named root envs field.
 	if !v.hasRuntimeVersionSource(runtimeVersionSourceV1Alpha1) {
 		allErrs = append(allErrs, v.validateEnvVars(spec.Env, opts.oldEnv, fldPath.Child("env"), opts.orderedEnvironment)...)
+	}
+
+	// Report every backend framework resolution failure rendering would hit, so no admitted graph fails later.
+	backendFrameworkPath := fldPath.Child("backendFramework")
+	if opts.backendFrameworkErr != nil {
+		allErrs = append(allErrs, field.Invalid(backendFrameworkPath, spec.BackendFramework, opts.backendFrameworkErr.Error()))
+	} else if spec.BackendFramework != "" {
+		// Graph resolution returns an explicit value without detection, so check each component against it.
+		for i := range spec.Components {
+			component := &spec.Components[i]
+			if _, err := dynamo.DetermineBackendFrameworkForComponent(component, spec.BackendFramework); err != nil {
+				allErrs = append(allErrs, field.Invalid(
+					backendFrameworkPath,
+					spec.BackendFramework,
+					fmt.Sprintf("component %q: %v", component.ComponentName, err),
+				))
+			}
+		}
 	}
 
 	if spec.Restart != nil {
@@ -833,6 +870,8 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeploymentUpdate(
 		&newDGD.Spec,
 		&oldDGD.Spec,
 		field.NewPath("spec"),
+		strings.ToLower(newDGD.Annotations[consts.KubeAnnotationEnableBackendFrameworkChange]) == consts.KubeLabelValueTrue,
+		oldDGD.Annotations[consts.AnnotationCurrentWorkerHash] != "" && oldDGD.Annotations[consts.AnnotationCurrentWorkerHashV2] == "",
 	)...)
 	if oldDGD.Status.RollingUpdate != nil {
 		phase := oldDGD.Status.RollingUpdate.Phase
@@ -906,10 +945,14 @@ func (v *dynamoGraphDeploymentValidation) validateObjectMetaUpdate(
 }
 
 // validateDynamoGraphDeploymentSpecUpdate validates a spec update. newSpec, oldSpec, and fldPath must not be nil.
+// backendFrameworkChangeEnabled reports whether the graph opted in to changing spec.backendFramework.
+// workerHashMigrationPending reports whether the stored graph carries only the v1 worker hash.
 func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeploymentSpecUpdate(
 	newSpec *nvidiacomv1beta1.DynamoGraphDeploymentSpec,
 	oldSpec *nvidiacomv1beta1.DynamoGraphDeploymentSpec,
 	fldPath *field.Path,
+	backendFrameworkChangeEnabled bool,
+	workerHashMigrationPending bool,
 ) field.ErrorList {
 	allErrs := field.ErrorList{}
 
@@ -982,13 +1025,34 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeploymentSpecUpdat
 		)...)
 	}
 
+	// A backend framework change is opt-in and stays rejected while a component depends on the framework.
 	if newSpec.BackendFramework != oldSpec.BackendFramework {
-		v.warn("Changing spec.backendFramework may cause unexpected behavior")
-		allErrs = append(allErrs, field.Invalid(
-			fldPath.Child("backendFramework"),
-			newSpec.BackendFramework,
-			"is immutable and cannot be changed after creation",
-		))
+		backendFrameworkPath := fldPath.Child("backendFramework")
+		if !backendFrameworkChangeEnabled {
+			v.warn("Changing spec.backendFramework may cause unexpected behavior")
+			allErrs = append(allErrs, field.Invalid(
+				backendFrameworkPath,
+				newSpec.BackendFramework,
+				"is immutable and cannot be changed after creation",
+			))
+		} else {
+			// Migration records the submitted spec as the running generation, so a change before it reuses the old worker DCD.
+			if workerHashMigrationPending {
+				allErrs = append(allErrs, field.Forbidden(
+					backendFrameworkPath,
+					fmt.Sprintf("cannot be changed until the operator sets annotation %s; retry after its next reconcile", consts.AnnotationCurrentWorkerHashV2),
+				))
+			}
+			for i := range newSpec.Components {
+				newComponent := &newSpec.Components[i]
+				for _, blocker := range backendFrameworkChangeBlockers(newComponent, oldComponents[newComponent.ComponentName]) {
+					allErrs = append(allErrs, field.Forbidden(
+						backendFrameworkPath,
+						fmt.Sprintf("cannot be changed while component %q %s before or after the update", newComponent.ComponentName, blocker),
+					))
+				}
+			}
+		}
 	}
 
 	topologyPath := fldPath.Child("topologyConstraint")

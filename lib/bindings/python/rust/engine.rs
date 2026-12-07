@@ -4,6 +4,7 @@
 use dynamo_frontend_protocols::openai::chat_completions::{
     NvCreateChatCompletionRequest, NvCreateChatCompletionStreamResponse,
 };
+use dynamo_preprocessor::request_envelope::{RequestEnvelope, RequestScope};
 
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
@@ -20,7 +21,9 @@ use tokio::sync::mpsc;
 use tokio_stream::{Stream, StreamExt, wrappers::ReceiverStream};
 use tokio_util::sync::CancellationToken;
 
-use dynamo_llm::admission_gate::{AdmissionRequest, AdmissionResponse, WorkerAdmissionGate};
+use dynamo_backend_common::admission_gate::{
+    AdmissionRequest, AdmissionResponse, WorkerAdmissionGate,
+};
 use dynamo_runtime::dynamo_nvtx_keyed_range;
 use dynamo_runtime::error::{BackendError, DynamoError, ErrorType};
 use dynamo_runtime::logging::get_distributed_tracing_context;
@@ -131,32 +134,52 @@ where
     Ok(stream)
 }
 
+fn blocking_task_failed(step: &str, error: tokio::task::JoinError) -> PyErr {
+    pyo3::exceptions::PyRuntimeError::new_err(format!(
+        "failed to offload the python {step} to a blocking task: {error}"
+    ))
+}
+
+/// Each `__anext__` call and the end-of-stream check that follows the last one run on a
+/// blocking task, for the reason given on [`invoke_generator`].
 fn demand_driven_python_stream(
     locals: TaskLocals,
     generator: Bound<'_, PyAny>,
     nvtx_key: Option<u64>,
 ) -> PyResult<PyItemStream> {
-    let anext = generator.getattr("__anext__")?.unbind();
+    let anext = Arc::new(generator.getattr("__anext__")?.unbind());
     let stream = futures::stream::unfold((anext, locals), move |(anext, locals)| async move {
-        // Only the GIL-bound `__anext__` call is annotated. The `.await` below is
-        // the Python generator (and, for a worker, the engine) producing the item,
-        // so leaving it outside the range keeps engine time out of the bridge cost.
-        let nvtx_anext = dynamo_nvtx_keyed_range!("pybridge.anext_call", nvtx_key);
-        let next = Python::attach(|py| {
-            pyo3_async_runtimes::into_future_with_locals(&locals, anext.bind(py).call0()?)
-        });
-        drop(nvtx_anext);
-        let item = match next {
-            Ok(next) => next.await,
-            Err(error) => Err(error),
+        let call = {
+            let (anext, locals) = (anext.clone(), locals.clone());
+            tokio::task::spawn_blocking(move || {
+                // Covers GIL acquisition plus the `__anext__` call. The `.await` below is
+                // the Python generator (and, for a worker, the engine) producing the item,
+                // so leaving it outside the range keeps engine time out of the bridge cost.
+                let _nvtx = dynamo_nvtx_keyed_range!("pybridge.anext_call", nvtx_key);
+                Python::attach(|py| {
+                    pyo3_async_runtimes::into_future_with_locals(&locals, anext.bind(py).call0()?)
+                })
+            })
         };
-        if item.as_ref().is_err_and(|error| {
-            Python::attach(|py| error.is_instance_of::<pyo3::exceptions::PyStopAsyncIteration>(py))
-        }) {
-            None
-        } else {
-            Some((item, (anext, locals)))
-        }
+        let item = match call.await {
+            Ok(Ok(next)) => next.await,
+            Ok(Err(error)) => Err(error),
+            Err(join) => Err(blocking_task_failed("__anext__ call", join)),
+        };
+        let error = match item {
+            Ok(item) => return Some((Ok(item), (anext, locals))),
+            Err(error) => error,
+        };
+        // Telling the end of the stream from a failure reads the exception's type.
+        let failure = tokio::task::spawn_blocking(move || {
+            Python::attach(|py| {
+                (!error.is_instance_of::<pyo3::exceptions::PyStopAsyncIteration>(py))
+                    .then_some(error)
+            })
+        })
+        .await
+        .unwrap_or_else(|join| Some(blocking_task_failed("end-of-stream check", join)));
+        failure.map(|error| (Err(error), (anext, locals)))
     });
     Ok(Box::pin(stream))
 }
@@ -219,10 +242,12 @@ impl PythonAsyncEngine {
     pub(crate) fn chat_engine(
         &self,
         runtime_config: dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig,
+        envelope: RequestEnvelope,
     ) -> PythonChatEngine {
         PythonChatEngine {
             engine: self.0.clone(),
             runtime_config: Arc::new(runtime_config),
+            envelope,
         }
     }
 
@@ -244,6 +269,7 @@ impl PythonAsyncEngine {
 pub(crate) struct PythonChatEngine {
     engine: PythonServerStreamingEngine,
     runtime_config: Arc<dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig>,
+    envelope: RequestEnvelope,
 }
 
 #[async_trait::async_trait]
@@ -259,9 +285,11 @@ impl
         request: SingleIn<NvCreateChatCompletionRequest>,
     ) -> Result<ManyOut<Annotated<NvCreateChatCompletionStreamResponse>>, Error> {
         let runtime_config = self.runtime_config.clone();
+        let request_scope = self.envelope.begin_chat(&request);
         generate_python_stream(
             &self.engine,
             request,
+            Some(request_scope),
             move |py, request| {
                 // Ordinary Chat Completions retain direct typed serialization.
                 if request.responses_tools.is_none() {
@@ -274,7 +302,7 @@ impl
                         dict.set_item("chat_template_tools", pythonize(py, tools.as_ref())?)?;
                     }
                     let positional_history = request
-                        .python_positional_tool_history(&runtime_config)
+                        .python_positional_tool_history(runtime_config.configured_parsers())
                         .map_err(|error| {
                             pyo3::exceptions::PyValueError::new_err(error.to_string())
                         })?;
@@ -287,7 +315,7 @@ impl
                     return Ok(object.unbind());
                 }
                 let value = request
-                    .python_chat_processor_request_json(&runtime_config)
+                    .python_chat_processor_request_json(runtime_config.configured_parsers())
                     .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))?;
                 Ok(pythonize(py, &value)?.unbind())
             },
@@ -360,6 +388,7 @@ impl AsyncEngine<SingleIn<PythonPayload>, ManyOut<EncodedPythonResponse>, Error>
         let generate = generate_python_stream(
             &self.engine,
             request,
+            None,
             |_py, request| Ok(request.into_inner()),
             move |stream, ctx, request_id| {
                 encoded_python_response_stream(
@@ -441,6 +470,7 @@ where
         generate_python_stream(
             self,
             request,
+            None,
             |py, request| Ok(pythonize(py, &request)?.unbind()),
             buffered_typed_response_stream::<Resp>,
         )
@@ -451,6 +481,7 @@ where
 async fn generate_python_stream<Req, Resp, ToPythonInput, ForwardResponses>(
     engine: &PythonServerStreamingEngine,
     request: SingleIn<Req>,
+    request_scope: Option<RequestScope>,
     to_python_input: ToPythonInput,
     forward_responses: ForwardResponses,
 ) -> Result<ManyOut<Resp>, Error>
@@ -473,8 +504,7 @@ where
             Context::new(ctx.clone(), current_trace_context, None, metadata)
                 .with_session_affinity_from(&context)
                 .map_err(anyhow::Error::msg)?
-                .with_agent_context_from(&context)
-                .map_err(anyhow::Error::msg)?
+                .with_request_scope(request_scope)
                 .with_response_headers_from(&context),
         )
     } else {
@@ -539,7 +569,16 @@ async fn process_item<Resp>(
 where
     Resp: Data + for<'de> Deserialize<'de>,
 {
-    let item = item.map_err(|e| ResponseProcessingError::Dynamo(map_python_exception(e)))?;
+    let item = match item {
+        Ok(item) => item,
+        Err(error) => {
+            // Classifying the exception reads it under the GIL.
+            let error = tokio::task::spawn_blocking(move || map_python_exception(error))
+                .await
+                .map_err(|e| ResponseProcessingError::Offload(e.to_string()))?;
+            return Err(ResponseProcessingError::Dynamo(error));
+        }
+    };
     let response = tokio::task::spawn_blocking(move || {
         // Per-response Python->Rust deserialization: pure Dynamo overhead paid
         // once per streamed chunk.

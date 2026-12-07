@@ -15,5 +15,5 @@
 
 ```bash
 cargo test -p dynamo-session-affinity --lib
-cargo test -p dynamo-llm --lib session_affinity::   # replication between tables
+cargo test -p dynamo-router-host --lib session_affinity::   # replication between tables
 ```
