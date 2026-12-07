@@ -32,7 +32,7 @@ from dynamo.llm.exceptions import InvalidArgument
 from dynamo.sglang._compat import template_always_reasons
 
 from .responses_history import responses_history_recipients, responses_tools_request
-from .sglang_deepseek import DeepSeekRecipeOutputParser, RenderedDeepSeekPrompt
+from .sglang_deepseek import DeepSeekRecipeOutputParser
 from .sglang_glm import GlmOutputParser
 from .sglang_prompt_renderer import (
     KimiK3PromptRenderer,
@@ -43,6 +43,7 @@ from .sglang_prompt_renderer import (
 from .sglang_tool_call_markers import (
     _callable_accepts_kwarg,
     _normalize_sglang_parser_name,
+    _normalize_sglang_tool_call_parser_name,
     _parser_tokenizer_kwargs,
     tool_call_marker_strings,
     tool_call_marker_token_ids,
@@ -381,7 +382,9 @@ def create_parsers(
         ):
             tool_call_parser = JsonArrayParser()
         elif tool_call_parser_name:
-            tool_call_parser_name = _normalize_sglang_parser_name(tool_call_parser_name)
+            tool_call_parser_name = _normalize_sglang_tool_call_parser_name(
+                tool_call_parser_name
+            )
             tool_call_parser = FunctionCallParser(
                 tools=sglang_tools,
                 tool_call_parser=tool_call_parser_name,
@@ -699,7 +702,9 @@ def build_tool_call_guided_decoding(
                 for tool in guidance_tools or []
                 if tool.function.name == sglang_tool_choice.function.name
             ]
-        tool_call_parser_name = _normalize_sglang_parser_name(tool_call_parser_name)
+        tool_call_parser_name = _normalize_sglang_tool_call_parser_name(
+            tool_call_parser_name
+        )
         try:
             parser = FunctionCallParser(
                 tools=guidance_tools,
@@ -979,12 +984,8 @@ def preprocess_chat_request(
         template_tools=template_tools,
         resolved_responses_template=resolved_responses_template,
     )
-    if isinstance(rendered, RenderedDeepSeekPrompt):
-        prompt_token_ids = rendered.token_ids
-        rendered_image_urls = rendered.image_urls
-    else:
-        prompt_token_ids = rendered
-        rendered_image_urls = None
+    prompt_token_ids = rendered.token_ids
+    rendered_image_urls = rendered.image_urls
 
     # A known GLM prompt state overrides the thinking flags, as in the Rust
     # preprocessor; the request's template kwargs stay as rendered.
@@ -1231,7 +1232,7 @@ class SglangStreamingPostProcessor:
         self._separate_reasoning = separate_reasoning
         self.history_tool_calls_count = history_tool_calls_count
         self._sglang_tools = sglang_tools or []
-        self._tool_call_parser_name = _normalize_sglang_parser_name(
+        self._tool_call_parser_name = _normalize_sglang_tool_call_parser_name(
             tool_call_parser_name
         )
         self._named_zero_arg_tool = named_zero_arg_tool
@@ -1960,6 +1961,28 @@ class SglangStreamingPostProcessor:
             for index, (piece, markers) in enumerate(pieces)
         ]
 
+    def _parse_tool_call_chunk(self, text: str) -> tuple[str, list[ToolCallItem]]:
+        """Stream-parse *text*; with the delimiter gate, *text* is a whole call.
+
+        A released call ends at its closing delimiter id, so whitespace the
+        parser emits after the last call is the separator before that
+        delimiter, which SGLang 1.0 parsers return when they step through the
+        whole chunk at once.
+        """
+        assert self.tool_call_parser is not None
+        parse_segments = getattr(self.tool_call_parser, "parse_stream_segments", None)
+        # SGLang 0.5.23 lacks parse_stream_segments. Remove the fallback when
+        # min supported version is 1.0.0+.
+        if not self._marker_by_id or parse_segments is None:
+            return self.tool_call_parser.parse_stream_chunk(text)
+        segments = parse_segments(text)
+        if len(segments) > 1 and not segments[-1][1] and not segments[-1][0].strip():
+            segments = segments[:-1]
+        return (
+            "".join(segment_text for segment_text, _ in segments),
+            [call for _, calls in segments for call in calls],
+        )
+
     def _release_tool_call(self) -> tuple[str, str]:
         """Hand the held call to the parser, or to content if any delimiter
         inside it was spelled from sub-words rather than emitted as its id."""
@@ -2231,9 +2254,7 @@ class SglangStreamingPostProcessor:
                 )
                 parsed_text, tool_calls = result.normal_text, result.calls
             else:
-                parsed_text, tool_calls = self.tool_call_parser.parse_stream_chunk(
-                    parser_text
-                )
+                parsed_text, tool_calls = self._parse_tool_call_chunk(parser_text)
             content_text = parsed_text
             if self._named_zero_arg_tool is not None:
                 # The exact regex emits the argument object, not user-visible text.

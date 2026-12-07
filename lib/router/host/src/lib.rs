@@ -64,6 +64,9 @@ pub use dynamo_scheduler::host::OverlapScoresResponse;
 
 pub(crate) mod embedded;
 pub mod encoder_router;
+pub mod lora_demand;
+#[cfg(test)]
+mod lora_demand_tests;
 mod managed;
 pub mod metrics;
 pub mod plugins;
@@ -77,7 +80,6 @@ pub mod worker_set_target;
 
 pub mod lora_routing;
 pub mod migration;
-mod routing_policy;
 mod scheduler_load;
 pub mod session_affinity;
 
@@ -476,7 +478,7 @@ pub(crate) enum FindBestMatchAdmission {
 #[doc(hidden)]
 pub struct AdmittedFindBestMatchOutcome {
     pub(crate) outcome: FindBestMatchOutcome,
-    pub(crate) booking: Option<BookingHandle>,
+    pub(crate) booking: Option<AdmittedBooking>,
     /// The selected worker's scheduler-load snapshot; set only by advisory
     /// probes (`FindBestMatchAdmission::WithoutAdmission`), which never book.
     pub(crate) advisory_load: Option<dynamo_scheduler::host::AdvisoryWorkerLoad>,
@@ -486,8 +488,31 @@ pub struct AdmittedFindBestMatchOutcome {
 
 impl AdmittedFindBestMatchOutcome {
     #[doc(hidden)]
-    pub fn into_parts(self) -> (FindBestMatchOutcome, Option<BookingHandle>) {
+    pub fn into_parts(self) -> (FindBestMatchOutcome, Option<AdmittedBooking>) {
         (self.outcome, self.booking)
+    }
+}
+
+/// Keeps feature-owned demand attached to its scheduler booking until enrollment.
+#[doc(hidden)]
+pub struct AdmittedBooking {
+    handle: BookingHandle,
+    demand: Option<crate::lora_demand::LoraDemandLease>,
+}
+
+impl AdmittedBooking {
+    pub(crate) fn commit(
+        self,
+    ) -> (
+        SchedulerBookingDescriptor,
+        Option<crate::lora_demand::LoraDemandLease>,
+    ) {
+        (self.handle.commit(), self.demand)
+    }
+
+    pub(crate) async fn release(self) -> Result<(), SequenceError> {
+        drop(self.demand);
+        self.handle.release().await
     }
 }
 
@@ -647,7 +672,7 @@ impl dynamo_scheduler::host::KvEventIngress for DirectKvIngress {
 /// A KvRouter only decides which worker you should use. It doesn't send you there.
 /// TODO: Rename this to indicate it only selects a worker, it does not route.
 pub struct KvRouter {
-    pub(crate) admission_policy: Option<Arc<dyn crate::routing_policy::KvAdmissionPolicy>>,
+    pub(crate) admission_policy: Option<Arc<crate::lora_routing::LoraKvPolicy>>,
     indexer: Indexer,
     selection: embedded::EmbeddedSelection,
     required_worker_inputs: dynamo_kv_router::plugins::worker_selection::WorkerInputs,
@@ -687,6 +712,14 @@ fn resolve_tracking_model_name(
 }
 
 impl KvRouter {
+    #[cfg(feature = "testing")]
+    pub fn lora_demand_for_testing(&self) -> Option<&Arc<crate::lora_demand::LoraDemand>> {
+        self.admission_policy
+            .as_ref()
+            .expect("test router must have a LoRA admission policy")
+            .demand()
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn new(
         endpoint: Endpoint,
@@ -756,7 +789,7 @@ impl KvRouter {
             model_name,
             is_eagle,
             shared_cache,
-            lora_filter.map(crate::lora_routing::LoraKvPolicy::kv),
+            lora_filter.map(|filter| crate::lora_routing::LoraKvPolicy::kv(filter, None)),
             scheduler_load,
             parent_token,
             false,
@@ -779,7 +812,7 @@ impl KvRouter {
         model_name: Option<String>,
         is_eagle: bool,
         shared_cache: Option<Arc<dyn SharedKvCache>>,
-        admission_policy: Option<Arc<dyn crate::routing_policy::KvAdmissionPolicy>>,
+        admission_policy: Option<Arc<crate::lora_routing::LoraKvPolicy>>,
         scheduler_load: SchedulerLoadSender,
         parent_token: CancellationToken,
         has_direct_kv_events: bool,
@@ -935,17 +968,8 @@ impl KvRouter {
             Arc::new(move || client_for_registration.available_instance_ids());
 
         let client_for_availability = client.clone();
-        let workers_for_availability = workers_with_configs.clone();
-        let policy_for_availability = admission_policy.clone();
-        let available_worker_provider: WorkerAvailabilityProvider = Arc::new(move |request| {
-            let available = client_for_availability.available_instance_ids();
-            match policy_for_availability.as_ref() {
-                Some(policy) => {
-                    policy.refresh_admission(request, available, &workers_for_availability)
-                }
-                None => available,
-            }
-        });
+        let available_worker_provider: WorkerAvailabilityProvider =
+            Arc::new(move || client_for_availability.available_instance_ids());
 
         let request_leases =
             request_lease::RequestLeaseManager::new(cancellation_token.child_token());
@@ -963,8 +987,6 @@ impl KvRouter {
                 available_worker_provider,
                 registration_availability_provider,
                 shared_cache: shared_cache.clone(),
-                // The availability provider refreshes LoRA eligibility at admission.
-                lora_worker_filter: None,
                 ingress,
                 scheduler_load,
                 endpoint: endpoint.clone(),
@@ -1220,11 +1242,11 @@ impl KvRouter {
     #[doc(hidden)]
     pub async fn enroll_public_request_attempt(
         &self,
-        booking: BookingHandle,
+        booking: AdmittedBooking,
         routing_decision: Option<TokensWithHashes>,
     ) -> Result<(), KvRouterError> {
         // Nothing awaits between taking the booking over and registering it.
-        let booking = booking.commit();
+        let (booking, demand) = booking.commit();
         let worker = booking.worker;
         let lru_registration = self.approximate_lru_rank_registration(worker);
         let approximate_lru = lru_registration.and_then(|registration| {
@@ -1234,9 +1256,11 @@ impl KvRouter {
                 booking.attempt_id,
             )
         });
-        let enrollment = self
-            .request_leases
-            .register_detached(booking, approximate_lru.clone());
+        let enrollment = self.request_leases.register_detached_with_demand(
+            booking,
+            approximate_lru.clone(),
+            demand,
+        );
 
         let Some(mut tokens_with_hashes) = routing_decision else {
             enrollment.commit();
@@ -1393,7 +1417,7 @@ impl KvRouter {
             allowed_worker_ids,
             routing_constraints,
             FindBestMatchAdmission::WithAdmission,
-            Default::default(),
+            None,
             false,
         )
         .await
@@ -1420,7 +1444,7 @@ impl KvRouter {
         allowed_worker_ids: Option<HashSet<WorkerId>>,
         routing_constraints: RoutingConstraints,
         admission: FindBestMatchAdmission,
-        accounting_attribution: dynamo_scheduler::host::AccountingAttribution,
+        lora_policy: Option<dynamo_lora::policy::RequestPolicy>,
         needs_uncached_prefill: bool,
     ) -> anyhow::Result<AdmittedFindBestMatchOutcome> {
         let start = Instant::now();
@@ -1447,14 +1471,22 @@ impl KvRouter {
                 request_id: context_id.map(str::to_string),
             },
         };
+        let refresh = self.admission_policy.as_ref().and_then(|policy| {
+            policy.eligibility_refresh(
+                lora_policy.unwrap_or_else(|| dynamo_lora::policy::RequestPolicy::new(None)),
+                lora_name.clone(),
+                allowed_worker_ids.clone().map(Arc::new),
+                pinned_worker.map(|worker| worker.worker_id),
+                self.workers_with_configs.clone(),
+            )
+        });
         let SelectionRun {
             result: outcome,
             lookup,
         } = self
             .selection
-            .run_selection(
+            .run_selection_with_refresh(
                 SelectionOperation {
-                    accounting_attribution,
                     key: self.selection.partition_key().clone(),
                     prompt: PromptView {
                         token_ids: Some(tokens),
@@ -1485,6 +1517,7 @@ impl KvRouter {
                     replay_id: None,
                 },
                 !needs_uncached_prefill,
+                refresh,
             )
             .await;
         if lookup.is_some_and(|lookup| lookup.shared_cache_error)
@@ -1524,6 +1557,15 @@ impl KvRouter {
         if update_states && is_admitted_routing && booking.is_none() {
             anyhow::bail!("booked selection returned no booking handle");
         }
+        // The wrapper owns demand even if an awaited indexing update is cancelled.
+        let booking = booking.map(|handle| AdmittedBooking {
+            handle,
+            demand: self
+                .admission_policy
+                .as_ref()
+                .zip(lora_name)
+                .and_then(|(policy, name)| policy.begin_demand(name, lora_policy)),
+        });
         // Publish the selection trace here, on the routing task and before any
         // awaited bookkeeping (the session prefix refresh below can be cancelled),
         // so every caller of this method (routing hosts, prefill reservations, the
@@ -1698,7 +1740,6 @@ impl KvRouter {
                 expected_output_tokens,
                 prefill_load_hint,
                 worker,
-                lora_name,
             })
             .await;
         let attempt_id = match admission {
@@ -1708,14 +1749,20 @@ impl KvRouter {
                 return;
             }
         };
+        let demand = self
+            .admission_policy
+            .as_ref()
+            .zip(lora_name)
+            .and_then(|(policy, name)| policy.begin_demand(name, None));
         self.request_leases
-            .register_detached(
+            .register_detached_with_demand(
                 SchedulerBookingDescriptor {
                     request_id,
                     worker,
                     attempt_id,
                 },
                 None,
+                demand,
             )
             .commit();
     }
@@ -2701,6 +2748,120 @@ mod tests {
         .unwrap()
     }
 
+    #[tokio::test]
+    async fn lora_demand_follows_public_booking_ownership_without_replica_sync() {
+        use crate::lora_demand::LoraDemand;
+        use dynamo_lora::{LoadEstimator, LoraFilter, LoraRoutingTable, LoraStateTracker};
+
+        let mut router = tracked_router("lora-demand-public-paths").await;
+        assert!(!router.kv_router_config.router_replica_sync);
+        let demand = LoraDemand::new(Arc::new(LoadEstimator::new()));
+        let tracker = LoraStateTracker::new();
+        tracker.handle_mdc_addition(
+            WorkerWithDpRank::new(0, 0),
+            &dynamo_model_card::model_card::LoraInfo {
+                name: "dyn-lora-legacy-alias".into(),
+                max_gpu_lora_count: Some(4),
+            },
+        );
+        router.admission_policy = Some(crate::lora_routing::LoraKvPolicy::kv(
+            Arc::new(LoraFilter::new(LoraRoutingTable::new(), tracker)),
+            Some(demand.clone()),
+        ));
+        async fn select(
+            router: &KvRouter,
+            id: &str,
+            tracked: bool,
+        ) -> AdmittedFindBestMatchOutcome {
+            router
+                .find_best_match_details_with_policy_class_admitted(
+                    Some(id),
+                    &[1, 2],
+                    None,
+                    None,
+                    tracked,
+                    false,
+                    Some("dyn-lora-legacy-alias".into()),
+                    None,
+                    0.0,
+                    0,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    RoutingConstraints::default(),
+                )
+                .await
+                .unwrap()
+        }
+        let query = select(&router, "query", false).await;
+        assert!(query.booking.is_none());
+        assert!(demand.estimator.get_raw_arrival_counts().is_empty());
+
+        let abandoned = select(&router, "abandoned", true).await;
+        assert_eq!(
+            demand.estimator.get_inflight_counts()["dyn-lora-legacy-alias"],
+            1
+        );
+        drop(abandoned);
+        assert!(demand.estimator.get_inflight_counts().is_empty());
+
+        let (_, booking) = select(&router, "enrolled", true).await.into_parts();
+        router
+            .enroll_public_request_attempt(booking.unwrap(), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            demand.estimator.get_inflight_counts()["dyn-lora-legacy-alias"],
+            1
+        );
+        router.free("enrolled").await.unwrap();
+        assert!(demand.estimator.get_inflight_counts().is_empty());
+
+        router
+            .add_request(
+                "explicit".into(),
+                &[1, 2],
+                None,
+                0,
+                None,
+                WorkerWithDpRank::new(0, 0),
+                Some("dyn-lora-legacy-alias".into()),
+                None,
+                None,
+            )
+            .await;
+        assert_eq!(
+            demand.estimator.get_inflight_counts()["dyn-lora-legacy-alias"],
+            1
+        );
+        router.free("explicit").await.unwrap();
+        assert!(demand.estimator.get_inflight_counts().is_empty());
+        assert_eq!(
+            demand.estimator.get_raw_arrival_counts()["dyn-lora-legacy-alias"],
+            3
+        );
+        for name in ["unregistered", "dyn-lora-runtime-key"] {
+            router
+                .add_request(
+                    name.into(),
+                    &[1, 2],
+                    None,
+                    0,
+                    None,
+                    WorkerWithDpRank::new(0, 0),
+                    Some(name.into()),
+                    None,
+                    None,
+                )
+                .await;
+            router.free(name).await.unwrap();
+            assert!(!demand.estimator.get_raw_arrival_counts().contains_key(name));
+        }
+        router.cancellation_token.cancel();
+    }
+
     #[rstest::rstest]
     #[case::single(1)]
     #[case::concurrent(4)]
@@ -3190,7 +3351,7 @@ mod tests {
             // Keep the booking: later rows are scored against its load.
             let booking = admitted
                 .booking
-                .map(BookingHandle::commit)
+                .map(|booking| booking.commit().0)
                 .expect("tracked selection carries its booking handle");
             assert_eq!(booking.request_id, context_id);
         }
@@ -3229,7 +3390,6 @@ mod tests {
                     expected_output_tokens: None,
                     prefill_load_hint: None,
                     worker,
-                    lora_name: None,
                 })
                 .await
                 .expect("booking");
