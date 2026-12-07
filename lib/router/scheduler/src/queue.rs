@@ -5210,6 +5210,38 @@ mod tests {
         );
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn queue_wait_observer_reports_elapsed_wait_for_pending_request() {
+        let isl = 512;
+        let (queue, slots) = make_queue(1, 16, isl, Some(0.0));
+        let observations = Arc::new(StdMutex::new(Vec::new()));
+        assert!(queue.set_queue_wait_observer({
+            let observations = Arc::clone(&observations);
+            Arc::new(move |class_index, wait| {
+                observations.lock().unwrap().push((class_index, wait));
+            })
+        }));
+
+        let (active, mut active_rx) = make_request("active", isl);
+        queue.enqueue(active).await;
+        active_rx.try_recv().unwrap().unwrap();
+        let (pending, mut pending_rx) = make_request("pending", isl);
+        queue.enqueue(pending).await;
+        assert_eq!(queue.pending_count(), 1);
+        assert_eq!(*observations.lock().unwrap(), [(0, Duration::ZERO)]);
+
+        let wait = Duration::from_millis(25);
+        tokio::time::advance(wait).await;
+        slots.free(&"active".to_string(), decay_now()).unwrap();
+        queue.update().await;
+
+        pending_rx.try_recv().unwrap().unwrap();
+        assert_eq!(
+            *observations.lock().unwrap(),
+            [(0, Duration::ZERO), (0, wait)]
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn test_pending_requests_receive_shutdown_on_queue_drop() {
         let block_size = 16;
