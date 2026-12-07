@@ -213,7 +213,7 @@ while True:
 """
 
 WATCHDOG_KUBECTL = """\
-import json, os, signal, sys
+import json, os, sys
 if sys.argv[1:2] == ["get"]:
     assert sys.argv[2:9] == [
         "pods", "-n", "vcluster-ns", "-l", "app=vcluster,release=vcluster",
@@ -225,14 +225,12 @@ with open(os.environ["STARTS"], "a") as starts:
     starts.write(json.dumps({"pid": os.getpid(), "args": sys.argv[1:]}) + "\\n")
 with open(os.environ["STARTED"], "wb") as started:
     started.write(b"x")
-while True:
-    signal.pause()
+with open(os.environ["RELEASE"], "rb") as release:
+    release.read(1)
 """
 
-# Answers each health probe with the next outcome in OUTCOMES, then holds the
-# watchdog until the test stops it.
 WATCHDOG_CURL = """\
-import json, os, pathlib, signal, sys
+import json, os, pathlib, sys
 args = sys.argv[1:]
 state = pathlib.Path(os.environ["PROBES"])
 probes = json.loads(state.read_text()) if state.exists() else []
@@ -240,9 +238,8 @@ probes.append(args)
 state.write_text(json.dumps(probes))
 outcomes = json.loads(os.environ["OUTCOMES"])
 if len(probes) > len(outcomes):
-    pathlib.Path(os.environ["DONE"]).write_bytes(b"x")
-    while True:
-        signal.pause()
+    pathlib.Path(os.environ["PROBES_DONE"]).touch()
+    sys.exit(0)
 outcome = outcomes[len(probes) - 1]
 if outcome == "slow":
     # The TLS handshake through the loaded tunnel takes 3s.
@@ -259,6 +256,19 @@ if outcome in errors:
 print("http_code=200", end="")
 """
 
+# Finish between watchdog iterations, after Bash has reaped the last curl.
+WATCHDOG_DRIVER = """\
+sleep() {
+    if [[ -f ${PROBES_DONE} ]]; then
+        printf x > "${DONE}"
+        wait
+        exit 0
+    fi
+    command sleep "$@"
+}
+source "$@"
+"""
+
 
 @pytest.fixture
 def watchdog_stubs(sleep_stub, monkeypatch):
@@ -268,8 +278,10 @@ def watchdog_stubs(sleep_stub, monkeypatch):
         executable.chmod(0o755)
     monkeypatch.setenv("STARTS", str(sleep_stub / "starts"))
     monkeypatch.setenv("STARTED", str(sleep_stub / "started"))
+    monkeypatch.setenv("RELEASE", str(sleep_stub / "release"))
     monkeypatch.setenv("PROBES", str(sleep_stub / "probes.json"))
     monkeypatch.setenv("DONE", str(sleep_stub / "done"))
+    monkeypatch.setenv("PROBES_DONE", str(sleep_stub / "probes-done"))
     return sleep_stub
 
 
@@ -282,7 +294,13 @@ def port_forward(watchdog_stubs):
             ready = stack.enter_context(process_signal(ready_path))
             process = stack.enter_context(
                 ManagedProcess(
-                    command=[sys.executable, "-c", PORT_FORWARD, str(ready_path), *args],
+                    command=[
+                        sys.executable,
+                        "-c",
+                        PORT_FORWARD,
+                        str(ready_path),
+                        *args,
+                    ],
                     env=shell_environment(),
                     health_check_funcs=[ready],
                     log_dir=str(watchdog_stubs),
@@ -337,12 +355,16 @@ def run_watchdog(stubs, outcomes, **settings):
     env["VCLUSTER_WATCHDOG_STOP_TIMEOUT"] = "1000"
     env.update(settings)
 
-    with process_signal(stubs / "done") as done, process_signal(
-        stubs / "started"
-    ) as started:
+    with contextlib.ExitStack() as stack:
+        done = stack.enter_context(process_signal(stubs / "done"))
+        started = stack.enter_context(process_signal(stubs / "started"))
+        stack.enter_context(process_signal(stubs / "release"))
         with ManagedProcess(
             command=[
                 "bash",
+                "-c",
+                WATCHDOG_DRIVER,
+                "watchdog-driver",
                 str(script),
                 str(pid_file),
                 str(pf_log),
@@ -359,6 +381,8 @@ def run_watchdog(stubs, outcomes, **settings):
             pid = int(pid_file.read_text()) if pid_file.exists() else None
             if pid != initial_pid:
                 assert started(5), watchdog.read_logs()
+                (stubs / "release").write_bytes(b"x")
+            assert watchdog.proc.wait(timeout=5) == 0, watchdog.read_logs()
     return watchdog.read_logs()
 
 
