@@ -272,6 +272,14 @@ v1beta2 Runs, and v1beta1 Requests created without `spec.image`, use
 `dynamo-operator.controllerManager.manager.dgdrDefaultImage`, or `dynamo-planner:<chart appVersion>`
 when that value is empty. v1beta1 Requests that set `spec.image` keep that image.
 
+##### Grove and KAI Scheduler
+
+The platform chart bundles Grove `v0.2.1-beta1` and KAI Scheduler `v0.19.1`.
+The external Grove upgrade preflight requires `v0.2.1-beta1` or later. Upgrade
+externally managed Grove and its CRDs before upgrading Dynamo. For separately
+managed KAI Scheduler, use the bundled version as the reference and retain the
+[KAI staleness setting](#v150) when using Grove's KAI backend.
+
 ### v1.8.0
 
 #### CRD and admission breaking changes
@@ -1049,9 +1057,9 @@ Kubernetes: `>=1.30.0-0`
 | file://components/operator | dynamo-operator | 1.9.0 |
 | https://charts.bitnami.com/bitnami | etcd | 12.0.18 |
 | https://nats-io.github.io/k8s/helm/charts/ | nats | 1.3.2 |
-| oci://ghcr.io/ai-dynamo/grove | grove(grove-charts) | v0.2.0-beta1 |
+| oci://ghcr.io/ai-dynamo/grove | grove(grove-charts) | v0.2.1-beta1 |
 | oci://ghcr.io/ai-dynamo/snapshot | snapshot | 0.2.0 |
-| oci://ghcr.io/kai-scheduler/kai-scheduler | kai-scheduler | v0.17.0 |
+| oci://ghcr.io/kai-scheduler/kai-scheduler | kai-scheduler | v0.19.1 |
 
 ## Values
 
@@ -1228,6 +1236,7 @@ For **production environments**, Kai Scheduler and Grove should be installed sep
 | 1.5.x           | >= v0.17.0    | >= v0.1.0-alpha.13 |
 | 1.6.x           | >= v0.17.0    | >= v0.1.0-alpha.14 |
 | 1.7.x           | >= v0.17.0    | >= v0.2.0-beta1 |
+| 1.9.x (unreleased) | v0.19.1    | >= v0.2.1-beta1 |
 
 Upgrade Grove in lockstep with Dynamo while Grove APIs are not stable. See the
 [v1.4.0 upgrade notes](#v140) for the topology API transition and the
@@ -1263,7 +1272,7 @@ global:
 > This setting changes only the scheduler name in Dynamo's pod templates. It does not
 > rename or reconfigure KAI or Grove. Before using a custom name, confirm that your Grove
 > version maps that name to its KAI backend and that the scheduler reads Grove's PodGroups
-> and queue metadata. The bundled Grove `v0.2.0-beta1` KAI profile is named `kai-scheduler`
+> and queue metadata. The bundled Grove KAI profile is named `kai-scheduler`
 > and does not support a custom name. Changing this value alone does not enable Run:ai.
 > Custom KAI scheduler identity support is tracked in
 > [Grove PR #962](https://github.com/ai-dynamo/grove/pull/962); verify release availability
