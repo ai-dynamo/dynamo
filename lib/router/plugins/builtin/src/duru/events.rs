@@ -70,6 +70,49 @@ pub enum EventData {
     },
 }
 
+impl EventData {
+    /// Heap storage retained while a captured record waits for the accounting thread.
+    pub(crate) fn retained_bytes(&self) -> usize {
+        let identity = |id: &Identity| {
+            id.client_request_id.capacity()
+                + id.root.as_ref().map_or(0, String::capacity)
+                + id.agent.as_ref().map_or(0, String::capacity)
+        };
+        std::mem::size_of::<Event>()
+            + match self {
+                Self::RequestArrived {
+                    request_id,
+                    program_id,
+                    root,
+                    agent,
+                    ..
+                } => {
+                    request_id.capacity()
+                        + program_id.capacity()
+                        + root.capacity()
+                        + agent.capacity()
+                }
+                Self::OutputProgress { request_id, .. }
+                | Self::RequestDispatched { request_id }
+                | Self::RequestDispatchRejected { request_id }
+                | Self::RequestCompleted { request_id }
+                | Self::RequestFailed { request_id }
+                | Self::RequestCancelled { request_id } => request_id.capacity(),
+                Self::AgentEnd { program_id } => program_id.capacity(),
+                Self::AgentGroupEnd { root } => root.capacity(),
+                Self::AcceptedOutput { steps } => {
+                    steps.capacity() * std::mem::size_of::<Work>()
+                        + steps.iter().map(|s| identity(&s.identity)).sum::<usize>()
+                }
+                Self::WorkerRequestFinished { requests } => {
+                    requests.capacity() * std::mem::size_of::<Identity>()
+                        + requests.iter().map(identity).sum::<usize>()
+                }
+                Self::Header { .. } | Self::Watermark | Self::StreamEnd => 0,
+            }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Identity {
     pub client_request_id: String,

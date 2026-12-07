@@ -378,6 +378,8 @@ mod bridge_drain_tests {
 fn register_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     #[cfg(target_os = "linux")]
     {
+        m.add_class::<duru::DuruWorker>()?;
+        m.add_class::<duru::DuruQueue>()?;
         m.add_function(wrap_pyfunction!(duru::duru_calibration_plan, m)?)?;
         m.add_function(wrap_pyfunction!(duru::duru_calibration_measure, m)?)?;
     }

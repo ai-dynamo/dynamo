@@ -17,7 +17,7 @@ from abc import ABC, abstractmethod
 from collections import deque
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import asynccontextmanager, closing, nullcontext
+from contextlib import asynccontextmanager, closing, contextmanager, nullcontext
 from dataclasses import replace
 from typing import (
     Any,
@@ -102,6 +102,7 @@ from dynamo.llm.exceptions import (
     Cancelled,
     EngineShutdown,
     InvalidArgument,
+    RequestRejectedBeforeExecution,
     WorkerOverloaded,
 )
 from dynamo.runtime import Client
@@ -182,8 +183,52 @@ _KV_TRANSFER_PARAMS_EXTRA_ARGS_KEY: Final = "kv_transfer_params"
 # vLLM fills these extra_args keys from dedicated request fields; never from
 # client-supplied `vllm_xargs`.
 _RESERVED_VLLM_XARGS_KEYS: Final = frozenset(
-    {_KV_TRANSFER_PARAMS_EXTRA_ARGS_KEY, "ec_transfer_params"}
+    {_KV_TRANSFER_PARAMS_EXTRA_ARGS_KEY, "ec_transfer_params", "duru_request_id"}
 )
+_DURU_ACCOUNTING_ENABLED: Final = bool(os.environ.get("DURU_SCORES"))
+
+
+@contextmanager
+def _duru_input_validation(request, model_max_len):
+    """Only validation completed before engine submission can confirm non-delivery."""
+    if not _DURU_ACCOUNTING_ENABLED or is_probe(request):
+        yield
+        return
+    tokens = request.get("token_ids")
+    if model_max_len is not None and tokens is not None and len(tokens) > model_max_len:
+        raise RequestRejectedBeforeExecution(
+            f"Prompt has {len(tokens)} tokens, exceeding the worker limit of {model_max_len}."
+        )
+    try:
+        yield
+    except InvalidArgument as exc:
+        raise RequestRejectedBeforeExecution(str(exc)) from exc
+    except (ValueError, TypeError) as exc:
+        # Backend diagnostics can contain the prompt.
+        raise RequestRejectedBeforeExecution("Invalid generation request") from exc
+
+
+def _bind_duru_request_id(
+    sampling_params: SamplingParams, request_id: str, request: dict
+) -> None:
+    if not _DURU_ACCOUNTING_ENABLED:
+        return
+    if is_probe(request):
+        if (
+            sampling_params.extra_args
+            and "duru_request_id" in sampling_params.extra_args
+        ):
+            sampling_params.extra_args = dict(sampling_params.extra_args)
+            sampling_params.extra_args.pop("duru_request_id")
+        return
+    if sampling_params.n != 1:
+        raise ValueError("Duru supports one engine sequence per router request")
+    sampling_params.extra_args = {
+        **(sampling_params.extra_args or {}),
+        "duru_request_id": request_id,
+    }
+
+
 _DISTRIBUTED_WEIGHT_UPDATE_RESERVED_KEYS: Final = frozenset(
     {
         "allow_unpaused",
@@ -4085,19 +4130,21 @@ class DecodeWorkerHandler(BaseWorkerHandler):
 
         _apply_nvext_cache_salt(request, prompt)
 
-        # Build sampling params from request
-        sampling_params = (
-            engine_generate_input.sampling_params
-            if engine_generate_input is not None
-            else build_sampling_params(
-                request,
-                self.default_sampling_params,
-                self.model_max_len,
-                enable_rl=self.config.enable_rl,
-                max_output_tokens=self.max_output_tokens,
+        with _duru_input_validation(request, self.model_max_len):
+            # Build sampling params from request
+            sampling_params = (
+                engine_generate_input.sampling_params
+                if engine_generate_input is not None
+                else build_sampling_params(
+                    request,
+                    self.default_sampling_params,
+                    self.model_max_len,
+                    enable_rl=self.config.enable_rl,
+                    max_output_tokens=self.max_output_tokens,
+                )
             )
-        )
-        self._validate_structural_tag_backend(sampling_params)
+            _bind_duru_request_id(sampling_params, request_id, request)
+            self._validate_structural_tag_backend(sampling_params)
 
         if kv_params is not None:
             _update_kv_transfer_params(sampling_params, kv_params)
@@ -4345,11 +4392,13 @@ class DecodeWorkerHandler(BaseWorkerHandler):
 
         _apply_nvext_cache_salt(request, prompt)
 
-        # Build sampling params from OpenAI-style request
-        sampling_params = build_sampling_params_openai(
-            request, self.default_sampling_params
-        )
-        self._cap_sampling_params(sampling_params)
+        with _duru_input_validation(request, self.model_max_len):
+            # Build sampling params from OpenAI-style request
+            sampling_params = build_sampling_params_openai(
+                request, self.default_sampling_params
+            )
+            _bind_duru_request_id(sampling_params, request_id, request)
+            self._cap_sampling_params(sampling_params)
 
         routing = request.get("routing") or {}
         dp_rank = self._to_local_dp_rank(routing.get("dp_rank"))
@@ -4589,6 +4638,7 @@ class PrefillWorkerHandler(BaseWorkerHandler):
             enable_rl=self.config.enable_rl,
             max_output_tokens=self.max_output_tokens,
         )
+        _bind_duru_request_id(sampling_params, request_id, request)
         self._validate_structural_tag_backend(sampling_params)
 
         kv_protocol = self._prefill_kv_protocol(is_local_probe, sampling_params)

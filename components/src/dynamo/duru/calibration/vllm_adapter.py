@@ -16,6 +16,8 @@ from vllm.utils.system_utils import set_env_var
 from vllm.v1.engine.llm_engine import LLMEngine
 from vllm.v1.executor import Executor
 
+from dynamo.duru.worker import DuruScheduler
+
 
 class VllmAdapter:
     def __init__(self, engine: LLMEngine, directory: Path):
@@ -69,11 +71,12 @@ def open_worker(contract):
         options["kv_transfer_config"] = KVTransferConfig(
             **options["kv_transfer_config"]
         )
-    if not options.get("scheduler_cls"):
-        raise ValueError("Set engine_args.scheduler_cls to a journal-enabled scheduler")
+    options.setdefault("scheduler_cls", "dynamo.duru.worker.DuruScheduler")
     config = EngineArgs(**options).create_engine_config()
     if config.parallel_config.data_parallel_size != 1:
         raise ValueError("Calibrate one data-parallel replica at a time")
+    if not issubclass(config.scheduler_config.get_scheduler_cls(), DuruScheduler):
+        raise ValueError("Calibration requires a DuruScheduler to record engine work")
     if not config.cache_config.enable_prefix_caching:
         raise ValueError(
             "Calibration of cached prefixes requires enable_prefix_caching"

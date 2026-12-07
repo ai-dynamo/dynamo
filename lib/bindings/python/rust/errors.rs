@@ -283,6 +283,31 @@ define_dynamo_exceptions!(
     (WorkerOverloaded, BackendError::WorkerOverloaded),
 );
 
+/// Preserve the backend's explicit statement that input validation preceded submission.
+pub(crate) fn invalid_argument_builder(
+    py: Python<'_>,
+    err: &PyErr,
+    message: String,
+) -> dynamo_error::DynamoErrorBuilder {
+    let builder = DynamoError::builder()
+        .error_type(ErrorClass::Backend(BackendError::InvalidArgument))
+        .message(message.clone())
+        .public_message(message);
+    if err
+        .value(py)
+        .getattr("_dynamo_rejected_before_execution")
+        .and_then(|value| value.extract::<bool>())
+        .unwrap_or(false)
+    {
+        builder.reason(
+            dynamo_error::ErrorReason::new(dynamo_error::ErrorReason::REJECTED_BEFORE_EXECUTION)
+                .unwrap(),
+        )
+    } else {
+        builder
+    }
+}
+
 /// Generic label for an InvalidRequest that carries no explicit
 /// public message.
 const GENERIC_INVALID_REQUEST_MESSAGE: &str = "Invalid request";

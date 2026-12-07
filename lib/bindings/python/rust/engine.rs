@@ -608,13 +608,13 @@ pub(crate) fn map_python_exception(error: PyErr) -> DynamoError {
         }
 
         if let Some((backend_err, message)) = py_exception_to_backend_error(py, &error) {
-            let mut builder = DynamoError::builder()
-                .error_type(ErrorType::Backend(backend_err))
-                .message(message.clone());
             if backend_err == BackendError::InvalidArgument {
-                builder = builder.public_message(message);
+                return crate::errors::invalid_argument_builder(py, &error, message).build();
             }
-            return builder.build();
+            return DynamoError::builder()
+                .error_type(ErrorType::Backend(backend_err))
+                .message(message)
+                .build();
         }
 
         if let Some(error) = http_like_error_to_dynamo(py, &error) {

@@ -3,10 +3,16 @@
 
 //! Agent-group fairness accounting and admission decisions.
 
+pub mod accounting;
 pub mod calibration;
 pub mod events;
+pub mod history;
+#[cfg(target_os = "linux")]
+pub mod runtime;
 #[cfg(target_os = "linux")]
 pub mod transport;
+#[cfg(target_os = "linux")]
+pub mod worker;
 
 use thiserror::Error;
 
