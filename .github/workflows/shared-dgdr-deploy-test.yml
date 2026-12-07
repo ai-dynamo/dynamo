@@ -149,6 +149,18 @@ jobs:
           PLANNER_IMAGE: ${{ secrets.AZURE_ACR_HOSTNAME }}/ai-dynamo/dynamo-planner:${{ inputs.planner_image_tag }}
         run: bash .github/scripts/dgdr-aks-job.sh
 
+      - name: Collect pilot host diagnostics
+        if: failure() && steps.host.outcome == 'success'
+        shell: bash
+        env:
+          RESULTS_DIR: ${{ runner.temp }}/dgdr-aks-results
+        run: |
+          mkdir -p "${RESULTS_DIR}"
+          kubectl --request-timeout=15s -n "${NAMESPACE}" get pods -o wide > "${RESULTS_DIR}/host-pods.txt" 2>&1 || true
+          kubectl --request-timeout=15s -n "${NAMESPACE}" get events --sort-by=.lastTimestamp > "${RESULTS_DIR}/host-events.txt" 2>&1 || true
+          kubectl --request-timeout=15s -n "${NAMESPACE}" logs -l "app=vcluster,release=${VCLUSTER_NAME}" \
+            --all-containers --prefix --tail=200 > "${RESULTS_DIR}/vcluster.log" 2>&1 || true
+
       - name: Upload pilot logs and JUnit
         if: always()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f  # v6.0.0
