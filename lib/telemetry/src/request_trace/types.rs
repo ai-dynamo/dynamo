@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use serde::{Deserialize, Serialize, Serializer};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use dynamo_frontend_protocols::openai::chat_completions::{
     NvCreateChatCompletionRequest, NvCreateChatCompletionResponse, allowed_tools,
@@ -66,8 +66,10 @@ pub struct RequestTracePayload {
     /// The client request. An `allowed_tools` request serializes with the
     /// client's full `tools` catalog and `allowed_tools` choice.
     #[serde(
+        default,
         skip_serializing_if = "Option::is_none",
-        serialize_with = "serialize_client_request"
+        serialize_with = "serialize_client_request",
+        deserialize_with = "deserialize_client_request"
     )]
     pub request: Option<Arc<NvCreateChatCompletionRequest>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -100,6 +102,24 @@ fn serialize_client_request<S: Serializer>(
         fields.insert("tool_choice".to_string(), tool_choice);
     }
     value.serialize(serializer)
+}
+
+fn deserialize_client_request<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Arc<NvCreateChatCompletionRequest>>, D::Error> {
+    let Some(value) = Option::<serde_json::Value>::deserialize(deserializer)? else {
+        return Ok(None);
+    };
+    let request = if value["tool_choice"]["type"] == "allowed_tools" {
+        serde_json::from_value::<allowed_tools::AllowedToolsRequest>(value)
+            .map_err(serde::de::Error::custom)?
+            .normalize()
+            .map_err(serde::de::Error::custom)?
+            .0
+    } else {
+        serde_json::from_value(value).map_err(serde::de::Error::custom)?
+    };
+    Ok(Some(Arc::new(request)))
 }
 
 /// Per-candidate costs for one router worker selection, emitted when the
@@ -468,6 +488,8 @@ mod tests {
         );
         assert!(value.get("schema_version").is_none());
         assert!(value.get("audit_complete").is_none());
+        let roundtrip: RequestTraceRecord = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(serde_json::to_value(roundtrip).unwrap(), value);
     }
 
     #[test]

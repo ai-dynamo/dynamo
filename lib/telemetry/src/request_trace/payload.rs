@@ -197,6 +197,7 @@ fn create_handle_with_config(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::request_trace::RequestTraceRecord;
     use std::collections::HashMap;
     use std::sync::Arc;
 
@@ -562,10 +563,23 @@ mod tests {
                     continue;
                 };
                 if payload.request_id.starts_with("payload-allowed-tools-") {
-                    records.insert(
-                        payload.request_id.clone(),
-                        serde_json::to_value(&record).unwrap(),
+                    let serialized = serde_json::to_string(&record).unwrap();
+                    let roundtrip: RequestTraceRecord = serde_json::from_str(&serialized).unwrap();
+                    let value = serde_json::to_value(&record).unwrap();
+                    assert_eq!(serde_json::to_value(&roundtrip).unwrap(), value);
+                    let restored_request = roundtrip
+                        .payload
+                        .as_ref()
+                        .unwrap()
+                        .request
+                        .as_ref()
+                        .unwrap();
+                    assert_eq!(restored_request.inner.tools.as_ref().unwrap().len(), 1);
+                    assert_eq!(
+                        restored_request.chat_template_tools.as_ref().unwrap().len(),
+                        2
                     );
+                    records.insert(payload.request_id.clone(), value);
                 }
             }
         })
