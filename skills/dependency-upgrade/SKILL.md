@@ -81,7 +81,7 @@ build steps) go only when the new release shows they are no longer needed.
 - After every new commit, re-read the full diff and confirm the description
   still matches it.
 - Follow the pull request until it merges: fix CI failures your change caused
-  and answer review comments. Do not merge, approve, or comment `/ok to test`.
+  and answer review comments. Do not merge or approve it.
 
 ## 7. Update the notes
 
