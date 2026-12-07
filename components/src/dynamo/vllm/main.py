@@ -21,6 +21,9 @@ from huggingface_hub.utils import HFValidationError
 from prometheus_client import REGISTRY, CollectorRegistry, multiprocess
 from vllm.config import VllmConfig
 from vllm.distributed.kv_events import ZmqEventPublisher
+from vllm.reasoning import ReasoningParserManager
+from vllm.tokenizers import cached_tokenizer_from_config
+from vllm.transformers_utils.repo_utils import any_pattern_in_repo_files
 from vllm.usage.usage_lib import UsageContext
 from vllm.utils.gc_utils import freeze_gc_heap
 from vllm.v1.engine.async_llm import AsyncLLM
@@ -43,6 +46,13 @@ from dynamo.common.utils.prometheus import (
     register_engine_metrics_callback,
 )
 from dynamo.common.utils.runtime import create_runtime
+from dynamo.common.utils.structural_tag import (
+    TOOL_CALL_STRUCTURAL_TAG_EXCLUDES_REASONING_RUNTIME_KEY as TOOL_CALL_STRUCTURAL_TAG_EXCLUDES_REASONING_RUNTIME_KEY,
+)
+from dynamo.common.utils.structural_tag import (
+    publish_vllm_structural_tag_backend,
+    publish_vllm_structural_tag_reasoning_policy,
+)
 from dynamo.common.utils.topology import (
     TopologyConfig,
     apply_topology_config,
@@ -63,18 +73,14 @@ from dynamo.vllm.nixl_telemetry import allow_nixl_telemetry_capture
 from dynamo.vllm.worker_factory import WorkerFactory
 
 from . import envs
-from .args import (
-    Config,
-    _uses_dynamo_connector,
-    configure_rl_logprobs_mode,
-    parse_args_with_model_fetch,
-)
+from .args import Config, configure_rl_logprobs_mode, parse_args_with_model_fetch
 from .backend_args import _configured_artifact_router_profile
 from .cache_info import get_configured_kv_event_block_size
 from .capacity import (
     get_metrics_model_name,
     get_spec_decode_runtime_data,
     per_rank_kv_blocks,
+    publish_vllm_max_logprobs,
     publish_vllm_token_budget,
 )
 from .constants import MX_LOAD_FORMATS
@@ -119,9 +125,7 @@ configure_dynamo_logging()
 logger = logging.getLogger(__name__)
 shutdown_endpoints: list = []
 SPEC_DECODE_RUNTIME_KEY = "spec_decode"
-TOOL_CALL_STRUCTURAL_TAG_EXCLUDES_REASONING_RUNTIME_KEY = (
-    "tool_call_structural_tag_excludes_reasoning"
-)
+LLGUIDANCE_LARK_GRAMMAR_RUNTIME_KEY = "llguidance_lark_grammar"
 
 
 async def close_configured_artifact_runtime() -> None:
@@ -154,27 +158,6 @@ def should_prefetch_model(config: Config) -> bool:
     return not uses_modelexpress_load_format(config)
 
 
-def publish_vllm_structural_tag_reasoning_policy(
-    runtime_config: ModelRuntimeConfig, vllm_config: VllmConfig
-) -> None:
-    """Tell the frontend whether the vLLM tool tag must exclude reasoning.
-
-    vLLM delays its tool grammar only when reasoning constraints are disabled
-    *and* its engine-side reasoning parser can detect the end of reasoning. In
-    that case, the frontend tag must not model the reasoning block again.
-
-    Otherwise, keep the frontend's compatibility behavior so its response
-    parser can close the prompt-injected reasoning block before parsing tools.
-    """
-    structured_outputs_config = vllm_config.structured_outputs_config
-    enable_in_reasoning = structured_outputs_config.enable_in_reasoning
-    has_reasoning_parser = bool(structured_outputs_config.reasoning_parser)
-    runtime_config.set_engine_specific(
-        TOOL_CALL_STRUCTURAL_TAG_EXCLUDES_REASONING_RUNTIME_KEY,
-        json.dumps(has_reasoning_parser and not enable_in_reasoning),
-    )
-
-
 def configure_muse_structural_tag_reasoning(
     config: Config, vllm_config: VllmConfig
 ) -> None:
@@ -191,6 +174,109 @@ def configure_muse_structural_tag_reasoning(
         config.dyn_tool_call_parser is None and config.dyn_reasoning_parser in spark
     ):
         vllm_config.structured_outputs_config.enable_in_reasoning = True
+
+
+def pin_guidance_for_tekken_checkpoints(vllm_config: VllmConfig) -> None:
+    """Send every structured-output request of a Tekken checkpoint to llguidance.
+
+    dynamo.frontend constrains Mistral tool calls and replies with a lark grammar
+    that only llguidance accepts. Under `auto`, vLLM sends that grammar to
+    `guidance` but a regex to `xgrammar`, and an engine keeps the backend of its
+    first structured-output request, so the other kind is rejected. llguidance
+    serves every constraint kind for Tekken tokenizers. An explicit backend is
+    left as configured.
+    """
+    structured_outputs_config = vllm_config.structured_outputs_config
+    if structured_outputs_config.backend != "auto":
+        return
+    model_config = vllm_config.model_config
+    if not any_pattern_in_repo_files(
+        model_name_or_path=str(model_config.tokenizer),
+        allow_patterns=["tekken.json"],
+        revision=model_config.tokenizer_revision,
+    ):
+        return
+    structured_outputs_config.backend = "guidance"
+    logger.info(
+        "Using the guidance structured-output backend for this Tekken checkpoint, "
+        "so Mistral grammars and other constraints share one backend"
+    )
+
+
+def publish_vllm_llguidance_lark_grammar(
+    runtime_config: ModelRuntimeConfig, vllm_config: VllmConfig
+) -> None:
+    """Tell the frontend whether every lark `guided_decoding.grammar` reaches llguidance.
+
+    Only an explicit `guidance` backend guarantees that: `auto` picks a backend
+    per request, and the engine rejects a request whose backend differs from the
+    first one. `pin_guidance_for_tekken_checkpoints` selects `guidance` for the
+    Tekken checkpoints whose grammars need it.
+    """
+    backend = vllm_config.structured_outputs_config.backend
+    runtime_config.set_engine_specific(
+        LLGUIDANCE_LARK_GRAMMAR_RUNTIME_KEY,
+        json.dumps(backend == "guidance"),
+    )
+
+
+# `--dyn-reasoning-parser` names whose vLLM reasoner of the same name was
+# validated end to end as the structured-output gate (response_format and
+# required/named tool_choice, thinking on and off). The same name does not
+# guarantee a compatible gate (e.g. vLLM's Muse reasoner only reports the end
+# of reasoning once a tool channel opens), so extend this only after the same
+# validation.
+ENGINE_REASONING_PARSERS_FOR_STRUCTURED_OUTPUTS = frozenset({"deepseek_v41"})
+
+
+def configure_engine_reasoning_parser_for_structured_outputs(
+    config: Config, vllm_config: VllmConfig
+) -> None:
+    """Let vLLM's structured outputs wait for the end of reasoning.
+
+    With ``--dyn-reasoning-parser`` the reasoning block is parsed in the Dynamo
+    frontend, but vLLM's grammar backend only knows where reasoning ends through
+    ``structured_outputs_config.reasoning_parser``. Left empty, a
+    ``response_format`` / forced-tool grammar is applied from the first generated
+    token: the model is made to write the JSON inside the reasoning block, the
+    frontend returns it as ``reasoning_content`` and ``content`` is null.
+
+    This also makes ``publish_vllm_structural_tag_reasoning_policy`` publish that
+    the tool tag excludes reasoning, as the engine now owns the boundary.
+    """
+    name = config.dyn_reasoning_parser
+    if not name:
+        return
+    structured_outputs_config = vllm_config.structured_outputs_config
+    if (
+        structured_outputs_config.reasoning_parser
+        or structured_outputs_config.enable_in_reasoning
+    ):
+        return
+    structural_tag = config.structural_tag
+    if structural_tag and structural_tag.get("reasoning_boundary") == "structural_tag":
+        return
+    if name not in ENGINE_REASONING_PARSERS_FOR_STRUCTURED_OUTPUTS:
+        return
+    tokenizer = cached_tokenizer_from_config(vllm_config.model_config)
+    if tokenizer is None:
+        return
+    try:
+        ReasoningParserManager.get_reasoning_parser(name)(tokenizer=tokenizer)
+    except (ValueError, RuntimeError) as e:
+        logger.warning(
+            "Not setting the engine reasoning parser %s for structured outputs: "
+            "it cannot be built for this tokenizer (%s)",
+            name,
+            e,
+        )
+        return
+    structured_outputs_config.reasoning_parser = name
+    logger.info(
+        "Structured outputs start after reasoning: engine reasoning_parser=%s "
+        "(from --dyn-reasoning-parser)",
+        name,
+    )
 
 
 def should_register_model_ignore_weights(config: Config) -> bool:
@@ -474,12 +560,12 @@ def _resolve_image_token_id(config: Config, vllm_config: VllmConfig) -> Optional
 
     Resolved via the SAME Rust logic the frontend uses
     (`dynamo._core.resolve_routing_image_token_id` ->
-    `mm_routing::image::resolve_routing_tokens`), returning `chat_placeholder_token_id`
+    `mm_routing::image::resolve_routing_tokens`), returning the image placeholder id
     so the KV-event normalizer keys on the identical token the frontend
     substitutes `pad_value` over — no per-family drift between the two.
 
     Returns None when the bindings lack the `mm-routing` feature or the model
-    isn't in the MM-routing registry — in both cases the frontend also skips MM
+    family has no Rust image counter — in both cases the frontend also skips MM
     routing, so a worker-side no-op is consistent (events pass through).
     """
     try:
@@ -528,8 +614,6 @@ def setup_kv_event_publisher(
     config: Config,
     generate_endpoint: Endpoint,
     vllm_config: VllmConfig,
-    consolidator_enabled: bool = False,
-    consolidator_port: Optional[int] = 5558,
 ) -> Optional[list[KvEventPublisher]]:
     """
     list[KvEventPublisher] | None
@@ -539,8 +623,6 @@ def setup_kv_event_publisher(
         config: Worker configuration
         generate_endpoint: Endpoint for worker ID
         vllm_config: vLLM configuration
-        consolidator_enabled: If True, subscribe to kv eventconsolidator's ZMQ endpoint
-        consolidator_port: Port where kv event consolidator publishes (default: 5558)
 
     Returns:
         List of KvEventPublisher instances (one per dp_rank) if prefix caching is enabled, None otherwise.
@@ -571,21 +653,14 @@ def setup_kv_event_publisher(
     video_token_id = _resolve_video_token_id(vllm_config)
 
     for dp_rank in range(dp_start, dp_start + dp_size):
-        if consolidator_enabled:
-            # TODO: Use different port for each dp_rank once KVBM supports DP
-            zmq_endpoint = f"tcp://127.0.0.1:{consolidator_port}"
-            logger.info(
-                f"KV event publisher for dp_rank={dp_rank} subscribing to consolidator at {zmq_endpoint}"
-            )
-        else:
-            # Each dp_rank publishes to a different port
-            zmq_endpoint = ZmqEventPublisher.offset_endpoint_port(
-                config.engine_args.kv_events_config.endpoint,
-                data_parallel_rank=dp_rank,
-            ).replace("*", "127.0.0.1")
-            logger.info(
-                f"KV event publisher for dp_rank={dp_rank} subscribing to vLLM at {zmq_endpoint}"
-            )
+        # Each dp_rank publishes to a different port
+        zmq_endpoint = ZmqEventPublisher.offset_endpoint_port(
+            config.engine_args.kv_events_config.endpoint,
+            data_parallel_rank=dp_rank,
+        ).replace("*", "127.0.0.1")
+        logger.info(
+            f"KV event publisher for dp_rank={dp_rank} subscribing to vLLM at {zmq_endpoint}"
+        )
 
         kv_publisher = KvEventPublisher(
             endpoint=generate_endpoint,
@@ -770,27 +845,10 @@ def setup_vllm_engine(
     usage_context = UsageContext.OPENAI_API_SERVER
     vllm_config = engine_args.create_engine_config(usage_context=usage_context)
     configure_muse_structural_tag_reasoning(config, vllm_config)
+    pin_guidance_for_tekken_checkpoints(vllm_config)
+    configure_engine_reasoning_parser_for_structured_outputs(config, vllm_config)
     disable_hybrid_kv_cache_manager_for_incompatible_pd_connector(vllm_config)
     default_sampling_params = vllm_config.model_config.get_diff_sampling_param()
-
-    # Set up consolidator endpoints if KVBM (DynamoConnector) is enabled
-    consolidator_endpoints = None
-    if _uses_dynamo_connector(config.engine_args):
-        try:
-            from kvbm.vllm_integration.consolidator_config import (
-                get_consolidator_endpoints,
-            )
-
-            consolidator_endpoints = get_consolidator_endpoints(vllm_config)
-        except Exception as e:
-            logger.warning(
-                f"KVBM connector is enabled but failed to get consolidator endpoints: {e}. "
-                "Continuing without KV event consolidation. "
-                "Ensure 'kvbm' package is installed if this feature is needed."
-            )
-    # Store consolidator endpoints in additional_config (vLLM 0.16+ uses strict
-    # dataclass fields; monkey-patching attributes onto VllmConfig is no longer safe).
-    vllm_config.additional_config["consolidator_endpoints"] = consolidator_endpoints
 
     # Pass runtime-only worker identity to InstrumentedScheduler via the
     # environment so it does not perturb vLLM's config hash.
@@ -961,10 +1019,16 @@ async def register_vllm_model(
             (list of alternative AND-sets).
     """
     runtime_config = ModelRuntimeConfig()
+    max_gpu_lora_count = _base_model_lora_capacity(config, model_type)
+    if max_gpu_lora_count is not None:
+        # Lazy engine reload requires a locally registered adapter path.
+        runtime_config.set_engine_specific("lora_requires_registration", "true")
     publish_json_multimodal_capability(
         runtime_config, model_input, worker_type, config.enable_multimodal
     )
     publish_vllm_structural_tag_reasoning_policy(runtime_config, vllm_config)
+    publish_vllm_llguidance_lark_grammar(runtime_config, vllm_config)
+    publish_vllm_structural_tag_backend(runtime_config, vllm_config)
     publish_vllm_qwen_video_processor_contract(runtime_config, vllm_config)
     publish_vllm_nemotron_video_processor_contract(runtime_config, vllm_config)
     dp_range = get_dp_range_for_worker(vllm_config)
@@ -1003,6 +1067,7 @@ async def register_vllm_model(
         publish_vllm_token_budget(
             runtime_config, vllm_config.model_config.max_model_len
         )
+        publish_vllm_max_logprobs(runtime_config, vllm_config.model_config)
 
     # Get runtime configuration from vLLM engine
     logging.info(
@@ -1100,7 +1165,7 @@ async def register_vllm_model(
         # Advertise LoRA capacity on the BASE card so the frontend can place the first
         # adapter onto an idle worker. Decode, aggregated, and prefill workers all serve
         # lifecycle registration; embeddings and classify still do not.
-        max_gpu_lora_count=_base_model_lora_capacity(config, model_type),
+        max_gpu_lora_count=max_gpu_lora_count,
     )
 
 

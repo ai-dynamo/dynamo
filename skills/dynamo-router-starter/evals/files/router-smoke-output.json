@@ -1,0 +1,47 @@
+{
+  "base_url": "http://127.0.0.1:8000",
+  "ok": true,
+  "checks": [
+    {
+      "name": "models",
+      "status": 200,
+      "body": {
+        "object": "list",
+        "data": [
+          {
+            "id": "Qwen/Qwen3-32B-FP8",
+            "object": "model",
+            "created": 1764800000,
+            "owned_by": "nvidia"
+          }
+        ]
+      },
+      "model": "Qwen/Qwen3-32B-FP8"
+    },
+    {
+      "name": "chat",
+      "status": 200,
+      "body": {
+        "id": "chatcmpl-dynamo-smoke-001",
+        "object": "chat.completion",
+        "created": 1764800001,
+        "model": "Qwen/Qwen3-32B-FP8",
+        "choices": [
+          {
+            "index": 0,
+            "message": {
+              "role": "assistant",
+              "content": "Hello from Dynamo! Your router-backed frontend is serving requests."
+            },
+            "finish_reason": "stop"
+          }
+        ],
+        "usage": {
+          "prompt_tokens": 16,
+          "completion_tokens": 13,
+          "total_tokens": 29
+        }
+      }
+    }
+  ]
+}
