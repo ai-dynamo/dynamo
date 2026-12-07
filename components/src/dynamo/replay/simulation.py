@@ -15,7 +15,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from enum import Enum
 from numbers import Real
-from typing import Any
+from typing import Any, Literal, cast
 
 from aisim.runner import (
     EngineReplayRunnerFactory,
@@ -214,6 +214,7 @@ class DynamoReplayRunner:
             prefill_engine_args=engines.get("prefill_engine_args"),
             decode_engine_args=engines.get("decode_engine_args"),
         )
+        sla = self._goodput_sla_kwargs(spec)
         report = run_traffic_replay(
             traffic,
             **engines,
@@ -242,7 +243,9 @@ class DynamoReplayRunner:
             # seed, so a candidate's score depends only on its configuration
             # and the trace.
             deterministic=is_trace,
-            **self._goodput_sla_kwargs(spec),
+            sla_ttft_ms=sla.get("sla_ttft_ms"),
+            sla_itl_ms=sla.get("sla_itl_ms"),
+            sla_e2e_ms=sla.get("sla_e2e_ms"),
         )
 
         metrics, metadata = self._normalize_report(report, output_requirements)
@@ -294,14 +297,14 @@ class DynamoReplayRunner:
         hooks: tuple[RuntimeHookSpec, ...],
     ) -> tuple[
         dict[str, JSONValue] | None,
-        str,
+        Literal["round_robin", "kv_router"],
         KvRouterConfig | None,
         dict[str, JSONValue] | None,
         dict[str, JSONValue] | None,
         bool,
     ]:
         planner_config: dict[str, JSONValue] | None = None
-        router_mode = "round_robin"
+        router_mode: Literal["round_robin", "kv_router"] = "round_robin"
         router_config: KvRouterConfig | None = None
         ais_perf_config: dict[str, JSONValue] | None = None
         conversation_affinity = None
@@ -330,7 +333,11 @@ class DynamoReplayRunner:
                     )
                 router_seen = True
                 conversation_affinity = hook.config.get("conversation_affinity")
-                router_mode = str(hook.config.get("router_mode", "kv_router"))
+                # The replay binding rejects any other mode.
+                router_mode = cast(
+                    Literal["round_robin", "kv_router"],
+                    str(hook.config.get("router_mode", "kv_router")),
+                )
                 raw_config = hook.config.get("router_config")
                 if not isinstance(raw_config, dict):
                     raise TypeError(
