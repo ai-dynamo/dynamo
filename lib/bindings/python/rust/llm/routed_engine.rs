@@ -1,31 +1,78 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+use std::sync::Arc;
+
 use pyo3::prelude::*;
+use pyo3::types::{PyDict, PyList};
 use pythonize::{depythonize, pythonize};
 use tokio_stream::StreamExt;
 use tracing::Instrument;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 
-use dynamo_llm::entrypoint::PrefillRoutedEngine;
-use dynamo_llm::protocols::common::extensions::SESSION_AFFINITY_CONTEXT_KEY;
-use dynamo_llm::protocols::common::preprocessor::PreprocessedRequest;
+use dynamo_discovery::PrefillRoutedEngine;
+use dynamo_frontend_protocols::nvext::SESSION_AFFINITY_CONTEXT_KEY;
+use dynamo_frontend_protocols::request_state::tracker::RequestTracker;
+use dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest;
+use dynamo_preprocessor::request_envelope::RequestEnvelope;
 use dynamo_runtime::logging::{DistributedTraceContext, otel_parent_context_from_distributed};
 use dynamo_runtime::pipeline::{AsyncEngineContextProvider, SingleIn};
 use dynamo_runtime::protocols::annotated::Annotated as RsAnnotated;
 
-use crate::errors::routed_error_to_pyerr;
+use super::py_convert;
+use crate::errors::{rejected_request_to_pyerr, routed_error_to_pyerr};
 use crate::to_pyerr;
 
 #[pyclass]
 pub struct RoutedEngine {
     inner: PrefillRoutedEngine,
+    envelope: RequestEnvelope,
 }
 
 impl RoutedEngine {
-    pub fn new(inner: PrefillRoutedEngine) -> Self {
-        Self { inner }
+    pub fn new(inner: PrefillRoutedEngine, envelope: RequestEnvelope) -> Self {
+        Self { inner, envelope }
     }
+}
+
+/// The request with `token_ids` and `extra_args` read by [`py_convert`] and the rest by
+/// pythonize; `None` unless it is an exact `dict` whose two fields both read.
+fn fast_preprocessed_request(obj: &Bound<'_, PyAny>) -> Option<PreprocessedRequest> {
+    let py = obj.py();
+    let token_ids_key = pyo3::intern!(py, "token_ids");
+    let extra_args_key = pyo3::intern!(py, "extra_args");
+    let dict = obj.cast_exact::<PyDict>().ok()?;
+    let token_ids = py_convert::read_exact_u32_list(&dict.get_item(token_ids_key).ok()??)?;
+    let extra_args = match dict.get_item(extra_args_key).ok()? {
+        Some(value) if !value.is_none() => Some(py_convert::exact_json_value(&value)?),
+        _ => None,
+    };
+    // `token_ids` is required, so the copy keeps an empty one for pythonize to read.
+    let rest = dict.copy().ok()?;
+    rest.set_item(token_ids_key, PyList::empty(py)).ok()?;
+    rest.set_item(extra_args_key, py.None()).ok()?;
+    let mut request: PreprocessedRequest = depythonize(rest.as_any()).ok()?;
+    request.token_ids = Arc::new(token_ids);
+    request.extra_args = extra_args;
+    Some(request)
+}
+
+/// Test hook: the fast path's request (`None` if it declines) or pythonize's, pythonized back.
+#[pyfunction]
+#[pyo3(signature = (preprocessed, fast_path))]
+pub fn _convert_preprocessed_request(
+    py: Python<'_>,
+    preprocessed: &Bound<'_, PyAny>,
+    fast_path: bool,
+) -> PyResult<Option<Py<PyAny>>> {
+    let request = if fast_path {
+        fast_preprocessed_request(preprocessed)
+    } else {
+        Some(depythonize::<PreprocessedRequest>(preprocessed).map_err(to_pyerr)?)
+    };
+    request
+        .map(|request| Ok(pythonize(py, &request).map_err(to_pyerr)?.unbind()))
+        .transpose()
 }
 
 fn copy_session_affinity(
@@ -40,14 +87,34 @@ fn copy_session_affinity(
 #[pymethods]
 impl RoutedEngine {
     /// Send a preprocessed request through the Rust prefill-routed pipeline.
+    ///
+    /// With the `context` of a chat request, the routed request inherits the parent request's
+    /// session affinity, and every engine-agnostic field `preprocessed` leaves unset is filled
+    /// from the client's request: the agent context, routing hints, sampling and stop values
+    /// and passthrough arguments. A value `preprocessed` sets is kept.
+    ///
+    /// With or without `context`, the engine's token budget is checked against the request as
+    /// it will be routed.
     #[pyo3(signature = (preprocessed, context=None))]
     fn generate<'p>(
         &self,
         py: Python<'p>,
-        preprocessed: PyObject,
+        preprocessed: Py<PyAny>,
         context: Option<crate::context::Context>,
     ) -> PyResult<Bound<'p, PyAny>> {
-        let request: PreprocessedRequest = depythonize(preprocessed.bind(py)).map_err(to_pyerr)?;
+        let preprocessed = preprocessed.bind(py);
+        let mut request = fast_preprocessed_request(preprocessed)
+            .map_or_else(|| depythonize(preprocessed).map_err(to_pyerr), Ok)?;
+        if request.tracker.is_none() {
+            request.tracker = Some(Arc::new(RequestTracker::new()));
+        }
+        if let Some(scope) = context.as_ref().and_then(|c| c.request_scope()) {
+            scope.complete_request(&mut request);
+            scope.apply_upstream_elapsed(request.tracker.as_deref());
+        }
+        self.envelope
+            .validate_token_budget(&request)
+            .map_err(rejected_request_to_pyerr)?;
         let request_context = if let Some(parent_context) = context.as_ref() {
             let parent_metadata = parent_context.metadata_snapshot();
             let parent_controller = parent_context.inner();
@@ -85,7 +152,7 @@ impl RoutedEngine {
                     .await
                     .map_err(routed_error_to_pyerr)?;
                 let task_context = stream.context();
-                let (tx, rx) = tokio::sync::mpsc::channel::<RsAnnotated<PyObject>>(32);
+                let (tx, rx) = tokio::sync::mpsc::channel::<RsAnnotated<crate::PendingPy>>(32);
 
                 tokio::spawn(async move {
                     loop {
@@ -101,22 +168,17 @@ impl RoutedEngine {
                             break;
                         };
 
-                        let py_response = Python::with_gil(|py| {
-                            response.map_data(|data| {
-                                pythonize(py, &data)
-                                    .map(|obj| obj.unbind())
-                                    .map_err(|e| format!("pythonize failed: {e}"))
-                            })
-                        });
+                        let response =
+                            response.map_data(|data| Ok(crate::PendingPy::EngineOutput(data)));
 
-                        if tx.send(py_response).await.is_err() {
+                        if tx.send(response).await.is_err() {
                             task_context.stop_generating();
                             break;
                         }
                     }
                 });
 
-                Ok(crate::AsyncResponseStream::new(rx, true))
+                Ok(crate::AsyncResponseStream::routed_engine(rx))
             }
             .instrument(dispatch_span),
         )
@@ -151,9 +213,7 @@ fn dispatch_span(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dynamo_llm::protocols::common::extensions::{
-        SessionAffinityId, session_affinity_from_headers,
-    };
+    use dynamo_frontend_protocols::nvext::{SessionAffinityId, session_affinity_from_headers};
     use dynamo_runtime::logging::{DistributedTraceIdLayer, inject_trace_headers_into_map};
     use opentelemetry::trace::{TraceContextExt, TraceId, TracerProvider as _};
     use tracing_subscriber::layer::SubscriberExt;

@@ -15,7 +15,6 @@ import (
 // lpxDGDAdmissionCases builds fresh LPX scenarios for the single native DGD admission table.
 func lpxDGDAdmissionCases() []dgdAdmissionTestCase {
 	const longLPXComponentName = "abcdefghijklmnopqrstuvwxyzabcd"
-	const conductorRoleErr = `spec.components: Forbidden: LPX components must each declare a conductor role or an agent "runtime" sidecar, or form a shared draft and target pair`
 	const sidecarRoleErr = "Forbidden: Dynamo sidecar mode in role pod templates is supported only on the LPX role that hosts the engine: the conductor role when the component declares one, otherwise the agent role"
 	const conductorTemplateErr = "spec.components[0].roles[1].podTemplate: Required value: LPX conductor requires an explicit podTemplate"
 	const lpxGateErr = "spec.components[0].type: Forbidden: LPX components require lpx.enabled=true"
@@ -225,14 +224,14 @@ func lpxDGDAdmissionCases() []dgdAdmissionTestCase {
 			wantCELErr: "spec.services[worker]: Invalid value: minAvailable must be less than or equal to replicas unless replicas is 0",
 		},
 		{
-			name: "LPX admits nine hybrid replicas with lowered conductor volumes",
+			name: "LPX admits nine hybrid replicas with an authored conductor device mount",
 			deployment: betaLPXDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
 				component := &dgd.Spec.Components[0]
 				component.Replicas = new(int32(9))
 				component.Roles[1].PodTemplate = &corev1.PodTemplateSpec{Spec: corev1.PodSpec{
-					// LPX lowering supplies these volume definitions after admission.
+					// The shared renderer supplies the authored device volume after admission.
+					InitContainers: []corev1.Container{{Name: consts.RuntimeContainerName, Image: "dynamo-sidecar", RestartPolicy: new(corev1.ContainerRestartPolicyAlways)}},
 					Containers: []corev1.Container{{Name: "main", Image: "gpu-runtime", VolumeMounts: []corev1.VolumeMount{
-						{Name: "config", MountPath: "/config"},
 						{Name: "infiniband", MountPath: "/dev/infiniband"},
 					}}},
 				}}
@@ -438,10 +437,10 @@ func lpxDGDAdmissionCases() []dgdAdmissionTestCase {
 			name: "LPX rejects an unknown Pod role",
 			deployment: betaLPXDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
 				dgd.Spec.Components[0].Roles[1].Name = "unknown"
+				dgd.Spec.Components[0].Roles[1].PodTemplate.Spec.InitContainers = nil
 			}),
 			wantWebhookErrs: []string{
 				`spec.components[0].roles[1].name: Unsupported value: "unknown": supported values: "conductor", "agent"`,
-				conductorRoleErr,
 			},
 		},
 		{
@@ -473,21 +472,26 @@ func lpxDGDAdmissionCases() []dgdAdmissionTestCase {
 			deployment: betaLPXDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
 				for _, role := range dgd.Spec.Components[0].Roles {
 					role.PodTemplate.Spec.Containers = append(role.PodTemplate.Spec.Containers, corev1.Container{Name: "agent", Image: "sidecar"})
-					role.PodTemplate.Spec.InitContainers = []corev1.Container{{Name: "conductor", Image: "setup"}}
+					role.PodTemplate.Spec.InitContainers = append(role.PodTemplate.Spec.InitContainers, corev1.Container{Name: "conductor", Image: "setup"})
 				}
 			}),
 		},
 		{
-			name: "LPX rejects a missing conductor role on CREATE despite a conductor-named sidecar",
+			name: "LPX accepts a component with no conductor role and no runtime sidecar, with its own availability",
 			deployment: betaLPXDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
 				component := &dgd.Spec.Components[0]
 				component.Roles = component.Roles[:1]
-				component.Roles[0].PodTemplate.Spec.Containers = append(
-					component.Roles[0].PodTemplate.Spec.Containers,
-					corev1.Container{Name: "conductor", Image: "sidecar"},
-				)
+				component.Replicas = new(int32(3))
+				component.ProviderOverride = groveProviderOverride("", `{"minAvailable":2}`)
 			}),
-			wantWebhookErrs: []string{conductorRoleErr},
+		},
+		{
+			name: "LPX rejects availability on the draft of a shared pair",
+			deployment: betaLPXDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				setBetaLPXSpecDec(dgd, nil)
+				dgd.Spec.Components[0].ProviderOverride = groveProviderOverride("", `{"minAvailable":1}`)
+			}),
+			wantWebhookErrs: []string{"spec.components[0].providerOverride: Forbidden: shared LPX draft has no independent Grove scaling group; configure providerOverride on the target component"},
 		},
 		{
 			name: "v1alpha1 LPX allows an Agent init container named conductor with an explicit conductor template",
@@ -501,6 +505,7 @@ func lpxDGDAdmissionCases() []dgdAdmissionTestCase {
 			deployment: betaLPXDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
 				component := &dgd.Spec.Components[0]
 				component.Roles[1].PodTemplate = component.Roles[0].PodTemplate.DeepCopy()
+				component.Roles[1].PodTemplate.Spec.InitContainers = []corev1.Container{{Name: consts.RuntimeContainerName, Image: "dynamo-sidecar", RestartPolicy: new(corev1.ContainerRestartPolicyAlways)}}
 				component.Roles[1].PodTemplate.Spec.Containers = append(
 					component.Roles[1].PodTemplate.Spec.Containers,
 					corev1.Container{Name: "conductor", Image: "sidecar"},
@@ -512,6 +517,7 @@ func lpxDGDAdmissionCases() []dgdAdmissionTestCase {
 			deployment: betaLPXDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
 				component := &dgd.Spec.Components[0]
 				component.Roles[1].PodTemplate = component.Roles[0].PodTemplate.DeepCopy()
+				component.Roles[1].PodTemplate.Spec.InitContainers = []corev1.Container{{Name: consts.RuntimeContainerName, Image: "dynamo-sidecar", RestartPolicy: new(corev1.ContainerRestartPolicyAlways)}}
 				component.Roles[0].PodTemplate.Spec.Containers = append(
 					component.Roles[0].PodTemplate.Spec.Containers,
 					corev1.Container{Name: "conductor", Image: "sidecar"},
@@ -581,7 +587,7 @@ func lpxDGDAdmissionCases() []dgdAdmissionTestCase {
 			},
 		},
 		{
-			name: "LPX rejects an agent runtime sidecar as the shared speculative target",
+			name: "LPX admits an agent runtime sidecar as the speculative target",
 			deployment: betaLPXDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
 				setBetaLPXSpecDec(dgd, nil)
 				target := &dgd.Spec.Components[1]
@@ -589,15 +595,6 @@ func lpxDGDAdmissionCases() []dgdAdmissionTestCase {
 				target.Roles[0].PodTemplate.Spec.InitContainers = []corev1.Container{
 					{Name: consts.RuntimeContainerName, Image: "sidecar", RestartPolicy: k8sptr.To(corev1.ContainerRestartPolicyAlways)},
 				}
-			}),
-			wantWebhookErrs: []string{`spec.components[1].roles: Forbidden: a shared draft and target pair requires the target's conductor role; the agent "runtime" sidecar serves only a single model`},
-		},
-		{
-			name: "LPX admits a conductor runtime sidecar",
-			deployment: betaLPXDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
-				dgd.Spec.Components[0].Roles[1].PodTemplate.Spec.InitContainers = []corev1.Container{{
-					Name: consts.RuntimeContainerName, Image: "sidecar", RestartPolicy: k8sptr.To(corev1.ContainerRestartPolicyAlways),
-				}}
 			}),
 		},
 		{
@@ -664,12 +661,11 @@ func lpxDGDAdmissionCases() []dgdAdmissionTestCase {
 			wantWebhookErrs: []string{conductorTemplateErr},
 		},
 		{
-			name: "v1alpha1 LPX rejects a missing conductor role on CREATE",
+			name: "v1alpha1 LPX accepts a component with no conductor role and no runtime sidecar",
 			deployment: alphaLPXDGDForAdmission(func(dgd *nvidiacomv1alpha1.DynamoGraphDeployment) {
 				component := dgd.Spec.Services["lpx"]
 				component.Roles = component.Roles[:1]
 			}),
-			wantWebhookErrs: []string{conductorRoleErr},
 		},
 		{
 			name: "v1alpha1 LPX rejects a missing conductor template on CREATE",
@@ -681,8 +677,8 @@ func lpxDGDAdmissionCases() []dgdAdmissionTestCase {
 		{
 			name: "v1alpha1 LPX conductor template error identifies the converted component and authored role indices",
 			deployment: alphaLPXDGDForAdmission(func(dgd *nvidiacomv1alpha1.DynamoGraphDeployment) {
-				setAlphaLPXSpecDec(dgd, new(int32(1)))
-				target := dgd.Spec.Services["target"]
+				first, target := dgd.Spec.Services["lpx"], dgd.Spec.Services["lpx"].DeepCopy()
+				dgd.Spec.Services = map[string]*nvidiacomv1alpha1.DynamoComponentDeploymentSharedSpec{"first": first, "target": target}
 				target.Roles[0], target.Roles[1] = target.Roles[1], target.Roles[0]
 				target.Roles[0].PodTemplate = nil
 			}),
@@ -695,15 +691,6 @@ func lpxDGDAdmissionCases() []dgdAdmissionTestCase {
 				dgd.Spec.Components[0].Roles[1].PodTemplate = nil
 			}),
 			wantWebhookErrs: []string{conductorTemplateErr},
-		},
-		{
-			name:          "v1alpha1 LPX rejects removing the conductor role on UPDATE",
-			oldDeployment: alphaLPXDGDForAdmission(nil),
-			deployment: alphaLPXDGDForAdmission(func(dgd *nvidiacomv1alpha1.DynamoGraphDeployment) {
-				component := dgd.Spec.Services["lpx"]
-				component.Roles = component.Roles[:1]
-			}),
-			wantWebhookErrs: []string{conductorRoleErr},
 		},
 		{
 			name:          "v1alpha1 LPX rejects removing the conductor template on UPDATE",
@@ -738,7 +725,7 @@ func lpxDGDAdmissionCases() []dgdAdmissionTestCase {
 			wantWebhookErrs: []string{conductorTemplateErr},
 		},
 		{
-			name: "LPX admits SpecDecode UPDATE with one conductor and Agent-only draft",
+			name: "LPX admits SpecDecode UPDATE with one serving target and Agent-only draft",
 			oldDeployment: betaLPXDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
 				setBetaLPXSpecDec(dgd, new(int32(1)))
 			}),
@@ -747,7 +734,7 @@ func lpxDGDAdmissionCases() []dgdAdmissionTestCase {
 			}),
 		},
 		{
-			name: "v1alpha1 LPX admits SpecDecode UPDATE with one conductor and Agent-only draft",
+			name: "v1alpha1 LPX admits SpecDecode UPDATE with one serving target and Agent-only draft",
 			oldDeployment: alphaLPXDGDForAdmission(func(dgd *nvidiacomv1alpha1.DynamoGraphDeployment) {
 				setAlphaLPXSpecDec(dgd, new(int32(1)))
 			}),
@@ -817,16 +804,6 @@ func lpxDGDAdmissionCases() []dgdAdmissionTestCase {
 			},
 		},
 		{
-			name: "LPX rejects three model components with one conductor",
-			deployment: betaLPXDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
-				setBetaLPXSpecDec(dgd, nil)
-				extra := dgd.Spec.Components[0].DeepCopy()
-				extra.ComponentName = "extra-draft"
-				dgd.Spec.Components = append(dgd.Spec.Components, *extra)
-			}),
-			wantWebhookErrs: []string{conductorRoleErr},
-		},
-		{
 			name: "LPX rejects zero draft replicas",
 			deployment: betaLPXDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
 				setBetaLPXSpecDec(dgd, new(int32(0)))
@@ -839,7 +816,7 @@ func lpxDGDAdmissionCases() []dgdAdmissionTestCase {
 				setBetaLPXSpecDec(dgd, new(int32(8)))
 				dgd.Spec.Components[0].MinAvailable = new(int32(1))
 			}),
-			wantWarnings: []string{`spec.components[0].minAvailable ("draft") is deprecated; remove this field and configure minimum availability on the shared target component; the draft's effective minimum remains 1`, `spec.components[1].minAvailable ("target") is deprecated; use spec.components[1].providerOverride.value.minAvailable and migrate all component minima together without changing their effective values`},
+			wantWarnings: []string{`spec.components[0].minAvailable ("draft") is deprecated; use spec.components[0].providerOverride.value.minAvailable, or remove this field when the component is the draft of a speculative pair, whose minimum belongs to the target component`, `spec.components[1].minAvailable ("target") is deprecated; use spec.components[1].providerOverride.value.minAvailable and migrate all component minima together without changing their effective values`},
 		},
 		{
 			name: "LPX rejects draft endpoint and minimum availability at authored indices",
@@ -854,7 +831,7 @@ func lpxDGDAdmissionCases() []dgdAdmissionTestCase {
 				"spec.components[1].modelRef: Forbidden: the shared target owns the serving endpoint",
 				"spec.components[1].minAvailable: Forbidden: draft minAvailable must be omitted or 1; the shared target owns minimum availability",
 			},
-			wantWarnings: []string{`spec.components[0].minAvailable ("target") is deprecated; use spec.components[0].providerOverride.value.minAvailable and migrate all component minima together without changing their effective values`, `spec.components[1].minAvailable ("draft") is deprecated; remove this field and configure minimum availability on the shared target component; the draft's effective minimum remains 1`},
+			wantWarnings: []string{`spec.components[0].minAvailable ("target") is deprecated; use spec.components[0].providerOverride.value.minAvailable and migrate all component minima together without changing their effective values`, `spec.components[1].minAvailable ("draft") is deprecated; use spec.components[1].providerOverride.value.minAvailable, or remove this field when the component is the draft of a speculative pair, whose minimum belongs to the target component`},
 		},
 		{
 			name: "LPX admits singleton minimum availability",
@@ -881,14 +858,6 @@ func lpxDGDAdmissionCases() []dgdAdmissionTestCase {
 				dgd.Spec.Components[0].Roles[0].ProviderOverride = groveProviderOverride("", `{"topologyConstraint":{"pack":{"required":"rack"}}}`)
 			}),
 			wantWebhookErrs: []string{"spec.components[0].roles[0].providerOverride: Forbidden: LPX roles do not support provider overrides"},
-		},
-		{
-			name:          "LPX rejects removing the conductor role on UPDATE",
-			oldDeployment: betaLPXDGDForAdmission(nil),
-			deployment: betaLPXDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
-				dgd.Spec.Components[0].Roles = dgd.Spec.Components[0].Roles[:1]
-			}),
-			wantWebhookErrs: []string{conductorRoleErr},
 		},
 		{
 			name:          "LPX rejects provider overrides on UPDATE",
@@ -986,7 +955,6 @@ func lpxDGDAdmissionCases() []dgdAdmissionTestCase {
 			}),
 			wantWebhookErrs: []string{
 				`spec.components[0].roles: Required value: must contain the "agent" role`,
-				conductorRoleErr,
 			},
 		},
 		{
@@ -996,7 +964,6 @@ func lpxDGDAdmissionCases() []dgdAdmissionTestCase {
 			}),
 			wantWebhookErrs: []string{
 				`spec.components[0].roles: Required value: must contain the "agent" role`,
-				conductorRoleErr,
 			},
 		},
 		{
@@ -1041,16 +1008,6 @@ func lpxDGDAdmissionCases() []dgdAdmissionTestCase {
 				dgd.Spec.Services["second"] = second
 			}),
 		},
-		{
-			name: "LPX rejects ambiguous shared and independent engines",
-			deployment: betaLPXDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
-				setBetaLPXSpecDec(dgd, nil)
-				second := dgd.Spec.Components[1].DeepCopy()
-				second.ComponentName = "independent"
-				dgd.Spec.Components = append(dgd.Spec.Components, *second)
-			}),
-			wantWebhookErrs: []string{conductorRoleErr},
-		},
 
 		{
 			name: "shared LPX draft does not consume the target Grove name budget",
@@ -1064,15 +1021,6 @@ func lpxDGDAdmissionCases() []dgdAdmissionTestCase {
 			deployment: betaLPXDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
 				dgd.Spec.Components[0].ComponentName = longLPXComponentName
 			}),
-		},
-		{
-			name: "LPX rejects a missing conductor role independently of component name length",
-			deployment: betaLPXDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
-				component := &dgd.Spec.Components[0]
-				component.ComponentName = longLPXComponentName
-				component.Roles = component.Roles[:1]
-			}),
-			wantWebhookErrs: []string{conductorRoleErr},
 		},
 		// Ordinary components have no LPX child to reject controller-owned scheduler selection.
 		{
@@ -1185,7 +1133,8 @@ func betaLPXDGDForAdmission(
 						Containers: []corev1.Container{{Name: consts.MainContainerName, Image: "lpu-runtime"}},
 					}}},
 					{Name: nvidiacomv1beta1.ComponentRoleLPXConductor, PodTemplate: &corev1.PodTemplateSpec{Spec: corev1.PodSpec{
-						Containers: []corev1.Container{{Name: consts.MainContainerName, Image: "conductor-runtime", Command: []string{"/bin/nova"}}},
+						InitContainers: []corev1.Container{{Name: consts.RuntimeContainerName, Image: "dynamo-sidecar", RestartPolicy: new(corev1.ContainerRestartPolicyAlways)}},
+						Containers:     []corev1.Container{{Name: consts.MainContainerName, Image: "conductor-runtime", Command: []string{"/bin/cyborg"}}},
 					}}},
 				},
 			},
@@ -1211,7 +1160,8 @@ func alphaLPXDGDForAdmission(
 						Containers: []corev1.Container{{Name: consts.MainContainerName, Image: "lpu-runtime"}},
 					}}},
 					{Name: nvidiacomv1alpha1.ComponentRoleLPXConductor, PodTemplate: &corev1.PodTemplateSpec{Spec: corev1.PodSpec{
-						Containers: []corev1.Container{{Name: consts.MainContainerName, Image: "conductor-runtime", Command: []string{"/bin/nova"}}},
+						InitContainers: []corev1.Container{{Name: consts.RuntimeContainerName, Image: "dynamo-sidecar", RestartPolicy: new(corev1.ContainerRestartPolicyAlways)}},
+						Containers:     []corev1.Container{{Name: consts.MainContainerName, Image: "conductor-runtime", Command: []string{"/bin/cyborg"}}},
 					}}},
 				},
 			},
@@ -1231,6 +1181,12 @@ func setBetaLPXSpecDec(dgd *nvidiacomv1beta1.DynamoGraphDeployment, draftReplica
 	draft.LPX.BuildID, target.LPX.BuildID = "test/draft", "test/target"
 	draft.Roles = draft.Roles[:1]
 	draft.Replicas = draftReplicas
+
+	// The target of a shared pair serves from its agent sidecar and has no conductor.
+	target.Roles = target.Roles[:1]
+	target.Roles[0].PodTemplate.Spec.InitContainers = []corev1.Container{{
+		Name: consts.RuntimeContainerName, Image: "dynamo-sidecar", RestartPolicy: new(corev1.ContainerRestartPolicyAlways),
+	}}
 	dgd.Spec.Components = []nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec{*draft, *target}
 }
 
@@ -1241,5 +1197,11 @@ func setAlphaLPXSpecDec(dgd *nvidiacomv1alpha1.DynamoGraphDeployment, draftRepli
 	draft.LPX.BuildID, target.LPX.BuildID = "test/draft", "test/target"
 	draft.Roles = draft.Roles[:1]
 	draft.Replicas = draftReplicas
+
+	// The target of a shared pair serves from its agent sidecar and has no conductor.
+	target.Roles = target.Roles[:1]
+	target.Roles[0].PodTemplate.Spec.InitContainers = []corev1.Container{{
+		Name: consts.RuntimeContainerName, Image: "dynamo-sidecar", RestartPolicy: new(corev1.ContainerRestartPolicyAlways),
+	}}
 	dgd.Spec.Services = map[string]*nvidiacomv1alpha1.DynamoComponentDeploymentSharedSpec{"draft": draft, "target": target}
 }
