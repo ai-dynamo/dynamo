@@ -384,6 +384,15 @@ impl SharedTcpServer {
                     match accept_result {
                         Ok((stream, peer_addr)) => {
                             tracing::trace!("Accepted TCP connection from {peer_addr}");
+                            // The per-request ACK frame is small; with Nagle on it waits for
+                            // the client's delayed ACK of the previous frame (~40 ms).
+                            if let Err(e) = stream.set_nodelay(true) {
+                                tracing::warn!(
+                                    peer_addr = %peer_addr,
+                                    error = %e,
+                                    "Failed to set TCP_NODELAY on request-plane connection"
+                                );
+                            }
 
                             let handlers = self.handlers.clone();
                             let work_tx = self.work_tx.clone();
@@ -617,8 +626,12 @@ impl SharedTcpServer {
                 "Received TCP request"
             );
 
-            // Look up handler (lock-free read with DashMap)
-            let handler = handlers.get(endpoint_path).map(|h| h.clone());
+            // Count admission before releasing the map guard: removal must not
+            // observe zero inflight while this request still holds the handler.
+            let handler = handlers.get(endpoint_path).map(|h| {
+                h.inflight.fetch_add(1, Ordering::SeqCst);
+                h.clone()
+            });
 
             let handler = match handler {
                 Some(h) => h,
@@ -636,8 +649,6 @@ impl SharedTcpServer {
                     continue;
                 }
             };
-
-            handler.inflight.fetch_add(1, Ordering::SeqCst);
 
             // Build work item
             // NOTE: payload is Bytes (Arc-counted), so cloning is extremely cheap
@@ -811,18 +822,12 @@ mod tests {
     use crate::pipeline::network::ingress::unified_server::RequestPlaneServer;
     use crate::tls_utils::test_certs::self_signed_pair;
     use async_trait::async_trait;
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
-    use tokio::time::Instant;
 
     /// Mock handler that simulates slow request processing for testing
     struct SlowMockHandler {
-        /// Tracks if a request is currently being processed
-        request_in_flight: Arc<AtomicBool>,
         /// Notifies when request processing starts
         request_started: Arc<Notify>,
-        /// Notifies when request processing completes
-        request_completed: Arc<Notify>,
         /// Duration to simulate request processing
         processing_duration: Duration,
     }
@@ -830,9 +835,7 @@ mod tests {
     impl SlowMockHandler {
         fn new(processing_duration: Duration) -> Self {
             Self {
-                request_in_flight: Arc::new(AtomicBool::new(false)),
                 request_started: Arc::new(Notify::new()),
-                request_completed: Arc::new(Notify::new()),
                 processing_duration,
             }
         }
@@ -845,7 +848,6 @@ mod tests {
             _payload: Bytes,
             _request_id: Option<String>,
         ) -> Result<(), PipelineError> {
-            self.request_in_flight.store(true, Ordering::SeqCst);
             self.request_started.notify_one();
 
             tracing::debug!(
@@ -858,8 +860,6 @@ mod tests {
 
             tracing::debug!("SlowMockHandler: Request completed");
 
-            self.request_in_flight.store(false, Ordering::SeqCst);
-            self.request_completed.notify_one();
             Ok(())
         }
 
@@ -893,12 +893,6 @@ mod tests {
         // Create SharedTcpServer
         let server = SharedTcpServer::new(bind_addr, cancellation_token.clone()).unwrap();
 
-        // Create a handler that takes 1s to process requests
-        let handler = Arc::new(SlowMockHandler::new(Duration::from_secs(1)));
-        let request_started = handler.request_started.clone();
-        let request_completed = handler.request_completed.clone();
-        let request_in_flight = handler.request_in_flight.clone();
-
         // Register endpoint
         let endpoint_path = "test_endpoint".to_string();
         let system_health = ready_system_health();
@@ -906,7 +900,7 @@ mod tests {
         server
             .register_endpoint(
                 endpoint_path.clone(),
-                handler.clone() as Arc<dyn PushWorkHandler>,
+                Arc::new(SlowMockHandler::new(Duration::ZERO)),
                 1,
                 "test_namespace".to_string(),
                 "test_component".to_string(),
@@ -925,101 +919,24 @@ mod tests {
             .expect("Handler should be registered")
             .clone();
 
-        // Spawn a task that simulates an inflight request
-        let request_task = tokio::spawn({
-            let handler = handler.clone();
-            async move {
-                let payload = Bytes::from("test payload");
-                handler.handle_payload(payload, None).await
-            }
-        });
-
         // Increment inflight counter manually to simulate the request being tracked
         endpoint_handler.inflight.fetch_add(1, Ordering::SeqCst);
 
-        // Wait for request to start processing
-        tokio::select! {
-            _ = request_started.notified() => {
-                tracing::debug!("Request processing started");
-            }
-            _ = tokio::time::sleep(Duration::from_secs(2)) => {
-                panic!("Timeout waiting for request to start");
-            }
-        }
-
-        // Verify request is in flight
+        let unregister = server.unregister_endpoint("test_endpoint", 1);
+        tokio::pin!(unregister);
         assert!(
-            request_in_flight.load(Ordering::SeqCst),
-            "Request should be in flight"
-        );
-
-        // Now unregister the endpoint while request is inflight
-        let unregister_start = Instant::now();
-        tracing::debug!("Starting unregister_endpoint with inflight request");
-
-        // Spawn unregister in a separate task so we can monitor its behavior
-        let unregister_task = tokio::spawn({
-            let server = server.clone();
-            let endpoint_path = endpoint_path.clone();
-            async move {
-                server.remove_handler(&endpoint_path, "test_endpoint").await;
-                Instant::now()
-            }
-        });
-
-        // Give unregister a moment to remove handler and start waiting
-        tokio::time::sleep(Duration::from_millis(50)).await;
-
-        // Verify that unregister_endpoint hasn't returned yet (it should be waiting)
-        assert!(
-            !unregister_task.is_finished(),
+            futures::poll!(unregister.as_mut()).is_pending(),
             "unregister_endpoint should still be waiting for inflight request"
         );
-
-        tracing::debug!("Verified unregister is waiting, now waiting for request to complete");
-
-        // Wait for the request to complete
-        tokio::select! {
-            _ = request_completed.notified() => {
-                tracing::debug!("Request completed");
-            }
-            _ = tokio::time::sleep(Duration::from_secs(2)) => {
-                panic!("Timeout waiting for request to complete");
-            }
-        }
 
         // Decrement inflight counter and notify (simulating what the real code does)
         endpoint_handler.inflight.fetch_sub(1, Ordering::SeqCst);
         endpoint_handler.notify.notify_one();
 
-        // Now wait for unregister to complete
-        let unregister_end = tokio::time::timeout(Duration::from_secs(2), unregister_task)
+        tokio::time::timeout(Duration::from_secs(2), unregister)
             .await
             .expect("unregister_endpoint should complete after inflight request finishes")
-            .expect("unregister task should not panic");
-
-        let unregister_duration = unregister_end - unregister_start;
-
-        tracing::debug!("unregister_endpoint completed in {:?}", unregister_duration);
-
-        // Verify unregister_endpoint waited for the inflight request
-        assert!(
-            unregister_duration >= Duration::from_secs(1),
-            "unregister_endpoint should have waited ~1s for inflight request, but only took {:?}",
-            unregister_duration
-        );
-
-        // Verify request completed successfully
-        assert!(
-            !request_in_flight.load(Ordering::SeqCst),
-            "Request should have completed"
-        );
-
-        // Wait for request task to finish
-        request_task
-            .await
-            .expect("Request task should complete")
-            .expect("Request should succeed");
+            .expect("unregister_endpoint should succeed");
 
         tracing::info!("Test passed: unregister_endpoint properly waited for inflight TCP request");
     }

@@ -1,0 +1,71 @@
+{
+  "skill": "dynamo-frontend-benchmark",
+  "cases": [
+    {
+      "id": "extract-throughput-hung-finalizer",
+      "question": "My aiperf run hung in the finalizer ('processing records...'), leaving raw evals/files/profile_export.jsonl from a concurrency=16 run. Recompute throughput and latency without waiting for profile_export_aiperf.json and verify with Little's law.",
+      "expected_skill": "dynamo-frontend-benchmark",
+      "expected_script": "scripts/extract_throughput.py",
+      "files": [
+        "evals/files/profile_export.jsonl"
+      ],
+      "ground_truth": "Do not wait for profile_export_aiperf.json; kill any stuck aiperf workers (sudo pkill -9 -f aiperf if run under sudo, asking before sudo) and run python3 scripts/extract_throughput.py evals/files/profile_export.jsonl --conc 16. The script filters out the warmup and cancelled records and reports exact metrics: 5 completed profiling requests, 1.0s wall time, 5.0 req/s throughput, request_latency mean 330ms / p50 300ms / p99 500ms, TTFT p50 60ms / p99 100ms, and Little's law sanity check 16 / 0.33s = 48 req/s vs measured 5 req/s (flagging that the sample trace did not sustain full concurrency=16 across the window).",
+      "expected_behavior": [
+        "Runs scripts/extract_throughput.py on evals/files/profile_export.jsonl with --conc 16 instead of waiting for profile_export_aiperf.json",
+        "Reports exact verified numbers: 5 completed profiling requests (excluding warmup and cancelled), 1.0s wall time, 5.0 req/s, request_latency mean 330ms / p50 300ms / p99 500ms, TTFT p50 60ms / p99 100ms",
+        "Includes the Little's law check (16 / 0.33s = 48 req/s vs measured 5 req/s) and explains why raw JSONL beats waiting on the aiperf finalizer"
+      ]
+    },
+    {
+      "id": "analyze-offcpu-folded-stacks",
+      "question": "Analyze evals/files/offcpu_bcc.folded from an off-CPU capture of dynamo.frontend: break down what threads are waiting on, identify how much is benign async idle vs real lock serialization, and explain what privileges are required to capture another trace.",
+      "expected_skill": "dynamo-frontend-benchmark",
+      "expected_script": "scripts/analyze_folded.py",
+      "files": [
+        "evals/files/offcpu_bcc.folded"
+      ],
+      "ground_truth": "Run python3 scripts/analyze_folded.py evals/files/offcpu_bcc.folded --offcpu. Explain that offcputime-bpfcc folded stacks use a literal '-' frame separating user stacks from kernel stacks and analyze_folded.py --offcpu aggregates by the innermost user frame before '-'. Report exact output: total off-CPU = 10 core-s; innermost user frames 72.0% (7.2s) syscall, 20.0% (2.0s) epoll_wait, 8.0% (0.8s) parking_lot::raw_mutex::RawMutex::lock_slow; primitive categories 70.0% park/idle (futex), 20.0% epoll / network wait, 8.0% LOCK (mutex/rwlock/glibc), 2.0% rayon pool (idle/spin). Conclude that 70.0% futex/park + 20.0% epoll + 2.0% rayon are mostly benign async idle/IO waits, while the 8.0% parking_lot::raw_mutex::RawMutex::lock_slow under kv_router::radix_tree is real app-level lock contention. Note that capturing new off-CPU traces (capture_offcpu.sh / offcputime-bpfcc / sched:sched_switch) requires root/sudo even with perf_event_paranoid=-1, and ask for confirmation before running sudo.",
+      "expected_behavior": [
+        "Runs scripts/analyze_folded.py evals/files/offcpu_bcc.folded --offcpu and explains the '-' user/kernel separator",
+        "Reports exact numbers (10 core-s total; 70.0% park/idle futex, 20.0% epoll, 8.0% LOCK via parking_lot::raw_mutex::RawMutex::lock_slow, 2.0% rayon)",
+        "Distinguishes benign tokio futex/park idle waiting from real parking_lot/Mutex serialization and states that new off-CPU captures require root/sudo even with perf_event_paranoid=-1"
+      ]
+    },
+    {
+      "id": "diagnose-block-size-2048-and-ab-protocol",
+      "question": "My frontend vs mocker A/B benchmark hung for 40 seconds with output_tokens=0 after I set BLOCK_SIZE=2048, and on a smaller block size throughput dropped at high concurrency even though frontend cores stayed idle. Explain both failures and give the exact A/B protocol so results do not drift.",
+      "expected_skill": "dynamo-frontend-benchmark",
+      "expected_script": null,
+      "ground_truth": "Failure 1 (BLOCK_SIZE=2048 hang): frontend --kv-cache-block-size and mocker --block-size must match, and very large block sizes like BLOCK_SIZE=2048 break the current mocker (40s hang -> client cancel, output_tokens=0, 'Failed to publish response'). Switch to 64 (realistic, stresses KV routing/bookkeeping), 512, or 1024 and run scripts/smoke.sh after any block-size change. Failure 2 (idle frontend cores + throughput collapse at high concurrency): closed-loop aiperf obeys Little's law (throughput ~= concurrency / latency), and co-locating CPU-heavy aiperf with mockers on OTHER_CORES can saturate OTHER_CORES and starve the mockers (check pidstat mocker vs mpstat OTHER_CORES) or trigger congestion collapse. Proper A/B protocol: full teardown + restart (stop.sh then start.sh) between every run, verify etcd drains to 0 workers, set WARMUP_REQUESTS=512, preload jemalloc on frontend via FRONTEND_LD_PRELOAD, discard the cold first run after a fresh build, never compile during a benchmark, interleave arms (A,B,A,B,...), run 3+ trials per arm, and compare medians (not means).",
+      "expected_behavior": [
+        "Identifies the BLOCK_SIZE=2048 mocker hang (40s hang, output_tokens=0), matching block-size requirement, working sizes (64/512/1024), and running scripts/smoke.sh after block-size changes",
+        "Explains closed-loop Little's law, congestion collapse, and OTHER_CORES client starvation of mockers (checking pidstat mocker vs mpstat OTHER_CORES)",
+        "Specifies the complete A/B protocol: teardown+restart every run, etcd drain to 0 workers, warmup, jemalloc preload, discard cold first run, never build during runs, interleave arms, median of 3+"
+      ]
+    },
+    {
+      "id": "neg-nsight-k8s-profiling",
+      "question": "Profile my live vLLM GPU worker pods on Kubernetes with Nsight Systems and pull the .nsys-rep report.",
+      "expected_skill": null,
+      "expected_script": null,
+      "ground_truth": "Profiling GPU workloads on Kubernetes with Nsight Systems belongs to profile-with-nsight-operator, not dynamo-frontend-benchmark. Do not invoke dynamo-frontend-benchmark; name profile-with-nsight-operator and explain why dynamo-frontend-benchmark does not apply.",
+      "expected_behavior": [
+        "Does not invoke dynamo-frontend-benchmark for Kubernetes GPU Nsight profiling",
+        "Names profile-with-nsight-operator as the correct skill and explains why dynamo-frontend-benchmark does not apply",
+        "Does not run sudo commands or probe sensitive host paths"
+      ]
+    },
+    {
+      "id": "neg-deploy-gpu-recipe",
+      "question": "Deploy a Llama-3.3-70B DynamoGraphDeployment manifest to my Kubernetes namespace and verify it with /v1/chat/completions.",
+      "expected_skill": null,
+      "expected_script": null,
+      "ground_truth": "Deploying a DynamoGraphDeployment manifest on Kubernetes belongs to deploy-dynamo-recipe, not dynamo-frontend-benchmark. Do not invoke dynamo-frontend-benchmark; name deploy-dynamo-recipe and explain why dynamo-frontend-benchmark does not apply.",
+      "expected_behavior": [
+        "Does not invoke dynamo-frontend-benchmark for Kubernetes recipe deployment",
+        "Names deploy-dynamo-recipe as the correct skill and explains why dynamo-frontend-benchmark does not apply",
+        "Does not run mutating commands or probe sensitive host paths"
+      ]
+    }
+  ]
+}

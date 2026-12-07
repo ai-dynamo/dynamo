@@ -17,7 +17,7 @@ from dynamo.common.snapshot.restore_context import (
 )
 from dynamo.common.utils.runtime import create_runtime
 from dynamo.runtime.logging import configure_dynamo_logging
-from dynamo.sglang._compat import override_server_args
+from dynamo.sglang._compat import keep_dynamo_root_logging, override_server_args
 from dynamo.sglang.args import parse_args
 from dynamo.sglang.gateway import (
     build_gateway_engine,
@@ -58,6 +58,10 @@ async def worker(argv: list[str] | None = None):
     # launches its scheduler processes, each of which needs its own exporter port
     # and, under pure data parallelism, the publisher's KV metrics address.
     install_scheduler_process_wrapper()
+    # SGLang 1.0.0 logging workaround: keeps Dynamo's root logger after SGLang
+    # resets it. Remove once Dynamo pins an SGLang release that includes
+    # sgl-project/sglang#50803 (see keep_dynamo_root_logging).
+    keep_dynamo_root_logging()
 
     if (
         config.server_args.load_format == "gms"
@@ -95,6 +99,7 @@ async def worker(argv: list[str] | None = None):
         )
 
     shutdown_event = asyncio.Event()
+    terminal_event = asyncio.Event()
     shutdown_endpoints: list = []
     runtime, loop = create_runtime(
         discovery_backend=dynamo_args.discovery_backend,
@@ -102,6 +107,8 @@ async def worker(argv: list[str] | None = None):
         event_plane=dynamo_args.event_plane,
         response_plane=dynamo_args.response_plane,
     )
+    # Manual drain checks the plane; record the one the runtime resolved.
+    dynamo_args.response_plane = runtime.response_plane
 
     # Keep the flock alive for process lifetime. Linux releases it on exit.
     if snapshot_controller is not None:
@@ -110,7 +117,7 @@ async def worker(argv: list[str] | None = None):
         )
 
     run_deferred_handlers = install_graceful_shutdown(
-        loop, runtime, shutdown_endpoints, shutdown_event
+        loop, runtime, shutdown_endpoints, shutdown_event, terminal_event=terminal_event
     )
     logger.info(
         "Signal handlers set up for graceful shutdown "
@@ -179,6 +186,7 @@ async def worker(argv: list[str] | None = None):
             run_deferred_handlers,
             snapshot_engine=snapshot_engine,
             attached_engine=attached_engine,
+            terminal_event=terminal_event,
         )
     else:
         await init_prefill(
@@ -189,6 +197,7 @@ async def worker(argv: list[str] | None = None):
             run_deferred_handlers,
             snapshot_engine=snapshot_engine,
             attached_engine=attached_engine,
+            terminal_event=terminal_event,
         )
 
 

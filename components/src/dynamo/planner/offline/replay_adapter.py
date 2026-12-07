@@ -66,6 +66,7 @@ from dynamo.planner.core.engine_protocol import (
 from dynamo.planner.core.types import (
     FpmObservations,
     PlannerEffects,
+    RequestFlowObservation,
     RetuneDecision,
     RetuneInputs,
     ScheduledTick,
@@ -79,8 +80,8 @@ from dynamo.planner.monitoring.traffic_metrics import Metrics
 from dynamo.planner.plugins.clock import VirtualClock
 from dynamo.planner.plugins.orchestrator.engine_adapter import OrchestratorEngineAdapter
 from dynamo.planner.reconfiguration import (
-    PREDICTOR_FIELDS,
     candidate_config,
+    predictor_rebuild_required,
     prepare_predictor,
     runtime_candidate_errors,
 )
@@ -140,6 +141,31 @@ def _update_fpm_cache(
     for key in list(cache):
         if key[0] not in active_worker_ids_as_str:
             del cache[key]
+
+
+def _request_flow(window: dict[str, Any]) -> Optional[RequestFlowObservation]:
+    """Request flow of one tick's TrafficStats dict (``num_req`` arrivals,
+    ``shape_count`` completed, non-rejected requests); None when a count or
+    ``duration_s`` is absent. The request duration is the time to first
+    token plus the output tokens at the observed token gap, unknown without
+    all three."""
+    if any(window.get(key) is None for key in ("num_req", "shape_count", "duration_s")):
+        return None
+    arrivals = float(window["num_req"])
+    completions = float(window["shape_count"])
+    mean_request_duration_s = None
+    if completions > 0 and all(
+        window.get(key) is not None for key in ("avg_ttft_ms", "avg_osl", "avg_itl_ms")
+    ):
+        mean_request_duration_s = (
+            window["avg_ttft_ms"] + window["avg_osl"] * window["avg_itl_ms"]
+        ) / 1000.0
+    return RequestFlowObservation(
+        duration_s=window["duration_s"],
+        arrivals=arrivals,
+        completions=completions,
+        mean_request_duration_s=mean_request_duration_s,
+    )
 
 
 def _merge_traffic(
@@ -376,7 +402,7 @@ class ReplayPlannerAdapter:
         tick = self._pending_tick
         tick_input = self._build_tick_input(tick, result)
         effects: PlannerEffects = self._run_sync(self._engine.tick(tick, tick_input))
-        self._apply_retune_decisions(effects.retune_decisions)
+        reconfigured = self._apply_retune_decisions(effects.retune_decisions)
         emit_diagnostics = self._should_emit_tick_diagnostics(tick, effects)
         self._total_ticks += 1
         if self._capture_details:
@@ -416,8 +442,14 @@ class ReplayPlannerAdapter:
 
         next_tick_ms: Optional[float] = None
         if effects.next_tick is not None:
-            self._pending_tick = effects.next_tick
-            next_tick_ms = effects.next_tick.at_s * 1000.0
+            # The tick's next tick was planned before its decisions applied.
+            self._pending_tick = (
+                self._engine.next_scheduled_tick()
+                if reconfigured
+                and isinstance(self._engine, ReconfigurableEngineProtocol)
+                else effects.next_tick
+            )
+            next_tick_ms = self._pending_tick.at_s * 1000.0
 
         decision = {
             "target_prefill": target_prefill,
@@ -459,15 +491,17 @@ class ReplayPlannerAdapter:
             self._ticks.append(tick_record)
         return decision
 
-    def _apply_retune_decisions(self, decisions: Sequence[RetuneDecision]) -> None:
-        """Record retune decisions and apply their planner changes.
+    def _apply_retune_decisions(self, decisions: Sequence[RetuneDecision]) -> bool:
+        """Record retune decisions and apply their planner changes; whether
+        any were applied.
 
         Planner changes take effect from the next tick, as live. The
         controller validated them when it decided, so any error here is a
         bug and fails the replay.
         """
+        applied = False
         if not decisions:
-            return
+            return applied
         # Decisions are rare (at most a few per retune window).
         self._retune_decisions = (*self._retune_decisions, *decisions)
         capabilities = self._capabilities or WorkerCapabilities()
@@ -494,20 +528,21 @@ class ReplayPlannerAdapter:
                     f"planner configuration: {'; '.join(errors)}"
                 )
             predictor = None
-            if any(
-                getattr(candidate, field) != getattr(self._config, field)
-                for field in PREDICTOR_FIELDS
-            ):
+            if predictor_rebuild_required(self._config, candidate):
+                # The sweep bucketed the warmup at the candidate's throughput
+                # interval, as the swapped-in predictor steps.
                 predictor = prepare_predictor(
                     candidate, capabilities, decision.predictor_warmup
                 )
             engine.apply_runtime_configuration(candidate, changes.keys(), predictor)
+            applied = True
             logger.info(
                 "Retune %s (%s) applied planner changes %s",
                 decision.decision_id,
                 decision.outcome,
                 changes,
             )
+        return applied
 
     def finalize(
         self, lifecycle_operations: list[dict[str, Any]] | None = None
@@ -576,6 +611,11 @@ class ReplayPlannerAdapter:
                 else asdict(tick_input.worker_counts)
             ),
             "fpm_observations": None,
+            "request_flow": (
+                None
+                if tick_input.request_flow is None
+                else asdict(tick_input.request_flow)
+            ),
         }
         observations = tick_input.fpm_observations
         if observations is None:
@@ -975,7 +1015,11 @@ class ReplayPlannerAdapter:
         # accumulate it so a need_traffic_metrics tick sees the full window since the
         # last consumed one (the planner consumes traffic only on throughput ticks).
         tick_traffic = result.get("traffic")
+        request_flow = None
         if tick_traffic is not None:
+            # The load loop reads the flow of this tick alone, so take it
+            # before the window is merged for the next throughput tick.
+            request_flow = _request_flow(tick_traffic)
             self._pending_traffic = _merge_traffic(
                 getattr(self, "_pending_traffic", None), tick_traffic
             )
@@ -1017,6 +1061,7 @@ class ReplayPlannerAdapter:
             traffic=traffic,
             worker_counts=worker_counts,
             fpm_observations=fpm_observations,
+            request_flow=request_flow,
         )
 
 
