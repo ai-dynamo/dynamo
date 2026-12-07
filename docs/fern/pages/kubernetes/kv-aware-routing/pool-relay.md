@@ -31,6 +31,70 @@ requests or choose a destination data center. For the producer model, see
 See [Using the Dynamo Frontend](dynamo-frontend.md) for worker KV-event configuration and
 [Runtime Configuration](../../reference/components/runtime-configuration.mdx) for shared runtime settings.
 
+## Deploy with the Operator
+
+Use `DynamoPoolRelay` for active Relay replicas managed by the operator. Install an operator that
+includes this CRD and use a Relay image built from the same revision. The image must run
+`dynamo.pool_relay` with the `--sources-file` option; an older image with only
+`dynamo.kv_dc_relay` will not start this workload.
+
+Create the resource in the same Kubernetes namespace and with the same name as an existing DGD.
+The DGD must use Kubernetes pod-mode discovery, have at least one worker, and avoid
+`globalDynamoNamespace` on its workers and frontends. Its name must start with a lowercase letter,
+contain only lowercase letters, digits, and hyphens, and be at most 52 characters so the operator
+can create a `<dgd>-pool-relay` Service.
+
+Save the following as `pool-relay-operator.yaml`. Replace the image and cluster ID, then match the
+transport settings to the DGD's workers. The [operator sample](https://github.com/ai-dynamo/dynamo/blob/main/deploy/operator/samples/dynamo-pool-relay.yaml)
+has the same fields.
+
+```yaml
+apiVersion: nvidia.com/v1alpha1
+kind: DynamoPoolRelay
+metadata:
+  name: green
+  namespace: inference
+spec:
+  clusterId: example-cluster
+  replicas: 2
+  podTemplate:
+    spec:
+      containers:
+        - name: main
+          image: REPLACE_WITH_RELAY_IMAGE
+          env:
+            - name: DYN_REQUEST_PLANE
+              value: tcp
+            - name: DYN_EVENT_PLANE
+              value: zmq
+```
+
+```bash
+kubectl -n inference get dgd green
+kubectl apply -f pool-relay-operator.yaml
+kubectl -n inference wait dynamopoolrelay/green --for=condition=Ready --timeout=300s
+kubectl -n inference get dynamopoolrelay green -o jsonpath='{.status.endpoint}{"\n"}'
+```
+
+`Ready` means all requested Relay listeners are available. It does not mean that the DGD's models
+or KV pools are ready. The endpoint is cluster-local and is empty after withdrawal or a failed
+reconciliation. If `Ready` is False, inspect the condition reason with
+`kubectl -n inference describe dynamopoolrelay green` and check the Relay Pod logs. To publish
+serving load, set `DYN_SERVING_LOAD_PUBLISH=1` on the DGD's frontend Pods.
+
+The `podTemplate` follows DGD's Pod configuration shape. Put the image and transport environment
+on its `main` container. You can also set image pull secrets, resources, and sidecars there. The
+operator supplies the main command, listener ports and probes, source volume, service account,
+and Relay identity environment variables; leave those out of the template. Reserved environment
+names are `DYN_NAMESPACE`, `DYN_DISCOVERY_BACKEND`, `DYN_KUBE_DISCOVERY_MODE`, `DYN_SYSTEM_PORT`,
+`DYN_TCP_RESPONSE_STREAM_HOST`, `DYN_TCP_RESPONSE_STREAM_PORT`, `DYN_CLUSTER_ID`, `DYN_RELAY_BIND`,
+`DYN_RELAY_CONNECTION_REVISION`, `DYN_RELAY_NAMESPACES`, `DYN_RELAY_WATCH_ALL`,
+`DYN_RELAY_ENDPOINT_PREFIXES`, `POD_NAME`, `POD_NAMESPACE`, and `POD_UID`. The main container
+cannot use `envFrom` because it could override those values.
+
+The manual manifest below runs one Relay replica and is not an HA deployment. Use it when the
+operator does not manage your Relay.
+
 ## Discovery Scope
 
 The example assumes an existing Kubernetes namespace named `dynamo` and watches every Dynamo
@@ -315,8 +379,59 @@ unrestricted LoadBalancer or expose the pod port to another data center directly
 For access across a trust boundary, terminate TLS in an external proxy and route only its
 protected listener through your network ingress. Keep its upstream connection HTTP/2
 and allow long-lived server streams. See the
-[gRPC contract](https://github.com/ai-dynamo/dynamo/blob/main/lib/llm/src/pool_relay/docs/grpc-contract.md)
+[gRPC contract](https://github.com/ai-dynamo/dynamo/blob/main/lib/global/pool-relay/src/docs/grpc-contract.md)
 for message sizes, reconnect behavior, and error reasons.
+
+### Export to Other Clusters with MCS
+
+When the operator is configured with a Multi-Cluster Services implementation
+(`dynamo-operator.dynamo.multiCluster.mcsImplementation`, `mcs` or `karmada`), a `DynamoPoolRelay`
+also makes its DGD a Global Router pool. The operator creates a `multicluster.x-k8s.io/v1alpha1`
+`ServiceExport` in the DGD's namespace for the PoolRelay Service, `<dgd>-pool-relay`, and for the
+Service of each frontend component, `<dgd>-<component name>` in lowercase with dots replaced by
+dashes. The Global Discovery Service reads the imported EndpointSlices of those Services to list the
+pool. It finds the frontends by a Service name suffix, `-frontend` by default, which matches a
+frontend component named `Frontend`. The operator does not know that suffix, so a frontend component
+with another name is exported but not found until the suffix matches it.
+
+The operator exports a Service only while it exists, and a Service that does not exist yet is
+exported once it does. It finds a frontend's Service by its name alone, whichever workload path
+created it, so it also exports a Service of that name that someone else created in the DGD's
+namespace. It exports the PoolRelay Service only while the relay controls it.
+
+The `DynamoPoolRelay` owns these exports, so deleting it deletes them. They follow the relay's own
+Service: the operator withdraws them whenever it withdraws that Service, for example when the DGD is
+deleted or has no workers, as the relay's `Ready` condition reports, and exports a DGD created again
+under the relay's name. Renaming or removing a frontend component withdraws that component's export.
+While the relay is an export's controller, the operator restores the export's DGD label and
+controller reference if someone changes them. The operator leaves alone any `ServiceExport` that the
+relay does not control: one that a user created, or one whose controller reference someone removed
+or replaced. Such an export stays when the pool is withdrawn, and is not deleted with the relay; once
+it is deleted, the operator creates its own. Without a configured implementation, the operator
+creates no exports. Clearing the implementation leaves the exports that it created in place, no longer
+maintained, until their `DynamoPoolRelay`s are deleted.
+
+Set `clusterId` to the name that the MCS implementation gives this cluster, because the Global
+Discovery Service matches the pool's registration to its imports by that name: with standard MCS,
+the cluster's ID in its ClusterSet, which the About API's `ClusterProperty`
+`cluster.clusterset.k8s.io` holds; with Karmada, this cluster's member cluster name.
+
+The MCS implementation reports on each export in the export's status, with the conditions `Valid`,
+`Ready` and `Conflict`; Karmada writes none. The operator reports on the pool's exports in the
+relay's `Exported` condition: `True` once the Services that the pool can export are exported,
+`False` with reason `Withdrawn` while the relay is withdrawn, and otherwise `False` with the reason of
+the pool's first problem below; its message lists every problem. When the condition changes, the
+operator also records a Warning event for each problem. `kubectl describe dynamopoolrelay <name>`
+shows both.
+
+| Reason | Meaning |
+| --- | --- |
+| `ServiceNotOwned` | A Service named `<dgd>-pool-relay` exists, but the relay does not control it, so it is not exported. |
+| `InvalidServiceName` | No Service can have a name that the pool needs, so that Service is not exported. For example, a frontend component's Service name, `<dgd>-<component name>`, is longer than 63 characters. |
+| `ServiceNameTooLong` | With `karmada`, a Service name is longer than 55 characters, which Karmada cannot import, so that Service is not exported. |
+| `NoFrontend` | The DGD has no frontend component, so the Global Router has nowhere to send the pool's requests. |
+| `ClusterIDMismatch` | With `mcs`, the relay's `clusterId` differs from the cluster's ID in its ClusterSet. The Global Discovery Service lists the pool only when they match. The operator watches the property, so creating, changing or deleting it checks every pool again. It skips the check when the cluster has no such property, or did not serve the About API when the operator started. |
+| `ExportFailed` | Listing, creating, repairing or deleting an export, reading one of the pool's Services, or reading the cluster's ID in its ClusterSet failed. The operator retries with backoff. |
 
 ## Optional mTLS Sidecar
 

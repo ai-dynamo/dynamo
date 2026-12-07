@@ -65,6 +65,11 @@ def _has_arg(args: list[str], key: str) -> bool:
     return any(arg == key or arg.startswith(f"{key}=") for arg in args)
 
 
+_LEGACY_DP_ARGS = ("--data-parallel-size", "--dp-size", "--dp")
+# SGLang 1.0.0 removed --enable-dp-attention; attention DP is sized directly.
+_ATTN_DP_ARGS = ("--attention-data-parallel-size", "--attn-dp-size")
+
+
 # SGLang 0.5.21 removed these aliases, which argparse now rejects as ambiguous;
 # generator templates still emit them, so map each to the -decode form it meant.
 _LEGACY_CUDA_GRAPH_ARGS = {
@@ -102,7 +107,9 @@ def _ensure_safe_prefill_cuda_graph_bs(args: list[str]) -> list[str]:
     if max_running_requests_int == 1:
         dp_size = _int_arg_value(
             parsed_args,
-            ("--data-parallel-size", "--dp-size", "--dp"),
+            _ATTN_DP_ARGS
+            if any(_has_arg(parsed_args, key) for key in _ATTN_DP_ARGS)
+            else _LEGACY_DP_ARGS,
             default=1,
         )
         safe_bs = max(1, dp_size)
@@ -114,18 +121,16 @@ def _normalize_prefill_dp_limits(args: list[str]) -> list[str]:
     """Keep SGLang's per-rank request limit positive under DP attention."""
     args = _ensure_safe_prefill_cuda_graph_bs(args)
     parsed_args = break_arguments(args)
-    if not _has_arg(parsed_args, "--enable-dp-attention"):
+    if any(_has_arg(parsed_args, key) for key in _ATTN_DP_ARGS):
+        dp_keys = _ATTN_DP_ARGS
+    elif _has_arg(parsed_args, "--enable-dp-attention"):
+        dp_keys = _LEGACY_DP_ARGS
+    else:
         return args
 
-    dp_size_value = _arg_value_any(
-        parsed_args,
-        ("--data-parallel-size", "--dp-size", "--dp"),
-    )
+    dp_size_value = _arg_value_any(parsed_args, dp_keys)
     if dp_size_value is None:
-        if any(
-            _has_arg(parsed_args, key)
-            for key in ("--data-parallel-size", "--dp-size", "--dp")
-        ):
+        if any(_has_arg(parsed_args, key) for key in dp_keys):
             raise ValueError("SGLang data parallel size must have an integer value")
         dp_size = 1
     else:
@@ -174,6 +179,18 @@ def _normalize_prefill_dp_limits(args: list[str]) -> list[str]:
     )
 
 
+# Disagg blueprint defaults that AIC engine tuning may omit. SGLang binds the
+# prefill bootstrap server to --host, whose default (127.0.0.1) decode workers
+# in other pods cannot reach. Without a fixed bootstrap port, dynamo.sglang
+# reserves a free one per process, and SGLang before 0.5.12 does not sync rank
+# 0's port to the other ranks of a multinode prefill worker.
+_DISAGG_DEFAULT_ARGS = (
+    ("--disaggregation-transfer-backend", "nixl"),
+    ("--disaggregation-bootstrap-port", "12345"),
+    ("--host", "0.0.0.0"),
+)
+
+
 class SGLangConfigModifier(BaseConfigModifier):
     BACKEND = "sglang"
 
@@ -187,31 +204,20 @@ class SGLangConfigModifier(BaseConfigModifier):
         return update_image(config, image)
 
     @classmethod
-    def _apply_disagg_workers(
-        cls,
-        cfg: Config,
-        prefill_cli_args: list[str],
-        prefill_replicas: int,
-        prefill_gpus: int,
-        decode_cli_args: list[str],
-        decode_replicas: int,
-        decode_gpus: int,
-        num_gpus_per_node: int | None = None,
-    ) -> None:
-        # Rename before the prefill safety check so it sees generated values.
-        prefill_cli_args = _normalize_prefill_dp_limits(
-            _rename_legacy_cuda_graph_args(prefill_cli_args)
+    def _finalize_disagg_cli_args(
+        cls, args: list[str], role: SubComponentType
+    ) -> list[str]:
+        if role == SubComponentType.PREFILL:
+            # Rename before the prefill safety check so it sees generated values.
+            args = _normalize_prefill_dp_limits(_rename_legacy_cuda_graph_args(args))
+        # SGLang treats a missing --disaggregation-mode as aggregated serving.
+        finalized = set_unique_argument_value(
+            break_arguments(args), "--disaggregation-mode", role.value
         )
-        super()._apply_disagg_workers(
-            cfg,
-            prefill_cli_args=prefill_cli_args,
-            prefill_replicas=prefill_replicas,
-            prefill_gpus=prefill_gpus,
-            decode_cli_args=decode_cli_args,
-            decode_replicas=decode_replicas,
-            decode_gpus=decode_gpus,
-            num_gpus_per_node=num_gpus_per_node,
-        )
+        for key, value in _DISAGG_DEFAULT_ARGS:
+            if not _has_arg(finalized, key):
+                finalized = append_argument(finalized, [key, value])
+        return finalized
 
     @classmethod
     def _apply_worker_config(
@@ -423,7 +429,9 @@ class SGLangConfigModifier(BaseConfigModifier):
         args = remove_valued_arguments(args, "--dp-size")
         args = remove_valued_arguments(args, "--data-parallel-size")
 
-        # 4. Remove --enable-dp-attention if present
+        # 4. Remove attention DP if present
+        for flag in _ATTN_DP_ARGS:
+            args = remove_valued_arguments(args, flag)
         if "--enable-dp-attention" in args:
             args.remove("--enable-dp-attention")
 
@@ -454,14 +462,15 @@ class SGLangConfigModifier(BaseConfigModifier):
         args = remove_valued_arguments(args, "--tp-size")
         args = remove_valued_arguments(args, "--tensor-parallel-size")
 
-        # 2. Set --dp=dep_size (data parallelism across experts)
-        args = set_argument_value(args, "--dp", str(dep_size))
-        args = remove_valued_arguments(args, "--dp-size")
-        args = remove_valued_arguments(args, "--data-parallel-size")
-
-        # 3. Enable --enable-dp-attention
-        if "--enable-dp-attention" not in args:
-            args = append_argument(args, "--enable-dp-attention")
+        # 2. Set --attn-dp-size=dep_size (one attention DP rank per GPU).
+        # SGLang 1.0.0 removed --enable-dp-attention, and --dp now counts
+        # replicas, so drop both.
+        args = set_argument_value(args, "--attn-dp-size", str(dep_size))
+        args = remove_valued_arguments(args, "--attention-data-parallel-size")
+        for flag in _LEGACY_DP_ARGS:
+            args = remove_valued_arguments(args, flag)
+        if "--enable-dp-attention" in args:
+            args.remove("--enable-dp-attention")
 
         # 4. Set --ep=dep_size (expert parallelism size)
         args = set_argument_value(args, "--ep", str(dep_size))
@@ -508,9 +517,8 @@ class SGLangConfigModifier(BaseConfigModifier):
 
         args = break_arguments(args)
         try:
-            idx = args.index("--http-port")
-            return int(args[idx + 1])
-        except (ValueError, IndexError):
+            return int(_arg_value(args, "--http-port") or "")
+        except ValueError:
             logger.warning(
                 "Port not found in configuration args, using default port: %s",
                 DYNAMO_RUN_DEFAULT_PORT,

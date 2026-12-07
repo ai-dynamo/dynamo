@@ -47,6 +47,13 @@ has answered, and a request the gate admits while every sequence is busy waits
 inside the engine without a response, holding both, until the test closes a
 stream ahead of it.
 
+Neither engine limit is set by default, which leaves the gate disabled: every
+request passes straight to the engine, uncounted, and a positive queue limit
+alone fails the worker's startup. So every scenario that exercises the gate sets
+an engine limit, an engine limit it leaves unset is unlimited yet still has its
+occupancy reported, and one scenario checks the disabled gate against the
+engine's own gauges.
+
 A caller that disconnects while its request is queued is a separate question
 from the gate's own cancellation handling, which its unit tests cover: whether
 the cancellation reaches the queued request at all. On the default path the
@@ -61,20 +68,22 @@ Observation is metrics-driven rather than sleep-driven: each step polls until
 the gauges show the state it needs, and counters are asserted as deltas from a
 baseline taken after readiness, never as process-global absolutes.
 
-Each scenario runs one mocker and one frontend of its own, on ports from
-`dynamo_dynamic_ports`, and shares only the session-scoped NATS and etcd, so the
-whole file is safe under xdist process parallelism; each mocker keeps its own
-generated discovery namespace. `MockerProcess` and `FrontendRouterProcess` both
-snapshot `os.environ` in their constructors, which is why the gate configuration
-is patched around construction alone — the parallelism here is between
-processes, never threads mutating one environment.
+Each scenario runs its own mocker and frontend on ports from
+`dynamo_dynamic_ports`. They share one temporary file discovery directory per
+test. Only cases that use the NATS request transport start a NATS server.
+`MockerProcess` and `FrontendRouterProcess` snapshot `os.environ` in their
+constructors. The test patches gate configuration only while constructing
+the mocker. xdist workers each have their own process environment.
 """
 
 import asyncio
 import contextlib
 import functools
 import logging
+import os
 import re
+import subprocess
+import sys
 import time
 from dataclasses import dataclass
 from typing import Any, Callable, Coroutine, Iterator
@@ -83,6 +92,7 @@ import aiohttp
 import pytest
 
 from tests.router.helper import (
+    generate_random_suffix,
     managed_runtime,
     poll_for_worker_instances,
     wait_for_frontend_ready,
@@ -102,6 +112,7 @@ logger = logging.getLogger(__name__)
 
 MODEL_NAME = FAULT_TOLERANCE_MODEL_NAME
 BLOCK_SIZE = 16
+DISCOVERY_BACKEND = "file"
 
 # Every setting the gate reads. A scenario sets the ones it names and clears the
 # rest, so an ambient value can never decide what it is testing.
@@ -487,6 +498,17 @@ class Gate:
                 occupancy[engine] = occupancy.get(engine, 0.0) + value
         return occupancy
 
+    async def await_engine_occupancy(self, expected: dict[str, int], what: str) -> None:
+        """Poll until the mocker holds exactly `expected` requests, running or
+        waiting, on each engine rank."""
+        deadline = time.monotonic() + SETTLE_TIMEOUT_S
+        while (observed := await self.engine_occupancy()) != expected:
+            assert time.monotonic() < deadline, (
+                f"timed out waiting for {what}: the engine holds {observed}, "
+                f"expected {expected}"
+            )
+            await asyncio.sleep(0.05)
+
     async def await_engine_agreement(self, what: str) -> None:
         """Poll until the mocker serves on each rank exactly the requests the
         gate admitted under that rank: the gate's rank is the engine's rank."""
@@ -679,6 +701,7 @@ def _deployment(
             request,
             mocker_args=mocker_args,
             num_mockers=num_workers,
+            store_backend=DISCOVERY_BACKEND,
             request_plane=request_plane,
         )
 
@@ -688,6 +711,7 @@ def _deployment(
             BLOCK_SIZE,
             ports.frontend_port,
             mockers.namespace,
+            store_backend=DISCOVERY_BACKEND,
             request_plane=request_plane,
             router_mode="round-robin",
             extra_env={"DYN_SYSTEM_PORT": None, **FRONTEND_LOG_ENV},
@@ -703,6 +727,7 @@ async def _ready(
         frontend_url=f"http://localhost:{frontend_port}",
         expected_num_workers=mockers.num_workers,
         engine_workers=mockers,
+        store_backend=DISCOVERY_BACKEND,
         request_plane=request_plane,
         test_payload=_payload(1, False),
     )
@@ -754,6 +779,9 @@ pytestmark = [
     pytest.mark.fault_tolerance,
     pytest.mark.mocker,
     pytest.mark.model(MODEL_NAME),
+    pytest.mark.usefixtures("file_storage_backend", "runtime_services_dynamic_ports"),
+    pytest.mark.parametrize("discovery_backend", [DISCOVERY_BACKEND], indirect=True),
+    pytest.mark.parametrize("event_plane", ["zmq"], indirect=True),
     pytest.mark.parametrize("request_plane", ["tcp", "nats"], indirect=True),
 ]
 
@@ -766,7 +794,6 @@ WAITING_SCENARIO_QUEUE_LIMIT = 3
 @pytest.mark.timeout(90)
 def test_waiting_limit_holds_requests_until_a_first_response(
     request,
-    runtime_services_session,
     predownload_tokenizers,
     request_plane,
     dynamo_dynamic_ports,
@@ -776,9 +803,10 @@ def test_waiting_limit_holds_requests_until_a_first_response(
     the first response of the one ahead of it, which keeps running and keeps
     its request capacity.
 
-    The request limit is set far above use, so the waiting limit alone is what
-    holds the queue back. The refusal leaves the worker marked overloaded and
-    never reported down, and it serves new work once the lease ends.
+    The request limit is unset, so unlimited, yet the gate still reports its
+    occupancy: the waiting limit alone is what holds the queue back. The
+    refusal leaves the worker marked overloaded and never reported down, and it
+    serves new work once the lease ends.
     """
     queue_limit = WAITING_SCENARIO_QUEUE_LIMIT
 
@@ -885,7 +913,6 @@ def test_waiting_limit_holds_requests_until_a_first_response(
         )
 
     settings = {
-        ENGINE_REQUEST_LIMIT_ENV: 100,
         ENGINE_REQUEST_WAITING_LIMIT_ENV: 1,
         REQUEST_QUEUE_LIMIT_ENV: queue_limit,
     }
@@ -903,15 +930,14 @@ def test_waiting_limit_holds_requests_until_a_first_response(
 @pytest.mark.timeout(60)
 def test_request_limit_holds_requests_until_one_finishes(
     request,
-    runtime_services_session,
     predownload_tokenizers,
     request_plane,
     dynamo_dynamic_ports,
 ):
     """Requests that have answered keep their request capacity until they
     finish. The engine has a sequence for every admitted request and the
-    waiting limit follows it, so the request limit alone holds the next one
-    back, and only a stream finishing lets it in."""
+    waiting limit is unset, so unlimited: the request limit alone holds the
+    next one back, and only a stream finishing lets it in."""
 
     async def scenario(
         gate: Gate, session: aiohttp.ClientSession, url: str, worker_id: int
@@ -962,55 +988,117 @@ def test_request_limit_holds_requests_until_one_finishes(
         _run(dynamo_dynamic_ports.frontend_port, deployment, scenario)
 
 
-######################### ENGINE AND QUEUE DEFAULTS #########################
+######################### DISABLED BY DEFAULT #########################
 
 
 @pytest.mark.timeout(60)
-def test_engine_defaults_follow_capacity_and_queue_default_allows_a_backlog(
+@pytest.mark.parametrize(
+    "settings",
+    [{}, {REQUEST_QUEUE_LIMIT_ENV: 0}],
+    ids=["defaults", "zero-queue-limit"],
+)
+def test_unset_engine_limits_pass_every_request_to_the_engine(
     request,
-    runtime_services_session,
     predownload_tokenizers,
     request_plane,
     dynamo_dynamic_ports,
+    settings,
 ):
-    """Engine defaults follow the reported capacity of one sequence. The
-    default queue accepts three requests, beyond twice that capacity, and
-    drains in FIFO order. Rust unit tests verify its exact size of 40000."""
+    """With neither engine limit set, by default or with a queue limit of zero,
+    the gate is disabled and every request passes straight to the engine.
+
+    The engine runs one sequence. With one stream running, three more streams
+    all reach the engine, which holds them in its own queue, while the gate
+    counts, queues and refuses none of them and the frontend never marks the
+    worker overloaded. Freeing the engine's sequence lets one of them answer.
+    """
+    followers = 3
 
     async def scenario(
         gate: Gate, session: aiohttp.ClientSession, url: str, worker_id: int
     ) -> None:
-        runner = await _start_running(gate, session, url, (1, 0, 0), "running")
-        queued = [
-            await _stage_waiting(
-                gate, session, url, _hold, (1, 0, index + 1), f"queued-{index}"
-            )
-            for index in range(3)
-        ]
-        await gate.assert_counters(
-            "the default queue accepts more than twice the engine capacity",
-            received=4,
-            direct=1,
+        runner = await _hold(session, url)
+        await gate.await_engine_occupancy({"0": 1}, "the running stream")
+        waiting = [asyncio.create_task(_hold(session, url)) for _ in range(followers)]
+        await gate.await_engine_occupancy(
+            {"0": 1 + followers}, "every stream to reach the engine"
         )
+        assert not any(
+            task.done() for task in waiting
+        ), "only the running stream has the engine's sequence"
+        assert await gate.totals() == (0, 0, 0)
+        for rank in gate.ranks:
+            await gate.assert_counters("every stream reaching the engine", rank)
 
-        released = runner
-        for index, task in enumerate(queued):
-            released.close()
-            released = await _result(task, f"queued-{index}")
-            await gate.await_counter("queue", index + 1, f"queued-{index} to enter")
-            await gate.await_occupancy(
-                1, 0, 2 - index, f"queued-{index} to answer in FIFO order"
-            )
-        released.close()
-        await gate.await_idle()
-        await gate.assert_counters(
-            "the queue has drained", received=4, direct=1, queue=3
+        runner.close()
+        done, pending = await asyncio.wait(
+            waiting, timeout=OUTCOME_TIMEOUT_S, return_when=asyncio.FIRST_COMPLETED
         )
+        assert len(done) == 1, f"one stream answers on the freed sequence: {done}"
+        done.pop().result().close()
+        for task in pending:
+            task.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
+        await gate.await_engine_occupancy({"0": 0}, "the engine to drain")
+        for rank in gate.ranks:
+            await gate.assert_counters("the engine draining", rank)
+        assert not _routing_events(
+            gate, "worker_overloaded"
+        ), "a disabled gate must never refuse work"
 
     with _deployment(
-        request, dynamo_dynamic_ports, request_plane, {}, max_num_seqs=1
+        request, dynamo_dynamic_ports, request_plane, settings, max_num_seqs=1
     ) as deployment:
         _run(dynamo_dynamic_ports.frontend_port, deployment, scenario)
+
+
+@pytest.mark.timeout(90)
+def test_a_queue_limit_without_an_engine_limit_fails_worker_startup(
+    request,
+    predownload_tokenizers,
+    request_plane,
+    dynamo_dynamic_ports,
+):
+    """A positive queue limit with neither engine limit set is a configuration
+    error: the worker never starts serving, and the mocker exits nonzero with
+    an error naming the queue setting and how to set an engine limit."""
+    env = {
+        name: value
+        for name, value in os.environ.items()
+        if name not in ADMISSION_SETTINGS
+    }
+    env.update(
+        {
+            REQUEST_QUEUE_LIMIT_ENV: "4",
+            "DYN_REQUEST_PLANE": request_plane,
+            # The runtime binds its system port before the gate reads its
+            # configuration, so it is this test's own, as in every scenario.
+            "DYN_SYSTEM_PORT": str(dynamo_dynamic_ports.system_ports[0]),
+        }
+    )
+    command = [
+        sys.executable,
+        "-m",
+        "dynamo.mocker",
+        "--model-path",
+        MODEL_NAME,
+        "--endpoint",
+        f"dyn://test-namespace-{generate_random_suffix()}.mocker.generate",
+        "--discovery-backend",
+        DISCOVERY_BACKEND,
+        "--num-workers",
+        "1",
+    ]
+    result = subprocess.run(
+        command, env=env, capture_output=True, text=True, timeout=60
+    )
+    output = result.stdout + result.stderr
+    assert result.returncode == 1, output
+    assert (
+        f"Backend admission request queue limit {REQUEST_QUEUE_LIMIT_ENV}=4 requires "
+        f"an engine limit: set {ENGINE_REQUEST_LIMIT_ENV} (or --engine-request-limit) "
+        f"or {ENGINE_REQUEST_WAITING_LIMIT_ENV}, or set {REQUEST_QUEUE_LIMIT_ENV} to 0"
+    ) in output, output
 
 
 ######################### ALIASES #########################
@@ -1019,7 +1107,6 @@ def test_engine_defaults_follow_capacity_and_queue_default_allows_a_backlog(
 @pytest.mark.timeout(60)
 def test_legacy_aliases_configure_the_request_and_queue_limits(
     request,
-    runtime_services_session,
     predownload_tokenizers,
     request_plane,
     dynamo_dynamic_ports,
@@ -1054,7 +1141,6 @@ def test_legacy_aliases_configure_the_request_and_queue_limits(
 @pytest.mark.timeout(60)
 def test_the_former_waiting_limit_name_configures_the_waiting_limit(
     request,
-    runtime_services_session,
     predownload_tokenizers,
     request_plane,
     dynamo_dynamic_ports,
@@ -1098,7 +1184,6 @@ def test_the_former_waiting_limit_name_configures_the_waiting_limit(
 @pytest.mark.timeout(120)
 def test_ranks_admit_and_queue_independently_and_share_the_aggregate(
     request,
-    runtime_services_session,
     predownload_tokenizers,
     request_plane,
     dynamo_dynamic_ports,
@@ -1205,7 +1290,6 @@ def test_ranks_admit_and_queue_independently_and_share_the_aggregate(
 @pytest.mark.timeout(120)
 def test_a_full_rank_refuses_for_itself_and_its_idle_sibling_is_admitted_at_once(
     request,
-    runtime_services_session,
     predownload_tokenizers,
     request_plane,
     dynamo_dynamic_ports,
@@ -1320,7 +1404,6 @@ async def _scraped_worker_ids(
 @pytest.mark.timeout(120)
 def test_workers_in_one_process_admit_through_their_own_gates(
     request,
-    runtime_services_session,
     predownload_tokenizers,
     request_plane,
     dynamo_dynamic_ports,
@@ -1412,7 +1495,9 @@ def test_workers_in_one_process_admit_through_their_own_gates(
             url = f"http://localhost:{dynamo_dynamic_ports.frontend_port}/v1/chat/completions"
             # The workers' instance IDs, read from discovery: no engine traffic.
             mockers = deployment.mockers
-            with managed_runtime(request_plane=request_plane) as runtime:
+            with managed_runtime(
+                store_backend=DISCOVERY_BACKEND, request_plane=request_plane
+            ) as runtime:
                 endpoint = runtime.endpoint(
                     f"{mockers.namespace}.{mockers.component_name}.generate"
                 )
@@ -1450,7 +1535,6 @@ def test_workers_in_one_process_admit_through_their_own_gates(
 @pytest.mark.timeout(90)
 def test_a_caller_disconnecting_while_queued_frees_its_place_before_admission(
     request,
-    runtime_services_session,
     predownload_tokenizers,
     request_plane,
     dynamo_dynamic_ports,
@@ -1516,7 +1600,6 @@ def test_a_caller_disconnecting_while_queued_frees_its_place_before_admission(
 @pytest.mark.timeout(90)
 def test_a_failed_worker_is_still_reported_down(
     request,
-    runtime_services_session,
     predownload_tokenizers,
     request_plane,
     dynamo_dynamic_ports,
@@ -1528,8 +1611,11 @@ def test_a_failed_worker_is_still_reported_down(
     for the worker — the record no worker refusing for capacity may ever
     produce."""
 
+    # An engine limit enables the gate, whose occupancy shows the stream
+    # admitted.
+    settings = {ENGINE_REQUEST_LIMIT_ENV: 1}
     with _deployment(
-        request, dynamo_dynamic_ports, request_plane, {}, max_num_seqs=1
+        request, dynamo_dynamic_ports, request_plane, settings, max_num_seqs=1
     ) as deployment:
 
         async def main() -> None:

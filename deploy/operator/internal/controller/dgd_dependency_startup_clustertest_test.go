@@ -80,7 +80,7 @@ func TestClusterFrontendDependencyStartup(t *testing.T) {
 				Data:       make(map[string]string, len(modelFiles)),
 			}
 			for _, name := range modelFiles {
-				contents, err := os.ReadFile(filepath.Join("../../../../lib/llm/tests/data/sample-models/mock-llama-3.1-8b-instruct", name))
+				contents, err := os.ReadFile(filepath.Join("../../../../lib/frontend/llm/tests/data/sample-models/mock-llama-3.1-8b-instruct", name))
 				require.NoError(t, err)
 				modelConfig.Data[name] = string(contents)
 			}
@@ -165,6 +165,11 @@ func TestClusterFrontendDependencyStartup(t *testing.T) {
 				if componentType == nvidiacomv1beta1.ComponentTypeWorker {
 					component.PodTemplate.Spec.Containers[0].Command = []string{"python3"}
 					component.PodTemplate.Spec.Containers[0].Args = []string{"-m", "dynamo.mocker", "--model-path", modelPath, "--model-name", "mock-llama"}
+				}
+				// The runtime connects to NATS only for a plane that uses it, not for NATS_SERVER alone.
+				if dependency.name == "nats" {
+					component.PodTemplate.Spec.Containers[0].Env = append(component.PodTemplate.Spec.Containers[0].Env,
+						corev1.EnvVar{Name: "DYN_EVENT_PLANE", Value: "nats"})
 				}
 				dgd.Spec.Components = append(dgd.Spec.Components, component)
 			}

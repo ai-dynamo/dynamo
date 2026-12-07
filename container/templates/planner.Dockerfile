@@ -16,33 +16,17 @@ FROM ${PLANNER_BUILD_IMAGE}:${PLANNER_BUILD_IMAGE_TAG} AS planner_builder
 # The planner build/runtime bases decouple this stage's CPython from the
 # global PYTHON_VERSION used by the frontend and framework stages.
 ARG PLANNER_PYTHON_VERSION
-ARG TARGETARCH
 
 # Install only the packages needed to resolve and install the planner runtime
 # dependencies in the builder stage.
-# On arm64, gcc + libc6-dev are added so aiperf's `crick` dep can compile
-# from sdist (crick==0.0.8 publishes no manylinux aarch64 wheel); on amd64
-# the prebuilt wheel from PyPI is used and the toolchain is skipped
-# entirely. Python headers come from the base image's
-# /usr/local/include/python${PLANNER_PYTHON_VERSION} (python:3.X-slim bundles
-# them directly — no apt python*-dev needed, and python${PLANNER_PYTHON_VERSION}-dev
-# is not available in this base's apt index anyway). libc6-dev is required
-# explicitly because on Debian it's a Recommends of gcc, not a Depends, so
-# --no-install-recommends would otherwise skip it and the build fails with
-# "fatal error: stdlib.h: No such file or directory". The toolchain stays
-# in this builder stage and never reaches the final image.
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     apt-get update -y && \
-    EXTRA_PKGS=""; \
-    if [ "$TARGETARCH" = "arm64" ]; then EXTRA_PKGS="gcc libc6-dev"; fi; \
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         ca-certificates \
-        libgomp1 \
-        $EXTRA_PKGS && \
+        libgomp1 && \
     apt-get clean && \
-    rm -rf /var/lib/apt/lists/*
-
-{% include "templates/verify_ca_certificates.Dockerfile" %}
+    rm -rf /var/lib/apt/lists/* && \
+    {% include "templates/verify_ca_certificates.Dockerfile" %}
 
 # Create dynamo user with group 0 for OpenShift compatibility.
 RUN useradd -m -s /bin/bash -g 0 dynamo \
@@ -74,16 +58,14 @@ RUN --mount=type=cache,id=uv-dynamo-{{ context.dynamo.uv_version }},target=/home
 # aiperf is required by the thorough profiler path (profiler/utils/aiperf.py).
 RUN --mount=type=bind,source=./container/deps/requirements.planner.txt,target=/tmp/requirements.planner.txt \
     --mount=type=bind,source=./container/deps/requirements.benchmark.txt,target=/tmp/requirements.benchmark.txt \
-    --mount=type=bind,source=./container/deps/overrides.planner.txt,target=/tmp/overrides.planner.txt \
     --mount=type=cache,id=uv-dynamo-{{ context.dynamo.uv_version }},target=/home/dynamo/.cache/uv,uid=1000,gid=0,mode=0775,sharing=shared \
     export UV_CACHE_DIR=/home/dynamo/.cache/uv UV_HTTP_TIMEOUT=300 UV_HTTP_RETRIES=5 && \
     uv pip install \
-        --overrides /tmp/overrides.planner.txt \
         --requirement /tmp/requirements.planner.txt \
         --requirement /tmp/requirements.benchmark.txt \
         /opt/dynamo/wheelhouse/ai_dynamo_runtime*.whl \
         /opt/dynamo/wheelhouse/ai_dynamo*any.whl \
-        /opt/dynamo/wheelhouse/aisimulate*.whl
+        /opt/dynamo/wheelhouse/aisim-*.whl
 
 # Copy only the subset of the repository needed for planner/profiler service
 # startup and the component-local planner-family test suites. AI Simulate
@@ -113,10 +95,6 @@ FROM ${PLANNER_RUNTIME_IMAGE}:${PLANNER_RUNTIME_IMAGE_TAG} AS planner
 ARG PLANNER_PYTHON_VERSION
 USER 0
 
-# Remove this ensurepip copy once the NGC runtime provides Python 3.13.17+.
-# https://github.com/ai-dynamo/dynamo/issues/17188
-RUN ["/usr/local/bin/python3", "-c", "import ensurepip, pathlib, shutil; shutil.rmtree(pathlib.Path(ensurepip.__file__).parent)"]
-COPY --from=planner_builder /usr/local/lib/python${PLANNER_PYTHON_VERSION}/ensurepip/ /usr/local/lib/python${PLANNER_PYTHON_VERSION}/ensurepip/
 RUN ["/usr/local/bin/python3", "-c", "import ensurepip, pathlib, shutil, subprocess, tempfile, venv; assert tuple(map(int, ensurepip.version().split('.'))) >= (26, 2, 2); assert len(list((pathlib.Path(ensurepip.__file__).parent / '_bundled').glob('pip-*.whl'))) == 1; d = tempfile.mkdtemp(); venv.create(d, with_pip=True); subprocess.run([d + '/bin/python', '-m', 'pip', '--version'], check=True); shutil.rmtree(d)"]
 
 COPY --from=planner_builder /etc/group /etc/passwd /etc/

@@ -11,6 +11,7 @@ based on the previous tick's ``ScheduledTick`` requirements.
 
 from __future__ import annotations
 
+import copy
 import json
 import math
 from dataclasses import dataclass, field
@@ -47,6 +48,9 @@ class ScheduledTick:
     traffic_metrics_duration_s: float = 0.0
     need_worker_states: bool = False
     need_worker_fpm: bool = False
+    # Collect the complete batch scheduling snapshot (Gateway jobs, strict
+    # online demand, and dispatcher feedback) for the native batch policy.
+    need_batch_scheduling: bool = False
     at_monotonic_s: Optional[float] = None
 
 
@@ -60,6 +64,25 @@ class TrafficObservation:
     osl: float
     kv_hit_rate: Optional[float] = None
     accept_length: Optional[float] = None
+
+
+@dataclass
+class RequestFlowObservation:
+    """Requests that entered and left the deployment over one interval.
+
+    Kept apart from ``TrafficObservation`` because the load loop takes a
+    flow on any tick. A live planner reports one on its throughput ticks,
+    replay on every tick.
+    """
+
+    duration_s: float
+    arrivals: float
+    completions: float
+    # Mean end-to-end duration of the completed requests; None when unknown.
+    mean_request_duration_s: Optional[float] = None
+    # End of the interval on the planner clock; None when it ends with the
+    # tick that carries it.
+    end_s: Optional[float] = None
 
 
 @dataclass
@@ -90,6 +113,8 @@ class FpmObservations:
     prefill: Optional[dict[tuple[str, int], ForwardPassMetrics]] = None
     decode: Optional[dict[tuple[str, int], ForwardPassMetrics]] = None
     unavailable_reasons: dict[str, str] = field(default_factory=dict)
+    # Runtime FPM keys are joined to decimal discovery instance IDs; other providers own their IDs.
+    has_discovery_worker_ids: bool = False
 
 
 @dataclass
@@ -339,7 +364,9 @@ RETUNE_OUTCOMES: tuple[str, ...] = get_args(RetuneOutcome)
 class RetuneDecision:
     """Audit record of one retune decision.
 
-    ``decision_id`` is ``retune-<s0>-w<k>`` and is the live reconfiguration
+    ``decision_id`` is ``retune-<s0>-w<k>`` in replay and
+    ``retune-w<window_end_ms>`` live (windows anchored at an epoch phase, so
+    the id survives planner restarts); it is the live reconfiguration
     ``request_id``. Times are planner-clock seconds: epoch seconds live,
     virtual seconds in replay. ``as_of_s`` is the censoring cutoff (the
     scheduled launch time). ``chosen`` equals ``previous`` unless the outcome
@@ -352,7 +379,10 @@ class RetuneDecision:
     ``(params.key(), score)`` pairs, best first. ``sweep_wall_s`` is the
     sweep's wall-clock time and ``decision_latency_s`` the delay the decision
     waited for after launch (at least one tick; ``decided_at_s`` is the tick
-    that observed it).
+    that observed it). ``failure_reason`` is a stable machine-readable reason
+    next to the free-text ``reason`` (for example ``replicas_changed``, or
+    the live sweep executor's), and ``details`` carries JSON-shaped
+    executor facts; both are empty in replay.
     """
 
     decision_id: str
@@ -376,6 +406,8 @@ class RetuneDecision:
     decision_latency_s: Optional[float] = None
     top: list[tuple[str, float]] = field(default_factory=list)
     reason: Optional[str] = None
+    failure_reason: Optional[str] = None
+    details: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         _require_non_empty_string("decision_id", self.decision_id)
@@ -391,6 +423,11 @@ class RetuneDecision:
             raise ValueError("previous and chosen must be RetuneParams")
         if self.predictor_warmup is not None:
             object.__setattr__(self, "predictor_warmup", tuple(self.predictor_warmup))
+        if self.failure_reason is not None:
+            _require_non_empty_string("failure_reason", self.failure_reason)
+        # A private deep copy: the record must not change with the sweep
+        # result, whose details may nest mutable values.
+        object.__setattr__(self, "details", copy.deepcopy(self.details))
 
     def to_dict(self) -> dict[str, Any]:
         """JSON-shaped record; ``predictor_warmup`` becomes its length."""
@@ -423,6 +460,8 @@ class RetuneDecision:
             "decision_latency_s": self.decision_latency_s,
             "top": [[key, score] for key, score in self.top],
             "reason": self.reason,
+            "failure_reason": self.failure_reason,
+            "details": json.loads(json.dumps(self.details)),
         }
 
 
@@ -439,6 +478,7 @@ class TickInput:
     worker_counts: Optional[WorkerCounts] = None
     fpm_observations: Optional[FpmObservations] = None
     batch: Optional[BatchSchedulingObservation] = None
+    request_flow: Optional[RequestFlowObservation] = None
 
 
 @dataclass
@@ -599,7 +639,11 @@ class PlannerEffects:
 
 @dataclass
 class EngineCapabilities:
-    """Static capabilities for a single engine stage (prefill or decode)."""
+    """Static capabilities for a single engine stage (prefill or decode).
+
+    ``max_num_batched_tokens``, ``max_num_seqs`` and ``max_kv_tokens`` are the
+    limits of one attention-DP rank; ``num_gpu`` counts the whole replica.
+    """
 
     num_gpu: Optional[int] = None
     gpu_cost_per_replica: Optional[int] = None

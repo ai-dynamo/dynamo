@@ -10,22 +10,26 @@
 //! session, which it records and then strips because the aggregated Mocker
 //! refuses sessions.
 
-use std::process::Command;
+use tonic_v14 as tonic;
 
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use dynamo_backend_common::transport::{DEFAULT_MAX_GRPC_MESSAGE_SIZE, struct_to_json_v14};
 use dynamo_backend_common::{BackendError, DisaggregationMode, PreprocessedRequest};
-use dynamo_llm::model_card::ModelDeploymentCard;
-use dynamo_lpx_sidecar::LpxSidecarEngine;
+use dynamo_lpx::LpxEngine;
 use dynamo_mocker::common::protocols::EngineType;
-use dynamo_sidecar_common::{DEFAULT_MAX_GRPC_MESSAGE_SIZE, struct_to_json, struct_to_json_v14};
+use dynamo_model_card::model_card::ModelDeploymentCard;
 use dynamo_sidecar_testkit::control::{Controller, RequestHandle};
 use dynamo_sidecar_testkit::fixtures::Outputs;
 use dynamo_sidecar_testkit::server::TestServer;
-use dynamo_trtllm_mocker::{MockerServerConfig, ServerMode, TrtllmMockerService};
-use dynamo_trtllm_sidecar::proto::{
+use dynamo_trtllm::proto::{
     self as pb,
     control_server::{Control, ControlServer},
     inference_server::{Inference, InferenceServer},
 };
+use dynamo_trtllm_mocker::{MockerServerConfig, ServerMode, TrtllmMockerService};
 use futures::stream::BoxStream;
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::{Request, Response, Status};
@@ -41,10 +45,28 @@ pub struct Fixture {
     config: FixtureConfig,
     service: TrtllmMockerService,
     server: TestServer,
+    load: Arc<Mutex<Load>>,
+}
+
+#[derive(Default)]
+struct Load {
+    lost: bool,
+    served_at: Option<Instant>,
+}
+
+impl Fixture {
+    /// Every later `GetLoad` fails with UNAVAILABLE; generation still serves.
+    pub fn lose_load(&self) {
+        self.load.lock().unwrap().lost = true;
+    }
+
+    pub fn load_served_at(&self) -> Option<Instant> {
+        self.load.lock().unwrap().served_at
+    }
 }
 
 impl SidecarFixture for Fixture {
-    type Engine = LpxSidecarEngine;
+    type Engine = LpxEngine;
     type Protocol = Adapter;
     const GENERATE_OPENING: GenerateOpening = GenerateOpening::WaitsForHeaders;
     // A refusal is deterministic, so the sidecar delivers it as the stream's
@@ -72,10 +94,12 @@ impl SidecarFixture for Fixture {
             args,
         )
         .unwrap();
+        let load = Arc::default();
         let controlled = ControlledService {
             inner: service.clone(),
             control,
             role,
+            load: Arc::clone(&load),
         };
         let control_service = controlled.clone();
         let server = TestServer::start(move |listener, shutdown| async move {
@@ -98,6 +122,7 @@ impl SidecarFixture for Fixture {
             config,
             service,
             server,
+            load,
         }
     }
 
@@ -119,12 +144,15 @@ impl SidecarFixture for Fixture {
             "--grpc-startup-deadline-secs".into(),
             "5".into(),
         ];
-        let (_, bootstrap) = LpxSidecarEngine::try_from_args_async(argv).unwrap();
-        bootstrap.await.unwrap().0
+        let args = <dynamo_lpx_sidecar::args::Args as clap::Parser>::try_parse_from(argv);
+        LpxEngine::connect(args.unwrap().engine_options())
+            .await
+            .unwrap()
+            .0
     }
 
     fn eof_error() -> BackendError {
-        BackendError::Unknown
+        BackendError::StreamIncomplete
     }
 
     /// An engine ends open streams with UNAVAILABLE. Another worker can
@@ -182,6 +210,7 @@ struct ControlledService {
     inner: TrtllmMockerService,
     control: Controller<Adapter>,
     role: pb::EngineRole,
+    load: Arc<Mutex<Load>>,
 }
 
 #[tonic::async_trait]
@@ -206,6 +235,13 @@ impl Inference for ControlledService {
 
 #[tonic::async_trait]
 impl Control for ControlledService {
+    async fn shutdown(
+        &self,
+        _request: Request<pb::ShutdownRequest>,
+    ) -> Result<Response<pb::ShutdownResponse>, Status> {
+        Err(Status::unimplemented("engine shutdown is not implemented"))
+    }
+
     async fn get_server_info(
         &self,
         request: Request<pb::GetServerInfoRequest>,
@@ -228,7 +264,12 @@ impl Control for ControlledService {
         &self,
         request: Request<pb::GetLoadRequest>,
     ) -> Result<Response<pb::LoadInfo>, Status> {
-        self.inner.get_load(request).await
+        if self.load.lock().unwrap().lost {
+            return Err(Status::unavailable("load is unavailable"));
+        }
+        let response = self.inner.get_load(request).await?;
+        self.load.lock().unwrap().served_at = Some(Instant::now());
+        Ok(response)
     }
 
     async fn health(
@@ -337,7 +378,7 @@ impl HandoffFixture<Fixture> for vllm::Fixture {
             .native_request()
             .and_then(|wire| wire.kv?.session)
             .expect("decode KV session at the engine");
-        let attributes = struct_to_json(
+        let attributes = struct_to_json_v14(
             session.attributes_struct.expect("session attributes"),
             "LPX",
             "attributes_struct",

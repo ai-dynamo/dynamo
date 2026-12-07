@@ -23,9 +23,10 @@ ARG TARGETARCH
 
 # Superset of the build dependencies required by all sidecar crates:
 # aws-lc-sys/ring need cmake and a C toolchain (plus perl); bindgen needs
-# libclang; tonic-build (build.rs) needs protoc, and libprotobuf-dev supplies
-# the well-known protos the engine .proto files import. utoipa-swagger-ui
-# downloads its pinned web asset through the system curl binary.
+# libclang; tonic-build in the build scripts of dynamo-llm, modelexpress-common
+# and etcd-client needs protoc, with libprotobuf-dev for the well-known protos.
+# utoipa-swagger-ui downloads its pinned web asset through the system curl
+# binary.
 RUN apt-get update && apt-get install -y --no-install-recommends \
         build-essential \
         ca-certificates \
@@ -82,15 +83,19 @@ FROM builder-base AS sidecar-builder
 
 ARG TARGETARCH
 ARG CARGO_CYCLONEDX_VERSION=0.5.9
+# PR checks set this to compile with codegen-units=16 and no LTO, in less than
+# half the time. Published images keep the shipping profile.
+ARG FAST_RELEASE_PROFILE=false
 
 # Build all four sidecars and their compliance inventory in one RUN. The target
 # directory exists only during this RUN. The final step removes it so the
 # intermediate layer retains only the installed binaries and metadata.
 #
 # One `cargo build` for all four compiles the shared tree once. Separate
-# `cargo build -p` calls resolve features per package, so each one recompiled
-# dynamo-llm and most of its dependencies. The SGLang and TRT-LLM manifests
-# enable the vLLM sidecar's `mm-routing` so their SBOMs match their binaries.
+# `cargo build -p` calls resolve features per package, so a shared crate is
+# compiled again for each feature set. None of the four sidecars depends on
+# dynamo-llm. The SGLang, TRT-LLM and LPX manifests enable the vLLM sidecar's
+# `mm-routing` so their SBOMs match their binaries.
 #
 # sharing=private: cargo's .package-cache lock lives in $CARGO_HOME, outside
 # these mounts, so two builds must not write one mount at once. A concurrent
@@ -111,16 +116,20 @@ RUN --mount=type=cache,id=dynamo-sidecar-cargo-registry-${TARGETARCH},target=/us
     CARGO_TARGET_DIR=/tmp/cargo-tools \
         cargo install cargo-cyclonedx --locked --version "${CARGO_CYCLONEDX_VERSION}"; \
     mkdir -p /out/bin /out/sidecar-sboms /out/rust-licenses; \
+    if [ "${FAST_RELEASE_PROFILE}" = "true" ]; then \
+        export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 CARGO_PROFILE_RELEASE_LTO=off; \
+    fi; \
     cargo build --release --locked \
         -p dynamo-vllm-sidecar \
         -p dynamo-sglang-sidecar \
         -p dynamo-trtllm-sidecar \
+        -p dynamo-triton-sidecar \
         -p dynamo-lpx-sidecar; \
-    for pkg in dynamo-vllm-sidecar dynamo-sglang-sidecar dynamo-trtllm-sidecar dynamo-lpx-sidecar; do \
+    for pkg in dynamo-vllm-sidecar dynamo-sglang-sidecar dynamo-trtllm-sidecar dynamo-triton-sidecar dynamo-lpx-sidecar; do \
         strip "target/release/${pkg}"; \
         install -D "target/release/${pkg}" "/out/bin/${pkg}"; \
     done; \
-    for pkg in dynamo-vllm-sidecar dynamo-sglang-sidecar dynamo-trtllm-sidecar dynamo-lpx-sidecar; do \
+    for pkg in dynamo-vllm-sidecar dynamo-sglang-sidecar dynamo-trtllm-sidecar dynamo-triton-sidecar dynamo-lpx-sidecar; do \
         manifest="lib/sidecar/${pkg#dynamo-}"; \
         manifest="${manifest%-sidecar}/Cargo.toml"; \
         cargo cyclonedx \
@@ -170,6 +179,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     apt-get update -y \
     && apt-get install -y --no-install-recommends --only-upgrade \
+        apt \
+        apt-utils \
         dirmngr \
         gnupg \
         gnupg-utils \
@@ -180,8 +191,20 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
         gpgsm \
         gpgv \
         keyboxd \
+        libapt-pkg6.0t64 \
+        libglib2.0-0t64 \
+        libgnutls30t64 \
+        libperl5.38t64 \
         libssl3t64 \
+        openssh-client \
+        openssh-server \
+        openssh-sftp-server \
         openssl \
+        perl \
+        perl-base \
+        perl-modules-5.38 \
+        zlib1g \
+        zlib1g-dev \
     && apt-get clean \
     && update-ca-certificates \
     && rm -rf /var/lib/apt/lists/*
@@ -206,6 +229,7 @@ ARG TARGETARCH
 
 USER root
 COPY container/compliance/ /src/container/compliance/
+COPY pyproject.toml /src/pyproject.toml
 
 # Scan the filesystem that actually ships, rather than the build-tool packages
 # present in this helper stage. The Rust SBOM contains only dependencies linked
@@ -224,6 +248,7 @@ RUN --mount=type=bind,from=runtime-base,target=/tmp/runtime-root \
         --output-dir /legal \
         --policy /src/container/compliance/policy/licenses.toml \
         --subtract-sbom /src/container/compliance/base_sboms/ubuntu@7291df36-${TARGETARCH}.cdx.json \
+        --source-version "$(sed -nE 's/^version *= *"([^"]+)".*/\1/p' /src/pyproject.toml | head -n1)" \
         --verbose \
     && python3 -m compliance.policy.validate \
         --policy /src/container/compliance/policy/licenses.toml \

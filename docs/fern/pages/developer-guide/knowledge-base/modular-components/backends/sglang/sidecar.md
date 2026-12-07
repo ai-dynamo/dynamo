@@ -1,32 +1,25 @@
 ---
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-# Note to AI agents: keep this page minimal (intro, support matrix, launch example,
-# Kubernetes example, topologies). Do not edit it unless the user explicitly asks.
+# Note to AI agents: keep this page minimal (intro, launch example, Kubernetes
+# example, topologies). Do not edit it unless the user explicitly asks.
 title: SGLang Sidecar
-subtitle: Run Dynamo beside a stock SGLang engine through native gRPC.
+subtitle: Run Dynamo beside SGLang's Rust server through native gRPC.
 ---
 
 > [!WARNING]
 > **Experimental.** The sidecars and their deployment examples are
 > experimental. Manifests, flags, and behavior may change without notice.
 
-`dynamo-sglang-sidecar` connects a Dynamo worker to SGLang's native gRPC
-server. See [Sidecar Backends](../../../concepts/system-architecture/sidecar-backends.md)
+`dynamo-sglang-sidecar` connects a Dynamo worker to SGLang's Rust server
+(`SGLANG_RUST_SERVER=1`, SGLang v0.5.23 or later) through its native gRPC
+service, `sglang.api.v1`. See
+[Sidecar Backends](../../../concepts/system-architecture/sidecar-backends.md)
 for the architecture.
 
 > [!TIP]
 > For the best and latest support, use the upstream SGLang nightly image,
 > which carries the latest gRPC server updates: [`lmsysorg/sglang:dev`](https://hub.docker.com/r/lmsysorg/sglang/tags?name=dev).
-
-## Support Matrix
-
-| Feature | Supported |
-|---|---|
-| Aggregated | Yes |
-| Disaggregated | Yes |
-| KV routing | Yes |
-| Kubernetes multinode TP and attention-DP | Experimental; explicit leader and worker PodTemplates |
 
 ## Launch Locally
 
@@ -37,6 +30,8 @@ for all topologies. For example, aggregated serving on one GPU:
 export DYN_DISCOVERY_BACKEND=file   # single host: no etcd or NATS needed
 ./lib/sidecar/sglang/launch/agg.sh
 ```
+
+The scripts start SGLang with `SGLANG_RUST_SERVER=1`.
 
 In a second terminal:
 
@@ -62,52 +57,7 @@ kubectl apply -f lib/sidecar/sglang/deploy/agg.yaml -n <namespace>
 kubectl port-forward -n <namespace> svc/sglang-sidecar-agg-frontend 8000:8000
 ```
 
-Multinode deployments require `backendFramework: sglang` and complete `leader` and
-`worker` role PodTemplates. The templates own the native engine commands and
-sidecar placement. See the [TP example](https://github.com/ai-dynamo/dynamo/blob/main/lib/sidecar/sglang/deploy/multinode_tp.yaml) and
-[attention-DP example](https://github.com/ai-dynamo/dynamo/blob/main/lib/sidecar/sglang/deploy/multinode_dp.yaml). Attention-DP requires SGLang 0.5.22 or later and a Dynamo sidecar
-with matching attention-DP metadata support. Engine-failure KV recovery remains
-incomplete and is tracked in [DEP #14897](https://github.com/ai-dynamo/dynamo/issues/14897).
-
-### Migrate an existing DGD to multinode sidecars
-
-The multinode examples use `DYNAMO_RANK` and `DYNAMO_LEADER_ADDRESS`. The operator
-injects these variables only into DGDs originally created by operator 1.6.0 or
-later. Upgrading the operator or switching to sidecar mode does not enable them
-for older DGDs.
-
-For a DGD created before operator 1.6.0, choose one of these options:
-
-- Delete and recreate the DGD after upgrading the operator, then use the examples
-  with their existing topology arguments.
-- Keep the DGD and replace the `--node-rank` and `--dist-init-addr` arguments in
-  the `main` container of both the leader and worker role templates with the
-  provider-specific arguments below.
-
-For Grove, use these arguments. The group-wide pod index requires Grove
-`v0.1.0-alpha.15` or later and matching CRDs.
-
-```yaml
-- --node-rank
-- $(GROVE_PCSG_POD_INDEX)
-- --dist-init-addr
-- $(GROVE_PCSG_NAME)-$(GROVE_PCSG_INDEX)-sglangworker-ldr-0.$(GROVE_HEADLESS_SERVICE):29500
-```
-
-Here, `sglangworker` is the example component name, `SGLangWorker`, in lowercase.
-Replace it with your component name in lowercase if you rename the component.
-
-For LeaderWorkerSet, use these arguments:
-
-```yaml
-- --node-rank
-- $(LWS_WORKER_INDEX)
-- --dist-init-addr
-- $(LWS_LEADER_ADDRESS):29500
-```
-
-Kubernetes expands these variable references in container arguments. No shell
-wrapper is needed.
+For multinode, see the [TP example](https://github.com/ai-dynamo/dynamo/blob/main/lib/sidecar/sglang/deploy/multinode_tp.yaml) and the [attention-DP example](https://github.com/ai-dynamo/dynamo/blob/main/lib/sidecar/sglang/deploy/multinode_dp.yaml).
 
 ## Topologies
 
@@ -130,8 +80,6 @@ node holds the remaining TP ranks.
 
 ### Multi-Node DP
 
-The leader sidecar registers every DP rank and serves all requests; SGLang
-dispatches each one to the right scheduler. The follower sidecar
-accepts no requests and relays its node's KV events directly to the frontend.
+Attention DP across two nodes, with one sidecar per node (shown with DP=4, two ranks per node).
 
-![SGLang data parallelism across two nodes. Only the leader sidecar serves requests: the Dynamo Frontend router picks a DP rank and sends requests over the request plane to the node 0 Dynamo Sidecar, which registers DP ranks 0-3 and calls its local SGLang over native gRPC.](../../../../../../assets/img/sidecar-sglang-multinode-dp.svg)
+![With attention DP across two nodes, each node runs one Dynamo Sidecar that registers that node's DP ranks and calls its own SGLang listeners.](../../../../../../assets/img/sidecar-sglang-multinode-dp.svg)
