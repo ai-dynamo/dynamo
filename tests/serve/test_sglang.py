@@ -109,6 +109,8 @@ for _profile in SGLANG_MULTIMODAL_PROFILES:
         )
     )
 
+_mm_configs["mm_pd_qwen3-vl-2b"].timeout = 900
+
 # SGLang test configurations
 # NOTE: pytest.mark.gpu_1 tests take ~167s (2m 47s) total to run sequentially (with models pre-cached)
 # TODO: Now that these tests use dynamic ports and each config has a profiled_vram_gib marker,

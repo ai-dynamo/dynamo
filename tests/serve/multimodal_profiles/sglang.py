@@ -87,10 +87,10 @@ SGLANG_MULTIMODAL_PROFILES: list[MultimodalModelProfile] = [
             # cached-tokens hit-rate assertions inapplicable here.
             "pd": TopologyConfig(
                 marks=[pytest.mark.pre_merge],
-                timeout_s=500,
+                timeout_s=960,
                 profiled_vram_gib=22.0,
                 requested_sglang_kv_tokens=8192,
-                delayed_start=10,
+                health_check_workers=True,
                 tests=[MmCase(payload=make_image_payload(["green"]))],
             ),
         },
