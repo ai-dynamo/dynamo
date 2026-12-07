@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 from huggingface_hub import hf_hub_download, try_to_load_from_cache
 from huggingface_hub.constants import HF_HUB_OFFLINE
+from huggingface_hub.errors import LocalEntryNotFoundError
 from pytest_httpserver import HTTPServer
 
 from dynamo.common.utils.paths import WORKSPACE_DIR
@@ -106,14 +107,24 @@ def hf_test_image(pytestconfig):
     if models_dir:
         root = Path(models_dir)
         cache_dir = root / "hub" if (root / "hub").is_dir() else root
-    path = hf_hub_download(
-        _HF_IMAGE_REPO,
-        _HF_IMAGE_PATH,
-        repo_type="dataset",
-        revision=_HF_IMAGE_REVISION,
-        cache_dir=cache_dir,
-        local_files_only=True,
-    )
+    try:
+        path = hf_hub_download(
+            _HF_IMAGE_REPO,
+            _HF_IMAGE_PATH,
+            repo_type="dataset",
+            revision=_HF_IMAGE_REVISION,
+            cache_dir=cache_dir,
+            local_files_only=True,
+        )
+    except LocalEntryNotFoundError:
+        if not models_dir:
+            raise
+        pytest.skip(
+            f"--models-dir is offline and lacks {_HF_IMAGE_REPO}/{_HF_IMAGE_PATH}; "
+            "omit --models-dir or run this command with network access: "
+            f"hf download {_HF_IMAGE_REPO} {_HF_IMAGE_PATH} --repo-type dataset "
+            f"--revision {_HF_IMAGE_REVISION} --cache-dir '{cache_dir}'"
+        )
     return Path(path).read_bytes()
 
 
