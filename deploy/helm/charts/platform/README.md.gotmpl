@@ -187,12 +187,32 @@ its `<name>-pool-relay` Deployment.
 ##### PoolRelay cluster IDs reach the Relay as written
 
 **Change:** The operator passes a `DynamoPoolRelay`'s `clusterId` to the Relay with each `$`
-escaped, so Kubernetes no longer replaces a `$(NAME)` in it with the value of a container variable.
+escaped, so Kubernetes no longer turns `$$` in it into `$`, or a `$(NAME)` into the value of the
+Relay container's variable `NAME`.
 
-**Affected:** A relay whose `clusterId` contains `$`. Its Pods restart once after the upgrade, and
-a relay whose `clusterId` holds a `$(NAME)` then runs under its `clusterId` as written.
+**Affected:** A relay whose `clusterId` contains `$`. Its Pods restart once after the upgrade. If
+Kubernetes changed its `clusterId` under the earlier operator, the Relay now runs under the
+`clusterId` as written instead. That is a different cluster ID, so its pool is renamed. If such a
+relay also sets `DYN_RELAY_ROUTING_POOL` in its `podTemplate`, the cluster in that pool name no
+longer matches the cluster ID. The new Pods then exit at startup, and the Deployment keeps its old
+Pods running.
 
-**Action:** None.
+**Action:** Before upgrading, list the relays whose `clusterId` contains `$`:
+
+```bash
+kubectl get dynamopoolrelays -A \
+  -o custom-columns=NAMESPACE:.metadata.namespace,NAME:.metadata.name,CLUSTER_ID:.spec.clusterId \
+  | grep -F '$'
+```
+
+For each one, compare its `clusterId` with the cluster ID that its Relay logged at startup:
+
+```bash
+kubectl logs -n <namespace> deployment/<name>-pool-relay | grep -m1 'Pool Relay started for cluster_id='
+```
+
+Where they differ, set `clusterId` to the logged value before you upgrade. After the upgrade, the
+Relay runs under that value.
 
 ##### LPX units-only deployment contract
 

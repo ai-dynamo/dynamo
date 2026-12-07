@@ -986,7 +986,7 @@ func TestRelayRegistersWithGlobalDiscovery(t *testing.T) {
 			},
 		},
 		{
-			name:      "a $ reaches the Relay as it is, not as a reference to a variable such as POD_NAME",
+			name:      "with the block, each $ reaches the Relay as it is, also in values whose schema rejects a $",
 			clusterID: "$(POD_NAME)",
 			globalDiscovery: &v1alpha1.DynamoPoolRelayGlobalDiscovery{
 				URL: "http://discovery:8080/tenant$$/", Region: "$(POD_UID)",
@@ -999,6 +999,11 @@ func TestRelayRegistersWithGlobalDiscovery(t *testing.T) {
 				"DYN_RELAY_ROUTING_POOL_FRONTENDS": "http://green.example.com/$$(POD_NAMESPACE)",
 			},
 			wantArg: "$$(POD_NAME)",
+		},
+		{
+			name:      "without the block, a $ that an earlier operator stored in the cluster ID reaches the Relay as it is",
+			clusterID: "$(POD_NAME)$$x",
+			wantArg:   "$$(POD_NAME)$$$$x",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
