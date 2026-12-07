@@ -1741,7 +1741,6 @@ static DIM_FETCH_HTTP_CLIENT: std::sync::LazyLock<reqwest::Client> =
 #[cfg(feature = "mm-routing")]
 const MAX_URL_PASSTHROUGH_DIM_FETCH_IMAGES: usize = 256;
 
-/// Most dim fetches one request runs at the same time.
 #[cfg(feature = "mm-routing")]
 const MAX_CONCURRENT_DIM_FETCHES_PER_REQUEST: usize = 16;
 

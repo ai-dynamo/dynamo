@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Image dimension fetches on the URL-passthrough path. A separate binary, since
-//! `DYN_MM_ALLOW_INTERNAL` is read once per process and unit tests block loopback.
+//! the media URL policy is read once per process and unit tests block loopback.
 
 #![cfg(feature = "mm-routing")]
 
@@ -31,7 +31,10 @@ fn allow_loopback_fetches() {
     ONCE.call_once(|| {
         // SAFETY: set once before any preprocessor is built; nothing else in
         // this binary touches the environment concurrently.
-        unsafe { std::env::set_var("DYN_MM_ALLOW_INTERNAL", "1") };
+        unsafe {
+            std::env::set_var("DYN_MM_ALLOW_INTERNAL", "1");
+            std::env::set_var("DYN_MM_ALLOW_REMOTE_URLS", "1");
+        }
     });
 }
 
