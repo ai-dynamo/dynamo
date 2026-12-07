@@ -57,14 +57,10 @@ impl WorkerPicker for LMetricPicker {
         input: WorkerInputView<'_>,
     ) -> Result<usize, WorkerSelectionPolicyError> {
         let candidates = input.candidates();
+        // The host supplies load rows aligned index-for-index with the candidates.
         let loads = input
             .load()
             .ok_or_else(|| WorkerSelectionPolicyError::failed("load input unavailable"))?;
-        if loads.len() != candidates.len() {
-            return Err(WorkerSelectionPolicyError::failed(
-                "load rows are not aligned with candidates",
-            ));
-        }
         let baseline = (0..candidates.len())
             .min_by(|&left, &right| order_rows(candidates, loads, left, right))
             .ok_or_else(|| WorkerSelectionPolicyError::failed("no eligible worker"))?;

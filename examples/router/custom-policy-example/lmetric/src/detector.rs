@@ -44,6 +44,7 @@ struct ClassState {
     /// Selections of this class inside the window.
     count: usize,
     /// Consecutive class selections after the alarm where an owner was at least as cheap.
+    /// Kept per owner set; selections of other owner sets do not reset it.
     streak: usize,
     alarmed: bool,
 }

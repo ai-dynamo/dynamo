@@ -306,8 +306,10 @@ mod tests {
     }
 
     #[test]
-    fn detector_never_diverts_when_a_non_owner_is_already_cheaper() {
-        // The owner has 1000 prefill tokens queued (cost 1000) against 320 on a cold worker.
+    fn a_costlier_owner_builds_no_persistence() {
+        // A owns the prefix but has 1000 prefill tokens queued (cost 1000) against 320 on a
+        // cold worker, so the product already prefers B and nothing is diverted.
+        let policy = with_detector();
         let mut case = hot_prefix_case(&[A]);
         case.set_worker(
             A,
@@ -315,8 +317,13 @@ mod tests {
                 .device_overlap_blocks(20)
                 .active_prefill_tokens(1000),
         );
-        let selected = select_n(&with_detector(), &case, 8);
-        assert_eq!(selected, vec![B; 8]);
+        assert_eq!(select_n(&policy, &case, 7), vec![B; 7]);
+
+        // When A's queue drains, persistence must start from zero: the first selection stays
+        // on A and only the second diverts. If the owner-cost check were missing, the streak
+        // would have built up while A was costlier and the first selection would divert to B.
+        case.set_worker(A, CaseWorker::new().device_overlap_blocks(20));
+        assert_eq!(select_n(&policy, &case, 2), vec![A, B]);
     }
 
     #[test]

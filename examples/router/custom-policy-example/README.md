@@ -62,7 +62,7 @@ for fields and missing-data behavior.
 | `disagg-filter-score-pick` | Prefill and decode workers each need the complete policy flow |
 | `simple-stacked-score-pick` | Multiple scorer costs compose before one picker runs |
 | [`adaptive-imbalance`](adaptive-imbalance/README.md) | Adaptive routing policy that uses a control loop on pool-level load imbalance to adjust the cost-function weights at runtime |
-| [`lmetric`](lmetric/README.md) | Weight-free routing score: new prefill work multiplied by request count, with an optional KV hotspot detector kept in the picker |
+| [`lmetric`](lmetric/README.md) | Weight-free routing score `(active prefill tokens + new prefill tokens) * (active requests + 1)`, with an optional KV hotspot detector kept in the picker |
 
 The `simple-filter-score-pick` policy filters on minimum device overlap and scores active requests above the least-loaded worker. Its picker normally selects the lowest cost. Tool-result turns select the worker with the most device overlap through `info().session_context().input_trigger()`.
 
