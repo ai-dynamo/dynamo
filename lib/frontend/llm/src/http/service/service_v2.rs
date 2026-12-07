@@ -3580,8 +3580,6 @@ mod tests {
         handle.abort();
     }
 
-    /// Verifies that malformed JSON on `/v1/rerank` returns the standard JSON error
-    /// envelope instead of Axum's default plain-text rejection.
     #[tokio::test]
     async fn test_rerank_malformed_json_returns_json_error() {
         let (port, state, handle) = spawn_service(|builder| builder).await;
