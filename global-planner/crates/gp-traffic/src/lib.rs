@@ -158,6 +158,33 @@ mod tests {
         assert_eq!(flat.ground_truth.reasoning_tokens, 64);
     }
 
+    #[test]
+    fn nullable_request_parameters_keep_observed_scalar_values() {
+        use std::sync::Arc;
+
+        use datafusion::arrow::array::{RecordBatch, StringArray};
+
+        let params = r#"{"missing":null,"observed":"yes"}"#;
+        let expected = BTreeMap::from([("observed".to_owned(), ParamValue::String("yes".into()))]);
+        let record = parse_jsonl_line(
+            &format!(
+                r#"{{"timestamp_ms":1,"request_id":"r","model":"m","input_tokens":4,"request_params":{params}}}"#
+            ),
+            1,
+        )
+        .unwrap();
+        assert_eq!(record.request_params, expected);
+
+        let batch = records_to_record_batch(&[record]).unwrap();
+        let schema = batch.schema();
+        let mut columns = batch.columns().to_vec();
+        columns[schema.index_of("request_params_json").unwrap()] =
+            Arc::new(StringArray::from(vec![params]));
+        let batch = RecordBatch::try_new(schema, columns).unwrap();
+        let records = record_batches_to_records(&[batch]).unwrap();
+        assert_eq!(records[0].request_params, expected);
+    }
+
     #[tokio::test]
     async fn live_traffic_source_sliding_window_and_sql_query() {
         let live = LiveTrafficSource::new(

@@ -85,6 +85,7 @@ mod tests {
             inventory_path: Some(PathBuf::from("/tmp/inv.json")),
             sla_path: Some(PathBuf::from("/tmp/sla.json")),
             traffic_path: Some(PathBuf::from("/tmp/traffic.parquet")),
+            timing_mode: Some("hybrid".to_owned()),
             synthetic_seed: None,
             trajectory_path: Some(dir.path().join("claude-strict.trajectory.jsonl")),
             window: Some(TimeWindow::new(Some(1_000), Some(50_000))),
@@ -107,6 +108,11 @@ mod tests {
             .expect("args array");
         assert!(mcp_args.iter().any(|v| v == "--window-start-ms"));
         assert!(mcp_args.iter().any(|v| v == "--window-end-ms"));
+        assert!(
+            mcp_args
+                .windows(2)
+                .any(|args| args[0] == "--timing-mode" && args[1] == "hybrid")
+        );
 
         let args = &strict_res.command_spec.args;
         assert!(args.contains(&"--strict-mcp-config".to_owned()));

@@ -11,6 +11,12 @@ homepage.workspace = true
 repository.workspace = true
 description = "In-process AISimulate fleet simulator, arrival-time routing evaluator, and rayon config sweeper for the Agentic Global Planner"
 
+[features]
+default = []
+# Enables real AISimulate ForwardPassPerfModel::best_available and estimate_kv_cache
+# via an embedded Python interpreter (PyO3 auto-initialize).
+aisim-python = ["aisim-core/embed-python"]
+
 [dependencies]
 aisim-core = { workspace = true }
 anyhow = { workspace = true }

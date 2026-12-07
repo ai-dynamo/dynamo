@@ -10,7 +10,7 @@ use std::sync::Arc;
 use clap::Parser;
 use gp_mcp::McpServer;
 use gp_schema::{FleetInventory, GpuSku, SkuCapacity, SlaSpec, TierSlaTarget};
-use gp_sim::SimulationConfig;
+use gp_sim::{SimulationConfig, TimingBackendConfig};
 use gp_tools::{PlannerSessionContext, TrajectoryLogger, default_planner_registry};
 use gp_traffic::{
     JsonlTrafficSource, LiveTrafficSource, LiveWindowConfig, ParquetTrafficSource, SqlQueryGuard,
@@ -35,6 +35,10 @@ struct Cli {
     /// Path to a Parquet (.parquet) or JSONL (.jsonl) traffic trace file.
     #[arg(long)]
     traffic: Option<PathBuf>,
+
+    /// Simulation timing model; non-polynomial modes require the aisim-python feature.
+    #[arg(long, default_value = "polynomial", value_parser = TimingBackendConfig::CLI_MODES)]
+    timing_mode: String,
 
     /// Deterministic seed used to synthesize multi-regime traffic when --traffic is omitted.
     #[arg(long, default_value_t = 42)]
@@ -116,7 +120,7 @@ fn load_traffic_source(cli: &Cli) -> Result<Arc<dyn TrafficSource>, Box<dyn std:
             .and_then(|e| e.to_str())
             .map(str::to_ascii_lowercase);
         return match ext.as_deref() {
-            Some("parquet") => Ok(Arc::new(ParquetTrafficSource::new(path))),
+            Some("parquet" | "pq") => Ok(Arc::new(ParquetTrafficSource::new(path))),
             _ => Ok(Arc::new(JsonlTrafficSource::new(path))),
         };
     }
@@ -150,6 +154,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let cli = Cli::parse();
+    let timing_backend = TimingBackendConfig::from_cli_mode(&cli.timing_mode)?;
 
     let inventory: FleetInventory = match &cli.inventory {
         Some(path) => serde_json::from_str(&fs::read_to_string(path)?)?,
@@ -174,7 +179,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             source,
             window,
             SqlQueryGuard::default(),
-            SimulationConfig::default(),
+            SimulationConfig {
+                timing_backend,
+                ..Default::default()
+            },
         )
         .await?,
     );

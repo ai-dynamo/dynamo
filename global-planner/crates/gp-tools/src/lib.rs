@@ -37,7 +37,9 @@ mod tests {
         RoutingPolicy, ServingBackend, SkuCapacity, SlaSpec, TierSlaTarget, VirtualPoolId,
         WorkerGroupSpec,
     };
-    use gp_sim::{PoolGridSpec, SimulationConfig, SimulationResult, SweepSummary};
+    use gp_sim::{
+        PoolGridSpec, SimulationConfig, SimulationResult, SweepSummary, TimingBackendConfig,
+    };
     use gp_traffic::{
         ParquetTrafficSource, SqlQueryGuard, SqlQueryResult, SyntheticTraceGenerator,
         SyntheticWorkloadConfig, TimeWindow, TrafficProfile,
@@ -132,6 +134,96 @@ mod tests {
                 default_cost_function: CostFunctionConfig::default(),
             },
             virtual_pool_bindings: vec![],
+        }
+    }
+
+    #[tokio::test]
+    async fn sweep_inherits_session_timing_unless_explicitly_overridden() {
+        use gp_sim::SweepCandidate;
+        use gp_traffic::{LiveTrafficSource, LiveWindowConfig};
+        use serde_json::json;
+
+        let records = SyntheticTraceGenerator::generate(&SyntheticWorkloadConfig {
+            num_requests: 5,
+            ..Default::default()
+        })
+        .unwrap();
+        let source = Arc::new(
+            LiveTrafficSource::new(
+                "timing-test",
+                LiveWindowConfig {
+                    max_records: records.len(),
+                    window_duration_ms: None,
+                },
+            )
+            .unwrap(),
+        );
+        source.ingest_batch(records);
+        let ctx = Arc::new(
+            PlannerSessionContext::new(
+                test_inventory(),
+                test_sla(),
+                source,
+                None,
+                SqlQueryGuard::default(),
+                SimulationConfig {
+                    timing_backend: TimingBackendConfig::Fixed {
+                        prefill_ms: 10.0,
+                        decode_ms: 20.0,
+                    },
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap(),
+        );
+        let registry = default_planner_registry(ctx, None);
+        let plan = simple_plan();
+        let fixed: SimulationResult = serde_json::from_value(
+            registry
+                .call("simulate_fleet_plan", json!({"plan": plan}))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let polynomial: SimulationResult = serde_json::from_value(
+            registry
+                .call(
+                    "simulate_fleet_plan",
+                    json!({"plan": plan, "config": {"timing_backend": {"kind": "polynomial"}}}),
+                )
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_ne!(fixed.scorecard.ttft, polynomial.scorecard.ttft);
+
+        let candidates = [SweepCandidate {
+            candidate_id: "candidate".to_owned(),
+            label: None,
+            plan,
+        }];
+        for (config, expected) in [
+            (json!({"sim_config": {"enable_spillover": false}}), fixed),
+            (
+                json!({"sim_config": {"timing_backend": {"kind": "polynomial"}}}),
+                polynomial,
+            ),
+        ] {
+            let sweep: SweepSummary = serde_json::from_value(
+                registry
+                    .call(
+                        "sweep_pool_configs",
+                        json!({"candidates": candidates, "config": config}),
+                    )
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                sweep.results[0].scorecard.as_ref().unwrap().ttft,
+                expected.scorecard.ttft
+            );
         }
     }
 

@@ -10,7 +10,7 @@ use gp_schema::{
     CostFunctionConfig, FleetInventory, FleetPlan, GpuSku, PoolSpec, PoolTopology, RoutingPolicy,
     ServingBackend, SkuCapacity, SlaSpec, TierSlaTarget, VirtualPoolId, WorkerGroupSpec,
 };
-use gp_sim::HardwareCatalog;
+use gp_sim::map_sku_to_aisim_system;
 
 /// Default heterogeneous 32-GPU open inventory (16x GB300 + 16x H200).
 pub fn default_heterogeneous_inventory() -> FleetInventory {
@@ -63,22 +63,23 @@ pub fn default_multi_tier_sla() -> SlaSpec {
 }
 
 /// Builds a naive single aggregated pool baseline strictly within `inventory`
-/// (places all traffic onto one unspecialized BF16 pool using the lowest-bandwidth
-/// available SKU so specialized multi-pool & disaggregated plans have a clear
-/// apples-to-apples baseline).
+/// (places all traffic onto one unspecialized BF16 pool, preferring H100,
+/// then H200, then A100, with available count and SKU name as tie-breakers).
 pub fn build_naive_baseline_plan(inventory: &FleetInventory, model: &str) -> FleetPlan {
-    let catalog = HardwareCatalog::default();
     let totals = inventory.total_by_sku();
 
-    // Pick the lowest-TFLOPS SKU with >= 4 GPUs (or largest available count) for a
-    // conservative, unspecialized single-pool baseline.
+    let preference = |sku: &GpuSku| match map_sku_to_aisim_system(sku).as_str() {
+        "h100_sxm" | "h100_pcie" => 0,
+        "h200_sxm" => 1,
+        "a100_sxm" | "a100_pcie" => 2,
+        _ => 3,
+    };
     let (chosen_sku, avail) = totals
         .iter()
-        .min_by(|(a_sku, _), (b_sku, _)| {
-            let a_perf = catalog.resolve(a_sku).bf16_tflops;
-            let b_perf = catalog.resolve(b_sku).bf16_tflops;
-            a_perf
-                .total_cmp(&b_perf)
+        .min_by(|(a_sku, a_count), (b_sku, b_count)| {
+            preference(a_sku)
+                .cmp(&preference(b_sku))
+                .then_with(|| b_count.cmp(a_count))
                 .then_with(|| a_sku.as_str().cmp(b_sku.as_str()))
         })
         .map(|(k, &v)| (k.clone(), v))
@@ -94,11 +95,11 @@ pub fn build_naive_baseline_plan(inventory: &FleetInventory, model: &str) -> Fle
         1
     };
     let replicas = (avail / u64::from(tp)).max(1) as u32;
-    let region = inventory
-        .skus
-        .iter()
-        .find(|s| s.sku == chosen_sku)
-        .and_then(|s| s.region.clone());
+    let mut regions = inventory.skus.iter().filter(|s| s.sku == chosen_sku);
+    let first_region = regions.next().and_then(|s| s.region.as_ref());
+    let region = first_region
+        .filter(|region| regions.all(|s| s.region.as_ref() == Some(*region)))
+        .cloned();
 
     let shared = VirtualPoolId::new("baseline-shared").expect("valid virtual pool id");
     FleetPlan {

@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use gp_schema::{FleetInventory, FleetPlan, Scorecard, SlaSpec};
-use gp_sim::{FleetSimulator, HardwareCatalog, RoutingEvaluator, SimulationConfig};
+use gp_sim::{FleetSimulator, RoutingEvaluator, SimulationConfig};
 use gp_tools::{
     PlannerSessionContext, TrajectoryLogger, TrajectorySummary, default_planner_registry,
 };
@@ -255,7 +255,6 @@ impl RollingWindowEvaluator {
         let harness_mode = harness_mode.into();
         let agent = RustAgentHarness::new(client);
         let simulator = FleetSimulator::new(config.sim_config.clone());
-        let catalog = HardwareCatalog::default();
 
         let mut folds = Vec::with_capacity(fold_windows.len());
         let mut zero_leakage = true;
@@ -308,8 +307,7 @@ impl RollingWindowEvaluator {
             let purity_violations = RoutingEvaluator::audit_arrival_time_purity(
                 &submitted_plan,
                 &test_records,
-                &catalog,
-                true,
+                config.sim_config.enable_spillover,
             )?;
             let test_agent_sim =
                 simulator.simulate(&submitted_plan, inventory, sla, &test_records)?;

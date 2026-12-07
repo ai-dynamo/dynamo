@@ -7,15 +7,14 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use gp_schema::{
-    ArrivalContext, CostFunctionConfig, FleetPlan, RoutingAuditSummary, RoutingPolicy,
-    VirtualPoolId,
+    ArrivalContext, CostFunctionConfig, FleetPlan, PoolTopology, RoutingAuditSummary,
+    RoutingPolicy, VirtualPoolId, WorkerGroupSpec,
 };
 use gp_traffic::TrafficRecord;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::error::SimError;
-use crate::hardware::{HardwareCatalog, ModelProfile, estimate_pool_capacity_tps};
 
 /// Per-request routing assignment emitted by [`RoutingEvaluator`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -136,7 +135,19 @@ impl RoutingEvaluator {
     pub fn evaluate(
         plan: &FleetPlan,
         records: &[TrafficRecord],
-        catalog: &HardwareCatalog,
+        enable_spillover: bool,
+    ) -> Result<RoutingEvaluation, SimError> {
+        Self::evaluate_with_capacities(plan, records, None, enable_spillover)
+    }
+
+    /// Evaluates `plan.routing_policy` using optional caller-provided arrival
+    /// capacity estimates (tokens/sec per virtual pool) for spillover load
+    /// ratios. Any pool absent from `pool_capacities_tps` falls back to a
+    /// transparent worker-count and scheduler-budget capacity estimate.
+    pub fn evaluate_with_capacities(
+        plan: &FleetPlan,
+        records: &[TrafficRecord],
+        pool_capacities_tps: Option<&BTreeMap<VirtualPoolId, f64>>,
         enable_spillover: bool,
     ) -> Result<RoutingEvaluation, SimError> {
         plan.routing_policy
@@ -150,8 +161,10 @@ impl RoutingEvaluator {
         let mut spillover_out_by_pool: BTreeMap<VirtualPoolId, u64> = BTreeMap::new();
 
         for pool in &plan.pools {
-            let model = ModelProfile::from_model_name(&pool.model);
-            let cap_tps = estimate_pool_capacity_tps(catalog, &model, &pool.topology);
+            let cap_tps = pool_capacities_tps
+                .and_then(|m| m.get(&pool.virtual_pool_id).copied())
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or_else(|| estimate_pool_arrival_capacity_tps(&pool.topology));
             trackers.insert(
                 pool.virtual_pool_id.clone(),
                 PoolLoadTracker::new(cap_tps, pool.region.clone()),
@@ -275,10 +288,9 @@ impl RoutingEvaluator {
     pub fn audit_arrival_time_purity(
         plan: &FleetPlan,
         records: &[TrafficRecord],
-        catalog: &HardwareCatalog,
         enable_spillover: bool,
     ) -> Result<u64, SimError> {
-        let baseline = Self::evaluate(plan, records, catalog, enable_spillover)?;
+        let baseline = Self::evaluate(plan, records, enable_spillover)?;
         let perturbed: Vec<TrafficRecord> = records
             .iter()
             .map(|r| {
@@ -292,7 +304,7 @@ impl RoutingEvaluator {
                 cloned
             })
             .collect();
-        let after = Self::evaluate(plan, &perturbed, catalog, enable_spillover)?;
+        let after = Self::evaluate(plan, &perturbed, enable_spillover)?;
         let mismatches = baseline
             .assignments
             .iter()
@@ -395,4 +407,29 @@ fn score_candidate(
         0.0
     };
     load_term + region_penalty - affinity_bonus
+}
+
+/// Transparent arrival-time nominal token throughput estimate derived strictly
+/// from declared pool worker counts and scheduler budgets (`max_num_seqs`,
+/// `max_num_batched_tokens`), with no hardcoded GPU hardware catalog.
+fn estimate_pool_arrival_capacity_tps(topology: &PoolTopology) -> f64 {
+    match topology {
+        PoolTopology::Aggregated { workers, .. } => worker_group_arrival_capacity_tps(workers),
+        PoolTopology::Disaggregated {
+            prefill, decode, ..
+        } => {
+            let prefill_cap = worker_group_arrival_capacity_tps(prefill);
+            let decode_cap = worker_group_arrival_capacity_tps(decode);
+            // Bounded by the tighter role, weighted toward arrival token intake.
+            prefill_cap.min(decode_cap * 1.5).max(500.0)
+        }
+    }
+}
+
+fn worker_group_arrival_capacity_tps(workers: &WorkerGroupSpec) -> f64 {
+    let replicas = workers.replicas.max(1) as f64;
+    let dp = workers.data_parallel_size.max(1) as f64;
+    let max_seqs = workers.max_num_seqs.unwrap_or(128).max(1) as f64;
+    let max_batched = workers.max_num_batched_tokens.unwrap_or(8_192).max(256) as f64;
+    (replicas * dp * (max_batched * 0.5 + max_seqs * 20.0)).max(500.0)
 }

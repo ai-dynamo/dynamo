@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! `gp-run` — CLI binary for running the Agentic Global Planner (`run`),
-//! rolling-window train/test evaluation (`eval`), synthetic trace generation
+//! frozen-plan scoring (`simulate`), rolling-window evaluation (`eval`), synthetic trace generation
 //! (`generate-synthetic`), and JSON Schema export (`dump-schemas`).
 
 use std::fs;
@@ -16,7 +16,10 @@ use gp_harness::{
     RustAgentConfig, RustAgentHarness, default_heterogeneous_inventory, default_multi_tier_sla,
 };
 use gp_schema::{FleetInventory, FleetPlan, RoutingPolicyDocument, SlaSpec};
-use gp_sim::{SimulationConfig, SimulationResult, SweepRankingObjective};
+use gp_sim::{
+    FleetSimulator, RoutingEvaluator, SimulationConfig, SimulationResult, SweepRankingObjective,
+    TimingBackendConfig,
+};
 use gp_tools::{PlannerSessionContext, TrajectoryLogger, default_planner_registry};
 use gp_traffic::{
     JsonlTrafficSource, LiveTrafficSource, LiveWindowConfig, ParquetTrafficSource, SqlQueryGuard,
@@ -28,9 +31,12 @@ use serde_json::json;
 #[derive(Debug, Parser)]
 #[command(
     name = "gp-run",
-    about = "Agentic Global Planner harness runner, rolling-window evaluator, and schema exporter"
+    about = "Agentic Global Planner harness runner, simulator, evaluator, and schema exporter"
 )]
 struct Cli {
+    /// Simulation timing model; non-polynomial modes require the aisim-python feature.
+    #[arg(long, global = true, default_value = "polynomial", value_parser = TimingBackendConfig::CLI_MODES)]
+    timing_mode: String,
     #[command(subcommand)]
     command: Commands,
 }
@@ -109,6 +115,19 @@ enum Commands {
         #[arg(long, default_value = ".gp-work")]
         work_dir: PathBuf,
     },
+    /// Score a frozen FleetPlan on a Parquet or JSONL traffic trace.
+    Simulate {
+        #[arg(long)]
+        plan: PathBuf,
+        #[arg(long)]
+        inventory: PathBuf,
+        #[arg(long)]
+        sla: PathBuf,
+        #[arg(long)]
+        traffic: PathBuf,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
     /// Run multi-fold rolling-window train/test out-of-sample evaluation.
     Eval {
         #[arg(long)]
@@ -174,6 +193,18 @@ fn load_sla(path: Option<&Path>) -> Result<SlaSpec, Box<dyn std::error::Error>> 
     }
 }
 
+fn file_traffic_source(path: &Path) -> Arc<dyn TrafficSource> {
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "parquet" | "pq" => Arc::new(ParquetTrafficSource::new(path)),
+        _ => Arc::new(JsonlTrafficSource::new(path)),
+    }
+}
+
 fn load_traffic(
     path: Option<&Path>,
     seed: u64,
@@ -181,18 +212,7 @@ fn load_traffic(
     duration_secs: u64,
 ) -> Result<Arc<dyn TrafficSource>, Box<dyn std::error::Error>> {
     match path {
-        Some(p) => {
-            let ext = p
-                .extension()
-                .and_then(|s| s.to_str())
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-            if ext == "parquet" || ext == "pq" {
-                Ok(Arc::new(ParquetTrafficSource::new(p)))
-            } else {
-                Ok(Arc::new(JsonlTrafficSource::new(p)))
-            }
-        }
+        Some(p) => Ok(file_traffic_source(p)),
         None => {
             let records = SyntheticTraceGenerator::generate(&SyntheticWorkloadConfig {
                 seed,
@@ -214,7 +234,7 @@ fn load_traffic(
 }
 
 fn emit_json(
-    val: &serde_json::Value,
+    val: &impl serde::Serialize,
     out: Option<&Path>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let pretty = serde_json::to_string_pretty(val)?;
@@ -241,6 +261,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let cli = Cli::parse();
+    let sim_config = SimulationConfig {
+        timing_backend: TimingBackendConfig::from_cli_mode(&cli.timing_mode)?,
+        ..Default::default()
+    };
     match cli.command {
         Commands::Run {
             harness,
@@ -288,6 +312,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         inventory_path: inventory,
                         sla_path: sla,
                         traffic_path: traffic,
+                        timing_mode: Some(cli.timing_mode),
                         synthetic_seed: Some(synthetic_seed),
                         trajectory_path: trajectory,
                         window,
@@ -315,7 +340,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             src,
                             window,
                             SqlQueryGuard::default(),
-                            SimulationConfig::default(),
+                            sim_config,
                         )
                         .await?,
                     );
@@ -347,9 +372,35 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                         _ => unreachable!(),
                     };
-                    emit_json(&serde_json::to_value(res)?, out.as_deref())?;
+                    // Preserve the full submission record for existing consumers and expose
+                    // the FleetPlan itself for callers that pass it to `gp-run simulate`.
+                    let mut output = serde_json::to_value(&res)?;
+                    output["plan"] = serde_json::to_value(&res.submitted_plan.plan)?;
+                    emit_json(&output, out.as_deref())?;
                 }
             }
+        }
+        Commands::Simulate {
+            plan,
+            inventory,
+            sla,
+            traffic,
+            out,
+        } => {
+            let plan = serde_json::from_str(&fs::read_to_string(plan)?)?;
+            let inventory = load_inventory(Some(&inventory))?;
+            let sla = load_sla(Some(&sla))?;
+            let records = file_traffic_source(&traffic).load_records(None).await?;
+            let simulator = FleetSimulator::new(sim_config);
+            let mut result = simulator.simulate(&plan, &inventory, &sla, &records)?;
+            if let Some(audit) = &mut result.scorecard.routing_audit {
+                audit.leakage_violations = RoutingEvaluator::audit_arrival_time_purity(
+                    &plan,
+                    &records,
+                    simulator.config().enable_spillover,
+                )?;
+            }
+            emit_json(&result, out.as_deref())?;
         }
         Commands::Eval {
             inventory,
@@ -381,6 +432,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let eval_cfg = RollingEvalConfig {
                 num_folds,
                 trajectory_dir,
+                sim_config,
                 ..Default::default()
             };
             let evaluator = RollingWindowEvaluator;

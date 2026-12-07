@@ -18,6 +18,9 @@ pub enum SimError {
     #[error("aisim-core replay error for pool `{pool}`: {message}")]
     Replay { pool: String, message: String },
 
+    #[error("aisim-core performance model error: {0}")]
+    Aisim(String),
+
     #[error("invalid simulation configuration: {0}")]
     InvalidConfig(String),
 

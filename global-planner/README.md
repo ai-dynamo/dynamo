@@ -90,6 +90,30 @@ cargo run --locked -p gp-harness --bin gp-run -- dump-schemas
 
 Additional `gp-run run --harness` modes: `openai` (with `--openai-base-url` / `--model` / `--api-key`), `claude-strict-mcp` (restricting Claude Code exclusively to `mcp__gp__*`), and `claude-open`.
 
+Score a frozen plan without running an agent:
+
+```bash
+gp-run simulate --plan plan.json --inventory inventory.json --sla sla.json \
+  --traffic holdout.parquet --out simulation.json
+```
+
+Omit `--out` to write the `SimulationResult` JSON to stdout. The Rust planning
+harnesses expose the frozen plan as `plan` and the tool-calling transcript as
+`conversation` in `gp-run run` output.
+
+Both `gp-run` and `gp-mcp` default to pure-Rust `--timing-mode polynomial`.
+To select `sol`, `hybrid`, `silicon`, or `empirical`, install the AISim Python
+SDK from the same release as the workspace's `aisim-core` dependency. Make its
+performance data and Python modules available at runtime, then build with the
+`aisim-python` feature:
+
+```bash
+PYO3_PYTHON=python3 cargo build --locked -p gp-harness -p gp-mcp --features aisim-python
+```
+
+The selected mode applies to both direct simulation and planner tools unless
+the tool caller explicitly overrides the timing backend.
+
 ### `gp-mcp` (Stdio MCP Server)
 
 ```bash

@@ -3,6 +3,7 @@
 
 //! Deterministic suite of 9 planner tools over `gp-schema`, `gp-traffic`, and `gp-sim`.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -89,7 +90,12 @@ pub struct TableColumnSummary {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct DescribeEnvironmentOutput {
+    /// Fixed GPU fleet inventory (`skus[*].count` is TOTAL GPU count, NOT node count).
     pub inventory: FleetInventory,
+    /// Total available GPUs across the entire fleet.
+    pub total_gpus: u64,
+    /// Explicit total GPU budget per SKU (`sku -> total_gpus`), summing all regions.
+    pub total_gpus_by_sku: BTreeMap<String, u64>,
     pub sla: SlaSpec,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_window: Option<TimeWindow>,
@@ -132,15 +138,25 @@ impl Tool for DescribeEnvironmentTool {
             })
             .collect();
 
+        let mut total_gpus_by_sku = BTreeMap::new();
+        for entry in &self.0.inventory.skus {
+            *total_gpus_by_sku
+                .entry(entry.sku.as_str().to_owned())
+                .or_insert(0_u64) += u64::from(entry.count);
+        }
+        let total_gpus = self.0.inventory.total_gpus();
+
         let out = DescribeEnvironmentOutput {
             inventory: self.0.inventory.clone(),
+            total_gpus,
+            total_gpus_by_sku,
             sla: self.0.sla.clone(),
             active_window: self.0.allowed_window(),
             traffic_source_name: self.0.source_name().to_owned(),
             traffic_table_name: self.0.table_name().to_owned(),
             traffic_table_columns: columns,
             hard_constraints: vec![
-                "Fixed GPU inventory conservation: allocated GPUs per SKU (and region) must not exceed FleetInventory.".to_owned(),
+                "Fixed GPU inventory conservation: inventory.skus[*].count is TOTAL GPUs (not node count — do NOT multiply by gpus_per_node); allocated GPUs per SKU (and region) must not exceed total_gpus_by_sku / FleetInventory.".to_owned(),
                 "Arrival-time-only routing: RoutingPolicy predicates may only inspect ArrivalContext observables, never post-generation output_tokens/reasoning_tokens/realized latency.".to_owned(),
                 "100% traffic coverage: every request must route to a defined virtual pool or fallback_virtual_pool.".to_owned(),
                 "Evaluation metrics: Throughput, Goodrate, TTFT (P90, P95), and TPOT (P90, P95) globally and per SLA tier.".to_owned(),
@@ -406,15 +422,9 @@ impl Tool for AuditRoutingPolicyTool {
         let req: AuditRoutingPolicyInput = parse_input(self.name(), input)?;
         req.plan.validate_with_sla(&self.0.inventory, &self.0.sla)?;
         let records = self.0.load_records(req.window).await?;
-        let catalog = self.0.simulator().hardware_catalog();
-        let evaluation =
-            RoutingEvaluator::evaluate(&req.plan, &records, catalog, req.enable_spillover)?;
-        let mismatches = RoutingEvaluator::audit_arrival_time_purity(
-            &req.plan,
-            &records,
-            catalog,
-            req.enable_spillover,
-        )?;
+        let evaluation = RoutingEvaluator::evaluate(&req.plan, &records, req.enable_spillover)?;
+        let mismatches =
+            RoutingEvaluator::audit_arrival_time_purity(&req.plan, &records, req.enable_spillover)?;
         let passed = evaluation.unroutable_count == 0
             && evaluation.audit.leakage_violations == 0
             && mismatches == 0;
@@ -461,12 +471,18 @@ impl Tool for SimulateFleetPlanTool {
     }
 
     async fn execute(&self, input: serde_json::Value) -> Result<serde_json::Value, ToolError> {
+        let overrides_timing = input.pointer("/config/timing_backend").is_some();
         let req: SimulateFleetPlanInput = parse_input(self.name(), input)?;
         let records = self.0.load_records(req.window).await?;
+        let session_sim = self.0.simulator();
         let sim = match req.config {
-            Some(cfg) => FleetSimulator::new(cfg)
-                .with_hardware_catalog(self.0.simulator().hardware_catalog().clone()),
-            None => self.0.simulator().clone(),
+            Some(mut cfg) => {
+                if !overrides_timing {
+                    cfg.timing_backend = session_sim.config().timing_backend.clone();
+                }
+                FleetSimulator::new(cfg).with_model_cache(Arc::clone(session_sim.model_cache()))
+            }
+            None => session_sim.clone(),
         };
         let inventory = self.0.inventory.clone();
         let sla = self.0.sla.clone();
@@ -514,13 +530,18 @@ impl Tool for SweepPoolConfigsTool {
     }
 
     async fn execute(&self, input: serde_json::Value) -> Result<serde_json::Value, ToolError> {
+        let overrides_timing = input.pointer("/config/sim_config/timing_backend").is_some();
         let req: SweepPoolConfigsInput = parse_input(self.name(), input)?;
         let records = self.0.load_records(req.window).await?;
         let sweeper = self.0.sweeper().clone();
         let inventory = self.0.inventory.clone();
         let sla = self.0.sla.clone();
         let candidates = req.candidates;
-        let sweep_cfg = req.config;
+        let mut sweep_cfg = req.config;
+        if !overrides_timing {
+            sweep_cfg.sim_config.timing_backend =
+                self.0.simulator().config().timing_backend.clone();
+        }
 
         let summary = tokio::task::spawn_blocking(move || {
             sweeper.sweep(&candidates, &inventory, &sla, &records, &sweep_cfg)
@@ -601,7 +622,6 @@ impl Tool for SubmitFleetPlanTool {
             let purity_mismatches = RoutingEvaluator::audit_arrival_time_purity(
                 &plan,
                 &records,
-                sim.hardware_catalog(),
                 sim.config().enable_spillover,
             )?;
             let sim_res = sim.simulate(&plan, &inventory, &sla, &records)?;

@@ -4,17 +4,18 @@
 //! In-process `aisim-core` heterogeneous fleet simulator, arrival-time routing
 //! evaluator, and `rayon`-parallel config sweeper for the Agentic Global Planner.
 
+mod aisim_adapter;
 mod error;
-mod hardware;
 mod routing;
 mod simulator;
 mod sweeper;
 
-pub use error::SimError;
-pub use hardware::{
-    GpuHardwareSpec, HardwareCatalog, ModelProfile, PoolRole, SkuRooflineTimingModel,
-    estimate_num_gpu_blocks, estimate_pool_capacity_tps,
+pub use aisim_adapter::{
+    AisimDatabaseMode, AisimModelCache, ForwardPassTimingModel, ResolvedKvBudget,
+    TimingBackendConfig, build_fpm_config, map_backend_kind, map_replay_backend,
+    map_sku_to_aisim_system,
 };
+pub use error::SimError;
 pub use routing::{RoutedRequest, RoutingEvaluation, RoutingEvaluator};
 pub use simulator::{
     FleetSimulator, PoolDiagnostics, SimulatedRequestOutcome, SimulationConfig, SimulationResult,
@@ -294,8 +295,7 @@ mod tests {
         })
         .unwrap();
 
-        let catalog = HardwareCatalog::default();
-        let eval = RoutingEvaluator::evaluate(&plan, &records, &catalog, true).unwrap();
+        let eval = RoutingEvaluator::evaluate(&plan, &records, true).unwrap();
 
         assert_eq!(eval.assignments.len(), records.len());
         assert_eq!(eval.unroutable_count, 0);
@@ -312,7 +312,7 @@ mod tests {
 
         // Purity audit: mutating ground_truth must produce 0 routing changes.
         let mismatches =
-            RoutingEvaluator::audit_arrival_time_purity(&plan, &records, &catalog, true).unwrap();
+            RoutingEvaluator::audit_arrival_time_purity(&plan, &records, true).unwrap();
         assert_eq!(
             mismatches, 0,
             "routing must never depend on ground_truth execution fields"
@@ -463,6 +463,130 @@ mod tests {
             ),
             "expected GpuOverAllocated error, got {err:?}"
         );
+    }
+
+    #[cfg(feature = "aisim-python")]
+    #[test]
+    fn aisim_python_replays_sol_and_hybrid_with_estimated_kv() {
+        use aisim_core::{DatabaseMode, ForwardPassWorkerType};
+        use std::sync::Arc;
+
+        let mut plan = naive_single_pool_baseline();
+        let pool = &mut plan.pools[0];
+        pool.model = "nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-FP8".to_owned();
+        pool.backend = ServingBackend::Sglang;
+        pool.topology = PoolTopology::Aggregated {
+            sku: sku("H200"),
+            workers: workers(1, 2, 256, 16_384, "fp8"),
+        };
+        let mut records = SyntheticTraceGenerator::generate(&SyntheticWorkloadConfig {
+            num_requests: 4,
+            duration_secs: 1,
+            ..Default::default()
+        })
+        .unwrap();
+        for record in &mut records {
+            record.model.clone_from(&pool.model);
+            record.input_tokens = 256;
+            record.max_tokens = Some(8);
+            record.prefix_hash = None;
+            record.ground_truth.output_tokens = 8;
+            record.ground_truth.reasoning_tokens = 0;
+            record.ground_truth.cached_tokens = 0;
+        }
+
+        let pool = &plan.pools[0];
+        let PoolTopology::Aggregated { sku, workers } = &pool.topology else {
+            unreachable!();
+        };
+        let cache = Arc::new(AisimModelCache::new());
+        let inventory = heterogeneous_inventory();
+        let sla = multi_tier_sla();
+        for (i, (mode, expected)) in [
+            (AisimDatabaseMode::Sol, DatabaseMode::Sol),
+            (AisimDatabaseMode::Hybrid, DatabaseMode::Hybrid),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let sim = FleetSimulator::new(SimulationConfig {
+                timing_backend: TimingBackendConfig::Aisim {
+                    database_mode: mode,
+                    systems_paths: Vec::new(),
+                    allow_naive_kv_fallback: false,
+                },
+                ..Default::default()
+            })
+            .with_model_cache(Arc::clone(&cache));
+            let result = sim
+                .simulate(&plan, &inventory, &sla, &records)
+                .unwrap_or_else(|err| panic!("{mode:?} simulation failed: {err}"));
+            result.scorecard.validate().unwrap();
+            assert_eq!(result.pool_diagnostics[0].completed_requests, 4);
+            assert!(result.scorecard.ttft.p95_ms > 0.0);
+            assert!(result.scorecard.tpot.p95_ms > 0.0);
+            assert_eq!(cache.cached_fpm_count(), i + 1);
+            assert_eq!(cache.cached_kv_count(), 1);
+
+            let fpm = cache
+                .get_or_build_fpm(
+                    &pool.model,
+                    sku,
+                    pool.backend,
+                    ForwardPassWorkerType::Aggregated,
+                    workers,
+                    mode,
+                    &[],
+                )
+                .unwrap();
+            let provenance = fpm.diagnostics().provenance.unwrap();
+            assert_eq!(provenance.selected_database_mode, Some(expected));
+            let kv = cache
+                .get_or_estimate_kv(
+                    &pool.model,
+                    sku,
+                    pool.backend,
+                    ForwardPassWorkerType::Aggregated,
+                    workers,
+                    64,
+                    &[],
+                    false,
+                )
+                .unwrap();
+            assert!(kv.num_gpu_blocks > 0);
+            assert!(kv.kv_bytes_per_token.is_some());
+        }
+    }
+
+    #[test]
+    fn replay_preserves_rows_with_duplicate_upstream_request_ids() {
+        let mut records = SyntheticTraceGenerator::generate(&SyntheticWorkloadConfig {
+            num_requests: 2,
+            ..Default::default()
+        })
+        .unwrap();
+        for (record, tier) in records.iter_mut().zip(["realtime", "batch"]) {
+            record.request_id = "shared-upstream-id".to_owned();
+            record.sla_tier = Some(tier.to_owned());
+        }
+        let result = FleetSimulator::new(SimulationConfig {
+            include_per_request: true,
+            ..Default::default()
+        })
+        .simulate(
+            &naive_single_pool_baseline(),
+            &heterogeneous_inventory(),
+            &multi_tier_sla(),
+            &records,
+        )
+        .unwrap();
+        assert_eq!(result.pool_diagnostics[0].completed_requests, 2);
+        assert_eq!(result.per_request.len(), 2);
+        for (request, tier) in result.per_request.iter().zip(["realtime", "batch"]) {
+            assert_eq!(request.request_id, "shared-upstream-id");
+            assert_eq!(request.sla_tier, tier);
+            assert_eq!(result.scorecard.per_tier[tier].total_requests, 1);
+        }
     }
 
     #[test]

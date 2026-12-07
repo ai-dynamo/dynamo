@@ -92,7 +92,11 @@ pub struct TrafficRecord {
     pub prefix_hash: Option<String>,
     /// Arrival-time request parameters (e.g., `temperature`, `reasoning_effort`,
     /// `tool_choice`, `response_format`, `service_tier`).
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_request_params",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
     pub request_params: BTreeMap<String, ParamValue>,
     /// Ground-truth execution metrics kept strictly separate from arrival context.
     #[serde(default)]
@@ -101,6 +105,30 @@ pub struct TrafficRecord {
 
 fn default_stream() -> bool {
     true
+}
+
+fn deserialize_request_params<'de, D>(
+    deserializer: D,
+) -> Result<BTreeMap<String, ParamValue>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    // Producers may emit null-valued optional fields. A null is an absent
+    // observation, not an extra scalar type exposed to routing predicates.
+    Ok(
+        Option::<BTreeMap<String, Option<ParamValue>>>::deserialize(deserializer)?
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|(key, value)| value.map(|value| (key, value)))
+            .collect(),
+    )
+}
+
+fn parse_request_params_json(raw: &str) -> serde_json::Result<BTreeMap<String, ParamValue>> {
+    let mut deserializer = serde_json::Deserializer::from_str(raw);
+    let params = deserialize_request_params(&mut deserializer)?;
+    deserializer.end()?;
+    Ok(params)
 }
 
 impl TrafficRecord {
@@ -265,7 +293,7 @@ pub fn record_batches_to_records(
 
         for row in 0..batch.num_rows() {
             let params = if let Some(raw) = request_params_json.get(row) {
-                serde_json::from_str(raw)?
+                parse_request_params_json(raw)?
             } else {
                 BTreeMap::new()
             };
@@ -406,9 +434,9 @@ pub fn parse_jsonl_line(line: &str, line_number: usize) -> Result<TrafficRecord,
         });
 
     let request_params = if let Some(raw) = obj.get("request_params") {
-        serde_json::from_value(raw.clone()).unwrap_or_default()
+        deserialize_request_params(raw).unwrap_or_default()
     } else if let Some(raw) = obj.get("request_params_json").and_then(|v| v.as_str()) {
-        serde_json::from_str(raw).unwrap_or_default()
+        parse_request_params_json(raw).unwrap_or_default()
     } else {
         BTreeMap::new()
     };

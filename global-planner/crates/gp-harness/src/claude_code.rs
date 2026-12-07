@@ -66,6 +66,9 @@ pub struct ClaudeCodeConfig {
     pub sla_path: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub traffic_path: Option<PathBuf>,
+    /// Optional simulation timing mode forwarded to `gp-mcp`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timing_mode: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub synthetic_seed: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -194,6 +197,10 @@ impl<R: CommandRunner> ClaudeCodeHarness<R> {
         } else if let Some(seed) = config.synthetic_seed {
             mcp_args.push("--synthetic-seed".to_owned());
             mcp_args.push(seed.to_string());
+        }
+        if let Some(mode) = &config.timing_mode {
+            mcp_args.push("--timing-mode".to_owned());
+            mcp_args.push(mode.clone());
         }
         if let Some(p) = &config.trajectory_path {
             mcp_args.push("--trajectory".to_owned());

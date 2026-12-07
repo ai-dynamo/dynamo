@@ -11,6 +11,9 @@ homepage.workspace = true
 repository.workspace = true
 description = "Harness-agnostic deterministic tool suite, train-window isolation, and trajectory logger for the Agentic Global Planner"
 
+[features]
+aisim-python = ["gp-sim/aisim-python"]
+
 [dependencies]
 async-trait = { workspace = true }
 chrono = { workspace = true }

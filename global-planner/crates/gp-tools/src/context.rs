@@ -92,6 +92,8 @@ impl PlannerSessionContext {
         let sql_engine =
             TrafficSqlEngine::from_source(scoped_source.as_ref(), DEFAULT_TRAFFIC_TABLE, sql_guard)
                 .await?;
+        let simulator = FleetSimulator::new(sim_config);
+        let sweeper = ConfigSweeper::new().with_model_cache(Arc::clone(simulator.model_cache()));
 
         Ok(Self {
             inventory,
@@ -101,8 +103,8 @@ impl PlannerSessionContext {
             allowed_window,
             table_name: DEFAULT_TRAFFIC_TABLE.to_owned(),
             sql_engine,
-            simulator: FleetSimulator::new(sim_config),
-            sweeper: ConfigSweeper::new(),
+            simulator,
+            sweeper,
             submitted: RwLock::new(None),
         })
     }
