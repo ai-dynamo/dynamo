@@ -39,12 +39,12 @@ use dynamo_runtime::pipeline::{
     ResponseStream, SingleIn, StreamingDispatch,
 };
 use dynamo_runtime::protocols::annotated::Annotated;
+use futures::future::BoxFuture;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tracing::Instrument;
 
 use crate::adapter::EngineAdapter;
-use crate::disagg::DisaggregationMode;
 use crate::engine::{EngineConfig, KvEventSource, LLMEngine};
 use crate::error::{BackendError, DynamoError, ErrorType};
 use crate::worker::{
@@ -65,18 +65,59 @@ const REPROBE_MAX_DELAY: Duration = Duration::from_secs(30);
 pub struct DirectEngineSpec {
     /// Address of the engine's native API, which also identifies the engine.
     pub url: String,
-    pub mode: DisaggregationMode,
 }
 
-/// Builds the engine implementation that talks to one listed engine; the same
-/// implementation a sidecar for that engine runs.
+/// Builds the engine implementation that talks to one listed engine, and the
+/// worker configuration a sidecar for that engine would run with; the same
+/// constructor that sidecar runs, which usually asks the engine what it is
+/// (its role, model and parsers).
 ///
-/// The host never cancels or times out `LLMEngine::start`, as `Worker` does
-/// not: the engine must bound it itself (the sidecar transports return
-/// `startup_timeout` errors). A start that never returns leaves its engine
-/// unregistered and never probed again.
-pub type DirectEngineFactory =
-    Arc<dyn Fn(&DirectEngineSpec) -> Result<Arc<dyn LLMEngine>, DynamoError> + Send + Sync>;
+/// The host calls it on every probe and retries every error it returns, with
+/// backoff: from an engine that is down, and from one that reports something
+/// its sidecar would not run with. The host does not check a spec's address
+/// either: a caller that wants a malformed one to fail startup checks it
+/// first, as the Python entry point does.
+///
+/// The host never cancels or times out the build or `LLMEngine::start`, as
+/// `Worker` does not: the engine must bound them itself (the sidecar
+/// transports return `startup_timeout` errors). One that never returns leaves
+/// its engine unregistered and never probed again.
+pub type DirectEngineFactory = Arc<
+    dyn Fn(
+            &DirectEngineSpec,
+        ) -> BoxFuture<'static, Result<(Arc<dyn LLMEngine>, WorkerConfig), DynamoError>>
+        + Send
+        + Sync,
+>;
+
+/// Frontend settings an engine factory applies to every engine it builds.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DirectEngineOptions {
+    /// The namespace the engines register in. The frontend's model filter
+    /// must admit it.
+    pub namespace: String,
+    /// The frontend's `--model-path`: the model's files on the frontend host,
+    /// for an engine that reports a path that does not exist there.
+    pub model_path: Option<String>,
+}
+
+impl DirectEngineOptions {
+    /// Set these on the configuration the backend's constructor returned. The
+    /// namespace replaces the constructor's default, so the frontend's model
+    /// filter admits the engine.
+    ///
+    /// The model path acts as `--model-path` does for discovered workers: the
+    /// path the engine reports is preferred, and the frontend's is used when
+    /// that one does not exist on this host.
+    pub fn apply(&self, config: &mut WorkerConfig) {
+        config.namespace = self.namespace.clone();
+        if let Some(model_path) = &self.model_path
+            && !std::path::Path::new(&config.model_name).exists()
+        {
+            config.model_name = model_path.clone();
+        }
+    }
+}
 
 /// The routers' final hop in direct mode: the adapter of the engine each
 /// request was routed to.
@@ -184,13 +225,14 @@ impl StreamingDispatch<PreprocessedRequest, Annotated<LLMEngineOutput>> for Dire
 /// it serves, register it, and keep it registered while it serves. Returns once
 /// every engine's supervisor runs, without waiting for any engine to serve; an
 /// engine that is down is probed with backoff until it serves, and the others
-/// serve meanwhile. Fails only on configuration errors, including an engine the
-/// factory cannot build. An engine that starts but whose configuration this
-/// frontend rejects (an `InvalidArgument` error, such as KV events it cannot
-/// subscribe to) is logged as an error and not probed again.
+/// serve meanwhile. Fails on shared discovery, an empty list, an engine listed
+/// twice, or a runtime that already has a direct dispatch, which a second call
+/// on one runtime finds. An engine the factory builds but whose configuration
+/// this frontend rejects (an `InvalidArgument` error, such as KV events it
+/// cannot subscribe to) is logged as an error and not probed again.
 ///
-/// `config` is the worker configuration a sidecar for these engines would run
-/// with. Each engine's role comes from its spec, not from `config`.
+/// Each engine's worker configuration, and with it its role, comes from the
+/// factory on every probe.
 ///
 /// `drt` must use process-local discovery: the engines are listed by the
 /// operator, not discovered, and their records name addresses only this
@@ -201,30 +243,27 @@ impl StreamingDispatch<PreprocessedRequest, Annotated<LLMEngineOutput>> for Dire
 /// finish, and are released after it.
 pub async fn serve_direct_engines(
     drt: &DistributedRuntime,
-    config: WorkerConfig,
     specs: Vec<DirectEngineSpec>,
     factory: DirectEngineFactory,
 ) -> Result<Arc<DirectDispatch>, DynamoError> {
     let shutdown_drain = dynamo_runtime::config::http_graceful_shutdown_timeout();
-    serve_engines(drt, config, specs, factory, shutdown_drain).await
+    serve_engines(drt, specs, factory, shutdown_drain).await
 }
 
 /// [`serve_direct_engines`] with an explicit shutdown drain window, for cross-crate tests.
 #[cfg(any(test, feature = "testing"))]
 pub async fn serve_direct_engines_with_shutdown_drain(
     drt: &DistributedRuntime,
-    config: WorkerConfig,
     specs: Vec<DirectEngineSpec>,
     factory: DirectEngineFactory,
     shutdown_drain: Duration,
 ) -> Result<Arc<DirectDispatch>, DynamoError> {
-    serve_engines(drt, config, specs, factory, shutdown_drain).await
+    serve_engines(drt, specs, factory, shutdown_drain).await
 }
 
 /// [`serve_direct_engines`] with the shutdown drain window given.
 async fn serve_engines(
     drt: &DistributedRuntime,
-    config: WorkerConfig,
     specs: Vec<DirectEngineSpec>,
     factory: DirectEngineFactory,
     shutdown_drain: Duration,
@@ -242,9 +281,6 @@ async fn serve_engines(
             "direct mode needs at least one engine",
         ));
     }
-    // As the sidecar `Worker` checks: the engines are `LLMEngine`s, and only
-    // the token pipeline's requests have a direct dispatch to reach them.
-    validate_llm_model_input(config.model_input)?;
     let mut urls = HashSet::new();
     for spec in &specs {
         if !urls.insert(normalized_url(&spec.url)) {
@@ -253,16 +289,6 @@ async fn serve_engines(
                 format!("engine {} is listed twice", spec.url),
             ));
         }
-    }
-
-    // Build every engine before any probe: a factory error is a configuration
-    // error, so it fails startup instead of being probed forever. Nothing is
-    // registered with the runtime yet, so the caller can correct its list and
-    // call again.
-    let mut engines = Vec::with_capacity(specs.len());
-    for spec in specs {
-        let engine = factory(&spec)?;
-        engines.push((spec, engine));
     }
 
     // Before any engine is published: routers check for this dispatch once,
@@ -278,10 +304,9 @@ async fn serve_engines(
         )
     })?;
     let shutdown = drt.primary_token();
-    for (spec, engine) in engines {
+    for spec in specs {
         let host = DirectEngineHost {
             drt: drt.clone(),
-            config: config.clone(),
             instance_id: instance_id_for_url(&spec.url),
             spec,
             factory: factory.clone(),
@@ -290,7 +315,7 @@ async fn serve_engines(
         };
         dispatch
             .supervisors
-            .spawn(host.supervise(engine, shutdown.clone()).in_current_span());
+            .spawn(host.supervise(shutdown.clone()).in_current_span());
     }
     dispatch.supervisors.close();
     Ok(dispatch)
@@ -308,7 +333,6 @@ fn normalized_url(url: &str) -> String {
 /// One listed engine and everything needed to (re)register it.
 struct DirectEngineHost {
     drt: DistributedRuntime,
-    config: WorkerConfig,
     spec: DirectEngineSpec,
     instance_id: u64,
     factory: DirectEngineFactory,
@@ -331,10 +355,17 @@ impl DirectEngineHost {
     /// Start the engine, make it dispatchable, then publish it. Nothing cancels
     /// `engine.start()`: the `LLMEngine` contract makes `cleanup` safe only once
     /// `start` has returned, and `Worker` never cancels it either.
-    async fn start(&self, engine: Arc<dyn LLMEngine>) -> Result<HostedEngine, ProbeError> {
+    async fn start(
+        &self,
+        engine: Arc<dyn LLMEngine>,
+        config: &WorkerConfig,
+    ) -> Result<HostedEngine, ProbeError> {
+        // As the sidecar `Worker` checks: the engines are `LLMEngine`s, and only
+        // the token pipeline's requests have a direct dispatch to reach them.
+        validate_llm_model_input(config.model_input).map_err(ProbeError::NotRegistered)?;
         let records = match engine.start(self.instance_id).await {
             Ok(engine_config) => self
-                .discovery_records(&engine, &engine_config)
+                .discovery_records(&engine, config, &engine_config)
                 .await
                 .map_err(ProbeError::NotRegistered),
             Err(start_error) => Err(ProbeError::NotServing(start_error)),
@@ -348,13 +379,14 @@ impl DirectEngineHost {
         };
 
         let engine_cleanup = CancellationToken::new();
-        self.dispatch.adapters.write().insert(
-            self.instance_id,
-            Arc::new(
-                EngineAdapter::new(engine.clone(), self.spec.mode)
-                    .with_engine_cleanup(engine_cleanup.clone()),
-            ),
+        let adapter = Arc::new(
+            EngineAdapter::new(engine.clone(), config.disaggregation_mode)
+                .with_engine_cleanup(engine_cleanup.clone()),
         );
+        self.dispatch
+            .adapters
+            .write()
+            .insert(self.instance_id, adapter);
         let mut hosted = HostedEngine {
             engine,
             registered: Vec::with_capacity(2),
@@ -377,7 +409,7 @@ impl DirectEngineHost {
         tracing::info!(
             url = %self.spec.url,
             instance_id = self.instance_id,
-            mode = ?self.spec.mode,
+            mode = ?config.disaggregation_mode,
             "serving engine directly"
         );
         Ok(hosted)
@@ -405,26 +437,17 @@ impl DirectEngineHost {
     /// when it stops, withdraw it and probe again. Probes back off from
     /// `REPROBE_INITIAL_DELAY` to `REPROBE_MAX_DELAY`, and so do the returns of
     /// an engine that is lost again soon after it registers. A probe's start runs
-    /// to completion even on shutdown. Stops probing,
-    /// with an error, when the engine cannot be built or its configuration is
-    /// rejected, since every later probe would fail the same way.
-    async fn supervise(self, engine: Arc<dyn LLMEngine>, shutdown: CancellationToken) {
-        let mut engine = Some(engine);
+    /// to completion even on shutdown. Stops probing, with an error, when this
+    /// frontend rejects the configuration of an engine it has built.
+    async fn supervise(self, shutdown: CancellationToken) {
         let mut delay = REPROBE_INITIAL_DELAY;
         loop {
             let hosted = loop {
-                let engine = match engine.take().map_or_else(|| (self.factory)(&self.spec), Ok) {
-                    Ok(engine) => engine,
-                    Err(build_error) => {
-                        tracing::error!(
-                            url = %self.spec.url,
-                            %build_error,
-                            "engine cannot be built; no longer probing it"
-                        );
-                        return;
-                    }
+                let probe = match (self.factory)(&self.spec).await {
+                    Ok((engine, config)) => self.start(engine, &config).await,
+                    Err(build_error) => Err(ProbeError::NotServing(build_error)),
                 };
-                match self.start(engine).await {
+                match probe {
                     Ok(hosted) => break hosted,
                     Err(ProbeError::NotServing(probe_error)) => {
                         tracing::warn!(
@@ -504,10 +527,10 @@ impl DirectEngineHost {
     async fn discovery_records(
         &self,
         engine: &Arc<dyn LLMEngine>,
+        config: &WorkerConfig,
         engine_config: &EngineConfig,
     ) -> Result<(DiscoveryInstance, DiscoveryInstance), DynamoError> {
-        let mut config = self.config.clone();
-        config.disaggregation_mode = self.spec.mode;
+        let mut config = config.clone();
         if config.model_name.is_empty() {
             config.model_name = engine_config.model.clone();
         }
@@ -522,6 +545,7 @@ impl DirectEngineHost {
             record_kv_event_sources(
                 &mut engine_config.runtime_data,
                 engine.kv_event_sources().await?,
+                &self.spec.url,
             )?;
         }
         let local_model = build_local_model(&config, &engine_config, false, None).await?;
@@ -531,9 +555,8 @@ impl DirectEngineHost {
         card.worker_type = Some(worker_type);
         card.needs = needs;
 
-        let component = self
-            .spec
-            .mode
+        let component = config
+            .disaggregation_mode
             .registration_component(&config.component)
             .to_string();
         let endpoint = DiscoveryInstance::Endpoint(Instance {
@@ -562,16 +585,17 @@ impl DirectEngineHost {
     }
 }
 
-/// Why a probe did not leave its engine serving. The engine is released either way.
+/// Why a probe did not leave its engine serving. An engine that was started
+/// is released either way.
 enum ProbeError {
-    /// `engine.start()` failed: the engine does not serve yet.
+    /// The engine could not be built, or `engine.start()` failed: it does not
+    /// serve yet.
     NotServing(DynamoError),
-    /// The engine started, but this frontend could not register it.
+    /// The engine was built, but this frontend could not register it.
     NotRegistered(DynamoError),
 }
 
-/// An error every later probe would repeat: the engine's configuration, not
-/// its state, is wrong.
+/// Whether this frontend rejects the configuration of an engine it has built.
 fn is_configuration_error(error: &DynamoError) -> bool {
     matches!(
         error.error_type(),
@@ -590,9 +614,13 @@ fn is_configuration_error(error: &DynamoError) -> bool {
 ///   of requests with images is not exact, as when the engine sets none;
 /// - does not watch `heartbeat_timeout`: a publisher that goes quiet keeps
 ///   its blocks in the index until the engine is lost.
+///
+/// `engine_url` is where this frontend dials the engine; see
+/// [`kv_events_endpoint`].
 fn record_kv_event_sources(
     runtime_data: &mut HashMap<String, serde_json::Value>,
     sources: Vec<KvEventSource>,
+    engine_url: &str,
 ) -> Result<(), DynamoError> {
     let mut endpoints = serde_json::Map::new();
     let mut idempotent_stores = true;
@@ -606,7 +634,10 @@ fn record_kv_event_sources(
                 image_token_id: _,
                 heartbeat_timeout: _,
             } => {
-                endpoints.insert(dp_rank.to_string(), endpoint.into());
+                endpoints.insert(
+                    dp_rank.to_string(),
+                    kv_events_endpoint(endpoint, engine_url).into(),
+                );
                 idempotent_stores &= idempotent;
             }
             KvEventSource::Push { dp_rank, .. } => {
@@ -635,6 +666,70 @@ fn record_kv_event_sources(
     Ok(())
 }
 
+/// The address this frontend subscribes to a KV-event publisher at. A
+/// loopback address an engine reports is on the engine's own host, where its
+/// sidecar runs. A frontend that dials the engine at another host subscribes
+/// at that host instead.
+///
+/// This is a workaround until engines report the host a publisher is bound
+/// to. SGLang reports loopback both for a publisher bound on every interface,
+/// which the rewritten address reaches, and for one bound on loopback only,
+/// which nothing off the engine's host can reach.
+fn kv_events_endpoint(endpoint: String, engine_url: &str) -> String {
+    let Some(engine_host) = engine_host(engine_url) else {
+        return endpoint;
+    };
+    let publisher = endpoint.strip_prefix("tcp://").and_then(split_host_port);
+    match publisher {
+        Some((host, port)) if is_loopback_host(host) && !dials_this_host(engine_host) => {
+            format!("tcp://{engine_host}:{port}")
+        }
+        _ => endpoint,
+    }
+}
+
+/// The host an engine is dialed at, with an IPv6 host in its brackets. `None`
+/// for a Unix socket, which is on this host. The URL may have no scheme, and
+/// no port: the port is dropped from an address that names the default one.
+fn engine_host(engine_url: &str) -> Option<&str> {
+    let engine_url = engine_url.trim();
+    if engine_url.starts_with("unix:") {
+        return None;
+    }
+    let authority = engine_url
+        .split_once("://")
+        .map_or(engine_url, |(_, authority)| authority);
+    let authority = authority.split('/').next().unwrap_or_default();
+    let host = split_host_port(authority).map_or(authority, |(host, _)| host);
+    (!host.is_empty()).then_some(host)
+}
+
+/// `HOST` and `PORT` of `HOST:PORT`, with an IPv6 host in its brackets.
+fn split_host_port(authority: &str) -> Option<(&str, &str)> {
+    let (host, port) = authority.rsplit_once(':')?;
+    let bracketed = host.starts_with('[') && host.ends_with(']');
+    (!host.is_empty() && !port.is_empty() && (bracketed || !host.contains(':')))
+        .then_some((host, port))
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let host = host.trim_matches(&['[', ']'][..]);
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|address| address.is_loopback())
+}
+
+/// Whether an engine dialed at `host` is on this host: at a loopback address,
+/// or at the unspecified one, which connects to this host.
+fn dials_this_host(host: &str) -> bool {
+    is_loopback_host(host)
+        || host
+            .trim_matches(&['[', ']'][..])
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|address| address.is_unspecified())
+}
+
 fn error(error_type: ErrorType, message: impl Into<String>) -> DynamoError {
     DynamoError::builder()
         .error_type(error_type)
@@ -646,12 +741,15 @@ fn error(error_type: ErrorType, message: impl Into<String>) -> DynamoError {
 mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+    use crate::disagg::DisaggregationMode;
+
     use dynamo_frontend_protocols::worker::{OutputOptions, SamplingOptions, StopConditions};
+    use dynamo_model_card::model_card::ModelDeploymentCard;
     use dynamo_runtime::Runtime;
     use dynamo_runtime::discovery::DiscoveryQuery;
     use dynamo_runtime::distributed::DistributedConfig;
-    use futures::StreamExt;
     use futures::stream::BoxStream;
+    use futures::{FutureExt, StreamExt};
     use tokio::sync::Notify;
 
     use super::*;
@@ -661,8 +759,7 @@ mod tests {
         env!("CARGO_MANIFEST_DIR"),
         "/../../frontend/llm/tests/data/sample-models/mock-llama-3.1-8b-instruct"
     );
-    const A: &str = "http://engine-a:30001";
-    const B: &str = "http://engine-b:30001";
+    const A: &str = "http://127.0.0.1:30001";
     /// Tokens per KV block, as the engines report it.
     const BLOCK_SIZE: usize = 16;
 
@@ -675,6 +772,8 @@ mod tests {
         starts: AtomicUsize,
         /// Advertise an in-process KV-event source, which a frontend rejects.
         kv_push: AtomicBool,
+        /// The ZMQ KV-event publisher to advertise, if any.
+        kv_events: Option<String>,
         /// When each `start` was called.
         started_at: parking_lot::Mutex<Vec<tokio::time::Instant>>,
         /// Report the engine lost as soon as it registers.
@@ -689,6 +788,16 @@ mod tests {
     /// One incarnation of a listed engine: answers every request with one token.
     struct FakeEngine {
         state: Arc<EngineState>,
+    }
+
+    fn fake_factory(state: &Arc<EngineState>, config: WorkerConfig) -> DirectEngineFactory {
+        let state = state.clone();
+        Arc::new(move |_: &DirectEngineSpec| {
+            let engine: Arc<dyn LLMEngine> = Arc::new(FakeEngine {
+                state: state.clone(),
+            });
+            futures::future::ready(Ok((engine, config.clone()))).boxed()
+        })
     }
 
     #[async_trait]
@@ -741,7 +850,19 @@ mod tests {
                     dp_rank: 0,
                 }]);
             }
-            Ok(Vec::new())
+            Ok(self
+                .state
+                .kv_events
+                .iter()
+                .map(|endpoint| KvEventSource::Zmq {
+                    endpoint: endpoint.clone(),
+                    topic: String::new(),
+                    dp_rank: 0,
+                    image_token_id: None,
+                    heartbeat_timeout: None,
+                    idempotent_stores: false,
+                })
+                .collect())
         }
 
         async fn engine_lost(&self) -> DynamoError {
@@ -774,19 +895,14 @@ mod tests {
             flaps: AtomicBool::new(true),
             ..EngineState::default()
         });
-        let factory_state = state.clone();
-        let factory: DirectEngineFactory = Arc::new(move |_: &DirectEngineSpec| {
-            Ok(Arc::new(FakeEngine {
-                state: factory_state.clone(),
-            }) as Arc<dyn LLMEngine>)
-        });
-        let spec = DirectEngineSpec {
-            url: A.to_string(),
-            mode: DisaggregationMode::Aggregated,
-        };
-        serve_direct_engines(&drt, WorkerConfig::default(), vec![spec], factory)
-            .await
-            .unwrap();
+        let spec = DirectEngineSpec { url: A.to_string() };
+        serve_direct_engines(
+            &drt,
+            vec![spec],
+            fake_factory(&state, WorkerConfig::default()),
+        )
+        .await
+        .unwrap();
         let started = |count: usize| {
             let state = state.clone();
             async move {
@@ -839,19 +955,14 @@ mod tests {
             kv_push: AtomicBool::new(true),
             ..EngineState::default()
         });
-        let factory_state = state.clone();
-        let factory: DirectEngineFactory = Arc::new(move |_: &DirectEngineSpec| {
-            Ok(Arc::new(FakeEngine {
-                state: factory_state.clone(),
-            }) as Arc<dyn LLMEngine>)
-        });
-        let spec = DirectEngineSpec {
-            url: A.to_string(),
-            mode: DisaggregationMode::Aggregated,
-        };
-        let dispatch = serve_direct_engines(&drt, WorkerConfig::default(), vec![spec], factory)
-            .await
-            .unwrap();
+        let spec = DirectEngineSpec { url: A.to_string() };
+        let dispatch = serve_direct_engines(
+            &drt,
+            vec![spec],
+            fake_factory(&state, WorkerConfig::default()),
+        )
+        .await
+        .unwrap();
         tokio::time::timeout(Duration::from_secs(10), dispatch.stopped())
             .await
             .expect("a rejected engine must not be probed again");
@@ -875,16 +986,7 @@ mod tests {
             kv_push: AtomicBool::new(true),
             ..EngineState::default()
         });
-        let factory_state = state.clone();
-        let factory: DirectEngineFactory = Arc::new(move |_: &DirectEngineSpec| {
-            Ok(Arc::new(FakeEngine {
-                state: factory_state.clone(),
-            }) as Arc<dyn LLMEngine>)
-        });
-        let spec = DirectEngineSpec {
-            url: A.to_string(),
-            mode: DisaggregationMode::Aggregated,
-        };
+        let spec = DirectEngineSpec { url: A.to_string() };
         let config = WorkerConfig {
             enable_kv_routing: false,
             ..WorkerConfig::default()
@@ -894,7 +996,7 @@ mod tests {
             component: config.component.clone(),
             endpoint: config.endpoint.clone(),
         };
-        serve_direct_engines(&drt, config, vec![spec], factory)
+        serve_direct_engines(&drt, vec![spec], fake_factory(&state, config))
             .await
             .unwrap();
         tokio::time::timeout(Duration::from_secs(10), async {
@@ -913,8 +1015,11 @@ mod tests {
         drt.shutdown();
     }
 
-    #[tokio::test]
-    async fn an_engine_the_factory_cannot_build_fails_startup() {
+    /// The engine's own constructor contacts it, so a build fails while the
+    /// engine is down, or while it reports a setting its sidecar would not
+    /// run with. A restart of the engine changes either, so it is built again.
+    #[tokio::test(start_paused = true)]
+    async fn an_engine_that_cannot_be_built_yet_is_built_again() {
         let drt = DistributedRuntime::new(
             Runtime::from_current().unwrap(),
             DistributedConfig::process_local(),
@@ -923,38 +1028,45 @@ mod tests {
         .unwrap();
         let state = Arc::new(EngineState::default());
         state.up.store(true, Ordering::SeqCst);
-        let factory_state = state.clone();
+        let builds = Arc::new(AtomicUsize::new(0));
+        let serving = fake_factory(&state, WorkerConfig::default());
+        let factory_builds = builds.clone();
         let factory: DirectEngineFactory = Arc::new(move |spec: &DirectEngineSpec| {
-            if spec.url == B {
-                return Err(error(ErrorType::InvalidArgument, "bad engine address"));
-            }
-            Ok(Arc::new(FakeEngine {
-                state: factory_state.clone(),
-            }) as Arc<dyn LLMEngine>)
+            let failed = match factory_builds.fetch_add(1, Ordering::SeqCst) {
+                0 => error(
+                    ErrorType::Backend(BackendError::CannotConnect),
+                    "engine is not up",
+                ),
+                1 => error(
+                    ErrorType::Backend(BackendError::InvalidArgument),
+                    "engine reports a setting its sidecar would not run with",
+                ),
+                _ => return serving(spec),
+            };
+            futures::future::ready(Err(failed)).boxed()
         });
-        let specs = [A, B]
-            .map(|url| DirectEngineSpec {
-                url: url.to_string(),
-                mode: DisaggregationMode::Aggregated,
-            })
-            .to_vec();
-        let result = serve_direct_engines(
-            &drt,
-            WorkerConfig::default(),
-            specs.clone(),
-            factory.clone(),
-        )
-        .await;
-        assert!(result.is_err());
-        // No engine is started before every engine is built.
-        assert_eq!(state.starts.load(Ordering::SeqCst), 0);
-
-        // The failed call left nothing registered with the runtime: the list
-        // can be corrected and served.
-        let corrected = specs.into_iter().filter(|spec| spec.url == A).collect();
-        serve_direct_engines(&drt, WorkerConfig::default(), corrected, factory)
+        let endpoint = DiscoveryQuery::Endpoint {
+            namespace: WorkerConfig::default().namespace,
+            component: WorkerConfig::default().component,
+            endpoint: WorkerConfig::default().endpoint,
+        };
+        serve_direct_engines(&drt, vec![DirectEngineSpec { url: A.to_string() }], factory)
             .await
-            .expect("the corrected list must be served on the same runtime");
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while drt
+                .discovery()
+                .list(endpoint.clone())
+                .await
+                .unwrap()
+                .is_empty()
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the engine must be built again and served");
+        assert_eq!(builds.load(Ordering::SeqCst), 3);
         drt.shutdown();
     }
 
@@ -1057,51 +1169,78 @@ mod tests {
         );
     }
 
-    /// Setups direct mode cannot serve fail before any engine is built.
+    /// Discovery other processes share fails startup: direct engines are
+    /// listed, not discovered.
     #[tokio::test]
-    async fn setups_direct_mode_cannot_serve_are_rejected() {
-        async fn rejection(
-            distributed: DistributedConfig,
-            config: WorkerConfig,
-        ) -> Option<ErrorType> {
-            let drt = DistributedRuntime::new(Runtime::from_current().unwrap(), distributed)
-                .await
-                .unwrap();
-            let factory: DirectEngineFactory = Arc::new(
-                |_: &DirectEngineSpec| -> Result<Arc<dyn LLMEngine>, DynamoError> {
-                    panic!("no engine is built for a rejected setup")
-                },
-            );
-            let spec = DirectEngineSpec {
-                url: A.to_string(),
-                mode: DisaggregationMode::Aggregated,
-            };
-            let result = serve_direct_engines(&drt, config, vec![spec], factory).await;
-            drt.shutdown();
-            result.err().map(|rejected| rejected.error_type())
-        }
-        let invalid = Some(ErrorType::Backend(BackendError::InvalidArgument));
-
-        // Discovery other processes share: direct engines are listed, not discovered.
+    async fn shared_discovery_is_rejected() {
         let store = tempfile::tempdir().unwrap();
-        let shared = DistributedConfig {
+        let config = DistributedConfig {
             discovery_backend: dynamo_runtime::distributed::DiscoveryBackend::KvStore(
                 dynamo_runtime::storage::kv::Selector::File(store.path().to_path_buf()),
             ),
             ..DistributedConfig::process_local()
         };
-        assert_eq!(rejection(shared, WorkerConfig::default()).await, invalid);
+        let drt = DistributedRuntime::new(Runtime::from_current().unwrap(), config)
+            .await
+            .unwrap();
+        let factory: DirectEngineFactory =
+            Arc::new(|_: &DirectEngineSpec| panic!("no engine is built when discovery is shared"));
+        let result =
+            serve_direct_engines(&drt, vec![DirectEngineSpec { url: A.to_string() }], factory)
+                .await;
+        assert_eq!(
+            result.err().map(|rejected| rejected.error_type()),
+            Some(ErrorType::Backend(BackendError::InvalidArgument))
+        );
+        drt.shutdown();
+    }
 
-        // A text model would be advertised as ready, and its requests would
-        // find no direct dispatch.
+    /// A text model would be advertised as ready, and its requests would find
+    /// no direct dispatch: the engine is rejected and not probed again.
+    #[tokio::test]
+    async fn an_engine_with_a_text_model_input_is_rejected() {
+        let drt = DistributedRuntime::new(
+            Runtime::from_current().unwrap(),
+            DistributedConfig::process_local(),
+        )
+        .await
+        .unwrap();
+        let state = Arc::new(EngineState::default());
+        state.up.store(true, Ordering::SeqCst);
         let text = WorkerConfig {
             model_input: dynamo_model_card::model_type::ModelInput::Text,
             ..WorkerConfig::default()
         };
-        assert_eq!(
-            rejection(DistributedConfig::process_local(), text).await,
-            invalid
-        );
+        let dispatch = serve_direct_engines(
+            &drt,
+            vec![DirectEngineSpec { url: A.to_string() }],
+            fake_factory(&state, text),
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), dispatch.stopped())
+            .await
+            .expect("a rejected engine must not be probed again");
+        assert_eq!(state.starts.load(Ordering::SeqCst), 0);
+        drt.shutdown();
+    }
+
+    #[test]
+    fn the_frontend_model_path_is_used_when_the_engines_is_not_on_this_host() {
+        let options = DirectEngineOptions {
+            namespace: "serving".to_string(),
+            model_path: Some("/frontend/model".to_string()),
+        };
+        let applied = |engine_path: &str| {
+            let mut config = WorkerConfig {
+                model_name: engine_path.to_string(),
+                ..WorkerConfig::default()
+            };
+            options.apply(&mut config);
+            config.model_name
+        };
+        assert_eq!(applied(MODEL), MODEL);
+        assert_eq!(applied("/engine/host/only"), "/frontend/model");
     }
 
     #[test]
@@ -1122,6 +1261,7 @@ mod tests {
                         idempotent_stores: idempotent[dp_rank as usize],
                     })
                     .collect(),
+                A,
             )
             .unwrap();
             runtime_data
@@ -1146,11 +1286,89 @@ mod tests {
             dp_rank: 0,
         };
         assert_eq!(
-            record_kv_event_sources(&mut HashMap::new(), vec![push])
+            record_kv_event_sources(&mut HashMap::new(), vec![push], A)
                 .err()
                 .map(|rejected| rejected.error_type()),
             Some(ErrorType::Backend(BackendError::InvalidArgument))
         );
+    }
+
+    /// An engine reports its KV publisher on loopback, which is its own host.
+    /// A frontend that dials the engine at another host subscribes there.
+    #[tokio::test]
+    async fn a_remote_engines_loopback_kv_publisher_is_subscribed_to_at_its_host() {
+        let drt = DistributedRuntime::new(
+            Runtime::from_current().unwrap(),
+            DistributedConfig::process_local(),
+        )
+        .await
+        .unwrap();
+        let state = Arc::new(EngineState {
+            up: AtomicBool::new(true),
+            kv_events: Some("tcp://127.0.0.1:5557".to_string()),
+            ..EngineState::default()
+        });
+        let spec = DirectEngineSpec {
+            url: "http://10.30.1.241:30001".to_string(),
+        };
+        serve_direct_engines(
+            &drt,
+            vec![spec],
+            fake_factory(&state, WorkerConfig::default()),
+        )
+        .await
+        .unwrap();
+        let card = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let cards = drt.discovery().list(DiscoveryQuery::AllModels).await;
+                if let Some(card) = cards.unwrap().first() {
+                    break card.deserialize_model::<ModelDeploymentCard>().unwrap();
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the engine must register its model card");
+        assert_eq!(
+            card.runtime_config.runtime_data[DIRECT_KV_EVENTS_ENDPOINTS_RUNTIME_KEY],
+            serde_json::json!({"0": "tcp://10.30.1.241:5557"})
+        );
+        drt.shutdown();
+    }
+
+    #[test]
+    fn only_a_remote_engines_loopback_kv_publisher_is_rewritten() {
+        let at =
+            |endpoint: &str, engine_url: &str| kv_events_endpoint(endpoint.to_string(), engine_url);
+        for loopback in [
+            "tcp://127.0.0.1:3002",
+            "tcp://localhost:3002",
+            "tcp://[::1]:3002",
+        ] {
+            for (engine_url, host) in [
+                ("http://10.30.1.241:19000", "10.30.1.241"),
+                ("prefill-1:19000", "prefill-1"),
+                ("http://[fd00::7]:19000/", "[fd00::7]"),
+                // An address that names the default port is listed without it.
+                ("http://10.30.1.241", "10.30.1.241"),
+                ("http://[fd00::7]", "[fd00::7]"),
+            ] {
+                assert_eq!(at(loopback, engine_url), format!("tcp://{host}:3002"));
+            }
+            // An engine on this host: its loopback address is right as reported.
+            for local in [
+                "http://127.0.0.1:19000",
+                "http://localhost",
+                "http://0.0.0.0:19000",
+                "http://[::]:19000",
+                "unix:///run/engine.sock",
+            ] {
+                assert_eq!(at(loopback, local), loopback);
+            }
+        }
+        let remote = "http://10.30.1.241:19000";
+        assert_eq!(at("tcp://10.30.1.99:3002", remote), "tcp://10.30.1.99:3002");
+        assert_eq!(at("ipc:///tmp/kv.sock", remote), "ipc:///tmp/kv.sock");
     }
 
     #[test]

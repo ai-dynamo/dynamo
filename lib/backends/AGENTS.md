@@ -10,7 +10,7 @@ Each engine crate here holds what Dynamo knows about one engine: the engine that
 | Path | Crate | Contents |
 |------|-------|----------|
 | `common/` | `dynamo-backend-common` | The `LLMEngine` contract, `Worker`, and the worker-side services (admission gate, first token, KV publisher). Its own rules are in [`common/AGENTS.md`](common/AGENTS.md); the rules below apply to the engine crates only. |
-| `sglang/` | `dynamo-sglang` | `SglangEngine` for SGLang's native gRPC server, and SGLang's `/generate` format |
+| `sglang/` | `dynamo-sglang` | `SglangEngine` for SGLang's native gRPC server, the factory a direct-mode frontend builds it with (`direct`), and SGLang's `/generate` format |
 | `vllm/` | `dynamo-vllm` | `VllmEngine` for vLLM's native gRPC server, and vLLM's `/generate` format |
 | `trtllm/` | `dynamo-trtllm` | `TrtllmEngine` for TensorRT-LLM's OpenEngine gRPC server, and `TrtllmNode` for a multi-node engine's leader and followers |
 | `lpx/` | `dynamo-lpx` | `LpxEngine` for the LPX engines' OpenEngine gRPC servers |
