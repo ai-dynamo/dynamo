@@ -218,6 +218,8 @@ class ForwardPassMetrics(
     # Optional live totals. Prompt lengths include cached tokens and all
     # chunks. Cumulative snapshots let readers skip frames without losing
     # requests, while old publishers continue to send per-step metrics only.
+    # vLLM counts a request when its first prefill pass completes, so a
+    # heartbeat during that pass still carries the previous totals.
     prefill_request_totals: PrefillRequestTotals | None = None
 
     def is_idle(self) -> bool:

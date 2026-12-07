@@ -145,7 +145,9 @@ class PlannerEnginePerfModel:
         self._pending_iterations: list[list[ForwardPassMetrics]] = []
         self._retained_iterations: list[list[ForwardPassMetrics]] = []
         self._avg_isl = _MovingAverage(config.max_num_fpm_samples)
-        self._prefill_request_totals: dict[tuple[str, int], PrefillRequestTotals] = {}
+        self._prefill_request_totals: dict[
+            tuple[str, int], PrefillRequestTotals | None
+        ] = {}
         self._prefill_isl_samples: deque[tuple[int, int]] = deque(
             maxlen=max(1, config.max_num_fpm_samples)
         )
@@ -457,45 +459,46 @@ class PlannerEnginePerfModel:
         self, fpms: dict[tuple[str, int], ForwardPassMetrics]
     ) -> None:
         previous = self._prefill_request_totals
-        current = {}
+        had_totals = any(previous.values())
+        current: dict[tuple[str, int], PrefillRequestTotals | None] = {}
         requests = 0
         prompt_tokens = 0
+        accepted_totals = False
+        all_idle = True
         for key, fpm in fpms.items():
             totals = fpm.prefill_request_totals
-            if totals is None:
-                continue
             current[key] = totals
-            last = previous.get(key)
-            if last is not None and totals.generation < last.generation:
-                current[key] = last
-                continue
-            if last is None or last.generation != totals.generation:
-                # Bootstrap an empty pool or a restarted scheduler. A rank
-                # joining an observed pool starts with a baseline so its
-                # lifetime traffic is not counted again.
-                if not previous or last is not None:
-                    requests += totals.requests
-                    prompt_tokens += totals.prompt_tokens
-                continue
-
-            request_delta = totals.requests - last.requests
-            token_delta = totals.prompt_tokens - last.prompt_tokens
-            if request_delta < 0 or token_delta < 0:
-                current[key] = last
-                continue
-            requests += request_delta
-            prompt_tokens += token_delta
+            if totals is not None:
+                last = previous.get(key)
+                if last is None or totals.generation > last.generation:
+                    # A previously unseen rank in a live pool supplies a baseline.
+                    if not had_totals or key in previous:
+                        requests += totals.requests
+                        prompt_tokens += totals.prompt_tokens
+                elif (
+                    totals.generation < last.generation
+                    or totals.requests < last.requests
+                    or totals.prompt_tokens < last.prompt_tokens
+                ):
+                    current[key] = last
+                    continue
+                else:
+                    requests += totals.requests - last.requests
+                    prompt_tokens += totals.prompt_tokens - last.prompt_tokens
+                accepted_totals = True
+            # A rank without totals can still report work waiting for prefill.
+            all_idle = (
+                all_idle
+                and fpm.scheduled_requests.num_prefill_requests == 0
+                and fpm.queued_requests.num_prefill_requests == 0
+            )
 
         self._prefill_request_totals = current
-        if not current:
+        if not any(current.values()):
             self._prefill_isl_samples.clear()
         elif requests:
             self._prefill_isl_samples.append((prompt_tokens, requests))
-        elif self._prefill_isl_samples and all(
-            fpm.scheduled_requests.num_prefill_requests == 0
-            and fpm.queued_requests.num_prefill_requests == 0
-            for fpm in fpms.values()
-        ):
+        elif self._prefill_isl_samples and accepted_totals and all_idle:
             # Retain idle decay without treating chunk continuations or
             # repeated snapshots of a busy rank as short requests.
             self._prefill_isl_samples.append((0, 1))

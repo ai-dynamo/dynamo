@@ -1934,6 +1934,33 @@ def test_long_pass_reports_waiting_requests(heartbeat_scheduler):
     assert frames[0].queued_requests.sum_prefill_tokens == 30000
 
 
+def test_heartbeat_prefill_totals_advance_after_first_pass(heartbeat_scheduler):
+    stub, _, heartbeat = heartbeat_scheduler
+    del stub._extract_scheduled  # Use the real extractor with the synthetic output.
+    stub._prompt_len_per_req = {}
+    for _ in range(2):
+        stub.add_request(_make_request(RequestStatus.WAITING, num_tokens=30000))
+    output = stub.schedule()
+    output.scheduled_new_reqs = [_make_new_request("req", 8192, 0)]
+    output.scheduled_cached_reqs = _CachedRequestStub()
+    output.num_scheduled_tokens = {"req": 2048}
+    output.total_num_scheduled_tokens = 2048
+
+    (during_pass,) = heartbeat()
+    assert during_pass.wall_time == 0.0
+    assert during_pass.prefill_request_totals is None
+
+    stub.update_from_output(output, object())
+    completed, after_pass = heartbeat()
+    assert completed.wall_time > 0
+    assert completed.scheduled_requests.sum_prefill_tokens == 2048
+    totals = completed.prefill_request_totals
+    assert totals is not None
+    assert (totals.requests, totals.prompt_tokens) == (1, 8192)
+    assert after_pass.wall_time == 0.0
+    assert after_pass.prefill_request_totals == totals
+
+
 @pytest.mark.parametrize("out_of_order", [False, True])
 def test_async_batches_remain_busy_until_matching_outputs(
     heartbeat_scheduler, out_of_order

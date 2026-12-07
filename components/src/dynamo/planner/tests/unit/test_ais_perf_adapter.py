@@ -286,6 +286,69 @@ def test_request_isl_uses_cumulative_deltas_across_snapshots(fake_engine_factory
         assert model.avg_isl == expected_isl
 
 
+@pytest.mark.parametrize("observe_empty_rank", [True, False])
+def test_request_isl_counts_first_request_only_for_known_empty_rank(
+    fake_engine_factory, observe_empty_rank
+):
+    fake = _FakeEngineModel(diagnostics={"source": "aic", "readiness": "ready"})
+    _install_fake_engine(fake_engine_factory, fake)
+    model = PlannerEnginePerfModel(
+        worker_type="prefill", config=_config(), capabilities=_caps()
+    )
+    rank0 = msgspec.structs.replace(
+        _prefill_fpm(scheduled_tokens=1024),
+        prefill_request_totals=PrefillRequestTotals(1, 1, 1024),
+    )
+    observations = {("w0", 0): rank0}
+    if observe_empty_rank:
+        observations[("w0", 1)] = msgspec.structs.replace(
+            _prefill_fpm(queued_tokens=8192, wall_time=0.0), dp_rank=1
+        )
+    model.add_observations(observations)
+    if observe_empty_rank:
+        rank0_idle = ForwardPassMetrics(
+            worker_id="w0", prefill_request_totals=rank0.prefill_request_totals
+        )
+        model.add_observations(observations | {("w0", 0): rank0_idle})
+        assert model.avg_isl == 1024
+
+    observations[("w0", 1)] = msgspec.structs.replace(
+        _prefill_fpm(scheduled_tokens=2048),
+        dp_rank=1,
+        prefill_request_totals=PrefillRequestTotals(1, 1, 8192),
+    )
+    model.add_observations(observations)
+    assert model.avg_isl == (4608 if observe_empty_rank else 1024)
+
+
+@pytest.mark.parametrize(
+    "rejected_totals", [PrefillRequestTotals(1, 1, 2048), PrefillRequestTotals(2, 0, 0)]
+)
+def test_request_isl_idle_decay_requires_an_accepted_snapshot(
+    fake_engine_factory, rejected_totals
+):
+    fake = _FakeEngineModel(diagnostics={"source": "aic", "readiness": "ready"})
+    _install_fake_engine(fake_engine_factory, fake)
+    model = PlannerEnginePerfModel(
+        worker_type="prefill", config=_config(), capabilities=_caps()
+    )
+    totals = PrefillRequestTotals(2, 1, 8192)
+    busy = msgspec.structs.replace(
+        _prefill_fpm(scheduled_tokens=2048), prefill_request_totals=totals
+    )
+    model.add_observations({("w0", 0): busy})
+
+    rejected_idle = ForwardPassMetrics(
+        worker_id="w0", prefill_request_totals=rejected_totals
+    )
+    model.add_observations({("w0", 0): rejected_idle})
+    assert model.avg_isl == 8192
+
+    idle = ForwardPassMetrics(worker_id="w0", prefill_request_totals=totals)
+    model.add_observations({("w0", 0): idle})
+    assert model.avg_isl == 4096
+
+
 def test_legacy_fpm_without_request_totals(fake_engine_factory, monkeypatch):
     fake = _FakeEngineModel(diagnostics={"source": "aic", "readiness": "ready"})
     estimate = Mock(return_value=0.125)
