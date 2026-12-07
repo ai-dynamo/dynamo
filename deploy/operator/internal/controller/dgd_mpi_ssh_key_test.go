@@ -452,3 +452,36 @@ func TestDGDWaitsForMPISSHKeyCacheVisibility(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, mpiSSHVolumes(t, apiClient, dgd), 2)
 }
+
+func TestDGDMPISSHSecretLegacyMixedGroveBackends(t *testing.T) {
+	t.Log("Load a legacy Grove graph whose workers infer different backends")
+	dgd := newMPISSHTestDGD("team-a", "mixed-backends", "uid-mixed", "1.7.0")
+	dgd.Spec.BackendFramework = ""
+	dgd.Annotations[commonconsts.KubeAnnotationWorkloadProvider] = commonconsts.WorkloadProviderGrove
+	worker := &dgd.Spec.Components[0]
+	worker.ComponentName = "vllm-worker"
+	worker.Multinode = nil
+	worker.PodTemplate.Spec.Containers[0].Command = []string{"python3", "-m", "dynamo.vllm"}
+	worker.PodTemplate.Spec.Containers[0].Image = "nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.7.0"
+	other := worker.DeepCopy()
+	other.ComponentName = "sglang-worker"
+	other.PodTemplate.Spec.Containers[0].Command = []string{"python3", "-m", "dynamo.sglang"}
+	other.PodTemplate.Spec.Containers[0].Image = "nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.7.0"
+	dgd.Spec.Components = append(dgd.Spec.Components, *other)
+	reconciler := newMPISSHTestReconciler(t, dgd)
+
+	t.Log("Match key selection to legacy serving rendering without requiring graph-wide inference")
+	sshKeys := newDGDSSHKeysReconciler(reconciler.Client, reconciler.Client, mpiSSHTestSecretName, reconciler.SSHKeyManager)
+	require.NoError(t, sshKeys.Reconcile(t.Context(), dgd))
+	pcs, err := dynamo.GenerateGrovePodCliqueSet(t.Context(), dgd, nil, reconciler.Config, reconciler.RuntimeConfig, reconciler.Client, reconciler.DockerSecretRetriever, nil, nil, false, nil)
+	require.NoError(t, err)
+	require.Len(t, pcs.Spec.Template.Cliques, 2)
+	secrets := &corev1.SecretList{}
+	require.NoError(t, reconciler.List(t.Context(), secrets, client.InNamespace(dgd.Namespace)))
+	require.Empty(t, secrets.Items)
+
+	t.Log("Newer origins still require one inferred graph framework")
+	newer := dgd.DeepCopy()
+	newer.Annotations["nvidia.com/dynamo-operator-origin-version"] = "1.8.0"
+	require.ErrorContains(t, sshKeys.Reconcile(t.Context(), newer), "multiple backend frameworks")
+}

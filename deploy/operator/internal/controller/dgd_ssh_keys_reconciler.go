@@ -23,6 +23,7 @@ import (
 	"strings"
 
 	nvidiacomv1beta1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
+	commonconsts "github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/features/compatibility"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/secret"
@@ -81,10 +82,12 @@ func (r *dgdSSHKeysReconciler) Reconcile(
 
 // requiredSecrets follows serving volumes and the authored volumes retained by automatic snapshots.
 func (r *dgdSSHKeysReconciler) requiredSecrets(dgd *nvidiacomv1beta1.DynamoGraphDeployment) (graphKey, sharedKey bool, err error) {
-	// Match serving inheritance, including the older provider-specific gates.
-	graphBackendFramework, err := dynamo.BackendFrameworkForGeneratedDCDs(dgd)
-	if err != nil {
-		return false, false, err
+	graphBackendFramework := dgd.Spec.BackendFramework
+	if dgd.Annotations[commonconsts.KubeAnnotationWorkloadProvider] != commonconsts.WorkloadProviderGrove || compatibility.GraphWideBackendInheritance.Enabled(dgd.Annotations) {
+		graphBackendFramework, err = dynamo.BackendFrameworkForGeneratedDCDs(dgd)
+		if err != nil {
+			return false, false, err
+		}
 	}
 	gated := compatibility.TRTLLMPerDGDMPISSHKey.Enabled(dgd.Annotations)
 	for i := range dgd.Spec.Components {
