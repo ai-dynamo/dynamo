@@ -8,6 +8,7 @@ from io import BytesIO
 from pathlib import Path
 
 import pytest
+from _pytest.skipping import evaluate_skip_marks
 from huggingface_hub import hf_hub_download, try_to_load_from_cache
 from huggingface_hub.constants import HF_HUB_OFFLINE
 from pytest_httpserver import HTTPServer
@@ -17,13 +18,7 @@ from dynamo.common.utils.paths import WORKSPACE_DIR
 from tests.serve.lora_utils import MinioLoraConfig, MinioService
 from tests.utils.port_utils import allocate_port, deallocate_port
 
-logger = logging.getLogger(__name__)
-
-
-def pytest_configure(config: pytest.Config) -> None:
-    config.addinivalue_line(
-        "markers", "hf_test_image: serve the cached Hugging Face image"
-    )
+_logger = logging.getLogger(__name__)
 
 
 def pytest_collection_modifyitems(config, items):
@@ -81,17 +76,24 @@ def _prefetch_error_details(exc: BaseException | None) -> str:
     return "\nCaused by:\n".join(details)
 
 
+def _is_runnable_trtllm_multimodal(item: pytest.Item) -> bool:
+    if not (
+        item.get_closest_marker("trtllm") and item.get_closest_marker("multimodal")
+    ):
+        return False
+    try:
+        return evaluate_skip_marks(item) is None
+    except pytest.fail.Exception:
+        return False
+
+
 @pytest.hookimpl(wrapper=True)
 def pytest_runtestloop(session: pytest.Session):
     if (
         not session.config.option.collectonly
         and not HF_HUB_OFFLINE
         and not session.config.getoption("--models-dir")
-        and any(
-            item.get_closest_marker("hf_test_image")
-            and not item.get_closest_marker("skip")
-            for item in session.items
-        )
+        and any(_is_runnable_trtllm_multimodal(item) for item in session.items)
     ):
         # Prefetch before the GPU scheduler switches Hugging Face Hub to offline mode.
         try:
@@ -111,42 +113,53 @@ def pytest_runtestloop(session: pytest.Session):
         except Exception as exc:
             details = _prefetch_error_details(exc)
             session.config.stash[_hf_image_prefetch_error] = details
-            logger.warning("Could not prefetch %s:\n%s", _HF_IMAGE_PATH, details)
+            _logger.warning("Could not prefetch %s:\n%s", _HF_IMAGE_PATH, details)
     return (yield)
 
 
-@pytest.fixture(scope="session")
-def hf_test_image(pytestconfig):
+def _inpaint_cache_dir(pytestconfig: pytest.Config) -> Path | None:
     models_dir = pytestconfig.getoption("--models-dir")
-    cache_dir = None
     if models_dir:
         root = Path(models_dir)
-        cache_dir = root / "hub" if (root / "hub").is_dir() else root
+        return root / "hub" if (root / "hub").is_dir() else root
+    return None
+
+
+@pytest.fixture(scope="session")
+def cached_inpaint_image(pytestconfig):
     try:
         path = hf_hub_download(
             _HF_IMAGE_REPO,
             _HF_IMAGE_PATH,
             repo_type="dataset",
             revision=_HF_IMAGE_REVISION,
-            cache_dir=cache_dir,
+            cache_dir=_inpaint_cache_dir(pytestconfig),
             local_files_only=True,
         )
     except FileNotFoundError:
-        if not models_dir:
-            prefetch_error = pytestconfig.stash.get(_hf_image_prefetch_error, None)
-            if prefetch_error is not None:
-                pytest.fail(
-                    f"Could not prefetch {_HF_IMAGE_PATH}:\n{prefetch_error}",
-                    pytrace=False,
-                )
-            raise
+        return None
+    return Path(path).read_bytes()
+
+
+@pytest.fixture(scope="session")
+def require_inpaint_image(pytestconfig, cached_inpaint_image):
+    if cached_inpaint_image is not None:
+        return
+    cache_dir = _inpaint_cache_dir(pytestconfig)
+    if cache_dir is not None:
         pytest.skip(
             f"--models-dir is offline and lacks {_HF_IMAGE_REPO}/{_HF_IMAGE_PATH}; "
             "omit --models-dir or run this command with network access: "
             f"hf download {_HF_IMAGE_REPO} {_HF_IMAGE_PATH} --repo-type dataset "
             f"--revision {_HF_IMAGE_REVISION} --cache-dir '{cache_dir}'"
         )
-    return Path(path).read_bytes()
+    prefetch_error = pytestconfig.stash.get(_hf_image_prefetch_error, None)
+    pytest.fail(
+        f"Could not prefetch {_HF_IMAGE_PATH}:\n{prefetch_error}"
+        if prefetch_error
+        else f"{_HF_IMAGE_REPO}/{_HF_IMAGE_PATH} is not in the Hugging Face cache",
+        pytrace=False,
+    )
 
 
 # A yellow triangle sweeping left to right on a near-black background, 320x240,
@@ -262,7 +275,7 @@ def httpserver_listen_address():
 
 
 @pytest.fixture(scope="function")
-def image_server(httpserver: HTTPServer, request: pytest.FixtureRequest):
+def image_server(httpserver: HTTPServer, cached_inpaint_image: bytes | None):
     """
     Provide an HTTP server that serves test images for multimodal inference.
 
@@ -270,8 +283,8 @@ def image_server(httpserver: HTTPServer, request: pytest.FixtureRequest):
     a deterministic synthetic image. It's designed for testing multimodal
     inference capabilities where models need to fetch images via HTTP.
 
-    Serves /llm-graphic.png and, for tests marked hf_test_image, the
-    cached Hugging Face image at /diffusers/inpaint.png.
+    Serves /llm-graphic.png and /diffusers/inpaint.png when the Hugging Face
+    image is cached.
 
     The handler honors `Range: bytes=A-B` and returns 206 Partial Content.
     The MM-routing dim-fetch path (`fetch_image_dims_uncached`) strictly
@@ -310,10 +323,9 @@ def image_server(httpserver: HTTPServer, request: pytest.FixtureRequest):
     httpserver.expect_request("/llm-graphic.png").respond_with_handler(
         lambda req: _handler(req, synthetic_image)
     )
-    if request.node.get_closest_marker("hf_test_image"):
-        cached_image = request.getfixturevalue("hf_test_image")
+    if cached_inpaint_image is not None:
         httpserver.expect_request(f"/{_HF_IMAGE_PATH}").respond_with_handler(
-            lambda req: _handler(req, cached_image)
+            lambda req: _handler(req, cached_inpaint_image)
         )
 
     # Serve the video fixtures over http (VP9 + the H.264/H.265 NVDEC clips) for

@@ -316,7 +316,6 @@ trtllm_configs = {
             pytest.mark.gpu_2,
             pytest.mark.trtllm,
             pytest.mark.multimodal,
-            pytest.mark.hf_test_image,
             pytest.mark.nightly,
         ],
         # Must match the disagg engine configs shipped in disagg_multimodal.sh
@@ -422,7 +421,6 @@ trtllm_configs = {
             pytest.mark.gpu_1,
             pytest.mark.trtllm,
             pytest.mark.multimodal,
-            pytest.mark.hf_test_image,
             pytest.mark.pre_merge,
             pytest.mark.profiled_vram_gib(15.0),
             pytest.mark.requested_trtllm_kv_tokens(1056),
@@ -453,7 +451,6 @@ trtllm_configs = {
             pytest.mark.gpu_1,
             pytest.mark.trtllm,
             pytest.mark.multimodal,
-            pytest.mark.hf_test_image,
             pytest.mark.pre_merge,
             pytest.mark.profiled_vram_gib(15.0),
             pytest.mark.requested_trtllm_kv_tokens(1056),
@@ -487,7 +484,6 @@ trtllm_configs = {
             pytest.mark.gpu_1,
             pytest.mark.trtllm,
             pytest.mark.multimodal,
-            pytest.mark.hf_test_image,
             pytest.mark.pre_merge,
             pytest.mark.profiled_vram_gib(15.0),
             pytest.mark.requested_trtllm_kv_tokens(1056),
@@ -529,7 +525,6 @@ trtllm_configs = {
             pytest.mark.gpu_2,
             pytest.mark.trtllm,
             pytest.mark.multimodal,
-            pytest.mark.hf_test_image,
             pytest.mark.pre_merge,
             pytest.mark.timeout(
                 900
@@ -691,7 +686,6 @@ trtllm_configs = {
             pytest.mark.gpu_1,
             pytest.mark.trtllm,
             pytest.mark.multimodal,
-            pytest.mark.hf_test_image,
             # TODO: --frontend-decoding triggers OpenAIPreprocessor.new_with_parts
             # which constructs a real NixlAgent in the frontend. ai-dynamo-runtime
             # is built in runtime_wheel_builder before NIXL is installed, so
@@ -761,7 +755,17 @@ trtllm_configs = {
 @pytest.fixture(params=params_with_model_mark(trtllm_configs))
 def trtllm_config_test(request):
     """Fixture that provides different trtllm test configurations"""
-    return trtllm_configs[request.param]
+    config = trtllm_configs[request.param]
+    if (config.env or {}).get("TEST_IMAGE_URL") == HF_INPAINT_IMG_URL or any(
+        part.get("image_url", {}).get("url") == HF_INPAINT_IMG_URL
+        for payload in config.request_payloads
+        for message in payload.body.get("messages", ())
+        for part in (
+            message["content"] if isinstance(message.get("content"), list) else ()
+        )
+    ):
+        request.getfixturevalue("require_inpaint_image")
+    return config
 
 
 @pytest.mark.trtllm
