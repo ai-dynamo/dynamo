@@ -26,6 +26,7 @@ use dynamo_model_card::model_type::ModelType;
 use dynamo_model_card::router_config::LoadThresholdConfig;
 use dynamo_preprocessor::OpenAIPreprocessor;
 
+use crate::types::experimental::actions::ActionBidirectionalEngine;
 use crate::types::{
     RealtimeBidirectionalEngine,
     generic::tensor::TensorStreamingEngine,
@@ -341,6 +342,7 @@ impl Model {
                 (worker_set.has_videos_engine(), ModelType::Videos),
                 (worker_set.has_tensor_engine(), ModelType::TensorBased),
                 (worker_set.has_realtime_engine(), ModelType::Realtime),
+                (worker_set.has_action_engine(), ModelType::Actions),
                 (worker_set.has_classify_engine(), ModelType::Classify),
                 (worker_set.has_pooling_engine(), ModelType::Pooling),
                 (worker_set.has_rerank_engine(), ModelType::Rerank),
@@ -447,6 +449,14 @@ impl Model {
             .load()
             .values()
             .any(|worker_set| worker_set.has_realtime_engine())
+    }
+
+    /// Check if any WorkerSet has a robot action-policy engine.
+    pub fn has_action_engine(&self) -> bool {
+        self.worker_sets
+            .load()
+            .values()
+            .any(|worker_set| worker_set.has_action_engine())
     }
 
     /// Check if any WorkerSet has a generate engine.
@@ -825,6 +835,11 @@ impl Model {
     pub fn get_tensor_engine(&self) -> Result<TensorStreamingEngine, ModelManagerError> {
         self.select_worker_set_with(|ws| ws.tensor_engine.clone())
             .ok_or_else(|| self.engine_error(self.has_tensor_engine()))
+    }
+
+    pub(crate) fn get_action_engine(&self) -> Result<ActionBidirectionalEngine, ModelManagerError> {
+        self.select_worker_set_with(|ws| ws.action_engine.clone())
+            .ok_or_else(|| self.engine_error(self.has_action_engine()))
     }
 
     pub fn get_realtime_engine(&self) -> Result<RealtimeBidirectionalEngine, ModelManagerError> {
