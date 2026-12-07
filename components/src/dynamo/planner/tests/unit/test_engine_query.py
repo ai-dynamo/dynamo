@@ -599,6 +599,16 @@ def test_agg_load_scaling_keeps_budget_saturated_prefill_vote(
         ),
     )
     state._num_d_workers = 2
+    state._agg_regression.add_observations(
+        {
+            ("0", 0): ForwardPassMetrics(
+                worker_id="0",
+                scheduled_requests=ScheduledRequestMetrics(
+                    num_prefill_requests=1, sum_prefill_tokens=8
+                ),
+            )
+        }
+    )
     fpms = {
         (str(worker), rank): ForwardPassMetrics(
             worker_id=str(worker),
