@@ -277,6 +277,53 @@ fn reported_prompt_tokens_replace_the_request_count() {
 }
 
 #[test]
+fn terminal_usage_preserves_a_bounded_reasoning_token_count() {
+    for (reported, expected) in [(2, Some(2)), (0, None), (u64::MAX, Some(3))] {
+        let mut converter = converter();
+        let intermediate = pb::GenerateMetaInfo {
+            reasoning_tokens: 1,
+            ..Default::default()
+        };
+        let FrameOutput::Delta(delta) = converter.frame(frame(&[7, 8], intermediate)).unwrap()
+        else {
+            panic!("expected a delta");
+        };
+        assert!(delta.completion_usage.is_none());
+
+        let meta = pb::GenerateMetaInfo {
+            reasoning_tokens: reported,
+            ..meta_with_finish(length())
+        };
+        let FrameOutput::Terminal(terminal) = converter.frame(frame(&[9], meta)).unwrap() else {
+            panic!("expected a terminal");
+        };
+        let usage = terminal.completion_usage.unwrap();
+        assert_eq!(usage.completion_tokens, 3);
+        assert_eq!(
+            usage
+                .completion_tokens_details
+                .and_then(|details| details.reasoning_tokens),
+            expected,
+        );
+    }
+}
+
+#[test]
+fn prefill_terminal_does_not_report_reasoning_tokens() {
+    let mut converter = ResponseConverter::new(true, false, StopConditions::default(), 4);
+    let meta = pb::GenerateMetaInfo {
+        reasoning_tokens: 1,
+        ..meta_with_finish(length())
+    };
+    let FrameOutput::Terminal(terminal) = converter.frame(frame(&[7], meta)).unwrap() else {
+        panic!("expected a terminal");
+    };
+    let usage = terminal.completion_usage.unwrap();
+    assert_eq!(usage.completion_tokens, 0);
+    assert!(usage.completion_tokens_details.is_none());
+}
+
+#[test]
 fn prompt_logprobs_from_the_first_frame_attach_to_the_terminal_only() {
     // Rust incremental streams send input logprobs once, on the first frame,
     // and empty lists afterwards.
