@@ -27,7 +27,7 @@ use std::{
     io::Write,
     os::unix::net::UnixListener,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -37,6 +37,7 @@ use tokio_util::sync::CancellationToken;
 
 struct Feed {
     stop: Arc<AtomicBool>,
+    paused: Arc<Mutex<bool>>,
     gate: Option<Arc<dyn DispatchGate>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -51,6 +52,8 @@ fn feed(path: &std::path::Path) -> Feed {
     listener.set_nonblocking(true).unwrap();
     let stop = Arc::new(AtomicBool::new(false));
     let stopped = stop.clone();
+    let paused = Arc::new(Mutex::new(false));
+    let pause = paused.clone();
     let thread = std::thread::spawn(move || {
         let mut peer = loop {
             if stopped.load(Ordering::Acquire) {
@@ -68,7 +71,15 @@ fn feed(path: &std::path::Path) -> Feed {
             .unwrap();
         let mut sequence = 0;
         loop {
+            // Holding this lock through the write makes pausing a barrier: no
+            // worker timestamp can advance after the test has paused the feed.
+            let paused = pause.lock().unwrap();
             let closed = stopped.load(Ordering::Acquire);
+            if *paused && sequence > 0 && !closed {
+                drop(paused);
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            }
             sequence += 1;
             let data = if sequence == 1 {
                 EventData::Header { schema: 1 }
@@ -91,17 +102,30 @@ fn feed(path: &std::path::Path) -> Feed {
             {
                 break;
             }
+            drop(paused);
             std::thread::sleep(Duration::from_millis(10));
         }
     });
     Feed {
         stop,
+        paused,
         gate: None,
         thread: Some(thread),
     }
 }
 
 fn setup() -> (
+    Arc<TestScheduler>,
+    CancellationToken,
+    Feed,
+    tempfile::TempDir,
+) {
+    setup_with_alpha(None)
+}
+
+fn setup_with_alpha(
+    alpha: Option<f64>,
+) -> (
     Arc<TestScheduler>,
     CancellationToken,
     Feed,
@@ -117,6 +141,7 @@ fn setup() -> (
     let policy = dir.path().join("policy.json");
     std::fs::write(&policy, serde_json::to_vec(&serde_json::json!({
         "request_classifier": {"type":"duru", "parameters": {
+            "alpha": alpha,
             "accounting": {"ipc_dir":dir.path(), "ledgers":[ledger], "scores":dir.path().join("scores"),
                 "calibration":calibration, "runtime_contract":{"model":"test"}, "capacity":1,
                 "record_events":dir.path().join("events.jsonl")},
@@ -255,6 +280,71 @@ async fn anonymous_requests_reserve_capacity_and_control_cancels_a_held_session(
         .unwrap();
     next.finish.send(()).unwrap();
     next.task.await.unwrap();
+    drop(feed);
+    cancel.cancel();
+}
+
+#[tokio::test]
+async fn alpha_releases_a_request_that_exceeds_the_soft_reservation_budget() {
+    let (scheduler, cancel, feed, _dir) = setup_with_alpha(Some(0.1));
+    let mut first = turn(scheduler.clone(), "first", None);
+    tokio::time::timeout(Duration::from_secs(2), &mut first.admitted)
+        .await
+        .unwrap()
+        .unwrap();
+    // Each turn reserves 200 input + 100 buffer tokens, against 512 capacity.
+    // The first stays live; only the second request's score can admit its reservation.
+    let mut second = turn(scheduler.clone(), "second", None);
+    tokio::time::timeout(Duration::from_secs(2), &mut second.admitted)
+        .await
+        .unwrap()
+        .unwrap();
+    second.finish.send(()).unwrap();
+    second.task.await.unwrap();
+    first.finish.send(()).unwrap();
+    first.task.await.unwrap();
+    drop(feed);
+    cancel.cancel();
+}
+
+#[tokio::test]
+async fn normal_admission_does_not_wait_for_its_arrival_watermark_but_alpha_does() {
+    let (scheduler, cancel, feed, _dir) = setup_with_alpha(Some(0.1));
+    let gate = feed.gate.as_ref().unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while gate.queue_snapshot().unwrap().generation() == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    *feed.paused.lock().unwrap() = true;
+
+    // A valid snapshot exists, but the stopped worker watermark predates both
+    // arrivals. Neither request can appear in accounting until we resume it.
+    let mut first = turn(scheduler.clone(), "before-watermark", None);
+    tokio::time::timeout(Duration::from_secs(1), &mut first.admitted)
+        .await
+        .expect("a request that fits must not wait for its score row")
+        .unwrap();
+
+    // 300 + 300 exceeds the worker's 512-token reservation budget. Even with
+    // alpha enabled, the missing request score must not authorize an exception.
+    let mut second = turn(scheduler.clone(), "needs-alpha", None);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut second.admitted)
+            .await
+            .is_err()
+    );
+    *feed.paused.lock().unwrap() = false;
+    tokio::time::timeout(Duration::from_secs(2), &mut second.admitted)
+        .await
+        .unwrap()
+        .unwrap();
+    second.finish.send(()).unwrap();
+    second.task.await.unwrap();
+    first.finish.send(()).unwrap();
+    first.task.await.unwrap();
     drop(feed);
     cancel.cancel();
 }

@@ -42,8 +42,14 @@ static NEXT_ROOT: AtomicU64 = AtomicU64::new(1);
 #[serde(deny_unknown_fields)]
 struct Parameters {
     accounting: Config,
+    #[serde(default = "default_alpha")]
+    alpha: Option<f64>,
     #[serde(default)]
     thunderagent: ThunderAgentConfig,
+}
+
+fn default_alpha() -> Option<f64> {
+    Some(1.0)
 }
 
 pub(crate) fn register(
@@ -57,7 +63,7 @@ pub(crate) fn register(
                 .thunderagent
                 .validate()
                 .map_err(|e| RequestClassifierProviderError::new(e.to_string()))?;
-            let runtime = Runtime::start(config.accounting)
+            let runtime = Runtime::start_with_alpha(config.accounting, config.alpha)
                 .map_err(|e| RequestClassifierProviderError::new(e.to_string()))?;
             Ok(Arc::new(move |context| {
                 Box::new(Classifier::new(
@@ -85,6 +91,15 @@ impl DispatchQueueSnapshot for Snapshot {
     }
 }
 impl AdmissionDecisions for Snapshot {
+    fn allow_exception(&self, request: &str) -> bool {
+        self.fresh(monotonic_seconds())
+            && self.admission_alpha.is_some_and(|alpha| {
+                self.requests
+                    .get(request)
+                    .and_then(|r| r.score)
+                    .is_some_and(|score| score.is_finite() && score >= alpha)
+            })
+    }
     fn resume_priority(&self, session: &str) -> Option<(f64, f64)> {
         if !self.fresh(monotonic_seconds()) {
             return None;
@@ -531,5 +546,44 @@ impl DispatchGate for Gate {
                 "one Duru accounting runtime supports one router instance".into(),
             ));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::duru::accounting::RequestScore;
+
+    #[test]
+    fn alpha_requires_fresh_request_bound_valid_score() {
+        let mut snapshot = Snapshot {
+            sequence: 1,
+            observation_time: monotonic_seconds(),
+            admission_alpha: Some(1.0),
+            ..Default::default()
+        };
+        snapshot.requests.insert(
+            "queued".into(),
+            RequestScore {
+                root: "root".into(),
+                agent: "agent".into(),
+                program_id: "session".into(),
+                arrival: 0.0,
+                measured: Some(0.5),
+                score: Some(1.0),
+            },
+        );
+        assert!(snapshot.allow_exception("queued"));
+        assert!(!snapshot.allow_exception("unknown"));
+        snapshot.requests.get_mut("queued").unwrap().score = Some(0.99);
+        assert!(!snapshot.allow_exception("queued"));
+        snapshot.requests.get_mut("queued").unwrap().score = Some(f64::INFINITY);
+        assert!(!snapshot.allow_exception("queued"));
+        snapshot.requests.get_mut("queued").unwrap().score = Some(2.0);
+        snapshot.observation_time -= 3.0;
+        assert!(!snapshot.allow_exception("queued"));
+        snapshot.observation_time = monotonic_seconds();
+        snapshot.admission_alpha = None;
+        assert!(!snapshot.allow_exception("queued"));
     }
 }
