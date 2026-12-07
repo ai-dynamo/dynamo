@@ -600,13 +600,15 @@ class TestJsonArrayParserReparse:  # FRONTEND.4 — JSON-array parser reparse pa
     def test_plain_text_avoids_native_detector_construction(
         self, tokenizer, monkeypatch, batch_size, text
     ):
-        def unexpected_parser(*args, **kwargs):
-            pytest.fail(
-                "Ordinary text must not construct the vocabulary-scanning parser"
-            )
+        # A subclass keeps isinstance checks against FunctionCallParser valid.
+        class UnexpectedParser(FunctionCallParser):
+            def __init__(self, *args, **kwargs):
+                pytest.fail(
+                    "Ordinary text must not construct the vocabulary-scanning parser"
+                )
 
         monkeypatch.setattr(
-            sglang_prepost_module, "FunctionCallParser", unexpected_parser
+            sglang_prepost_module, "FunctionCallParser", UnexpectedParser
         )
         choices = self._run_forced_choice(tokenizer, text, "required", batch_size)
         assert choices[-1]["delta"]["content"] == text
