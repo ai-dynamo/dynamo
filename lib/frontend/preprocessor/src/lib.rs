@@ -9459,8 +9459,6 @@ mod token_data_tests {
         "normalized":false},{"id":3,"content":"<think>","special":false,"single_word":false,
         "lstrip":false,"rstrip":false,"normalized":false}],
         "model":{"type":"WordLevel","vocab":{"<unk>":0,"a":1},"unk_token":"<unk>"}}"#;
-    /// ChatML's `<|im_start|>` (10) and `<|im_end|>` (11) as special tokens, over
-    /// words split on whitespace.
     const CHATML_TOKENIZER: &str = r#"{"version":"1.0","added_tokens":[
         {"id":10,"content":"<|im_start|>","special":true,"single_word":false,"lstrip":false,
         "rstrip":false,"normalized":false},
@@ -9474,8 +9472,6 @@ mod token_data_tests {
     const CHATML_TEMPLATE: &str = "{% if tools %}<|im_start|>system\ntools {{ tools[0].function.description }}<|im_end|>\n{% endif %}\
         {% if response_format %}<|im_start|>system\nschema {{ response_format.json_schema.schema.description }}<|im_end|>\n{% endif %}\
         {% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}<|im_start|>assistant\n";
-    /// Harmony's `<|start|>` (10), `<|message|>` (11), `<|end|>` (12) and
-    /// `<|channel|>` (13) as special tokens, over the words of [`CHATML_TOKENIZER`].
     const HARMONY_TOKENIZER: &str = r#"{"version":"1.0","added_tokens":[
         {"id":10,"content":"<|start|>","special":true,"single_word":false,"lstrip":false,
         "rstrip":false,"normalized":false},
@@ -9488,7 +9484,6 @@ mod token_data_tests {
         "pre_tokenizer":{"type":"WhitespaceSplit"},
         "model":{"type":"WordLevel","vocab":{"<unk>":0,"system":1,"user":2,"assistant":3,
         "developer":4,"final":5,"tools":6,"schema":7,"hi":8,"ok":9},"unk_token":"<unk>"}}"#;
-    /// [`CHATML_TEMPLATE`] in Harmony framing; assistant turns name their channel.
     const HARMONY_TEMPLATE: &str = "{% if tools %}<|start|>developer<|message|>tools {{ tools[0].function.description }}<|end|>{% endif %}\
         {% if response_format %}<|start|>developer<|message|>schema {{ response_format.json_schema.schema.description }}<|end|>{% endif %}\
         {% for m in messages %}<|start|>{{ m.role }}{% if m.role == 'assistant' %}<|channel|>final{% endif %}<|message|>{{ m.content }}<|end|>{% endfor %}<|start|>assistant";
