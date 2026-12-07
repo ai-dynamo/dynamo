@@ -1876,8 +1876,7 @@ class StreamingPostProcessor:
         if self.reasoning_parser is not None:
             self._reasoning_token_ids.extend(output.token_ids or [])
         # Fallback JSON skips the reasoning parser unless output may still open
-        # with reasoning: GLM's rendered prompt state, or a worker that starts
-        # the grammar only after reasoning ends.
+        # with reasoning (GLM prompt state, or a worker that defers the grammar).
         if self._uses_dynamo_json_tool_call_fallback and (
             self.reasoning_parser is None
             or self.reasoning_is_done
