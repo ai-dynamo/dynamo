@@ -4,11 +4,30 @@
 title: Planner Design
 ---
 
-> **Tier 3 design documentation** for contributors and architects. For user-facing docs, see [docs/components/planner/](overview.md).
+import { TableCodeStyles } from "@/components/TableCodeStyles";
+
+<TableCodeStyles />
+
+This page explains Planner internals for contributors and integration authors.
+For the operator benefit and first deployment, start with the [Planner overview](overview.md).
 
 ## Overview
 
 The Planner is Dynamo's autoscaling controller. It supports two scaling modes: **throughput-based** (using profiling data and traffic prediction) and **load-based** (using real-time engine metrics and online regression). This document covers the internal architecture, algorithms, and design trade-offs for both modes.
+
+## Reuse Policy and Actuation Independently
+
+The policy decides desired replica counts; the connector applies those counts
+to a deployment. Built-in policies run through the same pipeline that accepts
+custom policy proposals. Start by configuring the built-ins, then use a policy
+plugin when the existing decisions do not express your workload requirements.
+
+A custom deployment system is a separate integration choice: it needs an
+actuation connector even when it reuses a built-in policy. Replacing the policy
+does not by itself replace Kubernetes actuation. See
+[Connector Design](#connector-design) and the
+[Virtual Connector examples](planner-examples.md#virtual-connector)
+for that boundary.
 
 ## Runtime Pipeline
 
@@ -34,7 +53,9 @@ used by external gRPC plugins.
 
 For compatibility with existing configs and DGDR-generated planner payloads,
 `load_adjustment_interval_seconds` and `throughput_adjustment_interval_seconds`
-still define the builtin plugin fire intervals. The base
+still define the builtin plugin fire intervals: `load_adjustment_interval_seconds`
+schedules `builtin_load_propose`, and `throughput_adjustment_interval_seconds`
+schedules the predict and throughput-propose pair above. The base
 `scheduling.scale_interval_seconds` defaults to the greatest common divisor of
 those enabled intervals, so existing load and throughput fire times are preserved.
 
@@ -61,6 +82,11 @@ capacity that was predicted for near-future demand from being removed because of
 short idle periods, while still allowing the planner to react faster than the
 throughput interval when real-time SLA pressure appears.
 
+That is the default, `throughput_mode: floor`. With
+`throughput_mode: feedforward`, load-based scaling keeps the replica level and
+the throughput sizing applies only to changes; see
+[Feedforward Mode](#feedforward-mode).
+
 ### Builtin Shared State
 
 The pipeline context is a per-tick data plane: observations, predictions, and
@@ -79,6 +105,11 @@ gRPC plugin contract.
 - **Throughput lower bounds**: the current prefill/decode floor produced by
   throughput-based scaling. Load-based scaling can scale above this floor but
   cannot scale below it.
+- **Load-gate and feedforward state**: per pool, the cooldown end, the hold
+  count and the spacing clock of the
+  [load gates](#scale-down-gates-and-cooldown), and their request-flow window;
+  the scale-down target of each pool and the demand history of
+  [feedforward mode](#feedforward-mode).
 - **Runtime metadata**: last observed KV hit rate and speculative accept length.
   These use last-value semantics and are input features for capacity estimation.
 - **Per-tick diagnostics scratch**: estimated TTFT/ITL, predicted traffic shape,
@@ -110,6 +141,9 @@ metrics from either the frontend or router, depending on
 - average output sequence length (OSL)
 - KV hit rate
 - speculative decode accept length
+- completed request count, which with the request count and the mean request
+  duration forms the request flow of the
+  [load gates](#scale-down-gates-and-cooldown)
 
 The observation window is `throughput_adjustment_interval_seconds`, while the
 outer pipeline cadence remains `scheduling.scale_interval_seconds`.
@@ -154,8 +188,8 @@ targets. The perf model is bootstrapped from the first available source:
 4. live FPM regression warmup when no pre-deployment data is available
 
 The Planner constructs all estimators through
-`aisimulate_core.sdk.RustForwardPassPerfModel.best_available(config)` using the
-role-indexed canonical configurations in `ais_perf_model.roles`. AISimulate owns
+`aisim_core.sdk.RustForwardPassPerfModel.best_available(config)` using the
+canonical configurations in `ais_perf_model` (one configuration per worker type). AISimulate owns
 schema validation, selection, tuning, and prediction. Dynamo binds immutable
 worker identity and runtime limits, and derives queue drain, TTFT, ITL, and capacity.
 New configurations default to `auto` selection with `deny` fallback. Auto still
@@ -166,12 +200,54 @@ observations; training state is local to the consumer.
 Runtime metadata such as KV hit rate and speculative accept length are applied
 as input features, not as persistent correction-factor flags.
 
+The runtime limits that a worker publishes (`max_num_batched_tokens`,
+`max_num_seqs`, and the KV cache size) are the limits of one attention-DP rank.
+For a perf model built with `attention_dp: N`, the capacity search sizes the
+batch of one rank within those limits, estimates the forward pass with all `N`
+ranks carrying that batch, and reports `N` times the request rate of one rank
+as the capacity of one worker.
+
+One optional field, `throughput_require_eligible_capacity`, decides whether a
+capacity answer that misses the SLA is used for sizing. It is off by default,
+which leaves the sizing unchanged. A capacity answer can miss the SLA, because
+the model found no eligible operating point or because its modeled TTFT or ITL
+is above the target. By default the Planner logs a warning and sizes from that
+answer. With the field on, the pool is left alone on that throughput tick: it
+is not sized, its decision reason is `capacity_misses_sla`, and the other pool
+of a disaggregated deployment is sized as usual. With load scaling enabled, the
+lower bound of a pool that is left alone is the neutral value
+`max(1, min_endpoint)`, so load-based scaling may scale the pool down while the
+answer misses the SLA. With throughput scaling alone, the pool keeps its
+current count. There is no hysteresis: an answer that sits at the SLA boundary
+can pass on one throughput tick and miss on the next.
+
+A pool for which the perf model has no capacity answer at all reports
+`model_not_ready`. In floor mode that holds both pools of a disaggregated
+deployment at their current counts, and the other pool reports
+`partner_not_ready`. In [feedforward mode](#feedforward-mode) such a pool is
+left alone in the same way as a pool whose answer misses the SLA.
+
 ### Step 4: Proposal and Lower Bound
 
 The throughput proposer converts predicted load and per-engine capacity into
-replica targets. When both throughput and load scaling are enabled,
-throughput-based scaling writes a lower bound; the faster load-based proposer
-can scale above that bound but will not scale below it.
+replica targets:
+
+```text
+replicas = max(ceil(demand_rps / (throughput_target_utilization × per-worker capacity)), endpoint floor)
+```
+
+`demand_rps` is the predicted request count divided by the observation window.
+The capacity is the request rate that the perf model estimates one worker
+sustains under the SLA targets. The default `throughput_target_utilization` of
+`1.0` sizes at that rate; a value below `1.0` adds headroom, and a value above
+`1.0` (at most `2.0`) plans fewer replicas than the model asks for. With zero
+predicted demand the result is `max(1, min_endpoint)`.
+
+When both throughput and load scaling are enabled, throughput-based scaling
+writes the result as a lower bound. With the default `throughput_mode: floor`,
+the faster load-based proposer can scale above that bound but will not scale
+below it. With `throughput_mode: feedforward`, the bound applies only on the
+load ticks described in [Feedforward Mode](#feedforward-mode).
 
 ### Step 5: Scaling Execution
 
@@ -255,7 +331,15 @@ Each engine emits per-iteration `ForwardPassMetrics` via ZMQ -> FpmEventRelay ->
 - **scheduled_requests.sum_prefill_tokens**: prefill regression input
 - **scheduled_requests.sum_decode_kv_tokens**: decode regression input
 - **queued_requests**: queued prefill/decode load for TTFT/ITL simulation
-- Idle heartbeats (wall_time=0) are skipped
+- Heartbeats (wall_time=0) are not added as regression observations, but they update moving averages and their `queued_requests` still count as queued load.
+
+A worker with several data-parallel ranks publishes one frame per rank, and the frames of one engine iteration reach the planner at slightly different times. On each load tick the planner reads every rank at the newest `iteration_id` that all ranks of the worker have reported, and each rank's latest frame when there is none.
+
+The vLLM scheduler suppresses empty heartbeats while requests remain in its running or waiting queues, a scheduled batch still awaits output processing, or the parent scheduler reports pending connector work. This includes finished requests retained for connector cleanup and pending KV or encoder-cache pushes. Nonempty heartbeats carry the latest queue snapshot. The scheduler reuses completed-pass snapshots and limits extra queue scans to once per heartbeat interval, plus when an empty snapshot first gains waiting work. That transition scan ensures a new long pass reports waiting load; later steps reuse it. Counts can lag changes between snapshots. All mutable queue traversal stays on the scheduler thread.
+
+This is a partial fix for scheduler-visible work. It does not establish EngineCore idleness across input-queue work, data-parallel dummy execution, or independent timing and result lifecycles. Suppressing a new empty heartbeat does not invalidate an idle frame already cached by Planner. Those lifecycles, cached-frame handling, and the Rust publisher's own heartbeat need follow-up work. Heartbeats do not prove end-to-end autoscaling correctness.
+
+The Rust publisher, which the mocker and TensorRT-LLM workers use, sends an empty heartbeat after one second without a pass, also during a pass that takes longer. TensorRT-LLM 1.4.0rc5 and later exports its own heartbeat once per second, only while every attention-DP rank is idle. When a TensorRT-LLM worker receives the first one, the Rust publisher stops its own heartbeat. One case remains: while the engine reports queued work for some ranks and sends nothing for a rank without work, the Rust publisher keeps that rank's heartbeat.
 
 ### Diagnostics
 
@@ -269,11 +353,11 @@ Per-engine FPM queue depths from `_collect_fpm()` are exported as labeled Promet
 
 ### Regression Models
 
-Three specialized regression models live under
-`components/src/dynamo/planner/core/perf_model/`:
-- **PrefillRegressionModel**: 1D regression `sum_prefill_tokens -> wall_time`. Estimates TTFT by simulating chunked prefill scheduling (chunks of `max_num_batched_tokens`).
-- **DecodeRegressionModel**: 1D regression `sum_decode_kv_tokens -> wall_time`. Estimates ITL for total decode load (scheduled + queued + avg decode length).
-- **AggRegressionModel**: 2D regression `(sum_prefill_tokens, sum_decode_kv_tokens) -> wall_time`. Estimates both TTFT (simulated prefill with piggybacked decode) and ITL (decode with average piggybacked prefill).
+The regression from FPM observations to forward-pass time is AISimulate's `fpm_regression`
+estimator. `PlannerEnginePerfModel` in `components/src/dynamo/planner/core/perf_model/` builds one
+estimator for each worker type and tunes it with the observed FPMs. From its forward-pass
+estimates the Planner derives TTFT by simulating chunked prefill scheduling (chunks of
+`max_num_batched_tokens`), ITL for the total decode load, and the capacity of one engine.
 
 ### Scaling Decisions
 
@@ -281,13 +365,98 @@ Three specialized regression models live under
 - **Agg**: Scale up if (ALL TTFT > SLA) OR (ALL ITL > SLA); scale down if (ALL TTFT < SLA * sensitivity) AND (ALL ITL < SLA * sensitivity)
 - Only scales by +/-1 per interval (non-blocking with pending-desired guard: metrics continue to be observed while scaling is in progress, but no new scaling action is issued until the previous one completes)
 
+### Scale-Down Gates and Cooldown
+
+Four optional fields gate the decisions above. Each is off by default, works on its own, and needs no enabling switch; with all four at their defaults the load loop decides exactly as described in [Scaling Decisions](#scaling-decisions). When at least one is set, the gates run on every load tick, under every `optimization_target`, between the raw per-pool decision and the endpoint floor, throughput lower bound, and GPU budget.
+
+In this section, `G` is the GPU count of the ready fleet across the pools of the mode, and `g` is the GPU count of one replica of the pool being decided. A pool is idle when every fresh FPM observation of the pool is idle, which is the condition of the SLA-mode idle scale-down; under any other `optimization_target` no pool counts as idle for the gates.
+
+The gates judge the target that a pool would get. A request is a reduction when it removes ready replicas, or when it is at or below the ready count while replicas of the pool are still starting: that target gives the starting replicas up. Both kinds meet the gates.
+
+A reduction of a pool is checked in this order. The first gate that applies holds the pool and sets the decision reason:
+
+1. **In-flight veto** (`load_scale_down_min_completion_ratio`). Hold when at least 20 requests arrived in the request-flow window and the completions are fewer than `ratio × arrivals`: in-flight work is still growing, so the fleet has not seen its steady-state load. Reason: `scale_down_refused_inflight_growing`. An idle pool is exempt; the veto holds a reduction of every other pool.
+2. **Spacing** (`load_scale_down_spacing_request_factor`). Hold when the last load-based scale-down of this pool was less than `min(factor × mean request duration, 600 s)` ago. Reason: `scale_down_spacing`. An idle pool is exempt.
+3. **Hold** (`load_scale_down_hold_share_ticks`). Hold until the pool has requested a reduction on `floor(k × G / g)` consecutive load ticks, where `k` is the field value. Reason: `scale_down_pending_consecutive`. An idle pool is exempt. The count starts over when the veto or the spacing holds the pool, on a tick without a reduction request, when any pool changes, and on a tick where the pool was not evaluated (for example no FPM data, or scaling in progress). The hold grows with fleet size because one replica is a smaller share of a larger fleet: keeping it a few ticks longer costs little, and removing it on one noisy latency estimate can cost many requests their SLA. A result of 0 or 1 adds no delay.
+
+The **cooldown** (`load_scale_cooldown_seconds`) then applies to whatever change is left, scale-ups and idle scale-downs included: hold while less than the configured time has passed since the last change that load-based scaling emitted for this pool. Reason: `scale_cooldown`. Each pool has its own cooldown, so in a disaggregated deployment a change of one pool does not hold the other. While an earlier change is still rolling out, load-based scaling emits no scale-up for either pool and no raise to the endpoint floor or the throughput lower bound, with or without the cooldown. Where the environment reports the replicas that are still starting, it can still scale a pool down or give those replicas up; otherwise it decides nothing (`scaling_in_progress`).
+
+A held pool gets no decision on that tick: its replica count stays, and replicas that are still starting keep starting. The endpoint floor and the throughput lower bound still apply to a held pool, so a raise to either is not held; it is a change, and it restarts the pool's cooldown. One path differs: an aggregated deployment under an `optimization_target` other than `sla` applies the endpoint floor and the GPU budget only together with a load decision, so a held tick delays them as well, unless managed allocation publishes the hold.
+
+The gate's reason becomes the load decision reason of the tick. In a disaggregated deployment each pool also has its own reason: a held pool reports its gate on a tick where the other pool changes, while the aggregate reason reports the change. When different gates hold the two pools, the aggregate reason is the prefill pool's. With Global Planner managed allocation (`global_planner_managed_allocation`), a held tick is published like the Planner's other holds, as a decision at the current replica count; nothing is published while a replica of the deployment is still starting.
+
+An emitted change resets the hold counts, starts the spacing clock of each pool it shrinks, and starts the cooldown of each pool that load-based scaling changes (a feedforward step-down starts none). A change is measured against the ready replicas plus the ones still starting. When the environment applies none of a change, the cooldown that the change started is cancelled; the spacing clock and the hold count are not given back. Managed allocation is the exception, because a held tick is published there as a hold at the current count and would replace the scale-down demand. When the Global Planner has granted none of a scale-down by the next load tick, with nothing starting or draining, the hold counts and the spacing clocks return to their values before that scale-down, so the Planner publishes the scale-down again on every tick that still asks for it. A tick that stops asking for it publishes the hold and resets the hold count. A load tick that cannot evaluate the pool, for example because its ForwardPassMetrics are missing, also resets the hold count, so the following ticks hold the scale-down again for one hold period. A scale-down that is granted for one pool only is not given back.
+
+The in-flight veto and the spacing read the request flow: the requests that arrived and completed in an interval, and the mean duration of completed requests (a moving mean over roughly the last 200 completions). The host supplies the flow with the tick:
+
+- Offline replay supplies it on every tick, from the traffic statistics of that tick. The request duration is the mean TTFT plus the mean output length times the mean ITL.
+- A live Planner supplies it on throughput ticks, from the same Prometheus traffic pull that feeds throughput-based scaling. When the veto or the spacing is set, the pull adds one query for the completed requests. With the `frontend` source, arrivals are the increase of `dynamo_frontend_requests_started_total`, completions the increase of `dynamo_frontend_requests_total` in every status, and the duration the mean of `dynamo_frontend_request_duration_seconds`, each over the throughput interval. With the `router` source, the counts come from `dynamo_component_router_requests_started_total` and `dynamo_component_router_requests_total`, and the duration from `dynamo_component_request_duration_seconds` in the Planner's namespace. A completions query that fails or returns nothing leaves that tick without a flow and does not fail the traffic pull. The flow needs the two counts only: an interval in which requests arrived and none completed has a flow, although its latency averages are undefined and the pull yields no traffic observation. A live Planner with `enable_throughput_scaling: false` has no flow.
+
+The flow window is the last 60 seconds, or one reporting interval when the host reports less often, and the reports that end inside it are summed. With a throughput interval of 60 seconds or more, a live veto therefore compares the arrivals and completions of the last throughput interval and keeps that result until the next throughput tick. With a shorter interval the window holds several reports (three at 20 seconds), and the veto compares their sums. When no report ends inside the window, the latest report alone is the flow while it is younger than twice its own interval, so one late report does not switch the veto off. After that the flow is unknown.
+
+Both gates fail open. With an unknown flow, or with fewer than 20 arrivals, the veto does not apply. Without a known request duration, the spacing does not apply. When either field is set and no flow has arrived after `max(300 s, 2 × throughput_adjustment_interval_seconds)` of Planner time, the Planner logs one warning. A flow without a request duration counts as a flow: the spacing is then off without a warning. The warning covers a flow that never arrived; when reports stop later, the veto goes off without one, and the last known request duration stays in use.
+
+The four fields are read at startup. When a runtime update turns load scaling on, the gate state (cooldown, hold counts, spacing clocks, request flow) starts over.
+
 ### Co-existence with Throughput-Based Scaling
 
-When both modes are enabled, throughput-based scaling (longer interval) sets a lower bound on replicas while load-based scaling (shorter interval) handles real-time adjustments above that floor.
+When both modes are enabled, `throughput_mode` selects how the replica count sized by throughput-based scaling acts on load ticks.
+
+With the default, `floor`, throughput-based scaling (longer interval) sets a lower bound on replicas while load-based scaling (shorter interval) handles real-time adjustments above that floor. With `feedforward`, the bound applies only on some load ticks, and the same sizing also serves as a scale-down target; see [Feedforward Mode](#feedforward-mode).
+
+A load tick runs these steps in order: the raw latency decision per pool, the [gates](#scale-down-gates-and-cooldown), the feedforward step-down, the drop of scale-ups while replicas are still starting, the throughput lower bound, the endpoint floor, and the GPU budget.
+
+### Feedforward Mode
+
+With `throughput_mode: feedforward`, load-based scaling keeps the replica level, and the count sized by throughput-based scaling applies only to changes. The mode requires `optimization_target: sla`, both scaling loops, and `mode` `disagg` or `agg`. Its pools are the prefill and decode pools of a disaggregated deployment, or the single pool of an aggregated one.
+
+At each throughput tick the Planner stores two values for each pool it sizes: the lower bound, as in floor mode, and a scale-down target, `max(ceil(demand_rps / (throughput_target_utilization × per-worker capacity)), 1, min_endpoint)`. Both come from the same sizing; the bound is additionally limited by `max_throughput_scaling_replicas` and the GPU budget at the throughput tick. With zero demand the target is `max(1, min_endpoint)`.
+
+A pool without a recent sizing reads a neutral state: the lower bound `max(1, min_endpoint)` and no scale-down target. That happens in three cases:
+
+- The throughput tick did not size the pool, because the perf model has no capacity answer for it (`model_not_ready`) or because the answer misses the SLA with `throughput_require_eligible_capacity` (`capacity_misses_sla`). The other pool of a disaggregated deployment is sized as usual.
+- The throughput tick ran but sized nothing, because it had no prediction or a traffic window of zero length. Every pool goes neutral at once, and no pool counts as having a demand rise.
+- The last throughput tick that sized is more than two throughput intervals old. Every pool goes neutral in the same way.
+
+A neutral pool follows load-based scaling alone until the next throughput tick sizes it. No bound exists before the first throughput tick either, so a raise only ever goes to a bound that a throughput tick of the last two intervals sized. Floor mode keeps its stored bound in the last two cases.
+
+Two rules decide when the stored values are used:
+
+1. **Lift.** The lower bound raises a pool on a load tick only when one of these holds:
+   - The pool's load decision, after the gates above, is a scale-up above both its ready count and its endpoint floor. The latency check triggers the change and the model sizes it. A raise to `min_endpoint` is not such a scale-up: a pool below its endpoint floor goes to the floor on that tick, even when the latency check also asks for more, and the next scale-up is lifted.
+   - The demand of the last throughput tick rose by at least one replica's share: `demand × n >= mean × (n + 1)`, where `n` is the pool's ready replica count at that tick and `mean` is the mean demand of the earlier throughput ticks in the reference window, `max(300 s, 5 × throughput_adjustment_interval_seconds)`. The test needs at least four earlier ticks in the window and a nonzero demand, and its result stands until the next throughput tick. The factor `(n + 1) / n` is the integer grain of the pool: a pool of one replica needs the demand to double, and a pool of ten needs a rise of 10 percent. In a large pool the share is small, so ordinary variation of the demand can pass the test. A throughput tick that does not run, or that sizes nothing, adds no entry to the window: at the default interval the test is then false for the next four throughput ticks.
+2. **Decode residence**, for the decode pool of a disaggregated deployment. The pool is neither lifted nor stepped down unless `mean output length × itl_ms / 1000`, the time in seconds that a request stays in the pool at the ITL target, is at most `throughput_adjustment_interval_seconds`. The output length is the predicted OSL of the last throughput tick that saw output; before the first such tick the pool stays out of the mode. A request that stays in the decode pool longer than the window over which the arrival rate was measured makes that rate a poor measure of the decode load.
+
+The prefill pool and the aggregated pool have the lift rule only.
+
+**Idle-only step-down.** On a load tick, a pool whose ready replica count `n` is above `max(target, lower bound, n - max_throughput_scaling_replicas)` steps down to that value in one decision, when all of these hold:
+
+- Every engine of every pool of the deployment reports an idle FPM on this tick. A pool without fresh FPMs counts as busy.
+- The pool has no replicas pending, starting, or draining.
+- Load-based scaling has not asked for more replicas of the pool since the target was sized.
+- The pool's load decision on this tick, after the gates, is not a scale-up.
+- For the decode pool of a disaggregated deployment, the residence rule passes.
+
+The arrival rate behind the target says nothing about requests that are still in flight, so the step runs only on an idle deployment. It skips the cooldown, the hold, and the spacing, which guard against a single noisy latency estimate; the target comes from sized demand. A step reports `throughput_scale_down` for its pool and starts no cooldown for it, but it does start the pool's spacing clock. A lift is an ordinary change of load-based scaling: it reports `scale_up` and starts the pool's cooldown.
+
+The step differs from the SLA-mode idle scale-down in two ways: it requires the whole deployment to be idle, not one pool, and it can remove up to `max_throughput_scaling_replicas` replicas in one decision instead of one. Idleness is read from FPM heartbeats, with the limits described under [Metrics](#metrics): a publisher that emits empty heartbeats while its engine works can make a busy engine read as idle.
+
+`throughput_mode` is fixed at startup. The runtime configuration API rejects an update that turns a scaling loop off under `feedforward`, and retune rejects or drops a scaling policy that does.
 
 ### Aggregated Mode
 
-In aggregated mode (`mode: agg`), engines handle both prefill and decode via chunked prefill. The planner maintains both TTFT and ITL regression models but uses per-worker time-averaged metrics (not instantaneous) for regression training to smooth out chunked prefill noise. Scale up if either prefill or decode signals overload; scale down only if both signal underload.
+In aggregated mode (`mode: agg`), engines handle both prefill and decode via chunked prefill. The planner builds one perf model for the `aggregated` worker type, tunes it with the observed FPMs, and derives both TTFT and ITL from its forward-pass estimates. Scale up if either prefill or decode signals overload; scale down only if both signal underload.
+
+`load_agg_itl_estimate` selects the ITL estimate that the decode check compares with the ITL target:
+
+- `worst_case` (default): the duration of a decode pass that also carries prefill work. A decode pass that carries no prefill work is estimated with the average prefill work of recent passes, so every pass is priced as a mixed pass.
+- `expected`: an estimate of the mean duration over decode passes with and without prefill work, which is the mean inter-token latency of a request:
+
+  ```text
+  expected ITL = 1 / ((1 - s) / T_decode_only + s / T_mixed)
+  ```
+
+  `T_decode_only` and `T_mixed` are the estimated durations of a pass without and with prefill work. `s` is the share of the decode passes sampled over the last 24 load ticks that also carried prefill. A load tick samples the last completed pass of each engine. The formula gives the mean over decode passes when `s` is the share of time that the engines spend in passes with prefill. The sampled `s` is a share of passes, and it equals that share of time only when passes of one kind come in runs. On average the estimate is therefore at or below the mean inter-token latency. It gets closer as runs of passes with prefill get longer, for example when prompts are prefilled over several passes. When each pass with prefill is followed by a pass without, it is lower, so the Planner scales down sooner than the measured ITL justifies. Only load ticks are sampled: when the performance model is rebuilt, for example after an engine limit changes, the window starts empty. The scale-down check scales `s` by the consolidation factor, because each remaining replica takes more prefill work. The `worst_case` estimate does not scale its prefill work, so in a pool of few replicas the `expected` estimate of this check can be the higher of the two. The estimate falls back to `worst_case` while no decode pass has been sampled in the window, or while the performance model has no positive estimate of a duration that the formula needs.
 
 <a id="retune-experimental-simulation-only"></a>
 
@@ -296,12 +465,12 @@ In aggregated mode (`mode: agg`), engines handle both prefill and decode via chu
 > [!WARNING]
 > **Experimental.** With `retune.executor: local`, the default, retune runs only in
 > planner-in-the-loop offline replay, and a live Planner rejects it at startup. With
-> `executor: dgdr`, a live Planner on Kubernetes retunes three KV router knobs with fixed replicas
-> through DGDR v1beta2 Requests; it is for development clusters only. See
+> `executor: dgdr`, a live Planner on Kubernetes retunes three KV router knobs, and with scaling
+> its own Planner fields, through DGDR v1beta2 Requests; it is for development clusters only. See
 > [Planner Live Retune](../../../../kubernetes/auto-deployment/planner-live-retune.md).
 
 Retune periodically replays the last window of recorded traffic against a grid of router and
-Planner parameters and applies the best point. The [Planner Guide](planner-guide.md#periodic-retune-experimental)
+Planner parameters and applies the best point. The [Configure Planner guide](planner-guide.md#periodic-retune-experimental)
 covers the concept, the
 [`retune` reference](../../../../reference/components/planner-configuration.mdx#retune-experimental)
 the fields, [Simulate Retune](aisimulate-planner-replay.mdx#simulate-retune-experimental) how to
@@ -370,17 +539,22 @@ was recorded or a role had no ready worker then, the decision is `failed`.
 ### Candidates and the Sweep
 
 `retune.router` and `retune.planner` use the AISimulate recommendation syntax of the Dynamo router
-and Planner adapters. `planner/retune/domains.py` expands them into a Cartesian grid keyed by live
-names: PATCH `/router_policy` parameters and `PlannerConfig` fields. The candidate set is the grid
-plus the startup point plus the current point, at most `max_candidates` + 2 points in a canonical
-order.
+and Planner adapters. `planner/retune/domains.py` expands them into a grid keyed by live names:
+PATCH `/router_policy` parameters and `PlannerConfig` fields. The router grid is a Cartesian product;
+the Planner grid is a list of points, because a scaling policy is one correlated choice of its four
+fields. Each Planner point is made canonical: fields that its own scaling modes make inactive, such
+as `load_scaling_down_sensitivity` without load scaling or `max_throughput_scaling_replicas` without
+throughput scaling, take the running value, and equal points are kept once. Points that turn both
+modes off, order the intervals wrongly, or use an interval `scheduling.scale_interval_seconds` does
+not divide are dropped. The candidate set is the router grid times the Planner points, plus the
+startup point and the current point, at most `max_candidates` + 2 points in a canonical order.
 
 When the Planner starts, the controller validates each Planner grid point and each load-predictor
 candidate once against the startup configuration, not their product. A grid point that fails
 `PlannerConfig` validation or does not fit the deployment's worker capabilities is dropped, and one
 warning reports how many points were dropped, with an example and its error. Engine construction
-fails only when some value of a searched Planner knob fits in no remaining point, or when a
-load-predictor candidate is invalid.
+fails only when some value of a searched Planner knob other than a scaling-policy field fits in no
+remaining point, or when a load-predictor candidate is invalid.
 Before an `applied` decision changes Planner fields, the controller checks the combination the host
 will apply against the live configuration again; if it no longer validates or fits, the decision is
 `failed`.
@@ -389,18 +563,20 @@ will apply against the live configuration again; if it no longer validates or fi
 up to `max_parallel` worker processes with the `spawn` method, at niceness 10, and feeds each one
 task at a time over its own pipe:
 
-1. A read task writes the window to a temporary sweep directory. For an inner Planner that scales
-   on throughput, it also reads the history before the window once and buckets it twice at the
-   inner Planner's throughput interval: ending at the window end, with the window, for the
-   pre-sweep and a predictor swap, and ending at the window start as the inner Planner's predictor
-   warmup.
+1. A read task writes the window to a temporary sweep directory. When the inner Planner or a
+   candidate scales on throughput, it also reads the history before the window once and buckets it
+   twice at each throughput interval in use: ending at the window end, with the window, for the
+   pre-sweep and a predictor swap, and ending at the window start as the predictor warmup of an
+   inner Planner at that interval.
 2. With a searched load predictor, one pre-sweep task per predictor candidate runs, as described
    below.
 3. One `dynamo.replay.run_trace_replay` per distinct candidate replays the window file with
    `trace_format="dynamo"`, the pinned engine, and the candidate's router parameters. Candidates
    that resolve to the same configuration share one replay.
-4. When the pre-sweep winner changes the load predictor, one more task prepares that predictor on
-   the swap's warmup observations, as the host will (see [Predictor Swap](#predictor-swap)). It is
+4. For each throughput interval at which a candidate would need a new load predictor (the
+   pre-sweep winner changes it, the interval differs from the current one, or the candidate turns
+   throughput scaling on), one more task prepares that predictor on the swap's warmup observations
+   at that interval, as the host will (see [Predictor Swap](#predictor-swap)). These tasks are
    queued ahead of the candidate replays, so a long ARIMA or Prophet fit overlaps them.
 
 Every candidate replay, the current point's included, runs with the canonical router seed and
@@ -412,9 +588,12 @@ depend on which sweep worker process replays the candidate, including with an in
 uses `optimization_target: sla`. The outer replay keeps its default, non-deterministic routing.
 
 Without scaling, a candidate replay keeps the replica counts fixed. With scaling, it runs an inner
-Planner: the current configuration with the candidate's Planner fields, retune disabled, no
-diagnostics report, and, with throughput scaling, the history buckets that end at the window start
-as its predictor warmup. A worker that dies fails only its task and is replaced. At
+Planner: the current configuration with the candidate's Planner fields, scaling policy included,
+retune disabled, no diagnostics report, and, with throughput scaling, the history buckets of its
+own throughput interval that end at the window start as its predictor warmup. Every inner Planner,
+the current point's included, starts at the window start with a freshly warmed predictor, so a
+candidate is not credited for re-warming the predictor; the host re-warms the running one only when
+the applied point needs a new predictor. A worker that dies fails only its task and is replaced. At
 `timeout_seconds` of wall-clock time every worker is killed and the decision is `timeout`; closing
 the controller kills them the same way. Workers keep their temporary files, such as Prophet's model
 files, in the sweep directory, which is removed when the sweep ends.
@@ -422,15 +601,17 @@ files, in the sweep directory, which is removed when the sweep ends.
 ### Load-Predictor Pre-Sweep
 
 The load predictor is never a grid dimension. With `optimization_target: sla` and throughput
-scaling, the sweep buckets the history and window traffic at the inner Planner's throughput
-interval. Each predictor candidate observes the history buckets, then forecasts each bucket of the
+scaling in some candidate, the sweep buckets the history and window traffic at each throughput
+interval in use, and runs the pre-sweep once per interval. Each predictor candidate observes the history buckets, then forecasts each bucket of the
 window one step ahead and observes it. Its loss is the mean over window buckets of a weighted
 forecast error: input tokens and output tokens 40% each, average input and output length 10% each.
 A candidate therefore costs three forecasts per window bucket however long the history is. The lowest loss wins, the earliest candidate on ties, and a candidate
 whose forecast fails cannot win.
 
-Every candidate except the current point then uses the winner's predictor fields; the current point
-keeps the current predictor. The decision records the result in `predictor_presweep`.
+Every candidate that scales on throughput, except the current point, then uses the predictor
+fields of the winner at its own interval; the current point keeps the current predictor. The
+decision records the result in `predictor_presweep`: one summary with `interval_seconds`, or
+`{"by_interval": {...}}` with candidates at several intervals.
 
 ### Scoring and Outcomes
 
@@ -504,10 +685,15 @@ after the tick, so Planner fields take effect from the next tick.
 
 ### Predictor Swap
 
-A decision that changes the load predictor carries the history and window observations that warm
-the new predictor (`predictor_warmup`). The sweep prepares the winning predictor on those
-observations in a worker process, beside the candidate replays, the way the host will, so the
-Planner tick never fits a predictor. If that traffic is too short for it, for example in the first
+A decision needs a new load predictor when it changes a predictor field, changes
+`throughput_adjustment_interval_seconds` (the predictor's step and the bucket length of its
+history), or turns throughput scaling on. It then carries the history and window observations,
+bucketed at the new interval, that warm the new predictor (`predictor_warmup`). The sweep prepares
+that predictor on those observations in a worker process, beside the candidate replays, the way the
+host will, so the Planner tick never fits a predictor. A scaling-policy change re-registers the
+builtin plugins of the running engine: a mode turned on starts its plugins one interval later, as at
+startup, and turning throughput scaling off drops the last throughput targets that floor load
+scaling. If that traffic is too short for it, for example in the first
 window of a replay without earlier history, the decision is `failed` and nothing changes. The
 warmup ends at the window end, and the new predictor takes over after the decision tick, so the
 traffic of the grace period and the decision latency, `G + max(D, Δ)`, is not in its history.
@@ -545,7 +731,12 @@ trace that ends at or before the first replayed request; without throughput scal
   `runtime_decision.router_parameters`.
 
 The AISimulate Planner adapter (`planner/simulation/provider.py`) passes `planner.retune` through to
-`PlannerConfig` and fills the scoring SLA from `evaluation.sla`. `dynamo.replay` (`run_trace_replay`,
+`PlannerConfig` and fills the scoring SLA from `evaluation.sla`. For live retune with scaling, it
+also reads `planner.retune_sweep` in `aisimulate recommend`: the live Planner's scaling fields
+(`base`), the Planner points to search (`points`) and the history warm-up by throughput interval
+(`warmup`). Each candidate replays `base` with its point applied, warmed with the rows of its own
+interval, which `DynamoReplayRunner` hands to `run_trace_replay`; its concrete config is the
+section narrowed to that point, which `aisimulate predict` replays again. `dynamo.replay` (`run_trace_replay`,
 and `prepare_planner_replay` for synthetic traffic) rejects traffic that is not an open-loop Dynamo
 request trace, and its error names the AISimulate setting.
 
