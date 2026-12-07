@@ -28,6 +28,7 @@ use dynamo_discovery::types::openai::chat_completions::{
 use dynamo_discovery::{ModelManager, ModelManagerError, ModelWatcher};
 use dynamo_metrics::request::Metrics;
 use dynamo_model_card::router_config::RouterConfig;
+use dynamo_runtime::config::environment_names::runtime::DYN_RUNTIME_INHIBITED_DURATION_SECS;
 use dynamo_runtime::discovery::DiscoveryQuery;
 use dynamo_runtime::distributed::DistributedConfig;
 use dynamo_runtime::namespace::NamespaceFilter;
@@ -804,11 +805,53 @@ async fn sessions_sent_to_a_refusing_policy(
     sent.load(Ordering::SeqCst) - before
 }
 
+/// How long the router keeps a worker it reports down out of routing comes from
+/// `DYN_RUNTIME_INHIBITED_DURATION_SECS`, which a process reads once and which `0` turns
+/// off. Run the test `name` again in a process that sets it, so that the test does not
+/// depend on what its runner exports. Returns whether this call was that parent.
+async fn in_a_process_that_inhibits(name: &str) -> bool {
+    const CHILD: &str = "DYNAMO_DIRECT_ENGINES_TEST_CHILD";
+    if std::env::var(CHILD).as_deref() == Ok(name) {
+        return false;
+    }
+    let output = tokio::time::timeout(
+        Duration::from_secs(60),
+        tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture"])
+            .env(CHILD, name)
+            .env(DYN_RUNTIME_INHIBITED_DURATION_SECS, "60")
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .expect("the test's subprocess must finish")
+    .unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"),
+        "the subprocess must run the selected test: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    true
+}
+
 /// The router's own reaction to what the direct dispatch reports for a session a policy
 /// fails to open. A connection timeout is the policy being down: the router sends it no
 /// further session while it is inhibited.
 #[tokio::test]
 async fn the_router_passes_over_a_hosted_policy_that_times_out_opening_a_session() {
+    if in_a_process_that_inhibits(
+        "the_router_passes_over_a_hosted_policy_that_times_out_opening_a_session",
+    )
+    .await
+    {
+        return;
+    }
     let sent = sessions_sent_to_a_refusing_policy(
         "direct-action-timeout",
         BackendError::ConnectionTimeout,
