@@ -490,6 +490,22 @@ impl<I: SliceIndex> SliceCache<I> {
             stop,
         )
     }
+
+    /// A function returning the next `Upserted` or `Removed` event sent after
+    /// this call, or `None` when none is waiting. It skips `Resync`s, which
+    /// only report the view's completeness.
+    #[cfg(test)]
+    pub(super) fn item_events(&self) -> impl FnMut() -> Option<WatchEvent<I::Item, I::Key>> {
+        let mut receiver = self.events.subscribe();
+        move || loop {
+            match receiver.try_recv() {
+                Ok(WatchEvent::Resync(_)) => {}
+                Ok(event) => return Some(event),
+                Err(broadcast::error::TryRecvError::Empty) => return None,
+                Err(error) => panic!("cannot read the events: {error}"),
+            }
+        }
+    }
 }
 
 /// Single consumer of the slice watch, so the cache applies events in order.

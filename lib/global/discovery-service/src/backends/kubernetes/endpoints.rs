@@ -438,15 +438,7 @@ mod tests {
     async fn changes_publish_added_and_removed() {
         let cache = cache();
         sync(&cache, Vec::new());
-        let mut receiver = cache.events.subscribe();
-        // Replica events; a `Resync` only reports the view's completeness.
-        let mut next_event = move || loop {
-            match receiver.try_recv() {
-                Ok(WatchEvent::Resync(_)) => {}
-                Ok(event) => return Some(event),
-                Err(_) => return None,
-            }
-        };
+        let mut next_event = cache.item_events();
         let router = |address, ready| {
             slice(
                 "ohio",

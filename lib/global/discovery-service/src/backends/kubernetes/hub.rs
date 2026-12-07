@@ -1389,15 +1389,7 @@ mod tests {
     async fn changes_publish_added_and_removed() {
         let cache = cache();
         sync(&cache, Vec::new());
-        let mut receiver = cache.events.subscribe();
-        // Pool events; a `Resync` only reports the view's completeness.
-        let mut next_event = move || loop {
-            match receiver.try_recv() {
-                Ok(WatchEvent::Resync(_)) => {}
-                Ok(event) => return Some(event),
-                Err(_) => return None,
-            }
-        };
+        let mut next_event = cache.item_events();
 
         let live = slice("west", "mocker", "a1b2c", &[("10.43.0.1", true)]);
         let unready = slice("west", "mocker", "a1b2c", &[("10.43.0.1", false)]);
