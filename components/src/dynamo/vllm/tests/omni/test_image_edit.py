@@ -23,6 +23,11 @@ pytestmark = [
 ]
 
 
+@pytest.fixture(autouse=True)
+def _default_remote_url_policy(monkeypatch):
+    monkeypatch.delenv("DYN_MM_ALLOW_REMOTE_URLS", raising=False)
+
+
 @pytest.fixture
 def metadata_lookup(monkeypatch):
     """Isolate admission logic from changes to the installed model registry."""
