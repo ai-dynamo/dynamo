@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
+import errno
 import json
 from contextlib import aclosing, asynccontextmanager
 from copy import deepcopy
@@ -500,6 +501,86 @@ async def test_error_abort_preserves_http_error_before_output(
         assert error.value.code == status_code
         assert error.value.message == message
     abort_context.notify_first_token.assert_not_called()
+
+
+def _pillow_decode_oserror():
+    return OSError("broken data stream when reading image file")
+
+
+def _engine_wrapped_decode_error():
+    """SGLang 0.5.23+ re-raises Pillow's error as a ValueError."""
+    error = ValueError("Could not decode image: broken data stream")
+    error.__cause__ = _pillow_decode_oserror()
+    return error
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_sglang_tokenizer", [False, True])
+@pytest.mark.parametrize(
+    ("make_error", "with_image", "classified"),
+    [
+        pytest.param(_pillow_decode_oserror, True, True, id="raw-pillow-error"),
+        pytest.param(
+            _engine_wrapped_decode_error, True, True, id="engine-wrapped-error"
+        ),
+        pytest.param(
+            lambda: OSError("out of memory when reading image file"),
+            True,
+            False,
+            id="pillow-codec-oom",
+        ),
+        pytest.param(
+            lambda: OSError(errno.ENOMEM, "Cannot allocate memory"),
+            True,
+            False,
+            id="host-enomem",
+        ),
+        pytest.param(
+            lambda: RuntimeError("CUDA error"), True, False, id="engine-fault"
+        ),
+        pytest.param(_pillow_decode_oserror, False, False, id="text-only-request"),
+    ],
+)
+async def test_generate_classifies_engine_image_decode_errors(
+    use_sglang_tokenizer, make_error, with_image, classified
+):
+    """An image SGLang cannot decode is a client error; other faults stay 5xx."""
+    handler = _new_decode_handler(use_sglang_tokenizer=use_sglang_tokenizer)
+    handler._enable_frontend_decoding = False
+    handler._mm_hashes_supported = False
+    handler._engine_supports_priority = False
+    handler._routed_experts_kwargs = {}
+    handler.enable_trace = False
+    handler._get_input_param = lambda request: {"input_ids": request["token_ids"]}
+    handler._resolve_lora = lambda request: None
+    error = make_error()
+
+    async def failing_stream():
+        raise error
+        yield
+
+    handler.engine = SimpleNamespace(
+        async_generate=AsyncMock(return_value=failing_stream())
+    )
+    request = {"token_ids": [1, 2], "stop_conditions": {"max_tokens": 1}}
+    if with_image:
+        request["multi_modal_data"] = {
+            "image_url": [{"Url": "data:image/png;base64,iVBORw0KGgo="}]
+        }
+
+    expected = InvalidArgument if classified else type(error)
+    with pytest.raises(expected) as caught:
+        await anext(handler.generate(request, _Context()))
+
+    kwargs = handler.engine.async_generate.await_args.kwargs
+    assert bool(kwargs["image_data"]) is with_image
+    if classified:
+        assert str(caught.value) == (
+            "Invalid or truncated image data: the image could not be decoded"
+        )
+        assert caught.value.__cause__ is error
+    else:
+        assert caught.value is error
 
 
 @pytest.mark.asyncio

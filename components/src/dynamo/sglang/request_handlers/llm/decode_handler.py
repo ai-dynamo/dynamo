@@ -19,6 +19,7 @@ from dynamo.common.metadata_upload import MetadataUploader
 from dynamo.common.multimodal.image_loader import (
     ImageLoader,
     image_cache_scope_from_request,
+    is_image_decode_error,
 )
 from dynamo.common.multimodal.video_loader import VideoLoader
 from dynamo.common.output_token_limit import cap_sglang_output_tokens
@@ -74,6 +75,10 @@ _SAMPLING_OPTION_FIELDS = (
 )
 BYPASS_REMOTE_PREFILL_ANNOTATION = "x-bypass-remote-prefill"
 _MAX_ABORT_MESSAGE_LENGTH = 8192
+# Same wording as ImageLoader's 400. Pillow's own text can include object reprs.
+_IMAGE_DECODE_ERROR_MESSAGE = (
+    "Invalid or truncated image data: the image could not be decoded"
+)
 
 
 def _sglang_abort_error_message(finish_reason: Mapping[str, Any]) -> str | None:
@@ -1065,31 +1070,38 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                 **agent_session_kwargs(self.engine, request),
                 **kv_hint_kwargs(self.engine, request),
             )
-            if not self.use_sglang_tokenizer:
-                async for out in self._process_token_stream(
-                    agg,
-                    context,
-                    return_tokens_as_token_ids,
-                    user_stop_token_ids=user_stop_token_ids,
-                    metadata_uploader=metadata_uploader,
-                    submitted_request_id=submitted_request_id,
-                    prompt_logprobs_count=prompt_logprobs_count,
-                    completion_logprobs_count=completion_logprobs_count,
-                    report_kv_cache_hit=not _has_parallel_prefix_warmup(
-                        sampling_params
-                    ),
-                ):
-                    yield out
-            else:
-                async for out in self._process_text_stream(
-                    agg,
-                    context,
-                    request=request,
-                    user_stop_token_ids=user_stop_token_ids,
-                    metadata_uploader=metadata_uploader,
-                    submitted_request_id=submitted_request_id,
-                ):
-                    yield out
+            try:
+                if not self.use_sglang_tokenizer:
+                    async for out in self._process_token_stream(
+                        agg,
+                        context,
+                        return_tokens_as_token_ids,
+                        user_stop_token_ids=user_stop_token_ids,
+                        metadata_uploader=metadata_uploader,
+                        submitted_request_id=submitted_request_id,
+                        prompt_logprobs_count=prompt_logprobs_count,
+                        completion_logprobs_count=completion_logprobs_count,
+                        report_kv_cache_hit=not _has_parallel_prefix_warmup(
+                            sampling_params
+                        ),
+                    ):
+                        yield out
+                else:
+                    async for out in self._process_text_stream(
+                        agg,
+                        context,
+                        request=request,
+                        user_stop_token_ids=user_stop_token_ids,
+                        metadata_uploader=metadata_uploader,
+                        submitted_request_id=submitted_request_id,
+                    ):
+                        yield out
+            except Exception as e:
+                # SGLang decodes image_data itself. Its Pillow error arrives raw
+                # (500) or wrapped in ValueError (400 with a generic body).
+                if image_data and is_image_decode_error(e):
+                    raise InvalidArgument(_IMAGE_DECODE_ERROR_MESSAGE) from e
+                raise
 
     async def _process_native_generate_stream(
         self,

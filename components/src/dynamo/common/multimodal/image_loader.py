@@ -58,6 +58,35 @@ def _is_host_resource_error(e: OSError) -> bool:
     return e.errno is None and _PILLOW_CODEC_OOM_MESSAGE in str(e)
 
 
+def is_image_decode_error(exc: BaseException) -> bool:
+    """True when ``exc``, or an exception it was raised from, is Pillow
+    rejecting the image bytes.
+
+    Engines that decode images themselves either let Pillow's error escape or
+    re-raise it with ``from``, so the ``__cause__`` chain is followed.
+    """
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, Image.UnidentifiedImageError):
+            return True
+        if (
+            isinstance(current, OSError)
+            and current.errno is None
+            and not _is_host_resource_error(current)
+        ):
+            # Codec failures end in "when reading image file"; short reads
+            # start with "image file is truncated".
+            message = str(current)
+            if "when reading image file" in message or message.startswith(
+                "image file is truncated"
+            ):
+                return True
+        current = current.__cause__
+    return False
+
+
 def image_cache_scope_from_request(request: Mapping[str, Any]) -> str | None:
     """Return a non-empty frontend-derived image-cache scope, if present."""
     scope = request.get(IMAGE_CACHE_SCOPE_KEY)
