@@ -723,9 +723,6 @@ async fn open_policy_session(
     Some(policy.generate(input).await)
 }
 
-/// A session reaches a directly hosted action policy the way the frontend sends it: the
-/// watcher builds the policy's router from its card, the model manager selects it, and
-/// the router's final hop is the direct dispatch registered for action frames.
 #[tokio::test]
 async fn an_action_policy_is_served_through_the_router_the_watcher_builds() {
     let (drt, manager) =
