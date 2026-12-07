@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::future::poll_fn;
 use std::ops::{Deref, DerefMut};
 use std::pin::pin;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Poll, Waker};
 
@@ -308,6 +308,14 @@ impl AsyncEngineContext for StreamContext {
         self.controller.id()
     }
 
+    fn mark_client_disconnected(&self) {
+        self.controller.mark_client_disconnected();
+    }
+
+    fn is_client_disconnected(&self) -> bool {
+        self.controller.is_client_disconnected()
+    }
+
     fn stop(&self) {
         self.controller.stop();
     }
@@ -369,6 +377,7 @@ const KILLED: u8 = 2;
 pub struct Controller {
     id: String,
     state: AtomicU8,
+    client_disconnected: AtomicBool,
     /// Notified after every change of `state`.
     state_changed: Notify,
     child_context: Mutex<Vec<Arc<dyn AsyncEngineContext>>>,
@@ -390,6 +399,7 @@ impl Controller {
         Self {
             id,
             state: AtomicU8::new(LIVE),
+            client_disconnected: AtomicBool::new(false),
             state_changed: Notify::new(),
             child_context: Mutex::new(Vec::new()),
             retained: Mutex::new(Vec::new()),
@@ -455,6 +465,14 @@ impl AsyncEngineController for Controller {}
 impl AsyncEngineContext for Controller {
     fn id(&self) -> &str {
         &self.id
+    }
+
+    fn mark_client_disconnected(&self) {
+        self.client_disconnected.store(true, Ordering::Release);
+    }
+
+    fn is_client_disconnected(&self) -> bool {
+        self.client_disconnected.load(Ordering::Acquire)
     }
 
     fn is_stopped(&self) -> bool {

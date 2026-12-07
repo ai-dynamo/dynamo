@@ -1,0 +1,39 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+syntax = "proto3";
+
+package robotics.scheduler.v1;
+
+// Each endpoint serves one policy. Observation, metadata and action are OpenPI MessagePack.
+service PolicyScheduler
+{
+  rpc Describe(DescribeRequest) returns (PolicyInfo);
+  rpc Predict(Observation) returns (Prediction);
+}
+message DescribeRequest {}
+message PolicyInfo
+{
+  string model = 1;
+  bytes metadata = 2;
+  uint64 estimated_finish_ms = 3;
+  uint32 max_batch = 4;
+  bool can_skip = 5;
+  uint64 queued = 6;
+  uint64 completed = 7;
+  uint64 batches = 8;
+}
+message Observation
+{
+  string request_id = 1;
+  string robot = 2;
+  string episode = 3;
+  uint64 tick = 4;
+  optional uint32 remaining_ms = 5;
+  bytes observation = 6;
+}
+message Prediction
+{
+  string request_id = 1;
+  bytes action = 2;
+}

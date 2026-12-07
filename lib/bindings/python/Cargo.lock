@@ -2594,6 +2594,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tokio-stream",
+ "tokio-tungstenite",
  "tokio-util",
  "tonic 0.13.1",
  "tonic-build 0.13.1",
@@ -2857,6 +2858,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "dynamo-policy-scheduler"
+version = "1.9.0"
+dependencies = [
+ "async-stream",
+ "async-trait",
+ "bytes",
+ "dynamo-backend-common",
+ "dynamo-runtime",
+ "futures",
+ "prost 0.13.5",
+ "rmp-serde",
+ "serde",
+ "serde_bytes",
+ "tokio",
+ "tokio-util",
+ "tonic 0.13.1",
+ "tonic-build 0.13.1",
+ "uuid",
+]
+
+[[package]]
 name = "dynamo-pool-relay"
 version = "1.9.0"
 dependencies = [
@@ -2954,9 +2976,9 @@ dependencies = [
 
 [[package]]
 name = "dynamo-protocols"
-version = "10.0.2"
+version = "10.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b5b09675775fb8bcc5a4dc03ae5cd44724693ec00121309351000eb72d66668a"
+checksum = "cf8398ecf2625bff2fe9c675addc3a540e1dd3c84f9c367c58cbbe1136187340"
 dependencies = [
  "async-openai",
  "derive_builder",
@@ -3001,6 +3023,7 @@ dependencies = [
  "dynamo-mocker-engine",
  "dynamo-model-card",
  "dynamo-parsers",
+ "dynamo-policy-scheduler",
  "dynamo-pool-relay",
  "dynamo-preprocessor",
  "dynamo-router-host",

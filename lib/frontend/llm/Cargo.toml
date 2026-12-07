@@ -63,7 +63,7 @@ dynamo-tokenizers = { workspace = true }
 
 # workspace
 anyhow = { workspace = true }
-dynamo-protocols = { workspace = true, features = ["protocol-schema"] }
+dynamo-protocols = { workspace = true, features = ["protocol-schema", "experimental-openpi"] }
 dynamo-decisions = { workspace = true }
 async-stream = { workspace = true }
 async-trait = { workspace = true }
@@ -106,6 +106,7 @@ minijinja = { version = "2.21.0", features = ["loader", "loop_controls", "preser
 axum = { workspace = true, features = ["multipart"] }
 mime = "0.3"
 tokio-rustls = { workspace = true }
+tokio-tungstenite = "0.26"
 tower-http = { workspace = true }
 tower = { workspace = true }
 utoipa = { version = "5.3", features = ["axum_extras", "rc_schema", "preserve_order"] }
@@ -173,7 +174,6 @@ dynamo-bench = { path = "../../bench", default-features = false, features = [
 ] }
 # kv_router_bench replays the mocker's load sequences.
 dynamo-mocker = { workspace = true }
-tokio-tungstenite = "0.26"
 
 [[bin]]
 name = "generate-frontend-openapi"

@@ -900,6 +900,7 @@ fn py_engine_factory_to_callback(factory: PyEngineFactory) -> ChatEngineFactoryC
 async fn serve_direct_engines(
     drt: &dynamo_runtime::DistributedRuntime,
     direct: DirectEngines,
+    model_name: Option<String>,
     namespace: String,
     model_path: Option<String>,
 ) -> anyhow::Result<()> {
@@ -907,11 +908,29 @@ async fn serve_direct_engines(
         namespace,
         model_path,
     };
+    let mut specs = direct_engine_specs(&direct.urls)?;
     let factory = match direct.backend.as_str() {
+        "policy-scheduler" => {
+            let mut urls: Vec<_> = specs.iter().map(|s| s.url.clone()).collect();
+            urls.sort_unstable();
+            anyhow::ensure!(
+                !urls.windows(2).any(|p| p[0] == p[1]),
+                "duplicate scheduler endpoint"
+            );
+            let pool_id = format!("policy-scheduler:{}", urls.join(","));
+            let factory = dynamo_policy_scheduler::factory(
+                &urls,
+                options.namespace,
+                model_name.unwrap_or_else(|| "robot-policy".into()),
+            )?;
+            specs = vec![DirectEngineSpec { url: pool_id }];
+            factory
+        }
         "sglang" => dynamo_sglang::direct::direct_engine_factory(options),
-        other => anyhow::bail!("--direct-backend {other} is not supported; expected sglang"),
+        other => anyhow::bail!(
+            "--direct-backend {other} is not supported; expected sglang or policy-scheduler"
+        ),
     };
-    let specs = direct_engine_specs(&direct.urls)?;
     dynamo_backend_common::direct::serve_direct_engines(drt, specs, factory).await?;
     Ok(())
 }
@@ -970,6 +989,7 @@ async fn select_engine(
                 serve_direct_engines(
                     &distributed_runtime.inner,
                     direct,
+                    args.model_name.clone(),
                     direct_namespace(args.namespace.as_deref(), args.namespace_prefix.as_deref()),
                     args.model_path
                         .as_ref()
