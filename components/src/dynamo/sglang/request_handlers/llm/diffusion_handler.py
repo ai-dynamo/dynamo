@@ -71,13 +71,13 @@ class DiffusionWorkerHandler(DecodeWorkerHandler):
         Yields:
             Response dicts with token_ids or OpenAI-formatted chunks.
         """
+        if thinking_budget_requested(request):
+            raise InvalidArgument(
+                "thinking_token_budget is unsupported by diffusion language model workers"
+            )
+
         nvtx_stages = _nvtx.handler_stages("aggregated", context.id())
         try:
-            if thinking_budget_requested(request):
-                raise InvalidArgument(
-                    "thinking_token_budget is unsupported by diffusion language model workers"
-                )
-
             logging.debug(
                 f"Starting diffusion generation for request {context.id()}, "
                 f"input_tokens={len(request.get('token_ids', []))}"
