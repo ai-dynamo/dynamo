@@ -79,6 +79,11 @@ _NCCL_PORT_CONFIGS = (
     "completions_only",
     "video_agg_qwen",
     "diffusion_llada",
+    "multimodal_agg_fd_qwen",
+    "multimodal_agg_qwen",
+    "anthropic_messages",
+    "embedding_agg",
+    "aggregated_spec_decoding",
 )
 
 pytest_plugins = ("tests.utils.otel_plugin",)
