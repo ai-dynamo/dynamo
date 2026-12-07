@@ -5484,7 +5484,6 @@ impl OpenAIPreprocessor {
                     status
                 );
             }
-            // Cap a 206 body at the requested range; reject one that declares or delivers more.
             let max_len = range_end + 1;
             let declared_len = resp.content_length();
             if let Some(len) = declared_len
@@ -21167,7 +21166,6 @@ mod tests {
         true
     }
 
-    /// A 37 x 23 PNG followed by zero padding up to `len` bytes.
     #[cfg(feature = "mm-routing")]
     fn padded_png(len: usize) -> Vec<u8> {
         let mut bytes = Vec::new();
