@@ -154,14 +154,6 @@ use dynamo_error::http::{
     http_action_for_error, overload_status_code, public_message_for,
 };
 
-pub(super) fn rl_router(
-    drt: Arc<dynamo_runtime::DistributedRuntime>,
-) -> anyhow::Result<axum::Router> {
-    let config = dynamo_rl::RlDiscoveryConfig::from_env(drt);
-    let state = dynamo_rl::RlDiscoveryState::new_from_env(config);
-    Ok(dynamo_rl::rl_router(state))
-}
-
 pub type ErrorResponse = (StatusCode, Json<ErrorMessage>);
 
 /// Preserve an emitted failure when the response body is dropped before EOF.
