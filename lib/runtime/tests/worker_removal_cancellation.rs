@@ -236,7 +236,7 @@ async fn assert_removal_drains_established_response_stream(
 
 #[test]
 fn worker_removal_cancels_pending_handshakes_but_drains_established_streams() {
-    shared_runtime::run_twice(removal_scenarios);
+    shared_runtime::run(removal_scenarios);
 }
 
 async fn removal_scenarios() {

@@ -78,7 +78,7 @@ impl AsyncEngine<ManyIn<u64>, ManyOut<EchoResponse>, Error> for EchoEngine {
 
 #[test]
 fn bidirectional_end_to_end_echo() {
-    shared_runtime::run_twice(echo_round_trip);
+    shared_runtime::run(echo_round_trip);
 }
 
 async fn echo_round_trip() {

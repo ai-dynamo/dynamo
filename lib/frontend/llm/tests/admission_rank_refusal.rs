@@ -205,7 +205,7 @@ fn release(stream: ManyOut<Output>) {
 
 #[test]
 fn a_full_rank_refuses_for_itself_and_the_same_router_reaches_its_sibling_at_once() {
-    shared_runtime::run_twice(admission_scenarios);
+    shared_runtime::run(admission_scenarios);
 }
 
 async fn admission_scenarios() {

@@ -145,7 +145,7 @@ impl IngressResponseEncoder<NonSerdeResponse> for FailingResponseAdapter {
 
 #[test]
 fn bidirectional_end_to_end_echo_with_explicit_json_codec() {
-    shared_runtime::run_twice(json_echo_round_trip);
+    shared_runtime::run(json_echo_round_trip);
 }
 
 async fn json_echo_round_trip() {

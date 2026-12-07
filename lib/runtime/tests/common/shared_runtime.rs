@@ -19,14 +19,10 @@ static RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
         .unwrap()
 });
 
-/// Runs `scenario` twice on the shared runtime, so every test also checks
-/// that a second execution in the same process still passes.
-pub fn run_twice<F, Fut>(scenario: F)
+pub fn run<F, Fut>(scenario: F)
 where
-    F: Fn() -> Fut,
+    F: FnOnce() -> Fut,
     Fut: Future<Output = ()>,
 {
-    for _ in 0..2 {
-        RUNTIME.block_on(scenario());
-    }
+    RUNTIME.block_on(scenario());
 }

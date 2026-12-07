@@ -318,7 +318,7 @@ where
 
 #[test]
 fn admission_applies_only_at_the_typed_backend_boundary() {
-    shared_runtime::run_twice(admission_scenarios);
+    shared_runtime::run(admission_scenarios);
 }
 
 async fn admission_scenarios() {

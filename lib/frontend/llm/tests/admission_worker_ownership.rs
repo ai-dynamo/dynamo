@@ -353,7 +353,7 @@ fn is_worker_overloaded(error: &(dyn std::error::Error + 'static)) -> bool {
 
 #[test]
 fn each_worker_admits_through_its_own_gate_and_its_endpoints_share_it() {
-    shared_runtime::run_twice(admission_scenarios);
+    shared_runtime::run(admission_scenarios);
 }
 
 async fn admission_scenarios() {

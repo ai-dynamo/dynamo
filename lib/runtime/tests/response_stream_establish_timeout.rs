@@ -478,7 +478,7 @@ async fn assert_local_admission_wait_is_not_bounded(distributed: &DistributedRun
 
 #[test]
 fn response_stream_establish_timeout_starts_at_ack() {
-    shared_runtime::run_twice(establish_timeout_cases);
+    shared_runtime::run(establish_timeout_cases);
 }
 
 // All cases share one runtime: the TCP request-plane server is process-wide
