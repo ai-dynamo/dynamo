@@ -7236,8 +7236,6 @@ class TestBufferedToolPathReasoningSplit:
         splits the output; a multi-token chunk must not reach its one-token
         streaming split.
         """
-        from vllm.reasoning import ReasoningParserManager
-
         pieces = [
             (14023, "<"),
             (771, "think"),
