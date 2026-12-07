@@ -272,14 +272,6 @@ v1beta2 Runs, and v1beta1 Requests created without `spec.image`, use
 `dynamo-operator.controllerManager.manager.dgdrDefaultImage`, or `dynamo-planner:<chart appVersion>`
 when that value is empty. v1beta1 Requests that set `spec.image` keep that image.
 
-##### Grove and KAI Scheduler
-
-The platform chart bundles Grove `v0.2.1-beta1` and KAI Scheduler `v0.18.9`.
-The external Grove upgrade preflight requires `v0.2.1-beta1` or later. Upgrade
-externally managed Grove and its CRDs before upgrading Dynamo. For separately
-managed KAI Scheduler, use the bundled version as the reference and retain the
-[KAI staleness setting](#v150) when using Grove's KAI backend.
-
 ### v1.8.0
 
 #### CRD and admission breaking changes
@@ -449,6 +441,16 @@ with `experimental.checkpoint` enabled, or a worker with `experimental.failover`
 
 **Action:** None. To change the backend framework of a DGD, set the annotation and change
 `spec.backendFramework` together with the worker launcher command.
+
+#### Dependency compatibility
+
+##### Grove and KAI Scheduler
+
+Dynamo 1.8.0 bundles Grove `v0.2.1-beta1` and KAI Scheduler `v0.18.9`.
+The external Grove upgrade preflight requires `v0.2.1-beta1` or later. Upgrade
+externally managed Grove and its CRDs before upgrading Dynamo. For separately
+managed KAI Scheduler, use the bundled version as the reference and retain the
+[KAI staleness setting](#v150) when using Grove's KAI backend.
 
 ### v1.7.0
 
@@ -1236,7 +1238,7 @@ For **production environments**, Kai Scheduler and Grove should be installed sep
 | 1.5.x           | >= v0.17.0    | >= v0.1.0-alpha.13 |
 | 1.6.x           | >= v0.17.0    | >= v0.1.0-alpha.14 |
 | 1.7.x           | >= v0.17.0    | >= v0.2.0-beta1 |
-| 1.9.x (unreleased) | v0.18.9    | >= v0.2.1-beta1 |
+| 1.8.x           | v0.18.9       | >= v0.2.1-beta1 |
 
 Upgrade Grove in lockstep with Dynamo while Grove APIs are not stable. See the
 [v1.4.0 upgrade notes](#v140) for the topology API transition and the
