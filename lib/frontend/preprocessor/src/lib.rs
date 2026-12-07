@@ -21138,35 +21138,18 @@ mod tests {
         let module = module_path!();
         let module = module.split_once("::").map_or(module, |(_, rest)| rest);
         let test_path = format!("{module}::{test_name}");
-        let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
+        let mut command = crate::test_utils::isolated_command(&test_path).into_tokio();
         command
             .kill_on_drop(true)
-            .args(["--exact", &test_path, "--nocapture"])
             .env(CHILD, "1")
             .env("DYN_MM_ALLOW_INTERNAL", "1")
             .env("NO_PROXY", "127.0.0.1")
             .env("no_proxy", "127.0.0.1");
-        for proxy in [
-            "HTTP_PROXY",
-            "http_proxy",
-            "HTTPS_PROXY",
-            "https_proxy",
-            "ALL_PROXY",
-            "all_proxy",
-        ] {
-            command.env_remove(proxy);
-        }
         let output = tokio::time::timeout(std::time::Duration::from_secs(30), command.output())
             .await
             .unwrap_or_else(|_| panic!("{test_path}: child test did not finish within 30 seconds"))
             .unwrap();
-        assert!(
-            output.status.success()
-                && String::from_utf8_lossy(&output.stdout).contains("running 1 test"),
-            "{test_path}:\n{}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr),
-        );
+        crate::test_utils::assert_isolated_success(&output);
         true
     }
 
