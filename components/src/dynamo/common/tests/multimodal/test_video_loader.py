@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import errno
 import logging
 import sys
 from unittest.mock import AsyncMock
@@ -81,6 +82,34 @@ async def test_load_video_preserves_client_error(client_error):
         await loader.load_video("https://example.com/x.mp4")
 
     assert exc_info.value is client_error
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("batch", [False, True])
+@pytest.mark.parametrize(
+    "error",
+    [
+        MemoryError("Cannot allocate memory"),
+        OSError(errno.ENOMEM, "Cannot allocate memory"),
+        OSError(errno.EMFILE, "Too many open files"),
+        OSError(errno.ENFILE, "Too many open files in system"),
+    ],
+)
+async def test_load_video_resource_fault_stays_server_error(error, batch):
+    loader = VideoLoader()
+    loader._load_video_with_vllm = AsyncMock(  # type: ignore[method-assign]
+        side_effect=error
+    )
+
+    if batch:
+        with pytest.raises(Exception) as raised:
+            await loader.load_video_batch([{"Url": "https://example.com/x.mp4"}])
+        assert not isinstance(raised.value, ValueError)
+        assert str(error) in str(raised.value)
+    else:
+        with pytest.raises(type(error)) as raised:
+            await loader.load_video("https://example.com/x.mp4")
+        assert raised.value is error
 
 
 @pytest.mark.asyncio

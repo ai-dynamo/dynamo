@@ -14,6 +14,7 @@
 # limitations under the License.
 
 import asyncio
+import errno
 import functools
 import logging
 import os
@@ -361,6 +362,11 @@ class VideoLoader:
             )
             raise
         except Exception as exc:
+            if isinstance(exc, MemoryError) or (
+                isinstance(exc, OSError)
+                and exc.errno in (errno.EMFILE, errno.ENFILE, errno.ENOMEM)
+            ):
+                raise
             # Bound the URL like the branches above: a signed URL (GCS, S3,
             # Azure SAS) is a bearer credential, and its signature must reach
             # neither the log nor the client's error body.
