@@ -1,8 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import ctypes
 import json
 import os
+import signal
+import sys
+import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -24,6 +29,7 @@ from dynamo.common.snapshot.restore_context import (
 )
 
 pytestmark = [pytest.mark.unit, pytest.mark.gpu_0, pytest.mark.pre_merge]
+_PR_SET_CHILD_SUBREAPER = 36
 
 
 @pytest.fixture(autouse=True)
@@ -368,3 +374,124 @@ async def test_refresh_snapshot_restore_config_validates_kubernetes_env(
                 event_plane=None,
             ),
         )
+
+
+@pytest.fixture
+def follow_real_children(monkeypatch):
+    """Follow this process's real children quickly, then restore its handlers."""
+    monkeypatch.setattr(restore_context, "_PROC_ROOT", Path("/proc"))
+    monkeypatch.setattr(restore_context, "_FOLLOW_INTERVAL_S", 0.05)
+    handlers = {s: signal.getsignal(s) for s in (signal.SIGTERM, signal.SIGINT)}
+    yield
+    for signum, handler in handlers.items():
+        signal.signal(signum, handler)
+
+
+def spawn_python(code):
+    """Start a child the standby reaps itself, unlike a Popen."""
+    return os.posix_spawn(sys.executable, [sys.executable, "-c", code], os.environ)
+
+
+def restored(monkeypatch, tmp_path, pid):
+    """Record `pid` as the restored worker, as Snapshot's agent does."""
+    monkeypatch.setenv(SNAPSHOT_CONTROL_DIR_ENV, str(tmp_path))
+    (tmp_path / "restore-complete").write_text(f"pid={pid}\n")
+
+
+def test_standby_forwards_stop_once_worker_handles_it(
+    follow_real_children, monkeypatch, tmp_path
+):
+    """A stop that arrives before the worker installs its handler still drains it."""
+    worker = spawn_python(
+        "import signal, sys, time\n"
+        "time.sleep(1)\n"
+        "signal.signal(signal.SIGTERM, lambda *_: sys.exit(7))\n"
+        "time.sleep(60)\n"
+    )
+    restored(monkeypatch, tmp_path, worker)
+    threading.Timer(0.3, os.kill, (os.getpid(), signal.SIGTERM)).start()
+    assert restore_context._follow_restored_worker() == 7
+
+
+def test_standby_exits_with_worker_status(follow_real_children, monkeypatch, tmp_path):
+    restored(monkeypatch, tmp_path, spawn_python("raise SystemExit(3)"))
+    assert restore_context._follow_restored_worker() == 3
+
+
+def test_standby_ends_for_a_worker_that_exited_before_it_was_named(
+    follow_real_children, monkeypatch, tmp_path
+):
+    monkeypatch.setenv(SNAPSHOT_CONTROL_DIR_ENV, str(tmp_path))
+    worker = spawn_python("raise SystemExit(3)")
+    threading.Timer(0.5, restored, (monkeypatch, tmp_path, worker)).start()
+    assert restore_context._follow_restored_worker() == 3
+
+
+def test_standby_follows_a_worker_whose_pid_an_earlier_child_had(
+    follow_real_children, monkeypatch, tmp_path
+):
+    """Restore keeps the captured PID, which a reaped child may have had."""
+    monkeypatch.setenv(SNAPSHOT_CONTROL_DIR_ENV, str(tmp_path))
+    worker = spawn_python("import time; time.sleep(1); raise SystemExit(4)")
+    earlier = [(worker, 9)]
+    reap = restore_context._reap_child
+    monkeypatch.setattr(
+        restore_context, "_reap_child", lambda: earlier.pop() if earlier else reap()
+    )
+    threading.Timer(0.5, restored, (monkeypatch, tmp_path, worker)).start()
+    assert restore_context._follow_restored_worker() == 4
+
+
+def test_standby_ends_when_the_named_worker_does_not_exist(
+    follow_real_children, monkeypatch, tmp_path
+):
+    gone = spawn_python("pass")
+    os.waitpid(gone, 0)
+    restored(monkeypatch, tmp_path, gone)
+    assert restore_context._follow_restored_worker() == 1
+
+
+def test_standby_exits_on_stop_before_restore(
+    follow_real_children, monkeypatch, tmp_path
+):
+    monkeypatch.setenv(SNAPSHOT_CONTROL_DIR_ENV, str(tmp_path))
+    threading.Timer(0.3, os.kill, (os.getpid(), signal.SIGTERM)).start()
+    assert restore_context._follow_restored_worker() == 0
+
+
+def test_standby_ends_children_the_worker_leaves(
+    follow_real_children, monkeypatch, tmp_path
+):
+    """A worker that dies leaving a child behind still ends the Pod."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    # Like PID 1 in a Pod, adopt the worker's orphans.
+    libc.prctl(_PR_SET_CHILD_SUBREAPER, 1)
+    try:
+        monkeypatch.setattr(restore_context, "_CHILD_GRACE_S", 1.0)
+        worker = spawn_python(
+            "import subprocess, sys\n"
+            "subprocess.Popen([sys.executable, '-c', 'import signal, time; "
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)'])\n"
+            "raise SystemExit(5)\n"
+        )
+        restored(monkeypatch, tmp_path, worker)
+        started = time.monotonic()
+        assert restore_context._follow_restored_worker() == 5
+        assert time.monotonic() - started < 10
+        assert restore_context._list_children() == []
+    finally:
+        libc.prctl(_PR_SET_CHILD_SUBREAPER, 0)
+
+
+def test_standby_ignores_other_children(follow_real_children, monkeypatch, tmp_path):
+    """An orphan exiting before the worker appears, and one with a lower PID
+    that outlives it, neither end nor misidentify the worker."""
+    monkeypatch.setenv(SNAPSHOT_CONTROL_DIR_ENV, str(tmp_path))
+    monkeypatch.setattr(restore_context, "_CHILD_GRACE_S", 1.0)
+    spawn_python("raise SystemExit(9)")
+    lower = spawn_python("import time; time.sleep(60)")
+    worker = spawn_python("import time; time.sleep(1); raise SystemExit(4)")
+    assert lower < worker
+    threading.Timer(0.5, restored, (monkeypatch, tmp_path, worker)).start()
+    assert restore_context._follow_restored_worker() == 4
+    assert restore_context._list_children() == []

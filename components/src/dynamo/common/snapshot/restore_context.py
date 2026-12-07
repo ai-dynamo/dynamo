@@ -3,9 +3,13 @@
 
 """Restore-time context capture and reload helpers for Dynamo snapshot."""
 
+import contextlib
 import json
 import logging
 import os
+import signal
+import sys
+import time
 from inspect import isawaitable
 from pathlib import Path
 from typing import Awaitable, Callable, Mapping, TypeVar
@@ -13,6 +17,7 @@ from typing import Awaitable, Callable, Mapping, TypeVar
 from dynamo.common.snapshot.constants import (
     KUBERNETES_OPTIONAL_ENV_NAMES,
     KUBERNETES_REQUIRED_ENV_NAMES,
+    RESTORE_COMPLETE_FILE,
     RESTORE_RUNTIME_ENV_NAMES,
     SNAPSHOT_CONTROL_DIR,
     SNAPSHOT_CONTROL_DIR_ENV,
@@ -24,6 +29,8 @@ from dynamo.common.snapshot.constants import (
 logger = logging.getLogger(__name__)
 ConfigT = TypeVar("ConfigT")
 _PROC_ROOT = Path("/proc")
+_FOLLOW_INTERVAL_S = 1.0
+_CHILD_GRACE_S = 10.0
 
 _RESTORE_RUNTIME_CONFIG_FIELDS = (
     "namespace",
@@ -300,10 +307,128 @@ def _apply_restore_env(
 
 
 def maybe_run_restore_standby_mode() -> None:
-    """Capture restore env and sleep when restore standby mode is enabled."""
+    """Capture restore env, then follow the restored worker in standby mode.
+
+    Snapshot restores the worker as a child of this process, PID 1 of the
+    restore container. This process forwards SIGTERM and SIGINT to it, so it
+    drains, and exits with its status once it is gone.
+    """
 
     if os.environ.get(SNAPSHOT_RESTORE_STANDBY_ENV) != "1":
         return
 
     write_snapshot_restore_context()
-    os.execvp("sleep", ["sleep", "infinity"])
+    sys.exit(_follow_restored_worker())
+
+
+def _follow_restored_worker() -> int:
+    """Forward stop signals to the restored worker and wait for it to exit.
+
+    The restored worker is the PID Snapshot writes to the control directory's
+    restore-complete file. Any other child, such as an orphan of a
+    `kubectl exec`, is reaped and otherwise ignored. When the worker exits,
+    the remaining children get SIGTERM and, after a grace period, SIGKILL, so
+    the Pod ends with the worker. A worker that exited before the file named
+    it ends the standby as soon as the file appears.
+
+    Returns:
+        The worker's exit code, 128 + N if signal N killed it, 1 if the
+        worker is gone without having been this process's child, or 0 when
+        stopped before a worker was restored.
+    """
+    stopping: int | None = None
+    exited: dict[int, int] = {}
+
+    def note(signum: int, _frame: object) -> None:
+        nonlocal stopping
+        stopping = signum
+
+    for signum in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(signum, note)
+    signalled = False
+    while True:
+        while (reaped := _reap_child()) is not None:
+            exited[reaped[0]] = reaped[1]
+        worker = _restored_pid()
+        if worker is not None and not (_PROC_ROOT / str(worker)).exists():
+            _end_children()
+            return exited.get(worker, 1)
+        if worker is None and stopping is not None:
+            return 0
+        # A worker without a handler yet would drop the signal; it gets it
+        # once it has one.
+        if worker is not None and stopping is not None and not signalled:
+            if _catches_signal(worker, stopping):
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(worker, stopping)
+                signalled = True
+        time.sleep(_FOLLOW_INTERVAL_S)
+
+
+def _restored_pid() -> int | None:
+    """The restored worker's PID from restore-complete, once Snapshot wrote it."""
+    control_dir = Path(os.environ.get(SNAPSHOT_CONTROL_DIR_ENV, SNAPSHOT_CONTROL_DIR))
+    try:
+        text = (control_dir / RESTORE_COMPLETE_FILE).read_text()
+    except FileNotFoundError:
+        return None
+    for line in text.splitlines():
+        key, _, value = line.strip().partition("=")
+        if key == "pid":
+            return int(value)
+    return None
+
+
+def _end_children() -> None:
+    """SIGTERM the remaining children, then SIGKILL those still alive."""
+    for signum in (signal.SIGTERM, signal.SIGKILL):
+        for pid in _list_children():
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, signum)
+        deadline = time.monotonic() + _CHILD_GRACE_S
+        while _list_children() and time.monotonic() < deadline:
+            while _reap_child() is not None:
+                pass
+            time.sleep(_FOLLOW_INTERVAL_S / 10)
+    while _reap_child() is not None:
+        pass
+
+
+def _reap_child() -> tuple[int, int] | None:
+    """Reap one exited child and return its PID and exit code, if any exited."""
+    try:
+        pid, status = os.waitpid(-1, os.WNOHANG)
+    except ChildProcessError:
+        return None
+    if pid == 0:
+        return None
+    code = os.waitstatus_to_exitcode(status)
+    return pid, code if code >= 0 else 128 - code
+
+
+def _list_children() -> list[int]:
+    """Return the PIDs of this process's live children."""
+    children = []
+    for proc in _PROC_ROOT.iterdir():
+        if not proc.name.isdigit():
+            continue
+        try:
+            stat = (proc / "stat").read_bytes()
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        # The command name in parentheses may contain spaces; ppid follows it.
+        if int(stat.rpartition(b")")[2].split()[1]) == os.getpid():
+            children.append(int(proc.name))
+    return children
+
+
+def _catches_signal(pid: int, signum: int) -> bool:
+    """Return whether process ``pid`` has a handler installed for ``signum``."""
+    try:
+        status = (_PROC_ROOT / str(pid) / "status").read_text()
+    except (FileNotFoundError, ProcessLookupError):
+        return False
+    for line in status.splitlines():
+        if line.startswith("SigCgt:"):
+            return bool(int(line.split()[1], 16) >> (signum - 1) & 1)
+    return False
