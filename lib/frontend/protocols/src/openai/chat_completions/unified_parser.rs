@@ -1555,12 +1555,12 @@ fn resolve_glm_pending(
 }
 
 /// Start of the tool call GLM's grammar leaves open at the end of `input`.
-#[cfg(test)]
 pub(super) fn glm_unfinished_call(
+    family: &str,
     input: &str,
     starting_state: UnifiedParserStartingState,
 ) -> anyhow::Result<Option<usize>> {
-    let mut parser = create_unified_parser_for_family(GLM47_UNIFIED_FAMILY, &[])?;
+    let mut parser = create_unified_parser_for_family(family, &[])?;
     parser.initialize_request(UnifiedParserInit {
         starting_state,
         ..UnifiedParserInit::default()
@@ -15977,7 +15977,12 @@ pub(crate) mod tests {
                 0
             };
             assert_eq!(
-                glm_unfinished_call(&input, UnifiedParserStartingState::None).unwrap(),
+                glm_unfinished_call(
+                    GLM47_UNIFIED_FAMILY,
+                    &input,
+                    UnifiedParserStartingState::None
+                )
+                .unwrap(),
                 Some(expected_start)
             );
             for split in input
@@ -16005,7 +16010,12 @@ pub(crate) mod tests {
             format!("{complete} The literal \"<tool_call>\" stays visible."),
         ] {
             assert_eq!(
-                glm_unfinished_call(&input, UnifiedParserStartingState::None).unwrap(),
+                glm_unfinished_call(
+                    GLM47_UNIFIED_FAMILY,
+                    &input,
+                    UnifiedParserStartingState::None
+                )
+                .unwrap(),
                 quoted_marker_start(&input)
             );
         }

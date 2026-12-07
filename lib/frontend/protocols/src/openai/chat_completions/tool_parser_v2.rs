@@ -252,8 +252,11 @@ pub(crate) fn parse_complete(
     family: &str,
 ) -> anyhow::Result<(Vec<ToolCallResponse>, String)> {
     let family = canonical_family(family);
-    let content = if family == dynamo_model_card_types::parser_family::GLM47_UNIFIED_FAMILY {
+    let content = if super::unified_parser::registration(family).is_some_and(|entry| {
+        entry.descriptor.native_grammar == dynamo_parsers_v2::unified::NativeGrammar::GlmXml
+    }) {
         let incomplete_start = super::unified_parser::glm_unfinished_call(
+            family,
             content,
             dynamo_parsers_v2::UnifiedParserStartingState::Response,
         )?;
