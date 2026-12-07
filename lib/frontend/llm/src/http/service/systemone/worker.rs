@@ -429,11 +429,7 @@ mod tests {
             assert_eq!(state.systemone_admission().available_permits(), available);
         }
         let families = registry.gather();
-        for (suffix, expected) in [
-            ("questions", 6.0),
-            ("input_tokens", 20.0),
-            ("candidate_ids", 0.0),
-        ] {
+        for (suffix, expected) in [("questions", 6.0), ("input_tokens", 20.0)] {
             let family = families
                 .iter()
                 .find(|family| family.name().ends_with(&format!("_systemone_{suffix}")))
@@ -455,7 +451,8 @@ mod tests {
         assert!(
             !families
                 .iter()
-                .any(|family| family.name().ends_with("_systemone_cached_tokens"))
+                .any(|family| family.name().ends_with("_systemone_cached_tokens")
+                    || family.name().ends_with("_systemone_candidate_ids"))
         );
         let admitted = families
             .iter()
@@ -529,13 +526,10 @@ mod tests {
                 let work = families
                     .iter()
                     .find(|family| family.name().ends_with(&format!("_systemone_{suffix}")));
-                if expected.is_success() {
+                if expected.is_success() && suffix == "input_tokens" {
                     let histogram = work.unwrap().get_metric()[0].get_histogram();
                     assert_eq!(histogram.sample_count(), 1);
-                    assert_eq!(
-                        histogram.sample_sum(),
-                        if suffix == "input_tokens" { 10.0 } else { 0.0 }
-                    );
+                    assert_eq!(histogram.sample_sum(), 10.0);
                 } else {
                     assert!(work.is_none());
                 }

@@ -557,7 +557,7 @@ async fn dispatch(
                 metrics.observe_systemone_tokens(
                     &selection.canonical_model,
                     usage.input_tokens as usize,
-                    0,
+                    None,
                 );
             }
             result
