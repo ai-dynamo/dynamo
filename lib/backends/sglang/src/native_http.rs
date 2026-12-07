@@ -6,12 +6,12 @@
 use std::{io, time::Duration};
 
 use crate::generate_format::{Inspected, PAYLOAD_KEY, inspect};
+use dynamo_backend_common::transport::{GrpcEndpoint, HttpEndpoint};
 use dynamo_backend_common::{
     DisaggregationMode, DynamoError, FirstTokenNotifier, GenerateContext, LLMEngineOutput,
     PreprocessedRequest,
 };
 use dynamo_frontend_protocols::response_merge::PREFILL_OUTPUT_ANNOTATION;
-use dynamo_sidecar_common::{GrpcEndpoint, HttpEndpoint};
 use futures::{StreamExt, TryStreamExt, future::BoxFuture, stream::BoxStream};
 use reqwest::{Response, StatusCode, header};
 use serde_json::{Map, Value};
@@ -595,11 +595,11 @@ mod tests {
     use std::time::Duration;
 
     use dynamo_backend_common::engine::RoutingHints;
+    use dynamo_backend_common::transport::{GrpcEndpoint, HttpEndpoint};
     use dynamo_backend_common::{
         BackendError, DisaggregationMode, ErrorType, FinishReason, GenerateContext, OutputOptions,
         PreprocessedRequest, SamplingOptions, StopConditions,
     };
-    use dynamo_sidecar_common::{GrpcEndpoint, HttpEndpoint};
     use futures::StreamExt;
     use reqwest::StatusCode;
     use serde_json::json;

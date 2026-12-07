@@ -38,9 +38,10 @@ ARG TARGETARCH
 
 # Setup that must precede the ENV below:
 #
-# - Purge upstream's git-lfs package and the nasm assembler without pruning
-#   shared dependencies. Nothing installed depends on nasm; the build fails if
-#   its purge would remove anything else.
+# - Purge the nasm assembler without pruning shared dependencies. Nothing
+#   installed depends on nasm; the build fails if its purge would remove
+#   anything else. Upstream dropped git-lfs in 1.4.0rc5; the build fails if it
+#   comes back.
 #
 # - Link system libstdc++ to a stable path for LD_PRELOAD. This keeps
 #   PyInstaller-bundled tools (e.g. NVIDIA's `jet` CI runner) from shadowing it
@@ -89,7 +90,7 @@ ARG TARGETARCH
 RUN --mount=type=bind,source=./container/deps/trtllm/_dynamo_pmix_hostname.py,target=/tmp/_dynamo_pmix_hostname.py \
     purged=$(apt-get -s purge nasm | awk '/^(Remv|Purg) /{print $2}') && \
     { [ "$purged" = nasm ] || { echo "ERROR: purging nasm would remove: ${purged:-nothing}" >&2; exit 1; }; } && \
-    apt-get purge -y git-lfs nasm && rm -rf /var/lib/apt/lists/* && \
+    apt-get purge -y nasm && rm -rf /var/lib/apt/lists/* && \
     test ! -e /usr/bin/git-lfs && \
     test ! -e /usr/local/bin/git-lfs && \
     ! command -v git-lfs && \
@@ -454,7 +455,8 @@ RUN --mount=type=bind,from=wheel_builder,source=/usr/local/,target=/tmp/usr/loca
 #   (tests/dependencies/test_system_site_pins.py).
 # - jupyter-server, jupyterlab, notebook, urllib3: the upstream developer stack.
 # - datasets, fsspec, filelock, pyasn1, soupsieve, onnx, multidict, werkzeug:
-#   datasets 4.7.0 caps fsspec at 2026.2.0, so datasets moves to 5.1.0.
+#   datasets and fsspec stay on the versions the 1.4.0rc5 base ships, so the
+#   refresh cannot downgrade them.
 #   tensorrt-llm declares datasets unversioned; torchtitan caps it below 4.8.0
 #   but tensorrt_llm does not import torchtitan. The filelock floor matches
 #   upstream TensorRT-LLM; the pyasn1 cap stays inside pyasn1-modules' range.
@@ -496,13 +498,13 @@ RUN /usr/bin/python3 -m pip install --break-system-packages --upgrade pip==26.2.
     /opt/dynamo/venv/bin/python3 -c 'import importlib.metadata as m; from packaging.version import Version; v = m.version("mooncake-transfer-engine-cuda13"); print("runtime interpreter version:", v); assert Version("0.3.14") <= Version(v) < Version("0.4"); import mooncake; print("runtime import path:", mooncake.__file__); assert mooncake.__file__ == "/usr/local/lib/python3.12/dist-packages/mooncake/__init__.py"'{% endif %} && \
     /usr/bin/python3 -m pip install --break-system-packages --upgrade \
         --report /tmp/system-site-refresh.json \
-        "datasets==5.1.0" "fsspec[http]==2026.7.0" "filelock>=4.2.1,<5" "pyasn1>=0.6.5,<0.7" \
+        "datasets==5.2.0" "fsspec[http]==2026.9.0" "filelock>=4.2.1,<5" "pyasn1>=0.6.5,<0.7" \
         "soupsieve==4.1.1" "onnx==1.22.0" "multidict==6.9.1" "werkzeug==3.1.9" && \
     /usr/bin/python3 -c 'import json; d = json.load(open("/tmp/system-site-refresh.json")); changed = {p["metadata"]["name"].lower().replace("_", "-") for p in d["install"]}; print("upgraded system distributions:", sorted(changed)); assert changed <= {"datasets", "fsspec", "filelock", "pyasn1", "soupsieve", "onnx", "multidict", "werkzeug"}, "Unexpected transitive upgrade"' && \
     rm /tmp/system-site-refresh.json && \
-    /usr/bin/python3 -c 'import glob, importlib.metadata as m; from packaging.version import Version; bounds = {"datasets": ("5.1.0", "5.1.1"), "fsspec": ("2026.7.0", "2026.7.1"), "filelock": ("4.2.1", "5"), "pyasn1": ("0.6.5", "0.7"), "soupsieve": ("4.1.1", "4.1.2"), "onnx": ("1.22.0", "1.22.1"), "multidict": ("6.9.1", "6.9.2"), "werkzeug": ("3.1.9", "3.1.10")}; versions = {n: m.version(n) for n in bounds}; print("system-site versions:", versions); assert all(len(glob.glob("/usr/local/lib/python3.12/dist-packages/" + n + "-*.dist-info")) == 1 and Version(lo) <= Version(versions[n]) < Version(hi) for n, (lo, hi) in bounds.items()); import datasets, fsspec, filelock, pyasn1, soupsieve, onnx, multidict, werkzeug'{% if target not in ("dev", "local-dev") %} && \
+    /usr/bin/python3 -c 'import glob, importlib.metadata as m; from packaging.version import Version; bounds = {"datasets": ("5.2.0", "5.2.1"), "fsspec": ("2026.9.0", "2026.9.1"), "filelock": ("4.2.1", "5"), "pyasn1": ("0.6.5", "0.7"), "soupsieve": ("4.1.1", "4.1.2"), "onnx": ("1.22.0", "1.22.1"), "multidict": ("6.9.1", "6.9.2"), "werkzeug": ("3.1.9", "3.1.10")}; versions = {n: m.version(n) for n in bounds}; print("system-site versions:", versions); assert all(len(glob.glob("/usr/local/lib/python3.12/dist-packages/" + n + "-*.dist-info")) == 1 and Version(lo) <= Version(versions[n]) < Version(hi) for n, (lo, hi) in bounds.items()); import datasets, fsspec, filelock, pyasn1, soupsieve, onnx, multidict, werkzeug'{% if target not in ("dev", "local-dev") %} && \
     /opt/dynamo/venv/bin/python3 -c 'import importlib.metadata as m, sys; from packaging.version import Version; bounds = {"jupyter-server": ("2.21.0", "3"), "jupyterlab": ("4.6.4", "5"), "notebook": ("7.6.3", "8"), "urllib3": ("2.8.0", "3")}; versions = {n: m.version(n) for n in bounds}; print("runtime interpreter versions:", versions); assert all(Version(lo) <= Version(versions[n]) < Version(hi) for n, (lo, hi) in bounds.items()); from jupyter_server.serverapp import ServerApp; from jupyterlab.labapp import LabApp; from notebook.app import JupyterNotebookApp; import urllib3; print("runtime import paths:", sys.modules[ServerApp.__module__].__file__, sys.modules[LabApp.__module__].__file__, sys.modules[JupyterNotebookApp.__module__].__file__, urllib3.__file__)' && \
-    /opt/dynamo/venv/bin/python3 -c 'import importlib.metadata as m; from packaging.version import Version; bounds = {"datasets": ("5.1.0", "5.1.1"), "fsspec": ("2026.7.0", "2026.7.1"), "filelock": ("4.2.1", "5"), "pyasn1": ("0.6.5", "0.7"), "onnx": ("1.22.0", "1.22.1"), "multidict": ("6.9.1", "6.9.2"), "werkzeug": ("3.1.9", "3.1.10")}; versions = {n: m.version(n) for n in bounds}; print("runtime interpreter versions:", versions); assert all(Version(lo) <= Version(versions[n]) < Version(hi) for n, (lo, hi) in bounds.items()); import datasets, fsspec, filelock, pyasn1, onnx, multidict, werkzeug; paths = [datasets.__file__, fsspec.__file__, filelock.__file__, pyasn1.__file__, onnx.__file__, multidict.__file__, werkzeug.__file__]; print("runtime import paths:", *paths); assert all(p.startswith("/usr/local/lib/python3.12/dist-packages/") for p in paths)'{% endif %}
+    /opt/dynamo/venv/bin/python3 -c 'import importlib.metadata as m; from packaging.version import Version; bounds = {"datasets": ("5.2.0", "5.2.1"), "fsspec": ("2026.9.0", "2026.9.1"), "filelock": ("4.2.1", "5"), "pyasn1": ("0.6.5", "0.7"), "onnx": ("1.22.0", "1.22.1"), "multidict": ("6.9.1", "6.9.2"), "werkzeug": ("3.1.9", "3.1.10")}; versions = {n: m.version(n) for n in bounds}; print("runtime interpreter versions:", versions); assert all(Version(lo) <= Version(versions[n]) < Version(hi) for n, (lo, hi) in bounds.items()); import datasets, fsspec, filelock, pyasn1, onnx, multidict, werkzeug; paths = [datasets.__file__, fsspec.__file__, filelock.__file__, pyasn1.__file__, onnx.__file__, multidict.__file__, werkzeug.__file__]; print("runtime import paths:", *paths); assert all(p.startswith("/usr/local/lib/python3.12/dist-packages/") for p in paths)'{% endif %}
 
 # Pull /workspace_src (incl. LICENSE) from the transport stage and
 # wire up the launch screen in a single RUN — saves the standalone workspace COPY layer.

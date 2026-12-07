@@ -21,6 +21,8 @@ from huggingface_hub.utils import HFValidationError
 from prometheus_client import REGISTRY, CollectorRegistry, multiprocess
 from vllm.config import VllmConfig
 from vllm.distributed.kv_events import ZmqEventPublisher
+from vllm.reasoning import ReasoningParserManager
+from vllm.tokenizers import cached_tokenizer_from_config
 from vllm.transformers_utils.repo_utils import any_pattern_in_repo_files
 from vllm.usage.usage_lib import UsageContext
 from vllm.utils.gc_utils import freeze_gc_heap
@@ -44,6 +46,13 @@ from dynamo.common.utils.prometheus import (
     register_engine_metrics_callback,
 )
 from dynamo.common.utils.runtime import create_runtime
+from dynamo.common.utils.structural_tag import (
+    TOOL_CALL_STRUCTURAL_TAG_EXCLUDES_REASONING_RUNTIME_KEY as TOOL_CALL_STRUCTURAL_TAG_EXCLUDES_REASONING_RUNTIME_KEY,
+)
+from dynamo.common.utils.structural_tag import (
+    publish_vllm_structural_tag_backend,
+    publish_vllm_structural_tag_reasoning_policy,
+)
 from dynamo.common.utils.topology import (
     TopologyConfig,
     apply_topology_config,
@@ -116,9 +125,6 @@ configure_dynamo_logging()
 logger = logging.getLogger(__name__)
 shutdown_endpoints: list = []
 SPEC_DECODE_RUNTIME_KEY = "spec_decode"
-TOOL_CALL_STRUCTURAL_TAG_EXCLUDES_REASONING_RUNTIME_KEY = (
-    "tool_call_structural_tag_excludes_reasoning"
-)
 LLGUIDANCE_LARK_GRAMMAR_RUNTIME_KEY = "llguidance_lark_grammar"
 
 
@@ -150,27 +156,6 @@ def should_prefetch_model(config: Config) -> bool:
     if os.path.exists(config.model):
         return False
     return not uses_modelexpress_load_format(config)
-
-
-def publish_vllm_structural_tag_reasoning_policy(
-    runtime_config: ModelRuntimeConfig, vllm_config: VllmConfig
-) -> None:
-    """Tell the frontend whether the vLLM tool tag must exclude reasoning.
-
-    vLLM delays its tool grammar only when reasoning constraints are disabled
-    *and* its engine-side reasoning parser can detect the end of reasoning. In
-    that case, the frontend tag must not model the reasoning block again.
-
-    Otherwise, keep the frontend's compatibility behavior so its response
-    parser can close the prompt-injected reasoning block before parsing tools.
-    """
-    structured_outputs_config = vllm_config.structured_outputs_config
-    enable_in_reasoning = structured_outputs_config.enable_in_reasoning
-    has_reasoning_parser = bool(structured_outputs_config.reasoning_parser)
-    runtime_config.set_engine_specific(
-        TOOL_CALL_STRUCTURAL_TAG_EXCLUDES_REASONING_RUNTIME_KEY,
-        json.dumps(has_reasoning_parser and not enable_in_reasoning),
-    )
 
 
 def configure_muse_structural_tag_reasoning(
@@ -232,6 +217,65 @@ def publish_vllm_llguidance_lark_grammar(
     runtime_config.set_engine_specific(
         LLGUIDANCE_LARK_GRAMMAR_RUNTIME_KEY,
         json.dumps(backend == "guidance"),
+    )
+
+
+# `--dyn-reasoning-parser` names whose vLLM reasoner of the same name was
+# validated end to end as the structured-output gate (response_format and
+# required/named tool_choice, thinking on and off). The same name does not
+# guarantee a compatible gate (e.g. vLLM's Muse reasoner only reports the end
+# of reasoning once a tool channel opens), so extend this only after the same
+# validation.
+ENGINE_REASONING_PARSERS_FOR_STRUCTURED_OUTPUTS = frozenset({"deepseek_v41"})
+
+
+def configure_engine_reasoning_parser_for_structured_outputs(
+    config: Config, vllm_config: VllmConfig
+) -> None:
+    """Let vLLM's structured outputs wait for the end of reasoning.
+
+    With ``--dyn-reasoning-parser`` the reasoning block is parsed in the Dynamo
+    frontend, but vLLM's grammar backend only knows where reasoning ends through
+    ``structured_outputs_config.reasoning_parser``. Left empty, a
+    ``response_format`` / forced-tool grammar is applied from the first generated
+    token: the model is made to write the JSON inside the reasoning block, the
+    frontend returns it as ``reasoning_content`` and ``content`` is null.
+
+    This also makes ``publish_vllm_structural_tag_reasoning_policy`` publish that
+    the tool tag excludes reasoning, as the engine now owns the boundary.
+    """
+    name = config.dyn_reasoning_parser
+    if not name:
+        return
+    structured_outputs_config = vllm_config.structured_outputs_config
+    if (
+        structured_outputs_config.reasoning_parser
+        or structured_outputs_config.enable_in_reasoning
+    ):
+        return
+    structural_tag = config.structural_tag
+    if structural_tag and structural_tag.get("reasoning_boundary") == "structural_tag":
+        return
+    if name not in ENGINE_REASONING_PARSERS_FOR_STRUCTURED_OUTPUTS:
+        return
+    tokenizer = cached_tokenizer_from_config(vllm_config.model_config)
+    if tokenizer is None:
+        return
+    try:
+        ReasoningParserManager.get_reasoning_parser(name)(tokenizer=tokenizer)
+    except (ValueError, RuntimeError) as e:
+        logger.warning(
+            "Not setting the engine reasoning parser %s for structured outputs: "
+            "it cannot be built for this tokenizer (%s)",
+            name,
+            e,
+        )
+        return
+    structured_outputs_config.reasoning_parser = name
+    logger.info(
+        "Structured outputs start after reasoning: engine reasoning_parser=%s "
+        "(from --dyn-reasoning-parser)",
+        name,
     )
 
 
@@ -516,12 +560,12 @@ def _resolve_image_token_id(config: Config, vllm_config: VllmConfig) -> Optional
 
     Resolved via the SAME Rust logic the frontend uses
     (`dynamo._core.resolve_routing_image_token_id` ->
-    `mm_routing::image::resolve_routing_tokens`), returning `chat_placeholder_token_id`
+    `mm_routing::image::resolve_routing_tokens`), returning the image placeholder id
     so the KV-event normalizer keys on the identical token the frontend
     substitutes `pad_value` over — no per-family drift between the two.
 
     Returns None when the bindings lack the `mm-routing` feature or the model
-    isn't in the MM-routing registry — in both cases the frontend also skips MM
+    family has no Rust image counter — in both cases the frontend also skips MM
     routing, so a worker-side no-op is consistent (events pass through).
     """
     try:
@@ -802,6 +846,7 @@ def setup_vllm_engine(
     vllm_config = engine_args.create_engine_config(usage_context=usage_context)
     configure_muse_structural_tag_reasoning(config, vllm_config)
     pin_guidance_for_tekken_checkpoints(vllm_config)
+    configure_engine_reasoning_parser_for_structured_outputs(config, vllm_config)
     disable_hybrid_kv_cache_manager_for_incompatible_pd_connector(vllm_config)
     default_sampling_params = vllm_config.model_config.get_diff_sampling_param()
 
@@ -974,11 +1019,16 @@ async def register_vllm_model(
             (list of alternative AND-sets).
     """
     runtime_config = ModelRuntimeConfig()
+    max_gpu_lora_count = _base_model_lora_capacity(config, model_type)
+    if max_gpu_lora_count is not None:
+        # Lazy engine reload requires a locally registered adapter path.
+        runtime_config.set_engine_specific("lora_requires_registration", "true")
     publish_json_multimodal_capability(
         runtime_config, model_input, worker_type, config.enable_multimodal
     )
     publish_vllm_structural_tag_reasoning_policy(runtime_config, vllm_config)
     publish_vllm_llguidance_lark_grammar(runtime_config, vllm_config)
+    publish_vllm_structural_tag_backend(runtime_config, vllm_config)
     publish_vllm_qwen_video_processor_contract(runtime_config, vllm_config)
     publish_vllm_nemotron_video_processor_contract(runtime_config, vllm_config)
     dp_range = get_dp_range_for_worker(vllm_config)
@@ -1115,7 +1165,7 @@ async def register_vllm_model(
         # Advertise LoRA capacity on the BASE card so the frontend can place the first
         # adapter onto an idle worker. Decode, aggregated, and prefill workers all serve
         # lifecycle registration; embeddings and classify still do not.
-        max_gpu_lora_count=_base_model_lora_capacity(config, model_type),
+        max_gpu_lora_count=max_gpu_lora_count,
     )
 
 
