@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import base64
+import re
 from copy import deepcopy
 from unittest.mock import Mock
 
@@ -78,9 +79,35 @@ def test_uuid_embedding_cache_payload_checks_hit_after_gpu_eviction() -> None:
     assert reuse["image_url"] is None
     assert payload.expected_log == [
         "Dynamo multimodal embedding cache hit: "
-        r"identifier='(?:uuid:)?dynamo\-mm\-cache\-image\-1'"
+        r"identifier=(?:'dynamo\-mm\-cache\-image\-1'"
+        r"|'uuid:dynamo\-mm\-cache\-image\-1')"
     ]
     payload.final_validation()
+
+
+@pytest.mark.parametrize(
+    "logged_prefix", ["", "uuid:"], ids=["vllm_0_34", "later_vllm"]
+)
+@pytest.mark.parametrize("image_uuid", ["dynamo-mm-cache-image-1", "it's-image-1"])
+def test_uuid_embedding_cache_log_pattern_matches_the_logged_identifier(
+    image_uuid: str, logged_prefix: str
+) -> None:
+    payload = UuidPassthroughChatPayload(
+        expected_response=["green"],
+        image_uuid=image_uuid,
+        exercise_embedding_cache=True,
+    )
+    payload.body_for_iteration(2)
+    (pattern,) = payload.expected_log
+
+    # The embedding cache logs the identifier it was handed with %r, which
+    # picks double quotes for an identifier that holds an apostrophe.
+    logged = (
+        "Dynamo multimodal embedding cache hit: "
+        f"identifier={logged_prefix + image_uuid!r}"
+    )
+    assert re.search(pattern, logged)
+    assert not re.search(pattern, logged.replace(image_uuid, "another-image"))
 
 
 def test_qwen35_multi_image_payload_is_order_sensitive() -> None:

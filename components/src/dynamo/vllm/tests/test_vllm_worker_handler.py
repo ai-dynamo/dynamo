@@ -3200,6 +3200,62 @@ class TestEmbeddingWorkerHandlerChatInput:
 
     @pytest.mark.asyncio
     @pytest.mark.timeout(5)
+    @pytest.mark.parametrize("batched", [False, True], ids=["single", "batch"])
+    @pytest.mark.parametrize(
+        "takes_renderer_defaults", [False, True], ids=["vllm_0_34", "later_vllm"]
+    )
+    async def test_tok_params_are_built_as_the_installed_vllm_takes_them(
+        self, takes_renderer_defaults, batched
+    ):
+        """vLLM up to 0.34 builds the tokenization parameters from the model
+        config alone; later vLLM also takes the renderer's defaults."""
+        handler, _ = self._make_handler()
+        render = AsyncMock(side_effect=lambda convs, *_: self._rendered(convs))
+        handler.engine_client.renderer.render_chat_async = render
+        tok_params = object()
+        calls: list[tuple] = []
+
+        def build_from_model_config(_request, model_config):
+            calls.append((model_config,))
+            return tok_params
+
+        def build_from_renderer_defaults(_request, model_config, default_tok_params):
+            calls.append((model_config, default_tok_params))
+            return tok_params
+
+        build = (
+            build_from_renderer_defaults
+            if takes_renderer_defaults
+            else build_from_model_config
+        )
+        request_class = (
+            "EmbeddingBatchChatRequest" if batched else "EmbeddingChatRequest"
+        )
+        messages = (
+            [self.IMAGE_CONVERSATION, self.AUDIO_CONVERSATION]
+            if batched
+            else self.IMAGE_CONVERSATION
+        )
+        with patch(
+            f"vllm.entrypoints.pooling.embed.protocol.{request_class}.build_tok_params",
+            build,
+        ):
+            async for _ in handler.generate(
+                {"model": "test-model", "messages": messages}, self._make_context()
+            ):
+                pass
+
+        (passed,) = calls
+        assert passed[0] is handler.engine_client.model_config
+        if takes_renderer_defaults:
+            renderer = handler.engine_client.renderer
+            assert passed[1] is renderer.default_chat_tok_params
+        else:
+            assert len(passed) == 1
+        assert render.await_args.args[2] is tok_params
+
+    @pytest.mark.asyncio
+    @pytest.mark.timeout(5)
     async def test_invalid_message_is_rejected_before_encoding(self):
         handler, encoded = self._make_handler()
         handler.engine_client.renderer.render_chat_async = AsyncMock()
