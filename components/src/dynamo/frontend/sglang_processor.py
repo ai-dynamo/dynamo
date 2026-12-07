@@ -975,11 +975,18 @@ class SglangProcessor:
                     t_pp0 = time.monotonic()
 
                 choice = post.process_output(mapped_response)
+                # Tokens after a stop the processor matched are not reported. The
+                # token that completes the stop is.
+                dropped = post.post_stop_token_count() if post.locally_finished else 0
+                step_token_ids = (
+                    pending_token_ids[: max(0, len(pending_token_ids) - dropped)]
+                    if dropped
+                    else pending_token_ids
+                )
                 if include_completion_ids:
                     completion_ids.extend(pending_token_ids)
-                    if post.locally_finished:
+                    if dropped:
                         # IDs that decoding withheld before the stop are still queued.
-                        dropped = post.post_stop_token_count()
                         del completion_ids[len(completion_ids) - dropped :]
 
                 if self.debug_perf:
@@ -987,12 +994,12 @@ class SglangProcessor:
                     post_proc_total_ms += (t_pp1 - t_pp0) * 1000.0
                     token_count += chunk_token_count
 
-                # Every generated token counts, whether or not the parsers
-                # released anything for it.
+                # Every generated token up to a local stop counts, whether or not
+                # the parsers released anything for it.
                 step: dict[str, Any] = {
                     "_dynamo_parsed": True,
                     "index": 0,
-                    "token_ids": pending_token_ids,
+                    "token_ids": step_token_ids,
                     **engine_report,
                 }
                 if include_completion_ids:
@@ -1002,15 +1009,27 @@ class SglangProcessor:
                     step["delta"] = choice["delta"]
                     step["logprobs"] = choice.get("logprobs")
                     step_finish = parsed_finish_reason(
-                        choice.get("finish_reason"), raw_finish_reason
+                        choice.get("finish_reason"),
+                        raw_finish_reason,
+                        local_stop=post.locally_finished,
                     )
                     if step_finish is not None:
                         step["finish_reason"] = step_finish
-                        effective_stop_reason = (
-                            stop_reason
-                            if stop_reason is not None
-                            else post.local_stop_reason
-                        )
+                        # A stop the processor matched cut the output, so it is the
+                        # reason, ahead of what the worker reports in the same frame.
+                        local_stop_reason = post.local_stop_reason
+                        if post.locally_finished and step_finish == "stop":
+                            effective_stop_reason = (
+                                local_stop_reason
+                                if local_stop_reason is not None
+                                else stop_reason
+                            )
+                        else:
+                            effective_stop_reason = (
+                                stop_reason
+                                if stop_reason is not None
+                                else local_stop_reason
+                            )
                         if effective_stop_reason is not None:
                             step["stop_reason"] = effective_stop_reason
                     if include_completion_ids:

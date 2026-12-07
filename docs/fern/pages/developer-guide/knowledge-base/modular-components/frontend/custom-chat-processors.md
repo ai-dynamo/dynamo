@@ -117,7 +117,7 @@ yield {
 | Field | Meaning |
 |---|---|
 | `index` | The choice this step belongs to. A step without one belongs to choice `0`. |
-| `delta` | The `content`, `reasoning_content`, `refusal` and `tool_calls` parsed in this step. Omit it for a step that only accounts for tokens. |
+| `delta` | The `content`, `reasoning_content`, `refusal` and `tool_calls` parsed in this step. Omit it for a step that only accounts for tokens. Dynamo holds such steps until the response's first step with a `delta` or `finish_reason`, so an error before any output still returns its HTTP status. |
 | `token_ids` | The generated tokens the step accounts for. Dynamo counts them as completion tokens, so report each token once, and leave out tokens that follow a stop the processor matched. |
 | `finish_reason` | The engine's `finish_reason` for the choice, or `"stop"` when the processor matched a stop itself. Dynamo reports `tool_calls` for a choice that called a tool and then stopped. |
 | `stop_reason` | The stop string or token ID that ended the choice. |

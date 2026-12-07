@@ -214,6 +214,23 @@ class TestBackendInvalidArgumentToHttpError:  # FRONTEND.8 — backend 4xx must 
 
 
 @pytest.mark.parametrize(
+    ("engine_finish", "expected"),
+    [
+        # A stop the processor matched cut the output, whatever ended the worker.
+        ("eos", "stop"),
+        ("stop", "stop"),
+        (None, "stop"),
+        # A cancelled or filtered choice stays that.
+        ("cancelled", "cancelled"),
+        ("abort:cancelled", "cancelled"),
+        ("content_filter:policy", "content_filter"),
+    ],
+)
+def test_parsed_finish_reason_with_a_local_stop(engine_finish, expected):
+    assert parsed_finish_reason("stop", engine_finish, local_stop=True) == expected
+
+
+@pytest.mark.parametrize(
     ("choice_finish", "engine_finish", "expected"),
     [
         (None, "stop", None),  # the parser has not finished the choice

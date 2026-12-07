@@ -6192,9 +6192,9 @@ class TestIncrementalDetokenization:  # FRONTEND.6 — token-id stream → text
         assert chunks[1]["delta"] == {}
         assert chunks[1]["finish_reason"] == "stop"
         assert chunks[1]["logprobs"] is None
-        # Only the tokens before the stop are reported, and the worker's late
-        # report reaches Dynamo as it sent it.
-        assert _reported_tokens(items) == 11
+        # Only the tokens through the stop (`AEND`) are reported, and the worker's
+        # late report reaches Dynamo as it sent it.
+        assert _reported_tokens(items) == 4
         assert chunks[1].get("completion_usage") == (
             terminal["completion_usage"]
             if backend_end in {"metadata", "usage-then-eof"}
@@ -6463,6 +6463,52 @@ class TestIncrementalDetokenization:  # FRONTEND.6 — token-id stream → text
         assert len(items) == 1
         assert items[0]["stop_reason"] == "END"
         assert "stop_reason" not in items[0]["delta"]
+
+    @pytest.mark.parametrize("want_ids", [False, True])
+    def test_local_stop_in_the_workers_last_frame_is_the_reported_stop(self, want_ids):
+        """A stop string matched in the frame that also ends the worker's stream
+        is the reported stop, and the tokens after it are not reported."""
+        tokenizer = self.ByteTokenizer()
+        processor = SglangProcessor(
+            tokenizer=tokenizer,
+            routed_engine=FakeRoutedEngine(
+                items=[
+                    {
+                        "token_ids": list(b"hello END after"),
+                        "finish_reason": "eos",
+                        "stop_reason": 2,
+                    }
+                ]
+            ),
+            tool_call_parser_name=None,
+            reasoning_parser_name=None,
+            eos_token_ids=None,
+        )
+        post = SglangStreamingPostProcessor(
+            tokenizer=tokenizer,
+            tool_call_parser=None,
+            reasoning_parser=None,
+            stop_strings={"END"},
+        )
+        request = {"model": "test-model"}
+        if want_ids:
+            request["nvext"] = {"extra_fields": ["completion_token_ids"]}
+
+        async def collect():
+            return [
+                item
+                async for item in processor._generate_and_stream(
+                    "req-stop", request, {}, post
+                )
+            ]
+
+        (step,) = asyncio.run(collect())
+        assert step["delta"]["content"] == "hello "
+        assert step["token_ids"] == list(b"hello END")
+        assert step["finish_reason"] == "stop"
+        assert step["stop_reason"] == "END"
+        if want_ids:
+            assert step["completion_token_ids"] == list(b"hello END")
 
     def _run_stream(self, tokenizer, items, engine=None):
         processor = SglangProcessor(

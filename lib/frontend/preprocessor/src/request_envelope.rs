@@ -103,8 +103,27 @@ impl RequestEnvelope {
         scope
     }
 
+    /// Make the request a chat processor rendered ready to route: fill what the processor left
+    /// unset from `scope`, check the result against the token budget, then record its prompt
+    /// for the response. A rejected request records nothing, so the response to a retry
+    /// reports the retry's prompt.
+    pub fn prepare_for_routing(
+        &self,
+        scope: Option<&RequestScope>,
+        request: &mut PreprocessedRequest,
+    ) -> anyhow::Result<()> {
+        if let Some(scope) = scope {
+            scope.complete_request(request);
+        }
+        self.validate_token_budget(request)?;
+        if let Some(scope) = scope {
+            scope.record_prompt(request);
+        }
+        Ok(())
+    }
+
     /// Apply the engine-published token budget to the request as it will reach the worker.
-    pub fn validate_token_budget(&self, request: &PreprocessedRequest) -> anyhow::Result<()> {
+    fn validate_token_budget(&self, request: &PreprocessedRequest) -> anyhow::Result<()> {
         OpenAIPreprocessor::validate_preprocessed_token_budget(request, self.token_budget.as_ref())
             .map(drop)
     }
@@ -288,7 +307,7 @@ impl RequestScope {
 
     /// Note the prompt the processor rendered, for the response's usage and, when the client
     /// asked for them, its `prompt_token_ids`.
-    pub fn record_prompt(&self, request: &PreprocessedRequest) {
+    pub(crate) fn record_prompt(&self, request: &PreprocessedRequest) {
         let prompt_tokens = u32::try_from(request.token_ids.len()).unwrap_or(u32::MAX);
         self.prompt_tokens.store(prompt_tokens, Ordering::Relaxed);
         if let Some(tracker) = &self.tracker
@@ -318,7 +337,7 @@ impl RequestScope {
 
     /// Give `request` the fields its processor left unset. A value the processor set is kept.
     /// Every field is named below, so a new one does not compile until it has an owner.
-    pub fn complete_request(&self, request: &mut PreprocessedRequest) {
+    pub(crate) fn complete_request(&self, request: &mut PreprocessedRequest) {
         let PreprocessedRequest {
             // Filled here when unset.
             agent_context,
@@ -699,8 +718,7 @@ mod tests {
             let scope = envelope.begin_chat(&chat_request(client));
             let mut rendered = rendered_request();
             rendered.stop_conditions.max_tokens = processor_max_tokens;
-            scope.complete_request(&mut rendered);
-            envelope.validate_token_budget(&rendered)
+            envelope.prepare_for_routing(Some(&scope), &mut rendered)
         };
 
         check(serde_json::json!({}), Some(7)).unwrap();
@@ -708,5 +726,37 @@ mod tests {
         assert!(error.to_string().contains("asks for 1000 output tokens"));
         let error = check(serde_json::json!({"max_tokens": 8}), None).unwrap_err();
         assert!(error.to_string().contains("asks for 8 output tokens"));
+    }
+
+    /// A prompt the budget rejects is not recorded, so a processor's retry with a shorter
+    /// prompt reports its own length and IDs.
+    #[test]
+    fn rejected_prompt_is_not_recorded() {
+        let envelope = envelope(Some(TokenBudget {
+            combined_limit: 10,
+            reject_prompt_overflow: true,
+            reject_total_overflow: true,
+        }));
+        let request = chat_request(serde_json::json!({
+            "nvext": {"extra_fields": ["prompt_token_ids"]},
+        }));
+        let mut scope = envelope.begin_chat(&request);
+        let tracker = Arc::new(RequestTracker::new());
+        scope.share_tracker(tracker.clone());
+
+        let mut rejected = rendered_request();
+        rejected.token_ids = Arc::new((0..12).collect());
+        envelope
+            .prepare_for_routing(Some(&scope), &mut rejected)
+            .unwrap_err();
+        assert_eq!(scope.prompt_tokens().load(Ordering::Relaxed), 0);
+
+        let mut retry = rendered_request();
+        retry.token_ids = Arc::new(vec![42]);
+        envelope
+            .prepare_for_routing(Some(&scope), &mut retry)
+            .unwrap();
+        assert_eq!(scope.prompt_tokens().load(Ordering::Relaxed), 1);
+        assert_eq!(tracker.prompt_token_ids(), Some(&[42][..]));
     }
 }

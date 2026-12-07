@@ -374,12 +374,15 @@ def _parsed_step(
     post: StreamingPostProcessor,
     raw_finish_reason: Any,
     stop_reason: Any,
+    *,
+    local_stop: bool = False,
 ) -> dict[str, Any]:
     """One step of a choice for Dynamo to build a response chunk from.
 
     ``choice`` is what the post-processor parsed. The step that ends the choice
     carries its reasoning-token count: the parser recounts every token the
-    choice generated, so it is asked once.
+    choice generated, so it is asked once. ``local_stop`` says vLLM matched a
+    stop string the worker did not report.
     """
     step = {
         "_dynamo_parsed": True,
@@ -387,7 +390,9 @@ def _parsed_step(
         "delta": choice["delta"],
         "logprobs": choice.get("logprobs"),
     }
-    finish_reason = parsed_finish_reason(choice.get("finish_reason"), raw_finish_reason)
+    finish_reason = parsed_finish_reason(
+        choice.get("finish_reason"), raw_finish_reason, local_stop=local_stop
+    )
     if finish_reason is not None:
         step["finish_reason"] = finish_reason
         step["reasoning_tokens"] = post.reasoning_token_total
@@ -1530,13 +1535,22 @@ class VllmProcessor:
                             elif choice is not None:
                                 choice["logprobs"] = None
                         if choice:
+                            # vLLM names a stop string it matched itself. That
+                            # stop cut the output, so it is the reason, ahead of
+                            # what the worker reports in the same frame.
+                            vllm_stop_reason = getattr(output, "stop_reason", None)
+                            local_stop = (
+                                isinstance(vllm_stop_reason, str)
+                                and vllm_stop_reason != stop_reason
+                            )
                             steps[output.index] = _parsed_step(
                                 choice,
                                 post,
                                 raw_finish_reason,
-                                stop_reason
-                                if stop_reason is not None
-                                else getattr(output, "stop_reason", None),
+                                vllm_stop_reason
+                                if local_stop or stop_reason is None
+                                else stop_reason,
+                                local_stop=local_stop,
                             )
 
                 if postprocess_error:

@@ -150,6 +150,9 @@ class _PostProcessor:
     has_pending_stop_text = False
     local_stop_reason = None
 
+    def post_stop_token_count(self):
+        return 0
+
     def process_output(self, mapped_response):
         return {
             "index": 0,

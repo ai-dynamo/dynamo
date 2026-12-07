@@ -106,12 +106,9 @@ impl RoutedEngine {
         let preprocessed = preprocessed.bind(py);
         let mut request = fast_preprocessed_request(preprocessed)
             .map_or_else(|| depythonize(preprocessed).map_err(to_pyerr), Ok)?;
-        if let Some(scope) = context.as_ref().and_then(|c| c.request_scope()) {
-            scope.complete_request(&mut request);
-            scope.record_prompt(&request);
-        }
+        let scope = context.as_ref().and_then(|c| c.request_scope());
         self.envelope
-            .validate_token_budget(&request)
+            .prepare_for_routing(scope, &mut request)
             .map_err(rejected_request_to_pyerr)?;
         if request.tracker.is_none() {
             request.tracker = Some(Arc::new(RequestTracker::new()));

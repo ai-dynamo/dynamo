@@ -79,6 +79,11 @@ struct MessageParts {
 }
 
 impl ParsedOutput {
+    /// Whether the step only accounts for tokens: it has no message delta and ends no choice.
+    fn only_accounts(&self) -> bool {
+        self.delta.is_none() && self.finish_reason.is_none()
+    }
+
     fn split(self) -> (BackendOutput, MessageParts) {
         let is_cancelled = matches!(self.finish_reason, Some(FinishReason::Cancelled));
         let output = BackendOutput {
@@ -262,16 +267,17 @@ impl ChatResponseStage {
         }
 
         // The transform builds a step's chunk in the poll that reads the step, so the slot
-        // holds the parts of the one step whose chunk is being built. Its only other chunks,
-        // the usage trailer, come after the steps end and find it empty.
+        // holds the parts of the one step whose chunk is being built: `to_output` fills it
+        // right before the step is handed over. Its only other chunks, the usage trailer,
+        // come after the steps end and find it empty.
         let pending = Arc::new(Mutex::new(None::<MessageParts>));
         // Set by a finished chunk among the steps. The response ends at the error built for it.
         let mismatched = Arc::new(AtomicBool::new(false));
-        let outputs = {
+        let to_output = {
             let pending = pending.clone();
             let mismatched = mismatched.clone();
             let context = context.clone();
-            steps.map(move |step| {
+            move |step: Annotated<ChatProcessorItem>| {
                 let mut parts = None;
                 let output = step.map_data(|data| match data {
                     ChatProcessorItem::Parsed(parsed) => {
@@ -282,13 +288,46 @@ impl ChatResponseStage {
                     ChatProcessorItem::Chunk(_) => {
                         mismatched.store(true, Ordering::Relaxed);
                         context.stop_generating();
-                        Err("chat processor yielded a finished chunk after a parsed step"
-                            .to_string())
+                        Err(
+                            "chat processor yielded a finished chunk after a parsed step"
+                                .to_string(),
+                        )
                     }
                 });
                 *pending.lock().unwrap() = parts;
                 output
-            })
+            }
+        };
+        let outputs = async_stream::stream! {
+            // Steps that only account for tokens wait here until the response has output, so
+            // an error that comes before any output is still the response's first event and
+            // the HTTP layer can return its status. `None` once the response has output.
+            let mut held = Some(Vec::new());
+            futures::pin_mut!(steps);
+            while let Some(step) = steps.next().await {
+                if let Some(waiting) = held.as_mut() {
+                    match &step.data {
+                        Some(ChatProcessorItem::Parsed(parsed)) if parsed.only_accounts() => {
+                            waiting.push(step);
+                            continue;
+                        }
+                        Some(ChatProcessorItem::Parsed(_)) => {
+                            for earlier in held.take().into_iter().flatten() {
+                                yield to_output(earlier);
+                            }
+                        }
+                        // An error has nothing sent before it.
+                        Some(ChatProcessorItem::Chunk(_)) => waiting.clear(),
+                        None if step.is_error() => waiting.clear(),
+                        None => {}
+                    }
+                }
+                yield to_output(step);
+            }
+            // A response that ends without output still counts its tokens.
+            for earlier in held.into_iter().flatten() {
+                yield to_output(earlier);
+            }
         };
 
         let mut writer = MessageWriter::default();
@@ -468,6 +507,33 @@ mod tests {
             .collect();
         assert_eq!(usage[..2], [serde_json::json!(2), serde_json::json!(3)]);
         assert_eq!(chunks[0]["usage"]["prompt_tokens"], 3);
+    }
+
+    /// Steps that only account for tokens wait for the response's first output, so an error
+    /// before any output is the response's first event. A response that ends without output
+    /// still sends them.
+    #[tokio::test]
+    async fn token_only_steps_wait_for_the_first_output() {
+        let held = || step(serde_json::json!({"token_ids": [10, 11]}));
+
+        let (chunks, _) = respond_annotated(
+            serde_json::json!({"stream": true}),
+            vec![held(), Annotated::from_error("worker unavailable")],
+        )
+        .await;
+        assert_eq!(chunks.len(), 1, "nothing is sent before the error");
+        assert!(chunks[0].is_error());
+
+        let chunks = respond(
+            serde_json::json!({
+                "stream": true,
+                "stream_options": {"include_usage": true, "continuous_usage_stats": true},
+            }),
+            vec![held()],
+        )
+        .await;
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0]["usage"]["completion_tokens"], 2);
     }
 
     /// A processor that withholds text releases the ids with the text, and the media parts of

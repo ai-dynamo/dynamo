@@ -3443,6 +3443,63 @@ class TestRoutedEnginePath:
         assert len(steps) == 2
 
     @pytest.mark.asyncio
+    async def test_local_stop_in_the_workers_last_frame_is_the_reported_stop(
+        self, tokenizer
+    ):
+        """A stop string matched in the frame that also ends the worker's stream
+        is the reported stop, and the tokens after it are not reported."""
+        import dynamo.frontend.vllm_processor as module
+
+        request = {"model": MODEL, "messages": [{"role": "user", "content": "Hello"}]}
+        sampling_params = SamplingParams(
+            max_tokens=16, stop=["STOP"], output_kind=module.RequestOutputKind.DELTA
+        )
+        tokens = tokenizer.encode("Hello", add_special_tokens=False)
+        vllm_preproc = module.EngineCoreRequest(
+            request_id="internal",
+            external_req_id="external",
+            prompt_token_ids=tokens,
+            mm_features=None,
+            sampling_params=sampling_params,
+            pooling_params=None,
+            arrival_time=0.0,
+            lora_request=None,
+            cache_salt=None,
+            data_parallel_rank=None,
+        )
+        posts = {
+            0: StreamingPostProcessor(
+                tokenizer=tokenizer,
+                request_for_sampling=prepost_module.ChatCompletionRequest.model_validate(
+                    request
+                ),
+                sampling_params=sampling_params,
+                prompt_token_ids=tokens,
+                tool_parser=None,
+                reasoning_parser_class=None,
+                chat_template_kwargs={},
+            )
+        }
+        frame_ids = tokenizer.encode("hello STOP tail", add_special_tokens=False)
+        kept_ids = tokenizer.encode("hello STOP", add_special_tokens=False)
+        engine = _FakeRoutedEngine(
+            [{"token_ids": frame_ids, "finish_reason": "eos", "stop_reason": 2}]
+        )
+        processor = _make_processor(module, engine)
+        processor.output_processor = module.OutputProcessor(tokenizer, log_stats=False)
+
+        steps = [
+            step
+            async for step in processor._generate_and_stream(
+                "external", request, _base_preproc(), vllm_preproc, posts
+            )
+        ]
+
+        assert sum((step.get("token_ids") or [] for step in steps), []) == kept_ids
+        last = steps[-1]
+        assert last["finish_reason"] == "stop"
+        assert last["stop_reason"] == "STOP"
+
     @pytest.mark.parametrize("late_prompt_logprobs", [None, "metadata", "eof"])
     @pytest.mark.parametrize(
         "n,other_request,backend_usage,natural_finish_first",
