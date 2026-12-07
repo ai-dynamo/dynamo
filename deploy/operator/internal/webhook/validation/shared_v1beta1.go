@@ -20,6 +20,7 @@ package validation
 import (
 	"context"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 
@@ -44,6 +45,30 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 )
+
+// validateEnvVars requires unique names and valid value/source combinations.
+// Only unchanged lists ratchet; semantic ordering never ratchets duplicate names.
+// fldPath must not be nil; nil oldEnv means there is no previously eligible list.
+func (v *sharedValidation) validateEnvVars(env, oldEnv []corev1.EnvVar, fldPath *field.Path, orderedEnvironment bool) field.ErrorList {
+	unchanged := apiequality.Semantic.DeepEqual(env, oldEnv)
+	if unchanged && !orderedEnvironment {
+		return nil
+	}
+
+	// Check each source independently; equal names in different layers are valid overrides.
+	var allErrs field.ErrorList
+	seen := make(map[string]bool, len(env))
+	for i, entry := range env {
+		if seen[entry.Name] {
+			allErrs = append(allErrs, field.Duplicate(fldPath.Index(i).Child("name"), entry.Name))
+		}
+		seen[entry.Name] = true
+		if !unchanged && entry.Value != "" && entry.ValueFrom != nil {
+			allErrs = append(allErrs, field.Forbidden(fldPath.Index(i).Child("valueFrom"), "may not be specified when value is non-empty"))
+		}
+	}
+	return allErrs
+}
 
 // validatePodTemplateSpec checks LPX role templates beyond the admitted Pod schema.
 // template and fldPath are non-nil; hostsEngine is whether the role's Pods host the engine.
@@ -163,6 +188,7 @@ type dynamoComponentDeploymentSharedSpecValidationOptions struct {
 	validateInferencePoolAvailability bool
 	providerOverridesSupported        bool
 	workloadProvider                  string
+	backendFramework                  string
 	oldComponent                      *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec
 	groveUpdateStrategy               grovev1alpha1.UpdateStrategyType
 	groveStrategyChanged              bool
@@ -196,9 +222,13 @@ func (v *sharedValidation) validateDynamoComponentDeploymentSharedSpec(
 		)...)
 	}
 
-	// A shared draft has no independently configurable scaling group.
-	if spec.IsLPX() && !dynamolpx.ServesEndpoint(spec) && spec.ProviderOverride != nil {
-		allErrs = append(allErrs, field.Forbidden(fldPath.Child("providerOverride"), "shared LPX draft availability belongs to the target component"))
+	// Retune is an explicit Planner-owned capability, not an inferred Pod recipe.
+	if spec.Retune != nil {
+		retunePath := fldPath.Child("retune")
+		if spec.ComponentType != nvidiacomv1beta1.ComponentTypePlanner {
+			allErrs = append(allErrs, field.Forbidden(retunePath, "may only be set when type is planner"))
+		}
+		allErrs = append(allErrs, v.validateRetuneSpec(spec.Retune, retunePath)...)
 	}
 
 	// Preserve the LPX role-template boundary after conversion from the alpha schema.
@@ -224,7 +254,7 @@ func (v *sharedValidation) validateDynamoComponentDeploymentSharedSpec(
 	if spec.MinAvailable != nil && options.grovePathway && (options.oldComponent == nil || !k8sptr.Equal(spec.MinAvailable, options.oldComponent.MinAvailable)) {
 		minimumPath := fldPath.Child("minAvailable")
 		if spec.IsLPX() && !dynamolpx.ServesEndpoint(spec) {
-			v.warnf("%s (%q) is deprecated; remove this field and configure minimum availability on the shared target component; the draft's effective minimum remains 1", minimumPath.String(), spec.ComponentName)
+			v.warnf("%s (%q) is deprecated; use %s, or remove this field when the component is the draft of a speculative pair, whose minimum belongs to the target component", minimumPath.String(), spec.ComponentName, groveNativeMinimumPath(spec, fldPath).String())
 		} else {
 			replacement := groveNativeMinimumPath(spec, fldPath)
 			v.warnf("%s (%q) is deprecated; use %s and migrate all component minima together without changing their effective values", minimumPath.String(), spec.ComponentName, replacement.String())
@@ -343,6 +373,17 @@ func (v *sharedValidation) validateDynamoComponentDeploymentSharedSpec(
 		}
 	}
 
+	// Validate the compilation cache against the backend framework rendering resolves.
+	if spec.CompilationCache != nil {
+		compilationCachePath := fldPath.Child("compilationCache")
+		backendFramework, err := dynamo.DetermineBackendFrameworkForComponent(spec, options.backendFramework)
+		if err != nil {
+			allErrs = append(allErrs, field.Forbidden(compilationCachePath, fmt.Sprintf("requires a resolvable backend framework: %v", err)))
+		} else {
+			allErrs = append(allErrs, v.validateCompilationCacheConfig(spec.CompilationCache, compilationCachePath, backendFramework)...)
+		}
+	}
+
 	allErrs = append(allErrs, dynamo.ValidateComponentSidecarConfiguration(spec, fldPath)...)
 
 	allErrs = append(allErrs, v.validateSharedExperimentalSpec(spec, fldPath, options.grovePathway)...)
@@ -369,6 +410,69 @@ func (v *sharedValidation) validateDynamoComponentDeploymentSharedSpec(
 		}
 	}
 
+	return allErrs
+}
+
+// validateCompilationCacheConfig validates config against the backend framework
+// rendering resolves. config and fldPath must not be nil.
+func (v *sharedValidation) validateCompilationCacheConfig(
+	config *nvidiacomv1beta1.CompilationCacheConfig,
+	fldPath *field.Path,
+	backendFramework dynamo.BackendFramework,
+) field.ErrorList {
+	var allErrs field.ErrorList
+
+	if config.MountPath == "" && dynamo.DefaultCompilationCacheMountPoint(backendFramework) == "" {
+		allErrs = append(allErrs, field.Required(fldPath.Child("mountPath"), fmt.Sprintf("is required for backend framework %s (no default available)", backendFramework)))
+	}
+
+	if config.MountPath != "" && (backendFramework == dynamo.BackendFrameworkSGLang || backendFramework == dynamo.BackendFrameworkTRTLLM) {
+		v.warnf("%s: the operator mounts the PVC but sets no compilation cache environment for backend framework %s", fldPath.String(), backendFramework)
+	}
+
+	return allErrs
+}
+
+// validateRetuneSpec validates operator-owned wiring intent. spec and fldPath must not be nil.
+func (v *sharedValidation) validateRetuneSpec(spec *nvidiacomv1beta1.RetuneSpec, fldPath *field.Path) field.ErrorList {
+	var allErrs field.ErrorList
+	if spec.TraceStorage != nil {
+		allErrs = append(allErrs, v.validateRetuneTraceStorageSpec(spec.TraceStorage, fldPath.Child("traceStorage"))...)
+	} else if spec.Enabled {
+		allErrs = append(allErrs, field.Required(fldPath.Child("traceStorage"), "must reference the trace PVC when Retune is enabled"))
+	}
+
+	// Validate numeric inputs even when this optional feature is disabled.
+	if router := spec.Router; router != nil {
+		for _, setting := range []struct {
+			name  string
+			value *float64
+		}{
+			{"overlapScoreCredit", router.OverlapScoreCredit},
+			{"prefillLoadScale", router.PrefillLoadScale},
+			{"temperature", router.Temperature},
+		} {
+			if setting.value != nil && (math.IsNaN(*setting.value) || math.IsInf(*setting.value, 0) || *setting.value < 0) {
+				allErrs = append(allErrs, field.Invalid(fldPath.Child("router", setting.name), *setting.value, "must be finite and non-negative"))
+			}
+		}
+	}
+	return allErrs
+}
+
+// validateRetuneTraceStorageSpec validates a PVC reference without reading the cluster.
+// spec and fldPath must not be nil.
+func (v *sharedValidation) validateRetuneTraceStorageSpec(spec *nvidiacomv1beta1.RetuneTraceStorageSpec, fldPath *field.Path) field.ErrorList {
+	claimPath := fldPath.Child("claimName")
+	if spec.ClaimName == "" {
+		return field.ErrorList{field.Required(claimPath, "must specify the trace PVC name")}
+	}
+
+	// Missing or unbound claims remain ordinary workload scheduling concerns.
+	var allErrs field.ErrorList
+	for _, message := range apivalidation.NameIsDNSSubdomain(spec.ClaimName, false) {
+		allErrs = append(allErrs, field.Invalid(claimPath, spec.ClaimName, message))
+	}
 	return allErrs
 }
 

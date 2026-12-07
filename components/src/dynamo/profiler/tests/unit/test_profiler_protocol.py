@@ -125,6 +125,48 @@ def test_build_dgd_config_preserves_type_meta(backend: str, mode: str) -> None:
 
 
 @pytest.mark.parametrize("backend", ["vllm", "sglang"])
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["--http-port", "9000"],
+        ["--http-port=9000"],
+        ["--http-port", "8000", "--http-port=9000"],
+        ["--http-port=8000", "--http-port", "9000"],
+        ["--http-port", "8000", "--http-port", "9000"],
+    ],
+)
+def test_get_port_preserves_frontend_cli_port(backend: str, args: list[str]) -> None:
+    config = {
+        "metadata": {"name": "test"},
+        "spec": {"components": [_make_component("Frontend", "frontend", args=args)]},
+    }
+
+    assert CONFIG_MODIFIERS[backend].get_port(config) == 9000
+
+
+@pytest.mark.parametrize("backend", ["vllm", "sglang"])
+@pytest.mark.parametrize(
+    "args",
+    [
+        [],
+        ["--http-port"],
+        ["--http-port", "9000", "--http-port"],
+        ["--http-port=invalid"],
+        ["--http-port", "invalid"],
+    ],
+)
+def test_get_port_defaults_when_port_is_unavailable(
+    backend: str, args: list[str]
+) -> None:
+    config = {
+        "metadata": {"name": "test"},
+        "spec": {"components": [_make_component("Frontend", "frontend", args=args)]},
+    }
+
+    assert CONFIG_MODIFIERS[backend].get_port(config) == DYNAMO_RUN_DEFAULT_PORT
+
+
+@pytest.mark.parametrize("backend", ["vllm", "sglang"])
 def test_get_port_defaults_when_frontend_has_no_main_container(backend: str) -> None:
     config = {
         "metadata": {"name": "test"},
@@ -743,6 +785,36 @@ def test_build_dgd_config_sglang_renames_removed_cuda_graph_args(
     start = args.index("--cuda-graph-bs-decode") + 1
     assert args[start : start + 7] == ["1", "2", "16", "16", "96", "88", "104"]
     assert "--cuda-graph-max-bs-decode=128" in args
+
+
+def test_sglang_prefill_dp_limits_use_attn_dp_size() -> None:
+    normalized = _normalize_prefill_dp_limits(
+        ["--attn-dp-size", "2", "--max-running-requests", "1"]
+    )
+
+    assert normalized[normalized.index("--max-running-requests") + 1] == "2"
+    assert normalized[normalized.index("--cuda-graph-bs-decode") + 1] == "2"
+
+
+def test_sglang_dep_uses_attn_dp_size() -> None:
+    """SGLang 1.0.0 rejects --enable-dp-attention; DEP sizes attention DP directly."""
+    modifier = CONFIG_MODIFIERS["sglang"]
+    config = modifier.load_default_config(mode="disagg")
+    component = _component_by_type(config, "decode")
+    _main_container(component)["args"] = [
+        "--dp",
+        "2",
+        "--enable-dp-attention",
+    ]
+
+    result = modifier.set_config_dep_size(config, dep_size=4, num_gpus_per_node=8)
+    args = _main_container(_component_by_type(result, "decode"))["args"]
+
+    assert args[args.index("--tp") + 1] == "4"
+    assert args[args.index("--attn-dp-size") + 1] == "4"
+    assert args[args.index("--ep") + 1] == "4"
+    assert "--dp" not in args
+    assert "--enable-dp-attention" not in args
 
 
 def test_sglang_set_prefill_config_uses_effective_mrr_override() -> None:
