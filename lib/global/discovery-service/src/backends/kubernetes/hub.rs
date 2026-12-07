@@ -465,10 +465,14 @@ impl PoolIndex {
                  check that its frontend Service is exported and its frontends are Ready"
             );
         }
-        if state.listing.replace(listing.clone()).is_none() {
+        let before = state.listing.replace(listing.clone());
+        if before.is_none() {
             self.live += 1;
         }
-        Some(Change::Upserted(listing))
+        Some(Change::Upserted {
+            before,
+            after: listing,
+        })
     }
 }
 
@@ -1628,6 +1632,143 @@ mod tests {
         assert_eq!(complete_list(&cache), ["ohio", "west"]);
         tokio::time::advance(REMOVAL_HOLD).await;
         assert_eq!(complete_list(&cache), ["west"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_pool_whose_slices_go_one_at_a_time_is_held_as_it_was_before() {
+        // An MCS implementation that drops a cluster's imports deletes their
+        // slices one at a time. A pool that leaves within a minute of the
+        // first deletion is held, for a minute, as it was before that
+        // deletion: not without frontends, or at its IPv6 ones.
+        let cache = cache();
+        let west = key("west", "mocker");
+        let relay = || slice("west", "mocker", "a1b2c", &[("10.43.0.1", true)]);
+        let ipv4 = || frontend_pod_slice("f1", "IPv4", &[("frontend-a", "10.43.0.7")]);
+        let ipv6 = || frontend_pod_slice("f2", "IPv6", &[("frontend-a", "fd00::7")]);
+        sync(&cache, vec![relay(), ipv4(), ipv6()]);
+        let before = listing(&cache, &west).expect("live pool");
+        let mut next_event = cache.item_events();
+        let mut next_frontends = || match next_event() {
+            Some(WatchEvent::Upserted(pool)) if pool.key == west => pool.frontends,
+            other => panic!("expected the pool, got {other:?}"),
+        };
+
+        // While the pool is live, it follows each deletion.
+        cache.apply(watcher::Event::Delete(ipv4()));
+        assert_eq!(
+            next_frontends(),
+            [Url::parse("http://[fd00::7]:8000/").unwrap()]
+        );
+        tokio::time::advance(REMOVAL_HOLD / 4).await;
+        cache.apply(watcher::Event::Delete(ipv6()));
+        assert!(next_frontends().is_empty());
+        tokio::time::advance(REMOVAL_HOLD / 4).await;
+
+        // When it leaves, watchers learn it as it was before, for a minute
+        // from then.
+        cache.apply(watcher::Event::Delete(relay()));
+        let left = tokio::time::Instant::now();
+        assert_eq!(next_frontends(), before.frontends);
+        assert_eq!(cache.pin_count(), 0);
+        tokio::time::advance(REMOVAL_HOLD / 2).await;
+        cache.recheck();
+        assert_eq!(cache.snapshot().unwrap().items, [before]);
+        assert_eq!(cache.next_recheck(), Some(left + REMOVAL_HOLD));
+        tokio::time::advance(REMOVAL_HOLD / 2).await;
+        cache.recheck();
+        assert!(matches!(next_event(), Some(WatchEvent::Removed(k)) if k == west));
+        assert!(cache.snapshot().unwrap().items.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_pool_that_leaves_as_watchers_know_it_sends_no_update() {
+        // An IPv4 frontend slice without Ready endpoints leaves no frontends
+        // listed, as does no frontend slice: the pool leaves as it was before
+        // the first deletion.
+        let cache = cache();
+        let relay = || slice("west", "mocker", "a1b2c", &[("10.43.0.1", true)]);
+        let ipv4 = || frontend_slice("west", "mocker", &[("10.43.0.7", false)]);
+        let ipv6 = || frontend_pod_slice("f2", "IPv6", &[("frontend-a", "fd00::7")]);
+        sync(&cache, vec![relay(), ipv4(), ipv6()]);
+        let before = listing(&cache, &key("west", "mocker")).expect("live pool");
+        assert!(before.frontends.is_empty());
+        cache.apply(watcher::Event::Delete(ipv4()));
+        cache.apply(watcher::Event::Delete(ipv6()));
+        let mut next_event = cache.item_events();
+        cache.apply(watcher::Event::Delete(relay()));
+        assert!(next_event().is_none());
+        assert_eq!(cache.snapshot().unwrap().items, [before]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_deletions_within_the_hold_pin_a_pool() {
+        let pool = key("west", "mocker");
+        let relay =
+            |suffix: &str, address: &str| slice("west", "mocker", suffix, &[(address, true)]);
+        let frontend = || frontend_slice("west", "mocker", &[("10.43.0.2", true)]);
+        // A live pool with these Relay slices whose frontend slice was just
+        // deleted, and the pool as it was before.
+        let started = |relays: &[(&str, &str)]| {
+            let cache = cache();
+            let mut slices: Vec<EndpointSlice> = relays
+                .iter()
+                .map(|&(suffix, address)| relay(suffix, address))
+                .collect();
+            slices.push(frontend());
+            sync(&cache, slices);
+            let before = listing(&cache, &pool).expect("live pool");
+            cache.apply(watcher::Event::Delete(frontend()));
+            (cache, before)
+        };
+        let current = |cache: &SliceCache<PoolIndex>| listing(cache, &pool).expect("live pool");
+        let held = |cache: &SliceCache<PoolIndex>| match cache.snapshot().unwrap().items.as_slice()
+        {
+            [held] => held.clone(),
+            items => panic!("expected one pool, got {items:?}"),
+        };
+
+        // A relist that no longer lists the pool counts as a deletion.
+        let (cache, before) = started(&[("a1b2c", "10.43.0.1")]);
+        sync(&cache, Vec::new());
+        assert_eq!(held(&cache), before);
+        assert_eq!(cache.pin_count(), 0);
+
+        // One that lists it unpins it, as the pool may have changed.
+        let (cache, _) = started(&[("a1b2c", "10.43.0.1")]);
+        let moved = frontend_slice("west", "mocker", &[("10.43.0.9", true)]);
+        sync(&cache, vec![relay("a1b2c", "10.43.0.1"), moved]);
+        let relisted = current(&cache);
+        cache.apply(watcher::Event::Delete(relay("a1b2c", "10.43.0.1")));
+        assert_eq!(held(&cache), relisted);
+
+        // A slice update that changes the pool unpins it.
+        let (cache, _) = started(&[("a1b2c", "10.43.0.1")]);
+        cache.apply(watcher::Event::Apply(relay("a1b2c", "10.43.0.3")));
+        let updated = current(&cache);
+        cache.apply(watcher::Event::Delete(relay("a1b2c", "10.43.0.3")));
+        assert_eq!(held(&cache), updated);
+
+        // So does one that removes it.
+        let (cache, _) = started(&[("a1b2c", "10.43.0.1")]);
+        let live = current(&cache);
+        let unready = slice("west", "mocker", "a1b2c", &[("10.43.0.1", false)]);
+        cache.apply(watcher::Event::Apply(unready));
+        assert_eq!(held(&cache), live);
+
+        // A pin lasts as long as the hold.
+        let (cache, _) = started(&[("a1b2c", "10.43.0.1")]);
+        tokio::time::advance(REMOVAL_HOLD).await;
+        let live = current(&cache);
+        cache.apply(watcher::Event::Delete(relay("a1b2c", "10.43.0.1")));
+        assert_eq!(held(&cache), live);
+
+        // A deletion after that pins the pool again.
+        let (cache, _) = started(&[("a1b2c", "10.43.0.1"), ("d3e4f", "10.43.0.4")]);
+        tokio::time::advance(REMOVAL_HOLD).await;
+        let live = current(&cache);
+        cache.apply(watcher::Event::Delete(relay("d3e4f", "10.43.0.4")));
+        cache.apply(watcher::Event::Delete(relay("a1b2c", "10.43.0.1")));
+        assert_eq!(held(&cache), live);
     }
 
     #[tokio::test(start_paused = true)]

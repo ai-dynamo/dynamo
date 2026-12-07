@@ -89,8 +89,12 @@ An MCS implementation can drop a healthy cluster's imports for a while, as when 
 the cluster's lease lapses, and then import them again one by one; an empty list looks like one whose
 imports all went. So a pool or router replica that leaves stays listed for a minute, and a list is
 partial while it is empty and for a minute after it fills again, as after the service starts. Readers
-keep what a partial list leaves out. An implementation that takes longer than that minute to import
-every cluster again can make a list complete while pools are still missing from it. A list cannot show
+keep what a partial list leaves out. An implementation that drops a cluster's imports deletes their
+EndpointSlices one at a time. A pool or replica that leaves within a minute of the first of these
+deletions that changed it stays listed as it was before that deletion, unless an EndpointSlice update
+changed it or the service relisted EndpointSlices in between. An implementation that takes longer
+than that minute to import every cluster again can make a list complete while pools are still missing
+from it. A list cannot show
 that MCS stopped updating it: while Karmada cannot reach a member, or its
 control plane is down, the imports keep their last pools, frontend addresses and router replicas, and the
 list stays complete. Routers send requests only to pools whose state streams are live, but an address

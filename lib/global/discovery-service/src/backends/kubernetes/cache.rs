@@ -91,15 +91,24 @@ pub(super) fn ready_endpoints(slice: &EndpointSlice) -> impl Iterator<Item = &En
 
 /// What one slice event did to an item.
 pub(super) enum Change<T> {
-    /// A new or changed item.
-    Upserted(T),
+    /// A new or changed item, and how it was listed before, if it was.
+    Upserted { before: Option<T>, after: T },
     /// An item that is gone, as it was last listed.
     Removed(T),
 }
 
+/// Which kind of watch event changed a slice.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SliceEvent {
+    Applied,
+    /// An MCS implementation that drops a cluster's imports deletes their
+    /// slices one at a time.
+    Deleted,
+}
+
 /// What a directory derives from slices.
 pub(super) trait SliceIndex: Default + Send + Sync + 'static {
-    type Item: Clone + Send + Sync + 'static;
+    type Item: Clone + PartialEq + Send + Sync + 'static;
     type Key: Clone + Eq + Hash + Send + Sync + 'static;
     /// Turns a slice into an entry.
     type Rules: Send + Sync + 'static;
@@ -147,10 +156,15 @@ pub(super) struct CacheState<I: SliceIndex> {
     /// [`REMOVAL_HOLD`] after.
     refilled_at: Option<Instant>,
     /// Items that left the index less than [`REMOVAL_HOLD`] ago, still listed.
-    departed: HashMap<I::Key, Departed<I::Item>>,
+    departed: HashMap<I::Key, Held<I::Item>>,
     /// When each item in `departed` left, oldest first. An entry is skipped
     /// once its item came back or left again.
     departures: VecDeque<(Instant, I::Key)>,
+    /// Listed items as they were before a slice deletion changed them. One
+    /// that a deletion or relist removes less than [`REMOVAL_HOLD`] after
+    /// is held as pinned. A slice update that changes it, or a relist that
+    /// lists it, unpins it.
+    pinned: HashMap<I::Key, Held<I::Item>>,
     /// The completeness watchers last learned from a `Resync`.
     published: Completeness,
     /// Slices listed since the current relist began; they replace the index
@@ -159,8 +173,8 @@ pub(super) struct CacheState<I: SliceIndex> {
     pub(super) index: I,
 }
 
-/// An item that left the index, and when.
-struct Departed<T> {
+/// An item as it was listed, and when it was held or pinned.
+struct Held<T> {
     item: T,
     at: Instant,
 }
@@ -173,6 +187,7 @@ impl<I: SliceIndex> Default for CacheState<I> {
             refilled_at: None,
             departed: HashMap::new(),
             departures: VecDeque::new(),
+            pinned: HashMap::new(),
             published: Completeness::Exact,
             relist: None,
             index: I::default(),
@@ -245,37 +260,88 @@ impl<I: SliceIndex> CacheState<I> {
     fn publish(
         &mut self,
         changes: Vec<Change<I::Item>>,
+        event: SliceEvent,
         now: Instant,
     ) -> Vec<WatchEvent<I::Item, I::Key>> {
         changes
             .into_iter()
             .filter_map(|change| match change {
-                Change::Upserted(item) => {
-                    self.departed.remove(I::key(&item));
-                    Some(WatchEvent::Upserted(item))
+                Change::Upserted { before, after } => {
+                    self.departed.remove(I::key(&after));
+                    match (event, before) {
+                        (SliceEvent::Deleted, Some(before)) => self.pin(before, now),
+                        _ => self.unpin(I::key(&after)),
+                    }
+                    Some(WatchEvent::Upserted(after))
                 }
-                Change::Removed(item) => {
-                    self.depart(item, now);
-                    None
-                }
+                Change::Removed(item) => self.depart(item, event, now),
             })
             .collect()
     }
 
     /// After a relist: what it lists again is no longer departed, and what
-    /// it no longer lists departs.
+    /// it no longer lists departs, as deleted. Then no item is pinned, as
+    /// the relist may have changed it. Its `Resync` tells watchers what is
+    /// held.
     fn relisted(&mut self, gone: Vec<I::Item>, now: Instant) {
         let index = &self.index;
         self.departed.retain(|key, _| !index.contains(key));
         for item in gone {
-            self.depart(item, now);
+            self.depart(item, SliceEvent::Deleted, now);
+        }
+        self.pinned.clear();
+    }
+
+    /// Pins `before`, unless a deletion less than [`REMOVAL_HOLD`] ago
+    /// pinned an earlier version.
+    fn pin(&mut self, before: I::Item, now: Instant) {
+        let key = I::key(&before);
+        if self
+            .pinned
+            .get(key)
+            .is_none_or(|pin| now >= pin.at + REMOVAL_HOLD)
+        {
+            self.pinned.insert(
+                key.clone(),
+                Held {
+                    item: before,
+                    at: now,
+                },
+            );
         }
     }
 
-    fn depart(&mut self, item: I::Item, now: Instant) {
+    /// Forgets the pin of `key`, if any. Most updates find no pins.
+    fn unpin(&mut self, key: &I::Key) {
+        if !self.pinned.is_empty() {
+            self.pinned.remove(key);
+        }
+    }
+
+    /// Holds `item` from `now`, or after a deletion its pin from less than
+    /// [`REMOVAL_HOLD`] ago. Returns an `Upserted` when watchers last learned
+    /// another version.
+    fn depart(
+        &mut self,
+        item: I::Item,
+        event: SliceEvent,
+        now: Instant,
+    ) -> Option<WatchEvent<I::Item, I::Key>> {
         let key = I::key(&item).clone();
+        let pin = self
+            .pinned
+            .remove(&key)
+            .filter(|pin| event == SliceEvent::Deleted && now < pin.at + REMOVAL_HOLD);
+        let (item, update) = match pin {
+            Some(pin) => {
+                let update = (pin.item != item).then(|| WatchEvent::Upserted(pin.item.clone()));
+                (pin.item, update)
+            }
+            None => (item, None),
+        };
         self.departures.push_back((now, key.clone()));
-        self.departed.insert(key, Departed { item, at: now });
+        self.departed.insert(key, Held { item, at: now });
+        update
     }
 
     /// Drops the departed items whose hold has run out, and returns a
@@ -391,11 +457,11 @@ impl<I: SliceIndex> SliceCache<I> {
             watcher::Event::Apply(slice) => {
                 let entry = I::entry(&self.rules, &slice);
                 let changes = state.index.upsert(&self.rules, slice_key(&slice), entry);
-                state.publish(changes, now)
+                state.publish(changes, SliceEvent::Applied, now)
             }
             watcher::Event::Delete(slice) => {
                 let changes = state.index.upsert(&self.rules, slice_key(&slice), None);
-                state.publish(changes, now)
+                state.publish(changes, SliceEvent::Deleted, now)
             }
         };
         if was_empty && !state.index.is_empty() {
@@ -505,6 +571,12 @@ impl<I: SliceIndex> SliceCache<I> {
                 Err(error) => panic!("cannot read the events: {error}"),
             }
         }
+    }
+
+    /// How many items are pinned.
+    #[cfg(test)]
+    pub(super) fn pin_count(&self) -> usize {
+        self.read().pinned.len()
     }
 }
 

@@ -209,9 +209,10 @@ impl SliceIndex for ReplicaIndex {
             .into_iter()
             .filter_map(|(id, before)| match (before, self.served(&id)) {
                 (Some(before), None) => Some(Change::Removed(before)),
-                (before, Some(after)) if before.as_ref() != Some(after) => {
-                    Some(Change::Upserted(after.clone()))
-                }
+                (before, Some(after)) if before.as_ref() != Some(after) => Some(Change::Upserted {
+                    before,
+                    after: after.clone(),
+                }),
                 _ => None,
             })
             .collect()
@@ -574,6 +575,44 @@ mod tests {
                 "http://10.42.0.5:50051/".to_owned()
             )]
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_dual_stack_replica_that_leaves_is_held_at_its_ipv4_address() {
+        // MCS deletes the IPv4 slice first. The live replica moves to its
+        // IPv6 address, but once it leaves, it is held at its IPv4 one.
+        let cache = cache();
+        let mut ipv6 = slice(
+            "ohio",
+            "a1b2c",
+            &[("fd00::5", Some(true), Some("global-router-0"))],
+        );
+        ipv6.address_type = "IPv6".to_owned();
+        let ipv4 = slice(
+            "ohio",
+            "d3e4f",
+            &[("10.42.0.5", Some(true), Some("global-router-0"))],
+        );
+        sync(&cache, vec![ipv6.clone(), ipv4.clone()]);
+        let mut next_url = {
+            let mut next_event = cache.item_events();
+            move || match next_event() {
+                Some(WatchEvent::Upserted(replica)) => replica.url.to_string(),
+                other => panic!("expected the replica, got {other:?}"),
+            }
+        };
+        let held = [(
+            "ohio/global-router-0".to_owned(),
+            "http://10.42.0.5:50051/".to_owned(),
+        )];
+
+        cache.apply(watcher::Event::Delete(ipv4));
+        assert_eq!(next_url(), "http://[fd00::5]:50051/");
+        cache.apply(watcher::Event::Delete(ipv6));
+        assert_eq!(next_url(), "http://10.42.0.5:50051/");
+        assert_eq!(served(&cache), held);
+        tokio::time::advance(REMOVAL_HOLD).await;
+        assert!(served(&cache).is_empty());
     }
 
     #[test]
