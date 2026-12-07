@@ -428,9 +428,9 @@ fn content_parts_image_routing(
 /// Inline images keep the same worker identity when exact routing is unavailable.
 fn data_url_image_identity(url: &str) -> Option<String> {
     url.starts_with("data:").then(|| {
-        dynamo_kv_hashing::multimodal::mark_mm_hash_for_extra_key(
-            xxhash_rust::xxh3::xxh3_64(url.as_bytes()),
-        )
+        dynamo_kv_hashing::multimodal::mark_mm_hash_for_extra_key(xxhash_rust::xxh3::xxh3_64(
+            url.as_bytes(),
+        ))
     })
 }
 

@@ -1720,7 +1720,8 @@ impl ImageRoutingInputs<'_> {
             .collect::<Option<_>>()?;
         // Native Generate runs image budgeting on dummy text with no text tokens.
         let text_prompt_len = self.counter.uses_request_context_budget().then_some(0);
-        let (mut expanded, expanded_prompt_len) = self.expand(&images, token_ids, text_prompt_len)?;
+        let (mut expanded, expanded_prompt_len) =
+            self.expand(&images, token_ids, text_prompt_len)?;
         let total_tokens = expanded.len().div_ceil(self.block_size) * self.block_size;
         expanded.resize(total_tokens, 0);
         let mm_hashes = images.iter().map(|image| image.mm_hash).collect();
@@ -15045,9 +15046,7 @@ mod tests {
             ("already expanded", &[7, 10, 10, 8], url.as_str()),
         ] {
             assert!(
-                routing
-                    .data_url_image_routing(token_ids, &[url])
-                    .is_none(),
+                routing.data_url_image_routing(token_ids, &[url]).is_none(),
                 "{name}"
             );
         }
