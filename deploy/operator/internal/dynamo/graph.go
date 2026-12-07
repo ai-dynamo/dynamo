@@ -3061,6 +3061,9 @@ func GenerateGrovePodCliqueSet(
 			return nil, fmt.Errorf("compute Grove worker hash suffix: %w", err)
 		}
 	}
+	engineGroups := groveEngineGroupRenderer{
+		operatorConfig: operatorConfig, runtimeConfig: runtimeConfig, secretsRetriever: secretsRetriever, reader: reader,
+	}
 
 	// New origins match DCD generation so a commandless component inherits the
 	// sibling's engine; legacy origins keep per-component resolution.
@@ -3080,6 +3083,26 @@ func GenerateGrovePodCliqueSet(
 		component := sourceComponent.DeepCopy()
 		prepareGroveComponentForRendering(component, existingPodCliqueSet, workerHash)
 		componentName := component.ComponentName
+
+		// Engine Groups render their own launch layout; graph assembly only combines Grove resources.
+		if component.EngineGroup != nil {
+			if dynamoDeployment.Spec.ProviderOverride != nil || len(checkpointInfoByComponent) != 0 {
+				return nil, fmt.Errorf("Engine Group workloads do not support provider overrides or checkpoint startup")
+			}
+			if gangSet.Spec.UpdateStrategy != nil && gangSet.Spec.UpdateStrategy.Type != grovev1alpha1.OnDeleteStrategy {
+				return nil, fmt.Errorf("Engine Group workloads require Grove OnDelete update strategy")
+			}
+			clique, world, err := engineGroups.Render(ctx, dynamoDeployment, component, validatedQueueName,
+				groveClusterTopologyDomains, restartState, existingRestartAnnotations)
+			if err != nil {
+				return nil, fmt.Errorf("component %q: %w", componentName, err)
+			}
+			gangSet.Spec.UpdateStrategy = &grovev1alpha1.PodCliqueSetUpdateStrategy{Type: grovev1alpha1.OnDeleteStrategy}
+			gangSet.Spec.Template.Cliques = append(gangSet.Spec.Template.Cliques, clique)
+			scalingGroups = append(scalingGroups, world)
+			continue
+		}
+
 		backendFramework, err := DetermineBackendFrameworkForComponent(component, graphBackendFramework)
 		if err != nil {
 			return nil, fmt.Errorf("failed to determine backend framework for component %s: %w", componentName, err)

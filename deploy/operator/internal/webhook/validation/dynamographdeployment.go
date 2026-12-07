@@ -517,15 +517,17 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeploymentSpec(
 			componentPath,
 			dynamoComponentDeploymentSharedSpecValidationOptions{
 				sourcePath:                        sourcePath,
+				backendFramework:                  componentFramework,
+				parentEnv:                         spec.Env,
+				hasRootOverride:                   spec.ProviderOverride != nil,
 				grovePathway:                      opts.grovePathway,
 				validateInferencePoolAvailability: validateInferencePoolAvailability,
 				providerOverridesSupported:        true,
 				workloadProvider:                  opts.workloadProvider,
-				hasRootOverride:                   spec.ProviderOverride != nil,
-				backendFramework:                  componentFramework,
 				oldComponent:                      opts.oldComponents[component.ComponentName],
 				groveUpdateStrategy:               opts.groveUpdateStrategy,
 				groveStrategyChanged:              opts.oldGroveUpdateStrategy != opts.groveUpdateStrategy,
+				engineGroupsSupported:             opts.grovePathway,
 			},
 		)...)
 	}
