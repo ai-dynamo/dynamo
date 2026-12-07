@@ -1406,11 +1406,8 @@ class StreamingPostProcessor:
         self.previous_text = ""
         self.previous_token_ids: list[int] = []
         self.in_progress_tool_calls: dict[int, DeltaToolCall] = {}
-        # A parser that declines JSON guidance (supports_required_and_named is
-        # False) leaves the generated tool name unconstrained, so a named
-        # tool_choice is enforced on the parsed calls. Streaming deltas carry the
-        # name only on a call's first delta, so the decision is kept per parser
-        # index, and accepted calls get dense client indices.
+        # The parser may not constrain the tool name, so enforce a named tool_choice
+        # per parser index; only a call's first streaming delta carries its name.
         self._selected_tool_name = (
             _named_tool_choice_name(request_for_sampling.tool_choice)
             if tool_parser is not None or uses_dynamo_json_tool_call_fallback
