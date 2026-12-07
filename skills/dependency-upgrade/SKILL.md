@@ -18,9 +18,11 @@ SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All 
 SPDX-License-Identifier: CC-BY-4.0
 -->
 
-This skill does not list where a dependency is pinned or what to check. Work
-that out from the repository and from earlier upgrades, and record what you
-decide so the next upgrade starts from it.
+This skill does not list where a dependency is pinned or what to check. Each
+dependency has a notes file, [`references/<dependency>.md`](references/), that
+upgrade sessions write and keep current: the files the last upgrade changed,
+the files it left alone, and the decisions made so far. Start from it, check it
+against the repository, and update it in every upgrade pull request.
 
 ## 1. Confirm the work is needed
 
@@ -29,35 +31,27 @@ decide so the next upgrade starts from it.
 - Stop if `main` already uses that version, or an open pull request already
   upgrades to it. Say which.
 
-## 2. Learn from earlier upgrades
+## 2. Read the notes
 
-Find the last two or three merged pull requests that upgraded this dependency.
-Search pull request titles, and the history of the files that pin it
-(`git log -S '<old version>'`). For each one, read:
+Read `references/<dependency>.md`. Its decisions win over your own judgement;
+if one no longer fits, ask instead of overriding it.
 
-- the diff: which files changed, and why;
-- review comments and follow-up commits: what reviewers asked to add, remove,
-  or leave alone;
-- the linked Linear issue and its comments, especially comments starting with
-  `Decision:`.
-
-Also search the Linear issues for this dependency for `Decision:` comments that
-were not linked to a pull request.
-
-Write down what you learned before changing anything: the files earlier
-upgrades changed, the files they deliberately left alone, and the decisions
-that still apply. A recorded decision wins over your own judgement; if one no
-longer fits, ask instead of overriding it.
+Go back to earlier pull requests only when the notes file does not exist, or
+when step 3 finds the repository no longer matches it. Then read the last two
+or three merged pull requests that upgraded this dependency (search titles, and
+`git log -S '<old version>'`): their diffs, review comments, and follow-up
+commits, for what reviewers asked to add, remove, or leave alone. Write what
+you learn into the notes file.
 
 ## 3. Find every reference to the current version
 
 Search the repository for the current version string and for the dependency's
-name. Compare what you find with the file set from step 2:
+name. Compare what you find with the notes:
 
-- a reference earlier upgrades changed: update it;
-- a reference earlier upgrades left alone: leave it, and mention it;
-- a reference no earlier upgrade covered: decide, and say why in the pull
-  request, or ask if it is not clear.
+- a reference the notes list as changed: update it;
+- a reference the notes list as left alone: leave it, and mention it;
+- a reference the notes do not cover, or a listed file that no longer has
+  one: decide, and say why in the pull request, or ask if it is not clear.
 
 ## 4. Read the release notes
 
@@ -89,18 +83,24 @@ build steps) go only when the new release shows they are no longer needed.
 - Follow the pull request until it merges: fix CI failures your change caused
   and answer review comments. Do not merge, approve, or comment `/ok to test`.
 
-## 7. Record decisions
+## 7. Update the notes
 
-Whenever the requester or a reviewer settles a question - what to include or
-leave out, how to handle a breaking change, whether a workaround stays - add a
-comment on the Linear issue:
+In the same pull request, update `references/<dependency>.md` so the next
+upgrade can start from it alone:
 
-```text
-Decision: <what was decided>, for <dependency>. Reason: <why>. Source: <link>.
-```
+- **Files changed** and **Files left alone**: the set this upgrade ended with,
+  each with a few words on what changes there or why it is left.
+- **Decisions**: add one line whenever the requester or a reviewer settles a
+  question - what to include or leave out, how to handle a breaking change,
+  whether a workaround stays - including answers to escalations. Cite the pull
+  request. Remove a decision only when a newer one replaces it.
+- **Upgrades**: add this one with its pull request number.
 
-Do this for answers to escalations, too. Step 2 reads these comments in
-later upgrades.
+The repository is public: write each decision as the rule and its reason, with
+no names, internal links, or channel names. If a decision comes after the pull
+request merges, open a small pull request that updates only the notes.
+
+Follow the format of the existing notes files.
 
 ## Ask before continuing when
 
