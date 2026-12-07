@@ -11,6 +11,7 @@ from huggingface_hub import hf_hub_download, try_to_load_from_cache
 from huggingface_hub.constants import HF_HUB_OFFLINE
 from huggingface_hub.errors import LocalEntryNotFoundError
 from pytest_httpserver import HTTPServer
+from werkzeug.wrappers import Request, Response
 
 from dynamo.common.utils.paths import WORKSPACE_DIR
 from tests.serve.lora_utils import MinioLoraConfig, MinioService
@@ -263,11 +264,7 @@ def image_server(httpserver: HTTPServer, request: pytest.FixtureRequest):
             # Use MULTIMODAL_IMG_URL from this module
             # ... use url in your test payload
     """
-    from werkzeug.wrappers import Request, Response
-
-    image_data = get_multimodal_test_image_bytes()
-
-    def _handler(request: Request) -> Response:
+    def _handler(request: Request, image_data: bytes) -> Response:
         range_hdr = request.headers.get("Range", "")
         if range_hdr.startswith("bytes="):
             spec = range_hdr[len("bytes=") :]
@@ -288,10 +285,14 @@ def image_server(httpserver: HTTPServer, request: pytest.FixtureRequest):
             return resp
         return Response(image_data, status=200, content_type="image/png")
 
-    httpserver.expect_request("/llm-graphic.png").respond_with_handler(_handler)
+    synthetic_image = get_multimodal_test_image_bytes()
+    httpserver.expect_request("/llm-graphic.png").respond_with_handler(
+        lambda req: _handler(req, synthetic_image)
+    )
     if request.node.get_closest_marker("hf_test_image"):
-        httpserver.expect_request(f"/{_HF_IMAGE_PATH}").respond_with_data(
-            request.getfixturevalue("hf_test_image"), content_type="image/png"
+        cached_image = request.getfixturevalue("hf_test_image")
+        httpserver.expect_request(f"/{_HF_IMAGE_PATH}").respond_with_handler(
+            lambda req: _handler(req, cached_image)
         )
 
     # Serve the video fixtures over http (VP9 + the H.264/H.265 NVDEC clips) for
