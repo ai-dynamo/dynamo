@@ -879,8 +879,10 @@ const UNCLASSIFIED_REASON: &str = "runtime.unclassified";
 /// backend type the router reads as it is, and `Internal` with another
 /// reason, which is also what a builder given no type builds.
 fn action_session_open_error(setup_error: DynamoError) -> DynamoError {
+    // Read once: `error_type` checks the error's class against its reason.
+    let engine_type = setup_error.error_type();
     let unclassified = matches!(
-        setup_error.error_type(),
+        engine_type,
         ErrorType::Unknown | ErrorType::Backend(BackendError::Unknown)
     ) || setup_error.reason().as_str() == UNCLASSIFIED_REASON;
     if unclassified {
@@ -889,7 +891,7 @@ fn action_session_open_error(setup_error: DynamoError) -> DynamoError {
             setup_error,
         ));
     }
-    let fault = match setup_error.error_type() {
+    let fault = match engine_type {
         ErrorType::Backend(BackendError::CannotConnect) => ErrorType::CannotConnect,
         ErrorType::Backend(BackendError::Disconnected) => ErrorType::Disconnected,
         ErrorType::Backend(BackendError::ConnectionTimeout) => ErrorType::ConnectionTimeout,
