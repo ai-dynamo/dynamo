@@ -305,6 +305,20 @@ jobs:
           cache: false
       - name: Lint and test
         run: make -C deploy/helm/charts/platform lint test
+      - name: Check out the KAI v0.17.0 upgrade baseline
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        with:
+          # release/1.8.0 before the bundled KAI and Grove bump
+          ref: 39d3a862ad4b5c91307402fca8092b9c876cf182
+          path: kai-grove-upgrade-baseline
+          sparse-checkout: deploy/helm/charts/platform
+          persist-credentials: false
+      - name: Test bundled KAI and Grove in Kind
+        timeout-minutes: 20
+        run: |
+          make -C deploy/operator kind kubectl
+          export PATH="$PWD/deploy/operator/bin:$PATH"
+          bash deploy/helm/charts/platform/tests/kai_grove_kind.sh kai-grove-upgrade-baseline/deploy/helm/charts/platform
 
 # ============================================================================
 # Power Agent
