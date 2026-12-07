@@ -405,6 +405,23 @@ def test_watchdog_reuses_reachable_tunnel_without_pid(watchdog_stubs):
     assert not (watchdog_stubs / "port-forward.pid").exists()
 
 
+def test_watchdog_recovers_unreachable_tunnel_without_pid(watchdog_stubs):
+    log = run_watchdog(watchdog_stubs, ["refused"] * 3 + ["ok"])
+
+    assert re.findall(r"Probe failed \((\d+/\d+)\)", log) == ["1/3", "2/3", "3/3"]
+    assert (
+        "Watchdog restarting vCluster API port-forward: "
+        "3 consecutive failed probes with no recorded port-forward PID"
+    ) in log
+    diagnostics = log.split("Watchdog restarting", 1)[0]
+    assert "Last probe: curl_exit=7" in diagnostics
+    assert "http_code=000" in diagnostics
+    assert "original port-forward stderr" in diagnostics
+    assert "pod=vcluster-0 uid=test-uid syncer_restarts=2" in diagnostics
+    [start] = port_forward_starts(watchdog_stubs)
+    assert (watchdog_stubs / "port-forward.pid").read_text() == f"{start['pid']}\n"
+
+
 @pytest.mark.parametrize("reaped", [True, False], ids=["reaped", "zombie"])
 def test_watchdog_restarts_exited_port_forward(port_forward, watchdog_stubs, reaped):
     exited = port_forward()
