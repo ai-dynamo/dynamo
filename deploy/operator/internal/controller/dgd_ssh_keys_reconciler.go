@@ -82,6 +82,7 @@ func (r *dgdSSHKeysReconciler) Reconcile(
 
 // requiredSecrets follows serving volumes and the authored volumes retained by automatic snapshots.
 func (r *dgdSSHKeysReconciler) requiredSecrets(dgd *nvidiacomv1beta1.DynamoGraphDeployment) (graphKey, sharedKey bool, err error) {
+	// Keep legacy Grove key selection per component until graph-wide inheritance is enabled.
 	graphBackendFramework := dgd.Spec.BackendFramework
 	if dgd.Annotations[commonconsts.KubeAnnotationWorkloadProvider] != commonconsts.WorkloadProviderGrove || compatibility.GraphWideBackendInheritance.Enabled(dgd.Annotations) {
 		graphBackendFramework, err = dynamo.BackendFrameworkForGeneratedDCDs(dgd)
