@@ -6510,36 +6510,41 @@ worker_selection:
 }
 
 /// A decode leg that carries staged KV, when its prefill worker's required KV-transfer domain has
-/// no decode worker, is unavailable and migratable, excludes that prefill worker from the retry,
-/// and parks its classifier lifecycle for the retry rather than aborting it.
+/// no available decode worker, is unavailable and migratable, excludes that prefill worker from
+/// the retry, and parks its classifier lifecycle for the retry, which resumes it.
 #[tokio::test]
 #[serial_test::serial]
 async fn decode_leg_without_a_worker_in_the_prefill_domain_is_migratable() {
     use dynamo_frontend_protocols::request_state::migration::MigrationState;
     use dynamo_model_card::local_model::runtime_config::topology_taint;
 
-    let (observations_tx, _observations) = mpsc::unbounded_channel();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (observations_tx, mut observations) = mpsc::unbounded_channel();
     let mut in_zone_a = ModelRuntimeConfig::default();
     in_zone_a.taints.insert(topology_taint("zone", "a"));
     let (decode, runtime) = Box::pin(router_with_worker_configs_and_classifier(
         None,
         HashMap::from([(7, in_zone_a)]),
         Some(RecordingClassifier {
-            calls: Arc::new(AtomicUsize::new(0)),
+            calls: Arc::clone(&calls),
             observations: observations_tx,
         }),
     ))
     .await;
+    let decode_leg_with =
+        |required_taints: HashSet<String>, staged_kv: bool, state: &MigrationState, prefill| {
+            let mut content = request();
+            content.staged_kv_cleanup = staged_kv;
+            content.migration_state = Some(state.clone());
+            content.routing_mut().prefill_worker_id = Some(prefill);
+            content.routing_mut().routing_constraints = Some(RoutingConstraints {
+                required_taints,
+                ..Default::default()
+            });
+            Context::new(content)
+        };
     let decode_leg = |required_taint: String, staged_kv: bool, state: &MigrationState, prefill| {
-        let mut content = request();
-        content.staged_kv_cleanup = staged_kv;
-        content.migration_state = Some(state.clone());
-        content.routing_mut().prefill_worker_id = Some(prefill);
-        content.routing_mut().routing_constraints = Some(RoutingConstraints {
-            required_taints: HashSet::from([required_taint]),
-            ..Default::default()
-        });
-        Context::new(content)
+        decode_leg_with(HashSet::from([required_taint]), staged_kv, state, prefill)
     };
     let select = async |request: &SingleIn<PreprocessedRequest>| {
         decode
@@ -6570,11 +6575,59 @@ async fn decode_leg_without_a_worker_in_the_prefill_domain_is_migratable() {
             excluded,
             "the retry must not pick the same prefill worker"
         );
-        assert!(
-            state.take_request_lifecycle().is_some(),
-            "the decode lifecycle is parked for the retry"
-        );
     }
+    // The second attempt resumed the lifecycle the first one parked: one classification, no
+    // abort, and the lifecycle is parked again for the next retry.
+    assert_eq!(
+        calls.load(Ordering::Relaxed),
+        1,
+        "the retry keeps its classification"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), observations.recv())
+            .await
+            .is_err(),
+        "the decode lifecycle must not be aborted"
+    );
+    assert!(
+        state.take_request_lifecycle().is_some(),
+        "the decode lifecycle is parked for the retry"
+    );
+
+    // A retry after an overloaded decode attempt: migration reports the emptied candidate set
+    // as exhausted by overload, which the empty domain still overrides.
+    let state = MigrationState::default();
+    state.record_failure(
+        7,
+        Some(
+            DynamoError::builder()
+                .error_type(ErrorType::WorkerOverloaded)
+                .message("decode worker 7 overloaded")
+                .build(),
+        ),
+    );
+    let error = select(&decode_leg(topology_taint("zone", "b"), true, &state, 5)).await;
+    assert!(
+        match_error_chain(error.as_ref(), &[ErrorType::WorkerUnavailable], &[]),
+        "{error:#}"
+    );
+    assert_eq!(state.excluded_worker_ids(), vec![7, 5]);
+
+    // Zone a has a decode worker, but none with the request's other required taint: the domain
+    // is not empty, so the selection error keeps its classification.
+    let state = MigrationState::default();
+    let error = select(&decode_leg_with(
+        HashSet::from([topology_taint("zone", "a"), "pool-x".to_string()]),
+        true,
+        &state,
+        3,
+    ))
+    .await;
+    assert!(
+        !crate::migration::is_migratable(error.as_ref()),
+        "{error:#}"
+    );
+    assert!(state.excluded_worker_ids().is_empty());
 
     // Nothing staged, or a required taint that is not a KV-transfer domain: the selection
     // error keeps its classification.
@@ -6602,6 +6655,22 @@ async fn decode_leg_without_a_worker_in_the_prefill_domain_is_migratable() {
     };
     for (zone, error) in [
         ("b", cancelled()),
+        // A cancelled request whose chain also says unavailable stays cancelled.
+        (
+            "b",
+            anyhow::Error::from(
+                DynamoError::builder()
+                    .error_type(ErrorType::Cancelled)
+                    .message("client disconnected")
+                    .cause(
+                        DynamoError::builder()
+                            .error_type(ErrorType::Unavailable)
+                            .message("no worker")
+                            .build(),
+                    )
+                    .build(),
+            ),
+        ),
         // A classifier shedding load with an unavailable error keeps its own response.
         (
             "b",

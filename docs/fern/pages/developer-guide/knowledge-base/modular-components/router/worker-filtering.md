@@ -31,7 +31,7 @@ When a threshold is exceeded, worker monitoring reports that worker as overloade
 
 Busy filtering preserves error classification:
 
-- If a request has no compatible worker after allow-list, DP-rank, and required-taint checks, routing fails with no endpoint.
+- If a request has no compatible worker after allow-list, DP-rank, and required-taint checks, routing fails with no endpoint. A disaggregated decode leg whose prefill worker's required KV-transfer domain has no available decode worker fails with a migratable HTTP 503 instead; see [Topology-Aware KV Transfer](topology-aware-kv-transfer.md#required).
 - If compatible workers exist but all are overloaded, routing fails as overload.
 - If an exact pinned worker is overloaded, routing fails as pinned overload instead of rerouting.
 
