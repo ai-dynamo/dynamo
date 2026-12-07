@@ -531,30 +531,17 @@ RUN --mount=type=bind,source=./container/deps/requirements.vllm.txt,target=/tmp/
     rm -rf /opt/uv/cache && \
     python3 -c "import importlib.util,sys; sys.exit(0 if importlib.util.find_spec('PyNvVideoCodec') else 'ERROR: the base image no longer ships PyNvVideoCodec')"
 {%- elif device == "cuda" %}
-{# lmcache_from_base keeps the base image's LMCache instead of the pinned floor. #}
+{# lmcache_from_base keeps the base image's LMCache: skip the pinned floor and its patch. #}
 {% set lmcache_from_base = context.vllm[device_key].get("lmcache_from_base", false) -%}
-{% if lmcache_from_base %}
+{% set vllm_requirements = "/tmp/requirements.vllm.cuda.txt" if lmcache_from_base else "/tmp/requirements.vllm.txt" -%}
 RUN --mount=type=bind,source=./container/deps/requirements.vllm.txt,target=/tmp/requirements.vllm.txt \
     --mount=type=cache,id=uv-root-{{ context.dynamo.uv_version }},target=/root/.cache/uv,sharing=locked \
     export UV_CACHE_DIR=/root/.cache/uv && \
     [ "$CUDA_MAJOR" = "13" ] || { echo "ERROR: requirements.vllm.txt hardcodes the mooncake-transfer-engine-cuda13 distribution; got CUDA_MAJOR=$CUDA_MAJOR" >&2; exit 1; } && \
-    grep -v -e '^lmcache' /tmp/requirements.vllm.txt > /tmp/requirements.vllm.cuda.txt && \
-    uv pip install {{ pip_target }} \
+    {{ "grep -v -e '^lmcache' /tmp/requirements.vllm.txt > " ~ vllm_requirements ~ " && " if lmcache_from_base }}uv pip install {{ pip_target }} \
         --reinstall-package imageio-ffmpeg --reinstall-package PyNvVideoCodec \
-        --no-deps --requirement /tmp/requirements.vllm.cuda.txt && \
-    rm -f /tmp/requirements.vllm.cuda.txt && \
-    rm -rf /opt/uv/cache && \
-    python3 -c "import importlib.util as u, importlib.metadata as m; print('lmcache from base:', m.version('lmcache') if u.find_spec('lmcache') else 'not installed')"
-{% else %}
-RUN --mount=type=bind,source=./container/deps/requirements.vllm.txt,target=/tmp/requirements.vllm.txt \
-    --mount=type=cache,id=uv-root-{{ context.dynamo.uv_version }},target=/root/.cache/uv,sharing=locked \
-    export UV_CACHE_DIR=/root/.cache/uv && \
-    [ "$CUDA_MAJOR" = "13" ] || { echo "ERROR: requirements.vllm.txt hardcodes the mooncake-transfer-engine-cuda13 distribution; got CUDA_MAJOR=$CUDA_MAJOR" >&2; exit 1; } && \
-    uv pip install {{ pip_target }} \
-        --reinstall-package imageio-ffmpeg --reinstall-package PyNvVideoCodec \
-        --no-deps --requirement /tmp/requirements.vllm.txt && \
+        --no-deps --requirement {{ vllm_requirements }} && \
     rm -rf /opt/uv/cache
-{% endif %}
 
 # Assert what the removal and install left. The pin is repeated from the
 # requirements file on purpose; a test asserts the two agree.
