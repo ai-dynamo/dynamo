@@ -73,6 +73,8 @@ from tests.utils.port_utils import (
 
 logger = logging.getLogger(__name__)
 
+_NCCL_PORT_CONFIGS = {"aggregated", "aggregated_logprobs", "completions_only"}
+
 pytest_plugins = ("tests.utils.otel_plugin",)
 
 
@@ -1269,7 +1271,7 @@ def sglang_config_with_dist_ports(sglang_config_test):
 def sglang_config_with_nccl_port(sglang_config_with_dist_ports):
     """Reserve the aggregated worker's rendezvous port until teardown."""
     config = sglang_config_with_dist_ports
-    if config.name != "aggregated":
+    if config.name not in _NCCL_PORT_CONFIGS:
         yield config
         return
 
@@ -1302,7 +1304,7 @@ def test_sglang_deployment(
         sglang_config_with_nccl_port,
         frontend_port=dynamo_dynamic_ports.frontend_port,
     )
-    if config.name == "aggregated":
+    if config.name in _NCCL_PORT_CONFIGS:
         nccl_port = config.script_args[config.script_args.index("--nccl-port") + 1]
         with _PORT_LOCK_FILE.open() as lock_file:
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_SH)
