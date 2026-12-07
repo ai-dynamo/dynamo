@@ -85,6 +85,18 @@ class GMSClientMemoryManager:
         with self._lock:
             return self._ordered_mappings()
 
+    @property
+    def regions(self) -> dict[int, int]:
+        """Live allocations as {va: size}, inside the mapped slabs."""
+        with self._lock:
+            return dict(self._regions)
+
+    @property
+    def lock_type(self) -> GrantedLockType:
+        """The lock the current session was granted."""
+        with self._lock:
+            return self._require_session().lock_type
+
     def owns(self, va: int) -> bool:
         with self._lock:
             return va in self._regions

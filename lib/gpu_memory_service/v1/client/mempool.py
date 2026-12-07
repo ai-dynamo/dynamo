@@ -16,8 +16,9 @@ from typing import TYPE_CHECKING
 import torch
 from gpu_memory_service.client.torch.extensions import _allocator_ext
 from gpu_memory_service.common import utils as common_utils
-from gpu_memory_service.common.locks import RequestedLockType
+from gpu_memory_service.common.locks import GrantedLockType, RequestedLockType
 from gpu_memory_service.common.vmm import get_vmm
+from gpu_memory_service.v1 import refill
 from gpu_memory_service.v1.client.memory_manager import GMSClientMemoryManager
 from gpu_memory_service.v1.client.parameter_storage import (
     copy_non_parameter_tensors_to_default_allocator,
@@ -29,6 +30,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 _WEIGHTS = "weights"
 _KV_CACHE = "kv_cache"
+_SERVER_START_TIMEOUT_S = 120.0
 _allocator_owner_lock = threading.Lock()
 _allocator_owner: object | None = None
 _allocator_initializing: object | None = None
@@ -73,9 +75,19 @@ class TorchMempoolMemoryClient:
         self._weights_state = "OPEN"
         weights: GMSClientMemoryManager | None = None
         kv_cache: GMSClientMemoryManager | None = None
+        self._server: refill.OwnedServer | None = None
         _reserve_allocator(self)
         try:
             self._device = torch.cuda.current_device()
+            # With a refill key the rank owns its server, so a weight-free
+            # suspend can stop it.
+            self._refill = refill.RefillConfig.from_environment()
+            self._donor: refill.Donor | None = None
+            self._weight_sums: dict[int, int] = {}
+            if self._refill is not None:
+                self._server = refill.OwnedServer(self._device)
+                self._server.start(_SERVER_START_TIMEOUT_S)
+                self._donor = refill.Donor(self._device, self._refill)
             vmm = get_vmm()
             weights = GMSClientMemoryManager(_WEIGHTS, vmm, self._device)
             kv_cache = GMSClientMemoryManager(_KV_CACHE, vmm, self._device)
@@ -108,6 +120,8 @@ class TorchMempoolMemoryClient:
             _claim_allocator(self, self._malloc_callback, self._free_callback)
         except BaseException:
             self._disconnect_managers_after_failure(kv_cache, weights)
+            if self._server is not None:
+                self._server.stop()
             _release_allocator_reservation(self)
             raise
 
@@ -173,6 +187,8 @@ class TorchMempoolMemoryClient:
             self._fail()
             raise
         self._weights_state = "PUBLISHED"
+        if self._donor is not None:
+            self._donor.start()
         logger.info(
             "GMS weights committed device=%d models=%d allocations=%d",
             self._device,
@@ -194,10 +210,17 @@ class TorchMempoolMemoryClient:
             self._raise_if_allocator_failed()
             torch.cuda.empty_cache()
             self._raise_if_allocator_failed()
+            if self._refill is not None:
+                self._donor.stop()
+                self._weight_sums = refill.region_checksums(
+                    self._weights.regions, self._device
+                )
             self._weights.unmap_all_vas()
             self._weights.disconnect()
             self._kv_cache.unmap_all_vas()
             self._kv_cache.disconnect()
+            if self._server is not None:
+                self._server.stop()
             self._state = "SUSPENDED"
         except Exception:  # noqa: BLE001
             common_utils.fail(
@@ -213,11 +236,17 @@ class TorchMempoolMemoryClient:
         try:
             self._state = "RESUMING"
             wake_t0 = monotonic()
+            if self._server is not None:
+                self._server.start(_SERVER_START_TIMEOUT_S)
             self._kv_cache.connect(RequestedLockType.RW)
             self._kv_cache.reallocate_all_handles()
             self._kv_cache.remap_all_vas()
-            self._weights.connect(RequestedLockType.RO)
-            self._weights.remap_all_vas()
+            if self._refill is None:
+                self._weights.connect(RequestedLockType.RO)
+                self._weights.remap_all_vas()
+            else:
+                self._refill_weights()
+                self._donor.start()
             self._state = "RUNNING"
             logger.info(
                 "GMS V1 wake complete device=%d total_elapsed=%.3fs",
@@ -229,6 +258,25 @@ class TorchMempoolMemoryClient:
                 "GMS V1 resume failed; terminating the worker process",
                 exc_info=True,
             )
+
+    def _refill_weights(self) -> None:
+        """Map the weights, filling a fresh server's from a peer first.
+
+        Commits only after every allocation is filled and every live region
+        matches its pre-suspend checksum, so no reader maps a partial fill.
+        """
+        self._weights.connect(RequestedLockType.RW_OR_RO)
+        if self._weights.lock_type is GrantedLockType.RO:
+            self._weights.remap_all_vas()
+            return
+        self._weights.reallocate_all_handles()
+        self._weights.remap_all_vas()
+        refill.fill_from_peer(self._weights.mappings, self._device, self._refill)
+        refill.verify_regions(
+            self._weight_sums,
+            refill.region_checksums(self._weights.regions, self._device),
+        )
+        self._weights.commit()
 
     @contextmanager
     def _use_pool(self, domain: str, pool: object) -> Iterator[None]:

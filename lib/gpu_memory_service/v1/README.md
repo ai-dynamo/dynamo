@@ -239,6 +239,34 @@ allocation IDs.
 V1 does not reconstruct models, retain KV contents, scan raw mappings, validate
 model-specific layouts, or implement SGLang integration.
 
+## Weight-free suspend and peer refill
+
+With `DYN_GMS_MX_SOURCE_KEY` set, each rank runs its GPU's V1 server as a
+child process, so the weights are freed with it:
+
+- After it commits its weights, the rank serves them to peers under the key
+  (`v1.snapshot.mx_source`).
+- Suspend stops serving, takes a position-weighted checksum of every live
+  weight region (whole Parameter storage; each 32-bit word times a hash of
+  its index), and stops the server. A process checkpoint then holds no
+  weight memory. The server and donor are children that die with the rank.
+- Resume starts a fresh server. When the weights socket grants RW, the rank
+  recreates its saved allocation IDs and sizes, fills them from a peer
+  serving the same key with the `mx` backend, compares every region with its
+  pre-suspend checksum, and only then commits. An RO grant means the weights
+  are already committed, and they are remapped as usual.
+- No peer within `DYN_GMS_MX_WAIT_SECS` (default 60), a failed transfer, or a
+  checksum mismatch fails the resume, and the worker exits before it maps a
+  partial or wrong weights domain.
+
+The key must change whenever the weights or their layout do, for example
+model revision, image, parallel layout and dtype. Ranks pair with peers by
+GMS device index and allocation order; data a transfer places at the wrong
+offset or on the wrong rank fails the checksum. The bytes of a slab outside
+live regions are not compared: a pruned pool leaves them stale, and they
+differ between replicas. A rank that owns its server cannot also use an
+operator-managed GMS sidecar.
+
 ## Running V1
 
 Start one V1 process per GPU:

@@ -18,6 +18,11 @@ if not HAS_TORCH:
 
 import gpu_memory_service.v1.client.mempool as mempool_module  # noqa: E402
 import torch
+from gpu_memory_service.common.locks import (  # noqa: E402
+    GrantedLockType,
+    RequestedLockType,
+)
+from gpu_memory_service.v1 import refill  # noqa: E402
 from gpu_memory_service.v1.client.mempool import TorchMempoolMemoryClient  # noqa: E402
 
 pytestmark = [
@@ -36,6 +41,7 @@ def test_weight_and_kv_lifecycle(monkeypatch):
     client._active_domain = Mock()
     client._weights = Mock(mappings=("mapping",))
     client._kv_cache = Mock()
+    client._refill = client._server = client._donor = None
     monkeypatch.setattr(client, "_destroy_weights_pool", Mock())
     monkeypatch.setattr(client, "_raise_if_allocator_failed", Mock())
     regions = []
@@ -79,3 +85,93 @@ def test_weight_and_kv_lifecycle(monkeypatch):
     client._weights.commit.assert_called_once_with()
     assert client._state == "RUNNING"
     assert client._weights_state == "PUBLISHED"
+
+
+def _refilling_client(monkeypatch, *, granted=GrantedLockType.RW):
+    """A suspended-and-resumable client whose rank owns its server."""
+    client = object.__new__(TorchMempoolMemoryClient)
+    client._device = 0
+    client._state, client._weights_state = "RUNNING", "PUBLISHED"
+    client._refill = refill.RefillConfig("weights@rev/tp2", 1.0, 25555)
+    calls = Mock()
+    client._server, client._donor = calls.server, calls.donor
+    client._weights, client._kv_cache = calls.weights, calls.kv_cache
+    client._weights.mappings = ("mapping",)
+    client._weights.regions = {0x1000: 64}
+    client._weights.lock_type = granted
+    client._weight_sums = {}
+    monkeypatch.setattr(client, "_raise_if_allocator_failed", Mock())
+    monkeypatch.setattr(torch.cuda, "empty_cache", Mock())
+    monkeypatch.setattr(mempool_module.gc, "collect", Mock())
+    sums = iter([{0x1000: 7}, {0x1000: 7}])
+    monkeypatch.setattr(refill, "region_checksums", lambda regions, device: next(sums))
+    monkeypatch.setattr(refill, "fill_from_peer", calls.fill)
+    return client, calls
+
+
+def _names(calls):
+    return [name for name, _, _ in calls.mock_calls]
+
+
+def test_weight_free_suspend_and_refill(monkeypatch):
+    """Suspend stops serving and the server; resume fills, checks, then commits."""
+    client, calls = _refilling_client(monkeypatch)
+    client.suspend()
+    assert _names(calls) == [
+        "donor.stop",
+        "weights.unmap_all_vas",
+        "weights.disconnect",
+        "kv_cache.unmap_all_vas",
+        "kv_cache.disconnect",
+        "server.stop",
+    ]
+    assert client._weight_sums == {0x1000: 7}
+    calls.reset_mock()
+    client.resume()
+    assert _names(calls) == [
+        "server.start",
+        "kv_cache.connect",
+        "kv_cache.reallocate_all_handles",
+        "kv_cache.remap_all_vas",
+        "weights.connect",
+        "weights.reallocate_all_handles",
+        "weights.remap_all_vas",
+        "fill",
+        "weights.commit",
+        "donor.start",
+    ]
+    calls.weights.connect.assert_called_once_with(RequestedLockType.RW_OR_RO)
+    calls.fill.assert_called_once_with(("mapping",), 0, client._refill)
+    assert client._state == "RUNNING"
+
+
+@pytest.mark.parametrize("failure", ["interrupted", "mismatch"])
+def test_partial_or_wrong_refill_never_commits(monkeypatch, failure):
+    """A worker cannot wake on a partly filled or differing weights domain."""
+    client, calls = _refilling_client(monkeypatch)
+    client.suspend()
+    if failure == "interrupted":
+        calls.fill.side_effect = RuntimeError("NIXL transfer failed after 3 of 9")
+    else:
+        sums = iter([{0x1000: 8}])
+        monkeypatch.setattr(
+            refill, "region_checksums", lambda regions, device: next(sums)
+        )
+    monkeypatch.setattr(
+        mempool_module.common_utils, "fail", Mock(side_effect=SystemExit(1))
+    )
+    with pytest.raises(SystemExit):
+        client.resume()
+    calls.weights.commit.assert_not_called()
+    calls.donor.start.assert_not_called()
+    assert client._state == "RESUMING"
+
+
+def test_committed_weights_are_remapped_without_refill(monkeypatch):
+    client, calls = _refilling_client(monkeypatch, granted=GrantedLockType.RO)
+    client.suspend()
+    calls.reset_mock()
+    client.resume()
+    calls.fill.assert_not_called()
+    calls.weights.commit.assert_not_called()
+    calls.weights.remap_all_vas.assert_called_once_with()

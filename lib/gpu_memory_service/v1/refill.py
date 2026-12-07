@@ -1,0 +1,302 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Weight-free suspend for one rank, refilled from a ModelExpress peer.
+
+With ``DYN_GMS_MX_SOURCE_KEY`` set, a rank runs its GPU's GMS V1 server as a
+child process and serves its committed weights to peers under that key.
+Suspending stops both, so a process checkpoint holds no weight memory.
+Resuming starts a fresh server, fills the rank's saved weight allocations
+from a peer serving the same key, and checks every live weight region
+against the checksum taken before the suspend.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import subprocess
+import sys
+import threading
+import time
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+
+from gpu_memory_service.snapshot.transfer import (
+    FileTransferSource,
+    GMSSnapshotConfig,
+    GMSTransferTarget,
+)
+from gpu_memory_service.v1 import device as device_identity
+from gpu_memory_service.v1.client.mapping import LocalMapping
+
+logger = logging.getLogger(__name__)
+
+SOURCE_KEY_ENV = "DYN_GMS_MX_SOURCE_KEY"
+WAIT_ENV = "DYN_GMS_MX_WAIT_SECS"
+LISTEN_PORT_ENV = "DYN_GMS_MX_LISTEN_PORT"
+_DOMAINS = ("weights", "kv_cache")
+_POLL_S = 1.0
+_CHECKSUM_CHUNK_WORDS = 1 << 24
+_KNUTH = 2654435761
+_STOP_TIMEOUT_S = 30.0
+
+
+@dataclass(frozen=True)
+class RefillConfig:
+    """Where a rank's weights come from after a weight-free suspend.
+
+    Attributes:
+        source_key: ModelExpress key every replica of these weights serves
+            under. It must change whenever the weights or their layout do.
+        wait_s: How long a resume waits for a peer to serve the key.
+        listen_port: NIXL listen port of GMS device 0; device N uses this + N.
+    """
+
+    source_key: str
+    wait_s: float
+    listen_port: int
+
+    @classmethod
+    def from_environment(cls) -> RefillConfig | None:
+        """The configuration from ``DYN_GMS_MX_*``, or None when unset."""
+        source_key = os.environ.get(SOURCE_KEY_ENV)
+        if not source_key:
+            return None
+        return cls(
+            source_key,
+            float(os.environ.get(WAIT_ENV, "60")),
+            int(os.environ.get(LISTEN_PORT_ENV, "25555")),
+        )
+
+
+def gms_device(cuda_device: int) -> int:
+    """The GMS device index (PCI bus order) of a CUDA ordinal."""
+    uuid = device_identity.get_device_uuid(cuda_device)
+    for index, gpu in enumerate(device_identity.node_gpus()):
+        if gpu.uuid == uuid:
+            return index
+    raise RuntimeError(f"GPU {uuid} is not one this container can open")
+
+
+# Runs a module as __main__ in a child that dies with its parent: GMS servers
+# and donors hold GPU memory, and a rank killed without stop() must not leave
+# them to PID 1. argv: parent PID, module, module arguments.
+_CHILD_BOOT = """
+import ctypes, os, runpy, signal, sys
+ctypes.CDLL(None, use_errno=True).prctl(1, signal.SIGKILL)  # PR_SET_PDEATHSIG
+if os.getppid() != int(sys.argv[1]):
+    sys.exit(1)
+sys.argv = sys.argv[2:]
+runpy.run_module(sys.argv[0], run_name="__main__", alter_sys=True)
+"""
+
+
+class _Child:
+    """A ``python -m`` child process that SIGTERM stops and that dies with us."""
+
+    def __init__(self, argv: Sequence[str]):
+        self._module_argv = list(argv)
+        self._process: subprocess.Popen | None = None
+
+    @property
+    def running(self) -> bool:
+        return self._process is not None and self._process.poll() is None
+
+    def start(self) -> None:
+        """Start the child.
+
+        Raises:
+            RuntimeError: Called off the main thread, or already running. The
+                kernel sends the parent-death signal when the thread that
+                started the child ends, so only the main thread, which lives
+                as long as the process, may start one. vLLM runs a worker's
+                init and its RPCs on that thread.
+        """
+        if threading.current_thread() is not threading.main_thread():
+            raise RuntimeError(
+                f"{self._module_argv[0]} must be started from the main thread"
+            )
+        if self.running:
+            raise RuntimeError(f"{self._module_argv[0]} is already running")
+        self._process = subprocess.Popen(
+            [sys.executable, "-c", _CHILD_BOOT, str(os.getpid()), *self._module_argv]
+        )
+
+    def exited(self) -> int | None:
+        """The exit status, or None while it runs."""
+        return None if self._process is None else self._process.poll()
+
+    def stop(self) -> None:
+        if self._process is None:
+            return
+        process, self._process = self._process, None
+        process.terminate()
+        try:
+            process.wait(_STOP_TIMEOUT_S)
+        except subprocess.TimeoutExpired:
+            logger.warning("%s ignored SIGTERM; killing it", self._module_argv[0])
+            process.kill()
+            process.wait()
+
+
+class OwnedServer:
+    """This rank's GMS V1 server, run as a child of the worker."""
+
+    def __init__(self, cuda_device: int):
+        index = gms_device(cuda_device)
+        uuid = device_identity.get_device_uuid(cuda_device)
+        self._sockets = [device_identity.get_socket_path(uuid, d) for d in _DOMAINS]
+        self._child = _Child(["gpu_memory_service.cli.server", "--device", str(index)])
+
+    def start(self, timeout_s: float) -> None:
+        """Start the server and wait for both of its sockets."""
+        for path in self._sockets:
+            if os.path.exists(path):
+                os.unlink(path)
+        self._child.start()
+        deadline = time.monotonic() + timeout_s
+        while not all(os.path.exists(path) for path in self._sockets):
+            if (status := self._child.exited()) is not None:
+                raise RuntimeError(f"GMS V1 server exited with {status} at start")
+            if time.monotonic() > deadline:
+                self._child.stop()
+                raise TimeoutError(f"GMS V1 server not up within {timeout_s} s")
+            time.sleep(_POLL_S / 10)
+
+    def stop(self) -> None:
+        """Stop the server; its allocations, the weights among them, go away."""
+        self._child.stop()
+
+
+class Donor:
+    """Serves this rank's committed weights to restoring peers."""
+
+    def __init__(self, cuda_device: int, config: RefillConfig):
+        self._child = _Child(
+            [
+                "gpu_memory_service.v1.snapshot.mx_source",
+                "--device",
+                str(gms_device(cuda_device)),
+                "--source-key",
+                config.source_key,
+            ]
+        )
+
+    def start(self) -> None:
+        self._child.start()
+
+    def stop(self) -> None:
+        self._child.stop()
+
+
+def region_checksums(regions: Mapping[int, int], device: int) -> dict[int, int]:
+    """A position-weighted checksum of each live weight region, keyed by VA.
+
+    Regions hold whole Parameter storage. The gaps a pruned weight pool leaves
+    between them hold stale bytes, which differ between replicas.
+    """
+    from gpu_memory_service.snapshot.backends.mx import byte_tensors
+
+    vas = sorted(regions)
+    tensors = byte_tensors([(va, regions[va]) for va in vas], device)
+    sums = [position_checksum(tensor) for tensor in tensors.values()]
+    return dict(zip(vas, (int(s) for s in sums), strict=True))
+
+
+def position_checksum(data):
+    """Sum of each 32-bit word times a weight that depends on its index.
+
+    Moving a chunk to another offset, or swapping two words, changes the sum.
+    Works through ``_CHECKSUM_CHUNK_WORDS`` words at a time, so its
+    temporaries stay within a few hundred MiB of a nearly full GPU.
+
+    Args:
+        data: A 1-D uint8 tensor.
+
+    Returns:
+        A 0-d int64 tensor on the data's device.
+    """
+    import torch
+
+    words = data.numel() // 4
+    view = data[: words * 4].view(torch.int32)
+    total = torch.zeros((), dtype=torch.int64, device=data.device)
+    for start in range(0, words, _CHECKSUM_CHUNK_WORDS):
+        chunk = view[start : start + _CHECKSUM_CHUNK_WORDS].to(torch.int64)
+        index = torch.arange(
+            start, start + chunk.numel(), dtype=torch.int64, device=data.device
+        )
+        # Unsigned word times Knuth's multiplicative hash of its index, mod 2^64.
+        total += ((chunk & 0xFFFFFFFF) * (index * _KNUTH + 1)).sum()
+    tail = data[words * 4 :].to(torch.int64)
+    index = torch.arange(tail.numel(), dtype=torch.int64, device=data.device)
+    return total + (tail * ((index + words) * _KNUTH + 3)).sum()
+
+
+def verify_regions(before: Mapping[int, int], after: Mapping[int, int]) -> None:
+    """Raise unless every region captured before is unchanged after."""
+    if set(before) != set(after):
+        raise RuntimeError(
+            f"GMS weight regions changed: {len(before)} before, {len(after)} after"
+        )
+    bad = [va for va in before if before[va] != after[va]]
+    if bad:
+        raise RuntimeError(
+            f"{len(bad)} of {len(before)} refilled GMS weight regions differ "
+            f"from the capture, first at VA {bad[0]:#x}"
+        )
+
+
+def fill_from_peer(
+    mappings: Sequence[LocalMapping],
+    cuda_device: int,
+    config: RefillConfig,
+) -> None:
+    """Fill ``mappings``, mapped RW, from a peer serving ``config.source_key``.
+
+    Allocations pair with the peer's in order and must agree on size. Waits
+    up to ``config.wait_s`` for a peer; any other failure raises at once.
+    """
+    from gpu_memory_service.snapshot.backends.mx import MXTransferBackend
+
+    index = gms_device(cuda_device)
+    sources = [
+        FileTransferSource(m.allocation_id, "", 0, m.aligned_size) for m in mappings
+    ]
+    targets = {
+        m.allocation_id: GMSTransferTarget(
+            m.allocation_id, m.base, cuda_device, m.aligned_size
+        )
+        for m in mappings
+    }
+    snapshot_config = GMSSnapshotConfig(
+        device=cuda_device,
+        max_workers=1,
+        backend_config={
+            "mx_rank": index,
+            "mx_source_key": config.source_key,
+            "mx_listen_port": config.listen_port + index,
+        },
+    )
+    deadline = time.monotonic() + config.wait_s
+    started = time.monotonic()
+    while True:
+        backend = MXTransferBackend(config=snapshot_config)
+        try:
+            backend.start_restore(sources).restore(targets)
+            break
+        except RuntimeError as exc:
+            if "unavailable" not in str(exc) or time.monotonic() > deadline:
+                raise
+        finally:
+            backend.close()
+        time.sleep(_POLL_S)
+    logger.info(
+        "GMS V1 refilled device=%d allocations=%d bytes=%d from %s in %.3fs",
+        cuda_device,
+        len(sources),
+        sum(s.byte_count for s in sources),
+        config.source_key,
+        time.monotonic() - started,
+    )

@@ -1,0 +1,213 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+import pathlib
+import subprocess
+import sys
+import threading
+import time
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+from _deps import HAS_GMS, HAS_TORCH
+
+if not HAS_GMS:
+    pytest.skip(
+        "gpu_memory_service package is not available in this test image",
+        allow_module_level=True,
+    )
+
+if not HAS_TORCH:
+    pytest.skip("PyTorch is required", allow_module_level=True)
+
+import gpu_memory_service.snapshot.backends.mx as mx_module  # noqa: E402
+import torch  # noqa: E402
+from gpu_memory_service.v1 import refill  # noqa: E402
+
+pytestmark = [
+    pytest.mark.pre_merge,
+    pytest.mark.unit,
+    pytest.mark.gpu_0,
+    pytest.mark.none,
+]
+
+
+def test_config_from_environment(monkeypatch):
+    monkeypatch.delenv(refill.SOURCE_KEY_ENV, raising=False)
+    assert refill.RefillConfig.from_environment() is None
+    monkeypatch.setenv(refill.SOURCE_KEY_ENV, "glm@rev/tp2")
+    monkeypatch.setenv(refill.WAIT_ENV, "300")
+    assert refill.RefillConfig.from_environment() == refill.RefillConfig(
+        "glm@rev/tp2", 300.0, 25555
+    )
+
+
+def test_position_checksum_sees_misplaced_and_swapped_data(monkeypatch):
+    monkeypatch.setattr(refill, "_CHECKSUM_CHUNK_WORDS", 3)
+    data = torch.arange(37, dtype=torch.uint8)
+    chunks_moved = torch.cat([data[16:32], data[:16], data[32:]])
+    words_swapped = data.clone()
+    words_swapped[0:4], words_swapped[4:8] = data[4:8], data[0:4]
+    tail_changed = data.clone()
+    tail_changed[-1] += 1
+    sums = {
+        int(refill.position_checksum(d))
+        for d in (data, chunks_moved, words_swapped, tail_changed)
+    }
+    assert len(sums) == 4
+    assert int(refill.position_checksum(data.clone())) == int(
+        refill.position_checksum(data)
+    )
+
+
+def test_verify_regions():
+    refill.verify_regions({1: 10, 2: 20}, {1: 10, 2: 20})
+    with pytest.raises(RuntimeError, match="1 of 2 refilled"):
+        refill.verify_regions({1: 10, 2: 20}, {1: 10, 2: 21})
+    with pytest.raises(RuntimeError, match="regions changed"):
+        refill.verify_regions({1: 10, 2: 20}, {1: 10})
+
+
+class _Backend:
+    """Fails with each queued error in turn, then fills."""
+
+    errors: list[Exception] = []
+    restores: list[dict] = []
+
+    def __init__(self, *, config):
+        self.config = config
+
+    def start_restore(self, sources):
+        session = Mock()
+
+        def restore(targets):
+            if self.errors:
+                raise self.errors.pop(0)
+            self.restores.append(targets)
+
+        session.restore.side_effect = restore
+        return session
+
+    def close(self):
+        pass
+
+
+@pytest.fixture
+def backend(monkeypatch):
+    _Backend.errors, _Backend.restores = [], []
+    monkeypatch.setattr(mx_module, "MXTransferBackend", _Backend)
+    monkeypatch.setattr(refill, "gms_device", lambda cuda_device: 3)
+    monkeypatch.setattr(refill, "_POLL_S", 0.0)
+    return _Backend
+
+
+_MAPPINGS = (SimpleNamespace(allocation_id="a", base=0x1000, aligned_size=4096),)
+
+
+def test_fill_waits_for_a_peer(backend):
+    unavailable = RuntimeError("ModelExpress RDMA P2P is unavailable")
+    backend.errors = [unavailable, unavailable]
+    refill.fill_from_peer(_MAPPINGS, 0, refill.RefillConfig("k", 5.0, 25555))
+    [targets] = backend.restores
+    assert targets["a"].va == 0x1000 and targets["a"].byte_count == 4096
+
+
+def test_fill_gives_up_without_a_peer(backend):
+    backend.errors = [RuntimeError("ModelExpress RDMA P2P is unavailable")] * 1000
+    with pytest.raises(RuntimeError, match="unavailable"):
+        refill.fill_from_peer(_MAPPINGS, 0, refill.RefillConfig("k", 0.0, 25555))
+
+
+def test_fill_does_not_retry_a_failed_transfer(backend):
+    backend.errors = [RuntimeError("transfer failed")]
+    with pytest.raises(RuntimeError, match="transfer failed"):
+        refill.fill_from_peer(_MAPPINGS, 0, refill.RefillConfig("k", 60.0, 25555))
+    assert backend.restores == []
+
+
+def test_server_start_fails_when_it_exits(monkeypatch, tmp_path):
+    monkeypatch.setenv("GMS_SOCKET_DIR", str(tmp_path))
+    monkeypatch.setattr(refill, "gms_device", lambda cuda_device: 0)
+    monkeypatch.setattr(
+        refill.device_identity, "get_device_uuid", lambda cuda_device: "GPU-x"
+    )
+    server = refill.OwnedServer(0)
+    server._child = refill._Child(["this_module_does_not_exist"])
+    with pytest.raises(RuntimeError, match="exited with 1 at start"):
+        server.start(timeout_s=30.0)
+
+
+@pytest.fixture
+def sleeper(monkeypatch, tmp_path):
+    """A module that ignores SIGTERM and sleeps, importable by children."""
+    (tmp_path / "gms_test_sleeper.py").write_text(
+        "import signal, time\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "print('ready', flush=True)\n"
+        "time.sleep(60)\n"
+    )
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path))
+    return "gms_test_sleeper"
+
+
+def test_child_is_killed_when_it_ignores_sigterm(monkeypatch, sleeper):
+    monkeypatch.setattr(refill, "_STOP_TIMEOUT_S", 0.2)
+    child = refill._Child([sleeper])
+    child.start()
+    # Let it install the handler, so the stop has to kill it.
+    time.sleep(1.0)
+    child.stop()
+    assert not child.running
+
+
+def test_child_dies_with_its_parent(sleeper):
+    """A rank killed without stop() must not leave its GMS children behind."""
+    parent = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import time\n"
+            "from gpu_memory_service.v1 import refill\n"
+            f"child = refill._Child([{sleeper!r}])\n"
+            "child.start()\n"
+            "print(child._process.pid, flush=True)\n"
+            "time.sleep(60)\n",
+        ],
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    child_pid = int(parent.stdout.readline())
+    time.sleep(1.0)
+    parent.kill()
+    parent.wait()
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and _alive(child_pid):
+        time.sleep(0.1)
+    assert not _alive(child_pid)
+
+
+def _alive(pid):
+    try:
+        state = (
+            pathlib.Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+        )
+    except FileNotFoundError:
+        return False
+    return state != "Z"
+
+
+def test_child_is_refused_off_the_main_thread(sleeper):
+    """Its parent-death signal would fire when the starting thread ends."""
+    errors = []
+
+    def start():
+        try:
+            refill._Child([sleeper]).start()
+        except RuntimeError as error:
+            errors.append(error)
+
+    thread = threading.Thread(target=start)
+    thread.start()
+    thread.join()
+    assert "main thread" in str(errors[0])
