@@ -7,6 +7,7 @@ None."""
 
 import asyncio
 import base64
+import errno
 import http.server
 import io
 import json
@@ -1228,6 +1229,55 @@ async def test_video_error_never_echoes_an_inline_media_payload(
     assert "payload elided" in message
     assert "install_media_decoders trtllm" in message
     assert len(message) < 2_000, f"error message is unbounded: {len(message)} chars"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["tempfile", "vendor", "nvdec"])
+@pytest.mark.parametrize(
+    "error",
+    [
+        MemoryError("Cannot allocate memory"),
+        OSError(errno.ENOMEM, "Cannot allocate memory"),
+        OSError(errno.EMFILE, "Too many open files"),
+        OSError(errno.ENFILE, "Too many open files in system"),
+    ],
+)
+async def test_video_resource_fault_is_not_a_client_error(
+    monkeypatch, stage, error
+) -> None:
+    processor = MultimodalRequestProcessor(
+        model_type="multimodal",
+        model_dir="unused",
+        max_file_size_mb=10,
+        tokenizer=MagicMock(),
+    )
+    monkeypatch.setattr(mmp, "probe_video_codec", lambda _content: "h264")
+    monkeypatch.setattr(mmp, "should_use_nvdec", lambda _codec: stage == "nvdec")
+    fallback = AsyncMock(side_effect=error if stage == "vendor" else None)
+    monkeypatch.setattr(mmp, "async_load_video", fallback)
+
+    if stage == "tempfile":
+        monkeypatch.setattr(
+            mmp.tempfile, "NamedTemporaryFile", MagicMock(side_effect=error)
+        )
+    elif stage == "nvdec":
+        monkeypatch.setattr(mmp, "_nvdec_video_data", MagicMock(side_effect=error))
+
+    with pytest.raises(type(error)) as raised:
+        await processor.process_openai_request(
+            {
+                "multi_modal_data": {
+                    "video_url": [{"Url": "data:video/mp4;base64,AAAA"}]
+                },
+                "token_ids": [1],
+            },
+            embeddings=None,
+            ep_disaggregated_params=None,
+        )
+
+    assert raised.value is error
+    if stage == "nvdec":
+        fallback.assert_not_called()
 
 
 @pytest.mark.asyncio

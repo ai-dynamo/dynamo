@@ -15,6 +15,7 @@
 
 import asyncio
 import dataclasses
+import errno
 import logging
 import tempfile
 import time
@@ -777,6 +778,12 @@ class MultimodalRequestProcessor:
                                     _nvdec_video_data, content, self.num_video_frames
                                 )
                             except Exception as exc:  # noqa: BLE001 - fall back
+                                if isinstance(exc, MemoryError) or (
+                                    isinstance(exc, OSError)
+                                    and exc.errno
+                                    in (errno.EMFILE, errno.ENFILE, errno.ENOMEM)
+                                ):
+                                    raise
                                 logging.warning(
                                     "NVDEC decode failed (%s); using the vendor "
                                     "video decoder",
@@ -841,6 +848,11 @@ class MultimodalRequestProcessor:
                         500, f"Failed to load video ({source}): {e}", source
                     ) from e
                 except Exception as e:
+                    if isinstance(e, MemoryError) or (
+                        isinstance(e, OSError)
+                        and e.errno in (errno.EMFILE, errno.ENFILE, errno.ENOMEM)
+                    ):
+                        raise
                     status = getattr(e, "status", None) or getattr(e, "code", None)
                     raise HttpStatusError(
                         status if isinstance(status, int) and status >= 400 else 400,

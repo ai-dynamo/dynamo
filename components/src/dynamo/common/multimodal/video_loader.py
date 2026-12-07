@@ -271,6 +271,11 @@ class VideoLoader:
                     **self._extract_nvdec_args(media_io),
                 )
             except Exception as exc:  # noqa: BLE001 - fall back to software decode
+                if isinstance(exc, MemoryError) or (
+                    isinstance(exc, OSError)
+                    and exc.errno in (errno.EMFILE, errno.ENFILE, errno.ENOMEM)
+                ):
+                    raise
                 logger.warning(
                     "NVDEC decode failed for a %s clip (%s); using software decode",
                     codec,

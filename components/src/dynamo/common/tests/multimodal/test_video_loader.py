@@ -327,6 +327,34 @@ async def test_decode_video_bytes_routes_h264_to_nvdec(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [
+        MemoryError("Cannot allocate memory"),
+        OSError(errno.ENOMEM, "Cannot allocate memory"),
+        OSError(errno.EMFILE, "Too many open files"),
+        OSError(errno.ENFILE, "Too many open files in system"),
+    ],
+)
+async def test_decode_video_bytes_preserves_nvdec_resource_error(monkeypatch, error):
+    loader = VideoLoader()
+    monkeypatch.setattr(video_loader_module, "probe_video_codec", lambda _b: "h264")
+    monkeypatch.setattr(video_loader_module, "should_use_nvdec", lambda _c: True)
+
+    def fail_decode(*_args, **_kwargs):
+        raise error
+
+    monkeypatch.setattr(video_loader_module, "decode_video_nvdec", fail_decode)
+    media_io = _RecordingMediaIO(np.zeros((1, 2, 2, 3), dtype=np.uint8))
+
+    with pytest.raises(type(error)) as raised:
+        await loader._decode_video_bytes(b"h264-bytes", media_io)
+
+    assert raised.value is error
+    assert media_io.calls == []
+
+
+@pytest.mark.asyncio
 async def test_decode_video_bytes_routes_royalty_free_to_software(monkeypatch):
     loader = VideoLoader()
     frames = np.zeros((1, 2, 2, 3), dtype=np.uint8)
