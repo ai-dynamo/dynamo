@@ -2868,6 +2868,7 @@ dependencies = [
  "dynamo-runtime",
  "futures",
  "prost 0.13.5",
+ "rmp",
  "rmp-serde",
  "serde",
  "serde_bytes",

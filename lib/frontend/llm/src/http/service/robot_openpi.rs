@@ -184,15 +184,7 @@ where
             Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
             Some(Ok(Message::Close(close))) => {
                 let (code, reason) = close.map(|c| (c.code, c.reason.to_string())).unzip();
-                return RelayEnd::ClientClose(
-                    requests.clone(),
-                    ActionFrame {
-                        kind: ActionFrameKind::Close,
-                        data: Default::default(),
-                        code,
-                        reason,
-                    },
-                );
+                return RelayEnd::ClientClose(requests.clone(), ActionFrame::close(code, reason));
             }
             Some(Err(error)) => {
                 tracing::debug!(%error, "robot OpenPI client socket error");
