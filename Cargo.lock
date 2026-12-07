@@ -3765,6 +3765,7 @@ version = "1.9.0"
 dependencies = [
  "async-trait",
  "criterion",
+ "dynamo-error",
  "dynamo-kv-hints",
  "dynamo-kv-indexer",
  "dynamo-kv-router",

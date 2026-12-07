@@ -54,6 +54,8 @@ pub fn register(registry: &mut RouterPluginRegistry) -> Result<(), RouterPluginR
     two_tier_cost_fn::register(registry)?;
     thunderagent::register(registry)?;
     output_length::register(registry)?;
+    #[cfg(target_os = "linux")]
+    duru::register(registry)?;
     Ok(())
 }
 

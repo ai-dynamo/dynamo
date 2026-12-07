@@ -3,6 +3,7 @@
 
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
+use tokio::time::Instant;
 
 /// Model, adapter and caller namespace under which identical token IDs denote
 /// the same logical prefix. Values come from the request, before worker selection.
@@ -24,7 +25,7 @@ struct TokenPrompt {
 #[derive(Default)]
 struct TokenHistory {
     prompt: OnceLock<TokenPrompt>,
-    output: OnceLock<Vec<u32>>,
+    terminal: OnceLock<(Instant, Vec<u32>)>,
     returned_tokens: AtomicUsize,
 }
 
@@ -107,14 +108,16 @@ impl RequestProgress {
     /// Returned tokens available before a terminal callback, including a partial
     /// reply followed by cancellation. An unexecuted turn has no transcript.
     pub fn finished_output_token_ids(&self) -> Option<&[u32]> {
-        Some(
-            self.observed
-                .token_history
-                .as_ref()?
-                .output
-                .get()?
-                .as_slice(),
-        )
+        self.finished_token_history()
+            .map(|(_, ids)| ids)
+            .filter(|ids| !ids.is_empty())
+    }
+
+    /// Host completion time and returned tokens, available even if the terminal
+    /// callback is still queued. A turn with no returned tokens has an empty slice.
+    pub fn finished_token_history(&self) -> Option<(Instant, &[u32])> {
+        let (at, ids) = self.observed.token_history.as_ref()?.terminal.get()?;
+        Some((*at, ids))
     }
 
     /// Whether the reply ended in a tool call: `finish_reason: tool_calls` on any choice of
@@ -155,10 +158,10 @@ impl RequestProgressUpdater {
     }
 
     pub(crate) fn finish_token_history(&self, output: &mut Vec<u32>) {
-        if !output.is_empty()
-            && let Some(history) = &self.observed.token_history
-        {
-            let _ = history.output.set(std::mem::take(output));
+        if let Some(history) = &self.observed.token_history {
+            let _ = history
+                .terminal
+                .set((Instant::now(), std::mem::take(output)));
         }
     }
 

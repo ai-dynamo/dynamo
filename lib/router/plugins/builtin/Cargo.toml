@@ -13,6 +13,7 @@ description = "Router plugins shipped with Dynamo"
 
 [dependencies]
 fastrand = "2"
+dynamo-error.workspace = true
 parking_lot.workspace = true
 dynamo-kv-router = { workspace = true }
 serde.workspace = true

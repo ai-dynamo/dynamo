@@ -3126,6 +3126,7 @@ name = "dynamo-router-policies"
 version = "1.9.0"
 dependencies = [
  "async-trait",
+ "dynamo-error",
  "dynamo-kv-router",
  "fastrand",
  "libc",

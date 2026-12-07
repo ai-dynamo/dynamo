@@ -472,6 +472,13 @@ impl State {
         }
     }
 
+    /// Retire an idle program after a control-only session close. Generating turns
+    /// finish through their ordinary terminal event before this is called.
+    pub(crate) fn end_program(&mut self, session_id: &str) {
+        debug_assert!(!self.in_flight.contains_key(session_id));
+        self.remove_program(session_id);
+    }
+
     /// Rebalances after the ledger changed: drops expired programs and dead ranks, resumes
     /// paused programs that fit, and pauses idle programs on ranks over the threshold. Returns
     /// whether any program changed. Per-rank charges are maintained by every program change,

@@ -21,3 +21,8 @@ use thiserror::Error;
 pub struct DuruError(pub String);
 
 pub type Result<T> = std::result::Result<T, DuruError>;
+
+#[cfg(target_os = "linux")]
+mod classifier;
+#[cfg(target_os = "linux")]
+pub(crate) use classifier::register;
