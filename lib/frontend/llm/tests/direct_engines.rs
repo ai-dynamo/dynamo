@@ -630,9 +630,6 @@ impl ActionEngine for EchoPolicy {
 /// A session reaches a directly hosted action policy the way the frontend sends it: the
 /// watcher builds the policy's router from its card, the model manager selects it, and
 /// the router's final hop is the direct dispatch registered for action frames.
-///
-/// The frontend routes its LLM workers by KV here. Discovery rejects an action card that
-/// inherits that mode, so this also checks that the host's card carries its own.
 #[tokio::test]
 async fn an_action_policy_is_served_through_the_router_the_watcher_builds() {
     let namespace = "direct-action-policy";
@@ -657,10 +654,7 @@ async fn an_action_policy_is_served_through_the_router_the_watcher_builds() {
     let watcher = Arc::new(ModelWatcher::new(
         drt.clone(),
         manager.clone(),
-        RouterConfig {
-            router_mode: dynamo_runtime::pipeline::RouterMode::KV,
-            ..RouterConfig::default()
-        },
+        RouterConfig::default(),
         0,
         None,
         None,

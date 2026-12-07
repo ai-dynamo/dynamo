@@ -36,7 +36,6 @@ use dynamo_model_card::local_model::runtime_config::{
     DIRECT_KV_EVENTS_ENDPOINTS_RUNTIME_KEY, DIRECT_KV_EVENTS_IDEMPOTENT_STORES_RUNTIME_KEY,
 };
 use dynamo_model_card::model_type::{ModelInput, ModelType};
-use dynamo_model_card::router_config::RouterConfig;
 use dynamo_router_protocol::worker_type::WorkerType;
 use dynamo_runtime::DistributedRuntime;
 use dynamo_runtime::component::{Instance, TransportType};
@@ -45,7 +44,7 @@ use dynamo_runtime::pipeline::network::StreamPrologueError;
 use dynamo_runtime::pipeline::network::egress::addressed_router::pre_stream_failure_error;
 use dynamo_runtime::pipeline::{
     AddressedRequest, AsyncEngine, AsyncEngineContextProvider, Context, Error, ManyIn, ManyOut,
-    ResponseStream, RouterMode, SingleIn, StreamingDispatch,
+    ResponseStream, SingleIn, StreamingDispatch,
 };
 use dynamo_runtime::protocols::annotated::Annotated;
 use futures::future::BoxFuture;
@@ -626,15 +625,6 @@ impl DirectEngineHost {
                 card.model_type = ModelType::Actions;
                 card.model_input = ModelInput::Text;
                 card.worker_type = Some(WorkerType::Aggregated);
-                // Discovery rejects an action card under any router mode but
-                // round-robin and random, and a card with no routing of its
-                // own inherits the frontend's. This frontend built the engine,
-                // so its mode for LLM workers must not leave the policy
-                // started and unroutable.
-                card.router_config = Some(RouterConfig {
-                    router_mode: RouterMode::RoundRobin,
-                    ..RouterConfig::default()
-                });
                 card
             }
             EngineKind::Llm(_) | EngineKind::Raw(_) => {
@@ -1660,8 +1650,8 @@ mod tests {
     }
 
     /// An action policy registers as an aggregated, text-input Actions model
-    /// that is routed round-robin, serves its sessions through the direct
-    /// dispatch, and leaves discovery and dispatch when it is lost.
+    /// that leaves routing to the frontend, serves its sessions through the
+    /// direct dispatch, and leaves discovery and dispatch when it is lost.
     ///
     /// The clock is paused: once the policy is lost the host probes it again
     /// after `REPROBE_INITIAL_DELAY`, and each failed probe cleans up the
@@ -1708,9 +1698,9 @@ mod tests {
         assert_eq!(card.model_type, ModelType::Actions);
         assert_eq!(card.model_input, ModelInput::Text);
         assert_eq!(card.worker_type, Some(WorkerType::Aggregated));
-        assert_eq!(
-            card.router_config.map(|routing| routing.router_mode),
-            Some(RouterMode::RoundRobin)
+        assert!(
+            card.router_config.is_none(),
+            "the card must leave routing to the frontend's router mode"
         );
 
         let frames = vec![
