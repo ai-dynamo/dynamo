@@ -720,25 +720,35 @@ impl RoutingHost {
         request: &PreprocessedRequest,
         error: Error,
     ) -> Error {
+        // Checked first: it is one field, and it returns for every aggregated and unstaged leg.
+        if !request.staged_kv_cleanup {
+            return error;
+        }
         // Only "no worker to choose" outcomes: none matched, or a retry's exclusions left none,
         // which migration reports as unavailable, or as exhausted after an overloaded attempt.
+        // Without an exclusion, an unavailable or exhausted error is a policy-filter rejection or
+        // a pool overload, whose domain has a decode worker, so it skips the scan below.
         // Cancellation, deadlines and invalid requests keep their own class.
         let no_candidate = error.chain().any(|cause| {
             matches!(
                 cause.downcast_ref::<KvSchedulerError>(),
                 Some(KvSchedulerError::NoEndpoints)
             )
-        }) || match_error_chain(
-            error.as_ref(),
-            &[ErrorType::Unavailable, ErrorType::ResourceExhausted],
-            &[
-                ErrorType::Cancelled,
-                ErrorType::DeadlineExceeded,
-                ErrorType::InvalidArgument,
-            ],
-        );
+        }) || (request
+            .migration_state
+            .as_ref()
+            .is_some_and(|state| !state.excluded_worker_ids().is_empty())
+            && match_error_chain(
+                error.as_ref(),
+                &[ErrorType::Unavailable, ErrorType::ResourceExhausted],
+                &[
+                    ErrorType::Cancelled,
+                    ErrorType::DeadlineExceeded,
+                    ErrorType::InvalidArgument,
+                ],
+            ));
         // Classifier failures are other scheduler errors, so they keep their own response.
-        if !request.staged_kv_cleanup || !no_candidate {
+        if !no_candidate {
             return error;
         }
         let routing = request.routing.as_ref();
@@ -780,11 +790,17 @@ impl RoutingHost {
             %error,
             "No available decode worker in the prefill worker's KV-transfer domain"
         );
+        let domain = domain_taints
+            .iter()
+            .map(|taint| taint.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let prefill = prefill_worker_id.map_or_else(|| "unknown".to_string(), |id| id.to_string());
         let unavailable = DynamoError::builder()
             .error_type(ErrorType::WorkerUnavailable)
             .message(format!(
-                "no available decode worker in KV-transfer domain {domain_taints:?} of prefill worker \
-                 {prefill_worker_id:?}: {error}"
+                "no available decode worker in KV-transfer domain {domain} of prefill worker \
+                 {prefill}: {error}"
             ))
             .build();
         if let (Some(state), Some(prefill_worker_id)) =

@@ -138,11 +138,14 @@ pub enum ErrorClass {
     WorkerRankOverloaded(u32),
     /// No backend worker is currently available to handle the request.
     Unavailable,
-    /// A worker could not take this request while other workers may: an addressed
-    /// worker that does not serve this request's endpoint instance (stale discovery
-    /// or a worker shutting down), a draining worker's gate, or a disaggregated
-    /// decode leg whose prefill worker's KV-transfer domain has no available decode
-    /// worker. Every producer fires before a worker accepts the request, so callers
+    /// A worker could not take this request while other workers may, or a router hop's
+    /// target is not ready yet. Workers: an addressed worker that does not serve this
+    /// request's endpoint instance (stale discovery or a worker shutting down), a draining
+    /// worker's gate, or a disaggregated decode leg whose prefill worker's KV-transfer
+    /// domain has no available decode worker. Router hops: prefill routing still
+    /// activating, a prefill target that changed during conditional decode planning, an
+    /// encoder handoff with no prefill worker to consume it, or a required encoder that is
+    /// unavailable. Every producer fires before a worker accepts the request, so callers
     /// may release work staged for it. Distinct from [`Self::Unavailable`] so the
     /// request can migrate; both surface as HTTP 503.
     WorkerUnavailable,

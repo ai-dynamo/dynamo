@@ -88,7 +88,7 @@ The prefill router builds the decode constraint before dispatching prefill when 
 required_taints = {"dynamo.topology/zone=us-east-1a"}
 ```
 
-Decode workers without that taint are ineligible. If no available decode worker in that domain exists when a decode leg that is not pinned to a worker is routed, the request fails with `WorkerUnavailable` (HTTP 503), and a prefill still running in the background (bootstrap handoff, as SGLang uses) is cancelled. When `--migration-limit` is above 0, request migration can retry the request; when prefill also routes with KV, the retry does not reuse that prefill worker.
+Decode workers without that taint are ineligible. If no available decode worker in that domain exists when a decode leg that is not pinned to a worker is routed, the request fails with `WorkerUnavailable` (HTTP 503), and a prefill still running in the background (bootstrap handoff, as SGLang uses) is cancelled, unless that prefill must still consume an encoder export. When `--migration-limit` is above 0, request migration can retry the request; when prefill also routes with KV and the request does not pin its prefill worker, the retry does not reuse that prefill worker.
 
 ### Preferred
 

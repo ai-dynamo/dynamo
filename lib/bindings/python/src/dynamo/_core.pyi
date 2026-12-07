@@ -3386,7 +3386,9 @@ class WorkerUnavailable(DynamoException):
     """No worker on the request's route can serve it yet (HTTP 503).
 
     Raised by `RoutedEngine.generate`, for example while prefill routing is
-    still activating. Re-raise it unchanged to keep the 503.
+    still activating. Re-raise it unchanged to keep the 503. Raise it only
+    before the worker accepts the request: the router may then migrate the
+    request and release work staged for it, such as a running prefill.
     """
 
     ...

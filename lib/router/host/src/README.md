@@ -138,8 +138,9 @@ Successful consumption adds no cleanup wait.
 - If the decode leg finds no available worker in the prefill worker's required KV-transfer
   domain, the decode `RoutingHost` reports a migratable `WorkerUnavailable` instead of an
   internal error and records the prefill worker in the request's migration state, which KV
-  prefill selection excludes on the retry (the hosted modes do not read it). The hop then
-  cancels a prefill still running in the background (bootstrap handoff).
+  prefill selection excludes on the retry unless the request pins its prefill worker (the
+  hosted modes do not read it). The hop then cancels a prefill still running in the
+  background (bootstrap handoff), unless that prefill must still consume an encoder export.
 - Rewrites the decode request's `router_config_override`. `assume_kv_reuse` and
   `track_prefill_tokens` set decode's load accounting. Decode's overlap credit is fixed when the
   selection policy is built, from the worker role and whether conditional disaggregation is

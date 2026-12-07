@@ -1507,6 +1507,24 @@ def _get_frontend_rejection_metric(
     return _parse_frontend_rejection_metric(metrics_response.text, model_name, endpoint)
 
 
+def _get_frontend_migration_total(frontend_port: int, model_name: str) -> int:
+    """Read the frontend ``model_migration_total`` for a model, summed over migration types."""
+    metrics_url = f"http://localhost:{frontend_port}/metrics"
+    try:
+        metrics_response = requests.get(metrics_url, timeout=5)
+        metrics_response.raise_for_status()
+    except requests.RequestException as e:
+        raise AssertionError(
+            f"Failed to fetch frontend metrics from {metrics_url}: {e}"
+        ) from e
+    metric_name = f"{name_prefix.FRONTEND}_{frontend_service.MODEL_MIGRATION_TOTAL}"
+    total = 0
+    for line in metrics_response.text.splitlines():
+        if line.startswith(f"{metric_name}{{") and f'model="{model_name}"' in line:
+            total += int(float(line.rsplit(None, 1)[1]))
+    return total
+
+
 def _verify_frontend_rejection_metrics(
     frontend_port: int,
     model_name: str,
@@ -2836,6 +2854,15 @@ def _test_disagg_topology_required_prefill_pin_match_and_mismatch(
                         )
 
         asyncio.run(run_migrated_requests())
+        # Every request returning 200 proves nothing on its own if none landed in zone b;
+        # the migration counter shows that at least one was retried and then served.
+        migrations = _get_frontend_migration_total(
+            migration_frontend_port, test_payload["model"]
+        )
+        assert migrations > 0, (
+            "Expected at least one unpinned request to land in zone b and be migrated, "
+            f"but model_migration_total is {migrations}"
+        )
 
 
 def _test_router_decisions_disagg_round_robin_prefill_dp_rank(

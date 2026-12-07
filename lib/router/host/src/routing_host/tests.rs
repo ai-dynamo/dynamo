@@ -6576,12 +6576,13 @@ async fn decode_leg_without_a_worker_in_the_prefill_domain_is_migratable() {
             "the retry must not pick the same prefill worker"
         );
     }
-    // The second attempt resumed the lifecycle the first one parked: one classification, no
-    // abort, and the lifecycle is parked again for the next retry.
+    // The second attempt fails on its exclusions before the scheduler runs, so only the first
+    // classifies. A lifecycle that was replaced or dropped instead of resumed would abort and
+    // show up as an observation; the lifecycle is parked again for the next retry.
     assert_eq!(
         calls.load(Ordering::Relaxed),
         1,
-        "the retry keeps its classification"
+        "the first attempt classified once"
     );
     assert!(
         tokio::time::timeout(Duration::from_millis(200), observations.recv())
@@ -6612,6 +6613,13 @@ async fn decode_leg_without_a_worker_in_the_prefill_domain_is_migratable() {
         "{error:#}"
     );
     assert_eq!(state.excluded_worker_ids(), vec![7, 5]);
+    assert!(
+        error.to_string().contains(&format!(
+            "KV-transfer domain {} of prefill worker 5:",
+            topology_taint("zone", "b")
+        )),
+        "{error:#}"
+    );
 
     // Zone a has a decode worker, but none with the request's other required taint: the domain
     // is not empty, so the selection error keeps its classification.
@@ -6643,8 +6651,11 @@ async fn decode_leg_without_a_worker_in_the_prefill_domain_is_migratable() {
         );
         assert!(state.excluded_worker_ids().is_empty());
     }
-    // Only a failure to find a candidate is reclassified, and only for an empty domain.
+    // Only a failure to find a candidate is reclassified, and only for an empty domain. These
+    // are retries (decode worker 9 already failed), so an unavailable cause is a candidate set
+    // emptied by exclusions, and only its own class keeps it out.
     let state = MigrationState::default();
+    state.record_failure(9, None);
     let cancelled = || {
         anyhow::Error::from(
             DynamoError::builder()
@@ -6692,7 +6703,25 @@ async fn decode_leg_without_a_worker_in_the_prefill_domain_is_migratable() {
             "zone {zone}: {other:#}"
         );
     }
-    assert!(state.excluded_worker_ids().is_empty());
+    assert_eq!(state.excluded_worker_ids(), vec![9]);
+    // A first attempt has no exclusions, so an unavailable or exhausted error there is a
+    // policy-filter rejection or a pool overload, not an emptied candidate set: it keeps its
+    // class even in an empty domain, and the decode set is not scanned.
+    let first = MigrationState::default();
+    for error in [
+        KvSchedulerError::AllEligibleWorkersOverloaded,
+        KvSchedulerError::AllEligibleWorkersFiltered,
+    ] {
+        let kept = decode.decode_domain_unreachable(
+            &decode_leg(topology_taint("zone", "b"), true, &first, 3),
+            crate::map_scheduler_error(error),
+        );
+        assert!(
+            !match_error_chain(kept.as_ref(), &[ErrorType::WorkerUnavailable], &[]),
+            "{kept:#}"
+        );
+    }
+    assert!(first.excluded_worker_ids().is_empty());
     // ...until its only decode worker is no longer available.
     decode
         .inner
