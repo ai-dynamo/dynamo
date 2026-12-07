@@ -262,8 +262,9 @@ impl StreamingDispatch<ActionFrame, ActionResponse> for DirectDispatch {
                     format!("engine {instance_id} is not serving"),
                 )
             })?;
-        // As for an `LLMEngine` above: a session the engine fails to open
-        // reports the engine down, unless the client went away first.
+        // As for an `LLMEngine` above, a session that fails to open because
+        // the client went away ends without an error. Any other failure
+        // reaches the router as the fault it acts on.
         let session = input.context();
         match engine.generate(input).await {
             Ok(stream) => Ok(stream),
@@ -271,11 +272,7 @@ impl StreamingDispatch<ActionFrame, ActionResponse> for DirectDispatch {
                 Box::pin(futures::stream::empty()),
                 session,
             )),
-            Err(setup_error) => Err(pre_stream_failure_error(StreamPrologueError::new(
-                setup_error.to_string(),
-                setup_error,
-            ))
-            .into()),
+            Err(setup_error) => Err(action_session_open_error(setup_error).into()),
         }
     }
 }
@@ -855,6 +852,56 @@ fn error(error_type: ErrorType, message: impl Into<String>) -> DynamoError {
     DynamoError::builder()
         .error_type(error_type)
         .message(message)
+        .build()
+}
+
+/// The reason of an error that carries no classification: what
+/// `DynamoError::msg` and the conversion from a plain `std::error::Error`
+/// build, as `Internal`.
+const UNCLASSIFIED_REASON: &str = "runtime.unclassified";
+
+/// The error the router gets for an action session its engine failed to open.
+///
+/// An engine types its errors `Backend(..)`, and the router's fault detection
+/// reads top-level types: it reports the instance down for `CannotConnect`,
+/// `Disconnected`, `ConnectionTimeout` and `ResponseTimeout`, passes it over
+/// for about a second for `WorkerOverloaded`, and does nothing to it for
+/// `Cancelled`. So each of those backend errors becomes its top-level type,
+/// with the engine's error as its cause, and the route span records that type
+/// too.
+///
+/// An error with no classification is reported as the request plane reports a
+/// failure before the stream, as `CannotConnect`, so that an engine that fails
+/// sessions without saying why does not keep its share of new ones. That is
+/// `Unknown`, `Backend(Unknown)`, and any error with [`UNCLASSIFIED_REASON`].
+///
+/// Every other error passes unchanged: one that is already top-level, a
+/// backend type the router reads as it is, and `Internal` with another
+/// reason, which is also what a builder given no type builds.
+fn action_session_open_error(setup_error: DynamoError) -> DynamoError {
+    let unclassified = matches!(
+        setup_error.error_type(),
+        ErrorType::Unknown | ErrorType::Backend(BackendError::Unknown)
+    ) || setup_error.reason().as_str() == UNCLASSIFIED_REASON;
+    if unclassified {
+        return pre_stream_failure_error(StreamPrologueError::new(
+            setup_error.to_string(),
+            setup_error,
+        ));
+    }
+    let fault = match setup_error.error_type() {
+        ErrorType::Backend(BackendError::CannotConnect) => ErrorType::CannotConnect,
+        ErrorType::Backend(BackendError::Disconnected) => ErrorType::Disconnected,
+        ErrorType::Backend(BackendError::ConnectionTimeout) => ErrorType::ConnectionTimeout,
+        ErrorType::Backend(BackendError::ResponseTimeout) => ErrorType::ResponseTimeout,
+        ErrorType::Backend(BackendError::WorkerOverloaded) => ErrorType::WorkerOverloaded,
+        ErrorType::Backend(BackendError::Cancelled) => ErrorType::Cancelled,
+        _ => return setup_error,
+    };
+    DynamoError::builder()
+        .error_type(fault)
+        .message(setup_error.message().to_string())
+        .cause(setup_error)
         .build()
 }
 
@@ -1506,6 +1553,8 @@ mod tests {
 
     struct FakeActionEngine {
         state: Arc<EngineState>,
+        /// Fail every session with this error instead of opening it.
+        refusal: Option<DynamoError>,
     }
 
     #[async_trait]
@@ -1527,11 +1576,8 @@ mod tests {
             &self,
             frames: ManyIn<ActionFrame>,
         ) -> Result<ManyOut<ActionResponse>, DynamoError> {
-            if self.state.refuses.load(Ordering::SeqCst) {
-                return Err(error(
-                    ErrorType::Backend(BackendError::CannotConnect),
-                    "policy is unreachable",
-                ));
+            if let Some(refusal) = &self.refusal {
+                return Err(refusal.clone());
             }
             let context = frames.context();
             let (frames, _) = frames.into_parts();
@@ -1596,49 +1642,145 @@ mod tests {
             .await)
     }
 
-    fn dispatch_to_refusing_action_engine() -> DirectDispatch {
+    fn dispatch_to_refusing_action_engine(refusal: DynamoError) -> DirectDispatch {
         let dispatch = DirectDispatch::default();
         dispatch.actions.write().insert(
             instance_id_for_url(A),
             Arc::new(FakeActionEngine {
-                state: Arc::new(EngineState {
-                    refuses: AtomicBool::new(true),
-                    ..EngineState::default()
-                }),
+                state: Arc::default(),
+                refusal: Some(refusal),
             }),
         );
         dispatch
     }
 
-    #[tokio::test]
-    async fn an_action_session_that_fails_to_open_reports_the_engine_down() {
-        let dispatch = dispatch_to_refusing_action_engine();
+    fn refusal(error_type: ErrorType) -> DynamoError {
+        error(error_type, "policy refused the session")
+    }
+
+    /// The error a session gets when its engine refuses it with `refusal`.
+    async fn refused_action_session(refusal: DynamoError) -> Error {
+        let dispatch = dispatch_to_refusing_action_engine(refusal);
         let Err(setup_error) = open_action_session(&dispatch, action_frames(Vec::new())).await
         else {
             panic!("the engine refuses the session");
         };
-        // As for an `LLMEngine`: the outer `CannotConnect` is what the router
-        // reports an instance down for; the engine's own error is its cause.
-        assert_eq!(
-            setup_error
-                .downcast_ref::<DynamoError>()
-                .map(DynamoError::error_type),
-            Some(ErrorType::CannotConnect),
-            "{setup_error}"
-        );
-        assert!(
-            dynamo_runtime::error::match_error_chain(
-                setup_error.as_ref(),
-                &[ErrorType::Backend(BackendError::CannotConnect)],
-                &[],
+        setup_error
+    }
+
+    fn reported_type(setup_error: &Error) -> Option<ErrorType> {
+        setup_error
+            .downcast_ref::<DynamoError>()
+            .map(DynamoError::error_type)
+    }
+
+    #[tokio::test]
+    async fn an_action_session_that_fails_to_open_reports_the_engine_down() {
+        // The router reports an instance down for each of these top-level
+        // types, and not for the type the engine returned, which stays in
+        // the chain as the cause.
+        for (refusal, reported) in [
+            (
+                refusal(ErrorType::Backend(BackendError::CannotConnect)),
+                ErrorType::CannotConnect,
             ),
-            "{setup_error}"
-        );
+            (
+                refusal(ErrorType::Backend(BackendError::Disconnected)),
+                ErrorType::Disconnected,
+            ),
+            (
+                refusal(ErrorType::Backend(BackendError::ConnectionTimeout)),
+                ErrorType::ConnectionTimeout,
+            ),
+            (
+                refusal(ErrorType::Backend(BackendError::ResponseTimeout)),
+                ErrorType::ResponseTimeout,
+            ),
+            // No classification: as the request plane reports a failure
+            // before the stream.
+            (
+                refusal(ErrorType::Backend(BackendError::Unknown)),
+                ErrorType::CannotConnect,
+            ),
+            (refusal(ErrorType::Unknown), ErrorType::CannotConnect),
+            (
+                DynamoError::msg("policy refused the session"),
+                ErrorType::CannotConnect,
+            ),
+        ] {
+            let engine_type = refusal.error_type();
+            let setup_error = refused_action_session(refusal).await;
+            assert_eq!(reported_type(&setup_error), Some(reported), "{setup_error}");
+            assert!(
+                dynamo_runtime::error::match_error_chain(setup_error.as_ref(), &[engine_type], &[]),
+                "{setup_error}"
+            );
+        }
+    }
+
+    /// A session the engine cancels, or refuses for load or for the request's
+    /// own fault, is not the engine being down: the router must get a type it
+    /// does not report an instance down for.
+    #[tokio::test]
+    async fn an_action_session_refused_for_its_own_reason_does_not_report_the_engine_down() {
+        for (refusal, reported) in [
+            (
+                refusal(ErrorType::Backend(BackendError::Cancelled)),
+                ErrorType::Cancelled,
+            ),
+            (
+                refusal(ErrorType::Backend(BackendError::WorkerOverloaded)),
+                ErrorType::WorkerOverloaded,
+            ),
+            // Already top-level: passed on as the engine returned them.
+            (
+                refusal(ErrorType::CapacityExhausted),
+                ErrorType::CapacityExhausted,
+            ),
+            (
+                refusal(ErrorType::DeadlineExceeded),
+                ErrorType::DeadlineExceeded,
+            ),
+            (
+                refusal(ErrorType::InvalidRequest),
+                ErrorType::InvalidRequest,
+            ),
+            // `Internal`, which a builder given no type builds, is a type too.
+            (
+                DynamoError::builder()
+                    .message("policy refused the session")
+                    .build(),
+                ErrorType::Internal,
+            ),
+        ] {
+            let setup_error = refused_action_session(refusal).await;
+            assert_eq!(reported_type(&setup_error), Some(reported), "{setup_error}");
+            // The types the router reports an instance down for: `is_inhibited`
+            // in the runtime's push router.
+            assert!(
+                !dynamo_runtime::error::match_error_chain(
+                    setup_error.as_ref(),
+                    &[
+                        ErrorType::CannotConnect,
+                        ErrorType::Disconnected,
+                        ErrorType::ConnectionTimeout,
+                        ErrorType::ResponseTimeout,
+                        ErrorType::Backend(BackendError::EngineShutdown),
+                        ErrorType::Backend(BackendError::StreamIncomplete),
+                        ErrorType::WorkerUnavailable,
+                    ],
+                    &[],
+                ),
+                "{setup_error}"
+            );
+        }
     }
 
     #[tokio::test]
     async fn a_closed_action_session_that_fails_to_open_ends_without_an_error() {
-        let dispatch = dispatch_to_refusing_action_engine();
+        let dispatch = dispatch_to_refusing_action_engine(refusal(ErrorType::Backend(
+            BackendError::CannotConnect,
+        )));
         // The client goes away, and the engine fails the session for it. That
         // is not the engine's fault: an error here would report it down.
         let input = action_frames(Vec::new());
@@ -1675,6 +1817,7 @@ mod tests {
         let factory: DirectEngineFactory = Arc::new(move |_: &DirectEngineSpec| {
             let engine = Arc::new(FakeActionEngine {
                 state: factory_state.clone(),
+                refusal: None,
             });
             futures::future::ready(Ok((EngineKind::Action(engine), WorkerConfig::default())))
                 .boxed()
@@ -1770,6 +1913,7 @@ mod tests {
         let config = WorkerConfig::default();
         let action = EngineKind::Action(Arc::new(FakeActionEngine {
             state: Arc::default(),
+            refusal: None,
         }));
         validate_direct_engine(&action, &config).unwrap();
         let prefill = WorkerConfig {
