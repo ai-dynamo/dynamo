@@ -2,12 +2,13 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
+import errno
 import importlib
 import json
 import re
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import numpy as np
 import pytest
@@ -24,6 +25,7 @@ from dynamo.sglang.protocol import (
     SglangMultimodalRequest,
     StopConditions,
 )
+from dynamo.sglang.request_handlers.multimodal import encode_worker_handler as ewh
 from dynamo.sglang.request_handlers.multimodal import worker_handler
 from dynamo.sglang.request_handlers.multimodal.encode_worker_handler import (
     _NVDEC_SHIM_FPS,
@@ -1025,6 +1027,38 @@ async def test_vp9_with_software_decoder_passes_bytes_through(monkeypatch):
     result = await handler._maybe_nvdec_decoder("https://example.com/clip.webm")
 
     assert result == b"vp9-bytes"
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(5)
+@pytest.mark.parametrize(
+    "error",
+    [
+        MemoryError("Cannot allocate memory"),
+        OSError(errno.ENOMEM, "Cannot allocate memory"),
+        OSError(errno.EMFILE, "Too many open files"),
+        OSError(errno.ENFILE, "Too many open files in system"),
+    ],
+)
+async def test_nvdec_resource_fault_skips_software_fallback(monkeypatch, error):
+    url = "https://example.com/clip.mp4"
+    monkeypatch.setattr(ewh, "validate_media_url", AsyncMock(return_value=url))
+    monkeypatch.setattr(ewh, "fetch_bytes", AsyncMock(return_value=b"h264-bytes"))
+    monkeypatch.setattr(ewh, "probe_video_codec", lambda _content: "h264")
+    monkeypatch.setattr(ewh, "should_use_nvdec", lambda _codec: True)
+
+    def fail_decoder(_content):
+        raise error
+
+    monkeypatch.setattr(ewh, "NvdecVideoDecoder", fail_decoder)
+    software_available = Mock(return_value=False)
+    monkeypatch.setattr(ewh, "_software_video_decoder_imports", software_available)
+
+    with pytest.raises(type(error)) as caught:
+        await _bare_handler()._maybe_nvdec_decoder(url)
+
+    assert caught.value is error
+    software_available.assert_not_called()
 
 
 @pytest.mark.asyncio

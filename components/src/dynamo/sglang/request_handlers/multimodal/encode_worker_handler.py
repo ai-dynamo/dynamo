@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
+import errno
 import importlib
 import json
 import logging
@@ -672,6 +673,11 @@ class MultimodalEncodeWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, s
             # replaces.
             raise
         except Exception as exc:  # noqa: BLE001 - decoder fallback is intentional
+            if isinstance(exc, MemoryError) or (
+                isinstance(exc, OSError)
+                and exc.errno in (errno.EMFILE, errno.ENFILE, errno.ENOMEM)
+            ):
+                raise
             # The decoder failed but the validated bytes are here, so hand
             # those over instead of making SGLang fetch again. This leg reaches
             # SGLang's software path like the non-hardware-codec leg above, so
