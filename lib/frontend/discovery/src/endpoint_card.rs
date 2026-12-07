@@ -29,7 +29,10 @@ pub async fn wait_for_endpoint_model_card(
     timeout: Duration,
     cancel_token: Option<CancellationToken>,
 ) -> Result<Option<ModelDeploymentCard>> {
-    let cancel_token = cancel_token.unwrap_or_else(|| endpoint.drt().primary_token());
+    let cancel_token = cancel_token
+        .unwrap_or_else(|| endpoint.drt().primary_token())
+        .child_token();
+    let _guard = cancel_token.clone().drop_guard();
     let eid = endpoint.id();
     let query = DiscoveryQuery::EndpointModels {
         namespace: eid.namespace,
