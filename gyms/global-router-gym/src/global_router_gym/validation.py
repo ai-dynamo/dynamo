@@ -281,7 +281,10 @@ def validate_scenario_for_target(
                 )
 
     # Informative warning when virtual-only network parameters are present on live runs
-    if target.mode in ("deployed_mocker", "real_hardware") and spec.topology.network.links:
+    if (
+        target.mode in ("deployed_mocker", "real_hardware")
+        and spec.topology.network.links
+    ):
         result.warnings.append(
             "topology.network.links are used for virtual_replay simulation only; "
             f"{target.mode} measures actual network latency"

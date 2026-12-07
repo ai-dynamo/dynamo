@@ -86,7 +86,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    list_p = sub.add_parser("list-scenarios", help="List available scenario YAML files.")
+    list_p = sub.add_parser(
+        "list-scenarios", help="List available scenario YAML files."
+    )
     list_p.add_argument("--dir", help="Override scenarios directory.")
     list_p.set_defaults(func=_cmd_list_scenarios)
 

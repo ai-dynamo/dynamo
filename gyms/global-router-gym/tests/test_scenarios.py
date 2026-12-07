@@ -8,7 +8,6 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-
 from global_router_gym.cli import main as cli_main
 from global_router_gym.loaders import load_execution_target, load_scenario
 from global_router_gym.validation import validate_scenario, validate_scenario_for_target

@@ -8,8 +8,6 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-from pydantic import ValidationError
-
 from global_router_gym.loaders import dump_eval_report
 from global_router_gym.schema import (
     SCHEMA_VERSION,
@@ -22,6 +20,7 @@ from global_router_gym.schema import (
     ScenarioSpec,
     SliceMetrics,
 )
+from pydantic import ValidationError
 
 
 def _minimal_scenario_dict() -> dict:
@@ -45,8 +44,16 @@ def _minimal_scenario_dict() -> dict:
         },
         "fleet": {
             "pools": [
-                {"id": "us-east-2/dynamo/p1", "region": "us-east-2", "model": "m-large"},
-                {"id": "us-west-2/dynamo/p2", "region": "us-west-2", "model": "m-small"},
+                {
+                    "id": "us-east-2/dynamo/p1",
+                    "region": "us-east-2",
+                    "model": "m-large",
+                },
+                {
+                    "id": "us-west-2/dynamo/p2",
+                    "region": "us-west-2",
+                    "model": "m-small",
+                },
             ]
         },
         "global_router": {
@@ -110,7 +117,9 @@ def test_multi_model_binding_variants():
             "tenant": "t1",
             "endpoint": "main",
             "client_regions": {"us-east-2": 1.0},
-            "model": {"from_trace": {"map": {"haiku": "m-small"}, "default": "m-large"}},
+            "model": {
+                "from_trace": {"map": {"haiku": "m-small"}, "default": "m-large"}
+            },
             "source": {"kind": "aiperf_public", "dataset": "exgentic_v2"},
         },
         {
@@ -125,7 +134,11 @@ def test_multi_model_binding_variants():
                 ],
                 "scope": "per_request",
             },
-            "source": {"kind": "aiperf_custom", "custom_dataset_type": "mooncake_trace", "path": "a.jsonl"},
+            "source": {
+                "kind": "aiperf_custom",
+                "custom_dataset_type": "mooncake_trace",
+                "path": "a.jsonl",
+            },
         },
     ]
     spec = ScenarioSpec.model_validate(data)

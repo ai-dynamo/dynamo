@@ -84,13 +84,9 @@ class TopologySpec(StrictModel):
         region_set = set(self.regions)
         for region, zone_list in self.zones.items():
             if region not in region_set:
-                raise ValueError(
-                    f"topology.zones references unknown region {region!r}"
-                )
+                raise ValueError(f"topology.zones references unknown region {region!r}")
             if len(set(zone_list)) != len(zone_list):
-                raise ValueError(
-                    f"topology.zones[{region!r}] contains duplicate zones"
-                )
+                raise ValueError(f"topology.zones[{region!r}] contains duplicate zones")
         return self
 
 
@@ -203,9 +199,9 @@ class AffinityStoreSpec(StrictModel):
 
 
 class GlobalRouterPolicySpec(StrictModel):
-    type: Literal["round_robin", "least_in_flight", "affinity", "selection_core"] = (
-        "affinity"
-    )
+    type: Literal[
+        "round_robin", "least_in_flight", "affinity", "selection_core"
+    ] = "affinity"
     headroom_factor: float = Field(default=2.0, gt=0.0)
     session_idle_secs: int = Field(default=1800, ge=1)
     rtt_probe_interval_ms: int = Field(default=30_000, gt=0)
@@ -235,9 +231,9 @@ class WeightedEndpointRouting(StrictModel):
 
 
 class EndpointSpec(StrictModel):
-    routing: Literal["nearest_ingress"] | FixedEndpointRouting | WeightedEndpointRouting = (
+    routing: Literal[
         "nearest_ingress"
-    )
+    ] | FixedEndpointRouting | WeightedEndpointRouting = "nearest_ingress"
 
 
 class GlobalRouterSpec(StrictModel):
@@ -305,9 +301,9 @@ class AiperfCustomSource(StrictModel):
 
 class AiperfSyntheticSource(StrictModel):
     kind: Literal["aiperf_synthetic"] = "aiperf_synthetic"
-    generator: Literal["agentic_code", "synthetic_text", "multiturn_chat"] = (
-        "agentic_code"
-    )
+    generator: Literal[
+        "agentic_code", "synthetic_text", "multiturn_chat"
+    ] = "agentic_code"
     num_sessions: int = Field(default=100, ge=1)
     turns_per_session: int = Field(default=6, ge=1)
     prompt_tokens_mean: int = Field(default=1024, ge=1)
@@ -367,9 +363,9 @@ ArrivalProcess = Annotated[
 class StreamExecutionSpec(StrictModel):
     """Execution semantics for a traffic stream (v0.1 defaults to closed_loop_sessions)."""
 
-    mode: Literal["closed_loop_sessions", "fixed_schedule", "fixed_concurrency"] = (
-        "closed_loop_sessions"
-    )
+    mode: Literal[
+        "closed_loop_sessions", "fixed_schedule", "fixed_concurrency"
+    ] = "closed_loop_sessions"
     session_arrival: ArrivalProcess | None = None
     num_sessions: int | None = Field(default=None, ge=1)
     max_concurrency: int | None = Field(default=None, ge=1)
@@ -393,16 +389,18 @@ class TrafficStreamSpec(StrictModel):
     endpoint: str = Field(min_length=1)
     client_regions: dict[str, float] = Field(min_length=1)
     model: ModelBinding
-    session_header: Literal["x-dynamo-session-id", "subagent_group", "none"] = (
-        "x-dynamo-session-id"
-    )
+    session_header: Literal[
+        "x-dynamo-session-id", "subagent_group", "none"
+    ] = "x-dynamo-session-id"
     source: TrafficSource
     execution: StreamExecutionSpec = Field(default_factory=StreamExecutionSpec)
 
     @model_validator(mode="after")
     def _validate_client_regions(self) -> TrafficStreamSpec:
         if any(weight <= 0.0 for weight in self.client_regions.values()):
-            raise ValueError("traffic.streams[].client_regions weights must be positive")
+            raise ValueError(
+                "traffic.streams[].client_regions weights must be positive"
+            )
         return self
 
 
@@ -558,7 +556,9 @@ class LocalProcessesConfig(StrictModel):
 
 
 class InfrastructureSpec(StrictModel):
-    provider: Literal["existing", "local_processes", "kubernetes", "aws_cdk"] = "existing"
+    provider: Literal[
+        "existing", "local_processes", "kubernetes", "aws_cdk"
+    ] = "existing"
     # Logical endpoint name -> live base URL (used by `existing` or overrides)
     endpoints: dict[str, str] = Field(default_factory=dict)
     # Optional per-region endpoint URLs for nearest_ingress routing

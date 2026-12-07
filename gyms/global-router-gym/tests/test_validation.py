@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import pytest
-
 from global_router_gym.schema import ExecutionTarget, ScenarioSpec
 from global_router_gym.validation import (
     CapabilityError,
@@ -59,8 +58,19 @@ def _base_scenario() -> dict:
             ]
         },
         "events": [
-            {"at_ms": 10000, "type": "pool_outage", "pool": "us-east-2/dynamo/blue", "duration_ms": 5000},
-            {"at_ms": 20000, "type": "link_degrade", "from": "us-east-2", "to": "us-west-2", "rtt_ms": 120.0},
+            {
+                "at_ms": 10000,
+                "type": "pool_outage",
+                "pool": "us-east-2/dynamo/blue",
+                "duration_ms": 5000,
+            },
+            {
+                "at_ms": 20000,
+                "type": "link_degrade",
+                "from": "us-east-2",
+                "to": "us-west-2",
+                "rtt_ms": 120.0,
+            },
         ],
     }
 

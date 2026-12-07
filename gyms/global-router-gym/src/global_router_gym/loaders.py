@@ -10,7 +10,6 @@ from pathlib import Path
 from typing import Any
 
 import yaml
-
 from global_router_gym.schema import EvalReport, ExecutionTarget, ScenarioSpec
 
 
