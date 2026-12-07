@@ -4541,8 +4541,7 @@ impl SingleToolCallFilter {
         for choice in &mut resp.inner.choices {
             let state = self.choices.entry(choice.index).or_default();
             if let Some(selected) = state.selected {
-                // Once a call is selected, filter in place like the old `retain`,
-                // reusing the incoming allocation.
+                // Reuse the incoming allocation for selected-call continuations.
                 if let Some(tool_calls) = choice.delta.tool_calls.as_mut() {
                     tool_calls.retain(|tool_call| tool_call.index == selected);
                     for tool_call in tool_calls.iter_mut() {
