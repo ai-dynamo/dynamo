@@ -19,6 +19,7 @@ package observability
 
 import (
 	"context"
+	"sync"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -33,6 +34,13 @@ import (
 
 const (
 	resourceCountInterval = 30 * time.Second
+)
+
+// reportedCounts holds the counts last exported for each resource type, by namespace and
+// state, so that a combination with no resources left can be deleted from the gauge.
+var (
+	reportedCountsMu sync.Mutex
+	reportedCounts   = map[string]map[string]map[string]int{}
 )
 
 // StateProvider defines the interface for resources that can report their state
@@ -134,11 +142,23 @@ func countResourcesByState[T any, PT StateProvider](
 	}
 
 	// Update metrics
+	reportedCountsMu.Lock()
+	defer reportedCountsMu.Unlock()
 	for namespace, stateCounts := range counts {
 		for state, count := range stateCounts {
 			UpdateResourceCount(resourceType, namespace, state, float64(count))
 		}
 	}
+
+	// Delete the combinations exported on an earlier tick that have no resources now
+	for namespace, stateCounts := range reportedCounts[resourceType] {
+		for state := range stateCounts {
+			if counts[namespace][state] == 0 {
+				resourcesTotal.DeleteLabelValues(resourceType, namespace, state)
+			}
+		}
+	}
+	reportedCounts[resourceType] = counts
 }
 
 func updateDynamoGraphDeploymentCounts(ctx context.Context, c client.Client, excludedNamespaces ExcludedNamespaces, logger logr.Logger) {
