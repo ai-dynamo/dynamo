@@ -379,7 +379,7 @@ def test_connector_to_kv_transfer_json_multi():
     assert result["kv_connector_module_path"] == "dynamo.vllm.pd_connector"
     nested = result["kv_connector_extra_config"]["connectors"]
     assert {c["kv_connector"]: c["kv_role"] for c in nested} == {
-        "LMCacheConnectorV1": "kv_both",
+        "LMCacheMPConnector": "kv_both",
         "NixlConnector": "kv_consumer",
     }
 

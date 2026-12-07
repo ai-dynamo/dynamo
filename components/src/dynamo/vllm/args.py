@@ -809,7 +809,7 @@ def _connector_to_kv_transfer_json(connectors: list[str], nixl_role: str) -> str
         c = conn.lower()
         if c == "lmcache":
             multi_connectors.append(
-                {"kv_connector": "LMCacheConnectorV1", "kv_role": "kv_both"}
+                {"kv_connector": "LMCacheMPConnector", "kv_role": "kv_both"}
             )
         elif c == "flexkv":
             multi_connectors.append(

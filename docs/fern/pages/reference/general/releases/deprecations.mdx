@@ -17,6 +17,14 @@ Upgrading? Pick the version you run today to see the dependency migration and th
 
 <UpgradeSelector />
 
+<a id="v190"></a>
+
+## v1.9.0 - Upcoming
+
+<span className="dynref-badge dynref-badge--red">Removed</span> **Removed legacy in-process LMCache (`LMCacheConnectorV1`) support on vLLM CUDA** ([#20224](https://github.com/ai-dynamo/dynamo/issues/20224)). Upstream LMCache `0.5.8` removed the in-process adapter in favor of the standalone multiprocess `lmcache server` (`LMCacheMPConnector`), and vLLM `0.35` ships Python 3.14 where `lmcache==0.5.6` is unavailable. The legacy CUDA launch scripts (`agg_lmcache.sh`, `agg_lmcache_multiproc.sh`, `disagg_lmcache.sh`) have been removed.
+
+  > **Migrate:** Use `LMCacheMPConnector` with `lmcache server` (local: `examples/backends/vllm/launch/agg_lmcache_mp.sh`; Kubernetes: [Deploy LMCache MP](../../../kubernetes/kv-cache-offloading/lmcache.mdx)) for shared or multi-tier offloading, or vLLM's built-in `OffloadingConnector` for single-worker local CPU offloading.
+
 <a id="v180"></a>
 
 ## v1.8.0 - Upcoming
