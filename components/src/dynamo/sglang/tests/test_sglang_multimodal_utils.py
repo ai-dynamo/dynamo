@@ -249,16 +249,27 @@ async def test_multimodal_stream_keeps_reading_after_one_choice_finishes():
                         "index": 0,
                         "output_ids": [],
                         "text": "a",
-                        "meta_info": {"finish_reason": {"type": "stop"}},
+                        "meta_info": {
+                            "finish_reason": {"type": "length"},
+                            "prompt_tokens": 4,
+                            "completion_tokens": 1,
+                            "reasoning_tokens": 0,
+                        },
                     },
                     {
                         "index": 1,
                         "output_ids": [],
                         "text": "b",
-                        "meta_info": {"finish_reason": {"type": "stop"}},
+                        "meta_info": {
+                            "finish_reason": {"type": "length"},
+                            "prompt_tokens": 4,
+                            "completion_tokens": 2,
+                            "reasoning_tokens": 2,
+                        },
                     },
                 ]
-            )
+            ),
+            num_choices=2,
         )
     ]
 
@@ -269,9 +280,17 @@ async def test_multimodal_stream_keeps_reading_after_one_choice_finishes():
     assert [output.get("finish_reason") for output in outputs] == [
         None,
         None,
-        "stop",
-        "stop",
+        "length",
+        "length",
     ]
+
+    assert all("completion_usage" not in output for output in outputs[:-1])
+    assert outputs[-1]["completion_usage"] == {
+        "prompt_tokens": 4,
+        "completion_tokens": 3,
+        "total_tokens": 7,
+        "completion_tokens_details": {"reasoning_tokens": 2},
+    }
 
 
 async def _rejecting_stream(chunks, error):

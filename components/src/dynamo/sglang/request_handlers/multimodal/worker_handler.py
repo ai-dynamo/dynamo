@@ -24,6 +24,10 @@ from dynamo.sglang.protocol import (
     DisaggSglangMultimodalRequest,
     SglangMultimodalRequest,
 )
+from dynamo.sglang.request_handlers.completion_usage import (
+    TerminalReasoningUsage,
+    sglang_completion_usage,
+)
 from dynamo.sglang.request_handlers.handler_base import BaseWorkerHandler
 from dynamo.sglang.thinking_budget import (
     apply_thinking_budget,
@@ -232,20 +236,24 @@ class StreamProcessor:
     """Unified stream processing for SGLang responses"""
 
     @staticmethod
-    async def process_sglang_stream(stream_source) -> AsyncIterator[str]:
+    async def process_sglang_stream(
+        stream_source, *, num_choices: int = 1
+    ) -> AsyncIterator[str]:
         """Process SGLang stream output.
 
         With stream_output=True (enforced by Dynamo), SGLang sends disjoint segments
         containing only new tokens since the last output. We pass these through directly.
         """
         received_output = False
+        reasoning_usage = TerminalReasoningUsage(num_choices)
         try:
             async for res in stream_source:
                 received_output = True
                 try:
                     # With stream_output=True, output_ids contains only new tokens (disjoint)
                     output_ids = res.get("output_ids", [])
-                    finish_reason = res.get("meta_info", {}).get("finish_reason")
+                    meta_info = res.get("meta_info", {})
+                    finish_reason = meta_info.get("finish_reason")
 
                     # Empty, non-final chunks can happen during scheduler idle ticks.
                     # Keep waiting for the next chunk.
@@ -272,6 +280,12 @@ class StreamProcessor:
                                 "finished": True,
                             }
                         )
+                        if output["finish_reason"] in ("stop", "length"):
+                            totals = reasoning_usage.record(output["index"], meta_info)
+                            if totals is not None and (
+                                usage := sglang_completion_usage(meta_info, totals)
+                            ):
+                                output["completion_usage"] = usage
 
                     yield json.dumps(output)
 
@@ -726,7 +740,9 @@ class MultimodalWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, str]):
             rng_first = _nvtx.start_range("mm:dec:first_token", color="purple")
             first_token = True
             try:
-                async for output in StreamProcessor.process_sglang_stream(agg_stream):
+                async for output in StreamProcessor.process_sglang_stream(
+                    agg_stream, num_choices=sampling_params.get("n", 1)
+                ):
                     if first_token:
                         if tensor_id is not None:
                             self.embeddings_processor.release_embeddings(tensor_id)
