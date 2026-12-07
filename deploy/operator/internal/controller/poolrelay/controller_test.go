@@ -952,7 +952,7 @@ func TestRelayRegistersWithGlobalDiscovery(t *testing.T) {
 	for _, tc := range []struct {
 		name            string
 		globalDiscovery *v1alpha1.DynamoPoolRelayGlobalDiscovery
-		// want are the registration settings that the Relay gets.
+		// want are the registration settings in the Relay's Pod template.
 		want map[string]string
 	}{
 		{
@@ -978,6 +978,19 @@ func TestRelayRegistersWithGlobalDiscovery(t *testing.T) {
 				"DYN_RELAY_GLOBAL_DISCOVERY_URL": "http://discovery:8080/",
 				"DYN_RELAY_ROUTING_POOL":         "east/inference/green",
 				"DYN_RELAY_ROUTING_POOL_REGION":  "us-west-2",
+			},
+		},
+		{
+			name: "a $ reaches the Relay as it is, not as a reference to a variable such as POD_NAMESPACE",
+			globalDiscovery: &v1alpha1.DynamoPoolRelayGlobalDiscovery{
+				URL: "http://discovery:8080/tenant$$/", Region: "$(POD_UID)",
+				Frontends: []string{"http://green.example.com/$(POD_NAMESPACE)"},
+			},
+			want: map[string]string{
+				"DYN_RELAY_GLOBAL_DISCOVERY_URL":   "http://discovery:8080/tenant$$$$/",
+				"DYN_RELAY_ROUTING_POOL":           "east/inference/green",
+				"DYN_RELAY_ROUTING_POOL_REGION":    "$$(POD_UID)",
+				"DYN_RELAY_ROUTING_POOL_FRONTENDS": "http://green.example.com/$$(POD_NAMESPACE)",
 			},
 		},
 	} {

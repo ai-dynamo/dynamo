@@ -670,23 +670,29 @@ var registrationEnvNames = []string{
 
 // registrationEnv returns the settings that register the relay's pool as
 // <clusterId>/<namespace>/<name>. relay.Spec.GlobalDiscovery must be set, and
-// the schema then keeps slashes and control characters out of the cluster ID.
+// the schema then requires a DNS-1123 cluster ID.
 func registrationEnv(relay *v1alpha1.DynamoPoolRelay) []corev1.EnvVar {
 	// The pool registers at the URL, in the region that the schema requires.
 	globalDiscovery := relay.Spec.GlobalDiscovery
 	env := []corev1.EnvVar{
-		{Name: "DYN_RELAY_GLOBAL_DISCOVERY_URL", Value: globalDiscovery.URL},
-		{Name: "DYN_RELAY_ROUTING_POOL", Value: relay.Spec.ClusterID + "/" + relay.Namespace + "/" + relay.Name},
-		{Name: "DYN_RELAY_ROUTING_POOL_REGION", Value: globalDiscovery.Region},
+		{Name: "DYN_RELAY_GLOBAL_DISCOVERY_URL", Value: literal(globalDiscovery.URL)},
+		{Name: "DYN_RELAY_ROUTING_POOL", Value: literal(relay.Spec.ClusterID + "/" + relay.Namespace + "/" + relay.Name)},
+		{Name: "DYN_RELAY_ROUTING_POOL_REGION", Value: literal(globalDiscovery.Region)},
 	}
 
-	// The schema keeps commas, surrounding white space and repeats out of the
-	// frontends, a set whose order must not roll the Relay.
+	// The schema keeps commas and repeats out of the frontends, a set whose
+	// order must not roll the Relay.
 	if frontends := globalDiscovery.Frontends; len(frontends) > 0 {
 		sorted := slices.Sorted(slices.Values(frontends))
-		env = append(env, corev1.EnvVar{Name: "DYN_RELAY_ROUTING_POOL_FRONTENDS", Value: strings.Join(sorted, ",")})
+		env = append(env, corev1.EnvVar{Name: "DYN_RELAY_ROUTING_POOL_FRONTENDS", Value: literal(strings.Join(sorted, ","))})
 	}
 	return env
+}
+
+// literal escapes each $ in value, so that Kubernetes passes it to the Relay as it is
+// rather than expanding $(NAME) to one of the container's variables, such as POD_NAME.
+func literal(value string) string {
+	return strings.ReplaceAll(value, "$", "$$")
 }
 
 func validateRelayPodTemplate(podTemplate *corev1.PodTemplateSpec, reserved map[string]bool) (int, []corev1.EnvVar, error) {
