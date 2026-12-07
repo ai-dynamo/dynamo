@@ -184,7 +184,6 @@ sglang_configs = {
             ),  # 2x safety over min=256; payloads are ~16-token prompts + 30 max_tokens
             pytest.mark.timeout(360),  # ~7x observed ~51s; CI machines are slower
             pytest.mark.post_merge,
-            pytest.mark.pre_merge,  # TODO: remove after the port fix passes CI.
         ],
         model="Qwen/Qwen3-0.6B",
         env={},
@@ -1090,7 +1089,6 @@ sglang_configs = {
             # the "aggregated" config above.
             pytest.mark.timeout(300),  # 1.1B loads quickly; CI margin
             pytest.mark.post_merge,
-            pytest.mark.pre_merge,  # TODO: remove after the port fix passes CI.
         ],
         model="TinyLlama/TinyLlama-1.1B-intermediate-step-1431k-3T",
         script_args=[
