@@ -74,10 +74,11 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# vLLM 0.34.0 predates the parallel tool-call field on ChatParams.
-_CHAT_PARAMS_SUPPORT_PARALLEL_TOOL_CALLS = any(
-    field.name == "parallel_tool_calls" for field in fields(ChatParams)
-)
+
+@lru_cache(maxsize=1)
+def _chat_params_support_parallel_tool_calls() -> bool:
+    """vLLM 0.34.0 predates the parallel tool-call field on ChatParams."""
+    return any(field.name == "parallel_tool_calls" for field in fields(ChatParams))
 
 
 class _Renderer(Protocol):
@@ -1021,7 +1022,7 @@ def _prepare_request(
     )
     parallel_tool_options = (
         {"parallel_tool_calls": request_for_sampling.parallel_tool_calls is not False}
-        if _CHAT_PARAMS_SUPPORT_PARALLEL_TOOL_CALLS
+        if _chat_params_support_parallel_tool_calls()
         else {}
     )
     chat_params = ChatParams(
