@@ -605,10 +605,12 @@ impl State {
         self.service_observer.is_ready()
     }
 
+    /// Inference remains admissible during endpoint propagation, after readiness fails.
     pub fn accepts_inference(&self) -> bool {
         self.service_observer.accepts_inference()
     }
 
+    /// Fail readiness so upstream routing can withdraw this endpoint before the drain.
     pub fn start_propagating(&self) {
         self.service_observer.start_propagating();
     }
@@ -1114,6 +1116,7 @@ impl HttpService {
         Ok(())
     }
 
+    /// Give upstream routing time to observe runtime shutdown. Direct service stops bypass the wait.
     async fn wait_to_drain(&self, stop: &CancellationToken) {
         if let Some(start) = &self.shutdown_token {
             tokio::select! {
