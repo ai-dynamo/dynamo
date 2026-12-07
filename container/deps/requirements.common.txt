@@ -33,7 +33,7 @@ pillow>=13.0.0,<14
 pip==26.2.2
 prometheus_client==0.23.1
 protobuf==6.33.6
-pydantic>=2.11.4,<=2.13.5
+pydantic>=2.11.4,<=2.14.4
 pydantic-settings<2.13.0
 PyYAML==6.0.3
 tensorboardX==2.6.2.2
