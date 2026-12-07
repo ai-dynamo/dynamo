@@ -188,3 +188,64 @@ def test_vllm_freezes_serving_heap_with_freeze_gc_heap():
     # in both processes the benchmark touches.
     assert "freeze_gc_heap()" in inspect.getsource(EngineCore.__init__)
     assert "freeze_gc_heap()" in inspect.getsource(Worker)
+
+
+def test_kvwarm_treats_circular_buffer_manager_as_one_block_ring():
+    """KVWARM must give vLLM's ``CircularBufferManager`` (DeepSeek-V4.1's
+    compressor, GLM5-Next's k-pool tail) the ring geometry the manager itself
+    allocates: one block per request, whatever the context. The real manager
+    carries a spec and no admission cap; a positional reading demands
+    ``ceil((ctx + 1 + headroom) / bs)`` blocks from a one-block chain and
+    fails registration as "too shallow"."""
+    from types import SimpleNamespace
+
+    import torch
+    from vllm.v1.core.block_pool import BlockPool
+    from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
+    from vllm.v1.kv_cache_interface import CircularBufferSpec
+
+    from dynamo.vllm.instrumented_scheduler import InstrumentedScheduler
+
+    block_size = 8
+    spec = CircularBufferSpec(
+        block_size=block_size, num_kv_heads=1, head_size=8, dtype=torch.bfloat16
+    )
+    pool = BlockPool(num_gpu_blocks=16, enable_caching=False, hash_block_size=8)
+    mgr = CircularBufferManager(
+        spec,
+        pool,
+        enable_caching=False,
+        kv_cache_group_id=0,
+        scheduler_block_size=block_size,
+    )
+    # The shape vLLM builds for this manager: a spec and no admission cap.
+    assert isinstance(mgr.kv_cache_spec, CircularBufferSpec)
+    assert mgr.max_admission_blocks_per_request is None
+
+    ctx_len, headroom = 64, 2
+    mgr.allocate_new_blocks("chain", ctx_len, ctx_len)
+    chain = list(mgr.req_to_blocks["chain"])
+
+    stub = InstrumentedScheduler.__new__(InstrumentedScheduler)
+    stub.kv_cache_manager = SimpleNamespace(
+        block_pool=pool, coordinator=SimpleNamespace(single_type_managers=[mgr])
+    )
+    stub.cache_config = SimpleNamespace(block_size=block_size)
+    stub._bench_hybrid_live_state = False
+    stub._bench_random_kda = False
+
+    assert InstrumentedScheduler._kvwarm_circular_table_manager(stub, mgr)
+    assert InstrumentedScheduler._kvwarm_shadow_tail_blocks_for(
+        stub, ctx_len, headroom
+    ) == len(chain)
+
+    (table,), zero_ids = InstrumentedScheduler._kvwarm_register_shadow(
+        stub, "shadow", "chain", ctx_len, headroom
+    )
+    assert len(table) == len(chain)
+    assert table[0] != chain[0].block_id
+    assert zero_ids == []
+    assert [(src.block_id, dst.block_id) for src, dst in mgr._pending_cow_copies] == [
+        (chain[0].block_id, table[0])
+    ]
+    assert mgr.req_to_blocks["chain"] == chain

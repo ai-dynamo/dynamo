@@ -6961,7 +6961,14 @@ class InstrumentedScheduler(AsyncScheduler):
         excluded from prefix caching). Sliding-window / chunked-local groups are
         admission-capped too, but keep positional tables with null placeholders for
         expired positions, so they take the positional path.
+
+        vLLM's ``CircularBufferManager`` is recognized by class first: it carries a
+        spec but no admission cap, so the cap-based check below would miss it.
         """
+        if CircularBufferManager is not None and isinstance(
+            manager, CircularBufferManager
+        ):
+            return True
         spec = getattr(manager, "kv_cache_spec", None)
         if spec is None:
             # Newer vLLM: the group's manager class is the allocation policy. Its
