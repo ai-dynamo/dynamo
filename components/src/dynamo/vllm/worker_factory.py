@@ -1749,25 +1749,29 @@ async def wait_for_kv_connector_ready(engine_client: AsyncLLM) -> None:
     """Hold registration until every rank's KV offloading tier is set up.
 
     A worker that registers while its tier still faults in and pins host
-    memory serves with every rank sharing the CPU with that setup. Bounded by
-    DYN_VLLM_KV_CONNECTOR_READY_TIMEOUT_SECS; past it the worker registers
-    anyway, as vLLM serves without the tier when its setup fails.
+    memory serves with every rank sharing the CPU with that setup.
+    DYN_VLLM_KV_CONNECTOR_READY_TIMEOUT_SECS bounds the wait, including a
+    rank that stops answering.
 
     Args:
         engine_client: The engine whose ranks to ask.
+
+    Raises:
+        RuntimeError: Some rank's tier was not set up within the timeout, so
+            the worker exits instead of serving.
     """
     timeout_s = float(os.environ.get(_KV_CONNECTOR_READY_ENV) or 0)
     if timeout_s <= 0:
         return
     started = _time.monotonic()
-    while not all(await engine_client.collective_rpc(_kv_connector_ready)):
-        if _time.monotonic() - started > timeout_s:
-            logger.warning(
-                "KV connector not ready on every rank after %.0fs; registering",
-                timeout_s,
-            )
-            return
-        await asyncio.sleep(1)
+    try:
+        async with asyncio.timeout(timeout_s):
+            while not all(await engine_client.collective_rpc(_kv_connector_ready)):
+                await asyncio.sleep(1)
+    except TimeoutError as e:
+        raise RuntimeError(
+            f"KV connector not ready on every rank after {timeout_s:.0f}s"
+        ) from e
     logger.info(
         "KV connector ready on every rank after %.1fs",
         _time.monotonic() - started,

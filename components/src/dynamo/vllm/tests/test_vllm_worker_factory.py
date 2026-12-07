@@ -5278,7 +5278,6 @@ async def test_transcription_worker_publishes_metrics_and_cleans_up(
     [
         ("", [[False]], 0),
         ("60", [[False, True], [True, True]], 2),
-        ("0.01", None, None),
     ],
 )
 def test_registration_waits_for_every_rank_kv_connector(
@@ -5289,14 +5288,25 @@ def test_registration_waits_for_every_rank_kv_connector(
 
     monkeypatch.setenv("DYN_VLLM_KV_CONNECTOR_READY_TIMEOUT_SECS", timeout)
     monkeypatch.setattr(worker_factory_module.asyncio, "sleep", AsyncMock())
-    rpc = (
-        AsyncMock(return_value=[False, True])
-        if answers is None
-        else AsyncMock(side_effect=answers)
-    )
-    engine = Mock(collective_rpc=rpc)
+    engine = Mock(collective_rpc=AsyncMock(side_effect=answers))
     asyncio.run(worker_factory_module.wait_for_kv_connector_ready(engine))
-    if polls is not None:
-        assert engine.collective_rpc.await_count == polls
-    else:
-        assert engine.collective_rpc.await_count >= 1
+    assert engine.collective_rpc.await_count == polls
+
+
+async def _never_answer(*_args):
+    await asyncio.sleep(3600)
+
+
+@pytest.mark.parametrize(
+    "rpc",
+    [AsyncMock(return_value=[False, True]), AsyncMock(side_effect=_never_answer)],
+    ids=["rank-not-ready", "rank-not-answering"],
+)
+def test_worker_fails_when_a_rank_kv_connector_is_not_ready(monkeypatch, rpc):
+    """A rank whose tier is not set up in time, or that hangs, fails the worker."""
+    from dynamo.vllm import worker_factory as worker_factory_module
+
+    monkeypatch.setenv("DYN_VLLM_KV_CONNECTOR_READY_TIMEOUT_SECS", "0.05")
+    engine = Mock(collective_rpc=rpc)
+    with pytest.raises(RuntimeError, match="not ready on every rank"):
+        asyncio.run(worker_factory_module.wait_for_kv_connector_ready(engine))
