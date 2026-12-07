@@ -8982,7 +8982,7 @@ impl
             .get_optional::<RuntimeLoraSelection>(RUNTIME_LORA_CONTEXT_KEY)
             .ok()
             .flatten();
-        let payload_handle =
+        let mut payload_handle =
             dynamo_telemetry::request_trace::payload::create_handle_with_model_override(
                 &request,
                 &request_id,
@@ -9043,7 +9043,14 @@ impl
                 runtime_lora.as_deref(),
             )
             .instrument(preprocessing.clone())
-            .await?;
+            .await
+            .inspect_err(|_| {
+                if let Some(payload) = payload_handle.take() {
+                    tokio::spawn(async move {
+                        payload.emit(None, Some("preprocessing_rejected".to_string()));
+                    });
+                }
+            })?;
         if let Some(tracked) = request_metrics::from_context(&context) {
             tracked.add_input_tokens(common_request.token_ids.len());
         }
