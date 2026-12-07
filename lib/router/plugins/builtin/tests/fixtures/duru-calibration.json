@@ -1,0 +1,8 @@
+{
+  "schema_version": 1,
+  "timing_metric": "engine_service_time_v1",
+  "contract": {"model": "test"},
+  "max_prefill": 8,
+  "prefill": {"P": [1, 8], "D": [0, 8], "wall_ms": [[1, 2], [3, 4]]},
+  "decode": {"grid": [{"K": 1, "wall_ms": 1}, {"K": 16, "wall_ms": 4}]}
+}

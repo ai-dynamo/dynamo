@@ -81,6 +81,8 @@ impl From<RouterMode> for RsRouterMode {
 mod allocator;
 mod backend;
 mod context;
+#[cfg(target_os = "linux")]
+mod duru;
 mod engine;
 pub mod errors;
 mod http;
@@ -374,6 +376,11 @@ mod bridge_drain_tests {
 }
 
 fn register_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    #[cfg(target_os = "linux")]
+    {
+        m.add_function(wrap_pyfunction!(duru::duru_calibration_plan, m)?)?;
+        m.add_function(wrap_pyfunction!(duru::duru_calibration_measure, m)?)?;
+    }
     // OTLP export no longer requires a pre-existing runtime, so initialize at import.
     if std::env::var_os(SKIP_PYTHON_LOG_INIT_ENV).is_none() {
         rs::logging::init();

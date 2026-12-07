@@ -62,6 +62,7 @@ areas:
   - components/src/dynamo/global_router/
   - components/src/dynamo/global_router/tests/
   - components/src/dynamo/router/
+  - components/src/dynamo/duru/
   - components/src/dynamo/thunderagent_router/
   - lib/router/kv-events/
   - lib/router/kv-events/src/zmq_wire/

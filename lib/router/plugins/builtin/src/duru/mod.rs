@@ -3,6 +3,7 @@
 
 //! Agent-group fairness accounting and admission decisions.
 
+pub mod calibration;
 pub mod events;
 #[cfg(target_os = "linux")]
 pub mod transport;
