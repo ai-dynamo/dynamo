@@ -16,3 +16,10 @@ dynamo-kv-router = { workspace = true }
 parking_lot.workspace = true
 serde.workspace = true
 tracing.workspace = true
+
+[dev-dependencies]
+criterion = "0.5"
+
+[[bench]]
+name = "lmetric_selection"
+harness = false

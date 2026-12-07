@@ -2503,6 +2503,7 @@ dependencies = [
 name = "dynamo-custom-policy-example-lmetric"
 version = "1.9.0"
 dependencies = [
+ "criterion",
  "dynamo-kv-router",
  "parking_lot",
  "serde",

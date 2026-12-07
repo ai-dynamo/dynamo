@@ -50,6 +50,28 @@ See [`worker-selection.yaml`](worker-selection.yaml). The provider rejects unkno
 - Dynamo books outstanding prefill tokens when it routes a request and releases them at the first token. The paper's scheduler reads engine-side counters, so scores can differ.
 - Each retried selection of a queued request counts again in the detector window.
 
+## Benchmark
+
+`benches/lmetric_selection.rs` runs one selection through the plugin API at 8 to 1024 workers, with a 2048-token prompt:
+
+```bash
+cargo bench -p dynamo-custom-policy-example-lmetric --bench lmetric_selection
+```
+
+Median time per selection, from one run on a shared CPU node. Each time includes the test harness's own per-selection work, so read the columns against `product_only`.
+
+| Workers | `product_only` | `detector_no_owner` | `detector_alarm` | `detector_churn` |
+|---:|---:|---:|---:|---:|
+| 8 | 243 ns | 212 ns | 372 ns | 307 ns |
+| 64 | 1.41 µs | 1.33 µs | 1.86 µs | 1.74 µs |
+| 256 | 5.92 µs | 5.58 µs | 7.43 µs | 9.37 µs |
+| 1024 | 22.5 µs | 22.3 µs | 29.0 µs | 36.1 µs |
+
+- The product costs about 22 ns per worker.
+- With the detector on, a hot prefix held by 4 owners and a sustained alarm adds 25% to 53% over the same request with the detector off (`detector_alarm` against `product_only`, which run the same input).
+- With 64 owner sets in rotation, the detector adds up to 60% at 1024 workers, about 14 µs.
+- `detector_no_owner` uses a request no worker holds, so its input differs from the other columns. It shows that the owner scan alone costs little.
+
 ## Test
 
 Run from the Dynamo repository root:
