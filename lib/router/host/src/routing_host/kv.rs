@@ -259,6 +259,7 @@ impl RoutingHost {
         request: &SingleIn<PreprocessedRequest>,
         phase: RequestPhase,
         planned_worker: Option<WorkerWithDpRank>,
+        allowed_worker_ids: Option<&HashSet<WorkerId>>,
         budget: CleanupBudget,
     ) -> Result<RoutePlan, Error> {
         if self.kv_router_if_enabled().is_none() {
@@ -281,7 +282,7 @@ impl RoutingHost {
                         target,
                         planned_worker,
                         FindBestMatchAdmission::WithAdmission,
-                        None,
+                        allowed_worker_ids,
                         budget,
                     )
                     .await?
@@ -325,6 +326,7 @@ impl RoutingHost {
             request,
             preview.phase,
             Some(preview.signals.worker),
+            None,
             preview.budget,
         )
         .await
@@ -687,6 +689,7 @@ impl RoutingHost {
     pub(super) async fn select_and_dispatch_kv_prefill<M, F>(
         &self,
         mut request: SingleIn<PreprocessedRequest>,
+        allowed_worker_ids: Option<&HashSet<WorkerId>>,
         prepare: F,
     ) -> Result<PrefillDispatch<M>, Error>
     where
@@ -697,6 +700,7 @@ impl RoutingHost {
                 &request,
                 RequestPhase::Prefill,
                 None,
+                allowed_worker_ids,
                 CleanupBudget::default(),
             )
             .await?;

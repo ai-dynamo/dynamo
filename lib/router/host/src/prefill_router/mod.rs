@@ -1072,27 +1072,17 @@ impl PrefillRouter {
 
     async fn dispatch_prefill(
         &self,
-        mut prefill_context: SingleIn<PreprocessedRequest>,
+        prefill_context: SingleIn<PreprocessedRequest>,
         binding: &Arc<PrefillBinding>,
         handoff: EncoderHandoff,
         client: Arc<dyn AsyncEngineContext>,
     ) -> Result<PrefillDispatch<PreparedPrefill>> {
         // The narrowed allowlist only steers selection: the worker gets the caller's.
-        let callers_allowlist = self
-            .steered_allowlist(&prefill_context, binding)
-            .map(|steered| {
-                prefill_context
-                    .routing_mut()
-                    .allowed_worker_ids
-                    .replace(steered)
-            });
+        let steered = self.steered_allowlist(&prefill_context, binding);
         let prefill_ctx = prefill_context.context();
         binding
             .router
-            .select_and_dispatch_prefill(prefill_context, |request, target| {
-                if let Some(allowed) = callers_allowlist {
-                    request.routing_mut().allowed_worker_ids = allowed;
-                }
+            .select_and_dispatch_prefill(prefill_context, steered.as_ref(), |request, target| {
                 if handoff != EncoderHandoff::None {
                     handoff.check_cancellation(client.as_ref())?;
                     if !matches!(self.activation_snapshot(), ActivationSnapshot::Active(current)

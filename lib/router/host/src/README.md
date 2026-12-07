@@ -183,7 +183,7 @@ errors, which return to the client.
 | Scoring and accounting overrides | `PreprocessedRequest::router_config_override` |
 | Aggregated prompt-logprob cache credit | `output_options.prompt_logprobs`: when present, including zero, selection conservatively counts the full prompt without cache credit |
 | Excluded workers, parked classifier lifecycle | `PreprocessedRequest::migration_state` |
-| Decode reachability for a `required` KV-transfer domain (prefill hop) | The decode `RoutingHost`'s worker configs and availability, applied as `routing.allowed_worker_ids`. The Runtime EPP supplies none. |
+| Decode reachability for a `required` KV-transfer domain (prefill hop) | The decode `RoutingHost`'s worker configs and availability, passed to selection as an allowlist that replaces `routing.allowed_worker_ids`; the request sent to the worker keeps its own. The Runtime EPP supplies none. |
 | Staged KV that only this decode can release | `PreprocessedRequest::staged_kv_cleanup` |
 | Encoder handoff / mandatory prefill | `PreprocessedRequest::encoder_result` and `requires_encoder_result` from the admitted prefill card |
 | Query-only selection (KV plane) | annotation `query_instance_id` in `PreprocessedRequest::annotations` |

@@ -11,7 +11,7 @@ use std::{
 use dynamo_admission::host::AbortCause;
 use dynamo_kv_hashing::routing::TokensWithHashes;
 use dynamo_kv_router::plugins::worker_selection::WorkerInputs;
-use dynamo_router_protocol::worker::WorkerWithDpRank;
+use dynamo_router_protocol::worker::{WorkerId, WorkerWithDpRank};
 use dynamo_runtime::{
     error::{DynamoError, ErrorType, match_error_chain},
     metrics::frontend_perf::{STAGE_ROUTE, StageGuard},
@@ -715,19 +715,31 @@ impl RoutingHost {
         }
     }
 
+    /// Selects a prefill worker, lets `prepare` rewrite the request for it, then sends it.
+    /// `allowed_worker_ids`, when set, replaces `routing.allowed_worker_ids` for selection only;
+    /// the request sent keeps its own. Only the KV plane takes one: the prefill hop narrows
+    /// selection only when it routes on the KV plane.
     pub(crate) async fn select_and_dispatch_prefill<M, F>(
         &self,
         request: SingleIn<PreprocessedRequest>,
+        allowed_worker_ids: Option<&HashSet<WorkerId>>,
         prepare: F,
     ) -> Result<PrefillDispatch<M>, Error>
     where
         F: FnOnce(&mut PreprocessedRequest, AffinityTarget) -> Result<M, Error>,
     {
         match &self.policy {
-            RoutingPolicy::Kv(_) => self.select_and_dispatch_kv_prefill(request, prepare).await,
+            RoutingPolicy::Kv(_) => {
+                self.select_and_dispatch_kv_prefill(request, allowed_worker_ids, prepare)
+                    .await
+            }
             RoutingPolicy::Hosted(_)
             | RoutingPolicy::Direct
             | RoutingPolicy::DeviceAwareWeighted => {
+                debug_assert!(
+                    allowed_worker_ids.is_none(),
+                    "only the KV plane selects from a narrowed prefill allowlist"
+                );
                 let (metadata, stream) = self
                     .select_and_dispatch_builtin(request, RequestPhase::Prefill, prepare)
                     .await?;
@@ -831,7 +843,9 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
             return Ok(ResponseStream::new(Box::pin(stream), stream_context));
         }
 
-        let plan = self.plan_kv_route(&request, phase, None, budget).await?;
+        let plan = self
+            .plan_kv_route(&request, phase, None, None, budget)
+            .await?;
         self.dispatch_kv_plan(request, plan).await
     }
 }
