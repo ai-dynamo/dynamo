@@ -24,6 +24,7 @@ impl<
 {
     /// Returns whether ready work may have changed: the request entered the queue or was booked,
     /// or the expiry it ran exposed a class head.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn handle_enqueue(
         &mut self,
         mut request: SchedulingRequest,
@@ -32,6 +33,7 @@ impl<
         block_hashes: Option<Vec<LocalBlockHash>>,
         prepared: Option<Box<PreparedAdmission>>,
         queue_metadata: QueueMetadata,
+        eligibility_refresh: Option<crate::types::RequestEligibilityRefresh>,
     ) -> bool {
         let class_index = queue_metadata.class_index;
         self.class_counters[class_index]
@@ -48,6 +50,7 @@ impl<
             due_at,
             attempt_tx,
             lifecycle_transfer,
+            eligibility_refresh,
         };
         let class = self.profile.class(class_index);
         let mut limits_now = decay_now;
@@ -73,12 +76,13 @@ impl<
                         self.slots
                             .record_full_worker_ranks_at(decay_now, full_ranks);
                     }
-                    self.eligibility.with(
+                    self.eligibility.with_refresh(
                         &request,
                         request.affinity_target,
                         &self.workers_with_configs,
                         &self.gate_full_ranks,
                         false,
+                        context.eligibility_refresh.as_ref(),
                         |configs, eligibility, _, _, _| {
                             all_eligible_workers_full(
                                 &self.slots.worker_load_reader(decay_now),
@@ -107,11 +111,13 @@ impl<
         let AdmissionContext {
             attempt_tx,
             lifecycle_transfer,
+            eligibility_refresh,
             ..
         } = context;
         let placement = self.eligibility.lane(&request, queue_metadata.lane_key);
         let queued = QueuedRequest {
             request,
+            eligibility_refresh,
             attempt_tx,
             lifecycle_transfer: lifecycle_transfer.clone(),
             enqueue_at: decay_now,

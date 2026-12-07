@@ -10,43 +10,44 @@ areas:
   - components/src/dynamo/frontend/tests/
   - examples/chat_templates/
   - lib/bindings/python/rust/parsers.rs
-  - lib/generate-format-catalog/
-  - lib/generate-format/
-  - lib/llm/src/entrypoint.rs
-  - lib/llm/src/entrypoint/
-  - lib/llm/src/entrypoint/input.rs
-  - lib/llm/src/entrypoint/input/
-  - lib/llm/src/grpc.rs
-  - lib/llm/src/grpc/
-  - lib/llm/src/grpc/protos/
-  - lib/llm/src/grpc/service.rs
-  - lib/llm/src/grpc/service/
+  - lib/frontend/generate-format-catalog/
+  - lib/frontend/generate-format/
+  - lib/frontend/llm/src/entrypoint.rs
+  - lib/frontend/llm/src/entrypoint/
+  - lib/frontend/llm/src/entrypoint/input.rs
+  - lib/frontend/llm/src/entrypoint/input/
+  - lib/frontend/llm/src/frontend_input.rs
+  - lib/frontend/llm/src/frontend_input/
+  - lib/frontend/llm/src/grpc.rs
+  - lib/frontend/llm/src/grpc/
+  - lib/frontend/llm/src/grpc/protos/
+  - lib/frontend/llm/src/grpc/service.rs
+  - lib/frontend/llm/src/grpc/service/
   - lib/http-server/
   - lib/metrics/src/load.rs
-  - lib/llm/src/http.rs
-  - lib/llm/src/http/
-  - lib/llm/src/http/service.rs
-  - lib/llm/src/http/service/
-  - lib/discovery/src/lora.rs
-  - lib/discovery/src/lora/
-  - lib/discovery/src/pipeline.rs
-  - lib/router-host/src/lora_routing.rs
+  - lib/frontend/llm/src/http.rs
+  - lib/frontend/llm/src/http/
+  - lib/frontend/llm/src/http/service.rs
+  - lib/frontend/llm/src/http/service/
+  - lib/frontend/discovery/src/lora.rs
+  - lib/frontend/discovery/src/lora/
+  - lib/frontend/discovery/src/pipeline.rs
+  - lib/router/host/src/lora_routing.rs
   - lib/lora/
-  - lib/preprocessor/src/lib.rs
-  - lib/preprocessor/src/
-  - lib/preprocessor/src/tools/
-  - lib/frontend-protocols/
-  - lib/frontend-protocols/src/lib.rs
-  - lib/frontend-protocols/src/
-  - lib/frontend-protocols/src/anthropic/
-  - lib/frontend-protocols/src/worker.rs
-  - lib/frontend-protocols/src/worker/
-  - lib/frontend-protocols/src/openai.rs
-  - lib/frontend-protocols/src/openai/
-  - lib/model-card/src/parser_family.rs
-  - lib/model-card/src/tensor_model.rs
-  - lib/preprocessor/tests/test_reasoning_parser.rs
-  - lib/preprocessor/tests/test_streaming_tool_parsers.rs
+  - lib/frontend/preprocessor/src/lib.rs
+  - lib/frontend/preprocessor/src/
+  - lib/frontend/preprocessor/src/tools/
+  - lib/frontend/protocols/
+  - lib/frontend/protocols/src/lib.rs
+  - lib/frontend/protocols/src/
+  - lib/frontend/protocols/src/anthropic/
+  - lib/frontend/protocols/src/worker.rs
+  - lib/frontend/protocols/src/worker/
+  - lib/frontend/protocols/src/openai.rs
+  - lib/frontend/protocols/src/openai/
+  - lib/model-card-types/
+  - lib/frontend/preprocessor/tests/test_reasoning_parser.rs
+  - lib/frontend/preprocessor/tests/test_streaming_tool_parsers.rs
   - tests/frontend/
   - tests/frontend/grpc/
 - label: agents
@@ -62,8 +63,8 @@ areas:
   - components/src/dynamo/global_router/tests/
   - components/src/dynamo/router/
   - components/src/dynamo/thunderagent_router/
-  - lib/kv-events/
-  - lib/kv-events/src/zmq_wire/
+  - lib/router/kv-events/
+  - lib/router/kv-events/src/zmq_wire/
   - lib/router/
   - lib/router/admission/
   - lib/router/kv-hints/
@@ -76,39 +77,40 @@ areas:
   - lib/router/session-affinity/
   - lib/router/slot-tracker/
   - lib/router/worker-selection/
-  - lib/router-host/
-  - lib/discovery/src/shared_cache.rs
-  - lib/state-sync/src/indexer/
-  - lib/state-sync/src/sequence.rs
-  - lib/state-sync/src/sequence/
-  - lib/state-sync/src/load/active_load.rs
-  - lib/state-sync/src/load/metrics_subscriber.rs
-  - lib/state-sync/src/load/routing_load.rs
-  - lib/state-sync/src/load/serving_load.rs
-  - lib/state-sync/src/metrics.rs
-  - lib/state-sync/src/metrics/
-  - lib/backend-common/src/kv_publisher/
-  - lib/kv-state-agent/
+  - lib/router/host/
+  - lib/frontend/discovery/src/shared_cache.rs
+  - lib/router/state-sync/src/indexer/
+  - lib/router/state-sync/src/sequence.rs
+  - lib/router/state-sync/src/sequence/
+  - lib/router/state-sync/src/load/active_load.rs
+  - lib/router/state-sync/src/load/metrics_subscriber.rs
+  - lib/router/state-sync/src/load/routing_load.rs
+  - lib/router/state-sync/src/load/serving_load.rs
+  - lib/router/state-sync/src/metrics.rs
+  - lib/router/state-sync/src/metrics/
+  - lib/backends/common/src/kv_publisher/
+  - lib/router/kv-state-agent/
   - tests/router/
   - tests/router/configs/
-  - lib/router-plugins/
+  - lib/router/plugins/
   - examples/router/policy-class-queues.yaml
   - examples/router/custom-policy-example/
 - label: global-router
   github_team: '@ai-dynamo/dynamo-global-router-codeowners'
   path_globs:
-  - lib/global-view-broadcaster/
+  - lib/global/view-broadcaster/
   - components/src/dynamo/pool_relay/
   - container/global-discovery-service.yaml
-  - lib/global-view-receiver/
+  - deploy/global-discovery-mcs/
+  - lib/global/view-receiver/
   - docs/fern/pages/developer-guide/knowledge-base/modular-components/router/multi-dc-kv-routing.md
-  - lib/global-*/**
+  - lib/global/
   - docs/fern/pages/kubernetes/kv-aware-routing/pool-relay.md
   - docs/fern/pages/kubernetes/kv-aware-routing/global-discovery-service-storage.md
   - docs/fern/pages/reference/components/pool-relay-configuration.md
   - docs/fern/pages/reference/components/global-discovery-service-configuration.md
   - lib/bindings/python/rust/llm/pool_relay.rs
-  - lib/pool-relay/
+  - lib/global/pool-relay/
   - tests/router/test_pool_relay_e2e.py
 - label: backend-vllm
   github_team: '@ai-dynamo/dynamo-backend-vllm-codeowners'
@@ -164,7 +166,7 @@ areas:
   path_globs:
   - deploy/pre-deployment/nixl/
   - lib/bindings/python/src/dynamo/nixl_connect/
-  - lib/kv-hashing/
+  - lib/router/kv-hashing/
   - lib/memory/
   - lib/memory/src/nixl.rs
   - lib/memory/src/nixl/
@@ -183,8 +185,8 @@ areas:
   - components/src/dynamo/vllm/multimodal_handlers/
   - components/src/dynamo/vllm/multimodal_utils/
   - components/src/dynamo/vllm/omni/
-  - lib/preprocessor/src/media.rs
-  - lib/preprocessor/src/media/
+  - lib/frontend/preprocessor/src/media.rs
+  - lib/frontend/preprocessor/src/media/
   - lib/model-card/src/media_config.rs
   - tests/benchmarks/multimodal/
   - tests/mm_router/
@@ -229,27 +231,26 @@ areas:
   - examples/backends/sample/
   - examples/common/
   - examples/custom_backend/
-  - lib/backend-common/
-  - lib/backend-common/examples/
+  - lib/backends/common/
+  - lib/backends/common/examples/
   - lib/sidecar/dynamo-sidecar
   - lib/sidecar/README.md
   - lib/sidecar/SUPPORT_NOTES.md
   - lib/sidecar/common/
   - lib/sidecar/testkit/
   - lib/bindings/
-  - lib/bindings/c/
   - lib/bindings/python/
   - lib/error/
-  - lib/llm/
-  - lib/router-host/src/migration.rs
-  - lib/router-host/src/migration/
-  - lib/router-host/src/session_affinity/
-  - lib/preprocessor/
-  - lib/preprocessor/src/backend.rs
-  - lib/state-sync/
-  - lib/llm/benches/
-  - lib/llm/src/bin/
-  - lib/discovery/
+  - lib/frontend/llm/
+  - lib/router/host/src/migration.rs
+  - lib/router/host/src/migration/
+  - lib/router/host/src/session_affinity/
+  - lib/frontend/preprocessor/
+  - lib/frontend/preprocessor/src/backend.rs
+  - lib/router/state-sync/
+  - lib/frontend/llm/benches/
+  - lib/frontend/llm/src/bin/
+  - lib/frontend/discovery/
   - lib/model-card/src/local_model/
   - lib/lora/src/huggingface.rs
   - lib/lora/src/routing/
@@ -257,8 +258,8 @@ areas:
   - lib/model-card/
   - lib/telemetry/
   - lib/telemetry/src/perf/
-  - lib/llm/tests/
-  - lib/router-host/tests/
+  - lib/frontend/llm/tests/
+  - lib/router/host/tests/
   - lib/runtime/
   - lib/runtime/benches/
   - lib/runtime/docs/
@@ -267,6 +268,7 @@ areas:
   - lib/runtime/src/component/
   - lib/runtime/src/compute/
   - lib/runtime/src/config/
+  - lib/env-names/
   - lib/runtime/src/discovery/
   - lib/runtime/src/pipeline/
   - lib/runtime/src/protocols/
@@ -381,6 +383,7 @@ areas:
   - CODE_OF_CONDUCT.md
   - CONTRIBUTING.md
   - CONTRIBUTORS.md
+  - contributors.yaml
   - DCO.md
   - LICENSE
   - SECURITY.md
@@ -503,7 +506,7 @@ areas:
   - components/src/dynamo/mocker/utils/
   - components/src/dynamo/replay/
   - examples/backends/mocker/
-  - lib/backend-common/examples/mocker/
+  - lib/backends/common/examples/mocker/
   - lib/bench/
   - lib/bench/coding/
   - lib/bench/kv_router/
@@ -632,19 +635,19 @@ shared:
   owners:
   - ops
   - docs
-- glob: lib/frontend-protocols/src/worker.rs
+- glob: lib/frontend/protocols/src/worker.rs
   owners:
   - frontend
   - runtime
-- glob: lib/frontend-protocols/src/worker/
+- glob: lib/frontend/protocols/src/worker/
   owners:
   - frontend
   - runtime
-- glob: lib/frontend-protocols/src/agents.rs
+- glob: lib/frontend/protocols/src/agents.rs
   owners:
   - frontend
   - agents
-- glob: lib/frontend-protocols/src/agents/
+- glob: lib/frontend/protocols/src/agents/
   owners:
   - frontend
   - agents
@@ -846,15 +849,15 @@ shared:
   owners:
   - runtime
   - performance
-- glob: lib/frontend-protocols/src/openai/audios/
+- glob: lib/frontend/protocols/src/openai/audios/
   owners:
   - frontend
   - multimodal
-- glob: lib/frontend-protocols/src/openai/images/
+- glob: lib/frontend/protocols/src/openai/images/
   owners:
   - frontend
   - diffusion
-- glob: lib/frontend-protocols/src/openai/videos/
+- glob: lib/frontend/protocols/src/openai/videos/
   owners:
   - frontend
   - diffusion
@@ -1048,11 +1051,11 @@ shared:
   owners:
   - router
   - epp
-- glob: lib/backend-common/src/metrics.rs
+- glob: lib/backends/common/src/metrics.rs
   owners:
   - runtime
   - observability
-- glob: lib/backend-common/src/telemetry.rs
+- glob: lib/backends/common/src/telemetry.rs
   owners:
   - runtime
   - observability
@@ -1094,24 +1097,28 @@ shared:
   owners:
   - router
   - epp
-- glob: lib/kv-events/src/zmq_wire/extra_keys.rs
+- glob: lib/router/kv-events/src/zmq_wire/extra_keys.rs
   owners:
   - router
   - multimodal
-- glob: lib/kv-hashing/src/multimodal/
+- glob: lib/router/kv-hashing/src/multimodal/
   owners:
   - router
   - multimodal
   - kv-memory
-- glob: lib/state-sync/src/load/worker_monitor.rs
+- glob: lib/router/state-sync/src/load/worker_monitor.rs
   owners:
   - runtime
   - epp
-- glob: lib/state-sync/AGENTS.md
+- glob: lib/router/state-sync/AGENTS.md
   owners:
   - runtime
   - router
-- glob: lib/llm/src/entrypoint.rs
+- glob: lib/frontend/llm/src/entrypoint.rs
+  owners:
+  - frontend
+  - epp
+- glob: lib/frontend/llm/src/frontend_input/engine_config.rs
   owners:
   - frontend
   - epp
@@ -1119,7 +1126,12 @@ shared:
   owners:
   - runtime
   - frontend
-- glob: lib/llm/src/http/service/busy_threshold.rs
+- glob: lib/frontend/llm/src/http/service/busy_threshold.rs
+  owners:
+  - frontend
+  - kv-memory
+  - epp
+- glob: lib/frontend/llm/src/frontend_input/busy_threshold.rs
   owners:
   - frontend
   - kv-memory
@@ -1128,11 +1140,15 @@ shared:
   owners:
   - runtime
   - frontend
-- glob: lib/llm/src/http/service/error.rs
+- glob: lib/frontend/llm/src/http/service/error.rs
   owners:
   - frontend
   - epp
-- glob: lib/llm/src/http/service/metrics.rs
+- glob: lib/frontend/llm/src/http/service/metrics.rs
+  owners:
+  - frontend
+  - observability
+- glob: lib/frontend/llm/src/frontend_input/metrics_reg.rs
   owners:
   - frontend
   - observability
@@ -1144,48 +1160,48 @@ shared:
   owners:
   - frontend
   - observability
-- glob: lib/discovery/src/lora.rs
+- glob: lib/frontend/discovery/src/lora.rs
   owners:
   - frontend
   - observability
-- glob: lib/router-host/src/README.md
+- glob: lib/router/host/src/README.md
   owners:
   - router
   - epp
-- glob: lib/router-host/src/prefill_router/query.rs
+- glob: lib/router/host/src/prefill_router/query.rs
   owners:
   - router
   - epp
-- glob: lib/state-sync/src/load/routing_load.rs
+- glob: lib/router/state-sync/src/load/routing_load.rs
   owners:
   - router
   - epp
-- glob: lib/state-sync/src/load/serving_load.rs
+- glob: lib/router/state-sync/src/load/serving_load.rs
   owners:
   - router
   - global-router
-- glob: lib/discovery/src/shared_cache.rs
+- glob: lib/frontend/discovery/src/shared_cache.rs
   owners:
   - router
   - kv-memory
-- glob: lib/router-host/src/lora_routing.rs
+- glob: lib/router/host/src/lora_routing.rs
   owners:
   - frontend
   - router
-- glob: lib/preprocessor/src/mm_routing/
+- glob: lib/frontend/preprocessor/src/mm_routing/
   owners:
   - frontend
   - multimodal
   - router
-- glob: lib/preprocessor/src/media/rdma.rs
+- glob: lib/frontend/preprocessor/src/media/rdma.rs
   owners:
   - multimodal
   - router
-- glob: lib/frontend-protocols/src/openai/images.rs
+- glob: lib/frontend/protocols/src/openai/images.rs
   owners:
   - frontend
   - diffusion
-- glob: lib/frontend-protocols/src/openai/videos.rs
+- glob: lib/frontend/protocols/src/openai/videos.rs
   owners:
   - frontend
   - diffusion
@@ -1204,7 +1220,7 @@ shared:
   - performance
   - backend-trtllm
   - sidecar
-- glob: lib/router-plugins/builtin/src/lib.rs
+- glob: lib/router/plugins/builtin/src/lib.rs
   owners:
   - router
   - epp
@@ -1414,6 +1430,10 @@ shared:
   owners:
   - global-router
   - ops
+- glob: deploy/global-discovery-mcs/Dockerfile
+  owners:
+  - global-router
+  - ops
 - glob: deploy/operator/Dockerfile
   owners:
   - operator
@@ -1515,7 +1535,7 @@ shared:
   owners:
   - diffusion
   - ops
-- glob: lib/backend-common/examples/mocker/Dockerfile*
+- glob: lib/backends/common/examples/mocker/Dockerfile*
   owners:
   - performance
   - ops
