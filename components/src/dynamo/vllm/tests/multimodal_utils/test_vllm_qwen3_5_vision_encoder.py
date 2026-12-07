@@ -4,6 +4,7 @@
 """CPU unit tests for the Qwen3.5 custom vision-encoder example."""
 
 import base64
+import errno
 import io
 from types import SimpleNamespace
 
@@ -122,6 +123,35 @@ def test_preprocess_normalizes_invalid_image_errors():
 
     with pytest.raises(ValueError, match="could not be decoded"):
         encoder.preprocess(_image_data_url(b"not-an-image"))
+
+
+@pytest.mark.parametrize("stage", ["open", "convert"])
+@pytest.mark.parametrize(
+    "error",
+    [
+        OSError(errno.ENOMEM, "Cannot allocate memory"),
+        OSError("could not create decoder object"),
+        OSError("out of memory when reading image file"),
+        MemoryError("Cannot allocate memory"),
+    ],
+)
+def test_preprocess_preserves_decoder_resource_errors(monkeypatch, stage, error):
+    encoder = Qwen35VisionEncoder()
+    encoder._processor = SimpleNamespace(image_processor=_FakeImageProcessor())
+    raw = _png_data_url()
+
+    def fail_decode(*_args, **_kwargs):
+        raise error
+
+    if stage == "open":
+        monkeypatch.setattr(Image, "open", fail_decode)
+    else:
+        monkeypatch.setattr(Image.Image, "convert", fail_decode)
+
+    with pytest.raises(type(error)) as raised:
+        encoder.preprocess(raw)
+
+    assert raised.value is error
 
 
 def test_preprocess_rejects_decoded_images_over_pixel_limit(monkeypatch):
