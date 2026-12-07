@@ -34,6 +34,8 @@ fn allow_loopback_fetches() {
         unsafe {
             std::env::set_var("DYN_MM_ALLOW_INTERNAL", "1");
             std::env::set_var("DYN_MM_ALLOW_REMOTE_URLS", "1");
+            std::env::set_var("NO_PROXY", "127.0.0.1");
+            std::env::set_var("no_proxy", "127.0.0.1");
         }
     });
 }
