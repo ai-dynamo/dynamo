@@ -25,7 +25,10 @@ pytestmark = [
 
 
 shell_startup_variants = pytest.mark.parametrize(
-    "shell_startup_environment", [False, True], ids=["clean", "bash-startup"], indirect=True
+    "shell_startup_environment",
+    [False, True],
+    ids=["clean", "bash-startup"],
+    indirect=True,
 )
 
 
@@ -336,7 +339,14 @@ def run_watchdog(stubs, outcomes, **settings):
 
     with open(stubs / "watchdog.log", "w") as log:
         watchdog = subprocess.Popen(
-            ["bash", str(script), str(pid_file), str(pf_log), "vcluster-ns", "vcluster"],
+            [
+                "bash",
+                str(script),
+                str(pid_file),
+                str(pf_log),
+                "vcluster-ns",
+                "vcluster",
+            ],
             stdout=log,
             stderr=subprocess.STDOUT,
             env=env,
@@ -422,7 +432,11 @@ def test_watchdog_restarts_exited_port_forward(port_forward, watchdog_stubs, rea
     "args, settings, stopped_by",
     [
         ((), {}, signal.SIGTERM),
-        (("ignore-sigterm",), {"VCLUSTER_WATCHDOG_STOP_TIMEOUT": "200"}, signal.SIGKILL),
+        (
+            ("ignore-sigterm",),
+            {"VCLUSTER_WATCHDOG_STOP_TIMEOUT": "200"},
+            signal.SIGKILL,
+        ),
     ],
     ids=["sigterm", "sigkill"],
 )
