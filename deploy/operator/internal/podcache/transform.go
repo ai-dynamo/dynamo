@@ -86,6 +86,8 @@ func projectSpec(in corev1.PodSpec) corev1.PodSpec {
 		NodeName: in.NodeName,
 		// Engine Group bootstrap rejects automatic, unfenced process restarts.
 		RestartPolicy: in.RestartPolicy,
+		// LPX Cyborg placement pins a Pod after Grove has removed its scheduling gate.
+		SchedulingGates: in.SchedulingGates,
 		// Model endpoint classification requires the main container's command
 		// and arguments.
 		Containers: projectContainers(in.Containers),

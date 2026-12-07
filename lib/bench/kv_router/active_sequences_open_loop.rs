@@ -13,9 +13,10 @@ use dynamo_bench::kv_router_common::fixed_lane::{EMPTY_OPERATION_ID, FixedLane, 
 use dynamo_bench::kv_router_common::issuer::pin_current_thread;
 use dynamo_bench::kv_router_common::replay::NoopSequencePublisher;
 use dynamo_bench::kv_router_common::trace_gen::WorkerTimelines;
-use dynamo_kv_router::protocols::{PrefillLoadHint, WorkerWithDpRank};
-use dynamo_kv_router::{
-    ActiveSequencesMultiWorker, SequenceError, SequenceRequest, WorkerLoadProjection,
+use dynamo_router_protocol::worker::WorkerWithDpRank;
+use dynamo_slot_tracker::host::{
+    ActiveSequencesMultiWorker, PrefillLoadHint, SequenceError, SequenceRequest,
+    WorkerLoadProjection,
 };
 use dynamo_tokens::SequenceHash;
 use rustc_hash::FxHashMap;
@@ -513,7 +514,6 @@ pub(crate) fn prepare_active_sequences_trial(
                         }),
                     }),
                     worker: WorkerWithDpRank::from_worker_id(operation.worker_id),
-                    lora_name: None,
                 })
             }
             ActiveOperationKind::PrefillComplete => {
@@ -571,7 +571,6 @@ enum CompletionFailure {
     WorkerNotFound,
     DuplicateRequest,
     RequestNotFound,
-    ReplicaSyncPublishFailed,
     InvalidRequestIndex,
 }
 
@@ -581,7 +580,6 @@ impl CompletionFailure {
             SequenceError::WorkerNotFound { .. } => Self::WorkerNotFound,
             SequenceError::DuplicateRequest { .. } => Self::DuplicateRequest,
             SequenceError::RequestNotFound { .. } => Self::RequestNotFound,
-            SequenceError::ReplicaSyncPublishFailed(_) => Self::ReplicaSyncPublishFailed,
         }
     }
 }
@@ -678,10 +676,11 @@ fn execute_payload(
         LanePayload::ProjectAndAdd(request) => {
             let (project_finished_ns, projection_count, projection_inspected, projection_digest) =
                 PROJECTIONS.with_borrow_mut(|projections| {
-                    sequences.bench_project_worker_loads_into(
+                    sequences.project_worker_loads_into(
                         request.token_sequence.as_deref(),
                         decay_now,
                         projections,
+                        None,
                     );
                     let project_finished_ns = clock.now_ns();
                     // Digest after the projection timestamp so it forces materialization
@@ -1153,8 +1152,7 @@ pub(crate) async fn run_active_sequences_trial(
         && sequences
             .active_request_counts()
             .values()
-            .all(|&count| count == 0)
-        && sequences.get_active_lora_counts().is_empty();
+            .all(|&count| count == 0);
     let all_lane_methods_succeeded = lane_results.iter().all(|result| {
         result.failure == LaneFailure::None
             && result.completions[..result.written]
@@ -1609,8 +1607,8 @@ mod tests {
     };
     use crate::active_sequences_shared::{SequenceTrace, SequenceTraceEntry};
     use dynamo_bench::kv_router_common::replay::NoopSequencePublisher;
-    use dynamo_kv_router::protocols::{PrefillLoadHint, WorkerWithDpRank};
-    use dynamo_kv_router::{ActiveSequencesMultiWorker, SequenceRequest};
+    use dynamo_router_protocol::worker::WorkerWithDpRank;
+    use dynamo_slot_tracker::host::{ActiveSequencesMultiWorker, PrefillLoadHint, SequenceRequest};
 
     fn add(request_id: &str, hashes: &[u64], timestamp_us: u64) -> SequenceTrace {
         SequenceTrace {
@@ -1653,7 +1651,6 @@ mod tests {
                 expected_prefill_duration: None,
             }),
             worker: WorkerWithDpRank::from_worker_id(0),
-            lora_name: None,
         }
     }
 
