@@ -78,10 +78,8 @@ def is_image_decode_error(exc: BaseException) -> bool:
             and current.errno is None
             and not _is_host_resource_error(current)
         ):
-            # SGLang's "Could not decode image" wrap names the decode step, so
-            # any Pillow OSError under it is bad data. A raw OSError can also be
-            # a transport or file fault, so it needs Pillow's codec wording
-            # ("... when reading image file") or a short read.
+            # Under a "Could not decode image" wrap any Pillow OSError is bad
+            # data; a raw one may be an I/O fault, so it needs codec wording.
             message = str(current)
             if (
                 wrapped_by_decoder
