@@ -7,14 +7,15 @@ import contextlib
 import json
 import os
 import re
+import select
 import signal
 import subprocess
 import sys
-import time
 from pathlib import Path
 
-import psutil
 import pytest
+
+from tests.utils.managed_process import ManagedProcess
 
 pytestmark = [
     pytest.mark.unit,
@@ -202,10 +203,11 @@ def test_collects_logs_without_live_tunnel(tmp_path, monkeypatch):
 
 # Report readiness only after installing the signal disposition.
 PORT_FORWARD = """\
+from pathlib import Path
 import signal, sys
 if "ignore-sigterm" in sys.argv:
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
-print("ready", flush=True)
+Path(sys.argv[1]).write_bytes(b"x")
 while True:
     signal.pause()
 """
@@ -221,6 +223,8 @@ if sys.argv[1:2] == ["get"]:
     sys.exit(int(os.environ.get("POD_LOOKUP_EXIT", "0")))
 with open(os.environ["STARTS"], "a") as starts:
     starts.write(json.dumps({"pid": os.getpid(), "args": sys.argv[1:]}) + "\\n")
+with open(os.environ["STARTED"], "wb") as started:
+    started.write(b"x")
 while True:
     signal.pause()
 """
@@ -236,7 +240,7 @@ probes.append(args)
 state.write_text(json.dumps(probes))
 outcomes = json.loads(os.environ["OUTCOMES"])
 if len(probes) > len(outcomes):
-    pathlib.Path(os.environ["DONE"]).touch()
+    pathlib.Path(os.environ["DONE"]).write_bytes(b"x")
     while True:
         signal.pause()
 outcome = outcomes[len(probes) - 1]
@@ -263,6 +267,7 @@ def watchdog_stubs(sleep_stub, monkeypatch):
         executable.write_text(f"#!{sys.executable}\n{source}")
         executable.chmod(0o755)
     monkeypatch.setenv("STARTS", str(sleep_stub / "starts"))
+    monkeypatch.setenv("STARTED", str(sleep_stub / "started"))
     monkeypatch.setenv("PROBES", str(sleep_stub / "probes.json"))
     monkeypatch.setenv("DONE", str(sleep_stub / "done"))
     return sleep_stub
@@ -270,32 +275,42 @@ def watchdog_stubs(sleep_stub, monkeypatch):
 
 @pytest.fixture
 def port_forward(watchdog_stubs):
-    processes = []
+    with contextlib.ExitStack() as stack:
 
-    def start(*args):
-        process = subprocess.Popen(
-            [sys.executable, "-c", PORT_FORWARD, *args],
-            stdout=subprocess.PIPE,
-            text=True,
-        )
-        processes.append(process)
-        assert process.stdout.readline() == "ready\n"
-        (watchdog_stubs / "port-forward.pid").write_text(f"{process.pid}\n")
-        return process
+        def start(*args):
+            ready_path = watchdog_stubs / "ready"
+            ready = stack.enter_context(process_signal(ready_path))
+            process = stack.enter_context(
+                ManagedProcess(
+                    command=[sys.executable, "-c", PORT_FORWARD, str(ready_path), *args],
+                    env=shell_environment(),
+                    health_check_funcs=[ready],
+                    log_dir=str(watchdog_stubs),
+                    display_name="initial-port-forward",
+                    timeout=5,
+                    terminate_all_matching_process_names=False,
+                )
+            ).proc
+            (watchdog_stubs / "port-forward.pid").write_text(f"{process.pid}\n")
+            return process
 
-    yield start
-    for process in processes:
-        process.kill()
-        process.communicate()
+        yield start
 
 
-def wait_for(condition, timeout=5):
-    deadline = time.monotonic() + timeout
-    while not condition():
-        if time.monotonic() > deadline:
-            return False
-        time.sleep(0.01)
-    return True
+@contextlib.contextmanager
+def process_signal(path):
+    os.mkfifo(path)
+    fd = os.open(path, os.O_RDWR)
+    try:
+
+        def received(timeout):
+            return (
+                bool(select.select([fd], [], [], timeout)[0]) and os.read(fd, 1) == b"x"
+            )
+
+        yield received
+    finally:
+        os.close(fd)
 
 
 def port_forward_starts(stubs):
@@ -303,10 +318,6 @@ def port_forward_starts(stubs):
     if not starts.exists():
         return []
     return [json.loads(line) for line in starts.read_text().splitlines()]
-
-
-def is_zombie(pid):
-    return psutil.Process(pid).status() == psutil.STATUS_ZOMBIE
 
 
 def run_watchdog(stubs, outcomes, **settings):
@@ -326,20 +337,11 @@ def run_watchdog(stubs, outcomes, **settings):
     env["VCLUSTER_WATCHDOG_STOP_TIMEOUT"] = "1000"
     env.update(settings)
 
-    def settled():
-        if watchdog.poll() is not None:
-            return True
-        if not (stubs / "done").exists():
-            return False
-        # A replacement port-forward records its start in the background.
-        pid = int(pid_file.read_text()) if pid_file.exists() else None
-        return pid == initial_pid or pid in {
-            start["pid"] for start in port_forward_starts(stubs)
-        }
-
-    with open(stubs / "watchdog.log", "w") as log:
-        watchdog = subprocess.Popen(
-            [
+    with process_signal(stubs / "done") as done, process_signal(
+        stubs / "started"
+    ) as started:
+        with ManagedProcess(
+            command=[
                 "bash",
                 str(script),
                 str(pid_file),
@@ -347,20 +349,17 @@ def run_watchdog(stubs, outcomes, **settings):
                 "vcluster-ns",
                 "vcluster",
             ],
-            stdout=log,
-            stderr=subprocess.STDOUT,
             env=env,
-            start_new_session=True,
-        )
-        try:
-            finished = wait_for(settled)
-        finally:
-            with contextlib.suppress(ProcessLookupError):
-                os.killpg(watchdog.pid, signal.SIGKILL)
-            watchdog.wait()
-    output = (stubs / "watchdog.log").read_text()
-    assert finished and watchdog.returncode == -signal.SIGKILL, output
-    return output
+            log_dir=str(stubs),
+            display_name="watchdog",
+            terminate_all_matching_process_names=False,
+        ) as watchdog:
+            assert done(5), watchdog.read_logs()
+            # The replacement records its start independently of the watchdog.
+            pid = int(pid_file.read_text()) if pid_file.exists() else None
+            if pid != initial_pid:
+                assert started(5), watchdog.read_logs()
+    return watchdog.read_logs()
 
 
 @pytest.mark.parametrize(
@@ -414,7 +413,7 @@ def test_watchdog_restarts_exited_port_forward(port_forward, watchdog_stubs, rea
         exited.wait()
     else:
         # Once the connect-vcluster step ends, its port-forward may go unreaped.
-        assert wait_for(lambda: is_zombie(exited.pid))
+        os.waitid(os.P_PID, exited.pid, os.WEXITED | os.WNOWAIT)
 
     log = run_watchdog(watchdog_stubs, ["ok"], POD_LOOKUP_EXIT="1")
 
