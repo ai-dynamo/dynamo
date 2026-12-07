@@ -3303,74 +3303,133 @@ func TestSetStatusConditionAndServiceReplicaStatusPublishesGPUShape(t *testing.T
 	assert.Nil(t, updated.Status.Component.GPUsPerReplica)
 }
 
+func assertFailedReconcileStatusWrite(t *testing.T, failedGen int64, obj client.Object) {
+	t.Helper()
+	stored, ok := obj.(*v1beta1.DynamoComponentDeployment)
+	if !ok {
+		return
+	}
+	if ready, _ := stored.IsReady(); ready {
+		t.Errorf("status write reports generation %d as Available while its reconcile failed", stored.Generation)
+	}
+	if stored.Status.ObservedGeneration == failedGen {
+		available := meta.FindStatusCondition(stored.Status.Conditions, v1beta1.DynamoComponentDeploymentConditionTypeAvailable)
+		if available == nil || available.Status != metav1.ConditionFalse {
+			t.Errorf("status write records failed generation %d without Available=False: %#v", failedGen, available)
+		}
+		componentReady := meta.FindStatusCondition(stored.Status.Conditions, v1beta1.DynamoComponentDeploymentConditionTypeDynamoComponentReady)
+		if componentReady == nil || componentReady.Status != metav1.ConditionUnknown {
+			t.Errorf("status write records failed generation %d without DynamoComponentReady=Unknown: %#v", failedGen, componentReady)
+		}
+	}
+}
+
 func TestReconcileRecordsWorkloadReplicasWhenGPUShapeFails(t *testing.T) {
 	tests := []struct {
-		name          string
-		backend       dynamo.BackendFramework
-		multinode     bool
-		deployment    *appsv1.Deployment
-		lws           *leaderworkersetv1.LeaderWorkerSet
-		wantKind      v1beta1.ComponentKind
-		wantReplicas  int32
-		wantUpdated   int32
-		wantReady     int32
-		wantAvailable *int32
-		wantDrained   bool
+		name               string
+		backend            dynamo.BackendFramework
+		multinode          bool
+		deployment         *appsv1.Deployment
+		lws                *leaderworkersetv1.LeaderWorkerSet
+		wantKind           v1beta1.ComponentKind
+		wantObservedGen    int64
+		wantReplicas       int32
+		wantUpdated        int32
+		wantReady          int32
+		wantAvailable      *int32
+		wantComponentReady metav1.ConditionStatus
+		wantDrained        bool
 	}{
 		{
 			name:    "Deployment drained to zero",
 			backend: dynamo.BackendFrameworkVLLM,
 			deployment: &appsv1.Deployment{
-				Name:      "worker-old",
-				Namespace: "default",
-				Spec:      appsv1.DeploymentSpec{Replicas: new(int32(2))},
+				Name:       "worker-old",
+				Namespace:  "default",
+				Generation: 2,
+				Spec:       appsv1.DeploymentSpec{Replicas: new(int32(2))},
 				Status: appsv1.DeploymentStatus{
-					Replicas:          0,
-					UpdatedReplicas:   0,
-					ReadyReplicas:     0,
-					AvailableReplicas: 0,
+					ObservedGeneration: 2,
+					Replicas:           0,
+					UpdatedReplicas:    0,
+					ReadyReplicas:      0,
+					AvailableReplicas:  0,
 				},
 			},
-			wantKind:      v1beta1.ComponentKindDeployment,
-			wantAvailable: new(int32(0)),
-			wantDrained:   true,
+			wantKind:           v1beta1.ComponentKindDeployment,
+			wantObservedGen:    3,
+			wantAvailable:      new(int32(0)),
+			wantComponentReady: metav1.ConditionUnknown,
+			wantDrained:        true,
 		},
 		{
 			name:    "Deployment with a Pod still running",
 			backend: dynamo.BackendFrameworkVLLM,
 			deployment: &appsv1.Deployment{
-				Name:      "worker-old",
-				Namespace: "default",
-				Spec:      appsv1.DeploymentSpec{Replicas: new(int32(2))},
+				Name:       "worker-old",
+				Namespace:  "default",
+				Generation: 2,
+				Spec:       appsv1.DeploymentSpec{Replicas: new(int32(2))},
 				Status: appsv1.DeploymentStatus{
-					Replicas:          1,
-					UpdatedReplicas:   1,
-					ReadyReplicas:     1,
-					AvailableReplicas: 1,
+					ObservedGeneration: 2,
+					Replicas:           1,
+					UpdatedReplicas:    1,
+					ReadyReplicas:      1,
+					AvailableReplicas:  1,
 				},
 			},
-			wantKind:      v1beta1.ComponentKindDeployment,
-			wantReplicas:  1,
-			wantUpdated:   1,
-			wantReady:     1,
-			wantAvailable: new(int32(1)),
+			wantKind:           v1beta1.ComponentKindDeployment,
+			wantObservedGen:    3,
+			wantReplicas:       1,
+			wantUpdated:        1,
+			wantReady:          1,
+			wantAvailable:      new(int32(1)),
+			wantComponentReady: metav1.ConditionUnknown,
+		},
+		{
+			name:    "Deployment has not yet observed scale-to-zero spec",
+			backend: dynamo.BackendFrameworkVLLM,
+			deployment: &appsv1.Deployment{
+				Name:       "worker-old",
+				Namespace:  "default",
+				Generation: 2,
+				Spec:       appsv1.DeploymentSpec{Replicas: new(int32(2))},
+				Status: appsv1.DeploymentStatus{
+					ObservedGeneration: 1,
+					Replicas:           0,
+					UpdatedReplicas:    0,
+					ReadyReplicas:      0,
+					AvailableReplicas:  0,
+				},
+			},
+			wantKind:           v1beta1.ComponentKindDeployment,
+			wantObservedGen:    1,
+			wantReplicas:       2,
+			wantUpdated:        2,
+			wantReady:          2,
+			wantAvailable:      new(int32(2)),
+			wantComponentReady: metav1.ConditionTrue,
 		},
 		{
 			name:      "LeaderWorkerSet drained to zero",
 			backend:   dynamo.BackendFrameworkSGLang,
 			multinode: true,
 			lws: &leaderworkersetv1.LeaderWorkerSet{
-				Name:      "worker-old-0",
-				Namespace: "default",
-				Spec:      leaderworkersetv1.LeaderWorkerSetSpec{Replicas: new(int32(2))},
+				Name:       "worker-old-0",
+				Namespace:  "default",
+				Generation: 2,
+				Spec:       leaderworkersetv1.LeaderWorkerSetSpec{Replicas: new(int32(2))},
 				Status: leaderworkersetv1.LeaderWorkerSetStatus{
-					Replicas:        0,
-					UpdatedReplicas: 0,
-					ReadyReplicas:   0,
+					ObservedGeneration: 2,
+					Replicas:           0,
+					UpdatedReplicas:    0,
+					ReadyReplicas:      0,
 				},
 			},
-			wantKind:    v1beta1.ComponentKindLeaderWorkerSet,
-			wantDrained: true,
+			wantKind:           v1beta1.ComponentKindLeaderWorkerSet,
+			wantObservedGen:    3,
+			wantComponentReady: metav1.ConditionUnknown,
+			wantDrained:        true,
 		},
 	}
 
@@ -3411,13 +3470,22 @@ func TestReconcileRecordsWorkloadReplicasWhenGPUShapeFails(t *testing.T) {
 				},
 				Status: v1beta1.DynamoComponentDeploymentStatus{
 					ObservedGeneration: 1,
-					Conditions: []metav1.Condition{{
-						Type:               v1beta1.DynamoComponentDeploymentConditionTypeAvailable,
-						Status:             metav1.ConditionTrue,
-						Reason:             "DeploymentReady",
-						Message:            "Deployment is ready",
-						LastTransitionTime: metav1.Now(),
-					}},
+					Conditions: []metav1.Condition{
+						{
+							Type:               v1beta1.DynamoComponentDeploymentConditionTypeAvailable,
+							Status:             metav1.ConditionTrue,
+							Reason:             "DeploymentReady",
+							Message:            "Deployment is ready",
+							LastTransitionTime: metav1.Now(),
+						},
+						{
+							Type:               v1beta1.DynamoComponentDeploymentConditionTypeDynamoComponentReady,
+							Status:             metav1.ConditionTrue,
+							Reason:             "ComponentReady",
+							Message:            "DynamoComponent is ready",
+							LastTransitionTime: metav1.Now(),
+						},
+					},
 					Component: &v1beta1.ComponentReplicaStatus{
 						ComponentKind:        tt.wantKind,
 						ComponentNames:       []string{"worker-old"},
@@ -3452,29 +3520,20 @@ func TestReconcileRecordsWorkloadReplicasWhenGPUShapeFails(t *testing.T) {
 				objects = append(objects, lws)
 			}
 
-			t.Log("Reject any status write that reports the new generation as Available while its reconcile failed")
+			t.Log("Reject any status write that reports the new generation as Available or DynamoComponentReady=True while its reconcile failed")
 			base := fake.NewClientBuilder().
 				WithIndex(&corev1.Pod{}, podcontroller.SelectorIndex, podcontroller.SelectorIndexValues).
 				WithScheme(s).
 				WithObjects(objects...).
 				WithStatusSubresource(&v1beta1.DynamoComponentDeployment{}, &appsv1.Deployment{}, &leaderworkersetv1.LeaderWorkerSet{}).
 				Build()
-			rejectStaleAvailable := func(obj client.Object) {
-				stored, ok := obj.(*v1beta1.DynamoComponentDeployment)
-				if !ok {
-					return
-				}
-				if ready, _ := stored.IsReady(); ready {
-					t.Errorf("status write reports generation %d as Available while its reconcile failed", stored.Generation)
-				}
-			}
 			kubeClient := interceptor.NewClient(base, interceptor.Funcs{
 				SubResourceUpdate: func(ctx context.Context, c client.Client, subResource string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
-					rejectStaleAvailable(obj)
+					assertFailedReconcileStatusWrite(t, dcd.Generation, obj)
 					return c.SubResource(subResource).Update(ctx, obj, opts...)
 				},
 				SubResourcePatch: func(ctx context.Context, c client.Client, subResource string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
-					rejectStaleAvailable(obj)
+					assertFailedReconcileStatusWrite(t, dcd.Generation, obj)
 					return c.SubResource(subResource).Patch(ctx, obj, patch, opts...)
 				},
 			})
@@ -3508,10 +3567,10 @@ func TestReconcileRecordsWorkloadReplicasWhenGPUShapeFails(t *testing.T) {
 				assert.Equal(t, int32(0), *lws.Spec.Replicas)
 			}
 
-			t.Log("Verify the status reports the workload's replicas for the current generation and clears stale projections")
+			t.Log("Verify the status reports observed replicas when the workload observed its spec and clears stale projections")
 			stored := &v1beta1.DynamoComponentDeployment{}
 			require.NoError(t, kubeClient.Get(t.Context(), client.ObjectKeyFromObject(dcd), stored))
-			assert.Equal(t, dcd.Generation, stored.Status.ObservedGeneration)
+			assert.Equal(t, tt.wantObservedGen, stored.Status.ObservedGeneration)
 			require.NotNil(t, stored.Status.Component)
 			assert.Equal(t, tt.wantKind, stored.Status.Component.ComponentKind)
 			assert.Equal(t, tt.wantReplicas, stored.Status.Component.Replicas)
@@ -3533,6 +3592,9 @@ func TestReconcileRecordsWorkloadReplicasWhenGPUShapeFails(t *testing.T) {
 			assert.Equal(t, metav1.ConditionFalse, available.Status)
 			assert.Equal(t, "Reconciling", available.Reason)
 			assert.Contains(t, available.Message, `"worker-gpu" not found`)
+			componentReady := meta.FindStatusCondition(stored.Status.Conditions, v1beta1.DynamoComponentDeploymentConditionTypeDynamoComponentReady)
+			require.NotNil(t, componentReady)
+			assert.Equal(t, tt.wantComponentReady, componentReady.Status)
 
 			t.Log("Verify the rollout's drain gate sees the workload's replicas")
 			assert.Equal(t, tt.wantDrained, oldWorkerDCDsAtZero([]*v1beta1.DynamoComponentDeployment{stored}))
@@ -3542,39 +3604,47 @@ func TestReconcileRecordsWorkloadReplicasWhenGPUShapeFails(t *testing.T) {
 
 func TestReconcileErrorStatusPreservation(t *testing.T) {
 	tests := []struct {
-		name            string
-		failDeployment  bool
-		failService     bool
-		bumpGeneration  bool
-		wantErrContains string
-		wantObservedGen int64
-		wantReplicas    int32
-		wantReady       int32
-		wantAvailable   int32
-		wantDrained     bool
+		name               string
+		failDeployment     bool
+		failService        bool
+		bumpGeneration     bool
+		wantErrContains    string
+		wantGeneration     int64
+		wantObservedGen    int64
+		wantReplicas       int32
+		wantReady          int32
+		wantAvailable      int32
+		wantComponentReady metav1.ConditionStatus
+		wantDrained        bool
 	}{
 		{
-			name:            "failure before workload sync preserves observed generation and replicas",
-			failDeployment:  true,
-			wantErrContains: "deployment update blocked",
-			wantObservedGen: 1,
-			wantReplicas:    2,
-			wantReady:       2,
-			wantAvailable:   2,
+			name:               "failure before workload sync preserves observed generation and replicas",
+			failDeployment:     true,
+			wantErrContains:    "deployment update blocked",
+			wantGeneration:     3,
+			wantObservedGen:    1,
+			wantReplicas:       2,
+			wantReady:          2,
+			wantAvailable:      2,
+			wantComponentReady: metav1.ConditionTrue,
 		},
 		{
-			name:            "failure during service sync still records synced workload replicas",
-			failService:     true,
-			wantErrContains: "service sync blocked",
-			wantObservedGen: 3,
-			wantDrained:     true,
+			name:               "failure during service sync still records synced workload replicas",
+			failService:        true,
+			wantErrContains:    "service sync blocked",
+			wantGeneration:     3,
+			wantObservedGen:    3,
+			wantComponentReady: metav1.ConditionUnknown,
+			wantDrained:        true,
 		},
 		{
-			name:            "concurrent spec bump records the reconciled generation",
-			failService:     true,
-			bumpGeneration:  true,
-			wantErrContains: "service sync blocked",
-			wantObservedGen: 3,
+			name:               "concurrent spec bump records the reconciled generation",
+			failService:        true,
+			bumpGeneration:     true,
+			wantErrContains:    "service sync blocked",
+			wantGeneration:     4,
+			wantObservedGen:    3,
+			wantComponentReady: metav1.ConditionUnknown,
 		},
 	}
 
@@ -3607,13 +3677,22 @@ func TestReconcileErrorStatusPreservation(t *testing.T) {
 				},
 				Status: v1beta1.DynamoComponentDeploymentStatus{
 					ObservedGeneration: 1,
-					Conditions: []metav1.Condition{{
-						Type:               v1beta1.DynamoComponentDeploymentConditionTypeAvailable,
-						Status:             metav1.ConditionTrue,
-						Reason:             "DeploymentReady",
-						Message:            "Deployment is ready",
-						LastTransitionTime: metav1.Now(),
-					}},
+					Conditions: []metav1.Condition{
+						{
+							Type:               v1beta1.DynamoComponentDeploymentConditionTypeAvailable,
+							Status:             metav1.ConditionTrue,
+							Reason:             "DeploymentReady",
+							Message:            "Deployment is ready",
+							LastTransitionTime: metav1.Now(),
+						},
+						{
+							Type:               v1beta1.DynamoComponentDeploymentConditionTypeDynamoComponentReady,
+							Status:             metav1.ConditionTrue,
+							Reason:             "ComponentReady",
+							Message:            "DynamoComponent is ready",
+							LastTransitionTime: metav1.Now(),
+						},
+					},
 					Component: &v1beta1.ComponentReplicaStatus{
 						ComponentKind:        v1beta1.ComponentKindDeployment,
 						ComponentNames:       []string{"worker-old"},
@@ -3630,17 +3709,19 @@ func TestReconcileErrorStatusPreservation(t *testing.T) {
 				},
 			}
 			deployment := &appsv1.Deployment{
-				Name:      "worker-old",
-				Namespace: "default",
+				Name:       "worker-old",
+				Namespace:  "default",
+				Generation: 2,
 				OwnerReferences: []metav1.OwnerReference{
 					*metav1.NewControllerRef(dcd, v1beta1.GroupVersion.WithKind("DynamoComponentDeployment")),
 				},
 				Spec: appsv1.DeploymentSpec{Replicas: new(int32(2))},
 				Status: appsv1.DeploymentStatus{
-					Replicas:          0,
-					UpdatedReplicas:   0,
-					ReadyReplicas:     0,
-					AvailableReplicas: 0,
+					ObservedGeneration: 2,
+					Replicas:           0,
+					UpdatedReplicas:    0,
+					ReadyReplicas:      0,
+					AvailableReplicas:  0,
 				},
 			}
 
@@ -3651,25 +3732,15 @@ func TestReconcileErrorStatusPreservation(t *testing.T) {
 				WithObjects(dcd, deployment).
 				WithStatusSubresource(&v1beta1.DynamoComponentDeployment{}, &appsv1.Deployment{}).
 				Build()
-			rejectStaleAvailable := func(obj client.Object) {
-				stored, ok := obj.(*v1beta1.DynamoComponentDeployment)
-				if !ok {
-					return
-				}
-				if ready, _ := stored.IsReady(); ready {
-					t.Errorf("status write reports generation %d as Available while its reconcile failed", stored.Generation)
-				}
-			}
 			kubeClient := interceptor.NewClient(base, interceptor.Funcs{
 				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
 					if tt.failService {
 						if _, ok := obj.(*corev1.Service); ok {
 							if tt.bumpGeneration {
 								live := &v1beta1.DynamoComponentDeployment{}
-								if getErr := c.Get(ctx, client.ObjectKeyFromObject(dcd), live); getErr == nil {
-									live.Generation = 4
-									_ = c.Update(ctx, live)
-								}
+								require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(dcd), live))
+								live.Generation = 4
+								require.NoError(t, c.Update(ctx, live))
 							}
 							return errors.New("service sync blocked")
 						}
@@ -3685,11 +3756,11 @@ func TestReconcileErrorStatusPreservation(t *testing.T) {
 					return c.Update(ctx, obj, opts...)
 				},
 				SubResourceUpdate: func(ctx context.Context, c client.Client, subResource string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
-					rejectStaleAvailable(obj)
+					assertFailedReconcileStatusWrite(t, dcd.Generation, obj)
 					return c.SubResource(subResource).Update(ctx, obj, opts...)
 				},
 				SubResourcePatch: func(ctx context.Context, c client.Client, subResource string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
-					rejectStaleAvailable(obj)
+					assertFailedReconcileStatusWrite(t, dcd.Generation, obj)
 					return c.SubResource(subResource).Patch(ctx, obj, patch, opts...)
 				},
 			})
@@ -3709,9 +3780,10 @@ func TestReconcileErrorStatusPreservation(t *testing.T) {
 			_, err := reconciler.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(dcd)})
 			require.ErrorContains(t, err, tt.wantErrContains)
 
-			t.Log("Verify observedGeneration, replica counts, projections, and Available condition")
+			t.Log("Verify generation, observedGeneration, replica counts, projections, and readiness conditions")
 			stored := &v1beta1.DynamoComponentDeployment{}
 			require.NoError(t, kubeClient.Get(t.Context(), client.ObjectKeyFromObject(dcd), stored))
+			assert.Equal(t, tt.wantGeneration, stored.Generation)
 			assert.Equal(t, tt.wantObservedGen, stored.Status.ObservedGeneration)
 			require.NotNil(t, stored.Status.Component)
 			assert.Equal(t, tt.wantReplicas, stored.Status.Component.Replicas)
@@ -3732,6 +3804,9 @@ func TestReconcileErrorStatusPreservation(t *testing.T) {
 			assert.Equal(t, metav1.ConditionFalse, available.Status)
 			assert.Equal(t, "Reconciling", available.Reason)
 			assert.Contains(t, available.Message, tt.wantErrContains)
+			componentReady := meta.FindStatusCondition(stored.Status.Conditions, v1beta1.DynamoComponentDeploymentConditionTypeDynamoComponentReady)
+			require.NotNil(t, componentReady)
+			assert.Equal(t, tt.wantComponentReady, componentReady.Status)
 			assert.Equal(t, tt.wantDrained, oldWorkerDCDsAtZero([]*v1beta1.DynamoComponentDeployment{stored}))
 		})
 	}

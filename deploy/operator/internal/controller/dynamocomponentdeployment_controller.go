@@ -165,13 +165,17 @@ func (r *DynamoComponentDeploymentReconciler) Reconcile(ctx context.Context, req
 		return ctrl.Result{}, nil
 	}
 
-	// A failure after the workload synced still records that workload's replicas.
+	// A failure after the workload observed the synced spec still records its replicas.
 	var componentReconcileResult ComponentReconcileResult
 	defer func() {
 		if err == nil {
 			return
 		}
-		r.recordReconcileError(ctx, req, dynamoComponentDeployment, err, componentReconcileResult.serviceReplicaStatus)
+		var replicaStatus *nvidiacomv1beta1.ComponentReplicaStatus
+		if !componentReconcileResult.workloadSpecPending {
+			replicaStatus = componentReconcileResult.serviceReplicaStatus
+		}
+		r.recordReconcileError(ctx, req, dynamoComponentDeployment, err, replicaStatus)
 	}()
 
 	if _, err = commonController.HandleFinalizer(ctx, dynamoComponentDeployment, r.Client, r); err != nil {
@@ -289,6 +293,7 @@ func (r *DynamoComponentDeploymentReconciler) isDisaggregatedSetBacked(
 
 type ComponentReconcileResult struct {
 	modified             bool
+	workloadSpecPending  bool
 	status               metav1.ConditionStatus
 	reason               string
 	message              string
@@ -299,10 +304,10 @@ type ComponentReconcileResult struct {
 // recordReconcileError reports reconcileErr on the Available condition and clears
 // the component's GPU and runtime projections. Ownership conflicts are reported
 // without advancing observedGeneration. Otherwise, when replicaStatus is non-nil,
-// it holds the status of a workload that synced for dcd's generation before the
-// failure; its replica counts and dcd's generation are written in the same status
-// update as Available=False, so observedGeneration never advances while a stale
-// Available=True is stored.
+// it holds the status of a workload that observed dcd's synced generation before
+// the failure; its replica counts and dcd's generation are written in the same
+// status update as Available=False and DynamoComponentReady=Unknown, so
+// observedGeneration never advances while a stale readiness condition is stored.
 func (r *DynamoComponentDeploymentReconciler) recordReconcileError(
 	ctx context.Context,
 	req ctrl.Request,
@@ -362,8 +367,15 @@ func (r *DynamoComponentDeploymentReconciler) recordReconcileError(
 	// The reconciled generation, not the cache's, is the one the workload reflects.
 	component := replicaStatus.DeepCopy()
 	clearComponentProjections(component)
+	componentReady := metav1.Condition{
+		Type:    nvidiacomv1beta1.DynamoComponentDeploymentConditionTypeDynamoComponentReady,
+		Status:  metav1.ConditionUnknown,
+		Reason:  "Reconciling",
+		Message: fmt.Sprintf("Failed to reconcile DynamoComponentDeployment: %v", reconcileErr),
+	}
 	if _, statusErr := r.updateStatus(ctx, req, func(stored *nvidiacomv1beta1.DynamoComponentDeployment) {
 		meta.SetStatusCondition(&stored.Status.Conditions, available)
+		meta.SetStatusCondition(&stored.Status.Conditions, componentReady)
 		stored.Status.Component = component
 		stored.Status.ObservedGeneration = dcd.Generation
 	}); statusErr != nil {
@@ -395,6 +407,7 @@ func (r *DynamoComponentDeploymentReconciler) reconcileDeploymentResources(ctx c
 		"deploymentReadyReplicas", deployment.Status.ReadyReplicas)
 
 	ready := IsDeploymentReady(deployment)
+	workloadSpecPending := deployment.Status.ObservedGeneration < deployment.Generation
 	serviceReplicaStatus := &nvidiacomv1beta1.ComponentReplicaStatus{
 		ComponentKind:     nvidiacomv1beta1.ComponentKindDeployment,
 		ComponentNames:    []string{deployment.Name},
@@ -416,13 +429,17 @@ func (r *DynamoComponentDeploymentReconciler) reconcileDeploymentResources(ctx c
 		[]dynamo.PodSpecMultiplicity{{PodSpec: &deployment.Spec.Template.Spec, Count: 1}},
 	)
 	if err != nil {
-		return ComponentReconcileResult{serviceReplicaStatus: serviceReplicaStatus}, fmt.Errorf("resolve Deployment GPU shape: %w", err)
+		return ComponentReconcileResult{
+			workloadSpecPending:  workloadSpecPending,
+			serviceReplicaStatus: serviceReplicaStatus,
+		}, fmt.Errorf("resolve Deployment GPU shape: %w", err)
 	}
 	gpuShapeStatus := &gpuShape
 
 	if ready {
 		return ComponentReconcileResult{
 			modified:             deploymentModified,
+			workloadSpecPending:  workloadSpecPending,
 			status:               metav1.ConditionTrue,
 			reason:               "DeploymentReady",
 			message:              "Deployment is ready",
@@ -432,11 +449,15 @@ func (r *DynamoComponentDeploymentReconciler) reconcileDeploymentResources(ctx c
 	}
 	crashLoop, crashLooping, err := podcontroller.FindDeploymentCrashLoop(ctx, r.Client, deployment)
 	if err != nil {
-		return ComponentReconcileResult{serviceReplicaStatus: serviceReplicaStatus}, err
+		return ComponentReconcileResult{
+			workloadSpecPending:  workloadSpecPending,
+			serviceReplicaStatus: serviceReplicaStatus,
+		}, err
 	}
 	if crashLooping {
 		return ComponentReconcileResult{
 			modified:             deploymentModified,
+			workloadSpecPending:  workloadSpecPending,
 			status:               metav1.ConditionFalse,
 			reason:               dcdReasonContainerCrashLooping,
 			message:              crashLoop.String(),
@@ -446,6 +467,7 @@ func (r *DynamoComponentDeploymentReconciler) reconcileDeploymentResources(ctx c
 	}
 	return ComponentReconcileResult{
 		modified:             deploymentModified,
+		workloadSpecPending:  workloadSpecPending,
 		status:               metav1.ConditionFalse,
 		reason:               "DeploymentNotReady",
 		message:              "Deployment is not ready",
@@ -484,6 +506,7 @@ func (r *DynamoComponentDeploymentReconciler) reconcileLeaderWorkerSetResources(
 	}
 
 	// Read the synced LWS's replicas first, so a later failure still reports them.
+	workloadSpecPending := lwsObj.Status.ObservedGeneration < lwsObj.Generation
 	lwsReplicaStatus := getLeaderWorkerSetReplicasStatus(lwsObj)
 	lwsReplicaStatus.RuntimeNamespace = dynamo.GetDCDRuntimeNamespace(dynamoComponentDeployment)
 	applyComponentRuntimeStatus(&lwsReplicaStatus, dynamo.ResolveComponentRuntimeStatus(
@@ -493,7 +516,10 @@ func (r *DynamoComponentDeploymentReconciler) reconcileLeaderWorkerSetResources(
 
 	// Clean up the unused name after sync so later readiness changes still converge.
 	if err := r.deleteUnselectedLeaderWorkerSet(ctx, dynamoComponentDeployment, lwsObj.Name); err != nil {
-		return ComponentReconcileResult{serviceReplicaStatus: &lwsReplicaStatus}, fmt.Errorf("failed to delete the unused LeaderWorkerSet: %w", err)
+		return ComponentReconcileResult{
+			workloadSpecPending:  workloadSpecPending,
+			serviceReplicaStatus: &lwsReplicaStatus,
+		}, fmt.Errorf("failed to delete the unused LeaderWorkerSet: %w", err)
 	}
 
 	groupSize := dynamoComponentDeployment.GetNumberOfNodes()
@@ -508,12 +534,16 @@ func (r *DynamoComponentDeploymentReconciler) reconcileLeaderWorkerSetResources(
 		},
 	)
 	if err != nil {
-		return ComponentReconcileResult{serviceReplicaStatus: &lwsReplicaStatus}, fmt.Errorf("resolve LeaderWorkerSet GPU shape: %w", err)
+		return ComponentReconcileResult{
+			workloadSpecPending:  workloadSpecPending,
+			serviceReplicaStatus: &lwsReplicaStatus,
+		}, fmt.Errorf("resolve LeaderWorkerSet GPU shape: %w", err)
 	}
 	gpuShapeStatus := &gpuShape
 	if IsLeaderWorkerSetReady(lwsObj) {
 		return ComponentReconcileResult{
 			modified:             leaderWorkerSetModified,
+			workloadSpecPending:  workloadSpecPending,
 			status:               metav1.ConditionTrue,
 			reason:               "LeaderWorkerSetReady",
 			message:              "LeaderWorkerSet is ready",
@@ -524,6 +554,7 @@ func (r *DynamoComponentDeploymentReconciler) reconcileLeaderWorkerSetResources(
 
 	return ComponentReconcileResult{
 		modified:             leaderWorkerSetModified,
+		workloadSpecPending:  workloadSpecPending,
 		status:               metav1.ConditionFalse,
 		reason:               "LeaderWorkerSetNotReady",
 		message:              "LeaderWorkerSet is not ready",
@@ -801,8 +832,6 @@ func (r *DynamoComponentDeploymentReconciler) setStatusConditions(ctx context.Co
 	})
 }
 
-// updateStatus re-fetches the DCD, applies mutate to it, and writes its status
-// in one update, retrying once on a conflict.
 func (r *DynamoComponentDeploymentReconciler) updateStatus(ctx context.Context, req ctrl.Request, mutate func(*nvidiacomv1beta1.DynamoComponentDeployment)) (dynamoComponentDeployment *nvidiacomv1beta1.DynamoComponentDeployment, err error) {
 	dynamoComponentDeployment = &nvidiacomv1beta1.DynamoComponentDeployment{}
 	maxRetries := 3

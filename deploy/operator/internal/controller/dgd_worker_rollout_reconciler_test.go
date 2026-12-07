@@ -5660,7 +5660,7 @@ func TestWorkerRollingUpdateCompletesWhenOldResourceClaimTemplateDeleted(t *test
 				},
 			}
 
-			t.Log("Wire DGD and DCD reconcilers on a fake client that advances metadata.generation on spec writes")
+			t.Log("Wire DGD and DCD reconcilers on a fake client that advances metadata.generation on spec updates and patches")
 			base := fake.NewClientBuilder().
 				WithScheme(s).
 				WithIndex(&corev1.Pod{}, podcontroller.SelectorIndex, podcontroller.SelectorIndexValues).
@@ -5673,34 +5673,7 @@ func TestWorkerRollingUpdateCompletesWhenOldResourceClaimTemplateDeleted(t *test
 					&nvidiacomv1alpha1.DynamoGraphDeploymentScalingAdapter{},
 				).
 				Build()
-			kubeClient := interceptor.NewClient(base, interceptor.Funcs{
-				Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
-					if obj.GetGeneration() == 0 {
-						obj.SetGeneration(1)
-					}
-					return c.Create(ctx, obj, opts...)
-				},
-				Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
-					switch next := obj.(type) {
-					case *nvidiacomv1beta1.DynamoGraphDeployment:
-						prev := &nvidiacomv1beta1.DynamoGraphDeployment{}
-						if err := c.Get(ctx, client.ObjectKeyFromObject(next), prev); err == nil && !equality.Semantic.DeepEqual(prev.Spec, next.Spec) {
-							next.Generation = prev.Generation + 1
-						}
-					case *nvidiacomv1beta1.DynamoComponentDeployment:
-						prev := &nvidiacomv1beta1.DynamoComponentDeployment{}
-						if err := c.Get(ctx, client.ObjectKeyFromObject(next), prev); err == nil && !equality.Semantic.DeepEqual(prev.Spec, next.Spec) {
-							next.Generation = prev.Generation + 1
-						}
-					case *appsv1.Deployment:
-						prev := &appsv1.Deployment{}
-						if err := c.Get(ctx, client.ObjectKeyFromObject(next), prev); err == nil && !equality.Semantic.DeepEqual(prev.Spec, next.Spec) {
-							next.Generation = prev.Generation + 1
-						}
-					}
-					return c.Update(ctx, obj, opts...)
-				},
-			})
+			kubeClient := newGenerationTrackingRolloutClient(base)
 
 			operatorConfig := &configv1alpha1.OperatorConfiguration{
 				Namespace: configv1alpha1.NamespaceConfiguration{
@@ -5742,7 +5715,19 @@ func TestWorkerRollingUpdateCompletesWhenOldResourceClaimTemplateDeleted(t *test
 			require.NotEmpty(t, oldHash)
 			oldDCDName := dynamo.GetDCDResourceName(liveDGD, "worker", oldHash)
 
-			t.Log("Create worker-gpu-v2, switch the DGD to it, and delete the old worker-gpu template in the same change")
+			t.Log("Seed a running old-generation Pod, switch the DGD to worker-gpu-v2, and delete worker-gpu")
+			oldPod := &corev1.Pod{
+				Name:      oldDCDName + "-pod-0",
+				Namespace: dgd.Namespace,
+				Labels: map[string]string{
+					consts.KubeLabelDynamoGraphDeploymentName: dgd.Name,
+					consts.KubeLabelDynamoComponent:           "worker",
+					consts.KubeLabelDynamoSelector:            oldDCDName,
+					consts.KubeLabelDynamoWorkerHash:          oldHash,
+				},
+				Status: corev1.PodStatus{Phase: corev1.PodRunning},
+			}
+			require.NoError(t, kubeClient.Create(ctx, oldPod))
 			require.NoError(t, kubeClient.Create(ctx, claimTemplateV2))
 			require.NoError(t, kubeClient.Delete(ctx, &resourcev1.ResourceClaimTemplate{Name: "worker-gpu", Namespace: "default"}))
 			liveDGD.Spec.Components[0].PodTemplate.Spec.ResourceClaims[0].ResourceClaimTemplateName = new("worker-gpu-v2")
@@ -5752,34 +5737,75 @@ func TestWorkerRollingUpdateCompletesWhenOldResourceClaimTemplateDeleted(t *test
 			require.NotEqual(t, oldHash, newHash)
 			newDCDName := dynamo.GetDCDResourceName(liveDGD, "worker", newHash)
 
-			t.Log("Advance the rollout while the old Deployment still has one running Pod and verify it does not complete early")
-			for range 3 {
+			t.Log("Drive the old worker DCD and Deployment specs to zero while holding one old replica running")
+			oldDCD := &nvidiacomv1beta1.DynamoComponentDeployment{}
+			oldDeploy := &appsv1.Deployment{}
+			observedScaleDownStaleGen := false
+			scaledToZero := false
+			for range 10 {
 				_, err := dgdReconciler.Reconcile(ctx, dgdReq)
 				require.NoError(t, err)
+
+				require.NoError(t, kubeClient.Get(ctx, client.ObjectKey{Namespace: dgd.Namespace, Name: oldDCDName}, oldDCD))
+				if oldDCD.Spec.Replicas != nil && *oldDCD.Spec.Replicas == 0 && oldDCD.Status.ObservedGeneration < oldDCD.Generation {
+					observedScaleDownStaleGen = true
+				}
+
 				reconcileTestRolloutDCDs(t, kubeClient, dcdReconciler, dgd.Namespace, oldDCDName)
-				// Hold one old Pod running so the drain barrier must still block cleanup.
 				syncTestRolloutDeployments(t, kubeClient, dgd.Namespace, oldDCDName, 1)
+
+				require.NoError(t, kubeClient.Get(ctx, client.ObjectKey{Namespace: dgd.Namespace, Name: oldDCDName}, oldDCD))
+				require.NoError(t, kubeClient.Get(ctx, client.ObjectKey{Namespace: dgd.Namespace, Name: oldDCDName}, oldDeploy))
+				if oldDCD.Spec.Replicas != nil && *oldDCD.Spec.Replicas == 0 &&
+					oldDeploy.Spec.Replicas != nil && *oldDeploy.Spec.Replicas == 0 {
+					scaledToZero = true
+					break
+				}
 			}
+			require.True(t, observedScaleDownStaleGen, "scale-down patch must advance old DCD generation ahead of observedGeneration")
+			require.True(t, scaledToZero, "expected old DCD and Deployment specs to reach zero replicas")
+
+			// Reconcile once more so the DCD records the held 1-replica Deployment status at the current generation.
+			reconcileTestRolloutDCDs(t, kubeClient, dcdReconciler, dgd.Namespace, oldDCDName)
+			_, err := dgdReconciler.Reconcile(ctx, dgdReq)
+			require.NoError(t, err)
+
+			t.Log("Verify the post-sync error handler caught observedGeneration up and kept the rollout blocked with 1 running replica")
+			require.NoError(t, kubeClient.Get(ctx, client.ObjectKey{Namespace: dgd.Namespace, Name: oldDCDName}, oldDCD))
+			assert.Equal(t, oldDCD.Generation, oldDCD.Status.ObservedGeneration)
+			require.NotNil(t, oldDCD.Status.Component)
+			assert.Equal(t, int32(1), oldDCD.Status.Component.Replicas)
+			assert.True(t, oldDCD.DeletionTimestamp.IsZero(), "old worker DCD must remain while a replica is still running")
 
 			require.NoError(t, kubeClient.Get(ctx, dgdReq.NamespacedName, liveDGD))
 			require.NotNil(t, liveDGD.Status.RollingUpdate)
 			assert.Equal(t, nvidiacomv1beta1.RollingUpdatePhaseInProgress, liveDGD.Status.RollingUpdate.Phase)
-			oldDCD := &nvidiacomv1beta1.DynamoComponentDeployment{}
-			require.NoError(t, kubeClient.Get(ctx, client.ObjectKey{Namespace: dgd.Namespace, Name: oldDCDName}, oldDCD))
-			assert.True(t, oldDCD.DeletionTimestamp.IsZero(), "old worker DCD must remain while a Pod is still running")
 			if tt.strategy == common.DeploymentStrategyRecreate {
-				newDCD := &nvidiacomv1beta1.DynamoComponentDeployment{}
-				if getErr := kubeClient.Get(ctx, client.ObjectKey{Namespace: dgd.Namespace, Name: newDCDName}, newDCD); getErr == nil && newDCD.Spec.Replicas != nil {
-					assert.Equal(t, int32(0), *newDCD.Spec.Replicas, "Recreate must keep the new worker DCD at zero while an old Pod is still running")
-				}
+				assertRecreateReplacementHeldAtZero(t, kubeClient, dgd.Namespace, newDCDName)
 			}
 
-			t.Log("Let the old Deployment drain to zero replicas and reconcile until the rollout completes")
+			t.Log("Drain Deployment status to zero while keeping the old running Pod, and verify the Pod barrier still blocks cleanup")
+			syncTestRolloutDeployments(t, kubeClient, dgd.Namespace, "", 0)
+			reconcileTestRolloutDCDs(t, kubeClient, dcdReconciler, dgd.Namespace, oldDCDName)
+			_, err = dgdReconciler.Reconcile(ctx, dgdReq)
+			require.NoError(t, err)
+
+			require.NoError(t, kubeClient.Get(ctx, client.ObjectKey{Namespace: dgd.Namespace, Name: oldDCDName}, oldDCD))
+			assert.Equal(t, oldDCD.Generation, oldDCD.Status.ObservedGeneration)
+			require.NotNil(t, oldDCD.Status.Component)
+			assert.Equal(t, int32(0), oldDCD.Status.Component.Replicas)
+			assert.True(t, oldDCD.DeletionTimestamp.IsZero(), "old worker DCD must remain while a nonterminal old Pod still exists")
+			if tt.strategy == common.DeploymentStrategyRecreate {
+				assertRecreateReplacementHeldAtZero(t, kubeClient, dgd.Namespace, newDCDName)
+			}
+
+			t.Log("Delete the terminating old Pod and reconcile until the rollout completes")
+			require.NoError(t, kubeClient.Delete(ctx, oldPod))
 			completed := false
 			for range 12 {
 				syncTestRolloutDeployments(t, kubeClient, dgd.Namespace, "", 0)
 				reconcileTestRolloutDCDs(t, kubeClient, dcdReconciler, dgd.Namespace, oldDCDName)
-				_, err := dgdReconciler.Reconcile(ctx, dgdReq)
+				_, err = dgdReconciler.Reconcile(ctx, dgdReq)
 				require.NoError(t, err)
 
 				require.NoError(t, kubeClient.Get(ctx, dgdReq.NamespacedName, liveDGD))
@@ -5792,14 +5818,14 @@ func TestWorkerRollingUpdateCompletesWhenOldResourceClaimTemplateDeleted(t *test
 			}
 
 			t.Log("Verify the old worker DCD was deleted, the hash moved to worker-gpu-v2, and the DGD returned to Ready")
-			require.True(t, completed, "expected rolling update to complete once old worker Deployment drained to zero")
+			require.True(t, completed, "expected rolling update to complete once old worker Deployment and Pods drained to zero")
 			assert.Equal(t, newHash, liveDGD.Annotations[consts.AnnotationCurrentWorkerHashV2])
 			assert.Equal(t, []string{"worker"}, liveDGD.Status.RollingUpdate.UpdatedComponents)
 			ready := meta.FindStatusCondition(liveDGD.Status.Conditions, "Ready")
 			require.NotNil(t, ready)
 			assert.Equal(t, metav1.ConditionTrue, ready.Status)
 
-			err := kubeClient.Get(ctx, client.ObjectKey{Namespace: dgd.Namespace, Name: oldDCDName}, &nvidiacomv1beta1.DynamoComponentDeployment{})
+			err = kubeClient.Get(ctx, client.ObjectKey{Namespace: dgd.Namespace, Name: oldDCDName}, &nvidiacomv1beta1.DynamoComponentDeployment{})
 			assert.True(t, apierrors.IsNotFound(err), "expected drained old worker DCD to be deleted, got: %v", err)
 
 			newDCD := &nvidiacomv1beta1.DynamoComponentDeployment{}
@@ -5818,6 +5844,81 @@ func TestWorkerRollingUpdateCompletesWhenOldResourceClaimTemplateDeleted(t *test
 			assert.Equal(t, int64(2), *workerStatus.GPUsPerReplica)
 		})
 	}
+}
+
+// newGenerationTrackingRolloutClient wraps a fake client so Create, Update, and
+// Patch advance metadata.generation when a DGD, DCD, or Deployment spec changes,
+// while status-subresource writes leave metadata.generation untouched.
+func newGenerationTrackingRolloutClient(base client.WithWatch) client.Client {
+	return interceptor.NewClient(base, interceptor.Funcs{
+		Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			if obj.GetGeneration() == 0 {
+				obj.SetGeneration(1)
+			}
+			return c.Create(ctx, obj, opts...)
+		},
+		Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+			prev, tracked := snapshotTrackedRolloutObject(ctx, c, obj)
+			if tracked && trackedRolloutSpecChanged(prev, obj) {
+				obj.SetGeneration(prev.GetGeneration() + 1)
+			}
+			return c.Update(ctx, obj, opts...)
+		},
+		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			prev, tracked := snapshotTrackedRolloutObject(ctx, c, obj)
+			if err := c.Patch(ctx, obj, patch, opts...); err != nil {
+				return err
+			}
+			if tracked && trackedRolloutSpecChanged(prev, obj) {
+				obj.SetGeneration(prev.GetGeneration() + 1)
+				return c.Update(ctx, obj)
+			}
+			return nil
+		},
+	})
+}
+
+func snapshotTrackedRolloutObject(ctx context.Context, c client.Reader, obj client.Object) (client.Object, bool) {
+	var prev client.Object
+	switch obj.(type) {
+	case *nvidiacomv1beta1.DynamoGraphDeployment:
+		prev = &nvidiacomv1beta1.DynamoGraphDeployment{}
+	case *nvidiacomv1beta1.DynamoComponentDeployment:
+		prev = &nvidiacomv1beta1.DynamoComponentDeployment{}
+	case *appsv1.Deployment:
+		prev = &appsv1.Deployment{}
+	default:
+		return nil, false
+	}
+	if err := c.Get(ctx, client.ObjectKeyFromObject(obj), prev); err != nil {
+		return nil, false
+	}
+	return prev, true
+}
+
+func trackedRolloutSpecChanged(prev, next client.Object) bool {
+	switch p := prev.(type) {
+	case *nvidiacomv1beta1.DynamoGraphDeployment:
+		return !equality.Semantic.DeepEqual(p.Spec, next.(*nvidiacomv1beta1.DynamoGraphDeployment).Spec)
+	case *nvidiacomv1beta1.DynamoComponentDeployment:
+		return !equality.Semantic.DeepEqual(p.Spec, next.(*nvidiacomv1beta1.DynamoComponentDeployment).Spec)
+	case *appsv1.Deployment:
+		return !equality.Semantic.DeepEqual(p.Spec, next.(*appsv1.Deployment).Spec)
+	default:
+		return false
+	}
+}
+
+func assertRecreateReplacementHeldAtZero(t *testing.T, kubeClient client.Client, namespace, newDCDName string) {
+	t.Helper()
+	newDCD := &nvidiacomv1beta1.DynamoComponentDeployment{}
+	err := kubeClient.Get(t.Context(), client.ObjectKey{Namespace: namespace, Name: newDCDName}, newDCD)
+	if apierrors.IsNotFound(err) {
+		return
+	}
+	require.NoError(t, err)
+	require.NotNil(t, newDCD.Spec.Replicas, "Recreate must set an explicit zero replica count on the replacement DCD while draining")
+	assert.Equal(t, int32(0), *newDCD.Spec.Replicas)
 }
 
 // reconcileTestRolloutDCDs reconciles every DCD in namespace and checks that
