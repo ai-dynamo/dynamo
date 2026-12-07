@@ -5,7 +5,7 @@ use std::ops::Range;
 
 use dynamo_backend_common::state_agent::{
     CacheOwnerId, InventorySource, KvStateIngressProtocol, RouterHintSourceMetadata,
-    validate_advertise_host,
+    is_advertised_tcp_endpoint, validate_advertise_host,
 };
 use dynamo_backend_common::{DisaggregationMode, DynamoError, EngineConfig, KvEventSource};
 use dynamo_kv_hints::{
@@ -76,7 +76,7 @@ fn register_tier(
     }
     let host = tier["control_advertise_host"]
         .as_str()
-        .and_then(validate_advertise_host)
+        .and_then(|host| validate_advertise_host(host, true))
         .ok_or_else(|| {
             client::invalid_argument(
                 "KV transfer hints require a connectable control_advertise_host",
@@ -152,6 +152,7 @@ pub(crate) fn cache_owner_capacity_blocks(
     slots
         .checked_mul(chunk_tokens)?
         .checked_div(u64::from(router_block_size))
+        .filter(|&blocks| blocks > 0)
 }
 
 pub(crate) fn inventory(
@@ -165,7 +166,7 @@ pub(crate) fn inventory(
     let section = &transfer["kv_connector_extra_config"]["dynamo_state_agent"];
     let host = section["raw_advertise_host"]
         .as_str()
-        .and_then(validate_advertise_host)
+        .and_then(|host| validate_advertise_host(host, false))
         .ok_or_else(|| {
             client::invalid_argument("dynamo_state_agent requires a connectable raw_advertise_host")
         })?;
@@ -250,14 +251,20 @@ pub(crate) fn inventory(
                 .ok_or_else(|| {
                     client::invalid_argument("dynamo_state_agent requires TCP raw event endpoints")
                 })?;
-            let router_hint_source = endpoints
+            let router_hint = endpoints
                 .and_then(|endpoints| endpoints[dp_rank.to_string()].as_str())
-                .zip(role)
-                .map(|(endpoint, role)| RouterHintSourceMetadata {
-                    source_control_endpoint: endpoint.into(),
-                    worker_type: role.into(),
-                    topology_domains: Default::default(),
-                });
+                .zip(role);
+            if router_hint.is_some_and(|(endpoint, _)| !is_advertised_tcp_endpoint(endpoint, false))
+            {
+                return Err(client::invalid_argument(
+                    "dynamo_state_agent requires a non-loopback KV hint source control endpoint",
+                ));
+            }
+            let router_hint_source = router_hint.map(|(endpoint, role)| RouterHintSourceMetadata {
+                source_control_endpoint: endpoint.into(),
+                worker_type: role.into(),
+                topology_domains: Default::default(),
+            });
             Ok(InventorySource {
                 owner: owners[(dp_rank - ranks.start) as usize].1,
                 dp_rank,
@@ -317,6 +324,34 @@ mod tests {
             "tcp://10.1.2.3:17771"
         );
         assert!(sources[0].process_local_inventory);
+        let mut loopback = transfer.clone();
+        loopback["kv_connector_extra_config"]["secondary_tiers"][0]["control_advertise_host"] =
+            json!("127.0.0.1");
+        let mut loopback_config = EngineConfig::default();
+        assert!(
+            register(
+                &loopback,
+                DisaggregationMode::Aggregated,
+                4..5,
+                &mut loopback_config
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            loopback_config.runtime_data[KV_HINT_TRANSFER_SOURCE_CONTROL_ENDPOINTS_RUNTIME_KEY]["4"],
+            "tcp://127.0.0.1:17771"
+        );
+        assert!(
+            inventory(
+                &loopback,
+                DisaggregationMode::Aggregated,
+                4..5,
+                64,
+                vec![event(format!("{:x}", Sha256::digest(owner))[..16].into())],
+                &loopback_config,
+            )
+            .is_err()
+        );
         assert!(
             inventory(
                 &transfer,
@@ -328,6 +363,16 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn rounds_down_to_whole_router_blocks_without_reporting_zero() {
+        let transfer = json!({"kv_connector_extra_config":{
+            "secondary_tiers":[{"type":"kvcr","secondary_g2_slots":2}]
+        }});
+        assert_eq!(cache_owner_capacity_blocks(&transfer, 16, 16), Some(2));
+        assert_eq!(cache_owner_capacity_blocks(&transfer, 16, 64), None);
+        assert_eq!(cache_owner_capacity_blocks(&transfer, 0, 16), None);
     }
 
     #[test]

@@ -78,7 +78,7 @@ pub(crate) fn source_endpoints(states: &[String]) -> Result<Endpoints, DynamoErr
             })?;
             let endpoint = source
                 .source_control_endpoint
-                .filter(|value| is_advertised_tcp_endpoint(value))
+                .filter(|value| is_advertised_tcp_endpoint(value, !inventory))
                 .ok_or_else(|| {
                     client::protocol_error("SGLang KV hint source has no valid TCP endpoint")
                 })?;
@@ -170,7 +170,7 @@ pub(crate) fn inventory(
     }
     sources.owners.iter().map(|(&rank, &owner)| {
         let raw = &sources.raw[&rank];
-        if raw.format != "dynamo" || raw.block_size == 0 || raw.topic.trim().is_empty() || !is_advertised_tcp_endpoint(&raw.endpoint) {
+        if raw.format != "dynamo" || raw.block_size == 0 || raw.topic.trim().is_empty() || !is_advertised_tcp_endpoint(&raw.endpoint, false) {
             return Err(client::protocol_error("SGLang KVCR inventory requires addressable Dynamo-format KV events with a nonempty topic"));
         }
         let endpoint = sources.endpoints.get(&rank).ok_or_else(|| client::protocol_error("SGLang KVCR inventory requires router_hint endpoints"))?;
@@ -233,6 +233,24 @@ pub(crate) fn register(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loopback_control_endpoints_are_only_allowed_without_inventory() {
+        let mut state = json!({
+            "kv_hint_sources": [{
+                "capabilities": ["router_hint"],
+                "dp_rank": 0,
+                "source_control_endpoint": "tcp://[::1]:17771",
+                "cache_owner_id": "01010101010101010101010101010101:02020202020202020202020202020202/0303030303030303/00000000000000000000000000000000",
+            }],
+        });
+        assert_eq!(
+            source_endpoints(&[state.to_string()]).unwrap().endpoints[&0],
+            "tcp://[::1]:17771"
+        );
+        state["kv_hint_sources"][0]["capabilities"] = json!(["router_hint", "kvcr_inventory"]);
+        assert!(source_endpoints(&[state.to_string()]).is_err());
+    }
 
     #[test]
     fn unrelated_event_sources_do_not_require_inventory_fields() {

@@ -39,7 +39,8 @@ pub struct Args {
     #[arg(long, env = "DYN_VLLM_RL_WORLD_SIZE")]
     pub vllm_rl_world_size: Option<NonZeroU32>,
 
-    /// The engine's --kv-transfer-config JSON, for advertising hint sources.
+    /// Experimental: the engine's --kv-transfer-config JSON, for advertising hint sources.
+    /// This option will be removed once vLLM's Control service reports realized hint sources.
     /// Requires a vLLM build containing vllm-project/vllm#71018.
     #[arg(long, env = "DYN_VLLM_KV_TRANSFER_CONFIG", value_parser = parse_kv_transfer_config)]
     pub vllm_kv_transfer_config: Option<serde_json::Value>,
