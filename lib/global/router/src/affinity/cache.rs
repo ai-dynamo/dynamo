@@ -108,7 +108,11 @@ impl CachedAffinityStore {
         self.fresh_at(key, Instant::now())
     }
 
-    pub(crate) fn fresh_at(&self, key: &AffinityKey, now: Instant) -> Option<Option<AffinityBinding>> {
+    pub(crate) fn fresh_at(
+        &self,
+        key: &AffinityKey,
+        now: Instant,
+    ) -> Option<Option<AffinityBinding>> {
         let entry = self.entries.get(key)?;
         (now.saturating_duration_since(entry.read_at) < self.ttl).then(|| entry.binding.clone())
     }

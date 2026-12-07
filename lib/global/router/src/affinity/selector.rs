@@ -334,7 +334,11 @@ pub struct Candidate<'a> {
 /// from least to most expensive: nearest region first, then less full, then
 /// catalog order. Pools whose distance or load is unknown come after those
 /// whose is known.
-pub fn place<'a>(candidates: &[&'a Pool], region: &str, signals: &PoolSignals) -> Vec<Candidate<'a>> {
+pub fn place<'a>(
+    candidates: &[&'a Pool],
+    region: &str,
+    signals: &PoolSignals,
+) -> Vec<Candidate<'a>> {
     place_at(candidates, region, signals, std::time::Instant::now())
 }
 
@@ -352,7 +356,9 @@ pub fn place_at<'a>(
         .filter(|pool| reachable(pool))
         .map(|pool| Candidate {
             pool,
-            load: signals.occupancy_at(&pool.id, now).map(|occupancy| occupancy.load),
+            load: signals
+                .occupancy_at(&pool.id, now)
+                .map(|occupancy| occupancy.load),
             distance: if pool.location.region == region {
                 Some(Duration::ZERO)
             } else {

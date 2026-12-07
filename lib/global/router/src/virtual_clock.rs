@@ -294,9 +294,7 @@ impl VirtualAffinityCache {
 
     fn remember_at(&self, key: &AffinityKey, binding: Option<AffinityBinding>, now_ms: f64) {
         let mut entries = self.entries.lock();
-        if entries.contains_key(key) {
-            entries.insert(key.clone(), (binding, now_ms));
-        } else if entries.len() < self.capacity {
+        if entries.contains_key(key) || entries.len() < self.capacity {
             entries.insert(key.clone(), (binding, now_ms));
         } else {
             self.stats.invalidations.fetch_add(1, Ordering::Relaxed);
@@ -535,8 +533,11 @@ impl VirtualRouterGroup {
 
         match &self.policy {
             VirtualPolicy::RoundRobin => {
-                let reachable_pools: Vec<&Pool> =
-                    candidates.iter().copied().filter(|p| reachable(p)).collect();
+                let reachable_pools: Vec<&Pool> = candidates
+                    .iter()
+                    .copied()
+                    .filter(|p| reachable(p))
+                    .collect();
                 let pos = replica
                     .rr_pools
                     .next(request.model, reachable_pools.len())?;
