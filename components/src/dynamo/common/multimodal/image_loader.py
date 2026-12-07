@@ -2,17 +2,19 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
+import errno
 import hashlib
 import logging
 import os
 from collections import OrderedDict
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from io import BytesIO
 from typing import Any, Coroutine, Dict, Final, List, Literal, overload
 from urllib.parse import urlsplit
 
 from PIL import Image
 
+from dynamo.common.constants import IMAGE_FETCH_ERROR_MESSAGES, UUID_ONLY_VARIANT_KEY
 from dynamo.common.utils import nvtx_utils as _nvtx
 from dynamo.common.utils.runtime import run_async
 
@@ -29,6 +31,7 @@ from ..http.url_validator import (
     UrlValidationError,
     UrlValidationPolicy,
     describe_media_source,
+    fast_url_scheme,
     validate_media_url,
 )
 from .media_source import decode_data_uri
@@ -39,9 +42,20 @@ logger = logging.getLogger(__name__)
 # Constants for multimodal data variants
 URL_VARIANT_KEY: Final = "Url"
 DECODED_VARIANT_KEY: Final = "Decoded"
-UUID_ONLY_VARIANT_KEY: Final = "UuidOnly"
 IMAGE_CACHE_SCOPE_KEY: Final = "image_cache_scope"
 IMAGE_CACHE_SESSION_SCOPED_ENV: Final = "DYN_MM_IMAGE_CACHE_SESSION_SCOPED"
+
+
+# Pillow reports a codec allocation failure as an OSError without errno.
+_PILLOW_CODEC_OOM_MESSAGE: Final = "out of memory when reading image file"
+
+
+def _is_host_resource_error(e: OSError) -> bool:
+    """True when a decode OSError comes from host resource exhaustion rather
+    than from the image bytes."""
+    if e.errno in (errno.EMFILE, errno.ENFILE, errno.ENOMEM):
+        return True
+    return e.errno is None and _PILLOW_CODEC_OOM_MESSAGE in str(e)
 
 
 def image_cache_scope_from_request(request: Mapping[str, Any]) -> str | None:
@@ -135,6 +149,10 @@ async def read_decoded_media_via_nixl(*args: Any, **kwargs: Any) -> Any:
     return await _read_decoded_media_via_nixl(*args, **kwargs)
 
 
+def _pillow_rgb(image: Image.Image) -> Image.Image:
+    return image.convert("RGB")
+
+
 class ImageLoader:
     CACHE_SIZE_MAXIMUM = int(os.environ.get("DYN_MM_IMAGE_CACHE_SIZE", "8"))
 
@@ -147,6 +165,7 @@ class ImageLoader:
         max_bytes: int | None = None,
         session_scoped_cache: bool | None = None,
         max_pixels: int | None = None,
+        to_rgb: Callable[[Image.Image], Image.Image] = _pillow_rgb,
     ):
         """
         Initialize the ImageLoader with caching, HTTP settings, and optional NIXL config for
@@ -168,6 +187,11 @@ class ImageLoader:
                 DYN_MM_IMAGE_CACHE_SESSION_SCOPED (default off). When enabled,
                 HTTP loads without a scope bypass all image caches.
             max_pixels: Optional per-image pixel limit, checked before RGB decode.
+            to_rgb: Converts a decoded image to RGB. The default drops alpha, as
+                Pillow's ``convert("RGB")`` does. A backend whose own loader treats
+                transparency differently passes that conversion. It must return an
+                RGB image and be safe to call from a worker thread. Frontend-decoded
+                arrays that are already RGB skip it.
         """
         self._http_timeout = http_timeout
         self._cache_size = cache_size
@@ -179,6 +203,7 @@ class ImageLoader:
         ):
             raise ValueError("max_pixels must be a positive integer")
         self._max_pixels = max_pixels
+        self._to_rgb = to_rgb
         if session_scoped_cache is None:
             session_scoped_cache = image_cache_session_scoped_from_env()
         self._session_scoped_cache = session_scoped_cache
@@ -232,28 +257,50 @@ class ImageLoader:
 
     @staticmethod
     def _open_image_sync(
-        image_data: BytesIO, max_pixels: int | None = None
+        image_data: BytesIO,
+        max_pixels: int | None = None,
+        to_rgb: Callable[[Image.Image], Image.Image] = _pillow_rgb,
     ) -> Image.Image:
         """Open, validate, and decode an image from raw bytes. Runs in a thread."""
         # formats= is the allowlist. Its JPEG plugin also opens multi-picture JPEGs
         # (most phone cameras), which report image.format == "MPO".
-        with Image.open(image_data, formats=["JPEG", "PNG", "WEBP"]) as image:
+        try:
+            image = Image.open(image_data, formats=["JPEG", "PNG", "WEBP"])
+        except Image.DecompressionBombError as exc:
+            raise HttpStatusError(
+                413, "Image exceeds the decoded pixel limit", "image"
+            ) from exc
+        with image:
             if max_pixels is not None and image.width * image.height > max_pixels:
                 raise HttpStatusError(
                     413, "Image exceeds the decoded pixel limit", "image"
                 )
             # Image.open() is lazy — check dimensions before RGB expansion.
-            return image.convert("RGB")
+            # Decode here: to_rgb may return its argument, and the file closes on exit.
+            image.load()
+            return to_rgb(image)
 
     @staticmethod
     async def _open_image(
-        image_data: BytesIO, max_pixels: int | None = None
+        image_data: BytesIO,
+        max_pixels: int | None = None,
+        to_rgb: Callable[[Image.Image], Image.Image] = _pillow_rgb,
     ) -> Image.Image:
         """Open and validate an image from raw bytes, converting to RGB."""
         with _nvtx.annotate("mm:img:pil_open_convert", color="lime"):
             return await asyncio.to_thread(
-                ImageLoader._open_image_sync, image_data, max_pixels
+                ImageLoader._open_image_sync, image_data, max_pixels, to_rgb
             )
+
+    def _cached_image(self, key: str, max_pixels: int | None) -> Image.Image | None:
+        """Return a cached image under the caller's pixel limit, marking it recently used."""
+        image = self._image_cache.get(key)
+        if image is None:
+            return None
+        self._image_cache.move_to_end(key)
+        if max_pixels is not None and image.width * image.height > max_pixels:
+            raise HttpStatusError(413, "Image exceeds the decoded pixel limit", "image")
+        return image
 
     def _cache_put(self, key: str, image: Image.Image) -> None:
         """Insert into cache if not already present. Sync — no awaits."""
@@ -287,6 +334,7 @@ class ImageLoader:
                         return await self._open_image(
                             BytesIO(cached_content),
                             max_pixels if max_pixels is not None else self._max_pixels,
+                            self._to_rgb,
                         )
                     except (OSError, ValueError) as exc:
                         logger.warning(
@@ -307,9 +355,24 @@ class ImageLoader:
                     raise ValueError("Empty response content from image URL")
                 image_data = BytesIO(content)
 
-            image = await self._open_image(
-                image_data, max_pixels if max_pixels is not None else self._max_pixels
-            )
+            # Only the decode is covered: fetch failures (SSRF blocks, aiohttp
+            # connector errors) are OSErrors too and must not read as bad data.
+            try:
+                image = await self._open_image(
+                    image_data,
+                    max_pixels if max_pixels is not None else self._max_pixels,
+                    self._to_rgb,
+                )
+            except Image.UnidentifiedImageError:
+                raise
+            except (OSError, SyntaxError) as e:
+                # Pillow: OSError for truncated or corrupt data, SyntaxError for a
+                # broken PNG chunk. Host resource exhaustion is a server fault.
+                if isinstance(e, OSError) and _is_host_resource_error(e):
+                    raise
+                raise HttpStatusError(
+                    400, "Invalid or truncated image data", image_url
+                ) from e
             if self._shared_image_cache is not None and key is not None:
                 # Cache fills are awaited deliberately so Redis acknowledges a
                 # successful write before this request returns. A cache outage
@@ -324,6 +387,8 @@ class ImageLoader:
                 e.status,
                 describe_media_source(image_url),
             )
+            if message := IMAGE_FETCH_ERROR_MESSAGES.get(e.status):
+                raise HttpStatusError(400, message, image_url) from e
             raise
         except HttpTimeoutError as e:
             logger.error(
@@ -409,7 +474,7 @@ class ImageLoader:
         if arr.ndim == 3 and arr.shape[-1] == 1:
             arr = arr.squeeze(axis=-1)
         image = Image.fromarray(arr)
-        return image if image.mode == "RGB" else image.convert("RGB")
+        return image if image.mode == "RGB" else self._to_rgb(image)
 
     @_nvtx.annotate("mm:img:load_image", color="lime")
     async def load_image(
@@ -435,33 +500,27 @@ class ImageLoader:
         if max_pixels is not None and max_pixels < 1:
             raise HttpStatusError(413, "Image exceeds the decoded pixel limit", "image")
 
-        parsed_url = urlsplit(image_url)
-        if parsed_url.scheme in ("", "file"):
+        if fast_url_scheme(image_url) in ("", "file"):
             raise ValueError(
                 "Invalid image source scheme: local file access is not allowed"
             )
         normalized_url = await validate_media_url(image_url, self._url_policy)
-        parsed_url = urlsplit(normalized_url)
+        scheme = fast_url_scheme(normalized_url)
 
-        if parsed_url.scheme in ("http", "https"):
+        if scheme in ("http", "https"):
             key = self._cache_key(normalized_url, cache_scope)
 
             if key is None:
                 return await self._fetch_and_process(None, normalized_url, max_pixels)
 
-            if key in self._image_cache:
+            cached = self._cached_image(key, max_pixels)
+            if cached is not None:
                 if logger.isEnabledFor(logging.DEBUG):
                     logger.debug(
                         "Image found in cache for URL: %s",
                         describe_media_source(image_url),
                     )
-                self._image_cache.move_to_end(key)
-                image = self._image_cache[key]
-                if max_pixels is not None and image.width * image.height > max_pixels:
-                    raise HttpStatusError(
-                        413, "Image exceeds the decoded pixel limit", "image"
-                    )
-                return image
+                return cached
 
             if private_fetch:
                 image = await self._fetch_and_process(key, normalized_url, max_pixels)
@@ -478,17 +537,29 @@ class ImageLoader:
 
             return await asyncio.shield(self._inflight[key])
 
-        if parsed_url.scheme == "data":
+        if scheme == "data":
+            # Inline images repeat across the turns of a conversation, so key
+            # them by content and skip decoding on a hit. The key also includes
+            # the byte limit at insert time, so a new limit checks them again.
+            max_bytes = self._max_bytes()
+            digest = hashlib.sha256(normalized_url.encode()).hexdigest()
+            key = scope_image_cache_key(
+                f"data:{max_bytes}:sha256:{digest}",
+                cache_scope,
+                session_scoped_cache=self._session_scoped_cache,
+            )
+            if key is not None:
+                cached = self._cached_image(key, max_pixels)
+                if cached is not None:
+                    return cached
             try:
                 with _nvtx.annotate("mm:img:base64_decode", color="lime"):
-                    if not parsed_url.path.startswith("image/"):
+                    if not normalized_url.partition(":")[2].startswith("image/"):
                         raise ValueError("Data URL must be an image type")
 
-                    image_bytes = decode_data_uri(
-                        normalized_url, max_bytes=self._max_bytes()
-                    )
+                    image_bytes = decode_data_uri(normalized_url, max_bytes=max_bytes)
                     image_data = BytesIO(image_bytes)
-                return await self._open_image(image_data, max_pixels)
+                image = await self._open_image(image_data, max_pixels, self._to_rgb)
             except Image.UnidentifiedImageError as e:
                 logger.error(
                     "Unsupported image format decoding: '%s'",
@@ -503,7 +574,7 @@ class ImageLoader:
                 source = describe_media_source(image_url)
                 logger.error("%s decoding image: '%s': %s", type(e).__name__, source, e)
                 raise ValueError(f"Failed to decoding image: '{source}': {e}") from e
-            except OSError as e:
+            except (OSError, SyntaxError) as e:
                 logger.error(
                     "Invalid or truncated image data: '%s'",
                     describe_media_source(image_url),
@@ -517,9 +588,12 @@ class ImageLoader:
                     describe_media_source(image_url),
                 )
                 raise
+            if key is not None:
+                self._cache_put(key, image)
+            return image
 
         # It's not file:, http:, https:, or data:
-        raise ValueError(f"Invalid image source scheme: {parsed_url.scheme}")
+        raise ValueError(f"Invalid image source scheme: {scheme}")
 
     @overload
     async def load_image_batch(
