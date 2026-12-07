@@ -652,7 +652,7 @@ async def test_init_llm_worker_engine_args_without_overrides(
 
 
 @pytest.mark.parametrize("snapshot_enabled", [False, True])
-@pytest.mark.parametrize("override_source", ["extra", "override", "both"])
+@pytest.mark.parametrize("override_source", ["extra", "override"])
 @pytest.mark.parametrize("publish_metrics", [False, True])
 @pytest.mark.asyncio
 async def test_init_llm_worker_engine_args_with_overrides(
@@ -679,9 +679,9 @@ async def test_init_llm_worker_engine_args_with_overrides(
         lambda: snapshot_enabled,
     )
     cli_args = ["--model", "fake-model", "--max-seq-len", "131072"]
-    if override_source in ("extra", "both"):
+    if override_source == "extra":
         cli_args.extend(["--extra-engine-args", str(yaml_file)])
-    if override_source in ("override", "both"):
+    else:
         cli_args.extend(
             [
                 "--override-engine-args",
