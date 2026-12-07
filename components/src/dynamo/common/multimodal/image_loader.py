@@ -63,26 +63,35 @@ def is_image_decode_error(exc: BaseException) -> bool:
     rejecting the image bytes.
 
     Engines that decode images themselves either let Pillow's error escape or
-    re-raise it with ``from``, so the ``__cause__`` chain is followed.
+    re-raise it with ``from``, so the ``__cause__`` chain is followed. As in
+    ``ImageLoader``, Pillow's ``SyntaxError`` (a broken PNG chunk) is bad data.
     """
     seen: set[int] = set()
     current: BaseException | None = exc
+    wrapped_by_decoder = False
     while current is not None and id(current) not in seen:
         seen.add(id(current))
-        if isinstance(current, Image.UnidentifiedImageError):
+        if isinstance(current, (Image.UnidentifiedImageError, SyntaxError)):
             return True
         if (
             isinstance(current, OSError)
             and current.errno is None
             and not _is_host_resource_error(current)
         ):
-            # Codec failures end in "when reading image file"; short reads
-            # start with "image file is truncated".
+            # SGLang's "Could not decode image" wrap names the decode step, so
+            # any Pillow OSError under it is bad data. A raw OSError can also be
+            # a transport or file fault, so it needs Pillow's codec wording
+            # ("... when reading image file") or a short read.
             message = str(current)
-            if "when reading image file" in message or message.startswith(
-                "image file is truncated"
+            if (
+                wrapped_by_decoder
+                or "when reading image file" in message
+                or message.startswith("image file is truncated")
             ):
                 return True
+        wrapped_by_decoder = isinstance(current, ValueError) and str(
+            current
+        ).startswith("Could not decode image")
         current = current.__cause__
     return False
 

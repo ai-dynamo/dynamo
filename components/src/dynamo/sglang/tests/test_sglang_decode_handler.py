@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
-import errno
 import json
 from contextlib import aclosing, asynccontextmanager
 from copy import deepcopy
@@ -507,34 +506,12 @@ def _pillow_decode_oserror():
     return OSError("broken data stream when reading image file")
 
 
-def _engine_wrapped_decode_error():
-    """SGLang 0.5.23+ re-raises Pillow's error as a ValueError."""
-    error = ValueError("Could not decode image: broken data stream")
-    error.__cause__ = _pillow_decode_oserror()
-    return error
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize("use_sglang_tokenizer", [False, True])
 @pytest.mark.parametrize(
     ("make_error", "with_image", "classified"),
     [
         pytest.param(_pillow_decode_oserror, True, True, id="raw-pillow-error"),
-        pytest.param(
-            _engine_wrapped_decode_error, True, True, id="engine-wrapped-error"
-        ),
-        pytest.param(
-            lambda: OSError("out of memory when reading image file"),
-            True,
-            False,
-            id="pillow-codec-oom",
-        ),
-        pytest.param(
-            lambda: OSError(errno.ENOMEM, "Cannot allocate memory"),
-            True,
-            False,
-            id="host-enomem",
-        ),
         pytest.param(
             lambda: RuntimeError("CUDA error"), True, False, id="engine-fault"
         ),

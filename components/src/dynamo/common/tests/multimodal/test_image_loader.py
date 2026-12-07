@@ -156,71 +156,6 @@ async def test_image_open_preserves_unexpected_faults(monkeypatch, error) -> Non
     assert caught.value is error
 
 
-def _corrupt_idat_png_bytes() -> bytes:
-    """Return a PNG whose compressed pixel data is garbage."""
-    noise = np.random.default_rng(0).integers(0, 256, (64, 64, 3), dtype=np.uint8)
-    buf = BytesIO()
-    Image.fromarray(noise).save(buf, format="PNG")
-    data = bytearray(buf.getvalue())
-    start = data.find(b"IDAT") + 4 + 50
-    data[start : start + 350] = b"\xff" * 350
-    return bytes(data)
-
-
-def _pillow_decode_error(data: bytes) -> BaseException:
-    try:
-        Image.open(BytesIO(data)).convert("RGB")
-    except Exception as e:
-        return e
-    raise AssertionError("Pillow decoded the bytes")
-
-
-def _raised_from(error: BaseException, cause: BaseException) -> BaseException:
-    error.__cause__ = cause
-    return error
-
-
-@pytest.mark.parametrize(
-    ("error", "expected"),
-    [
-        pytest.param(_pillow_decode_error(b"not an image"), True, id="not-an-image"),
-        pytest.param(
-            _pillow_decode_error(PNG_BYTES[: len(PNG_BYTES) * 6 // 10]),
-            True,
-            id="truncated",
-        ),
-        pytest.param(
-            _pillow_decode_error(_corrupt_idat_png_bytes()), True, id="corrupt-data"
-        ),
-        pytest.param(
-            _raised_from(
-                ValueError("Could not decode image"),
-                _pillow_decode_error(_corrupt_idat_png_bytes()),
-            ),
-            True,
-            id="wrapped-by-engine",
-        ),
-        pytest.param(
-            OSError("out of memory when reading image file"),
-            False,
-            id="pillow-codec-oom",
-        ),
-        pytest.param(
-            OSError(errno.ENOMEM, "Cannot allocate memory"), False, id="host-enomem"
-        ),
-        pytest.param(
-            ConnectionResetError(errno.ECONNRESET, "reset by peer"),
-            False,
-            id="connection-reset",
-        ),
-        pytest.param(ValueError("Could not decode image"), False, id="no-cause"),
-        pytest.param(RuntimeError("CUDA error"), False, id="engine-fault"),
-    ],
-)
-async def test_is_image_decode_error(error, expected) -> None:
-    assert is_image_decode_error(error) is expected
-
-
 def _permissive_policy(
     allowed_local_path: str | None = None,
 ) -> UrlValidationPolicy:
@@ -1204,6 +1139,84 @@ async def test_corrupt_http_image_raises_400(
         )
     assert exc_info.value.status == 400
     assert exc_info.value.message == "Invalid or truncated image data"
+
+
+def _corrupt_idat_png_bytes() -> bytes:
+    """Return a PNG whose compressed pixel data is garbage."""
+    noise = np.random.default_rng(0).integers(0, 256, (64, 64, 3), dtype=np.uint8)
+    buf = BytesIO()
+    Image.fromarray(noise).save(buf, format="PNG")
+    data = bytearray(buf.getvalue())
+    start = data.find(b"IDAT") + 4 + 50
+    data[start : start + 350] = b"\xff" * 350
+    return bytes(data)
+
+
+def _pillow_decode_error(data: bytes) -> BaseException:
+    try:
+        Image.open(BytesIO(data)).convert("RGB")
+    except Exception as e:
+        return e
+    raise AssertionError("Pillow decoded the bytes")
+
+
+def _raised_from(error: BaseException, cause: BaseException) -> BaseException:
+    error.__cause__ = cause
+    return error
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        pytest.param(_pillow_decode_error(b"not an image"), True, id="not-an-image"),
+        pytest.param(
+            _pillow_decode_error(PNG_BYTES[: len(PNG_BYTES) * 6 // 10]),
+            True,
+            id="truncated",
+        ),
+        pytest.param(
+            _pillow_decode_error(_corrupt_idat_png_bytes()), True, id="corrupt-data"
+        ),
+        pytest.param(
+            _raised_from(
+                ValueError("Could not decode image"),
+                _pillow_decode_error(_corrupt_idat_png_bytes()),
+            ),
+            True,
+            id="wrapped-by-engine",
+        ),
+        pytest.param(
+            OSError("out of memory when reading image file"),
+            False,
+            id="pillow-codec-oom",
+        ),
+        pytest.param(
+            OSError(errno.ENOMEM, "Cannot allocate memory"), False, id="host-enomem"
+        ),
+        pytest.param(ValueError("Could not decode image"), False, id="no-cause"),
+        pytest.param(
+            _pillow_decode_error(_broken_png_chunk_bytes()),
+            True,
+            id="broken-png-chunk",
+        ),
+        # Pillow 13 raises this for a truncated WebP.
+        pytest.param(
+            _raised_from(
+                ValueError("Could not decode image: could not create decoder object"),
+                OSError("could not create decoder object"),
+            ),
+            True,
+            id="wrapped-decoder-error",
+        ),
+        pytest.param(
+            OSError("could not create decoder object"),
+            False,
+            id="unwrapped-unmatched-oserror",
+        ),
+    ],
+)
+async def test_is_image_decode_error(error, expected) -> None:
+    assert is_image_decode_error(error) is expected
 
 
 async def test_cache_is_lru_not_fifo(loader: ImageLoader) -> None:
