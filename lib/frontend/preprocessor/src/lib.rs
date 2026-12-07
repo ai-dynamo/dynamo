@@ -21130,7 +21130,7 @@ mod tests {
     /// child with the variable set. Returns true in the parent, after the child
     /// has passed.
     #[cfg(feature = "mm-routing")]
-    fn rerun_dim_fetch_test_in_child(test_name: &str) -> bool {
+    async fn rerun_dim_fetch_test_in_child(test_name: &str) -> bool {
         const CHILD: &str = "DYNAMO_DIM_FETCH_TEST_CHILD";
         if std::env::var_os(CHILD).is_some() {
             return false;
@@ -21138,8 +21138,9 @@ mod tests {
         let module = module_path!();
         let module = module.split_once("::").map_or(module, |(_, rest)| rest);
         let test_path = format!("{module}::{test_name}");
-        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
         command
+            .kill_on_drop(true)
             .args(["--exact", &test_path, "--nocapture"])
             .env(CHILD, "1")
             .env("DYN_MM_ALLOW_INTERNAL", "1")
@@ -21155,7 +21156,10 @@ mod tests {
         ] {
             command.env_remove(proxy);
         }
-        let output = command.output().unwrap();
+        let output = tokio::time::timeout(std::time::Duration::from_secs(30), command.output())
+            .await
+            .unwrap_or_else(|_| panic!("{test_path}: child test did not finish within 30 seconds"))
+            .unwrap();
         assert!(
             output.status.success()
                 && String::from_utf8_lossy(&output.stdout).contains("running 1 test"),
@@ -21214,8 +21218,8 @@ mod tests {
             // The probe may close the connection before the body is written.
             let _ = socket.write_all(&respond(&range)).await;
             let _ = range_tx.send(range);
-            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
-            drop(socket);
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(10), socket.read(&mut buf))
+                .await;
         });
         (url, range_rx)
     }
@@ -21224,25 +21228,23 @@ mod tests {
     #[tokio::test]
     async fn dim_fetch_rejects_partial_content_body_longer_than_range() {
         if rerun_dim_fetch_test_in_child("dim_fetch_rejects_partial_content_body_longer_than_range")
+            .await
         {
             return;
         }
 
-        // (a) The response declares, and sends, far more than the 4 KB asked for.
-        let declared = padded_png(1024 * 1024);
-        // (b) A chunked body that delivers one byte past the range, then stalls
+        // Send only headers so the body limit cannot hide a missing header check.
+        let declared_len = 1024 * 1024;
+        // A chunked body that delivers one byte past the range, then stalls
         // without ending, so the probe must stop on the extra byte.
         let delivered = padded_png(4097);
         let cases: [(&str, Vec<u8>); 2] = [
             ("declared length", {
-                let mut response = format!(
+                format!(
                     "HTTP/1.1 206 Partial Content\r\nContent-Type: image/png\r\n\
-                     Content-Range: bytes 0-4095/{len}\r\nContent-Length: {len}\r\n\r\n",
-                    len = declared.len()
+                     Content-Range: bytes 0-4095/{declared_len}\r\nContent-Length: {declared_len}\r\n\r\n"
                 )
-                .into_bytes();
-                response.extend_from_slice(&declared);
-                response
+                .into_bytes()
             }),
             ("delivered length", {
                 let mut response = format!(
@@ -21276,14 +21278,27 @@ mod tests {
                 !crate::media::is_policy_rejection(&error),
                 "{case}: must be a skippable dim-fetch failure, not a terminal 4xx: {error:#}"
             );
-            assert_eq!(range_rx.await.unwrap(), "bytes=0-4095", "{case}");
+            let expected_reason = if case == "declared length" {
+                "206 response declares"
+            } else {
+                "206 response body exceeds"
+            };
+            assert!(
+                error.to_string().contains(expected_reason),
+                "{case}: expected {expected_reason}, got {error:#}"
+            );
+            let range = tokio::time::timeout(std::time::Duration::from_secs(5), range_rx)
+                .await
+                .expect("test server did not finish writing the response")
+                .unwrap();
+            assert_eq!(range, "bytes=0-4095", "{case}");
         }
     }
 
     #[cfg(feature = "mm-routing")]
     #[tokio::test]
     async fn dim_fetch_reads_png_dimensions_from_exact_range() {
-        if rerun_dim_fetch_test_in_child("dim_fetch_reads_png_dimensions_from_exact_range") {
+        if rerun_dim_fetch_test_in_child("dim_fetch_reads_png_dimensions_from_exact_range").await {
             return;
         }
 
@@ -21313,7 +21328,11 @@ mod tests {
         .await
         .expect("an exact-range 206 body yields dimensions");
         assert_eq!(dims, (37, 23));
-        assert_eq!(range_rx.await.unwrap(), "bytes=0-4095");
+        let range = tokio::time::timeout(std::time::Duration::from_secs(5), range_rx)
+            .await
+            .expect("test server did not finish writing the response")
+            .unwrap();
+        assert_eq!(range, "bytes=0-4095");
     }
 
     #[cfg(feature = "mm-routing")]
