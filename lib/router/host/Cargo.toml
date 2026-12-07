@@ -43,8 +43,10 @@ anyhow = { workspace = true }
 arc-swap = "1.9.1"
 async-stream = { workspace = true }
 async-trait = { workspace = true }
+dashmap = { workspace = true }
 dynamo-protocols = { workspace = true }
 futures = { workspace = true }
+lru = { workspace = true }
 parking_lot = { workspace = true }
 prometheus = { workspace = true }
 rand = { workspace = true }

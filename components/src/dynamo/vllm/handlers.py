@@ -64,6 +64,7 @@ from dynamo.common.multimodal.embedding_transfer import (
     NixlReadEmbeddingReceiver,
     NixlWriteEmbeddingReceiver,
 )
+from dynamo.common.output_token_limit import cap_output_tokens
 from dynamo.common.rl import (
     RLAdminValidationError,
     RLRouteRegistry,
@@ -119,6 +120,7 @@ from .constants import MX_LOAD_FORMATS, DisaggregationMode, EmbeddingTransferMod
 from .dp_topology import get_dp_range_for_worker
 from .engine_generate import (
     adapt_engine_generate_request,
+    explicit_generation_max_tokens,
     publish_engine_generate_capability,
     publish_json_multimodal_capability,
     response_mm_placeholders,
@@ -626,6 +628,7 @@ def build_sampling_params(
     default_sampling_params: Dict[str, Any],
     model_max_len: int | None = None,
     enable_rl: bool = False,
+    max_output_tokens: int | None = None,
 ) -> SamplingParams:
     """
     Build SamplingParams from a PreprocessedRequest (internal protocol format).
@@ -784,6 +787,9 @@ def build_sampling_params(
     # Legacy completions use SamplingParams defaults; chat and Responses use
     # the remaining context when the model has no generation limit.
     provided_max_tokens = request.get("stop_conditions", {}).get("max_tokens", None)
+    if provided_max_tokens is not None:
+        # Clamp before validation so an oversized budget is capped, not rejected.
+        provided_max_tokens = cap_output_tokens(provided_max_tokens, max_output_tokens)
     token_ids = request.get("token_ids", [])
     input_length = len(token_ids)
     if model_max_len is not None:
@@ -801,13 +807,21 @@ def build_sampling_params(
         max_tokens = (
             sampling_params.max_tokens if use_sampling_default else provided_max_tokens
         )
-        if not use_sampling_default or max_tokens is not None:
+        if (
+            not use_sampling_default
+            or max_tokens is not None
+            or max_output_tokens is not None
+        ):
             sampling_params.max_tokens = get_max_tokens(
                 max_model_len=model_max_len,
                 max_tokens=max_tokens,
                 input_length=input_length,
                 default_sampling_params=default_sampling_params,
+                override_max_tokens=max_output_tokens,
             )
+    sampling_params.max_tokens = cap_output_tokens(
+        sampling_params.max_tokens, max_output_tokens, sampling_params.min_tokens
+    )
 
     # Dynamo's internal token path consumes disjoint token deltas. This mirrors
     # the SGLang integration and lets vLLM's stream_interval gate reduce backend
@@ -1092,6 +1106,7 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
     """
 
     _benchmark_results: Optional[dict] = None
+    max_output_tokens: int | None = None
     _scale_ep_in_progress: bool = False
     # get_ep_capacity single-flight state; see the comment at its call site.
     # run_in_executor hands back an asyncio Future, not a concurrent.futures one.
@@ -1146,6 +1161,15 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
         self.temp_dirs: list[tempfile.TemporaryDirectory] = []
         self.model_max_len = model_max_len
         self.model_config = model_config
+        self.max_output_tokens = config.max_output_tokens
+        if model_config is not None:
+            generation_limit = explicit_generation_max_tokens(
+                model_config, default_sampling_params
+            )
+            if generation_limit is not None:
+                self.max_output_tokens = cap_output_tokens(
+                    self.max_output_tokens, generation_limit
+                )
         # Default names used by base _resolve_lora_request(); specialized
         # handlers can override these fields after super().__init__.
         self._served_model_name = config.served_model_name or config.model
@@ -3421,6 +3445,13 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
         else:
             logger.debug(formatted_message)
 
+    def _cap_sampling_params(self, sampling_params: SamplingParams) -> None:
+        sampling_params.max_tokens = cap_output_tokens(
+            sampling_params.max_tokens,
+            self.max_output_tokens,
+            sampling_params.min_tokens,
+        )
+
     async def generate_tokens(
         self,
         prompt,
@@ -3971,6 +4002,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                 allow_multimodal_features=mode == DisaggregationMode.AGGREGATED,
                 vllm_config=self.engine_client.vllm_config,
                 default_sampling_params=self.default_sampling_params,
+                max_output_tokens=self.max_output_tokens,
             )
 
         if has_external_encoder_result:
@@ -4063,6 +4095,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                 self.default_sampling_params,
                 self.model_max_len,
                 enable_rl=self.config.enable_rl,
+                max_output_tokens=self.max_output_tokens,
             )
         )
         self._validate_structural_tag_backend(sampling_params)
@@ -4318,6 +4351,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
         sampling_params = build_sampling_params_openai(
             request, self.default_sampling_params
         )
+        self._cap_sampling_params(sampling_params)
 
         routing = request.get("routing") or {}
         dp_rank = self._to_local_dp_rank(routing.get("dp_rank"))
@@ -4556,6 +4590,7 @@ class PrefillWorkerHandler(BaseWorkerHandler):
             self.default_sampling_params,
             self.model_max_len,
             enable_rl=self.config.enable_rl,
+            max_output_tokens=self.max_output_tokens,
         )
         self._validate_structural_tag_backend(sampling_params)
 

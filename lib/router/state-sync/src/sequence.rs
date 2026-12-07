@@ -163,7 +163,6 @@ impl ActiveSequenceEventPublisher {
             data: dynamo_slot_tracker::host::ActiveSequenceEventData::MarkPrefillCompleted,
             router_id: worker.worker_id,
             origin: dynamo_slot_tracker::host::ActiveSequenceEventOrigin::Worker,
-            lora_name: None,
         })
     }
 }
@@ -529,7 +528,6 @@ mod tests {
             data: ActiveSequenceEventData::Free,
             router_id: 7,
             origin: Default::default(),
-            lora_name: None,
         }
     }
 
@@ -572,7 +570,6 @@ mod tests {
             },
             router_id: 7,
             origin: Default::default(),
-            lora_name: None,
         }
     }
 
@@ -583,7 +580,6 @@ mod tests {
             data: ActiveSequenceEventData::MarkPrefillCompleted,
             router_id: 7,
             origin: Default::default(),
-            lora_name: None,
         }
     }
 
@@ -918,7 +914,6 @@ mod tests {
                     data: ActiveSequenceEventData::MarkPrefillCompleted,
                     router_id: 1,
                     origin: Default::default(),
-                    lora_name: None,
                 })?;
                 peer.mark_prefill_completed("peer-mark".to_string(), 42, 0)?;
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;

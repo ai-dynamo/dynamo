@@ -10,7 +10,6 @@ use dynamo_kv_hashing::multimodal::BlockExtraInfo;
 pub use dynamo_kv_hints::{
     KV_HINT_TRANSFER_CAPABILITY_KEY, KvHint, KvHintAction, KvSourceLocationsPayload,
 };
-use dynamo_lora::runtime::RuntimeLoraSourceUri;
 use dynamo_router_protocol::worker::WorkerId;
 use dynamo_scheduler::host::{RouterConfigOverride, RoutingConstraints};
 use serde::{Deserialize, Serialize};
@@ -73,17 +72,9 @@ pub struct RoutingHints {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lora_name: Option<String>,
 
-    /// Canonical base model for a request-time LoRA adapter.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub base_model_name: Option<String>,
-
-    /// Opaque source URI sent only to the selected worker.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lora_source_uri: Option<RuntimeLoraSourceUri>,
-
-    /// Request-time LoRA resolver protocol version.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lora_resolution_version: Option<u16>,
+    /// Resolver metadata retains its existing flat wire keys.
+    #[serde(flatten, default)]
+    pub runtime_lora: super::lora::RuntimeLoraHints,
 
     /// Cache namespace for request-scoped KV cache isolation.
     #[serde(
@@ -653,9 +644,7 @@ pub struct PreprocessedRequest {
 /// worker decodes the blob through rmp-serde's `deserialize_seq`, one token per
 /// byte, with no error.
 static TOKEN_IDS_AS_BYTES: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-    dynamo_runtime::config::env_is_truthy(
-        dynamo_runtime::config::environment_names::request_plane::DYN_TOKEN_IDS_AS_BYTES,
-    )
+    dynamo_truthy::env_is_truthy(dynamo_env_names::request_plane::DYN_TOKEN_IDS_AS_BYTES)
 });
 
 /// Readers decode the packed form as signed int32 (the engines' token type), so
@@ -1087,34 +1076,6 @@ mod tests {
 
     fn le_bytes(ids: &[TokenIdType]) -> Vec<u8> {
         ids.iter().flat_map(|id| id.to_le_bytes()).collect()
-    }
-
-    #[test]
-    fn worker_extension_numbers_remain_native_for_independent_receivers() {
-        use dynamo_runtime::pipeline::network::RequestPlanePayloadCodec;
-        #[derive(Deserialize)]
-        struct BackendSettings {
-            temperature: f64,
-            ranks: Vec<u64>,
-        }
-        #[derive(Deserialize)]
-        struct BackendRequest {
-            extra_args: BackendSettings,
-        }
-        let request: PreprocessedRequest = serde_json::from_value(serde_json::json!({
-            "model": "m", "token_ids": [1, 2, 3], "stop_conditions": {},
-            "sampling_options": {}, "output_options": {},
-            "extra_args": {"temperature": 0.7, "ranks": [0, 5]}
-        }))
-        .unwrap();
-        for codec in [
-            RequestPlanePayloadCodec::Json,
-            RequestPlanePayloadCodec::Msgpack,
-        ] {
-            let received: BackendRequest = codec.decode(&codec.encode(&request).unwrap()).unwrap();
-            assert_eq!(received.extra_args.temperature, 0.7);
-            assert_eq!(received.extra_args.ranks, vec![0, 5]);
-        }
     }
 
     #[test]
