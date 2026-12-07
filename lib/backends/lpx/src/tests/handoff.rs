@@ -3,8 +3,8 @@
 
 //! The vLLM handoff codec against the golden vectors the engine tests too.
 
-use dynamo_sidecar_common::struct_to_json;
-use prost_types::value::Kind;
+use dynamo_backend_common::transport::struct_to_json_v14;
+use prost_types_v14::value::Kind;
 
 use super::*;
 use crate::handoff::decode_session;
@@ -16,7 +16,7 @@ fn encode(disaggregated_params: Value) -> Result<pb::KvSessionRef, DynamoError> 
 
 /// The attributes as the decode engine decodes them back to JSON.
 fn attributes(session: &pb::KvSessionRef) -> Value {
-    struct_to_json(
+    struct_to_json_v14(
         session.attributes_struct.clone().expect("attributes"),
         "test",
         "attributes",

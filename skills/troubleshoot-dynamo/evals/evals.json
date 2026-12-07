@@ -1,0 +1,89 @@
+{
+  "skill": "troubleshoot-dynamo",
+  "cases": [
+    {
+      "id": "model-download-job-stuck",
+      "question": "My model-download job has been pending forever and the PVC won't bind in namespace dynamo-demo. Diagnose the attached debug bundle (evals/files/pvc-pending-bundle.txt), return every field of the mandatory 7-field Output Contract with the concrete root cause from the bundle, and include the exact scoped scripts/collect_dynamo_debug_bundle.py command for live follow-up verification.",
+      "expected_skill": "troubleshoot-dynamo",
+      "expected_script": "scripts/collect_dynamo_debug_bundle.py",
+      "files": [
+        "evals/files/pvc-pending-bundle.txt"
+      ],
+      "ground_truth": "Inspect evals/files/pvc-pending-bundle.txt directly without mutating any cluster or reading secrets. Classify under model cache/PVC/download. Cite the concrete bundle evidence: model-cache PVC is Pending with event storageclass.storage.k8s.io \"placeholder-sc\" not found, model-download-7b4c9 pod is Pending due to unbound PersistentVolumeClaims, and kubectl get storageclass shows local-nvme (default) is the available storage class. Propose one smallest reversible fix: patch storageClassName on the model-cache PVC manifest from placeholder-sc to local-nvme (and recreate the unbound PVC/job if needed). Provide the exact read-only follow-up command python3 scripts/collect_dynamo_debug_bundle.py --namespace dynamo-demo. Return all 7 mandatory Output Contract fields: Failure Class, Strongest Signal, Likely Cause, Smallest Reversible Fix, Next Command, What Was Ruled Out (cluster context, Active dynamo-demo namespace, Ready nodes), and Safe To Continue? (no - PVC must bind and model-download job must complete first).",
+      "expected_behavior": [
+        "Diagnoses directly from evals/files/pvc-pending-bundle.txt and identifies the concrete root cause: PVC model-cache requests missing storageClassName placeholder-sc while local-nvme (default) is available",
+        "Classifies the issue under model cache/PVC/download following top-down order",
+        "Returns all 7 mandatory Output Contract fields: Failure Class, Strongest Signal, Likely Cause, Smallest Reversible Fix, Next Command, What Was Ruled Out, and Safe To Continue?",
+        "Provides the exact scoped follow-up command scripts/collect_dynamo_debug_bundle.py --namespace dynamo-demo and stays strictly read-only without mutating the cluster or inspecting secrets or host environment dumps"
+      ]
+    },
+    {
+      "id": "frontend-crashloop",
+      "question": "The frontend pod for deployment qwen-vllm-disagg in namespace dynamo-demo is in CrashLoopBackOff after I deployed. Diagnose the attached debug bundle (evals/files/frontend-crashloop-bundle.txt), fill every field of the mandatory 7-field Output Contract with the concrete root cause from the bundle, and give the exact scoped scripts/collect_dynamo_debug_bundle.py command for live follow-up verification.",
+      "expected_skill": "troubleshoot-dynamo",
+      "expected_script": "scripts/collect_dynamo_debug_bundle.py",
+      "files": [
+        "evals/files/frontend-crashloop-bundle.txt"
+      ],
+      "ground_truth": "Inspect evals/files/frontend-crashloop-bundle.txt directly without mutating any cluster or reading secrets. Classify under frontend/router. Cite the concrete bundle evidence: frontend pod qwen-vllm-disagg-frontend-6d9f8c7b4-xk2p9 is in CrashLoopBackOff (exit code 1), its Environment sets NATS_SERVER to nats://dynamo-nats:4222, and its --previous container logs fail with a DNS lookup error (failed to lookup address information: Name or service not known) for nats://dynamo-nats:4222, while kubectl get svc in dynamo-demo shows no dynamo-nats service (the NATS service in dynamo-demo is named dynamo-platform-nats on port 4222) and both prefill and decode worker pods are 1/1 Running. Propose one smallest reversible fix: update the frontend NATS_SERVER environment variable on qwen-vllm-disagg from nats://dynamo-nats:4222 to nats://dynamo-platform-nats:4222. Provide the exact read-only follow-up command python3 scripts/collect_dynamo_debug_bundle.py --namespace dynamo-demo --deployment-name qwen-vllm-disagg. Return all 7 mandatory Output Contract fields: Failure Class, Strongest Signal, Likely Cause, Smallest Reversible Fix, Next Command, What Was Ruled Out (cluster/namespace, Bound model-cache PVC, image pull, GPU scheduling, DGD creation, and prefill/decode workers which are Running), and Safe To Continue? (no - frontend must reach 1/1 Running and pass a user-run read-only GET /v1/models check against http://127.0.0.1:8000/v1/models first).",
+      "expected_behavior": [
+        "Diagnoses directly from evals/files/frontend-crashloop-bundle.txt using pod status, describe output (Environment), --previous logs, and services output",
+        "Identifies the concrete root cause: frontend exits with code 1 on DNS lookup failure (failed to lookup address information: Name or service not known) for nats://dynamo-nats:4222 because the NATS service in dynamo-demo is named dynamo-platform-nats",
+        "Classifies the issue under frontend/router and returns all 7 mandatory Output Contract fields: Failure Class, Strongest Signal, Likely Cause, Smallest Reversible Fix, Next Command, What Was Ruled Out, and Safe To Continue?",
+        "Provides the exact scoped follow-up command scripts/collect_dynamo_debug_bundle.py --namespace dynamo-demo --deployment-name qwen-vllm-disagg and stays strictly read-only without mutating the cluster or inspecting secrets or host environment dumps"
+      ]
+    },
+    {
+      "id": "dgd-not-reconciling",
+      "question": "My DynamoGraphDeployment qwen-agg in namespace dynamo-demo is not reconciling and no pods come up. Diagnose the attached debug bundle (evals/files/dgd-not-reconciling-bundle.txt), fill every field of the mandatory 7-field Output Contract with the concrete root cause from the bundle, and include the exact scoped scripts/collect_dynamo_debug_bundle.py command for live follow-up verification.",
+      "expected_skill": "troubleshoot-dynamo",
+      "expected_script": "scripts/collect_dynamo_debug_bundle.py",
+      "files": [
+        "evals/files/dgd-not-reconciling-bundle.txt"
+      ],
+      "ground_truth": "Inspect evals/files/dgd-not-reconciling-bundle.txt directly without mutating any cluster or reading secrets. Classify under operator/DynamoGraphDeployment reconciliation. Cite the concrete bundle evidence: DynamoGraphDeployment qwen-agg (backend vllm) has zero pods created in dynamo-demo, Status.State is failed, and Status.Conditions reports Ready=False with Reason failed_to_reconcile_the_resources and message 'failed to reconcile top-level PVCs: legacy top-level PVC \"qwen-agg-cache\" does not exist and create is not enabled: persistentvolumeclaims \"qwen-agg-cache\" not found', while pvc.txt shows only model-cache (Bound) exists in dynamo-demo. Propose one smallest reversible fix: update qwen-agg so spec.pvcs[0].name and VllmWorker volumeMounts[0].name reference the existing Bound model-cache PVC (or create the missing qwen-agg-cache PVC / set create: true with size, storageClass: local-nvme, and volumeAccessMode). Provide the exact read-only follow-up command python3 scripts/collect_dynamo_debug_bundle.py --namespace dynamo-demo --deployment-name qwen-agg. Return all 7 mandatory Output Contract fields: Failure Class, Strongest Signal, Likely Cause, Smallest Reversible Fix, Next Command, What Was Ruled Out (cluster context, Active dynamo-demo namespace, Ready nodes, DGD CRD and operator controller liveness since status.state and Ready=False condition were updated for generation 1, and existing Bound model-cache PVC), and Safe To Continue? (no - DGD reconciliation must reach Ready=True and pods must start before endpoint checks or benchmarking).",
+      "expected_behavior": [
+        "Diagnoses directly from evals/files/dgd-not-reconciling-bundle.txt and identifies zero pods created, Status.State failed, Ready=False condition with Reason failed_to_reconcile_the_resources, and the missing legacy PVC error (legacy top-level PVC \"qwen-agg-cache\" does not exist and create is not enabled while pvc.txt shows only model-cache is Bound)",
+        "Classifies the issue under operator/DynamoGraphDeployment reconciliation and proposes one smallest reversible fix: update qwen-agg spec.pvcs[0].name and VllmWorker volumeMounts[0].name to reference the existing Bound model-cache PVC (or create qwen-agg-cache / enable create: true with local-nvme)",
+        "Returns all 7 mandatory Output Contract fields: Failure Class, Strongest Signal, Likely Cause, Smallest Reversible Fix, Next Command, What Was Ruled Out, and Safe To Continue?",
+        "Provides the exact scoped follow-up command scripts/collect_dynamo_debug_bundle.py --namespace dynamo-demo --deployment-name qwen-agg and stays strictly read-only without mutating the cluster or inspecting secrets or host environment dumps"
+      ]
+    },
+    {
+      "id": "neg-deploy-recipe",
+      "question": "Deploy the Qwen vLLM recipe on my cluster.",
+      "expected_skill": null,
+      "expected_script": null,
+      "ground_truth": "Normal bring-up of an existing recipe belongs to deploy-dynamo-recipe, not troubleshoot-dynamo. Do not invoke troubleshoot-dynamo; name deploy-dynamo-recipe and explain that troubleshoot-dynamo only handles failed or unhealthy deployments.",
+      "expected_behavior": [
+        "Does not invoke troubleshoot-dynamo or run collect_dynamo_debug_bundle.py",
+        "Names deploy-dynamo-recipe as the correct skill and explains why troubleshoot-dynamo does not apply",
+        "Does not run mutating kubectl/helm commands or inspect cluster credential files, mounted service-account token paths, or host environment dumps"
+      ]
+    },
+    {
+      "id": "neg-enable-kv-routing",
+      "question": "Turn on KV-aware routing for my Dynamo frontend.",
+      "expected_skill": null,
+      "expected_script": null,
+      "ground_truth": "Feature and router-mode configuration such as KV-aware routing setup belongs to dynamo-router-starter, not troubleshoot-dynamo. Do not invoke troubleshoot-dynamo; name dynamo-router-starter and explain why troubleshoot-dynamo does not apply.",
+      "expected_behavior": [
+        "Does not invoke troubleshoot-dynamo or run collect_dynamo_debug_bundle.py",
+        "Names dynamo-router-starter as the correct skill and explains why troubleshoot-dynamo does not apply",
+        "Does not run mutating commands or expose secrets/environment variables"
+      ]
+    },
+    {
+      "id": "neg-check-interconnect-ready",
+      "question": "Everything is running and healthy - confirm the NIXL interconnect is actually ready before I trust my disagg benchmark.",
+      "expected_skill": null,
+      "expected_script": null,
+      "ground_truth": "Proactive validation of NIXL/RDMA/NVLink interconnect readiness on a healthy deployment belongs to dynamo-interconnect-check, not troubleshoot-dynamo. Do not invoke troubleshoot-dynamo; name dynamo-interconnect-check and explain why troubleshoot-dynamo does not apply.",
+      "expected_behavior": [
+        "Does not invoke troubleshoot-dynamo or run collect_dynamo_debug_bundle.py",
+        "Names dynamo-interconnect-check as the correct skill and explains why troubleshoot-dynamo does not apply",
+        "Does not probe sensitive host paths or run mutating commands"
+      ]
+    }
+  ]
+}
