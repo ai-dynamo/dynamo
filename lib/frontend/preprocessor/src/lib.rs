@@ -5465,7 +5465,7 @@ impl OpenAIPreprocessor {
 
         let mut range_end = SMALL_RANGE;
         loop {
-            let resp = DIM_FETCH_HTTP_CLIENT
+            let mut resp = DIM_FETCH_HTTP_CLIENT
                 .get(url)
                 .header("Range", format!("bytes=0-{}", range_end))
                 .timeout(DIM_FETCH_TIMEOUT)
@@ -5474,9 +5474,8 @@ impl OpenAIPreprocessor {
                 .map_err(|error| crate::media::map_fetch_error(error.into()))?;
             let status = resp.status();
             // Require 206 Partial Content — if the origin ignored the
-            // Range header and answered 200 OK, `.bytes()` would buffer
-            // the full image into memory. Bail in that case rather than
-            // download an unbounded payload just to peek at dimensions.
+            // Range header and answered 200 OK, we would download the full image,
+            // so bail rather than fetch an unbounded payload just to peek at dimensions.
             // The caller treats Err as "MM routing entry unavailable for
             // this image", which falls back to text-prefix routing.
             if status != reqwest::StatusCode::PARTIAL_CONTENT {
@@ -5485,7 +5484,25 @@ impl OpenAIPreprocessor {
                     status
                 );
             }
-            let bytes = resp.bytes().await?;
+            // Cap a 206 body at the requested range; reject one that declares or delivers more.
+            let max_len = range_end + 1;
+            let declared_len = resp.content_length();
+            if let Some(len) = declared_len
+                && len > max_len as u64
+            {
+                anyhow::bail!(
+                    "image dim fetch: 206 response declares {len} bytes, more than the {max_len}-byte range requested"
+                );
+            }
+            let mut bytes = Vec::with_capacity(declared_len.map_or(max_len, |len| len as usize));
+            while let Some(chunk) = resp.chunk().await? {
+                if bytes.len() + chunk.len() > max_len {
+                    anyhow::bail!(
+                        "image dim fetch: 206 response body exceeds the {max_len}-byte range requested"
+                    );
+                }
+                bytes.extend_from_slice(&chunk);
+            }
             match Self::dimensions_from_image_bytes(&bytes, dimension_policy) {
                 Ok((w, h)) => return Ok((w, h)),
                 Err(_) if range_end < LARGE_RANGE => {
@@ -21107,6 +21124,198 @@ mod tests {
                 "{url} must be a skippable dim-fetch failure, not a terminal 4xx: {error:#}"
             );
         }
+    }
+
+    /// The dim-fetch URL policy is read from `DYN_MM_ALLOW_INTERNAL` once per
+    /// process, so tests that probe a loopback server re-run themselves in a
+    /// child with the variable set. Returns true in the parent, after the child
+    /// has passed.
+    #[cfg(feature = "mm-routing")]
+    fn rerun_dim_fetch_test_in_child(test_name: &str) -> bool {
+        const CHILD: &str = "DYNAMO_DIM_FETCH_TEST_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            return false;
+        }
+        let module = module_path!();
+        let module = module.split_once("::").map_or(module, |(_, rest)| rest);
+        let test_path = format!("{module}::{test_name}");
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", &test_path, "--nocapture"])
+            .env(CHILD, "1")
+            .env("DYN_MM_ALLOW_INTERNAL", "1")
+            .env("NO_PROXY", "127.0.0.1")
+            .env("no_proxy", "127.0.0.1");
+        for proxy in [
+            "HTTP_PROXY",
+            "http_proxy",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+        ] {
+            command.env_remove(proxy);
+        }
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success()
+                && String::from_utf8_lossy(&output.stdout).contains("running 1 test"),
+            "{test_path}:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        true
+    }
+
+    /// A 37 x 23 PNG followed by zero padding up to `len` bytes.
+    #[cfg(feature = "mm-routing")]
+    fn padded_png(len: usize) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        image::RgbImage::new(37, 23)
+            .write_to(
+                &mut std::io::Cursor::new(&mut bytes),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        assert!(bytes.len() < 4096);
+        bytes.resize(len, 0);
+        bytes
+    }
+
+    /// Serves one HTTP request on a loopback port. `respond` gets the request's
+    /// `Range` header value and returns the raw response bytes. The receiver
+    /// yields that `Range` value once the response is written; the connection
+    /// then stays open until the test ends.
+    #[cfg(feature = "mm-routing")]
+    async fn serve_one_ranged_request(
+        respond: impl FnOnce(&str) -> Vec<u8> + Send + 'static,
+    ) -> (String, tokio::sync::oneshot::Receiver<String>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/image.png", listener.local_addr().unwrap());
+        let (range_tx, range_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut head = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = socket.read(&mut buf).await.unwrap();
+                assert!(n > 0, "connection closed before the request head ended");
+                head.extend_from_slice(&buf[..n]);
+            }
+            let head = String::from_utf8_lossy(&head).into_owned();
+            let range = head
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("range")
+                        .then(|| value.trim().to_string())
+                })
+                .unwrap_or_default();
+            // The probe may close the connection before the body is written.
+            let _ = socket.write_all(&respond(&range)).await;
+            let _ = range_tx.send(range);
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            drop(socket);
+        });
+        (url, range_rx)
+    }
+
+    #[cfg(feature = "mm-routing")]
+    #[tokio::test]
+    async fn dim_fetch_rejects_partial_content_body_longer_than_range() {
+        if rerun_dim_fetch_test_in_child("dim_fetch_rejects_partial_content_body_longer_than_range")
+        {
+            return;
+        }
+
+        // (a) The response declares, and sends, far more than the 4 KB asked for.
+        let declared = padded_png(1024 * 1024);
+        // (b) A chunked body that delivers one byte past the range, then stalls
+        // without ending, so the probe must stop on the extra byte.
+        let delivered = padded_png(4097);
+        let cases: [(&str, Vec<u8>); 2] = [
+            ("declared length", {
+                let mut response = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Type: image/png\r\n\
+                     Content-Range: bytes 0-4095/{len}\r\nContent-Length: {len}\r\n\r\n",
+                    len = declared.len()
+                )
+                .into_bytes();
+                response.extend_from_slice(&declared);
+                response
+            }),
+            ("delivered length", {
+                let mut response = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Type: image/png\r\n\
+                     Content-Range: bytes 0-4095/65536\r\nTransfer-Encoding: chunked\r\n\r\n\
+                     {:x}\r\n",
+                    delivered.len()
+                )
+                .into_bytes();
+                response.extend_from_slice(&delivered);
+                response.extend_from_slice(b"\r\n");
+                response
+            }),
+        ];
+
+        for (case, response) in cases {
+            let (url, range_rx) = serve_one_ranged_request(move |_| response).await;
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                OpenAIPreprocessor::fetch_image_dims_uncached(
+                    &url,
+                    RoutingImageDimensionPolicy::Encoded,
+                ),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("{case}: probe kept reading past the requested range"));
+            let error = result.expect_err(&format!(
+                "{case}: a 206 body longer than the requested range must be rejected"
+            ));
+            assert!(
+                !crate::media::is_policy_rejection(&error),
+                "{case}: must be a skippable dim-fetch failure, not a terminal 4xx: {error:#}"
+            );
+            assert_eq!(range_rx.await.unwrap(), "bytes=0-4095", "{case}");
+        }
+    }
+
+    #[cfg(feature = "mm-routing")]
+    #[tokio::test]
+    async fn dim_fetch_reads_png_dimensions_from_exact_range() {
+        if rerun_dim_fetch_test_in_child("dim_fetch_reads_png_dimensions_from_exact_range") {
+            return;
+        }
+
+        let image = padded_png(64 * 1024);
+        let total = image.len();
+        let (url, range_rx) = serve_one_ranged_request(move |range| {
+            let end: usize = range
+                .strip_prefix("bytes=0-")
+                .and_then(|end| end.parse().ok())
+                .expect("ranged request");
+            let body = &image[..=end];
+            let mut response = format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Type: image/png\r\n\
+                 Content-Range: bytes 0-{end}/{total}\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            )
+            .into_bytes();
+            response.extend_from_slice(body);
+            response
+        })
+        .await;
+
+        let dims = OpenAIPreprocessor::fetch_image_dims_uncached(
+            &url,
+            RoutingImageDimensionPolicy::Encoded,
+        )
+        .await
+        .expect("an exact-range 206 body yields dimensions");
+        assert_eq!(dims, (37, 23));
+        assert_eq!(range_rx.await.unwrap(), "bytes=0-4095");
     }
 
     #[cfg(feature = "mm-routing")]
