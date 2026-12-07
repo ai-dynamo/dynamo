@@ -46,7 +46,7 @@ Set the HTTP timeout on the Frontend and the shutdown budgets on worker componen
 
 | Variable | Default | Purpose |
 |----------|---------|---------|
-| `DYN_HTTP_GRACEFUL_SHUTDOWN_TIMEOUT_SECS` | `5` | How long the Frontend waits for admitted HTTP and WebSocket inference requests to finish before it cancels runtime state. |
+| `DYN_HTTP_GRACEFUL_SHUTDOWN_TIMEOUT_SECS` | `5` | How long the Frontend waits for admitted HTTP, WebSocket, and KServe gRPC inference requests to finish before it cancels runtime state. |
 | `DYN_WORKER_SHUTDOWN_TOTAL_TIMEOUT_SECS` | `30` | Total SIGTERM-to-exit budget, including router grace, draining, engine cleanup, and runtime teardown. Same default in debug and release. |
 | `DYN_WORKER_SHUTDOWN_ROUTER_GRACE_SECS` | `5` | Time to serve already-routed requests after discovery unregister, before closing local admission. |
 | `DYN_WORKER_SHUTDOWN_KV_TRANSFER_TIMEOUT_SECS` | `30` | Prefill KV-transfer drain cap, bounded by the total after reserving cleanup. |

@@ -41,7 +41,7 @@ def test_saturated_rank_caches_mean_a_saturated_worker(dp_size, pool):
     role = "prefill" if pool == "prefill" else "decode"
     fpm = planner_types.FpmObservations(**{role: _fleet(dp_size)})
     caps = planner_types.WorkerCapabilities(
-        **{role: planner_types.EngineCapabilities(max_kv_tokens=1600 * dp_size)}
+        **{role: planner_types.EngineCapabilities(max_kv_tokens=1600)}
     )
 
     assert aggregation.aggregate_kv_util(fpm, caps, pool=pool) == pytest.approx(1.0)
@@ -52,13 +52,13 @@ def test_worker_utilization_is_not_weighted_by_reported_rank_count():
         decode={
             ("a", 0): _rank_metrics("a", 0, kv_tokens=1600),
             ("a", 1): _rank_metrics("a", 1, kv_tokens=1600),
-            ("b", 0): _rank_metrics("b", 0, kv_tokens=1600),
+            ("b", 0): _rank_metrics("b", 0, kv_tokens=800),
         }
     )
     caps = planner_types.WorkerCapabilities(
-        decode=planner_types.EngineCapabilities(max_kv_tokens=6400)
+        decode=planner_types.EngineCapabilities(max_kv_tokens=3200)
     )
-    # Worker a reports 0.5 of its total capacity; worker b reports 0.25.
+    # Worker a uses 0.5 of the capacity of its ranks; worker b uses 0.25.
     assert aggregation.aggregate_kv_util(fpm, caps) == pytest.approx(0.375)
 
 
@@ -172,7 +172,7 @@ def test_disagg_queue_policies_ignore_other_pool_measurements(factory):
 )
 def test_dp4_cache_saturation_scales_up_instead_of_down(factory):
     caps = planner_types.WorkerCapabilities(
-        decode=planner_types.EngineCapabilities(max_kv_tokens=6400)
+        decode=planner_types.EngineCapabilities(max_kv_tokens=1600)
     )
     effects = _tick(
         factory(mode="disagg", capabilities=caps),

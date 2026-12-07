@@ -1,15 +1,14 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-import argparse
 import asyncio
 import signal
+import sys
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 
 from dynamo.frontend import main as frontend
-from dynamo.frontend.frontend_args import FrontendArgGroup, FrontendConfig
 
 pytestmark = [
     pytest.mark.unit,
@@ -28,10 +27,7 @@ def test_shutdown_failure_preserves_serving_error(
 ):
     # Regression: joining failed shutdown in finally replaces the serving error,
     # obscuring the failure that caused the frontend to stop.
-    parser = argparse.ArgumentParser()
-    FrontendArgGroup().add_arguments(parser)
-    config = FrontendConfig.from_cli_args(parser.parse_args([]))
-    monkeypatch.setattr(frontend, "parse_args", lambda: (config, None, None, None))
+    monkeypatch.setattr(sys, "argv", ["dynamo.frontend"])
     for name in (
         "dump_config",
         "_export_transport_tls_env",
