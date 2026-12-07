@@ -1013,9 +1013,12 @@ impl<P: EndpointPicker> ExternalProcessor for ExtProcServer<P> {
                                 body_len = body.body.len(),
                                 "[MSG-ORDER] Received RequestBody from Envoy"
                             );
+                            ctx.trace.body_msgs += 1;
                             // Checked before the extend, so the buffer never grows past
                             // the limit; a body of exactly the limit is accepted.
                             if body_buf.len() + body.body.len() > max_request_body_bytes {
+                                // Report the bytes received in the stream summary.
+                                ctx.request_size = body_buf.len() + body.body.len();
                                 body_buf = Vec::new();
                                 ctx.trace.outcome = Some(Outcome::BodyTooLarge);
                                 let resp = envoy_helpers::build_error_response(
@@ -1028,7 +1031,6 @@ impl<P: EndpointPicker> ExternalProcessor for ExtProcServer<P> {
                                 return Ok(());
                             }
                             body_buf.extend_from_slice(&body.body);
-                            ctx.trace.body_msgs += 1;
 
                             if body.end_of_stream {
                                 if let Some(received) = ctx.headers_received_at {
@@ -2186,11 +2188,38 @@ mod tests {
         assert_eq!(unique_prefilled, unique);
     }
 
+    /// Collects formatted log output from tasks on the current thread.
+    #[derive(Clone, Default)]
+    struct LogCapture(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogCapture {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
     /// An over-limit request body without `end_of_stream` gets 413 and is never
-    /// picked; the request stream stays open, so only the limit can end it.
+    /// picked; the request stream stays open, so only the limit can end it. The
+    /// stream summary reports every body byte and message received.
     #[tokio::test]
     async fn test_request_body_over_limit_returns_413_without_pick() {
         use crate::proto::envoy::service::ext_proc::v3::processing_response::Response;
+
+        // The current-thread test runtime runs the server task on this thread.
+        let logs = LogCapture::default();
+        let writer = logs.clone();
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::DEBUG)
+                .with_ansi(false)
+                .with_writer(move || writer.clone())
+                .finish(),
+        );
 
         let t = Arc::new(Tracker::agg());
         let server = ExtProcServer::new(t.clone())
@@ -2238,6 +2267,16 @@ mod tests {
 
         assert_eq!(t.add.load(Ordering::SeqCst), 0);
         assert_eq!(t.free.load(Ordering::SeqCst), 0);
+
+        // The response stream ends after the summary is logged.
+        let logs = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        let summary = logs
+            .lines()
+            .find(|line| line.contains("ext_proc stream summary"))
+            .unwrap_or_else(|| panic!("no stream summary in logs:\n{logs}"));
+        assert!(summary.contains("outcome=\"body_too_large\""), "{summary}");
+        assert!(summary.contains("body_bytes_in=80"), "{summary}");
+        assert!(summary.contains("body_msgs_in=5"), "{summary}");
         drop(req_tx);
     }
 
