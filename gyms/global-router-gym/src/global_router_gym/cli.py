@@ -10,13 +10,20 @@ import json
 import sys
 from pathlib import Path
 
+from global_router_gym.infra import export_cdk_environment_config
+from global_router_gym.live_runner import run_live_scenario
 from global_router_gym.loaders import load_execution_target, load_scenario
 from global_router_gym.schema import ExecutionTarget, ScenarioSpec
+from global_router_gym.scorecard import format_report_summary
+from global_router_gym.trace_bridge import (
+    bridge_jsonl_trace_to_agentic_mooncake,
+    synthesize_agentic_mooncake_rows,
+    write_agentic_mooncake,
+)
 from global_router_gym.validation import validate_scenario, validate_scenario_for_target
 
 
 def _default_scenarios_dir() -> Path:
-    # Works both from source checkout (`gyms/global-router-gym/scenarios`) and CWD
     pkg_root = Path(__file__).resolve().parents[2]
     candidate = pkg_root / "scenarios"
     if candidate.is_dir():
@@ -29,8 +36,7 @@ def _cmd_list_scenarios(args: argparse.Namespace) -> int:
     if not scenarios_dir.is_dir():
         print(f"No scenarios directory found at {scenarios_dir}", file=sys.stderr)
         return 1
-    files = sorted(scenarios_dir.glob("*.yaml"))
-    for path in files:
+    for path in sorted(scenarios_dir.glob("*.yaml")):
         spec = load_scenario(path)
         regions = ",".join(spec.topology.regions)
         models = sorted({p.model for p in spec.fleet.pools})
@@ -63,6 +69,78 @@ def _cmd_validate(args: argparse.Namespace) -> int:
         f"streams={len(spec.traffic.streams)} events={len(spec.events)} "
         f"skipped_events={len(res.skipped_events)}"
     )
+    return 0
+
+
+def _cmd_run(args: argparse.Namespace) -> int:
+    spec = load_scenario(args.scenario)
+    target = load_execution_target(args.target)
+    if target.mode == "virtual_replay":
+        print(
+            "virtual_replay execution is wired in the virtual-replay stack PR; "
+            "use validate or a live target here.",
+            file=sys.stderr,
+        )
+        return 2
+
+    report, plans = run_live_scenario(
+        spec,
+        target,
+        output_dir=args.output,
+        dry_run=args.dry_run,
+        max_sessions_per_cohort=args.max_sessions,
+        duration_override_ms=args.duration_ms,
+    )
+    if args.dry_run:
+        print(f"Dry run compiled {len(plans)} regional cohort plan(s):")
+        for plan in plans:
+            print(
+                f"  - {plan.cohort_id} ({plan.client_region} -> {plan.endpoint_url}): "
+                f"{' '.join(plan.aiperf_command)}"
+            )
+        return 0
+
+    assert report is not None
+    print(format_report_summary(report))
+    print(f"Report written to {Path(args.output) / 'report.json'}")
+    return 0 if report.passed else 1
+
+
+def _cmd_export_cdk(args: argparse.Namespace) -> int:
+    spec = load_scenario(args.scenario)
+    cfg = export_cdk_environment_config(
+        spec,
+        account=args.account,
+        stack_prefix=args.stack_prefix,
+        image_tag=args.image_tag,
+    )
+    text = json.dumps(cfg, indent=2) + "\n"
+    if args.output:
+        out = Path(args.output)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(text, encoding="utf-8")
+        print(f"Exported PR #18331-compatible CDK environment config to {out}")
+    else:
+        print(text, end="")
+    return 0
+
+
+def _cmd_bridge_trace(args: argparse.Namespace) -> int:
+    spec = load_scenario(args.scenario)
+    stream = next((s for s in spec.traffic.streams if s.id == args.stream), None)
+    if stream is None:
+        print(f"Stream {args.stream!r} not found in {args.scenario}", file=sys.stderr)
+        return 1
+    if args.input:
+        out = bridge_jsonl_trace_to_agentic_mooncake(
+            args.input, args.output, stream=stream, block_size=args.block_size
+        )
+    else:
+        header, rows = synthesize_agentic_mooncake_rows(
+            stream, block_size=args.block_size
+        )
+        out = write_agentic_mooncake(args.output, header, rows)
+    print(f"Wrote Agentic Mooncake trace to {out}")
     return 0
 
 
@@ -99,6 +177,65 @@ def build_parser() -> argparse.ArgumentParser:
     val_p.add_argument("scenario", help="Path to scenario YAML/JSON.")
     val_p.add_argument("--target", help="Optional path to ExecutionTarget YAML/JSON.")
     val_p.set_defaults(func=_cmd_validate)
+
+    run_p = sub.add_parser(
+        "run",
+        help="Execute a scenario against an ExecutionTarget.",
+    )
+    run_p.add_argument("scenario", help="Path to scenario YAML/JSON.")
+    run_p.add_argument(
+        "--target", required=True, help="Path to ExecutionTarget YAML/JSON."
+    )
+    run_p.add_argument(
+        "--output", default="runs/latest", help="Output directory for artifacts."
+    )
+    run_p.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Resolve infra and print cohort plans without firing load.",
+    )
+    run_p.add_argument(
+        "--max-sessions",
+        type=int,
+        default=None,
+        help="Cap sessions per regional cohort (smoke testing).",
+    )
+    run_p.add_argument(
+        "--duration-ms", type=float, default=None, help="Override scenario duration_ms."
+    )
+    run_p.set_defaults(func=_cmd_run)
+
+    cdk_p = sub.add_parser(
+        "export-cdk-config",
+        help="Compile a ScenarioSpec into PR #18331 CDK environment JSON.",
+    )
+    cdk_p.add_argument("scenario", help="Path to scenario YAML/JSON.")
+    cdk_p.add_argument("--account", required=True, help="AWS account ID.")
+    cdk_p.add_argument(
+        "--stack-prefix", default="sachal-gr", help="Stack/table name prefix."
+    )
+    cdk_p.add_argument(
+        "--image-tag", default="tested-revision", help="Container image tag."
+    )
+    cdk_p.add_argument("--output", help="Output JSON path (stdout if omitted).")
+    cdk_p.set_defaults(func=_cmd_export_cdk)
+
+    bridge_p = sub.add_parser(
+        "bridge-trace",
+        help="Export a stream or JSONL trace to AISim Agentic Mooncake JSONL.",
+    )
+    bridge_p.add_argument("scenario", help="Path to scenario YAML/JSON.")
+    bridge_p.add_argument("--stream", required=True, help="Stream ID in scenario.")
+    bridge_p.add_argument(
+        "--input", help="Optional source JSONL trace to convert (otherwise synthesize)."
+    )
+    bridge_p.add_argument(
+        "--output", required=True, help="Output Agentic Mooncake JSONL path."
+    )
+    bridge_p.add_argument(
+        "--block-size", type=int, default=64, help="KV cache block size."
+    )
+    bridge_p.set_defaults(func=_cmd_bridge_trace)
 
     schema_p = sub.add_parser(
         "export-schema",
