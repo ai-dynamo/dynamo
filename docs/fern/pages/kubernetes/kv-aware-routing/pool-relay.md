@@ -119,8 +119,9 @@ spec:
   does not start with one that it cannot parse, such as a URL with a port above 65535.
 - `region` is the region that the pool registers in, and is optional. Only a Global Discovery
   Service run with `--pool-discovery registrations` needs it: without it, the Relay does not
-  register the pool. With MCS, the service finds each pool's region through MCS. When set, it
-  cannot be empty or start or end with white space.
+  register the pool. With MCS, the service finds each pool's region through MCS. When set, it has
+  the format of a Kubernetes label value, like the `topology.kubernetes.io/region` label: 1 to 63
+  letters, digits, `-`, `_` and `.`, starting and ending with a letter or digit.
 - `frontends` are the HTTP(S) URLs that Global Routers send the pool's requests to. Only a Global
   Discovery Service run with `--pool-discovery registrations` needs them; with MCS, it finds the
   frontends through the imported frontend Services. The API server accepts only absolute `http` and

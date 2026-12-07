@@ -795,7 +795,7 @@ _Appears in:_
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
 | `url` _string_ | URL is the root of the Global Discovery Service, an absolute HTTP(S) URL with<br />a host. |  | Required: \{\} <br /> |
-| `region` _string_ | Region is the region that the pool registers in, with no surrounding white<br />space. Only a Global Discovery Service run with --pool-discovery registrations<br />needs it, and without it the pool is not registered. One that finds pools<br />through MCS takes their regions from MCS instead. |  | MinLength: 1 <br />Optional: \{\} <br /> |
+| `region` _string_ | Region is the region that the pool registers in, in the format of the<br />topology.kubernetes.io/region label value. Only a Global Discovery Service<br />run with --pool-discovery registrations needs it, and without it the pool<br />is not registered. One that finds pools through MCS takes their regions<br />from MCS instead. |  | MaxLength: 63 <br />MinLength: 1 <br />Pattern: `^[A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?$` <br />Optional: \{\} <br /> |
 | `frontends` _string array_ | Frontends are the HTTP(S) URLs that Global Routers send the pool's<br />requests to, each absolute, with a host, and with no comma or surrounding<br />white space. Only a Global Discovery Service that takes pools from<br />registrations, rather than from MCS, needs them. |  | MaxItems: 16 <br />items:MaxLength: 512 <br />Optional: \{\} <br /> |
 
 
