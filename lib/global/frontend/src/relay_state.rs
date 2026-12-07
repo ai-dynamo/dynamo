@@ -7,8 +7,8 @@ use std::sync::Arc;
 use dynamo_global_common::PoolId;
 use dynamo_global_router::{LoadReport, PoolSignals, RelaySource, ReportReceipt};
 use dynamo_pool_relay::wan::grpc::protocol::{
-    KvPoolCatalogUpdate, KvPoolLoadUpdate, ProducerKey, ServingLoadUpdate, ServingReadinessState,
-    ServingReadinessUpdate, validate_protocol_envelope,
+    KvPoolCatalogUpdate, KvPoolDescriptor, KvPoolLoadUpdate, ProducerKey, ServingLoadUpdate,
+    ServingReadinessState, ServingReadinessUpdate, WorkerRole, validate_protocol_envelope,
 };
 use std::time::Duration;
 
@@ -177,6 +177,13 @@ impl RelayPoolState {
             })
     }
 
+    fn catalog_pools(&self) -> &[KvPoolDescriptor] {
+        self.catalog
+            .snapshot
+            .as_ref()
+            .map_or(&[], |catalog| catalog.pools.as_slice())
+    }
+
     pub(crate) fn window_sequences(&self) -> (Option<u64>, Option<u64>) {
         (self.serving_sequence, self.kv_sequence)
     }
@@ -198,7 +205,8 @@ impl RelayPoolState {
             .as_ref()
             .zip(serving_receipt)
             .and_then(|(load, receipt)| {
-                pool_report(load, self.canonical_model(model)).map(|report| (report, receipt))
+                pool_report(load, self.canonical_model(model), self.catalog_pools())
+                    .map(|report| (report, receipt))
             });
         let kv = self
             .kv_load
@@ -247,12 +255,16 @@ fn pool_kv(update: &KvPoolLoadUpdate) -> Option<(u64, u64)> {
 }
 
 /// The pool's requests in flight (waiting for a first token or generating)
-/// for `model`, those generating, and how many its workers can run at once.
-/// `None` unless the request counts are reported: the Relay leaves them
-/// unset when its view is incomplete, and unset does not mean zero. A Relay
-/// watching one pool reports one model; a model it names differently from
-/// the catalog still counts.
-fn pool_report(update: &ServingLoadUpdate, model: &str) -> Option<LoadReport> {
+/// for `model`, those generating, and how many its workers can run at once
+/// (see [`pool_capacity`]). `None` unless the request counts are reported:
+/// the Relay leaves them unset when its view is incomplete, and unset does
+/// not mean zero. A Relay watching one pool reports one model; a model it
+/// names differently from the catalog still counts.
+fn pool_report(
+    update: &ServingLoadUpdate,
+    model: &str,
+    catalog: &[KvPoolDescriptor],
+) -> Option<LoadReport> {
     let named = update
         .models
         .iter()
@@ -273,31 +285,126 @@ fn pool_report(update: &ServingLoadUpdate, model: &str) -> Option<LoadReport> {
         in_flight += requests.requests_awaiting_first_token? + running;
         generating += running;
     }
-    let max_concurrency = update
-        .pools
-        .iter()
-        .map(|pool| pool.deployment.as_ref()?.max_concurrency)
-        .sum::<Option<u64>>();
     Some(LoadReport {
         in_flight,
         generating,
-        max_concurrency,
+        max_concurrency: pool_capacity(update, catalog),
         window: report_window(update.window_ms),
     })
+}
+
+/// How many requests the pool's workers can run at once. The Relay reports
+/// a limit per KV pool, and a disaggregated pool has one KV pool per role. A
+/// request holds a prefill slot and then a decode slot, so those two stages
+/// bound it in turn rather than adding up: they contribute the smaller of
+/// their totals. A stage with no KV pool of its own does not bound it.
+/// KV pools serving whole requests add their limits. `None` unless every KV
+/// pool declares its limit and is in the catalog.
+fn pool_capacity(update: &ServingLoadUpdate, catalog: &[KvPoolDescriptor]) -> Option<u64> {
+    let (mut whole, mut prefill, mut decode) = (0_u64, None::<u64>, None::<u64>);
+    for pool in &update.pools {
+        let limit = pool.deployment.as_ref()?.max_concurrency?;
+        let producer = ProducerKey::try_from(pool.producer.as_ref()?).ok()?;
+        let descriptor = catalog.iter().find(|descriptor| {
+            descriptor
+                .producer
+                .as_ref()
+                .and_then(|producer| ProducerKey::try_from(producer).ok())
+                .is_some_and(|key| key == producer)
+        })?;
+        match descriptor.pool_roles.as_slice() {
+            [role] if *role == WorkerRole::Prefill as i32 => {
+                prefill = Some(prefill.unwrap_or(0).saturating_add(limit));
+            }
+            [role] if *role == WorkerRole::Decode as i32 => {
+                decode = Some(decode.unwrap_or(0).saturating_add(limit));
+            }
+            _ => whole = whole.saturating_add(limit),
+        }
+    }
+    let staged = match (prefill, decode) {
+        (Some(prefill), Some(decode)) => prefill.min(decode),
+        (stage, other) => stage.or(other).unwrap_or(0),
+    };
+    Some(whole.saturating_add(staged))
 }
 
 #[cfg(test)]
 mod tests {
     use dynamo_pool_relay::wan::grpc::protocol::{
-        KvPoolLoadEntry, LoadView, ModelServingLoad, PoolDeploymentStatus, PoolServingLoad,
-        RequestLifecycleStats,
+        CkfFormat, DigestIdentity, IndexerDomainId, KvPoolId, KvPoolLoadEntry, LoadView,
+        ModelServingLoad, POOL_IDENTITY_VERSION, PoolDeploymentStatus, PoolServingLoad,
+        ProducerIdentity, RequestLifecycleStats,
     };
 
     use super::*;
 
-    /// An update over a 2 s window from a pool of 8 workers that can run
-    /// `capacity` requests in all, with each model's requests waiting and
-    /// generating.
+    /// The producer of KV pool `id`.
+    fn producer(id: u64) -> ProducerIdentity {
+        ProducerIdentity {
+            pool_id: Some(KvPoolId {
+                identity_version: POOL_IDENTITY_VERSION,
+                indexer_domain: Some(IndexerDomainId {
+                    cache_semantics: Some(DigestIdentity {
+                        digest: vec![1; 16].into(),
+                        source: 1,
+                    }),
+                    routing_scope: Some(DigestIdentity {
+                        digest: vec![2; 16].into(),
+                        source: 1,
+                    }),
+                }),
+                dc_id: id,
+            }),
+            producer_incarnation: 1,
+            layout_generation: 1,
+            ckf_format: Some(CkfFormat {
+                format_version: 1,
+                seed: 1,
+                bucket_count: 32,
+                fingerprint_bits: 16,
+                slots_per_bucket: 4,
+            }),
+        }
+    }
+
+    /// A catalog of KV pools, each with the roles its workers declare.
+    fn catalog(pools: &[(u64, &[WorkerRole])]) -> Vec<KvPoolDescriptor> {
+        pools
+            .iter()
+            .map(|(id, roles)| KvPoolDescriptor {
+                producer: Some(producer(*id)),
+                pool_roles: roles.iter().map(|role| *role as i32).collect(),
+                ..Default::default()
+            })
+            .collect()
+    }
+
+    /// The catalog of an aggregated pool: one KV pool, `1`.
+    fn aggregated() -> Vec<KvPoolDescriptor> {
+        catalog(&[(1, &[WorkerRole::Aggregated])])
+    }
+
+    /// Serving load for KV pools, each with its limit, and no requests.
+    fn kv_pools(pools: &[(u64, Option<u64>)]) -> ServingLoadUpdate {
+        let mut load = update(None, &[("qwen", Some(0), Some(0))]);
+        load.pools = pools
+            .iter()
+            .map(|(id, limit)| PoolServingLoad {
+                producer: Some(producer(*id)),
+                deployment: Some(PoolDeploymentStatus {
+                    live_workers: Some(1),
+                    max_concurrency: *limit,
+                }),
+                ..Default::default()
+            })
+            .collect();
+        load
+    }
+
+    /// An update over a 2 s window from an aggregated pool of 8 workers that
+    /// can run `capacity` requests in all, with each model's requests waiting
+    /// and generating.
     fn update(
         capacity: Option<u64>,
         models: &[(&str, Option<u64>, Option<u64>)],
@@ -305,6 +412,7 @@ mod tests {
         ServingLoadUpdate {
             window_ms: 2000,
             pools: vec![PoolServingLoad {
+                producer: Some(producer(1)),
                 deployment: Some(PoolDeploymentStatus {
                     live_workers: Some(8),
                     max_concurrency: capacity,
@@ -332,7 +440,11 @@ mod tests {
 
     #[test]
     fn counts_waiting_and_generating_requests_against_capacity() {
-        let report = pool_report(&update(Some(128), &[("qwen", Some(3), Some(20))]), "qwen");
+        let report = pool_report(
+            &update(Some(128), &[("qwen", Some(3), Some(20))]),
+            "qwen",
+            &aggregated(),
+        );
         assert_eq!(
             report,
             Some(LoadReport {
@@ -346,24 +458,90 @@ mod tests {
         let report = pool_report(
             &update(Some(128), &[("Qwen/Qwen3", Some(1), Some(1))]),
             "qwen",
+            &aggregated(),
         );
         assert_eq!(report.map(|report| report.in_flight), Some(2));
         // Without the workers' capacity the counts still arrive.
-        let report = pool_report(&update(None, &[("qwen", Some(1), Some(1))]), "qwen");
+        let report = pool_report(
+            &update(None, &[("qwen", Some(1), Some(1))]),
+            "qwen",
+            &aggregated(),
+        );
         assert_eq!(report.map(|report| report.max_concurrency), Some(None));
     }
 
     #[test]
     fn incomplete_views_are_unknown_not_zero() {
         assert_eq!(
-            pool_report(&update(Some(128), &[("qwen", None, Some(1))]), "qwen"),
+            pool_report(
+                &update(Some(128), &[("qwen", None, Some(1))]),
+                "qwen",
+                &aggregated()
+            ),
             None
         );
         assert_eq!(
-            pool_report(&update(Some(128), &[("qwen", Some(1), None)]), "qwen"),
+            pool_report(
+                &update(Some(128), &[("qwen", Some(1), None)]),
+                "qwen",
+                &aggregated()
+            ),
             None
         );
-        assert_eq!(pool_report(&update(Some(128), &[]), "qwen"), None);
+        assert_eq!(
+            pool_report(&update(Some(128), &[]), "qwen", &aggregated()),
+            None
+        );
+    }
+
+    #[test]
+    fn disaggregated_stages_bound_capacity_in_turn() {
+        use WorkerRole::{Aggregated, Decode, Prefill};
+        let capacity = |pools: &[(u64, Option<u64>)], roles: &[(u64, &[WorkerRole])]| {
+            pool_report(&kv_pools(pools), "qwen", &catalog(roles))
+                .and_then(|report| report.max_concurrency)
+        };
+        // 2 prefill + 2 decode workers of 8 slots each run 16 requests, not 32.
+        assert_eq!(
+            capacity(
+                &[(1, Some(16)), (2, Some(16))],
+                &[(1, &[Prefill]), (2, &[Decode])]
+            ),
+            Some(16)
+        );
+        // The smaller stage bounds the pool; KV pools of one stage add up.
+        assert_eq!(
+            capacity(
+                &[(1, Some(8)), (2, Some(8)), (3, Some(32))],
+                &[(1, &[Prefill]), (2, &[Prefill]), (3, &[Decode])]
+            ),
+            Some(16)
+        );
+        // A stage without a KV pool of its own does not bound the pool.
+        assert_eq!(capacity(&[(2, Some(16))], &[(2, &[Decode])]), Some(16));
+        // KV pools serving whole requests add up, beside any staged ones.
+        assert_eq!(
+            capacity(
+                &[(1, Some(8)), (2, Some(8)), (3, Some(4)), (4, Some(6))],
+                &[
+                    (1, &[Aggregated]),
+                    (2, &[Aggregated]),
+                    (3, &[Prefill]),
+                    (4, &[Decode])
+                ]
+            ),
+            Some(20)
+        );
+        // A KV pool without a limit, or missing from the catalog, leaves the
+        // capacity unknown.
+        assert_eq!(
+            capacity(
+                &[(1, Some(16)), (2, None)],
+                &[(1, &[Prefill]), (2, &[Decode])]
+            ),
+            None
+        );
+        assert_eq!(capacity(&[(1, Some(16))], &[(2, &[Decode])]), None);
     }
 
     #[test]
