@@ -195,7 +195,7 @@ Unless a field is marked environment-only, it has both a CLI flag and an environ
   Host for the TCP response-stream server and the QUIC and Velo response listeners. It accepts the same address syntax and uses the same
   address selection and wildcard-family rules as `DYN_TCP_RPC_HOST`. Dynamo trims whitespace and
   treats an empty value as unset. With a wildcard host, the TCP listener binds the selected wildcard,
-  while the QUIC response listener binds only the selected concrete address.
+  while the QUIC and Velo response listeners bind only the selected concrete address.
 
   The server resolves the address once at startup. A loopback fallback persists until restart, and
   an interface-enumeration error fails server startup.
@@ -223,12 +223,13 @@ Unless a field is marked environment-only, it has both a CLI flag and an environ
   TCP port of the Velo response listener. Every process on the Velo response plane, workers
   included, opens one: frontends connect to the workers' listeners, and workers to the frontends'.
   Only one process per IP address can use a given port. When unset or `0`, the operating system
-  assigns a free port.
+  assigns a free port. Velo doesn't use `DYN_TCP_RESPONSE_STREAM_PORT`, so if you pinned that port
+  for a firewall or network policy, pin and open this one too.
 </ParamField>
 
 <ParamField path="DYN_VELO_RESPONSE_TRANSPORT" type="string" default="tcp">
-  Transport under the Velo response plane: `tcp`, or `ucx` for RDMA. `ucx` requires a build with
-  the `velo-ucx` feature.
+  Transport under the Velo response plane: `tcp`, or `ucx` for RDMA. `ucx` requires a Linux build
+  with the `velo-ucx` feature.
 </ParamField>
 
 <ParamField path="--event-plane" type="string" default="zmq">
