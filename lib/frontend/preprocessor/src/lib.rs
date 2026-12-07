@@ -9813,7 +9813,7 @@ mod token_data_tests {
                     in_response_format,
                 ),
             ] {
-                let formatter = prompt::prompt_formatter_from_mdc(&mdc).unwrap();
+                let formatter = prompt::prompt_formatter_from_mdc_with(&mdc, true).unwrap();
                 let ids = prompt_token_ids(formatter, &mdc, &request);
                 if ids != expected {
                     failures.push(format!("{family} {field}: {ids:?}, expected {expected:?}"));
