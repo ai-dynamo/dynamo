@@ -133,12 +133,14 @@ impl Bottleneck {
     /// apart: each time the index lets requests through again, the window refills
     /// faster than the router empties it, so a run the index paces still waits on
     /// slots for much of the window. That refill is paced by the bench's threads and
-    /// counts as their wait, though the index stays busy through it; so the bench is
-    /// the bottleneck only where it held more of the window than the index did.
+    /// counts as their wait. It is harmless while it is short beside the hold that
+    /// emptied the window, because the index has work queued throughout; so the index
+    /// is the bottleneck only where it held requests at least twice as long as the
+    /// bench did.
     pub fn of(harness_wait_share: f64, index_wait_share: f64) -> Self {
         if harness_wait_share.max(index_wait_share) <= MAX_HARNESS_WAIT_SHARE {
             Self::AdmissionSlots
-        } else if index_wait_share >= harness_wait_share {
+        } else if index_wait_share >= 2.0 * harness_wait_share {
             Self::EventApplication
         } else {
             Self::Bench
@@ -581,6 +583,8 @@ fn replay(
             })
             .collect::<std::io::Result<Vec<_>>>()?;
         let sampler = thread("bench-sampler".into()).spawn_scoped(scope, move || {
+            // Its last reading must not hold the request issuer once it has stopped.
+            let _done = OnExit(|| shared.index_backlog.store(0, Ordering::Release));
             pin(sampler_cpu)?;
             sample(shared, perf)
         })?;
@@ -640,7 +644,7 @@ fn issue_requests(shared: &Arc<Shared>, prep: Vec<Receiver<PreparedPrompt>>) -> 
     for (index, request) in shared.corpus.requests.iter().enumerate() {
         let waited_from = shared.clock.now_ns();
         let taken_at_start = (saturation && shared.in_window(request.arrival_us))
-            .then(|| (shared.admissions_with_router(), shared.index_behind()));
+            .then(|| shared.admissions_with_router());
         let (tokens, prompt) = prep[index % prep.len()]
             .recv()
             .context("prompt preparation stopped")??;
@@ -660,11 +664,7 @@ fn issue_requests(shared: &Arc<Shared>, prep: Vec<Receiver<PreparedPrompt>>) -> 
                     .virtual_us
                     .fetch_max(request.arrival_us, Ordering::AcqRel);
                 wait_for_engines(shared, request.arrival_us)?;
-                // A wait that began and ended with the index behind held nothing back:
-                // the router would not have been given the request either way.
-                if let Some((taken_at_start, behind_at_start)) = taken_at_start
-                    && !(behind_at_start && shared.index_behind())
-                {
+                if let Some(taken_at_start) = taken_at_start {
                     // The count falls as the router answers and rises as it takes queued
                     // admissions back in, so weight the wait by the fewer taken at either end.
                     let waited_ns = u128::from(shared.clock.now_ns() - waited_from);

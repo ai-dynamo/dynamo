@@ -175,9 +175,9 @@ fn saturation_runs_on_while_the_router_queues() {
 
 #[test]
 fn saturation_finishes_when_the_index_holds_every_request() {
-    // A backlog limit of zero holds each request until the index has applied every
-    // event issued so far: the tightest the wait on the index can be. The run must
-    // still issue and book every request, and account for where it waited.
+    // A backlog limit of zero holds a request whenever the sampler last read any
+    // event as not yet applied: the tightest the wait on the index can be. The run
+    // must still issue and book every request, and account for where it waited.
     let corpus =
         Arc::new(corpus::generate(Path::new(MOONCAKE_TRACE), &params(512, 32), 4).unwrap());
     let limits = Limits {
@@ -198,10 +198,19 @@ fn saturation_finishes_when_the_index_holds_every_request() {
         result.index_wait_share,
     ]
     .map(|share| share.expect("a saturation run reports its waits"));
-    // The three waits are separate stretches of the request issuer's time.
-    assert!(waits.iter().all(|share| (0.0..=1.0).contains(share)));
-    assert!(waits.iter().sum::<f64>() <= 1.0, "{waits:?}");
+    assert!(waits.iter().all(|share| *share >= 0.0), "{waits:?}");
+    // The run is invalid for the bench's wait exactly when the bench is named.
+    let bench_held = |result: &engine::RunResult| {
+        result
+            .failure_reasons
+            .iter()
+            .any(|reason| reason.starts_with("the bench's own threads held back"))
+    };
     assert!(result.bottleneck.is_some());
+    assert_eq!(
+        result.bottleneck == Some(Bottleneck::Bench),
+        bench_held(&result)
+    );
     // At this limit the index held requests back. At the default one it never does
     // here: this index stays tens of events behind, far inside the limit.
     assert!(waits[2] > 0.0, "{waits:?}");
@@ -219,10 +228,13 @@ fn a_saturation_run_names_what_set_its_rate() {
     // Neither past the 5% limit: only the admission window paced the run.
     assert_eq!(Bottleneck::of(0.001, 0.0), Bottleneck::AdmissionSlots);
     assert_eq!(Bottleneck::of(0.04, 0.05), Bottleneck::AdmissionSlots);
-    // The index held more than the bench, whose share is the refill after each hold.
+    // The index held at least twice as long as the bench, whose share is then the
+    // refill after each hold.
     assert_eq!(Bottleneck::of(0.14, 0.36), Bottleneck::EventApplication);
-    // The bench held more than the index: neither router ceiling was reached.
+    assert_eq!(Bottleneck::of(0.03, 0.06), Bottleneck::EventApplication);
+    // Otherwise the bench held the router back and neither ceiling was reached.
     assert_eq!(Bottleneck::of(0.34, 0.12), Bottleneck::Bench);
+    assert_eq!(Bottleneck::of(0.45, 0.46), Bottleneck::Bench);
     assert_eq!(Bottleneck::of(0.06, 0.0), Bottleneck::Bench);
 }
 

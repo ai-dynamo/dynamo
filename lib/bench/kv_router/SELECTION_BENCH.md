@@ -112,9 +112,10 @@ booked rate is therefore the lower of two ceilings, the selection path's and
 event application's, and `bottleneck` names the one that set it.
 `index_wait_share` is the share of the window the request issuer waited for the
 index with an admission slot free, and `admission_wait_share` the share it
-waited for a slot. `bottleneck` reads `event_application` when the index held
-requests for more than 5% of the window, and `admission_slots` when nothing but
-the window did. The wait for a slot does not decide it: each time the index
+waited for a slot. `bottleneck` reads `admission_slots` when neither the index
+nor the bench's own threads held requests for more than 5% of the window, and
+`event_application` when the index did, for at least twice as long as the
+bench's threads. The wait for a slot does not decide it: each time the index
 lets requests through again the window refills faster than the router empties
 it, so a run the index paces still waits on slots for much of the window. In
 such a run the booked rate reads a few percent under event application's
@@ -131,20 +132,19 @@ from the first window request issued to the last one answered, booked or
 rejected. `harness_wait_share` is the share of the window the bench's own
 threads, not the router, held back: the request issuer's waits on prompt
 preparation and engine actions, each weighted by the larger share of admission
-slots free at its start or its end. A wait that began and ended with the index
-behind is left out: the router would not have been given the request. The run
-is invalid, and `bottleneck` reads `bench`, when that share is above 5% and
-above `index_wait_share`. Where the index held more, the bench's share is the
-refill after each hold, which the index stays busy through.
+slots free at its start or its end. The run is invalid, and `bottleneck` reads
+`bench`, when that share is above 5% and more than half of `index_wait_share`.
+Below that, the bench's share is the refill after each hold, which the index
+has work queued through.
 
-In fixed mode, an index more than 20,000 events behind during the window means
-the router routed on a stale index because it could not take the offered rate:
-the run reports `kept_up=false` ("the index fell N events behind"), and
-`mean_cached_blocks_error` shows how far its predictions drifted. Saturation
-holds requests before the index gets that far. In both modes, a replica channel
-so full that it drops workers' prefill-complete marks (`dropped_worker_marks`),
-which the frontend's ingress drops and counts too, also reports
-`kept_up=false`.
+In both modes, an index more than 20,000 events behind during the window means
+the router routed on a stale index: the run reports `kept_up=false` ("the index
+fell N events behind"), and `mean_cached_blocks_error` shows how far its
+predictions drifted. In fixed mode that is a router that could not take the
+offered rate. Saturation holds requests at half that backlog, so it gets there
+only if the events already on their way carry it past the limit. So does a
+replica channel so full that it drops workers' prefill-complete marks
+(`dropped_worker_marks`), which the frontend's ingress drops and counts too.
 
 ## Running
 
