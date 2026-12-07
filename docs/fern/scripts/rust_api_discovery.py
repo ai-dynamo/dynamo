@@ -23,7 +23,6 @@ CORE_CRATES = frozenset(
         "dynamo-llm",
         "dynamo-kv-router",
         "dynamo-memory",
-        "kvbm-logical",
     }
 )
 DEVELOPMENT_CRATES = frozenset({"dynamo-mocker"})
@@ -237,12 +236,6 @@ def _bindings() -> tuple[RustBinding, ...]:
             "Python",
             "PyO3 code generation for the dynamo._core module.",
             "lib/bindings/python/codegen",
-        ),
-        _binding(
-            "libdynamo_llm",
-            "C",
-            "C bindings for the Dynamo LLM library.",
-            "lib/bindings/c",
         ),
     )
 

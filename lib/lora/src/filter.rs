@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet};
 use crate::routing::RendezvousHasher;
 use crate::routing::table::LoraRoutingTable;
 use crate::state_tracker::{LoraObservedSnapshot, LoraStateTracker};
-use dynamo_kv_router::protocols::WorkerWithDpRank;
+use dynamo_router_protocol::worker::WorkerWithDpRank;
 
 type WorkerId = u64;
 
@@ -22,13 +22,12 @@ pub struct LoraFilter {
     state_tracker: LoraStateTracker,
 }
 
-impl dynamo_kv_router::scheduling::LoraWorkerFilter for LoraFilter {
-    fn filter_worker_ids_for_lora(&self, lora_name: &str, available: &[WorkerId]) -> Vec<WorkerId> {
-        self.filter_worker_ids_for_lora(Some(lora_name), available)
-    }
-}
-
 impl LoraFilter {
+    /// Public token-routing APIs may only charge adapters advertised by discovery.
+    pub fn is_registered(&self, name: &str) -> bool {
+        self.state_tracker.snapshot().contains_lora(name)
+    }
+
     pub fn new(routing_table: LoraRoutingTable, state_tracker: LoraStateTracker) -> Self {
         Self {
             routing_table,
@@ -273,7 +272,7 @@ mod tests {
     use crate::LoraInfo;
     use crate::routing::table::{LoraReplicaConfig, LoraRoutingTable};
     use crate::state_tracker::LoraStateTracker;
-    use dynamo_kv_router::protocols::WorkerWithDpRank;
+    use dynamo_router_protocol::worker::WorkerWithDpRank;
     use std::time::Instant;
 
     fn make_workers_map(ids: &[u64]) -> HashMap<WorkerId, ()> {
@@ -289,6 +288,19 @@ mod tests {
             name: name.to_string(),
             max_gpu_lora_count: Some(4),
         }
+    }
+
+    #[test]
+    fn registration_uses_discovery_membership_not_an_adapter_name_prefix() {
+        let state = LoraStateTracker::new();
+        let filter = LoraFilter::new(LoraRoutingTable::new(), state.clone());
+        let legacy = "dyn-lora-registered-alias";
+        assert!(!filter.is_registered(legacy));
+        state.handle_mdc_addition(make_worker(1), &make_lora_info(legacy));
+        assert!(filter.is_registered(legacy));
+        assert!(!filter.is_registered("dyn-lora-runtime-key"));
+        state.handle_mdc_removal(make_worker(1), legacy);
+        assert!(!filter.is_registered(legacy));
     }
 
     #[test]
