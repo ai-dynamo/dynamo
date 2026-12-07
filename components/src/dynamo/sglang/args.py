@@ -176,6 +176,7 @@ def _diffusion_generator_kwargs(server_args: Any) -> dict[str, Any]:
 
 
 CUDA_COREDUMP_WAIT_ENV = "SGLANG_CUDA_COREDUMP_BEFORE_CRASH_WAIT_SECS"
+MAX_NEW_TOKENS_LIMIT_ENV = "SGLANG_MAX_NEW_TOKENS_LIMIT"
 
 
 def _default_cuda_coredump_wait(server_args: Any) -> None:
@@ -198,6 +199,19 @@ def _default_cuda_coredump_wait(server_args: Any) -> None:
         "CUDA user-triggered coredumps are disabled; setting %s=0",
         CUDA_COREDUMP_WAIT_ENV,
     )
+
+
+def _export_output_token_limit(limit: Optional[int]) -> None:
+    """Let SGLang's scheduler bound omitted budgets after tokenization."""
+    if limit is None:
+        return
+    try:
+        existing = int(os.environ.get(MAX_NEW_TOKENS_LIMIT_ENV, ""))
+    except ValueError:
+        existing = 0
+    if existing > 0:
+        limit = min(limit, existing)
+    os.environ[MAX_NEW_TOKENS_LIMIT_ENV] = str(limit)
 
 
 def _unsupported_fpm_trace_role(dynamo_config: DynamoConfig) -> Optional[str]:
@@ -978,6 +992,7 @@ async def parse_args(args: list[str]) -> Config:
     dynamo_config.use_kv_events = use_kv_events
 
     logging.debug(f"Dynamo configs: {dynamo_config}")
+    _export_output_token_limit(dynamo_config.max_output_tokens)
 
     return Config(
         server_args, dynamo_config, attention_backend_from_cli=backend_from_cli
