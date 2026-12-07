@@ -127,7 +127,7 @@ pub(crate) fn build_generate_request(
         DisaggregationMode::Aggregated | DisaggregationMode::Prefill => request
             .kv_hint
             .take()
-            .map(|hint| kv_hint_to_proto(hint, lossless_hints)),
+            .and_then(|hint| kv_hint_to_proto(hint, lossless_hints)),
         DisaggregationMode::Decode | DisaggregationMode::Encode => None,
     };
 
@@ -318,14 +318,14 @@ pub(crate) fn build_generate_request(
 /// doubles, so an integer above 2^53, such as a 64-bit block hash, cannot pass
 /// exactly. A hint is advisory, so such an action is dropped and the request
 /// runs without it.
-fn kv_hint_to_proto(hint: KvHint, lossless: bool) -> pb::KvHintsEnvelope {
+fn kv_hint_to_proto(hint: KvHint, lossless: bool) -> Option<pb::KvHintsEnvelope> {
     use pb::kv_hint_action::PayloadEncoding;
     let KvHint {
         protocol_version,
         message_id,
         actions,
     } = hint;
-    let actions = actions
+    let actions: Vec<_> = actions
         .into_iter()
         .filter_map(|action| {
             let KvHintAction {
@@ -334,21 +334,24 @@ fn kv_hint_to_proto(hint: KvHint, lossless: bool) -> pb::KvHintsEnvelope {
                 action_version,
                 payload,
             } = action;
-            let payload = serde_json::Value::Object(payload.into_iter().collect());
-            if lossless {
-                return Some(pb::KvHintAction {
-                    action_id,
-                    action_type,
-                    action_version,
-                    payload_encoding: Some(PayloadEncoding::PayloadJson(payload.to_string())),
-                });
-            }
-            match json_to_struct_v14(payload, KV_HINT_PAYLOAD) {
+            let encoded = if lossless {
+                serde_json::to_string(&payload)
+                    .map(PayloadEncoding::PayloadJson)
+                    .map_err(|error| error.to_string())
+            } else {
+                json_to_struct_v14(
+                    serde_json::Value::Object(payload.into_iter().collect()),
+                    KV_HINT_PAYLOAD,
+                )
+                .map(PayloadEncoding::Payload)
+                .map_err(|error| error.to_string())
+            };
+            match encoded {
                 Ok(payload) => Some(pb::KvHintAction {
                     action_id,
                     action_type,
                     action_version,
-                    payload_encoding: Some(PayloadEncoding::Payload(payload)),
+                    payload_encoding: Some(payload),
                 }),
                 Err(error) => {
                     tracing::warn!(
@@ -360,11 +363,11 @@ fn kv_hint_to_proto(hint: KvHint, lossless: bool) -> pb::KvHintsEnvelope {
             }
         })
         .collect();
-    pb::KvHintsEnvelope {
+    (!actions.is_empty()).then_some(pb::KvHintsEnvelope {
         protocol_version,
         message_id,
         actions,
-    }
+    })
 }
 
 pub(crate) fn data_parallel_rank(

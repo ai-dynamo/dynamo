@@ -363,9 +363,6 @@ impl LLMEngine for SglangEngine {
         let kv_event_sources = if inventory.is_empty() {
             discover_kv_event_sources(&node, &mut config, deadline).await?
         } else {
-            config
-                .runtime_data
-                .remove(dynamo_kv_hints::KV_HINT_TRANSFER_SOURCE_CONTROL_ENDPOINTS_RUNTIME_KEY);
             Vec::new()
         };
         let native_http = self.native_http(&started, &endpoints, deadline).await?;
@@ -919,6 +916,7 @@ fn build_engine_config(
             context_length: discovery.context_length,
             kv_cache_block_size,
             total_kv_blocks,
+            cache_owner_capacity_blocks: None,
             max_num_seqs,
             max_num_batched_tokens,
             max_gpu_lora_count: None,

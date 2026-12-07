@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use dynamo_backend_common::state_agent::{
     CacheOwnerId, InventorySource, KvStateIngressProtocol, RouterHintSourceMetadata,
+    is_advertised_tcp_endpoint,
 };
 use dynamo_backend_common::{DisaggregationMode, DynamoError};
 use dynamo_kv_hints::{
@@ -13,7 +14,6 @@ use dynamo_kv_hints::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use url::{Host, Url};
 
 use crate::{client, node::NodeInfo};
 
@@ -29,7 +29,7 @@ struct SchedulerState {
     #[serde(default)]
     kv_hint_sources: Vec<Source>,
     #[serde(default)]
-    kv_event_sources: Vec<RawSource>,
+    kv_event_sources: Value,
 }
 
 #[derive(Deserialize)]
@@ -52,6 +52,7 @@ struct RawSource {
 
 pub(crate) fn source_endpoints(states: &[String]) -> Result<Endpoints, DynamoError> {
     let mut endpoints = Endpoints::default();
+    let mut event_sources = Vec::new();
     for state in states {
         let state: SchedulerState = serde_json::from_str(state)
             .map_err(|_| client::protocol_error("invalid SGLang scheduler state for KV hints"))?;
@@ -77,7 +78,7 @@ pub(crate) fn source_endpoints(states: &[String]) -> Result<Endpoints, DynamoErr
             })?;
             let endpoint = source
                 .source_control_endpoint
-                .filter(|value| valid_tcp(value))
+                .filter(|value| is_advertised_tcp_endpoint(value))
                 .ok_or_else(|| {
                     client::protocol_error("SGLang KV hint source has no valid TCP endpoint")
                 })?;
@@ -93,8 +94,18 @@ pub(crate) fn source_endpoints(states: &[String]) -> Result<Endpoints, DynamoErr
                 insert(&mut endpoints.owners, rank, &owner)?;
             }
         }
-        for raw in state.kv_event_sources {
-            insert(&mut endpoints.raw, raw.dp_rank, &raw)?;
+        if !state.kv_event_sources.is_null() {
+            event_sources.push(state.kv_event_sources);
+        }
+    }
+    if !endpoints.owners.is_empty() {
+        for value in event_sources {
+            let sources: Vec<RawSource> = serde_json::from_value(value).map_err(|_| {
+                client::protocol_error("invalid SGLang KVCR inventory event source")
+            })?;
+            for raw in sources {
+                insert(&mut endpoints.raw, raw.dp_rank, &raw)?;
+            }
         }
     }
     Ok(endpoints)
@@ -159,7 +170,7 @@ pub(crate) fn inventory(
     }
     sources.owners.iter().map(|(&rank, &owner)| {
         let raw = &sources.raw[&rank];
-        if raw.format != "dynamo" || raw.block_size == 0 || raw.topic.trim().is_empty() || !valid_tcp(&raw.endpoint) {
+        if raw.format != "dynamo" || raw.block_size == 0 || raw.topic.trim().is_empty() || !is_advertised_tcp_endpoint(&raw.endpoint) {
             return Err(client::protocol_error("SGLang KVCR inventory requires addressable Dynamo-format KV events with a nonempty topic"));
         }
         let endpoint = sources.endpoints.get(&rank).ok_or_else(|| client::protocol_error("SGLang KVCR inventory requires router_hint endpoints"))?;
@@ -181,34 +192,6 @@ fn role(mode: DisaggregationMode) -> Option<&'static str> {
         DisaggregationMode::Prefill => "prefill",
         DisaggregationMode::Decode => "decode",
         DisaggregationMode::Encode => return None,
-    })
-}
-
-fn valid_tcp(value: &str) -> bool {
-    if value.chars().any(char::is_whitespace)
-        || value
-            .split_once("://")
-            .is_some_and(|(_, authority)| authority.contains('@'))
-    {
-        return false;
-    }
-    Url::parse(value).is_ok_and(|url| {
-        url.scheme() == "tcp"
-            && url.port().is_some_and(|port| port != 0)
-            && url.path().is_empty()
-            && url.query().is_none()
-            && url.fragment().is_none()
-            && match url.host() {
-                Some(Host::Ipv6(ip)) => !ip.is_unspecified(),
-                Some(Host::Domain(host)) => {
-                    !host.is_empty()
-                        && host != "*"
-                        && !host
-                            .parse::<std::net::Ipv4Addr>()
-                            .is_ok_and(|ip| ip.is_unspecified())
-                }
-                _ => false,
-            }
     })
 }
 
@@ -245,4 +228,28 @@ pub(crate) fn register(
         json!(endpoints),
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unrelated_event_sources_do_not_require_inventory_fields() {
+        let mut state = json!({
+            "kv_hint_sources": [{
+                "capabilities": ["router_hint"],
+                "dp_rank": 0,
+                "source_control_endpoint": "tcp://kvcr.example:17771",
+                "cache_owner_id": "01010101010101010101010101010101:02020202020202020202020202020202/0303030303030303/00000000000000000000000000000000",
+            }],
+            "kv_event_sources": [{"dp_rank": 0, "endpoint": "tcp://kvcr.example:23084"}],
+        });
+        assert_eq!(
+            source_endpoints(&[state.to_string()]).unwrap().endpoints[&0],
+            "tcp://kvcr.example:17771"
+        );
+        state["kv_hint_sources"][0]["capabilities"] = json!(["router_hint", "kvcr_inventory"]);
+        assert!(source_endpoints(&[state.to_string()]).is_err());
+    }
 }

@@ -1,11 +1,11 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::net::IpAddr;
 use std::ops::Range;
 
 use dynamo_backend_common::state_agent::{
     CacheOwnerId, InventorySource, KvStateIngressProtocol, RouterHintSourceMetadata,
+    validate_advertise_host,
 };
 use dynamo_backend_common::{DisaggregationMode, DynamoError, EngineConfig, KvEventSource};
 use dynamo_kv_hints::{
@@ -76,15 +76,11 @@ fn register_tier(
     }
     let host = tier["control_advertise_host"]
         .as_str()
-        .filter(|host| !host.is_empty())
-        .and_then(|host| match host.parse::<IpAddr>() {
-            Ok(ip) if ip.is_unspecified() => None,
-            Ok(IpAddr::V6(ip)) => Some(format!("[{ip}]")),
-            Ok(IpAddr::V4(ip)) => Some(ip.to_string()),
-            Err(_) => Some(host.to_string()),
-        })
+        .and_then(validate_advertise_host)
         .ok_or_else(|| {
-            client::invalid_argument("KV transfer hints require control_advertise_host")
+            client::invalid_argument(
+                "KV transfer hints require a connectable control_advertise_host",
+            )
         })?;
     let ports = tier["control_ports"]
         .as_array()
@@ -128,6 +124,36 @@ pub(crate) fn state_agent_enabled(transfer: &Value) -> bool {
     !transfer["kv_connector_extra_config"]["dynamo_state_agent"].is_null()
 }
 
+pub(crate) fn cache_owner_capacity_blocks(
+    transfer: &Value,
+    engine_block_size: u32,
+    router_block_size: u32,
+) -> Option<u64> {
+    let mut kvcr = connector_configs(transfer)
+        .into_iter()
+        .flat_map(|config| tiers(config).map(move |tier| (config, tier)))
+        .filter(|(_, tier)| tier["type"] == "kvcr");
+    let (config, tier) = kvcr.next()?;
+    if kvcr.next().is_some() || !tier["kvcr_service_socket_path"].is_null() {
+        return None;
+    }
+    let slots = tier["secondary_g2_slots"]
+        .as_u64()
+        .filter(|&slots| slots > 0)?;
+    let chunk_tokens = if config["block_size"].is_null() {
+        config["blocks_per_chunk"]
+            .as_u64()
+            .filter(|&blocks| blocks > 0)
+            .unwrap_or(1)
+            .checked_mul(u64::from(engine_block_size))?
+    } else {
+        config["block_size"].as_u64()?
+    };
+    slots
+        .checked_mul(chunk_tokens)?
+        .checked_div(u64::from(router_block_size))
+}
+
 pub(crate) fn inventory(
     transfer: &Value,
     mode: DisaggregationMode,
@@ -139,31 +165,7 @@ pub(crate) fn inventory(
     let section = &transfer["kv_connector_extra_config"]["dynamo_state_agent"];
     let host = section["raw_advertise_host"]
         .as_str()
-        .filter(|host| {
-            !host.is_empty()
-                && !host.chars().any(char::is_whitespace)
-                && !host.contains(['/', '@', '?', '#', '*'])
-                && !host.trim_end_matches('.').eq_ignore_ascii_case("localhost")
-        })
-        .filter(|host| {
-            let literal = host.trim_start_matches('[').trim_end_matches(']');
-            match literal.parse::<IpAddr>() {
-                Ok(IpAddr::V6(ip)) => {
-                    host.starts_with('[')
-                        && host.ends_with(']')
-                        && !ip.is_unspecified()
-                        && !ip.is_loopback()
-                        && !ip
-                            .to_ipv4_mapped()
-                            .is_some_and(|ip| ip.is_unspecified() || ip.is_loopback())
-                }
-                Ok(IpAddr::V4(ip)) => *host == literal && !ip.is_unspecified() && !ip.is_loopback(),
-                Err(_) => {
-                    !host.contains(['[', ']', ':'])
-                        && !host.chars().all(|c| c.is_ascii_digit() || c == '.')
-                }
-            }
-        })
+        .and_then(validate_advertise_host)
         .ok_or_else(|| {
             client::invalid_argument("dynamo_state_agent requires a connectable raw_advertise_host")
         })?;

@@ -1485,12 +1485,24 @@ fn kv_hints_reach_vllm_without_inexact_actions() {
 }
 
 #[test]
+fn inexact_legacy_hint_omits_the_entire_envelope() {
+    let mut request = request();
+    request.kv_hint = Some(KvHint::new(
+        "msg",
+        vec![kv_fetch("a1", vec![(1_u64 << 53) + 1])],
+    ));
+    let wire =
+        build_generate_request(request, "hints".into(), DisaggregationMode::Aggregated).unwrap();
+    assert!(wire.kv_hints.is_none());
+}
+
+#[test]
 fn kv_hint_json_preserves_full_width_unsigned_hashes() {
     use prost_v14::Message;
 
     let hashes = vec![11, (1 << 63) + 1, u64::MAX];
     let hint = KvHint::new("msg", vec![kv_fetch("a1", hashes.clone())]);
-    let wire = kv_hint_to_proto(hint, true).encode_to_vec();
+    let wire = kv_hint_to_proto(hint, true).unwrap().encode_to_vec();
     let decoded = pb::KvHintsEnvelope::decode(wire.as_slice()).unwrap();
     let [action] = decoded.actions.as_slice() else {
         panic!("expected one KV fetch");

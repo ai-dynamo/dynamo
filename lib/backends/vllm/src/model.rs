@@ -269,6 +269,10 @@ impl DiscoveredModel {
         })
     }
 
+    pub(crate) fn engine_kv_block_size(&self) -> u32 {
+        self.server.kv_block_size
+    }
+
     fn kv_cache_block_size(&self) -> Result<Option<u32>, DynamoError> {
         let Some(block_size) = self.server.effective_attention_block_size else {
             return Ok(nonzero(self.server.kv_block_size));

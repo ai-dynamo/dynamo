@@ -799,31 +799,7 @@ impl Worker {
             return Ok(());
         }
 
-        if state_agent {
-            let state_endpoint = self
-                .config
-                .kv_state_endpoint
-                .clone()
-                .unwrap_or_else(|| endpoint.id());
-            let descriptors = sources
-                .into_iter()
-                .map(|source| source.descriptor(worker_id, state_endpoint.clone()))
-                .collect();
-            let owner = crate::state_agent::KvStateAttachmentOwner::start(
-                endpoint.clone(),
-                worker_id,
-                descriptors,
-            )
-            .await
-            .map_err(|error| {
-                err(
-                    ErrorType::Backend(BackendError::CannotConnect),
-                    format!("attach KV state-agent inventory: {error:#}"),
-                )
-            })?;
-            self.inventory = Some(owner);
-        }
-        self.serve_with_orchestrator(&engine_config, endpoint, shutdown.clone())
+        self.serve_with_orchestrator(&engine_config, endpoint, shutdown.clone(), sources)
             .await
     }
 
@@ -1071,10 +1047,16 @@ impl Worker {
         }
         let cleanup_start = std::time::Instant::now();
         self.engine_cleanup.cancel();
-        if let Some(owner) = self.inventory.take()
-            && let Err(error) = owner.close().await
-        {
-            tracing::warn!(%error, "KV state-agent inventory cleanup failed");
+        if let Some(owner) = self.inventory.take() {
+            let budget = graceful_shutdown_timeout()
+                .saturating_sub(Duration::from_secs_f64(CLEANUP_RESERVE_S))
+                .max(Duration::from_millis(100))
+                .min(Duration::from_secs(30));
+            match tokio::time::timeout(budget, owner.close()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => tracing::warn!(%error, "KV state-agent inventory cleanup failed"),
+                Err(_) => tracing::warn!("KV state-agent inventory cleanup timed out"),
+            }
         }
         match self.engine.cleanup().await {
             Ok(()) => tracing::info!("Engine cleanup complete"),
@@ -1103,6 +1085,7 @@ impl Worker {
         engine_config: &EngineConfig,
         endpoint: dynamo_runtime::component::Endpoint,
         shutdown: CancellationToken,
+        sources: Vec<crate::state_agent::InventorySource>,
     ) -> Result<(), DynamoError> {
         let model_type = resolve_model_type(&self.config)?;
         let (worker_type, needs) = resolve_worker_type_and_needs(&self.config);
@@ -1125,7 +1108,7 @@ impl Worker {
             engine_config,
             self.engine.is_raw(),
             self.engine.tensor_model_config(),
-            self.inventory.is_some(),
+            !sources.is_empty(),
         )
         .await?;
         tracing::debug!("local model built");
@@ -1136,6 +1119,46 @@ impl Worker {
         // with nothing published; the ingress below gets the same gate.
         if let EngineKind::Llm(_) = &self.engine {
             self.admission_gate.get_or_create(endpoint.component())?;
+        }
+
+        if !sources.is_empty() && !shutdown.is_cancelled() {
+            let worker_id = endpoint.drt().connection_id();
+            let state_endpoint = self
+                .config
+                .kv_state_endpoint
+                .clone()
+                .unwrap_or_else(|| endpoint.id());
+            let topology = &local_model.card().runtime_config.topology_domains;
+            let descriptors = sources
+                .into_iter()
+                .map(|mut source| {
+                    if let Some(hint) = &mut source.router_hint_source {
+                        hint.topology_domains.clone_from(topology);
+                    }
+                    source.descriptor(worker_id, state_endpoint.clone())
+                })
+                .collect();
+            match crate::state_agent::KvStateAttachmentOwner::start_with_shutdown(
+                endpoint.clone(),
+                worker_id,
+                descriptors,
+                &shutdown,
+            )
+            .await
+            {
+                Ok(owner) => self.inventory = Some(owner),
+                Err(_) if shutdown.is_cancelled() => {}
+                Err(error) => {
+                    return Err(err(
+                        ErrorType::Backend(BackendError::CannotConnect),
+                        format!("attach KV state-agent inventory: {error:#}"),
+                    ));
+                }
+            }
+        }
+        if shutdown.is_cancelled() {
+            self.orchestrator_steps(&endpoint).await;
+            return Ok(());
         }
 
         // Hand the engine its serving endpoint before registering the model
@@ -2328,6 +2351,9 @@ async fn build_local_model_with_source(
     };
 
     let mut runtime_data = engine_config.runtime_data.clone();
+    if state_agent {
+        runtime_data.remove(dynamo_kv_hints::KV_HINT_TRANSFER_SOURCE_CONTROL_ENDPOINTS_RUNTIME_KEY);
+    }
     if config.route_to_encoder {
         runtime_data.insert(
             "encoder_result_handoff".to_string(),
@@ -2344,6 +2370,7 @@ async fn build_local_model_with_source(
     let mut rt_cfg = ModelRuntimeConfig {
         context_length: llm.context_length,
         total_kv_blocks: llm.total_kv_blocks,
+        cache_owner_capacity_blocks: llm.cache_owner_capacity_blocks,
         max_num_seqs: llm.max_num_seqs,
         max_num_batched_tokens: llm.max_num_batched_tokens,
         max_gpu_lora_count: llm.max_gpu_lora_count,
@@ -3953,7 +3980,7 @@ mod handoff_and_lifecycle_tests {
                     let endpoint = endpoint.clone();
                     async move {
                         worker
-                            .serve_with_orchestrator(&engine_config, endpoint, shutdown)
+                            .serve_with_orchestrator(&engine_config, endpoint, shutdown, Vec::new())
                             .await
                     }
                 });
@@ -4865,7 +4892,7 @@ mod handoff_and_lifecycle_tests {
             let shutdown = shutdown.clone();
             async move {
                 worker
-                    .serve_with_orchestrator(&engine_config, endpoint, shutdown)
+                    .serve_with_orchestrator(&engine_config, endpoint, shutdown, Vec::new())
                     .await
             }
         });
@@ -4934,7 +4961,7 @@ mod handoff_and_lifecycle_tests {
             let shutdown = shutdown.clone();
             async move {
                 worker
-                    .serve_with_orchestrator(&engine_config, endpoint, shutdown)
+                    .serve_with_orchestrator(&engine_config, endpoint, shutdown, Vec::new())
                     .await
             }
         });

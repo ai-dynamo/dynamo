@@ -74,9 +74,19 @@ impl KvStateAttachmentOwner {
         worker_id: WorkerId,
         descriptors: Vec<KvStateAttachmentDescriptor>,
     ) -> Result<Arc<Self>> {
+        let shutdown = endpoint.component().drt().primary_token();
+        Self::start_with_shutdown(endpoint, worker_id, descriptors, &shutdown).await
+    }
+
+    pub(crate) async fn start_with_shutdown(
+        endpoint: Endpoint,
+        worker_id: WorkerId,
+        descriptors: Vec<KvStateAttachmentDescriptor>,
+        shutdown: &CancellationToken,
+    ) -> Result<Arc<Self>> {
         validate_descriptors(&descriptors)?;
         let component = endpoint.component().clone();
-        let host = discover_single_host(&component).await?;
+        let host = discover_single_host(&component, shutdown).await?;
         let producer_instance = producer_instance(&endpoint).await?;
 
         let intents = materialize_intents(&host, &producer_instance, worker_id, descriptors)?;
@@ -191,15 +201,15 @@ fn validate_descriptors(descriptors: &[KvStateAttachmentDescriptor]) -> Result<(
 /// Resolve the single live V2 state-agent host for this component's namespace.
 async fn discover_single_host(
     component: &dynamo_runtime::component::Component,
+    shutdown: &CancellationToken,
 ) -> Result<KvStateHostAdvertisement> {
     let namespace = component.namespace().name();
     let discovery = component.drt().discovery();
-    let shutdown = component.drt().primary_token();
     await_single_host(
         discovery.as_ref(),
         &namespace,
         host_discovery_timeout(|key| std::env::var_os(key)),
-        &shutdown,
+        shutdown,
     )
     .await
 }
@@ -244,7 +254,12 @@ async fn await_single_host(
     // restarts. TODO(#13044): watch and reselect the host after startup when
     // rolling host replacement and Kubernetes lifecycle are supported.
     if timeout.is_zero() {
-        return match list_single_host(discovery, namespace).await? {
+        let host = tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => anyhow::bail!("shutdown before the KV state-agent host appeared"),
+            result = list_single_host(discovery, namespace) => result?,
+        };
+        return match host {
             Some(host) => Ok(host),
             None => Err(exactly_one_host_error(0)),
         };

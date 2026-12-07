@@ -138,6 +138,8 @@ pub struct LlmRegistration {
     /// means "not advertised"; the planner treats the backend as having
     /// no KV-capacity hint.
     pub total_kv_blocks: Option<u64>,
+    /// Per-rank CacheOwner capacity in router KV blocks, when known.
+    pub cache_owner_capacity_blocks: Option<u64>,
     /// Maximum number of concurrent in-flight sequences.
     pub max_num_seqs: Option<u64>,
     /// Maximum tokens the engine will process in a single batched step.

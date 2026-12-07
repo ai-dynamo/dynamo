@@ -8,6 +8,7 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use dynamo_backend_common::state_agent::InventorySource;
 use dynamo_backend_common::structural_tag::{StructuralTagFlag, resolve_structural_tag};
 use dynamo_backend_common::transport::{GrpcEndpoint, GrpcTransportConfig, HttpEndpoint};
 use dynamo_backend_common::{
@@ -44,6 +45,7 @@ pub struct VllmEngine {
     is_hot_swap_requested: bool,
     lifecycle: lora::LoraLifecycle,
     routing_image_token_id: OnceCell<Option<u32>>,
+    inventory: OnceCell<Vec<InventorySource>>,
     cancel: CancellationToken,
     /// Cancelled once vLLM stops serving after `start`, with the reason set first.
     lost: CancellationToken,
@@ -143,6 +145,7 @@ impl VllmEngine {
             lora_downloader: OnceCell::new(),
             lifecycle: lora::LoraLifecycle::default(),
             routing_image_token_id: OnceCell::new(),
+            inventory: OnceCell::new(),
             cancel: CancellationToken::new(),
             lost: CancellationToken::new(),
             lost_reason: Arc::default(),
@@ -792,14 +795,14 @@ impl LLMEngine for VllmEngine {
                 "vLLM router hints require a server with vllm-proto 0.7.0 or newer (vLLM #71018)",
             ));
         }
-        if self
-            .kv_transfer_config
-            .as_ref()
-            .is_some_and(kv_hints::state_agent_enabled)
-        {
-            engine_config
-                .runtime_data
-                .remove(dynamo_kv_hints::KV_HINT_TRANSFER_SOURCE_CONTROL_ENDPOINTS_RUNTIME_KEY);
+        if let (Some(transfer), Some(llm)) = (&self.kv_transfer_config, &mut engine_config.llm) {
+            llm.cache_owner_capacity_blocks = llm.kv_cache_block_size.and_then(|block_size| {
+                kv_hints::cache_owner_capacity_blocks(
+                    transfer,
+                    observed.engine_kv_block_size(),
+                    block_size,
+                )
+            });
         }
         if self.engine_gates_reasoning {
             // vLLM applies the tool grammar after reasoning ends, so the
@@ -811,6 +814,36 @@ impl LLMEngine for VllmEngine {
         }
         let routing_image_token_id =
             resolve_routing_image_token_id(&observed, startup_deadline).await;
+        let inventory = if let Some(transfer) = self
+            .kv_transfer_config
+            .as_ref()
+            .filter(|transfer| kv_hints::state_agent_enabled(transfer))
+        {
+            let block_size = engine_config
+                .llm
+                .as_ref()
+                .and_then(|llm| llm.kv_cache_block_size)
+                .ok_or_else(|| {
+                    client::invalid_argument("dynamo_state_agent requires a KV event block size")
+                })?;
+            let ranks = observed.data_parallel_range();
+            let events = self
+                .discover_kv_event_sources(&client, ranks, routing_image_token_id)
+                .await?;
+            kv_hints::inventory(
+                transfer,
+                self.mode,
+                ranks.clone(),
+                block_size,
+                events,
+                &engine_config,
+            )?
+        } else {
+            Vec::new()
+        };
+        self.inventory
+            .set(inventory)
+            .map_err(|_| client::engine_shutdown("vLLM sidecar has already started"))?;
         self.routing_image_token_id
             .set(routing_image_token_id)
             .map_err(|_| client::engine_shutdown("vLLM sidecar has already started"))?;
@@ -889,7 +922,7 @@ impl LLMEngine for VllmEngine {
             request,
             request_id,
             self.mode,
-            self.kv_transfer_config.is_some() && self.model.supports_lossless_hints(),
+            self.model.supports_lossless_hints(),
         )?;
         if checks_controls && !self.model.reports_proto_0_6() {
             require_proto_0_6_controls(&proto_request, self.model.proto_version())?;
@@ -1242,42 +1275,27 @@ impl LLMEngine for VllmEngine {
         client::engine_shutdown(format!("vLLM engine lost: {reason}"))
     }
 
-    async fn inventory_sources(
-        &self,
-    ) -> Result<Vec<dynamo_backend_common::state_agent::InventorySource>, DynamoError> {
-        let Some(transfer) = self
-            .kv_transfer_config
-            .as_ref()
-            .filter(|config| kv_hints::state_agent_enabled(config))
-        else {
-            return Ok(Vec::new());
-        };
-        let ranks = self.model.data_parallel_range().clone();
-        let mut metadata = self.model.engine_config(!self.mode.is_encode())?;
-        kv_hints::register(transfer, self.mode, ranks.clone(), &mut metadata)?;
-        let block_size = metadata
-            .llm
-            .as_ref()
-            .and_then(|llm| llm.kv_cache_block_size)
-            .ok_or_else(|| {
-                client::invalid_argument("dynamo_state_agent requires a KV event block size")
-            })?;
-        kv_hints::inventory(
-            transfer,
-            self.mode,
-            ranks,
-            block_size,
-            self.kv_event_sources().await?,
-            &metadata,
-        )
+    async fn inventory_sources(&self) -> Result<Vec<InventorySource>, DynamoError> {
+        Ok(self.inventory.get().cloned().unwrap_or_default())
     }
 
     async fn kv_event_sources(&self) -> Result<Vec<KvEventSource>, DynamoError> {
-        let client = self
-            .client
-            .get()
-            .ok_or_else(|| client::engine_shutdown("vLLM sidecar is not started"))?;
-        let expected_dp_range = self.model.data_parallel_range();
+        self.discover_kv_event_sources(
+            self.started_client()?,
+            self.model.data_parallel_range(),
+            self.routing_image_token_id.get().copied().flatten(),
+        )
+        .await
+    }
+}
+
+impl VllmEngine {
+    async fn discover_kv_event_sources(
+        &self,
+        client: &VllmClient,
+        expected_dp_range: &std::ops::Range<u32>,
+        image_token_id: Option<u32>,
+    ) -> Result<Vec<KvEventSource>, DynamoError> {
         let expected_dp_size = expected_dp_range.end - expected_dp_range.start;
         let mut ranks = HashSet::new();
         let mut sources = Vec::new();
@@ -1285,7 +1303,6 @@ impl LLMEngine for VllmEngine {
         if reported_sources.is_empty() {
             return Ok(Vec::new());
         }
-        let image_token_id = self.routing_image_token_id.get().copied().flatten();
         for source in reported_sources {
             if source.transport != "zmq" {
                 tracing::warn!(

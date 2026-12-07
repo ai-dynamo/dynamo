@@ -9,6 +9,47 @@ mod attachment_owner;
 pub use attachment_owner::{KvStateAttachmentDescriptor, KvStateAttachmentOwner};
 use dynamo_router_protocol::worker::WorkerWithDpRank;
 use dynamo_runtime::protocols::EndpointId;
+use url::{Host, Url};
+
+pub fn validate_advertise_host(host: &str) -> Option<String> {
+    if host.is_empty()
+        || host.chars().any(char::is_whitespace)
+        || host.contains(['/', '@', '?', '#', '*', '%', '\\'])
+        || host.trim_end_matches('.').eq_ignore_ascii_case("localhost")
+    {
+        return None;
+    }
+    let literal = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'));
+    if let Ok(ip) = literal.unwrap_or(host).parse::<std::net::Ipv6Addr>() {
+        return (!ip.is_unspecified()
+            && !ip.is_loopback()
+            && !ip
+                .to_ipv4_mapped()
+                .is_some_and(|ip| ip.is_unspecified() || ip.is_loopback()))
+        .then(|| format!("[{ip}]"));
+    }
+    match Host::parse(host).ok()? {
+        Host::Ipv4(ip) if !ip.is_unspecified() && !ip.is_loopback() => Some(ip.to_string()),
+        Host::Domain(host) => Some(host),
+        _ => None,
+    }
+}
+
+pub fn is_advertised_tcp_endpoint(endpoint: &str) -> bool {
+    if endpoint.chars().any(char::is_whitespace) || endpoint.contains('@') {
+        return false;
+    }
+    Url::parse(endpoint).is_ok_and(|url| {
+        url.scheme() == "tcp"
+            && url.port().is_some_and(|port| port != 0)
+            && url.path().is_empty()
+            && url.query().is_none()
+            && url.fragment().is_none()
+            && url.host_str().and_then(validate_advertise_host).is_some()
+    })
+}
 
 #[derive(Clone)]
 pub struct InventorySource {
@@ -47,6 +88,36 @@ impl InventorySource {
             engine_owned_mm_identity: self.engine_owned_mm_identity,
             process_local_inventory: self.process_local_inventory,
             router_hint_source: self.router_hint_source,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tcp_endpoints_require_connectable_hosts() {
+        for host in [
+            "localhost.",
+            "127.0.0.2",
+            "127.1",
+            "0.0.0.0",
+            "[::]",
+            "[::1]",
+            "[::ffff:127.0.0.1]",
+            "*",
+        ] {
+            assert!(
+                !is_advertised_tcp_endpoint(&format!("tcp://{host}:17771")),
+                "{host}"
+            );
+        }
+        for host in ["kvcr.example", "10.1.2.3", "[2001:db8::1]"] {
+            assert!(
+                is_advertised_tcp_endpoint(&format!("tcp://{host}:17771")),
+                "{host}"
+            );
         }
     }
 }
