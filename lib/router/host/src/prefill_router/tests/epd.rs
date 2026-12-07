@@ -829,42 +829,36 @@ async fn releasable_handoff_cancels_while_waiting_for_affinity() {
         .unwrap();
     }
 
-    // Stop and owner release land in one step, in either order, before the
-    // waiter runs again: the stop still wins and no hold leaks.
-    for stop_first in [true, false] {
-        let session = SessionAffinityId::new(format!("releasable-simultaneous-{stop_first}"));
-        let leader = fixture.affinity.acquire(&session, None).await.unwrap();
-        let request = releasable_request(&session);
-        let context = request.context();
-        let before = fixture.dispatch.phases.lock().len();
-        let task = spawn(request);
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            fixture.affinity.wait_for_initializing_waiter(),
-        )
-        .await
-        .unwrap();
-        if stop_first {
-            context.stop_generating();
-            drop(leader);
-        } else {
-            drop(leader);
-            context.stop_generating();
-        }
-        let result = tokio::time::timeout(Duration::from_secs(5), task)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_cancelled(result);
-        assert_eq!(fixture.dispatch.phases.lock().len(), before);
-        tokio::time::timeout(
-            Duration::from_secs(1),
-            fixture.affinity.acquire(&session, None),
-        )
+    // Stop and owner release land in one step, before the waiter runs again:
+    // the stop still wins and no hold leaks. The test runtime does not switch
+    // tasks between the two calls, so their order does not matter.
+    let session = SessionAffinityId::new("releasable-simultaneous");
+    let leader = fixture.affinity.acquire(&session, None).await.unwrap();
+    let request = releasable_request(&session);
+    let context = request.context();
+    let before = fixture.dispatch.phases.lock().len();
+    let task = spawn(request);
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        fixture.affinity.wait_for_initializing_waiter(),
+    )
+    .await
+    .unwrap();
+    context.stop_generating();
+    drop(leader);
+    let result = tokio::time::timeout(Duration::from_secs(5), task)
         .await
         .unwrap()
         .unwrap();
-    }
+    assert_cancelled(result);
+    assert_eq!(fixture.dispatch.phases.lock().len(), before);
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        fixture.affinity.acquire(&session, None),
+    )
+    .await
+    .unwrap()
+    .unwrap();
 
     // Stopped after dispatch: Prefill runs on its own context, and only the
     // paired cancellation guard forwards the stop to it. The stop lands once

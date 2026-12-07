@@ -890,11 +890,12 @@ impl PrefillRouter {
     ) -> Result<PrefillDispatch<PreparedPrefill>> {
         let prefill_ctx = prefill_context.context();
         // A releasable result can be dropped on a client stop, so its affinity
-        // wait follows the client; once dispatched, Prefill keeps its own context.
-        let affinity_wait = (handoff == EncoderHandoff::Releasable).then_some(client.as_ref());
+        // and worker-selection waits follow the client; once dispatched, Prefill
+        // keeps its own context.
+        let client_wait = (handoff == EncoderHandoff::Releasable).then_some(client.as_ref());
         binding
             .router
-            .select_and_dispatch_prefill(prefill_context, affinity_wait, |request, target| {
+            .select_and_dispatch_prefill(prefill_context, client_wait, |request, target| {
                 if handoff != EncoderHandoff::None {
                     handoff.check_cancellation(client.as_ref())?;
                     if !matches!(self.activation_snapshot(), ActivationSnapshot::Active(current)

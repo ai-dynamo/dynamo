@@ -17,6 +17,7 @@ impl RoutingHost {
         affinity_target: Option<AffinityTarget>,
         planned_worker: Option<WorkerWithDpRank>,
         admission: FindBestMatchAdmission,
+        client_wait: Option<&dyn AsyncEngineContext>,
         budget: &CleanupBudget,
     ) -> Result<SelectionOutcome, Error> {
         let context_id = request.context().id().to_string();
@@ -53,7 +54,7 @@ impl RoutingHost {
             .instrument(tracing::info_span!("kv_router.select_worker"));
 
         let outcome = await_with_cleanup_policy(
-            request_context.as_ref(),
+            client_wait.unwrap_or(request_context.as_ref()),
             phase,
             staged_kv,
             "kv.select_worker",
@@ -82,6 +83,7 @@ impl RoutingHost {
             affinity_target,
             None,
             FindBestMatchAdmission::WithAdmission,
+            None,
             budget,
         )
         .await?
@@ -231,6 +233,7 @@ impl RoutingHost {
                     target,
                     None,
                     FindBestMatchAdmission::WithoutAdmission,
+                    None,
                     &budget,
                 )
             })
@@ -253,13 +256,14 @@ impl RoutingHost {
     /// worker check already ran for that preview, so it runs here only for a
     /// route without one. The returned plan owns the booking until
     /// [`Self::dispatch_kv_plan`] moves it into the request guard, or
-    /// [`RoutePlan::abort`] releases it.
+    /// [`RoutePlan::abort`] releases it. `client_wait`, when set, replaces the
+    /// request's context for the affinity and worker-selection waits.
     pub(super) async fn plan_kv_route(
         &self,
         request: &SingleIn<PreprocessedRequest>,
         phase: RequestPhase,
         planned_worker: Option<WorkerWithDpRank>,
-        affinity_wait: Option<&dyn AsyncEngineContext>,
+        client_wait: Option<&dyn AsyncEngineContext>,
         budget: CleanupBudget,
     ) -> Result<RoutePlan, Error> {
         if self.kv_router_if_enabled().is_none() {
@@ -276,7 +280,7 @@ impl RoutingHost {
                 request,
                 phase,
                 false,
-                affinity_wait,
+                client_wait,
                 &budget,
                 |target| {
                     let budget = &budget;
@@ -288,6 +292,7 @@ impl RoutingHost {
                             target,
                             planned_worker,
                             FindBestMatchAdmission::WithAdmission,
+                            client_wait,
                             budget,
                         )
                         .await?
@@ -403,6 +408,7 @@ impl RoutingHost {
                         target,
                         None,
                         FindBestMatchAdmission::WithoutAdmission,
+                        None,
                         &budget,
                     )
                 },
@@ -698,7 +704,7 @@ impl RoutingHost {
     pub(super) async fn select_and_dispatch_kv_prefill<M, F>(
         &self,
         mut request: SingleIn<PreprocessedRequest>,
-        affinity_wait: Option<&dyn AsyncEngineContext>,
+        client_wait: Option<&dyn AsyncEngineContext>,
         prepare: F,
     ) -> Result<PrefillDispatch<M>, Error>
     where
@@ -709,7 +715,7 @@ impl RoutingHost {
                 &request,
                 RequestPhase::Prefill,
                 None,
-                affinity_wait,
+                client_wait,
                 CleanupBudget::default(),
             )
             .await?;

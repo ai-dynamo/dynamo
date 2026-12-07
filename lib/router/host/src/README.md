@@ -247,8 +247,8 @@ newer booking that reused the same request id and worker.
   Tokens or successful completion disarm release. Cleanup retries one transient failure
   within two seconds; it does not delay errors, fallback, or migration retries.
 - A Prefill hop that carries a releasable encoder result waits for its session-affinity slot
-  on the caller's context, so a client stop ends that wait. Once dispatched, Prefill runs on
-  its own context like any other Prefill.
+  and, on the KV path, for worker selection on the caller's context, so a client stop ends
+  those waits. Once dispatched, Prefill runs on its own context like any other Prefill.
 - Producer release is idempotent and atomic against consumption: it revokes an unclaimed
   output but retains buffers used by a claimed transfer until settlement. Acknowledgement
   does not prove immediate reclamation. Failed cleanup logs the producer ID; native expiry

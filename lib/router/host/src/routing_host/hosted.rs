@@ -122,7 +122,7 @@ impl RoutingHost {
         &self,
         mut request: SingleIn<PreprocessedRequest>,
         phase: RequestPhase,
-        affinity_wait: Option<&dyn AsyncEngineContext>,
+        client_wait: Option<&dyn AsyncEngineContext>,
         prepare: F,
     ) -> Result<(M, ManyOut<Annotated<LLMEngineOutput>>), Error>
     where
@@ -191,7 +191,7 @@ impl RoutingHost {
                 &request,
                 phase,
                 is_query_only,
-                affinity_wait,
+                client_wait,
                 &budget,
                 |target| {
                     let pinned_target = explicit.or(match self.session_affinity_mode {

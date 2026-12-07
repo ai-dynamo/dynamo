@@ -3639,6 +3639,76 @@ async fn gate_hold_defers_admission_until_resumed() {
     runtime.shutdown();
 }
 
+/// A releasable Prefill hop passes the client context as its wait context, so a
+/// client stop ends a selection held in the admission queue; without one, the
+/// selection waits on Prefill's own context and keeps waiting.
+#[tokio::test]
+async fn prefill_client_wait_cancels_a_queued_worker_selection() {
+    let gate = PausingGate::paused();
+    let checked = Arc::clone(&gate.checked);
+    let config = KvRouterConfig {
+        skip_initial_worker_wait: true,
+        use_kv_events: false,
+        router_track_active_blocks: false,
+        router_queue_threshold: Some(1.0),
+        ..Default::default()
+    };
+    let (router, runtime) = router_with_config_and_classifier(
+        None,
+        HashMap::from([(7, ModelRuntimeConfig::default())]),
+        config,
+        Some(PausingClassifier {
+            gate: Arc::clone(&gate),
+        }),
+    )
+    .await;
+    let router = Arc::new(router);
+    let prepared = Arc::new(AtomicUsize::new(0));
+    let spawn = |with_client_wait: bool, client: Arc<dyn AsyncEngineContext>| {
+        let router = Arc::clone(&router);
+        let prepared = Arc::clone(&prepared);
+        tokio::spawn(async move {
+            router
+                .select_and_dispatch_prefill(
+                    Context::new(request()),
+                    with_client_wait.then_some(client.as_ref()),
+                    |_, _| -> Result<(), Error> {
+                        prepared.fetch_add(1, Ordering::Relaxed);
+                        Ok(())
+                    },
+                )
+                .await
+                .map(|_| ())
+        })
+    };
+
+    let client = Context::new(()).context();
+    let selection = spawn(true, Arc::clone(&client));
+    checked.notified().await;
+    client.stop_generating();
+    let error = tokio::time::timeout(Duration::from_secs(5), selection)
+        .await
+        .expect("a client stop must end the queued selection")
+        .unwrap()
+        .expect_err("a stopped client must fail the Prefill hop");
+    assert!(
+        match_error_chain(error.as_ref(), &[ErrorType::Cancelled], &[]),
+        "{error:#}"
+    );
+    assert_eq!(prepared.load(Ordering::Relaxed), 0);
+
+    let client = Context::new(()).context();
+    let selection = spawn(false, Arc::clone(&client));
+    checked.notified().await;
+    client.stop_generating();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!selection.is_finished());
+    selection.abort();
+
+    drop(router);
+    runtime.shutdown();
+}
+
 #[tokio::test]
 async fn tracked_admission_without_lifecycle_bypasses_classifier() {
     let calls = Arc::new(AtomicUsize::new(0));

@@ -604,7 +604,7 @@ impl RoutingHost {
         }
     }
 
-    /// `affinity_wait`, when set, replaces the request's context for the affinity wait,
+    /// `client_wait`, when set, replaces the request's context for the affinity wait,
     /// so a releasable Prefill hop stops waiting when the client stops.
     #[allow(clippy::too_many_arguments)]
     async fn select_with_session_affinity<T, Select, SelectionFuture>(
@@ -612,7 +612,7 @@ impl RoutingHost {
         request: &SingleIn<PreprocessedRequest>,
         phase: RequestPhase,
         is_query_only: bool,
-        affinity_wait: Option<&dyn AsyncEngineContext>,
+        client_wait: Option<&dyn AsyncEngineContext>,
         budget: &CleanupBudget,
         mut select: Select,
     ) -> Result<(T, Option<Hold>), Error>
@@ -637,7 +637,7 @@ impl RoutingHost {
         }
 
         let request_context = request.context();
-        let wait_context = affinity_wait.unwrap_or(request_context.as_ref());
+        let wait_context = client_wait.unwrap_or(request_context.as_ref());
         let reacquire = || {
             self.acquire_affinity_slot(
                 affinity,
@@ -694,7 +694,7 @@ impl RoutingHost {
     pub(crate) async fn select_and_dispatch_prefill<M, F>(
         &self,
         request: SingleIn<PreprocessedRequest>,
-        affinity_wait: Option<&dyn AsyncEngineContext>,
+        client_wait: Option<&dyn AsyncEngineContext>,
         prepare: F,
     ) -> Result<PrefillDispatch<M>, Error>
     where
@@ -702,7 +702,7 @@ impl RoutingHost {
     {
         match &self.policy {
             RoutingPolicy::Kv(_) => {
-                self.select_and_dispatch_kv_prefill(request, affinity_wait, prepare)
+                self.select_and_dispatch_kv_prefill(request, client_wait, prepare)
                     .await
             }
             RoutingPolicy::Hosted(_)
@@ -712,7 +712,7 @@ impl RoutingHost {
                     .select_and_dispatch_builtin(
                         request,
                         RequestPhase::Prefill,
-                        affinity_wait,
+                        client_wait,
                         prepare,
                     )
                     .await?;
