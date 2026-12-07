@@ -31,6 +31,9 @@ from ..events import (
 )
 
 if TYPE_CHECKING:
+    from vllm.engine.protocol import EngineClient
+    from vllm.outputs import RequestOutput
+
     from .transcription import _Turn
 
 logger = logging.getLogger(__name__)
@@ -50,7 +53,7 @@ class Qwen3ASRTranscriber:
     def __init__(
         self,
         *,
-        engine_client: Any,
+        engine_client: EngineClient,
         render_prompt: RenderPrompt,
         decode: Callable[[list[int]], str],
         sampling_params: Callable[[int], Any],
@@ -98,19 +101,25 @@ class Qwen3ASRTranscriber:
 
                 audio = np.concatenate(chunks)
                 chunks = [audio]
-                # vLLM's native path allows realtime_max_tokens per 5-second
-                # segment; keep that budget for the new audio in this pass.
-                segments = math.ceil((received - decoded) / self._segment_samples)
+                # Reserve the uncommitted suffix within the cumulative allowance.
+                segments = math.ceil(received / self._segment_samples)
+                max_tokens = self._max_tokens_per_segment * segments - len(committed)
+                if max_tokens <= 0:
+                    raise RuntimeError("Qwen3-ASR transcription token budget exhausted")
                 result = await self._decode_pass(
                     audio,
                     committed,
                     request_id=f"{turn.request_id}-{passes}",
-                    max_tokens=self._max_tokens_per_segment * max(segments, 1),
+                    max_tokens=max_tokens,
                     context=context,
                 )
                 if result is None:
                     return
-                generated, input_tokens = result
+                generated, input_tokens, finish_reason = result
+                if ended and finish_reason == "length":
+                    raise RuntimeError(
+                        "Qwen3-ASR final transcription exceeded token budget"
+                    )
                 prefix_tokens = len(committed)
                 decoded = received
                 passes += 1
@@ -168,7 +177,7 @@ class Qwen3ASRTranscriber:
         request_id: str,
         max_tokens: int,
         context: Context,
-    ) -> tuple[list[int], int] | None:
+    ) -> tuple[list[int], int, str | None] | None:
         prompt = await self._render_prompt(audio, prefix)
         generated: list[int] = []
         input_tokens = 0
@@ -181,31 +190,33 @@ class Qwen3ASRTranscriber:
                 request_id=request_id,
             )
         ) as results:
+            result: RequestOutput
             async for result in results:
                 if context.is_stopped():
                     return None
-                input_tokens = len(getattr(result, "prompt_token_ids", None) or [])
-                outputs = getattr(result, "outputs", None)
+                input_tokens = len(result.prompt_token_ids or [])
+                outputs = result.outputs
                 if not outputs:
                     continue
                 candidate = outputs[0]
-                generated.extend(getattr(candidate, "token_ids", None) or [])
-                finish_reason = getattr(candidate, "finish_reason", None)
-                stop_reason = getattr(candidate, "stop_reason", None)
+                generated.extend(candidate.token_ids)
+                finish_reason = candidate.finish_reason
+                stop_reason = candidate.stop_reason
         # vLLM keeps the EOS or stop token in token_ids; it must not become part
         # of the next pass's assistant prefix.
         if generated and finish_reason == "stop" and not isinstance(stop_reason, str):
             generated.pop()
-        return generated, input_tokens
+        return generated, input_tokens, finish_reason
 
 
 def build_qwen3_asr_transcriber(
     *,
-    engine_client: Any,
+    engine_client: EngineClient,
     serving: Any,
     sample_rate: int,
 ) -> Qwen3ASRTranscriber:
     """Bind a transcriber to vLLM's realtime serving adapter for Qwen3-ASR."""
+    # Defer backend imports so protocol-only users do not need vLLM installed.
     from vllm.inputs import TokensPrompt
     from vllm.multimodal.processing.processor import cached_encode
     from vllm.renderers.inputs.preprocess import parse_model_prompt

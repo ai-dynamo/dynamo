@@ -171,13 +171,16 @@ class RealtimeTranscriptionHandler:
             serving.model_config, "transcribe"
         )
 
+        # Keep the optional model implementation out of protocol-only imports.
         from vllm.model_executor.models.qwen3_asr_realtime import (
             Qwen3ASRRealtimeGeneration,
         )
 
         run_turn = None
         # Works around vLLM repeating the opening across Qwen segments
-        # (vllm-project/vllm#56218); remove this branch once that is fixed.
+        # (vllm-project/vllm#56218). Removal: https://linear.app/nvidia/issue/DYN-5944
+        # Wait for Dynamo to adopt the fixed release and validate the native path
+        # on long turns and segment boundaries.
         if issubclass(serving.model_cls, Qwen3ASRRealtimeGeneration):
             run_turn = build_qwen3_asr_transcriber(
                 engine_client=engine_client,

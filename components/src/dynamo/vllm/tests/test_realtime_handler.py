@@ -21,8 +21,10 @@ from dynamo.vllm.realtime.factories import (
     HeldTextRequest,
     _HeldRequestEngine,
 )
+from dynamo.vllm.realtime.handlers.qwen3_asr import Qwen3ASRTranscriber
 from dynamo.vllm.realtime.handlers.text import _TextPrefill, _TextTurn
 from dynamo.vllm.realtime.handlers.text_utils import _text_prompt
+from dynamo.vllm.realtime.handlers.transcription import _Turn
 
 pytestmark = [
     pytest.mark.unit,
@@ -1962,14 +1964,17 @@ class _QwenTokenizer:
 
 
 class _QwenEngine:
-    """Hears two words per second; guesses the last two until the clip ends."""
+    """Generates words within the token budget; guesses the clip's last two."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self, *, words_per_second: int = 2, clip_seconds: int = _QWEN_CLIP_SECONDS
+    ) -> None:
         self.prompts: list = []
         self.request_ids: list[str] = []
+        self.words_per_second = words_per_second
+        self.clip_seconds = clip_seconds
 
     async def generate(self, *, prompt, sampling_params, request_id):
-        del sampling_params
         self.prompts.append(prompt)
         self.request_ids.append(request_id)
         if not isinstance(prompt, dict):
@@ -1978,16 +1983,18 @@ class _QwenEngine:
                 pass
             return
         seconds = len(prompt["multi_modal_data"]["audio"]) / 16_000
-        words = list(range(1, round(seconds * 2) + 1))
-        if round(seconds) < _QWEN_CLIP_SECONDS:
+        words = list(range(1, round(seconds * self.words_per_second) + 1))
+        if round(seconds) < self.clip_seconds:
             words[-2:] = [_QWEN_GUESS, _QWEN_GUESS]
         prefix = prompt["prompt_token_ids"][len(_QWEN_TEMPLATE) :]
+        tokens = words[len(prefix) :] + [_QWEN_EOS]
+        truncated = len(tokens) > sampling_params.max_tokens
         yield SimpleNamespace(
             prompt_token_ids=prompt["prompt_token_ids"],
             outputs=[
                 SimpleNamespace(
-                    token_ids=words[len(prefix) :] + [_QWEN_EOS],
-                    finish_reason="stop",
+                    token_ids=tokens[: sampling_params.max_tokens],
+                    finish_reason="length" if truncated else "stop",
                     stop_reason=None,
                 )
             ],
@@ -2115,6 +2122,63 @@ def test_qwen_transcription_deltas_only_grow_and_join_to_transcript(monkeypatch)
         "text_tokens": prefix_tokens,
     }
     assert len({event["item_id"] for event in events if "item_id" in event}) == 1
+
+
+@pytest.mark.parametrize("words_per_second", [12, 13])
+def test_qwen_final_pass_reserves_uncommitted_tokens(words_per_second):
+    engine = _QwenEngine(words_per_second=words_per_second, clip_seconds=10)
+    tokenizer = _QwenTokenizer()
+
+    async def render_prompt(audio, prefix):
+        return {
+            "prompt_token_ids": _QWEN_TEMPLATE + prefix,
+            "multi_modal_data": {"audio": audio},
+        }
+
+    transcriber = Qwen3ASRTranscriber(
+        engine_client=engine,
+        render_prompt=render_prompt,
+        decode=tokenizer.decode,
+        sampling_params=lambda max_tokens: SimpleNamespace(max_tokens=max_tokens),
+        sample_rate=16_000,
+        max_tokens_per_segment=64,
+    )
+
+    async def drive():
+        turn = _Turn(input_rate=16_000, model_sample_rate=16_000)
+        turn.audio.put_nowait(np.ones(5 * 16_000, dtype=np.float32))
+        async with asyncio.TaskGroup() as tasks:
+            tasks.create_task(transcriber.run_turn(turn, _Context()))
+            first_delta = await turn.events.get()
+            # Queue the final interval and commit together before the next pass.
+            turn.audio.put_nowait(np.ones(5 * 16_000, dtype=np.float32))
+            turn.audio.put_nowait(None)
+        events = [first_delta]
+        while not turn.events.empty():
+            events.append(turn.events.get_nowait())
+        return events
+
+    events = asyncio.run(asyncio.wait_for(drive(), timeout=5))
+
+    assert len(engine.prompts) == 2
+    assert events[0]["type"] == "conversation.item.input_audio_transcription.delta"
+    if words_per_second == 12:
+        expected = "".join(f"w{word} " for word in range(1, 121))
+        assert (
+            events[-1]["type"]
+            == "conversation.item.input_audio_transcription.completed"
+        )
+        assert events[-1]["transcript"] == expected
+        assert events[-1]["usage"]["output_tokens"] == 120
+        assert "".join(event.get("delta", "") for event in events) == expected
+    else:
+        assert (
+            events[-1]["type"] == "conversation.item.input_audio_transcription.failed"
+        )
+        assert not any(
+            event["type"] == "conversation.item.input_audio_transcription.completed"
+            for event in events
+        )
 
 
 def test_qwen_transcription_failure_logs_request_id(monkeypatch, caplog):
