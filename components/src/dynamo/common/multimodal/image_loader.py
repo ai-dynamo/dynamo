@@ -393,6 +393,8 @@ class ImageLoader:
                             self._to_rgb,
                         )
                     except (OSError, ValueError) as exc:
+                        if is_image_decode_server_error(exc):
+                            raise
                         logger.warning(
                             "Discarding invalid shared image cache entry for '%s': %s",
                             describe_media_source(image_url),
@@ -424,7 +426,7 @@ class ImageLoader:
             except (OSError, SyntaxError) as e:
                 # Pillow: OSError for truncated or corrupt data, SyntaxError for a
                 # broken PNG chunk. Host resource exhaustion is a server fault.
-                if isinstance(e, OSError) and _is_host_resource_error(e):
+                if is_image_decode_server_error(e):
                     raise
                 raise HttpStatusError(
                     400, "Invalid or truncated image data", image_url
@@ -631,6 +633,8 @@ class ImageLoader:
                 logger.error("%s decoding image: '%s': %s", type(e).__name__, source, e)
                 raise ValueError(f"Failed to decoding image: '{source}': {e}") from e
             except (OSError, SyntaxError) as e:
+                if is_image_decode_server_error(e):
+                    raise
                 logger.error(
                     "Invalid or truncated image data: '%s'",
                     describe_media_source(image_url),

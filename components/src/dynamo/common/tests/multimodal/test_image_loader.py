@@ -1060,6 +1060,7 @@ async def test_truncated_data_url_batch_raises_400(loader: ImageLoader, caplog) 
     _assert_inline_reference_elided(caplog, encoded)
 
 
+@pytest.mark.parametrize("source", ["http", "data"])
 @pytest.mark.parametrize(
     "error",
     [
@@ -1067,29 +1068,35 @@ async def test_truncated_data_url_batch_raises_400(loader: ImageLoader, caplog) 
         # Pillow's ImageFile.load raises this, without errno, when the codec
         # cannot allocate memory.
         OSError("out of memory when reading image file"),
+        OSError(errno.ENOMEM, "Cannot allocate memory"),
+        OSError("could not create decoder object"),
+        MemoryError("allocation failed"),
     ],
-    ids=["emfile", "pillow_codec_oom"],
+    ids=["emfile", "pillow_codec_oom", "enomem", "webp_decoder", "memory_error"],
 )
-async def test_unexpected_http_decoder_error_not_wrapped_as_value_error(
-    loader: ImageLoader, error: OSError
+async def test_decoder_resource_fault_stays_server_error(
+    loader: ImageLoader, error: Exception, source: str
 ) -> None:
-    """Host resource exhaustion while decoding a fetched image must not be
+    """Host resource exhaustion while decoding an image must not be
     classified as a client error: it propagates unchanged from load_image
     and the batch path folds it into a generic Exception, so the frontend
     answers 500, not 400.
     """
     loader._open_image = AsyncMock(side_effect=error)  # type: ignore[method-assign]
     mock_fetch = _mock_fetch_bytes()
+    url = (
+        "https://example.com/img.png"
+        if source == "http"
+        else "data:image/png;base64," + base64.b64encode(PNG_BYTES).decode()
+    )
 
     with patch(_FETCH_BYTES_PATH, mock_fetch):
-        with pytest.raises(OSError) as raised:
-            await loader.load_image("https://example.com/img.png")
+        with pytest.raises(type(error)) as raised:
+            await loader.load_image(url)
         assert raised.value is error
 
         with pytest.raises(Exception) as exc_info:
-            await loader.load_image_batch(
-                [{URL_VARIANT_KEY: "https://example.com/img.png"}]
-            )
+            await loader.load_image_batch([{URL_VARIANT_KEY: url}])
     assert not isinstance(exc_info.value, (ValueError, HttpStatusError))
     assert str(error) in str(exc_info.value)
 
@@ -1488,6 +1495,27 @@ async def test_shared_cache_delete_cluster_error_falls_back_to_origin(
     client.delete.assert_awaited_once()
     origin_fetch.assert_awaited_once()
     client.set.assert_awaited_once()
+
+
+async def test_shared_cache_decoder_fault_keeps_entry(monkeypatch) -> None:
+    _enable_shared_image_cache(monkeypatch)
+    client = AsyncMock()
+    client.get.return_value = PNG_BYTES
+    origin_fetch = _mock_fetch_bytes()
+    error = OSError("could not create decoder object")
+
+    with (
+        patch(_REDIS_CLUSTER_FACTORY_PATH, return_value=client),
+        patch(_FETCH_BYTES_PATH, origin_fetch),
+    ):
+        shared_loader = ImageLoader(cache_size=4, url_policy=_permissive_policy())
+        shared_loader._open_image = AsyncMock(side_effect=error)  # type: ignore[method-assign]
+        with pytest.raises(OSError) as caught:
+            await shared_loader.load_image("https://example.com/img.png")
+
+    assert caught.value is error
+    client.delete.assert_not_awaited()
+    origin_fetch.assert_not_awaited()
 
 
 async def test_invalid_shared_cache_entry_is_deleted_and_refetched(

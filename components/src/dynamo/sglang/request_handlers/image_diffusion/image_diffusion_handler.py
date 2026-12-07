@@ -235,7 +235,7 @@ class ImageDiffusionWorkerHandler(BaseGenerativeHandler):
                 if not input_reference.strip():
                     raise InvalidArgument("input_reference must be a non-empty string")
                 try:
-                    args["image_path"] = await stack.enter_async_context(
+                    image_path = await stack.enter_async_context(
                         local_media_reference(
                             input_reference, UrlValidationPolicy.from_env()
                         )
@@ -259,7 +259,8 @@ class ImageDiffusionWorkerHandler(BaseGenerativeHandler):
                         IMAGE_FETCH_ERROR_MESSAGES.get(exc.status)
                         or f"input_reference could not be fetched (HTTP {exc.status})"
                     ) from exc
-                await asyncio.to_thread(_validate_reference_image, args["image_path"])
+                await asyncio.to_thread(_validate_reference_image, image_path)
+                args["image_path"] = image_path
 
             result = await asyncio.to_thread(
                 self.generator.generate,
