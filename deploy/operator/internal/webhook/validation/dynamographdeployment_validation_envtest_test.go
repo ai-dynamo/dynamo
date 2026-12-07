@@ -81,10 +81,62 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 	const unrelatedInitContainerName = "setup"
 	const customSidecarImage = "runtime:custom"
 	const trtllmBackendFramework = "trtllm"
+	const roleTemplateSecret = "role-template-secret-canary"
 
 	longDGDName := "test-graph-" + strings.Repeat("x", 50)
 	boundaryComponentName := "w" + strings.Repeat("x", 36)
 	tooLongComponentName := boundaryComponentName + "x"
+
+	t.Log("Prepare role mutations with a private value in complete Pod templates")
+	roleMutationOld := betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+		worker := betaWorkerComponent(dgd)
+		setBetaExplicitMultinodeRoleTemplates(worker, 2)
+		for i := range worker.Roles {
+			main := &worker.Roles[i].PodTemplate.Spec.Containers[0]
+			main.Env = append(main.Env, corev1.EnvVar{Name: "API_TOKEN", Value: roleTemplateSecret})
+		}
+	})
+	roleRename := roleMutationOld.DeepCopy()
+	betaWorkerComponent(roleRename).Roles[1].Name = "other"
+	roleRemoval := roleMutationOld.DeepCopy()
+	betaWorkerComponent(roleRemoval).Roles = betaWorkerComponent(roleRemoval).Roles[:1]
+
+	t.Log("Prepare legacy alpha runtime contracts with normalized worker subtypes")
+	alphaPrefill := alphaDGDForAdmission(func(dgd *nvidiacomv1alpha1.DynamoGraphDeployment) {
+		worker := dgd.Spec.Services[dgdAdmissionWorkerName]
+		worker.SubComponentType = "prefill"
+		worker.RuntimeVersionOverride = ""
+		worker.ExtraPodSpec.MainContainer.Image = customRuntimeImage
+	})
+	alphaDecode := alphaPrefill.DeepCopy()
+	alphaDecode.Spec.Services[dgdAdmissionWorkerName].SubComponentType = "decode"
+	alphaPrefillRoles := alphaPrefill.DeepCopy()
+	setAlphaExplicitMultinodeRoleTemplates(alphaPrefillRoles.Spec.Services[dgdAdmissionWorkerName], 2)
+	alphaDecodeRoles := alphaPrefillRoles.DeepCopy()
+	alphaDecodeRoles.Spec.Services[dgdAdmissionWorkerName].SubComponentType = "decode"
+
+	t.Log("Prepare a legacy Alpha EPP config and its Beta update view")
+	legacyAlphaEPP := alphaDGDForAdmission(func(dgd *nvidiacomv1alpha1.DynamoGraphDeployment) {
+		worker := dgd.Spec.Services[dgdAdmissionWorkerName]
+		worker.ComponentType = consts.ComponentTypeEPP
+		worker.Replicas = new(int32(1))
+		worker.RuntimeVersionOverride = ""
+		worker.ExtraPodSpec.MainContainer.Image = legacyEPPImage140
+		worker.EPPConfig = &nvidiacomv1alpha1.EPPConfig{
+			ConfigMapRef: &corev1.ConfigMapKeySelector{Name: "epp-config"},
+			Config: &apixv1alpha1.EndpointPickerConfig{
+				Plugins:            []apixv1alpha1.PluginSpec{},
+				SchedulingProfiles: []apixv1alpha1.SchedulingProfile{},
+			},
+		}
+	})
+	legacyBetaEPP := &nvidiacomv1beta1.DynamoGraphDeployment{}
+	if err := legacyAlphaEPP.ConvertTo(legacyBetaEPP); err != nil {
+		t.Fatalf("convert legacy EPP graph to Beta: %v", err)
+	}
+	legacyBetaEPP.SetGroupVersionKind(nvidiacomv1beta1.DynamoGraphDeploymentGVK)
+	repairedBetaEPP := legacyBetaEPP.DeepCopy()
+	betaWorkerComponent(repairedBetaEPP).EPPConfig.Config = nil
 
 	tests := []dgdAdmissionTestCase{
 		{name: "vLLM multi-GPU snapshot failover is admitted", deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
@@ -131,7 +183,10 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 		{name: "snapshot failover rejects conflicting backend selection", deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
 			enableBetaContainerDiscovery(dgd)
 			enableBetaSnapshotFailover(dgd.GetComponentByName("worker"), sglangBackendFramework)
-		}), wantWebhookErrs: []string{"spec.components[1].experimental.failover: Forbidden: Snapshot-backed intra-pod failover requires a consistent vLLM or SGLang backend"}},
+		}), wantWebhookErrs: []string{
+			"spec.components[1].experimental.failover: Forbidden: Snapshot-backed intra-pod failover requires a consistent vLLM or SGLang backend",
+			`spec.backendFramework: Invalid value: "vllm": component "worker": backend framework mismatch: detected "sglang" from command but explicitly configured as "vllm"`,
+		}},
 		{name: "automatic snapshot failover cannot use Immediate startup", deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
 			enableBetaContainerDiscovery(dgd)
 			worker := dgd.GetComponentByName("worker")
@@ -610,6 +665,20 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 			}),
 		},
 		{
+			name:               "alpha normalized subtype changes revalidate the legacy runtime contract",
+			seedWithoutWebhook: true,
+			oldDeployment:      alphaPrefill,
+			deployment:         alphaDecode,
+			wantWebhookErrs:    []string{"spec.services[worker].runtimeVersionOverride: Required value: is required when the specified Dynamo runtime container image has no parseable semantic-version tag"},
+		},
+		{
+			name:               "alpha normalized subtype changes revalidate role runtime contracts",
+			seedWithoutWebhook: true,
+			oldDeployment:      alphaPrefillRoles,
+			deployment:         alphaDecodeRoles,
+			wantWebhookErrs:    []string{"spec.services[worker].runtimeVersionOverride: Required value: is required when the specified Dynamo runtime container image has no parseable semantic-version tag"},
+		},
+		{
 			name:               "unchanged legacy alpha service runtime version is ratcheted on update",
 			seedWithoutWebhook: true,
 			oldDeployment: alphaDGDForAdmission(func(dgd *nvidiacomv1alpha1.DynamoGraphDeployment) {
@@ -623,6 +692,32 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 				worker.ExtraPodSpec.MainContainer.Image = customRuntimeImage
 				dgd.Labels = map[string]string{"updated": "true"}
 			}),
+		},
+		{
+			name:               "beta label update preserves an unchanged legacy alpha EPP config",
+			seedWithoutWebhook: true,
+			oldDeployment:      legacyAlphaEPP,
+			deployment:         dgdAdmissionWithLabel(t, legacyBetaEPP),
+			wantWarnings:       []string{`spec.components[0].eppConfig: Invalid value: "object": exactly one of configMapRef or config must be specified`},
+		},
+		{
+			name:               "alpha label update still rejects an invalid EPP config",
+			seedWithoutWebhook: true,
+			oldDeployment:      legacyAlphaEPP,
+			deployment:         dgdAdmissionWithLabel(t, legacyAlphaEPP),
+			wantWebhookErrs:    []string{"spec.services[worker].eppConfig: Forbidden: exactly one of configMapRef or config is required"},
+		},
+		{
+			name:          "beta update rejects a newly invalid EPP config",
+			oldDeployment: repairedBetaEPP,
+			deployment:    legacyBetaEPP,
+			wantCELErr:    "spec.components[0].eppConfig: Invalid value: exactly one of configMapRef or config must be specified",
+		},
+		{
+			name:               "beta update repairs an invalid legacy alpha EPP config",
+			seedWithoutWebhook: true,
+			oldDeployment:      legacyAlphaEPP,
+			deployment:         repairedBetaEPP,
 		},
 		{
 			name: "existing v1beta1 DGD with a 1.4 Go EPP remains editable after operator upgrade",
@@ -1035,7 +1130,10 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 				worker.PodTemplate.Spec.Containers[0].Command = []string{"python3", "-m", "dynamo.vllm"}
 				worker.CompilationCache = &nvidiacomv1beta1.CompilationCacheConfig{PVCName: "compile-cache"}
 			}),
-			wantWebhookErrs: []string{`spec.components[1].compilationCache: Forbidden: requires a resolvable backend framework: backend framework mismatch: detected "vllm" from command but explicitly configured as "sglang"`},
+			wantWebhookErrs: []string{
+				`spec.components[1].compilationCache: Forbidden: requires a resolvable backend framework: backend framework mismatch: detected "vllm" from command but explicitly configured as "sglang"`,
+				`spec.backendFramework: Invalid value: "sglang": component "worker": backend framework mismatch: detected "vllm" from command but explicitly configured as "sglang"`,
+			},
 		},
 		{
 			name: "frontend compilation cache without mountPath is rejected",
@@ -1582,6 +1680,7 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 				betaWorkerComponent(dgd).MinAvailable = new(int32(2))
 			}),
 			wantWebhookErrs: []string{"spec.components[1].minAvailable: Invalid value: 2: minAvailable is immutable after creation"},
+			wantWarnings:    []string{`spec.components[1].minAvailable ("worker") is deprecated; use spec.components[1].providerOverride.value.spec.minAvailable and migrate all component minima together without changing their effective values`},
 		},
 		{
 			name:          "v1alpha1 componentType change is rejected by CEL",
@@ -1719,6 +1818,7 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 		{
 			name: "v1beta1 power annotation cannot be added to a DRA component",
 			oldDeployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				betaWorkerComponent(dgd).Multinode = &nvidiacomv1beta1.MultinodeSpec{NodeCount: 2}
 				setBetaWorkerResourceClaim(dgd, corev1.PodResourceClaim{
 					Name:                      "device",
 					ResourceClaimTemplateName: new("device-template"),
@@ -1733,6 +1833,7 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 			}),
 			wantWebhookErrs: []string{
 				`spec.components[1].podTemplate.spec.containers[0].resources.claims: Forbidden: cannot be combined with annotation "dynamo.nvidia.com/gpu-power-limit": power-aware planning does not support DRA-backed device allocation`,
+				`spec.components[1].podTemplate.metadata.annotations[dynamo.nvidia.com/gpu-power-limit]: Invalid value: "300": field is immutable`,
 			},
 		},
 		{
@@ -2132,6 +2233,27 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 				`spec.components[1].roles: Required value: must contain the "leader" role`,
 				`spec.components[1].roles: Required value: must contain the "worker" role`,
 			},
+		},
+		{
+			name:          "role rename errors omit private Pod template values",
+			oldDeployment: roleMutationOld,
+			deployment:    roleRename,
+			wantWebhookErrs: []string{
+				`spec.components[1].roles[1].name: Unsupported value: "other": supported values: "leader", "worker"`,
+				`spec.components[1].roles: Required value: must contain the "worker" role`,
+				`spec.components[1].roles: Forbidden: role names are immutable after creation`,
+			},
+			notWantErr: roleTemplateSecret,
+		},
+		{
+			name:          "role removal errors omit private Pod template values",
+			oldDeployment: roleMutationOld,
+			deployment:    roleRemoval,
+			wantWebhookErrs: []string{
+				`spec.components[1].roles: Required value: must contain the "worker" role`,
+				`spec.components[1].roles: Forbidden: role names are immutable after creation`,
+			},
+			notWantErr: roleTemplateSecret,
 		},
 		{
 			name: "v1beta1 explicit multinode roles default omitted replicas",
@@ -2645,6 +2767,21 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 			wantWebhookErrs: []string{"spec.services[worker].eppConfig: Forbidden: must be omitted for native Rust EPP images with runtime version 1.5.0 or later"},
 		},
 		{
+			name: "alpha role templates retain independent failover shadow errors",
+			deployment: alphaDGDForAdmission(func(dgd *nvidiacomv1alpha1.DynamoGraphDeployment) {
+				dgd.Annotations = map[string]string{consts.KubeAnnotationDynamoKubeDiscoveryMode: "container"}
+				worker := dgd.Spec.Services[dgdAdmissionWorkerName]
+				setAlphaExplicitMultinodeRoleTemplates(worker, 2)
+				worker.GPUMemoryService = &nvidiacomv1alpha1.GPUMemoryServiceSpec{Enabled: true, Mode: nvidiacomv1alpha1.GMSModeIntraPod}
+				worker.Failover = &nvidiacomv1alpha1.FailoverSpec{Enabled: true, Mode: nvidiacomv1alpha1.GMSModeIntraPod, NumShadows: 2}
+			}),
+			wantWebhookErrs: []string{
+				"spec.components[0].experimental.gpuMemoryService: Forbidden: cannot be combined with role PodTemplates because this layout requires operator-managed launch wiring",
+				"spec.components[0].experimental.failover: Forbidden: cannot be combined with role PodTemplates because this layout requires operator-managed launch wiring",
+				`spec.services[worker].failover.numShadows: Invalid value: 2: is invalid for mode="intraPod": intraPod uses a fixed 1 primary + 1 shadow sidecar; use failover.mode="interPod" to configure numShadows`,
+			},
+		},
+		{
 			name: "alpha intra-pod failover shadow maximum is preserved structurally",
 			deployment: alphaDGDForAdmission(func(dgd *nvidiacomv1alpha1.DynamoGraphDeployment) {
 				dgd.Spec.Services["worker"].Failover = &nvidiacomv1alpha1.FailoverSpec{
@@ -2655,7 +2792,7 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 			}),
 			wantWebhookErrs: []string{
 				`metadata.annotations[nvidia.com/dynamo-kube-discovery-mode]: Invalid value: "": must be "container" when intra-pod failover is configured`,
-				`spec.components[0].experimental.failover: Forbidden: gpuMemoryService is required when failover mode is "IntraPod"`,
+				`spec.services[worker].failover: Forbidden: gpuMemoryService is required when failover mode is "IntraPod"`,
 				`spec.services[worker].failover.numShadows: Invalid value: 2: is invalid for mode="intraPod": intraPod uses a fixed 1 primary + 1 shadow sidecar; use failover.mode="interPod" to configure numShadows`,
 			},
 		},
@@ -3219,8 +3356,7 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 			}),
 		},
 		{
-			name:         "strategy change revalidates unchanged budget",
-			wantWarnings: []string{`spec.components[0].minAvailable ("frontend") is deprecated; use spec.components[0].providerOverride.value.spec.minAvailable and migrate all component minima together without changing their effective values`, `spec.components[1].minAvailable ("worker") is deprecated; use spec.components[1].providerOverride.value.spec.minAvailable and migrate all component minima together without changing their effective values`},
+			name: "strategy change revalidates unchanged budget",
 			oldDeployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
 				worker := betaWorkerComponent(dgd)
 				worker.Replicas = new(int32(4))
@@ -3230,7 +3366,11 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 				worker := betaWorkerComponent(dgd)
 				worker.Replicas = new(int32(4))
 				worker.ProviderOverride = groveProviderOverride("", `{"rollingUpdate":{"maxUnavailable":2}}`)
-				dgd.Annotations = map[string]string{consts.KubeAnnotationWorkloadProvider: consts.WorkloadProviderGrove, consts.KubeAnnotationGroveUpdateStrategy: "OnDelete"}
+				dgd.Annotations = map[string]string{
+					consts.KubeAnnotationWorkloadProvider:            consts.WorkloadProviderGrove,
+					consts.KubeAnnotationGroveUpdateStrategy:         "OnDelete",
+					consts.KubeAnnotationDynamoOperatorOriginVersion: "1.6.0",
+				}
 			}),
 			wantWebhookErrs: []string{`spec.components[1].providerOverride.value.rollingUpdate: Forbidden: must not be set when the update strategy is OnDelete`},
 		},
@@ -3527,6 +3667,19 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 			wantWebhookErrs: []string{`metadata.annotations[nvidia.com/workload-provider]: Forbidden: may only be materialized by the Dynamo operator`},
 		},
 		{
+			name:               "operator materializing an unsupported provider reports one cause",
+			seedWithoutWebhook: true,
+			username:           admissionOperatorPrincipal,
+			oldBeforeUpdate:    betaComponentDGDForAdmission(nil),
+			oldDeployment:      betaDGDForAdmission(nil),
+			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				dgd.Annotations = map[string]string{
+					consts.KubeAnnotationWorkloadProvider: "bogus",
+				}
+			}),
+			wantWebhookErrs: []string{`metadata.annotations[nvidia.com/workload-provider]: Unsupported value: "bogus": supported values: "component", "grove", "disaggregatedset"`},
+		},
+		{
 			name:               "operator can materialize a legacy workload provider",
 			seedWithoutWebhook: true,
 			username:           admissionOperatorPrincipal,
@@ -3621,6 +3774,7 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 				}
 			}),
 			wantWebhookErrs: []string{`metadata.annotations[nvidia.com/dynamo-operator-origin-version]: Invalid value: "1.2.3": field is immutable`},
+			wantWarnings:    []string{`spec.components[0].minAvailable ("frontend") is deprecated; use spec.components[0].providerOverride.value.spec.minAvailable and migrate all component minima together without changing their effective values`, `spec.components[1].minAvailable ("worker") is deprecated; use spec.components[1].providerOverride.value.spec.minAvailable and migrate all component minima together without changing their effective values`},
 		},
 		{
 			name: "origin version cannot be removed on update",
@@ -3638,6 +3792,7 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 			wantWebhookErrs: []string{
 				"metadata.annotations[nvidia.com/dynamo-operator-origin-version]: Invalid value: null: field is immutable",
 			},
+			wantWarnings: []string{`spec.components[0].minAvailable ("frontend") is deprecated; use spec.components[0].providerOverride.value.spec.minAvailable and migrate all component minima together without changing their effective values`, `spec.components[1].minAvailable ("worker") is deprecated; use spec.components[1].providerOverride.value.spec.minAvailable and migrate all component minima together without changing their effective values`},
 		},
 		{
 			name: "vLLM backend annotation accepts mp",
@@ -4292,6 +4447,109 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 			}),
 			wantWebhookErrs: []string{"spec.restart.strategy.order: Forbidden: cannot be specified when strategy is parallel"},
 		},
+		// Backend framework resolution. Admission runs the resolution that
+		// rendering runs, so a graph rendering cannot resolve is never admitted.
+		{
+			name: "explicit backend framework that disagrees with the worker command is rejected",
+			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				betaWorkerComponent(dgd).PodTemplate.Spec.Containers[0].Command = []string{"python3", "-m", "dynamo.sglang"}
+			}),
+			wantWebhookErrs: []string{`spec.backendFramework: Invalid value: "vllm": component "worker": backend framework mismatch: detected "sglang" from command but explicitly configured as "vllm"`},
+		},
+		{
+			name: "inferred backend frameworks that differ between workers are rejected",
+			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				dgd.Spec.BackendFramework = ""
+				worker := betaWorkerComponent(dgd)
+				worker.PodTemplate.Spec.Containers[0].Command = []string{"python3", "-m", "dynamo.vllm"}
+				sibling := worker.DeepCopy()
+				sibling.ComponentName = "sibling"
+				sibling.PodTemplate.Spec.Containers[0].Command = []string{"python3", "-m", "dynamo.sglang"}
+				dgd.Spec.Components = append(dgd.Spec.Components, *sibling)
+			}),
+			wantWebhookErrs: []string{`spec.backendFramework: Invalid value: "": multiple backend frameworks detected for generated DynamoComponentDeployments: vllm and sglang`},
+		},
+		{
+			name: "one worker command that launches two backend frameworks is rejected",
+			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				dgd.Spec.BackendFramework = ""
+				betaWorkerComponent(dgd).PodTemplate.Spec.Containers[0].Command = []string{"sh", "-c", "python3 -m dynamo.vllm; python3 -m dynamo.sglang"}
+			}),
+			wantWebhookErrs: []string{`spec.backendFramework: Invalid value: "": failed to determine backend framework for component worker: could not determine backend framework: multiple backend frameworks detected from command: [sglang vllm]`},
+		},
+		{
+			name: "role pod templates that launch different backend frameworks are rejected",
+			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				dgd.Spec.BackendFramework = ""
+				worker := betaWorkerComponent(dgd)
+				setBetaExplicitMultinodeRoleTemplates(worker, 4)
+				worker.Roles[0].PodTemplate.Spec.Containers[0].Command = []string{"python3", "-m", "dynamo.vllm"}
+				worker.Roles[1].PodTemplate.Spec.Containers[0].Command = []string{"python3", "-m", "dynamo.sglang"}
+			}),
+			wantWebhookErrs: []string{`spec.backendFramework: Invalid value: "": failed to determine backend framework for component worker: multiple backend frameworks detected across pod templates: vllm and sglang`},
+		},
+		{
+			name:               "unchanged stored backend framework mismatch is rejected on update",
+			seedWithoutWebhook: true,
+			oldDeployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				betaWorkerComponent(dgd).PodTemplate.Spec.Containers[0].Command = []string{"python3", "-m", "dynamo.sglang"}
+			}),
+			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				betaWorkerComponent(dgd).PodTemplate.Spec.Containers[0].Command = []string{"python3", "-m", "dynamo.sglang"}
+				dgd.Labels = map[string]string{"updated": "true"}
+			}),
+			wantWebhookErrs: []string{`spec.backendFramework: Invalid value: "vllm": component "worker": backend framework mismatch: detected "sglang" from command but explicitly configured as "vllm"`},
+		},
+		{
+			name: "backend framework mismatch split across the worker command and args is rejected",
+			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				worker := betaWorkerComponent(dgd)
+				worker.PodTemplate.Spec.Containers[0].Command = []string{"python3"}
+				worker.PodTemplate.Spec.Containers[0].Args = []string{"-m", "dynamo.sglang"}
+			}),
+			wantWebhookErrs: []string{`spec.backendFramework: Invalid value: "vllm": component "worker": backend framework mismatch: detected "sglang" from command but explicitly configured as "vllm"`},
+		},
+		{
+			name: "explicit backend framework that matches the worker command is admitted",
+			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				betaWorkerComponent(dgd).PodTemplate.Spec.Containers[0].Command = []string{"python3", "-m", "dynamo.vllm"}
+			}),
+		},
+		{
+			name: "explicit backend framework with an engine command the operator does not detect is admitted",
+			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				dgd.Spec.BackendFramework = sglangBackendFramework
+				betaWorkerComponent(dgd).PodTemplate.Spec.Containers[0].Command = []string{"python3", "-m", "sglang.launch_server"}
+			}),
+		},
+		{
+			name:          "update that makes the worker command disagree with the backend framework is rejected",
+			oldDeployment: betaDGDForAdmission(nil),
+			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				betaWorkerComponent(dgd).PodTemplate.Spec.Containers[0].Command = []string{"python3", "-m", "dynamo.sglang"}
+			}),
+			wantWebhookErrs: []string{`spec.backendFramework: Invalid value: "vllm": component "worker": backend framework mismatch: detected "sglang" from command but explicitly configured as "vllm"`},
+		},
+		{
+			name: "v1alpha1 converted backend framework that disagrees with the worker command is rejected",
+			deployment: alphaDGDForAdmission(func(dgd *nvidiacomv1alpha1.DynamoGraphDeployment) {
+				dgd.Spec.Services["worker"].ExtraPodSpec.MainContainer.Command = []string{"python3", "-m", "dynamo.sglang"}
+			}),
+			wantWebhookErrs: []string{`spec.backendFramework: Invalid value: "vllm": component "worker": backend framework mismatch: detected "sglang" from command but explicitly configured as "vllm"`},
+		},
+		{
+			name:          "v1beta1 update aggregates new-state and comparative errors",
+			oldDeployment: betaDGDForAdmission(nil),
+			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				dgd.Spec.BackendFramework = sglangBackendFramework
+				dgd.Spec.Restart = betaRestart(nvidiacomv1beta1.RestartStrategyTypeParallel, "frontend", "worker")
+			}),
+			wantWebhookErrs: []string{
+				"spec.restart.strategy.order: Forbidden: cannot be specified when strategy is parallel",
+				"spec.backendFramework: Invalid value: \"sglang\": is immutable and cannot be changed after creation",
+			},
+			wantWarnings: []string{"Changing spec.backendFramework may cause unexpected behavior"},
+		},
 		{
 			name:          "v1beta1 backend framework update reaches the webhook and warns",
 			oldDeployment: betaDGDForAdmission(nil),
@@ -4300,6 +4558,248 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 			}),
 			wantWebhookErrs: []string{"spec.backendFramework: Invalid value: \"sglang\": is immutable and cannot be changed after creation"},
 			wantWarnings:    []string{"Changing spec.backendFramework may cause unexpected behavior"},
+		},
+		// Opt-in backend framework change. The annotation lifts the immutability
+		// rule; the change stays rejected while a component depends on the framework.
+		{
+			name: "opted-in backend framework change is admitted",
+			oldDeployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				dgd.Annotations = map[string]string{consts.KubeAnnotationEnableBackendFrameworkChange: "true"}
+			}),
+			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				dgd.Annotations = map[string]string{consts.KubeAnnotationEnableBackendFrameworkChange: "true"}
+				dgd.Spec.BackendFramework = sglangBackendFramework
+			}),
+		},
+		{
+			name: "backend framework change is admitted when the same update turns the opt-in on",
+			oldDeployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				dgd.Annotations = map[string]string{consts.KubeAnnotationEnableBackendFrameworkChange: "false"}
+			}),
+			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				dgd.Annotations = map[string]string{consts.KubeAnnotationEnableBackendFrameworkChange: "true"}
+				dgd.Spec.BackendFramework = sglangBackendFramework
+			}),
+		},
+		{
+			name: "opted-in change that sets an omitted backend framework is admitted",
+			oldDeployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				dgd.Annotations = map[string]string{consts.KubeAnnotationEnableBackendFrameworkChange: "true"}
+				dgd.Spec.BackendFramework = ""
+			}),
+			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				dgd.Annotations = map[string]string{consts.KubeAnnotationEnableBackendFrameworkChange: "true"}
+				dgd.Spec.BackendFramework = sglangBackendFramework
+			}),
+		},
+		{
+			name: "backend framework change with the opt-in set to false is rejected",
+			oldDeployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				dgd.Annotations = map[string]string{consts.KubeAnnotationEnableBackendFrameworkChange: "false"}
+			}),
+			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				dgd.Annotations = map[string]string{consts.KubeAnnotationEnableBackendFrameworkChange: "false"}
+				dgd.Spec.BackendFramework = sglangBackendFramework
+			}),
+			wantWebhookErrs: []string{"spec.backendFramework: Invalid value: \"sglang\": is immutable and cannot be changed after creation"},
+			wantWarnings:    []string{"Changing spec.backendFramework may cause unexpected behavior"},
+		},
+		{
+			name: "opted-in backend framework change that keeps the old worker launcher is rejected",
+			oldDeployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				dgd.Annotations = map[string]string{consts.KubeAnnotationEnableBackendFrameworkChange: "true"}
+				betaWorkerComponent(dgd).PodTemplate.Spec.Containers[0].Command = []string{"python3", "-m", "dynamo.vllm"}
+			}),
+			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				dgd.Annotations = map[string]string{consts.KubeAnnotationEnableBackendFrameworkChange: "true"}
+				dgd.Spec.BackendFramework = sglangBackendFramework
+				betaWorkerComponent(dgd).PodTemplate.Spec.Containers[0].Command = []string{"python3", "-m", "dynamo.vllm"}
+			}),
+			wantWebhookErrs: []string{`spec.backendFramework: Invalid value: "sglang": component "worker": backend framework mismatch: detected "vllm" from command but explicitly configured as "sglang"`},
+		},
+		{
+			name: "opted-in backend framework change is rejected for a graph with a planner",
+			oldDeployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				dgd.Annotations = map[string]string{consts.KubeAnnotationEnableBackendFrameworkChange: "true"}
+				addBetaPlanner(dgd, "registry.example/planner:1.6.0", "")
+			}),
+			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				dgd.Annotations = map[string]string{consts.KubeAnnotationEnableBackendFrameworkChange: "true"}
+				dgd.Spec.BackendFramework = sglangBackendFramework
+				addBetaPlanner(dgd, "registry.example/planner:1.6.0", "")
+			}),
+			wantWebhookErrs: []string{`spec.backendFramework: Forbidden: cannot be changed while component "planner" is a planner before or after the update`},
+		},
+		{
+			name: "opted-in backend framework change is rejected for a multinode worker",
+			oldDeployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				dgd.Annotations = map[string]string{consts.KubeAnnotationEnableBackendFrameworkChange: "true"}
+				betaWorkerComponent(dgd).Multinode = &nvidiacomv1beta1.MultinodeSpec{NodeCount: 2}
+			}),
+			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				dgd.Annotations = map[string]string{consts.KubeAnnotationEnableBackendFrameworkChange: "true"}
+				dgd.Spec.BackendFramework = sglangBackendFramework
+				betaWorkerComponent(dgd).Multinode = &nvidiacomv1beta1.MultinodeSpec{NodeCount: 2}
+			}),
+			wantWebhookErrs: []string{`spec.backendFramework: Forbidden: cannot be changed while component "worker" is multinode before or after the update`},
+		},
+		{
+			name: "opted-in backend framework change is rejected for a worker with checkpointing and failover",
+			oldDeployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				dgd.Annotations = map[string]string{
+					consts.KubeAnnotationDynamoKubeDiscoveryMode:      "container",
+					consts.KubeAnnotationEnableBackendFrameworkChange: "true",
+				}
+				enableBetaSnapshotFailover(betaWorkerComponent(dgd), "vllm")
+			}),
+			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				dgd.Annotations = map[string]string{
+					consts.KubeAnnotationDynamoKubeDiscoveryMode:      "container",
+					consts.KubeAnnotationEnableBackendFrameworkChange: "true",
+				}
+				dgd.Spec.BackendFramework = sglangBackendFramework
+				enableBetaSnapshotFailover(betaWorkerComponent(dgd), sglangBackendFramework)
+			}),
+			wantWebhookErrs: []string{
+				`spec.backendFramework: Forbidden: cannot be changed while component "worker" has experimental.checkpoint enabled before or after the update`,
+				`spec.backendFramework: Forbidden: cannot be changed while component "worker" sets experimental.failover or experimental.gpuMemoryService before or after the update`,
+			},
+		},
+		{
+			name: "opted-in backend framework change stays rejected when the same update disables checkpointing",
+			oldDeployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				dgd.Annotations = map[string]string{consts.KubeAnnotationEnableBackendFrameworkChange: "true"}
+				betaWorkerComponent(dgd).Experimental = &nvidiacomv1beta1.ExperimentalSpec{
+					Checkpoint: &nvidiacomv1beta1.ComponentCheckpointConfig{Enabled: true},
+				}
+			}),
+			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				dgd.Annotations = map[string]string{consts.KubeAnnotationEnableBackendFrameworkChange: "true"}
+				dgd.Spec.BackendFramework = sglangBackendFramework
+			}),
+			wantWebhookErrs: []string{`spec.backendFramework: Forbidden: cannot be changed while component "worker" has experimental.checkpoint enabled before or after the update`},
+		},
+		{
+			name: "v1alpha1 opted-in backend framework change is admitted",
+			oldDeployment: alphaDGDForAdmission(func(dgd *nvidiacomv1alpha1.DynamoGraphDeployment) {
+				dgd.Annotations = map[string]string{consts.KubeAnnotationEnableBackendFrameworkChange: "true"}
+			}),
+			deployment: alphaDGDForAdmission(func(dgd *nvidiacomv1alpha1.DynamoGraphDeployment) {
+				dgd.Annotations = map[string]string{consts.KubeAnnotationEnableBackendFrameworkChange: "true"}
+				dgd.Spec.BackendFramework = sglangBackendFramework
+			}),
+		},
+		{
+			name: "opted-in backend framework change that also changes the worker launcher is admitted",
+			oldDeployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				dgd.Annotations = map[string]string{consts.KubeAnnotationEnableBackendFrameworkChange: "true"}
+				betaWorkerComponent(dgd).PodTemplate.Spec.Containers[0].Command = []string{"python3", "-m", "dynamo.vllm"}
+			}),
+			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				dgd.Annotations = map[string]string{consts.KubeAnnotationEnableBackendFrameworkChange: "true"}
+				dgd.Spec.BackendFramework = sglangBackendFramework
+				betaWorkerComponent(dgd).PodTemplate.Spec.Containers[0].Command = []string{"python3", "-m", "dynamo.sglang"}
+			}),
+		},
+		{
+			name: "opt-in annotation value is case-insensitive",
+			oldDeployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				dgd.Annotations = map[string]string{consts.KubeAnnotationEnableBackendFrameworkChange: "True"}
+			}),
+			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				dgd.Annotations = map[string]string{consts.KubeAnnotationEnableBackendFrameworkChange: "True"}
+				dgd.Spec.BackendFramework = sglangBackendFramework
+			}),
+		},
+		{
+			name: "backend framework change is rejected when the same update removes the opt-in",
+			oldDeployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				dgd.Annotations = map[string]string{
+					"example.com/owner": "test",
+					consts.KubeAnnotationEnableBackendFrameworkChange: "true",
+				}
+			}),
+			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				dgd.Annotations = map[string]string{"example.com/owner": "test"}
+				dgd.Spec.BackendFramework = sglangBackendFramework
+			}),
+			wantWebhookErrs: []string{"spec.backendFramework: Invalid value: \"sglang\": is immutable and cannot be changed after creation"},
+			wantWarnings:    []string{"Changing spec.backendFramework may cause unexpected behavior"},
+		},
+		{
+			name: "worker launcher change on a graph that omits the backend framework needs no opt-in",
+			oldDeployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				dgd.Spec.BackendFramework = ""
+				betaWorkerComponent(dgd).PodTemplate.Spec.Containers[0].Command = []string{"python3", "-m", "dynamo.vllm"}
+			}),
+			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				dgd.Spec.BackendFramework = ""
+				betaWorkerComponent(dgd).PodTemplate.Spec.Containers[0].Command = []string{"python3", "-m", "dynamo.sglang"}
+			}),
+		},
+		{
+			name: "opted-in backend framework change is rejected for a worker with the GPU memory service",
+			oldDeployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				dgd.Annotations = map[string]string{consts.KubeAnnotationEnableBackendFrameworkChange: "true"}
+				enableBetaIntraPodGMS(betaWorkerComponent(dgd))
+			}),
+			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				dgd.Annotations = map[string]string{consts.KubeAnnotationEnableBackendFrameworkChange: "true"}
+				dgd.Spec.BackendFramework = sglangBackendFramework
+				enableBetaIntraPodGMS(betaWorkerComponent(dgd))
+			}),
+			wantWebhookErrs: []string{`spec.backendFramework: Forbidden: cannot be changed while component "worker" sets experimental.failover or experimental.gpuMemoryService before or after the update`},
+		},
+		{
+			name: "opted-in backend framework change is rejected when the same update enables checkpointing",
+			oldDeployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				dgd.Annotations = map[string]string{consts.KubeAnnotationEnableBackendFrameworkChange: "true"}
+			}),
+			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				dgd.Annotations = map[string]string{consts.KubeAnnotationEnableBackendFrameworkChange: "true"}
+				dgd.Spec.BackendFramework = sglangBackendFramework
+				betaWorkerComponent(dgd).Experimental = &nvidiacomv1beta1.ExperimentalSpec{
+					Checkpoint: &nvidiacomv1beta1.ComponentCheckpointConfig{Enabled: true},
+				}
+			}),
+			wantWebhookErrs: []string{`spec.backendFramework: Forbidden: cannot be changed while component "worker" has experimental.checkpoint enabled before or after the update`},
+		},
+		{
+			name:               "opted-in backend framework change is rejected before worker-hash migration",
+			seedWithoutWebhook: true,
+			oldDeployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				dgd.Annotations = map[string]string{
+					consts.KubeAnnotationEnableBackendFrameworkChange: "true",
+					consts.AnnotationCurrentWorkerHash:                "abc12345",
+				}
+			}),
+			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				dgd.Annotations = map[string]string{
+					consts.KubeAnnotationEnableBackendFrameworkChange: "true",
+					consts.AnnotationCurrentWorkerHash:                "abc12345",
+				}
+				dgd.Spec.BackendFramework = sglangBackendFramework
+			}),
+			wantWebhookErrs: []string{"spec.backendFramework: Forbidden: cannot be changed until the operator sets annotation nvidia.com/current-worker-hash-v2; retry after its next reconcile"},
+		},
+		{
+			name:               "opted-in backend framework change is admitted after worker-hash migration",
+			seedWithoutWebhook: true,
+			oldDeployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				dgd.Annotations = map[string]string{
+					consts.KubeAnnotationEnableBackendFrameworkChange: "true",
+					consts.AnnotationCurrentWorkerHash:                "abc12345",
+					consts.AnnotationCurrentWorkerHashV2:              "b59470dd",
+				}
+			}),
+			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				dgd.Annotations = map[string]string{
+					consts.KubeAnnotationEnableBackendFrameworkChange: "true",
+					consts.AnnotationCurrentWorkerHash:                "abc12345",
+					consts.AnnotationCurrentWorkerHashV2:              "b59470dd",
+				}
+				dgd.Spec.BackendFramework = sglangBackendFramework
+			}),
 		},
 		// Terminating updates. A finalizer can hold a DGD terminating for an
 		// arbitrary period, so durable controller-owned metadata still has to be
@@ -4392,7 +4892,7 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 	tests = append(tests, probeDGDAdmissionCases()...)
 
 	t.Log("Add the LPX scenarios to the same DGD admission table")
-	tests = append(tests, lpxDGDAdmissionCases()...)
+	tests = append(tests, lpxDGDAdmissionCases(t)...)
 
 	t.Log("Add the explicit-role multinode sidecar cases shared by every supported backend and both API versions")
 	for _, backend := range []string{admissionSGLangBackend, admissionVLLMBackend, admissionTRTLLMBackend} {
@@ -4408,6 +4908,9 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 
 	t.Log("Add root environment name uniqueness and full-list ratcheting in both source APIs")
 	tests = append(tests, environmentDGDAdmissionCases(t)...)
+
+	t.Log("Validate explicit Retune ownership and type-selected frontend wiring in both APIs")
+	tests = append(tests, retuneDGDAdmissionCases(t)...)
 
 	t.Log("Own one topology fixture for all DGD admission scenarios")
 	createTestClusterTopology(t, admissionEnv.ForTest(t))

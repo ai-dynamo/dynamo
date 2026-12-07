@@ -11,8 +11,10 @@ multimodal UUIDs, and the model-specific prefill/decode handoff.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any, Optional
 
@@ -59,6 +61,12 @@ logger = logging.getLogger(__name__)
 IMAGE_URL_KEY = "image_url"
 VIDEO_URL_KEY = "video_url"
 AUDIO_URL_KEY = "audio_url"
+
+MmUuids = dict[str, list[str | None]]
+
+# Dedicated so that a burst of image hashes cannot occupy asyncio's default
+# executor, which media loading and other to_thread callers share.
+_MM_UUID_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="mm-uuid")
 
 
 def mark_forwarded_mm_hashes_for_routing(
@@ -324,6 +332,7 @@ class PreparedMultimodalInput:
     pre_rendered_prompt: Any = None
     # Custom JSON by engine modality; kept apart so media policy never reads it.
     custom_data: Optional[dict[str, Any]] = None
+    mm_uuids: Optional[MmUuids] = None
 
 
 class MissingMultimodalHandoffError(ValueError):
@@ -978,16 +987,13 @@ class VllmMultimodalRequestProcessor:
         finally:
             _nvtx.end_range(rng)
 
-    def build_tokens_prompt(
+    async def resolve_mm_uuids(
         self,
         request: dict[str, Any],
         multi_modal_data: Optional[dict[str, Any]],
         mm_processor_kwargs: Optional[dict[str, Any]],
-        *,
-        custom_data: Optional[dict[str, Any]] = None,
-    ) -> TokensPrompt:
-        """Create a TokensPrompt with stable multimodal UUIDs."""
-        extra_args = request.get("extra_args") or {}
+    ) -> Optional[MmUuids]:
+        """Return the client or frontend UUIDs, else hash the loaded images."""
         raw_mm_data = request.get("multi_modal_data") or {}
         mm_uuids = _build_user_mm_uuids(
             request.get("multi_modal_uuids"),
@@ -1001,17 +1007,38 @@ class VllmMultimodalRequestProcessor:
         )
         if mm_uuids is None:
             mm_uuids = _build_forwarded_mm_uuids(
-                extra_args,
+                request.get("extra_args") or {},
                 self.use_unified_vision_chunk,
             )
-        if mm_uuids is None and self.embedding_loader is None:
-            mm_uuids = compute_mm_uuids(multi_modal_data)
-            if mm_uuids is not None:
-                logger.warning(
-                    "No frontend multimodal hashes were provided; recomputed "
-                    "image UUIDs may not match routing decisions"
-                )
+        # In EPD mode multi_modal_data carries pre-computed embeddings from the
+        # encode worker, not raw images, and raw-image identity lives upstream
+        # at the Router / URL-keyed encoder cache.
+        if (
+            mm_uuids is not None
+            or self.embedding_loader is not None
+            or not multi_modal_data
+        ):
+            return mm_uuids
+        mm_uuids = await asyncio.get_running_loop().run_in_executor(
+            _MM_UUID_EXECUTOR, compute_mm_uuids, multi_modal_data
+        )
+        if mm_uuids is not None:
+            logger.warning(
+                "No frontend multimodal hashes were provided; recomputed "
+                "image UUIDs may not match routing decisions"
+            )
+        return mm_uuids
 
+    def build_tokens_prompt(
+        self,
+        request: dict[str, Any],
+        multi_modal_data: Optional[dict[str, Any]],
+        mm_processor_kwargs: Optional[dict[str, Any]],
+        *,
+        custom_data: Optional[dict[str, Any]] = None,
+        mm_uuids: Optional[MmUuids],
+    ) -> TokensPrompt:
+        """Create a TokensPrompt from UUIDs that resolve_mm_uuids returned."""
         prompt_kwargs: dict[str, Any] = {
             "prompt_token_ids": self._adapt_image_placeholders(
                 request["token_ids"],
@@ -1181,10 +1208,18 @@ class VllmMultimodalRequestProcessor:
             raise InvalidArgument(
                 "Custom JSON cannot be merged into frontend-processed multimodal kwargs"
             )
+
+        mm_uuids = None
+        if pre_rendered is None and not request.get("prompt_embeds"):
+            mm_uuids = await self.resolve_mm_uuids(
+                request_for_prompt, multi_modal_data, mm_processor_kwargs
+            )
+
         return PreparedMultimodalInput(
             request=request_for_prompt,
             multi_modal_data=multi_modal_data,
             mm_processor_kwargs=mm_processor_kwargs,
             pre_rendered_prompt=pre_rendered,
             custom_data=custom_data or None,
+            mm_uuids=mm_uuids,
         )

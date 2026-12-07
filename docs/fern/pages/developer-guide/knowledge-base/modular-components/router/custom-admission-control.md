@@ -219,6 +219,7 @@ What exists only while a request is classified is on the `ClassifyRequest` itsel
 | `due_at()` | Queue deadline set by the classifier, if any |
 | `progress().context_tokens()` | Live context high-water mark from input and generated tokens; this measures logical context, not physical KV occupancy |
 | `progress().reply_tool_call()` | Whether the reply ended in a tool call (`finish_reason: tool_calls` on any choice of the chat response stream). `None` until a choice finishes, which can be shortly after the request's terminal event, so keep the `progress()` handle to read it later. It describes the reply, not its delivery to the client. It stays `None` when the reply did not finish, for `/v1/completions`, with a Python chat processor, and when the router runs outside the frontend process |
+| `progress().reply_single_choice_stop()` | Whether the native chat frontend observed a single-choice `stop` after tool parsing. Another finish reason or a subsequent stream error can disqualify the stop. Returns `None` until a choice finishes. The signal can arrive after the request's terminal event and describes the reply stream. |
 
 ### Router Context
 
@@ -373,7 +374,7 @@ Implement `on_event` when the classifier tracks active requests or session capac
 | `Completed` | Release request state and read final context-token usage when available |
 | `Aborted` | Release request state after rejection, cancellation, or failure |
 
-Dynamo delivers events in lifecycle order. Keep callbacks short so they do not delay new admission decisions, and release waiting-request state when a client cancels. For a working stateful implementation, see the [ThunderAgent classifier](https://github.com/ai-dynamo/dynamo/blob/main/lib/router-plugins/builtin/src/thunderagent/request_classifier/mod.rs).
+Dynamo delivers events in lifecycle order. Keep callbacks short so they do not delay new admission decisions, and release waiting-request state when a client cancels. For a working stateful implementation, see the [ThunderAgent classifier](https://github.com/ai-dynamo/dynamo/blob/main/lib/router/plugins/builtin/src/thunderagent/request_classifier/mod.rs).
 
 ## Link the Classifier Into Dynamo
 
