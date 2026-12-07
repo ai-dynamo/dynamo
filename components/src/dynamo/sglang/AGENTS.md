@@ -19,6 +19,9 @@ exactly one SGLang release: the one it pins. The pattern:
    Do not add try/except fallbacks for the previous release.
 3. If `_compat.py` becomes trivial re-exports, inline the imports and delete the file.
 
+The XPU image is bumped in its own PR and may lag the CUDA pin. Keep only the
+fallbacks it needs, mark them "XPU only", and delete them in the XPU bump.
+
 **When you encounter a new SGLang API breakage**: adapt `_compat.py` to the pinned
 release. Do not scatter try/except blocks across component files. Do not version-check
 with `sglang.__version__`.

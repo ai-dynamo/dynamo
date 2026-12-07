@@ -10,7 +10,9 @@ rest of the component can import from here.
 
 Policy: support exactly one SGLang release, the one Dynamo pins. A bump moves
 Dynamo to the new release and deletes any code that only served the old one;
-do not keep fallbacks for older releases.
+do not keep fallbacks for older releases. The only exception is the XPU image,
+which is bumped in its own PR and may lag the CUDA pin; its fallbacks are
+marked "XPU only" and are deleted in that bump.
 
 Runtime data-contract notes (not code-level shims):
 
@@ -248,9 +250,18 @@ def import_qwen_vl_media_module() -> ModuleType | None:
     """Return SGLang's Qwen VL media-processing module, or None if absent."""
     try:
         from sglang.srt.multimodal import qwen_vl_media_processing
+
+        return qwen_vl_media_processing
+    except ImportError:
+        pass
+    try:
+        # XPU only: the XPU image is still on SGLang 0.5.23, before sglang#46413
+        # moved the Qwen VL media constants. Remove when XPU bumps to 1.0.0.
+        from sglang.srt.multimodal.processors import qwen_vl
+
+        return qwen_vl
     except ImportError:
         return None
-    return qwen_vl_media_processing
 
 
 def get_tokenizer_worker_class(server_args: Any) -> type[Any]:
@@ -258,10 +269,17 @@ def get_tokenizer_worker_class(server_args: Any) -> type[Any]:
 
     Deferred: the tokenizer manager imports SGLang's runtime stack.
     """
-    from sglang.srt.managers.tokenizer_manager import (
-        get_tokenizer_worker_class as _get_class,
-    )
-
+    try:
+        from sglang.srt.managers.tokenizer_manager import (
+            get_tokenizer_worker_class as _get_class,
+        )
+    except ImportError:
+        # XPU only: the XPU image is still on SGLang 0.5.23, before sglang#48119
+        # folded TokenizerWorker into TokenizerManager. Remove when XPU bumps
+        # to 1.0.0.
+        from sglang.srt.managers.multi_tokenizer_mixin import (
+            get_tokenizer_worker_class as _get_class,
+        )
     return _get_class(server_args)
 
 
@@ -401,8 +419,13 @@ def supports_external_mm_hashes(engine: Any) -> bool:
     ):
         return True
 
-    # Deferred: this module imports torch and other SGLang runtime modules.
-    from sglang.srt.managers.req_types import MultimodalProcessorOutput
+    # Deferred: these modules import torch and other SGLang runtime modules.
+    try:
+        from sglang.srt.managers.req_types import MultimodalProcessorOutput
+    except ImportError:
+        # XPU only: the XPU image is still on SGLang 0.5.23, before sglang#48087
+        # moved this class to req_types. Remove when XPU bumps to 1.0.0.
+        from sglang.srt.managers.schedule_batch import MultimodalProcessorOutput
 
     async def tokenize_with_consistent_mm_padding(obj):
         tokenized = await tokenize_one(obj)
