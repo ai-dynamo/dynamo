@@ -9,13 +9,11 @@ is late. The lever is which *running* requests decode in each step.
 
 Policy, once per ``schedule()`` call, over running requests in the decode phase:
 
-  interactive   never skipped. With DYN_DECODE_REGULATION_PRIORITY_MIN set:
-                Dynamo request priority (nvext.agent_hints.priority) >= that
-                value; every lower-priority request is regulated. Unset: a
-                request without agent session id, or whose session id starts
-                with DYN_DECODE_REGULATION_INTERACTIVE_PREFIX. Both are read
-                from the vLLM request (``priority``, Dynamo's negated;
-                ``session_id``), which every Dynamo handler path fills
+  interactive   never skipped: Dynamo request priority
+                (nvext.agent_hints.priority) >= DYN_DECODE_REGULATION_PRIORITY_MIN;
+                every lower-priority request is regulated. Read from the vLLM
+                request's ``priority`` (Dynamo's, negated), which every Dynamo
+                handler path fills
   forced        regulated, left out of the last K - 1 steps (by this policy
                 or by vLLM itself); decodes this step (progress bound)
   opportunistic the other regulated requests; first-fit while the predicted
@@ -53,9 +51,8 @@ Environment (prefix DYN_DECODE_REGULATION_):
   K                 a request is forced to decode after K - 1 steps without
                     one
   MAX_OPP_CTX       coarse guard: opportunistic context per step (0 = off)
-  PRIORITY_MIN      requests with Dynamo priority >= this are interactive
-  INTERACTIVE_PREFIX  session-id prefix marking interactive sessions when
-                    PRIORITY_MIN is unset
+  PRIORITY_MIN      requests with Dynamo priority >= this are interactive;
+                    required unless MODE is off
   FAILSAFE_STEPS    fail open (stock vLLM scheduling) after this many
                     consecutive decode-only steps with the step-time bias
                     pinned at its 0.5 / 2.0 clamp (0 = never)
@@ -107,7 +104,6 @@ class DecodeRegulationConfig:
     rho: float = 0.8
     k: int = 4
     max_opp_ctx: int = 0
-    interactive_prefix: str = "interactive-"
     priority_min: Optional[int] = None
     failsafe_steps: int = 200
     deadline: Optional[tuple] = None  # (ttft_ms, per_token_ms)
@@ -165,11 +161,14 @@ class DecodeRegulationConfig:
         if c.k < 1:
             raise ValueError("DYN_DECODE_REGULATION_K must be >= 1")
         c.max_opp_ctx = int(env.get("DYN_DECODE_REGULATION_MAX_OPP_CTX", c.max_opp_ctx))
-        c.interactive_prefix = env.get(
-            "DYN_DECODE_REGULATION_INTERACTIVE_PREFIX", c.interactive_prefix
-        )
         if env.get("DYN_DECODE_REGULATION_PRIORITY_MIN", "").strip():
             c.priority_min = int(env["DYN_DECODE_REGULATION_PRIORITY_MIN"])
+        elif c.enabled:
+            raise ValueError(
+                "DYN_DECODE_REGULATION_PRIORITY_MIN must be set when "
+                "DYN_DECODE_REGULATION_MODE is not off: requests with at least "
+                "this Dynamo priority are interactive"
+            )
         c.failsafe_steps = int(
             env.get("DYN_DECODE_REGULATION_FAILSAFE_STEPS", c.failsafe_steps)
         )
@@ -198,21 +197,13 @@ class DecodeRegulationConfig:
 
 
 def interactive_from_request(req: Any, cfg: DecodeRegulationConfig) -> bool:
-    """Whether a vLLM request is interactive (never skipped).
+    """Whether a vLLM request is interactive (never skipped): its Dynamo
+    priority is at least ``priority_min``.
 
-    Reads what every Dynamo handler path already passes to ``engine.generate``:
-    ``priority`` (Dynamo's priority, negated, as vLLM schedules by it) and
-    ``session_id`` (``agent_context.session_id``). With ``priority_min``, a
-    request is interactive iff its Dynamo priority is at least ``priority_min``.
-    Without it, a request is interactive unless it has a session id that does
-    not start with ``interactive_prefix``."""
-    if cfg.priority_min is not None:
-        return -req.priority >= cfg.priority_min
-    sid = req.session_id
-    if not isinstance(sid, str) or not sid.strip():
-        return True
-    prefix = cfg.interactive_prefix
-    return bool(prefix) and sid.strip().startswith(prefix)
+    Reads ``priority``, which every Dynamo handler path already passes to
+    ``engine.generate`` (Dynamo's priority, negated, as vLLM schedules by it).
+    Without ``priority_min`` (regulation off) every request is interactive."""
+    return cfg.priority_min is None or -req.priority >= cfg.priority_min
 
 
 # ---------------------------------------------------------------------------
@@ -435,12 +426,8 @@ def cand_from_request(
     return _cand(req, _static_from_request(req, cfg), cfg, now_ms)
 
 
-def request_fields(cfg: DecodeRegulationConfig) -> tuple:
-    """The vLLM ``Request`` fields regulation reads or writes under ``cfg``."""
-    fields = ("next_decode_eligible_step",)
-    if cfg.priority_min is not None:
-        return fields + ("priority",)
-    return fields + ("session_id",)
+# The vLLM ``Request`` fields regulation writes (the skip) and reads (the class).
+REQUEST_FIELDS = ("next_decode_eligible_step", "priority")
 
 
 def _request_sets(request_cls: Any, attr: str) -> str:
@@ -468,15 +455,14 @@ def _request_sets(request_cls: Any, attr: str) -> str:
 def vllm_skip_unsupported(
     scheduler_cls: Any,
     request_cls: Any,
-    fields: Iterable[str] = ("next_decode_eligible_step",),
+    fields: Iterable[str] = REQUEST_FIELDS,
 ) -> str:
     """Why vLLM's scheduler cannot carry regulation, or "" if it can.
 
     The skip relies on vLLM internals that are not a public API: ``Request`` sets
     ``next_decode_eligible_step``, and ``Scheduler.schedule()`` increments
     ``current_step`` before its running loop compares the two. Classification
-    reads ``Request.priority`` or ``Request.session_id`` (``fields``, from
-    ``request_fields``). A vLLM upgrade that changes any of these disables
+    reads ``Request.priority``. A vLLM upgrade that changes any of these disables
     regulation (stock scheduling) instead of failing.
 
     ``request_cls`` may be a plugin's subclass of vLLM's ``Request`` (vLLM-Omni

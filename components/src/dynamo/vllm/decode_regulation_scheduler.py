@@ -23,7 +23,6 @@ from vllm.v1.request import Request
 from dynamo.vllm.decode_regulation import (
     DecodeRegulationConfig,
     DecodeRegulationMixin,
-    request_fields,
     vllm_skip_unsupported,
 )
 from dynamo.vllm.instrumented_scheduler import InstrumentedScheduler
@@ -36,9 +35,7 @@ class DecodeRegulationScheduler(DecodeRegulationMixin, InstrumentedScheduler):
         super().__init__(vllm_config, *args, **kwargs)
         cfg = DecodeRegulationConfig.from_env()
         unsupported = []
-        skip_unsupported = vllm_skip_unsupported(
-            Scheduler, Request, request_fields(cfg)
-        )
+        skip_unsupported = vllm_skip_unsupported(Scheduler, Request)
         if skip_unsupported:
             unsupported.append(skip_unsupported)
         # Read directly: a vLLM rename must fail here, not pass as "supported".

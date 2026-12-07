@@ -25,7 +25,7 @@ Agentic workloads, such as coding, research and browsing agents, keep many long-
 
 Every scheduler step, over the running requests in the decode phase:
 
-1. **Classify.** Requests with priority at or above `DYN_DECODE_REGULATION_PRIORITY_MIN` are interactive and are never deferred. Every other request is regulated. The scheduler reads the priority and agent session ID that Dynamo passes to vLLM with every request, so classification works the same with Dynamo's tokenizer, `--use-vllm-tokenizer` and token-in, token-out requests.
+1. **Classify.** Requests with priority at or above `DYN_DECODE_REGULATION_PRIORITY_MIN` are interactive and are never deferred. Every other request is regulated. The scheduler reads the priority that Dynamo passes to vLLM with every request, so classification works the same with Dynamo's tokenizer, `--use-vllm-tokenizer` and token-in, token-out requests.
 2. **Set the step target.** With `DYN_DECODE_REGULATION_DEADLINE` set, each interactive request gets the per-token time it can still afford:
 
    ```text
@@ -119,8 +119,7 @@ Set these on the vLLM worker.
 | Environment variable | Default | Description |
 |---|---|---|
 | `DYN_DECODE_REGULATION_MODE` | `off` | `off`, `observe` (decide and report, never skip) or `class_blind` (regulate). Boolean values also work: `true` means `class_blind` and `false` means `off`. |
-| `DYN_DECODE_REGULATION_PRIORITY_MIN` | unset | Requests with priority at or above this value are interactive. Unset: a request is interactive unless it carries an agent session ID that does not start with `DYN_DECODE_REGULATION_INTERACTIVE_PREFIX`. |
-| `DYN_DECODE_REGULATION_INTERACTIVE_PREFIX` | `interactive-` | Agent session IDs with this prefix are interactive. Used only when `DYN_DECODE_REGULATION_PRIORITY_MIN` is unset. |
+| `DYN_DECODE_REGULATION_PRIORITY_MIN` | unset | Requests with priority at or above this value are interactive; every other request is regulated. Required unless the mode is `off`: the worker does not start without it. |
 | `DYN_DECODE_REGULATION_DEADLINE` | unset | `ttft_ms,per_token_ms` of the interactive end-to-end deadline. Unset: the fixed per-token target below. |
 | `DYN_DECODE_REGULATION_SLACK_MARGIN` | `0.9` | Share of the remaining deadline the target plans on, above 0 and at most 1. Lower values protect more. |
 | `DYN_DECODE_REGULATION_TAU_INTERACTIVE_MS` | `18.48` | Fixed per-token target, used when `DYN_DECODE_REGULATION_DEADLINE` is unset. |
@@ -230,5 +229,4 @@ Keep the defaults to protect interactive requests. Lower `K` when worst-case age
 
 - [Prioritize Requests](priority-scheduling.mdx)
 - [Agent Hints](../../developer-guide/additional-resources/nvidia-request-extensions-nvext.md#agent-hints)
-- [Identify Agent Sessions](session-ids.mdx)
 - [Schedule Agents with ThunderAgent](thunderagent-program-scheduler.md)

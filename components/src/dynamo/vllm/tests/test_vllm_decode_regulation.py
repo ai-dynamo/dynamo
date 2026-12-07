@@ -6,6 +6,7 @@ skip mixin driven by a fake scheduler with vLLM's running-loop rules."""
 
 import subprocess
 import sys
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -15,10 +16,10 @@ from dynamo.vllm.decode_regulation import (
     Cand,
     DecodeRegulationConfig,
     DecodeRegulationMixin,
+    REQUEST_FIELDS,
     DecodeRegulationPolicy,
     cand_from_request,
     interactive_from_request,
-    request_fields,
     vllm_skip_unsupported,
 )
 from dynamo.vllm.decode_regulation_fit import fit, load
@@ -32,17 +33,16 @@ pytestmark = [
 
 
 class FakeRequest:
-    """The vLLM ``Request`` fields regulation reads; ``session_id`` and
-    ``priority`` (Dynamo's, negated) are what Dynamo passes to the engine."""
+    """The vLLM ``Request`` fields regulation reads; ``priority`` is Dynamo's,
+    negated, as Dynamo passes it to the engine."""
 
-    def __init__(self, rid, ctx, session_id=None, prompt=None, decoded=1, priority=0):
+    def __init__(self, rid, ctx, prompt=None, decoded=1, priority=0):
         self.request_id = rid
         self.num_prompt_tokens = ctx if prompt is None else prompt
         self.num_computed_tokens = ctx
         self.num_output_tokens = decoded
         self.is_prefill_chunk = self.num_computed_tokens < self.num_prompt_tokens
         self.next_decode_eligible_step = 0
-        self.session_id = session_id
         self.priority = priority
         self.arrival_time = None
         self.sampling_params = SimpleNamespace(max_tokens=None)
@@ -97,19 +97,20 @@ class Sched(DecodeRegulationMixin, FakeV031Scheduler):
 
 
 def cfg(mode="class_blind", **kw):
-    c = DecodeRegulationConfig(mode=mode, log_s=1e9)
+    c = DecodeRegulationConfig(mode=mode, priority_min=1, log_s=1e9)
     for k, v in kw.items():
         setattr(c, k, v)
     return c
 
 
-AGENT = "root"  # an agent session id: no interactive prefix
+CHAT = -1  # vLLM priority of a Dynamo priority 1 (interactive) request
+PMIN = {"DYN_DECODE_REGULATION_PRIORITY_MIN": "1"}
 
 
 def overloaded(n_subs=8, ctx=100_000):
     """One interactive chat, an agent's main session, and n_subs subagents."""
-    reqs = [FakeRequest("chat", 20_000), FakeRequest("main", ctx, AGENT)]
-    reqs += [FakeRequest(f"s{i}", ctx, AGENT) for i in range(n_subs)]
+    reqs = [FakeRequest("chat", 20_000, priority=CHAT), FakeRequest("main", ctx)]
+    reqs += [FakeRequest(f"s{i}", ctx) for i in range(n_subs)]
     return reqs
 
 
@@ -212,15 +213,9 @@ def test_trace_file_per_data_parallel_rank(tmp_path):
 
 
 def test_prefill_requests_are_never_skipped():
-    reqs = overloaded() + [FakeRequest("p", 100_000, AGENT, prompt=200_000)]
+    reqs = overloaded() + [FakeRequest("p", 100_000, prompt=200_000)]
     s = Sched(reqs, cfg())
     assert "p" in step(s)
-
-
-def test_requests_without_identity_are_never_skipped():
-    reqs = [FakeRequest(f"x{i}", 100_000) for i in range(12)]
-    s = Sched(reqs, cfg())
-    assert step(s) == {r.request_id for r in reqs}
 
 
 # --- policy ----------------------------------------------------------------
@@ -277,18 +272,18 @@ def test_interactive_request_without_a_residual_keeps_the_fixed_target():
 
 def test_deadline_target_from_arrival_and_max_tokens():
     c = DecodeRegulationConfig(
-        mode="class_blind", deadline=(500.0, 18.48), slack_margin=1.0
+        mode="class_blind", priority_min=1, deadline=(500.0, 18.48), slack_margin=1.0
     )
-    r = FakeRequest("chat", 20_000, decoded=4)
+    r = FakeRequest("chat", 20_000, decoded=4, priority=CHAT)
     r.arrival_time = 100.0
     r.sampling_params.max_tokens = 64
     # 200 ms in: (500 + 18.48 * 64 - 200) ms left for 60 tokens
     got = cand_from_request(r, c, now=100.2).tau_ms
     assert abs(got - (500 + 18.48 * 64 - 200) / 60) < 1e-6
-    agent = FakeRequest("a", 20_000, session_id=AGENT)
+    agent = FakeRequest("a", 20_000)
     agent.arrival_time, agent.sampling_params.max_tokens = 100.0, 64
     assert cand_from_request(agent, c, now=100.2).tau_ms is None
-    plain = DecodeRegulationConfig(mode="class_blind")
+    plain = DecodeRegulationConfig(mode="class_blind", priority_min=1)
     assert cand_from_request(r, plain, now=100.2).tau_ms is None
 
 
@@ -296,6 +291,7 @@ def test_config_deadline_from_env():
     c = DecodeRegulationConfig.from_env(
         {
             "DYN_DECODE_REGULATION_MODE": "class_blind",
+            **PMIN,
             "DYN_DECODE_REGULATION_DEADLINE": "500,18.48",
             "DYN_DECODE_REGULATION_SLACK_MARGIN": "0.8",
         }
@@ -331,39 +327,17 @@ def test_bias_moves_toward_actual_over_raw_prediction():
 
 
 @pytest.mark.parametrize(
-    ("session_id", "expected"),
-    [
-        (None, True),
-        ("", True),
-        ("interactive-3", True),
-        ("root", False),
-    ],
+    ("dynamo_priority", "expected"),
+    [(5, True), (1, True), (0, False), (-2, False)],  # unset priority is 0
 )
-def test_interactive_from_session_id(session_id, expected):
-    req = SimpleNamespace(session_id=session_id, priority=0)
-    assert interactive_from_request(req, cfg()) is expected
-
-
-@pytest.mark.parametrize(
-    ("dynamo_priority", "session_id", "expected"),
-    [
-        (5, None, True),
-        (1, "root", True),
-        (0, None, False),  # unset priority is 0
-        (-2, None, False),
-        # the session prefix rule does not apply in priority mode
-        (0, "interactive-3", False),
-    ],
-)
-def test_interactive_from_priority(dynamo_priority, session_id, expected):
-    req = SimpleNamespace(session_id=session_id, priority=-dynamo_priority)
+def test_interactive_from_priority(dynamo_priority, expected):
+    req = SimpleNamespace(priority=-dynamo_priority)
     assert interactive_from_request(req, cfg(priority_min=1)) is expected
 
 
 def test_summary_counts_both_classes():
     reqs = overloaded(n_subs=2, ctx=10_000)
-    reqs[0].priority = -1  # Dynamo priority 1
-    s = Sched(reqs, cfg("class_blind", priority_min=1))
+    s = Sched(reqs, cfg("class_blind"))
     step(s)
     line = s._reg_stats.summary_and_reset(1.0)
     assert "interactive=1 regulated=3 " in line
@@ -431,18 +405,16 @@ def test_failsafe_resets_when_bias_recovers():
 
 def test_config_priority_from_env():
     c = DecodeRegulationConfig.from_env(
-        {
-            "DYN_DECODE_REGULATION_MODE": "class_blind",
-            "DYN_DECODE_REGULATION_PRIORITY_MIN": "1",
-        }
+        {"DYN_DECODE_REGULATION_MODE": "class_blind", **PMIN}
     )
     assert c.priority_min == 1
-    assert (
-        DecodeRegulationConfig.from_env(
-            {"DYN_DECODE_REGULATION_MODE": "class_blind"}
-        ).priority_min
-        is None
-    )
+
+
+@pytest.mark.parametrize("mode", ["observe", "class_blind", "on"])
+def test_config_requires_priority_min_unless_off(mode):
+    with pytest.raises(ValueError, match="PRIORITY_MIN"):
+        DecodeRegulationConfig.from_env({"DYN_DECODE_REGULATION_MODE": mode})
+    assert DecodeRegulationConfig.from_env({}).priority_min is None
 
 
 @pytest.mark.parametrize(
@@ -450,7 +422,7 @@ def test_config_priority_from_env():
     [("true", "class_blind"), ("on", "class_blind"), ("false", "off"), ("no", "off")],
 )
 def test_config_mode_accepts_booleans(value, mode):
-    c = DecodeRegulationConfig.from_env({"DYN_DECODE_REGULATION_MODE": value})
+    c = DecodeRegulationConfig.from_env({"DYN_DECODE_REGULATION_MODE": value, **PMIN})
     assert c.mode == mode
 
 
@@ -465,13 +437,16 @@ def test_config_mode_accepts_booleans(value, mode):
 )
 def test_config_rejects_out_of_range_shares(env):
     with pytest.raises(ValueError):
-        DecodeRegulationConfig.from_env({"DYN_DECODE_REGULATION_MODE": "on", **env})
+        DecodeRegulationConfig.from_env(
+            {"DYN_DECODE_REGULATION_MODE": "on", **PMIN, **env}
+        )
 
 
 def test_config_from_env():
     c = DecodeRegulationConfig.from_env(
         {
             "DYN_DECODE_REGULATION_MODE": "class_blind",
+            **PMIN,
             "DYN_DECODE_REGULATION_K": "3",
             "DYN_DECODE_REGULATION_COEFFS": "1,2,0.5",
         }
@@ -479,11 +454,14 @@ def test_config_from_env():
     assert (c.mode, c.k, c.coeffs) == ("class_blind", 3, (1.0, 2.0, 0.5))
     assert not DecodeRegulationConfig.from_env({}).enabled
     with pytest.raises(ValueError):
-        DecodeRegulationConfig.from_env({"DYN_DECODE_REGULATION_MODE": "fastest"})
+        DecodeRegulationConfig.from_env(
+            {"DYN_DECODE_REGULATION_MODE": "fastest", **PMIN}
+        )
     with pytest.raises(ValueError):
         DecodeRegulationConfig.from_env(
             {
                 "DYN_DECODE_REGULATION_MODE": "class_blind",
+                **PMIN,
                 "DYN_DECODE_REGULATION_K": "0",
             }
         )
@@ -491,7 +469,7 @@ def test_config_from_env():
     assert not DecodeRegulationConfig.from_env(
         {"DYN_DECODE_REGULATION_K": "0", "DYN_DECODE_REGULATION_COEFFS": "x"}
     ).enabled
-    on = DecodeRegulationConfig.from_env({"DYN_DECODE_REGULATION_MODE": "on"})
+    on = DecodeRegulationConfig.from_env({"DYN_DECODE_REGULATION_MODE": "on", **PMIN})
     assert on.mode == "class_blind"
 
 
@@ -516,7 +494,7 @@ def test_identity_cache_follows_running_set():
     step(s)
     assert set(s._reg_static) == {r.request_id for r in reqs}
     # identity is read once: a later change to the request is not seen
-    reqs[1].session_id = None
+    reqs[1].priority = CHAT
     assert s._reg_static["main"].interactive is False
     for k in range(10):  # finished requests are dropped, in batches
         s.running = [FakeRequest(f"n{k}-{i}", 1_000) for i in range(20)]
@@ -557,10 +535,37 @@ def test_no_regulation_without_an_interactive_request():
     assert not d.engaged and not d.skip
 
 
+# --- per-step overhead ------------------------------------------------------
+
+
+def test_decision_cost_per_running_request(record_property):
+    """A number to watch: the time to choose one step's decodes, per running
+    request, with a large overloaded batch. About 1-2 us on a laptop CPU; the
+    bound leaves room for slow CI runners, not for an algorithmic regression."""
+    n = 512
+    s = Sched(overloaded(n_subs=n - 2), cfg())
+    s._reg_apply()  # fills the per-request identity cache
+    times = []
+    for _ in range(50):
+        t = time.perf_counter()
+        d = s._reg_apply()
+        times.append(time.perf_counter() - t)
+        assert d.engaged
+    per_request_us = sorted(times)[len(times) // 2] / n * 1e6
+    record_property("decode_regulation_decide_us_per_request", round(per_request_us, 3))
+    assert per_request_us < 25.0
+
+
 # --- vLLM internals the skip relies on --------------------------------------
 
 
 class _Req:
+    def __init__(self):
+        self.next_decode_eligible_step = 0
+        self.priority: int = 0
+
+
+class _ReqWithoutPriority:
     def __init__(self):
         self.next_decode_eligible_step = 0
 
@@ -568,13 +573,6 @@ class _Req:
 class _ReqWithoutField:
     def __init__(self):
         self.num_computed_tokens = 0
-
-
-class _ReqWithClassFields(_Req):
-    def __init__(self):
-        super().__init__()
-        self.priority: int = 0
-        self.session_id = None
 
 
 class _PluginReq(_Req):
@@ -633,13 +631,10 @@ def test_skip_support_check_disables_on_changed_vllm(sched, req, reason):
     assert reason in vllm_skip_unsupported(sched, req)
 
 
-def test_skip_support_check_covers_the_classification_fields():
-    priority_fields = request_fields(cfg(priority_min=1))
-    session_fields = request_fields(cfg())
-    assert "priority" in priority_fields and "session_id" in session_fields
-    for fields in (priority_fields, session_fields):
-        assert vllm_skip_unsupported(_Sched, _ReqWithClassFields, fields) == ""
-        assert "has no" in vllm_skip_unsupported(_Sched, _Req, fields)
+def test_skip_support_check_covers_the_classification_field():
+    assert "priority" in REQUEST_FIELDS
+    assert vllm_skip_unsupported(_Sched, _Req) == ""
+    assert "has no priority" in vllm_skip_unsupported(_Sched, _ReqWithoutPriority)
 
 
 def test_requests_without_the_field_disable_regulation():
@@ -656,8 +651,7 @@ from vllm.plugins import load_general_plugins
 load_general_plugins()  # as the engine does; vLLM-Omni swaps in a Request subclass
 import vllm.v1.core.sched.scheduler as s, vllm.v1.request as r
 from dynamo.vllm.decode_regulation import vllm_skip_unsupported
-fields = ("next_decode_eligible_step", "priority", "session_id")
-print("RESULT=" + vllm_skip_unsupported(s.Scheduler, r.Request, fields))
+print("RESULT=" + vllm_skip_unsupported(s.Scheduler, r.Request))
 """
 
 

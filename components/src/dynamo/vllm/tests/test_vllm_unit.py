@@ -2656,6 +2656,7 @@ class TestDecodeRegulationActivation:
 
     def test_mode_selects_regulation_scheduler(self, monkeypatch):
         monkeypatch.setenv("DYN_DECODE_REGULATION_MODE", "observe")
+        monkeypatch.setenv("DYN_DECODE_REGULATION_PRIORITY_MIN", "1")
         engine_cfg = _make_engine_config_with_runner(scheduler_cls=None)
 
         update_engine_config_with_dynamo(_make_dynamo_config(), engine_cfg)
@@ -2665,6 +2666,7 @@ class TestDecodeRegulationActivation:
     def test_mode_replaces_instrumented_scheduler_default(self, monkeypatch):
         monkeypatch.delenv("DYN_FORWARDPASS_METRIC_PORT", raising=False)
         monkeypatch.setenv("DYN_DECODE_REGULATION_MODE", "class_blind")
+        monkeypatch.setenv("DYN_DECODE_REGULATION_PRIORITY_MIN", "1")
         engine_cfg = _make_engine_config_with_runner(scheduler_cls=None)
 
         update_engine_config_with_dynamo(
@@ -2675,9 +2677,18 @@ class TestDecodeRegulationActivation:
 
     def test_conflicting_scheduler_cls_raises(self, monkeypatch):
         monkeypatch.setenv("DYN_DECODE_REGULATION_MODE", "class_blind")
+        monkeypatch.setenv("DYN_DECODE_REGULATION_PRIORITY_MIN", "1")
         engine_cfg = _make_engine_config_with_runner(scheduler_cls="my.Scheduler")
 
         with pytest.raises(ValueError, match="--scheduler-cls"):
+            update_engine_config_with_dynamo(_make_dynamo_config(), engine_cfg)
+
+    def test_mode_without_priority_min_fails_startup(self, monkeypatch):
+        monkeypatch.setenv("DYN_DECODE_REGULATION_MODE", "class_blind")
+        monkeypatch.delenv("DYN_DECODE_REGULATION_PRIORITY_MIN", raising=False)
+        engine_cfg = _make_engine_config_with_runner(scheduler_cls=None)
+
+        with pytest.raises(ValueError, match="PRIORITY_MIN"):
             update_engine_config_with_dynamo(_make_dynamo_config(), engine_cfg)
 
 
