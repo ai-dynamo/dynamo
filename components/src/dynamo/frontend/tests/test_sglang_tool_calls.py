@@ -540,7 +540,10 @@ class TestJsonArrayParserReparse:  # FRONTEND.4 — JSON-array parser reparse pa
     def _run_forced_choice(tokenizer, text, tool_choice, batch_size):
         # Exercise the shared builder used by inline and process-pool requests.
         processor = SimpleNamespace(
-            tokenizer=tokenizer, tool_call_parser_name="hunyuan", eos_token_ids=[]
+            tokenizer=tokenizer,
+            tool_call_parser_name="hunyuan",
+            eos_token_ids=[],
+            deepseek_spec=None,
         )
         post = SglangProcessor._build_postprocessor(
             processor,
