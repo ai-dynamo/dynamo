@@ -84,6 +84,21 @@ reconciliation. If `Ready` is False, inspect the condition reason with
 `kubectl -n inference describe dynamopoolrelay green` and check the Relay Pod logs. To publish
 serving load, set `DYN_SERVING_LOAD_PUBLISH=1` on the DGD's frontend Pods.
 
+Ensure the target workers use Kubernetes pod-mode discovery. The controller does not infer discovery
+compatibility from DGD annotations, environment variables, commands, or PodTemplates. If the Relay
+does not discover workers, check the workers' discovery settings and the published source namespaces.
+
+The controller reads worker namespaces from `status.components.<name>.runtimeNamespace` and follows
+status-only namespace changes through the source file without rolling Relay Pods. The Relay's own
+`DYN_NAMESPACE` keeps the existing base namespace derived from its Kubernetes namespace and name,
+without a worker hash. This also provides the namespace for frontend load collection, whether or
+not the DGD declares a frontend. Frontend status is not required or inspected.
+
+If a required worker runtime namespace has not been published, `Ready` is Unknown with
+reason `RuntimeNamespacePending`. Existing resources, the source file, and the endpoint remain
+unchanged until the bindings are available. The controller does not derive missing worker namespaces
+from resource names or worker hashes. The shared global Dynamo namespace remains unsupported.
+
 The `podTemplate` follows DGD's Pod configuration shape. Put the image and transport environment
 on its `main` container. You can also set image pull secrets, resources, and sidecars there. The
 operator supplies the main command, listener ports and probes, source volume, service account,
@@ -136,9 +151,12 @@ spec:
   operator joins the frontends with commas, and the Relay splits them there. Like `url`, the Relay
   parses each frontend again when it starts, and does not start with one that it cannot parse, such
   as a URL with a port above 65535.
-- `clusterId` becomes the first part of the pool name. A relay that an earlier operator stored with
-  a `clusterId` outside the DNS-1123 format keeps working, but the API server rejects
-  `globalDiscovery` on it until its `clusterId` has the format.
+- `clusterId` becomes the first part of the pool name. With MCS, it must be the name that MCS gives
+  this cluster (see [Export to Other Clusters with MCS](#export-to-other-clusters-with-mcs)); with a
+  Global Discovery Service run with `--pool-discovery registrations` and no MCS, any stable name
+  that is unique per cluster works. A relay that an earlier operator stored with a `clusterId`
+  outside the DNS-1123 format can keep it, but the API server rejects `globalDiscovery` on it until
+  its `clusterId` has the format.
 - With `globalDiscovery` set, `DYN_RELAY_GLOBAL_DISCOVERY_URL`, `DYN_RELAY_ROUTING_POOL`,
   `DYN_RELAY_ROUTING_POOL_REGION`, and `DYN_RELAY_ROUTING_POOL_FRONTENDS` are reserved. Without it,
   the operator sets none of them, so a relay that sets them in its `podTemplate` keeps working. To
@@ -478,7 +496,6 @@ streams, which name the pool by its ID, to that listing.
 - With `mcs`, use the cluster's ID in its ClusterSet, which the About API's `ClusterProperty`
   `cluster.clusterset.k8s.io` holds.
 - With `karmada`, use this cluster's member cluster name in Karmada.
-- With `--pool-discovery registrations`, any stable name that is unique per cluster works.
 
 The MCS implementation reports on each export in the export's status, with the conditions `Valid`,
 `Ready` and `Conflict`; Karmada writes none. The operator reports on the pool's exports in the

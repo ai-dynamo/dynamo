@@ -24,9 +24,7 @@ use std::time::{Duration, Instant};
 use std::sync::atomic::Ordering;
 
 use dynamo_global_common::PoolLocation;
-use dynamo_global_discovery_client::{
-    Freshness, GlobalDiscoveryClient, RouterCache, RouterReplica,
-};
+use dynamo_global_discovery_client::{Freshness, GlobalDiscoveryClient, RouterCache};
 use dynamo_kv_events::event::KvCacheEventError;
 use dynamo_kv_indexer::cuckoo::{CkfConfig, CkfFailureAction};
 use dynamo_router_protocol::identity::PoolId;
@@ -50,10 +48,7 @@ use super::discovery::{
     DcMembershipView, EndpointMembership, KvCacheDomainKey, MaterializationConflict,
     MaterializationConflictSubject,
 };
-use super::identity::{
-    CanonicalModelRegistration, PoolCatalogSnapshot, PoolRelayIdentity, WorkerRole,
-};
-use super::load::PoolLoadSnapshot;
+use super::identity::{CanonicalModelRegistration, PoolRelayIdentity, WorkerRole};
 use super::membership_watch::DcMembershipWatch;
 use super::namespace_source::discovery::PoolRelayDiscoveryConfig;
 use super::pool_registry::{
@@ -65,12 +60,11 @@ use super::publication::PublicationHubConfig;
 use super::publication::{
     DEFAULT_ACTIVE_POOL_STREAMS, DEFAULT_SNAPSHOT_ENCODING_CONCURRENCY,
     DEFAULT_SNAPSHOT_PROGRESS_TIMEOUT, MAX_BUCKET_COUNT, RegistryPublicationSource,
-    RelayPublicationSource,
 };
 use super::resolution::stable_cluster_id;
 use super::routing_pool::RoutingPoolRegistration;
 use super::serving_load::ServingLoadAggregator;
-use super::topology::{TopologyPublisher, TopologySnapshot};
+use super::topology::TopologyPublisher;
 use super::wan::grpc::{GrpcTransport, PoolRelayGrpcConfig};
 use dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig;
 use dynamo_runtime::utils::retry::{Backoff, FailureStreak};
@@ -86,7 +80,7 @@ use dynamo_state_sync::membership::{
     KvSourceMembershipCoordinator, KvSourceMembershipView, KvSourceMembershipWatch,
 };
 
-pub const DEFAULT_EXPECTED_UNIQUE_BLOCKS: usize = 1_048_576;
+pub(crate) const DEFAULT_EXPECTED_UNIQUE_BLOCKS: usize = 1_048_576;
 const DEFAULT_RECOVERY_FETCH_CONCURRENCY: usize = 16;
 const DEFAULT_PUBLICATION_THRESHOLD: usize = 16;
 const DEFAULT_PUBLICATION_DELAY: Duration = Duration::from_millis(1);
@@ -110,7 +104,7 @@ fn validate_publication_capacity(expected_unique_blocks: usize) -> anyhow::Resul
 
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
-pub enum PoolRelayError {
+pub(crate) enum PoolRelayError {
     #[error("Pool Relay is shutting down")]
     ShuttingDown,
     #[error("Pool Relay actor stopped before completing an accepted command")]
@@ -132,11 +126,16 @@ pub enum PoolRelayError {
     Publisher(String),
 }
 
+/// Producer tuning for the Relay's local KV index.
 #[derive(Debug, Clone)]
 pub struct PoolRelayProducerConfig {
+    /// Expected peak number of unique KV blocks; sizes the local CKF.
     pub expected_unique_blocks: usize,
+    /// Pending events that trigger a publication before the delay expires.
     pub publication_threshold: usize,
+    /// Longest delay before pending events are published, in milliseconds.
     pub publication_delay_ms: u64,
+    /// Time allowed for one worker recovery attempt, in milliseconds.
     pub recovery_attempt_timeout_ms: u64,
 }
 
@@ -151,16 +150,23 @@ impl Default for PoolRelayProducerConfig {
     }
 }
 
+/// Where a Relay learns the namespaces it supervises.
 #[derive(Debug, Clone)]
 pub enum PoolRelaySources {
+    /// Discover endpoints through Dynamo discovery.
     Discovery(PoolRelayDiscoveryConfig),
+    /// Read namespaces from a file that an operator manages.
     File(super::namespace_source::file::PoolRelaySourcesFile),
 }
 
+/// Everything a Relay needs to start.
 #[derive(Debug, Clone)]
 pub struct PoolRelayConfig {
+    /// Where the Relay learns the namespaces it supervises.
     pub sources: PoolRelaySources,
+    /// Tuning for the Relay's local KV index.
     pub producer: PoolRelayProducerConfig,
+    /// WAN transport tuning. `None` serves no gRPC publication stream.
     pub transport: Option<PoolRelayGrpcConfig>,
     /// Root of the Global Discovery Service to read the Global Router
     /// replicas from. `None` reads none.
@@ -202,173 +208,191 @@ struct ActorPublicationConfig {
 #[cfg(feature = "ckf-diagnostics")]
 #[derive(Debug, Clone, Serialize)]
 #[non_exhaustive]
+/// Per-Relay diagnostics returned by [`PoolRelay::stats`].
 pub struct PoolRelayStats {
-    pub identity: PoolRelayIdentityStats,
-    pub endpoints: Vec<PoolRelayEndpointStats>,
+    pub(crate) identity: PoolRelayIdentityStats,
+    pub(crate) endpoints: Vec<PoolRelayEndpointStats>,
 }
 
 #[cfg(feature = "ckf-diagnostics")]
 #[derive(Debug, Clone, Serialize)]
 #[non_exhaustive]
+/// Identity of the Relay runtime that produced the diagnostics.
 pub struct PoolRelayIdentityStats {
-    pub cluster_id: String,
-    pub drt_instance_id: u64,
-    pub relay_incarnation: u64,
+    pub(crate) cluster_id: String,
+    pub(crate) drt_instance_id: u64,
+    pub(crate) relay_incarnation: u64,
 }
 
 #[cfg(feature = "ckf-diagnostics")]
 #[derive(Debug, Clone, Serialize)]
 #[non_exhaustive]
+/// Diagnostics for one serving endpoint and its local pool.
 pub struct PoolRelayEndpointStats {
-    pub serving_endpoint: String,
-    pub lifecycle: String,
-    pub layout_generation: u64,
-    pub cache_domain: Option<PoolRelayCacheDomainStats>,
-    pub membership_conflicts: Vec<String>,
-    pub models: Vec<String>,
-    pub aliases: Vec<String>,
-    pub roles: Vec<String>,
-    pub aggregation: Option<PoolRelayAggregationStats>,
-    pub publication: Option<PoolRelayPublicationStats>,
-    pub recovery: PoolRelayRecoveryStats,
-    pub memory: Option<PoolRelayMemoryStats>,
-    pub actor: PoolRelayActorStats,
+    pub(crate) serving_endpoint: String,
+    pub(crate) lifecycle: String,
+    pub(crate) layout_generation: u64,
+    pub(crate) cache_domain: Option<PoolRelayCacheDomainStats>,
+    pub(crate) membership_conflicts: Vec<String>,
+    pub(crate) models: Vec<String>,
+    pub(crate) aliases: Vec<String>,
+    pub(crate) roles: Vec<String>,
+    pub(crate) aggregation: Option<PoolRelayAggregationStats>,
+    pub(crate) publication: Option<PoolRelayPublicationStats>,
+    pub(crate) recovery: PoolRelayRecoveryStats,
+    pub(crate) memory: Option<PoolRelayMemoryStats>,
+    pub(crate) actor: PoolRelayActorStats,
 }
 
 #[cfg(feature = "ckf-diagnostics")]
 #[derive(Debug, Clone, Serialize)]
 #[non_exhaustive]
+/// Cache-domain identity of one endpoint pool.
 pub struct PoolRelayCacheDomainStats {
-    pub model_artifact: String,
-    pub kv_block_size: u32,
-    pub event_hash_format: u16,
+    pub(crate) model_artifact: String,
+    pub(crate) kv_block_size: u32,
+    pub(crate) event_hash_format: u16,
 }
 
 #[cfg(feature = "ckf-diagnostics")]
 #[derive(Debug, Clone, Serialize)]
 #[non_exhaustive]
+/// One worker rank that contributes to a pool index.
 pub struct PoolRelayMemberStats {
-    pub worker_id: WorkerId,
-    pub dp_rank: DpRank,
-    pub blocks: usize,
+    pub(crate) worker_id: WorkerId,
+    pub(crate) dp_rank: DpRank,
+    pub(crate) blocks: usize,
 }
 
 #[cfg(feature = "ckf-diagnostics")]
 #[derive(Debug, Clone, Serialize)]
 #[non_exhaustive]
+/// Aggregation statistics for one pool index.
 pub struct PoolRelayAggregationStats {
-    pub members: Vec<PoolRelayMemberStats>,
-    pub contribution_count: usize,
-    pub unique_block_count: usize,
-    pub unknown_removals: u64,
-    pub parent_not_found: u64,
-    pub capacity_failures: u64,
-    pub occupied_bucket_count: usize,
-    pub occupied_slot_count: usize,
+    pub(crate) members: Vec<PoolRelayMemberStats>,
+    pub(crate) contribution_count: usize,
+    pub(crate) unique_block_count: usize,
+    pub(crate) unknown_removals: u64,
+    pub(crate) parent_not_found: u64,
+    pub(crate) capacity_failures: u64,
+    pub(crate) occupied_bucket_count: usize,
+    pub(crate) occupied_slot_count: usize,
 }
 
 #[cfg(feature = "ckf-diagnostics")]
 #[derive(Debug, Clone, Serialize)]
 #[non_exhaustive]
+/// Publication counters for one pool index.
 pub struct PoolRelayPublicationStats {
-    pub sequence: u64,
-    pub pending_events: usize,
-    pub publication_count: u64,
-    pub unchanged_publication_count: u64,
-    pub physical_touches: u64,
-    pub distinct_touched_buckets: u64,
-    pub emitted_images: u64,
-    pub net_reverted_buckets: u64,
-    pub reset_count: u64,
+    pub(crate) sequence: u64,
+    pub(crate) pending_events: usize,
+    pub(crate) publication_count: u64,
+    pub(crate) unchanged_publication_count: u64,
+    pub(crate) physical_touches: u64,
+    pub(crate) distinct_touched_buckets: u64,
+    pub(crate) emitted_images: u64,
+    pub(crate) net_reverted_buckets: u64,
+    pub(crate) reset_count: u64,
 }
 
 #[cfg(feature = "ckf-diagnostics")]
 #[derive(Debug, Clone, Default, Serialize)]
 #[non_exhaustive]
+/// Recovery counters for one endpoint pool.
 pub struct PoolRelayRecoveryStats {
-    pub degraded_resets: u64,
-    pub rebuild_count: u64,
-    pub rebuild_ns: u64,
-    pub rebuild_max_ns: u64,
-    pub worker_count: usize,
-    pub rank_count: usize,
-    pub recovering_rank_count: usize,
-    pub pending_live_event_count: usize,
-    pub discovered_endpoint_count: usize,
+    pub(crate) degraded_resets: u64,
+    pub(crate) rebuild_count: u64,
+    pub(crate) rebuild_ns: u64,
+    pub(crate) rebuild_max_ns: u64,
+    pub(crate) worker_count: usize,
+    pub(crate) rank_count: usize,
+    pub(crate) recovering_rank_count: usize,
+    pub(crate) pending_live_event_count: usize,
+    pub(crate) discovered_endpoint_count: usize,
 }
 
 #[cfg(feature = "ckf-diagnostics")]
 #[derive(Debug, Clone, Serialize)]
 #[non_exhaustive]
+/// Memory held by one pool index.
 pub struct PoolRelayMemoryStats {
-    pub filter_bytes: usize,
-    pub dirty_tracking_bytes: usize,
-    pub source_lineage_capacity: usize,
-    pub canonical_owner_capacity: usize,
-    pub insertion_scratch_capacity: usize,
+    pub(crate) filter_bytes: usize,
+    pub(crate) dirty_tracking_bytes: usize,
+    pub(crate) source_lineage_capacity: usize,
+    pub(crate) canonical_owner_capacity: usize,
+    pub(crate) insertion_scratch_capacity: usize,
 }
 
 #[cfg(feature = "ckf-diagnostics")]
 #[derive(Debug, Clone, Default, Serialize)]
 #[non_exhaustive]
+/// Mailbox and lifecycle state of one pool actor.
 pub struct PoolRelayActorStats {
-    pub mailbox_depth: usize,
-    pub mailbox_capacity: usize,
-    pub mailbox_wait_ns: u64,
-    pub mailbox_max_wait_ns: u64,
-    pub active_command: Option<String>,
-    pub active_command_age_ms: Option<u64>,
+    pub(crate) mailbox_depth: usize,
+    pub(crate) mailbox_capacity: usize,
+    pub(crate) mailbox_wait_ns: u64,
+    pub(crate) mailbox_max_wait_ns: u64,
+    pub(crate) active_command: Option<String>,
+    pub(crate) active_command_age_ms: Option<u64>,
     pub shutting_down: bool,
-    pub faulted: bool,
-    pub last_error: Option<String>,
+    pub(crate) faulted: bool,
+    pub(crate) last_error: Option<String>,
 }
 
+/// A point-in-time health report for one Relay.
 #[derive(Debug, Clone, Serialize)]
 #[non_exhaustive]
 pub struct PoolRelayHealth {
+    /// Revision and last error of the namespace source.
     pub sources: super::namespace_source::PoolRelaySourcesStatus,
-    pub healthy: bool,
+    pub(crate) healthy: bool,
+    /// Whether the Relay has begun shutting down.
     pub shutting_down: bool,
+    /// Why the Relay host stopped, if it did.
     pub host_last_error: Option<String>,
-    pub endpoint_count: usize,
-    pub active_endpoint_count: usize,
-    pub fenced_endpoint_count: usize,
+    pub(crate) endpoint_count: usize,
+    pub(crate) active_endpoint_count: usize,
+    pub(crate) fenced_endpoint_count: usize,
+    /// Whether the WAN gRPC transport is enabled.
     pub wan_enabled: bool,
+    /// Whether the WAN gRPC server is accepting connections.
     pub wan_serving: bool,
-    pub wan_bound_address: Option<String>,
+    pub(crate) wan_bound_address: Option<String>,
+    /// Why the WAN gRPC server is not serving, if it is not.
     pub wan_last_error: Option<String>,
-    pub global_discovery_enabled: bool,
+    pub(crate) global_discovery_enabled: bool,
     /// Why the Global Router list may be out of date. The Relay keeps the
     /// last list and its router connections, so this does not affect
     /// `healthy` or readiness.
-    pub global_routers_stale_reason: Option<String>,
+    pub(crate) global_routers_stale_reason: Option<String>,
     /// Why the routing pool is not registered though Global Discovery takes
     /// registrations: no answer yet, no region, or a failed call. `None` while
     /// registered, or while the service takes none, as with MCS. Routers skip
     /// an unregistered pool, but the Relay keeps serving and retrying, so this
     /// does not affect `healthy` or readiness.
-    pub routing_pool_unregistered_reason: Option<String>,
+    pub(crate) routing_pool_unregistered_reason: Option<String>,
 }
 
 #[cfg(feature = "ckf-diagnostics")]
 #[derive(Debug, Clone, Serialize)]
 #[non_exhaustive]
+/// A pull-only image of one endpoint's local CKF.
 pub struct PoolRelayDiagnosticSnapshot {
-    pub drt_instance_id: u64,
-    pub relay_incarnation: u64,
-    pub cluster_id: String,
-    pub serving_endpoint: String,
-    pub layout_generation: u64,
-    pub sequence: u64,
-    pub member_count: usize,
-    pub contribution_count: usize,
-    pub unique_block_count: usize,
-    pub format_version: u16,
-    pub seed: u64,
-    pub bucket_count: usize,
-    pub fingerprint_bits: u8,
-    pub slots_per_bucket: u8,
-    pub buckets: Vec<u64>,
+    pub(crate) drt_instance_id: u64,
+    pub(crate) relay_incarnation: u64,
+    pub(crate) cluster_id: String,
+    pub(crate) serving_endpoint: String,
+    pub(crate) layout_generation: u64,
+    pub(crate) sequence: u64,
+    pub(crate) member_count: usize,
+    pub(crate) contribution_count: usize,
+    pub(crate) unique_block_count: usize,
+    pub(crate) format_version: u16,
+    pub(crate) seed: u64,
+    pub(crate) bucket_count: usize,
+    pub(crate) fingerprint_bits: u8,
+    pub(crate) slots_per_bucket: u8,
+    pub(crate) buckets: Vec<u64>,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SlotLifecycle {
@@ -659,6 +683,7 @@ fn is_stronger_source_fault(candidate: CkfFailureAction, current: CkfFailureActi
 pub struct PoolRelay {
     #[cfg(feature = "ckf-diagnostics")]
     cluster_id: Arc<str>,
+    #[cfg(feature = "ckf-diagnostics")]
     relay_identity: PoolRelayIdentity,
     cancel: CancellationToken,
     membership: Mutex<Option<DcMembershipWatch>>,
@@ -666,9 +691,6 @@ pub struct PoolRelay {
     supervisor_complete: CancellationToken,
     terminal: Arc<HostTerminalState>,
     statuses: Arc<RwLock<HashMap<EndpointId, SharedEndpointStatus>>>,
-    pools: Arc<PoolRegistry>,
-    topology: Arc<TopologyPublisher>,
-    publication_source: Arc<RegistryPublicationSource>,
     transport: Option<GrpcTransport>,
     /// Serving-load aggregator feeding the transport; runs only with it.
     serving_load_aggregator: Mutex<Option<JoinHandle<()>>>,
@@ -677,6 +699,7 @@ pub struct PoolRelay {
 }
 
 impl PoolRelay {
+    /// Starts a Relay for `component` and returns once its host tasks are running.
     pub async fn start(
         component: Component,
         cluster_id: String,
@@ -913,6 +936,7 @@ impl PoolRelay {
         Ok(Self {
             #[cfg(feature = "ckf-diagnostics")]
             cluster_id,
+            #[cfg(feature = "ckf-diagnostics")]
             relay_identity,
             cancel,
             membership: Mutex::new(Some(membership)),
@@ -920,9 +944,6 @@ impl PoolRelay {
             supervisor_complete,
             terminal,
             statuses,
-            pools,
-            topology,
-            publication_source,
             transport,
             serving_load_aggregator: Mutex::new(serving_load_aggregator),
             global_routers,
@@ -930,51 +951,9 @@ impl PoolRelay {
         })
     }
 
-    /// The Global Router replicas listed by the Global Discovery Service, or
-    /// `None` without a Global Discovery URL.
-    pub fn subscribe_global_routers(&self) -> Option<watch::Receiver<HashSet<RouterReplica>>> {
-        self.global_routers.as_ref().map(RouterCache::subscribe)
-    }
-
-    pub fn pool_catalog(&self) -> PoolCatalogSnapshot {
-        self.pools.catalog()
-    }
-
-    pub fn watch_pool_catalog(&self) -> watch::Receiver<PoolCatalogSnapshot> {
-        self.pools.watch_catalog()
-    }
-
-    pub const fn relay_identity(&self) -> PoolRelayIdentity {
-        self.relay_identity
-    }
-
-    /// Current derived serving topology: per-namespace model readiness with nested
-    /// adapter states and pool links.
-    pub fn serving_topology(&self) -> Arc<TopologySnapshot> {
-        self.topology.snapshot()
-    }
-
-    pub fn watch_serving_topology(&self) -> watch::Receiver<Arc<TopologySnapshot>> {
-        self.topology.watch()
-    }
-
-    /// Latest authoritative per-pool worker KV occupancy and capacity. Each aggregate
-    /// remains `None` until all declared ranks have supplied the corresponding data.
-    pub fn pool_load(&self) -> Vec<PoolLoadSnapshot> {
-        self.pools.load_snapshots()
-    }
-
-    pub fn watch_pool_load(&self) -> watch::Receiver<Vec<PoolLoadSnapshot>> {
-        self.pools.watch_load()
-    }
-
-    /// Lets drivers consume Relay publication state without coupling Relay to a transport.
-    pub fn publication_source(&self) -> Arc<dyn RelayPublicationSource> {
-        self.publication_source.clone()
-    }
-
+    /// Returns per-endpoint diagnostics for pull-only inspection.
     #[cfg(feature = "ckf-diagnostics")]
-    pub async fn stats(&self) -> Result<PoolRelayStats, PoolRelayError> {
+    pub async fn stats(&self) -> anyhow::Result<PoolRelayStats> {
         let statuses: Vec<_> = self
             .statuses
             .read()
@@ -998,11 +977,12 @@ impl PoolRelay {
         })
     }
 
+    /// Returns the local CKF image for one serving endpoint.
     #[cfg(feature = "ckf-diagnostics")]
     pub async fn diagnostic_snapshot(
         &self,
         endpoint: &EndpointId,
-    ) -> Result<PoolRelayDiagnosticSnapshot, PoolRelayError> {
+    ) -> anyhow::Result<PoolRelayDiagnosticSnapshot> {
         let status = self
             .statuses
             .read()
@@ -1040,7 +1020,7 @@ impl PoolRelay {
     }
 
     /// Force every materialized endpoint to publish its pending cadence tail.
-    pub async fn flush(&self) -> Result<(), PoolRelayError> {
+    pub async fn flush(&self) -> anyhow::Result<()> {
         let statuses: Vec<_> = self.statuses.read().await.values().cloned().collect();
         for status in statuses {
             let handle = status.read().await.actor.clone();
@@ -1051,6 +1031,7 @@ impl PoolRelay {
         Ok(())
     }
 
+    /// Returns the current health report.
     pub async fn health(&self) -> PoolRelayHealth {
         let statuses: Vec<_> = self.statuses.read().await.values().cloned().collect();
         let mut active_endpoint_count = 0;
@@ -1107,11 +1088,13 @@ impl PoolRelay {
         }
     }
 
+    /// Resolves when the Relay's host task has stopped.
     pub async fn wait_for_shutdown(&self) {
         self.supervisor_complete.cancelled().await;
     }
 
-    pub async fn shutdown(&self) -> Result<(), PoolRelayError> {
+    /// Stops the Relay and waits for its tasks to finish.
+    pub async fn shutdown(&self) -> anyhow::Result<()> {
         self.cancel.cancel();
         if let Some(transport) = &self.transport {
             transport.shutdown().await;
@@ -2765,7 +2748,9 @@ mod tests {
     };
 
     use super::super::actor::ActorFaultCategory;
+    use super::super::identity::ModelTarget;
     use super::*;
+    use crate::identity::PoolCatalogSnapshot;
     use dynamo_state_sync::membership::{KvEventSource, KvSourceMembership};
 
     #[test]
@@ -2785,8 +2770,13 @@ mod tests {
             generation: 1,
             domain: Some(domain),
             namespace,
-            registrations: vec![CanonicalModelRegistration::new(
-                super::super::identity::CanonicalModelId::new("llama").unwrap(),
+            registrations: vec![CanonicalModelRegistration::with_target(
+                super::super::identity::CanonicalModelId::new("llama")
+                    .unwrap()
+                    .clone(),
+                ModelTarget::Base {
+                    base_model: super::super::identity::CanonicalModelId::new("llama").unwrap(),
+                },
                 Vec::new(),
             )],
             models: vec!["llama".to_string()],
@@ -2827,22 +2817,6 @@ mod tests {
                 publication_delay: Duration::from_millis(1),
             },
         )
-    }
-
-    fn publication_source(
-        pools: Arc<PoolRegistry>,
-        topology: Arc<TopologyPublisher>,
-        lifecycle: CancellationToken,
-    ) -> Arc<RegistryPublicationSource> {
-        Arc::new(RegistryPublicationSource::new(
-            pools,
-            topology,
-            PoolRelayIdentity::new(11, 7),
-            lifecycle,
-            Arc::new(Semaphore::new(2)),
-            DEFAULT_ACTIVE_POOL_STREAMS,
-            DEFAULT_SNAPSHOT_PROGRESS_TIMEOUT,
-        ))
     }
 
     fn actor_fault(
@@ -3202,49 +3176,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn repeated_relay_start_separates_drt_identity_from_relay_incarnation() {
-        let component = test_component("incarnation").await;
-        let first = PoolRelay::start(
-            component.clone(),
-            "test-dc".to_string(),
-            PoolRelayConfig::default(),
-        )
-        .await
-        .unwrap();
-        let first_identity = first.pool_catalog().identity();
-        first.shutdown().await.unwrap();
-
-        let second = PoolRelay::start(component, "test-dc".to_string(), PoolRelayConfig::default())
-            .await
-            .unwrap();
-        let second_identity = second.pool_catalog().identity();
-        second.shutdown().await.unwrap();
-
-        assert_eq!(
-            first_identity.drt_instance_id(),
-            second_identity.drt_instance_id()
-        );
-        assert_ne!(
-            first_identity.relay_incarnation(),
-            second_identity.relay_incarnation()
-        );
-    }
-
-    #[tokio::test]
-    async fn retained_publication_source_observes_relay_shutdown() {
-        let component = test_component("publication-lifecycle").await;
-        let relay = PoolRelay::start(component, "test-dc".to_string(), PoolRelayConfig::default())
-            .await
-            .unwrap();
-        let source = relay.publication_source();
-
-        relay.shutdown().await.unwrap();
-        tokio::time::timeout(Duration::from_secs(1), source.wait_for_shutdown())
-            .await
-            .expect("retained publication source must observe Relay shutdown");
-    }
-
-    #[tokio::test]
     async fn global_discovery_url_starts_the_router_poller() {
         let component = test_component("global-routers").await;
         let error = PoolRelay::start(
@@ -3300,12 +3231,8 @@ mod tests {
             "{reason}"
         );
         assert!(health.healthy);
-        let mut routers = relay.subscribe_global_routers().unwrap();
-        assert!(routers.borrow().is_empty());
 
         relay.shutdown().await.unwrap();
-        let closed = tokio::time::timeout(Duration::from_secs(1), routers.changed()).await;
-        assert!(closed.expect("the router channel did not close").is_err());
     }
 
     #[tokio::test]
@@ -3363,8 +3290,6 @@ mod tests {
         let terminal = Arc::new(HostTerminalState::default());
         let pools = Arc::new(registry());
         let topology = test_topology();
-        let publication_source =
-            publication_source(pools.clone(), topology.clone(), cancel.child_token());
         let supervisor_complete = CancellationToken::new();
         let supervisor = spawn_host_task_supervisor(
             tokio::spawn(async { Ok(()) }),
@@ -3378,6 +3303,7 @@ mod tests {
         let relay = PoolRelay {
             #[cfg(feature = "ckf-diagnostics")]
             cluster_id: Arc::from("test-dc"),
+            #[cfg(feature = "ckf-diagnostics")]
             relay_identity: PoolRelayIdentity::new(11, 7),
             cancel,
             membership: Mutex::new(None),
@@ -3385,9 +3311,6 @@ mod tests {
             supervisor_complete,
             terminal,
             statuses: Arc::new(RwLock::new(HashMap::new())),
-            pools,
-            topology,
-            publication_source,
             transport: None,
             serving_load_aggregator: Mutex::new(None),
             global_routers: None,
@@ -3460,8 +3383,6 @@ mod tests {
             },
             &PoolCatalogSnapshot::new(PoolRelayIdentity::new(0, 1), 0, Vec::new()),
         ));
-        let publication_source =
-            publication_source(pools.clone(), topology.clone(), cancel.child_token());
         let supervisor_complete = CancellationToken::new();
         let supervisor = spawn_host_task_supervisor(
             host,
@@ -3474,6 +3395,7 @@ mod tests {
         let relay = PoolRelay {
             #[cfg(feature = "ckf-diagnostics")]
             cluster_id: Arc::from("test-dc"),
+            #[cfg(feature = "ckf-diagnostics")]
             relay_identity: PoolRelayIdentity::new(11, 7),
             cancel: cancel.clone(),
             membership: Mutex::new(None),
@@ -3481,9 +3403,6 @@ mod tests {
             supervisor_complete,
             terminal,
             statuses: Arc::new(RwLock::new(HashMap::new())),
-            pools,
-            topology: topology.clone(),
-            publication_source,
             transport: None,
             serving_load_aggregator: Mutex::new(None),
             global_routers: None,
@@ -3586,14 +3505,11 @@ mod tests {
                 })
                 .collect(),
         ));
-        let pools = Arc::new(registry());
-        let topology = test_topology();
         let cancel = CancellationToken::new();
-        let publication_source =
-            publication_source(pools.clone(), topology.clone(), cancel.child_token());
         let relay = PoolRelay {
             #[cfg(feature = "ckf-diagnostics")]
             cluster_id: Arc::from("test-dc"),
+            #[cfg(feature = "ckf-diagnostics")]
             relay_identity: PoolRelayIdentity::new(11, 7),
             cancel,
             membership: Mutex::new(None),
@@ -3601,9 +3517,6 @@ mod tests {
             supervisor_complete: CancellationToken::new(),
             terminal: Arc::new(HostTerminalState::default()),
             statuses,
-            pools,
-            topology,
-            publication_source,
             transport: None,
             serving_load_aggregator: Mutex::new(None),
             global_routers: None,
@@ -3634,8 +3547,13 @@ mod tests {
             .attach(PoolAttachRequest {
                 pool_id: PoolId::new(old_domain.id, ClusterId::new(7)),
                 endpoint: EndpointId::from("prod.backend.generate"),
-                registrations: vec![CanonicalModelRegistration::new(
-                    super::super::identity::CanonicalModelId::new("llama").unwrap(),
+                registrations: vec![CanonicalModelRegistration::with_target(
+                    super::super::identity::CanonicalModelId::new("llama")
+                        .unwrap()
+                        .clone(),
+                    ModelTarget::Base {
+                        base_model: super::super::identity::CanonicalModelId::new("llama").unwrap(),
+                    },
                     Vec::new(),
                 )],
                 query_semantics: query_semantics(),
@@ -3649,8 +3567,13 @@ mod tests {
         catalog_rx.changed().await.unwrap();
         let old_catalog = catalog_rx.borrow_and_update().clone();
         let old_producer = old_catalog.pools()[0].producer();
-        let new_registrations = vec![CanonicalModelRegistration::new(
-            super::super::identity::CanonicalModelId::new("llama-v2").unwrap(),
+        let new_registrations = vec![CanonicalModelRegistration::with_target(
+            super::super::identity::CanonicalModelId::new("llama-v2")
+                .unwrap()
+                .clone(),
+            ModelTarget::Base {
+                base_model: super::super::identity::CanonicalModelId::new("llama-v2").unwrap(),
+            },
             Vec::new(),
         )];
 
@@ -3869,7 +3792,7 @@ mod tests {
         let producer = old_catalog.pools()[0].producer();
         // Serving facts are always derived, so the attached pool publishes a load
         // snapshot with capacity metadata before any ActiveLoad observation arrives.
-        assert!(!registry.load_snapshots().is_empty());
+        assert!(!registry.watch_load().borrow().clone().is_empty());
 
         metadata_tx.send_replace(Some(new_membership));
         let new_catalog = wait_for_catalog(&mut catalog_rx, |catalog| {
@@ -4149,8 +4072,13 @@ mod tests {
             .attach(PoolAttachRequest {
                 pool_id: PoolId::new(domain(1, "meta/llama").id, ClusterId::new(7)),
                 endpoint: EndpointId::from("prod.backend.generate"),
-                registrations: vec![CanonicalModelRegistration::new(
-                    super::super::identity::CanonicalModelId::new("llama").unwrap(),
+                registrations: vec![CanonicalModelRegistration::with_target(
+                    super::super::identity::CanonicalModelId::new("llama")
+                        .unwrap()
+                        .clone(),
+                    ModelTarget::Base {
+                        base_model: super::super::identity::CanonicalModelId::new("llama").unwrap(),
+                    },
                     Vec::new(),
                 )],
                 query_semantics: query_semantics(),
@@ -4328,8 +4256,13 @@ mod tests {
             .attach(PoolAttachRequest {
                 pool_id: PoolId::new(domain.id, ClusterId::new(7)),
                 endpoint: EndpointId::from("prod.backend.generate"),
-                registrations: vec![CanonicalModelRegistration::new(
-                    super::super::identity::CanonicalModelId::new("llama").unwrap(),
+                registrations: vec![CanonicalModelRegistration::with_target(
+                    super::super::identity::CanonicalModelId::new("llama")
+                        .unwrap()
+                        .clone(),
+                    ModelTarget::Base {
+                        base_model: super::super::identity::CanonicalModelId::new("llama").unwrap(),
+                    },
                     Vec::new(),
                 )],
                 query_semantics: query_semantics(),

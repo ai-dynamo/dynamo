@@ -271,6 +271,14 @@ replica out of the Service at once:
   from a version whose registrations named a model, replace all replicas at once instead, as
   [the upgrade steps](../../reference/components/global-discovery-service-configuration.md#upgrade-from-a-version-whose-registrations-named-a-model)
   say.
+- **Upgrading from Dynamo 1.8.0.** Replace all replicas at once (`strategy: Recreate`). A 1.8.0
+  replica stores each registration with empty `capabilities` and `capacity` lists, which later
+  releases leave out, so the two versions store the same registration with different hashes. While
+  both versions run, a pool whose Pool Relays reach replicas of both changes at almost every
+  heartbeat. The service then warns that the pool's Pool Relays send different registrations,
+  although they send the same one. A replica warns about a pool only once while the pool stays
+  registered, so if both versions did run together, restart the replicas afterwards. They then warn
+  again if a pool's Pool Relays do send different registrations.
 - **Moving to DynamoDB, or to another table.** During a rolling update, old and new replicas keep
   different registrations, and each Pool Relay keeps registering with the replica it is connected to. A
   new replica reports `complete: false` for only one lease, so replace all replicas at once
