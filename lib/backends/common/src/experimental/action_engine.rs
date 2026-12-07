@@ -48,6 +48,11 @@ pub trait ActionEngine: Send + Sync + 'static {
     /// about a second. `Backend(Cancelled)` is the session's own end and leaves the
     /// engine in routing. Any other error is passed on as it is, `Internal` included,
     /// which is also what a builder given no type builds.
+    ///
+    /// Only those `Backend` types are read this way, so build the error with this
+    /// crate's `error` constructors. The same failure typed with a canonical class, such
+    /// as `Unavailable` with the reason `backend.cannot_connect`, is passed on as it is
+    /// and leaves the engine in routing.
     async fn generate(
         &self,
         frames: ManyIn<ActionFrame>,

@@ -879,6 +879,11 @@ const UNCLASSIFIED_REASON: &str = "runtime.unclassified";
 /// `Backend(EngineShutdown)` and `Backend(StreamIncomplete)`, which the router
 /// reports an instance down for as they are, and `Internal` with another
 /// reason, which is also what a builder given no type builds.
+///
+/// The mapping reads the `Backend(..)` type only, which is how this crate
+/// has engines type their errors. A canonical class is top-level whatever its
+/// reason: `Unavailable` with `backend.cannot_connect` passes unchanged, and
+/// the router does not report an instance down for it.
 fn action_session_open_error(setup_error: DynamoError) -> DynamoError {
     // Read once: `error_type` checks the error's class against its reason.
     let engine_type = setup_error.error_type();
@@ -1762,6 +1767,18 @@ mod tests {
                     .message("policy refused the session")
                     .build(),
                 ErrorType::Internal,
+            ),
+            // A canonical class is not read by its reason.
+            (
+                DynamoError::builder()
+                    .class(ErrorType::Unavailable)
+                    .reason(
+                        dynamo_runtime::error::ErrorReason::new("backend.cannot_connect")
+                            .expect("a registered reason"),
+                    )
+                    .message("policy refused the session")
+                    .build(),
+                ErrorType::Unavailable,
             ),
         ] {
             let setup_error = refused_action_session(refusal).await;
