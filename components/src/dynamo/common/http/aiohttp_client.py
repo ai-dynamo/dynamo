@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import sys
 from typing import Optional
 
 import aiohttp
@@ -234,17 +235,22 @@ class AiohttpClient(HttpClient):
             allow_private_ips=allow_private_ips, via_proxy=via_proxy
         )
         self._resolvers[(allow_private_ips, via_proxy)] = resolver
+        connector_kwargs: dict = {}
+        # cpython#118960 fixed the TLS cleanup bug in 3.12.7+; aiohttp warns if
+        # enable_cleanup_closed=True is passed on newer interpreters.
+        if sys.version_info < (3, 12, 7):
+            connector_kwargs["enable_cleanup_closed"] = True
         connector = aiohttp.TCPConnector(
             limit=self._config.max_connections,
             # Single-origin fan-out is the whole point; capping per-host
             # would defeat it. Hard-coded rather than env-tunable.
             limit_per_host=0,
             keepalive_timeout=self._config.keepalive_timeout,
-            enable_cleanup_closed=True,
             # Connect-time SSRF backstop against DNS rebinding (see
             # _ssrf_resolver). See _connect_allows_private for how the flag is
             # derived. DYN_MM_ALLOW_INTERNAL is the deployment knob.
             resolver=resolver,
+            **connector_kwargs,
         )
         cookie_jar = self._cookie_jars.get(allow_private_ips)
         if cookie_jar is None:
