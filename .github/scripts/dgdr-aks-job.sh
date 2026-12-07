@@ -8,75 +8,10 @@ set -euo pipefail
 : "${REGISTRY:?}" "${REPOSITORY:?}" "${OPERATOR_TAG:?}" "${PLANNER_IMAGE:?}"
 
 job=dgdr-smoke
-guest_secret=dgdr-smoke-kubeconfig
-deadline_seconds=1800
+chart=.github/ci/dgdr-aks-pilot
 
-render_job() {
-  python3 - "$job" "$guest_secret" "$deadline_seconds" <<'PY'
-import json
-import os
-import sys
-
-job, secret, deadline = sys.argv[1:]
-env = {key: os.environ[key] for key in (
-    "SOURCE_SHA", "REGISTRY", "REPOSITORY", "OPERATOR_TAG", "PLANNER_IMAGE"
-)}
-env.update(HOME="/work", TMPDIR="/work", KUBECONFIG="/guest/config")
-json.dump({
-    "apiVersion": "batch/v1",
-    "kind": "Job",
-    "metadata": {"name": job, "namespace": os.environ["NAMESPACE"]},
-    "spec": {
-        "activeDeadlineSeconds": int(deadline),
-        "backoffLimit": 0,
-        "ttlSecondsAfterFinished": 900,
-        "template": {"spec": {
-            "restartPolicy": "Never",
-            "automountServiceAccountToken": False,
-            "enableServiceLinks": False,
-            "nodeSelector": {"kubernetes.io/os": "linux", "kubernetes.io/arch": "amd64"},
-            "securityContext": {
-                "runAsNonRoot": True, "runAsUser": 10000, "runAsGroup": 10000,
-                "fsGroup": 10000, "seccompProfile": {"type": "RuntimeDefault"},
-            },
-            "containers": [{
-                "name": "smoke",
-                "image": "docker.io/library/python:3.12-bookworm@sha256:d1f53c761efb83cc3c238a8ee02e85384c7482f2b282fcbc817e5a38e3d55cd7",
-                "command": ["bash", "-euc", """
-                    git init -q /work/source
-                    cd /work/source
-                    git fetch --depth=1 https://github.com/ai-dynamo/dynamo.git "$SOURCE_SHA"
-                    git checkout --detach FETCH_HEAD
-                    test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
-                    bash .github/scripts/dgdr-aks-guest.sh
-                """],
-                "env": [{"name": k, "value": v} for k, v in env.items()],
-                "securityContext": {
-                    "allowPrivilegeEscalation": False,
-                    "readOnlyRootFilesystem": True,
-                    "capabilities": {"drop": ["ALL"]},
-                },
-                "resources": {"requests": {"cpu": "250m", "memory": "512Mi"},
-                              "limits": {"memory": "2Gi"}},
-                "volumeMounts": [
-                    {"name": "guest", "mountPath": "/guest", "readOnly": True},
-                    {"name": "work", "mountPath": "/work"},
-                ],
-            }],
-            "volumes": [
-                {"name": "guest", "secret": {"secretName": secret, "defaultMode": 0o440}},
-                {"name": "work", "emptyDir": {}},
-            ],
-        }},
-    },
-}, sys.stdout)
-PY
-}
-
-if [[ "${1:-}" == --render ]]; then
-  render_job
-  exit
-fi
+: "${PLATFORM_CHART:?}"
+test -s "$PLATFORM_CHART"
 
 mkdir -p "${RESULTS_DIR:?}"
 host() {
@@ -85,8 +20,19 @@ host() {
 
 endpoint="https://${VCLUSTER_NAME}.${NAMESPACE}:443"
 umask 077
-guest_config=$(mktemp)
-trap 'rm -f "$guest_config"' EXIT
+work=$(mktemp -d)
+guest_config="$work/guest.yaml"
+install_attempted=false
+cleanup() {
+  local status=$?
+  rm -rf "$work"
+  if [[ "$install_attempted" == true ]]; then
+    timeout 2m helm uninstall "$job" -n "$NAMESPACE" --timeout 90s --ignore-not-found ||
+      { echo "::warning::Unable to uninstall pilot Helm release"; status=1; }
+  fi
+  exit "$status"
+}
+trap cleanup EXIT
 timeout 60s vcluster connect "$VCLUSTER_NAME" -n "$NAMESPACE" \
   --server "$endpoint" --print > "$guest_config"
 guest_server=$(kubectl --kubeconfig="$guest_config" config view --minify -o jsonpath='{.clusters[0].cluster.server}')
@@ -94,18 +40,25 @@ if [[ "$guest_server" != "$endpoint" ]]; then
   echo "Exported guest kubeconfig does not point at the vCluster Service" >&2
   exit 1
 fi
-host create secret generic "$guest_secret" --from-file=config="$guest_config"
-render_job | host create -f -
-
-state=
-end=$((SECONDS + deadline_seconds + 60))
-until (( SECONDS >= end )); do
-  state=$(host get job "$job" -o 'jsonpath={.status.conditions[?(@.status=="True")].type}') || state=
-  case " $state " in
-    *' Complete '*|*' Failed '*) break ;;
-  esac
-  sleep 5
+# Bound each ConfigMap well below the API request and object size limits.
+split -b 512K -d "$PLATFORM_CHART" "$work/part-"
+parts=("$work"/part-*)
+for part in "${parts[@]}"; do
+  host create configmap "$job-platform-${part##*-}" --from-file=archive="$part"
 done
+
+install_attempted=true
+timeout 3m helm install "$job" "$chart" -n "$NAMESPACE" --timeout 2m \
+  --set-file guestKubeconfig="$guest_config" \
+  --set platformChartParts="${#parts[@]}" \
+  --set-string sourceSHA="$SOURCE_SHA" \
+  --set-string operatorImageRepository="$REGISTRY/$REPOSITORY" \
+  --set-string operatorTag="$OPERATOR_TAG" \
+  --set-string plannerImage="$PLANNER_IMAGE"
+
+test_status=0
+# Helm 3.17's --logs addresses the hook by Pod name; a Job hook creates a differently named Pod.
+timeout 32m helm test "$job" -n "$NAMESPACE" --timeout 31m > "$RESULTS_DIR/helm-test.log" 2>&1 || test_status=$?
 
 host get job "$job" -o yaml > "$RESULTS_DIR/job.yaml" || true
 host get pods -l "batch.kubernetes.io/job-name=$job" -o wide > "$RESULTS_DIR/pods.txt" || true
@@ -124,4 +77,7 @@ if [[ ! -s "$RESULTS_DIR/job.log" ]] ||
   echo "::warning::No JUnit report recovered; see pilot artifacts"
   exit 1
 fi
-[[ " $state " == *' Complete '* ]] || { echo "::warning::Pilot Job did not complete successfully"; exit 1; }
+if (( test_status != 0 )); then
+  echo "::warning::Pilot Helm test failed; see pilot artifacts"
+  exit "$test_status"
+fi

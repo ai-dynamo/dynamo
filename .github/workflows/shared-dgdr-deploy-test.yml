@@ -37,6 +37,10 @@ on:
         required: false
       AZURE_ACR_HOSTNAME:
         required: true
+      AZURE_ACR_USER:
+        required: false
+      AZURE_ACR_PASSWORD:
+        required: false
       HF_TOKEN:
         required: false
       DOCKERHUB_LOGIN_USER:
@@ -127,6 +131,20 @@ jobs:
         with:
           persist-credentials: false
 
+      - uses: azure/setup-helm@9bc31f4ebc9c6b171d7bfbaa5d006ae7abdb4310  # v5.0.1
+        with:
+          version: v3.17.3
+
+      - name: Package and publish the platform chart to ACR
+        shell: bash
+        env:
+          REGISTRY: ${{ secrets.AZURE_ACR_HOSTNAME }}
+          ACR_USER: ${{ secrets.AZURE_ACR_USER }}
+          ACR_PASSWORD: ${{ secrets.AZURE_ACR_PASSWORD }}
+          SOURCE_SHA: ${{ github.sha }}
+          PLATFORM_CHART: ${{ runner.temp }}/dgdr-platform.tgz
+        run: bash .github/scripts/publish-dgdr-platform-chart.sh
+
       - name: Select AKS host context
         id: host
         uses: $/.github/actions/set-kube-context
@@ -142,6 +160,7 @@ jobs:
         shell: bash
         env:
           RESULTS_DIR: ${{ runner.temp }}/dgdr-aks-results
+          PLATFORM_CHART: ${{ runner.temp }}/dgdr-platform.tgz
           SOURCE_SHA: ${{ github.sha }}
           REGISTRY: ${{ secrets.AZURE_ACR_HOSTNAME }}
           REPOSITORY: ${{ vars.ACR_REPOSITORY }}

@@ -5,11 +5,13 @@
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
+import yaml
 
 pytestmark = [
     pytest.mark.unit,
@@ -177,10 +179,8 @@ def test_collects_logs_without_live_tunnel(tmp_path, monkeypatch):
     )
 
 
-@pytest.mark.parametrize("state,exit_code", [("Complete", 0), ("Failed", 1)])
-def test_aks_job_collects_junit_without_forward(
-    tmp_path, monkeypatch, state, exit_code
-):
+@pytest.mark.parametrize("exit_code", [0, 1])
+def test_aks_job_collects_junit_without_forward(tmp_path, monkeypatch, exit_code):
     endpoint = "https://test-vcluster.test-namespace:443"
     stub = tmp_path / "kubectl"
     stub.write_text(
@@ -193,15 +193,23 @@ def test_aks_job_collects_junit_without_forward(
         "    print('guest-config-placeholder')\n"
         "elif 'config' in args:\n"
         "    print(os.environ['ENDPOINT'])\n"
+        "elif Path(sys.argv[0]).name == 'helm':\n"
+        "    assert args[1] == 'dgdr-smoke'\n"
+        "    with Path(os.environ['RESULTS_DIR'], 'helm-calls').open('a') as calls:\n"
+        "        print(args[0], file=calls)\n"
+        "    if args[0] == 'install':\n"
+        "        assert args[2] == '.github/ci/dgdr-aks-pilot'\n"
+        "        assert 'platformChartParts=2' in args\n"
+        "        config = args[args.index('--set-file') + 1].split('=', 1)[1]\n"
+        "        assert Path(config).read_text().strip() == 'guest-config-placeholder'\n"
+        "    elif args[0] == 'test':\n"
+        "        sys.exit(int(os.environ['TEST_EXIT']))\n"
         "else:\n"
         "    assert args[:3] == ['--request-timeout=15s', '-n', 'test-namespace']\n"
         "    assert not set(args) & {'port-forward', 'exec', 'attach', '-f=true', '--follow'}\n"
-        "    if args[3:5] == ['create', 'secret']:\n"
-        "        assert Path(args[-1].split('=', 2)[2]).read_text().strip() == 'guest-config-placeholder'\n"
-        "    elif args[3:] == ['create', '-f', '-']:\n"
-        "        Path(os.environ['RESULTS_DIR'], 'submitted.json').write_text(json.dumps(json.load(sys.stdin)))\n"
-        "    elif args[3:5] == ['get', 'job'] and 'conditions' in args[-1]:\n"
-        "        print(os.environ['JOB_STATE'])\n"
+        "    if args[3:5] == ['create', 'configmap']:\n"
+        "        part = Path(args[-1].split('=', 2)[2]).read_bytes()\n"
+        "        Path(os.environ['RESULTS_DIR'], args[5]).write_bytes(part)\n"
         "    elif args[3:5] == ['get', 'pods'] and 'jsonpath=' in args[-1]:\n"
         "        print('dgdr-smoke-testpod')\n"
         "    elif args[3] == 'logs':\n"
@@ -210,6 +218,9 @@ def test_aks_job_collects_junit_without_forward(
     )
     stub.chmod(0o755)
     (tmp_path / "vcluster").symlink_to(stub)
+    (tmp_path / "helm").symlink_to(stub)
+    platform_chart = tmp_path / "platform.tgz"
+    platform_chart.write_bytes(bytes(512 * 1024) + b"last part")
     for name, value in {
         "NAMESPACE": "test-namespace",
         "VCLUSTER_NAME": "test-vcluster",
@@ -220,7 +231,8 @@ def test_aks_job_collects_junit_without_forward(
         "PLANNER_IMAGE": "registry.example.com/planner:tag",
         "RESULTS_DIR": str(tmp_path),
         "ENDPOINT": endpoint,
-        "JOB_STATE": state,
+        "TEST_EXIT": str(exit_code),
+        "PLATFORM_CHART": str(platform_chart),
         "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}",
     }.items():
         monkeypatch.setenv(name, value)
@@ -235,7 +247,42 @@ def test_aks_job_collects_junit_without_forward(
 
     assert result.returncode == exit_code, result.stderr
     assert (tmp_path / "junit.xml").read_text() == "<testsuites/>"
-    job = json.loads((tmp_path / "submitted.json").read_text())
+    assert (tmp_path / "helm-calls").read_text().splitlines() == [
+        "install",
+        "test",
+        "uninstall",
+    ]
+    staged_chart = (tmp_path / "dgdr-smoke-platform-00").read_bytes() + (
+        tmp_path / "dgdr-smoke-platform-01"
+    ).read_bytes()
+    assert staged_chart == platform_chart.read_bytes()
+
+
+def test_aks_helm_chart_uses_restricted_job():
+    helm = shutil.which("helm")
+    if helm is None:
+        pytest.skip("Helm is required to render the pilot chart")
+    chart = Path(__file__).resolve().parents[2] / ".github/ci/dgdr-aks-pilot"
+    result = subprocess.run(
+        [
+            helm,
+            "template",
+            "dgdr-smoke",
+            str(chart),
+            "--set",
+            "platformChartParts=2",
+            "--set-string",
+            "guestKubeconfig=guest-config-placeholder,sourceSHA=test,operatorImageRepository=operator,operatorTag=tag,plannerImage=planner",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=5,
+    )
+    secret, job = list(yaml.safe_load_all(result.stdout))
+    assert secret["kind"] == "Secret"
+    assert job["kind"] == "Job"
+    assert job["metadata"]["annotations"]["helm.sh/hook"] == "test"
     pod = job["spec"]["template"]["spec"]
     container = pod["containers"][0]
     assert job["spec"]["activeDeadlineSeconds"] == 1800
@@ -249,3 +296,6 @@ def test_aks_job_collects_junit_without_forward(
         "readOnly": True,
     }
     assert "guest-config-placeholder" not in json.dumps(job)
+    assert [
+        item["configMap"]["name"] for item in pod["volumes"][1]["projected"]["sources"]
+    ] == ["dgdr-smoke-platform-00", "dgdr-smoke-platform-01"]

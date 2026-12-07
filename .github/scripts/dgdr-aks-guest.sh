@@ -14,9 +14,25 @@ echo "73bb6f5063caadae1e73a39de018d8ad21755984bea35358484db817859e7634  $HOME/bi
 chmod +x "$HOME/bin/kubectl"
 
 kubectl --request-timeout=15s get --raw /readyz
-CHECKPOINT_ENABLED=false bash .github/scripts/install-ci-platform.sh
-kubectl wait -n default --for=condition=Available --timeout=600s \
-  deployment/dynamo-platform-dynamo-operator-controller-manager deployment/grove-operator
+cat /platform/[0-9][0-9] > "$HOME/platform.tgz"
+helm upgrade --install dynamo-platform "$HOME/platform.tgz" --namespace default \
+  --wait --timeout 10m \
+  --set-string dynamo-operator.controllerManager.manager.image.repository="$OPERATOR_IMAGE_REPOSITORY" \
+  --set-string dynamo-operator.controllerManager.manager.image.tag="$OPERATOR_TAG" \
+  --set dynamo-operator.controllerManager.manager.image.pullPolicy=Always \
+  --set-string dynamo-operator.controllerManager.manager.dgdrDefaultImage="$PLANNER_IMAGE" \
+  --set dynamo-operator.gpuDiscovery.enabled=false \
+  --set dynamo-operator.checkpoint.enabled=false \
+  --set global.grove.install=true \
+  --set global.kai-scheduler.install=false \
+  --set 'nats.container.merge.resources.requests.cpu=100m' \
+  --set 'nats.container.merge.resources.requests.memory=128Mi' \
+  --set 'nats.container.merge.resources.limits.cpu=500m' \
+  --set 'nats.container.merge.resources.limits.memory=512Mi' \
+  --set 'nats.reloader.merge.resources.requests.cpu=10m' \
+  --set 'nats.reloader.merge.resources.requests.memory=32Mi' \
+  --set 'nats.reloader.merge.resources.limits.cpu=100m' \
+  --set 'nats.reloader.merge.resources.limits.memory=64Mi'
 
 python3 -m venv "$HOME/venv"
 "$HOME/venv/bin/pip" --disable-pip-version-check install \
