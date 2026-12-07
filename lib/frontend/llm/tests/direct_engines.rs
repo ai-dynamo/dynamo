@@ -627,12 +627,43 @@ impl ActionEngine for EchoPolicy {
     }
 }
 
-/// A session reaches a directly hosted action policy the way the frontend sends it: the
-/// watcher builds the policy's router from its card, the model manager selects it, and
-/// the router's final hop is the direct dispatch registered for action frames.
-#[tokio::test]
-async fn an_action_policy_is_served_through_the_router_the_watcher_builds() {
-    let namespace = "direct-action-policy";
+/// A policy that fails to open every session with `refusal`, and counts the sessions the
+/// router sent it.
+struct RefusingPolicy {
+    refusal: ErrorType,
+    sessions: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl ActionEngine for RefusingPolicy {
+    async fn start(&self, _worker_id: u64) -> Result<EngineConfig, DynamoError> {
+        Ok(EngineConfig {
+            model: "policy".to_string(),
+            ..EngineConfig::default()
+        })
+    }
+
+    async fn generate(
+        &self,
+        _frames: ManyIn<ActionFrame>,
+    ) -> Result<ManyOut<ActionResponse>, DynamoError> {
+        self.sessions.fetch_add(1, Ordering::SeqCst);
+        Err(error(self.refusal, "policy refused the session"))
+    }
+
+    async fn cleanup(&self) -> Result<(), DynamoError> {
+        Ok(())
+    }
+}
+
+/// Host the policy `policy` builds for each of `urls`, and watch them as the frontend
+/// does: the watcher builds a policy's router from its card, and the router's final hop
+/// is the direct dispatch registered for action frames.
+async fn watch_hosted_policies(
+    namespace: &str,
+    urls: &[&str],
+    policy: impl Fn(&str) -> Arc<dyn ActionEngine> + Send + Sync + 'static,
+) -> (DistributedRuntime, Arc<ModelManager>) {
     let runtime = Runtime::from_current().unwrap();
     let drt = DistributedRuntime::new(runtime, DistributedConfig::process_local())
         .await
@@ -641,11 +672,16 @@ async fn an_action_policy_is_served_through_the_router_the_watcher_builds() {
         namespace: namespace.to_string(),
         ..WorkerConfig::default()
     };
-    let factory: DirectEngineFactory = Arc::new(move |_: &DirectEngineSpec| {
-        let engine = EngineKind::Action(Arc::new(EchoPolicy));
+    let factory: DirectEngineFactory = Arc::new(move |spec: &DirectEngineSpec| {
+        let engine = EngineKind::Action(policy(&spec.url));
         futures::future::ready(Ok((engine, config.clone()))).boxed()
     });
-    let specs = vec![DirectEngineSpec { url: A.to_string() }];
+    let specs = urls
+        .iter()
+        .map(|url| DirectEngineSpec {
+            url: url.to_string(),
+        })
+        .collect();
     serve_direct_engines_with_shutdown_drain(&drt, specs, factory, SHUTDOWN_DRAIN)
         .await
         .unwrap();
@@ -668,6 +704,33 @@ async fn an_action_policy_is_served_through_the_router_the_watcher_builds() {
         .await
         .unwrap();
     tokio::spawn(watcher.clone().watch(models, filter));
+    (drt, manager)
+}
+
+/// Open a session with the one policy registered, the way the frontend does, and send
+/// it `frames`. `None` until discovery has the policy.
+async fn open_policy_session(
+    manager: &ModelManager,
+    frames: Vec<ActionFrame>,
+) -> Option<Result<ManyOut<ActionResponse>, dynamo_runtime::pipeline::Error>> {
+    let policy = match manager.select_action_engine(None) {
+        Ok(policy) => policy,
+        Err(ModelManagerError::NoModelRegistered | ModelManagerError::ModelUnavailable(_)) => {
+            return None;
+        }
+        Err(error) => panic!("{error}"),
+    };
+    let input = Context::new(RequestStream::new(Box::pin(futures::stream::iter(frames))));
+    Some(policy.generate(input).await)
+}
+
+/// A session reaches a directly hosted action policy the way the frontend sends it: the
+/// watcher builds the policy's router from its card, the model manager selects it, and
+/// the router's final hop is the direct dispatch registered for action frames.
+#[tokio::test]
+async fn an_action_policy_is_served_through_the_router_the_watcher_builds() {
+    let (drt, manager) =
+        watch_hosted_policies("direct-action-policy", &[A], |_| Arc::new(EchoPolicy)).await;
 
     let frames = vec![
         ActionFrame::binary(vec![0xc1, 0xff]),
@@ -677,24 +740,14 @@ async fn an_action_policy_is_served_through_the_router_the_watcher_builds() {
     // separately, so wait for both.
     let session = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
-            match manager.select_action_engine(None) {
-                Ok(policy) => {
-                    let input = Context::new(RequestStream::new(Box::pin(futures::stream::iter(
-                        frames.clone(),
-                    ))));
-                    match policy.generate(input).await {
-                        Ok(session) => break session,
-                        // The router's own error for "not yet" has no type to match.
-                        Err(error) => assert!(
-                            error.to_string().contains("no instances available"),
-                            "{error}"
-                        ),
-                    }
-                }
-                Err(
-                    ModelManagerError::NoModelRegistered | ModelManagerError::ModelUnavailable(_),
-                ) => {}
-                Err(error) => panic!("{error}"),
+            match open_policy_session(&manager, frames.clone()).await {
+                Some(Ok(session)) => break session,
+                // The router's own error for "not yet" has no type to match.
+                Some(Err(error)) => assert!(
+                    error.to_string().contains("no instances available"),
+                    "{error}"
+                ),
+                None => {}
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -707,4 +760,71 @@ async fn an_action_policy_is_served_through_the_router_the_watcher_builds() {
         .await;
     assert_eq!(echoed, frames);
     drt.shutdown();
+}
+
+/// How many of `sessions` further sessions the router sends to a policy that fails to
+/// open every session with `refusal`, once it has sent it one. A second policy serves
+/// the same model and echoes, so round-robin alternates between the two unless the
+/// router passes the refusing one over.
+async fn sessions_sent_to_a_refusing_policy(
+    namespace: &str,
+    refusal: BackendError,
+    sessions: usize,
+) -> usize {
+    let sent = Arc::new(AtomicUsize::new(0));
+    let counter = sent.clone();
+    let (drt, manager) = watch_hosted_policies(namespace, &[A, B], move |url| {
+        if url == A {
+            Arc::new(RefusingPolicy {
+                refusal: ErrorType::Backend(refusal),
+                sessions: counter.clone(),
+            })
+        } else {
+            Arc::new(EchoPolicy)
+        }
+    })
+    .await;
+
+    // Until the router has sent a session to each policy.
+    let mut echoed = false;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while sent.load(Ordering::SeqCst) == 0 || !echoed {
+            if let Some(Ok(_)) = open_policy_session(&manager, Vec::new()).await {
+                echoed = true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the router must reach both policies");
+
+    let before = sent.load(Ordering::SeqCst);
+    for _ in 0..sessions {
+        let _ = open_policy_session(&manager, Vec::new()).await;
+    }
+    drt.shutdown();
+    sent.load(Ordering::SeqCst) - before
+}
+
+/// The router's own reaction to what the direct dispatch reports for a session a policy
+/// fails to open. A connection timeout is the policy being down: the router sends it no
+/// further session while it is inhibited.
+#[tokio::test]
+async fn the_router_passes_over_a_hosted_policy_that_times_out_opening_a_session() {
+    let sent = sessions_sent_to_a_refusing_policy(
+        "direct-action-timeout",
+        BackendError::ConnectionTimeout,
+        8,
+    )
+    .await;
+    assert_eq!(sent, 0);
+}
+
+/// A cancelled session is not the policy being down: the router keeps it in rotation.
+#[tokio::test]
+async fn the_router_keeps_routing_to_a_hosted_policy_that_cancels_a_session() {
+    let sent =
+        sessions_sent_to_a_refusing_policy("direct-action-cancelled", BackendError::Cancelled, 8)
+            .await;
+    assert!(sent > 0, "the policy must stay in rotation");
 }

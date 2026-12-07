@@ -1683,9 +1683,10 @@ mod tests {
 
     #[tokio::test]
     async fn an_action_session_that_fails_to_open_reports_the_engine_down() {
-        // The router reports an instance down for each reported type. Where
-        // that is not the type the engine returned, the engine's stays in
-        // the chain as the cause.
+        // The router reports an instance down for each reported type, which
+        // `dynamo-llm`'s `direct_engines` tests check against the router
+        // itself. Where the reported type is not the one the engine returned,
+        // the engine's stays in the chain as the cause.
         for (refusal, reported) in [
             (
                 refusal(ErrorType::Backend(BackendError::CannotConnect)),
@@ -1735,8 +1736,9 @@ mod tests {
     }
 
     /// A session the engine cancels, or refuses for load or for the request's
-    /// own fault, is not the engine being down: the router must get a type it
-    /// does not report an instance down for.
+    /// own fault, is not the engine being down, so the dispatch reports these
+    /// types. What the router does with a reported type is checked against
+    /// the router itself in `dynamo-llm`'s `direct_engines` tests.
     #[tokio::test]
     async fn an_action_session_refused_for_its_own_reason_does_not_report_the_engine_down() {
         for (refusal, reported) in [
@@ -1783,24 +1785,6 @@ mod tests {
         ] {
             let setup_error = refused_action_session(refusal).await;
             assert_eq!(reported_type(&setup_error), Some(reported), "{setup_error}");
-            // The types the router reports an instance down for: `is_inhibited`
-            // in the runtime's push router.
-            assert!(
-                !dynamo_runtime::error::match_error_chain(
-                    setup_error.as_ref(),
-                    &[
-                        ErrorType::CannotConnect,
-                        ErrorType::Disconnected,
-                        ErrorType::ConnectionTimeout,
-                        ErrorType::ResponseTimeout,
-                        ErrorType::Backend(BackendError::EngineShutdown),
-                        ErrorType::Backend(BackendError::StreamIncomplete),
-                        ErrorType::WorkerUnavailable,
-                    ],
-                    &[],
-                ),
-                "{setup_error}"
-            );
         }
     }
 
