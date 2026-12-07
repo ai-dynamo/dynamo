@@ -3725,6 +3725,11 @@ where
 /// chunks are replayed in order like the leading annotations. At most
 /// `MAX_LEADING_CHUNKS_WITHOUT_OUTPUT` of them are looked past; the next one
 /// commits the response.
+///
+/// Only `BackendErrorCheck::Bounded` looks past them, inside its window.
+/// `BackendErrorCheck::UntilFirstEvent` has no deadline, so it commits at the
+/// first chunk: a backend that stalls after it is then the body monitor's to
+/// time out, and the client gets its keep-alives.
 pub(super) async fn check_chat_stream_for_backend_error_info(
     stream: impl futures::Stream<Item = Annotated<NvCreateChatCompletionStreamResponse>>
     + Send
@@ -3797,7 +3802,8 @@ where
             break Err(backend_error);
         }
 
-        let without_output = event.data.as_ref().is_some_and(|data| !has_output(data));
+        let without_output =
+            deadline.is_some() && event.data.as_ref().is_some_and(|data| !has_output(data));
         buffered.push(event);
         if without_output && chunks_without_output < MAX_LEADING_CHUNKS_WITHOUT_OUTPUT {
             chunks_without_output += 1;
@@ -12667,7 +12673,8 @@ mod tests {
     ) -> Option<Vec<Annotated<NvCreateChatCompletionStreamResponse>>> {
         use futures::StreamExt;
 
-        let check = BackendErrorCheck::UntilFirstEvent;
+        // The window never expires here: every stream below ends or fails first.
+        let check = BackendErrorCheck::Bounded(std::time::Duration::from_secs(60));
         match check_chat_stream_for_backend_error_info(futures::stream::iter(events), check).await {
             Ok(stream) => Some(stream.collect().await),
             Err(_) => None,
@@ -12690,11 +12697,21 @@ mod tests {
                 .is_none()
         );
 
-        // Other streams commit at their first event, as before.
+        // Without a deadline the first chunk commits the response, so a backend that
+        // stalls after it does not leave the client without a response.
         let stream = futures::stream::iter(vec![role_only(), error()]);
         let Ok(stream) =
-            check_for_backend_error_info(stream, BackendErrorCheck::UntilFirstEvent).await
+            check_chat_stream_for_backend_error_info(stream, BackendErrorCheck::UntilFirstEvent)
+                .await
         else {
+            panic!("the first chunk commits a check with no deadline");
+        };
+        assert_eq!(stream.count().await, 2);
+
+        // Other streams commit at their first event, as before.
+        let window = BackendErrorCheck::Bounded(std::time::Duration::from_secs(60));
+        let stream = futures::stream::iter(vec![role_only(), error()]);
+        let Ok(stream) = check_for_backend_error_info(stream, window).await else {
             panic!("the first event commits the response");
         };
         assert_eq!(stream.count().await, 2);
