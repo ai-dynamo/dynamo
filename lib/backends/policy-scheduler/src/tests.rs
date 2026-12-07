@@ -111,6 +111,16 @@ async fn tagged_predict_preserves_request_id_and_packed_action() {
     assert_eq!(action.as_ref(), b"packed action");
 }
 
+#[tokio::test]
+async fn stock_scheduler_errors_are_text_frames() {
+    // Nothing listens on port 1, so the predict call fails as unavailable.
+    let client = Client::new(Endpoint::from_static("http://127.0.0.1:1").connect_lazy());
+    let request = PolicyRequest::decode(ActionFrame::binary(vec![0x80]), "session", 0).unwrap();
+    let reply = request.predict(client).await;
+    assert_eq!(reply.kind, ActionFrameKind::Text);
+    assert_eq!(reply.data.as_ref(), b"policy scheduler: unavailable");
+}
+
 #[test]
 fn rejects_malformed_and_unknown_envelopes() {
     let unknown = (

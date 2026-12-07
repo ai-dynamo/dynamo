@@ -920,8 +920,10 @@ the [sidecar support notes](https://github.com/ai-dynamo/dynamo/blob/main/lib/si
   Use strings for the IDs, an increasing unsigned integer for the tick, a remaining handoff
   budget in milliseconds (or nil for the scheduler default), and a binary MessagePack
   observation. The reply is `["result/1", request_id, status, action]`. Status is `ok`,
-  `busy`, `deadline_exceeded`, `superseded`, `invalid_argument`, or `unavailable`. Errors
-  have an empty action and use this reply shape for both client formats. The robot decides
+  `busy`, `deadline_exceeded`, `superseded`, `invalid_argument`, or `unavailable`, and an
+  error reply has an empty action. A stock client instead receives a text frame naming the
+  status, which the OpenPI client raises as a server error. The connection stays open after
+  either error. The robot decides
   whether the episode and ticks are still current when it applies a chunk.
 
   Environment variable: `DYN_DIRECT_BACKEND`

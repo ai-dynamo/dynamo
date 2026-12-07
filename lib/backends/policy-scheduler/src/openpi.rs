@@ -113,6 +113,11 @@ impl PolicyRequest {
                     tonic::Code::InvalidArgument => "invalid_argument",
                     _ => "unavailable",
                 };
+                if !self.tagged {
+                    // Stock OpenPI clients treat a text frame as a server error and decode
+                    // every binary frame as an action.
+                    return ActionFrame::text(format!("policy scheduler: {status}"));
+                }
                 (status, Bytes::new())
             }
         };
