@@ -909,8 +909,9 @@ the [sidecar support notes](https://github.com/ai-dynamo/dynamo/blob/main/lib/si
   option to list several engines. List one URL per SGLang node: each of a data-parallel node's
   gRPC listeners reports the whole node, so when two URLs name listeners of one node, the frontend
   serves the node through the first to start and logs an error for the other, which it does not
-  serve. URLs are compared by the listener addresses they lead to, so list every listener of a node
-  by the same host. Each engine reports its own role (aggregated, prefill, or decode), model, and
+  serve. The frontend compares the listener addresses built from each URL's host, so it does not
+  catch one node listed under two host spellings, such as `localhost` and `127.0.0.1`.
+  Each engine reports its own role (aggregated, prefill, or decode), model, and
   parsers, so aggregated and disaggregated deployments are listed the same way. Requires `--direct`.
 
   Environment variable: `DYN_ENGINE_URLS` accepts whitespace-separated values. `--engine-url` on the
