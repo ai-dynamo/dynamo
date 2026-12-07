@@ -95,22 +95,43 @@ impl CachedAffinityStore {
 
     /// Off-request-path eviction of entries past their TTL.
     pub fn sweep(&self) {
-        let now = Instant::now();
+        self.sweep_at(Instant::now());
+    }
+
+    /// Virtual-clock variant of [`sweep`](Self::sweep).
+    pub fn sweep_at(&self, now: Instant) {
         self.entries
-            .retain(|_, entry| now.duration_since(entry.read_at) < self.ttl);
+            .retain(|_, entry| now.saturating_duration_since(entry.read_at) < self.ttl);
     }
 
     fn fresh(&self, key: &AffinityKey) -> Option<Option<AffinityBinding>> {
+        self.fresh_at(key, Instant::now())
+    }
+
+    pub(crate) fn fresh_at(
+        &self,
+        key: &AffinityKey,
+        now: Instant,
+    ) -> Option<Option<AffinityBinding>> {
         let entry = self.entries.get(key)?;
-        (entry.read_at.elapsed() < self.ttl).then(|| entry.binding.clone())
+        (now.saturating_duration_since(entry.read_at) < self.ttl).then(|| entry.binding.clone())
     }
 
     /// Records what the store last held. A key the cache does not already
     /// hold is dropped at capacity rather than evicting another session.
     fn remember(&self, key: &AffinityKey, binding: Option<AffinityBinding>) {
+        self.remember_at(key, binding, Instant::now());
+    }
+
+    pub(crate) fn remember_at(
+        &self,
+        key: &AffinityKey,
+        binding: Option<AffinityBinding>,
+        now: Instant,
+    ) {
         let entry = Entry {
             binding,
-            read_at: Instant::now(),
+            read_at: now,
         };
         match self.entries.get_mut(key) {
             Some(mut existing) => *existing = entry,
@@ -123,7 +144,7 @@ impl CachedAffinityStore {
         }
     }
 
-    fn forget(&self, key: &AffinityKey) {
+    pub(crate) fn forget(&self, key: &AffinityKey) {
         if self.entries.remove(key).is_some() {
             self.stats.invalidations.fetch_add(1, Ordering::Relaxed);
         }

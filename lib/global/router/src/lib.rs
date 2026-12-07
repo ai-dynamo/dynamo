@@ -17,6 +17,7 @@ mod pool;
 mod selection_core;
 mod selector;
 mod signals;
+pub mod virtual_clock;
 
 pub use affinity::AffinitySelector;
 pub use load::{InFlightGuard, InFlightTracker};
