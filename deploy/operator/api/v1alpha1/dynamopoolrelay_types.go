@@ -56,11 +56,13 @@ type DynamoPoolRelayGlobalDiscovery struct {
 	// +kubebuilder:validation:XValidation:rule="isURL(self) && url(self).getScheme() in ['http', 'https'] && size(url(self).getHostname()) > 0",message="must be an absolute HTTP(S) URL with a hostname"
 	URL string `json:"url"`
 
-	// Region is the region that the pool registers in, with no surrounding white
-	// space. The Global Discovery Service lists the pool in this region.
+	// Region is the region that the pool registers in, in the format of the
+	// topology.kubernetes.io/region label value. The Global Discovery Service
+	// lists the pool in this region.
 	// +required
 	// +kubebuilder:validation:MinLength=1
-	// +kubebuilder:validation:XValidation:rule=`self == self.trim() && !self.matches(r'^[\x1c-\x1f]|[\x1c-\x1f]$')`,message="region must not have surrounding whitespace"
+	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:Pattern=`^[A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?$`
 	Region string `json:"region"`
 
 	// Frontends are the HTTP(S) URLs that Global Routers send the pool's
