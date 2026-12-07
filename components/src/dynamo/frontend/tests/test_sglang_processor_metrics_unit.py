@@ -150,6 +150,8 @@ class _PostProcessor:
     has_pending_stop_text = False
     local_stop_reason = None
 
+    undecoded_token_count = 0
+
     def post_stop_token_count(self):
         return 0
 

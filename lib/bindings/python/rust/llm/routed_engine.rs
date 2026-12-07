@@ -92,7 +92,8 @@ impl RoutedEngine {
     /// session affinity, and every engine-agnostic field `preprocessed` leaves unset is filled
     /// from the client's request: the agent context, routing hints, sampling and stop values
     /// and passthrough arguments. A value `preprocessed` sets is kept. The request records
-    /// its worker and timing on the tracker the chat response is built from.
+    /// its worker and timing on the tracker the chat response is built from, and once it has
+    /// routed, its prompt.
     ///
     /// With or without `context`, the engine's token budget is checked against the request as
     /// it will be routed.
@@ -110,6 +111,9 @@ impl RoutedEngine {
         self.envelope
             .prepare_for_routing(scope, &mut request)
             .map_err(rejected_request_to_pyerr)?;
+        let routed_prompt = scope
+            .cloned()
+            .map(|scope| (scope, request.token_ids.clone()));
         if request.tracker.is_none() {
             request.tracker = Some(Arc::new(RequestTracker::new()));
         }
@@ -149,6 +153,11 @@ impl RoutedEngine {
                     .generate(request_context)
                     .await
                     .map_err(routed_error_to_pyerr)?;
+                // Only a request that routed is the response's prompt: a processor may
+                // retry a failed attempt with another one.
+                if let Some((scope, token_ids)) = routed_prompt {
+                    scope.record_prompt(&token_ids);
+                }
                 let task_context = stream.context();
                 let (tx, rx) = tokio::sync::mpsc::channel::<RsAnnotated<crate::PendingPy>>(32);
 

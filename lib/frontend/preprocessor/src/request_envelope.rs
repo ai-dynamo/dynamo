@@ -104,9 +104,8 @@ impl RequestEnvelope {
     }
 
     /// Make the request a chat processor rendered ready to route: fill what the processor left
-    /// unset from `scope`, check the result against the token budget, then record its prompt
-    /// for the response. A rejected request records nothing, so the response to a retry
-    /// reports the retry's prompt.
+    /// unset from `scope`, then check the result against the token budget. The prompt is not
+    /// recorded here: see [`RequestScope::record_prompt`].
     pub fn prepare_for_routing(
         &self,
         scope: Option<&RequestScope>,
@@ -115,11 +114,7 @@ impl RequestEnvelope {
         if let Some(scope) = scope {
             scope.complete_request(request);
         }
-        self.validate_token_budget(request)?;
-        if let Some(scope) = scope {
-            scope.record_prompt(request);
-        }
-        Ok(())
+        self.validate_token_budget(request)
     }
 
     /// Apply the engine-published token budget to the request as it will reach the worker.
@@ -305,10 +300,12 @@ impl RequestScope {
         self.prompt_tokens.clone()
     }
 
-    /// Note the prompt the processor rendered, for the response's usage and, when the client
-    /// asked for them, its `prompt_token_ids`.
-    pub(crate) fn record_prompt(&self, request: &PreprocessedRequest) {
-        let prompt_tokens = u32::try_from(request.token_ids.len()).unwrap_or(u32::MAX);
+    /// Note the prompt the processor routed, for the response's usage and, when the client
+    /// asked for them, its `prompt_token_ids`. Call it once routing has returned the
+    /// request's stream: the IDs of the first prompt recorded are the ones reported, so an
+    /// attempt that was rejected or failed to route must not record its own.
+    pub fn record_prompt(&self, token_ids: &[u32]) {
+        let prompt_tokens = u32::try_from(token_ids.len()).unwrap_or(u32::MAX);
         self.prompt_tokens.store(prompt_tokens, Ordering::Relaxed);
         if let Some(tracker) = &self.tracker
             && self
@@ -316,7 +313,7 @@ impl RequestScope {
                 .as_deref()
                 .is_some_and(|facts| facts.wants_prompt_token_ids)
         {
-            tracker.set_prompt_token_ids(request.token_ids.to_vec());
+            tracker.set_prompt_token_ids(token_ids.to_vec());
         }
     }
 
@@ -728,10 +725,10 @@ mod tests {
         assert!(error.to_string().contains("asks for 8 output tokens"));
     }
 
-    /// A prompt the budget rejects is not recorded, so a processor's retry with a shorter
-    /// prompt reports its own length and IDs.
+    /// Preparing a request records no prompt, whether the budget rejects it or not, so the
+    /// response reports the prompt of the attempt that routed.
     #[test]
-    fn rejected_prompt_is_not_recorded() {
+    fn only_a_routed_prompt_is_recorded() {
         let envelope = envelope(Some(TokenBudget {
             combined_limit: 10,
             reject_prompt_overflow: true,
@@ -749,13 +746,18 @@ mod tests {
         envelope
             .prepare_for_routing(Some(&scope), &mut rejected)
             .unwrap_err();
-        assert_eq!(scope.prompt_tokens().load(Ordering::Relaxed), 0);
 
-        let mut retry = rendered_request();
-        retry.token_ids = Arc::new(vec![42]);
+        // An accepted request records nothing either until it has routed: an attempt that
+        // fails to route is not the prompt of the response.
+        let mut unrouted = rendered_request();
+        unrouted.token_ids = Arc::new(vec![17, 18, 19]);
         envelope
-            .prepare_for_routing(Some(&scope), &mut retry)
+            .prepare_for_routing(Some(&scope), &mut unrouted)
             .unwrap();
+        assert_eq!(scope.prompt_tokens().load(Ordering::Relaxed), 0);
+        assert!(tracker.prompt_token_ids().is_none());
+
+        scope.record_prompt(&[42]);
         assert_eq!(scope.prompt_tokens().load(Ordering::Relaxed), 1);
         assert_eq!(tracker.prompt_token_ids(), Some(&[42][..]));
     }

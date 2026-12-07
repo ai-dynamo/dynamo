@@ -937,6 +937,8 @@ class SglangProcessor:
             pending_top_logprobs: list[list[dict[str, Any]]] | None = None
             # Requested generated IDs wait here while parsing emits no chunk.
             completion_ids: list[int] = []
+            # Generated IDs no step has reported yet: their text is not decoded.
+            unreported_ids: list[int] = []
             engine_report: dict[str, Any] = {}
             pending_terminal: dict[str, Any] | None = None
             first_chunk = True
@@ -953,6 +955,7 @@ class SglangProcessor:
                 nonlocal pending_log_probs
                 nonlocal pending_top_logprobs
                 nonlocal completion_ids
+                nonlocal unreported_ids
                 nonlocal engine_report
                 nonlocal first_chunk
                 nonlocal post_proc_total_ms
@@ -978,11 +981,26 @@ class SglangProcessor:
                 # Tokens after a stop the processor matched are not reported. The
                 # token that completes the stop is.
                 dropped = post.post_stop_token_count() if post.locally_finished else 0
-                step_token_ids = (
-                    pending_token_ids[: max(0, len(pending_token_ids) - dropped)]
-                    if dropped
-                    else pending_token_ids
+                # IDs whose text the decoder still holds wait for a later step: a
+                # stop string found in that text drops the ones after it. The step
+                # that ends the choice reports what is left.
+                undecoded = (
+                    0
+                    if finish_reason is not None or aborted or post.locally_finished
+                    else post.undecoded_token_count
                 )
+                if unreported_ids or dropped or undecoded:
+                    unreported_ids.extend(pending_token_ids)
+                    undecoded = min(undecoded, len(unreported_ids))
+                    final = max(0, len(unreported_ids) - dropped - undecoded)
+                    step_token_ids = unreported_ids[:final]
+                    unreported_ids = (
+                        unreported_ids[len(unreported_ids) - undecoded :]
+                        if undecoded
+                        else []
+                    )
+                else:
+                    step_token_ids = pending_token_ids
                 if include_completion_ids:
                     completion_ids.extend(pending_token_ids)
                     if dropped:

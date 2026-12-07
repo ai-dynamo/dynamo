@@ -3684,6 +3684,13 @@ fn is_annotation_frame<T>(e: &Annotated<T>) -> bool {
 /// (currently just `request_id`) fits well under this cap.
 const MAX_LEADING_ANNOTATIONS: usize = 16;
 
+/// Cap on how many leading chat chunks without output
+/// `check_chat_stream_for_backend_error_info` looks past before the response is
+/// committed. A stream can generate tokens for a long time before its first
+/// output (a buffered tool call), and those chunks carry its token accounting
+/// and its activity, so they are neither dropped nor held for long.
+const MAX_LEADING_CHUNKS_WITHOUT_OUTPUT: usize = 16;
+
 /// Inspect the first non-annotation event in the stream for a backend error.
 ///
 /// `BackendErrorCheck::UntilFirstEvent` awaits stream events indefinitely: the
@@ -3706,6 +3713,46 @@ pub(super) async fn check_for_backend_error_info<T>(
 where
     T: serde::Serialize + Send + 'static,
 {
+    check_for_backend_error_before_output(stream, check, |_| true).await
+}
+
+/// [`check_for_backend_error_info`] for a stream of chat chunks, where a chunk
+/// without output does not commit the response either.
+///
+/// A response can open with chunks that carry no output: a role alone, or the
+/// tokens a parser is still withholding. An error right after them is still
+/// the first thing the client would see, so it keeps its HTTP status. Those
+/// chunks are replayed in order like the leading annotations. At most
+/// `MAX_LEADING_CHUNKS_WITHOUT_OUTPUT` of them are looked past; the next one
+/// commits the response.
+pub(super) async fn check_chat_stream_for_backend_error_info(
+    stream: impl futures::Stream<Item = Annotated<NvCreateChatCompletionStreamResponse>>
+    + Send
+    + 'static,
+    check: BackendErrorCheck,
+) -> Result<BackendResponseStream<NvCreateChatCompletionStreamResponse>, BackendErrorInfo> {
+    check_for_backend_error_before_output(stream, check, chat_chunk_has_output).await
+}
+
+/// True when a streaming chunk has output for the client: generated content or
+/// a finished choice. A role alone is not output.
+fn chat_chunk_has_output(resp: &NvCreateChatCompletionStreamResponse) -> bool {
+    carries_generated_token(resp)
+        || resp
+            .inner
+            .choices
+            .iter()
+            .any(|choice| choice.finish_reason.is_some())
+}
+
+async fn check_for_backend_error_before_output<T>(
+    stream: impl futures::Stream<Item = Annotated<T>> + Send + 'static,
+    check: BackendErrorCheck,
+    has_output: fn(&T) -> bool,
+) -> Result<BackendResponseStream<T>, BackendErrorInfo>
+where
+    T: serde::Serialize + Send + 'static,
+{
     use futures::stream::StreamExt;
 
     let mut stream = Box::pin(stream);
@@ -3718,6 +3765,7 @@ where
     };
     let mut buffered: Vec<Annotated<T>> = Vec::new();
     let mut dropped_annotations = 0usize;
+    let mut chunks_without_output = 0usize;
 
     let result: Result<BackendResponseStream<T>, _> = loop {
         let next = match deadline {
@@ -3749,9 +3797,15 @@ where
             break Err(backend_error);
         }
 
-        // First non-annotation, non-error event — hand back for downstream
-        // consumption with original ordering preserved.
+        let without_output = event.data.as_ref().is_some_and(|data| !has_output(data));
         buffered.push(event);
+        if without_output && chunks_without_output < MAX_LEADING_CHUNKS_WITHOUT_OUTPUT {
+            chunks_without_output += 1;
+            continue;
+        }
+
+        // First event that commits the response — hand back for downstream
+        // consumption with original ordering preserved.
         break Ok(Box::pin(futures::stream::iter(buffered).chain(stream)));
     };
     if dropped_annotations > 0 {
@@ -4880,13 +4934,15 @@ async fn chat_completions(
         } else {
             state.streaming_backend_error_check()
         };
-        let stream =
-            until_client_disconnects(check_for_backend_error_info(stream, error_check), &ctx)
-                .await
-                .inspect_err(|err_response| {
-                    log_pre_commit_error(&request_id, err_response);
-                    inflight_guard.mark_error(extract_error_type_from_response(err_response));
-                })?;
+        let stream = until_client_disconnects(
+            check_chat_stream_for_backend_error_info(stream, error_check),
+            &ctx,
+        )
+        .await
+        .inspect_err(|err_response| {
+            log_pre_commit_error(&request_id, err_response);
+            inflight_guard.mark_error(extract_error_type_from_response(err_response));
+        })?;
 
         let mut http_queue_guard = Some(http_queue_guard);
         let tool_dispatch_enabled = state.streaming_tool_dispatch_enabled();
@@ -5765,7 +5821,10 @@ async fn responses(
         // chat_completions above. The long backend-inactivity safety net
         // lives in `monitor_for_disconnects`.
         let engine_stream = until_client_disconnects(
-            check_for_backend_error_info(engine_stream, state.streaming_backend_error_check()),
+            check_chat_stream_for_backend_error_info(
+                engine_stream,
+                state.streaming_backend_error_check(),
+            ),
             &ctx,
         )
         .await
@@ -12585,6 +12644,96 @@ mod tests {
             panic!("the late error must be delivered in the stream");
         };
         assert!(stream.next().await.unwrap().error.is_some());
+    }
+
+    fn chat_chunk(choice: serde_json::Value) -> Annotated<NvCreateChatCompletionStreamResponse> {
+        let mut choice = choice;
+        choice["index"] = 0.into();
+        Annotated::from_data(
+            serde_json::from_value(serde_json::json!({
+                "id": "chatcmpl-1",
+                "object": "chat.completion.chunk",
+                "created": 0,
+                "model": "test-model",
+                "choices": [choice],
+            }))
+            .unwrap(),
+        )
+    }
+
+    /// The events the chat pre-commit check hands back, or `None` when it returned the error.
+    async fn chat_precommit(
+        events: Vec<Annotated<NvCreateChatCompletionStreamResponse>>,
+    ) -> Option<Vec<Annotated<NvCreateChatCompletionStreamResponse>>> {
+        use futures::StreamExt;
+
+        let check = BackendErrorCheck::UntilFirstEvent;
+        match check_chat_stream_for_backend_error_info(futures::stream::iter(events), check).await {
+            Ok(stream) => Some(stream.collect().await),
+            Err(_) => None,
+        }
+    }
+
+    /// A chat response can open with a role alone and with tokens a parser withholds. An
+    /// error right after those chunks keeps its HTTP status.
+    #[tokio::test]
+    async fn chat_precommit_looks_past_chunks_without_output() {
+        use futures::StreamExt;
+
+        let role_only = || chat_chunk(serde_json::json!({"delta": {"role": "assistant"}}));
+        let withheld = || chat_chunk(serde_json::json!({"delta": {}}));
+        let error = || Annotated::from_error("backend failure");
+
+        assert!(
+            chat_precommit(vec![role_only(), withheld(), error()])
+                .await
+                .is_none()
+        );
+
+        // Other streams commit at their first event, as before.
+        let stream = futures::stream::iter(vec![role_only(), error()]);
+        let Ok(stream) =
+            check_for_backend_error_info(stream, BackendErrorCheck::UntilFirstEvent).await
+        else {
+            panic!("the first event commits the response");
+        };
+        assert_eq!(stream.count().await, 2);
+    }
+
+    /// Output commits the response at once, and so does one chunk more than the cap, so the
+    /// check never holds a long run of chunks.
+    #[tokio::test]
+    async fn chat_precommit_commits_at_output_and_at_the_cap() {
+        let withheld = || chat_chunk(serde_json::json!({"delta": {}}));
+        let error = || Annotated::from_error("backend failure");
+
+        for output in [
+            serde_json::json!({"delta": {"content": "hi"}}),
+            serde_json::json!({"delta": {}, "finish_reason": "stop"}),
+        ] {
+            let events = chat_precommit(vec![withheld(), chat_chunk(output), error()])
+                .await
+                .expect("output commits the response");
+            assert_eq!(events.len(), 3);
+            assert!(events[2].error.is_some());
+        }
+
+        let mut at_cap: Vec<_> = (0..MAX_LEADING_CHUNKS_WITHOUT_OUTPUT)
+            .map(|_| withheld())
+            .collect();
+        at_cap.push(error());
+        assert!(chat_precommit(at_cap).await.is_none());
+
+        let mut past_cap: Vec<_> = (0..=MAX_LEADING_CHUNKS_WITHOUT_OUTPUT)
+            .map(|_| withheld())
+            .collect();
+        past_cap.push(error());
+        let events = chat_precommit(past_cap)
+            .await
+            .expect("a chunk past the cap commits the response");
+        assert_eq!(events.len(), MAX_LEADING_CHUNKS_WITHOUT_OUTPUT + 2);
+        assert!(events[..events.len() - 1].iter().all(|e| e.data.is_some()));
+        assert!(events.last().unwrap().error.is_some());
     }
 
     #[tokio::test]

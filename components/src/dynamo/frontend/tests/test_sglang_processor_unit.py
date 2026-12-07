@@ -6510,6 +6510,77 @@ class TestIncrementalDetokenization:  # FRONTEND.6 — token-id stream → text
         if want_ids:
             assert step["completion_token_ids"] == list(b"hello END")
 
+    def _split_character_steps(self, frames, stop_strings, request):
+        tokenizer = self.ByteTokenizer()
+        processor = SglangProcessor(
+            tokenizer=tokenizer,
+            routed_engine=FakeRoutedEngine(items=frames),
+            tool_call_parser_name=None,
+            reasoning_parser_name=None,
+            eos_token_ids=None,
+        )
+        post = SglangStreamingPostProcessor(
+            tokenizer=tokenizer,
+            tool_call_parser=None,
+            reasoning_parser=None,
+            stop_strings=stop_strings,
+        )
+
+        async def collect():
+            return [
+                item
+                async for item in processor._generate_and_stream(
+                    "req-split", request, {}, post
+                )
+            ]
+
+        return asyncio.run(collect())
+
+    @pytest.mark.parametrize("want_ids", [False, True])
+    def test_stop_found_after_a_split_character_drops_earlier_ids(self, want_ids):
+        """A frame that ends inside a multi-byte character has no text yet. A stop
+        string found once the character completes drops the tokens after it,
+        the ones from that earlier frame included."""
+        first_byte, second_byte = "\u00e9".encode()
+        request = {"model": "test-model"}
+        if want_ids:
+            request["nvext"] = {"extra_fields": ["completion_token_ids"]}
+
+        steps = self._split_character_steps(
+            [
+                {"token_ids": [*b"hello END after ", first_byte]},
+                {"token_ids": [second_byte]},
+            ],
+            {"END"},
+            request,
+        )
+
+        reported = [token_id for step in steps for token_id in step["token_ids"]]
+        assert reported == list(b"hello END")
+        assert steps[-1]["delta"]["content"] == "hello "
+        assert steps[-1]["finish_reason"] == "stop"
+        assert steps[-1]["stop_reason"] == "END"
+        if want_ids:
+            assert steps[-1]["completion_token_ids"] == list(b"hello END")
+
+    @pytest.mark.parametrize("stop_strings", [None, {"END"}])
+    def test_ids_of_a_split_character_are_all_reported(self, stop_strings):
+        """IDs that wait for their text are reported once it is decoded. Without
+        stop strings nothing can drop them, so they do not wait."""
+        first_byte, second_byte = "\u00e9".encode()
+        steps = self._split_character_steps(
+            [
+                {"token_ids": [*b"hi ", first_byte]},
+                {"token_ids": [second_byte], "finish_reason": "length"},
+            ],
+            stop_strings,
+            {"model": "test-model"},
+        )
+
+        reported = [token_id for step in steps for token_id in step["token_ids"]]
+        assert reported == [*b"hi ", first_byte, second_byte]
+        assert bool(steps[0]["token_ids"]) == (stop_strings is None)
+
     def _run_stream(self, tokenizer, items, engine=None):
         processor = SglangProcessor(
             tokenizer=tokenizer,
