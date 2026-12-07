@@ -39,6 +39,7 @@ from dynamo.vllm.backend_args import (
 from dynamo.vllm.benchmark_points import RANDOM_KDA_WORKER
 from dynamo.vllm.constants import DisaggregationMode
 from dynamo.vllm.kv_connector_protocols import MULTI_CONNECTOR_WRAPPERS
+from dynamo.vllm.schedulers.work_step_telemetry import work_steps_enabled
 
 from . import envs
 
@@ -54,6 +55,25 @@ BENCHMARK_WORKER_EXTENSION = (
     "dynamo.vllm.benchmark_worker_extension.FpmBenchmarkWorkerExtension"
 )
 GC_WORKER_EXTENSION = "dynamo.vllm.gc_policy.FpmGcWorkerExtension"
+INSTRUMENTED_SCHEDULER_CLS = "dynamo.vllm.instrumented_scheduler.InstrumentedScheduler"
+WORK_STEP_SCHEDULER_CLS = (
+    "dynamo.vllm.schedulers.work_step_scheduler.WorkStepTelemetryScheduler"
+)
+_KNOWN_INSTRUMENTED_SCHEDULER_CLASSES = frozenset(
+    {
+        INSTRUMENTED_SCHEDULER_CLS,
+        WORK_STEP_SCHEDULER_CLS,
+        "dynamo.vllm.schedulers.WorkStepTelemetryScheduler",
+    }
+)
+
+
+def _is_known_instrumented_scheduler_cls(scheduler_cls: Any) -> bool:
+    cls_str = str(scheduler_cls)
+    return (
+        "InstrumentedScheduler" in cls_str
+        or cls_str in _KNOWN_INSTRUMENTED_SCHEDULER_CLASSES
+    )
 
 
 class Config(DynamoRuntimeConfig, DynamoVllmConfig):
@@ -494,17 +514,32 @@ def update_engine_config_with_dynamo(
     )
 
     fpm_enabled = _forward_pass_metrics_enabled(dynamo_config)
-    if fpm_enabled:
-        existing_cls = getattr(engine_config, "scheduler_cls", None)
+    work_steps_on = work_steps_enabled()
+    existing_cls = getattr(engine_config, "scheduler_cls", None)
+    if work_steps_on:
         if existing_cls is None:
-            defaults[
-                "scheduler_cls"
-            ] = "dynamo.vllm.instrumented_scheduler.InstrumentedScheduler"
+            defaults["scheduler_cls"] = WORK_STEP_SCHEDULER_CLS
+            logger.info(
+                "Request work-step telemetry enabled: scheduler_cls set to "
+                "WorkStepTelemetryScheduler"
+            )
+        elif not _is_known_instrumented_scheduler_cls(existing_cls):
+            logger.warning(
+                "DYN_ENABLE_REQUEST_WORK_STEPS is set but scheduler_cls "
+                f"is already '{existing_cls}'. WorkStepTelemetryScheduler will NOT "
+                "be injected. To use work-step telemetry, either remove "
+                "--scheduler-cls or subclass WorkStepTelemetryScheduler."
+            )
+    if fpm_enabled:
+        if existing_cls is None and "scheduler_cls" not in defaults:
+            defaults["scheduler_cls"] = INSTRUMENTED_SCHEDULER_CLS
             logger.info(
                 "Forward pass metrics enabled: scheduler_cls set to InstrumentedScheduler "
                 f"(port={envs.DYN_FORWARDPASS_METRIC_PORT})"
             )
-        else:
+        elif existing_cls is not None and not _is_known_instrumented_scheduler_cls(
+            existing_cls
+        ):
             fpm_source = (
                 "DYN_FORWARDPASS_METRIC_PORT is set"
                 if envs.is_set("DYN_FORWARDPASS_METRIC_PORT")
@@ -534,13 +569,10 @@ def update_engine_config_with_dynamo(
                 "--benchmark-mode is not supported for multimodal workers. "
                 "Benchmark data will be collected but not served via endpoint."
             )
-        existing_cls = getattr(engine_config, "scheduler_cls", None)
-        if existing_cls is None and not fpm_enabled:
-            defaults[
-                "scheduler_cls"
-            ] = "dynamo.vllm.instrumented_scheduler.InstrumentedScheduler"
+        if existing_cls is None and "scheduler_cls" not in defaults:
+            defaults["scheduler_cls"] = INSTRUMENTED_SCHEDULER_CLS
             logger.info("Benchmark mode: auto-enabling InstrumentedScheduler")
-        elif existing_cls is not None and "InstrumentedScheduler" not in str(
+        elif existing_cls is not None and not _is_known_instrumented_scheduler_cls(
             existing_cls
         ):
             raise ValueError(
