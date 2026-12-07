@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use dynamo_sidecar_common::{HttpEndpoint, SidecarArgs};
+use dynamo_backend_common::transport::HttpEndpoint;
+use dynamo_sidecar_common::SidecarArgs;
 use dynamo_vllm::{DEFAULT_DECODE_CANCEL_DRAIN_TIMEOUT_SECS, VllmEngineOptions};
 use std::time::Duration;
 
@@ -76,7 +77,7 @@ mod tests {
     use std::time::Duration;
 
     use clap::Parser;
-    use dynamo_backend_common::args::StructuralTagFlag;
+    use dynamo_backend_common::structural_tag::StructuralTagFlag;
 
     use super::*;
 
