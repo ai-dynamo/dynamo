@@ -28,6 +28,7 @@ pub struct SessionContext {
     parent_session_id: Option<String>,
     session_final: Option<bool>,
     input_trigger: Option<WorkerSelectionInputTrigger>,
+    release_idle_reservation: bool,
     agent_headers: Option<Arc<BTreeMap<String, Vec<String>>>>,
 }
 
@@ -44,8 +45,19 @@ impl SessionContext {
             parent_session_id,
             session_final,
             input_trigger,
+            release_idle_reservation: false,
             agent_headers: None,
         }
+    }
+
+    /// Release an idle admission reservation while retaining the logical session.
+    pub fn with_idle_reservation_release(mut self) -> Self {
+        self.release_idle_reservation = true;
+        self
+    }
+
+    pub fn releases_idle_reservation(&self) -> bool {
+        self.release_idle_reservation
     }
 
     /// Return the stable reasoning or tool-session identifier.

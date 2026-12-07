@@ -777,6 +777,9 @@ impl RequestGuard {
     /// The send is about to start: open the dispatch stage and note when the
     /// request's prefill began.
     pub(super) fn begin_dispatch(&mut self, phase_label: &str, request: &PreprocessedRequest) {
+        if let Some(lifecycle) = self.cleanup.request_lifecycle_mut() {
+            lifecycle.mark_dispatch_started();
+        }
         self.observability.start_dispatch(phase_label);
         self.observability.record_prefill_start(request);
     }
@@ -864,6 +867,9 @@ impl RequestGuard {
             return;
         };
         lifecycle.responding();
+        if let Some(data) = item.data.as_ref() {
+            lifecycle.observe_output_token_ids(&data.token_ids);
+        }
         lifecycle.observe_output_tokens(new_tokens);
         if let Some(total_tokens) = item
             .data

@@ -257,11 +257,35 @@ impl<
     /// pick is made again. `refresh_ended` is whether a refresh ended in this turn.
     fn drain_ready(&mut self, refresh_ended: bool) {
         // An empty queue returns before the gate is cloned: every completion wakes the actor.
-        if self.pending.pending_count() == 0 || self.refresh_is_running() {
+        if self.pending.pending_count() == 0 {
             return;
         }
         // The gate is installed once, before the actor starts.
         let gate = self.dispatch_gate.get().cloned();
+        if let Some(gate) = &gate {
+            if let Some(error) = gate.failure() {
+                for class_index in 0..self.pending.class_count() {
+                    for entry in self.pending.take_if_in_class(class_index, |_| true).0 {
+                        entry.into_payload().request.respond(Err(
+                            KvSchedulerError::RequestClassifierFailed(Arc::clone(&error)),
+                        ));
+                    }
+                }
+                return;
+            }
+            if let Some(snapshot) = gate.queue_snapshot() {
+                let generation = snapshot.generation();
+                if self.gate_score_generation != Some(generation) {
+                    self.pending.refresh_scores(|class, queued| {
+                        snapshot.score(&queued.dispatch_head(class))
+                    });
+                    self.gate_score_generation = Some(generation);
+                }
+            }
+        }
+        if self.refresh_is_running() {
+            return;
+        }
         // Continuation draining stays actor-local; never self-send through the
         // bounded command channel while processing an update.
         while self.pending.pending_count() > 0 {

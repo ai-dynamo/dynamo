@@ -64,6 +64,57 @@ fn request() -> PreprocessedRequest {
         .unwrap()
 }
 
+#[tokio::test]
+async fn control_stream_drops_unpolled_source_on_cancel_or_consumer_drop() {
+    struct Dropped(Option<tokio::sync::oneshot::Sender<()>>);
+    impl Drop for Dropped {
+        fn drop(&mut self) {
+            let _ = self.0.take().unwrap().send(());
+        }
+    }
+    for cancel in [true, false] {
+        let context = Context::new(()).context();
+        let (started, running) = tokio::sync::oneshot::channel();
+        let (dropped, released) = tokio::sync::oneshot::channel();
+        let source = ResponseStream::new(
+            Box::pin(async_stream::stream! {
+                let _guard = Dropped(Some(dropped));
+                let _ = started.send(());
+                loop { yield Annotated::from_data(LLMEngineOutput::default()); }
+            }),
+            context.clone(),
+        );
+        let response = cancellable_response_stream(source, context.clone());
+        running.await.unwrap();
+        // Keep the returned stream entirely unpolled, filling its one-item channel.
+        tokio::task::yield_now().await;
+        if cancel {
+            context.stop_generating();
+        } else {
+            drop(response);
+        }
+        tokio::time::timeout(Duration::from_secs(1), released)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+}
+
+#[test]
+fn classifier_unavailable_is_sanitized_and_not_migratable() {
+    let error = KvSchedulerError::RequestClassifierFailed(Arc::new(
+        dynamo_admission::RequestClassifierUnavailable("private socket details".into()),
+    ));
+    let response = classifier_failure_response("r", &error);
+    assert!(match_error_chain(
+        response.as_ref(),
+        &[ErrorType::Unavailable],
+        &[]
+    ));
+    assert!(!response.to_string().contains("private socket details"));
+    assert!(!crate::migration::is_migratable(response.as_ref()));
+}
+
 async fn test_load_context(client: &Client) -> Arc<RoutingLoadContext> {
     RoutingLoadContext::start(
         client.clone(),
@@ -3702,6 +3753,10 @@ struct TokenContractClassifier {
 
 #[async_trait::async_trait]
 impl RequestClassifier for TokenContractClassifier {
+    fn tracks_token_history(&self) -> bool {
+        true
+    }
+
     fn classify(
         &mut self,
         request: ClassifyRequest,
@@ -3758,6 +3813,7 @@ async fn classifier_uses_scheduler_token_basis() {
     // bucketing, limits, or DRR cost for multimodal requests.
     let (input_tokens, progress) = classified_rx.recv().await.unwrap();
     assert_eq!(input_tokens, 8);
+    assert!(progress.token_prompt().is_none());
     assert_eq!(progress.context_tokens(), 8);
 
     let mut guard = track_selection(
@@ -3786,6 +3842,61 @@ async fn classifier_uses_scheduler_token_basis() {
     guard.complete().await;
     assert_eq!(completed_rx.recv().await, Some(11));
 
+    drop(router);
+    runtime.shutdown();
+}
+
+#[tokio::test]
+async fn classifier_observes_logical_prompt_and_streamed_token_ids() {
+    let (classified, mut observations) = mpsc::unbounded_channel();
+    let (completed, mut endings) = mpsc::unbounded_channel();
+    let (router, runtime) = router_with_classifier(
+        TokenContractClassifier {
+            classified,
+            completed,
+        },
+        None,
+    )
+    .await;
+    let mut content = request();
+    content.model = "test".to_owned();
+    content.routing_mut().cache_namespace = Some("private".to_owned());
+    content.token_ids = Arc::new(vec![10, 20]);
+    let request = Context::new(content);
+    let budget = CleanupBudget::default();
+    let (mut selection, _) = router
+        .select_with_affinity(&request, RequestPhase::Aggregated, false, &budget)
+        .await
+        .unwrap();
+    let (_, progress) = observations.recv().await.unwrap();
+    let (domain, ids) = progress.token_prompt().unwrap();
+    assert_eq!(ids, &[10, 20]);
+    assert_eq!(domain.model, "test");
+    assert_eq!(domain.cache_namespace.as_deref(), Some("private"));
+    let mut guard = track_selection(
+        &router,
+        &request,
+        &mut selection,
+        RequestPhase::Aggregated,
+        &budget,
+    )
+    .await
+    .unwrap();
+    guard.on_dispatched();
+    for ids in [vec![30, 40], vec![50]] {
+        let output = LLMEngineOutput {
+            token_ids: ids,
+            ..Default::default()
+        };
+        guard.on_item(&Annotated::from_data(output)).await;
+    }
+    assert!(progress.finished_output_token_ids().is_none());
+    guard.complete().await;
+    assert_eq!(endings.recv().await, Some(5));
+    assert_eq!(
+        progress.finished_output_token_ids(),
+        Some(&[30, 40, 50][..])
+    );
     drop(router);
     runtime.shutdown();
 }
@@ -5596,6 +5707,95 @@ async fn kv_stopped_decode_request_survives_a_contended_session_affinity_wait() 
         "the decode worker must receive the request so it can run its KV-transfer cleanup"
     );
 
+    drop(router);
+    runtime.shutdown();
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn session_final_cancels_a_request_waiting_for_affinity_before_classification() {
+    struct Control {
+        classified: Arc<AtomicUsize>,
+        aborted: Arc<AtomicUsize>,
+    }
+    #[async_trait::async_trait]
+    impl RequestClassifier for Control {
+        fn supports_request_control(&self) -> bool {
+            true
+        }
+        fn classify(
+            &mut self,
+            request: ClassifyRequest,
+            _: WorkerCandidates<'_>,
+        ) -> Result<ClassifyRequest, Box<RequestClassifierError>> {
+            self.classified.fetch_add(1, Ordering::Relaxed);
+            Ok(request)
+        }
+        fn control_session(
+            &mut self,
+            session: &dynamo_kv_router::plugins::request_classifier::SessionContext,
+        ) -> Result<
+            Option<
+                Vec<dynamo_kv_router::plugins::experimental::request_control::RequestControlHandle>,
+            >,
+            Box<RequestClassifierError>,
+        > {
+            Ok(session.session_final().unwrap_or(false).then(Vec::new))
+        }
+        async fn on_event(&mut self, event: ClassifyEvent) {
+            if matches!(event, ClassifyEvent::Aborted { .. }) {
+                self.aborted.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+    let classified = Arc::new(AtomicUsize::new(0));
+    let aborted = Arc::new(AtomicUsize::new(0));
+    let (router, dispatch, _, runtime) = router_with_recorded_dispatch_affinity_and_classifier(
+        "control-before-affinity",
+        Some(Duration::from_secs(10)),
+        Some(Control {
+            classified: classified.clone(),
+            aborted: aborted.clone(),
+        }),
+    )
+    .await;
+    let router = Arc::new(router);
+    let coordinator = router.affinity.as_ref().unwrap().clone();
+    let session = SessionAffinityId::new("held-session");
+    let Hold::Initialize(holder) = coordinator.acquire(&session, None).await.unwrap() else {
+        panic!("first acquisition must initialize");
+    };
+    let mut waiting = subagent_request("held-session", None);
+    waiting.insert(SESSION_AFFINITY_CONTEXT_KEY, session);
+    let generate_router = router.clone();
+    let generate = tokio::spawn(async move { generate_router.generate(waiting).await });
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        coordinator.wait_for_initializing_waiter(),
+    )
+    .await
+    .unwrap();
+    let mut final_request = subagent_request("held-session", None);
+    final_request.agent_context.as_mut().unwrap().session_final = Some(true);
+    let mut response = tokio::time::timeout(Duration::from_secs(2), router.generate(final_request))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(response.next().await.is_none());
+    let error = tokio::time::timeout(Duration::from_secs(2), generate)
+        .await
+        .unwrap()
+        .unwrap()
+        .expect_err("affinity waiter must be cancelled");
+    assert!(match_error_chain(
+        error.as_ref(),
+        &[ErrorType::Cancelled],
+        &[]
+    ));
+    assert_eq!(classified.load(Ordering::Relaxed), 0);
+    assert_eq!(aborted.load(Ordering::Relaxed), 1);
+    assert!(dispatch.worker_ids.lock().unwrap().is_empty());
+    drop(holder);
     drop(router);
     runtime.shutdown();
 }

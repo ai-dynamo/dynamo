@@ -3,12 +3,14 @@
 
 //! Public request-classifier contract and startup configuration.
 
+mod control;
 mod inputs;
 mod progress;
 mod runtime;
 
+pub use control::{RequestClassifierUnavailable, RequestControlHandle};
 pub use inputs::RequestClassifierContext;
-pub use progress::{RequestProgress, RequestProgressUpdater};
+pub use progress::{RequestProgress, RequestProgressUpdater, TokenHistoryDomain};
 pub use runtime::{ClassificationError, RequestClassifierRuntime, RequestLifecycle};
 
 use std::error::Error;
@@ -40,6 +42,7 @@ pub struct ClassifyRequest {
     initial_cached_tokens: usize,
     sequence_hashes: Option<Vec<SequenceHash>>,
     progress: RequestProgress,
+    control: Option<RequestControlHandle>,
     session_context: Option<SessionContext>,
     pinned_worker: Option<WorkerWithDpRank>,
     caller_hints: CallerHints,
@@ -58,6 +61,10 @@ pub struct ClassificationOverrides {
 }
 
 impl ClassifyRequest {
+    /// Cancellation and terminal-delivery handle for an opt-in control classifier.
+    pub fn control_handle(&self) -> Option<RequestControlHandle> {
+        self.control.clone()
+    }
     /// Router-wide busy thresholds, read when classification started. Selection skips a
     /// worker past them and rejects the request when none remains.
     pub fn reject_thresholds(&self) -> BusyThresholds {
@@ -188,6 +195,7 @@ impl crate::host::ClassifyRequestHostExt for ClassifyRequest {
             initial_cached_tokens,
             sequence_hashes: None,
             progress: RequestProgress::new(input_tokens).0,
+            control: None,
             session_context: None,
             pinned_worker: None,
             caller_hints: CallerHints::default(),
@@ -295,6 +303,29 @@ pub enum ClassifyEvent {
 /// shutdown are dropped.
 #[async_trait]
 pub trait RequestClassifier: Send + 'static {
+    /// Capture the original token prompt and returned tokens for exact per-session
+    /// prefix matching. Defaults off so ordinary classifiers retain no token IDs.
+    fn tracks_token_history(&self) -> bool {
+        false
+    }
+
+    /// Opt into generation-scoped request control. Read once at installation.
+    /// Hosts must provide independently cancellable response streams when enabled.
+    fn supports_request_control(&self) -> bool {
+        false
+    }
+
+    /// Handle a control-only session message before classification or worker selection.
+    /// Return `None` to process a normal generation. `Some(handles)` completes the
+    /// message after cancelling those requests and delivering their terminal callbacks.
+    /// Mark session closure synchronously here; the caller may disconnect while waiting.
+    /// Experimental; handles are exported through `plugins::experimental::request_control`.
+    fn control_session(
+        &mut self,
+        _session: &SessionContext,
+    ) -> Result<Option<Vec<RequestControlHandle>>, Box<RequestClassifierError>> {
+        Ok(None)
+    }
     /// Declare the worker-signal groups the `workers` view passed to [`Self::classify`]
     /// carries. The host reads this once at install and builds rows only when it is not
     /// [`WorkerInputs::NONE`].
@@ -460,6 +491,21 @@ impl std::fmt::Debug for DispatchRecheck {
 pub trait DispatchGate: Send + Sync + 'static {
     fn check(&self, head: &DispatchHead<'_>) -> DispatchDecision;
 
+    /// An immutable view of dynamic queue scores. Publish a new generation and notify the
+    /// recheck handle when scores change. The host refreshes once per generation or arrival,
+    /// outside per-head checks. Deadlines, strict priorities and class budgets still apply;
+    /// EDF classes ignore scores. `None` means no update; a gate that installs scores keeps
+    /// publishing snapshots for its lifetime. A gate that never installs one preserves native order.
+    fn queue_snapshot(&self) -> Option<Arc<dyn DispatchQueueSnapshot>> {
+        None
+    }
+
+    /// A terminal failure of this gate's controller. The host rejects waiting requests without
+    /// charging their classes; already dispatched work is unaffected. Notify after latching it.
+    fn failure(&self) -> Option<Arc<RequestClassifierError>> {
+        None
+    }
+
     /// The host took `head` out of the queue for admission with `target`, the `Go` target
     /// after the request's hard pin, if any, replaced it.
     fn dispatched(&self, _head: &DispatchHead<'_>, _target: Option<WorkerWithDpRank>) {}
@@ -467,4 +513,12 @@ pub trait DispatchGate: Send + Sync + 'static {
     /// Handed the recheck handle once, when the gate is installed. Keep it to wake the queue
     /// when a hold's reason goes away.
     fn attach(&self, _recheck: DispatchRecheck) {}
+}
+
+/// One generation of queue-ordering decisions. Implementations must not block or change
+/// during a refresh. Scores must be finite; higher values run first. `None` leaves an entry's
+/// score unchanged, so controllers should provide a fallback for every request they manage.
+pub trait DispatchQueueSnapshot: Send + Sync + 'static {
+    fn generation(&self) -> u64;
+    fn score(&self, head: &DispatchHead<'_>) -> Option<f64>;
 }

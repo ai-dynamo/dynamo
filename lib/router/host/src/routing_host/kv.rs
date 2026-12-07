@@ -140,11 +140,47 @@ impl RoutingHost {
         if lifecycle.is_none() {
             lifecycle = self
                 .kv_router()
-                .begin_request_lifecycle(request.context().id())
+                .begin_request_lifecycle(
+                    request.context().id(),
+                    request
+                        .agent_context
+                        .as_ref()
+                        .map(|session| session.session_id.as_str()),
+                )
                 .map_err(|error| classifier_failure_response(request.context().id(), &error))?
                 .map(Box::new);
         }
 
+        if let Some(lifecycle) = &lifecycle
+            && lifecycle.tracks_token_history()
+            && request.prompt_embeds.is_none()
+            && request.encoder_result.is_none()
+            && request
+                .multi_modal_data
+                .as_ref()
+                .is_none_or(|media| media.is_empty())
+            && request.mm_routing_info.is_none()
+            && request.sampling_options.n.unwrap_or(1) == 1
+        {
+            let routing = request.routing.as_ref();
+            let domain = dynamo_admission::TokenHistoryDomain {
+                model: request.model.clone(),
+                cache_namespace: routing.and_then(|r| r.cache_namespace.clone()),
+                lora_name: routing.and_then(|r| r.lora_name.clone()),
+                lora_base_model: routing.and_then(|r| r.runtime_lora.base_model_name.clone()),
+                lora_source: routing
+                    .and_then(|r| r.runtime_lora.lora_source_uri.as_ref())
+                    .map(|uri| uri.as_str().to_owned()),
+                lora_version: routing.and_then(|r| r.runtime_lora.lora_resolution_version),
+            };
+            lifecycle.set_token_prompt(domain, &request.token_ids);
+        }
+        if let Some(lifecycle) = &lifecycle
+            && self.kv_router().supports_request_control()
+        {
+            let context = request.context().clone();
+            lifecycle.set_cancel_handler(Arc::new(move || context.stop_generating()));
+        }
         let (mut selection, affinity) = match select().await {
             Ok(selection) => selection,
             Err(error) => {

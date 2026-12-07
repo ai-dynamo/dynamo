@@ -19,7 +19,8 @@ use dynamo_worker_selection::WorkerInputRows;
 
 use super::{
     AbortCause, ClassificationOverrides, ClassifyEvent, ClassifyRequest, RequestClassifier,
-    RequestClassifierError, RequestProgress, RequestProgressUpdater,
+    RequestClassifierError, RequestClassifierUnavailable, RequestControlHandle, RequestProgress,
+    RequestProgressUpdater,
 };
 
 /// Why classification did not produce a classified request. The kernel maps each variant
@@ -57,6 +58,13 @@ struct LiveRequest {
     overrides: Option<ClassificationOverrides>,
     progress: RequestProgress,
     progress_updater: RequestProgressUpdater,
+    control: Option<RequestControlHandle>,
+    control_session: Option<String>,
+}
+
+struct Delivery {
+    event: ClassifyEvent,
+    control: Option<RequestControlHandle>,
 }
 
 /// Terminal events enqueued for delivery but not yet delivered, per request
@@ -101,6 +109,8 @@ pub struct RequestClassifierRuntime {
     classifier: Arc<AsyncMutex<Box<dyn RequestClassifier>>>,
     // Read once at install so classification never takes the classifier lock to ask.
     worker_inputs: WorkerInputs,
+    supports_control: bool,
+    tracks_token_history: bool,
     live_requests: Mutex<HashMap<String, LiveRequest>>,
     // Shared with the delivery task, which releases each terminal event once
     // `on_event` has returned for it.
@@ -110,7 +120,7 @@ pub struct RequestClassifierRuntime {
     // including `Drop` — must not await. The cost is unbounded growth while
     // `on_event` is stuck, backstopped by shutdown cancelling delivery and
     // `Drop` aborting the task.
-    events: mpsc::UnboundedSender<ClassifyEvent>,
+    events: mpsc::UnboundedSender<Delivery>,
     shutdown: CancellationToken,
     // Aborted on drop as a backstop for a shutdown token that never fires
     // while `on_event` is stuck.
@@ -121,8 +131,10 @@ impl RequestClassifierRuntime {
     /// Create the runtime and spawn its event-delivery task. Must be called
     /// from within a Tokio runtime.
     pub fn new(classifier: Box<dyn RequestClassifier>, shutdown: CancellationToken) -> Arc<Self> {
-        let (events, mut receiver) = mpsc::unbounded_channel();
+        let (events, mut receiver) = mpsc::unbounded_channel::<Delivery>();
         let worker_inputs = classifier.required_worker_inputs();
+        let supports_control = classifier.supports_request_control();
+        let tracks_token_history = classifier.tracks_token_history();
         let classifier = Arc::new(AsyncMutex::new(classifier));
         let pending_terminals = Arc::new(PendingTerminals::default());
         let delivery_classifier = Arc::clone(&classifier);
@@ -138,6 +150,7 @@ impl RequestClassifierRuntime {
                         None => break,
                     },
                 };
+                let Delivery { event, control } = event;
                 let terminal_request_id = terminal_request_id(&event);
                 // Shutdown must also interrupt a stuck `on_event`, not just
                 // fire between events: dropping this branch releases the
@@ -153,6 +166,7 @@ impl RequestClassifierRuntime {
                             .await
                     } => delivered,
                 };
+                let success = delivered.is_ok();
                 if let Err(panic) = delivered {
                     tracing::error!(
                         panic = %panic_message(panic),
@@ -165,11 +179,16 @@ impl RequestClassifierRuntime {
                 if let Some(request_id) = terminal_request_id {
                     delivery_pending.release(&request_id);
                 }
+                if let Some(control) = control {
+                    control.delivered(success);
+                }
             }
         });
         Arc::new(Self {
             classifier,
             worker_inputs,
+            supports_control,
+            tracks_token_history,
             live_requests: Mutex::new(HashMap::new()),
             pending_terminals,
             events,
@@ -180,6 +199,65 @@ impl RequestClassifierRuntime {
 
     pub fn worker_inputs(&self) -> WorkerInputs {
         self.worker_inputs
+    }
+
+    pub fn supports_request_control(&self) -> bool {
+        self.supports_control
+    }
+
+    pub async fn control_session(
+        &self,
+        session: &dynamo_router_protocol::session::SessionContext,
+    ) -> Result<bool, ClassificationError> {
+        if !self.supports_control {
+            return Ok(false);
+        }
+        let handles = {
+            let mut classifier = tokio::select! {
+                biased;
+                _ = self.shutdown.cancelled() => return Err(ClassificationError::Shutdown),
+                classifier = self.classifier.lock() => classifier,
+            };
+            let handles = catch_unwind(AssertUnwindSafe(|| classifier.control_session(session)))
+                .map_err(|panic| ClassificationError::Panicked(panic_message(panic)))?
+                .map_err(|error| ClassificationError::Failed(Arc::from(error)))?;
+            if let Some(mut handles) = handles {
+                // Affinity waiters have a lifecycle before they reach classify.
+                // Capture and cancel their generation-scoped handles while holding
+                // the classifier lock, preventing classify-after-final.
+                if !session.releases_idle_reservation() {
+                    handles.extend(self.live_requests.lock().values().filter_map(|live| {
+                        (live.control_session.as_deref() == Some(session.session_id()))
+                            .then(|| live.control.clone())
+                            .flatten()
+                    }));
+                }
+                for handle in &handles {
+                    handle.cancel();
+                }
+                Some(handles)
+            } else {
+                None
+            }
+        };
+        let Some(handles) = handles else {
+            return Ok(false);
+        };
+        for handle in handles {
+            let success = tokio::select! {
+                biased;
+                _ = self.shutdown.cancelled() => return Err(ClassificationError::Shutdown),
+                success = handle.wait() => success,
+            };
+            if !success {
+                return Err(ClassificationError::Failed(Arc::new(
+                    RequestClassifierUnavailable(
+                        "terminal callback failed during session closure".into(),
+                    ),
+                )));
+            }
+        }
+        Ok(true)
     }
 
     /// `workers` holds the rows for the classifier's declared inputs. They are lent to
@@ -200,9 +278,17 @@ impl RequestClassifierRuntime {
             let live = live_requests
                 .get(request_id)
                 .ok_or_else(|| ClassificationError::LifecycleEnded(request_id.to_owned()))?;
+            if live
+                .control
+                .as_ref()
+                .is_some_and(RequestControlHandle::is_cancelled)
+            {
+                return Err(ClassificationError::LifecycleEnded(request_id.to_owned()));
+            }
             live.progress_updater
                 .update_context_tokens(request.info().isl_tokens());
             request.progress = live.progress.clone();
+            request.control = live.control.clone();
             if let Some(overrides) = live.overrides.clone() {
                 request.overrides = overrides;
                 return Ok(request);
@@ -227,7 +313,13 @@ impl RequestClassifierRuntime {
                     .live_requests
                     .lock()
                     .get(request_id)
-                    .is_none_or(|live| live.generation != generation)
+                    .is_none_or(|live| {
+                        live.generation != generation
+                            || live
+                                .control
+                                .as_ref()
+                                .is_some_and(RequestControlHandle::is_cancelled)
+                    })
             {
                 return Err(ClassificationError::LifecycleEnded(request_id.to_owned()));
             }
@@ -267,6 +359,14 @@ impl RequestClassifierRuntime {
         self: &Arc<Self>,
         request_id: &str,
     ) -> Result<RequestLifecycle, ClassificationError> {
+        self.begin_session_request(request_id, None)
+    }
+
+    pub fn begin_session_request(
+        self: &Arc<Self>,
+        request_id: &str,
+        session_id: Option<&str>,
+    ) -> Result<RequestLifecycle, ClassificationError> {
         if self.shutdown.is_cancelled() {
             return Err(ClassificationError::Shutdown);
         }
@@ -277,12 +377,19 @@ impl RequestClassifierRuntime {
                 ));
             }
             std::collections::hash_map::Entry::Vacant(entry) => {
-                let (progress, progress_updater) = RequestProgress::new(0);
+                let (progress, progress_updater) =
+                    RequestProgress::with_token_history(0, self.tracks_token_history);
                 entry.insert(LiveRequest {
                     generation: NEXT_LIFECYCLE_GENERATION.fetch_add(1, Ordering::Relaxed),
                     overrides: None,
                     progress,
                     progress_updater: progress_updater.clone(),
+                    control: self.supports_control.then(RequestControlHandle::default),
+                    control_session: if self.supports_control {
+                        session_id.map(str::to_owned)
+                    } else {
+                        None
+                    },
                 });
                 progress_updater
             }
@@ -293,6 +400,7 @@ impl RequestClassifierRuntime {
             worker: None,
             context_tokens: None,
             progress_updater,
+            output_token_ids: Vec::new(),
             phase: LifecyclePhase::Registered,
         })
     }
@@ -346,7 +454,10 @@ impl RequestClassifierRuntime {
     }
 
     fn send_event(&self, event: ClassifyEvent) {
-        let _ = self.events.send(event);
+        let _ = self.events.send(Delivery {
+            event,
+            control: None,
+        });
     }
 
     /// Remove the request from the live set and, if it was live, enqueue its
@@ -361,14 +472,17 @@ impl RequestClassifierRuntime {
         event: impl FnOnce(String) -> ClassifyEvent,
     ) {
         let mut live_requests = self.live_requests.lock();
-        if live_requests.remove(&request_id).is_none() {
+        let Some(live) = live_requests.remove(&request_id) else {
             return;
-        }
+        };
         // Reserve before sending so delivery can never release first. A send
         // only fails once delivery has ended (shutdown or Drop), and waiters
         // observe shutdown rather than the reservation.
         self.pending_terminals.reserve(&request_id);
-        let _ = self.events.send(event(request_id));
+        let _ = self.events.send(Delivery {
+            event: event(request_id),
+            control: live.control,
+        });
     }
 }
 
@@ -392,6 +506,7 @@ pub struct RequestLifecycle {
     worker: Option<WorkerWithDpRank>,
     context_tokens: Option<usize>,
     progress_updater: RequestProgressUpdater,
+    output_token_ids: Vec<u32>,
     phase: LifecyclePhase,
 }
 
@@ -407,6 +522,54 @@ impl std::fmt::Debug for RequestLifecycle {
 }
 
 impl RequestLifecycle {
+    pub fn tracks_token_history(&self) -> bool {
+        self.runtime.tracks_token_history
+    }
+
+    /// Record the original prompt before classification. An attempt retry retains
+    /// the logical request's original prompt even when the backend input grows.
+    pub fn set_token_prompt(&self, domain: super::TokenHistoryDomain, ids: &Arc<Vec<u32>>) {
+        self.progress_updater.set_token_prompt(domain, ids);
+    }
+
+    /// Record newly returned logical output for classifiers requesting token history.
+    pub fn observe_output_token_ids(&mut self, ids: &[u32]) {
+        if self.runtime.tracks_token_history
+            && self.phase != LifecyclePhase::Terminal
+            && !ids.is_empty()
+        {
+            self.output_token_ids.extend_from_slice(ids);
+            self.progress_updater
+                .set_returned_output_tokens(self.output_token_ids.len());
+        }
+    }
+
+    pub fn mark_dispatch_started(&self) {
+        if !self.runtime.supports_control {
+            return;
+        }
+        if let Some(control) = self
+            .runtime
+            .live_requests
+            .lock()
+            .get(&self.request_id)
+            .and_then(|live| live.control.clone())
+        {
+            control.mark_dispatch_started();
+        }
+    }
+    /// Bind host cancellation before classification; migration reuses the logical context.
+    pub fn set_cancel_handler(&self, cancel: Arc<dyn Fn() + Send + Sync>) {
+        if let Some(control) = self
+            .runtime
+            .live_requests
+            .lock()
+            .get(&self.request_id)
+            .and_then(|live| live.control.clone())
+        {
+            control.bind(cancel);
+        }
+    }
     pub fn selected(&mut self, worker: WorkerWithDpRank) {
         if self.phase == LifecyclePhase::Registered {
             self.worker = Some(worker);
@@ -489,6 +652,8 @@ impl RequestLifecycle {
             self.abort(None);
             return;
         };
+        self.progress_updater
+            .finish_token_history(&mut self.output_token_ids);
         self.phase = LifecyclePhase::Terminal;
         let context_tokens = self.context_tokens;
         self.runtime
@@ -505,6 +670,8 @@ impl RequestLifecycle {
         if self.phase == LifecyclePhase::Terminal {
             return;
         }
+        self.progress_updater
+            .finish_token_history(&mut self.output_token_ids);
         self.phase = LifecyclePhase::Terminal;
         let worker = self.worker;
         self.runtime
@@ -561,6 +728,160 @@ mod tests {
     struct PassThrough;
 
     impl RequestClassifier for PassThrough {}
+
+    struct ControlClassifier {
+        handles: Arc<Mutex<Vec<RequestControlHandle>>>,
+        entered: Arc<Notify>,
+        finish: Arc<Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl RequestClassifier for ControlClassifier {
+        fn supports_request_control(&self) -> bool {
+            true
+        }
+        fn classify(
+            &mut self,
+            request: ClassifyRequest,
+            _: WorkerCandidates<'_>,
+        ) -> Result<ClassifyRequest, Box<RequestClassifierError>> {
+            self.handles.lock().push(request.control_handle().unwrap());
+            Ok(request)
+        }
+        fn control_session(
+            &mut self,
+            _: &dynamo_router_protocol::session::SessionContext,
+        ) -> Result<Option<Vec<RequestControlHandle>>, Box<RequestClassifierError>> {
+            Ok(Some(self.handles.lock().clone()))
+        }
+        async fn on_event(&mut self, event: ClassifyEvent) {
+            if matches!(event, ClassifyEvent::Aborted { .. }) {
+                self.entered.notify_one();
+                self.finish.notified().await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn session_control_waits_for_terminal_delivery_and_survives_caller_drop() {
+        use dynamo_router_protocol::session::SessionContext;
+        let entered = Arc::new(Notify::new());
+        let finish = Arc::new(Notify::new());
+        let handles = Arc::new(Mutex::new(Vec::new()));
+        let runtime = RequestClassifierRuntime::new(
+            Box::new(ControlClassifier {
+                handles: handles.clone(),
+                entered: entered.clone(),
+                finish: finish.clone(),
+            }),
+            CancellationToken::new(),
+        );
+        let mut lifecycle = runtime.begin_request("one").unwrap();
+        let cancelled = CancellationToken::new();
+        let cancel = cancelled.clone();
+        lifecycle.set_cancel_handler(Arc::new(move || cancel.cancel()));
+        runtime
+            .classify_with(
+                request(8, 0).with_request_id("one"),
+                &WorkerInputRows::empty(),
+            )
+            .await
+            .unwrap();
+        let control_runtime = runtime.clone();
+        let control = tokio::spawn(async move {
+            control_runtime
+                .control_session(&SessionContext::new("s".into(), None, Some(true), None))
+                .await
+        });
+        cancelled.cancelled().await;
+        lifecycle.abort(None);
+        entered.notified().await;
+        assert!(
+            !control.is_finished(),
+            "completion must wait for the plugin terminal callback"
+        );
+        control.abort();
+        finish.notify_one();
+        let old_handle = handles.lock()[0].clone();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), old_handle.wait())
+                .await
+                .unwrap()
+        );
+
+        // An old handle must never cancel a later lifecycle reusing the same ID.
+        let replacement = runtime.begin_request("one").unwrap();
+        let replacement_cancelled = CancellationToken::new();
+        let cancel = replacement_cancelled.clone();
+        replacement.set_cancel_handler(Arc::new(move || cancel.cancel()));
+        handles.lock()[0].cancel();
+        assert!(!replacement_cancelled.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn session_control_cancels_before_classification() {
+        use dynamo_router_protocol::session::SessionContext;
+        let entered = Arc::new(Notify::new());
+        let finish = Arc::new(Notify::new());
+        let handles = Arc::new(Mutex::new(Vec::new()));
+        let runtime = RequestClassifierRuntime::new(
+            Box::new(ControlClassifier {
+                handles: handles.clone(),
+                entered: entered.clone(),
+                finish: finish.clone(),
+            }),
+            CancellationToken::new(),
+        );
+        // A host registers this turn before waiting for another turn's affinity.
+        let mut lifecycle = runtime.begin_session_request("waiting", Some("s")).unwrap();
+        let cancelled = CancellationToken::new();
+        let callback = cancelled.clone();
+        lifecycle.set_cancel_handler(Arc::new(move || callback.cancel()));
+        let other = runtime
+            .begin_session_request("other", Some("other-session"))
+            .unwrap();
+        let other_cancelled = CancellationToken::new();
+        let callback = other_cancelled.clone();
+        other.set_cancel_handler(Arc::new(move || callback.cancel()));
+        let control_runtime = runtime.clone();
+        let control = tokio::spawn(async move {
+            control_runtime
+                .control_session(&SessionContext::new("s".into(), None, Some(true), None))
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(1), cancelled.cancelled())
+            .await
+            .unwrap();
+        assert!(!other_cancelled.is_cancelled());
+        assert!(matches!(
+            runtime
+                .classify_with(
+                    request(8, 0).with_request_id("waiting"),
+                    &WorkerInputRows::empty()
+                )
+                .await,
+            Err(ClassificationError::LifecycleEnded(_))
+        ));
+        assert!(
+            handles.lock().is_empty(),
+            "cancelled waiter must not reach the plugin"
+        );
+        lifecycle.abort(None);
+        tokio::time::timeout(std::time::Duration::from_secs(1), entered.notified())
+            .await
+            .unwrap();
+        assert!(!control.is_finished());
+        finish.notify_one();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), control)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+        );
+        drop(other);
+        finish.notify_one();
+    }
 
     struct SynchronousPanicOnce {
         calls: Arc<AtomicUsize>,

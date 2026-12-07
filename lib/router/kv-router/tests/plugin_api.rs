@@ -12,8 +12,9 @@ use std::sync::Arc;
 
 use dynamo_kv_router::config::KvRouterConfig;
 use dynamo_kv_router::plugins::experimental::dispatch_gate::{
-    DispatchDecision, DispatchGate, DispatchHead,
+    DispatchDecision, DispatchGate, DispatchHead, DispatchQueueSnapshot,
 };
+use dynamo_kv_router::plugins::experimental::request_control::RequestControlHandle;
 use dynamo_kv_router::plugins::host::{
     HostedSelectionRequest, HostedWorkerPicker, RouterPluginRegistryHostExt, RouterPlugins,
     SelectionFailure, WorkerSelectionPolicyHostExt,
@@ -81,6 +82,17 @@ impl WorkerPicker for ContractPolicy {
 struct ContractClassifier;
 
 impl RequestClassifier for ContractClassifier {
+    fn supports_request_control(&self) -> bool {
+        true
+    }
+
+    fn control_session(
+        &mut self,
+        _session: &SessionContext,
+    ) -> Result<Option<Vec<RequestControlHandle>>, Box<RequestClassifierError>> {
+        Ok(None)
+    }
+
     fn classify(
         &mut self,
         request: ClassifyRequest,
@@ -95,12 +107,24 @@ impl RequestClassifier for ContractClassifier {
         let _: Option<&[u64]> = request.sequence_hashes();
         let _: &RequestProgress = request.progress();
         let _: Option<tokio::time::Instant> = request.due_at();
+        let _: Option<RequestControlHandle> = request.control_handle();
         Ok(request)
     }
 
     fn dispatch_gate(&self) -> Option<Arc<dyn DispatchGate>> {
         struct Open;
+        impl DispatchQueueSnapshot for Open {
+            fn generation(&self) -> u64 {
+                1
+            }
+            fn score(&self, _head: &DispatchHead<'_>) -> Option<f64> {
+                Some(1.0)
+            }
+        }
         impl DispatchGate for Open {
+            fn queue_snapshot(&self) -> Option<Arc<dyn DispatchQueueSnapshot>> {
+                Some(Arc::new(Open))
+            }
             fn check(&self, head: &DispatchHead<'_>) -> DispatchDecision {
                 let info: RequestInfo<'_> = head.info();
                 let _: Option<&str> = info.request_id();

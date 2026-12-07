@@ -1079,10 +1079,22 @@ impl KvRouter {
     pub(crate) fn begin_request_lifecycle(
         &self,
         request_id: &str,
+        session_id: Option<&str>,
     ) -> Result<Option<dynamo_scheduler::host::RequestLifecycle>, KvSchedulerError> {
         self.selection
             .scheduler()
-            .begin_request_lifecycle(request_id)
+            .begin_session_request_lifecycle(request_id, session_id)
+    }
+
+    pub(crate) fn supports_request_control(&self) -> bool {
+        self.selection.scheduler().supports_request_control()
+    }
+
+    pub(crate) async fn control_session(
+        &self,
+        session: &dynamo_router_protocol::session::SessionContext,
+    ) -> Result<bool, KvSchedulerError> {
+        self.selection.scheduler().control_session(session).await
     }
 
     pub fn set_teardown_task_guard(

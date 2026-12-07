@@ -115,6 +115,18 @@ fn classifier_failure_response(request_id: &str, error: &KvSchedulerError) -> Er
     if let KvSchedulerError::RequestClassifierFailed(source) = error {
         let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(source.as_ref());
         while let Some(current) = cause {
+            if let Some(unavailable) =
+                current.downcast_ref::<dynamo_admission::RequestClassifierUnavailable>()
+            {
+                tracing::error!(request_id, error = %unavailable, "request classifier unavailable");
+                return crate::migration::ClassifierRejection(
+                    DynamoError::builder()
+                        .error_type(ErrorType::Unavailable)
+                        .message("request classifier unavailable")
+                        .build(),
+                )
+                .into();
+            }
             if let Some(typed) = current.downcast_ref::<DynamoError>() {
                 // A load-shedding classifier rejects by design, one request at
                 // a time; that is not an operator error.
@@ -140,6 +152,38 @@ fn classifier_failure_response(request_id: &str, error: &KvSchedulerError) -> Er
 
 fn route_target(worker: WorkerWithDpRank) -> AffinityTarget {
     AffinityTarget::new(worker.worker_id, Some(worker.dp_rank))
+}
+
+/// Own the source independently of consumer polling so a session control can close
+/// a suspended stream and release its request guard. Only opt-in classifiers use this.
+fn cancellable_response_stream(
+    mut source: ManyOut<Annotated<LLMEngineOutput>>,
+    context: Arc<dyn AsyncEngineContext>,
+) -> ManyOut<Annotated<LLMEngineOutput>> {
+    let (send, receive) = tokio::sync::mpsc::channel(1);
+    let response_context = context.clone();
+    tokio::spawn(async move {
+        let stopped = context.stopped();
+        tokio::pin!(stopped);
+        loop {
+            let item = tokio::select! {
+                biased;
+                _ = &mut stopped => break,
+                _ = send.closed() => break,
+                item = source.next() => match item { Some(item) => item, None => break },
+            };
+            tokio::select! {
+                biased;
+                _ = &mut stopped => break,
+                result = send.send(item) => if result.is_err() { break; },
+            }
+        }
+        // Dropping the source runs normal request-guard and worker cancellation cleanup.
+    });
+    let stream = stream::unfold(receive, |mut receive| async move {
+        receive.recv().await.map(|item| (item, receive))
+    });
+    ResponseStream::new(Box::pin(stream), response_context)
 }
 
 fn monitor_response_stream(
@@ -755,6 +799,22 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
 
         let is_query_only = request.get_annotation_value("query_instance_id").is_some();
         let phase = request.phase();
+        let supports_control = phase != RequestPhase::Prefill
+            && !is_query_only
+            && self.kv_router().supports_request_control();
+        if supports_control
+            && let Some(session) = &request.agent_context
+            && self
+                .kv_router()
+                .control_session(&to_worker_selection_session_context(session))
+                .await
+                .map_err(|error| classifier_failure_response(request.context().id(), &error))?
+        {
+            return Ok(ResponseStream::new(
+                Box::pin(stream::empty()),
+                request.context().clone(),
+            ));
+        }
         if is_query_only {
             let phase_label = phase.to_string();
             let _route_guard = StageGuard::new(STAGE_ROUTE, &phase_label);
@@ -803,7 +863,13 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
         }
 
         let plan = self.plan_kv_route(&request, phase, None, budget).await?;
-        self.dispatch_kv_plan(request, plan).await
+        let context = request.context().clone();
+        let stream = self.dispatch_kv_plan(request, plan).await?;
+        Ok(if supports_control {
+            cancellable_response_stream(stream, context)
+        } else {
+            stream
+        })
     }
 }
 

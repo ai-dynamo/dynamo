@@ -540,6 +540,7 @@ struct SchedulerQueueActor<P: SequencePublisher, C: WorkerConfigLike, Sel: Worke
     dispatch_gate: Arc<OnceLock<Arc<dyn DispatchGate>>>,
     /// Earliest recheck a held head asked for; cleared when its timer fires.
     gate_recheck_at: Option<Instant>,
+    gate_score_generation: Option<u64>,
 }
 
 /// Queue that gates scheduling requests behind a capacity check.
@@ -783,6 +784,7 @@ impl<
             reject_thresholds: reject_thresholds.clone(),
             dispatch_gate: Arc::clone(&dispatch_gate),
             gate_recheck_at: None,
+            gate_score_generation: None,
         };
         tokio::spawn(actor.run());
         Self {
@@ -3529,6 +3531,7 @@ mod tests {
             reject_thresholds: queue.reject_thresholds.clone(),
             dispatch_gate: Arc::clone(&queue.dispatch_gate),
             gate_recheck_at: None,
+            gate_score_generation: None,
         }
     }
 
