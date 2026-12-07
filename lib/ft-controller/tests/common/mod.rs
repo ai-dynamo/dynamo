@@ -2,9 +2,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! A fake vLLM world for the integration tests: one axum front end per rank
-//! serving vLLM 0.34.0's fault-tolerance routes, plus a controller harness.
+//! serving vLLM's fault-tolerance routes, as the Python front end of vLLM
+//! 0.34.0 or the Rust front end of vllm#69913 does ([`FrontEnd`]), plus a
+//! controller harness.
 //!
-//! The fake follows vLLM 0.34.0 (`core_client.py`, `engine_core_sentinel.py`):
+//! The engine side follows vLLM 0.34.0 (`core_client.py`,
+//! `engine_core_sentinel.py`):
 //! - A busy engine notices a dead peer by itself; an idle one only when a
 //!   request runs (a wake). Noticing goes `diagnosing`, then `unhealthy`.
 //! - The front end keeps `ft_state`, `last_ft_request_id` and `ft_error` for
@@ -20,16 +23,36 @@
 //!   vote after check-in ends a scale_down with the engine `dead`.
 //! - Only a scale_down that removes the store's host (the lowest live rank)
 //!   rebuilds the store, on the round's `dp_master_ip` and `dp_store_port`.
-//! - While an elastic-EP resize runs, and once a rank is retired, vLLM's
+//! - While an elastic-EP resize runs, and once a rank is retired, the Python
 //!   front end answers HTTP 503 on every route but `/health` and
-//!   `/is_scaling_elastic_ep`. The fake does so on its status route only
-//!   ([`FakeWorld::answer_503`]); the engine behind it keeps running.
+//!   `/is_scaling_elastic_ep` (`entrypoints/serve/elastic_ep/middleware.py:51-63`).
+//!   The fake does so on its status route only ([`FakeWorld::answer_503`]);
+//!   the engine behind it keeps running.
+//!
+//! On the routes the controller uses, the two front ends answer alike except
+//! in these ways:
+//! - Only the Python one has the elastic-EP 503 gate; #69913's resize routes
+//!   answer 501 (`server/src/routes.rs:150-152`). Only the Python one can
+//!   lose an order after its 202 ([`FakeWorld::drop_next_order`]): #69913
+//!   marks an order `recovering` before it answers.
+//! - Their 400 bodies differ in `type`, and only #69913 refuses a
+//!   non-boolean `abort`. Their 404 bodies differ.
+//! - The Python one marks an order `recovering` only after its 202. The fake
+//!   models that window only with [`FakeWorld::late_marks`]; by default it
+//!   marks at once, as #69913 does.
+//!
+//! The controller reads none of those bodies on its recovery paths, so a
+//! recovery test run in both modes shows that the controller works with
+//! both; it does not tell them apart. `/health` (200 while faulted in both)
+//! and inference while faulted (503 in both) are not modelled: the
+//! controller reads neither.
 //!
 //! Every controller mistake the fake can see (a reused request id, an order
 //! to a rank that is not a survivor or is unreachable, an order that removes
 //! a rank whose front end never reported `dead`, orders that differ between
-//! ranks, a missing store address, an order while another is in flight) is
-//! recorded in [`FakeWorld::violations`].
+//! ranks, a missing store address, an order while another is in flight, an
+//! order the front end refuses as malformed) is recorded in
+//! [`FakeWorld::violations`].
 
 #![allow(dead_code)]
 
@@ -42,6 +65,7 @@ use anyhow::Result;
 use async_trait::async_trait;
 use axum::extract::State;
 use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use dynamo_ft_controller::controller::{Controller, Event, Outcome, Rank, Recovery, Settings};
@@ -62,6 +86,35 @@ pub const SCALING: &str = "The model is currently scaling. Please try again late
 
 /// vLLM's 503 error from a retired data-parallel rank.
 pub const RETIRED: &str = "This data-parallel rank has been retired and is awaiting shutdown.";
+
+/// The vLLM front end a rank runs. Sources: vLLM v0.34.0, and vllm#69913 at
+/// fbaf15596d (`rust/src/...` paths below).
+///
+/// The #69913 mode is a frozen copy of fbaf15596d: no test compares it with
+/// upstream. Whenever #69913 moves, re-read these spans at its new head and
+/// update this fake and the #69913 tests in `src/protocol.rs` and
+/// `src/engine.rs`: `server/src/routes.rs:150-152,245-249`,
+/// `server/src/routes/fault_tolerance.rs:25-144`,
+/// `server/src/error.rs:74-121`,
+/// `engine-core-client/src/client/imp.rs:375-532,957-965`,
+/// `engine-core-client/src/protocol/fault_tolerance.rs:24`,
+/// `server/src/routes/tests.rs:17010-17320`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrontEnd {
+    /// `vllm serve`, vLLM 0.34.0. It marks an order `recovering` in a
+    /// background task that runs after its 202 answer
+    /// (`entrypoints/serve/fault_tolerance/api_router.py:69-77`,
+    /// `v1/engine/core_client.py:1493-1508`). Behind its default, pure ASGI
+    /// middleware that task marks the order before another request is
+    /// served (inferred from Starlette and uvicorn), so the fake marks it at
+    /// once; [`FakeWorld::late_marks`] lets a poll in first.
+    Python034,
+    /// `VLLM_USE_RUST_FRONTEND=1 vllm serve` with vllm#69913. It marks an
+    /// order `recovering` before it answers 202
+    /// (`server/src/routes/fault_tolerance.rs:127`,
+    /// `engine-core-client/src/client/imp.rs:409-438,511-519`).
+    RustPr69913,
+}
 
 pub fn ms(millis: u64) -> Duration {
     Duration::from_millis(millis)
@@ -168,6 +221,9 @@ struct Engine {
     /// Every request id this rank received, across world restarts.
     request_ids: BTreeSet<String>,
     polls: u64,
+    /// Orders answered with 202 that the front end has not handed to its
+    /// engine yet (see [`FakeWorld::late_marks`]).
+    held: Vec<PendingOrder>,
 }
 
 impl Engine {
@@ -183,6 +239,7 @@ impl Engine {
             drop_next_order: false,
             request_ids: BTreeSet::new(),
             polls: 0,
+            held: Vec::new(),
         }
     }
 
@@ -210,6 +267,13 @@ impl Engine {
 
 struct World {
     timing: Timing,
+    front_end: FrontEnd,
+    /// The ranks run with `--enable-fault-tolerance`.
+    ft_routes: bool,
+    /// See [`FakeWorld::late_marks`].
+    late_marks: bool,
+    /// See [`FakeWorld::stale_polls`].
+    stale_polls: u64,
     ranks: u32,
     /// Ranks the engines consider part of the world (vLLM's committed view).
     members: BTreeSet<u32>,
@@ -245,9 +309,18 @@ pub struct FakeWorld {
 }
 
 impl FakeWorld {
+    /// A world behind vLLM 0.34.0's Python front ends.
     pub async fn start(ranks: u32, timing: Timing) -> Self {
+        Self::start_as(FrontEnd::Python034, ranks, timing).await
+    }
+
+    pub async fn start_as(front_end: FrontEnd, ranks: u32, timing: Timing) -> Self {
         let world = Arc::new(Mutex::new(World {
             timing,
+            front_end,
+            ft_routes: true,
+            late_marks: false,
+            stale_polls: 0,
             ranks,
             members: (0..ranks).collect(),
             engines: (0..ranks).map(|rank| (rank, Engine::new())).collect(),
@@ -314,10 +387,13 @@ impl FakeWorld {
     }
 
     /// The rank's front end answers its status route with HTTP 503 and
-    /// `{"error": error}`, as vLLM's gate does; `None` serves it again. The
-    /// engine behind it keeps running and still notices faults.
+    /// `{"error": error}`, as the Python front end's elastic-EP gate does;
+    /// `None` serves it again. The engine behind it keeps running and still
+    /// notices faults. #69913 has no such gate.
     pub fn answer_503(&self, rank: u32, error: Option<&'static str>) {
-        self.engine(rank, |engine| engine.gate = error);
+        let mut world = self.lock();
+        assert_eq!(world.front_end, FrontEnd::Python034);
+        world.engines.get_mut(&rank).unwrap().gate = error;
     }
 
     /// The rank's engine dies; its front end reports `dead`.
@@ -358,6 +434,31 @@ impl FakeWorld {
         self.engine(rank, |engine| engine.idle = idle);
     }
 
+    /// The ranks run without `--enable-fault-tolerance`: neither front end
+    /// serves the fault-tolerance routes (Python 0.34.0
+    /// `entrypoints/launchers/api_server/routers.py:92-97`; #69913
+    /// `server/src/routes.rs:245-249`), so both answer 404.
+    pub fn disable_ft(&self) {
+        self.lock().ft_routes = false;
+    }
+
+    /// Python front end only: a status poll gets in between an order's 202
+    /// and its `recovering` mark, as it can behind a `BaseHTTPMiddleware`
+    /// (inferred; see the README's Front ends). The front end then hands
+    /// each order to its engine only once it has answered one more status
+    /// poll, so the controller always meets that window.
+    pub fn late_marks(&self) {
+        let mut world = self.lock();
+        assert_eq!(world.front_end, FrontEnd::Python034);
+        world.late_marks = true;
+    }
+
+    /// Status polls answered while their front end held an order it had
+    /// already answered with 202 (see [`FakeWorld::late_marks`]).
+    pub fn stale_polls(&self) -> u64 {
+        self.lock().stale_polls
+    }
+
     /// Rebuilding the store on `port` fails (say, the port is taken).
     pub fn refuse_store_port(&self, port: u16) {
         self.lock().refused_ports.insert(u64::from(port));
@@ -369,9 +470,12 @@ impl FakeWorld {
     }
 
     /// The rank's next order is lost on the way: its front end answers, but
-    /// the engine never sees the order.
+    /// the engine never sees the order. Python front end only: #69913 marks
+    /// an order before it answers 202.
     pub fn drop_next_order(&self, rank: u32) {
-        self.engine(rank, |engine| engine.drop_next_order = true);
+        let mut world = self.lock();
+        assert_eq!(world.front_end, FrontEnd::Python034);
+        world.engines.get_mut(&rank).unwrap().drop_next_order = true;
     }
 
     pub fn orders(&self) -> Vec<Order> {
@@ -456,16 +560,31 @@ async fn hang_if_unreachable(front: &Front) {
     }
 }
 
-async fn status(State(front): State<Front>) -> (StatusCode, Json<Value>) {
+/// The 404 of a route that is not served: FastAPI's default body (Python),
+/// axum's empty one (Rust).
+fn not_found(front_end: FrontEnd) -> Response {
+    match front_end {
+        FrontEnd::Python034 => {
+            (StatusCode::NOT_FOUND, Json(json!({"detail": "Not Found"}))).into_response()
+        }
+        FrontEnd::RustPr69913 => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn status(State(front): State<Front>) -> Response {
     hang_if_unreachable(&front).await;
     let mut world = front.world.lock().unwrap();
+    if !world.ft_routes {
+        return not_found(world.front_end);
+    }
     let engine = world.engines.get_mut(&front.rank).unwrap();
     engine.polls += 1;
     if let Some(error) = engine.gate {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({"error": error})),
-        );
+        )
+            .into_response();
     }
     if engine.status == Status::Dead {
         engine.served_dead = true;
@@ -481,10 +600,19 @@ async fn status(State(front): State<Front>) -> (StatusCode, Json<Value>) {
             entry["ft_error"] = json!(error);
         }
     }
+    let held = std::mem::take(&mut engine.held);
+    world.stale_polls += u64::from(!held.is_empty());
+    drop(world);
+    // This answer still shows the rank as it was before the held orders;
+    // only now does the front end hand them to its engine.
+    for order in held {
+        take_up(&front.world, front.rank, order);
+    }
     (
         StatusCode::OK,
         Json(json!({"schema_version": 1, "total_engines": 1, "engines": [entry]})),
     )
+        .into_response()
 }
 
 async fn models(State(front): State<Front>) -> Json<Value> {
@@ -518,7 +646,59 @@ async fn completions(State(front): State<Front>, Json(body): Json<Value>) -> Jso
     }))
 }
 
-async fn apply(State(front): State<Front>, Json(body): Json<Value>) -> StatusCode {
+/// Why a front end refuses an order body, in its own words. Python 0.34.0
+/// (`entrypoints/serve/fault_tolerance/api_router.py:20-35`) and #69913
+/// (`server/src/routes/fault_tolerance.rs:25-107`) give the same messages
+/// for a string instruction; only #69913 also checks `abort`. For other
+/// JSON instructions, which the controller cannot send, both differ from
+/// the fake: they treat any falsy value (`false`, `0`, `[]`, `{}`) as
+/// missing, and Python prints the value with `str()`.
+fn malformed(front_end: FrontEnd, body: &Value) -> Option<String> {
+    let Some(body) = body.as_object() else {
+        return Some("Request body must be a JSON object.".to_string());
+    };
+    match body.get("instruction") {
+        None | Some(Value::Null) => return Some("'instruction' is required.".to_string()),
+        Some(Value::String(text)) if text.is_empty() => {
+            return Some("'instruction' is required.".to_string());
+        }
+        // Both allow only these (Python `v1/fault_tolerance/utils.py:10`,
+        // #69913 `engine-core-client/src/protocol/fault_tolerance.rs:24`).
+        Some(Value::String(text)) if matches!(text.as_str(), "retry" | "scale_down") => {}
+        Some(Value::String(text)) => return Some(format!("Invalid instruction: '{text}'.")),
+        Some(other) => return Some(format!("Invalid instruction: '{other}'.")),
+    }
+    let params = match body.get("params") {
+        None => None,
+        Some(Value::Object(params)) => Some(params),
+        Some(_) => return Some("'params' must be an object.".to_string()),
+    };
+    if front_end == FrontEnd::RustPr69913
+        && params
+            .and_then(|params| params.get("abort"))
+            .is_some_and(|abort| !abort.is_boolean())
+    {
+        return Some("'abort' must be a boolean.".to_string());
+    }
+    match body.get("request_id") {
+        Some(Value::String(id)) if !id.is_empty() => None,
+        _ => Some("'request_id' must be a non-empty string.".to_string()),
+    }
+}
+
+/// A 400 in each front end's OpenAI-style error body. Python 0.34.0 names
+/// the HTTP status (`entrypoints/serve/exception_handling/handlers/http.py:24-31`);
+/// #69913 names an error class (`server/src/error.rs:74-79`).
+fn bad_request(front_end: FrontEnd, message: &str) -> Response {
+    let kind = match front_end {
+        FrontEnd::Python034 => "Bad Request",
+        FrontEnd::RustPr69913 => "BadRequestError",
+    };
+    let body = json!({"error": {"message": message, "type": kind, "param": null, "code": 400}});
+    (StatusCode::BAD_REQUEST, Json(body)).into_response()
+}
+
+async fn apply(State(front): State<Front>, Json(body): Json<Value>) -> Response {
     let rank = front.rank;
     let request_id = body["request_id"].as_str().unwrap_or_default().to_string();
     let instruction = body["instruction"].as_str().unwrap_or_default().to_string();
@@ -532,27 +712,69 @@ async fn apply(State(front): State<Front>, Json(body): Json<Value>) -> StatusCod
         }
     }
     hang_if_unreachable(&front).await;
-    if request_id.is_empty()
-        || !matches!(instruction.as_str(), "retry" | "scale_down")
-        || !params.is_object()
-    {
-        return StatusCode::BAD_REQUEST;
+    let order = PendingOrder {
+        request_id: request_id.clone(),
+        instruction,
+        params,
+    };
+    let order = {
+        let mut world = front.world.lock().unwrap();
+        if !world.ft_routes {
+            return not_found(world.front_end);
+        }
+        if let Some(message) = malformed(world.front_end, &body) {
+            world
+                .violations
+                .push(format!("order {body} refused as malformed: {message}"));
+            return bad_request(world.front_end, &message);
+        }
+        if world.late_marks {
+            // Handed on by the next status answer (see `status`).
+            world.engines.get_mut(&rank).unwrap().held.push(order);
+            None
+        } else {
+            Some(order)
+        }
+    };
+    if let Some(order) = order {
+        take_up(&front.world, rank, order);
     }
-    let accepted = front
-        .world
+    // The same body in both front ends (Python `api_router.py:70-77`,
+    // #69913 `server/src/routes/fault_tolerance.rs:129-135`).
+    let accepted = json!({
+        "message": "Request accepted; poll /v1/fault_tolerance/status for updates.",
+        "request_id": request_id,
+    });
+    (StatusCode::ACCEPTED, Json(accepted)).into_response()
+}
+
+/// An order a front end has answered with 202.
+struct PendingOrder {
+    request_id: String,
+    instruction: String,
+    params: Value,
+}
+
+/// The front end hands an order to its engine.
+fn take_up(world: &Shared, rank: u32, order: PendingOrder) {
+    let PendingOrder {
+        request_id,
+        instruction,
+        params,
+    } = order;
+    let accepted = world
         .lock()
         .unwrap()
         .receive(rank, &request_id, &instruction, &params);
     if accepted {
         tokio::spawn(run_round(
-            front.world.clone(),
+            world.clone(),
             rank,
             request_id,
             instruction,
             params,
         ));
     }
-    StatusCode::ACCEPTED
 }
 
 fn removed_ranks(params: &Value) -> BTreeSet<u32> {

@@ -3,8 +3,13 @@
 
 //! One rank's fault-tolerance API, behind [`EngineFt`] so the controller can
 //! be tested without HTTP and hosted elsewhere. [`HttpEngine`] talks to a
-//! vLLM front end (the Python front end in vLLM 0.34.0; the Rust front end
-//! serves the same routes).
+//! vLLM front end: the Python front end of vLLM 0.34.0, or the Rust front
+//! end (`VLLM_USE_RUST_FRONTEND=1`), which serves the same routes and bodies
+//! only with vllm#69913 (not in any vLLM release yet). Nothing here depends
+//! on where they differ: the Rust one marks an order `recovering` before it
+//! answers 202 and the Python one after, so a round is judged from status
+//! polls only; and their 400 bodies name the error differently, so any 4xx
+//! is a refusal, whatever its body.
 
 use std::time::Duration;
 
@@ -194,7 +199,62 @@ impl EngineFt for HttpEngine {
 
 #[cfg(test)]
 mod tests {
+    use axum::http::{StatusCode, header};
+    use serde_json::{Value, json};
+
     use super::*;
+    use crate::protocol::Instruction;
+
+    /// vllm#69913 at fbaf15596d, `rust/src/server/src/routes/fault_tolerance.rs:129-135`;
+    /// vLLM 0.34.0 answers the same.
+    const ACCEPTED: &str = r#"{"message":"Request accepted; poll /v1/fault_tolerance/status for updates.","request_id":"accepted"}"#;
+    /// vllm#69913 at fbaf15596d, `rust/src/server/src/error.rs:74-79,114-121`.
+    const RUST_400: &str = r#"{"error":{"message":"Invalid instruction: 'pause'.","type":"BadRequestError","param":null,"code":400}}"#;
+    /// vLLM 0.34.0, `vllm/entrypoints/serve/exception_handling/handlers/http.py:24-31`.
+    const PYTHON_400: &str = r#"{"error":{"message":"Invalid instruction: 'pause'.","type":"Bad Request","param":null,"code":400}}"#;
+
+    #[tokio::test]
+    async fn maps_the_answers_of_both_front_ends() {
+        // Canned answers, picked by request id. No status route: a rank
+        // without --enable-fault-tolerance answers 404 there (both front ends).
+        let apply = |axum::Json(order): axum::Json<Value>| async move {
+            let (status, body) = match order["request_id"].as_str() {
+                Some("rust") => (StatusCode::BAD_REQUEST, RUST_400),
+                Some("python") => (StatusCode::BAD_REQUEST, PYTHON_400),
+                _ => (StatusCode::ACCEPTED, ACCEPTED),
+            };
+            (status, [(header::CONTENT_TYPE, "application/json")], body)
+        };
+        let app =
+            axum::Router::new().route("/v1/fault_tolerance/apply", axum::routing::post(apply));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base: Url = format!("http://{}", listener.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let engine = HttpEngine::new(
+            http_client().unwrap(),
+            &base,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let order = |request_id: &str| ApplyRequest {
+            instruction: Instruction::Retry,
+            params: json!({}),
+            request_id: request_id.to_string(),
+        };
+
+        engine.apply(&order("accepted")).await.unwrap();
+        for (request_id, expected) in [("rust", RUST_400), ("python", PYTHON_400)] {
+            match engine.apply(&order(request_id)).await {
+                Err(ApplyError::Refused { status: 400, body }) => assert_eq!(body, expected),
+                other => panic!("{request_id}: {other:?}"),
+            }
+        }
+        let error = engine.status().await.unwrap_err();
+        assert!(error.to_string().contains("HTTP 404"), "{error:#}");
+    }
 
     #[test]
     fn endpoints_keep_the_base_path() {

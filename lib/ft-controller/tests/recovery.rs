@@ -11,14 +11,15 @@ use std::time::Instant;
 
 use anyhow::{Result, anyhow};
 use common::{
-    FakeWorld, RETIRED, Running, SCALING, STORE_PORT_BASE, Status, Timing, file_store, ms,
-    settings, store_host, wait_until,
+    FakeWorld, FrontEnd, RETIRED, Running, SCALING, STORE_PORT_BASE, Status, Timing, file_store,
+    ms, settings, store_host, wait_until,
 };
 use dynamo_ft_controller::controller::{ConfigError, Event, Outcome};
 use dynamo_ft_controller::decision::StoreAddr;
-use dynamo_ft_controller::protocol::Instruction;
+use dynamo_ft_controller::engine::{ApplyError, EngineFt, HttpEngine, http_client};
+use dynamo_ft_controller::protocol::{ApplyRequest, Instruction, round_params};
 use dynamo_ft_controller::round::{FileRoundStore, RoundRecord, RoundStore};
-use serde_json::json;
+use serde_json::{Value, json};
 
 fn assert_clean(fake: &FakeWorld) {
     assert_eq!(fake.violations(), Vec::<String>::new());
@@ -37,7 +38,16 @@ fn order_ranks(fake: &FakeWorld, request_id: &str) -> Vec<u32> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_dead_rank_is_scaled_down_with_one_shared_request_id() {
-    let fake = FakeWorld::start(4, Timing::default()).await;
+    a_dead_rank_is_scaled_down(FrontEnd::Python034).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rust_front_end_a_dead_rank_is_scaled_down() {
+    a_dead_rank_is_scaled_down(FrontEnd::RustPr69913).await;
+}
+
+async fn a_dead_rank_is_scaled_down(front_end: FrontEnd) {
+    let fake = FakeWorld::start_as(front_end, 4, Timing::default()).await;
     let state = tempfile::tempdir().unwrap();
     let mut controller = Running::start(
         &fake,
@@ -100,7 +110,16 @@ async fn a_dead_rank_is_scaled_down_with_one_shared_request_id() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn losing_the_store_host_moves_the_store_and_later_rounds_move_it_again() {
-    let fake = FakeWorld::start(4, Timing::default()).await;
+    losing_the_store_host_moves_the_store(FrontEnd::Python034).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rust_front_end_losing_the_store_host_moves_the_store() {
+    losing_the_store_host_moves_the_store(FrontEnd::RustPr69913).await;
+}
+
+async fn losing_the_store_host_moves_the_store(front_end: FrontEnd) {
+    let fake = FakeWorld::start_as(front_end, 4, Timing::default()).await;
     let state = tempfile::tempdir().unwrap();
     let mut controller = Running::start(
         &fake,
@@ -175,7 +194,16 @@ async fn idle_survivors_are_woken_before_the_round() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn all_alive_but_unhealthy_is_retried_on_every_rank() {
-    let fake = FakeWorld::start(4, Timing::default()).await;
+    all_alive_but_unhealthy_is_retried(FrontEnd::Python034).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rust_front_end_all_alive_but_unhealthy_is_retried() {
+    all_alive_but_unhealthy_is_retried(FrontEnd::RustPr69913).await;
+}
+
+async fn all_alive_but_unhealthy_is_retried(front_end: FrontEnd) {
+    let fake = FakeWorld::start_as(front_end, 4, Timing::default()).await;
     let state = tempfile::tempdir().unwrap();
     let mut controller = Running::start(
         &fake,
@@ -196,6 +224,36 @@ async fn all_alive_but_unhealthy_is_retried_on_every_rank() {
     assert_eq!(fake.members(), BTreeSet::from([0, 1, 2, 3]));
     assert_clean(&fake);
     controller.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_poll_between_the_202_and_the_mark_is_not_a_lost_order() {
+    // The Python front end marks an order `recovering` only after its 202.
+    // Behind a `BaseHTTPMiddleware` a status poll can land in between and
+    // still show the rank as it was before the order. The controller waits
+    // on.
+    let fake = FakeWorld::start_as(FrontEnd::Python034, 4, Timing::default()).await;
+    fake.late_marks();
+    let state = tempfile::tempdir().unwrap();
+    let mut config = settings("w-late");
+    // Well above the time to save the round record: the controller starts a
+    // round's check-in clock before that save (`Runner::start_round` stamps
+    // `sent_at` with the `now` that `step` took), so a slow disk would make
+    // this window look like lost orders.
+    config.policy.checkin_timeout = ms(2_000);
+    let mut controller = Running::start(&fake, config, file_store(state.path(), "w-late"));
+    controller.formed().await;
+
+    fake.engine_dies(2);
+    let (rounds, recovery) = controller.recovered().await;
+    assert_eq!(rounds.len(), 1);
+    assert_eq!(rounds[0].removed, [2]);
+    assert_eq!(order_ranks(&fake, &rounds[0].request_id), [0, 1, 3]);
+    assert_eq!(recovery.rounds, 1);
+    // Each survivor answered one poll between its 202 and its mark.
+    assert_eq!(fake.stale_polls(), 3);
+    assert_clean(&fake);
+    assert_eq!(controller.stop().await, Outcome::Stopped);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -378,10 +436,23 @@ async fn a_round_that_cannot_be_recorded_is_never_sent() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unreachable_rank_during_a_fault_escalates() {
-    // Rank 2's front end hangs (its process is gone), or answers 503 (vLLM's
-    // gate in front of a retired rank).
-    for gated in [false, true] {
-        let fake = FakeWorld::start(4, Timing::default()).await;
+    an_unreachable_rank_escalates(FrontEnd::Python034).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rust_front_end_an_unreachable_rank_during_a_fault_escalates() {
+    an_unreachable_rank_escalates(FrontEnd::RustPr69913).await;
+}
+
+async fn an_unreachable_rank_escalates(front_end: FrontEnd) {
+    // Rank 2's front end hangs (its process is gone), or answers 503 (the
+    // Python front end's gate in front of a retired rank; #69913 has none).
+    let gates: &[bool] = match front_end {
+        FrontEnd::Python034 => &[false, true],
+        FrontEnd::RustPr69913 => &[false],
+    };
+    for &gated in gates {
+        let fake = FakeWorld::start_as(front_end, 4, Timing::default()).await;
         let state = tempfile::tempdir().unwrap();
         let config = settings("w-gone");
         let grace = config.policy.unreachable_grace;
@@ -594,6 +665,114 @@ async fn a_store_host_that_reported_dead_then_became_unreachable_is_scaled_down(
     assert_eq!(recovery.survivors, [1, 2, 3]);
     assert_clean(&fake);
     assert_eq!(controller.stop().await, Outcome::Stopped);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn without_fault_tolerance_routes_the_controller_never_forms() {
+    // Ranks started without --enable-fault-tolerance answer 404 on the
+    // fault-tolerance routes, in both front ends (with different bodies,
+    // which the controller does not read). That is no status, so the
+    // controller never forms and never acts, even on a dead engine.
+    for front_end in [FrontEnd::Python034, FrontEnd::RustPr69913] {
+        let fake = FakeWorld::start_as(front_end, 2, Timing::default()).await;
+        fake.disable_ft();
+        let state = tempfile::tempdir().unwrap();
+        let mut controller = Running::start(
+            &fake,
+            settings("w-no-ft"),
+            file_store(state.path(), "w-no-ft"),
+        );
+        fake.engine_dies(1);
+        for _ in 0..2 {
+            let silent = controller
+                .next_matching(|event| match event {
+                    Event::StillForming { silent, .. } => Some(silent),
+                    Event::Formed => panic!("{front_end:?}: formed without the routes"),
+                    _ => None,
+                })
+                .await;
+            assert_eq!(silent, [0, 1], "{front_end:?}");
+        }
+        assert_eq!(controller.stop().await, Outcome::Stopped, "{front_end:?}");
+        assert!(fake.orders().is_empty(), "{front_end:?}");
+        assert!(fake.wakes().is_empty(), "{front_end:?}");
+        assert_clean(&fake);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn each_front_end_refuses_malformed_orders_in_its_own_words() {
+    // Which orders each front end accepts, and what the controller's HTTP
+    // client reports for a refusal. The controller can send neither refused
+    // order; vllm#65200's `pause` is in neither front end yet.
+    for front_end in [FrontEnd::Python034, FrontEnd::RustPr69913] {
+        let fake = FakeWorld::start_as(front_end, 1, Timing::default()).await;
+        let client = http_client().unwrap();
+        let url = fake.url(0).parse().unwrap();
+        let engine = HttpEngine::new(client.clone(), &url, ms(250), ms(250)).unwrap();
+        let (kind, checks_abort) = match front_end {
+            FrontEnd::Python034 => ("Bad Request", false),
+            FrontEnd::RustPr69913 => ("BadRequestError", true),
+        };
+        let refusal = |message: &str| {
+            let error = json!({"message": message, "type": kind, "param": null, "code": 400});
+            json!({"error": error})
+        };
+        let retry = |request_id: &str, params: Value| ApplyRequest {
+            instruction: Instruction::Retry,
+            params,
+            request_id: request_id.to_string(),
+        };
+
+        // The retry that `--retry-abort` makes passes both.
+        let params = round_params(Instruction::Retry, &[], None, true);
+        engine.apply(&retry("abort-true", params)).await.unwrap();
+
+        // Only #69913 checks that `abort` is a boolean.
+        match engine
+            .apply(&retry("abort-yes", json!({"abort": "yes"})))
+            .await
+        {
+            Ok(()) => assert!(!checks_abort, "{front_end:?}"),
+            Err(ApplyError::Refused { status: 400, body }) => {
+                assert!(checks_abort, "{front_end:?}: {body}");
+                let body: Value = serde_json::from_str(&body).unwrap();
+                assert_eq!(body, refusal("'abort' must be a boolean."));
+            }
+            Err(error) => panic!("{front_end:?}: {error}"),
+        }
+
+        let pause = json!({"instruction": "pause", "params": {}, "request_id": "pause"});
+        let response = client
+            .post(format!("{}/v1/fault_tolerance/apply", fake.url(0)))
+            .json(&pause)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 400, "{front_end:?}");
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body, refusal("Invalid instruction: 'pause'."));
+
+        let taken: Vec<String> = fake
+            .orders()
+            .into_iter()
+            .map(|order| order.request_id)
+            .collect();
+        let refused = fake.violations();
+        if checks_abort {
+            assert_eq!(taken, ["abort-true"]);
+            assert_eq!(refused.len(), 2, "{refused:?}");
+        } else {
+            assert_eq!(taken, ["abort-true", "abort-yes"]);
+            assert_eq!(refused.len(), 1, "{refused:?}");
+        }
+        assert!(
+            refused
+                .iter()
+                .all(|violation| violation.contains("refused as malformed")),
+            "{refused:?}"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
