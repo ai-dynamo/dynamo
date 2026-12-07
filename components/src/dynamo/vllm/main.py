@@ -499,12 +499,12 @@ def _resolve_image_token_id(config: Config, vllm_config: VllmConfig) -> Optional
 
     Resolved via the SAME Rust logic the frontend uses
     (`dynamo._core.resolve_routing_image_token_id` ->
-    `mm_routing::image::resolve_routing_tokens`), returning `chat_placeholder_token_id`
+    `mm_routing::image::resolve_routing_tokens`), returning the image placeholder id
     so the KV-event normalizer keys on the identical token the frontend
     substitutes `pad_value` over — no per-family drift between the two.
 
     Returns None when the bindings lack the `mm-routing` feature or the model
-    isn't in the MM-routing registry — in both cases the frontend also skips MM
+    family has no Rust image counter — in both cases the frontend also skips MM
     routing, so a worker-side no-op is consistent (events pass through).
     """
     try:
@@ -957,6 +957,10 @@ async def register_vllm_model(
             (list of alternative AND-sets).
     """
     runtime_config = ModelRuntimeConfig()
+    max_gpu_lora_count = _base_model_lora_capacity(config, model_type)
+    if max_gpu_lora_count is not None:
+        # Lazy engine reload requires a locally registered adapter path.
+        runtime_config.set_engine_specific("lora_requires_registration", "true")
     publish_json_multimodal_capability(
         runtime_config, model_input, worker_type, config.enable_multimodal
     )
@@ -1099,7 +1103,7 @@ async def register_vllm_model(
         # Advertise LoRA capacity on the BASE card so the frontend can place the first
         # adapter onto an idle worker. Decode, aggregated, and prefill workers all serve
         # lifecycle registration; embeddings and classify still do not.
-        max_gpu_lora_count=_base_model_lora_capacity(config, model_type),
+        max_gpu_lora_count=max_gpu_lora_count,
     )
 
 
