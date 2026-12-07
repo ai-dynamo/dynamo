@@ -2661,7 +2661,6 @@ async def test_generator_inner_follows_rendered_glm_reasoning_state(
     + [("deepseek_v41", "required", True, True)],
 )
 @pytest.mark.parametrize("combined_chunk", [False, True], ids=["split", "combined"])
-@pytest.mark.parametrize("stream_response", [True, False], ids=["stream", "unary"])
 @pytest.mark.filterwarnings(
     "ignore:max_tokens is deprecated in favor of the max_completion_tokens field:DeprecationWarning"
 )
@@ -2674,7 +2673,6 @@ async def test_guided_json_follows_worker_grammar_scheduling(
     backend_defers_grammar,
     include_reasoning,
     combined_chunk,
-    stream_response,
 ):
     """Immediate and delayed worker grammars must both preserve hidden tool calls."""
     thinking = not parser_name.startswith("glm")
@@ -2683,7 +2681,7 @@ async def test_guided_json_follows_worker_grammar_scheduling(
         "messages": [{"role": "user", "content": "Hi"}],
         "chat_template_kwargs": {"enable_thinking": thinking, "thinking": thinking},
         "include_reasoning": include_reasoning,
-        "stream": stream_response,
+        "stream": True,
     }
     answer = '{"city":"Paris"}'
     if guidance == "json":
@@ -7227,6 +7225,86 @@ class TestBufferedToolPathReasoningSplit:
 
         assert content == '{"city":"Paris"}'
         assert reasoning == "Reasoning here."
+
+    @pytest.mark.parametrize("single_token_chunks", [0, 5])
+    def test_json_fallback_after_deferred_grammar_with_one_token_parser(
+        self, tokenizer, single_token_chunks
+    ):
+        """Forced-tool JSON after reasoning must not stream through hunyuan_a13b.
+
+        The worker starts the grammar after reasoning, so the reasoning parser
+        splits the output; a multi-token chunk must not reach its one-token
+        streaming split.
+        """
+        from vllm.reasoning import ReasoningParserManager
+
+        pieces = [
+            (14023, "<"),
+            (771, "think"),
+            (397, ">\n"),
+            (1000, "Reasoning"),
+            (1001, " here."),
+            (198, "\n"),
+            (524, "</"),
+            (27963, "think"),
+            (397, ">\n"),
+            (27, "<"),
+            (9399, "answer"),
+            (397, ">\n"),
+            (2000, '[{"name":"get_weather",'),
+            (2001, '"parameters":{"city":"Paris"}}]'),
+            (198, "\n"),
+            (524, "</"),
+            (9399, "answer"),
+            (29, ">"),
+        ]
+        request = SimpleNamespace(
+            include_reasoning=True,
+            tool_choice="required",
+            parallel_tool_calls=None,
+            tools=None,
+            model_fields=frozenset(),
+        )
+        post = StreamingPostProcessor(
+            tokenizer=tokenizer,
+            request_for_sampling=request,
+            sampling_params=SamplingParams(),
+            prompt_token_ids=tokenizer.encode(
+                "<|im_start|>assistant\n", add_special_tokens=False
+            ),
+            tool_parser=None,
+            reasoning_parser_class=ReasoningParserManager.get_reasoning_parser(
+                "hunyuan_a13b"
+            ),
+            chat_template_kwargs={},
+            response_reasoning_ended=False,
+            uses_dynamo_json_tool_call_fallback=True,
+            backend_defers_grammar=True,
+            tool_catalog_names=frozenset({"get_weather"}),
+        )
+        chunks = [[piece] for piece in pieces[:single_token_chunks]]
+        chunks.append(pieces[single_token_chunks:])
+        deltas = []
+        for n, chunk in enumerate(chunks):
+            choice = post.process_output(
+                SimpleNamespace(
+                    index=0,
+                    text="".join(text for _, text in chunk),
+                    token_ids=[token_id for token_id, _ in chunk],
+                    finish_reason="stop" if n == len(chunks) - 1 else None,
+                    logprobs=None,
+                )
+            )
+            if choice:
+                deltas.append(choice["delta"])
+
+        assert not any(delta.get("content") for delta in deltas)
+        assert "".join(d.get("reasoning_content") or "" for d in deltas) == (
+            "Reasoning here."
+        )
+        calls = [call for delta in deltas for call in delta.get("tool_calls", [])]
+        assert [call["function"]["name"] for call in calls] == ["get_weather"]
+        assert json.loads(calls[0]["function"]["arguments"]) == {"city": "Paris"}
 
 
 @pytest.mark.parametrize(

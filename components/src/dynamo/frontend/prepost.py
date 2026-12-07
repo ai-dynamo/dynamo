@@ -1409,6 +1409,8 @@ class StreamingPostProcessor:
         self._tool_text_buffer: str | None = None
         self._pending_tool_opener = ""
         self._dynamo_json_fallback_chunks: dict[int, list[str]] = {}
+        # Whole output of a fallback request whose reasoning is split at the end.
+        self._dynamo_json_fallback_raw_chunks: dict[int, list[str]] = {}
         # Reasoning and answer text of the buffered non-streaming tool path.
         self._buffered_reasoning = ""
         self._buffered_content = ""
@@ -1523,6 +1525,23 @@ class StreamingPostProcessor:
 
         delta.update(role="assistant", tool_calls=tool_calls)
         return self._build_choice(output, delta)
+
+    def _process_dynamo_json_fallback_after_text_split(
+        self, output: Any
+    ) -> dict[str, Any] | None:
+        """Buffer reasoning and tool JSON, then split them once at the end."""
+        chunks = self._dynamo_json_fallback_raw_chunks.setdefault(output.index, [])
+        chunks.append(output.text or "")
+        if not output.finish_reason:
+            return None
+        assert self.reasoning_parser is not None
+        reasoning, content = self.reasoning_parser.extract_reasoning(
+            "".join(self._dynamo_json_fallback_raw_chunks.pop(output.index)),
+            request=self.request_for_sampling,
+        )
+        return self._process_dynamo_json_fallback_tool_calls(
+            output, content=content, reasoning=reasoning
+        )
 
     def _should_buffer_for_non_streaming_tool_parse(self) -> bool:
         return (
@@ -1888,6 +1907,15 @@ class StreamingPostProcessor:
             return self._process_dynamo_json_fallback_tool_calls(
                 output, content=output.text
             )
+        # A parser that is not engine-based may read one token per streaming
+        # call (hunyuan_a13b asserts it), and the tool call waits for the last
+        # chunk anyway, so split the whole output with extract_reasoning().
+        if (
+            self._uses_dynamo_json_tool_call_fallback
+            and self.reasoning_parser is not None
+            and not self.reasoning_parser.engine_based_streaming
+        ):
+            return self._process_dynamo_json_fallback_after_text_split(output)
         if (
             not self._uses_dynamo_json_tool_call_fallback
             and self._should_buffer_for_non_streaming_tool_parse()
