@@ -332,8 +332,6 @@ impl SglangEngine {
 /// waiting longer only keeps a healthy gRPC engine out of discovery.
 const NATIVE_HTTP_READY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// [`NATIVE_HTTP_READY_TIMEOUT`] from `now`, but no later than the startup
-/// deadline.
 fn native_http_ready_deadline(now: Instant, startup_deadline: Instant) -> Instant {
     now.checked_add(NATIVE_HTTP_READY_TIMEOUT)
         .map_or(startup_deadline, |deadline| deadline.min(startup_deadline))

@@ -827,7 +827,6 @@ mod tests {
         refuses: AtomicBool,
         /// Never open a response stream.
         stalls: AtomicBool,
-        /// The engine server addresses to report once started.
         served_addresses: Vec<String>,
     }
 
