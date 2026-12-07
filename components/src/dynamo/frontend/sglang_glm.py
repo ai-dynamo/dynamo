@@ -6,13 +6,54 @@
 import json
 import re
 from collections.abc import Callable
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from jsonschema.exceptions import SchemaError
 from jsonschema.validators import validator_for
 from referencing import Registry
 from referencing.exceptions import Unresolvable
+from sglang.srt.function_call.core_types import ToolCallItem
 from sglang.srt.function_call.function_call_parser import FunctionCallParser
+
+if TYPE_CHECKING:
+    from jsonschema.protocols import Validator
+
+
+_MAX_RECOVERY_TEXT = 65_536
+_MAX_RECOVERY_CALLS = 16
+_MAX_RECOVERY_SCHEMA = 16_384
+_MAX_RECOVERY_ARGUMENTS = 16_384
+
+
+def _can_validate_recovery_schema(schema: dict[str, Any]) -> bool:
+    size = 0
+    for part in json.JSONEncoder().iterencode(schema):
+        size += len(part)
+        if size > _MAX_RECOVERY_SCHEMA:
+            return False
+
+    pending: list[Any] = [schema]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, list):
+            pending.extend(node)
+        elif isinstance(node, dict):
+            if "pattern" in node or "patternProperties" in node:
+                return False
+            for key, value in node.items():
+                # These maps contain user-defined names, not schema keywords.
+                if key in {
+                    "$defs",
+                    "definitions",
+                    "properties",
+                    "dependentSchemas",
+                    "dependencies",
+                }:
+                    if isinstance(value, dict):
+                        pending.extend(value.values())
+                elif key not in {"const", "default", "enum", "examples"}:
+                    pending.append(value)
+    return True
 
 
 class GlmOutputParser:
@@ -67,15 +108,19 @@ class GlmOutputParser:
         for parts in arguments:
             try:
                 json.loads("".join(parts))
-            except ValueError:
+            except (ValueError, RecursionError):
                 return True
         return False
 
     def _recover_later_calls(self) -> list[dict[str, Any]]:
         # Never rewrite arguments that have already reached the client.
-        if not self._has_malformed_arguments() or not self.tool_parser:
+        if not self.tool_parser or not self._has_malformed_arguments():
+            return []
+        if sum(map(len, self._tool_text)) > _MAX_RECOVERY_TEXT:
             return []
         text = "".join(self._tool_text)
+        if text.count("<tool_call>") > _MAX_RECOVERY_CALLS:
+            return []
         frames = list(re.finditer(r"<tool_call>(.*?)</tool_call>", text, re.DOTALL))
         end = 0
         for frame in frames:
@@ -98,7 +143,7 @@ class GlmOutputParser:
             return []
         highest_index = max(self._names, default=-1)
         recovered = []
-        validators = {}
+        validators: dict[str, Validator | None] = {}
         for ordinal, call in enumerate(calls):
             if ordinal <= highest_index or call.name not in self.tools:
                 continue
@@ -137,20 +182,32 @@ class GlmOutputParser:
                 end = field.end()
             if not complete or body[end:].strip():
                 continue
-            schema = self.tools[call.name].function.parameters or {}
+            if len(call.parameters) > _MAX_RECOVERY_ARGUMENTS:
+                continue
             try:
                 arguments = json.loads(call.parameters)
+                if not isinstance(arguments, dict) or not arguments:
+                    continue
                 json.dumps(arguments, allow_nan=False)
                 if call.name not in validators:
-                    validator = validator_for(schema)
-                    validator.check_schema(schema)
-                    validators[call.name] = validator(schema, registry=Registry())
-                valid = (
-                    isinstance(arguments, dict)
-                    and bool(arguments)
-                    and validators[call.name].is_valid(arguments)
+                    schema = self.tools[call.name].function.parameters or {}
+                    validators[call.name] = None
+                    if _can_validate_recovery_schema(schema):
+                        validator = validator_for(schema)
+                        validator.check_schema(schema)
+                        validators[call.name] = validator(schema, registry=Registry())
+                recovery_validator = validators[call.name]
+                valid = recovery_validator is not None and recovery_validator.is_valid(
+                    arguments
                 )
-            except (ValueError, SchemaError, Unresolvable, RecursionError):
+            except (
+                TypeError,
+                ValueError,
+                SchemaError,
+                Unresolvable,
+                RecursionError,
+                OverflowError,
+            ):
                 continue
             if valid:
                 # Batch indices refer to tool definitions, not call ordinals.
@@ -164,8 +221,10 @@ class GlmOutputParser:
         finish_reason: str | None,
         *,
         positions: list[tuple[int | None, str]] | None = None,
-        gate: Callable[[str, list[tuple[int, str]], str | None], list[tuple[str, str]]]
-        | None = None,
+        gate: (
+            Callable[[str, list[tuple[int, str]], str | None], list[tuple[str, str]]]
+            | None
+        ) = None,
     ) -> list[dict[str, Any]]:
         located = [
             (offset, marker) for offset, marker in positions or () if offset is not None
@@ -258,39 +317,47 @@ class GlmOutputParser:
         if reasoning:
             delta["reasoning_content"] = reasoning
         deltas = []
+        parse_segments = getattr(self.tool_parser, "parse_stream_segments", None)
         for parser_text, literal_text in pieces:
-            calls = []
+            segments: list[tuple[str, list[ToolCallItem]]] = [(parser_text, [])]
             if self.tool_parser and (parser_text or (finish_reason and not gate)):
                 self._tool_text.append(parser_text)
-                parser_text, calls = self.tool_parser.parse_stream_chunk(parser_text)
-            if chunk_content := literal_text + (parser_text or ""):
-                delta["content"] = chunk_content
-            if projected := self._calls(calls):
-                delta["tool_calls"] = projected
-            if delta:
-                deltas.append(delta)
-                delta = {}
-        if delta:
-            deltas.append(delta)
-        if finish_reason and self.tool_parser:
-            malformed = self._has_malformed_arguments()
-            # Preserve each detector result's text-before-calls order.
-            for _ in range("".join(self._tool_text).count("</tool_call>") + 1):
-                if malformed:
-                    break
-                last_text, last_calls = self.tool_parser.parse_stream_chunk("")
-                if not last_text and not last_calls:
-                    break
-                delta = {}
-                if last_text:
-                    delta["content"] = last_text
-                if projected := self._calls(last_calls):
+                segments = (
+                    parse_segments(parser_text)
+                    if parse_segments
+                    else [self.tool_parser.parse_stream_chunk(parser_text)]
+                )
+            for segment_text, calls in segments or [("", [])]:
+                if chunk_content := literal_text + (segment_text or ""):
+                    delta["content"] = chunk_content
+                literal_text = ""
+                if projected := self._calls(calls):
                     delta["tool_calls"] = projected
                 if delta:
                     deltas.append(delta)
-                malformed = self._has_malformed_arguments(
-                    {call.tool_index for call in last_calls}
-                )
+                    delta = {}
+        if delta:
+            deltas.append(delta)
+        if finish_reason and self.tool_parser:
+            if not parse_segments:
+                malformed = self._has_malformed_arguments()
+                # Older detectors can leave complete calls buffered at finish.
+                for _ in range("".join(self._tool_text).count("</tool_call>") + 1):
+                    if malformed:
+                        break
+                    last_text, last_calls = self.tool_parser.parse_stream_chunk("")
+                    if not last_text and not last_calls:
+                        break
+                    delta = {}
+                    if last_text:
+                        delta["content"] = last_text
+                    if projected := self._calls(last_calls):
+                        delta["tool_calls"] = projected
+                    if delta:
+                        deltas.append(delta)
+                    malformed = self._has_malformed_arguments(
+                        {call.tool_index for call in last_calls}
+                    )
             if flush := getattr(self.tool_parser, "parse_stream_end", None):
                 last_text, last_calls = flush()
                 delta = {}

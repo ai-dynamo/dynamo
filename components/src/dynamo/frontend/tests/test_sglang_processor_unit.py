@@ -35,9 +35,11 @@ from sglang.srt.constrained.xgrammar_backend import (
     XGrammarGrammar,
     XGrammarGrammarBackend,
 )
+from sglang.srt.function_call.core_types import ToolCallItem
 from sglang.srt.function_call.function_call_parser import FunctionCallParser
 from sglang.srt.function_call.json_array_parser import JsonArrayParser
 
+import dynamo.frontend.sglang_glm as sglang_glm_module
 import dynamo.frontend.sglang_prepost as sglang_prepost_module
 import dynamo.frontend.sglang_processor as sglang_processor_module
 import dynamo.frontend.sglang_prompt_renderer as sglang_prompt_renderer_module
@@ -7663,6 +7665,50 @@ class TestGlmNativeOutput:
             target["arguments"] += call["function"].get("arguments") or ""
         return calls
 
+    _MALFORMED_CALL = '<tool_call>bad<arg_key>value</arg_key><arg_value>{"bad":"unfinished</arg_value></tool_call>'
+
+    @staticmethod
+    def _recovery_tools(schema):
+        return convert_tools(
+            [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "bad",
+                        "parameters": {"properties": {"value": {"type": "object"}}},
+                    },
+                },
+                {
+                    "type": "function",
+                    "function": {"name": "f", "parameters": schema},
+                },
+            ]
+        )
+
+    @staticmethod
+    def _recovery_output(tools, name="bad"):
+        # Model a streaming detector that emits the first malformed call and
+        # leaves later calls to Dynamo's batch recovery.
+        def parse_chunk(text):
+            return "", (
+                [
+                    ToolCallItem(
+                        tool_index=0,
+                        name=name,
+                        parameters='{"value": {"bad":"unfinished}',
+                    )
+                ]
+                if text
+                else []
+            )
+
+        return GlmOutputParser(
+            reasoning_parser=None,
+            tool_parser=types.SimpleNamespace(parse_stream_chunk=parse_chunk),
+            tools=tools,
+            stream=True,
+        )
+
     @pytest.mark.asyncio
     @pytest.mark.parametrize("stream", [True, False])
     @pytest.mark.parametrize(
@@ -8016,8 +8062,15 @@ class TestGlmNativeOutput:
         assert choices[-1]["finish_reason"] == ("tool_calls" if calls else "stop")
 
     @pytest.mark.asyncio
-    async def test_terminal_drain_preserves_event_order_and_metadata(self, tokenizer):
+    @pytest.mark.parametrize("delimiter_gate", [True, False])
+    async def test_terminal_drain_preserves_event_order_and_metadata(
+        self, tokenizer, monkeypatch, delimiter_gate
+    ):
         assert sglang_prepost_module.tool_call_marker_token_ids(tokenizer, "glm47")
+        if not delimiter_gate:
+            monkeypatch.setattr(
+                sglang_prepost_module, "tool_call_marker_token_ids", lambda *_: ()
+            )
         text = (
             "<tool_call>get_weather<arg_key>city</arg_key><arg_value>Paris</arg_value></tool_call>"
             " then "
@@ -8124,39 +8177,83 @@ class TestGlmNativeOutput:
         assert self._assembled(deltas + output.parse("", "stop")) == emitted
 
     def test_recursive_schema_does_not_fail_recovery(self):
-        tools = convert_tools(
-            [
-                {
-                    "type": "function",
-                    "function": {
-                        "name": "bad",
-                        "parameters": {
-                            "type": "object",
-                            "properties": {"value": {"type": "object"}},
-                        },
-                    },
-                },
-                {
-                    "type": "function",
-                    "function": {"name": "f", "parameters": {"$ref": "#"}},
-                },
-            ]
-        )
-        output = GlmOutputParser(
-            reasoning_parser=None,
-            tool_parser=FunctionCallParser(tools, "glm47"),
-            tools=tools,
-            stream=True,
-        )
+        tools = self._recovery_tools({"$ref": "#"})
+        output = self._recovery_output(tools)
         delta = output.parse(
-            '<tool_call>bad<arg_key>value</arg_key><arg_value>{"bad":"unfinished</arg_value></tool_call>'
-            "<tool_call>f<arg_key>x</arg_key><arg_value>Paris</arg_value></tool_call>",
+            self._MALFORMED_CALL
+            + "<tool_call>f<arg_key>x</arg_key><arg_value>Paris</arg_value></tool_call>",
             "stop",
         )
         calls = self._assembled(delta)
         assert len(calls) == 1
         assert calls[0]["name"] == "bad"
         assert calls[0]["arguments"] == '{"value": {"bad":"unfinished}'
+
+    def test_native_later_call_keeps_original_arguments(self):
+        tools = self._recovery_tools({"properties": {"x": {"type": "number"}}})
+        native = FunctionCallParser(tools, "glm47")
+        if not hasattr(native, "parse_stream_segments"):
+            pytest.skip("Requires the SGLang 1.0 streaming detector")
+
+        output = GlmOutputParser(
+            reasoning_parser=None,
+            tool_parser=FunctionCallParser(tools, "glm47"),
+            tools=tools,
+            stream=True,
+        )
+        text = (
+            self._MALFORMED_CALL
+            + "<tool_call>f<arg_key>x</arg_key><arg_value>1e999</arg_value></tool_call>"
+        )
+        _, native_calls = native.parse_stream_chunk(text)
+        _, terminal = native.parse_stream_end()
+        expected = {}
+        for call in native_calls + terminal:
+            item = expected.setdefault(call.tool_index, {"name": "", "arguments": ""})
+            item["name"] += call.name or ""
+            item["arguments"] += call.parameters or ""
+
+        assert [item["name"] for item in expected.values()] == ["bad", "f"]
+        assert self._assembled(output.parse(text, "stop")) == expected
+
+    @pytest.mark.parametrize(
+        "guard",
+        [
+            "_MAX_RECOVERY_TEXT",
+            "_MAX_RECOVERY_CALLS",
+            "_MAX_RECOVERY_ARGUMENTS",
+            "large_schema",
+            "pattern",
+            "patternProperties",
+            "overflow",
+        ],
+    )
+    def test_recovery_skips_schema_validation_on_limits_or_overflow(
+        self, guard, monkeypatch
+    ):
+        schema = {"type": "object", "properties": {"x": {"type": "string"}}}
+        if guard.startswith("_MAX_RECOVERY_"):
+            monkeypatch.setattr(sglang_glm_module, guard, 1)
+        elif guard == "large_schema":
+            schema["description"] = "x" * 16_384
+        elif guard == "pattern":
+            schema["properties"]["x"]["pattern"] = "a"
+        elif guard == "patternProperties":
+            schema["patternProperties"] = {"x": {"type": "string"}}
+
+        def validator_for(_schema):
+            assert guard == "overflow"
+            raise OverflowError
+
+        monkeypatch.setattr(sglang_glm_module, "validator_for", validator_for)
+        tools = self._recovery_tools(schema)
+        output = self._recovery_output(tools)
+        text = (
+            self._MALFORMED_CALL
+            + "<tool_call>f<arg_key>x</arg_key><arg_value>Paris</arg_value></tool_call>"
+        )
+        calls = self._assembled(output.parse(text, "stop"))
+        assert [call["name"] for call in calls.values()] == ["bad"]
 
     def test_glm45_template_keeps_thinking_opt_out(self):
         template = (
@@ -8238,46 +8335,20 @@ class TestGlmNativeOutput:
 
     @pytest.mark.parametrize("field", ["x", "missing_required_x"])
     def test_recovery_only_appends_schema_valid_later_calls(self, field):
-        tools = convert_tools(
-            [
-                {
-                    "type": "function",
-                    "function": {
-                        "name": "f",
-                        "parameters": {
-                            "type": "object",
-                            "properties": {"x": {"type": "string"}},
-                            "required": ["x"],
-                        },
-                    },
-                }
-            ]
+        tools = self._recovery_tools(
+            {
+                "type": "object",
+                "properties": {
+                    "x": {"type": "string"},
+                    "pattern": {"type": "string"},
+                },
+                "required": ["x"],
+            }
         )
-        tools.extend(
-            convert_tools(
-                [
-                    {
-                        "type": "function",
-                        "function": {
-                            "name": "bad",
-                            "parameters": {
-                                "type": "object",
-                                "properties": {"value": {"type": "object"}},
-                            },
-                        },
-                    }
-                ]
-            )
-        )
-        output = GlmOutputParser(
-            reasoning_parser=None,
-            tool_parser=FunctionCallParser(tools, "glm47"),
-            tools=tools,
-            stream=True,
-        )
+        output = self._recovery_output(tools)
         text = (
-            '<tool_call>bad<arg_key>value</arg_key><arg_value>{"bad":"unfinished</arg_value></tool_call>'
-            f"<tool_call>f<arg_key>{field}</arg_key><arg_value>Paris</arg_value></tool_call>"
+            self._MALFORMED_CALL
+            + f"<tool_call>f<arg_key>{field}</arg_key><arg_value>Paris</arg_value></tool_call>"
         )
         delta = output.parse(text, "stop")
         calls = self._assembled(delta)
@@ -8313,12 +8384,7 @@ class TestGlmNativeOutput:
                 },
             ]
         )
-        output = GlmOutputParser(
-            reasoning_parser=None,
-            tool_parser=FunctionCallParser(tools, "glm47"),
-            tools=tools,
-            stream=True,
-        )
+        output = self._recovery_output(tools, name="run")
         delta = output.parse(
             "<tool_call>run<arg_key>cmd</arg_key><arg_value>before </tool_call>"
             "<tool_call>get_weather<arg_key>city</arg_key><arg_value>Paris</arg_value></tool_call>"
@@ -8328,45 +8394,13 @@ class TestGlmNativeOutput:
         assert [call["name"] for call in self._assembled(delta).values()] == ["run"]
 
     def test_recovery_does_not_append_nonfinite_json(self):
-        tools = convert_tools(
-            [
-                {
-                    "type": "function",
-                    "function": {
-                        "name": "f",
-                        "parameters": {
-                            "type": "object",
-                            "properties": {"x": {"type": "number"}},
-                        },
-                    },
-                }
-            ]
+        tools = self._recovery_tools(
+            {"type": "object", "properties": {"x": {"type": "number"}}}
         )
-        tools.extend(
-            convert_tools(
-                [
-                    {
-                        "type": "function",
-                        "function": {
-                            "name": "bad",
-                            "parameters": {
-                                "type": "object",
-                                "properties": {"value": {"type": "object"}},
-                            },
-                        },
-                    }
-                ]
-            )
-        )
-        output = GlmOutputParser(
-            reasoning_parser=None,
-            tool_parser=FunctionCallParser(tools, "glm47"),
-            tools=tools,
-            stream=True,
-        )
+        output = self._recovery_output(tools)
         delta = output.parse(
-            '<tool_call>bad<arg_key>value</arg_key><arg_value>{"bad":"unfinished</arg_value></tool_call>'
-            "<tool_call>f<arg_key>x</arg_key><arg_value>1e999</arg_value></tool_call>",
+            self._MALFORMED_CALL
+            + "<tool_call>f<arg_key>x</arg_key><arg_value>1e999</arg_value></tool_call>",
             "stop",
         )
         assert len(self._assembled(delta)) == 1
@@ -8400,12 +8434,7 @@ class TestGlmNativeOutput:
                 },
             ]
         )
-        output = GlmOutputParser(
-            reasoning_parser=None,
-            tool_parser=FunctionCallParser(tools, "glm47"),
-            tools=tools,
-            stream=True,
-        )
+        output = self._recovery_output(tools)
         delta = output.parse(
             '<tool_call>bad<arg_key>value</arg_key><arg_value>{"x":"unfinished</arg_value></tool_call>'
             "<tool_call>echo<arg_key>value</arg_key><arg_value>Paris</arg_value>"
