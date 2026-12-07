@@ -129,6 +129,24 @@ Enable experimental live retune per deployment with `retune.executor: dgdr` in t
 
 #### CRD and admission breaking changes
 
+##### DynamoPoolRelay cluster IDs are DNS-1123 subdomains
+
+**Change:** A `DynamoPoolRelay`'s `spec.clusterId` must be a DNS-1123 subdomain of at most 128
+characters: lowercase letters, digits, `-` and `.`, starting and ending with a letter or digit.
+This is the format of a cluster's ID in its ClusterSet, which the operator compares `clusterId`
+with. Earlier operators accepted any value of 1 to 128 characters without surrounding white space.
+
+**Affected:** Relays whose `clusterId` has another character, such as an uppercase letter, `_`,
+`/`, or a space.
+
+**Action:** Give such a relay a `clusterId` in the format before you create it again or set
+`globalDiscovery` on it. Changing `clusterId` restarts the relay's Pods.
+
+**Existing deployments:** Installing the CRDs does not rewrite stored relays. Kubernetes 1.30 and
+later ratchet the rule while `clusterId` is unchanged, so such a relay keeps running and accepts
+other updates, but the API server rejects `globalDiscovery` on it until its `clusterId` has the
+format.
+
 ##### Reserved DGDR null-deletion directives
 
 **Affected:** Existing DGDR v1beta2 Requests and Runs whose

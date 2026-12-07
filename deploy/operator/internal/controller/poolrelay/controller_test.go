@@ -948,22 +948,6 @@ func TestRelayEnvironmentOwnership(t *testing.T) {
 	}
 }
 
-func TestRelayClusterIDRejectsSurroundingWhitespace(t *testing.T) {
-	for _, clusterID := range []string{"", " ", " east", "east ", "\teast", "\u00a0east", "\x1ceast"} {
-		t.Run(clusterID, func(t *testing.T) {
-			t.Log("Reject a cluster ID that the Relay CLI cannot accept")
-			relayMeta := metav1.ObjectMeta{Name: "green", Namespace: "inference"}
-			relay := &v1alpha1.DynamoPoolRelay{
-				ObjectMeta: relayMeta,
-				Spec:       relaySpec(clusterID),
-			}
-			if _, _, err := render(relay, []string{"green-runtime"}); err == nil {
-				t.Fatalf("accepted cluster ID %q", clusterID)
-			}
-		})
-	}
-}
-
 func TestRelayRegistersWithGlobalDiscovery(t *testing.T) {
 	for _, tc := range []struct {
 		name            string
