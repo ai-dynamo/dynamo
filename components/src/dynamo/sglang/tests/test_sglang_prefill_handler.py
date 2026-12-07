@@ -397,6 +397,7 @@ async def test_prefill_propagates_backend_abort(
 
 @pytest.mark.asyncio
 @pytest.mark.timeout(5)
+@pytest.mark.parametrize("native", [False, True])
 @pytest.mark.parametrize(
     ("error", "with_image", "classified"),
     [
@@ -416,7 +417,7 @@ async def test_prefill_propagates_backend_abort(
     ],
 )
 async def test_prefill_classifies_engine_image_decode_errors(
-    monkeypatch, error, with_image, classified
+    monkeypatch, native, error, with_image, classified
 ):
     """An image SGLang cannot decode is a client error; other faults stay 5xx."""
 
@@ -431,12 +432,22 @@ async def test_prefill_classifies_engine_image_decode_errors(
         generate_kwargs.update(kwargs)
         return failing_stream()
 
+    def native_stream(engine, native_request):
+        generate_kwargs["image_data"] = native_request.image_data
+        return failing_stream()
+
     handler.engine.async_generate = async_generate
+    monkeypatch.setattr(
+        "dynamo.sglang.request_handlers.llm.prefill_handler.native_generate_stream",
+        native_stream,
+    )
+    image_url = "data:image/png;base64,iVBORw0KGgo="
     inner_request = {"token_ids": [1, 2, 3], "routing": {}}
-    if with_image:
-        inner_request["multi_modal_data"] = {
-            "image_url": [{"Url": "data:image/png;base64,iVBORw0KGgo="}]
-        }
+    if native:
+        native_payload = {"image_data": [image_url]} if with_image else {}
+        inner_request["extra_args"] = {"sglang_tito": native_payload}
+    elif with_image:
+        inner_request["multi_modal_data"] = {"image_url": [{"Url": image_url}]}
     context = SimpleNamespace(
         id=lambda: "request-id", trace_id=None, trace_headers=lambda: {}
     )

@@ -251,7 +251,9 @@ class PrefillWorkerHandler(BaseWorkerHandler):
                 batched=native_payload_is_batched,
             )
             results = native_generate_stream(self.engine, native_request)
+            image_data = native_payload.get("image_data")
         else:
+            image_data = mm_kwargs["image_data"]
             submitted_request_id = _ordered_cancellation_request_id(
                 sglang_request_id,
                 sampling_params,
@@ -311,7 +313,7 @@ class PrefillWorkerHandler(BaseWorkerHandler):
         try:
             final_meta_info = await task
         except Exception as e:
-            _raise_if_image_decode_error(e, mm_kwargs["image_data"])
+            _raise_if_image_decode_error(e, image_data)
             raise
         if final_meta_info is None:
             return

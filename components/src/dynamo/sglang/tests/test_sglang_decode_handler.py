@@ -573,6 +573,66 @@ async def test_generate_classifies_engine_image_decode_errors(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    "serving_mode", [DisaggregationMode.AGGREGATED, DisaggregationMode.DECODE]
+)
+@pytest.mark.parametrize(
+    ("make_error", "with_image", "classified"),
+    [
+        pytest.param(_pillow_decode_oserror, True, True, id="raw-pillow-error"),
+        pytest.param(
+            lambda: RuntimeError("CUDA error"), True, False, id="engine-fault"
+        ),
+        pytest.param(_pillow_decode_oserror, False, False, id="text-only-request"),
+    ],
+)
+async def test_native_generate_classifies_engine_image_decode_errors(
+    serving_mode, make_error, with_image, classified
+):
+    """Native /generate maps an undecodable image like the chat path does."""
+    handler = _new_decode_handler(serving_mode=serving_mode)
+    handler._engine_supports_priority = False
+    handler.enable_trace = False
+    handler._get_input_param = lambda request: {"input_ids": request["token_ids"]}
+    handler._resolve_lora = lambda request: None
+    error = make_error()
+    native_requests = []
+
+    class TokenizerManager:
+        async def generate_request(self, native_request, request_context):
+            native_requests.append(native_request)
+            raise error
+            yield
+
+    handler.engine = SimpleNamespace(
+        tokenizer_manager=TokenizerManager(), async_generate=AsyncMock()
+    )
+    native_payload = {"sampling_params": {"max_new_tokens": 1}}
+    if with_image:
+        native_payload["image_data"] = ["data:image/png;base64,iVBORw0KGgo="]
+    request = {"token_ids": [1, 2], "extra_args": {"sglang_tito": native_payload}}
+    if serving_mode == DisaggregationMode.DECODE:
+        request["bootstrap_info"] = {
+            "bootstrap_host": "prefill.invalid",
+            "bootstrap_port": 1234,
+            "bootstrap_room": 123,
+        }
+
+    expected = InvalidArgument if classified else type(error)
+    with pytest.raises(expected) as caught:
+        await anext(handler.generate(request, _Context()))
+
+    assert bool(native_requests[0].image_data) is with_image
+    if classified:
+        assert str(caught.value) == (
+            "Invalid or truncated image data: the image could not be decoded"
+        )
+        assert caught.value.__cause__ is error
+    else:
+        assert caught.value is error
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     "processor_name", ["_process_token_stream", "_process_text_stream"]
 )
 async def test_error_abort_after_output_preserves_error_and_stops(

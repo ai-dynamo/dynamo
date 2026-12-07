@@ -877,17 +877,21 @@ class DecodeWorkerHandler(BaseWorkerHandler):
             if self.serving_mode == DisaggregationMode.DECODE:
                 request.pop("token_ids", None)
                 input_param.clear()
-            async for output in self._process_native_generate_stream(
-                stream,
-                context,
-                submitted_request_id=submitted_request_id,
-                internal_request_id=sglang_request_id,
-                response_request_id=native_payload.get("rid") or context.id(),
-                report_kv_cache_hit=not _has_parallel_prefix_warmup(
-                    native_sampling_params
-                ),
-            ):
-                yield output
+            try:
+                async for output in self._process_native_generate_stream(
+                    stream,
+                    context,
+                    submitted_request_id=submitted_request_id,
+                    internal_request_id=sglang_request_id,
+                    response_request_id=native_payload.get("rid") or context.id(),
+                    report_kv_cache_hit=not _has_parallel_prefix_warmup(
+                        native_sampling_params
+                    ),
+                ):
+                    yield output
+            except Exception as e:
+                _raise_if_image_decode_error(e, native_payload.get("image_data"))
+                raise
             return
 
         priority_kwargs = self._priority_kwargs(priority)
