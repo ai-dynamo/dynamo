@@ -20,7 +20,7 @@ use std::sync::Arc;
 use corpus::{Corpus, TraceFormat, WorkloadParams};
 use dynamo_kv_events::event::{KvCacheEvent, KvCacheEventData};
 use dynamo_kv_router::config::KvRouterConfig;
-use engine::{Action, Lifecycle, Limits, Mode, RunConfig};
+use engine::{Action, Bottleneck, Lifecycle, Limits, Mode, RunConfig};
 use host::{BenchHost, check_modeled, router_config};
 use kv_cache::{KvCaches, decode_block_hashes};
 
@@ -52,13 +52,23 @@ fn params(trace_block_size: usize, lanes: usize) -> WorkloadParams {
 }
 
 fn replay(corpus: &Arc<Corpus>, mode: Mode, queue_threshold: Option<f64>) -> engine::RunResult {
+    // Also the slack saturation gives engine actions; keep it small.
+    let limits = Limits {
+        engine_lag_us: 1_000,
+        ..Limits::default()
+    };
+    replay_within(corpus, mode, queue_threshold, limits)
+}
+
+fn replay_within(
+    corpus: &Arc<Corpus>,
+    mode: Mode,
+    queue_threshold: Option<f64>,
+    limits: Limits,
+) -> engine::RunResult {
     let config = RunConfig {
         mode,
-        // Also the slack saturation gives engine actions; keep it small.
-        limits: Limits {
-            engine_lag_us: 1_000,
-            ..Limits::default()
-        },
+        limits,
         router: KvRouterConfig {
             router_replica_sync: true,
             router_queue_threshold: queue_threshold,
@@ -161,6 +171,59 @@ fn saturation_runs_on_while_the_router_queues() {
         "at most {} requests were queued as one was issued",
         queued.max
     );
+}
+
+#[test]
+fn saturation_finishes_when_the_index_holds_every_request() {
+    // A backlog limit of zero holds each request until the index has applied every
+    // event issued so far: the tightest the wait on the index can be. The run must
+    // still issue and book every request, and account for where it waited.
+    let corpus =
+        Arc::new(corpus::generate(Path::new(MOONCAKE_TRACE), &params(512, 32), 4).unwrap());
+    let limits = Limits {
+        engine_lag_us: 1_000,
+        index_backlog: 0,
+        ..Limits::default()
+    };
+    let mode = Mode::Saturation {
+        admission_window: 32,
+    };
+    let result = replay_within(&corpus, mode, None, limits);
+    assert_eq!(result.failed, 0, "{:?}", result.failure_samples);
+    assert!(result.window_requests > 0);
+    assert_eq!(result.admitted, result.window_requests);
+    let waits = [
+        result.harness_wait_share,
+        result.admission_wait_share,
+        result.index_wait_share,
+    ]
+    .map(|share| share.expect("a saturation run reports its waits"));
+    // The three waits are separate stretches of the request issuer's time.
+    assert!(waits.iter().all(|share| (0.0..=1.0).contains(share)));
+    assert!(waits.iter().sum::<f64>() <= 1.0, "{waits:?}");
+    assert!(result.bottleneck.is_some());
+    // At this limit the index held requests back. At the default one it never does
+    // here: this index stays tens of events behind, far inside the limit.
+    assert!(waits[2] > 0.0, "{waits:?}");
+    let unheld = replay(&corpus, mode, None);
+    assert_eq!(unheld.index_wait_share, Some(0.0));
+    // Fixed mode never waits on the router, so it names no bottleneck.
+    let fixed = replay(&corpus, Mode::Fixed { scale: 20.0 }, None);
+    assert_eq!(fixed.bottleneck, None);
+    assert_eq!(fixed.index_wait_share, None);
+}
+
+#[test]
+fn a_saturation_run_names_what_set_its_rate() {
+    // (the bench's own threads, the index): shares of the window they held requests back.
+    // Neither past the 5% limit: only the admission window paced the run.
+    assert_eq!(Bottleneck::of(0.001, 0.0), Bottleneck::AdmissionSlots);
+    assert_eq!(Bottleneck::of(0.04, 0.05), Bottleneck::AdmissionSlots);
+    // The index held more than the bench, whose share is the refill after each hold.
+    assert_eq!(Bottleneck::of(0.14, 0.36), Bottleneck::EventApplication);
+    // The bench held more than the index: neither router ceiling was reached.
+    assert_eq!(Bottleneck::of(0.34, 0.12), Bottleneck::Bench);
+    assert_eq!(Bottleneck::of(0.06, 0.0), Bottleneck::Bench);
 }
 
 /// Three three-turn sessions, each turn extending the last, in a temporary Mooncake

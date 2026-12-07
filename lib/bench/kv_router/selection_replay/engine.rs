@@ -18,7 +18,13 @@
 //! admission waits on capacity that only trace time frees, so it holds no slot and
 //! the requests behind it keep arriving, as in fixed mode. The window gates what
 //! the bench issues, not what the router has in hand: admissions it takes back out
-//! of its queue count again until answered. Engine actions may trail a request's
+//! of its queue count again until answered. Nor is a request issued while the index
+//! is more than half of `Limits::index_backlog` events behind. A router that routes
+//! on a stale index picks workers that no longer hold the prefix, so their caches
+//! churn, the events grow, and the index never catches up: a state no deployment
+//! runs in. The booked rate is therefore set by whichever the router runs out of
+//! first, admission slots or event application, and `RunResult::bottleneck` says
+//! which. Engine actions may trail a request's
 //! arrival by `Limits::engine_lag_us`, as a real router hears of them late, so a
 //! turn's release can race the next turn's arrival as it does in a frontend.
 
@@ -90,7 +96,8 @@ pub struct Limits {
     /// allowed in fixed mode, and how far saturation lets requests run ahead of them.
     /// A real router hears of engine actions a scheduler step late.
     pub engine_lag_us: u64,
-    /// KV events the index may fall behind during the window.
+    /// KV events the index may fall behind during the window. Saturation issues no
+    /// request while it is more than half of this behind.
     pub index_backlog: u64,
     /// Fixed mode: the admission latency p99 allowed, in ms.
     pub admission_p99_ms: f64,
@@ -103,6 +110,46 @@ impl Default for Limits {
             engine_lag_us: 10_000,
             index_backlog: 20_000,
             admission_p99_ms: 20.0,
+        }
+    }
+}
+
+/// What set a saturation run's booked rate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Bottleneck {
+    /// Nothing but the admission window held requests back: the selection path's
+    /// ceiling.
+    AdmissionSlots,
+    /// The index kept reaching its backlog limit: event application's ceiling.
+    EventApplication,
+    /// The bench's own threads held the router back, so neither was reached.
+    Bench,
+}
+
+impl Bottleneck {
+    /// From the shares of the window the request issuer waited on the bench's own
+    /// threads and on the index. The wait for an admission slot does not tell them
+    /// apart: each time the index lets requests through again, the window refills
+    /// faster than the router empties it, so a run the index paces still waits on
+    /// slots for much of the window. That refill is paced by the bench's threads and
+    /// counts as their wait, though the index stays busy through it; so the bench is
+    /// the bottleneck only where it held more of the window than the index did.
+    pub fn of(harness_wait_share: f64, index_wait_share: f64) -> Self {
+        if harness_wait_share.max(index_wait_share) <= MAX_HARNESS_WAIT_SHARE {
+            Self::AdmissionSlots
+        } else if index_wait_share >= harness_wait_share {
+            Self::EventApplication
+        } else {
+            Self::Bench
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::AdmissionSlots => "admission slots",
+            Self::EventApplication => "event application",
+            Self::Bench => "the bench's own threads",
         }
     }
 }
@@ -150,6 +197,13 @@ pub struct RunResult {
     /// each weighted by the larger share of admission slots free at its start or its
     /// end, over the window.
     pub harness_wait_share: Option<f64>,
+    /// Saturation: the shares of the window the request issuer waited on the router:
+    /// for an admission slot, and, with a slot free, for the index to come back
+    /// within its backlog limit.
+    pub admission_wait_share: Option<f64>,
+    pub index_wait_share: Option<f64>,
+    /// Saturation: what set the booked rate.
+    pub bottleneck: Option<Bottleneck>,
     /// Worker-origin prefill marks dropped because the router's replica channel was
     /// full, as the frontend's ingress drops them: the router did not keep up.
     pub dropped_worker_marks: u64,
@@ -235,9 +289,11 @@ const PREP_AHEAD: usize = 256;
 const SPIN_NS: u64 = 75_000;
 /// How often an idle engine issuer takes in finished admissions (fixed mode).
 const ADMISSION_POLL_NS: u64 = 100_000;
-/// Saturation: a full admission window that the router takes nothing from for this
-/// long fails the run.
+/// Saturation: a request that waits this long on the router, for an admission slot
+/// or for its index, fails the run.
 const ADMISSION_TIMEOUT_NS: u64 = 30_000_000_000;
+/// Saturation: how often the sampler reads the index's backlog for the request issuer.
+const BACKLOG_POLL: Duration = Duration::from_micros(500);
 /// How long the end of a run waits for admissions and lifecycle tasks.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -307,6 +363,10 @@ struct Shared {
     pending_tasks: AtomicUsize,
     failed: AtomicUsize,
     events_issued: AtomicU64,
+    /// Saturation: events issued and not yet applied, as the sampler last read it,
+    /// and the backlog past which no request is issued.
+    index_backlog: AtomicU64,
+    index_gate: u64,
     dropped_worker_marks: AtomicU64,
     caches: KvCaches,
     failure_samples: Mutex<Vec<String>>,
@@ -340,6 +400,11 @@ impl Shared {
     fn admissions_with_router(&self) -> usize {
         let outstanding = self.outstanding.load(Ordering::Acquire);
         outstanding.saturating_sub(self.host.partition.scheduler().pending_count())
+    }
+
+    /// Saturation: the index is too far behind to issue a request.
+    fn index_behind(&self) -> bool {
+        self.index_backlog.load(Ordering::Acquire) > self.index_gate
     }
 
     fn fail(&self, message: String) {
@@ -441,6 +506,9 @@ fn replay(
         pending_tasks: AtomicUsize::new(0),
         failed: AtomicUsize::new(0),
         events_issued: AtomicU64::new(0),
+        index_backlog: AtomicU64::new(0),
+        // Half, so the events already on their way do not carry it past the limit.
+        index_gate: config.limits.index_backlog / 2,
         dropped_worker_marks: AtomicU64::new(0),
         caches: KvCaches::new(
             params.workers,
@@ -464,8 +532,7 @@ fn replay(
 
     let mut engine_lags = Vec::new();
     let mut issued = Issued::default();
-    let mut samples = Vec::new();
-    let mut window = None;
+    let mut sampled = Sampled::default();
     std::thread::scope(|scope| -> Result<()> {
         let shared = &shared;
         // However this body exits, every bench thread's wait ends.
@@ -542,18 +609,11 @@ fn replay(
             std::thread::sleep(Duration::from_millis(5));
         }
         shared.stop.store(true, Ordering::Release);
-        (samples, window) = sampler.join().expect("sampler panicked")?;
+        sampled = sampler.join().expect("sampler panicked")?;
         Ok(())
     })?;
 
-    Ok(analyze(
-        &shared,
-        config,
-        issued,
-        engine_lags,
-        samples,
-        window,
-    ))
+    Ok(analyze(&shared, config, issued, engine_lags, sampled))
 }
 
 /// A request's prompt tokens and their block hashes, prepared off the router's CPUs.
@@ -567,6 +627,8 @@ struct Issued {
     /// Saturation: the waits on the bench's own threads, each weighted by the larger
     /// share of admission slots free at its start or its end.
     harness_wait_ns: u64,
+    /// Saturation: the waits on the router, for an admission slot and for its index.
+    router_waits: RouterWaits,
     /// Admissions in the router's queue as each was issued.
     queued: Vec<u64>,
 }
@@ -578,7 +640,7 @@ fn issue_requests(shared: &Arc<Shared>, prep: Vec<Receiver<PreparedPrompt>>) -> 
     for (index, request) in shared.corpus.requests.iter().enumerate() {
         let waited_from = shared.clock.now_ns();
         let taken_at_start = (saturation && shared.in_window(request.arrival_us))
-            .then(|| shared.admissions_with_router());
+            .then(|| (shared.admissions_with_router(), shared.index_behind()));
         let (tokens, prompt) = prep[index % prep.len()]
             .recv()
             .context("prompt preparation stopped")??;
@@ -598,7 +660,11 @@ fn issue_requests(shared: &Arc<Shared>, prep: Vec<Receiver<PreparedPrompt>>) -> 
                     .virtual_us
                     .fetch_max(request.arrival_us, Ordering::AcqRel);
                 wait_for_engines(shared, request.arrival_us)?;
-                if let Some(taken_at_start) = taken_at_start {
+                // A wait that began and ended with the index behind held nothing back:
+                // the router would not have been given the request either way.
+                if let Some((taken_at_start, behind_at_start)) = taken_at_start
+                    && !(behind_at_start && shared.index_behind())
+                {
                     // The count falls as the router answers and rises as it takes queued
                     // admissions back in, so weight the wait by the fewer taken at either end.
                     let waited_ns = u128::from(shared.clock.now_ns() - waited_from);
@@ -606,7 +672,11 @@ fn issue_requests(shared: &Arc<Shared>, prep: Vec<Receiver<PreparedPrompt>>) -> 
                     let free = admission_window.saturating_sub(taken) as u128;
                     issued.harness_wait_ns += (waited_ns * free / admission_window as u128) as u64;
                 }
-                wait_for_admission_slot(shared, admission_window)?;
+                let waits = wait_for_router(shared, admission_window)?;
+                if shared.in_window(request.arrival_us) {
+                    issued.router_waits.slot_ns += waits.slot_ns;
+                    issued.router_waits.index_ns += waits.index_ns;
+                }
             }
         }
         if shared.stopped() {
@@ -645,27 +715,51 @@ fn wait_for_engines(shared: &Shared, arrival_us: u64) -> Result<()> {
     Ok(())
 }
 
-/// Saturation: wait for room in the admission window. Only admissions with the
-/// router take room, so the wait ends on the router's own work and never needs
-/// trace time to move.
-fn wait_for_admission_slot(shared: &Shared, admission_window: usize) -> Result<()> {
+/// Saturation: how long a request waited on the router before it was issued.
+#[derive(Default)]
+struct RouterWaits {
+    /// With every admission slot taken.
+    slot_ns: u64,
+    /// With a slot free and the index behind.
+    index_ns: u64,
+}
+
+/// Saturation: wait for room in the admission window and for the index to be close
+/// enough. Only admissions with the router take room and only the index's own work
+/// shrinks its backlog, so the wait ends on the router's work and never needs trace
+/// time to move.
+fn wait_for_router(shared: &Shared, admission_window: usize) -> Result<RouterWaits> {
+    let mut waits = RouterWaits::default();
     let mut spins = 0u32;
     let since = shared.clock.now_ns();
-    while shared.admissions_with_router() >= admission_window {
+    let mut last = since;
+    loop {
+        let slots_taken = shared.admissions_with_router() >= admission_window;
+        if !slots_taken && !shared.index_behind() {
+            return Ok(waits);
+        }
         if shared.stopped() {
             bail!("the run stopped");
         }
-        if shared.clock.now_ns() - since > ADMISSION_TIMEOUT_NS {
+        backoff(&mut spins);
+        let now = shared.clock.now_ns();
+        if slots_taken {
+            waits.slot_ns += now - last;
+        } else {
+            waits.index_ns += now - last;
+        }
+        last = now;
+        if now - since > ADMISSION_TIMEOUT_NS {
             bail!(
-                "the router took in no admission for {} s: {} unanswered, {} of them queued",
+                "the router made no room for a request in {} s: {} unanswered, {} of them \
+                 queued, the index {} events behind",
                 ADMISSION_TIMEOUT_NS / 1_000_000_000,
                 shared.outstanding.load(Ordering::Acquire),
-                shared.host.partition.scheduler().pending_count()
+                shared.host.partition.scheduler().pending_count(),
+                shared.index_backlog.load(Ordering::Acquire)
             );
         }
-        backoff(&mut spins);
     }
-    Ok(())
 }
 
 /// What an engine does for a request, in the order it happens at equal trace times.
@@ -966,12 +1060,29 @@ struct Sample {
     events_applied: u64,
 }
 
+/// What the sampler saw of a run.
+#[derive(Default)]
+struct Sampled {
+    samples: Vec<Sample>,
+    /// What the counters gained over the window; none if it never saw the window open.
+    window: Option<Counters>,
+    /// Saturation: the index's largest backlog in the window, read every `BACKLOG_POLL`.
+    max_backlog: u64,
+}
+
 /// Samples the run every 100 ms and brackets the measured window for
-/// `perf record --control`. Returns the samples and what the counters gained over
-/// the window.
-fn sample(shared: &Shared, mut perf: PerfControl) -> Result<(Vec<Sample>, Option<Counters>)> {
+/// `perf record --control`. In saturation it also reads the index's backlog for the
+/// request issuer.
+fn sample(shared: &Shared, mut perf: PerfControl) -> Result<Sampled> {
+    let saturation = matches!(shared.mode, Mode::Saturation { .. });
+    let period = if saturation {
+        BACKLOG_POLL
+    } else {
+        Duration::from_millis(5)
+    };
     let mut samples = Vec::new();
     let (mut at_open, mut window) = (None, None);
+    let mut max_backlog = 0;
     let mut next_sample = shared.clock.now_ns();
     loop {
         let stopped = shared.stopped();
@@ -992,6 +1103,18 @@ fn sample(shared: &Shared, mut perf: PerfControl) -> Result<(Vec<Sample>, Option
             window = Some(Counters::read(shared).since(at_open));
             perf.send("disable")?;
         }
+        if saturation {
+            // Applied first, so the backlog is never read as smaller than it is.
+            let applied: u64 = shared.host.index_events_applied().values().sum();
+            let backlog = shared
+                .events_issued
+                .load(Ordering::Relaxed)
+                .saturating_sub(applied);
+            shared.index_backlog.store(backlog, Ordering::Release);
+            if at_open.is_some() && window.is_none() {
+                max_backlog = max_backlog.max(backlog);
+            }
+        }
         if now >= next_sample {
             next_sample = now + 100_000_000;
             samples.push(Sample {
@@ -1003,9 +1126,13 @@ fn sample(shared: &Shared, mut perf: PerfControl) -> Result<(Vec<Sample>, Option
             });
         }
         if stopped {
-            return Ok((samples, window));
+            return Ok(Sampled {
+                samples,
+                window,
+                max_backlog,
+            });
         }
-        std::thread::sleep(Duration::from_millis(5));
+        std::thread::sleep(period);
     }
 }
 
@@ -1177,9 +1304,13 @@ fn analyze(
     config: &RunConfig,
     issued: Issued,
     engine_lags: Vec<u64>,
-    samples: Vec<Sample>,
-    window: Option<Counters>,
+    sampled: Sampled,
 ) -> RunResult {
+    let Sampled {
+        samples,
+        window,
+        max_backlog,
+    } = sampled;
     let limits = &config.limits;
     let mut admission = Vec::new();
     let (mut window_requests, mut admitted, mut rejected) = (0, 0, 0);
@@ -1233,8 +1364,17 @@ fn analyze(
     let request_issue_lag_ns = percentiles(issued.lags);
     let engine_issue_lag_ns = percentiles(engine_lags);
     let admission_latency_ns = percentiles(admission);
-    let harness_wait_share = matches!(shared.mode, Mode::Saturation { .. })
-        .then(|| issued.harness_wait_ns as f64 / window_wall_ns.max(1) as f64);
+    let share = |ns: u64| ns as f64 / window_wall_ns.max(1) as f64;
+    let saturation = matches!(shared.mode, Mode::Saturation { .. });
+    let harness_wait_share = saturation.then(|| share(issued.harness_wait_ns));
+    let admission_wait_share = saturation.then(|| share(issued.router_waits.slot_ns));
+    let index_wait_share = saturation.then(|| share(issued.router_waits.index_ns));
+    let bottleneck = saturation.then(|| {
+        Bottleneck::of(
+            share(issued.harness_wait_ns),
+            share(issued.router_waits.index_ns),
+        )
+    });
     let p99 = |stats: Option<PercentileStats<u64>>| stats.map_or(0, |stats| stats.p99);
 
     let mut failure_reasons = Vec::new();
@@ -1265,7 +1405,7 @@ fn analyze(
         }
     }
     if let Some(share) = harness_wait_share
-        && share > MAX_HARNESS_WAIT_SHARE
+        && bottleneck == Some(Bottleneck::Bench)
     {
         failure_reasons.push(format!(
             "the bench's own threads held back {:.0}% of the window",
@@ -1285,7 +1425,12 @@ fn analyze(
         .filter(|sample| shared.in_window(sample.trace_us))
         .collect();
     let backlog = |sample: &&Sample| sample.events_issued.saturating_sub(sample.events_applied);
-    let max_index_backlog = window_samples.iter().map(backlog).max().unwrap_or(0);
+    let max_index_backlog = window_samples
+        .iter()
+        .map(backlog)
+        .max()
+        .unwrap_or(0)
+        .max(max_backlog);
     if max_index_backlog > limits.index_backlog {
         failure_reasons.push(format!("the index fell {max_index_backlog} events behind"));
     }
@@ -1308,6 +1453,9 @@ fn analyze(
         request_issue_lag_ns,
         engine_issue_lag_ns,
         harness_wait_share,
+        admission_wait_share,
+        index_wait_share,
+        bottleneck,
         dropped_worker_marks,
         booked_in_flight: over_window(|sample| sample.booked_in_flight),
         admissions_waiting: over_window(|sample| sample.outstanding),

@@ -103,6 +103,24 @@ no slot and the requests behind it keep arriving, as in fixed mode. The window
 gates what the bench issues, not what the router has in hand: requests it takes
 back out of its queue count again until answered, so the count can pass the
 window while a burst of them is answered.
+
+A request is also held while the index is more than 10,000 events behind, half
+the limit below. A router that routes on a stale index picks workers that no
+longer hold the prefix, so their caches churn, each KV event carries more
+blocks, and the index falls further behind: a state no deployment runs in. The
+booked rate is therefore the lower of two ceilings, the selection path's and
+event application's, and `bottleneck` names the one that set it.
+`index_wait_share` is the share of the window the request issuer waited for the
+index with an admission slot free, and `admission_wait_share` the share it
+waited for a slot. `bottleneck` reads `event_application` when the index held
+requests for more than 5% of the window, and `admission_slots` when nothing but
+the window did. The wait for a slot does not decide it: each time the index
+lets requests through again the window refills faster than the router empties
+it, so a run the index paces still waits on slots for much of the window. In
+such a run the booked rate reads a few percent under event application's
+ceiling, because its threads idle briefly around each hold. To measure the
+selection path alone, give the index more `router_event_threads`.
+
 `admissions_queued` is the queue's depth as each window request was issued; in
 saturation a busy router with nothing parked reads up to 1, the arrival whose
 entry into the queue freed the slot.
@@ -113,14 +131,20 @@ from the first window request issued to the last one answered, booked or
 rejected. `harness_wait_share` is the share of the window the bench's own
 threads, not the router, held back: the request issuer's waits on prompt
 preparation and engine actions, each weighted by the larger share of admission
-slots free at its start or its end. Above 5% the run is invalid.
+slots free at its start or its end. A wait that began and ended with the index
+behind is left out: the router would not have been given the request. The run
+is invalid, and `bottleneck` reads `bench`, when that share is above 5% and
+above `index_wait_share`. Where the index held more, the bench's share is the
+refill after each hold, which the index stays busy through.
 
-In both modes, an index more than 20,000 events behind during the window means
-the router routed on a stale index because it could not take the load: the run
-reports `kept_up=false` ("the index fell N events behind"), and
-`mean_cached_blocks_error` shows how far its predictions drifted. So does a
-replica channel so full that it drops workers' prefill-complete marks
-(`dropped_worker_marks`), which the frontend's ingress drops and counts too.
+In fixed mode, an index more than 20,000 events behind during the window means
+the router routed on a stale index because it could not take the offered rate:
+the run reports `kept_up=false` ("the index fell N events behind"), and
+`mean_cached_blocks_error` shows how far its predictions drifted. Saturation
+holds requests before the index gets that far. In both modes, a replica channel
+so full that it drops workers' prefill-complete marks (`dropped_worker_marks`),
+which the frontend's ingress drops and counts too, also reports
+`kept_up=false`.
 
 ## Running
 
@@ -155,6 +179,7 @@ reference numbers.
 2. Build base and branch with separate `CARGO_TARGET_DIR`s.
 3. Alternate base and branch processes for at least three rounds on the same CPUs,
    and compare medians.
-4. Report saturation booked requests per second, admission p50/p99 at a common
-   fixed rate, and, for CPU changes, actor and caller cycles per admission from a
-   window-bracketed profile.
+4. Report saturation booked requests per second with each arm's `bottleneck`,
+   admission p50/p99 at a common fixed rate, and, for CPU changes, actor and
+   caller cycles per admission from a window-bracketed profile. A selection
+   change shows in saturation only while the bottleneck is `admission_slots`.
