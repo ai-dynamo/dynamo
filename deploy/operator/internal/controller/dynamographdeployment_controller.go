@@ -313,6 +313,13 @@ func (r *DynamoGraphDeploymentReconciler) controllerBuilder(mgr ctrl.Manager) (*
 			dgdPrimaryPredicate(),
 		)).
 		Named(consts.ResourceTypeDynamoGraphDeployment).
+		// Recreate owned keys when deleted and render again once they enter the cache.
+		Owns(&corev1.Secret{}, builder.WithPredicates(predicate.Funcs{
+			CreateFunc:  func(ce event.CreateEvent) bool { return true },
+			DeleteFunc:  func(de event.DeleteEvent) bool { return true },
+			UpdateFunc:  func(ue event.UpdateEvent) bool { return false },
+			GenericFunc: func(ge event.GenericEvent) bool { return false },
+		})).
 		Watches(
 			&corev1.Pod{},
 			handler.EnqueueRequestsFromMapFunc(mapDGDWorkerPodToRequests),

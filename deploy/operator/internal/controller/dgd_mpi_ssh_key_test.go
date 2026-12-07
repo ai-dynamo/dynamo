@@ -11,6 +11,7 @@ import (
 
 	configv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/config/v1alpha1"
 	"github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
+	commonconsts "github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
 	podcontroller "github.com/ai-dynamo/dynamo/deploy/operator/internal/controller/pods"
 	controller_common "github.com/ai-dynamo/dynamo/deploy/operator/internal/controller_common"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo"
@@ -325,6 +326,43 @@ func TestDGDMPISSHSecretForAuthoredVolume(t *testing.T) {
 			} else {
 				require.True(t, apierrors.IsNotFound(err))
 			}
+		})
+	}
+}
+
+func TestMapMPISSHSecretToDCDRequests(t *testing.T) {
+	t.Log("Create graph children, an earlier graph's child, and unrelated components")
+	owner := metav1.OwnerReference{APIVersion: "nvidia.com/v1beta1", Kind: "DynamoGraphDeployment", Name: "graph", UID: "current", Controller: new(true)}
+	child := &v1beta1.DynamoComponentDeployment{
+		Name: "worker", Namespace: "team-a", OwnerReferences: []metav1.OwnerReference{owner},
+		Labels: map[string]string{commonconsts.KubeLabelDynamoGraphDeploymentName: "graph"},
+	}
+	older := child.DeepCopy()
+	older.Name = "older-worker"
+	older.OwnerReferences[0].UID = "earlier"
+	standalone := child.DeepCopy()
+	standalone.Name = "standalone"
+	standalone.OwnerReferences = nil
+	elsewhere := child.DeepCopy()
+	elsewhere.Namespace = "team-b"
+	scheme := newDynamoGraphDeploymentControllerTestScheme(t)
+	r := &DynamoComponentDeploymentReconciler{Client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(child, older, standalone, elsewhere).Build()}
+
+	for _, tc := range []struct {
+		name       string
+		secretName string
+		apiVersion string
+		want       []ctrl.Request
+	}{
+		{name: "replacement key refreshes only current graph children", secretName: "mpi-ssh-current", apiVersion: "nvidia.com/v1beta1", want: []ctrl.Request{{Namespace: "team-a", Name: "worker"}}},
+		{name: "other graph-owned Secret is ignored", secretName: "other", apiVersion: "nvidia.com/v1beta1"},
+		{name: "other API group is ignored", secretName: "mpi-ssh-current", apiVersion: "example.com/v1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Log("Map the key event to components that must render their key marker again")
+			identity := &corev1.Secret{Name: tc.secretName, Namespace: "team-a", OwnerReferences: []metav1.OwnerReference{owner}}
+			identity.OwnerReferences[0].APIVersion = tc.apiVersion
+			require.Equal(t, tc.want, r.mapMPISSHSecretToDCDRequests(t.Context(), identity))
 		})
 	}
 }

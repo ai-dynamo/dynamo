@@ -48,6 +48,7 @@ import (
 	networkingv1beta1 "istio.io/client-go/pkg/apis/networking/v1beta1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/validation/field"
@@ -1017,6 +1018,13 @@ func (r *DynamoComponentDeploymentReconciler) controllerBuilder(mgr ctrl.Manager
 	m := ctrl.NewControllerManagedBy(mgr).
 		For(&nvidiacomv1beta1.DynamoComponentDeployment{}, builder.WithPredicates(commonController.GenerationOrDeletionChangedPredicate())).
 		Named(commonconsts.ResourceTypeDynamoComponentDeployment).
+		// A replacement graph key must refresh child workloads even when their DCD specs stay unchanged.
+		Watches(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(r.mapMPISSHSecretToDCDRequests), builder.WithPredicates(predicate.Funcs{
+			CreateFunc:  func(ce event.CreateEvent) bool { return true },
+			DeleteFunc:  func(de event.DeleteEvent) bool { return true },
+			UpdateFunc:  func(ue event.UpdateEvent) bool { return false },
+			GenericFunc: func(ge event.GenericEvent) bool { return false },
+		})).
 		Owns(&appsv1.Deployment{}, builder.WithPredicates(predicate.Funcs{
 			// ignore creation cause we don't want to be called again after we create the deployment
 			CreateFunc:  func(ce event.CreateEvent) bool { return false },
@@ -1077,4 +1085,31 @@ func (r *DynamoComponentDeploymentReconciler) controllerBuilder(mgr ctrl.Manager
 
 func (r *DynamoComponentDeploymentReconciler) GetRecorder() events.EventRecorder {
 	return r.Recorder
+}
+
+// mapMPISSHSecretToDCDRequests refreshes the rendered key marker for the owning graph's children.
+func (r *DynamoComponentDeploymentReconciler) mapMPISSHSecretToDCDRequests(ctx context.Context, obj client.Object) []ctrl.Request {
+	owner := metav1.GetControllerOf(obj)
+	if owner == nil || owner.Kind != nvidiacomv1beta1.DynamoGraphDeploymentGVK.Kind || owner.UID == "" || obj.GetName() != dynamo.MPISSHSecretName(owner.UID) {
+		return nil
+	}
+	groupVersion, err := schema.ParseGroupVersion(owner.APIVersion)
+	if err != nil || groupVersion.Group != nvidiacomv1beta1.GroupVersion.Group {
+		return nil
+	}
+
+	// Labels narrow the cached list; controller UIDs distinguish a recreated graph from its predecessor.
+	deployments := &nvidiacomv1beta1.DynamoComponentDeploymentList{}
+	if err := r.List(ctx, deployments, client.InNamespace(obj.GetNamespace()), client.MatchingLabels{commonconsts.KubeLabelDynamoGraphDeploymentName: owner.Name}); err != nil {
+		log.FromContext(ctx).Error(err, "Failed to list graph children for MPI SSH key event")
+		return nil
+	}
+	requests := make([]ctrl.Request, 0, len(deployments.Items))
+	for i := range deployments.Items {
+		deployment := &deployments.Items[i]
+		if uid, managed := managedDGDUIDForDCD(deployment); managed && uid == owner.UID {
+			requests = append(requests, ctrl.Request{Namespace: deployment.Namespace, Name: deployment.Name})
+		}
+	}
+	return requests
 }
