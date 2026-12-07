@@ -1113,7 +1113,7 @@ impl Drop for KvIndexer {
 #[cfg(test)]
 mod fifo_reset_tests {
     use super::*;
-    use crate::testing::{create_store_event, make_store_event_with_dp_rank};
+    use crate::testing::{create_store_event, make_store_event_with_dp_rank, query_scores};
 
     #[tokio::test]
     async fn post_reset_event_survives_fifo_rank_reset() {
@@ -1312,14 +1312,6 @@ mod fifo_reset_tests {
             .await
             .unwrap();
     }
-
-    async fn overlap_scores(indexer: &KvIndexer, hashes: &[u64]) -> OverlapScores {
-        indexer
-            .find_matches(hashes.iter().copied().map(LocalBlockHash).collect())
-            .await
-            .unwrap()
-    }
-
     #[tokio::test]
     async fn routing_decision_queued_before_remove_worker_does_not_resurrect_it() {
         let hashes = [11, 12, 13, 14];
@@ -1335,7 +1327,7 @@ mod fifo_reset_tests {
         release.send(()).unwrap();
         indexer.flush().await;
 
-        let scores = overlap_scores(&indexer, &hashes).await;
+        let scores = query_scores(&indexer, &hashes).await;
         assert!(
             !scores.scores.contains_key(&WorkerWithDpRank::new(7, 0)),
             "removed worker came back from a queued routing decision"
@@ -1374,13 +1366,13 @@ mod fifo_reset_tests {
         .expect("rank reset did not return");
         reset.unwrap();
 
-        let scores = overlap_scores(&indexer, &hashes).await;
+        let scores = query_scores(&indexer, &hashes).await;
         assert!(
             !scores.scores.contains_key(&removed),
             "rank is not empty when the reset returns"
         );
         indexer.flush().await;
-        let scores = overlap_scores(&indexer, &hashes).await;
+        let scores = query_scores(&indexer, &hashes).await;
         assert!(
             !scores.scores.contains_key(&removed),
             "reset dp_rank came back from a queued routing decision"
