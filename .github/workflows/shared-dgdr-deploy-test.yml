@@ -6,6 +6,10 @@ name: Shared DGDR Deploy Test
 on:
   workflow_call:
     inputs:
+      in_cluster_pilot_only:
+        description: 'Run the non-blocking Azure AKS pilot instead of the existing DGDR lanes.'
+        type: boolean
+        default: false
       dd_env:
         description: 'Datadog env tag for test sessions (DD_ENV). Datadog Test Optimization settings (auto test retries, PR comments, etc.) are scoped per (service, env), so use a distinct value (e.g. "nightly", "post-merge") to configure those workflows independently of PR/pre-merge.'
         required: false
@@ -34,7 +38,7 @@ on:
       AZURE_ACR_HOSTNAME:
         required: true
       HF_TOKEN:
-        required: true
+        required: false
       DOCKERHUB_LOGIN_USER:
         required: false
       DOCKERHUB_ACCESS_TOKEN:
@@ -42,6 +46,7 @@ on:
 
 jobs:
   dgdr-v1beta2-smoke:
+    if: '!inputs.in_cluster_pilot_only'
     name: CPU / v1beta2 smoke
     runs-on: prod-deploy-tester-v1
     timeout-minutes: 45
@@ -105,7 +110,59 @@ jobs:
           vcluster_name: ${{ steps.setup.outputs.vcluster_name }}
           vcluster_namespace: ${{ steps.setup.outputs.namespace }}
 
+  dgdr-v1beta2-in-cluster-pilot:
+    name: CPU / v1beta2 smoke (AKS Job pilot)
+    if: inputs.in_cluster_pilot_only
+    continue-on-error: true
+    runs-on: prod-deploy-tester-v1
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    env:
+      KUBE_CONTEXT: nv-prd-dgxc.teleport.sh-dynamo-aks-ci
+      VCLUSTER_NAME: ${{ inputs.vcluster_name }}
+      NAMESPACE: ${{ inputs.namespace }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Select AKS host context
+        id: host
+        uses: $/.github/actions/set-kube-context
+
+      - name: Provision pilot vCluster
+        uses: $/.github/actions/setup-dynamo-operator
+        with:
+          vcluster_name: ${{ env.VCLUSTER_NAME }}
+          vcluster_namespace: ${{ env.NAMESPACE }}
+          host_only: 'true'
+
+      - name: Run smoke test as an AKS Job
+        shell: bash
+        env:
+          RESULTS_DIR: ${{ runner.temp }}/dgdr-aks-results
+          SOURCE_SHA: ${{ github.sha }}
+          REGISTRY: ${{ secrets.AZURE_ACR_HOSTNAME }}
+          REPOSITORY: ${{ vars.ACR_REPOSITORY }}
+          OPERATOR_TAG: ${{ inputs.operator_tag }}
+          PLANNER_IMAGE: ${{ secrets.AZURE_ACR_HOSTNAME }}/ai-dynamo/dynamo-planner:${{ inputs.planner_image_tag }}
+        run: bash .github/scripts/dgdr-aks-job.sh
+
+      - name: Upload pilot logs and JUnit
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f  # v6.0.0
+        with:
+          name: dgdr-v1beta2-aks-pilot-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/dgdr-aks-results
+
+      - name: Delete pilot namespace and vCluster
+        if: always() && steps.host.outcome == 'success'
+        shell: bash
+        run: kubectl --request-timeout=15s delete namespace "${NAMESPACE}" --ignore-not-found --wait=false
+
   ensure-vcluster:
+    if: '!inputs.in_cluster_pilot_only'
     name: Ensure vCluster
     runs-on: prod-deploy-tester-v1
     timeout-minutes: 30

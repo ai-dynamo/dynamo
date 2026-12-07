@@ -1437,6 +1437,21 @@ jobs:
       DOCKERHUB_ACCESS_TOKEN: ${{ secrets.DOCKERHUB_ACCESS_TOKEN }}
       DD_API_KEY: ${{ secrets.DD_API_KEY }}
 
+  # Keep the opt-in pilot out of deploy-status-check's dependency graph.
+  deploy-test-dgdr-aks-pilot:
+    name: DGDR Deploy Test (AKS Job pilot)
+    needs: [operator, planner-copy-to-acr]
+    if: vars.DGDR_AKS_PILOT == 'true'
+    uses: $/.github/workflows/shared-dgdr-deploy-test.yml
+    with:
+      in_cluster_pilot_only: true
+      namespace: gh-id-${{ github.run_id }}-${{ github.run_attempt }}-dgdr-aks-dt
+      vcluster_name: dgdr-aks-${{ github.run_id }}-${{ github.run_attempt }}
+      operator_tag: ${{ needs.operator.outputs.operator_default_tag }}
+      planner_image_tag: ${{ needs.planner-copy-to-acr.outputs.image_tag }}
+    secrets:
+      AZURE_ACR_HOSTNAME: ${{ secrets.AZURE_ACR_HOSTNAME }}
+
   # Serialize checkpoint lifecycles through cleanup: each Snapshot install
   # reserves resources on the same GPU nodes until its namespace is deleted.
   deploy-operator-checkpoint-vllm:

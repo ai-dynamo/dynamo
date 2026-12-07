@@ -175,3 +175,75 @@ def test_collects_logs_without_live_tunnel(tmp_path, monkeypatch):
         "healthz_unreachable=true"
         in (output / "vcluster-port-forward-status.log").read_text()
     )
+
+
+@pytest.mark.parametrize("state,exit_code", [("Complete", 0), ("Failed", 1)])
+def test_aks_job_collects_junit_without_forward(tmp_path, monkeypatch, state, exit_code):
+    endpoint = "https://test-vcluster.test-namespace:443"
+    stub = tmp_path / "kubectl"
+    stub.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, sys\n"
+        "from pathlib import Path\n"
+        "args = sys.argv[1:]\n"
+        "if args[0] == 'connect':\n"
+        "    assert args[-3:] == ['--server', os.environ['ENDPOINT'], '--print']\n"
+        "    print('guest-config-placeholder')\n"
+        "elif 'config' in args:\n"
+        "    print(os.environ['ENDPOINT'])\n"
+        "else:\n"
+        "    assert args[:3] == ['--request-timeout=15s', '-n', 'test-namespace']\n"
+        "    assert not set(args) & {'port-forward', 'exec', 'attach', '-f=true', '--follow'}\n"
+        "    if args[3:5] == ['create', 'secret']:\n"
+        "        assert Path(args[-1].split('=', 2)[2]).read_text().strip() == 'guest-config-placeholder'\n"
+        "    elif args[3:] == ['create', '-f', '-']:\n"
+        "        Path(os.environ['RESULTS_DIR'], 'submitted.json').write_text(json.dumps(json.load(sys.stdin)))\n"
+        "    elif args[3:5] == ['get', 'job'] and 'conditions' in args[-1]:\n"
+        "        print(os.environ['JOB_STATE'])\n"
+        "    elif args[3:5] == ['get', 'pods'] and 'jsonpath=' in args[-1]:\n"
+        "        print('dgdr-smoke-testpod')\n"
+        "    elif args[3] == 'logs':\n"
+        "        assert args[4:] == ['dgdr-smoke-testpod', '-c', 'smoke']\n"
+        "        print('DGDR_JUNIT_BASE64:PHRlc3RzdWl0ZXMvPg==')\n"
+    )
+    stub.chmod(0o755)
+    (tmp_path / "vcluster").symlink_to(stub)
+    for name, value in {
+        "NAMESPACE": "test-namespace",
+        "VCLUSTER_NAME": "test-vcluster",
+        "SOURCE_SHA": "a" * 40,
+        "REGISTRY": "registry.example.com",
+        "REPOSITORY": "operator",
+        "OPERATOR_TAG": "operator-tag",
+        "PLANNER_IMAGE": "registry.example.com/planner:tag",
+        "RESULTS_DIR": str(tmp_path),
+        "ENDPOINT": endpoint,
+        "JOB_STATE": state,
+        "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}",
+    }.items():
+        monkeypatch.setenv(name, value)
+    script = Path(__file__).resolve().parents[2] / ".github/scripts/dgdr-aks-job.sh"
+    result = subprocess.run(
+        ["bash", str(script)],
+        capture_output=True,
+        text=True,
+        timeout=5,
+        env=shell_environment(),
+    )
+
+    assert result.returncode == exit_code, result.stderr
+    assert (tmp_path / "junit.xml").read_text() == "<testsuites/>"
+    job = json.loads((tmp_path / "submitted.json").read_text())
+    pod = job["spec"]["template"]["spec"]
+    container = pod["containers"][0]
+    assert job["spec"]["activeDeadlineSeconds"] == 1800
+    assert job["spec"]["ttlSecondsAfterFinished"] == 900
+    assert pod["automountServiceAccountToken"] is False
+    assert pod["securityContext"]["runAsNonRoot"] is True
+    assert container["securityContext"]["readOnlyRootFilesystem"] is True
+    assert container["volumeMounts"][0] == {
+        "name": "guest",
+        "mountPath": "/guest",
+        "readOnly": True,
+    }
+    assert "guest-config-placeholder" not in json.dumps(job)
