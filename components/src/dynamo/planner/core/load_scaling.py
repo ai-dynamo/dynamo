@@ -968,6 +968,12 @@ class LoadScalingMixin:
         num_workers: int,
         max_tokens: int,
     ) -> Optional[int]:
+        if not self._agg_regression.has_live_prefill:
+            # Hold the pool while TTFT is unknown; a missing sub-decision
+            # would allow decode alone to authorize shrinking the shared pool.
+            self._diag_load_reason = "scale_down_refused_consolidation"
+            return num_workers
+
         kv_hit_rate = self._last_kv_hit_rate
         sensitivity = self._config.load_scaling_down_sensitivity / 100.0
         consolidation = num_workers / (num_workers - 1) if num_workers > 1 else 1.0

@@ -1539,6 +1539,60 @@ policy_classes:
     );
 }
 
+/// A host that declines the head DRR chose leaves the pass without a trace: the head stays,
+/// and the credit and the carried class are what a queue that was never asked would have.
+#[test]
+fn a_declined_pick_leaves_class_credit_and_the_carried_class_untouched() {
+    let fill = || {
+        let mut queue = PolicyQueue::new(&profile(
+            r#"
+default_policy_class: heavy
+policy_classes:
+  - name: heavy
+    quantum: 30
+  - name: light
+    quantum: 10
+"#,
+        ));
+        for index in 0..6 {
+            for class_index in [0, 1] {
+                let metadata = QueueMetadata {
+                    class_index,
+                    ..timed(8, None, None)
+                };
+                push(&mut queue, metadata, (class_index, index));
+            }
+        }
+        queue
+    };
+    let credit =
+        |queue: &PolicyQueue<(usize, i32)>| [queue.class_deficit(0), queue.class_deficit(1)];
+
+    // Every pick is declined once before it is taken.
+    let (mut declined, mut plain) = (fill(), fill());
+    while let Some((expected, charge)) = plain.extract_next(|_, _, _| true) {
+        plain.settle(charge, true);
+        let before = credit(&declined);
+        let mut shown = None;
+        let held = declined.extract_next_if(
+            |_, _, _| true,
+            |payload| {
+                shown = Some(*payload);
+                false
+            },
+        );
+        assert!(held.is_none());
+        assert_eq!(shown, Some(*expected.payload()));
+        assert_eq!(credit(&declined), before);
+
+        let (entry, charge) = declined.extract_next_if(|_, _, _| true, |_| true).unwrap();
+        declined.settle(charge, true);
+        assert_eq!(entry.into_payload(), expected.into_payload());
+        assert_eq!(credit(&declined), credit(&plain));
+    }
+    assert_eq!(declined.pending_count(), 0);
+}
+
 #[test]
 fn drr_charges_cost_when_the_queue_was_empty() {
     let mut queue = PolicyQueue::new(&admission_profile());
