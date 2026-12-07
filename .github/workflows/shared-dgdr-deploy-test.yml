@@ -158,8 +158,10 @@ jobs:
 
       - name: Delete pilot namespace and vCluster
         if: always() && steps.host.outcome == 'success'
-        shell: bash
-        run: kubectl --request-timeout=15s delete namespace "${NAMESPACE}" --ignore-not-found --wait=false
+        uses: $/.github/actions/teardown-dynamo-operator
+        with:
+          vcluster_name: ${{ inputs.vcluster_name }}
+          vcluster_namespace: ${{ inputs.namespace }}
 
   ensure-vcluster:
     if: '!inputs.in_cluster_pilot_only'
