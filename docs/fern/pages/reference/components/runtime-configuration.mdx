@@ -223,8 +223,10 @@ Unless a field is marked environment-only, it has both a CLI flag and an environ
   TCP port of the Velo response listener. Every process on the Velo response plane, workers
   included, opens one: frontends connect to the workers' listeners, and workers to the frontends'.
   Only one process per IP address can use a given port. When unset or `0`, the operating system
-  assigns a free port. Velo doesn't use `DYN_TCP_RESPONSE_STREAM_PORT`, so if you pinned that port
-  for a firewall or network policy, pin and open this one too.
+  assigns a free port. Velo doesn't carry responses over `DYN_TCP_RESPONSE_STREAM_PORT`, but the
+  TCP callback listener that streamed requests use still binds it. If you pinned that port for a
+  firewall or network policy, keep it open and pin and open this one too. Where the two listeners'
+  bind addresses overlap, they need distinct ports.
 </ParamField>
 
 <ParamField path="DYN_VELO_RESPONSE_TRANSPORT" type="string" default="tcp">

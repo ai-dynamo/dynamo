@@ -165,9 +165,11 @@ you use.
   This protects the confidentiality and integrity of request-plane traffic in
   transit.
 - **Response streams follow the TCP TLS settings.** The default Velo response
-  plane has no TLS. While any `DYN_TCP_TLS_*` setting is present, Dynamo uses the
-  `tcp` response plane, so TLS covers responses too; without those settings,
-  responses travel in plaintext.
+  plane has no TLS. While any `DYN_TCP_TLS_*` certificate or key path is set, or
+  `DYN_TCP_TLS_INSECURE` is true, Dynamo uses the `tcp` response plane, so TLS
+  covers responses too. `DYN_TCP_TLS_SERVER_NAME` alone, or
+  `DYN_TCP_TLS_INSECURE=false`, does not select `tcp`; without a path or a true
+  `INSECURE`, responses travel in plaintext.
 - **Authenticate both ends with mutual TLS (mTLS).** Set
   `DYN_TCP_TLS_CLIENT_CA_CERT_PATH` on the server so it requires clients to present
   a certificate — an unauthenticated client is then rejected at the handshake;
