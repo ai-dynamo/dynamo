@@ -228,6 +228,8 @@ swaps only the top-level `"model"` JSON key in the forwarded request body,
 merges virtual models into `GET /v1/models`, and forwards any selector response
 headers (such as `X-Switchyard-*`).
 
+For a working in-process plugin, see the [embedded Switchyard example](../../../examples/router/switchyard-model-selector/README.md).
+
 ### CLI examples
 
 Speak Envoy `ext_proc` directly to Switchyard with a fallback model:

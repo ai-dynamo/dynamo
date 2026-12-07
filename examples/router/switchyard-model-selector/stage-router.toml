@@ -1,0 +1,24 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+schema_version = 1
+
+# StageRouter makes its decision locally. The frontend forwards to a Dynamo pool.
+[llm_clients.dynamo]
+format = "openai_chat"
+base_url = "http://127.0.0.1:8000/v1"
+
+[targets.small]
+id = "Qwen/Qwen3-0.6B"
+llm_client = "dynamo"
+
+[targets.large]
+id = "Qwen/Qwen3-1.7B"
+llm_client = "dynamo"
+
+[routes.stage]
+id = "auto"
+type = "stage_router"
+efficient_target = "small"
+capable_target = "large"
+picker = "efficient_first"
+confidence_threshold = 0.5

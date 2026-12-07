@@ -1,0 +1,5 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+type: switchyard
+parameters:
+  routes_file: examples/router/switchyard-model-selector/stage-router.toml

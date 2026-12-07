@@ -1,0 +1,18 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "dynamo-model-selector-switchyard"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+async-trait.workspace = true
+dynamo-model-selector.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+switchyard-protocol = { git = "https://github.com/NVIDIA-NeMo/Switchyard", rev = "5386e20657a9a5e43bf6e4ba1895c1db5b68ea23" }
+switchyard-runner = { git = "https://github.com/NVIDIA-NeMo/Switchyard", rev = "5386e20657a9a5e43bf6e4ba1895c1db5b68ea23" }
+switchyard-translation = { git = "https://github.com/NVIDIA-NeMo/Switchyard", rev = "5386e20657a9a5e43bf6e4ba1895c1db5b68ea23" }

@@ -7,6 +7,7 @@ members = [
     "lib/frontend/protocols",
     "lib/model-card",
     "lib/model-selector",
+    "examples/router/switchyard-model-selector",
     "lib/telemetry",
     "lib/frontend/preprocessor",
     "lib/router/state-sync",

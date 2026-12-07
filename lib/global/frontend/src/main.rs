@@ -284,6 +284,12 @@ async fn run() -> Result<()> {
     let mut metrics = Metrics::new(args.region.clone(), in_flight.clone());
     let model_selector_registry = ModelSelectorRegistry::with_builtins();
     let mut proxy_options = ProxyOptions::default().with_signals(signals.clone());
+    #[cfg(feature = "switchyard")]
+    let model_selector_registry = {
+        let mut registry = model_selector_registry;
+        dynamo_model_selector_switchyard::register(&mut registry)?;
+        registry
+    };
     if let Some((selector, stats)) = args.model_selector.build(&model_selector_registry)? {
         tracing::info!(selector = selector.name(), "model selector enabled");
         metrics = metrics.with_model_selector(stats);
