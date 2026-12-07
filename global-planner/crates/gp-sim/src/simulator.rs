@@ -9,8 +9,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Instant;
 
-use aisim_core::ForwardPassPerfModel;
-use aisim_core::engine::{Backend, EngineConfig, TimingModel};
+use aisim_core::engine::{Backend, EngineConfig, TimingModel, TimingModelConfig};
 use aisim_core::replay::{
     AggregatedRoundRobinPlacement, CURRENT_REPLAY_SPEC_VERSION, NoEngineEvents, NoReplayMetadata,
     PerRequestRecord, PoolRoundRobinPlacement, ReplayAdapters, ReplayComposition,
@@ -18,26 +17,33 @@ use aisim_core::replay::{
     ReplaySpec, ReplayTerminalStatus, ReplayTopology, Replayer, SlaThresholds, WorkerPoolSpec,
     WorkerTopology,
 };
+use aisim_core::{ForwardPassPerfModel, ForwardPassWorkerType};
 use anyhow::Result as AnyResult;
 use gp_schema::{
     FleetInventory, FleetPlan, InventoryUsage, LatencyPercentiles, PoolSpec, PoolTopology,
-    Scorecard, ServingBackend, SlaSpec, ThroughputMetrics, TierScorecard, VirtualPoolId,
-    WorkerGroupSpec,
+    Scorecard, SlaSpec, ThroughputMetrics, TierScorecard, VirtualPoolId, WorkerGroupSpec,
 };
 use gp_traffic::TrafficRecord;
 use rayon::prelude::*;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::error::SimError;
-use crate::hardware::{
-    HardwareCatalog, ModelProfile, PoolRole, SkuRooflineTimingModel, estimate_num_gpu_blocks,
+use crate::aisim_adapter::{
+    AisimModelCache, ForwardPassTimingModel, ResolvedKvBudget, TimingBackendConfig,
+    map_replay_backend,
 };
+use crate::error::SimError;
 use crate::routing::RoutingEvaluator;
+
+type ResolvedRoleTimingAndKv = (Option<Arc<dyn TimingModel>>, Option<ResolvedKvBudget>);
 
 /// Configuration knobs for [`FleetSimulator`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SimulationConfig {
+    /// Timing & KV-memory backend inside `aisim-core` (`Aisim` with `Sol`/`Hybrid`/`Silicon`/`Empirical`,
+    /// or pure-Rust built-in `Polynomial` / `Fixed`).
+    #[serde(default)]
+    pub timing_backend: TimingBackendConfig,
     /// Enable session-sticky worker placement inside `aisim-core` pools.
     #[serde(default = "default_true")]
     pub enable_session_affinity: bool,
@@ -76,6 +82,7 @@ fn default_kv_bandwidth_gbps() -> f64 {
 impl Default for SimulationConfig {
     fn default() -> Self {
         Self {
+            timing_backend: TimingBackendConfig::default(),
             enable_session_affinity: true,
             enable_spillover: true,
             enable_token_balance: true,
@@ -141,8 +148,8 @@ pub struct SimulationResult {
 /// In-process `aisim-core` heterogeneous fleet simulator.
 #[derive(Clone)]
 pub struct FleetSimulator {
-    hardware_catalog: HardwareCatalog,
     config: SimulationConfig,
+    cache: Arc<AisimModelCache>,
     fpm_override: Option<Arc<ForwardPassPerfModel>>,
 }
 
@@ -155,15 +162,21 @@ impl Default for FleetSimulator {
 impl FleetSimulator {
     pub fn new(config: SimulationConfig) -> Self {
         Self {
-            hardware_catalog: HardwareCatalog::default(),
             config,
+            cache: Arc::new(AisimModelCache::new()),
             fpm_override: None,
         }
     }
 
-    pub fn with_hardware_catalog(mut self, catalog: HardwareCatalog) -> Self {
-        self.hardware_catalog = catalog;
+    /// Shares an existing [`AisimModelCache`] across simulator instances (e.g.
+    /// across `ConfigSweeper` candidates or planner tool invocations).
+    pub fn with_model_cache(mut self, cache: Arc<AisimModelCache>) -> Self {
+        self.cache = cache;
         self
+    }
+
+    pub fn model_cache(&self) -> &Arc<AisimModelCache> {
+        &self.cache
     }
 
     /// Optional [`aisim_core::ForwardPassPerfModel`] override for FPM-calibrated
@@ -171,10 +184,6 @@ impl FleetSimulator {
     pub fn with_fpm_model(mut self, fpm: Arc<ForwardPassPerfModel>) -> Self {
         self.fpm_override = Some(fpm);
         self
-    }
-
-    pub fn hardware_catalog(&self) -> &HardwareCatalog {
-        &self.hardware_catalog
     }
 
     pub fn config(&self) -> &SimulationConfig {
@@ -207,12 +216,7 @@ impl FleetSimulator {
         let inventory_usage = plan.validate_with_sla(inventory, sla)?;
 
         // Arrival-time-only routing (never inspects `record.ground_truth`).
-        let routing = RoutingEvaluator::evaluate(
-            plan,
-            records,
-            &self.hardware_catalog,
-            self.config.enable_spillover,
-        )?;
+        let routing = RoutingEvaluator::evaluate(plan, records, self.config.enable_spillover)?;
 
         let min_ts_ms = records.iter().map(|r| r.timestamp_ms).min().unwrap_or(0);
 
@@ -247,14 +251,10 @@ impl FleetSimulator {
             }
         }
 
-        // Map `request_id -> (record_index, assigned_pool, spilled_over)` for fast joins.
-        let mut assignment_by_req_id: HashMap<&str, (usize, &VirtualPoolId, bool)> =
-            HashMap::with_capacity(routing.assignments.len());
+        // Replay IDs are row indices: upstream request IDs can repeat across trace rows.
+        let mut assignment_by_row = vec![None; records.len()];
         for a in &routing.assignments {
-            assignment_by_req_id.insert(
-                a.request_id.as_str(),
-                (a.record_index, &a.assigned_virtual_pool, a.spilled_over),
-            );
+            assignment_by_row[a.record_index] = Some(a);
         }
 
         let mut all_ttft = Vec::with_capacity(records.len());
@@ -312,12 +312,16 @@ impl FleetSimulator {
             let mut pool_failed = 0u64;
 
             for pr in &output.report.per_request {
-                let req_id = pr.request_id.as_deref().unwrap_or("");
-                let Some(&(rec_idx, assigned_pool, spilled_over)) =
-                    assignment_by_req_id.get(req_id)
-                else {
-                    continue;
-                };
+                let rec_idx = pr
+                    .request_id
+                    .as_deref()
+                    .and_then(|id| id.parse::<usize>().ok())
+                    .filter(|&idx| idx < records.len())
+                    .ok_or_else(|| {
+                        SimError::RoutingInvariant("invalid replay row ID".to_owned())
+                    })?;
+                let assignment = assignment_by_row[rec_idx]
+                    .ok_or_else(|| SimError::RoutingInvariant("missing replay route".to_owned()))?;
                 let rec = &records[rec_idx];
                 let tier_name = rec
                     .sla_tier
@@ -366,18 +370,21 @@ impl FleetSimulator {
                 acc.tpot_ms.push(tpot_ms);
 
                 if self.config.include_per_request {
-                    per_request_out.push(SimulatedRequestOutcome {
-                        request_id: rec.request_id.clone(),
-                        virtual_pool_id: assigned_pool.clone(),
-                        sla_tier: tier_name,
-                        ttft_ms,
-                        tpot_ms,
-                        e2e_latency_ms: e2e_ms,
-                        reused_input_tokens: pr.reused_input_tokens,
-                        completed,
-                        meets_sla,
-                        spilled_over,
-                    });
+                    per_request_out.push((
+                        rec_idx,
+                        SimulatedRequestOutcome {
+                            request_id: rec.request_id.clone(),
+                            virtual_pool_id: assignment.assigned_virtual_pool.clone(),
+                            sla_tier: tier_name,
+                            ttft_ms,
+                            tpot_ms,
+                            e2e_latency_ms: e2e_ms,
+                            reused_input_tokens: pr.reused_input_tokens,
+                            completed,
+                            meets_sla,
+                            spilled_over: assignment.spilled_over,
+                        },
+                    ));
                 }
             }
 
@@ -470,20 +477,7 @@ impl FleetSimulator {
         };
         scorecard.validate()?;
 
-        if self.config.include_per_request {
-            // Deterministic request ordering matching input trace order.
-            let order: HashMap<&str, usize> = records
-                .iter()
-                .enumerate()
-                .map(|(idx, r)| (r.request_id.as_str(), idx))
-                .collect();
-            per_request_out.sort_by_key(|o| {
-                order
-                    .get(o.request_id.as_str())
-                    .copied()
-                    .unwrap_or(usize::MAX)
-            });
-        }
+        per_request_out.sort_unstable_by_key(|(idx, _)| *idx);
 
         Ok(SimulationResult {
             scorecard,
@@ -493,8 +487,76 @@ impl FleetSimulator {
             spillover_count: routing.spillover_count,
             unroutable_count: routing.unroutable_count,
             sim_wall_time_ms: started.elapsed().as_millis() as u64,
-            per_request: per_request_out,
+            per_request: per_request_out
+                .into_iter()
+                .map(|(_, outcome)| outcome)
+                .collect(),
         })
+    }
+
+    fn resolve_role_timing_and_kv(
+        &self,
+        pool: &PoolSpec,
+        sku: &gp_schema::GpuSku,
+        worker_type: ForwardPassWorkerType,
+        workers: &WorkerGroupSpec,
+        block_size: usize,
+    ) -> Result<ResolvedRoleTimingAndKv, SimError> {
+        if let Some(fpm) = &self.fpm_override {
+            let timing: Arc<dyn TimingModel> =
+                Arc::new(ForwardPassTimingModel::new(Arc::clone(fpm)));
+            return Ok((Some(timing), None));
+        }
+
+        match &self.config.timing_backend {
+            TimingBackendConfig::Polynomial | TimingBackendConfig::Fixed { .. } => Ok((None, None)),
+            TimingBackendConfig::Aisim {
+                database_mode,
+                systems_paths,
+                allow_naive_kv_fallback,
+            } => {
+                #[cfg(feature = "aisim-python")]
+                {
+                    let fpm = self.cache.get_or_build_fpm(
+                        &pool.model,
+                        sku,
+                        pool.backend,
+                        worker_type,
+                        workers,
+                        *database_mode,
+                        systems_paths,
+                    )?;
+                    let kv = self.cache.get_or_estimate_kv(
+                        &pool.model,
+                        sku,
+                        pool.backend,
+                        worker_type,
+                        workers,
+                        block_size,
+                        systems_paths,
+                        *allow_naive_kv_fallback,
+                    )?;
+                    let timing: Arc<dyn TimingModel> = Arc::new(ForwardPassTimingModel::new(fpm));
+                    Ok((Some(timing), Some(kv)))
+                }
+                #[cfg(not(feature = "aisim-python"))]
+                {
+                    let _ = (
+                        pool,
+                        sku,
+                        worker_type,
+                        workers,
+                        block_size,
+                        database_mode,
+                        systems_paths,
+                        allow_naive_kv_fallback,
+                    );
+                    Err(SimError::InvalidConfig(
+                        "TimingBackendConfig::Aisim requires building gp-sim with `--features aisim-python` (or use `Polynomial` / `Fixed` timing mode)".to_owned(),
+                    ))
+                }
+            }
+        }
     }
 
     fn simulate_pool(
@@ -504,19 +566,27 @@ impl FleetSimulator {
         indices: &[usize],
         min_ts_ms: u64,
     ) -> Result<PoolReplayOutput, SimError> {
-        let model = ModelProfile::from_model_name(&pool.model);
-        let backend = map_backend(pool.backend);
+        let backend = map_replay_backend(pool.backend);
 
         let (topology, engine_cfg, factory, enable_prefix_caching) = match &pool.topology {
             PoolTopology::Aggregated { sku, workers } => {
-                let hw = self.hardware_catalog.resolve(sku);
-                let rank_cfg = build_rank_config(backend, &hw, &model, workers, None);
-                let mut timing =
-                    SkuRooflineTimingModel::new(hw, model.clone(), workers, PoolRole::Aggregated);
-                if let Some(fpm) = &self.fpm_override {
-                    timing = timing.with_fpm_model(Arc::clone(fpm));
-                }
-                let timing: Arc<dyn TimingModel> = Arc::new(timing);
+                let default_bs = EngineConfig::for_backend(backend).block_size;
+                let block_size = workers.kv_block_size.map_or(default_bs, |v| v as usize);
+                let (timing, kv_budget) = self.resolve_role_timing_and_kv(
+                    pool,
+                    sku,
+                    ForwardPassWorkerType::Aggregated,
+                    workers,
+                    block_size,
+                )?;
+                let rank_cfg = build_rank_config(
+                    backend,
+                    workers,
+                    kv_budget,
+                    None,
+                    &self.config.timing_backend,
+                    timing.is_some(),
+                );
                 let engine_cfg = ReplayEngineConfig {
                     dp_size: workers.data_parallel_size.max(1),
                     tensor_parallel_size: workers.tensor_parallel_size.max(1),
@@ -529,7 +599,10 @@ impl FleetSimulator {
                         startup_delay_ms: 0.0,
                     },
                 };
-                let factory = ReplayEngineFactory::with_timing_model(timing);
+                let factory = match timing {
+                    Some(t) => ReplayEngineFactory::with_timing_model(t),
+                    None => ReplayEngineFactory::default(),
+                };
                 (topology, engine_cfg, factory, workers.enable_prefix_caching)
             }
             PoolTopology::Disaggregated {
@@ -539,21 +612,41 @@ impl FleetSimulator {
                 decode,
                 kv_transfer_bandwidth_gbps,
             } => {
-                let p_hw = self.hardware_catalog.resolve(prefill_sku);
-                let d_hw = self.hardware_catalog.resolve(decode_sku);
+                let default_bs = EngineConfig::for_backend(backend).block_size;
+                let p_bs = prefill.kv_block_size.map_or(default_bs, |v| v as usize);
+                let d_bs = decode.kv_block_size.map_or(default_bs, |v| v as usize);
+                let (p_timing, p_kv) = self.resolve_role_timing_and_kv(
+                    pool,
+                    prefill_sku,
+                    ForwardPassWorkerType::Prefill,
+                    prefill,
+                    p_bs,
+                )?;
+                let (d_timing, d_kv) = self.resolve_role_timing_and_kv(
+                    pool,
+                    decode_sku,
+                    ForwardPassWorkerType::Decode,
+                    decode,
+                    d_bs,
+                )?;
                 let kv_bw = kv_transfer_bandwidth_gbps
                     .unwrap_or(self.config.default_kv_transfer_bandwidth_gbps);
-                let p_rank = build_rank_config(backend, &p_hw, &model, prefill, Some(kv_bw));
-                let d_rank = build_rank_config(backend, &d_hw, &model, decode, Some(kv_bw));
-
-                let mut p_timing =
-                    SkuRooflineTimingModel::new(p_hw, model.clone(), prefill, PoolRole::Prefill);
-                let mut d_timing =
-                    SkuRooflineTimingModel::new(d_hw, model.clone(), decode, PoolRole::Decode);
-                if let Some(fpm) = &self.fpm_override {
-                    p_timing = p_timing.with_fpm_model(Arc::clone(fpm));
-                    d_timing = d_timing.with_fpm_model(Arc::clone(fpm));
-                }
+                let p_rank = build_rank_config(
+                    backend,
+                    prefill,
+                    p_kv,
+                    Some(kv_bw),
+                    &self.config.timing_backend,
+                    p_timing.is_some(),
+                );
+                let d_rank = build_rank_config(
+                    backend,
+                    decode,
+                    d_kv,
+                    Some(kv_bw),
+                    &self.config.timing_backend,
+                    d_timing.is_some(),
+                );
 
                 let engine_cfg = ReplayEngineConfig {
                     dp_size: decode.data_parallel_size.max(1),
@@ -584,10 +677,8 @@ impl FleetSimulator {
                     },
                     handoff_latency_ms: self.config.default_handoff_latency_ms,
                 };
-                let factory = ReplayEngineFactory::with_optional_role_timing_models(
-                    Some(Arc::new(p_timing)),
-                    Some(Arc::new(d_timing)),
-                );
+                let factory =
+                    ReplayEngineFactory::with_optional_role_timing_models(p_timing, d_timing);
                 let prefix_enabled = prefill.enable_prefix_caching || decode.enable_prefix_caching;
                 (topology, engine_cfg, factory, prefix_enabled)
             }
@@ -689,26 +780,21 @@ impl ReplayComposition for GpReplayComposition {
     }
 }
 
-fn map_backend(backend: ServingBackend) -> Backend {
-    match backend {
-        ServingBackend::Generic | ServingBackend::Vllm => Backend::Vllm,
-        ServingBackend::Sglang => Backend::Sglang,
-        ServingBackend::Trtllm => Backend::Trtllm,
-    }
-}
-
 fn build_rank_config(
     backend: Backend,
-    hw: &crate::hardware::GpuHardwareSpec,
-    model: &ModelProfile,
     workers: &WorkerGroupSpec,
+    kv_budget: Option<ResolvedKvBudget>,
     disagg_kv_bandwidth_gbps: Option<f64>,
+    timing_backend: &TimingBackendConfig,
+    has_external_timing: bool,
 ) -> EngineConfig {
     let mut cfg = EngineConfig::for_backend(backend);
     if let Some(bs) = workers.kv_block_size {
         cfg.block_size = bs as usize;
     }
-    cfg.num_gpu_blocks = estimate_num_gpu_blocks(hw, model, workers, cfg.block_size);
+    if let Some(kv) = kv_budget {
+        cfg.num_gpu_blocks = kv.num_gpu_blocks;
+    }
     if let Some(seqs) = workers.max_num_seqs {
         cfg.max_num_seqs = seqs as usize;
     }
@@ -718,10 +804,27 @@ fn build_rank_config(
     cfg.enable_prefix_caching = workers.enable_prefix_caching;
     cfg.enable_chunked_prefill = true;
 
-    if let Some(bw_gbps) = disagg_kv_bandwidth_gbps {
+    if !has_external_timing {
+        cfg.timing_model = match timing_backend {
+            TimingBackendConfig::Fixed {
+                prefill_ms,
+                decode_ms,
+            } => TimingModelConfig::Fixed {
+                prefill_ms: *prefill_ms,
+                decode_ms: *decode_ms,
+            },
+            TimingBackendConfig::Polynomial | TimingBackendConfig::Aisim { .. } => {
+                TimingModelConfig::Polynomial
+            }
+        };
+    }
+
+    if let (Some(bw_gbps), Some(bytes_per_tok)) = (
+        disagg_kv_bandwidth_gbps,
+        kv_budget.and_then(|kv| kv.kv_bytes_per_token),
+    ) {
         cfg.kv_transfer_bandwidth = Some(bw_gbps.max(1.0));
-        cfg.kv_transfer_bytes_per_token =
-            Some(model.kv_bytes_per_token(workers.precision.as_deref()));
+        cfg.kv_transfer_bytes_per_token = Some(bytes_per_tok);
     }
     cfg
 }
@@ -762,6 +865,7 @@ fn build_replay_requests(
         let input_tokens = (rec.input_tokens as usize).max(1);
         let output_tokens = (rec.ground_truth.output_tokens as usize).max(1);
         let arrival_time_ms = rec.timestamp_ms.saturating_sub(min_ts_ms) as f64;
+        let replay_id = idx.to_string();
 
         let prefix_key = rec.prefix_hash.as_deref().or(rec.session_id.as_deref());
         let turn_index = rec.session_id.as_deref().map(|sid| {
@@ -784,7 +888,7 @@ fn build_replay_requests(
             if shared_len > 0 {
                 Some(synthesize_prompt_tokens(
                     key,
-                    &rec.request_id,
+                    &replay_id,
                     input_tokens,
                     shared_len,
                 ))
@@ -804,7 +908,7 @@ fn build_replay_requests(
         });
 
         requests.push(ReplayRequest {
-            id: rec.request_id.clone(),
+            id: replay_id,
             arrival_time_ms,
             input_tokens,
             input_token_ids,

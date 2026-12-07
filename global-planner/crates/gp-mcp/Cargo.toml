@@ -19,6 +19,9 @@ path = "src/lib.rs"
 name = "gp-mcp"
 path = "src/main.rs"
 
+[features]
+aisim-python = ["gp-sim/aisim-python", "gp-tools/aisim-python"]
+
 [dependencies]
 clap = { workspace = true }
 gp-schema = { workspace = true }

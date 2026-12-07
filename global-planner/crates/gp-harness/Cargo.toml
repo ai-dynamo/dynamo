@@ -19,6 +19,9 @@ path = "src/lib.rs"
 name = "gp-run"
 path = "src/main.rs"
 
+[features]
+aisim-python = ["gp-sim/aisim-python", "gp-tools/aisim-python"]
+
 [dependencies]
 async-trait = { workspace = true }
 chrono = { workspace = true }

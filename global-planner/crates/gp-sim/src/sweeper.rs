@@ -5,6 +5,7 @@
 //! to a fixed [`gp_schema::FleetInventory`].
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use std::time::Instant;
 
 use gp_schema::{
@@ -16,8 +17,8 @@ use rayon::prelude::*;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::aisim_adapter::AisimModelCache;
 use crate::error::SimError;
-use crate::hardware::HardwareCatalog;
 use crate::simulator::{FleetSimulator, PoolDiagnostics, SimulationConfig};
 
 /// One candidate [`FleetPlan`] submitted to [`ConfigSweeper`].
@@ -138,7 +139,7 @@ fn default_true() -> bool {
 /// Parallel `rayon`-backed configuration sweeper over [`FleetSimulator`].
 #[derive(Clone, Default)]
 pub struct ConfigSweeper {
-    hardware_catalog: HardwareCatalog,
+    cache: Arc<AisimModelCache>,
 }
 
 impl ConfigSweeper {
@@ -146,8 +147,8 @@ impl ConfigSweeper {
         Self::default()
     }
 
-    pub fn with_hardware_catalog(mut self, catalog: HardwareCatalog) -> Self {
-        self.hardware_catalog = catalog;
+    pub fn with_model_cache(mut self, cache: Arc<AisimModelCache>) -> Self {
+        self.cache = cache;
         self
     }
 
@@ -174,7 +175,7 @@ impl ConfigSweeper {
         sla.validate()?;
 
         let simulator = FleetSimulator::new(config.sim_config.clone())
-            .with_hardware_catalog(self.hardware_catalog.clone());
+            .with_model_cache(Arc::clone(&self.cache));
 
         let eval_one = |candidate: &SweepCandidate| -> SweepCandidateOutcome {
             let t0 = Instant::now();

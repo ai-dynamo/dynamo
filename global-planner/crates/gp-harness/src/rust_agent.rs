@@ -17,13 +17,11 @@ use gp_schema::{
     PoolTopology, Predicate, RoutingPolicy, RoutingRule, ServingBackend, VirtualPoolId,
     WorkerGroupSpec,
 };
-use gp_sim::{
-    HardwareCatalog, PoolGridSpec, SweepCandidate, SweepConfig, SweepRankingObjective, SweepSummary,
-};
+use gp_sim::{PoolGridSpec, SweepCandidate, SweepRankingObjective, SweepSummary};
 use gp_tools::{
     AuditRoutingPolicyInput, DescribeEnvironmentOutput, GeneratePoolGridInput,
     GeneratePoolGridOutput, PlannerSessionContext, SubmitFleetPlanInput, SubmittedPlanRecord,
-    SweepPoolConfigsInput, ToolRegistry, TrajectorySummary,
+    ToolRegistry, TrajectorySummary,
 };
 use gp_traffic::TrafficProfile;
 use schemars::JsonSchema;
@@ -388,18 +386,13 @@ impl LlmClient for HeuristicPlannerClient {
         }
 
         let Some(sweep_val) = find_last("sweep_pool_configs") else {
-            let sweep_req = SweepPoolConfigsInput {
-                candidates: all_candidates,
-                window: None,
-                config: SweepConfig {
-                    objective: self.objective,
-                    ..Default::default()
-                },
-            };
             return Ok(single_tool_call(
                 "step-5-sweep",
                 "sweep_pool_configs",
-                serde_json::to_value(sweep_req)?,
+                json!({
+                    "candidates": all_candidates,
+                    "config": {"objective": self.objective},
+                }),
             ));
         };
         let sweep_summary: SweepSummary = serde_json::from_value(sweep_val)?;
@@ -473,17 +466,14 @@ fn synthesize_specialized_candidates(
     model: &str,
     profile: &TrafficProfile,
 ) -> Vec<SweepCandidate> {
-    let catalog = HardwareCatalog::default();
     let totals = inventory.total_by_sku();
 
-    // Sort SKUs from highest FP8/BF16 TFLOPS to lowest.
+    // Propose layouts using available capacity; let the simulation rank them.
     let mut skus: Vec<(GpuSku, u64)> = totals.into_iter().collect();
-    skus.sort_by(|(a, _), (b, _)| {
-        let ha = catalog.resolve(a);
-        let hb = catalog.resolve(b);
-        let pa = ha.fp8_tflops.unwrap_or(ha.bf16_tflops);
-        let pb = hb.fp8_tflops.unwrap_or(hb.bf16_tflops);
-        pb.total_cmp(&pa).then_with(|| a.as_str().cmp(b.as_str()))
+    skus.sort_by(|(a, a_count), (b, b_count)| {
+        b_count
+            .cmp(a_count)
+            .then_with(|| a.as_str().cmp(b.as_str()))
     });
 
     let reasoning_orgs: BTreeSet<String> = profile
@@ -817,6 +807,8 @@ pub struct RustAgentRunResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub final_message: Option<String>,
     pub submitted_plan: SubmittedPlanRecord,
+    #[serde(default)]
+    pub conversation: Vec<ChatMessage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trajectory_summary: Option<TrajectorySummary>,
 }
@@ -908,6 +900,7 @@ impl<C: LlmClient> RustAgentHarness<C> {
             turns_executed,
             final_message,
             submitted_plan,
+            conversation: messages,
             trajectory_summary: registry.logger().map(|l| l.summary()),
         })
     }
