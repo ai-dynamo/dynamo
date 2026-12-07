@@ -360,6 +360,36 @@ def test_sglang_aggregate_query_rebuilds_on_mixed_chunk_change(monkeypatch):
     assert estimate() == pytest.approx(0.02)
 
 
+def test_standalone_queue_drain_preserves_nonuniform_live_prompt_lengths(monkeypatch):
+    monkeypatch.setattr(
+        engine_query.AISForwardPassPerfModel,
+        "best_available",
+        lambda _: _FakeForwardPassModel(lambda _metrics: 10.0),
+    )
+    model = PlannerEnginePerfModel(
+        config=PlannerConfig.model_construct(mode="agg", backend="sglang"),
+        worker_type="aggregated",
+        capabilities=EngineCapabilities(
+            max_num_batched_tokens=256,
+            sglang_mixed_chunk=False,
+            sglang_prefill_chunk_size=0,
+        ),
+    )
+    fpm = ForwardPassMetrics(
+        queued_requests=QueuedRequestMetrics(
+            num_prefill_requests=3,
+            sum_prefill_tokens=480,
+            var_prefill_length=12800,
+        )
+    )
+
+    drain_s = model.estimate_queued_prefill_time(
+        [fpm], max_num_batched_tokens=256, add_next_request=False
+    )
+
+    assert drain_s == pytest.approx(0.02)
+
+
 @pytest.mark.parametrize("osl", [1, 1000])
 def test_standalone_prefill_is_priced_once_per_request(osl):
     model, forward = _model(
@@ -427,6 +457,53 @@ def test_standalone_prefill_prices_effective_sglang_admission(
             call[0]["scheduled_requests"]["sum_prefill_tokens"] == prompt
             for call in forward.estimate_calls
         )
+
+
+@pytest.mark.parametrize(
+    "prompt, chunk, page, expected",
+    [
+        (160, 0, 1, [[(1, 160), (1, 160)], [(1, 160), (0, 0)], [(1, 160), (0, 0)]]),
+        (160, 256, 1, [[(2, 256), (1, 160)], [(2, 224), (0, 0)]]),
+        (65, 128, 64, [[(1, 65), (1, 65)], [(1, 65), (0, 0)], [(1, 65), (0, 0)]]),
+    ],
+    ids=["disabled", "chunked", "paged"],
+)
+def test_standalone_queue_drain_prices_uniform_prefill_admission(
+    prompt,
+    chunk,
+    page,
+    expected,
+):
+    model, forward = _model(
+        worker_type="aggregated",
+        estimate=lambda _: 10.0,
+        attention_dp_size=2,
+        max_num_batched_tokens=256,
+        prefill_shares_decode_budget=False,
+        prefill_chunk_size=chunk,
+        prefill_page_size=page,
+    )
+    snapshots = [
+        ForwardPassMetrics(
+            dp_rank=rank,
+            queued_requests=QueuedRequestMetrics(
+                num_prefill_requests=count, sum_prefill_tokens=count * prompt
+            ),
+        )
+        for rank, count in enumerate((3, 1))
+    ]
+
+    assert model.get_queued_prefill_time(snapshots) == pytest.approx(
+        len(expected) * 0.01
+    )
+    # The repeated final two steps in the whole-prompt cases share one estimate.
+    assert [
+        [
+            (s["num_prefill_requests"], s["sum_prefill_tokens"])
+            for s in (rank["scheduled_requests"] for rank in call)
+        ]
+        for call in forward.estimate_calls
+    ] == expected[:2]
 
 
 def test_standalone_prefill_carries_partial_prompts_into_next_step():

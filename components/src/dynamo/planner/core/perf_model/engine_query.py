@@ -366,6 +366,20 @@ class AISCoreEnginePerfModel:
             return 0.0
 
         shares_budget = self._limits.prefill_shares_decode_budget
+        if self._limits.prefill_chunk_size is not None and (
+            self._worker_type == "prefill" or shares_budget is False
+        ):
+            prompt_tokens = _uniform_queued_prompt_size(metrics_by_rank)
+            if prompt_tokens is not None:
+                return self._standalone_prefill_time(
+                    prompt_tokens,
+                    [
+                        row.queued_requests.num_prefill_requests
+                        for row in metrics_by_rank
+                    ],
+                    metrics_by_rank,
+                )
+
         mixed = self._worker_type == "aggregated" and shares_budget is not False
         chunk_limits = [
             self._prefill_step_budget()
@@ -765,45 +779,96 @@ class AISCoreEnginePerfModel:
     ) -> Optional[float]:
         if prompt_tokens == 0:
             return 0.0
+        return self._standalone_prefill_time(
+            prompt_tokens,
+            [batch_size] * self._attention_dp_size,
+            [_empty_fpm(rank) for rank in range(self._attention_dp_size)],
+        )
+
+    def _standalone_prefill_time(
+        self,
+        prompt_tokens: int,
+        requests_by_rank: list[int],
+        metrics_by_rank: list[ForwardPassMetrics],
+    ) -> Optional[float]:
         budget = self._prefill_step_budget()
         page_size = self._limits.prefill_page_size
         charged_prompt = -(-prompt_tokens // page_size) * page_size
         if self._limits.prefill_chunk_size == 0:
-            # SGLang admits whole prompts. It permits an oversized first
-            # request but defers subsequent requests that fill the budget.
-            per_step = max(1, (budget - 1) // charged_prompt)
-            full, tail = divmod(batch_size, per_step)
-            shapes = [
-                (per_step, per_step * prompt_tokens, full),
-                (tail, tail * prompt_tokens, int(tail > 0)),
-            ]
+            # An oversized first prompt is allowed. Subsequent prompts must
+            # fit strictly below the remaining scheduler input budget.
+            budget = max(1, (budget - 1) // charged_prompt) * charged_prompt
         else:
             budget -= budget % page_size
             if budget == 0:
                 return None
-            shapes = _chunked_prefill_shapes(
-                prompt_tokens, charged_prompt, batch_size, budget
-            )
 
+        plans = [
+            _PrefillChunkPlan.build(count * charged_prompt, budget)
+            for count in requests_by_rank
+        ]
+        boundaries = {0}
+        for plan in plans:
+            boundaries.add(plan.full_chunks)
+            if plan.tail_tokens:
+                boundaries.add(plan.full_chunks + 1)
+        padding = charged_prompt - prompt_tokens
         total = 0.0
-        for requests, tokens, frequency in shapes:
-            if frequency == 0:
-                continue
-            seconds = self._estimate_forward_pass_seconds(
-                _same_on_every_rank(
-                    ScheduledRequestMetrics(
-                        num_prefill_requests=requests, sum_prefill_tokens=tokens
-                    ),
-                    self._attention_dp_size,
+        for start, end in pairwise(sorted(boundaries)):
+            if any(plan.tail_tokens and plan.full_chunks == start for plan in plans):
+                # Only this step can contain a rank's final partial chunk.
+                shapes = [
+                    (
+                        [
+                            _packed_prefill_step_shape(
+                                charged_prompt,
+                                padding,
+                                start * budget,
+                                plan.chunk_at(start, budget),
+                            )
+                            for plan in plans
+                        ],
+                        1,
+                    )
+                ]
+            else:
+                shapes = [
+                    (
+                        [
+                            (requests, tokens) if start < plan.full_chunks else (0, 0)
+                            for plan in plans
+                        ],
+                        frequency,
+                    )
+                    for requests, tokens, frequency in _full_prefill_step_shapes(
+                        charged_prompt, padding, budget, start, end
+                    )
+                ]
+            for rank_shapes, frequency in shapes:
+                if frequency == 0:
+                    continue
+                seconds = self._estimate_forward_pass_seconds(
+                    [
+                        _replace_scheduled(
+                            snapshot,
+                            ScheduledRequestMetrics(
+                                num_prefill_requests=requests, sum_prefill_tokens=tokens
+                            ),
+                        )
+                        for snapshot, (requests, tokens) in zip(
+                            metrics_by_rank, rank_shapes, strict=True
+                        )
+                    ]
                 )
-            )
-            if seconds is None:
-                return None
-            total = _checked_duration_add(
-                total,
-                _checked_duration_mul(seconds, frequency, "standalone prefill steps"),
-                "standalone prefill time",
-            )
+                if seconds is None:
+                    return None
+                total = _checked_duration_add(
+                    total,
+                    _checked_duration_mul(
+                        seconds, frequency, "standalone prefill steps"
+                    ),
+                    "standalone prefill time",
+                )
         return total
 
     def _prefill_chunk_time(
@@ -979,30 +1044,56 @@ def _synthetic_mixed_by_rank(
     )
 
 
-def _chunked_prefill_shapes(
-    prompt_tokens: int, charged_prompt: int, batch_size: int, budget: int
+def _uniform_queued_prompt_size(
+    metrics_by_rank: list[ForwardPassMetrics],
+) -> Optional[int]:
+    """Recover the raw prompt size only when every nonempty rank agrees."""
+    size = None
+    for snapshot in metrics_by_rank:
+        queued = snapshot.queued_requests
+        if queued.num_prefill_requests == 0 and queued.sum_prefill_tokens == 0:
+            continue
+        if queued.num_prefill_requests == 0 or queued.var_prefill_length != 0:
+            return None
+        tokens, remainder = divmod(
+            queued.sum_prefill_tokens, queued.num_prefill_requests
+        )
+        if tokens == 0 or remainder or (size is not None and size != tokens):
+            return None
+        size = tokens
+    return size
+
+
+def _packed_prefill_step_shape(
+    charged_prompt: int, padding: int, offset: int, chunk: int
+) -> tuple[int, int]:
+    if chunk == 0:
+        return 0, 0
+    first_prompt = offset // charged_prompt
+    last_prompt = (offset + chunk - 1) // charged_prompt
+    completed = (offset + chunk) // charged_prompt - first_prompt
+    return last_prompt - first_prompt + 1, chunk - completed * padding
+
+
+def _full_prefill_step_shapes(
+    charged_prompt: int, padding: int, budget: int, start: int, end: int
 ) -> list[tuple[int, int, int]]:
-    """Count equal-prompt step shapes as (requests, computed tokens, repeats)."""
-    full, tail = divmod(batch_size * charged_prompt, budget)
+    """Count the (requests, computed tokens, occurrences) of full steps."""
     completed, remainder = divmod(budget, charged_prompt)
-    padding = charged_prompt - prompt_tokens
     if remainder == 0:
-        shapes = [(completed, budget - completed * padding, full)]
-    else:
-        # A step completes either q or q+1 prompts. An aligned end touches
-        # exactly the prompts it completes. Other steps also touch the next one.
-        dense = full * remainder // charged_prompt
-        aligned = full // (charged_prompt // math.gcd(charged_prompt, budget))
-        dense_tokens = budget - (completed + 1) * padding
-        shapes = [
-            (completed + 1, budget - completed * padding, full - dense),
-            (completed + 1, dense_tokens, aligned),
-            (completed + 2, dense_tokens, dense - aligned),
-        ]
-    if tail:
-        tail_requests = -(-tail // charged_prompt)
-        shapes.append((tail_requests, tail - tail_requests * padding, 1))
-    return shapes
+        return [(completed, budget - completed * padding, end - start)]
+
+    # A step completes either q or q+1 prompts. An aligned end touches
+    # exactly the prompts it completes. Other steps also touch the next one.
+    dense = end * remainder // charged_prompt - start * remainder // charged_prompt
+    period = charged_prompt // math.gcd(charged_prompt, budget)
+    aligned = end // period - start // period
+    dense_tokens = budget - (completed + 1) * padding
+    return [
+        (completed + 1, budget - completed * padding, end - start - dense),
+        (completed + 1, dense_tokens, aligned),
+        (completed + 2, dense_tokens, dense - aligned),
+    ]
 
 
 def _saturating_mul_u32(lhs: int, rhs: int) -> int:
