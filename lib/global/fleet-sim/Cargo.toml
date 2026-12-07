@@ -1,0 +1,28 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "dynamo-global-fleet-sim"
+description = "Virtual-clock fleet simulator: the Global Router over AISim-replayed pools"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "fleet-sim"
+path = "src/bin/fleet-sim.rs"
+
+[dependencies]
+dynamo-global-common = { workspace = true }
+# The production router control plane, driven on a virtual clock.
+dynamo-global-router = { workspace = true }
+# Each pool generation is one AISim replay.
+aisim-core = { workspace = true }
+
+anyhow = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+url = { workspace = true }
+uuid = { workspace = true }

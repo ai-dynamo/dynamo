@@ -39,6 +39,7 @@ members = [
     "lib/global/common",
     "lib/global/discovery-client",
     "lib/global/discovery-service",
+    "lib/global/fleet-sim",
     "lib/global/frontend",
     "lib/global/router",
     "lib/global/router-store-dynamodb",
