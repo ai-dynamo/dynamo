@@ -39,15 +39,15 @@ pub trait ActionEngine: Send + Sync + 'static {
     /// It must fail once [`cleanup`](Self::cleanup) has begun: a session the host was
     /// already opening when it withdrew the engine can still arrive after that.
     ///
-    /// Type the error it returns, because the router acts on that type. For a `Backend`
-    /// error of `CannotConnect`, `Disconnected`, `ConnectionTimeout` or `ResponseTimeout`,
-    /// the router stops sending new sessions to the engine for a while. It does the same
-    /// for an error with no classification: `Backend(Unknown)`, one built with
-    /// `DynamoError::msg`, or one converted from a plain `std::error::Error`. For
-    /// `Backend(WorkerOverloaded)` it passes the engine over for about a second.
-    /// `Backend(Cancelled)` is the session's own end and leaves the engine in routing.
-    /// Any other error is passed on as it is, `Internal` included, which is also what a
-    /// builder given no type builds.
+    /// Type the error it returns, because the router acts on that type. It stops sending
+    /// new sessions to the engine for a while for a `Backend` error of `CannotConnect`,
+    /// `Disconnected`, `ConnectionTimeout`, `ResponseTimeout`, `EngineShutdown` or
+    /// `StreamIncomplete`, and for an error with no classification: `Backend(Unknown)`,
+    /// one built with `DynamoError::msg`, or one converted from a plain
+    /// `std::error::Error`. For `Backend(WorkerOverloaded)` it passes the engine over for
+    /// about a second. `Backend(Cancelled)` is the session's own end and leaves the
+    /// engine in routing. Any other error is passed on as it is, `Internal` included,
+    /// which is also what a builder given no type builds.
     async fn generate(
         &self,
         frames: ManyIn<ActionFrame>,

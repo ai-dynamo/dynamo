@@ -875,8 +875,9 @@ const UNCLASSIFIED_REASON: &str = "runtime.unclassified";
 /// sessions without saying why does not keep its share of new ones. That is
 /// `Unknown`, `Backend(Unknown)`, and any error with [`UNCLASSIFIED_REASON`].
 ///
-/// Every other error passes unchanged: one that is already top-level, a
-/// backend type the router reads as it is, and `Internal` with another
+/// Every other error passes unchanged: one that is already top-level,
+/// `Backend(EngineShutdown)` and `Backend(StreamIncomplete)`, which the router
+/// reports an instance down for as they are, and `Internal` with another
 /// reason, which is also what a builder given no type builds.
 fn action_session_open_error(setup_error: DynamoError) -> DynamoError {
     // Read once: `error_type` checks the error's class against its reason.
@@ -1677,8 +1678,8 @@ mod tests {
 
     #[tokio::test]
     async fn an_action_session_that_fails_to_open_reports_the_engine_down() {
-        // The router reports an instance down for each of these top-level
-        // types, and not for the type the engine returned, which stays in
+        // The router reports an instance down for each reported type. Where
+        // that is not the type the engine returned, the engine's stays in
         // the chain as the cause.
         for (refusal, reported) in [
             (
@@ -1707,6 +1708,15 @@ mod tests {
             (
                 DynamoError::msg("policy refused the session"),
                 ErrorType::CannotConnect,
+            ),
+            // The router reads these two as they are.
+            (
+                refusal(ErrorType::Backend(BackendError::EngineShutdown)),
+                ErrorType::Backend(BackendError::EngineShutdown),
+            ),
+            (
+                refusal(ErrorType::Backend(BackendError::StreamIncomplete)),
+                ErrorType::Backend(BackendError::StreamIncomplete),
             ),
         ] {
             let engine_type = refusal.error_type();
