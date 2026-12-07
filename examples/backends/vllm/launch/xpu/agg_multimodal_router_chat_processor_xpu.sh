@@ -12,9 +12,9 @@
 # expansion and `mm_hash` computation, builds `mm_routing_info`, and feeds
 # `KvRouter` directly. This is the original MM-aware routing path.
 #
-# The default script (`agg_multimodal_router.sh`) uses the Rust frontend with
-# the `lightseek-mm` feature instead — pure-Rust per-image token-count via
-# the `llm-multimodal` crate, no PyO3/GIL on the routing hot path. Use this
+# The default script (`agg_multimodal_router.sh`) uses the Rust frontend
+# instead: pure-Rust per-image token counts from the `dynamo-multimodal` crate,
+# with no PyO3/GIL on the routing hot path. Use this
 # `_chat_processor` variant when you specifically want the vLLM Python path
 # (e.g., to take advantage of `DYNAMO_MM_TRANSFER` shm/NIXL pre-rendered
 # `mm_kwargs`).

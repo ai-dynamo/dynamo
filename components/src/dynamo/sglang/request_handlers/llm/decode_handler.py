@@ -21,6 +21,7 @@ from dynamo.common.multimodal.image_loader import (
     image_cache_scope_from_request,
 )
 from dynamo.common.multimodal.video_loader import VideoLoader
+from dynamo.common.output_token_limit import cap_sglang_output_tokens
 from dynamo.common.utils.engine_response import normalize_finish_reason
 from dynamo.llm import HttpError
 from dynamo.llm.exceptions import EngineShutdown, InvalidArgument
@@ -704,17 +705,25 @@ class DecodeWorkerHandler(BaseWorkerHandler):
         sampling_params = {
             k: v for k, v in param_mapping.items() if v is not None or k in keep_if_none
         }
+        self._validate_structural_tag_backend(sampling_params)
         _apply_model_default_sampling_params(
             sampling_params,
             request,
             self._default_sampling_params,
             self.config.dynamo_args.enable_rl,
         )
-        return apply_thinking_budget(
+        sampling_params = apply_thinking_budget(
             request,
             sampling_params,
             self.config.server_args,
             engine=getattr(self, "engine", None),
+        )
+        return cap_sglang_output_tokens(
+            sampling_params,
+            self.max_output_tokens,
+            min_tokens=(request.get("stop_conditions") or {}).get("min_tokens")
+            if not self.use_sglang_tokenizer
+            else request.get("min_tokens"),
         )
 
     @staticmethod
@@ -776,6 +785,10 @@ class DecodeWorkerHandler(BaseWorkerHandler):
             lora_path=self._resolve_lora(request),
             cache_salt=request_cache_salt(request),
             kv_hint=request.get("kv_hint"),
+        )
+        native_request.sampling_params = cap_sglang_output_tokens(
+            native_request.sampling_params,
+            self.max_output_tokens,
         )
         return native_generate_stream(self.engine, native_request)
 
