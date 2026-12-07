@@ -145,7 +145,6 @@ impl ActiveSequenceEventPublisher {
             data: dynamo_slot_tracker::host::ActiveSequenceEventData::PrefillProgress(snapshot),
             router_id: worker.worker_id,
             origin: dynamo_slot_tracker::host::ActiveSequenceEventOrigin::Worker,
-            lora_name: None,
         })
     }
 

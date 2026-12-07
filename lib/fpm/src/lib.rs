@@ -717,7 +717,6 @@ mod tests {
                         initial_effective_prefill_tokens: 12,
                         expected_prefill_duration: None,
                     }),
-                    lora_name: None,
                 },
                 Instant::now(),
             )
