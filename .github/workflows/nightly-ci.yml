@@ -496,6 +496,27 @@ jobs:
       dev_version_suffix: ${{ needs.compute-dev-version.outputs.dev_suffix }}
     secrets: inherit
 
+  # vLLM on the CUDA 13.5 upstream nightly base (context.yaml vllm.cuda13.5).
+  # Pushed to internal ECR only: no tests, no NGC publish, not a release gate.
+  vllm-cuda135-build:
+    name: vllm-runtime-cuda135
+    needs: [create-fresh-builder, resolve-source-sha, compute-dev-version]
+    uses: $/.github/workflows/shared-build-image.yml
+    with:
+      framework: vllm
+      target: runtime
+      cuda_version: '["13.5"]'
+      platform: 'linux/amd64,linux/arm64'
+      builder_name: ${{ needs.create-fresh-builder.outputs.builder_name }}
+      build_timeout_minutes: 120
+      # No baseline SBOM for the CUDA 13.5 base yet.
+      inline_compliance: false
+      archive_sources: false
+      source_ref: ${{ needs.resolve-source-sha.outputs.source_sha }}
+      image_tag_suffix: '-cuda135-nightly'
+      dev_version_suffix: ${{ needs.compute-dev-version.outputs.dev_suffix }}
+    secrets: inherit
+
   sglang-efa-build:
     name: sglang-runtime-efa
     needs: [create-fresh-builder, resolve-source-sha, compute-dev-version]
@@ -1830,7 +1851,7 @@ jobs:
     name: Clean K8s builder if exists
     runs-on: prod-default-small-v2
     if: always()
-    needs: [vllm-build, sglang-build, trtllm-build, dynamo-pipeline, operator-build, planner-build, frontend-build, vllm-efa-build, sglang-efa-build, trtllm-efa-build, sidecar-build, create-fresh-builder]
+    needs: [vllm-build, sglang-build, trtllm-build, dynamo-pipeline, operator-build, planner-build, frontend-build, vllm-efa-build, vllm-cuda135-build, sglang-efa-build, trtllm-efa-build, sidecar-build, create-fresh-builder]
     permissions:
       contents: read
     steps:
