@@ -3,13 +3,13 @@
 
 import logging
 import os
+import traceback
 from io import BytesIO
 from pathlib import Path
 
 import pytest
 from huggingface_hub import hf_hub_download, try_to_load_from_cache
 from huggingface_hub.constants import HF_HUB_OFFLINE
-from huggingface_hub.errors import LocalEntryNotFoundError
 from pytest_httpserver import HTTPServer
 from werkzeug.wrappers import Request, Response
 
@@ -63,6 +63,22 @@ _HF_IMAGE_REPO = "huggingface/documentation-images"
 _HF_IMAGE_PATH = "diffusers/inpaint.png"
 _HF_IMAGE_REVISION = "6501adaed8ac2f637c2d67867f43ce0aa2d8ec4b"
 HF_INPAINT_IMG_URL = f"http://localhost:{IMAGE_SERVER_PORT}/{_HF_IMAGE_PATH}"
+_hf_image_prefetch_error: pytest.StashKey[str] = pytest.StashKey()
+
+
+def _prefetch_error_details(exc: BaseException | None) -> str:
+    # Hub exceptions can contain signed URLs; don't print their messages or locals.
+    details = []
+    while exc is not None:
+        detail = type(exc).__name__
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+        if isinstance(status, int):
+            detail += f" (HTTP {status})"
+        elif isinstance(exc, OSError) and exc.errno is not None:
+            detail += f" ({os.strerror(exc.errno)})"
+        details.append("".join(traceback.format_tb(exc.__traceback__)) + detail)
+        exc = exc.__cause__
+    return "\nCaused by:\n".join(details)
 
 
 @pytest.hookimpl(wrapper=True)
@@ -76,28 +92,26 @@ def pytest_runtestloop(session: pytest.Session):
             and not item.get_closest_marker("skip")
             for item in session.items
         )
-        and not isinstance(
-            try_to_load_from_cache(
-                _HF_IMAGE_REPO,
-                _HF_IMAGE_PATH,
-                repo_type="dataset",
-                revision=_HF_IMAGE_REVISION,
-            ),
-            str,
-        )
     ):
         # Prefetch before the GPU scheduler switches Hugging Face Hub to offline mode.
         try:
-            hf_hub_download(
+            cached_path = try_to_load_from_cache(
                 _HF_IMAGE_REPO,
                 _HF_IMAGE_PATH,
                 repo_type="dataset",
                 revision=_HF_IMAGE_REVISION,
             )
+            if not isinstance(cached_path, str):
+                hf_hub_download(
+                    _HF_IMAGE_REPO,
+                    _HF_IMAGE_PATH,
+                    repo_type="dataset",
+                    revision=_HF_IMAGE_REVISION,
+                )
         except Exception as exc:
-            logger.warning(
-                "Could not prefetch %s: %s", _HF_IMAGE_PATH, type(exc).__name__
-            )
+            details = _prefetch_error_details(exc)
+            session.config.stash[_hf_image_prefetch_error] = details
+            logger.warning("Could not prefetch %s:\n%s", _HF_IMAGE_PATH, details)
     return (yield)
 
 
@@ -117,8 +131,14 @@ def hf_test_image(pytestconfig):
             cache_dir=cache_dir,
             local_files_only=True,
         )
-    except LocalEntryNotFoundError:
+    except FileNotFoundError:
         if not models_dir:
+            prefetch_error = pytestconfig.stash.get(_hf_image_prefetch_error, None)
+            if prefetch_error is not None:
+                pytest.fail(
+                    f"Could not prefetch {_HF_IMAGE_PATH}:\n{prefetch_error}",
+                    pytrace=False,
+                )
             raise
         pytest.skip(
             f"--models-dir is offline and lacks {_HF_IMAGE_REPO}/{_HF_IMAGE_PATH}; "
@@ -264,6 +284,7 @@ def image_server(httpserver: HTTPServer, request: pytest.FixtureRequest):
             # Use MULTIMODAL_IMG_URL from this module
             # ... use url in your test payload
     """
+
     def _handler(request: Request, image_data: bytes) -> Response:
         range_hdr = request.headers.get("Range", "")
         if range_hdr.startswith("bytes="):
