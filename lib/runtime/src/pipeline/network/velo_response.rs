@@ -632,10 +632,8 @@ impl VeloResponseService {
                 tokio::select! {
                     biased;
                     _ = done.cancelled() => return,
-                    _ = context.killed(), if !defer_cancellation_until_prologue => {
-                        tracing::debug!(control_msg = %"Kill", context_id = %context.id(), "issued control message");
-                        controller.cancel(); return;
-                    }
+                    // Returning drops the lease, which cancels the stream and logs the Kill.
+                    _ = context.killed(), if !defer_cancellation_until_prologue => return,
                     _ = tx.closed() => return,
                     _ = context.stopped(), if !stopped && !defer_cancellation_until_prologue => {
                         tracing::debug!(control_msg = %"Stop", context_id = %context.id(), "issued control message");
@@ -683,6 +681,7 @@ impl VeloResponseService {
             if !lease.service.registrations.lock().accept(lease.id) {
                 return;
             }
+            let service = lease.service.clone();
             let receiver = VeloResponseReceiver {
                 anchor,
                 lease,
@@ -702,8 +701,8 @@ impl VeloResponseService {
                     biased;
                     _ = done.cancelled() => return,
                     _ = context.killed() => {
-                        tracing::debug!(control_msg = %"Kill", context_id = %context.id(), "issued control message");
-                        controller.cancel(); return;
+                        service.remove(id);
+                        return;
                     }
                     _ = context.stopped(), if !stopped => {
                         tracing::debug!(control_msg = %"Stop", context_id = %context.id(), "issued control message");
@@ -718,10 +717,15 @@ impl VeloResponseService {
             .with_cleanup(move || service.remove(id)))
     }
 
+    /// Cancels a live stream: a Kill from the context, the receiver dropped
+    /// before the end of the stream, or a failed request. The frontend often
+    /// drops the stream before it kills the context, so the Kill is logged
+    /// here, once, rather than where the context is watched.
     fn remove(&self, id: Uuid) {
         let registration = self.registrations.lock().take(id);
         if let Some(registration) = registration {
             registration.cancel();
+            tracing::debug!(control_msg = %"Kill", registration_id = %id, "issued control message");
         }
     }
 
@@ -1045,6 +1049,7 @@ mod tests {
     use super::*;
     use crate::engine::AsyncEngineContextProvider;
     use crate::pipeline::Context as EngineContext;
+    use tracing_subscriber::layer::SubscriberExt;
 
     #[test]
     fn response_batch_policy() {
@@ -1509,11 +1514,57 @@ mod tests {
             sender.send(payload.clone()).await.unwrap();
             assert_eq!(receiver.rx.next().await.unwrap().unwrap(), payload);
         }
+        // The HTTP layer drops the stream before it kills the context. The
+        // frontend must still log the Kill, and only once.
+        let kills = KillLog::default();
+        let _interest_guard = crate::test_utils::tracing_interest_guard();
+        let _subscriber =
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(kills.clone()));
         drop(receiver);
+        client.kill();
         tokio::time::timeout(Duration::from_secs(5), engine.killed())
             .await
             .unwrap();
         assert_eq!(cancellations.get(), 1, "Stop then Kill counts once");
+        assert_eq!(kills.0.load(Ordering::SeqCst), 1, "the Kill is logged once");
+    }
+
+    /// Counts the frontend's `issued control message control_msg=Kill` events,
+    /// which the cancellation end-to-end tests wait for.
+    #[derive(Clone, Default)]
+    struct KillLog(Arc<AtomicUsize>);
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for KillLog {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            #[derive(Default)]
+            struct Fields {
+                message: bool,
+                kill: bool,
+            }
+            impl tracing::field::Visit for Fields {
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    let value = format!("{value:?}");
+                    match field.name() {
+                        "message" => self.message |= value == "issued control message",
+                        "control_msg" => self.kill |= value == "Kill",
+                        _ => {}
+                    }
+                }
+            }
+            let mut fields = Fields::default();
+            event.record(&mut fields);
+            if fields.message && fields.kill {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
     }
 
     fn cancellation_operations() -> f64 {
