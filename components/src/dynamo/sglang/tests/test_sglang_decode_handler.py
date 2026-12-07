@@ -1852,6 +1852,10 @@ def test_build_sampling_params_forwards_explicit_zero_min_tokens():
             },
         ),
         ({"min_p": 0.0, "seed": 0}, {"min_p": 0.0, "sampling_seed": 0}),
+        (
+            {"temperature": 0.0, "top_p": 0.9, "top_k": 12, "n": 2},
+            {"temperature": 0.0, "top_p": 0.9, "top_k": 12, "n": 2},
+        ),
         ({}, {}),
     ],
 )

@@ -35,7 +35,6 @@ from dynamo.sglang.request_handlers.llm.decode_handler import (
     _native_payload_is_batched,
     _ordered_cancellation_request_id,
     _raise_if_sglang_error,
-    _sampling_option_params,
     _validate_stop_token_ids,
 )
 from dynamo.sglang.request_handlers.llm.mm_disagg_utils import (
@@ -44,7 +43,7 @@ from dynamo.sglang.request_handlers.llm.mm_disagg_utils import (
     raise_if_unextracted_multimodal,
     reject_unconsumed_media,
 )
-from dynamo.sglang.request_utils import request_cache_salt
+from dynamo.sglang.request_utils import request_cache_salt, sampling_option_params
 from dynamo.sglang.thinking_budget import (
     apply_thinking_budget,
     thinking_budget_requested,
@@ -131,7 +130,7 @@ class PrefillWorkerHandler(BaseWorkerHandler):
             sampling_params = {
                 "n": sampling_opts.get("n"),
                 "max_new_tokens": stop_conditions.get("max_tokens"),
-                **_sampling_option_params(sampling_opts),
+                **sampling_option_params(sampling_opts),
                 **self._get_guided_decoding_params(
                     sampling_opts.get("guided_decoding")
                 ),

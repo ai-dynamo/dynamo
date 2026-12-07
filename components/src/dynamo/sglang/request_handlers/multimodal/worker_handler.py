@@ -25,6 +25,7 @@ from dynamo.sglang.protocol import (
     SglangMultimodalRequest,
 )
 from dynamo.sglang.request_handlers.handler_base import BaseWorkerHandler
+from dynamo.sglang.request_utils import sampling_option_params
 from dynamo.sglang.thinking_budget import (
     apply_thinking_budget,
     thinking_budget_requested,
@@ -90,37 +91,16 @@ class SglangUtils:
         max_output_tokens: int | None = None,
     ) -> dict:
         """Build sampling parameters for SGLang engine (generic functionality)"""
-        sampling_params: dict[str, Any] = {}
-
-        # Extract sampling options from request
-        sampling_options = request.request.sampling_options
+        request_data = request.request.model_dump()
+        sampling_options = request_data["sampling_options"]
         stop_conditions = request.request.stop_conditions
 
-        if sampling_options.temperature is not None:
-            sampling_params["temperature"] = sampling_options.temperature
-        if sampling_options.top_p is not None:
-            sampling_params["top_p"] = sampling_options.top_p
-        if sampling_options.top_k is not None:
-            sampling_params["top_k"] = sampling_options.top_k
-        if sampling_options.presence_penalty is not None:
-            sampling_params["presence_penalty"] = sampling_options.presence_penalty
-        if sampling_options.frequency_penalty is not None:
-            sampling_params["frequency_penalty"] = sampling_options.frequency_penalty
-        if sampling_options.repetition_penalty is not None:
-            sampling_params["repetition_penalty"] = sampling_options.repetition_penalty
-        if sampling_options.min_p is not None:
-            sampling_params["min_p"] = sampling_options.min_p
-        if sampling_options.seed is not None:
-            sampling_params["sampling_seed"] = sampling_options.seed
-        if sampling_options.n is not None:
-            sampling_params["n"] = sampling_options.n
-        # SGLang validates token ids against the vocab.
-        if sampling_options.logit_bias:
-            # SGLang declares SamplingParams.logit_bias as Dict[str, float].
-            sampling_params["logit_bias"] = {
-                str(token_id): bias
-                for token_id, bias in sampling_options.logit_bias.items()
-            }
+        sampling_params = sampling_option_params(sampling_options)
+        if sampling_options["n"] is not None:
+            sampling_params["n"] = sampling_options["n"]
+        # The multimodal path omits empty bias maps.
+        if sampling_params.get("logit_bias") == {}:
+            del sampling_params["logit_bias"]
         if stop_conditions.max_tokens:
             sampling_params["max_new_tokens"] = stop_conditions.max_tokens
         if stop_conditions.min_tokens:
@@ -129,7 +109,7 @@ class SglangUtils:
             sampling_params["ignore_eos"] = stop_conditions.ignore_eos
 
         sampling_params = apply_thinking_budget(
-            request.request.model_dump(),
+            request_data,
             sampling_params,
             server_args,
             engine=engine,

@@ -56,22 +56,16 @@ from dynamo.sglang.request_handlers.llm.mm_disagg_utils import (
     raise_if_unextracted_multimodal,
     reject_unconsumed_media,
 )
-from dynamo.sglang.request_utils import request_cache_salt
+from dynamo.sglang.request_utils import (
+    SAMPLING_OPTION_FIELDS,
+    request_cache_salt,
+    sampling_option_params,
+)
 from dynamo.sglang.thinking_budget import (
     apply_thinking_budget,
     thinking_budget_requested,
 )
 
-_SAMPLING_OPTION_FIELDS = (
-    "presence_penalty",
-    "frequency_penalty",
-    "repetition_penalty",
-    "temperature",
-    "top_p",
-    "top_k",
-    "min_p",
-    "logit_bias",
-)
 BYPASS_REMOTE_PREFILL_ANNOTATION = "x-bypass-remote-prefill"
 _MAX_ABORT_MESSAGE_LENGTH = 8192
 
@@ -292,7 +286,7 @@ def _model_default_sampling_params(engine: Any) -> Dict[str, Any]:
     return {
         key: value
         for key, value in (get_defaults() or {}).items()
-        if key in _SAMPLING_OPTION_FIELDS and value is not None
+        if key in SAMPLING_OPTION_FIELDS and value is not None
     }
 
 
@@ -308,20 +302,6 @@ def _apply_model_default_sampling_params(
         return
     for key, value in defaults.items():
         sampling_params.setdefault(key, value)
-
-
-def _sampling_option_params(values: Dict[str, Any]) -> Dict[str, Any]:
-    """Extract sampling options that SGLang accepts as sampling params."""
-    params = {field: values.get(field) for field in _SAMPLING_OPTION_FIELDS}
-    # The msgpack request plane delivers logit_bias with int keys, and SGLang's
-    # msgpack IPC (SGLANG_USE_PICKLE_IPC=false) rejects anything but str keys.
-    if params["logit_bias"]:
-        params["logit_bias"] = {
-            str(token_id): bias for token_id, bias in params["logit_bias"].items()
-        }
-    if values.get("seed") is not None:
-        params["sampling_seed"] = values.get("seed")
-    return params
 
 
 def _ordered_cancellation_request_id(
@@ -683,7 +663,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                 if hold_engine_open
                 else stop_conditions.get("ignore_eos"),
                 "stop_token_ids": stop_token_ids,
-                **_sampling_option_params(sampling_opts),
+                **sampling_option_params(sampling_opts),
                 **self._get_guided_decoding_params(
                     sampling_opts.get("guided_decoding")
                 ),
@@ -694,7 +674,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                 "n": request.get("n"),
                 "max_new_tokens": request.get("max_tokens"),
                 "min_new_tokens": request.get("min_tokens"),
-                **_sampling_option_params(request),
+                **sampling_option_params(request),
                 **_openai_stop_sampling_params(request),
                 **self._get_guided_decoding_params(request.get("guided_decoding")),
             }
