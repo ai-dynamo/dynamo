@@ -627,8 +627,6 @@ impl ActionEngine for EchoPolicy {
     }
 }
 
-/// A policy that fails to open every session with `refusal`, and counts the sessions the
-/// router sent it.
 struct RefusingPolicy {
     refusal: ErrorType,
     sessions: Arc<AtomicUsize>,

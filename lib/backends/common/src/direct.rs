@@ -1803,10 +1803,6 @@ mod tests {
         assert_eq!(stream.count().await, 0);
     }
 
-    /// An action policy registers as an aggregated, text-input Actions model
-    /// that leaves routing to the frontend, serves its sessions through the
-    /// direct dispatch, and leaves discovery and dispatch when it is lost.
-    ///
     /// The clock is paused: once the policy is lost the host probes it again
     /// after `REPROBE_INITIAL_DELAY`, and each failed probe cleans up the
     /// engine it built, on the counter this test reads. Paused, no probe is
