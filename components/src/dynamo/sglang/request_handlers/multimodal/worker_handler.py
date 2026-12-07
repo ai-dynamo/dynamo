@@ -102,6 +102,16 @@ class SglangUtils:
             sampling_params["top_p"] = sampling_options.top_p
         if sampling_options.top_k is not None:
             sampling_params["top_k"] = sampling_options.top_k
+        if sampling_options.presence_penalty is not None:
+            sampling_params["presence_penalty"] = sampling_options.presence_penalty
+        if sampling_options.frequency_penalty is not None:
+            sampling_params["frequency_penalty"] = sampling_options.frequency_penalty
+        if sampling_options.repetition_penalty is not None:
+            sampling_params["repetition_penalty"] = sampling_options.repetition_penalty
+        if sampling_options.min_p is not None:
+            sampling_params["min_p"] = sampling_options.min_p
+        if sampling_options.seed is not None:
+            sampling_params["sampling_seed"] = sampling_options.seed
         if sampling_options.n is not None:
             sampling_params["n"] = sampling_options.n
         # SGLang validates token ids against the vocab.
