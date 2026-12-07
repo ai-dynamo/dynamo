@@ -1736,6 +1736,15 @@ static DIM_FETCH_HTTP_CLIENT: std::sync::LazyLock<reqwest::Client> =
             .expect("dim-fetch http client construction failed")
     });
 
+/// Most `image_url` parts one request may carry on the URL-passthrough
+/// dim-fetch path. Larger requests are rejected before any fetch starts.
+#[cfg(feature = "mm-routing")]
+const MAX_URL_PASSTHROUGH_DIM_FETCH_IMAGES: usize = 256;
+
+/// Most dim fetches one request runs at the same time.
+#[cfg(feature = "mm-routing")]
+const MAX_CONCURRENT_DIM_FETCHES_PER_REQUEST: usize = 16;
+
 pub const PRESERVE_OMITTED_MAX_TOKENS_CONTEXT_KEY: &str = "dynamo.llm.preserve_omitted_max_tokens";
 pub const REQUEST_PARSING_OPTIONS_CONTEXT_KEY: &str = "dynamo.llm.request_parsing_options";
 
@@ -4714,10 +4723,27 @@ impl OpenAIPreprocessor {
         // `media_decoder: null` and decode images on the worker.
         #[cfg(feature = "mm-routing")]
         if !has_user_uuid && !url_passthrough_images.is_empty() {
-            let dim_results =
-                futures::future::join_all(url_passthrough_images.iter().map(|(mm_hash, url)| {
+            let count = url_passthrough_images.len();
+            if count > MAX_URL_PASSTHROUGH_DIM_FETCH_IMAGES {
+                let message = format!(
+                    "request has {count} image URLs; at most \
+                     {MAX_URL_PASSTHROUGH_DIM_FETCH_IMAGES} are allowed"
+                );
+                return Err(dynamo_frontend_protocols::worker::invalid_argument_error(
+                    message,
+                ));
+            }
+            // Collect first: a mapped iterator inside the stream fails the async
+            // trait's `Send` check. `buffered` keeps request order for the zip.
+            let dim_fetches: Vec<_> = url_passthrough_images
+                .iter()
+                .map(|(mm_hash, url)| {
                     Self::fetch_image_dims(*mm_hash, url, self.routing_image_dimension_policy)
-                }))
+                })
+                .collect();
+            let dim_results: Vec<_> = futures::stream::iter(dim_fetches)
+                .buffered(MAX_CONCURRENT_DIM_FETCHES_PER_REQUEST)
+                .collect()
                 .await;
             for ((mm_hash, url), dim_res) in url_passthrough_images.into_iter().zip(dim_results) {
                 match dim_res {
