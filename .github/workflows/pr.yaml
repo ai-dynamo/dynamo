@@ -1073,7 +1073,7 @@ jobs:
       - name: Fetch the AISim operation-latency tables
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
-        run: aisim data fetch
+        run: python -c "from aisim_core.data.default_systems import default_systems_path; default_systems_path()"
       - name: Validate router-side AIC in the frontend image
         working-directory: /workspace
         run: python tests/frontend/router_ais_image_smoke.py
