@@ -301,10 +301,17 @@ class UuidPassthroughChatPayload(ChatPayload):
         self._uuid_eviction_image_uuid = (
             f"{image_uuid}-eviction" if exercise_embedding_cache else None
         )
+        # vLLM after 0.34 hands the embedding cache a caller-supplied identifier
+        # with a "uuid:" prefix; vLLM 0.34 hands it over as it was sent. The
+        # cache logs the identifier with %r.
+        logged_identifiers = "|".join(
+            re.escape(repr(identifier))
+            for identifier in (image_uuid, f"uuid:{image_uuid}")
+        )
         self._uuid_final_expected_log = (
             [
                 "Dynamo multimodal embedding cache hit: "
-                f"identifier={re.escape(repr(image_uuid))}"
+                f"identifier=(?:{logged_identifiers})"
             ]
             if exercise_embedding_cache
             else []

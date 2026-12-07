@@ -58,12 +58,21 @@ async def test_dcp_events_match_configured_block_size(monkeypatch, runtime):
     from vllm.v1.core import kv_cache_utils
     from vllm.v1.core.kv_cache_manager import KVCacheManager
     from vllm.v1.engine.core import EngineCore
-    from vllm.v1.kv_cache_interface import (
-        FullAttentionSpec,
-        KVCacheConfig,
-        KVCacheGroupSpec,
-    )
     from vllm.v1.request import Request
+
+    try:
+        from vllm.v1.kv_cache_interface import (
+            FullAttentionSpec,
+            KVCacheConfig,
+            KVCacheGroupSpec,
+        )
+    except ImportError:
+        # Later vLLM moved the allocation policy from the spec class to the
+        # group's manager and removed these classes.
+        pytest.skip(
+            "this vLLM has no per-policy KV cache spec classes "
+            "(FullAttentionSpec, KVCacheGroupSpec) to build the cache config from"
+        )
 
     monkeypatch.setenv("VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES", "1")
     monkeypatch.setattr(

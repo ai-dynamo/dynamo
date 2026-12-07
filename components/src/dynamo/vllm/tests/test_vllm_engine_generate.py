@@ -426,8 +426,11 @@ def test_tito_adapter_rejects_non_object_kwargs_data(kwargs_data):
 @pytest.mark.parametrize(
     ("is_embed", "error", "match"),
     [
-        ({"unexpected": True}, TypeError, "sequence"),
-        ([False, True], ValueError, "placeholder length"),
+        # vLLM up to 0.34 leaves the mask to the adapter's own checks. Later
+        # vLLM validates it in its request model first, which raises a pydantic
+        # ValidationError (a ValueError) with vLLM's message.
+        ({"unexpected": True}, (TypeError, ValueError), "sequence|valid list"),
+        ([False, True], ValueError, "placeholder length|must have `length` entries"),
         ([1], ValueError, "booleans"),
     ],
 )

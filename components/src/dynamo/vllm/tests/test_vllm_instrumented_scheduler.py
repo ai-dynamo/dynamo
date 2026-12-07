@@ -43,14 +43,35 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     CircularBufferManager,
     SlidingWindowManager,
 )
-from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
-    KVCacheConfig,
-    KVCacheGroupSpec,
-    MambaSpec,
-    SlidingWindowSpec,
-)
+from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
+
+try:
+    # vLLM up to 0.34: one spec class per attention allocation policy.
+    from vllm.v1.kv_cache_interface import (
+        FullAttentionSpec,
+        KVCacheGroupSpec,
+        SlidingWindowSpec,
+    )
+except ImportError:
+    # Later vLLM moved the allocation policy from the spec class to the group's
+    # manager and removed these classes. A test that builds its cache config
+    # from them is skipped at the point where it constructs one.
+    def _removed_spec_class(*_args, **_kwargs):
+        pytest.skip(
+            "this vLLM has no per-policy KV cache spec classes "
+            "(FullAttentionSpec, SlidingWindowSpec, KVCacheGroupSpec)"
+        )
+
+    FullAttentionSpec = KVCacheGroupSpec = SlidingWindowSpec = _removed_spec_class
+
 from vllm.v1.request import Request, RequestStatus  # noqa: E402
+
+
+def _align_state_spec():
+    """A recurrent-state spec; `mamba_cache_mode` exists only up to vLLM 0.34."""
+    fields = getattr(MambaSpec, "__dataclass_fields__", {})
+    mode = {"mamba_cache_mode": "align"} if "mamba_cache_mode" in fields else {}
+    return MambaSpec(block_size=16, shapes=(), dtypes=(), **mode)
 
 
 @pytest.fixture(autouse=True)
@@ -1763,6 +1784,9 @@ def heartbeat_scheduler(monkeypatch):
     stub.running = []
     stub.requests = {}
     stub.finished_req_ids = set()
+    # vLLM after 0.34 also keeps the scheduler busy while it holds dropped
+    # streaming updates; has_requests() reads this list.
+    stub.dropped_streaming_updates = []
     stub.connector = None
     stub.ec_connector = None
     stub._bench_active = False
@@ -8965,9 +8989,7 @@ def test_random_kda_shadow_keeps_attention_prefix_but_owns_sparse_state(context)
     stub._bench_random_kda = True
     state_chain = [_FakeBlock(900)]  # a deep chain retains one current state
     kda = _FakeManager(state_chain)
-    kda.kv_cache_spec = MambaSpec(
-        block_size=16, shapes=(), dtypes=(), mamba_cache_mode="align"
-    )
+    kda.kv_cache_spec = _align_state_spec()
     pool.null_block = _FakeBlock(0)
     pool.null_block.is_null = True
     stub.kv_cache_manager.coordinator.single_type_managers.append(kda)
@@ -8990,7 +9012,7 @@ def test_random_kda_state_manager_resolves_specs_through_group_binding():
     random-state predicate must resolve them like the state-group detection."""
     stub = InstrumentedScheduler.__new__(InstrumentedScheduler)
     stub._bench_random_kda = True
-    state = MambaSpec(block_size=16, shapes=(), dtypes=(), mamba_cache_mode="align")
+    state = _align_state_spec()
     groups = [
         SimpleNamespace(kv_cache_specs={"mla": object()}, layer_names=["mla"]),
         SimpleNamespace(kv_cache_specs={"kda": state}, layer_names=["kda"]),
