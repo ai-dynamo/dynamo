@@ -22,7 +22,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use dynamo_global_common::{PoolId, PoolKey};
-use dynamo_global_router::affinity::{AffinityConfig, BreakerConfig, tenant_id};
+use dynamo_global_router::affinity::{tenant_id, AffinityConfig, BreakerConfig};
 use dynamo_global_router::virtual_clock::{
     VirtualAffinityBackend, VirtualAffinityOutcome, VirtualAffinityPolicy,
     VirtualAffinityStoreConfig, VirtualPolicy, VirtualRouterGroup,
@@ -303,9 +303,7 @@ struct Rng {
 
 impl Rng {
     fn new(seed: u64) -> Self {
-        Self {
-            state: seed.max(1),
-        }
+        Self { state: seed.max(1) }
     }
 
     fn next_u64(&mut self) -> u64 {
@@ -484,8 +482,8 @@ impl PoolSimState {
         let total_ms = queue_wait_ms + prefill_ms + decode_ms;
         self.slot_free_at_ms[slot_idx] = arrive_ms + total_ms;
 
-        let kv_blocks = ((turn.input_tokens + turn.output_tokens)
-            .div_ceil(self.cfg.block_size.max(1))) as u64;
+        let kv_blocks =
+            ((turn.input_tokens + turn.output_tokens).div_ceil(self.cfg.block_size.max(1))) as u64;
         self.active_kv_blocks = self
             .active_kv_blocks
             .saturating_add(kv_blocks)
@@ -684,11 +682,7 @@ fn run_simulation(config: SimConfig) -> SimOutput {
     }
 
     // 2) Initialize pools.
-    let mut pools: Vec<PoolSimState> = config
-        .pools
-        .into_iter()
-        .map(PoolSimState::new)
-        .collect();
+    let mut pools: Vec<PoolSimState> = config.pools.into_iter().map(PoolSimState::new).collect();
     let pool_idx_by_id: HashMap<String, usize> = pools
         .iter()
         .enumerate()
@@ -786,7 +780,11 @@ fn run_simulation(config: SimConfig) -> SimOutput {
     for (p_idx, p) in pools.iter().enumerate() {
         let first_tick = p.cfg.relay_report_window_ms.max(50) as f64;
         if first_tick <= config.duration_ms {
-            push(&mut heap, first_tick, EventKind::RelayTick { pool_idx: p_idx });
+            push(
+                &mut heap,
+                first_tick,
+                EventKind::RelayTick { pool_idx: p_idx },
+            );
         }
     }
 
@@ -926,16 +924,23 @@ fn run_simulation(config: SimConfig) -> SimOutput {
                                     let old_w = pools[p_idx].cfg.workers.max(1) as f64;
                                     let scale = (new_replicas as f64) / old_w;
                                     pools[p_idx].cfg.workers = new_replicas;
-                                    let new_cap = ((pools[p_idx].cfg.max_concurrency as f64 * scale).round() as u64).max(1);
+                                    let new_cap =
+                                        ((pools[p_idx].cfg.max_concurrency as f64 * scale).round()
+                                            as u64)
+                                            .max(1);
                                     pools[p_idx].cfg.max_concurrency = new_cap;
-                                    pools[p_idx].slot_free_at_ms.resize(new_cap as usize, now_ms);
+                                    pools[p_idx]
+                                        .slot_free_at_ms
+                                        .resize(new_cap as usize, now_ms);
                                     pools[p_idx].healthy = true;
                                 }
                                 executed_events.push(SimEventExecutionRecord {
                                     at_ms: now_ms,
                                     event_type: ev.event_type.clone(),
                                     status: "executed".into(),
-                                    reason: Some(format!("scaled pool {pid} to {new_replicas} replicas")),
+                                    reason: Some(format!(
+                                        "scaled pool {pid} to {new_replicas} replicas"
+                                    )),
                                 });
                             }
                         }
@@ -1066,9 +1071,7 @@ fn run_simulation(config: SimConfig) -> SimOutput {
                     .collect();
 
                 let tenant_hash = tenant_id(sess.credential_id.as_deref());
-                let req_session = sess
-                    .use_session_header
-                    .then_some(sess.session_id.as_str());
+                let req_session = sess.use_session_header.then_some(sess.session_id.as_str());
                 let routing_req = RoutingRequest::new(&turn.model)
                     .with_session(req_session)
                     .with_tenant(&tenant_hash);
@@ -1309,8 +1312,7 @@ fn main() {
     io::stdin()
         .read_to_string(&mut input)
         .expect("failed to read SimConfig JSON from stdin");
-    let config: SimConfig =
-        serde_json::from_str(&input).expect("failed to parse SimConfig JSON");
+    let config: SimConfig = serde_json::from_str(&input).expect("failed to parse SimConfig JSON");
     let output = run_simulation(config);
     serde_json::to_writer(io::stdout(), &output).expect("failed to write SimOutput JSON");
 }

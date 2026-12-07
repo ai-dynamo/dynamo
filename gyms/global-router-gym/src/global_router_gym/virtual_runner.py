@@ -100,13 +100,19 @@ def _find_sim_binary() -> Path:
     )
 
 
-def _session_prefix_hashes(session_id: str, turn_idx: int, input_tokens: int, block_size: int) -> list[int]:
+def _session_prefix_hashes(
+    session_id: str, turn_idx: int, input_tokens: int, block_size: int
+) -> list[int]:
     """Generate deterministic growing prefix block hashes so repeat turns hit KV prefix cache."""
     num_blocks = max(1, math.ceil(input_tokens / max(1, block_size)))
     hashes: list[int] = []
     # Shared session prefix grows across turns: blocks 0..(base) stay identical across turns!
     for blk in range(num_blocks):
-        key = f"{session_id}:blk:{blk}" if blk < max(1, num_blocks - 2) else f"{session_id}:t{turn_idx}:blk:{blk}"
+        key = (
+            f"{session_id}:blk:{blk}"
+            if blk < max(1, num_blocks - 2)
+            else f"{session_id}:t{turn_idx}:blk:{blk}"
+        )
         digest = hashlib.blake2b(key.encode("utf-8"), digest_size=8).digest()
         hashes.append(int.from_bytes(digest, "little"))
     return hashes
@@ -128,7 +134,9 @@ def _generate_stream_sessions(
     total_weight = sum(stream.client_regions.values())
     sessions: list[dict[str, Any]] = []
 
-    for region_idx, (region, weight) in enumerate(sorted(stream.client_regions.items())):
+    for region_idx, (region, weight) in enumerate(
+        sorted(stream.client_regions.items())
+    ):
         frac = weight / total_weight
         if isinstance(src, AiperfSyntheticSource):
             seed = src.seed + region_idx * 997 + (17 if id_prefix else 0)
@@ -154,7 +162,11 @@ def _generate_stream_sessions(
             seed = 42 + region_idx * 997
             num_sessions = max(
                 1,
-                int(round((stream.execution.num_sessions or 20) * frac * rate_multiplier)),
+                int(
+                    round(
+                        (stream.execution.num_sessions or 20) * frac * rate_multiplier
+                    )
+                ),
             )
             turns_count = 4
             prompt_mean = 512
@@ -182,10 +194,15 @@ def _generate_stream_sessions(
                     shape = max(0.2, 1.0 / max(0.05, arr.cv * arr.cv))
                     t_ms += rng.gammavariate(shape, mean_gap / shape)
                 elif isinstance(arr, SinusoidalArrival):
-                    phase = 2.0 * math.pi * (t_ms / max(1.0, arr.period_ms)) + arr.phase_rad
+                    phase = (
+                        2.0 * math.pi * (t_ms / max(1.0, arr.period_ms)) + arr.phase_rad
+                    )
                     inst_rate = max(
                         0.05,
-                        (arr.base_rate_per_sec + arr.amplitude_per_sec * math.sin(phase))
+                        (
+                            arr.base_rate_per_sec
+                            + arr.amplitude_per_sec * math.sin(phase)
+                        )
                         * frac
                         * rate_multiplier,
                     )
@@ -213,7 +230,9 @@ def _generate_stream_sessions(
                         "model": model,
                         "input_tokens": in_toks,
                         "output_tokens": out_toks,
-                        "prefix_hashes": _session_prefix_hashes(sid, turn_idx, in_toks, block_size),
+                        "prefix_hashes": _session_prefix_hashes(
+                            sid, turn_idx, in_toks, block_size
+                        ),
                         "tool_wait_ms": round(wait_ms, 2),
                     }
                 )
@@ -308,14 +327,18 @@ def compile_sim_config(
     """Compile a ScenarioSpec + virtual_replay ExecutionTarget into Rust `SimConfig` JSON."""
     assert target.virtual_replay is not None
     vr = target.virtual_replay
-    duration_ms = duration_override_ms if duration_override_ms is not None else spec.duration_ms
+    duration_ms = (
+        duration_override_ms if duration_override_ms is not None else spec.duration_ms
+    )
     block_size = 64
     tenants = {t.id: t for t in spec.tenants}
 
     pools_payload = []
     for pool in spec.fleet.pools:
         prefill_tps, decode_tps = _pool_throughput(pool)
-        max_conc = pool.max_concurrency or (pool.engine.max_sequences * pool.engine.replicas)
+        max_conc = pool.max_concurrency or (
+            pool.engine.max_sequences * pool.engine.replicas
+        )
         kv_blocks = pool.engine.kv_cache.num_gpu_blocks or 16_384
         pools_payload.append(
             {
@@ -422,8 +445,14 @@ def compile_sim_config(
 
     policy = spec.global_router.policy
     store = policy.affinity_store
-    max_replicas = max((ing.replicas for ing in spec.global_router.ingresses), default=1)
-    cache_ttl_sec = max(1, math.ceil(store.cache_ttl_ms / 1000.0)) if store.cache_ttl_ms > 0 else None
+    max_replicas = max(
+        (ing.replicas for ing in spec.global_router.ingresses), default=1
+    )
+    cache_ttl_sec = (
+        max(1, math.ceil(store.cache_ttl_ms / 1000.0))
+        if store.cache_ttl_ms > 0
+        else None
+    )
 
     return {
         "duration_ms": duration_ms,
@@ -466,7 +495,9 @@ def run_virtual_scenario(
 ) -> EvalReport:
     """Validate and run a ScenarioSpec in deterministic virtual_replay mode."""
     if target.mode != "virtual_replay":
-        raise ValueError(f"run_virtual_scenario requires virtual_replay mode, got {target.mode!r}")
+        raise ValueError(
+            f"run_virtual_scenario requires virtual_replay mode, got {target.mode!r}"
+        )
 
     validate_scenario_for_target(spec, target, raise_on_error=True)
 

@@ -44,10 +44,7 @@ from global_router_gym.validation import (
     validate_scenario,
     validate_scenario_for_target,
 )
-from global_router_gym.virtual_runner import (
-    compile_sim_config,
-    run_virtual_scenario,
-)
+from global_router_gym.virtual_runner import compile_sim_config, run_virtual_scenario
 
 __all__ = [
     "SCHEMA_VERSION",

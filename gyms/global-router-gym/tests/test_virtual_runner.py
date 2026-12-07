@@ -8,7 +8,6 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-
 from global_router_gym.cli import main as cli_main
 from global_router_gym.loaders import load_execution_target, load_scenario
 from global_router_gym.virtual_runner import run_virtual_scenario
@@ -21,7 +20,9 @@ VIRTUAL_TARGET = GYM_ROOT / "targets" / "virtual_replay.example.yaml"
 @pytest.mark.unit
 @pytest.mark.pre_merge
 @pytest.mark.parametrize("scenario_path", SCENARIOS, ids=[p.name for p in SCENARIOS])
-def test_all_bundled_scenarios_run_in_virtual_replay(scenario_path: Path, tmp_path: Path):
+def test_all_bundled_scenarios_run_in_virtual_replay(
+    scenario_path: Path, tmp_path: Path
+):
     spec = load_scenario(scenario_path)
     target = load_execution_target(VIRTUAL_TARGET)
 
@@ -44,8 +45,12 @@ def test_virtual_replay_is_deterministic_for_identical_seed(tmp_path: Path):
     spec = load_scenario(GYM_ROOT / "scenarios" / "03_locality_vs_congestion.yaml")
     target = load_execution_target(VIRTUAL_TARGET)
 
-    r1 = run_virtual_scenario(spec, target, output_dir=tmp_path / "r1", max_sessions_per_cohort=10)
-    r2 = run_virtual_scenario(spec, target, output_dir=tmp_path / "r2", max_sessions_per_cohort=10)
+    r1 = run_virtual_scenario(
+        spec, target, output_dir=tmp_path / "r1", max_sessions_per_cohort=10
+    )
+    r2 = run_virtual_scenario(
+        spec, target, output_dir=tmp_path / "r2", max_sessions_per_cohort=10
+    )
 
     assert r1.summary.requests_total == r2.summary.requests_total
     assert r1.summary.ttft.p95_ms == pytest.approx(r2.summary.ttft.p95_ms)
@@ -83,7 +88,9 @@ def test_perturbation_events_execute_in_virtual_replay(tmp_path: Path):
     # Scenario 07 has both link_degrade and pool_outage events; also inject an affinity_store_outage!
     from global_router_gym.schema import AffinityStoreOutageEvent
 
-    spec = load_scenario(GYM_ROOT / "scenarios" / "07_isp_multi_tenant_multi_region.yaml")
+    spec = load_scenario(
+        GYM_ROOT / "scenarios" / "07_isp_multi_tenant_multi_region.yaml"
+    )
     spec.events.append(
         AffinityStoreOutageEvent(at_ms=500.0, region="us-east-2", duration_ms=5000.0)
     )
