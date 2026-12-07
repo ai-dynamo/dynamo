@@ -2644,16 +2644,24 @@ async def test_generator_inner_follows_rendered_glm_reasoning_state(
 @pytest.mark.asyncio
 @pytest.mark.core
 @pytest.mark.parametrize(
-    ("parser_name", "guidance", "backend_defers_grammar"),
+    ("parser_name", "guidance", "backend_defers_grammar", "include_reasoning"),
     [
-        (parser, guidance, defers)
+        (parser, guidance, defers, False)
         for parser in ("glm45", "glm47")
         for guidance in ("named", "required", "json")
         for defers in (False, True)
     ]
-    + [("qwen3", guidance, False) for guidance in ("named", "required")],
+    + [("qwen3", guidance, False, False) for guidance in ("named", "required")]
+    # Non-GLM parsers rely on the worker grammar policy alone (DYN-5947).
+    + [
+        (parser, guidance, True, False)
+        for parser in ("deepseek_v41", "qwen3")
+        for guidance in ("named", "required")
+    ]
+    + [("deepseek_v41", "required", True, True)],
 )
 @pytest.mark.parametrize("combined_chunk", [False, True], ids=["split", "combined"])
+@pytest.mark.parametrize("stream_response", [True, False], ids=["stream", "unary"])
 @pytest.mark.filterwarnings(
     "ignore:max_tokens is deprecated in favor of the max_completion_tokens field:DeprecationWarning"
 )
@@ -2664,15 +2672,18 @@ async def test_guided_json_follows_worker_grammar_scheduling(
     parser_name,
     guidance,
     backend_defers_grammar,
+    include_reasoning,
     combined_chunk,
+    stream_response,
 ):
     """Immediate and delayed worker grammars must both preserve hidden tool calls."""
+    thinking = not parser_name.startswith("glm")
     request = {
         "model": MODEL,
         "messages": [{"role": "user", "content": "Hi"}],
-        "chat_template_kwargs": {"enable_thinking": parser_name == "qwen3"},
-        "include_reasoning": False,
-        "stream": True,
+        "chat_template_kwargs": {"enable_thinking": thinking, "thinking": thinking},
+        "include_reasoning": include_reasoning,
+        "stream": stream_response,
     }
     answer = '{"city":"Paris"}'
     if guidance == "json":
@@ -2695,7 +2706,7 @@ async def test_guided_json_follows_worker_grammar_scheduling(
         parser_name,
         backend_defers_grammar,
     )
-    if parser_name != "qwen3":
+    if parser_name.startswith("glm") or backend_defers_grammar:
         assert metadata["reasoning_ended"] is (not backend_defers_grammar)
         assert post.reasoning_is_done is (not backend_defers_grammar)
     pieces = ["plan", "</think>", answer] if backend_defers_grammar else [answer]
@@ -2714,7 +2725,8 @@ async def test_guided_json_follows_worker_grammar_scheduling(
         )
         if choice:
             deltas.append(choice["delta"])
-    assert not any(delta.get("reasoning_content") for delta in deltas)
+    reasoning = "".join(delta.get("reasoning_content") or "" for delta in deltas)
+    assert reasoning == ("plan" if include_reasoning else "")
     calls = [call for delta in deltas for call in delta.get("tool_calls", [])]
     if guidance == "json":
         assert "".join(delta.get("content", "") for delta in deltas) == answer

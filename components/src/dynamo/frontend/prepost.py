@@ -1303,6 +1303,7 @@ class StreamingPostProcessor:
         response_reasoning_ended: bool | None = None,
         stream_response: bool = True,
         uses_dynamo_json_tool_call_fallback: bool = False,
+        backend_defers_grammar: bool = False,
         tool_catalog_names: frozenset[str] | None = None,
     ) -> None:
         self.tokenizer = tokenizer
@@ -1312,6 +1313,7 @@ class StreamingPostProcessor:
         self.stream_response = stream_response
         self.reasoning_is_done = bool(response_reasoning_ended)
         self._uses_dynamo_json_tool_call_fallback = uses_dynamo_json_tool_call_fallback
+        self._backend_defers_grammar = backend_defers_grammar
         self._tool_catalog_names = tool_catalog_names
         # See https://github.com/ai-dynamo/dynamo/issues/8636 —
         # when the chat template runs with enable_thinking=False,
@@ -1873,9 +1875,16 @@ class StreamingPostProcessor:
         """Parse one engine chunk into a response choice, or wait for buffered output."""
         if self.reasoning_parser is not None:
             self._reasoning_token_ids.extend(output.token_ids or [])
+        # Fallback JSON skips the reasoning parser unless output may still open
+        # with reasoning: GLM's rendered prompt state, or a worker that starts
+        # the grammar only after reasoning ends.
         if self._uses_dynamo_json_tool_call_fallback and (
-            not isinstance(self.reasoning_parser, Glm47MoeParserReasoningAdapter)
+            self.reasoning_parser is None
             or self.reasoning_is_done
+            or not (
+                isinstance(self.reasoning_parser, Glm47MoeParserReasoningAdapter)
+                or self._backend_defers_grammar
+            )
         ):
             return self._process_dynamo_json_fallback_tool_calls(
                 output, content=output.text
