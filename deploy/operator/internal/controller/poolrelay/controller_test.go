@@ -849,6 +849,22 @@ func TestRelayEnvironmentOwnership(t *testing.T) {
 	if _, _, err := render(relay, []string{"green-runtime"}); err == nil {
 		t.Fatal("operator-owned connection revision was accepted")
 	}
+
+	t.Log("Relay recovery replies stay on the declared recovery port by pinning the tcp response plane")
+	relay.Spec.PodTemplate.Spec.Containers[0].Env = nil
+	_, deployment, err = render(relay, []string{"green-runtime"})
+	if err != nil {
+		t.Fatalf("render failed: %v", err)
+	}
+	if !slices.ContainsFunc(deployment.Spec.Template.Spec.Containers[0].Env, func(item corev1.EnvVar) bool {
+		return item.Name == "DYN_RESPONSE_PLANE" && item.Value == "tcp"
+	}) {
+		t.Fatal("Relay was not pinned to the tcp response plane")
+	}
+	relay.Spec.PodTemplate.Spec.Containers[0].Env = []corev1.EnvVar{{Name: "DYN_RESPONSE_PLANE", Value: "velo"}}
+	if _, _, err := render(relay, []string{"green-runtime"}); err == nil {
+		t.Fatal("operator-owned response plane was accepted")
+	}
 }
 
 func TestRelayClusterIDRejectsSurroundingWhitespace(t *testing.T) {

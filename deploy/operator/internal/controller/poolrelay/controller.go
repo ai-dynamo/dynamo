@@ -545,6 +545,9 @@ func render(relay *v1alpha1.DynamoPoolRelay, namespaces []string) ([]client.Obje
 		{Name: "DYN_KUBE_DISCOVERY_MODE", Value: "pod"},
 		{Name: "DYN_SYSTEM_PORT", Value: fmt.Sprint(systemPort)},
 		{Name: "DYN_TCP_RESPONSE_STREAM_PORT", Value: fmt.Sprint(recoveryPort)},
+		// Recovery replies must arrive on the declared recovery port. Velo, the default response
+		// plane, listens on an OS-assigned port the pod spec does not declare.
+		{Name: "DYN_RESPONSE_PLANE", Value: "tcp"},
 		{Name: "POD_NAME", ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{APIVersion: "v1", FieldPath: "metadata.name"}}},
 		{Name: "POD_NAMESPACE", ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{APIVersion: "v1", FieldPath: "metadata.namespace"}}},
 		{Name: "POD_UID", ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{APIVersion: "v1", FieldPath: "metadata.uid"}}},

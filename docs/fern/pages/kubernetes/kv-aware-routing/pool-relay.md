@@ -87,8 +87,8 @@ on its `main` container. You can also set image pull secrets, resources, and sid
 operator supplies the main command, listener ports and probes, source volume, service account,
 and Relay identity environment variables; leave those out of the template. Reserved environment
 names are `DYN_NAMESPACE`, `DYN_DISCOVERY_BACKEND`, `DYN_KUBE_DISCOVERY_MODE`, `DYN_SYSTEM_PORT`,
-`DYN_TCP_RESPONSE_STREAM_HOST`, `DYN_TCP_RESPONSE_STREAM_PORT`, `DYN_CLUSTER_ID`, `DYN_RELAY_BIND`,
-`DYN_RELAY_CONNECTION_REVISION`, `DYN_RELAY_NAMESPACES`, `DYN_RELAY_WATCH_ALL`,
+`DYN_TCP_RESPONSE_STREAM_HOST`, `DYN_TCP_RESPONSE_STREAM_PORT`, `DYN_RESPONSE_PLANE`,
+`DYN_CLUSTER_ID`, `DYN_RELAY_BIND`, `DYN_RELAY_CONNECTION_REVISION`, `DYN_RELAY_NAMESPACES`, `DYN_RELAY_WATCH_ALL`,
 `DYN_RELAY_ENDPOINT_PREFIXES`, `POD_NAME`, `POD_NAMESPACE`, and `POD_UID`. The main container
 cannot use `envFrom` because it could override those values.
 
@@ -285,9 +285,13 @@ and remove `NATS_SERVER`. Keep the other environment entries from the manifest:
       fieldPath: status.podIP
 - name: DYN_TCP_RESPONSE_STREAM_PORT
   value: "5562"
+- name: DYN_RESPONSE_PLANE
+  value: tcp
 ```
 
 The fixed response-stream port is optional; without it, the runtime allocates a free port.
+`DYN_RESPONSE_PLANE=tcp` is required for the fixed port to carry worker responses: the default Velo
+response plane listens on its own OS-assigned port. The operator sets it for Relay pods it manages.
 Port `5562` is used for worker responses to Relay's runtime requests, not for WAN subscriptions.
 It does not need to be added to the WAN Service: workers connect to the advertised pod address.
 
