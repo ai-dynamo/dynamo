@@ -1529,14 +1529,18 @@ async fn vllm_generation_controls_preserve_values_over_grpc() {
             let wire = handle.native_request().expect("native request");
             match control {
                 "reasoning_parser_kwargs" => {
-                    use dynamo_vllm::proto::engine_reasoning_gate::ChatTemplateKwargsEncoding;
-                    let Some(ChatTemplateKwargsEncoding::ChatTemplateKwargs(kwargs)) = &wire
+                    let Some(
+                        pb::engine_reasoning_gate::ChatTemplateKwargsEncoding::ChatTemplateKwargs(
+                            kwargs,
+                        ),
+                    ) = wire
                         .engine_reasoning_gate
                         .as_ref()
                         .unwrap()
                         .chat_template_kwargs_encoding
+                        .as_ref()
                     else {
-                        panic!("expected chat template kwargs");
+                        panic!("missing chat_template_kwargs");
                     };
                     assert_eq!(
                         kwargs.fields["enable_thinking"].kind,

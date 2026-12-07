@@ -227,17 +227,11 @@ impl WireFixture for Fixture {
         assert_eq!(native.temperature, request.sampling_options.temperature);
         assert_eq!(
             native.decoding.as_ref().unwrap().presence_penalty,
-            request
-                .sampling_options
-                .presence_penalty
-                .unwrap_or_default()
+            request.sampling_options.presence_penalty
         );
         assert_eq!(
             native.decoding.as_ref().unwrap().frequency_penalty,
-            request
-                .sampling_options
-                .frequency_penalty
-                .unwrap_or_default()
+            request.sampling_options.frequency_penalty
         );
         assert!(native.response.as_ref().unwrap().output_logprobs);
         assert!(native.response.as_ref().unwrap().prompt_logprobs);
@@ -631,7 +625,7 @@ impl HandoffFixture for Fixture {
             mut forwarded,
         )) = decode_wire.kv.unwrap().kv_transfer_params_encoding
         else {
-            panic!("expected native KV handoff");
+            panic!("missing decode kv_transfer_params");
         };
         assert_eq!(
             forwarded.fields["mocker_request_id"].kind,

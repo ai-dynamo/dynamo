@@ -26,7 +26,7 @@ use tokio_util::sync::CancellationToken;
 use crate::client::{self, CONTROL_SERVICE, INFERENCE_SERVICE, VllmClient};
 use crate::convert::{
     ResponseState, build_generate_request, consume_reasoning_parser_args, data_parallel_rank,
-    request_has_multimodal_input, require_proto_0_6_controls,
+    kv_hint_to_proto_for_mode, request_has_multimodal_input, require_proto_0_6_controls,
 };
 use crate::kv_hints;
 use crate::lora::{self, build_downloader, parse_load_lora, parse_lora_name, resolve_source_path};
@@ -57,8 +57,10 @@ pub struct VllmEngine {
 }
 
 fn cancelled(state: &ResponseState) -> LLMEngineOutput {
-    LLMEngineOutput::cancelled()
-        .with_usage(state.completion_usage(state.reported_completion_tokens(), None))
+    LLMEngineOutput::cancelled().with_usage(state.completion_usage(
+        state.reported_completion_tokens(),
+        state.prompt_cached_tokens(),
+    ))
 }
 
 /// What [`VllmEngine::connect`] needs beyond what vLLM reports about itself.
@@ -789,7 +791,7 @@ impl LLMEngine for VllmEngine {
                 observed.data_parallel_range().clone(),
                 &mut engine_config,
             )?
-            && (!self.model.supports_lossless_hints() || !observed.supports_lossless_hints())
+            && !observed.reports_proto_0_7()
         {
             return Err(client::invalid_argument(
                 "vLLM router hints require a server with vllm-proto 0.7.0 or newer (vLLM #71018)",
@@ -918,12 +920,13 @@ impl LLMEngine for VllmEngine {
         }
         let mut state = ResponseState::new(&request, self.mode);
         let data_parallel_rank = data_parallel_rank(&request, self.mode);
-        let mut proto_request = build_generate_request(
-            request,
-            request_id,
-            self.mode,
-            self.model.supports_lossless_hints(),
-        )?;
+        let legacy_kv_hint = (!self.model.reports_proto_0_7())
+            .then(|| request.kv_hint.take())
+            .flatten();
+        let mut proto_request = build_generate_request(request, request_id, self.mode)?;
+        if let Some(hint) = legacy_kv_hint {
+            proto_request.kv_hints = kv_hint_to_proto_for_mode(hint, self.mode, false);
+        }
         if checks_controls && !self.model.reports_proto_0_6() {
             require_proto_0_6_controls(&proto_request, self.model.proto_version())?;
         }
@@ -1161,7 +1164,7 @@ impl LLMEngine for VllmEngine {
                 grpc.sleep(crate::proto::SleepRequest {
                     level,
                     mode: mode as i32,
-                    ..Default::default()
+                    reset_connector: None,
                 })
                 .await
                 .map_err(|status| client::status_to_dynamo("Sleep", status))?;

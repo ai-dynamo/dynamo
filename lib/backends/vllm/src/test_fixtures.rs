@@ -171,24 +171,6 @@ pub(crate) fn encode_response(
     }
 }
 
-pub(crate) fn wire_kv_transfer(cache: &pb::KvCacheParameters) -> Option<prost_types_v14::Struct> {
-    match &cache.kv_transfer_params_encoding {
-        Some(pb::kv_cache_parameters::KvTransferParamsEncoding::KvTransferParams(value)) => {
-            Some(value.clone())
-        }
-        _ => None,
-    }
-}
-
-pub(crate) fn wire_ec_transfer(cache: &pb::KvCacheParameters) -> Option<prost_types_v14::Struct> {
-    match &cache.ec_transfer_params_encoding {
-        Some(pb::kv_cache_parameters::EcTransferParamsEncoding::EcTransferParams(value)) => {
-            Some(value.clone())
-        }
-        _ => None,
-    }
-}
-
 pub(crate) fn request() -> PreprocessedRequest {
     PreprocessedRequest::builder()
         .model("served-model".to_string())
@@ -402,6 +384,7 @@ pub(crate) fn prompt_logprob_response(
                     .collect(),
             })
             .collect(),
+        ..Default::default()
     });
     response
 }
