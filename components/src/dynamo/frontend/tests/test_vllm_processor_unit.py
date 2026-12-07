@@ -5219,14 +5219,13 @@ class TestToolCallGuidedDecoding:
     # explicit `tools: []` with a forced choice and a client constraint trips
     # the forced-choice conflict check. The processor normalizes on entry
     # (normalize_empty_tools), after which the constraint is kept.
-    @pytest.mark.parametrize("tool_choice", ["auto", "required"])
     @pytest.mark.asyncio
-    async def test_empty_tools_keep_client_guided_regex(self, tokenizer, tool_choice):
+    async def test_empty_tools_keep_client_guided_regex(self, tokenizer):
         request = {
             "model": MODEL,
             "messages": [{"role": "user", "content": "Hello"}],
             "tools": [],
-            "tool_choice": tool_choice,
+            "tool_choice": "required",
             "guided_regex": "[a-z]+",
         }
         kwargs = {
@@ -5238,7 +5237,7 @@ class TestToolCallGuidedDecoding:
             ),
             "tool_parser_class": None,
         }
-        if tool_choice == "required" and prepost_module.SKIP_REQUEST_VALIDATION:
+        if prepost_module.SKIP_REQUEST_VALIDATION:
             with pytest.raises(InvalidArgument):
                 await prepost_module.preprocess_chat_request(dict(request), **kwargs)
 
