@@ -604,6 +604,24 @@ def _timed_ceiling_deployment(config, request, ports, nccl_port_mode):
         request.node.user_properties.append(("sglang_ceiling_worker_logs", logs))
 
 
+# TODO: restore PARITY_SPECS after CI exports the requested timing evidence.
+# The serial GPU stage uploads JUnit properties; the parallel stage does not.
+CEILING_TIMING_SPECS = tuple(
+    pytest.param(
+        *param.values,
+        id=param.id,
+        marks=[
+            mark
+            for mark in param.marks
+            if not (
+                param.id == "sglang-auto-truncate" and mark.name == "profiled_vram_gib"
+            )
+        ],
+    )
+    for param in PARITY_SPECS
+)
+
+
 @pytest.mark.pre_merge
 @pytest.mark.gpu_1
 @pytest.mark.e2e
@@ -611,7 +629,7 @@ def _timed_ceiling_deployment(config, request, ports, nccl_port_mode):
 @pytest.mark.token_budget_parity
 @pytest.mark.model(MODEL)
 @pytest.mark.timeout(900)
-@pytest.mark.parametrize("spec", PARITY_SPECS)
+@pytest.mark.parametrize("spec", CEILING_TIMING_SPECS)
 @pytest.mark.parametrize("ceiling_source", ["worker", "generation-config"])
 @pytest.mark.parametrize("nccl_port_mode", ["pinned", "unpinned"])
 def test_worker_output_ceiling(

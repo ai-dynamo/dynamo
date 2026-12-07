@@ -73,7 +73,7 @@ from tests.utils.port_utils import (
 
 logger = logging.getLogger(__name__)
 
-_NCCL_PORT_CONFIGS = {"aggregated", "aggregated_logprobs", "completions_only"}
+_NCCL_PORT_CONFIGS = ("aggregated", "aggregated_logprobs", "completions_only")
 
 pytest_plugins = ("tests.utils.otel_plugin",)
 
