@@ -10,6 +10,7 @@
 //! `RequestHeaders → RequestBody → RequestTrailers → ResponseHeaders → ResponseBody → ResponseTrailers`
 
 use std::collections::{BTreeMap, HashMap};
+use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
@@ -248,6 +249,8 @@ enum Outcome {
     StreamError,
     /// The EPP evicted the request.
     Evicted,
+    /// A buffered request or unary response body exceeded its limit.
+    BodyTooLarge,
 }
 
 impl Outcome {
@@ -259,6 +262,7 @@ impl Outcome {
             Outcome::PickError => "pick_error",
             Outcome::StreamError => "stream_error",
             Outcome::Evicted => "evicted",
+            Outcome::BodyTooLarge => "body_too_large",
         }
     }
 }
@@ -499,11 +503,35 @@ fn log_stream_summary(ctx: &RequestContext) {
 /// pod reflector), so pickers always receive an empty endpoint slice.
 pub struct ExtProcServer<P: EndpointPicker> {
     picker: Arc<P>,
+    max_request_body_bytes: usize,
+    max_response_body_bytes: usize,
 }
+
+/// Default per-stream limit on buffered request and unary response body
+/// bytes. Matches the Dynamo frontend's default HTTP body limit (45 MiB).
+pub const DEFAULT_MAX_BODY_BYTES: NonZeroUsize = NonZeroUsize::new(45 * 1024 * 1024).unwrap();
 
 impl<P: EndpointPicker> ExtProcServer<P> {
     pub fn new(picker: Arc<P>) -> Self {
-        Self { picker }
+        Self {
+            picker,
+            max_request_body_bytes: DEFAULT_MAX_BODY_BYTES.get(),
+            max_response_body_bytes: DEFAULT_MAX_BODY_BYTES.get(),
+        }
+    }
+
+    /// Largest request body, in bytes, a stream may buffer before it is
+    /// answered with 413 and never routed.
+    pub fn with_max_request_body_bytes(mut self, max: NonZeroUsize) -> Self {
+        self.max_request_body_bytes = max.get();
+        self
+    }
+
+    /// Largest unary (non-SSE) response body, in bytes, a stream may buffer
+    /// before the stream ends with `RESOURCE_EXHAUSTED`.
+    pub fn with_max_response_body_bytes(mut self, max: NonZeroUsize) -> Self {
+        self.max_response_body_bytes = max.get();
+        self
     }
 
     /// Create a `tonic` service ready for registration on a gRPC server.
@@ -892,6 +920,8 @@ impl<P: EndpointPicker> ExternalProcessor for ExtProcServer<P> {
         let connection = request.extensions().get::<Arc<Connection>>().cloned();
         let mut inbound = request.into_inner();
         let picker = self.picker.clone();
+        let max_request_body_bytes = self.max_request_body_bytes;
+        let max_response_body_bytes = self.max_response_body_bytes;
 
         let (tx, rx) = mpsc::channel::<Result<ProcessingResponse, Status>>(32);
         let output_stream = ReceiverStream::new(rx);
@@ -983,6 +1013,20 @@ impl<P: EndpointPicker> ExternalProcessor for ExtProcServer<P> {
                                 body_len = body.body.len(),
                                 "[MSG-ORDER] Received RequestBody from Envoy"
                             );
+                            // Checked before the extend, so the buffer never grows past
+                            // the limit; a body of exactly the limit is accepted.
+                            if body_buf.len() + body.body.len() > max_request_body_bytes {
+                                body_buf = Vec::new();
+                                ctx.trace.outcome = Some(Outcome::BodyTooLarge);
+                                let resp = envoy_helpers::build_error_response(
+                                    StatusCode::PayloadTooLarge,
+                                    Some(&format!(
+                                        "request body exceeds {max_request_body_bytes} bytes"
+                                    )),
+                                );
+                                let _ = tx.send(Ok(resp)).await;
+                                return Ok(());
+                            }
                             body_buf.extend_from_slice(&body.body);
                             ctx.trace.body_msgs += 1;
 
@@ -1097,6 +1141,18 @@ impl<P: EndpointPicker> ExternalProcessor for ExtProcServer<P> {
                             if ctx.model_server_streaming {
                                 ExtProcServer::<P>::handle_response_body(&mut ctx, body);
                             } else {
+                                // The upstream chose this size: a server error, not a 413.
+                                // Returning `Ok` keeps the post-loop booking release.
+                                if resp_body_buf.len() + body.body.len() > max_response_body_bytes {
+                                    resp_body_buf = Vec::new();
+                                    ctx.trace.outcome = Some(Outcome::BodyTooLarge);
+                                    let _ = tx
+                                        .send(Err(Status::resource_exhausted(format!(
+                                            "response body exceeds {max_response_body_bytes} bytes"
+                                        ))))
+                                        .await;
+                                    return Ok(());
+                                }
                                 resp_body_buf.extend_from_slice(&body.body);
                                 if body.end_of_stream {
                                     let full_body = std::mem::take(&mut resp_body_buf);
@@ -1776,9 +1832,15 @@ mod tests {
 
     // Spin up a GRPC server and create a gRPC bi-directional stream
     async fn connect(t: Arc<Tracker>) -> ExternalProcessorClient<tonic::transport::Channel> {
+        connect_server(ExtProcServer::new(t)).await
+    }
+
+    async fn connect_server(
+        server: ExtProcServer<Tracker>,
+    ) -> ExternalProcessorClient<tonic::transport::Channel> {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
-        let svc = ExtProcServer::new(t).into_service();
+        let svc = server.into_service();
         tokio::spawn(
             tonic::transport::Server::builder()
                 .add_service(svc)
@@ -2122,6 +2184,153 @@ mod tests {
         assert_eq!(prefilled.len(), 2);
         let unique_prefilled: HashSet<&String> = prefilled.iter().collect();
         assert_eq!(unique_prefilled, unique);
+    }
+
+    /// An over-limit request body without `end_of_stream` gets 413 and is never
+    /// picked; the request stream stays open, so only the limit can end it.
+    #[tokio::test]
+    async fn test_request_body_over_limit_returns_413_without_pick() {
+        use crate::proto::envoy::service::ext_proc::v3::processing_response::Response;
+
+        let t = Arc::new(Tracker::agg());
+        let server = ExtProcServer::new(t.clone())
+            .with_max_request_body_bytes(NonZeroUsize::new(64).unwrap());
+        let mut c = connect_server(server).await;
+
+        let (req_tx, req_rx) = mpsc::channel(16);
+        let mut requests = request_only_stream("r1");
+        requests.truncate(1);
+        for _ in 0..5 {
+            requests.push(ProcessingRequest {
+                request: Some(ProcReq::RequestBody(HttpBody {
+                    body: vec![b'a'; 16],
+                    end_of_stream: false,
+                })),
+                ..Default::default()
+            });
+        }
+        for request in requests {
+            req_tx.send(request).await.unwrap();
+        }
+
+        let mut responses = c
+            .process(ReceiverStream::new(req_rx))
+            .await
+            .unwrap()
+            .into_inner();
+        let first = tokio::time::timeout(Duration::from_secs(5), responses.message())
+            .await
+            .expect("an over-limit body must be answered without end_of_stream")
+            .unwrap()
+            .expect("a response before the stream ends");
+        let Some(Response::ImmediateResponse(immediate)) = first.response else {
+            panic!("expected an ImmediateResponse, got {first:?}");
+        };
+        assert_eq!(
+            immediate.status.map(|status| status.code),
+            Some(StatusCode::PayloadTooLarge as i32)
+        );
+        let next = tokio::time::timeout(Duration::from_secs(5), responses.message())
+            .await
+            .expect("the stream ends after the 413")
+            .unwrap();
+        assert!(next.is_none(), "no response after the 413: {next:?}");
+
+        assert_eq!(t.add.load(Ordering::SeqCst), 0);
+        assert_eq!(t.free.load(Ordering::SeqCst), 0);
+        drop(req_tx);
+    }
+
+    /// A body of exactly the limit, split across chunks, is picked and routed.
+    #[tokio::test]
+    async fn test_request_body_within_limit_is_routed() {
+        use crate::proto::envoy::service::ext_proc::v3::processing_response::Response;
+
+        let body = br#"{"model":"m","messages":[]}"#;
+        let t = Arc::new(Tracker::agg());
+        let server = ExtProcServer::new(t.clone())
+            .with_max_request_body_bytes(NonZeroUsize::new(body.len()).unwrap());
+        let mut c = connect_server(server).await;
+
+        let (first, last) = body.split_at(10);
+        let mut requests = request_only_stream("r1");
+        requests.truncate(1);
+        for (chunk, end_of_stream) in [(first, false), (last, true)] {
+            requests.push(ProcessingRequest {
+                request: Some(ProcReq::RequestBody(HttpBody {
+                    body: chunk.to_vec(),
+                    end_of_stream,
+                })),
+                ..Default::default()
+            });
+        }
+
+        let mut responses = c
+            .process(tokio_stream::iter(requests))
+            .await
+            .unwrap()
+            .into_inner();
+        let mut routed_to = Vec::new();
+        while let Some(response) = responses.message().await.unwrap() {
+            let Some(Response::RequestHeaders(headers)) = response.response else {
+                continue;
+            };
+            let mutation = headers.response.and_then(|common| common.header_mutation);
+            routed_to.extend(
+                mutation
+                    .into_iter()
+                    .flat_map(|mutation| mutation.set_headers)
+                    .filter_map(|header| header.header)
+                    .map(|header| envoy_helpers::get_header_value(&header)),
+            );
+        }
+
+        assert_eq!(t.add.load(Ordering::SeqCst), 1);
+        assert!(
+            routed_to.iter().any(|value| value == "1.2.3.4:80"),
+            "header response carries the picked endpoint: {routed_to:?}"
+        );
+    }
+
+    /// A unary response body past its limit ends the stream with
+    /// RESOURCE_EXHAUSTED, and the routed request's booking is still freed.
+    #[tokio::test]
+    async fn test_unary_response_body_over_limit_ends_stream_and_frees_booking() {
+        let t = Arc::new(Tracker::agg());
+        let server = ExtProcServer::new(t.clone())
+            .with_max_response_body_bytes(NonZeroUsize::new(4).unwrap());
+        let mut c = connect_server(server).await;
+
+        let mut requests = stream();
+        for request in &mut requests[3..] {
+            request.request = Some(ProcReq::ResponseBody(HttpBody {
+                body: b"{\"a\"".to_vec(),
+                end_of_stream: false,
+            }));
+        }
+
+        let mut responses = c
+            .process(tokio_stream::iter(requests))
+            .await
+            .unwrap()
+            .into_inner();
+        let status = loop {
+            match responses.message().await {
+                Ok(Some(_)) => continue,
+                Ok(None) => panic!("the stream must end with an error"),
+                Err(status) => break status,
+            }
+        };
+        assert_eq!(status.code(), tonic::Code::ResourceExhausted);
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while t.free.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the booking is freed");
+        assert_eq!(t.free.load(Ordering::SeqCst), 1);
     }
 
     /// A shed `PickError::Overloaded` maps to a retryable 503 (not a 4xx), so
