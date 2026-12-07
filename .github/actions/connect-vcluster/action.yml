@@ -55,7 +55,16 @@ runs:
           echo "::error::Exported kubeconfig does not point at the vCluster Service"
           exit 1
         fi
-        kubectl --kubeconfig="$tmp" --request-timeout=15s get namespaces
+        for attempt in {1..6}; do
+          if timeout 8s kubectl --kubeconfig="$tmp" --request-timeout=7s get namespaces; then
+            break
+          fi
+          if (( attempt == 6 )); then
+            echo "::error::vCluster Service did not become reachable"
+            exit 1
+          fi
+          sleep 2
+        done
         mv "$tmp" "$kubeconfig"
         kubeconfig_b64=$(base64 -w0 < "$kubeconfig")
         echo "::add-mask::$kubeconfig_b64"

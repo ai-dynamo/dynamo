@@ -20,8 +20,12 @@ pytestmark = [
 ]
 
 
-@pytest.mark.parametrize("valid_endpoint", [True, False])
-def test_direct_vcluster_connection(tmp_path, monkeypatch, valid_endpoint):
+@pytest.mark.parametrize(
+    "valid_endpoint,probe_failures", [(True, 0), (False, 0), (True, 1), (True, 6)]
+)
+def test_direct_vcluster_connection(
+    tmp_path, monkeypatch, valid_endpoint, probe_failures
+):
     action_path = (
         Path(__file__).resolve().parents[2]
         / ".github/actions/connect-vcluster/action.yml"
@@ -45,11 +49,18 @@ def test_direct_vcluster_connection(tmp_path, monkeypatch, valid_endpoint):
         "#!/bin/bash\n"
         'case "$2" in\n'
         '  config) printf "%s" "$SERVER" ;;\n'
-        '  --request-timeout=15s) [[ "$*" == *" get namespaces" ]] || exit 99 ;;\n'
+        "  --request-timeout=7s)\n"
+        '    [[ "$*" == *" get namespaces" ]] || exit 99\n'
+        '    echo probe >> "$PROBES"\n'
+        '    [[ $(wc -l < "$PROBES") -gt "$PROBE_FAILURES" ]] ;;\n'
         "  *) exit 99 ;;\n"
         "esac\n"
     )
     kubectl.chmod(0o755)
+    sleep = tmp_path / "sleep"
+    sleep.write_text('#!/bin/bash\n[[ "$*" == 2 ]]\n')
+    sleep.chmod(0o755)
+    probes = tmp_path / "probes"
     output = tmp_path / "output"
     for key, value in {
         "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}",
@@ -58,6 +69,8 @@ def test_direct_vcluster_connection(tmp_path, monkeypatch, valid_endpoint):
         "VCLUSTER_NAME": "smoke",
         "NAMESPACE": "host-ns",
         "ENDPOINT": endpoint,
+        "PROBES": str(probes),
+        "PROBE_FAILURES": str(probe_failures),
         "SERVER": endpoint if valid_endpoint else "https://127.0.0.1:8443",
     }.items():
         monkeypatch.setenv(key, value)
@@ -70,6 +83,10 @@ def test_direct_vcluster_connection(tmp_path, monkeypatch, valid_endpoint):
     )
     config = tmp_path / ".kubeconfig-vcluster"
     if valid_endpoint:
+        assert len(probes.read_text().splitlines()) == min(probe_failures + 1, 6)
+    else:
+        assert not probes.exists()
+    if valid_endpoint and probe_failures < 6:
         assert result.returncode == 0, result.stderr
         assert config.read_text() == endpoint
         assert config.stat().st_mode & 0o777 == 0o600
