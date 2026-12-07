@@ -266,7 +266,7 @@ sleep() {
     fi
     command sleep "$@"
 }
-source "$@"
+source "$@" >> "${WATCHDOG_LOG}" 2>&1
 """
 
 
@@ -347,9 +347,12 @@ def run_watchdog(stubs, outcomes, **settings):
     pid_file = stubs / "port-forward.pid"
     pf_log = stubs / "port-forward.log"
     pf_log.write_text("original port-forward stderr\n")
+    watchdog_log = stubs / "watchdog-output.log"
+    watchdog_log.touch()
     initial_pid = int(pid_file.read_text()) if pid_file.exists() else None
     env = shell_environment()
     env["OUTCOMES"] = json.dumps(outcomes)
+    env["WATCHDOG_LOG"] = str(watchdog_log)
     # The stub sleep returns at once, so give a port-forward that honors
     # SIGTERM plenty of polls to exit before the watchdog escalates to SIGKILL.
     env["VCLUSTER_WATCHDOG_STOP_TIMEOUT"] = "1000"
@@ -376,14 +379,14 @@ def run_watchdog(stubs, outcomes, **settings):
             display_name="watchdog",
             terminate_all_matching_process_names=False,
         ) as watchdog:
-            assert done(5), watchdog.read_logs()
+            assert done(5), watchdog_log.read_text()
             # The replacement records its start independently of the watchdog.
             pid = int(pid_file.read_text()) if pid_file.exists() else None
             if pid != initial_pid:
-                assert started(5), watchdog.read_logs()
+                assert started(5), watchdog_log.read_text()
                 (stubs / "release").write_bytes(b"x")
-            assert watchdog.proc.wait(timeout=5) == 0, watchdog.read_logs()
-    return watchdog.read_logs()
+            assert watchdog.proc.wait(timeout=5) == 0, watchdog_log.read_text()
+    return watchdog_log.read_text()
 
 
 @pytest.mark.parametrize(
