@@ -81,6 +81,16 @@ _IMAGE_DECODE_ERROR_MESSAGE = (
 )
 
 
+def _raise_if_image_decode_error(exc: Exception, image_data: Any) -> None:
+    """Raise InvalidArgument when SGLang could not decode a client image.
+
+    SGLang decodes image_data itself. Its Pillow error arrives raw (500) or
+    wrapped in ValueError (400 with a generic body).
+    """
+    if image_data and is_image_decode_error(exc):
+        raise InvalidArgument(_IMAGE_DECODE_ERROR_MESSAGE) from exc
+
+
 def _sglang_abort_error_message(finish_reason: Mapping[str, Any]) -> str | None:
     """Return the message of an error-bearing SGLang abort, or None otherwise."""
     if finish_reason.get("type") != "abort":
@@ -967,31 +977,35 @@ class DecodeWorkerHandler(BaseWorkerHandler):
             )
             request.pop("token_ids", None)
             input_param.clear()
-            if not self.use_sglang_tokenizer:
-                async for out in self._process_token_stream(
-                    decode,
-                    context,
-                    return_tokens_as_token_ids,
-                    user_stop_token_ids=user_stop_token_ids,
-                    metadata_uploader=metadata_uploader,
-                    submitted_request_id=submitted_request_id,
-                    prompt_logprobs_count=prompt_logprobs_count,
-                    completion_logprobs_count=completion_logprobs_count,
-                    report_kv_cache_hit=not _has_parallel_prefix_warmup(
-                        sampling_params
-                    ),
-                ):
-                    yield out
-            else:
-                async for out in self._process_text_stream(
-                    decode,
-                    context,
-                    request=request,
-                    user_stop_token_ids=user_stop_token_ids,
-                    metadata_uploader=metadata_uploader,
-                    submitted_request_id=submitted_request_id,
-                ):
-                    yield out
+            try:
+                if not self.use_sglang_tokenizer:
+                    async for out in self._process_token_stream(
+                        decode,
+                        context,
+                        return_tokens_as_token_ids,
+                        user_stop_token_ids=user_stop_token_ids,
+                        metadata_uploader=metadata_uploader,
+                        submitted_request_id=submitted_request_id,
+                        prompt_logprobs_count=prompt_logprobs_count,
+                        completion_logprobs_count=completion_logprobs_count,
+                        report_kv_cache_hit=not _has_parallel_prefix_warmup(
+                            sampling_params
+                        ),
+                    ):
+                        yield out
+                else:
+                    async for out in self._process_text_stream(
+                        decode,
+                        context,
+                        request=request,
+                        user_stop_token_ids=user_stop_token_ids,
+                        metadata_uploader=metadata_uploader,
+                        submitted_request_id=submitted_request_id,
+                    ):
+                        yield out
+            except Exception as e:
+                _raise_if_image_decode_error(e, decode_mm_kwargs["image_data"])
+                raise
         else:
             raise_if_unextracted_multimodal(request)
             reject_unconsumed_media(
@@ -1097,10 +1111,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                     ):
                         yield out
             except Exception as e:
-                # SGLang decodes image_data itself. Its Pillow error arrives raw
-                # (500) or wrapped in ValueError (400 with a generic body).
-                if image_data and is_image_decode_error(e):
-                    raise InvalidArgument(_IMAGE_DECODE_ERROR_MESSAGE) from e
+                _raise_if_image_decode_error(e, image_data)
                 raise
 
     async def _process_native_generate_stream(

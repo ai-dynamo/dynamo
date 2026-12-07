@@ -507,6 +507,9 @@ def _pillow_decode_oserror():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "serving_mode", [DisaggregationMode.AGGREGATED, DisaggregationMode.DECODE]
+)
 @pytest.mark.parametrize("use_sglang_tokenizer", [False, True])
 @pytest.mark.parametrize(
     ("make_error", "with_image", "classified"),
@@ -519,10 +522,12 @@ def _pillow_decode_oserror():
     ],
 )
 async def test_generate_classifies_engine_image_decode_errors(
-    use_sglang_tokenizer, make_error, with_image, classified
+    serving_mode, use_sglang_tokenizer, make_error, with_image, classified
 ):
     """An image SGLang cannot decode is a client error; other faults stay 5xx."""
-    handler = _new_decode_handler(use_sglang_tokenizer=use_sglang_tokenizer)
+    handler = _new_decode_handler(
+        use_sglang_tokenizer=use_sglang_tokenizer, serving_mode=serving_mode
+    )
     handler._enable_frontend_decoding = False
     handler._mm_hashes_supported = False
     handler._engine_supports_priority = False
@@ -540,6 +545,12 @@ async def test_generate_classifies_engine_image_decode_errors(
         async_generate=AsyncMock(return_value=failing_stream())
     )
     request = {"token_ids": [1, 2], "stop_conditions": {"max_tokens": 1}}
+    if serving_mode == DisaggregationMode.DECODE:
+        request["bootstrap_info"] = {
+            "bootstrap_host": "prefill.invalid",
+            "bootstrap_port": 1234,
+            "bootstrap_room": 123,
+        }
     if with_image:
         request["multi_modal_data"] = {
             "image_url": [{"Url": "data:image/png;base64,iVBORw0KGgo="}]

@@ -34,6 +34,7 @@ from dynamo.sglang.request_handlers.llm.decode_handler import (
     _model_default_sampling_params,
     _native_payload_is_batched,
     _ordered_cancellation_request_id,
+    _raise_if_image_decode_error,
     _raise_if_sglang_error,
     _sampling_option_params,
     _validate_stop_token_ids,
@@ -307,7 +308,11 @@ class PrefillWorkerHandler(BaseWorkerHandler):
         self._consume_tasks.add(task)
         task.add_done_callback(self._consume_tasks.discard)
 
-        final_meta_info = await task
+        try:
+            final_meta_info = await task
+        except Exception as e:
+            _raise_if_image_decode_error(e, mm_kwargs["image_data"])
+            raise
         if final_meta_info is None:
             return
         finish_reason = final_meta_info.get("finish_reason")
