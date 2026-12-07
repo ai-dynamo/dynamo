@@ -4919,6 +4919,114 @@ class TestToolCallGuidedDecoding:
         assert function["name"] == "get_weather"
         assert json.loads(function["arguments"]) == {"city": "Paris"}
 
+    # poolside_v1 declines JSON guidance for forced choices, so nothing constrains
+    # the native call's name; a named choice must still expose only that tool.
+    @pytest.mark.parametrize("stream_response", [False, True], ids=["batch", "stream"])
+    @pytest.mark.parametrize(
+        "selected, generated",
+        [
+            ("get_weather", ["get_weather", "search_books"]),
+            ("get_weather", ["search_books", "get_weather", "search_books"]),
+            ("get_weather", ["search_books", "get_weather", "get_weather"]),
+            ("search_books", ["get_weather"]),
+            (None, ["search_books", "get_weather"]),
+        ],
+        ids=["selected_first", "selected_second", "dense", "none_selected", "auto"],
+    )
+    def test_named_choice_drops_other_native_tool_calls(
+        self, tokenizer, selected, generated, stream_response
+    ):
+        from openai.lib.streaming.chat import ChatCompletionStreamState
+        from openai.types.chat import ChatCompletionChunk
+        from vllm.tool_parsers.poolside_v1_tool_parser import PoolsideV1ToolParser
+
+        arguments = {"get_weather": {"city": "Paris"}, "search_books": {"query": "x"}}
+        search_tool = {
+            "type": "function",
+            "function": {
+                "name": "search_books",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"query": {"type": "string"}},
+                },
+            },
+        }
+        request = self._request(
+            tokenizer,
+            tools=[TOOL_REQUEST["tools"][0], search_tool],
+            tool_choice=(
+                {"type": "function", "function": {"name": selected}}
+                if selected
+                else "auto"
+            ),
+        )
+        parser = PoolsideV1ToolParser(tokenizer, request.tools)
+        assert not parser.supports_required_and_named
+        native_output = "".join(
+            f"<tool_call>{name}\n"
+            + "".join(
+                f"<arg_key>{key}</arg_key><arg_value>{value}</arg_value>"
+                for key, value in arguments[name].items()
+            )
+            + "</tool_call>"
+            for name in generated
+        )
+        post = StreamingPostProcessor(
+            tokenizer=tokenizer,
+            request_for_sampling=request,
+            sampling_params=SamplingParams(),
+            prompt_token_ids=[],
+            tool_parser=parser,
+            reasoning_parser_class=None,
+            chat_template_kwargs={},
+            stream_response=stream_response,
+        )
+        # Small text pieces split markers, names and arguments across chunks.
+        pieces = [native_output[i : i + 5] for i in range(0, len(native_output), 5)]
+        choices = []
+        for position, piece in enumerate(pieces):
+            choice = post.process_output(
+                SimpleNamespace(
+                    index=0,
+                    text=piece,
+                    token_ids=[],
+                    finish_reason="stop" if position == len(pieces) - 1 else None,
+                    logprobs=None,
+                )
+            )
+            if choice is not None:
+                choices.append(choice)
+
+        expected = [name for name in generated if selected in (None, name)]
+        emitted = [
+            call for choice in choices for call in choice["delta"].get("tool_calls", [])
+        ]
+        assert {call["index"] for call in emitted} == set(range(len(expected)))
+        assert all(
+            call["function"]["name"] in expected
+            for call in emitted
+            if call.get("function", {}).get("name")
+        )
+        assert not any(choice["delta"].get("content") for choice in choices)
+        assert choices[-1]["finish_reason"] == ("tool_calls" if expected else "stop")
+
+        state = ChatCompletionStreamState()
+        for choice in choices:
+            state.handle_chunk(
+                ChatCompletionChunk(
+                    id="test",
+                    created=0,
+                    model=MODEL,
+                    object="chat.completion.chunk",
+                    choices=[choice],
+                )
+            )
+        calls = state.current_completion_snapshot.choices[0].message.tool_calls or []
+        assert [call.function.name for call in calls] == expected
+        assert [json.loads(call.function.arguments) for call in calls] == [
+            arguments[name] for name in expected
+        ]
+
     def test_structural_tag_builder_error_uses_forced_json_fallback(self, tokenizer):
         class RaisingParser(_FakeStructuralTagParser):
             def get_structural_tag(self, request, *, reasoning=False):
