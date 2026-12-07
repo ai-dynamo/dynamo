@@ -1109,7 +1109,11 @@ class ModelRuntimeConfig:
         ...
 
     def get_engine_specific(self, key: str) -> Any | None:
-        """Get an engine-specific runtime configuration value"""
+        """
+        Get an engine-specific runtime configuration value: the JSON value
+        stored under ``key`` as a Python object (str, int, float, bool, list,
+        dict or None), or None when the key is not set.
+        """
         ...
 
     def set_structural_tag(self, structural_tag: dict[str, Any] | None) -> None:

@@ -242,6 +242,20 @@ async def test_wait_for_instance_by_runtime_data_links_two_late_subscribers(
         nonleader_b.shutdown()
 
 
+@pytest.mark.parametrize(
+    "value", ["group-a", 123, 1.5, True, [1, "a"], {"host": "h", "port": 1}, None]
+)
+def test_get_engine_specific_returns_the_stored_value(value):
+    config = ModelRuntimeConfig()
+    config.set_engine_specific(SGLANG_WORKER_GROUP_ID_KEY, json.dumps(value))
+
+    result = config.get_engine_specific(SGLANG_WORKER_GROUP_ID_KEY)
+
+    assert result == value
+    assert type(result) is type(value)
+    assert config.get_engine_specific("missing") is None
+
+
 @pytest.mark.asyncio
 async def test_runtime_configs_key_each_instance_config_by_instance_id(
     temp_file_store,
