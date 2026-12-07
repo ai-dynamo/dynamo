@@ -2,12 +2,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
+use bytes::Bytes;
 use dynamo_runtime::pipeline::{Context, RequestStream};
 use std::sync::atomic::AtomicU64;
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::{Request, Response, Status};
 use wire::{
-    Prediction,
+    Observation, Prediction,
     policy_scheduler_server::{PolicyScheduler, PolicySchedulerServer},
 };
 
@@ -87,4 +88,50 @@ async fn new_sessions_follow_load_and_open_sessions_stay_on_their_replica() {
     policy.cleanup().await.unwrap();
     assert!(next.next().await.is_none());
     assert!(policy.generate(input()).await.is_err());
+}
+
+#[tokio::test]
+async fn tagged_predict_preserves_request_id_and_packed_action() {
+    let (client, _) = replica(b"packed action", 0).await;
+    let envelope = (
+        "predict/1",
+        "request-9",
+        "arm",
+        "episode",
+        7,
+        Some(5000),
+        serde_bytes::Bytes::new(b"packed observation"),
+    );
+    let frame = ActionFrame::binary(rmp_serde::to_vec(&envelope).unwrap());
+    let request = PolicyRequest::decode(frame, "stock-session", 0).unwrap();
+    let reply = request.predict(client).await;
+    let (version, id, status, action): (&str, &str, &str, &serde_bytes::Bytes) =
+        rmp_serde::from_slice(&reply.data).unwrap();
+    assert_eq!((version, id, status), ("result/1", "request-9", "ok"));
+    assert_eq!(action.as_ref(), b"packed action");
+}
+
+#[test]
+fn rejects_malformed_and_unknown_envelopes() {
+    let unknown = (
+        "predict/2",
+        "id",
+        "arm",
+        "episode",
+        1,
+        None::<u32>,
+        serde_bytes::Bytes::new(b"obs"),
+    );
+    for data in [
+        vec![],
+        vec![0xc0],
+        vec![0x90],
+        rmp_serde::to_vec(&unknown).unwrap(),
+    ] {
+        let Err(reply) = PolicyRequest::decode(ActionFrame::binary(data), "session", 0) else {
+            panic!("expected a protocol error");
+        };
+        assert_eq!(reply.kind, ActionFrameKind::Close);
+        assert_eq!(reply.code, Some(1007));
+    }
 }

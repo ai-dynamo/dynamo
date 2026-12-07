@@ -908,25 +908,12 @@ async fn serve_direct_engines(
         namespace,
         model_path,
     };
-    let mut specs = direct_engine_specs(&direct.urls)?;
-    let factory = match direct.backend.as_str() {
+    let specs = direct_engine_specs(&direct.urls)?;
+    let (specs, factory) = match direct.backend.as_str() {
         "policy-scheduler" => {
-            let mut urls: Vec<_> = specs.iter().map(|s| s.url.clone()).collect();
-            urls.sort_unstable();
-            anyhow::ensure!(
-                !urls.windows(2).any(|p| p[0] == p[1]),
-                "duplicate scheduler endpoint"
-            );
-            let pool_id = format!("policy-scheduler:{}", urls.join(","));
-            let factory = dynamo_policy_scheduler::factory(
-                &urls,
-                options.namespace,
-                model_name.unwrap_or_else(|| "robot-policy".into()),
-            )?;
-            specs = vec![DirectEngineSpec { url: pool_id }];
-            factory
+            dynamo_policy_scheduler::direct_pool(specs, options.namespace, model_name)?
         }
-        "sglang" => dynamo_sglang::direct::direct_engine_factory(options),
+        "sglang" => (specs, dynamo_sglang::direct::direct_engine_factory(options)),
         other => anyhow::bail!(
             "--direct-backend {other} is not supported; expected sglang or policy-scheduler"
         ),

@@ -9,10 +9,11 @@ use std::{
     time::Duration,
 };
 
-use bytes::Bytes;
+mod openpi;
+
 use dynamo_backend_common::{
     DynamoError, EngineConfig, EngineKind, ModelInput, WorkerConfig,
-    direct::DirectEngineFactory,
+    direct::{DirectEngineFactory, DirectEngineSpec},
     error::{cannot_connect, engine_shutdown, invalid_argument},
     experimental::actions::{ActionEngine, ActionFrame, ActionFrameKind, ActionResponse},
 };
@@ -21,6 +22,7 @@ use dynamo_runtime::{
     pipeline::{ManyIn, ManyOut},
 };
 use futures::{FutureExt, StreamExt, future::join_all};
+use openpi::PolicyRequest;
 use tokio_util::sync::CancellationToken;
 use tonic::transport::{Channel, Endpoint};
 use uuid::Uuid;
@@ -28,12 +30,14 @@ use uuid::Uuid;
 mod wire {
     tonic::include_proto!("robotics.scheduler.v1");
 }
-use wire::{
-    DescribeRequest, Observation, PolicyInfo, policy_scheduler_client::PolicySchedulerClient,
-};
+use wire::{DescribeRequest, PolicyInfo, policy_scheduler_client::PolicySchedulerClient};
 
-const PROBE: Duration = Duration::from_secs(2);
-const MAX_MESSAGE: usize = (16 << 20) + 2048;
+const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const HEALTH_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+const MAX_PENDING_PER_SESSION: usize = 4;
+const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
+// Room for the three bounded IDs and protobuf headers around one OpenPI frame.
+const MAX_RPC_BYTES: usize = MAX_FRAME_BYTES + 2 * 1024;
 type Client = PolicySchedulerClient<Channel>;
 
 struct Policy {
@@ -44,8 +48,8 @@ struct Policy {
 }
 
 impl Policy {
-    async fn select(&self) -> Result<(Client, PolicyInfo), DynamoError> {
-        let start = self.next.fetch_add(1, Ordering::Relaxed) % self.clients.len();
+    async fn select(&self, rotation: usize) -> Result<(Client, PolicyInfo), DynamoError> {
+        let start = rotation % self.clients.len();
         let probes = self
             .clients
             .iter()
@@ -53,13 +57,13 @@ impl Policy {
             .skip(start)
             .take(self.clients.len())
             .cloned()
-            .map(|mut c| async move {
-                let info = tokio::time::timeout(PROBE, c.describe(DescribeRequest {}))
+            .map(|mut client| async move {
+                let info = tokio::time::timeout(PROBE_TIMEOUT, client.describe(DescribeRequest {}))
                     .await
                     .ok()?
                     .ok()?
                     .into_inner();
-                (info.model == self.model && info.max_batch > 0).then_some((c, info))
+                (info.model == self.model && info.max_batch > 0).then_some((client, info))
             });
         join_all(probes)
             .await
@@ -72,25 +76,36 @@ impl Policy {
 
 /// A pool exposes a single Actions card. Each new session selects from ready replicas;
 /// its subsequent observations all go to the selected scheduler.
-pub fn factory(
-    urls: &[String],
+pub fn direct_pool(
+    specs: Vec<DirectEngineSpec>,
     namespace: String,
-    model: String,
-) -> Result<DirectEngineFactory, DynamoError> {
+    model: Option<String>,
+) -> Result<(Vec<DirectEngineSpec>, DirectEngineFactory), DynamoError> {
+    let model = model.unwrap_or_else(|| "robot-policy".into());
+    let mut urls: Vec<_> = specs.into_iter().map(|spec| spec.url).collect();
+    urls.sort_unstable();
+    if urls.windows(2).any(|pair| pair[0] == pair[1]) {
+        return Err(invalid_argument("duplicate scheduler endpoint"));
+    }
+    let pool = DirectEngineSpec {
+        url: format!("policy-scheduler:{}", urls.join(",")),
+    };
     let clients: Vec<_> = urls
-        .iter()
+        .into_iter()
         .map(|url| {
-            let ep =
-                Endpoint::from_shared(url.clone()).map_err(|e| invalid_argument(e.to_string()))?;
-            Ok(Client::new(ep.connect_timeout(PROBE).connect_lazy())
-                .max_encoding_message_size(MAX_MESSAGE)
-                .max_decoding_message_size(MAX_MESSAGE))
+            let endpoint =
+                Endpoint::from_shared(url).map_err(|e| invalid_argument(e.to_string()))?;
+            Ok(
+                Client::new(endpoint.connect_timeout(PROBE_TIMEOUT).connect_lazy())
+                    .max_encoding_message_size(MAX_RPC_BYTES)
+                    .max_decoding_message_size(MAX_RPC_BYTES),
+            )
         })
         .collect::<Result<_, DynamoError>>()?;
     if clients.is_empty() || model.is_empty() {
         return Err(invalid_argument("provide a policy name and scheduler URL"));
     }
-    Ok(Arc::new(move |_| {
+    let factory: DirectEngineFactory = Arc::new(move |_| {
         let policy = Policy {
             clients: clients.clone(),
             model: model.clone(),
@@ -105,13 +120,14 @@ pub fn factory(
             ..Default::default()
         };
         async move { Ok((EngineKind::Action(Arc::new(policy)), config)) }.boxed()
-    }))
+    });
+    Ok((vec![pool], factory))
 }
 
 #[async_trait::async_trait]
 impl ActionEngine for Policy {
     async fn start(&self, _: u64) -> Result<EngineConfig, DynamoError> {
-        self.select().await?;
+        self.select(0).await?;
         Ok(EngineConfig {
             model: self.model.clone(),
             ..Default::default()
@@ -120,8 +136,8 @@ impl ActionEngine for Policy {
 
     async fn engine_lost(&self) -> DynamoError {
         loop {
-            tokio::time::sleep(Duration::from_secs(1)).await;
-            if let Err(e) = self.select().await {
+            tokio::time::sleep(HEALTH_CHECK_INTERVAL).await;
+            if let Err(e) = self.select(0).await {
                 return e;
             }
         }
@@ -136,10 +152,12 @@ impl ActionEngine for Policy {
         &self,
         frames: ManyIn<ActionFrame>,
     ) -> Result<ManyOut<ActionResponse>, DynamoError> {
-        let (client, info) = self.select().await?;
-        if self.closed.is_cancelled() {
-            return Err(engine_shutdown("policy pool stopped"));
-        }
+        let rotation = self.next.fetch_add(1, Ordering::Relaxed);
+        let (client, info) = tokio::select! {
+            biased;
+            _ = self.closed.cancelled() => return Err(engine_shutdown("policy pool stopped")),
+            result = self.select(rotation) => result?,
+        };
         let closed = self.closed.clone();
         let context = frames.context();
         let stop = context.clone();
@@ -153,17 +171,21 @@ impl ActionEngine for Policy {
             yield ActionResponse::from_data(ActionFrame::binary(info.metadata));
             // Limit both outstanding observations and buffered replies per robot.
             let stock_order = tokio::sync::Mutex::new(());
-            let replies = input.enumerate().map(|(i, f)| {
+            let replies = input.enumerate().map(|(index, frame)| {
                 let client = client.clone();
                 let session = &session;
                 let stock_order = &stock_order;
                 async move {
                     // Stock clients correlate replies by order. Tagged requests can return
                     // a busy or superseded status while an earlier forward is still running.
-                    let _order = if is_envelope(&f.data) { None } else { Some(stock_order.lock().await) };
-                    predict(client, f, session, i as u64).await
+                    let request = match PolicyRequest::decode(frame, session, index as u64) {
+                        Ok(request) => request,
+                        Err(close) => return close,
+                    };
+                    let _order = if request.tagged { None } else { Some(stock_order.lock().await) };
+                    request.predict(client).await
                 }
-            }).buffer_unordered(4);
+            }).buffer_unordered(MAX_PENDING_PER_SESSION);
             futures::pin_mut!(replies);
             loop {
                 let frame = tokio::select! {
@@ -179,90 +201,6 @@ impl ActionEngine for Policy {
         };
         Ok(ResponseStream::new(Box::pin(stream), context))
     }
-}
-
-// Stock OpenPI clients send a MessagePack observation map. An optional tuple
-// carries scheduling fields and a separately packed observation without decoding images.
-// ("predict/1", request_id, robot, episode, tick, remaining_ms, bin(observation))
-#[derive(serde::Deserialize)]
-struct Envelope<'a>(
-    &'a str,
-    &'a str,
-    &'a str,
-    &'a str,
-    u64,
-    Option<u32>,
-    #[serde(borrow, with = "serde_bytes")] &'a [u8],
-);
-
-fn is_envelope(frame: &[u8]) -> bool {
-    matches!(frame.first(), Some(0x90..=0x9f | 0xdc | 0xdd))
-}
-
-async fn predict(mut client: Client, frame: ActionFrame, session: &str, tick: u64) -> ActionFrame {
-    if frame.kind == ActionFrameKind::Close {
-        return frame;
-    }
-    if frame.kind != ActionFrameKind::Binary {
-        return ActionFrame::close(Some(1003), Some("expected MessagePack".into()));
-    }
-    let wrapped = is_envelope(&frame.data);
-    let observation = if wrapped {
-        let Ok(Envelope("predict/1", id, robot, episode, tick, remaining_ms, data)) =
-            rmp_serde::from_slice(&frame.data)
-        else {
-            return ActionFrame::close(Some(1007), Some("invalid predict/1 envelope".into()));
-        };
-        Observation {
-            request_id: id.into(),
-            robot: robot.into(),
-            episode: episode.into(),
-            tick,
-            remaining_ms,
-            observation: frame.data.slice_ref(data),
-        }
-    } else {
-        Observation {
-            request_id: tick.to_string(),
-            robot: session.into(),
-            episode: session.into(),
-            tick,
-            remaining_ms: None,
-            observation: frame.data,
-        }
-    };
-    let id = observation.request_id.clone();
-    let mut request = tonic::Request::new(observation);
-    if let Some(ms) = request.get_ref().remaining_ms {
-        request.set_timeout(Duration::from_millis(ms.into()));
-    }
-    let (status, data) = match client.predict(request).await {
-        Ok(reply) => {
-            let reply = reply.into_inner();
-            if reply.request_id != id {
-                return ActionFrame::close(
-                    Some(1011),
-                    Some("scheduler response ID mismatch".into()),
-                );
-            }
-            if !wrapped {
-                return ActionFrame::binary(reply.action);
-            }
-            ("ok", reply.action)
-        }
-        Err(e) => {
-            let status = match e.code() {
-                tonic::Code::ResourceExhausted => "busy",
-                tonic::Code::DeadlineExceeded | tonic::Code::Cancelled => "deadline_exceeded",
-                tonic::Code::Aborted => "superseded",
-                tonic::Code::InvalidArgument => "invalid_argument",
-                _ => "unavailable",
-            };
-            (status, Bytes::new())
-        }
-    };
-    let result = ("result/1", id, status, serde_bytes::Bytes::new(&data));
-    ActionFrame::binary(rmp_serde::to_vec(&result).expect("fixed MessagePack tuple"))
 }
 
 #[cfg(test)]
