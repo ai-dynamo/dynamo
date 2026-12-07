@@ -26,7 +26,6 @@ async-trait = { workspace = true }
 blake3 = { workspace = true }
 futures = { workspace = true }
 prometheus = { workspace = true }
-rand = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }

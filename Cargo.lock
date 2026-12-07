@@ -3112,7 +3112,6 @@ dependencies = [
  "dynamo-state-sync",
  "futures",
  "prometheus",
- "rand 0.9.4",
  "rmp-serde",
  "serde",
  "serde_json",
