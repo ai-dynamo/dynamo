@@ -725,7 +725,9 @@ impl VeloResponseService {
         let registration = self.registrations.lock().take(id);
         if let Some(registration) = registration {
             registration.cancel();
-            tracing::debug!(control_msg = %"Kill", registration_id = %id, "issued control message");
+            // No field may follow control_msg: the cancellation end-to-end tests
+            // match the end of this line, as they do for the TCP and QUIC planes.
+            tracing::debug!(control_msg = %"Kill", "issued control message");
         }
     }
 
@@ -1529,8 +1531,9 @@ mod tests {
         assert_eq!(kills.0.load(Ordering::SeqCst), 1, "the Kill is logged once");
     }
 
-    /// Counts the frontend's `issued control message control_msg=Kill` events,
-    /// which the cancellation end-to-end tests wait for.
+    /// Counts the frontend's `issued control message control_msg=Kill` events
+    /// that carry no other field. The cancellation end-to-end tests wait for a
+    /// line that ends with `control_msg=Kill`, so an extra field fails them.
     #[derive(Clone, Default)]
     struct KillLog(Arc<AtomicUsize>);
 
@@ -1544,6 +1547,7 @@ mod tests {
             struct Fields {
                 message: bool,
                 kill: bool,
+                other: bool,
             }
             impl tracing::field::Visit for Fields {
                 fn record_debug(
@@ -1555,13 +1559,13 @@ mod tests {
                     match field.name() {
                         "message" => self.message |= value == "issued control message",
                         "control_msg" => self.kill |= value == "Kill",
-                        _ => {}
+                        _ => self.other = true,
                     }
                 }
             }
             let mut fields = Fields::default();
             event.record(&mut fields);
-            if fields.message && fields.kill {
+            if fields.message && fields.kill && !fields.other {
                 self.0.fetch_add(1, Ordering::SeqCst);
             }
         }
