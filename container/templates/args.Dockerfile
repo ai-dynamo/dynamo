@@ -18,7 +18,7 @@ ARG DEVICE={{ device }}
 {# device_key (e.g. "cuda12.9", "xpu") is provided by render.py so it
    propagates to every included template, not just this one. #}
 
-# Python/CUDA configuration
+# Python and CUDA configuration
 ARG PYTHON_VERSION={{ context.dynamo.python_version }}
 {% if device == "cuda" -%}
 ARG CUDA_VERSION={{ cuda_version }}
