@@ -1,4 +1,4 @@
-# Skill Benchmark: find-serving-recipe
+# Skill Benchmark: dynamo-find-serving-recipe
 
 > ✅ **Overall verdict: PASS — Recommended for publication**
 
@@ -8,7 +8,7 @@ Recommended for publication based on the completed evaluation evidence in this r
 
 ## Evaluation Metadata
 
-- Skill: `find-serving-recipe`
+- Skill: `dynamo-find-serving-recipe`
 - Validation status: `passed`
 - Evaluation date: 2026-12-02
 - Evaluator version: `1.6.10`
@@ -31,13 +31,13 @@ SkillSpector provider, model, analyzer revision, and determinism evidence retain
 
 | Skill | Provider | Adapter | Analyzer | Model | Revision | Determinism |
 | --- | --- | --- | --- | --- | --- | --- |
-| find-serving-recipe | not recorded | openai | mcp_tool_poisoning | `aws/anthropic/bedrock-claude-opus-5-5` | `2.13.5` | nondeterministic / provider_defaults |
-| find-serving-recipe | not recorded | openai | semantic_developer_intent | `aws/anthropic/bedrock-claude-opus-5-5` | `2.13.5` | nondeterministic / provider_defaults |
-| find-serving-recipe | not recorded | openai | semantic_quality_policy | `aws/anthropic/bedrock-claude-opus-5-5` | `2.13.5` | nondeterministic / provider_defaults |
-| find-serving-recipe | not recorded | openai | semantic_security_discovery | `aws/anthropic/bedrock-claude-opus-5-5` | `2.13.5` | nondeterministic / provider_defaults |
-| find-serving-recipe | not recorded | openai | meta_analyzer | `aws/anthropic/bedrock-claude-opus-5-5` | `2.13.5` | nondeterministic / provider_defaults |
+| dynamo-find-serving-recipe | not recorded | openai | mcp_tool_poisoning | `aws/anthropic/bedrock-claude-opus-5-5` | `2.13.5` | nondeterministic / provider_defaults |
+| dynamo-find-serving-recipe | not recorded | openai | semantic_developer_intent | `aws/anthropic/bedrock-claude-opus-5-5` | `2.13.5` | nondeterministic / provider_defaults |
+| dynamo-find-serving-recipe | not recorded | openai | semantic_quality_policy | `aws/anthropic/bedrock-claude-opus-5-5` | `2.13.5` | nondeterministic / provider_defaults |
+| dynamo-find-serving-recipe | not recorded | openai | semantic_security_discovery | `aws/anthropic/bedrock-claude-opus-5-5` | `2.13.5` | nondeterministic / provider_defaults |
+| dynamo-find-serving-recipe | not recorded | openai | meta_analyzer | `aws/anthropic/bedrock-claude-opus-5-5` | `2.13.5` | nondeterministic / provider_defaults |
 
-- Controls for `find-serving-recipe`: temperature=not set (source=provider_default, forwarded=no); seed=not set (source=unset, forwarded=no); reasoning_effort=not set (source=provider_default, forwarded=no)
+- Controls for `dynamo-find-serving-recipe`: temperature=not set (source=provider_default, forwarded=no); seed=not set (source=unset, forwarded=no); reasoning_effort=not set (source=provider_default, forwarded=no)
 
 ## What This Report Answers
 
@@ -112,11 +112,11 @@ Prompt tokens include cached reads, so total tokens are `prompt + completion` (c
 <details>
 <summary>Show detailed findings and successful checks</summary>
 
-- **LOW** QUALITY/quality_discoverability: Description very long (616 chars, recommend 50-150) (`skills/find-serving-recipe/SKILL.md`)
-- **LOW** QUALITY/quality_discoverability: No '## Purpose' section (`skills/find-serving-recipe/SKILL.md`)
-- **LOW** QUALITY/quality_reliability: No prerequisites/requirements documented (`skills/find-serving-recipe/SKILL.md`)
-- **LOW** QUALITY/quality_reliability: No limitations documented (`skills/find-serving-recipe/SKILL.md`)
-- **LOW** QUALITY/quality_reliability: No troubleshooting section documented (`skills/find-serving-recipe/SKILL.md`)
+- **LOW** QUALITY/quality_discoverability: Description very long (616 chars, recommend 50-150) (`skills/dynamo-find-serving-recipe/SKILL.md`)
+- **LOW** QUALITY/quality_discoverability: No '## Purpose' section (`skills/dynamo-find-serving-recipe/SKILL.md`)
+- **LOW** QUALITY/quality_reliability: No prerequisites/requirements documented (`skills/dynamo-find-serving-recipe/SKILL.md`)
+- **LOW** QUALITY/quality_reliability: No limitations documented (`skills/dynamo-find-serving-recipe/SKILL.md`)
+- **LOW** QUALITY/quality_reliability: No troubleshooting section documented (`skills/dynamo-find-serving-recipe/SKILL.md`)
 - 2 additional finding(s) are available in the full evaluation artifacts.
 
 </details>

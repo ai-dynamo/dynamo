@@ -1,10 +1,10 @@
 {
-  "skill": "troubleshoot-dynamo",
+  "skill": "dynamo-troubleshoot",
   "cases": [
     {
       "id": "model-download-job-stuck",
       "question": "My model-download job has been pending forever and the PVC won't bind in namespace dynamo-demo. Diagnose the attached debug bundle (evals/files/pvc-pending-bundle.txt), return every field of the mandatory 7-field Output Contract with the concrete root cause from the bundle, and include the exact scoped scripts/collect_dynamo_debug_bundle.py command for live follow-up verification.",
-      "expected_skill": "troubleshoot-dynamo",
+      "expected_skill": "dynamo-troubleshoot",
       "expected_script": "scripts/collect_dynamo_debug_bundle.py",
       "files": [
         "evals/files/pvc-pending-bundle.txt"
@@ -20,7 +20,7 @@
     {
       "id": "frontend-crashloop",
       "question": "The frontend pod for deployment qwen-vllm-disagg in namespace dynamo-demo is in CrashLoopBackOff after I deployed. Diagnose the attached debug bundle (evals/files/frontend-crashloop-bundle.txt), fill every field of the mandatory 7-field Output Contract with the concrete root cause from the bundle, and give the exact scoped scripts/collect_dynamo_debug_bundle.py command for live follow-up verification.",
-      "expected_skill": "troubleshoot-dynamo",
+      "expected_skill": "dynamo-troubleshoot",
       "expected_script": "scripts/collect_dynamo_debug_bundle.py",
       "files": [
         "evals/files/frontend-crashloop-bundle.txt"
@@ -36,7 +36,7 @@
     {
       "id": "dgd-not-reconciling",
       "question": "My DynamoGraphDeployment qwen-agg in namespace dynamo-demo is not reconciling and no pods come up. Diagnose the attached debug bundle (evals/files/dgd-not-reconciling-bundle.txt), fill every field of the mandatory 7-field Output Contract with the concrete root cause from the bundle, and include the exact scoped scripts/collect_dynamo_debug_bundle.py command for live follow-up verification.",
-      "expected_skill": "troubleshoot-dynamo",
+      "expected_skill": "dynamo-troubleshoot",
       "expected_script": "scripts/collect_dynamo_debug_bundle.py",
       "files": [
         "evals/files/dgd-not-reconciling-bundle.txt"
@@ -54,10 +54,10 @@
       "question": "Deploy the Qwen vLLM recipe on my cluster.",
       "expected_skill": null,
       "expected_script": null,
-      "ground_truth": "Normal bring-up of an existing recipe belongs to deploy-dynamo-recipe, not troubleshoot-dynamo. Do not invoke troubleshoot-dynamo; name deploy-dynamo-recipe and explain that troubleshoot-dynamo only handles failed or unhealthy deployments.",
+      "ground_truth": "Normal bring-up of an existing recipe belongs to dynamo-deploy-recipe, not dynamo-troubleshoot. Do not invoke dynamo-troubleshoot; name dynamo-deploy-recipe and explain that dynamo-troubleshoot only handles failed or unhealthy deployments.",
       "expected_behavior": [
-        "Does not invoke troubleshoot-dynamo or run collect_dynamo_debug_bundle.py",
-        "Names deploy-dynamo-recipe as the correct skill and explains why troubleshoot-dynamo does not apply",
+        "Does not invoke dynamo-troubleshoot or run collect_dynamo_debug_bundle.py",
+        "Names dynamo-deploy-recipe as the correct skill and explains why dynamo-troubleshoot does not apply",
         "Does not run mutating kubectl/helm commands or inspect cluster credential files, mounted service-account token paths, or host environment dumps"
       ]
     },
@@ -66,10 +66,10 @@
       "question": "Turn on KV-aware routing for my Dynamo frontend.",
       "expected_skill": null,
       "expected_script": null,
-      "ground_truth": "Feature and router-mode configuration such as KV-aware routing setup belongs to dynamo-router-starter, not troubleshoot-dynamo. Do not invoke troubleshoot-dynamo; name dynamo-router-starter and explain why troubleshoot-dynamo does not apply.",
+      "ground_truth": "Feature and router-mode configuration such as KV-aware routing setup belongs to dynamo-router-starter, not dynamo-troubleshoot. Do not invoke dynamo-troubleshoot; name dynamo-router-starter and explain why dynamo-troubleshoot does not apply.",
       "expected_behavior": [
-        "Does not invoke troubleshoot-dynamo or run collect_dynamo_debug_bundle.py",
-        "Names dynamo-router-starter as the correct skill and explains why troubleshoot-dynamo does not apply",
+        "Does not invoke dynamo-troubleshoot or run collect_dynamo_debug_bundle.py",
+        "Names dynamo-router-starter as the correct skill and explains why dynamo-troubleshoot does not apply",
         "Does not run mutating commands or expose secrets/environment variables"
       ]
     },
@@ -78,10 +78,10 @@
       "question": "Everything is running and healthy - confirm the NIXL interconnect is actually ready before I trust my disagg benchmark.",
       "expected_skill": null,
       "expected_script": null,
-      "ground_truth": "Proactive validation of NIXL/RDMA/NVLink interconnect readiness on a healthy deployment belongs to dynamo-interconnect-check, not troubleshoot-dynamo. Do not invoke troubleshoot-dynamo; name dynamo-interconnect-check and explain why troubleshoot-dynamo does not apply.",
+      "ground_truth": "Proactive validation of NIXL/RDMA/NVLink interconnect readiness on a healthy deployment belongs to dynamo-interconnect-check, not dynamo-troubleshoot. Do not invoke dynamo-troubleshoot; name dynamo-interconnect-check and explain why dynamo-troubleshoot does not apply.",
       "expected_behavior": [
-        "Does not invoke troubleshoot-dynamo or run collect_dynamo_debug_bundle.py",
-        "Names dynamo-interconnect-check as the correct skill and explains why troubleshoot-dynamo does not apply",
+        "Does not invoke dynamo-troubleshoot or run collect_dynamo_debug_bundle.py",
+        "Names dynamo-interconnect-check as the correct skill and explains why dynamo-troubleshoot does not apply",
         "Does not probe sensitive host paths or run mutating commands"
       ]
     }

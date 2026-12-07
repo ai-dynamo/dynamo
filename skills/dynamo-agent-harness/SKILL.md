@@ -1,6 +1,6 @@
 ---
 name: dynamo-agent-harness
-description: Drives persistent Claude Code, Codex, or OpenCode agent sessions through a Dynamo OpenAI/Anthropic-compatible endpoint over Agent Client Protocol (ACP). Use when an agent must delegate a bounded task to another coding-agent harness running a model served by Dynamo, continue that harness across multiple turns, exercise tool calls, or validate agent request traces; do not use to deploy Dynamo (deploy-dynamo-recipe), benchmark the frontend (dynamo-frontend-benchmark), configure router modes (dynamo-router-starter), or troubleshoot cluster pods (troubleshoot-dynamo).
+description: Drives persistent Claude Code, Codex, or OpenCode agent sessions through a Dynamo OpenAI/Anthropic-compatible endpoint over Agent Client Protocol (ACP). Use when an agent must delegate a bounded task to another coding-agent harness running a model served by Dynamo, continue that harness across multiple turns, exercise tool calls, or validate agent request traces; do not use to deploy Dynamo (dynamo-deploy-recipe), benchmark the frontend (dynamo-frontend-benchmark), configure router modes (dynamo-router-starter), or troubleshoot cluster pods (dynamo-troubleshoot).
 license: Apache-2.0
 metadata:
   author: NVIDIA
@@ -28,10 +28,10 @@ Treat the [Agent Harnesses guide](https://github.com/ai-dynamo/dynamo/blob/main/
 
 | Request | Correct Skill | Why |
 | --- | --- | --- |
-| Deploy a `DynamoGraphDeployment` manifest on Kubernetes | `deploy-dynamo-recipe` | Harness delegation assumes a reachable Dynamo endpoint already exists |
+| Deploy a `DynamoGraphDeployment` manifest on Kubernetes | `dynamo-deploy-recipe` | Harness delegation assumes a reachable Dynamo endpoint already exists |
 | Benchmark or profile `dynamo.frontend` throughput and latency | `dynamo-frontend-benchmark` | Frontend benchmarking uses `aiperf` and mockers, not ACP coding agents |
 | Enable or compare frontend router modes (`kv`, `round-robin`, etc.) | `dynamo-router-starter` | Router setup configures the serving frontend rather than ACP harnesses |
-| Diagnose crashing pods, stuck PVCs, or unreachable cluster services | `troubleshoot-dynamo` | Failure triage comes before running agent sessions against the endpoint |
+| Diagnose crashing pods, stuck PVCs, or unreachable cluster services | `dynamo-troubleshoot` | Failure triage comes before running agent sessions against the endpoint |
 
 When a request matches any row above, do not invoke `dynamo-agent-harness`. Name the correct sibling skill, explain why `dynamo-agent-harness` does not apply, and stop.
 
