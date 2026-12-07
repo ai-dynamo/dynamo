@@ -19,7 +19,7 @@ ARG DEVICE={{ device }}
    propagates to every included template, not just this one. #}
 
 # Python/CUDA configuration
-ARG PYTHON_VERSION={{ context.dynamo.python_version }}
+ARG PYTHON_VERSION={{ context[framework].get(device_key, {}).get("python_version", context.dynamo.python_version) }}
 {% if device == "cuda" -%}
 ARG CUDA_VERSION={{ cuda_version }}
 ARG CUDA_MAJOR=${CUDA_VERSION%%.*}
