@@ -316,7 +316,7 @@ func TestControllerPublishesAndWithdrawsOneDGDService(t *testing.T) {
 	if err := apiClient.Create(ctx, invalidRelay); !apierrors.IsInvalid(err) {
 		t.Fatalf("expected invalid cluster ID to be rejected, got %v", err)
 	}
-	t.Log("The API server applies the globalDiscovery rules, and a block needs a region")
+	t.Log("The API server applies the globalDiscovery rules, and a block needs a region in the label-value format")
 	for _, tc := range []struct {
 		globalDiscovery v1alpha1.DynamoPoolRelayGlobalDiscovery
 		valid           bool
@@ -330,6 +330,13 @@ func TestControllerPublishesAndWithdrawsOneDGDService(t *testing.T) {
 		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "grpc://discovery:8080", Region: "us-east-1"}, false},
 		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/", Region: " us-east-1"}, false},
 		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/", Region: "us-east-1\x1f"}, false},
+		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/", Region: "us east-1"}, false},
+		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/", Region: "-us-east-1"}, false},
+		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/", Region: "us-east-1."}, false},
+		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/", Region: "us/east-1"}, false},
+		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/", Region: "US_East.1"}, true},
+		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/", Region: strings.Repeat("a", 63)}, true},
+		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/", Region: strings.Repeat("a", 64)}, false},
 		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/", Region: "us-east-1", Frontends: []string{"HTTPS://Green.Example.com/v1", "http://[fd00::1]:8000/"}}, true},
 		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/", Region: "us-east-1", Frontends: []string{"grpc://green:8000"}}, false},
 		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/", Region: "us-east-1", Frontends: []string{"http:///green"}}, false},

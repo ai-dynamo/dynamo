@@ -89,13 +89,13 @@ spec:
                       x-kubernetes-list-type: set
                     region:
                       description: |-
-                        Region is the region that the pool registers in, with no surrounding white
-                        space. The Global Discovery Service lists the pool in this region.
+                        Region is the region that the pool registers in, in the format of the
+                        topology.kubernetes.io/region label value. The Global Discovery Service
+                        lists the pool in this region.
+                      maxLength: 63
                       minLength: 1
+                      pattern: ^[A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?$
                       type: string
-                      x-kubernetes-validations:
-                        - message: region must not have surrounding whitespace
-                          rule: self == self.trim() && !self.matches(r'^[\x1c-\x1f]|[\x1c-\x1f]$')
                     url:
                       description: |-
                         URL is the root of the Global Discovery Service, an absolute HTTP(S) URL with
