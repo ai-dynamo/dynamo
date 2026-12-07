@@ -272,12 +272,12 @@ report = run_synthetic_trace_replay(
 - `router_ais_perf_model` gives the KV router the perf model that its `ais` prefill load model
   reads. It requires `router_mode="kv_router"` and a `router_config` with
   `router_prefill_load_model="ais"`. It reads the `prefill` config of a disaggregated replay and
-  the `aggregated` config otherwise. A KV router replay whose `router_config` sets
-  `router_prefill_load_model="ais"` needs this keyword. Without it, and without the deprecated
-  `ais_perf_config`, both functions raise a `ValueError`:
-  `router_prefill_load_model='ais' requires router_ais_perf_model=`. With
+  the `aggregated` config otherwise. Without it, and without the deprecated `ais_perf_config`, a
+  KV router replay whose `router_config` sets `router_prefill_load_model="ais"` prices each
+  request's prefill as the replayed prefill engines do: with their timing model (the built-in
+  one, or the one `ais_perf_model` gives them) and their prefill chunk size. With
   `router_mode="kv_router"`, the keyword without a `router_config`, or with one that does not
-  set that load model, is a `ValueError` too:
+  set that load model, is a `ValueError`:
   `router_ais_perf_model= requires router_config with router_prefill_load_model='ais'`.
 
 Both functions read a value before the replay starts and check each config the replay uses:

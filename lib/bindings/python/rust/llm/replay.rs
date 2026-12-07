@@ -412,6 +412,7 @@ pub fn run_mocker_trace_replay(
         router_mode,
         router_config.as_ref(),
         ais_perf_config,
+        args_selection.prefill_args(),
     )?;
     let router_config = load_replay_router_config(router_config, model_name)?;
     let replay_mode = replay_mode.to_owned();
@@ -1027,6 +1028,7 @@ pub fn run_mocker_synthetic_trace_replay(
         router_mode,
         router_config.as_ref(),
         ais_perf_config,
+        args_selection.prefill_args(),
     )?;
     let router_config = load_replay_router_config(router_config, model_name)?;
     let replay_mode = replay_mode.to_owned();
@@ -1369,6 +1371,16 @@ enum ReplayArgsSelection {
     Disagg(Box<dynamo_mocker::replay::OfflineDisaggReplayConfig>),
 }
 
+impl ReplayArgsSelection {
+    /// The engine args of the workers the KV router routes prefill to.
+    fn prefill_args(&self) -> &MockerConfig {
+        match self {
+            Self::Aggregated(args) => args,
+            Self::Disagg(config) => &config.prefill_args,
+        }
+    }
+}
+
 enum ReplayDispatch {
     AggregatedOfflineConcurrency(Box<MockerConfig>, usize),
     AggregatedOffline(Box<MockerConfig>),
@@ -1639,6 +1651,7 @@ fn load_replay_prefill_load_estimator(
     router_mode: dynamo_mocker::replay::ReplayRouterMode,
     router_config: Option<&KvRouterConfig>,
     ais_perf_config: Option<&AisPerfConfig>,
+    prefill_args: &MockerConfig,
 ) -> PyResult<Option<dynamo_mocker::replay::ReplayPrefillLoadEstimator>> {
     if router_mode != dynamo_mocker::replay::ReplayRouterMode::KvRouter {
         if ais_perf_config.is_some() {
@@ -1669,9 +1682,10 @@ fn load_replay_prefill_load_estimator(
     }
 
     let Some(ais_perf_config) = ais_perf_config else {
-        return Err(PyException::new_err(
-            "router_prefill_load_model='ais' requires ais_perf_config",
-        ));
+        // Without a router perf model, price prefill as the replayed engines do.
+        return dynamo_mocker::replay::engine_prefill_load_estimator(prefill_args)
+            .map(Some)
+            .map_err(to_pyerr);
     };
     Ok(Some(create_ais_prefill_load_estimator(
         py,
