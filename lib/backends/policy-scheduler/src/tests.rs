@@ -91,6 +91,36 @@ async fn new_sessions_follow_load_and_open_sessions_stay_on_their_replica() {
 }
 
 #[tokio::test]
+async fn a_stalled_replica_does_not_delay_session_selection() {
+    // Accept connections but never answer the HTTP/2 handshake.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let stalled_url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((socket, _)) = listener.accept().await {
+            held.push(socket);
+        }
+    });
+    let stalled = Client::new(Endpoint::from_shared(stalled_url).unwrap().connect_lazy());
+    let (healthy, _) = replica(b"healthy", 5).await;
+    let policy = Policy {
+        // Rotation 0 probes the stalled replica first.
+        clients: vec![stalled, healthy],
+        closed: CancellationToken::new(),
+        model: "test".into(),
+        next: AtomicUsize::new(0),
+    };
+    let started = tokio::time::Instant::now();
+    let (_, info) = policy.select(0).await.unwrap();
+    assert_eq!(info.metadata.as_ref(), b"healthy");
+    assert!(
+        started.elapsed() < PROBE_TIMEOUT / 4,
+        "took {:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
 async fn tagged_predict_preserves_request_id_and_packed_action() {
     let (client, _) = replica(b"packed action", 0).await;
     let envelope = (

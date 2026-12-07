@@ -21,7 +21,7 @@ use dynamo_runtime::{
     engine::{AsyncEngineContextProvider, ResponseStream},
     pipeline::{ManyIn, ManyOut},
 };
-use futures::{FutureExt, StreamExt, future::join_all};
+use futures::{FutureExt, StreamExt, stream::FuturesUnordered};
 use openpi::PolicyRequest;
 use tokio_util::sync::CancellationToken;
 use tonic::transport::{Channel, Endpoint};
@@ -33,6 +33,7 @@ mod wire {
 use wire::{DescribeRequest, PolicyInfo, policy_scheduler_client::PolicySchedulerClient};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const SELECT_GRACE: Duration = Duration::from_millis(50);
 const HEALTH_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_PENDING_PER_SESSION: usize = 4;
 const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
@@ -48,28 +49,52 @@ struct Policy {
 }
 
 impl Policy {
+    /// Probe every replica and pick the shortest estimated finish. Once one replica answers,
+    /// wait at most `SELECT_GRACE` for the rest, so a stalled replica cannot hold every new
+    /// session for the full probe timeout.
     async fn select(&self, rotation: usize) -> Result<(Client, PolicyInfo), DynamoError> {
         let start = rotation % self.clients.len();
-        let probes = self
+        let mut probes: FuturesUnordered<_> = self
             .clients
             .iter()
             .cycle()
             .skip(start)
             .take(self.clients.len())
             .cloned()
-            .map(|mut client| async move {
+            .enumerate()
+            .map(|(order, mut client)| async move {
                 let info = tokio::time::timeout(PROBE_TIMEOUT, client.describe(DescribeRequest {}))
                     .await
                     .ok()?
                     .ok()?
                     .into_inner();
-                (info.model == self.model && info.max_batch > 0).then_some((client, info))
-            });
-        join_all(probes)
-            .await
-            .into_iter()
-            .flatten()
-            .min_by_key(|(_, info)| info.estimated_finish_ms)
+                (info.model == self.model && info.max_batch > 0).then_some((order, client, info))
+            })
+            .collect();
+        let mut best: Option<(usize, Client, PolicyInfo)> = None;
+        let mut grace = None;
+        loop {
+            let next = match grace {
+                None => probes.next().await,
+                Some(deadline) => match tokio::time::timeout_at(deadline, probes.next()).await {
+                    Ok(next) => next,
+                    Err(_) => break,
+                },
+            };
+            let Some(probe) = next else { break };
+            let Some(candidate) = probe else { continue };
+            grace.get_or_insert_with(|| tokio::time::Instant::now() + SELECT_GRACE);
+            // Ties keep the rotation order so equal replicas share new sessions.
+            let key =
+                |(order, _, info): &(usize, Client, PolicyInfo)| (info.estimated_finish_ms, *order);
+            if best
+                .as_ref()
+                .is_none_or(|current| key(&candidate) < key(current))
+            {
+                best = Some(candidate);
+            }
+        }
+        best.map(|(_, client, info)| (client, info))
             .ok_or_else(|| cannot_connect(format!("no scheduler serves {}", self.model)))
     }
 }
