@@ -71,6 +71,9 @@ from dynamo.sglang.protocol import (
     SglangMultimodalRequest,
 )
 from dynamo.sglang.request_handlers.handler_base import BaseWorkerHandler
+from dynamo.sglang.request_handlers.llm.decode_handler import (
+    _raise_if_image_decode_error,
+)
 from dynamo.sglang.request_handlers.llm.mm_disagg_utils import (
     IMAGE_URL_KEY,
     VIDEO_URL_KEY,
@@ -891,7 +894,13 @@ class MultimodalEncodeWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, s
     async def _encode_media(
         self, media_inputs: list[Any], modality: Any
     ) -> tuple[Any, torch.Tensor, dict[str, Any]]:
-        return await mm_encode(self.encoder, media_inputs, modality)
+        try:
+            return await mm_encode(self.encoder, media_inputs, modality)
+        except Exception as e:
+            if modality == Modality.IMAGE:
+                # MMEncoder re-raises preprocessing errors without ``from``.
+                _raise_if_image_decode_error(e.__context__ or e, media_inputs)
+            raise
 
     def _extract_media_inputs(
         self, request: Dict[str, Any]

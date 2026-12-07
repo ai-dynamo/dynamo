@@ -150,6 +150,61 @@ async def test_encode_media_uses_sglang_0_5_19_pipeline():
     assert use_global_cache is False
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("make_error", "image", "classified"),
+    [
+        pytest.param(
+            lambda: OSError("broken data stream when reading image file"),
+            True,
+            True,
+            id="raw-pillow-error",
+        ),
+        pytest.param(lambda: RuntimeError("CUDA error"), True, False, id="fault"),
+        pytest.param(
+            lambda: OSError("broken data stream when reading image file"),
+            False,
+            False,
+            id="video",
+        ),
+    ],
+)
+async def test_encode_media_classifies_image_decode_errors(
+    make_error, image, classified
+):
+    """MMEncoder hides the Pillow error in ``__context__``; it is still a 400."""
+    error = make_error()
+
+    class _Encoder:
+        async def _prepare_encode_context(
+            self, requests, modality, *, use_global_cache
+        ):
+            try:
+                raise error
+            except Exception as e:
+                raise RuntimeError(f"Failed to process mm items: {e}")
+
+        async def _compute_embedding(self, context, *, keep_on_gpu):
+            raise AssertionError("encoding should fail before compute")
+
+    handler = MultimodalEncodeWorkerHandler.__new__(MultimodalEncodeWorkerHandler)
+    handler.encoder = _Encoder()
+    modality = Modality.IMAGE if image else Modality.VIDEO
+
+    with pytest.raises((InvalidArgument, RuntimeError)) as caught:
+        await handler._encode_media(["data:image/png;base64,iVBORw0KGgo="], modality)
+
+    if classified:
+        assert type(caught.value) is InvalidArgument
+        assert str(caught.value) == (
+            "Invalid or truncated image data: the image could not be decoded"
+        )
+        assert caught.value.__cause__ is error
+    else:
+        assert type(caught.value) is RuntimeError
+        assert caught.value.__context__ is error
+
+
 @pytest.mark.multimodal
 def test_extract_media_inputs_rejects_multimodal_cache_uuid():
     handler = MultimodalEncodeWorkerHandler.__new__(MultimodalEncodeWorkerHandler)
