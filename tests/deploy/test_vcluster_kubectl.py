@@ -178,7 +178,9 @@ def test_collects_logs_without_live_tunnel(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("state,exit_code", [("Complete", 0), ("Failed", 1)])
-def test_aks_job_collects_junit_without_forward(tmp_path, monkeypatch, state, exit_code):
+def test_aks_job_collects_junit_without_forward(
+    tmp_path, monkeypatch, state, exit_code
+):
     endpoint = "https://test-vcluster.test-namespace:443"
     stub = tmp_path / "kubectl"
     stub.write_text(
