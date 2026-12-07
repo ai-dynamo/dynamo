@@ -298,6 +298,37 @@ enum EngineRouteLifecycle {
     ShuttingDown,
 }
 
+/// Why the serving endpoint is out of discovery while the worker runs. Guarded
+/// by the lock that serializes discovery changes, so only the last reason to
+/// clear registers the endpoint again.
+#[derive(Debug)]
+struct Withdrawal {
+    /// A pause or sleep control withdrew it; only a resume or wake control
+    /// returns it.
+    by_control: bool,
+    /// The engine reports that it is alive but takes no new requests. Recorded
+    /// only once discovery matches it, so a failed change leaves the old value.
+    by_engine: bool,
+    /// Whether the endpoint is in discovery, as the last change left it. Some
+    /// discovery stores refuse to remove an absent instance.
+    is_registered: bool,
+}
+
+impl Default for Withdrawal {
+    fn default() -> Self {
+        Self {
+            by_control: false,
+            by_engine: false,
+            // Serving starts by registering the endpoint.
+            is_registered: true,
+        }
+    }
+}
+
+/// Delay before retrying a discovery change that following engine readiness
+/// could not make.
+const READINESS_RETRY_INTERVAL: Duration = Duration::from_secs(1);
+
 /// An engine a host drives, tagged by request modality: the sidecar [`Worker`]
 /// or the direct-mode host in [`crate::direct`]. The variants share the
 /// lifecycle (driven via the forwarders below); they differ in the adapter
@@ -355,6 +386,15 @@ impl EngineKind {
             EngineKind::Llm(e) => e.engine_lost().await,
             EngineKind::Raw(e) => e.engine_lost().await,
             EngineKind::Action(e) => e.engine_lost().await,
+        }
+    }
+
+    /// See [`LLMEngine::readiness`].
+    fn readiness(&self) -> Option<tokio::sync::watch::Receiver<bool>> {
+        match self {
+            EngineKind::Llm(e) => e.readiness(),
+            // Raw media and action engines report no readiness of their own.
+            EngineKind::Raw(_) | EngineKind::Action(_) => None,
         }
     }
 
@@ -469,9 +509,10 @@ pub struct Worker {
     /// let independent routes run in parallel while shutdown waits for accepted
     /// Rust route futures to exit.
     engine_route_lifecycle: Arc<tokio::sync::RwLock<EngineRouteLifecycle>>,
-    /// Serializes controls that mutate discovery registration and shutdown's
-    /// final transition, preventing a resume from re-registering a stale worker.
-    engine_route_mutation: Arc<tokio::sync::Mutex<()>>,
+    /// Serializes controls that mutate discovery registration, following
+    /// engine readiness, and shutdown's final transition, preventing a resume
+    /// from re-registering a stale worker.
+    engine_route_mutation: Arc<tokio::sync::Mutex<Withdrawal>>,
     /// Signals in-flight Rust administrative route futures to stop. Engine
     /// adapters that detach work (such as a separately scheduled language
     /// runtime task) remain responsible for cancelling that work themselves.
@@ -511,7 +552,7 @@ impl Worker {
             engine_route_lifecycle: Arc::new(tokio::sync::RwLock::new(
                 EngineRouteLifecycle::Starting,
             )),
-            engine_route_mutation: Arc::new(tokio::sync::Mutex::new(())),
+            engine_route_mutation: Arc::new(tokio::sync::Mutex::new(Withdrawal::default())),
             engine_route_shutdown: CancellationToken::new(),
             engine_cleanup: CancellationToken::new(),
             publishers: None,
@@ -1361,6 +1402,31 @@ impl Worker {
         drop(readiness_hold);
         set_worker_health(&endpoint, HealthStatus::Ready);
 
+        // An engine that reports readiness leaves discovery while it takes no
+        // new requests and returns when it does. The future is dropped when the
+        // select below ends, before shutdown takes the mutation lock.
+        let following = {
+            let readiness = self.engine.readiness();
+            let endpoint = endpoint.clone();
+            let lifecycle = self.engine_route_lifecycle.clone();
+            let mutation = self.engine_route_mutation.clone();
+            let route_shutdown = self.engine_route_shutdown.clone();
+            async move {
+                if let Some(readiness) = readiness {
+                    tracing::info!("Following engine readiness");
+                    follow_engine_readiness(
+                        readiness,
+                        &endpoint,
+                        &lifecycle,
+                        &mutation,
+                        &route_shutdown,
+                    )
+                    .await;
+                }
+                std::future::pending::<()>().await
+            }
+        };
+
         let serve_fut = primary_endpoint.wait();
         tokio::pin!(serve_fut);
 
@@ -1390,6 +1456,7 @@ impl Worker {
                 tracing::info!("Received shutdown signal; running graceful orchestration");
                 Ok(())
             }
+            () = following => unreachable!("following engine readiness never completes"),
         };
 
         // Cancel accepted Rust route futures, wait for their shared lifecycle
@@ -1910,7 +1977,7 @@ fn wrap_engine_control_callback(
     engine: EngineKind,
     endpoint: dynamo_runtime::component::Endpoint,
     route_lifecycle: Arc<tokio::sync::RwLock<EngineRouteLifecycle>>,
-    route_mutation: Arc<tokio::sync::Mutex<()>>,
+    route_mutation: Arc<tokio::sync::Mutex<Withdrawal>>,
     route_shutdown: CancellationToken,
 ) -> EngineRouteCallback {
     let policy = engine_control_policy(&control_name);
@@ -1946,7 +2013,7 @@ fn wrap_engine_control_callback(
                     }
                 }
                 EngineControlPolicy::UnregisterBefore => {
-                    let _mutation = tokio::select! {
+                    let mut withdrawal = tokio::select! {
                         biased;
                         _ = route_shutdown.cancelled() => {
                             return Ok(engine_route_lifecycle_error(EngineRouteLifecycle::ShuttingDown));
@@ -1958,22 +2025,29 @@ fn wrap_engine_control_callback(
                             Ok(lifecycle) => lifecycle,
                             Err(response) => return Ok(response),
                         };
-                    let unregister_result = tokio::select! {
-                        biased;
-                        _ = route_shutdown.cancelled() => {
-                            return Ok(engine_route_lifecycle_error(EngineRouteLifecycle::ShuttingDown));
+                    // An engine that withdrew its readiness has already taken
+                    // the endpoint out of discovery.
+                    let engine_withdrew = withdrawal.by_engine && !withdrawal.is_registered;
+                    if !engine_withdrew {
+                        let unregister_result = tokio::select! {
+                            biased;
+                            _ = route_shutdown.cancelled() => {
+                                return Ok(engine_route_lifecycle_error(EngineRouteLifecycle::ShuttingDown));
+                            }
+                            result = endpoint.unregister_endpoint_instance() => result,
+                        };
+                        if let Err(e) = unregister_result {
+                            return Ok(control_error_response(format!(
+                                "failed to unregister endpoint before /engine/control/{control_name}: {e}"
+                            )));
                         }
-                        result = endpoint.unregister_endpoint_instance() => result,
-                    };
-                    if let Err(e) = unregister_result {
-                        return Ok(control_error_response(format!(
-                            "failed to unregister endpoint before /engine/control/{control_name}: {e}"
-                        )));
+                        withdrawal.is_registered = false;
                     }
                     // Out of discovery, so no longer routable. Whether the
                     // control itself then succeeds or fails, the endpoint is
                     // left unregistered, so readiness stays withdrawn until a
                     // resume control re-registers it.
+                    withdrawal.by_control = true;
                     set_worker_health(&endpoint, HealthStatus::NotReady);
 
                     let callback_result = tokio::select! {
@@ -2004,7 +2078,7 @@ fn wrap_engine_control_callback(
                     }
                 }
                 EngineControlPolicy::RegisterAfter => {
-                    let _mutation = tokio::select! {
+                    let mut withdrawal = tokio::select! {
                         biased;
                         _ = route_shutdown.cancelled() => {
                             return Ok(engine_route_lifecycle_error(EngineRouteLifecycle::ShuttingDown));
@@ -2032,6 +2106,17 @@ fn wrap_engine_control_callback(
                         }
                         return Ok(response);
                     }
+                    withdrawal.by_control = false;
+                    // An engine that reports readiness may report it only
+                    // after this control answers (vLLM does), so following
+                    // readiness registers the endpoint then.
+                    if withdrawal.by_engine {
+                        tracing::debug!(
+                            control = %control_name,
+                            "registration deferred until the engine reports readiness"
+                        );
+                        return Ok(response);
+                    }
                     let register_result = tokio::select! {
                         biased;
                         _ = route_shutdown.cancelled() => {
@@ -2049,12 +2134,121 @@ fn wrap_engine_control_callback(
                             "engine resumed but re-registration failed after /engine/control/{control_name}: {e}; retry /engine/control/{control_name} to rejoin discovery"
                         )));
                     }
+                    withdrawal.is_registered = true;
                     set_worker_health(&endpoint, HealthStatus::Ready);
                     Ok(response)
                 }
             }
         })
     })
+}
+
+/// Withdraw the registered serving endpoint from discovery while the engine
+/// reports that it takes no new requests, and register it again when it does.
+/// Requests already accepted keep running. Returns once engine routes shut down
+/// or the engine drops its readiness sender.
+async fn follow_engine_readiness(
+    mut readiness: tokio::sync::watch::Receiver<bool>,
+    endpoint: &dynamo_runtime::component::Endpoint,
+    route_lifecycle: &Arc<tokio::sync::RwLock<EngineRouteLifecycle>>,
+    route_mutation: &tokio::sync::Mutex<Withdrawal>,
+    route_shutdown: &CancellationToken,
+) {
+    // The readiness last applied to discovery; `None` after a failed change,
+    // so the current value is applied again. Following starts registered.
+    let mut applied = Some(true);
+    loop {
+        let ready = *readiness.borrow_and_update();
+        if applied != Some(ready) {
+            let Some(changed) = apply_engine_readiness(
+                ready,
+                endpoint,
+                route_lifecycle,
+                route_mutation,
+                route_shutdown,
+            )
+            .await
+            else {
+                return;
+            };
+            applied = changed.then_some(ready);
+        }
+        tokio::select! {
+            biased;
+            _ = route_shutdown.cancelled() => return,
+            changed = readiness.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+            }
+            _ = tokio::time::sleep(READINESS_RETRY_INTERVAL), if applied.is_none() => {}
+        }
+    }
+}
+
+/// Apply one engine readiness value under the discovery-mutation lock. Returns
+/// `None` once engine routes are shutting down, so nothing registers after
+/// shutdown begins, and `Some(false)` when the discovery change failed.
+async fn apply_engine_readiness(
+    ready: bool,
+    endpoint: &dynamo_runtime::component::Endpoint,
+    route_lifecycle: &Arc<tokio::sync::RwLock<EngineRouteLifecycle>>,
+    route_mutation: &tokio::sync::Mutex<Withdrawal>,
+    route_shutdown: &CancellationToken,
+) -> Option<bool> {
+    let mut withdrawal = tokio::select! {
+        biased;
+        _ = route_shutdown.cancelled() => return None,
+        withdrawal = route_mutation.lock() => withdrawal,
+    };
+    let _lifecycle = acquire_engine_route_guard(route_lifecycle.clone(), route_shutdown)
+        .await
+        .ok()?;
+    // While a control holds it out of discovery, only its resume or wake
+    // control returns it.
+    if withdrawal.by_control || withdrawal.is_registered == ready {
+        withdrawal.by_engine = !ready;
+        return Some(true);
+    }
+    let result = tokio::select! {
+        biased;
+        _ = route_shutdown.cancelled() => return None,
+        result = async {
+            if ready {
+                endpoint.register_endpoint_instance().await
+            } else {
+                endpoint.unregister_endpoint_instance().await
+            }
+        } => result,
+    };
+    // `by_engine` changes only with discovery, so a control that runs before
+    // the retry of a failed change finds the endpoint where it is.
+    match result {
+        Ok(()) if ready => {
+            withdrawal.by_engine = false;
+            withdrawal.is_registered = true;
+            set_worker_health(endpoint, HealthStatus::Ready);
+            tracing::info!("Engine takes new requests again; endpoint registered");
+            Some(true)
+        }
+        Ok(()) => {
+            withdrawal.by_engine = true;
+            withdrawal.is_registered = false;
+            set_worker_health(endpoint, HealthStatus::NotReady);
+            tracing::info!(
+                "Engine takes no new requests; endpoint withdrawn, finishing accepted requests"
+            );
+            Some(true)
+        }
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                ready,
+                "Could not follow engine readiness in discovery; retrying"
+            );
+            Some(false)
+        }
+    }
 }
 
 /// Convenience shorthand for `DynamoError::builder().error_type(..).message(..).build()`.
@@ -4486,6 +4680,188 @@ mod handoff_and_lifecycle_tests {
 
         worker.begin_engine_route_shutdown().await;
         assert!(control_response_is_error(&resume_request.await.unwrap()));
+    }
+
+    async fn serving_instances(endpoint: &dynamo_runtime::component::Endpoint) -> usize {
+        let endpoint_id = endpoint.id();
+        endpoint
+            .drt()
+            .discovery()
+            .list(DiscoveryQuery::Endpoint {
+                namespace: endpoint_id.namespace,
+                component: endpoint_id.component,
+                endpoint: endpoint_id.name,
+            })
+            .await
+            .unwrap()
+            .len()
+    }
+
+    async fn wait_for_serving_instances(
+        endpoint: &dynamo_runtime::component::Endpoint,
+        expected: usize,
+    ) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while serving_instances(endpoint).await != expected {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("discovery never reached {expected} serving instances"));
+    }
+
+    /// Wait until following has recorded `by_engine`, so a check after it sees
+    /// whatever the follower did with that readiness value.
+    async fn wait_for_engine_withdrawal(worker: &Worker, by_engine: bool) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while worker.engine_route_mutation.lock().await.by_engine != by_engine {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("following never applied the readiness value");
+    }
+
+    fn follow(
+        worker: &Worker,
+        endpoint: &dynamo_runtime::component::Endpoint,
+        readiness: tokio::sync::watch::Receiver<bool>,
+    ) -> tokio::task::JoinHandle<()> {
+        let endpoint = endpoint.clone();
+        let lifecycle = worker.engine_route_lifecycle.clone();
+        let mutation = worker.engine_route_mutation.clone();
+        let shutdown = worker.engine_route_shutdown.clone();
+        tokio::spawn(async move {
+            follow_engine_readiness(readiness, &endpoint, &lifecycle, &mutation, &shutdown).await
+        })
+    }
+
+    /// A serving worker with pause and resume controls, registered in discovery.
+    async fn pausable_worker() -> (dynamo_runtime::component::Endpoint, Worker) {
+        let endpoint = test_local_endpoint().await;
+        endpoint.register_endpoint_instance().await.unwrap();
+        let (engine, _) = HandoffMockEngine::new(
+            false,
+            vec![
+                "pause_generation".to_string(),
+                "resume_generation".to_string(),
+            ],
+            Vec::new(),
+        );
+        let worker = Worker::new(engine, WorkerConfig::default());
+        worker.register_engine_controls(&endpoint).await.unwrap();
+        worker.activate_engine_routes().await;
+        (endpoint, worker)
+    }
+
+    async fn control(endpoint: &dynamo_runtime::component::Endpoint, name: &str) {
+        let callback = endpoint
+            .drt()
+            .engine_routes()
+            .get(&format!("control/{name}"))
+            .unwrap();
+        let response = callback(serde_json::json!({})).await.unwrap();
+        assert!(!control_response_is_error(&response), "{response}");
+    }
+
+    /// A worker paused through a control stays out of discovery when the engine
+    /// reports ready again; only the resume control returns it.
+    #[tokio::test]
+    async fn engine_readiness_never_registers_a_control_paused_worker() {
+        let (endpoint, worker) = pausable_worker().await;
+        let (ready, readiness) = tokio::sync::watch::channel(true);
+        let following = follow(&worker, &endpoint, readiness);
+
+        control(&endpoint, "pause_generation").await;
+        assert_eq!(serving_instances(&endpoint).await, 0);
+        // The engine withdraws readiness while paused, then reports it again
+        // before the operator resumes.
+        ready.send_replace(false);
+        wait_for_engine_withdrawal(&worker, true).await;
+        ready.send_replace(true);
+        wait_for_engine_withdrawal(&worker, false).await;
+        assert_eq!(
+            serving_instances(&endpoint).await,
+            0,
+            "engine readiness must not undo a control pause"
+        );
+
+        control(&endpoint, "resume_generation").await;
+        assert_eq!(serving_instances(&endpoint).await, 1);
+        worker.begin_engine_route_shutdown().await;
+        following.await.unwrap();
+    }
+
+    /// While the engine takes no new requests, a resume control leaves the
+    /// worker out of discovery; the engine's return registers it.
+    #[tokio::test]
+    async fn resume_waits_for_engine_readiness() {
+        let (endpoint, worker) = pausable_worker().await;
+        let (ready, readiness) = tokio::sync::watch::channel(true);
+        let following = follow(&worker, &endpoint, readiness);
+
+        ready.send_replace(false);
+        wait_for_serving_instances(&endpoint, 0).await;
+        control(&endpoint, "pause_generation").await;
+        control(&endpoint, "resume_generation").await;
+        assert_eq!(
+            serving_instances(&endpoint).await,
+            0,
+            "a resume must not register an engine that takes no new requests"
+        );
+
+        ready.send_replace(true);
+        wait_for_serving_instances(&endpoint, 1).await;
+        worker.begin_engine_route_shutdown().await;
+        following.await.unwrap();
+    }
+
+    /// A follower already waiting for the discovery-mutation lock when shutdown
+    /// begins never registers the worker, although readiness is back. (A
+    /// serving `Worker` drops its follower before shutdown; this covers the
+    /// lock and the shutdown token on their own.)
+    #[tokio::test]
+    async fn engine_readiness_registers_nothing_after_shutdown_begins() {
+        let (endpoint, worker) = pausable_worker().await;
+        let (ready, readiness) = tokio::sync::watch::channel(true);
+        let following = follow(&worker, &endpoint, readiness);
+
+        ready.send_replace(false);
+        wait_for_serving_instances(&endpoint, 0).await;
+        let held = worker.engine_route_mutation.lock().await;
+        ready.send_replace(true);
+        // The test runtime has one thread, so yielding runs the follower until
+        // it waits for the held lock.
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!following.is_finished());
+        let shutdown = worker.begin_engine_route_shutdown();
+        tokio::pin!(shutdown);
+        // Shutdown cancels engine routes, then waits for the held lock.
+        tokio::time::timeout(Duration::from_millis(50), &mut shutdown)
+            .await
+            .expect_err("shutdown waits for the held lock");
+        drop(held);
+        tokio::time::timeout(Duration::from_secs(1), shutdown)
+            .await
+            .expect("shutdown must not wait for following");
+        tokio::time::timeout(Duration::from_secs(1), following)
+            .await
+            .expect("following must stop once shutdown begins")
+            .unwrap();
+        assert_eq!(serving_instances(&endpoint).await, 0);
+    }
+
+    /// The trait default reports no readiness, so the `Worker` follows nothing
+    /// for an engine that does not opt in.
+    #[test]
+    fn llm_engine_reports_no_readiness_by_default() {
+        assert!(
+            EngineKind::Llm(Arc::new(DefaultsEngine))
+                .readiness()
+                .is_none()
+        );
     }
 
     /// Assemble a worker whose engine supplies no health-check payload — the

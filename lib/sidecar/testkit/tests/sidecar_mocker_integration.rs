@@ -782,6 +782,74 @@ async fn vllm_engine_lost_on_not_serving() {
     finish(&mut fixture, &engine).await;
 }
 
+/// The engine reports vLLM's `readiness` health service to the worker, and a
+/// withdrawn readiness is not engine loss.
+#[tokio::test]
+async fn vllm_readiness_follows_the_readiness_service() {
+    let mut fixture =
+        vllm_fixture::Fixture::start(Controller::default(), FixtureConfig::default()).await;
+    let engine = fixture.engine().await;
+    engine.start(0).await.unwrap();
+    let mut readiness = engine.readiness().expect("following readiness");
+    assert!(*readiness.borrow_and_update());
+    let lost = engine.engine_lost();
+    tokio::pin!(lost);
+    for is_ready in [false, true] {
+        fixture.set_readiness(is_ready).await;
+        bounded(
+            "readiness change reaches the worker",
+            readiness.wait_for(|ready| *ready == is_ready),
+        )
+        .await
+        .unwrap();
+    }
+    tokio::time::timeout(std::time::Duration::from_millis(300), &mut lost)
+        .await
+        .expect_err("withdrawn readiness is not engine loss");
+    finish(&mut fixture, &engine).await;
+}
+
+/// While the `readiness` watch cannot be read, readiness is unknown, so the
+/// engine reports it withdrawn until a reopened watch reports SERVING.
+#[tokio::test]
+async fn vllm_unreadable_readiness_withdraws_until_the_watch_reopens() {
+    let mut fixture =
+        vllm_fixture::Fixture::start(Controller::default(), FixtureConfig::default()).await;
+    let engine = fixture.engine().await;
+    engine.start(0).await.unwrap();
+    let mut readiness = engine.readiness().expect("following readiness");
+    assert!(*readiness.borrow_and_update());
+    // The open watch ends, and reopening it fails while the service is gone.
+    fixture.remove_readiness().await;
+    bounded(
+        "unknown readiness withdraws",
+        readiness.wait_for(|ready| !*ready),
+    )
+    .await
+    .unwrap();
+    fixture.set_readiness(true).await;
+    bounded(
+        "the reopened watch reports readiness",
+        readiness.wait_for(|ready| *ready),
+    )
+    .await
+    .unwrap();
+    finish(&mut fixture, &engine).await;
+}
+
+/// vLLM before 0.34.0 has no `readiness` service: the engine starts and
+/// reports no readiness, so the worker follows nothing.
+#[tokio::test]
+async fn vllm_without_a_readiness_service_reports_none() {
+    let mut fixture =
+        vllm_fixture::Fixture::start(Controller::default(), FixtureConfig::default()).await;
+    fixture.remove_readiness().await;
+    let engine = fixture.engine().await;
+    engine.start(0).await.unwrap();
+    assert!(engine.readiness().is_none());
+    finish(&mut fixture, &engine).await;
+}
+
 #[tokio::test]
 async fn sglang_malformed_terminal_fails_then_recovers() {
     bounded("malformed terminal and recovery", async {

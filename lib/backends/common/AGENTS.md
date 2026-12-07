@@ -104,6 +104,15 @@ opt-out and lets `run.rs` stay non-generic.
   as on SIGTERM (withdraw, grace period, drain, `cleanup`) and returns this
   error, so the process exits and its supervisor restarts it. `RawEngine`
   has the same method, and the `Worker` watches it the same way.
+- `readiness(&self) -> Option<watch::Receiver<bool>>` — optional, default
+  `None`. For an engine that stays alive while it takes no new requests
+  (paused, asleep). The `Worker` withdraws the endpoint from discovery while
+  the value is `false` and registers it again when it is `true`, never over a
+  pause or sleep control (only its resume or wake returns the endpoint) and
+  never after shutdown begins. A resume or wake that answers before the value
+  turns `true` leaves registration to the follower, so a 200 from it does not
+  mean the worker is routable yet. vLLM reports it when it serves the
+  `readiness` gRPC health service (vLLM 0.34.0 and later).
 - `cleanup(&self) -> Result<(), DynamoError>` — called exactly once.
   Runs after `start()` returns Ok on shutdown (even if registration /
   serve fails), **and** after `start()` raises — so implementations

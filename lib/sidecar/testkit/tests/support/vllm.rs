@@ -37,6 +37,9 @@ use super::{
     SidecarFixture, WireFixture, fast_engine_args, sidecar_command, wait_scheduler_idle,
 };
 
+/// vLLM's health service for whether it takes new requests (vLLM 0.34.0+).
+const READINESS_SERVICE: &str = "readiness";
+
 pub struct Fixture {
     config: FixtureConfig,
     pub service: VllmMockerService,
@@ -59,6 +62,26 @@ impl Fixture {
             tonic_health::ServingStatus::NotServing
         };
         self.health.set_service_status("", status).await;
+    }
+
+    /// Sets what vLLM's `readiness` health service reports, which vLLM 0.34.0
+    /// withdraws while paused or asleep, for example.
+    pub async fn set_readiness(&self, is_ready: bool) {
+        let status = if is_ready {
+            tonic_health::ServingStatus::Serving
+        } else {
+            tonic_health::ServingStatus::NotServing
+        };
+        self.health
+            .set_service_status(READINESS_SERVICE, status)
+            .await;
+    }
+
+    /// Removes the `readiness` health service, as in vLLM before 0.34.0. An
+    /// open watch of it ends.
+    pub async fn remove_readiness(&self) {
+        let mut health = self.health.clone();
+        health.clear_service_status(READINESS_SERVICE).await;
     }
 
     pub fn set_reasoning_parser(&self, parser: &str) {
@@ -115,6 +138,9 @@ impl SidecarFixture for Fixture {
             .await;
         health
             .set_serving::<InferenceServer<ControlledService>>()
+            .await;
+        health
+            .set_service_status(READINESS_SERVICE, tonic_health::ServingStatus::Serving)
             .await;
         let (readiness, is_healthy) = watch::channel(Some(true));
         let (health_requested, health_received) = watch::channel(false);

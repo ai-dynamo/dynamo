@@ -299,6 +299,25 @@ pub trait LLMEngine: Send + Sync + 'static {
         std::future::pending().await
     }
 
+    /// Whether the engine takes new requests, for an engine that stays alive
+    /// while it does not: `true` while it takes them, `false` while it refuses
+    /// them (for example while paused or asleep) or cannot tell.
+    /// Default: `None`, the engine reports no such state.
+    ///
+    /// The `Worker` asks once, after its serving endpoint is registered. While
+    /// the value is `false` it withdraws the endpoint from discovery, stays up
+    /// and finishes the requests it already accepted; when the value is `true`
+    /// again it registers the endpoint again, unless a pause or sleep control
+    /// withdrew it, which only a resume or wake control undoes. A resume or
+    /// wake control registers the endpoint only if the value is already
+    /// `true`; otherwise the endpoint returns once it turns `true`, which can
+    /// be after the control answers. An engine that can no longer serve
+    /// resolves [`engine_lost`](LLMEngine::engine_lost) instead. Dropping the
+    /// sender stops the following.
+    fn readiness(&self) -> Option<watch::Receiver<bool>> {
+        None
+    }
+
     /// Release all engine resources. Called exactly once.
     ///
     /// `Worker` guarantees:

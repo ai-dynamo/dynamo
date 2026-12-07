@@ -242,7 +242,7 @@ impl Frontend {
         Self::start_with(env, migration_limit, RouterMode::RoundRobin).await
     }
 
-    #[allow(dead_code)] // the direct suite only
+    #[allow(dead_code)] // not every suite
     pub async fn start_with_router_mode(env: &Environment, router_mode: RouterMode) -> Self {
         Self::start_with(env, 0, router_mode).await
     }
