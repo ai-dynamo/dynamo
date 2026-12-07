@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import os
 import pathlib
 import subprocess
 import sys
@@ -147,7 +148,9 @@ def sleeper(monkeypatch, tmp_path):
         "print('ready', flush=True)\n"
         "time.sleep(60)\n"
     )
-    monkeypatch.setenv("PYTHONPATH", str(tmp_path))
+    # Keep the parent's path, which may be how gpu_memory_service is found.
+    path = [str(tmp_path), *filter(None, [os.environ.get("PYTHONPATH")])]
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join(path))
     return "gms_test_sleeper"
 
 
