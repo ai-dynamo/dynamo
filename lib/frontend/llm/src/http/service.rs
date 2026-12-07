@@ -38,10 +38,12 @@ pub mod metrics;
 pub mod openapi_docs;
 pub mod realtime;
 pub mod response_headers;
+pub mod robot_openpi;
 pub mod service_v2;
 pub mod systemone;
 #[cfg(test)]
 mod unified_replay_tests;
+mod websocket;
 
 pub use crate::frontend_input::route_doc::{OpenApiRouteKind, RouteDoc};
 pub use axum;

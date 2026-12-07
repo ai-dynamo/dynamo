@@ -611,9 +611,7 @@ impl State {
     }
 
     /// Check the model's local HTTP routes independently of process readiness.
-    /// Tensor-only models have no HTTP inference route. Nor do action policies
-    /// yet: no route serves them, so their engine is not listed here. Every HTTP
-    /// engine registered for this model must have its corresponding route enabled.
+    /// Every registered HTTP engine must have its corresponding route enabled.
     pub(crate) fn model_http_routes_ready(&self, model: &dynamo_discovery::Model) -> bool {
         let routes = [
             (model.has_chat_engine(), EndpointType::Chat),
@@ -638,6 +636,7 @@ impl State {
                 EndpointType::Transcriptions,
             ),
             (model.has_realtime_engine(), EndpointType::Realtime),
+            (model.has_action_engine(), EndpointType::Actions),
             (
                 model.has_generate_engine()
                     && (self.generate_api_enabled || !self.systemone_enabled()),
@@ -1201,15 +1200,11 @@ fn enable_endpoint_for_state(
     }
 
     state.flags.set(&endpoint_type, enable);
-    // No route serves action policies yet (see `model_http_routes_ready`), so
-    // nothing reads their flag and there is no endpoint to report.
-    if endpoint_type != EndpointType::Actions {
-        tracing::info!(
-            "{} endpoints {}",
-            endpoint_type.as_str(),
-            if enable { "enabled" } else { "disabled" }
-        );
-    }
+    tracing::info!(
+        "{} endpoints {}",
+        endpoint_type.as_str(),
+        if enable { "enabled" } else { "disabled" }
+    );
     Ok(())
 }
 
@@ -1695,6 +1690,7 @@ impl HttpServiceConfigBuilder {
         let (transcriptions_docs, transcriptions_route) =
             super::transcriptions::transcriptions_router(state.clone(), None);
         let (realtime_docs, realtime_route) = super::realtime::realtime_router(state.clone(), None);
+        let (actions_docs, actions_route) = super::robot_openpi::robot_openpi_router(state.clone());
         let (responses_docs, responses_route) = super::openai::responses_router(
             state.clone(),
             request_template.clone(),
@@ -1714,6 +1710,7 @@ impl HttpServiceConfigBuilder {
             EndpointType::Transcriptions,
             (transcriptions_docs, transcriptions_route),
         );
+        endpoint_routes.insert(EndpointType::Actions, (actions_docs, actions_route));
         endpoint_routes.insert(EndpointType::Realtime, (realtime_docs, realtime_route));
         endpoint_routes.insert(EndpointType::Responses, (responses_docs, responses_route));
 
@@ -4417,10 +4414,8 @@ mod tests {
         }
     }
 
-    /// No route serves action policies yet, so a model that is only a policy has
-    /// no HTTP route to be ready on, whatever the Actions endpoint flag says.
     #[test]
-    fn action_policy_without_a_route_is_not_http_ready() {
+    fn action_policy_with_enabled_route_is_http_ready() {
         let service = HttpService::builder().build().unwrap();
         let state = service.state_clone();
         let mut card = dynamo_model_card::model_card::ModelDeploymentCard::with_name_only("policy");
@@ -4437,7 +4432,7 @@ mod tests {
 
         let model = state.manager().get_model("policy").unwrap();
         assert!(model.has_action_engine());
-        assert!(!state.model_http_routes_ready(&model));
+        assert!(state.model_http_routes_ready(&model));
     }
 
     #[test]

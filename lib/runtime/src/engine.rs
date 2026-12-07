@@ -129,6 +129,15 @@ pub trait AsyncEngineContext: Send + Sync + Debug {
     /// the most downstream  return stream.
     fn is_killed(&self) -> bool;
 
+    /// Record that the caller closed its connection. This observes the peer's lifecycle
+    /// without stopping input delivery, so a bidirectional stream can finish its close handshake.
+    fn mark_client_disconnected(&self) {}
+
+    /// Whether the caller has explicitly observed a peer disconnect.
+    fn is_client_disconnected(&self) -> bool {
+        false
+    }
+
     /// Calling this method when [`AsyncEngineContext::is_stopped`] is `true` will return
     /// immediately; otherwise, it will [`AsyncEngineContext::is_stopped`] will return true.
     async fn stopped(&self);

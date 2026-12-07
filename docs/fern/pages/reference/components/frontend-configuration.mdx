@@ -890,7 +890,7 @@ the [sidecar support notes](https://github.com/ai-dynamo/dynamo/blob/main/lib/si
 </ParamField>
 
 <ParamField path="--direct-backend" type="string" default="sglang">
-  Engine family behind `--engine-url`. The only value is `sglang`: SGLang's Rust server
+  Engine family behind `--engine-url`. The default `sglang` connects to SGLang's Rust server
   (`SGLANG_RUST_SERVER=1`, v0.5.23 or later) started with `--grpc-port` and
   `--incremental-streaming-output`. SGLang defaults to cumulative output, and the frontend does not
   serve an engine that reports it.
@@ -900,6 +900,29 @@ the [sidecar support notes](https://github.com/ai-dynamo/dynamo/blob/main/lib/si
     --grpc-port 30001 --incremental-streaming-output
   python -m dynamo.frontend --direct --engine-url grpc://127.0.0.1:30001
   ```
+
+  The experimental `policy-scheduler` backend serves OpenPI clients at
+  `/v1/realtime/robot/openpi?model=<name>`. Each replica implements
+  `robotics.scheduler.v1.PolicyScheduler` over plaintext gRPC. Supply the model name
+  returned by its `Describe` RPC (default `robot-policy`). New WebSocket sessions
+  select the available matching replica with the shortest estimated finish time.
+  Keep a stateful episode on one connection. Each connection allows four outstanding
+  scheduler calls and limits incoming WebSocket messages to 16 MiB.
+
+  ```bash
+  python -m dynamo.frontend --direct --direct-backend policy-scheduler \
+    --engine-url grpc://127.0.0.1:50051 --model-name robot-policy
+  ```
+
+  The server sends MessagePack metadata first. A stock client can send an observation map
+  and receive the policy's packed action. To supply scheduling fields, send a MessagePack
+  array containing `["predict/1", request_id, robot, episode, tick, remaining_ms, observation]`.
+  Use strings for the IDs, an increasing unsigned integer for the tick, a remaining handoff
+  budget in milliseconds (or nil for the scheduler default), and a binary MessagePack
+  observation. The reply is `["result/1", request_id, status, action]`. Status is `ok`,
+  `busy`, `deadline_exceeded`, `superseded`, `invalid_argument`, or `unavailable`. Errors
+  have an empty action and use this reply shape for both client formats. The robot decides
+  whether the episode and ticks are still current when it applies a chunk.
 
   Environment variable: `DYN_DIRECT_BACKEND`
 </ParamField>

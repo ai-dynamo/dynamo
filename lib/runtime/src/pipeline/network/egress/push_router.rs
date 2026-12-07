@@ -4,8 +4,8 @@
 use super::{AsyncEngineContextProvider, ResponseStream};
 use crate::error::{BackendError, DynamoError, ErrorType, match_error_chain};
 use crate::pipeline::network::egress::route_span::{
-    error_type_from_chain, get_route_trace_context, record_route_error, record_route_span_start,
-    wrap_route_span,
+    error_type_from_chain, get_route_trace_context, instrument_bidirectional_setup,
+    record_route_error, record_route_span_start, wrap_route_span,
 };
 use crate::{
     component::{Client, DeviceType, Endpoint, Instance, RoutingInstances},
@@ -2218,11 +2218,10 @@ where
             .observe(route_start.elapsed().as_secs_f64());
 
         let _nvtx_transport = dynamo_nvtx_request_range!(transport_kind, &request_id);
-        let stream: anyhow::Result<ManyOut<U>> = self
+        let setup = self
             .addressed
-            .generate_bidirectional(instance, address, input)
-            .instrument(route_span.clone())
-            .await;
+            .generate_bidirectional(instance, address, input);
+        let stream = instrument_bidirectional_setup(&route_span, setup).await;
         self.wrap_with_fault_detection(stream, instance_id, route_span)
     }
 }

@@ -49,6 +49,7 @@ members = [
     "lib/frontend/generate-format",
     "lib/frontend/generate-format-catalog",
     "lib/backends/sglang",
+    "lib/backends/policy-scheduler",
     "lib/backends/vllm",
     "lib/backends/trtllm",
     "lib/backends/lpx",
@@ -146,7 +147,7 @@ dynamo-scheduler = { path = "lib/router/scheduler", version = "1.9.0" }
 dynamo-session-affinity = { path = "lib/router/session-affinity", version = "1.9.0" }
 dynamo-slot-tracker = { path = "lib/router/slot-tracker", version = "1.9.0" }
 dynamo-worker-selection = { path = "lib/router/worker-selection", version = "1.9.0" }
-dynamo-protocols = { version = "=10.0.2" }
+dynamo-protocols = { version = "=10.1.0" }
 dynamo-decisions = { version = "=0.1.2", features = ["utoipa"] }
 dynamo-parsers = { version = "=11.0.16" }
 

@@ -359,6 +359,13 @@ class FrontendConfig(RouterConfigBase, KvRouterConfigBase, AisPerfConfigBase):
                 # Direct mode's discovery is process-local: no other router can
                 # find a served index, and this one cannot find a remote one.
                 raise ValueError(f"--direct cannot be combined with {indexer_flag}")
+            if self.direct_backend == "policy-scheduler" and self.router_mode not in (
+                "round-robin",
+                "random",
+            ):
+                raise ValueError(
+                    "policy-scheduler supports --router-mode round-robin or random"
+                )
             # Direct engines are registered in the frontend's own discovery.
             self.discovery_backend = "mem"
         elif self.engine_urls:
@@ -819,11 +826,11 @@ class FrontendArgGroup(ArgGroup):
             flag_name="--direct-backend",
             env_var="DYN_DIRECT_BACKEND",
             default="sglang",
-            choices=["sglang"],
+            choices=["sglang", "policy-scheduler"],
             help=(
                 "Engine family behind --engine-url in --direct mode: SGLang's Rust "
                 "server (SGLANG_RUST_SERVER=1, v0.5.23 or later) with --grpc-port and "
-                "--incremental-streaming-output."
+                "--incremental-streaming-output, or policy-scheduler for a gRPC action policy."
             ),
             env=self.env,
         )
@@ -837,7 +844,7 @@ class FrontendArgGroup(ArgGroup):
             help=(
                 "Engine gRPC endpoint to route to in --direct mode, as host:port, "
                 "http://host:port or grpc://host:port. May be repeated; list one URL "
-                "per SGLang node. Each engine reports its own role "
+                "per scheduler replica or SGLang node. SGLang reports its own role "
                 "(aggregated, prefill or decode). DYN_ENGINE_URLS accepts "
                 "whitespace-separated values, and is ignored when --engine-url is given."
             ),
