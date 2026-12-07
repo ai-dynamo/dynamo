@@ -837,7 +837,8 @@ class FrontendArgGroup(ArgGroup):
             help=(
                 "Engine gRPC endpoint to route to in --direct mode, as host:port, "
                 "http://host:port or grpc://host:port. May be repeated; list one URL "
-                "per SGLang node. Each engine reports its own role "
+                "per SGLang node: a second URL of a node already served is rejected. "
+                "Each engine reports its own role "
                 "(aggregated, prefill or decode). DYN_ENGINE_URLS accepts "
                 "whitespace-separated values, and is ignored when --engine-url is given."
             ),

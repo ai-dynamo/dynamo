@@ -1145,78 +1145,96 @@ async fn http_checkpoint(
 // already spent by the readiness wait.
 #[tokio::test]
 async fn sglang_native_http_unready_degrades_to_grpc() {
+    // The readiness wait spends what is left of it.
+    bounded(
+        "unready native HTTP",
+        native_http_unready_degrades_to_grpc(3),
+    )
+    .await;
+}
+
+// With a long startup deadline, the readiness wait gives up after its own
+// timeout (10 seconds) and the engine starts on gRPC, instead of waiting out
+// the startup deadline.
+#[tokio::test]
+async fn sglang_native_http_unready_does_not_wait_out_the_startup_deadline() {
+    tokio::time::timeout(
+        std::time::Duration::from_secs(25),
+        native_http_unready_degrades_to_grpc(120),
+    )
+    .await
+    .expect("native HTTP readiness must not wait out the startup deadline");
+}
+
+async fn native_http_unready_degrades_to_grpc(startup_deadline_secs: u64) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    bounded("unready native HTTP", async {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let unready = tokio::spawn(async move {
-            loop {
-                let (mut socket, _) = listener.accept().await.unwrap();
-                tokio::spawn(async move {
-                    let mut request = [0_u8; 1024];
-                    let _ = socket.read(&mut request).await;
-                    let _ = socket
-                        .write_all(
-                            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                        )
-                        .await;
-                });
-            }
-        });
-        let control = Controller::<sglang_fixture::Adapter>::default();
-        let mut fixture =
-            sglang_fixture::Fixture::start(control.clone(), FixtureConfig::default()).await;
-        fixture.set_http_port(port);
-        fixture.override_discovery(
-            None,
-            vec![Box::new(move |info| {
-                let deployment = info.deployment_info.as_mut().unwrap();
-                deployment.nnodes = 2;
-                deployment.dist_init_addr = Some("127.0.0.1:29500".into());
-            })],
-        );
-        let argv = vec![
-            "dynamo-sglang-sidecar".to_string(),
-            "--grpc-endpoint".to_string(),
-            fixture.endpoint(),
-            "--grpc-retry-interval-secs".to_string(),
-            "1".to_string(),
-            // The readiness wait spends what is left of it.
-            "--grpc-startup-deadline-secs".to_string(),
-            "3".to_string(),
-        ];
-        let args = <dynamo_sglang_sidecar::args::Args as clap::Parser>::try_parse_from(argv);
-        let (engine, _) = dynamo_sglang::SglangEngine::connect(args.unwrap().engine_options())
-            .await
-            .unwrap();
-        let config = engine.start(0).await.unwrap();
-        assert!(!config.runtime_data.contains_key("sglang_generate"));
-        assert_eq!(
-            config.runtime_data.get("sglang_worker_group_id"),
-            Some(&json!("dist_init:tcp://127.0.0.1:29500"))
-        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let unready = tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            tokio::spawn(async move {
+                let mut request = [0_u8; 1024];
+                let _ = socket.read(&mut request).await;
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+            });
+        }
+    });
+    let control = Controller::<sglang_fixture::Adapter>::default();
+    let mut fixture =
+        sglang_fixture::Fixture::start(control.clone(), FixtureConfig::default()).await;
+    fixture.set_http_port(port);
+    fixture.override_discovery(
+        None,
+        vec![Box::new(move |info| {
+            let deployment = info.deployment_info.as_mut().unwrap();
+            deployment.nnodes = 2;
+            deployment.dist_init_addr = Some("127.0.0.1:29500".into());
+        })],
+    );
+    let argv = vec![
+        "dynamo-sglang-sidecar".to_string(),
+        "--grpc-endpoint".to_string(),
+        fixture.endpoint(),
+        "--grpc-retry-interval-secs".to_string(),
+        "1".to_string(),
+        "--grpc-startup-deadline-secs".to_string(),
+        startup_deadline_secs.to_string(),
+    ];
+    let args = <dynamo_sglang_sidecar::args::Args as clap::Parser>::try_parse_from(argv);
+    let (engine, _) = dynamo_sglang::SglangEngine::connect(args.unwrap().engine_options())
+        .await
+        .unwrap();
+    let config = engine.start(0).await.unwrap();
+    assert!(!config.runtime_data.contains_key("sglang_generate"));
+    assert_eq!(
+        config.runtime_data.get("sglang_worker_group_id"),
+        Some(&json!("dist_init:tcp://127.0.0.1:29500"))
+    );
 
-        healthy(&fixture, &engine, &control).await;
-        let error = engine
-            .generate(http_request(), GenerateContext::new(mock_context(), None))
-            .await
-            .err()
-            .expect("a native request must fail without a ready HTTP endpoint");
-        assert_eq!(
-            error.error_type(),
-            dynamo_backend_common::ErrorType::Backend(BackendError::InvalidArgument)
-        );
-        assert!(
-            error
-                .to_string()
-                .contains("native SGLang Generate is unavailable"),
-            "{error}"
-        );
-        unready.abort();
-        finish(&mut fixture, &engine).await;
-    })
-    .await;
+    healthy(&fixture, &engine, &control).await;
+    let error = engine
+        .generate(http_request(), GenerateContext::new(mock_context(), None))
+        .await
+        .err()
+        .expect("a native request must fail without a ready HTTP endpoint");
+    assert_eq!(
+        error.error_type(),
+        dynamo_backend_common::ErrorType::Backend(BackendError::InvalidArgument)
+    );
+    assert!(
+        error
+            .to_string()
+            .contains("native SGLang Generate is unavailable"),
+        "{error}"
+    );
+    unready.abort();
+    finish(&mut fixture, &engine).await;
 }
 
 async fn start_http_engine(fixture: &sglang_fixture::Fixture) -> dynamo_sglang::SglangEngine {

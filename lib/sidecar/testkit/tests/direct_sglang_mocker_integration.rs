@@ -8,7 +8,9 @@
 use std::time::Duration;
 
 use dynamo_backend_common::DisaggregationMode;
-use dynamo_backend_common::direct::{DirectEngineOptions, DirectEngineSpec, serve_direct_engines};
+use dynamo_backend_common::direct::{
+    DirectEngineOptions, DirectEngineSpec, instance_id_for_url, serve_direct_engines,
+};
 use dynamo_router_protocol::worker_type::WorkerType;
 use dynamo_runtime::pipeline::RouterMode;
 use dynamo_sglang::direct::direct_engine_factory;
@@ -109,6 +111,66 @@ async fn round_robin_reaches_every_engine() {
     let (a_served, b_served) = (a.served() - a_before, b.served() - b_before);
     assert_eq!(a_served + b_served, 4);
     assert!(a_served > 0 && b_served > 0);
+    frontend.shutdown().await;
+}
+
+// Two URLs that name different listeners of one SGLang node: each engine
+// would serve the whole node, so the one that starts second is rejected.
+#[tokio::test]
+async fn a_second_url_of_a_served_node_is_rejected() {
+    let env = Environment::process_local().await;
+    let control = Controller::<sglang::Adapter>::default();
+    let node = sglang::Fixture::start_node(
+        control.clone(),
+        FixtureConfig {
+            model: env.model.clone(),
+            ..Default::default()
+        },
+        sglang::NodeConfig::listeners(2),
+    )
+    .await;
+    let urls: Vec<_> = node.iter().map(sglang::Fixture::endpoint).collect();
+    let options = DirectEngineOptions {
+        namespace: env.namespace.clone(),
+        ..Default::default()
+    };
+    let specs = urls
+        .iter()
+        .map(|url| DirectEngineSpec { url: url.clone() })
+        .collect();
+    bounded(
+        "direct engine startup",
+        serve_direct_engines(&env.runtime, specs, direct_engine_factory(options)),
+    )
+    .await
+    .unwrap();
+    let frontend = Frontend::start_with_router_mode(&env, RouterMode::RoundRobin).await;
+    bounded("the node serves", async {
+        while control.opened() == 0 {
+            let _ = frontend.complete(&env.model, "hello").send().await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+
+    // Both engines start within milliseconds of each other; give the second
+    // time to register, as it did before such a URL was rejected.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let registered: Vec<_> = env
+        .worker_cards()
+        .await
+        .into_iter()
+        .map(|(instance_id, _)| instance_id)
+        .collect();
+    assert_eq!(registered.len(), 1, "{registered:?}");
+    assert!(
+        urls.iter()
+            .any(|url| instance_id_for_url(url) == registered[0])
+    );
+    assert_eq!(
+        complete(&frontend, &env, "hello").await,
+        reqwest::StatusCode::OK
+    );
     frontend.shutdown().await;
 }
 

@@ -316,12 +316,27 @@ impl SglangEngine {
         if let Err(error) = futures::future::try_join_all(ready).await {
             tracing::warn!(
                 %error,
-                "SGLang native HTTP generation is unavailable; continuing with gRPC"
+                timeout = ?NATIVE_HTTP_READY_TIMEOUT,
+                "SGLang native HTTP was not ready within its readiness timeout; \
+                 continuing with gRPC"
             );
             return Ok(None);
         }
         Ok(Some(native))
     }
+}
+
+/// How long `start` waits for native HTTP `/health` once every gRPC listener
+/// is healthy. SGLang serves HTTP from the same server, so a reachable port
+/// answers at once; one still down after this is unreachable, not slow, and
+/// waiting longer only keeps a healthy gRPC engine out of discovery.
+const NATIVE_HTTP_READY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// [`NATIVE_HTTP_READY_TIMEOUT`] from `now`, but no later than the startup
+/// deadline.
+fn native_http_ready_deadline(now: Instant, startup_deadline: Instant) -> Instant {
+    now.checked_add(NATIVE_HTTP_READY_TIMEOUT)
+        .map_or(startup_deadline, |deadline| deadline.min(startup_deadline))
 }
 
 #[async_trait]
@@ -356,10 +371,14 @@ impl LLMEngine for SglangEngine {
             self.bootstrap_host.clone(),
             node.bootstrap_ports[0],
         )?;
-        // Before native HTTP readiness, which may spend the rest of the
-        // startup deadline: the worker group's DNS lookup needs some of it.
+        // Before native HTTP readiness, which may spend the rest of a startup
+        // deadline shorter than its own timeout: the worker group's DNS lookup
+        // needs some of it.
         let kv_event_sources = discover_kv_event_sources(&node, &mut config, deadline).await?;
-        let native_http = self.native_http(&started, &endpoints, deadline).await?;
+        let ready_deadline = native_http_ready_deadline(Instant::now(), deadline);
+        let native_http = self
+            .native_http(&started, &endpoints, ready_deadline)
+            .await?;
         if native_http.is_some() {
             config
                 .runtime_data
@@ -604,6 +623,19 @@ impl LLMEngine for SglangEngine {
             .listeners
             .abort(&ctx, self.transport.connect_attempt_timeout)
             .await;
+    }
+
+    /// Every listener of the node, so two `--engine-url`s that name
+    /// different listeners of one node are recognised as one node.
+    fn served_addresses(&self) -> Vec<String> {
+        self.state.get().map_or_else(Vec::new, |state| {
+            state
+                .listeners
+                .listeners
+                .iter()
+                .map(|listener| listener.endpoint.as_str().to_string())
+                .collect()
+        })
     }
 
     async fn cleanup(&self) -> Result<(), DynamoError> {
@@ -930,9 +962,10 @@ mod tests {
 
     use super::{
         BootstrapHostFallback, DisaggregationMode, DiscoveredKvEventSource, EngineConfig,
-        EngineInfo, SglangEngine, SglangEngineOptions, WORKER_GROUP_KEY, combined_token_limit,
-        discovery_bootstrap_port, lacks_draft_reserve, omitted_max_tokens_default,
-        resolve_bootstrap_host, resolve_bootstrap_host_with_local, sglang_eagle_enabled,
+        EngineInfo, NATIVE_HTTP_READY_TIMEOUT, SglangEngine, SglangEngineOptions, WORKER_GROUP_KEY,
+        combined_token_limit, discovery_bootstrap_port, lacks_draft_reserve,
+        native_http_ready_deadline, omitted_max_tokens_default, resolve_bootstrap_host,
+        resolve_bootstrap_host_with_local, sglang_eagle_enabled,
     };
     use crate::discovery;
     use crate::node::node_of;
@@ -1830,6 +1863,22 @@ mod tests {
         assert_eq!(
             capacity("DeepseekV4ForCausalLM", Some(16640)),
             Some(json!({"total_tokens": 16640}))
+        );
+    }
+
+    #[test]
+    fn native_http_ready_deadline_is_capped_independently_of_startup() {
+        let now = Instant::now();
+        let long_startup_deadline = now + Duration::from_secs(30 * 60);
+        assert_eq!(
+            native_http_ready_deadline(now, long_startup_deadline),
+            now + NATIVE_HTTP_READY_TIMEOUT
+        );
+
+        let short_startup_deadline = now + Duration::from_secs(5);
+        assert_eq!(
+            native_http_ready_deadline(now, short_startup_deadline),
+            short_startup_deadline
         );
     }
 }
