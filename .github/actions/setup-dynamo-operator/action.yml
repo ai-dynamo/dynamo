@@ -2,6 +2,10 @@ name: 'Setup Dynamo Operator'
 description: 'Create a vCluster, install the Dynamo platform operator inside it via Helm'
 
 inputs:
+  in_cluster:
+    description: 'Connect directly to the vCluster Service from a runner in the host cluster'
+    required: false
+    default: 'false'
   kubeconfig_base64:
     description: 'Base64-encoded kubeconfig for host cluster access'
     required: false
@@ -389,6 +393,7 @@ runs:
       id: connect-vcluster
       uses: $/.github/actions/connect-vcluster
       with:
+        in_cluster: ${{ inputs.in_cluster }}
         host_kubeconfig_base64: ${{ inputs.kubeconfig_base64 }}
         vcluster_name: ${{ steps.resolve-names.outputs.vcluster_name }}
         vcluster_namespace: ${{ steps.resolve-names.outputs.namespace }}

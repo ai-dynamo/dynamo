@@ -10,6 +10,7 @@ import sys
 from pathlib import Path
 
 import pytest
+import yaml
 
 pytestmark = [
     pytest.mark.unit,
@@ -17,6 +18,66 @@ pytestmark = [
     pytest.mark.pre_merge,
     pytest.mark.timeout(10),
 ]
+
+
+@pytest.mark.parametrize("valid_endpoint", [True, False])
+def test_direct_vcluster_connection(tmp_path, monkeypatch, valid_endpoint):
+    action_path = (
+        Path(__file__).resolve().parents[2]
+        / ".github/actions/connect-vcluster/action.yml"
+    )
+    steps = yaml.safe_load(action_path.read_text())["runs"]["steps"]
+    direct = next(step for step in steps if step.get("id") == "direct")
+    forward = next(step for step in steps if step.get("id") == "connect")
+    assert direct["if"] == "inputs.in_cluster == 'true'"
+    assert forward["if"] == "inputs.in_cluster != 'true'"
+
+    endpoint = "https://smoke.host-ns:443"
+    stub = tmp_path / "vcluster"
+    stub.write_text(
+        "#!/bin/bash\n"
+        '[[ "$*" == "connect smoke --namespace host-ns --server $ENDPOINT --print" ]] || exit 99\n'
+        'printf "%s" "$ENDPOINT"\n'
+    )
+    stub.chmod(0o755)
+    kubectl = tmp_path / "kubectl"
+    kubectl.write_text(
+        "#!/bin/bash\n"
+        'case "$2" in\n'
+        '  config) printf "%s" "$SERVER" ;;\n'
+        '  --request-timeout=15s) [[ "$*" == *" get namespaces" ]] || exit 99 ;;\n'
+        "  *) exit 99 ;;\n"
+        "esac\n"
+    )
+    kubectl.chmod(0o755)
+    output = tmp_path / "output"
+    for key, value in {
+        "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}",
+        "GITHUB_WORKSPACE": str(tmp_path),
+        "GITHUB_OUTPUT": str(output),
+        "VCLUSTER_NAME": "smoke",
+        "NAMESPACE": "host-ns",
+        "ENDPOINT": endpoint,
+        "SERVER": endpoint if valid_endpoint else "https://127.0.0.1:8443",
+    }.items():
+        monkeypatch.setenv(key, value)
+    result = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-c", direct["run"]],
+        env=shell_environment(),
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    config = tmp_path / ".kubeconfig-vcluster"
+    if valid_endpoint:
+        assert result.returncode == 0, result.stderr
+        assert config.read_text() == endpoint
+        assert config.stat().st_mode & 0o777 == 0o600
+        assert output.read_text().startswith("kubeconfig_base64=")
+    else:
+        assert result.returncode == 1
+        assert not config.exists()
+        assert not output.exists()
 
 
 @pytest.fixture(autouse=True, params=[False, True], ids=["clean", "bash-startup"])
