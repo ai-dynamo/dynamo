@@ -17,9 +17,6 @@
 //! given its served ranks below; its own `tests/` binary keeps that environment
 //! this test's alone.
 
-#[path = "../../../runtime/tests/common/shared_runtime.rs"]
-mod shared_runtime;
-
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -316,12 +313,8 @@ where
     client
 }
 
-#[test]
-fn admission_applies_only_at_the_typed_backend_boundary() {
-    shared_runtime::run(admission_scenarios);
-}
-
-async fn admission_scenarios() {
+#[tokio::test]
+async fn admission_applies_only_at_the_typed_backend_boundary() {
     // A standalone process: clear any inherited codec override before the
     // request-plane codec cache is initialized, and configure the gate before
     // it is created. Per rank: one engine request, one waiting, no queue.

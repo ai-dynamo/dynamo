@@ -18,9 +18,6 @@
 //! first starts it, so every scenario runs under this one test, and its own
 //! `tests/` binary keeps the gate settings below its own.
 
-#[path = "../../../runtime/tests/common/shared_runtime.rs"]
-mod shared_runtime;
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
@@ -351,12 +348,8 @@ fn is_worker_overloaded(error: &(dyn std::error::Error + 'static)) -> bool {
     false
 }
 
-#[test]
-fn each_worker_admits_through_its_own_gate_and_its_endpoints_share_it() {
-    shared_runtime::run(admission_scenarios);
-}
-
-async fn admission_scenarios() {
+#[tokio::test]
+async fn each_worker_admits_through_its_own_gate_and_its_endpoints_share_it() {
     // One engine request per DP rank, the waiting limit left unlimited, and no
     // queue, so a full gate refuses at once. Requests here name no rank, so
     // each worker admits one per rank its own card reports.
