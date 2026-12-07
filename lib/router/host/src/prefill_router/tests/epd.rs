@@ -21,6 +21,7 @@ struct RecordingDecodeDispatch {
     contexts: Mutex<Vec<Arc<dyn dynamo_runtime::pipeline::AsyncEngineContext>>>,
     gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
     pending_output: std::sync::atomic::AtomicBool,
+    output_polled: Arc<tokio::sync::Notify>,
     consumptions: Arc<AtomicUsize>,
 }
 
@@ -40,7 +41,9 @@ impl dynamo_runtime::pipeline::StreamingDispatch<PreprocessedRequest, Annotated<
         let gate = self.gate.lock().clone();
         if self.pending_output.load(Ordering::Relaxed) {
             let consumptions = self.consumptions.clone();
+            let output_polled = self.output_polled.clone();
             let stream = stream::once(async move {
+                output_polled.notify_one();
                 if let Some(gate) = gate {
                     gate.notified().await;
                 }
@@ -864,7 +867,13 @@ async fn releasable_handoff_cancels_while_waiting_for_affinity() {
     }
 
     // Stopped after dispatch: Prefill runs on its own context, and only the
-    // paired cancellation guard forwards the stop to it.
+    // paired cancellation guard forwards the stop to it. The stop lands once
+    // the accepted Prefill stream is being polled, so the guard must outlive
+    // dispatch acceptance.
+    fixture
+        .dispatch
+        .pending_output
+        .store(true, Ordering::Relaxed);
     let gate = Arc::new(tokio::sync::Notify::new());
     *fixture.dispatch.gate.lock() = Some(gate.clone());
     let session = SessionAffinityId::new("releasable-dispatched");
@@ -872,22 +881,19 @@ async fn releasable_handoff_cancels_while_waiting_for_affinity() {
     let context = request.context();
     let before = fixture.dispatch.phases.lock().len();
     let task = spawn(request);
-    let consumer = tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            if let Some(context) = fixture.dispatch.contexts.lock().get(before).cloned() {
-                break context;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        fixture.dispatch.output_polled.notified(),
+    )
     .await
-    .unwrap();
+    .expect("the accepted Prefill stream must be polled");
+    let consumer = fixture.dispatch.contexts.lock()[before].clone();
     assert_eq!(
         fixture.dispatch.phases.lock().get(before),
         Some(&RequestPhase::Prefill)
     );
+    assert!(!consumer.is_stopped());
     context.stop_generating();
-    assert!(!consumer.is_killed());
     tokio::time::timeout(Duration::from_secs(5), consumer.stopped())
         .await
         .expect("the paired guard must forward the client stop to the dispatched Prefill");
