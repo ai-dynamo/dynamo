@@ -221,3 +221,35 @@ def test_selected_deferred_tool_is_eager_and_replay_names_match(tokenizer, eager
     assert "assistant to=fs.read<|message|>" in prompt
     assert "tool fs.read<|message|>" in prompt
     assert request == before
+
+
+@pytest.mark.parametrize("metadata", ["native_tools", "history_phases"])
+def test_native_renderer_tokenizer_skips_template_lookup(metadata):
+    # Mistral and Ergo tokenizers render messages themselves: they have no
+    # chat_template or name_or_path for vLLM's resolve_chat_template to read.
+    from types import SimpleNamespace
+
+    from dynamo.frontend.prepost import _prepare_request
+
+    tools = [
+        {
+            "type": "function",
+            "function": {"name": "read", "parameters": {"type": "object"}},
+        }
+    ]
+    messages = [{"role": "user", "content": "Read a file"}]
+    request = {"model": "native", "messages": messages, "tools": tools}
+    if metadata == "native_tools":
+        request["responses_native_tools"] = {
+            "tools": tools,
+            "template_tools": tools,
+            "messages": messages,
+            "tool_choice": "auto",
+        }
+    else:
+        request["responses_history_phases"] = ["commentary"]
+    _, _, _, rendered, params = _prepare_request(
+        request, tokenizer=SimpleNamespace(), tool_parser_class=None
+    )
+    assert params.chat_template is None
+    assert rendered[0]["content"] == "Read a file"
