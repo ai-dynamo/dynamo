@@ -506,13 +506,16 @@ impl State {
         if request.session_final && request.began_program {
             self.remove_program(&session_id);
         } else if completed && request.phase == RequestPhase::Dispatched {
-            let retain_progress = self.config.non_tool_retention_seconds.is_some();
+            let has_short_retention = self
+                .config
+                .non_tool_retention_seconds
+                .is_some_and(|seconds| seconds < self.config.session_retention_seconds);
             let pause = self
                 .update_program(&session_id, |program| {
                     program.status = ProgramStatus::Acting;
                     program.token_total =
                         context_tokens.unwrap_or_else(|| request.progress.context_tokens());
-                    program.request_progress = retain_progress.then_some(request.progress);
+                    program.request_progress = has_short_retention.then_some(request.progress);
                     program.acting_since = Some(now);
                     std::mem::take(&mut program.marked_for_pause)
                 })
@@ -1049,8 +1052,9 @@ impl State {
         !removed.is_empty()
     }
 
-    /// The retention deadline for a program with no in-flight or queued turns.
-    fn retention_deadline(
+    /// Resolve the deadline for an idle program and clear progress when the
+    /// reply can no longer qualify for shorter retention.
+    fn resolve_retention_deadline(
         config: &ThunderAgentConfig,
         program: &mut Program,
         now: Instant,
@@ -1082,13 +1086,11 @@ impl State {
         let mut expired = Vec::new();
         let mut next_expiry = None;
         for (session_id, program) in &mut self.programs {
-            if program.acting_since.is_none()
-                || self.in_flight.contains_key(session_id)
-                || self.queued.contains_key(session_id)
-            {
+            if self.in_flight.contains_key(session_id) || self.queued.contains_key(session_id) {
                 continue;
             }
-            let Some(deadline) = Self::retention_deadline(&self.config, program, now) else {
+            let Some(deadline) = Self::resolve_retention_deadline(&self.config, program, now)
+            else {
                 continue;
             };
             if now >= deadline {
@@ -1112,7 +1114,7 @@ impl State {
         let Some(deadline) = self
             .programs
             .get_mut(session_id)
-            .and_then(|program| Self::retention_deadline(&self.config, program, now))
+            .and_then(|program| Self::resolve_retention_deadline(&self.config, program, now))
         else {
             return;
         };
@@ -1455,6 +1457,27 @@ mod tests {
         );
         assert_eq!(current_token_total(&state.programs["a"]), 220);
         assert_eq!(state.normal_usage[&worker(1)], 320);
+    }
+
+    #[test]
+    fn equal_retention_does_not_keep_idle_request_progress() {
+        let mut state = state(ThunderAgentConfig {
+            session_retention_seconds: 30.0,
+            non_tool_retention_seconds: Some(30.0),
+            ..config()
+        });
+        let caps = capacities(&[(1, 400)]);
+        let now = Instant::now();
+        let progress = register_with_updater(&mut state, "a1", "a", 200, now);
+        state.dispatched("a1", Some(worker(1)), &caps, now);
+        progress.record_single_choice_stop();
+        complete(&mut state, "a1", worker(1), 200, &caps, now);
+
+        assert!(state.programs["a"].request_progress.is_none());
+        assert_eq!(
+            state.next_retention_expiry,
+            Some(now + Duration::from_secs(30))
+        );
     }
 
     #[test]

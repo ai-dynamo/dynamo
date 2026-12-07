@@ -5,8 +5,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
 const REPLY_UNKNOWN: u8 = 0;
-const REPLY_OTHER: u8 = 1;
-const REPLY_SINGLE_CHOICE_STOP: u8 = 2;
+// A later non-stop outcome can disqualify a stop from short retention.
+const REPLY_SINGLE_CHOICE_STOP: u8 = 1;
+const REPLY_OTHER: u8 = 2;
 const REPLY_TOOL_CALL: u8 = 3;
 
 #[derive(Debug)]
@@ -70,9 +71,12 @@ impl RequestProgress {
         }
     }
 
-    /// Whether the native chat frontend observed `stop` on a single-choice reply.
-    /// Returns `None` until a finish reason is available. Like [Self::reply_tool_call],
-    /// this describes the reply stream and may arrive after the terminal classifier event.
+    /// Whether the native chat frontend observed `stop` after tool parsing for a
+    /// request with exactly one choice. Another finish reason or a subsequent stream
+    /// error can disqualify that stop.
+    ///
+    /// Returns `None` until a choice finishes. Like [Self::reply_tool_call], this
+    /// describes the reply stream and may arrive after the terminal classifier event.
     #[inline]
     pub fn reply_single_choice_stop(&self) -> Option<bool> {
         match self.observed.reply_end.load(Ordering::Relaxed) {
@@ -109,5 +113,16 @@ impl RequestProgressUpdater {
         self.observed
             .reply_end
             .fetch_max(REPLY_SINGLE_CHOICE_STOP, Ordering::Relaxed);
+    }
+
+    /// Disqualify an observed stop when the reply stream later reports an error.
+    #[inline]
+    pub fn invalidate_single_choice_stop(&self) {
+        let _ = self.observed.reply_end.compare_exchange(
+            REPLY_SINGLE_CHOICE_STOP,
+            REPLY_OTHER,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
     }
 }

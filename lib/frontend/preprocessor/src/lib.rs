@@ -851,7 +851,7 @@ impl ReasoningUsageEstimator {
 fn record_reply_end(
     tracker: &RequestTracker,
     response: &Annotated<NvCreateChatCompletionStreamResponse>,
-    single_choice: bool,
+    is_single_choice: bool,
 ) {
     use dynamo_protocols::types::FinishReason;
 
@@ -862,12 +862,18 @@ fn record_reply_end(
         .filter_map(|choice| choice.finish_reason);
     for finish_reason in finished {
         if let Some(progress) = tracker.classifier_progress() {
-            if single_choice && finish_reason == FinishReason::Stop {
+            if is_single_choice && finish_reason == FinishReason::Stop {
                 progress.record_single_choice_stop();
             } else {
                 progress.record_reply_end(finish_reason == FinishReason::ToolCalls);
             }
         }
+    }
+    // A terminal stream error can follow a stop without carrying a choice.
+    if response.is_error()
+        && let Some(progress) = tracker.classifier_progress()
+    {
+        progress.invalidate_single_choice_stop();
     }
 }
 
@@ -13316,13 +13322,13 @@ mod tests {
         }
         fn recorded(
             chunks: &[Annotated<NvCreateChatCompletionStreamResponse>],
-            single_choice: bool,
+            is_single_choice: bool,
         ) -> (Option<bool>, Option<bool>) {
             let (progress, updater) = dynamo_admission::host::request_progress(0);
             let tracker = RequestTracker::new();
             tracker.set_classifier_progress(updater);
             for chunk in chunks {
-                record_reply_end(&tracker, chunk, single_choice);
+                record_reply_end(&tracker, chunk, is_single_choice);
             }
             (
                 progress.reply_tool_call(),
@@ -13349,6 +13355,18 @@ mod tests {
             (Some(false), Some(false))
         );
         assert_eq!(recorded(&[chunk(&[None])], true), (None, None));
+
+        for finishes in [[Stop, Length], [Length, Stop]] {
+            let chunks = finishes.map(|finish| chunk(&[Some(finish)]));
+            assert_eq!(recorded(&chunks, true), (Some(false), Some(false)));
+        }
+
+        let error = Annotated::from_error("invalid choice index 1");
+        assert_eq!(recorded(std::slice::from_ref(&error), true), (None, None));
+        assert_eq!(
+            recorded(&[chunk(&[Some(Stop)]), error], true),
+            (Some(false), Some(false))
+        );
     }
 
     fn glm47_stream_chunk(

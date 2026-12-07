@@ -290,11 +290,19 @@ async fn the_gate_holds_turns_without_a_queue_threshold() {
 
 #[tokio::test(start_paused = true)]
 async fn retention_timer_releases_a_held_turn_early_only_after_single_choice_stop() {
-    for (configured, tool_call, releases_early) in [
-        (true, Some(false), true),
-        (true, Some(true), false),
-        (true, None, false),
-        (false, Some(false), false),
+    enum ReplyOutcome {
+        Unknown,
+        SingleChoiceStop,
+        Other,
+        ToolCall,
+    }
+
+    for (configured, outcome, releases_early) in [
+        (true, ReplyOutcome::SingleChoiceStop, true),
+        (true, ReplyOutcome::ToolCall, false),
+        (true, ReplyOutcome::Other, false),
+        (true, ReplyOutcome::Unknown, false),
+        (false, ReplyOutcome::SingleChoiceStop, false),
     ] {
         let mut parameters = String::from(
             r#"
@@ -319,10 +327,11 @@ async fn retention_timer_releases_a_held_turn_early_only_after_single_choice_sto
 
         // Publish after Completed and after the gate holds B, as the frontend can do.
         let progress = harness.lifecycles["a1"].progress_updater();
-        match tool_call {
-            Some(false) => progress.record_single_choice_stop(),
-            Some(true) => progress.record_reply_end(true),
-            None => {}
+        match outcome {
+            ReplyOutcome::SingleChoiceStop => progress.record_single_choice_stop(),
+            ReplyOutcome::Other => progress.record_reply_end(false),
+            ReplyOutcome::ToolCall => progress.record_reply_end(true),
+            ReplyOutcome::Unknown => {}
         }
 
         let one_second = Duration::from_secs(1);
