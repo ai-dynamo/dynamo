@@ -271,3 +271,39 @@ def test_cleanup_callback_timeout_does_not_block_shutdown(monkeypatch):
 
     asyncio.run(_run())
     mock_runtime.shutdown.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "drain_s, timeout, drained", [(0.05, "1", True), (10, "0.05", False)]
+)
+def test_drain_timeout_comes_from_environment(monkeypatch, drain_s, timeout, drained):
+    """DYN_GRACEFUL_SHUTDOWN_DRAIN_TIMEOUT_SECS bounds the drain, not a constant."""
+    monkeypatch.setenv("DYN_GRACEFUL_SHUTDOWN_DRAIN_TIMEOUT_SECS", timeout)
+    mock_runtime = MagicMock()
+    finished = []
+
+    async def drain():
+        await asyncio.sleep(drain_s)
+        finished.append(True)
+
+    async def _run():
+        mock_endpoint = AsyncMock()
+        mock_endpoint.unregister_endpoint_instance = AsyncMock(return_value=None)
+        await graceful_shutdown_with_discovery(
+            runtime=mock_runtime,
+            endpoints=[mock_endpoint],
+            grace_period_s=0,
+            drain_callback=drain,
+        )
+
+    asyncio.run(_run())
+    assert bool(finished) is drained
+    mock_runtime.shutdown.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "value, expected", [("", 30.0), ("800", 800.0), ("x", 30.0), ("-1", 0.0)]
+)
+def test_drain_timeout_parsing(monkeypatch, value, expected):
+    monkeypatch.setenv("DYN_GRACEFUL_SHUTDOWN_DRAIN_TIMEOUT_SECS", value)
+    assert _gs.get_drain_timeout_seconds() == expected

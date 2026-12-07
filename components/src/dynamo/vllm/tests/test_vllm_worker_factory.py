@@ -5271,3 +5271,15 @@ async def test_transcription_worker_publishes_metrics_and_cleans_up(
     factory.setup_metrics_collection.assert_called_once_with(config, endpoint, ANY)
     handler.cleanup.assert_called_once()
     prometheus_temp_dir.cleanup.assert_called_once()
+
+
+def test_drain_waits_until_every_engine_is_idle():
+    """A stopping worker drains every engine it set up before shutdown goes on."""
+    factory = WorkerFactory(Mock(), Mock(), Mock(), Mock(), Mock())
+    busy = Mock(get_num_unfinished_requests=Mock(side_effect=[2, 0, 0]))
+    idle_later = Mock(get_num_unfinished_requests=Mock(side_effect=[1, 0]))
+    factory.engine_clients.extend([busy, idle_later])
+    with patch("dynamo.vllm.worker_factory._DRAIN_POLL_INTERVAL_S", 0):
+        asyncio.run(factory.drain_in_flight_requests())
+    assert busy.get_num_unfinished_requests.call_count == 3
+    assert idle_later.get_num_unfinished_requests.call_count == 2

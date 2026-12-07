@@ -16,31 +16,32 @@ _DEFAULT_GRACE_PERIOD_SECS = 5.0
 _DEFAULT_DRAIN_TIMEOUT_SECS = 30.0
 _DEFAULT_CLEANUP_TIMEOUT_SECS = 30.0
 _GRACE_PERIOD_ENV = "DYN_GRACEFUL_SHUTDOWN_GRACE_PERIOD_SECS"
+_DRAIN_TIMEOUT_ENV = "DYN_GRACEFUL_SHUTDOWN_DRAIN_TIMEOUT_SECS"
 _shutdown_started = asyncio.Event()
 
 
-def get_grace_period_seconds() -> float:
-    value = os.getenv(_GRACE_PERIOD_ENV)
+def _seconds_from_env(name: str, default: float) -> float:
+    value = os.getenv(name)
     if value is None or value == "":
-        return _DEFAULT_GRACE_PERIOD_SECS
+        return default
     try:
         parsed = float(value)
     except ValueError:
-        logger.warning(
-            "Invalid %s=%r; using default %s",
-            _GRACE_PERIOD_ENV,
-            value,
-            _DEFAULT_GRACE_PERIOD_SECS,
-        )
-        return _DEFAULT_GRACE_PERIOD_SECS
+        logger.warning("Invalid %s=%r; using default %s", name, value, default)
+        return default
     if parsed < 0:
-        logger.warning(
-            "Negative %s=%r; using 0",
-            _GRACE_PERIOD_ENV,
-            value,
-        )
+        logger.warning("Negative %s=%r; using 0", name, value)
         return 0.0
     return parsed
+
+
+def get_grace_period_seconds() -> float:
+    return _seconds_from_env(_GRACE_PERIOD_ENV, _DEFAULT_GRACE_PERIOD_SECS)
+
+
+def get_drain_timeout_seconds() -> float:
+    """How long a drain callback may run, from DYN_GRACEFUL_SHUTDOWN_DRAIN_TIMEOUT_SECS."""
+    return _seconds_from_env(_DRAIN_TIMEOUT_ENV, _DEFAULT_DRAIN_TIMEOUT_SECS)
 
 
 async def _unregister_endpoints(endpoints: Iterable) -> None:
@@ -83,9 +84,10 @@ async def graceful_shutdown_with_discovery(
         grace_period_s: Seconds to wait after unregistering before drain/shutdown.
             Defaults to DYN_GRACEFUL_SHUTDOWN_GRACE_PERIOD_SECS env var or 5s.
         drain_callback: Optional async callable awaited after the grace period
-            but *before* runtime.shutdown(). Use this on prefill workers to wait
-            for in-flight NIXL KV transfers to complete, preventing decode workers
-            from segfaulting due to use-after-free on freed GPU memory (#7319).
+            but *before* runtime.shutdown(), for up to
+            DYN_GRACEFUL_SHUTDOWN_DRAIN_TIMEOUT_SECS (default 30). Use it to let
+            in-flight requests finish, and on prefill workers to wait for NIXL KV
+            transfers, preventing use-after-free on freed GPU memory (#7319).
             Failures derived from Exception are logged and swallowed so shutdown
             proceeds. asyncio.CancelledError propagates and stops shutdown.
         pre_shutdown_callback: Optional async callable awaited after drain_callback
@@ -112,18 +114,17 @@ async def graceful_shutdown_with_discovery(
         await asyncio.sleep(grace_period_s)
 
     if drain_callback is not None:
+        drain_timeout_s = get_drain_timeout_seconds()
         logger.info(
-            "Draining in-flight transfers before shutdown (issue #7319 safeguard)"
+            "Draining in-flight work before shutdown for up to %.0fs", drain_timeout_s
         )
         try:
-            await asyncio.wait_for(
-                drain_callback(), timeout=_DEFAULT_DRAIN_TIMEOUT_SECS
-            )
+            await asyncio.wait_for(drain_callback(), timeout=drain_timeout_s)
             logger.info("Drain complete")
         except asyncio.TimeoutError:
             logger.warning(
                 "Drain callback timed out after %.0fs, proceeding with shutdown",
-                _DEFAULT_DRAIN_TIMEOUT_SECS,
+                drain_timeout_s,
             )
         except Exception:
             logger.exception(

@@ -399,6 +399,17 @@ async def worker(argv: list[str] | None = None) -> None:
         # kernel releases it when the process exits.
         await elect_and_wake(snapshot_controller.pause_controller, runtime)
 
+    # Use WorkerFactory to appropriate initialize worker based on config flags
+    factory = WorkerFactory(
+        setup_vllm_engine_fn=setup_vllm_engine,
+        setup_kv_event_publisher_fn=setup_kv_event_publisher,
+        setup_kv_state_attachment_owner_fn=setup_kv_state_attachment_owner,
+        register_vllm_model_fn=register_vllm_model,
+        setup_fpm_relay_fn=setup_fpm_relay,
+        setup_metrics_collection_fn=setup_metrics_collection,
+        state_agent_lifecycle=state_agent_lifecycle,
+    )
+
     # [gluo FIXME] should be after init() below? 'shutdown_endpoints' are populated
     # there
     install_signal_handlers(
@@ -406,20 +417,11 @@ async def worker(argv: list[str] | None = None) -> None:
         runtime,
         shutdown_endpoints,
         shutdown_event,
+        drain_callback=factory.drain_in_flight_requests,
         pre_shutdown_callback=close_worker_resources,
     )
 
-    # Use WorkerFactory to appropriate initialize worker based on config flags
     try:
-        factory = WorkerFactory(
-            setup_vllm_engine_fn=setup_vllm_engine,
-            setup_kv_event_publisher_fn=setup_kv_event_publisher,
-            setup_kv_state_attachment_owner_fn=setup_kv_state_attachment_owner,
-            register_vllm_model_fn=register_vllm_model,
-            setup_fpm_relay_fn=setup_fpm_relay,
-            setup_metrics_collection_fn=setup_metrics_collection,
-            state_agent_lifecycle=state_agent_lifecycle,
-        )
         await factory.create(
             runtime,
             config,
