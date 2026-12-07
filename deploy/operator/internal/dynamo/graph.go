@@ -37,6 +37,8 @@ import (
 	"github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/checkpoint"
 	commonconsts "github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
+	"github.com/ai-dynamo/dynamo/deploy/operator/internal/controller/components/planner"
+	grove "github.com/ai-dynamo/dynamo/deploy/operator/internal/controller/grove"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/controller_common"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/discovery"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dra"
@@ -44,6 +46,7 @@ import (
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/features/compatibility"
 	gms "github.com/ai-dynamo/dynamo/deploy/operator/internal/gms"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/runtimeversion"
+	"github.com/ai-dynamo/dynamo/deploy/operator/internal/semanticenv"
 	grovev1alpha1 "github.com/ai-dynamo/grove/operator/api/core/v1alpha1"
 	"github.com/imdario/mergo"
 	"google.golang.org/protobuf/types/known/wrapperspb"
@@ -55,7 +58,6 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/utils/ptr"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
@@ -279,7 +281,7 @@ func NormalizeDynamoGraphDeploymentComponents(
 	rollingUpdateCtx RollingUpdateContext,
 ) (map[string]*v1beta1.DynamoComponentDeploymentSharedSpec, error) {
 	components := make(map[string]*v1beta1.DynamoComponentDeploymentSharedSpec)
-	if _, err := backendFrameworkForGeneratedDCDs(parentDGD); err != nil {
+	if _, err := BackendFrameworkForGeneratedDCDs(parentDGD); err != nil {
 		return nil, err
 	}
 
@@ -325,7 +327,7 @@ func GenerateDynamoComponentsDeploymentsFromNormalized(
 	rollingUpdateCtx RollingUpdateContext,
 ) (map[string]*v1beta1.DynamoComponentDeployment, error) {
 	deployments := make(map[string]*v1beta1.DynamoComponentDeployment, len(components))
-	backendFramework, err := backendFrameworkForGeneratedDCDs(parentDGD)
+	backendFramework, err := BackendFrameworkForGeneratedDCDs(parentDGD)
 	if err != nil {
 		return nil, err
 	}
@@ -393,7 +395,10 @@ func gmsExtraClientContainersError(
 	return fmt.Errorf("gpuMemoryService.extraClientContainers %s", strings.Join(problems, "; "))
 }
 
-func backendFrameworkForGeneratedDCDs(parentDGD *v1beta1.DynamoGraphDeployment) (string, error) {
+// BackendFrameworkForGeneratedDCDs returns the explicit graph framework, or
+// the framework detected consistently across worker components. parentDGD
+// must not be nil.
+func BackendFrameworkForGeneratedDCDs(parentDGD *v1beta1.DynamoGraphDeployment) (string, error) {
 	if parentDGD.Spec.BackendFramework != "" {
 		return parentDGD.Spec.BackendFramework, nil
 	}
@@ -431,6 +436,35 @@ func BackendFrameworkForComponent(
 	return getBackendFrameworkFromComponent(component, dynamoDeployment)
 }
 
+// ServingPathBackendFramework returns the explicit framework the component's
+// serving rendering path resolves against: Grove and DisaggregatedSet
+// components on origins before GraphWideBackendInheritance keep the authored
+// graph framework, matching their gated renderers; all other components
+// inherit graphBackendFramework. dsSelection holds the DisaggregatedSet
+// selected component names, nil when that provider is not used.
+// dgd and component must not be nil.
+func ServingPathBackendFramework(
+	dgd *v1beta1.DynamoGraphDeployment,
+	component *v1beta1.DynamoComponentDeploymentSharedSpec,
+	graphBackendFramework string,
+	grovePathway bool,
+	dsSelection map[string]string,
+) string {
+	if compatibility.GraphWideBackendInheritance.Enabled(dgd.Annotations) {
+		return graphBackendFramework
+	}
+
+	gated := grovePathway && !component.ManagedByExternalController()
+	if _, selected := dsSelection[component.ComponentName]; selected {
+		gated = true
+	}
+	if gated {
+		return dgd.Spec.BackendFramework
+	}
+
+	return graphBackendFramework
+}
+
 func GetDynamoNamespace(object metav1.Object, service *v1beta1.DynamoComponentDeploymentSharedSpec) string {
 	return v1beta1.ComputeDynamoNamespace(service.GlobalDynamoNamespace, object.GetNamespace(), object.GetName())
 }
@@ -454,7 +488,28 @@ func normalizeDGDComponent(
 		}
 	}
 
+	// The lowering creates a global template only when no authored source exists.
+	if len(ComponentPodTemplates(normalized)) == 0 {
+		normalized.PodTemplate = &corev1.PodTemplateSpec{}
+	}
 	applyDGDTemplateDefaults(normalized, parentDGD, nil, GetComponentDynamoSidecar(normalized) != nil)
+	plannerName, retune, err := planner.ResolveRetuneConfiguration(parentDGD)
+	if err != nil {
+		return nil, err
+	}
+	if retune != nil && (normalized.ComponentName == plannerName || normalized.ComponentName == retune.FrontendComponentName) {
+		// Retune applies only after this lowering has selected and prepared its targets.
+		for _, template := range ComponentPodTemplates(normalized) {
+			main := GetMainContainerFromPodSpec(&template.Spec)
+			if main == nil {
+				template.Spec.Containers = append([]corev1.Container{{Name: commonconsts.MainContainerName}}, template.Spec.Containers...)
+				main = &template.Spec.Containers[0]
+			}
+			if err := retune.Apply(normalized, parentDGD.Name, &template.Spec, main); err != nil {
+				return nil, err
+			}
+		}
+	}
 
 	for _, podTemplate := range EnsureComponentPodTemplates(normalized) {
 		if IsWorkerComponent(string(normalized.ComponentType)) {
@@ -477,6 +532,7 @@ func normalizeDGDComponent(
 		normalized,
 		componentName,
 		normalized.ComponentType == commonconsts.ComponentTypeFrontend,
+		parentDGD.Spec.Env,
 	); err != nil {
 		return nil, err
 	}
@@ -500,8 +556,23 @@ func generateSingleDCDFromNormalized(
 	deployment.Spec.DynamoComponentDeploymentSharedSpec = *component.DeepCopy()
 	deployment.Name = GetDCDResourceName(parentDGD, componentName, rollingUpdateCtx.NewWorkerHash)
 	deployment.Spec.BackendFramework = backendFramework
+	if compatibility.OrderedEnvironmentVariables.Enabled(parentDGD.Annotations) {
+		general, err := rewriteFrontendGeneralEnvironment(component, componentName, parentDGD.Spec.Env)
+		if err != nil {
+			return nil, err
+		}
+		for _, env := range general {
+			deployment.Spec.Env = append(deployment.Spec.Env, *env.DeepCopy())
+		}
+	}
 	deployment.Namespace = parentDGD.Namespace
 	component = &deployment.Spec.DynamoComponentDeploymentSharedSpec
+
+	// Persist the policy snapshot only at the child API boundary; in-memory
+	// normalized components retain authored environment provenance.
+	if compatibility.OrderedEnvironmentVariables.Enabled(parentDGD.Annotations) && shouldApplyKvTransferPolicyToWorkerComponent(component, parentDGD) {
+		compileWorkerKVTransferPolicyEnvironment(component, parentDGD.Spec.Experimental.KvTransferPolicy, parentDGD.Annotations)
+	}
 
 	if err := applyDGDComponentAlphaCompatibilityToDCD(parentDGD, componentName, deployment); err != nil {
 		return nil, err
@@ -621,6 +692,7 @@ func applyDynDeploymentConfig(dcd *v1beta1.DynamoComponentDeployment) error {
 		&dcd.Spec.DynamoComponentDeploymentSharedSpec,
 		GetDCDComponentName(dcd),
 		dcd.IsFrontendComponent(),
+		dcd.Spec.Env,
 	)
 }
 
@@ -628,14 +700,31 @@ func applyDynDeploymentConfigToComponent(
 	component *v1beta1.DynamoComponentDeploymentSharedSpec,
 	componentName string,
 	isFrontend bool,
+	generalEnvironment []corev1.EnvVar,
 ) error {
 	var configuredWorkers *int32
 	for templateIndex, podTemplate := range ComponentPodTemplates(component) {
 		main := GetMainContainer(&v1beta1.DynamoComponentDeploymentSharedSpec{PodTemplate: podTemplate})
-		if main == nil {
+		ordered := compatibility.OrderedEnvironmentVariables.Enabled(podTemplate.Annotations)
+		if main == nil && !ordered {
 			continue
 		}
-		rawConfig := getDynamoDeploymentConfig(main)
+
+		// Semantic graph defaults are separate even when no main was authored.
+		var rawConfig []byte
+		if ordered {
+			var authored []corev1.EnvVar
+			if main != nil {
+				authored = main.Env
+			}
+			value, exists := ResolveEnvironmentValue(generalEnvironment, authored, commonconsts.DynamoDeploymentConfigEnvVar)
+			if !exists || !value.Known {
+				continue
+			}
+			rawConfig = []byte(value.Value)
+		} else {
+			rawConfig = getDynamoDeploymentConfig(main)
+		}
 		if rawConfig == nil {
 			continue
 		}
@@ -644,7 +733,9 @@ func applyDynDeploymentConfigToComponent(
 			if err != nil {
 				return err
 			}
-			setDynamoDeploymentConfig(main, updatedConfig)
+			if main != nil {
+				setDynamoDeploymentConfig(main, updatedConfig, podTemplate.Annotations)
+			}
 			rawConfig = updatedConfig
 		}
 		config, err := ParseDynDeploymentConfig(rawConfig)
@@ -661,8 +752,13 @@ func applyDynDeploymentConfigToComponent(
 			}
 			configuredWorkers = new(*workers)
 		}
-		if err := applyDynDeploymentResources(main, serviceConfig.ServiceArgs.Resources); err != nil {
-			return fmt.Errorf("apply deployment config resources to pod template %d: %w", templateIndex, err)
+		if main == nil && serviceConfig.ServiceArgs.Resources != nil {
+			main = ensureMainContainer(podTemplate)
+		}
+		if main != nil {
+			if err := applyDynDeploymentResources(main, serviceConfig.ServiceArgs.Resources); err != nil {
+				return fmt.Errorf("apply deployment config resources to pod template %d: %w", templateIndex, err)
+			}
 		}
 	}
 	if component.Replicas == nil && configuredWorkers != nil {
@@ -695,7 +791,17 @@ func getDynamoDeploymentConfig(container *corev1.Container) []byte {
 	return nil
 }
 
-func setDynamoDeploymentConfig(container *corev1.Container, config []byte) {
+func setDynamoDeploymentConfig(container *corev1.Container, config []byte, annotations map[string]string) {
+	// Rewrite an authored binding in place; graph bindings stay in their general source.
+	if compatibility.OrderedEnvironmentVariables.Enabled(annotations) {
+		binding := corev1.EnvVar{Name: commonconsts.DynamoDeploymentConfigEnvVar, Value: strings.ReplaceAll(string(config), "$", "$$")}
+		if current := findEnvVar(container.Env, binding.Name); current != nil {
+			*current = binding
+		}
+		return
+	}
+
+	// Preserve the legacy first-match update, including no append when absent.
 	for i := range container.Env {
 		if container.Env[i].Name == commonconsts.DynamoDeploymentConfigEnvVar {
 			container.Env[i].Value = string(config)
@@ -710,10 +816,16 @@ func updateDynDeploymentConfigBytes(rawConfig []byte, serviceName string, newPor
 		return nil, err
 	}
 	if frontend, ok := config[serviceName]; ok {
+		if frontend == nil {
+			return nil, fmt.Errorf("deployment config service %q must be an object", serviceName)
+		}
 		frontend["port"] = newPort
 	} else {
 		for name, frontend := range config {
 			if strings.EqualFold(name, commonconsts.ComponentTypeFrontend) {
+				if frontend == nil {
+					return nil, fmt.Errorf("deployment config service %q must be an object", name)
+				}
 				frontend["port"] = newPort
 				break
 			}
@@ -765,7 +877,18 @@ func applyDynDeploymentResources(container *corev1.Container, resources *Resourc
 	return nil
 }
 
-func MergeEnvs(common, specific []corev1.EnvVar) []corev1.EnvVar {
+// MergeEnvsForOrigin stages environment values for renderer/backend readers.
+// Semantic callers retain the original layers and finalize with semanticenv;
+// staging must not select overrides or invent intermediate ordering constraints.
+// Legacy origins retain their sorted and de-duplicated rendering.
+func MergeEnvsForOrigin(annotations map[string]string, system, user []corev1.EnvVar) []corev1.EnvVar {
+	if compatibility.OrderedEnvironmentVariables.Enabled(annotations) {
+		return slices.Concat(system, user)
+	}
+	return mergeEnvsLegacy(system, user)
+}
+
+func mergeEnvsLegacy(common, specific []corev1.EnvVar) []corev1.EnvVar {
 	envMap := make(map[string]corev1.EnvVar)
 
 	// Add all common environment variables.
@@ -938,162 +1061,6 @@ func getCliqueStartupDependencies(
 	return nil
 }
 
-// ComponentServiceParams contains all the fields needed to generate a Kubernetes
-// Service for a Dynamo component, independent of whether the caller is the DGD
-// (Grove) or DCD controller.
-type ComponentServiceParams struct {
-	ServiceName     string
-	Namespace       string
-	ComponentType   string
-	DynamoNamespace string
-	ComponentName   string // original user-provided name, used in selector
-	Labels          map[string]string
-	Annotations     map[string]string
-	IsK8sDiscovery  bool
-}
-
-func GenerateComponentService(params ComponentServiceParams) (*corev1.Service, error) {
-	var servicePort corev1.ServicePort
-	switch params.ComponentType {
-	case commonconsts.ComponentTypeFrontend:
-		servicePort = corev1.ServicePort{
-			Name:       commonconsts.DynamoServicePortName,
-			Port:       commonconsts.DynamoServicePort,
-			TargetPort: intstr.FromString(commonconsts.DynamoContainerPortName),
-			Protocol:   corev1.ProtocolTCP,
-		}
-	case commonconsts.ComponentTypeEPP:
-		servicePort = corev1.ServicePort{
-			Name:        commonconsts.EPPGRPCPortName,
-			Port:        commonconsts.EPPGRPCPort,
-			TargetPort:  intstr.FromInt(commonconsts.EPPGRPCPort),
-			Protocol:    corev1.ProtocolTCP,
-			AppProtocol: new("http2"),
-		}
-	default:
-		servicePort = corev1.ServicePort{
-			Name:       commonconsts.DynamoSystemPortName,
-			Port:       commonconsts.DynamoSystemPort,
-			TargetPort: intstr.FromString(commonconsts.DynamoSystemPortName),
-			Protocol:   corev1.ProtocolTCP,
-		}
-	}
-
-	labels := make(map[string]string)
-	maps.Copy(labels, params.Labels)
-	if params.IsK8sDiscovery {
-		labels[commonconsts.KubeLabelDynamoDiscoveryBackend] = commonconsts.DiscoveryBackendKubernetes
-		labels[commonconsts.KubeLabelDynamoDiscoveryEnabled] = commonconsts.KubeLabelValueTrue
-	}
-
-	selector := map[string]string{
-		commonconsts.KubeLabelDynamoComponentType: params.ComponentType,
-		commonconsts.KubeLabelDynamoNamespace:     params.DynamoNamespace,
-		commonconsts.KubeLabelDynamoComponent:     params.ComponentName,
-	}
-
-	annotations := make(map[string]string)
-	maps.Copy(annotations, params.Annotations)
-
-	service := &corev1.Service{
-		// Service names must be DNS-1035 labels (no dots). Replace dots with
-		// hyphens so model names like "Qwen3-0.6B" don't cause rejections.
-		Name:        NormalizeKubeResourceName(params.ServiceName),
-		Namespace:   params.Namespace,
-		Labels:      labels,
-		Annotations: annotations,
-		Spec: corev1.ServiceSpec{
-			Selector: selector,
-			Ports:    []corev1.ServicePort{servicePort},
-		},
-	}
-	return service, nil
-}
-
-// maxServiceNameLength is the Kubernetes limit on a Service name, which must be a
-// DNS-1035 label.
-const maxServiceNameLength = 63
-
-// ElasticEPLeaderServiceName returns the name a single-pod elastic-EP leader is
-// reachable at: its component service name plus a "-ray" suffix.
-//
-// That suffix can push a long name past the DNS-1035 limit, which the API server
-// rejects, failing the whole stable-resources reconcile. Truncate with a hash suffix
-// instead, as PCSNameForDGD does. The hash must be deterministic because the follower
-// derives this name independently rather than reading it back from the Service.
-func ElasticEPLeaderServiceName(componentServiceName string) string {
-	name := NormalizeKubeResourceName(componentServiceName + "-ray")
-	if len(name) <= maxServiceNameLength {
-		return name
-	}
-
-	hash := fnv.New32a()
-	hash.Write([]byte(name))
-	suffix := fmt.Sprintf("%04x", hash.Sum32()&0xFFFF)
-	return name[:maxServiceNameLength-len(suffix)-1] + "-" + suffix
-}
-
-// GenerateElasticEPHeadlessService returns a headless Service that gives a single-pod
-// elastic-EP leader a stable address its followers join with
-// `ray start --address=<service>:6379` (see injectElasticEPRayLaunchFlags).
-//
-// Two spec choices are deliberate:
-//
-//   - clusterIP: None, because a load-balanced ClusterIP cannot carry Ray's multi-port
-//     head<->worker traffic.
-//   - PublishNotReadyAddresses, because the leader's engine only starts once its
-//     data-parallel ranks join, so gating the address on readiness would deadlock.
-//
-// The selector matches every pod carrying the component labels, so the caller must emit
-// this only while the component renders as one pod. A follower clique sharing that label
-// would have to narrow the selector to the leader role.
-func GenerateElasticEPHeadlessService(params ComponentServiceParams) *corev1.Service {
-	// Copy the caller's metadata so the Service carries the component's labels and
-	// annotations without aliasing the caller's maps.
-	labels := make(map[string]string)
-	maps.Copy(labels, params.Labels)
-
-	annotations := make(map[string]string)
-	maps.Copy(annotations, params.Annotations)
-
-	// Select the elastic-EP component itself; the caller's single-pod gate is what makes
-	// this resolve to the one leader pod.
-	selector := map[string]string{
-		commonconsts.KubeLabelDynamoComponentType: params.ComponentType,
-		commonconsts.KubeLabelDynamoNamespace:     params.DynamoNamespace,
-		commonconsts.KubeLabelDynamoComponent:     params.ComponentName,
-	}
-
-	return &corev1.Service{
-		Name:        ElasticEPLeaderServiceName(params.ServiceName),
-		Namespace:   params.Namespace,
-		Labels:      labels,
-		Annotations: annotations,
-		Spec: corev1.ServiceSpec{
-			ClusterIP:                corev1.ClusterIPNone,
-			PublishNotReadyAddresses: true,
-			Selector:                 selector,
-			Ports: []corev1.ServicePort{
-				{
-					// Ray GCS head port (VLLMPort). Followers connect their raylet
-					// here via `ray start --address=<svc>:6379`.
-					Name:       "ray-gcs",
-					Port:       6379,
-					TargetPort: intstr.FromInt(6379),
-					Protocol:   corev1.ProtocolTCP,
-				},
-				{
-					// Leader system/health port; the follower's /live gate polls it.
-					Name:       commonconsts.DynamoSystemPortName,
-					Port:       commonconsts.DynamoSystemPort,
-					TargetPort: intstr.FromString(commonconsts.DynamoSystemPortName),
-					Protocol:   corev1.ProtocolTCP,
-				},
-			},
-		},
-	}
-}
-
 func GenerateComponentIngress(ctx context.Context, componentName, componentNamespace string, ingressSpec IngressSpec) *networkingv1.Ingress {
 	resourceName := NormalizeKubeResourceName(componentName)
 	ingress := &networkingv1.Ingress{
@@ -1190,7 +1157,7 @@ func GenerateComponentVirtualService(ctx context.Context, componentName, compone
 // This tells the mesh sidecar how to connect to the EPP's gRPC endpoint,
 // avoiding double-TLS issues when the EPP serves TLS (SecureServing=true).
 func GenerateEPPDestinationRule(serviceName, namespace string, meshConfig configv1alpha1.ServiceMeshConfiguration) *networkingv1beta1.DestinationRule {
-	// Normalize the service name the same way GenerateComponentService does
+	// Normalize the service name the same way componentdeployment.RenderService does
 	// so the DestinationRule host matches the actual Service DNS name.
 	normalizedName := NormalizeKubeResourceName(serviceName)
 
@@ -1507,8 +1474,9 @@ const (
 	roleLaunchOwnedByPodTemplate
 )
 
-// Backend interface for modular backend logic
-// Each backend (SGLang, VLLM, etc.) implements this interface.
+// Backend applies framework-specific container and pod mutations. Environment
+// mutations use the backend's podEnvironment so retained sources and staged
+// container values stay synchronized; its nil receiver retains legacy mutations.
 type Backend interface {
 	UpdateContainer(container *corev1.Container, numberOfNodes int32, role Role, component *v1beta1.DynamoComponentDeploymentSharedSpec, serviceName string, multinodeDeployer MultinodeDeployer, containerGPUs ContainerGPUCount) error
 	UpdatePodSpec(podSpec *corev1.PodSpec, numberOfNodes int32, role Role, component *v1beta1.DynamoComponentDeploymentSharedSpec, serviceName string, multinodeDeployer MultinodeDeployer)
@@ -1540,19 +1508,22 @@ func BackendFactory(
 	operatorConfig *configv1alpha1.OperatorConfiguration,
 	parentGraphDeploymentName string,
 	roleLaunchOwnership roleLaunchOwnership,
+	environment *podEnvironment,
 ) Backend {
 	switch backendFramework {
 	case BackendFrameworkSGLang:
-		return &SGLangBackend{roleLaunchOwnership: roleLaunchOwnership}
+		return &SGLangBackend{roleLaunchOwnership: roleLaunchOwnership, environment: environment}
 	case BackendFrameworkVLLM:
 		return &VLLMBackend{
 			ParentGraphDeploymentName: parentGraphDeploymentName,
 			roleLaunchOwnership:       roleLaunchOwnership,
+			environment:               environment,
 		}
 	case BackendFrameworkTRTLLM:
 		return &TRTLLMBackend{
 			MpiRunSecretName:    operatorConfig.MPI.SSHSecretName,
 			roleLaunchOwnership: roleLaunchOwnership,
+			environment:         environment,
 		}
 	case BackendFrameworkNoop:
 		return &NoopBackend{}
@@ -1585,9 +1556,15 @@ func usesMultinodeTopologyAliases(annotations map[string]string) bool {
 	return compatibility.MultinodeTopologyAliases.Enabled(annotations)
 }
 
-// addMultinodeTopologyEnvVars injects backend-independent aliases for the
-// current pod's rank and leader address into newly created multinode DGDs.
-func addMultinodeTopologyEnvVars(
+func multinodeTopologyEnvironment(serviceName string, deployer MultinodeDeployer) []corev1.EnvVar {
+	return []corev1.EnvVar{
+		{Name: commonconsts.DynamoLeaderAddressEnvVar, Value: deployer.GetLeaderHostname(serviceName)},
+		{Name: commonconsts.DynamoRankEnvVar, Value: deployer.GetPodRank()},
+	}
+}
+
+// addLegacyMultinodeTopologyEnvVars preserves the pre-semantic alias rendering.
+func addLegacyMultinodeTopologyEnvVars(
 	container *corev1.Container,
 	numberOfNodes int32,
 	serviceName string,
@@ -1600,11 +1577,7 @@ func addMultinodeTopologyEnvVars(
 
 	// The aliases are operator-owned so their topology-derived values override
 	// any same-named entries supplied by the component pod template.
-	topologyEnvVars := []corev1.EnvVar{
-		{Name: commonconsts.DynamoLeaderAddressEnvVar, Value: multinodeDeployer.GetLeaderHostname(serviceName)},
-		{Name: commonconsts.DynamoRankEnvVar, Value: multinodeDeployer.GetPodRank()},
-	}
-	container.Env = MergeEnvs(container.Env, topologyEnvVars)
+	container.Env = mergeEnvsLegacy(container.Env, multinodeTopologyEnvironment(serviceName, multinodeDeployer))
 }
 
 // applyDefaultSecurityContext sets secure defaults for pod security context.
@@ -1631,11 +1604,20 @@ func applyDefaultSecurityContext(podSpec *corev1.PodSpec) {
 	}
 }
 
-// GenerateBasePodSpec creates a basic PodSpec with common logic shared between controller and grove
-// Includes standard environment variables (DYNAMO_PORT, NATS_SERVER, ETCD_ENDPOINTS)
-// Deployment-specific environment merging should be handled by the caller
+// GenerateBasePodSpecOptions supplies graph defaults and their policy ownership.
+type GenerateBasePodSpecOptions struct {
+	GeneralEnvironment []corev1.EnvVar
+
+	// KVTransferPolicy contains the compiled runtime bindings, if a graph policy
+	// owns them. The renderer removes authored policy inputs before registering
+	// this source; nil leaves standalone topology configuration user-owned.
+	KVTransferPolicy []corev1.EnvVar
+}
+
+// GenerateBasePodSpec creates a basic PodSpec with common logic shared between controller and grove.
+// Includes standard environment variables (DYNAMO_PORT, NATS_SERVER, ETCD_ENDPOINTS).
 // containerGPUs lazily resolves the main container's scalar or DRA-backed GPU count.
-// component and operatorConfig must be non-nil.
+// component and operatorConfig must be non-nil. At most one options value is accepted.
 func GenerateBasePodSpec(
 	component *v1beta1.DynamoComponentDeploymentSharedSpec,
 	backendFramework BackendFramework,
@@ -1649,13 +1631,30 @@ func GenerateBasePodSpec(
 	serviceName string,
 	deployerOverride MultinodeDeployer, // Optional: overrides factory-created deployer when non-nil
 	containerGPUs ContainerGPUCount,
+	options ...GenerateBasePodSpecOptions,
 ) (*corev1.PodSpec, error) {
+	// Keep optional rendering inputs together without changing existing callers.
+	if len(options) > 1 {
+		return nil, fmt.Errorf("expected at most one base pod spec options value")
+	}
+	var opts GenerateBasePodSpecOptions
+	if len(options) == 1 {
+		opts = options[0]
+	}
+	generalEnvironment := opts.GeneralEnvironment
+
 	// Validate the complete component before selecting its authored role template.
 	component, roleLaunchOwnership, nativeSidecar, err := lowerComponentForRole(component, role)
 	if err != nil {
 		return nil, err
 	}
-	return generateBasePodSpec(
+	environment := newPodEnvironment(GetPodTemplateAnnotations(component), generalEnvironment)
+	environment.ownKVTransferPolicy(component, nativeSidecar, opts.KVTransferPolicy)
+	if environment == nil && len(generalEnvironment) > 0 {
+		component = component.DeepCopy()
+		applyLegacyGeneralEnvironment(component, generalEnvironment)
+	}
+	pod, err := generateBasePodSpec(
 		component,
 		backendFramework,
 		secretsRetriever,
@@ -1670,7 +1669,15 @@ func GenerateBasePodSpec(
 		roleLaunchOwnership,
 		nativeSidecar,
 		containerGPUs,
+		environment,
 	)
+	if err != nil {
+		return nil, err
+	}
+	if err := FinalizePodEnvironment(pod, environment.capture(pod), backendFramework, combinedRuntimeEngineContainerNames(component, nativeSidecar), containerGPUs); err != nil {
+		return nil, err
+	}
+	return pod, nil
 }
 
 // generateBasePodSpecWithDefaults requires non-nil component and operatorConfig.
@@ -1688,12 +1695,18 @@ func generateBasePodSpecWithDefaults(
 	deployerOverride MultinodeDeployer,
 	componentDefaults ComponentDefaults,
 	containerGPUs ContainerGPUCount,
-) (*corev1.PodSpec, error) {
+	options GenerateBasePodSpecOptions,
+) (*corev1.PodSpec, *semanticenv.ContainerLayers, error) {
 	// Stored objects must satisfy admission invariants before defaults are applied.
 	if errs := ValidateComponentSidecarConfiguration(component, field.NewPath("spec")); len(errs) > 0 {
-		return nil, errs.ToAggregate()
+		return nil, nil, errs.ToAggregate()
 	}
-	return generateBasePodSpecWithDefaultsAndOwnership(
+
+	// Selected LPX GPU roles own the same graph policy as ordinary worker runtimes.
+	nativeSidecar := GetComponentDynamoSidecar(component) != nil
+	environment := newPodEnvironment(GetPodTemplateAnnotations(component), options.GeneralEnvironment)
+	environment.ownKVTransferPolicy(component, nativeSidecar, options.KVTransferPolicy)
+	pod, err := generateBasePodSpecWithDefaultsAndOwnership(
 		component,
 		backendFramework,
 		secretsRetriever,
@@ -1707,9 +1720,14 @@ func generateBasePodSpecWithDefaults(
 		deployerOverride,
 		componentDefaults,
 		roleLaunchOwnedByOperator,
-		GetComponentDynamoSidecar(component) != nil,
+		nativeSidecar,
 		containerGPUs,
+		environment,
 	)
+	if err != nil {
+		return nil, nil, err
+	}
+	return pod, environment.capture(pod), nil
 }
 
 func generateBasePodSpec(
@@ -1727,6 +1745,7 @@ func generateBasePodSpec(
 	roleLaunchOwnership roleLaunchOwnership,
 	nativeSidecar bool,
 	containerGPUs ContainerGPUCount,
+	environment *podEnvironment,
 ) (*corev1.PodSpec, error) {
 	return generateBasePodSpecWithDefaultsAndOwnership(
 		component,
@@ -1744,6 +1763,7 @@ func generateBasePodSpec(
 		roleLaunchOwnership,
 		nativeSidecar,
 		containerGPUs,
+		environment,
 	)
 }
 
@@ -1766,6 +1786,7 @@ func generateBasePodSpecWithDefaultsAndOwnership(
 	roleLaunchOwnership roleLaunchOwnership,
 	nativeSidecar bool,
 	containerGPUs ContainerGPUCount,
+	environment *podEnvironment,
 ) (*corev1.PodSpec, error) {
 	// Use the selected runtime sidecar's image, or main in combined-runtime mode.
 	// A compute-only role's engine image does not describe a Dynamo version.
@@ -1792,7 +1813,15 @@ func generateBasePodSpecWithDefaultsAndOwnership(
 		}
 	}
 
+	baseEnvironment := container.Env
+	templateSource := "podTemplate"
+	if roleLaunchOwnership == roleLaunchOwnedByPodTemplate && (role == RoleLeader || role == RoleWorker) {
+		templateSource = "roles[name=" + string(role) + "].podTemplate"
+	}
+	var authoredEnvironment []corev1.EnvVar
 	if main := GetMainContainer(component); main != nil {
+		authoredEnvironment = main.Env
+
 		// Copy the authored container before merging fields and environment variables.
 		main = main.DeepCopy()
 
@@ -1806,7 +1835,7 @@ func generateBasePodSpecWithDefaultsAndOwnership(
 		if err := mergo.Merge(&container, *main, mergo.WithOverride); err != nil {
 			return nil, fmt.Errorf("failed to merge podTemplate main container: %w", err)
 		}
-		container.Env = MergeEnvs(baseEnv, main.Env)
+		container.Env = MergeEnvsForOrigin(annotations, baseEnv, main.Env)
 
 		// An explicitly empty port list clears generated ports as well.
 		if main.Ports != nil {
@@ -1824,6 +1853,16 @@ func generateBasePodSpecWithDefaultsAndOwnership(
 			container.StartupProbe = main.StartupProbe
 		}
 	}
+	if environment != nil {
+		// Rewrite the winning frontend binding without changing its source layer.
+		if component.ComponentType == v1beta1.ComponentTypeFrontend {
+			environment.general, authoredEnvironment, err = rewriteFrontendDeploymentConfig(environment.general, authoredEnvironment, serviceName)
+			if err != nil {
+				return nil, err
+			}
+		}
+		environment.register(&container, templateSource+".spec.containers[name=main].env", baseEnvironment, environment.general, authoredEnvironment)
+	}
 
 	if err := applyCompilationCache(&container, component, backendFramework); err != nil {
 		return nil, err
@@ -1833,7 +1872,7 @@ func generateBasePodSpecWithDefaultsAndOwnership(
 	}
 
 	// Preserve legacy environment rendering before backend-specific additions.
-	container.Env = MergeEnvs(nil, container.Env)
+	container.Env = MergeEnvsForOrigin(annotations, nil, container.Env)
 	frontendSidecarMounts := append([]corev1.VolumeMount(nil), container.VolumeMounts...)
 
 	// Apply backend-specific container modifications
@@ -1846,9 +1885,14 @@ func generateBasePodSpecWithDefaultsAndOwnership(
 	}
 
 	// Main receives topology bindings in both combined-runtime and native-sidecar modes.
-	addMultinodeTopologyEnvVars(&container, numberOfNodes, serviceName, multinodeDeployer, annotations)
+	if environment == nil {
+		addLegacyMultinodeTopologyEnvVars(&container, numberOfNodes, serviceName, multinodeDeployer, annotations)
+	} else if numberOfNodes > 1 && usesMultinodeTopologyAliases(annotations) {
+		bindings := multinodeTopologyEnvironment(serviceName, multinodeDeployer)
+		environment.bind(&container, "operator.multinode", bindings)
+	}
 
-	backend := BackendFactory(backendFramework, operatorConfig, parentGraphDeploymentName, roleLaunchOwnership)
+	backend := BackendFactory(backendFramework, operatorConfig, parentGraphDeploymentName, roleLaunchOwnership, environment)
 	if backend == nil {
 		return nil, fmt.Errorf("unsupported backend framework: %s", backendFramework)
 	}
@@ -1862,7 +1906,7 @@ func generateBasePodSpecWithDefaultsAndOwnership(
 
 	// Cache env remains a backend addition in both worker modes, preserving legacy ordering.
 	if backendFramework == BackendFrameworkVLLM && component.CompilationCache != nil {
-		container.Env = append(container.Env, corev1.EnvVar{Name: "VLLM_CACHE_ROOT", Value: component.CompilationCache.MountPath})
+		environment.appendDefaults(&container, []corev1.EnvVar{{Name: "VLLM_CACHE_ROOT", Value: component.CompilationCache.MountPath}})
 	}
 
 	// get base podspec from component
@@ -1916,14 +1960,26 @@ func generateBasePodSpecWithDefaultsAndOwnership(
 
 	// A declared sidecar receives Dynamo defaults and the same topology bindings as main.
 	if runtime := findRuntimeInitContainer(&podSpec); runtime != nil {
+		var authored []corev1.EnvVar
+		if environment != nil {
+			authored = runtime.Env
+		}
 		if err := mergeDynamoSidecarDefaults(runtime, componentContext); err != nil {
 			return nil, err
 		}
-		addMultinodeTopologyEnvVars(runtime, numberOfNodes, serviceName, multinodeDeployer, annotations)
+		if environment != nil {
+			base := dynamoSidecarBaseContainer(componentContext)
+			environment.register(runtime, templateSource+".spec.initContainers[name=runtime].env", base.Env, environment.general, authored)
+		}
+		if environment == nil {
+			addLegacyMultinodeTopologyEnvVars(runtime, numberOfNodes, serviceName, multinodeDeployer, annotations)
+		} else if numberOfNodes > 1 && usesMultinodeTopologyAliases(annotations) {
+			environment.bind(runtime, "operator.multinode", multinodeTopologyEnvironment(serviceName, multinodeDeployer))
+		}
 	}
 
 	if component.FrontendSidecar != nil {
-		if err := mergeFrontendSidecarDefaults(&podSpec, *component.FrontendSidecar, componentContext, frontendSidecarMounts); err != nil {
+		if err := mergeFrontendSidecarDefaults(&podSpec, *component.FrontendSidecar, componentContext, frontendSidecarMounts, environment); err != nil {
 			return nil, err
 		}
 	}
@@ -1963,7 +2019,13 @@ func generateBasePodSpecWithDefaultsAndOwnership(
 			return nil, fmt.Errorf("failed to apply DRA claim for GMS: %w", err)
 		}
 		// Snapshot workers use GMS V1; snapshot-less workers retain GMS V0.
-		gms.EnsureServerSidecar(&podSpec, &podSpec.Containers[0], snapshotEnabled)
+		if environment == nil {
+			gms.EnsureServerSidecar(&podSpec, &podSpec.Containers[0], snapshotEnabled)
+		} else {
+			environment.capture(&podSpec)
+			gms.EnsureServerSidecarResources(&podSpec, &podSpec.Containers[0], snapshotEnabled)
+			environment.bind(&podSpec.Containers[0], "operator.gpuMemoryService", gms.ClientEnvironment(snapshotEnabled))
+		}
 		for _, name := range gmsSpec.ExtraClientContainers {
 			var container *corev1.Container
 			for i := range podSpec.Containers {
@@ -1975,9 +2037,14 @@ func generateBasePodSpecWithDefaultsAndOwnership(
 			if container == nil {
 				return nil, fmt.Errorf("gpuMemoryService extra client container %q disappeared while rendering the pod", name)
 			}
-			gms.EnsureClient(&podSpec, container)
-			if snapshotEnabled {
-				gms.EnableV1(container)
+			if environment == nil {
+				gms.EnsureClient(&podSpec, container)
+				if snapshotEnabled {
+					gms.EnableV1(container)
+				}
+			} else {
+				gms.EnsureClientResources(&podSpec, container)
+				environment.bind(container, "operator.gpuMemoryService", gms.ClientEnvironment(snapshotEnabled))
 			}
 		}
 	}
@@ -1987,9 +2054,9 @@ func generateBasePodSpecWithDefaultsAndOwnership(
 	if IsIntraPodFailoverEnabled(component) {
 		var err error
 		if snapshotEnabled {
-			err = buildSnapshotFailoverPod(&podSpec, numberOfNodes, backendFramework)
+			err = buildSnapshotFailoverPod(&podSpec, numberOfNodes, backendFramework, environment)
 		} else {
-			err = buildColdStartFailoverPod(&podSpec, numberOfNodes, backendFramework)
+			err = buildColdStartFailoverPod(&podSpec, numberOfNodes, backendFramework, environment)
 		}
 		if err != nil {
 			return nil, fmt.Errorf("failed to build failover pod: %w", err)
@@ -2011,7 +2078,7 @@ func validateContainerVolumeMounts(volumeMounts []corev1.VolumeMount) error {
 	return nil
 }
 
-func mergeContainerByName(base *corev1.Container, override *corev1.Container) error {
+func mergeContainerByName(base *corev1.Container, override *corev1.Container, annotations map[string]string) error {
 	if override == nil {
 		return nil
 	}
@@ -2021,7 +2088,7 @@ func mergeContainerByName(base *corev1.Container, override *corev1.Container) er
 	if err := mergo.Merge(base, *user, mergo.WithOverride); err != nil {
 		return err
 	}
-	base.Env = MergeEnvs(baseEnv, user.Env)
+	base.Env = MergeEnvsForOrigin(annotations, baseEnv, user.Env)
 	if user.LivenessProbe != nil {
 		base.LivenessProbe = user.LivenessProbe.DeepCopy()
 	}
@@ -2044,7 +2111,7 @@ func applyCompilationCache(container *corev1.Container, component *v1beta1.Dynam
 	}
 	mountPath := compilationCache.MountPath
 	if mountPath == "" {
-		mountPath = getDefaultCompilationCacheMountPoint(backendFramework)
+		mountPath = DefaultCompilationCacheMountPoint(backendFramework)
 		if mountPath == "" {
 			return fmt.Errorf("compilationCache.mountPath is required for backend framework %s (no default available)", backendFramework)
 		}
@@ -2158,7 +2225,7 @@ func appendMissingPVCVolumesForMounts(volumes []corev1.Volume, mounts []corev1.V
 	return ordered
 }
 
-func mergeFrontendSidecarDefaults(podSpec *corev1.PodSpec, sidecarName string, parentContext ComponentContext, parentMounts []corev1.VolumeMount) error {
+func mergeFrontendSidecarDefaults(podSpec *corev1.PodSpec, sidecarName string, parentContext ComponentContext, parentMounts []corev1.VolumeMount, environment *podEnvironment) error {
 	for i := range podSpec.Containers {
 		if podSpec.Containers[i].Name != sidecarName {
 			continue
@@ -2199,7 +2266,8 @@ func mergeFrontendSidecarDefaults(podSpec *corev1.PodSpec, sidecarName string, p
 		if err := mergo.Merge(&base, *user, mergo.WithOverride); err != nil {
 			return fmt.Errorf("failed to merge frontend sidecar %q: %w", sidecarName, err)
 		}
-		base.Env = MergeEnvs(baseEnv, user.Env)
+		base.Env = MergeEnvsForOrigin(parentContext.Annotations, baseEnv, user.Env)
+		environment.register(&base, "podTemplate.spec.containers[name="+sidecarName+"].env", baseEnv, nil, user.Env)
 
 		// Replace complete probes so handlers cannot merge with the defaults.
 		// Workloads created before operator 1.7.0 keep the field merge above so an
@@ -2292,10 +2360,12 @@ func generateComponentContext(component *v1beta1.DynamoComponentDeploymentShared
 	return componentContext, nil
 }
 
-// GeneratePodSpecForComponent creates a PodSpec for Grove deployments.
-// component and dynamoDeployment must not be nil.
-// deployerOverride may be nil to use the default multinode deployer from the factory.
-func GeneratePodSpecForComponent(
+// GeneratePodSpecForComponentStaged retains source layers for providers that
+// still add bindings or omit containers. After those transformations, callers must
+// call FinalizePodEnvironment with the selected backend and combined-runtime engines.
+// Nil layers retain legacy rendering, including its earlier backend processing.
+// overrides may be nil; otherwise it supplies one more-specific user layer per container.
+func GeneratePodSpecForComponentStaged(
 	component *v1beta1.DynamoComponentDeploymentSharedSpec,
 	backendFramework BackendFramework,
 	secretsRetriever SecretsRetriever,
@@ -2307,17 +2377,26 @@ func GeneratePodSpecForComponent(
 	serviceName string,
 	deployerOverride MultinodeDeployer,
 	containerGPUs ContainerGPUCount,
-) (*corev1.PodSpec, error) {
+	overrides map[string]semanticenv.Layer,
+) (*corev1.PodSpec, *semanticenv.ContainerLayers, error) {
 	// Validate the complete component before selecting its authored role template.
 	component, ownership, nativeSidecar, err := lowerComponentForRole(component, role)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return generatePodSpecForComponent(
+	environment := newPodEnvironment(dynamoDeployment.Annotations, dynamoDeployment.Spec.Env)
+	if environment != nil {
+		environment.overrides = overrides
+	}
+	pod, err := generatePodSpecForComponent(
 		component, backendFramework, secretsRetriever, dynamoDeployment,
 		role, numberOfNodes, operatorConfig, multinodeDeploymentType,
-		serviceName, deployerOverride, ownership, nativeSidecar, nil, containerGPUs,
+		serviceName, deployerOverride, ownership, nativeSidecar, nil, containerGPUs, environment,
 	)
+	if err != nil {
+		return nil, nil, err
+	}
+	return pod, environment.capture(pod), nil
 }
 
 func generatePodSpecForComponent(
@@ -2335,6 +2414,7 @@ func generatePodSpecForComponent(
 	nativeSidecar bool,
 	groveClusterTopologyDomains []v1beta1.TopologyDomain,
 	containerGPUs ContainerGPUCount,
+	environment *podEnvironment,
 ) (*corev1.PodSpec, error) {
 	if component == nil {
 		return nil, fmt.Errorf("component is nil")
@@ -2343,12 +2423,37 @@ func generatePodSpecForComponent(
 		return nil, fmt.Errorf("dynamoDeployment is nil")
 	}
 	component = component.DeepCopy()
+	if shouldApplyKvTransferPolicyToWorkerComponent(component, dynamoDeployment) {
+		environment.ownKVTransferPolicy(component, nativeSidecar, KVTransferPolicyEnvironment(dynamoDeployment.Spec.Experimental.KvTransferPolicy))
+	}
+
+	// Direct rendering prepares its template before applying graph defaults or features.
+	if len(ComponentPodTemplates(component)) == 0 {
+		component.PodTemplate = &corev1.PodTemplateSpec{}
+	}
 	applyDGDTemplateDefaults(component, dynamoDeployment, groveClusterTopologyDomains, nativeSidecar)
+	plannerName, retune, err := planner.ResolveRetuneConfiguration(dynamoDeployment)
+	if err != nil {
+		return nil, err
+	}
+	if retune != nil && (component.ComponentName == plannerName || component.ComponentName == retune.FrontendComponentName) {
+		// Direct rendering owns the same explicit preparation as the child-DCD path.
+		for _, template := range ComponentPodTemplates(component) {
+			main := GetMainContainerFromPodSpec(&template.Spec)
+			if main == nil {
+				template.Spec.Containers = append([]corev1.Container{{Name: commonconsts.MainContainerName}}, template.Spec.Containers...)
+				main = &template.Spec.Containers[0]
+			}
+			if err := retune.Apply(component, dynamoDeployment.Name, &template.Spec, main); err != nil {
+				return nil, err
+			}
+		}
+	}
 	if operatorConfig == nil {
 		operatorConfig = &configv1alpha1.OperatorConfiguration{}
 	}
 
-	podSpec, err := generateBasePodSpec(component, backendFramework, secretsRetriever, dynamoDeployment.Name, dynamoDeployment.Namespace, role, numberOfNodes, operatorConfig, multinodeDeploymentType, serviceName, deployerOverride, roleLaunchOwnership, nativeSidecar, containerGPUs)
+	podSpec, err := generateBasePodSpec(component, backendFramework, secretsRetriever, dynamoDeployment.Name, dynamoDeployment.Namespace, role, numberOfNodes, operatorConfig, multinodeDeploymentType, serviceName, deployerOverride, roleLaunchOwnership, nativeSidecar, containerGPUs, environment)
 	if err != nil {
 		return nil, err
 	}
@@ -2384,6 +2489,21 @@ func ResolveContainerGPUs(
 	return int64(gpuCount), nil
 }
 
+// applyLegacyGeneralEnvironment retains the legacy graph-to-container flattening.
+// component must not be nil. Semantic origins keep these layers separate.
+func applyLegacyGeneralEnvironment(component *v1beta1.DynamoComponentDeploymentSharedSpec, general []corev1.EnvVar) {
+	for _, podTemplate := range EnsureComponentPodTemplates(component) {
+		main := ensureMainContainer(podTemplate)
+		main.Env = mergeEnvsLegacy(general, main.Env)
+		for i := range podTemplate.Spec.InitContainers {
+			runtime := &podTemplate.Spec.InitContainers[i]
+			if runtime.Name == commonconsts.RuntimeContainerName {
+				runtime.Env = mergeEnvsLegacy(general, runtime.Env)
+			}
+		}
+	}
+}
+
 func applyDGDTemplateDefaults(
 	component *v1beta1.DynamoComponentDeploymentSharedSpec,
 	dynamoDeployment *v1beta1.DynamoGraphDeployment,
@@ -2393,19 +2513,8 @@ func applyDGDTemplateDefaults(
 	if component == nil || dynamoDeployment == nil {
 		return
 	}
-	if len(dynamoDeployment.Spec.Env) > 0 {
-		for _, podTemplate := range EnsureComponentPodTemplates(component) {
-			main := ensureMainContainer(podTemplate)
-			main.Env = MergeEnvs(dynamoDeployment.Spec.Env, main.Env)
-
-			// When configured, apply global env to the Dynamo sidecar as well as main.
-			for i := range podTemplate.Spec.InitContainers {
-				runtime := &podTemplate.Spec.InitContainers[i]
-				if runtime.Name == commonconsts.RuntimeContainerName {
-					runtime.Env = MergeEnvs(dynamoDeployment.Spec.Env, runtime.Env)
-				}
-			}
-		}
+	if len(dynamoDeployment.Spec.Env) > 0 && !compatibility.OrderedEnvironmentVariables.Enabled(dynamoDeployment.Annotations) {
+		applyLegacyGeneralEnvironment(component, dynamoDeployment.Spec.Env)
 	}
 
 	// Bake KV transfer policy env vars and topology projection into worker pod
@@ -2413,15 +2522,16 @@ func applyDGDTemplateDefaults(
 	// lacks the parent DGD). Workers publish these in their MDC so the router
 	// reads policy per-worker.
 	if shouldApplyKvTransferPolicyToWorkerComponent(component, dynamoDeployment) {
-		applyKvTransferPolicyToWorkerComponent(component, dynamoDeployment.Spec.Experimental.KvTransferPolicy, groveClusterTopologyDomains, sidecarMode)
+		applyKvTransferPolicyToWorkerComponent(component, dynamoDeployment.Spec.Experimental.KvTransferPolicy, groveClusterTopologyDomains, sidecarMode, dynamoDeployment.Annotations)
 	}
 
 	propagateDGDSpecMetadata(dynamoDeployment, component)
 	propagateDGDAnnotations(dynamoDeployment.GetAnnotations(), component)
 }
 
-// EffectiveDGDComponentTemplates applies the same defaults used when rendering
-// DGD component Pods. It leaves the stored DGD unchanged.
+// EffectiveDGDComponentTemplates applies graph defaults for input consumers and
+// leaves the stored DGD unchanged. Semantic general/container source lists remain
+// separate: final operator bindings are only available in Pod rendering.
 func EffectiveDGDComponentTemplates(dgd *v1beta1.DynamoGraphDeployment, component *v1beta1.DynamoComponentDeploymentSharedSpec) ([]*corev1.PodTemplateSpec, error) {
 	var alpha v1alpha1.DynamoGraphDeployment
 	if err := alpha.ConvertFrom(dgd); err != nil {
@@ -2429,6 +2539,12 @@ func EffectiveDGDComponentTemplates(dgd *v1beta1.DynamoGraphDeployment, componen
 	}
 	effective := component.DeepCopy()
 	applyDGDTemplateDefaults(effective, dgd, nil, GetComponentDynamoSidecar(effective) != nil)
+	if compatibility.OrderedEnvironmentVariables.Enabled(dgd.Annotations) {
+		// Runtime defaults exist even when the author omitted the main container.
+		for _, template := range EnsureComponentPodTemplates(effective) {
+			ensureMainContainer(template)
+		}
+	}
 	return ComponentPodTemplates(effective), nil
 }
 
@@ -2450,6 +2566,7 @@ func applyKvTransferPolicyToWorkerComponent(
 	kvt *v1beta1.KvTransferPolicy,
 	groveClusterTopologyDomains []v1beta1.TopologyDomain,
 	sidecarMode bool,
+	annotations map[string]string,
 ) {
 	if component == nil || kvt == nil {
 		return
@@ -2463,9 +2580,26 @@ func applyKvTransferPolicyToWorkerComponent(
 		if sidecarMode && runtime.Name != commonconsts.RuntimeContainerName {
 			continue
 		}
-		runtime.Env = MergeEnvs(removeWorkerKvTransferPolicyEnvVars(runtime.Env), workerKvTransferPolicyEnvVars(kvt))
+		if !compatibility.OrderedEnvironmentVariables.Enabled(annotations) {
+			runtime.Env = mergeEnvsLegacy(KVTransferPolicyEnvironment(kvt), removeWorkerKvTransferPolicyEnvVars(runtime.Env))
+		}
 		runtime.VolumeMounts = appendTopologyLabelVolumeMount(runtime.VolumeMounts, TopologyLabelVolumeMount())
 		podTemplate.Spec.Volumes = appendTopologyLabelVolume(podTemplate.Spec.Volumes, TopologyLabelVolume(kvt, groveClusterTopologyDomains))
+	}
+}
+
+// compileWorkerKVTransferPolicyEnvironment snapshots graph-owned runtime values
+// into persisted child templates without changing in-memory normalized sources.
+func compileWorkerKVTransferPolicyEnvironment(component *v1beta1.DynamoComponentDeploymentSharedSpec, policy *v1beta1.KvTransferPolicy, annotations map[string]string) {
+	native := GetComponentDynamoSidecar(component) != nil
+	for _, template := range ComponentPodTemplates(component) {
+		runtime := findRuntimeInitContainer(&template.Spec)
+		if runtime == nil && !native {
+			runtime = ensureMainContainer(template)
+		}
+		if runtime != nil {
+			runtime.Env = MergeEnvsForOrigin(annotations, KVTransferPolicyEnvironment(policy), removeWorkerKvTransferPolicyEnvVars(runtime.Env))
+		}
 	}
 }
 
@@ -2509,7 +2643,9 @@ func ApplyDGDComponentTopologyAnnotations(
 	return result
 }
 
-func workerKvTransferPolicyEnvVars(kvt *v1beta1.KvTransferPolicy) []corev1.EnvVar {
+// KVTransferPolicyEnvironment returns the runtime bindings compiled from a graph
+// policy. kvt must not be nil; optional settings remain absent when unset.
+func KVTransferPolicyEnvironment(kvt *v1beta1.KvTransferPolicy) []corev1.EnvVar {
 	enforcement := string(kvt.Enforcement)
 	if enforcement == "" {
 		enforcement = string(v1beta1.KvTransferEnforcementRequired)
@@ -2535,7 +2671,7 @@ func removeWorkerKvTransferPolicyEnvVars(envs []corev1.EnvVar) []corev1.EnvVar {
 	}
 	filtered := make([]corev1.EnvVar, 0, len(envs))
 	for _, env := range envs {
-		if isWorkerKvTransferPolicyEnvVar(env.Name) {
+		if slices.Contains(workerKvTransferPolicyEnvNames, env.Name) {
 			continue
 		}
 		filtered = append(filtered, env)
@@ -2543,17 +2679,12 @@ func removeWorkerKvTransferPolicyEnvVars(envs []corev1.EnvVar) []corev1.EnvVar {
 	return filtered
 }
 
-func isWorkerKvTransferPolicyEnvVar(name string) bool {
-	switch name {
-	case commonconsts.EnvKvTransferDomain,
-		commonconsts.EnvKvTransferEnforcement,
-		commonconsts.EnvKvTransferPreferredWeight,
-		commonconsts.EnvTopologyEnabled,
-		commonconsts.EnvTopologyMountPath:
-		return true
-	default:
-		return false
-	}
+var workerKvTransferPolicyEnvNames = []string{
+	commonconsts.EnvKvTransferDomain,
+	commonconsts.EnvKvTransferEnforcement,
+	commonconsts.EnvKvTransferPreferredWeight,
+	commonconsts.EnvTopologyEnabled,
+	commonconsts.EnvTopologyMountPath,
 }
 
 func appendTopologyLabelVolumeMount(mounts []corev1.VolumeMount, mount corev1.VolumeMount) []corev1.VolumeMount {
@@ -2799,7 +2930,7 @@ func buildCliqueFromTemplate(p cliqueParams, template corev1.PodTemplateSpec) (*
 	annotations = applyRestartAnnotation(annotations, p.componentName, p.restartState, p.existingRestartAnnotations)
 	clique.Annotations = annotations
 
-	injectKaiSchedulerIfEnabled(clique, p.runtimeConfig, p.validatedQueueName)
+	injectKaiSchedulerIfEnabled(clique, p.runtimeConfig, p.validatedQueueName, p.operatorConfig.Orchestrators.KaiScheduler.SchedulerName)
 	injectVolcanoSchedulerIfEnabled(clique, p.runtimeConfig)
 	return clique, nil
 }
@@ -2931,6 +3062,16 @@ func GenerateGrovePodCliqueSet(
 		}
 	}
 
+	// New origins match DCD generation so a commandless component inherits the
+	// sibling's engine; legacy origins keep per-component resolution.
+	graphBackendFramework := dynamoDeployment.Spec.BackendFramework
+	if compatibility.GraphWideBackendInheritance.Enabled(dynamoDeployment.Annotations) {
+		graphBackendFramework, err = BackendFrameworkForGeneratedDCDs(dynamoDeployment)
+		if err != nil {
+			return nil, fmt.Errorf("failed to determine graph backend framework: %w", err)
+		}
+	}
+
 	for i := range dynamoDeployment.Spec.Components {
 		sourceComponent := &dynamoDeployment.Spec.Components[i]
 		if isDelegatedComponent(sourceComponent, isDelegated) {
@@ -2939,8 +3080,7 @@ func GenerateGrovePodCliqueSet(
 		component := sourceComponent.DeepCopy()
 		prepareGroveComponentForRendering(component, existingPodCliqueSet, workerHash)
 		componentName := component.ComponentName
-		// Determine backend framework using hybrid approach
-		backendFramework, err := getBackendFrameworkFromComponent(component, dynamoDeployment)
+		backendFramework, err := DetermineBackendFrameworkForComponent(component, graphBackendFramework)
 		if err != nil {
 			return nil, fmt.Errorf("failed to determine backend framework for component %s: %w", componentName, err)
 		}
@@ -3181,6 +3321,7 @@ func generatePodSpecForRole(
 	containerGPUs ContainerGPUCount,
 ) (*corev1.PodSpec, error) {
 	isInterPodGMS := component.IsInterPodGMSEnabled()
+	environment := newPodEnvironment(dynamoDeployment.Annotations, dynamoDeployment.Spec.Env)
 
 	if r.Role == RoleGMS {
 		// GMS weight server: generate a base engine spec then transform it
@@ -3188,7 +3329,7 @@ func generatePodSpecForRole(
 			component, backendFramework, secretsRetriever, dynamoDeployment,
 			RoleMain, 1, operatorConfig,
 			commonconsts.MultinodeDeploymentTypeGrove, serviceName, nil,
-			roleLaunchOwnership, nativeSidecar, groveClusterTopologyDomains, containerGPUs,
+			roleLaunchOwnership, nativeSidecar, groveClusterTopologyDomains, containerGPUs, environment,
 		)
 		if err != nil {
 			return nil, fmt.Errorf("failed to generate base podSpec for GMS: %w", err)
@@ -3197,7 +3338,11 @@ func generatePodSpecForRole(
 		if err != nil {
 			return nil, fmt.Errorf("failed to get GPU count for GMS weight server: %w", err)
 		}
-		return gmsWeightServerPodSpec(basePodSpec, r.Rank, int(gpuCount)), nil
+		gmsPodSpec := gmsWeightServerPodSpec(basePodSpec, r.Rank, int(gpuCount), environment)
+		if err := FinalizePodEnvironment(gmsPodSpec, environment.capture(gmsPodSpec), backendFramework, nil, containerGPUs); err != nil {
+			return nil, err
+		}
+		return gmsPodSpec, nil
 	}
 
 	// Engine pod (or non-GMS pod): optionally use a rank-aware deployer for multinode inter-pod GMS
@@ -3210,14 +3355,17 @@ func generatePodSpecForRole(
 		component, backendFramework, secretsRetriever, dynamoDeployment,
 		r.Role, numberOfNodes, operatorConfig,
 		commonconsts.MultinodeDeploymentTypeGrove, serviceName, deployer,
-		roleLaunchOwnership, nativeSidecar, groveClusterTopologyDomains, containerGPUs,
+		roleLaunchOwnership, nativeSidecar, groveClusterTopologyDomains, containerGPUs, environment,
 	)
 	if err != nil {
 		return nil, err
 	}
 
 	if isInterPodGMS {
-		augmentEngineForGMS(podSpec, r.Rank, component.IsInterPodFailoverEnabled())
+		augmentEngineForGMS(podSpec, r.Rank, component.IsInterPodFailoverEnabled(), environment)
+	}
+	if err := FinalizePodEnvironment(podSpec, environment.capture(podSpec), backendFramework, combinedRuntimeEngineContainerNames(component, nativeSidecar), containerGPUs); err != nil {
+		return nil, err
 	}
 
 	return podSpec, nil
@@ -3247,8 +3395,6 @@ func generatePodMetadata(
 	maps.Copy(labels, GetPodTemplateLabels(component))
 	maps.Copy(annotations, GetPodTemplateAnnotations(component))
 	// Apply system labels after user merge to prevent override
-	labels[commonconsts.KubeLabelDynamoSelector] = GetDCDResourceName(dynamoDeployment, componentName, "")
-	labels[commonconsts.KubeLabelDynamoGraphDeploymentName] = dynamoDeployment.Name
 	labels[commonconsts.KubeLabelDynamoComponent] = componentName
 	if component.ComponentType != "" {
 		labels[commonconsts.KubeLabelDynamoComponentType] = string(component.ComponentType)
@@ -3276,7 +3422,7 @@ func generatePodMetadata(
 		labels[commonconsts.KubeLabelDynamoDiscoveryBackend] = commonconsts.DiscoveryBackendKubernetes
 		labels[commonconsts.KubeLabelDynamoDiscoveryEnabled] = commonconsts.KubeLabelValueTrue
 	}
-	return metav1.ObjectMeta{Labels: labels, Annotations: annotations}
+	return grove.RenderPodMetadata(dynamoDeployment.Name, GetDCDResourceName(dynamoDeployment, componentName, ""), metav1.ObjectMeta{Labels: labels, Annotations: annotations})
 }
 
 func getDGDComponentAlphaLabels(dgd *v1beta1.DynamoGraphDeployment, componentName string) map[string]string {
@@ -3352,8 +3498,10 @@ func DetectBackendFrameworkFromArgs(command []string, args []string) (BackendFra
 		return BackendFrameworkNoop, nil
 	}
 
+	// Admission returns this error: keep the order stable and never echo the container command.
 	if len(detected) > 1 {
-		return "", fmt.Errorf("multiple backend frameworks detected from command: %v in %q", detected, fullCommand)
+		slices.Sort(detected)
+		return "", fmt.Errorf("multiple backend frameworks detected from command: %v", detected)
 	}
 
 	return detected[0], nil
@@ -3416,10 +3564,11 @@ func determineBackendFramework(
 	return BackendFrameworkNoop, nil
 }
 
-// determineBackendFrameworkForComponent inspects every complete authored
+// DetermineBackendFrameworkForComponent inspects every complete authored
 // PodTemplate source. Role-template mode may omit the component-level template,
-// so backend detection must not depend on that legacy location.
-func determineBackendFrameworkForComponent(
+// so backend detection must not depend on that legacy location. A nil component
+// resolves to the noop backend.
+func DetermineBackendFrameworkForComponent(
 	component *v1beta1.DynamoComponentDeploymentSharedSpec,
 	explicitBackendFramework string,
 ) (BackendFramework, error) {
@@ -3475,19 +3624,19 @@ func getBackendFrameworkFromComponent(
 	component *v1beta1.DynamoComponentDeploymentSharedSpec,
 	dynamoDeployment *v1beta1.DynamoGraphDeployment,
 ) (BackendFramework, error) {
-	return determineBackendFrameworkForComponent(component, dynamoDeployment.Spec.BackendFramework)
+	return DetermineBackendFrameworkForComponent(component, dynamoDeployment.Spec.BackendFramework)
 }
 
 // GetBackendFrameworkFromDynamoComponent determines backend framework for a DynamoComponentDeployment
 func GetBackendFrameworkFromDynamoComponent(dynComponent *v1beta1.DynamoComponentDeployment) (BackendFramework, error) {
-	return determineBackendFrameworkForComponent(
+	return DetermineBackendFrameworkForComponent(
 		&dynComponent.Spec.DynamoComponentDeploymentSharedSpec,
 		dynComponent.Spec.BackendFramework,
 	)
 }
 
-// getDefaultCompilationCacheMountPoint returns the default mount point for compilation cache based on backend framework
-func getDefaultCompilationCacheMountPoint(backendFramework BackendFramework) string {
+// DefaultCompilationCacheMountPoint returns the default mount point for compilation cache based on backend framework
+func DefaultCompilationCacheMountPoint(backendFramework BackendFramework) string {
 	switch backendFramework {
 	case BackendFrameworkVLLM:
 		return commonconsts.DefaultVLLMCacheMountPoint

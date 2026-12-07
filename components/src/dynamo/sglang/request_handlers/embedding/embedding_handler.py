@@ -28,9 +28,8 @@ def _encode_floats_to_base64(floats: List[float]) -> str:
     ``encoding_format=base64`` spec: raw little-endian ``float32`` bytes
     are concatenated and base64-encoded with the standard alphabet.
 
-    Mirrors the Rust ``encode_floats_to_base64`` helper in
-    ``lib/llm/src/preprocessor.rs`` so the two backend code paths
-    produce identical bytes for the same input.
+    The frontend decodes this format with the Rust
+    ``decode_base64_to_floats`` helper in ``lib/frontend/preprocessor/src/lib.rs``.
     """
     packed = struct.pack(f"<{len(floats)}f", *floats)
     return base64.b64encode(packed).decode("ascii")
