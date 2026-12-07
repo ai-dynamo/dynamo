@@ -39,6 +39,7 @@ from dynamo.vllm.backend_args import (
 from dynamo.vllm.benchmark_points import RANDOM_KDA_WORKER
 from dynamo.vllm.constants import DisaggregationMode
 from dynamo.vllm.kv_connector_protocols import MULTI_CONNECTOR_WRAPPERS
+from dynamo.vllm.schedulers.scheduler_control import scheduler_control_enabled
 from dynamo.vllm.schedulers.work_step_telemetry import work_steps_enabled
 
 from . import envs
@@ -59,11 +60,16 @@ INSTRUMENTED_SCHEDULER_CLS = "dynamo.vllm.instrumented_scheduler.InstrumentedSch
 WORK_STEP_SCHEDULER_CLS = (
     "dynamo.vllm.schedulers.work_step_scheduler.WorkStepTelemetryScheduler"
 )
+SCHEDULER_CONTROL_SCHEDULER_CLS = (
+    "dynamo.vllm.schedulers.scheduler_control_scheduler.SchedulerControlScheduler"
+)
 _KNOWN_INSTRUMENTED_SCHEDULER_CLASSES = frozenset(
     {
         INSTRUMENTED_SCHEDULER_CLS,
         WORK_STEP_SCHEDULER_CLS,
         "dynamo.vllm.schedulers.WorkStepTelemetryScheduler",
+        SCHEDULER_CONTROL_SCHEDULER_CLS,
+        "dynamo.vllm.schedulers.SchedulerControlScheduler",
     }
 )
 
@@ -514,16 +520,33 @@ def update_engine_config_with_dynamo(
     )
 
     fpm_enabled = _forward_pass_metrics_enabled(dynamo_config)
+    scheduler_control_on = scheduler_control_enabled()
     work_steps_on = work_steps_enabled()
     existing_cls = getattr(engine_config, "scheduler_cls", None)
-    if work_steps_on:
+    if scheduler_control_on:
         if existing_cls is None:
+            defaults["scheduler_cls"] = SCHEDULER_CONTROL_SCHEDULER_CLS
+            logger.info(
+                "Scheduler control enabled: scheduler_cls set to "
+                "SchedulerControlScheduler"
+            )
+        elif not _is_known_instrumented_scheduler_cls(existing_cls):
+            logger.warning(
+                "DYN_ENABLE_SCHEDULER_CONTROL is set but scheduler_cls "
+                f"is already '{existing_cls}'. SchedulerControlScheduler will NOT "
+                "be injected. To use scheduler control, either remove "
+                "--scheduler-cls or subclass SchedulerControlScheduler."
+            )
+    if work_steps_on:
+        if existing_cls is None and "scheduler_cls" not in defaults:
             defaults["scheduler_cls"] = WORK_STEP_SCHEDULER_CLS
             logger.info(
                 "Request work-step telemetry enabled: scheduler_cls set to "
                 "WorkStepTelemetryScheduler"
             )
-        elif not _is_known_instrumented_scheduler_cls(existing_cls):
+        elif existing_cls is not None and not _is_known_instrumented_scheduler_cls(
+            existing_cls
+        ):
             logger.warning(
                 "DYN_ENABLE_REQUEST_WORK_STEPS is set but scheduler_cls "
                 f"is already '{existing_cls}'. WorkStepTelemetryScheduler will NOT "
