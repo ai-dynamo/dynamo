@@ -11,7 +11,7 @@ Send a new prompt to one worker, then the same prompt to another. If KVCR moved 
 
 - Use a prompt no worker has seen. The command below adds a random ID to each run.
 - Send nothing to the second worker first.
-- A cache hit alone does not prove a transfer. Confirm it with the counters or the log in step 3.
+- A cache hit alone does not prove a transfer. Confirm it with the counters or the log in step 4.
 
 The routing headers pin each request to a worker for this test only. In normal use, omit them and let the router choose.
 
@@ -21,14 +21,23 @@ The routing headers pin each request to a worker for this test only. In normal u
    for i in 1 2 3 4 5 6 7 8; do
      curl -s localhost:8000/v1/completions -H 'content-type: application/json' \
        -d "{\"model\":\"Qwen/Qwen3-0.6B\",\"prompt\":\"probe $i $RANDOM\",\"max_tokens\":1,\"nvext\":{\"extra_fields\":[\"worker_id\"]}}" \
-       | python3 -c 'import json, sys; print(json.load(sys.stdin)["nvext"]["worker_id"])'
+       | python3 -c 'import json, sys; print(json.load(sys.stdin)["nvext"]["worker_id"]["decode_worker_id"])'
    done | sort -u
    ```
 
-2. Send a new prompt to the source worker, then to the target. Each call prints the cached token count:
+   For a data-parallel worker, print `decode_dp_rank` the same way to see its ranks.
+
+2. On vLLM, record the KVCR counters on each worker's metrics port (`DYN_SYSTEM_PORT`: `8081` and `8082` in the examples, or only `8081` for one worker with two ranks):
 
    ```bash
-   PROMPT="$(uuidgen) $(printf 'section %s cache routing data ' $(seq 200))"
+   counters() { curl -s localhost:$1/metrics | grep -E 'vllm:kvcr_(transfer_blocks_total|duration_seconds_count)'; }
+   counters 8081; counters 8082
+   ```
+
+3. Send a new prompt to the source worker, then to the target. Each call prints the cached token count:
+
+   ```bash
+   PROMPT="$RANDOM$RANDOM $(printf 'section %s cache routing data ' $(seq 200))"
    ask() {
      curl -s localhost:8000/v1/completions -H 'content-type: application/json' "$@" \
        -d "{\"model\":\"Qwen/Qwen3-0.6B\",\"prompt\":\"$PROMPT\",\"max_tokens\":16,\"temperature\":0}" \
@@ -41,18 +50,15 @@ The routing headers pin each request to a worker for this test only. In normal u
 
    To test two ranks of one data-parallel worker, use the same worker ID for both and add `-H 'x-dynamo-dp-rank: 0'` to the first call and `-H 'x-dynamo-dp-rank: 1'` to the second.
 
-3. Confirm the transfer:
+4. Confirm the transfer:
 
 <Tabs>
 <Tab title="vLLM">
 
-Read the KVCR counters from the worker metrics port (`DYN_SYSTEM_PORT`, `8081` in [Configure KVCR for vLLM](configure-kvcr-vllm.md)) before step 2 and again after:
+Run `counters 8081; counters 8082` again and compare with step 2:
 
-```bash
-curl -s localhost:8081/metrics | grep -E 'vllm:kvcr_(transfer_blocks_total|duration_seconds_count)'
-```
-
-`vllm:kvcr_transfer_blocks_total{operation="remote_deliver"}` should grow on the target, and no `vllm:kvcr_duration_seconds_count` with `result="partial"` or `result="failed"` should grow.
+- `vllm:kvcr_transfer_blocks_total{operation="remote_deliver"}` grew on the target, and `operation="source_write"` grew by the same count on the source. With a KVCR pool, the source also shows `local_fill`.
+- No `vllm:kvcr_duration_seconds_count` with `result="partial"` or `result="failed"` grew.
 
 </Tab>
 <Tab title="SGLang (Preview)">
@@ -67,7 +73,7 @@ SGLang does not export KVCR metrics. Check the target worker's log:
 </Tab>
 </Tabs>
 
-On Kubernetes, port-forward the frontend and a worker's metrics port (`9090` in the Pod) first, for example `kubectl port-forward -n "$NAMESPACE" pod/<frontend-pod> 8000 &` and `kubectl port-forward -n "$NAMESPACE" pod/<worker-pod> 8081:9090 &`. The vLLM Kubernetes examples use a block size of 16.
+On Kubernetes, port-forward the frontend and each worker's metrics port (`9090` in the Pod) to the same local ports first: `kubectl port-forward -n "$NAMESPACE" pod/<frontend-pod> 8000 &`, then `pod/<worker-0-pod> 8081:9090 &` and `pod/<worker-1-pod> 8082:9090 &`. The vLLM Kubernetes examples use a block size of 16.
 
 If the target reports 0 cached tokens, see [Troubleshoot KVCR](troubleshoot-kvcr.mdx#no-transfer-happens). For a scripted end-to-end check that also compares outputs, see the KVCR Quick Start for [vLLM](https://github.com/ai-dynamo/kvcr/blob/v0.2.0/docs/quick-start-vllm.md) and [SGLang](https://github.com/ai-dynamo/kvcr/blob/v0.2.0/docs/quick-start-sglang.md).
 

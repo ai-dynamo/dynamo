@@ -126,6 +126,6 @@ The frontend's `--no-router-kv-events` only controls whether the router consumes
 | Setting | Effect |
 |---|---|
 | Busy thresholds (`--active-decode-blocks-threshold`, `--active-prefill-tokens-threshold`, `--active-prefill-tokens-threshold-frac`) | Remove a worker from the candidates while it is over the limit. Change them at runtime with the [`/busy_threshold` admin endpoint](../../../../reference/components/frontend-configuration.mdx#admin). |
-| `--router-queue-threshold` | Holds the whole routing decision while every eligible worker exceeds `threshold * max_num_batched_tokens`, so the request is routed on fresh load once there is room. `nvext.agent_hints.strict_priority` picks the queue tier; `nvext.agent_hints.priority` adjusts order within it. |
+| `--router-queue-threshold` (deprecated; use `prefill_busy_threshold_frac` on a policy class) | Holds the whole routing decision while every eligible worker exceeds `threshold * max_num_batched_tokens`, so the request is routed on fresh load once there is room. `nvext.agent_hints.strict_priority` picks the queue tier; `nvext.agent_hints.priority` adjusts order within it. |
 
 See [Router Filtering](worker-filtering.md), [Request Rejection](../../../../kubernetes/fault-tolerance/request-rejection.md) and [Priority Scheduling](../../../../use-cases/agents/priority-scheduling.mdx).

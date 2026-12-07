@@ -1,7 +1,7 @@
 ---
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-title: Run KVCR Guard on Kubernetes with SGLang
+title: Deploy KVCR Guard with SGLang
 subtitle: Deploy SGLang Linker-mode workers whose KVCR cache survives an engine crash
 ---
 
@@ -59,7 +59,7 @@ This example uses Kubernetes discovery; it does not need etcd.
    kubectl get pods -n "$NAMESPACE" -w
    ```
 
-3. Port-forward port 8000 of the frontend Pod and confirm a cross-worker transfer as in [Run KVCR on Kubernetes with SGLang](kvcr-kubernetes-sglang.md#check-it-works). In Linker mode the second response shows `cached_tokens` greater than 0; the worker log does not show the HiCache prefetch line.
+3. Port-forward port 8000 of the frontend Pod and confirm a cross-worker transfer as in [Deploy KVCR with SGLang](kvcr-kubernetes-sglang.md#check-it-works). In Linker mode the second response shows `cached_tokens` greater than 0; the worker log does not show the HiCache prefetch line.
 
 ## Verify Recovery
 
@@ -88,5 +88,5 @@ Pin each request to a worker as in [Check It Works](kvcr-kubernetes-sglang.md#ch
 ## Related Topics
 
 - [Configure KVCR Linker Mode for SGLang](configure-kvcr-sglang-linker.md)
-- [Run KVCR on Kubernetes with SGLang](kvcr-kubernetes-sglang.md)
+- [Deploy KVCR with SGLang](kvcr-kubernetes-sglang.md)
 - [KV Cache Runner (KVCR)](kvcr.md)

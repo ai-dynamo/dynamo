@@ -25,7 +25,7 @@ Without any server, this warning is expected: Dynamo tries `localhost:8001` and 
 
 The log shows `Server download succeeded`, then `Failed to resolve local model path after server download ... Falling back to direct download.` The Model Express client in Dynamo looks for the server's snapshot under `$HOME/.model-express/cache` (`/home/dynamo/.model-express/cache` in the Dynamo images), but the shared volume is mounted somewhere else. The direct download then reuses files already in `HF_HUB_CACHE` but still calls the hub, and fails if the hub is unreachable.
 
-Mount the server's volume at `/home/dynamo/.model-express/cache` and set `HF_HUB_CACHE` to the same path, as in [Deploy Model Express on Kubernetes](deploy-model-express-kubernetes.mdx#point-dynamo-at-the-server).
+Mount the server's volume at `/home/dynamo/.model-express/cache` and set `HF_HUB_CACHE` to the same path, as in [Deploy Model Express](deploy-model-express-kubernetes.mdx#point-dynamo-at-the-server).
 
 </Accordion>
 <Accordion title="Every restart streams the whole model from the server again">

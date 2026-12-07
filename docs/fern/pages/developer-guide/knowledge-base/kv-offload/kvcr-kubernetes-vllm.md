@@ -1,7 +1,7 @@
 ---
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-title: Run KVCR on Kubernetes with vLLM
+title: Deploy KVCR with vLLM
 subtitle: Deploy vLLM workers with an in-process KVCR pool
 ---
 
@@ -9,7 +9,7 @@ import { DeploymentPathSwitch } from "@/components/DeploymentPathSwitch";
 
 <DeploymentPathSwitch />
 
-The [`agg.yaml`](https://github.com/ai-dynamo/dynamo/blob/main/examples/backends/vllm/deploy/kvcr/agg.yaml) example deploys a frontend with the KV router and two vLLM workers on two nodes. Each worker runs KVCR in-process with its own KVCR pool (`secondary_g2_slots: 1024`). The cache is lost when a worker restarts; for crash recovery, see [Run KVCR Guard on Kubernetes with vLLM](kvcr-guard-kubernetes-vllm.md).
+The [`agg.yaml`](https://github.com/ai-dynamo/dynamo/blob/main/examples/backends/vllm/deploy/kvcr/agg.yaml) example deploys a frontend with the KV router and two vLLM workers on two nodes. Each worker runs KVCR in-process with its own KVCR pool (`secondary_g2_slots: 1024`). The cache is lost when a worker restarts; for crash recovery, see [Deploy KVCR Guard with vLLM](kvcr-guard-kubernetes-vllm.md).
 
 This example uses etcd discovery.
 
@@ -46,7 +46,7 @@ This example uses etcd discovery.
    kubectl get pods -n "$NAMESPACE" -w
    ```
 
-3. Port-forward port 8000 of the frontend Pod, then confirm a cross-worker transfer with [Verify and Monitor KVCR](kvcr-testing-monitoring-vllm.md), using the two worker IDs. Each worker serves its metrics on port 9090 of its Pod; reach a worker's metrics with `kubectl port-forward -n "$NAMESPACE" pod/<worker-pod> 9090` and read them at `localhost:9090/metrics`.
+3. Port-forward port 8000 of the frontend Pod, then confirm a cross-worker transfer with [Verify and Monitor KVCR](kvcr-testing-monitoring-vllm.md), using the two worker IDs. Each worker serves its metrics on port 9090 of its Pod; forward them to local ports `8081` and `8082` as shown on that page.
 
    The example sets no `--block-size`, so blocks are 16 tokens and `cached_tokens` is a multiple of 16.
 
@@ -55,5 +55,5 @@ To change the pool size, edit `secondary_g2_slots` in the worker's `kv-transfer-
 ## Related Topics
 
 - [Configure KVCR for vLLM](configure-kvcr-vllm.md)
-- [Run KVCR Guard on Kubernetes with vLLM](kvcr-guard-kubernetes-vllm.md)
+- [Deploy KVCR Guard with vLLM](kvcr-guard-kubernetes-vllm.md)
 - [Verify and Monitor KVCR](kvcr-testing-monitoring-vllm.md)

@@ -31,10 +31,10 @@ Every replica in a worker set must have the same model deployment card checksum.
 
 | Mode | Use it when |
 |---|---|
-| `round-robin` (default), `random` | Workers are interchangeable and prompts share little prefix. |
+| `round-robin` (default; `kv` when `--router-policy-config` is set), `random` | Workers are interchangeable and prompts share little prefix. |
 | `least-loaded` | Request cost varies and cache reuse does not matter. |
 | `kv` | Prompts share prefixes, such as chat history, agents or RAG. Needs KV events, or `--no-router-kv-events` for approximate routing. |
-| `device-aware-weighted` | CPU and non-CPU workers share an endpoint. Set `DYN_ENCODER_CUDA_TO_CPU_RATIO`. |
+| `device-aware-weighted` | CPU and non-CPU workers share an endpoint. Optionally set `DYN_ENCODER_CUDA_TO_CPU_RATIO` (default `8`). |
 | `direct` | An upstream component has already picked the worker. |
 
 ### Worker-Selection Policies

@@ -62,7 +62,7 @@ The context describes the partition; each stage reads the request through `Worke
 
 - A pin is an explicit request target, a hard session binding to one rank, or the worker Dynamo chose when it previewed the route. Dynamo offers a policy only the pinned worker, and a classifier's soft target cannot override it. A binding passed only as `affinity_target()` is not a pin.
 - `expected_output_tokens()` is the caller's `nvext.agent_hints.osl` on the OpenAI-compatible endpoints. vLLM's `/inference/v1/generate` passes `max_tokens`, a cap rather than an estimate, and the Decision APIs pass the zero or one token their scoring request generates.
-- A larger `priority_jump()` or `strict_priority()` is served sooner under `fcfs`, `lcfs` and `wspt`; under `fcfs`, `priority_jump()` is a head start in seconds. `edf` uses neither.
+- A larger `priority_jump()` or `strict_priority()` is served sooner under `fcfs` and `wspt`; under `fcfs`, `priority_jump()` is a head start in seconds. `edf` uses neither.
 
 | `WorkerSelectionRequest` accessor | Meaning |
 |---|---|

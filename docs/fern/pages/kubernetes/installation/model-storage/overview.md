@@ -44,4 +44,4 @@ Storage is especially important for large models and multi-node deployments. A s
 2. Create or verify the storage class and persistent volume claims.
 3. Follow [Shared Storage for Model Caching](../install-dynamo.md#shared-storage-for-model-caching) to connect the storage to a Dynamo deployment.
 
-To download each model once and serve it to every worker, or to stream weights from a running worker to new replicas, add Model Express: see [Deploy Model Express on Kubernetes](../../../developer-guide/knowledge-base/modular-components/model-express/deploy-model-express-kubernetes.mdx).
+To download each model once and serve it to every worker, or to stream weights from a running worker to new replicas, add Model Express: see [Deploy Model Express](../../../developer-guide/knowledge-base/modular-components/model-express/deploy-model-express-kubernetes.mdx).

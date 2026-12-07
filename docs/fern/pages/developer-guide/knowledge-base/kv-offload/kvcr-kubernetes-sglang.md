@@ -1,7 +1,7 @@
 ---
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-title: Run KVCR on Kubernetes with SGLang
+title: Deploy KVCR with SGLang
 subtitle: Deploy SGLang workers that share KV cache through KVCR in HiCache mode
 ---
 
@@ -14,7 +14,7 @@ import { DeploymentPathSwitch } from "@/components/DeploymentPathSwitch";
 
 The worker's liveness probe allows 10 minutes, because SGLang builds a kernel on its first request and the default probe restarts the worker before it finishes.
 
-The [`sglang-agg-hicache.yaml`](https://github.com/ai-dynamo/dynamo/blob/main/examples/backends/sglang/deploy/kvcr/sglang-agg-hicache.yaml) example deploys a frontend with the KV router and two SGLang workers on two nodes. Each worker runs KVCR as its HiCache storage backend with its own KVCR pool (`local_dram_bytes`, 8 GiB in the example). The cache is lost when a worker restarts; for crash recovery, see [Run KVCR Guard on Kubernetes with SGLang](kvcr-guard-kubernetes-sglang.md).
+The [`sglang-agg-hicache.yaml`](https://github.com/ai-dynamo/dynamo/blob/main/examples/backends/sglang/deploy/kvcr/sglang-agg-hicache.yaml) example deploys a frontend with the KV router and two SGLang workers on two nodes. Each worker runs KVCR as its HiCache storage backend with its own KVCR pool (`local_dram_bytes`, 8 GiB in the example). The cache is lost when a worker restarts; for crash recovery, see [Deploy KVCR Guard with SGLang](kvcr-guard-kubernetes-sglang.md).
 
 This example uses Kubernetes discovery; it does not need etcd.
 
@@ -92,5 +92,5 @@ To change the pool size, edit `local_dram_bytes` in the worker's `--hicache-stor
 ## Related Topics
 
 - [Configure KVCR for SGLang](configure-kvcr-sglang.md)
-- [Run KVCR Guard on Kubernetes with SGLang](kvcr-guard-kubernetes-sglang.md)
+- [Deploy KVCR Guard with SGLang](kvcr-guard-kubernetes-sglang.md)
 - [KV Cache Runner (KVCR)](kvcr.md)

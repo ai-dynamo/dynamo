@@ -1,7 +1,7 @@
 ---
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-title: Run KVCR Guard on Kubernetes with vLLM
+title: Deploy KVCR Guard with vLLM
 subtitle: Deploy vLLM workers whose KVCR cache survives an engine crash
 ---
 
@@ -53,7 +53,7 @@ This example uses Kubernetes discovery; it does not need etcd.
    kubectl get pods -n "$NAMESPACE" -w
    ```
 
-3. Port-forward port 8000 of the frontend Pod, then confirm a cross-worker transfer with [Verify and Monitor KVCR](kvcr-testing-monitoring-vllm.md), using the two worker IDs. Each worker serves its metrics on port 9090 of its Pod; reach a worker's metrics with `kubectl port-forward -n "$NAMESPACE" pod/<worker-pod> 9090` and read them at `localhost:9090/metrics`.
+3. Port-forward port 8000 of the frontend Pod, then confirm a cross-worker transfer with [Verify and Monitor KVCR](kvcr-testing-monitoring-vllm.md), using the two worker IDs. Each worker serves its metrics on port 9090 of its Pod; forward them to local ports `8081` and `8082` as shown on that page.
 
 ## Verify Recovery
 
@@ -88,4 +88,4 @@ Pin each request to a worker as in [Verify a Transfer](kvcr-testing-monitoring-v
 
 - [Configure KVCR for vLLM](configure-kvcr-vllm.md)
 - [Verify and Monitor KVCR](kvcr-testing-monitoring-vllm.md)
-- [Run KVCR on Kubernetes with vLLM](kvcr-kubernetes-vllm.md)
+- [Deploy KVCR with vLLM](kvcr-kubernetes-vllm.md)

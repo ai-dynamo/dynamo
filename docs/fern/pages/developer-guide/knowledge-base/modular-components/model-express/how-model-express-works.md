@@ -5,7 +5,7 @@ title: How Model Express Works
 subtitle: The model-file path, the weight loader's strategy chain, and the fallback at each step
 ---
 
-Model Express touches a Dynamo deployment in two places. Dynamo's model download path asks the Model Express server for model files, and the engine's weight loader can hand weight loading to the Model Express loader. This page explains both paths, how they fall back, and how they combine. To set them up, see [Deploy Model Express on Kubernetes](deploy-model-express-kubernetes.mdx) and [Load Weights with Model Express](load-weights-with-model-express.mdx).
+Model Express touches a Dynamo deployment in two places. Dynamo's model download path asks the Model Express server for model files, and the engine's weight loader can hand weight loading to the Model Express loader. This page explains both paths, how they fall back, and how they combine. To set them up, see [Deploy Model Express](deploy-model-express-kubernetes.mdx) and [Load Weights with Model Express](load-weights-with-model-express.mdx).
 
 Behavior described here matches Dynamo `main`, which pins Model Express 0.7.0.
 

@@ -83,7 +83,7 @@ Most KVCR problems show up in one of two ways: the worker does not start, or `ca
 
 **Cause.** Without Guard, the KVCR pool lives in the worker process and goes away with it.
 
-**Fix.** Use Guard so the pool survives an engine crash: [Run KVCR Guard on Kubernetes with vLLM](kvcr-guard-kubernetes-vllm.md) or [with SGLang](kvcr-guard-kubernetes-sglang.md). For how Guard and the KV state agent work, see [KV Cache Runner (KVCR)](kvcr.md#in-process-vs-guard-sidecar).
+**Fix.** Use Guard so the pool survives an engine crash: [Deploy KVCR Guard with vLLM](kvcr-guard-kubernetes-vllm.md) or [with SGLang](kvcr-guard-kubernetes-sglang.md). For how Guard and the KV state agent work, see [KV Cache Runner (KVCR)](kvcr.md#in-process-vs-guard-sidecar).
 
 ## Peers Cannot Read a Crashed Worker's Guard
 

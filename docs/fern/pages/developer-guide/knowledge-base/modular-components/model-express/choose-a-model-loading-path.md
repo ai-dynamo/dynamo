@@ -22,7 +22,7 @@ How a Dynamo deployment gets its model depends on where the weights start, what 
 
 Use this when your cluster has `ReadWriteMany` storage, such as Amazon EFS, Azure Files, Azure Managed Lustre, or Filestore. The server downloads each model once into the volume, and every frontend and worker reads it from there. Without a server, the first pods to start each download the model at the same time and can hit Hugging Face rate limits; the server serializes that into one download.
 
-Set up: [Deploy Model Express on Kubernetes](deploy-model-express-kubernetes.mdx).
+Set up: [Deploy Model Express](deploy-model-express-kubernetes.mdx).
 
 ## Server Streaming Without Shared Storage
 

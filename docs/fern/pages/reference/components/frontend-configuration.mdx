@@ -213,7 +213,7 @@ router. See [Router Guide](../../developer-guide/knowledge-base/modular-componen
   limit fails as resource exhausted (HTTP 529 by default) until an idle session expires. Replica
   sync copies bindings to every frontend, so size the limit for the sessions live across all
   frontends; sync is best effort, so it is not a hard fleet-wide cap. Has no effect unless
-  `--router-session-affinity-ttl-secs` is set. Available since v1.7.
+  `--router-session-affinity-ttl-secs` is set. Available since v1.8.
 
   Environment variable: `DYN_ROUTER_SESSION_AFFINITY_MAX_ENTRIES`
 </ParamField>
@@ -506,7 +506,7 @@ Configure scoring through [default policy parameters](../../developer-guide/know
   **Deprecated; still accepted with a warning.** Set `policy_classes[].queue_policy` in `--router-policy-config`.
 
   Queue scheduling policy. `fcfs` optimizes tail Time To First Token (TTFT); `wspt` optimizes average
-  TTFT. The CLI accepts only these two; a policy class also accepts `edf` and `lcfs`.
+  TTFT. The CLI accepts only these two; a policy class also accepts `edf`.
 
   <span className="enum-values"><span className="enum-label">Allowed values:</span> <Badge intent="note" minimal>fcfs</Badge> <Badge intent="note" minimal>wspt</Badge></span>
 
@@ -607,7 +607,7 @@ The roles are `aggregated`, `prefill`, `decode` and `encode`. A role's value is 
 - The policies come from the catalog linked into the Python bindings by default. A build without default features, and the standalone EPP, link no catalog and reject a configured policy at startup.
 - A configured policy that is not linked into the build fails startup with a list of the policies that are. The router never falls back silently.
 - A policy validates its own `parameters` at startup. An unknown key or an out-of-range value stops the process and names the key.
-- The older `instances` form, named instances that roles reference, still loads with a deprecation warning. Move each instance's `type` and `parameters` under its role.
+- The older `worker_selection.instances` form, named instances that roles reference, still loads with a deprecation warning and is scheduled for removal in v1.8. Move each instance's `type` and `parameters` under its role.
 - Role selections are startup settings. They can also be set with the flags below or the Python `KvRouterConfig` constructor, but they are not part of serialized `KvRouterConfig` JSON, and `KvRouterConfig.from_json` rejects those keys.
 
 For each role, the first match wins:
@@ -631,7 +631,7 @@ Steps 1 and 2 exist only for prefill and decode. An override value is a policy t
 | `dynamo-default-cost-fn` | The default cost model with tunable parameters. |
 | `kvcr` | The default cost model plus credit, at `shared_cache_multiplier`, for blocks a worker could copy from a peer through a KV fetch hint. |
 | `thunderagent` | Follows the paired ThunderAgent classifier's worker and rank choice, else the least-loaded worker. |
-| `dynamo-two-tier-cost-fn` | Ranks by active requests first, then device prefix overlap. Ported from the experimental SGLang router's `cache_aware_zmq` policy; the defaults reproduce it. |
+| `dynamo-two-tier-cost-fn` | Picks the least-loaded worker when active requests are badly imbalanced; otherwise the least-loaded worker with the most device prefix overlap, if that overlap passes `cache_threshold`; otherwise the least-loaded worker. Ported from the experimental SGLang router's `cache_aware_zmq` policy; the defaults reproduce it. |
 | `dynamo-sticky-min-load` | Binds a session's first request to the least-loaded worker and keeps later requests with the same `X-Dynamo-Session-ID` there, ignoring cache and load, until the worker leaves the candidate set. Inspired by SMG's `manual` policy with `assignment_mode: min_load`. |
 
 #### Default policy parameters
@@ -659,8 +659,8 @@ Steps 1 and 2 exist only for prefill and decode. An override value is a policy t
 | Policy | Parameter | Default | Meaning |
 |---|---|---|---|
 | `dynamo-two-tier-cost-fn` | `cache_threshold` | `0.5` | Fraction, `[0.0, 1.0]`, of the request's blocks that must be on the best worker's device before the cache tier applies. Compared strictly. |
-| `dynamo-two-tier-cost-fn` | `balance_abs_threshold` | `32` | Minimum spread in active requests before the load tier applies. |
-| `dynamo-two-tier-cost-fn` | `balance_rel_threshold` | `1.1` | Minimum ratio, at least `1.0`, of the largest to the smallest active-request count before the load tier applies. |
+| `dynamo-two-tier-cost-fn` | `balance_abs_threshold` | `32` | The load tier applies only when the spread in active requests is greater than this. |
+| `dynamo-two-tier-cost-fn` | `balance_rel_threshold` | `1.1` | The load tier also needs the largest active-request count to be greater than this ratio, at least `1.0`, times the smallest. |
 | `dynamo-sticky-min-load` | `max_idle_secs` | `14400` | Seconds, greater than `0`, a binding can go unused before it is dropped. |
 | `dynamo-sticky-min-load` | `eviction_interval_secs` | `60` | Minimum seconds between sweeps for idle bindings. |
 
@@ -684,7 +684,7 @@ The `router` section's values override the matching flags and environment variab
 |---|---|---|
 | `name` | yes | Unique, metric-safe name (`[A-Za-z0-9_.-]+`). |
 | `quantum` | yes | Positive integer DRR share, in uncached input tokens. |
-| `queue_policy` | no | `edf` (default), `fcfs`, `lcfs` or `wspt`. |
+| `queue_policy` | no | `edf` (default), `fcfs` or `wspt`. |
 | `slo_ttft_ms` | no | TTFT budget in whole milliseconds, `1` to `4294967295`; `0` is rejected. |
 | `controlled_delay` | no | `edf` only, default `false`. Rejects a waiting request when its due time passes; `true` with another policy fails startup. |
 | `prefill_busy_threshold_frac` | no | A worker is busy when its active prefill tokens exceed this fraction of `max_num_batched_tokens`. |
@@ -696,14 +696,13 @@ The `router` section's values override the matching flags and environment variab
 |---|---|---|
 | `edf` | The classifier's explicit deadline, else router ingress plus `slo_ttft_ms`; requests with neither go last, in arrival order. | Per-class TTFT budgets |
 | `fcfs` | `priority_jump - arrival_offset` | Tail TTFT |
-| `lcfs` | `priority_jump + arrival_offset`, newest first | Short waits for the newest requests |
 | `wspt` | `(1 + priority_jump) / scheduling_cost_tokens`, where `scheduling_cost_tokens = max(1, raw_isl_tokens - cached_tokens)` | Average TTFT |
 
 - Clients pick a class with its exact name in `x-dynamo-meta-policy-class`; without it, a request uses `default_policy_class`. An unknown name fails the request with HTTP 400. A request classifier can set the class with `set_policy_class` before that check.
 - `default_policy_class` is required with more than one class and optional with one.
 - Profiles resolve as the model's profile, then the root profile, then a synthetic `default` class. A model profile replaces the root profile completely. Without a file, the `default` class queues only when `--router-queue-threshold` is set.
 - A class queues only when it has a busy threshold and every eligible worker is busy, or when a dispatch gate holds the request. Absolute and fractional thresholds combine with OR.
-- The queue key is `(strict_priority, due_at, policy_key)`, where `due_at` is only a classifier's explicit deadline, so a higher strict tier always wins. For `fcfs`, `lcfs` and `wspt`, `nvext.agent_hints.strict_priority` selects the tier and `nvext.agent_hints.priority` adjusts order within the policy. `edf` ignores both. The soft `priority` can still affect a backend engine with priority scheduling on.
+- The queue key is `(strict_priority, due_at, policy_key)`, where `due_at` is only a classifier's explicit deadline, so a higher strict tier always wins. For `fcfs` and `wspt`, `nvext.agent_hints.strict_priority` selects the tier and `nvext.agent_hints.priority` adjusts order within the policy. `edf` ignores both. The soft `priority` can still affect a backend engine with priority scheduling on.
 - The TTFT budget counts from router ingress and bounds only the wait for admission. It does not limit an admitted request or predict its TTFT.
 - Expired requests count in `dynamo_frontend_router_admission_rejected_total` with `reason="due_time_passed"`. In every class, a classifier's explicit deadline expires a waiting request.
 - `default_policy_family`, `uncached_isl_buckets`, `policy_family` and `cache_bucket` are removed. A profile that sets any of them, even to `null` or an empty value, fails to load and names the field.
@@ -888,7 +887,7 @@ With the flat flags, MoE models require `ais_tp_size * ais_attention_dp_size == 
 </ParamField>
 
 <ParamField path="--active-prefill-tokens-threshold" type="integer" default="null">
-  Deprecated; will be removed in v1.7. Use `--active-prefill-tokens-threshold-frac`.
+  **Deprecated; still accepted with a warning.** Use `--active-prefill-tokens-threshold-frac`.
 
   Absolute active-prefill-token threshold. A numeric value greater than or equal to `0` independently
   enables this check. Uses OR logic with the fractional prefill threshold.

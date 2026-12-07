@@ -9,7 +9,7 @@ These steps hand a worker's weight loading to the Model Express loader. With pee
 
 ## Before You Begin
 
-- A Model Express server with a Kubernetes or Redis metadata backend. See [Deploy Model Express on Kubernetes](deploy-model-express-kubernetes.mdx).
+- A Model Express server with a Kubernetes or Redis metadata backend. See [Deploy Model Express](deploy-model-express-kubernetes.mdx).
 - `MODEL_EXPRESS_URL` set on the workers, through the platform chart or the DGD's `spec.env`. The RDMA strategy is skipped without a server address.
 - A Dynamo vLLM or SGLang runtime image. Both include the `modelexpress` package (0.7.0 on `main`). The TensorRT-LLM image does not, and Dynamo has no TensorRT-LLM integration for the Model Express loader.
 - For P2P: GPU nodes on an RDMA fabric such as InfiniBand, RoCE, or AWS EFA, with the RDMA device plugin that exposes it to pods. The resource name, such as `rdma/ib`, depends on your cluster.

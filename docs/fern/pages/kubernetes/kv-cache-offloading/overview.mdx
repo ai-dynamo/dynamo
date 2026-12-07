@@ -37,10 +37,10 @@ Each deployment page lists its exact requirements.
 
 | Engine | Page | What it deploys |
 |---|---|---|
-| vLLM | [Run KVCR on Kubernetes with vLLM](../../developer-guide/knowledge-base/kv-offload/kvcr-kubernetes-vllm.md) | A frontend with the KV router and two vLLM workers on two nodes, each with an in-process KVCR pool. Example: [`examples/backends/vllm/deploy/kvcr/agg.yaml`](https://github.com/ai-dynamo/dynamo/blob/main/examples/backends/vllm/deploy/kvcr/agg.yaml) |
-| vLLM, cache survives a worker crash | [Run KVCR Guard on Kubernetes with vLLM](../../developer-guide/knowledge-base/kv-offload/kvcr-guard-kubernetes-vllm.md) | The same, with the pool in a Guard service beside each worker |
-| SGLang | [Run KVCR on Kubernetes with SGLang](../../developer-guide/knowledge-base/kv-offload/kvcr-kubernetes-sglang.md) | Two SGLang workers sharing KV cache through KVCR. **Preview**: needs a custom image built from unmerged changes |
-| SGLang, cache survives a worker crash | [Run KVCR Guard on Kubernetes with SGLang](../../developer-guide/knowledge-base/kv-offload/kvcr-guard-kubernetes-sglang.md) | The same, with Guard. **Preview**: needs unmerged changes |
+| vLLM | [Deploy KVCR with vLLM](../../developer-guide/knowledge-base/kv-offload/kvcr-kubernetes-vllm.md) | A frontend with the KV router and two vLLM workers on two nodes, each with an in-process KVCR pool. Example: [`examples/backends/vllm/deploy/kvcr/agg.yaml`](https://github.com/ai-dynamo/dynamo/blob/main/examples/backends/vllm/deploy/kvcr/agg.yaml) |
+| vLLM, cache survives a worker crash | [Deploy KVCR Guard with vLLM](../../developer-guide/knowledge-base/kv-offload/kvcr-guard-kubernetes-vllm.md) | The same, with the pool in a Guard service beside each worker |
+| SGLang | [Deploy KVCR with SGLang](../../developer-guide/knowledge-base/kv-offload/kvcr-kubernetes-sglang.md) | Two SGLang workers sharing KV cache through KVCR. **Preview**: needs a custom image built from unmerged changes |
+| SGLang, cache survives a worker crash | [Deploy KVCR Guard with SGLang](../../developer-guide/knowledge-base/kv-offload/kvcr-guard-kubernetes-sglang.md) | The same, with Guard. **Preview**: needs unmerged changes |
 
 After deploying, [Verify and Monitor KVCR](../../developer-guide/knowledge-base/kv-offload/kvcr-testing-monitoring-vllm.md) shows how to confirm that a transfer happened. By default the router credits only blocks a worker already holds; to make it choose a worker that could fetch a prefix, see [Tune Routing for KVCR](../../developer-guide/knowledge-base/kv-offload/kvcr-routing-tuning.md).
 

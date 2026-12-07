@@ -192,6 +192,6 @@ Fields of `kv_connector_extra_config` that KVCR depends on:
 ## Related Topics
 
 - [Verify and Monitor KVCR](kvcr-testing-monitoring-vllm.md)
-- [Run KVCR on Kubernetes with vLLM](kvcr-kubernetes-vllm.md)
-- [Run KVCR Guard on Kubernetes with vLLM](kvcr-guard-kubernetes-vllm.md)
+- [Deploy KVCR with vLLM](kvcr-kubernetes-vllm.md)
+- [Deploy KVCR Guard with vLLM](kvcr-guard-kubernetes-vllm.md)
 - [KV Cache Runner (KVCR)](kvcr.md)

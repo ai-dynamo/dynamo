@@ -106,10 +106,10 @@ See the [KVCR framework support list](https://github.com/ai-dynamo/kvcr#framewor
 |---|---|---|
 | Configure on one server | [Configure KVCR for vLLM](configure-kvcr-vllm.md) | [Configure KVCR for SGLang](configure-kvcr-sglang.md) |
 | Linker mode, with Guard | Not applicable | [Configure KVCR Linker Mode for SGLang](configure-kvcr-sglang-linker.md) |
-| Kubernetes | [Run KVCR on Kubernetes with vLLM](kvcr-kubernetes-vllm.md) | [Run KVCR on Kubernetes with SGLang](kvcr-kubernetes-sglang.md) |
-| Kubernetes with Guard | [Run KVCR Guard on Kubernetes with vLLM](kvcr-guard-kubernetes-vllm.md) | [Run KVCR Guard on Kubernetes with SGLang](kvcr-guard-kubernetes-sglang.md) |
+| Kubernetes | [Deploy KVCR with vLLM](kvcr-kubernetes-vllm.md) | [Deploy KVCR with SGLang](kvcr-kubernetes-sglang.md) |
+| Kubernetes with Guard | [Deploy KVCR Guard with vLLM](kvcr-guard-kubernetes-vllm.md) | [Deploy KVCR Guard with SGLang](kvcr-guard-kubernetes-sglang.md) |
 | Verify and monitor | [Verify and Monitor KVCR](kvcr-testing-monitoring-vllm.md) | [Verify and Monitor KVCR](kvcr-testing-monitoring-vllm.md) (SGLang tab) |
-| Troubleshoot | [Troubleshoot KVCR](troubleshoot-kvcr.mdx) | [Troubleshoot KVCR](troubleshoot-kvcr.mdx#sg-lang-preview) |
+| Troubleshoot | [Troubleshoot KVCR](troubleshoot-kvcr.mdx) | [Troubleshoot KVCR](troubleshoot-kvcr.mdx#sglang-preview) |
 
 Both engines: [How KV Hints Work](kv-hints.md), [Tune Routing for KVCR](kvcr-routing-tuning.md).
 
