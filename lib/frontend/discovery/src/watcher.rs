@@ -409,6 +409,10 @@ impl ModelWatcher {
         discovery_stream: DiscoveryStream,
         namespace_filter: NamespaceFilter,
     ) {
+        // Build a worker's pipeline from its card while the worker starts. Routing still waits
+        // for its endpoint, which discovery lists only once the worker is ready.
+        self.drt.discovery().include_starting_model_cards();
+
         let dispatch_handle = self.model_update_tx.clone().map(|external_tx| {
             let (dispatch_tx, mut dispatch_rx) = tokio::sync::mpsc::unbounded_channel();
             *self.model_update_dispatch.lock() = Some(dispatch_tx);

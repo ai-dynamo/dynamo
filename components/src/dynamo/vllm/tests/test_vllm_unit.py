@@ -748,6 +748,39 @@ def test_pinned_tekken_backend_serves_mixed_structured_outputs() -> None:
 
 
 @pytest.mark.parametrize(
+    "engine_parser,structural_tag,expected",
+    [
+        # Unset engine parser: the validated frontend parser is applied.
+        ("", None, "deepseek_v41"),
+        # An explicit engine-side parser always wins.
+        ("deepseek_r1", None, "deepseek_r1"),
+        # The frontend tag owns the boundary: the engine parser stays unset.
+        ("", {"scope": "always", "reasoning_boundary": "structural_tag"}, ""),
+    ],
+)
+def test_engine_reasoning_parser_defaults_from_dyn_reasoning_parser(
+    monkeypatch, engine_parser, structural_tag, expected
+):
+    vllm_main = _load_vllm_main()
+
+    monkeypatch.setattr(vllm_main, "cached_tokenizer_from_config", lambda _: object())
+    monkeypatch.setattr(
+        vllm_main.ReasoningParserManager,
+        "get_reasoning_parser",
+        classmethod(lambda cls, name: lambda tokenizer: None),
+    )
+    config = SimpleNamespace(
+        dyn_reasoning_parser="deepseek_v41", structural_tag=structural_tag
+    )
+    outputs = SimpleNamespace(reasoning_parser=engine_parser, enable_in_reasoning=False)
+    vllm_main.configure_engine_reasoning_parser_for_structured_outputs(
+        config,
+        SimpleNamespace(structured_outputs_config=outputs, model_config=object()),
+    )
+    assert outputs.reasoning_parser == expected
+
+
+@pytest.mark.parametrize(
     ("hf_config", "expected"),
     [
         (SimpleNamespace(video_token_id=101, video_token_index=202), 101),
@@ -2170,6 +2203,84 @@ def test_build_sampling_params_rl_token_in_keeps_existing_limit(extra_args):
     )
 
 
+def _ceiling_request(max_tokens, *, request_type=None, min_tokens=None):
+    return {
+        "token_ids": [1, 2, 3, 4],
+        "sampling_options": {},
+        "stop_conditions": {
+            "max_tokens": max_tokens,
+            "min_tokens": min_tokens,
+            "ignore_eos": True,
+        },
+        "output_options": {},
+        "extra_args": {"request_type": request_type} if request_type else {},
+    }
+
+
+@pytest.mark.parametrize(
+    ("requested", "expected"),
+    [(None, 32), (8, 8), (32, 32), (64, 32), (1_000_000, 32)],
+)
+def test_token_builder_resolves_ceiling_before_context_validation(requested, expected):
+    from dynamo.vllm.handlers import build_sampling_params
+
+    params = build_sampling_params(
+        _ceiling_request(requested), {}, model_max_len=262_144, max_output_tokens=32
+    )
+    assert params.max_tokens == expected
+    assert params.ignore_eos is True
+
+
+def test_token_builder_keeps_remaining_context_below_ceiling():
+    from dynamo.vllm.handlers import build_sampling_params
+
+    params = build_sampling_params(
+        _ceiling_request(None), {}, model_max_len=20, max_output_tokens=32
+    )
+    assert params.max_tokens == 16
+
+
+@pytest.mark.parametrize(("requested", "expected"), [(None, 16), (64, 32)])
+def test_token_builder_keeps_completions_default_below_ceiling(requested, expected):
+    from dynamo.vllm.handlers import build_sampling_params
+
+    params = build_sampling_params(
+        _ceiling_request(requested, request_type="completions"),
+        {},
+        model_max_len=4096,
+        max_output_tokens=32,
+    )
+    assert params.max_tokens == expected
+
+
+@pytest.mark.parametrize("requested", [None, 512, 131072, 131073, 1000000])
+def test_text_mode_ceiling_after_client_sampling_overrides(requested):
+    from dynamo.vllm.handlers import DecodeWorkerHandler, build_sampling_params_openai
+
+    handler = DecodeWorkerHandler.__new__(DecodeWorkerHandler)
+    handler.max_output_tokens = 131072
+    params = build_sampling_params_openai(
+        {"max_tokens": requested, "ignore_eos": True}, {"max_tokens": 131072}
+    )
+    handler._cap_sampling_params(params)
+    assert params.max_tokens == (
+        131072 if requested is None else min(requested, 131072)
+    )
+    assert params.ignore_eos is True
+
+
+def test_worker_ceiling_rejects_incompatible_minimum():
+    from dynamo.vllm.handlers import build_sampling_params
+
+    with pytest.raises(InvalidArgument):
+        build_sampling_params(
+            _ceiling_request(1_000_000, min_tokens=131073),
+            {},
+            model_max_len=2_000_000,
+            max_output_tokens=131072,
+        )
+
+
 def _make_dynamo_config(**overrides):
     """Build a minimal fake DynamoConfig for update_engine_config_with_dynamo tests."""
     defaults = {
@@ -2872,7 +2983,8 @@ async def test_generate_text_mode_applies_nvext_cache_salt():
     async def abort_monitor(*args, **kwargs):
         yield
 
-    handler = SimpleNamespace(
+    handler = DecodeWorkerHandler.__new__(DecodeWorkerHandler)
+    handler.__dict__.update(
         input_param_manager=InputParams(),
         default_sampling_params={},
         config=SimpleNamespace(disaggregation_mode=DisaggregationMode.AGGREGATED),
@@ -2951,7 +3063,8 @@ async def test_generate_text_mode_notifies_for_empty_decoded_token():
     async def abort_monitor(*args, **kwargs):
         yield
 
-    handler = SimpleNamespace(
+    handler = DecodeWorkerHandler.__new__(DecodeWorkerHandler)
+    handler.__dict__.update(
         input_param_manager=InputParams(),
         default_sampling_params={},
         config=SimpleNamespace(disaggregation_mode=DisaggregationMode.AGGREGATED),
@@ -3003,7 +3116,10 @@ async def test_generate_text_mode_chunks_carry_the_model_name(
     async def abort_monitor(*args, **kwargs):
         yield
 
-    handler = SimpleNamespace(
+    handler = vllm_handlers.DecodeWorkerHandler.__new__(
+        vllm_handlers.DecodeWorkerHandler
+    )
+    handler.__dict__.update(
         input_param_manager=InputParams(),
         default_sampling_params={},
         engine_client=EngineClient(),
