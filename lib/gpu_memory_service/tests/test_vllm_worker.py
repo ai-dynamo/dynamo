@@ -85,10 +85,29 @@ def test_v1_worker_uses_upstream_sleep_backend_accessor(monkeypatch):
         is backend.capture_weights.return_value
     )
     backend.capture_weights.assert_called_once_with(worker.model_runner.get_model)
+    assert backend.reload_without_peer is True
     assert (
         worker._maybe_get_memory_pool_context("kv_cache")
         is backend.capture_kv_cache.return_value
     )
+
+
+@pytest.mark.parametrize("pending", [True, False])
+def test_v1_worker_reloads_weights_no_peer_had(monkeypatch, pending):
+    """A wake that found no peer reloads the weights, then commits them."""
+    calls = Mock()
+    monkeypatch.setattr(
+        gms_v1_worker.Worker, "wake_up", lambda _, tags=None: calls.wake_up(tags)
+    )
+    worker = gms_v1_worker.GMSV1Worker.__new__(gms_v1_worker.GMSV1Worker)
+    worker._sleep_mode_backend = calls.backend
+    calls.backend.weights_pending = pending
+    worker.reload_weights = calls.reload_weights
+
+    worker.wake_up()
+
+    reload = ["reload_weights", "backend.commit_reloaded_weights"] if pending else []
+    assert [name for name, _, _ in calls.mock_calls] == ["wake_up", *reload]
 
 
 def test_v1_backend_accepts_level_1_suspend():

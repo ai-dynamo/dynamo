@@ -36,6 +36,15 @@ from gpu_memory_service.snapshot.transfer import (
 logger = logging.getLogger(__name__)
 
 
+class NoSourceError(RuntimeError):
+    """ModelExpress found no peer to finish the restore; a later attempt may.
+
+    Raised when no source is READY, or when ModelExpress ends without a
+    transfer it reports as mutating the target, such as on a metadata miss.
+    A candidate tried earlier may have written part of the target.
+    """
+
+
 def allocation_tensor_name(index: int) -> str:
     """ModelExpress name of a rank's ``index``-th weight allocation."""
     return f"gms.{index:05d}"
@@ -181,6 +190,7 @@ class MXTransferSession:
 
     def _fill(self, targets: Mapping[str, GMSTransferTarget], manager) -> None:
         import torch
+        from modelexpress.adapter import StrategyFailed
         from modelexpress.load_strategy.context import LoadResult
         from modelexpress.load_strategy.rdma_strategy import RdmaStrategy
         from torch import nn
@@ -207,8 +217,13 @@ class MXTransferSession:
         try:
             strategy = _ListenPortRdmaStrategy()
             if not strategy.is_available(ctx):
-                raise RuntimeError("ModelExpress RDMA P2P is unavailable")
-            strategy.load(LoadResult(value=None, model=nn.Module()), ctx)
+                raise NoSourceError("ModelExpress RDMA P2P is unavailable")
+            try:
+                strategy.load(LoadResult(value=None, model=nn.Module()), ctx)
+            except StrategyFailed as exc:
+                if exc.mutated:
+                    raise
+                raise NoSourceError(str(exc)) from exc
             torch.cuda.synchronize(device)
         finally:
             # restore() shuts down the first agent. A retry replaced it.

@@ -145,13 +145,15 @@ def test_weight_free_suspend_and_refill(monkeypatch):
     assert client._state == "RUNNING"
 
 
-@pytest.mark.parametrize("failure", ["interrupted", "mismatch"])
+@pytest.mark.parametrize("failure", ["interrupted", "mismatch", "no_peer"])
 def test_partial_or_wrong_refill_never_commits(monkeypatch, failure):
-    """A worker cannot wake on a partly filled or differing weights domain."""
+    """A worker cannot wake on a partly filled, differing or unfilled domain."""
     client, calls = _refilling_client(monkeypatch)
     client.suspend()
     if failure == "interrupted":
         calls.fill.side_effect = RuntimeError("NIXL transfer failed after 3 of 9")
+    elif failure == "no_peer":
+        calls.fill.side_effect = refill.NoPeerError("no peer")
     else:
         sums = iter([{0x1000: 8}])
         monkeypatch.setattr(
@@ -165,6 +167,36 @@ def test_partial_or_wrong_refill_never_commits(monkeypatch, failure):
     calls.weights.commit.assert_not_called()
     calls.donor.start.assert_not_called()
     assert client._state == "RESUMING"
+
+
+def test_weights_without_a_peer_wait_for_the_reload(monkeypatch):
+    """With no peer, the weights stay uncommitted until reloaded and checked."""
+    client, calls = _refilling_client(monkeypatch)
+    client.suspend()
+    calls.reset_mock()
+    calls.fill.side_effect = refill.NoPeerError("no peer")
+    client.resume(reload_without_peer=True)
+    assert client._state == "RUNNING" and client.weights_pending
+    calls.weights.commit.assert_not_called()
+    calls.donor.start.assert_not_called()
+    client.commit_reloaded_weights()
+    assert _names(calls)[-2:] == ["weights.commit", "donor.start"]
+    assert not client.weights_pending
+
+
+def test_reloaded_weights_that_differ_never_commit(monkeypatch):
+    client, calls = _refilling_client(monkeypatch)
+    client.suspend()
+    calls.fill.side_effect = refill.NoPeerError("no peer")
+    client.resume(reload_without_peer=True)
+    monkeypatch.setattr(refill, "region_checksums", lambda regions, device: {0x1000: 8})
+    monkeypatch.setattr(
+        mempool_module.common_utils, "fail", Mock(side_effect=SystemExit(1))
+    )
+    with pytest.raises(SystemExit):
+        client.commit_reloaded_weights()
+    calls.weights.commit.assert_not_called()
+    calls.donor.start.assert_not_called()
 
 
 def test_committed_weights_are_remapped_without_refill(monkeypatch):

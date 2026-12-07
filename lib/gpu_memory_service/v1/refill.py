@@ -8,7 +8,8 @@ child process and serves its committed weights to peers under that key.
 Suspending stops both, so a process checkpoint holds no weight memory.
 Resuming starts a fresh server, fills the rank's saved weight allocations
 from a peer serving the same key, and checks every live weight region
-against the checksum taken before the suspend.
+against the checksum taken before the suspend. With no peer, the engine may
+reload the weights from the model files instead, under the same check.
 """
 
 from __future__ import annotations
@@ -40,6 +41,13 @@ _POLL_S = 1.0
 _CHECKSUM_CHUNK_WORDS = 1 << 24
 _KNUTH = 2654435761
 _STOP_TIMEOUT_S = 30.0
+
+
+class NoPeerError(RuntimeError):
+    """No peer served the weights within the wait.
+
+    A candidate tried earlier may have written part of the allocations.
+    """
 
 
 @dataclass(frozen=True)
@@ -255,10 +263,19 @@ def fill_from_peer(
 ) -> None:
     """Fill ``mappings``, mapped RW, from a peer serving ``config.source_key``.
 
-    Allocations pair with the peer's in order and must agree on size. Waits
-    up to ``config.wait_s`` for a peer; any other failure raises at once.
+    Allocations pair with the peer's in order and must agree on size. A
+    ``NoSourceError`` is retried until ``config.wait_s``, including one that
+    follows a partial write; the caller commits nothing until every region
+    verifies.
+
+    Raises:
+        NoPeerError: No peer served the key within ``config.wait_s``. Any
+            other failure raises at once.
     """
-    from gpu_memory_service.snapshot.backends.mx import MXTransferBackend
+    from gpu_memory_service.snapshot.backends.mx import (
+        MXTransferBackend,
+        NoSourceError,
+    )
 
     index = gms_device(cuda_device)
     sources = [
@@ -286,9 +303,11 @@ def fill_from_peer(
         try:
             backend.start_restore(sources).restore(targets)
             break
-        except RuntimeError as exc:
-            if "unavailable" not in str(exc) or time.monotonic() > deadline:
-                raise
+        except NoSourceError as exc:
+            if time.monotonic() > deadline:
+                raise NoPeerError(
+                    f"no peer served {config.source_key} within {config.wait_s} s"
+                ) from exc
         finally:
             backend.close()
         time.sleep(_POLL_S)

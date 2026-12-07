@@ -107,16 +107,19 @@ _MAPPINGS = (SimpleNamespace(allocation_id="a", base=0x1000, aligned_size=4096),
 
 
 def test_fill_waits_for_a_peer(backend):
-    unavailable = RuntimeError("ModelExpress RDMA P2P is unavailable")
-    backend.errors = [unavailable, unavailable]
+    backend.errors = [
+        mx_module.NoSourceError("ModelExpress RDMA P2P is unavailable"),
+        mx_module.NoSourceError("No RDMA source available"),
+        mx_module.NoSourceError("No RDMA source succeeded"),
+    ]
     refill.fill_from_peer(_MAPPINGS, 0, refill.RefillConfig("k", 5.0, 25555))
     [targets] = backend.restores
     assert targets["a"].va == 0x1000 and targets["a"].byte_count == 4096
 
 
 def test_fill_gives_up_without_a_peer(backend):
-    backend.errors = [RuntimeError("ModelExpress RDMA P2P is unavailable")] * 1000
-    with pytest.raises(RuntimeError, match="unavailable"):
+    backend.errors = [mx_module.NoSourceError("No RDMA source available")] * 1000
+    with pytest.raises(refill.NoPeerError, match="no peer served k within 0.0 s"):
         refill.fill_from_peer(_MAPPINGS, 0, refill.RefillConfig("k", 0.0, 25555))
 
 

@@ -30,7 +30,15 @@ class GMSV1Worker(Worker):
         model_config.sleep_mode_backend = BACKEND_NAME
 
         super().init_device()
-        self._get_sleep_mode_backend()
+        self._get_sleep_mode_backend().reload_without_peer = True
+
+    def wake_up(self, tags: list[str] | None = None) -> None:
+        """Resume, reloading the weights from the model files if no peer had them."""
+        super().wake_up(tags)
+        backend = self._get_sleep_mode_backend()
+        if backend.weights_pending:
+            self.reload_weights()
+            backend.commit_reloaded_weights()
 
     def extensible_kv_cache_unsupported_reason(self) -> str | None:
         # vLLM maps an extensible KV cache itself, outside the GMS KV region.

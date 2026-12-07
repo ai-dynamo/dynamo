@@ -396,6 +396,66 @@ def test_mx_restore_retries_the_next_source_on_its_listen_port(monkeypatch):
     importlib.util.find_spec("modelexpress") is None or not HAS_TORCH,
     reason="modelexpress and torch required",
 )
+@pytest.mark.parametrize(
+    "peers, broken, missing",
+    [
+        (0, {}, True),
+        (1, {"peer-0": "metadata"}, True),
+        (1, {"peer-0": "transfer"}, False),
+        # A candidate wrote part of the target before the last one missed.
+        (2, {"peer-0": "transfer", "peer-1": "metadata"}, True),
+    ],
+)
+def test_mx_restore_reports_a_missing_source(monkeypatch, peers, broken, missing):
+    """ModelExpress finding no source is NoSourceError; a failed transfer is not."""
+
+    def fetch(_self, _ctx, _source_id, worker_id):
+        if broken.get(worker_id) == "metadata":
+            raise ConnectionError("no metadata")
+        return p2p_pb2.WorkerMetadata()
+
+    def load_as_target(_self, _result, _ctx, _worker, _source_id, worker_id):
+        raise StrategyFailed(f"{worker_id} broke mid-transfer", mutated=True)
+
+    monkeypatch.setattr(mx, "_start_nixl_manager", lambda *_args: _FakeAgent(25557))
+    monkeypatch.setattr(mx, "byte_tensors", lambda *_args: {})
+    monkeypatch.setattr(torch.cuda, "set_device", lambda _device: None)
+    monkeypatch.setattr(client_factory, "create_metadata_client", lambda **_: None)
+    monkeypatch.setattr(RdmaStrategy, "is_available", lambda _self, _ctx: True)
+    monkeypatch.setattr(
+        RdmaStrategy,
+        "_find_source_instances",
+        lambda _self, _ctx: [
+            p2p_pb2.SourceInstanceRef(mx_source_id="src", worker_id=f"peer-{i}")
+            for i in range(peers)
+        ],
+    )
+    monkeypatch.setattr(RdmaStrategy, "_fetch_worker_metadata", fetch)
+    monkeypatch.setattr(RdmaStrategy, "_accelerator_compatible", lambda *_args: True)
+    monkeypatch.setattr(RdmaStrategy, "_load_as_target", load_as_target)
+
+    backend = mx.MXTransferBackend(
+        config=GMSSnapshotConfig(
+            device=0,
+            max_workers=1,
+            backend_config={
+                "mx_rank": 2,
+                "mx_source_key": "ckpt-1",
+                "mx_listen_port": 25557,
+            },
+        )
+    )
+    session = backend.start_restore([FileTransferSource("a0", "", 0, 64)])
+    with pytest.raises(RuntimeError) as raised:
+        session.restore({"a0": GMSTransferTarget("a0", 0x1000, 0, 64)})
+    backend.close()
+    assert isinstance(raised.value, mx.NoSourceError) is missing
+
+
+@pytest.mark.skipif(
+    importlib.util.find_spec("modelexpress") is None or not HAS_TORCH,
+    reason="modelexpress and torch required",
+)
 def test_mx_restore_requires_the_peer_to_name_every_allocation(monkeypatch):
     # By default ModelExpress fills only the tensors both sides name. GMS must
     # ask it to reject a peer whose allocations differ.

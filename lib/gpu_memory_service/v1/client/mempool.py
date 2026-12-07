@@ -228,8 +228,19 @@ class TorchMempoolMemoryClient:
                 exc_info=True,
             )
 
-    def resume(self) -> None:
-        """Reconnect and remap all client-owned GPU memory."""
+    @property
+    def weights_pending(self) -> bool:
+        """Whether a resume found no peer and left the weights to reload."""
+        return self._weights_state == "PENDING"
+
+    def resume(self, *, reload_without_peer: bool = False) -> None:
+        """Reconnect and remap all client-owned GPU memory.
+
+        Args:
+            reload_without_peer: When no peer serves the weights, leave them
+                mapped and uncommitted for the caller to reload and pass to
+                ``commit_reloaded_weights``, instead of failing.
+        """
         if self._state != "SUSPENDED":
             raise RuntimeError(f"cannot resume GMS V1 from {self._state}")
 
@@ -244,9 +255,10 @@ class TorchMempoolMemoryClient:
             if self._refill is None:
                 self._weights.connect(RequestedLockType.RO)
                 self._weights.remap_all_vas()
-            else:
-                self._refill_weights()
+            elif self._refill_weights(reload_without_peer):
                 self._donor.start()
+            else:
+                self._weights_state = "PENDING"
             self._state = "RUNNING"
             logger.info(
                 "GMS V1 wake complete device=%d total_elapsed=%.3fs",
@@ -259,19 +271,59 @@ class TorchMempoolMemoryClient:
                 exc_info=True,
             )
 
-    def _refill_weights(self) -> None:
+    def commit_reloaded_weights(self) -> None:
+        """Verify and commit weights reloaded after a resume found no peer.
+
+        Raises:
+            RuntimeError: No resume left the weights pending.
+        """
+        if not self.weights_pending:
+            raise RuntimeError(
+                f"cannot commit reloaded GMS V1 weights from {self._weights_state}"
+            )
+        try:
+            self._commit_refilled_weights()
+            self._donor.start()
+        except Exception:  # noqa: BLE001
+            common_utils.fail(
+                "GMS V1 weight reload failed; terminating the worker process",
+                exc_info=True,
+            )
+        self._weights_state = "PUBLISHED"
+
+    def _refill_weights(self, reload_without_peer: bool) -> bool:
         """Map the weights, filling a fresh server's from a peer first.
 
         Commits only after every allocation is filled and every live region
         matches its pre-suspend checksum, so no reader maps a partial fill.
+
+        Args:
+            reload_without_peer: Leave the weights mapped and uncommitted when
+                no peer serves them, instead of raising.
+
+        Returns:
+            False when no peer served the weights and they await a reload.
         """
         self._weights.connect(RequestedLockType.RW_OR_RO)
         if self._weights.lock_type is GrantedLockType.RO:
             self._weights.remap_all_vas()
-            return
+            return True
         self._weights.reallocate_all_handles()
         self._weights.remap_all_vas()
-        refill.fill_from_peer(self._weights.mappings, self._device, self._refill)
+        try:
+            refill.fill_from_peer(self._weights.mappings, self._device, self._refill)
+        except refill.NoPeerError:
+            if not reload_without_peer:
+                raise
+            logger.warning(
+                "GMS V1 found no peer for device=%d; the engine reloads its weights",
+                self._device,
+            )
+            return False
+        self._commit_refilled_weights()
+        return True
+
+    def _commit_refilled_weights(self) -> None:
         refill.verify_regions(
             self._weight_sums,
             refill.region_checksums(self._weights.regions, self._device),

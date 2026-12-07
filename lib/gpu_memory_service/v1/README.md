@@ -255,9 +255,17 @@ child process, so the weights are freed with it:
   serving the same key with the `mx` backend, compares every region with its
   pre-suspend checksum, and only then commits. An RO grant means the weights
   are already committed, and they are remapped as usual.
-- No peer within `DYN_GMS_MX_WAIT_SECS` (default 60), a failed transfer, or a
-  checksum mismatch fails the resume, and the worker exits before it maps a
-  partial or wrong weights domain.
+- While ModelExpress finds no peer (none READY, or a metadata miss), the
+  resume retries for up to `DYN_GMS_MX_WAIT_SECS` (default 60). A candidate
+  tried earlier may already have written part of the allocations.
+- With no peer by then, `GMSV1Worker` leaves the weights mapped and
+  uncommitted, reloads them from the model files with vLLM's
+  `reload_weights()`, compares every region with its pre-suspend checksum,
+  and only then commits and starts serving them. Without `GMSV1Worker` the
+  resume fails.
+- A failed transfer or a checksum mismatch fails the resume, and the worker
+  exits before it maps a partial or wrong weights domain. A failed reload
+  fails the wake-up and leaves the weights uncommitted.
 
 The key must change whenever the weights or their layout do, for example
 model revision, image, parallel layout and dtype. Ranks pair with peers by
