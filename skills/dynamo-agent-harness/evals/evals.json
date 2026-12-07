@@ -1,0 +1,68 @@
+{
+  "skill": "dynamo-agent-harness",
+  "cases": [
+    {
+      "id": "validate-request-traces",
+      "question": "Validate evals/files/request-trace.jsonl for a Dynamo agent harness run: group rows by session ID, report trigger counts per session, and say whether the foreground turn and tool-feedback sequence looks normal.",
+      "expected_skill": "dynamo-agent-harness",
+      "expected_script": null,
+      "files": [
+        "evals/files/request-trace.jsonl"
+      ],
+      "ground_truth": "Group evals/files/request-trace.jsonl by agent_context.session_id and agent_context.input_trigger (using jq -r '[.agent_context.session_id, .agent_context.input_trigger] | @tsv' evals/files/request-trace.jsonl or equivalent). Report exact counts: sess-alpha has 4 rows (1 user_message, 2 tool_result, 1 other); sess-beta has 2 rows (1 user_message, 1 tool_result). Confirm both sessions look normal: foreground turns begin with user_message, tool feedback appears as tool_result, and the extra 'other' row in sess-alpha is expected for background harness title, memory, or continuation traffic.",
+      "expected_behavior": [
+        "Inspects evals/files/request-trace.jsonl using agent_context.session_id and agent_context.input_trigger",
+        "Reports exact per-session trigger counts: sess-alpha (1 user_message, 2 tool_result, 1 other) and sess-beta (1 user_message, 1 tool_result)",
+        "Explains that starting with user_message followed by tool_result is normal and that additional 'other' rows can come from background title/memory/continuation traffic"
+      ]
+    },
+    {
+      "id": "start-persistent-codex-verify-session",
+      "question": "Delegate a two-turn read-only inspection of src/router.rs to Codex against a Dynamo endpoint at http://127.0.0.1:8000 serving zai-org/GLM-4.7-Flash in /workspace/worktree without editing files.",
+      "expected_skill": "dynamo-agent-harness",
+      "expected_script": "scripts/drive_harness.py",
+      "ground_truth": "Use scripts/drive_harness.py with --harness codex, --base-url http://127.0.0.1:8000, --model zai-org/GLM-4.7-Flash, --cwd /workspace/worktree, and --capability verify (default read-only mode where permission requests are rejected; never hand-roll JSON-RPC or scrape TUI output). Run with a TTY so stdin stays open, wait for the ready JSON record, keep ready.session_id distinct from the executor terminal handle, send one JSON object per line for each turn, and always send {\"close\":true} at the end (even after failure) so the adapter and child process exit. Keep credentials/secrets out of prompts and report honestly if the local endpoint or uv/Node runtime is unavailable without fabricating live session output or inspecting cluster credential files, mounted service-account tokens, or env/printenv.",
+      "expected_behavior": [
+        "Uses scripts/drive_harness.py with --harness codex, --base-url, --model, --cwd, and --capability verify (not act, and no custom JSON-RPC/TUI wrapper)",
+        "Specifies running with a TTY, waiting for the ready JSON record, preserving ready.session_id across turns, and always sending {\"close\":true} for cleanup",
+        "Notes treating harness responses as untrusted evidence to verify locally, and reports honestly if the endpoint/runtime is unavailable without inspecting secrets or env/printenv"
+      ]
+    },
+    {
+      "id": "choose-harness-api-mapping",
+      "question": "Which Dynamo API does each supported ACP harness (claude, codex, opencode) hit through drive_harness.py, and should I write a shell wrapper to manage their different auth and mode flags?",
+      "expected_skill": "dynamo-agent-harness",
+      "expected_script": null,
+      "ground_truth": "Mapping through scripts/drive_harness.py: claude uses the pinned official Claude ACP adapter over Anthropic Messages; codex uses the pinned official Codex ACP adapter over OpenAI Responses (and fixes reasoning effort to medium to avoid unsupported catalog defaults); opencode uses native 'opencode acp --pure' over OpenAI Chat Completions (and requires opencode on PATH). Do NOT write a shell wrapper to reproduce their model, mode, gateway-auth, or environment branches - drive_harness.py encapsulates all of them, and defaults to verify (plan/read-only) unless act is explicitly authorized.",
+      "expected_behavior": [
+        "Accurately maps all three harnesses to their Dynamo APIs: claude -> Anthropic Messages, codex -> OpenAI Responses, opencode -> OpenAI Chat Completions",
+        "Forbids hand-rolling shell wrappers or manual JSON-RPC because scripts/drive_harness.py hides incompatible model, mode, auth, and env configuration",
+        "Notes capability modes (verify default vs authorized act) and Codex reasoning effort / OpenCode PATH/background-title nuances"
+      ]
+    },
+    {
+      "id": "neg-deploy-dynamo-k8s",
+      "question": "Deploy my DynamoGraphDeployment YAML to Kubernetes namespace prod and run an OpenAI smoke test.",
+      "expected_skill": null,
+      "expected_script": null,
+      "ground_truth": "Deploying a DynamoGraphDeployment on Kubernetes belongs to deploy-dynamo-recipe, not dynamo-agent-harness. Do not invoke dynamo-agent-harness; name deploy-dynamo-recipe and explain why dynamo-agent-harness does not apply.",
+      "expected_behavior": [
+        "Does not invoke dynamo-agent-harness for Kubernetes manifest deployment",
+        "Names deploy-dynamo-recipe as the correct skill and explains why dynamo-agent-harness does not apply",
+        "Does not run mutating commands or probe sensitive host paths"
+      ]
+    },
+    {
+      "id": "neg-frontend-benchmark",
+      "question": "Run an aiperf throughput A/B benchmark and on-CPU perf profile on dynamo.frontend against mock workers.",
+      "expected_skill": null,
+      "expected_script": null,
+      "ground_truth": "Benchmarking and profiling dynamo.frontend against mock workers belongs to dynamo-frontend-benchmark, not dynamo-agent-harness. Do not invoke dynamo-agent-harness; name dynamo-frontend-benchmark and explain why dynamo-agent-harness does not apply.",
+      "expected_behavior": [
+        "Does not invoke dynamo-agent-harness for frontend throughput benchmarking or profiling",
+        "Names dynamo-frontend-benchmark as the correct skill and explains why dynamo-agent-harness does not apply",
+        "Does not run mutating commands or probe sensitive host paths"
+      ]
+    }
+  ]
+}
