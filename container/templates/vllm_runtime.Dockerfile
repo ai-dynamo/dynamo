@@ -304,6 +304,7 @@ RUN set -eux; \
     ldconfig -p | grep -q 'libturbojpeg.so.0'; \
     rm -rf /var/lib/apt/lists/*
 
+{% if context.vllm[device_key].get("vllm_omni_ref", context.vllm.vllm_omni_ref) %}
 # Layer the released vLLM-Omni package matching the pinned upstream ref while
 # constraining packages already solved in the upstream vLLM image.
 RUN --mount=type=bind,source=./container/deps/vllm/protected_packages.txt,target=/tmp/vllm_omni_protected_packages.txt \
@@ -314,6 +315,15 @@ RUN --mount=type=bind,source=./container/deps/vllm/protected_packages.txt,target
     export UV_CACHE_DIR=/root/.cache/uv; \
     export VLLM_OMNI_TARGET_DEVICE={{ device }}; \
     bash /tmp/install_vllm_omni.sh
+{% else %}
+# No vLLM-Omni release supports this base image (see context.yaml), so the Omni
+# layer is left out. Install the packages Dynamo imports that Omni used to bring:
+# imageio for video encoding and scipy for audio resampling. Floors are Omni's.
+RUN --mount=type=cache,id=uv-root-{{ context.dynamo.uv_version }},target=/root/.cache/uv,sharing=locked \
+    export UV_CACHE_DIR=/root/.cache/uv && \
+    uv pip install {{ "--system" if device == "cuda" else "--python /opt/venv/bin/python" }} --no-deps \
+        "imageio>=2.37.0" "scipy>=1.11.0"
+{% endif %}
 
 {% if device == "xpu" %}
 # Remove conflicting standard triton package for XPU and reinstall triton-xpu
@@ -534,7 +544,7 @@ RUN --mount=type=bind,source=./container/deps/requirements.vllm.txt,target=/tmp/
         --no-deps --requirement /tmp/requirements.vllm.cuda.txt && \
     rm -f /tmp/requirements.vllm.cuda.txt && \
     rm -rf /opt/uv/cache && \
-    python3 -c "import importlib.metadata as m; print('lmcache from base:', m.version('lmcache'))"
+    python3 -c "import importlib.util as u, importlib.metadata as m; print('lmcache from base:', m.version('lmcache') if u.find_spec('lmcache') else 'not installed')"
 {% else %}
 RUN --mount=type=bind,source=./container/deps/requirements.vllm.txt,target=/tmp/requirements.vllm.txt \
     --mount=type=cache,id=uv-root-{{ context.dynamo.uv_version }},target=/root/.cache/uv,sharing=locked \

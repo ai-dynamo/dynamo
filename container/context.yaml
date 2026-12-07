@@ -106,8 +106,12 @@ vllm:
     runtime_image: vllm/vllm-openai
     base_image_tag: 26.11-cuda13.5-devel-ubuntu24.04
     runtime_image_tag: cu135-nightly-899943466f2da961fc8b31da38a951547966b749
-    # The cu135 nightly base ships Python 3.14; wheels must match its interpreter.
-    python_version: "3.14"
+    # The cu135 nightly base runs Python 3.14, which no vLLM-Omni release
+    # supports. An empty ref leaves the Omni layer out of the runtime.
+    vllm_omni_ref: ""
+    # The GPU Memory Service wheel is built for dynamo.python_version and does
+    # not install on Python 3.14.
+    enable_gpu_memory_service: "false"
     # Keep the base's LMCache: the pinned 0.5.6 has no cp314 wheel and its
     # vLLM 0.34 patch does not apply to the nightly.
     lmcache_from_base: true
