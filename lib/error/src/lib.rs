@@ -912,6 +912,7 @@ impl DynamoError {
         error
     }
 
+    /// Whether this invalid request explicitly records rejection before KV receiver setup.
     pub fn rejected_before_kv_receiver(&self) -> bool {
         self.rejected_before_kv_receiver && self.class() == ErrorClass::InvalidRequest
     }

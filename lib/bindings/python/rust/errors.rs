@@ -293,6 +293,7 @@ pyo3::create_exception!(
     InvalidArgument
 );
 
+/// Preserve the pre-KV-receiver rejection marker on explicitly marked decode exceptions.
 pub(crate) fn dynamo_exception_to_error(py: Python<'_>, err: &PyErr) -> Option<DynamoError> {
     let (backend, message) = py_exception_to_backend_error(py, err)?;
     if err.is_instance_of::<DecodeRejectedBeforeKvReceiver>(py) {
