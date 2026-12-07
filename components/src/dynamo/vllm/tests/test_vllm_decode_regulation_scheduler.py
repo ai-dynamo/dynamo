@@ -15,28 +15,39 @@ import socket
 from collections import deque
 
 import pytest
-import torch
-from vllm.config import (
+
+# Collected without vLLM by the marker report; runs in the vLLM jobs.
+pytest.importorskip("vllm.v1.core.sched.scheduler")
+
+import torch  # noqa: E402
+from vllm.config import (  # noqa: E402
     CacheConfig,
     DeviceConfig,
     ModelConfig,
     SchedulerConfig,
     VllmConfig,
 )
-from vllm.sampling_params import SamplingParams
-from vllm.utils.hashing import sha256
-from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
-from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
-from vllm.v1.kv_cache_interface import (
+from vllm.sampling_params import SamplingParams  # noqa: E402
+from vllm.utils.hashing import sha256  # noqa: E402
+from vllm.v1.core.kv_cache_utils import (  # noqa: E402
+    get_request_block_hasher,
+    init_none_hash,
+)
+from vllm.v1.core.single_type_kv_cache_manager import (  # noqa: E402
+    register_all_kvcache_specs,
+)
+from vllm.v1.kv_cache_interface import (  # noqa: E402
     FullAttentionSpec,
     KVCacheConfig,
     KVCacheGroupSpec,
 )
-from vllm.v1.outputs import ModelRunnerOutput
-from vllm.v1.request import Request
-from vllm.v1.structured_output import StructuredOutputManager
+from vllm.v1.outputs import ModelRunnerOutput  # noqa: E402
+from vllm.v1.request import Request  # noqa: E402
+from vllm.v1.structured_output import StructuredOutputManager  # noqa: E402
 
-from dynamo.vllm.decode_regulation_scheduler import DecodeRegulationScheduler
+from dynamo.vllm.decode_regulation_scheduler import (  # noqa: E402
+    DecodeRegulationScheduler,
+)
 
 pytestmark = [
     pytest.mark.unit,

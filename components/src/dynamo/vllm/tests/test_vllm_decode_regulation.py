@@ -13,10 +13,10 @@ import pytest
 
 from dynamo.vllm.decode_regulation import (
     DECODE_REGULATION_METRIC_PREFIX,
+    REQUEST_FIELDS,
     Cand,
     DecodeRegulationConfig,
     DecodeRegulationMixin,
-    REQUEST_FIELDS,
     DecodeRegulationPolicy,
     cand_from_request,
     interactive_from_request,
