@@ -7,8 +7,11 @@ from __future__ import annotations
 
 import json
 import os
+from contextlib import contextmanager
 from dataclasses import dataclass
+from importlib.metadata import version
 from pathlib import Path
+from time import monotonic
 
 import pytest
 import requests
@@ -18,6 +21,7 @@ from tests.serve.common import WORKSPACE_DIR, managed_serve_deployment
 from tests.utils.constants import DynamoPortRange
 from tests.utils.engine_process import EngineConfig
 from tests.utils.managed_process import ManagedProcess
+from tests.utils.output_paths import resolve_test_output_path
 from tests.utils.payloads import check_models_api
 from tests.utils.port_utils import allocate_port, deallocate_port, reserved_ports
 
@@ -566,6 +570,40 @@ def test_native_and_dynamo_token_budget_parity(
             )
 
 
+@contextmanager
+def _timed_ceiling_deployment(config, request, ports, nccl_port_mode):
+    # TODO: remove this comparison after CI supplies the requested timing evidence.
+    timings = {"sglang_version": version("sglang"), "nccl_port_mode": nccl_port_mode}
+    started_at = monotonic()
+    requests_finished_at = None
+    process = None
+    try:
+        with managed_serve_deployment(config, request, ports=ports) as process:
+            ready_at = monotonic()
+            timings["startup_seconds"] = ready_at - started_at
+            try:
+                yield
+            finally:
+                requests_finished_at = monotonic()
+                timings["request_seconds"] = requests_finished_at - ready_at
+    finally:
+        finished_at = monotonic()
+        timings["total_seconds"] = finished_at - started_at
+        if requests_finished_at is not None:
+            timings["teardown_seconds"] = finished_at - requests_finished_at
+        request.node.user_properties.append(
+            ("sglang_ceiling_timings", json.dumps(timings))
+        )
+        if process is not None:
+            logs = process.read_logs()
+        else:
+            log_path = (
+                Path(resolve_test_output_path(request.node.name)) / "bash.log.txt"
+            )
+            logs = log_path.read_text(errors="replace") if log_path.exists() else ""
+        request.node.user_properties.append(("sglang_ceiling_worker_logs", logs))
+
+
 @pytest.mark.pre_merge
 @pytest.mark.gpu_1
 @pytest.mark.e2e
@@ -575,9 +613,11 @@ def test_native_and_dynamo_token_budget_parity(
 @pytest.mark.timeout(900)
 @pytest.mark.parametrize("spec", PARITY_SPECS)
 @pytest.mark.parametrize("ceiling_source", ["worker", "generation-config"])
+@pytest.mark.parametrize("nccl_port_mode", ["pinned", "unpinned"])
 def test_worker_output_ceiling(
     spec,
     ceiling_source,
+    nccl_port_mode,
     request,
     runtime_services_dynamic_ports,
     dynamo_dynamic_ports,
@@ -588,12 +628,17 @@ def test_worker_output_ceiling(
     """Prove termination at a small configured ceiling, with EOS disabled."""
     if ceiling_source == "generation-config" and spec.framework != "vllm":
         pytest.skip("Explicit generation-config ceiling is a vLLM server control")
+    compare_timings = spec.framework == "sglang" and spec.mode == "auto-truncate"
+    if nccl_port_mode == "unpinned" and not compare_timings:
+        pytest.skip(
+            "The temporary unpinned comparison is only for SGLang auto-truncate"
+        )
     _, dynamo_nccl_port = sglang_nccl_ports
     config = _dynamo_config(
         spec,
         tmp_path,
         output_limit=32 if ceiling_source == "worker" else None,
-        nccl_port=dynamo_nccl_port,
+        nccl_port=dynamo_nccl_port if nccl_port_mode == "pinned" else None,
     )
     if ceiling_source == "generation-config":
         config.script_args.extend(
@@ -601,7 +646,12 @@ def test_worker_output_ceiling(
         )
     # vLLM legacy Completions keeps its 16-token default below a worker ceiling.
     omitted = 16 if spec.framework == "vllm" and ceiling_source == "worker" else 32
-    with managed_serve_deployment(config, request, ports=dynamo_dynamic_ports):
+    deployment = (
+        _timed_ceiling_deployment(config, request, dynamo_dynamic_ports, nccl_port_mode)
+        if compare_timings
+        else managed_serve_deployment(config, request, ports=dynamo_dynamic_ports)
+    )
+    with deployment:
         for stream in (False, True):
             for requested in (None, 8, 32, 64):
                 outcome = _send_case(
