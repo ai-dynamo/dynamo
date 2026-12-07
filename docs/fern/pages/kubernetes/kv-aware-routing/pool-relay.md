@@ -42,7 +42,8 @@ Create the resource in the same Kubernetes namespace and with the same name as a
 The DGD must use Kubernetes pod-mode discovery, have at least one worker, and avoid
 `globalDynamoNamespace` on its workers and frontends. Its name must start with a lowercase letter,
 contain only lowercase letters, digits, and hyphens, and be at most 52 characters so the operator
-can create a `<dgd>-pool-relay` Service.
+can create a `<dgd>-pool-relay` Service. The API rejects a `DynamoPoolRelay` whose name breaks
+these rules.
 
 Save the following as `pool-relay-operator.yaml`. Replace the image and cluster ID, then match the
 transport settings to the DGD's workers. The [operator sample](https://github.com/ai-dynamo/dynamo/blob/main/deploy/operator/samples/dynamo-pool-relay.yaml)

@@ -76,6 +76,8 @@ type DynamoPoolRelayStatus struct {
 // +kubebuilder:resource:scope=Namespaced,shortName=dprelay
 // +kubebuilder:printcolumn:name="Ready",type=string,JSONPath=`.status.conditions[?(@.type=="Ready")].status`
 // +kubebuilder:printcolumn:name="Endpoint",type=string,JSONPath=`.status.endpoint`
+// +kubebuilder:validation:XValidation:rule="self.metadata.name.size() <= 52",message="metadata.name must be at most 52 characters so the <name>-pool-relay Service name fits in 63 characters"
+// +kubebuilder:validation:XValidation:rule="self.metadata.name.matches('^[a-z]([-a-z0-9]*[a-z0-9])?$')",message="metadata.name must start with a lowercase letter, contain only lowercase letters, digits, and hyphens, and end with a letter or digit so the <name>-pool-relay Service name is a DNS-1035 label"
 type DynamoPoolRelay struct {
 	metav1.TypeMeta `json:",inline"`
 	// +optional

@@ -149,6 +149,20 @@ operators predating this support do not interpret the alias.
 Valid stored override documents are not rewritten and serving workloads are not
 rolled by this change.
 
+##### DynamoPoolRelay name validation
+
+**Affected:** `DynamoPoolRelay` resources whose name is longer than 52 characters, or does not
+start with a lowercase letter, or contains characters other than lowercase letters, digits, and
+hyphens. The operator could never create the `<name>-pool-relay` Service for these resources, so
+they never deployed.
+
+**Change:** The API rejects these names when a `DynamoPoolRelay` is created or updated. Updates to
+such resources stored before the upgrade, including the operator's status updates, may also be
+rejected.
+
+**Action:** Delete each affected `DynamoPoolRelay` and recreate it for a DGD whose name meets these
+rules. Deletion still works because the resource has no finalizer.
+
 #### Operator behavior breaking changes
 
 ##### LPX units-only deployment contract
