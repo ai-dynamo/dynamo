@@ -392,10 +392,10 @@ def prepare_planner_replay(
         adapter.install_benchmark_fpms(
             prefill_fpms=prefill_fpms,
             decode_fpms=decode_fpms,
+            predicted_symmetric_decode=(
+                planner_config.ais_perf_model is None and d_args["dp_size"] > 1
+            ),
         )
-        if planner_config.ais_perf_model is None and d_args["dp_size"] > 1:
-            # The decode model needs grouped observations from the replay.
-            bootstrap_metadata["status"] = "decode_rank_groups_unavailable"
     else:
         bootstrap_metadata["status"] = "empty"
         logger.warning(

@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 
-from dynamo.planner.config.planner_config import PlannerConfig
+from dynamo.planner.config.planner_config import AISPerfModelSpec, PlannerConfig
 from dynamo.planner.core.base import NativePlannerBase
 from dynamo.planner.core.types import TrafficObservation
 from dynamo.planner.environment.base import PlannerEnvironmentImpl
@@ -135,9 +135,28 @@ class TestRefreshWorkerInfoFromConnector:
             connector.get_worker_info.assert_called_once()
             assert self._decode_info(planner).data_parallel_size == size
 
-    async def test_replacement_decode_card_clears_withdrawn_capacity_metadata(self):
+    @pytest.mark.parametrize("profiled", [False, True])
+    async def test_replacement_decode_card_clears_withdrawn_capacity_metadata(
+        self, profiled
+    ):
+        profile = (
+            AISPerfModelSpec(
+                roles={
+                    "decode": {
+                        "model": "Qwen/Qwen3-0.6B",
+                        "system": "h200_sxm",
+                        "backend": "vllm",
+                        "attention_dp": 2,
+                        "estimation_mode": "fpm_regression",
+                    }
+                }
+            )
+            if profiled
+            else None
+        )
         planner = self._make_planner()
         planner.environment.config.mode = "decode"
+        planner.environment.config.ais_perf_model = profile
         engine = planner._ensure_engine()
         connector = self._install_mock_connector(
             planner,
@@ -184,6 +203,7 @@ class TestRefreshWorkerInfoFromConnector:
 
         cold_planner = self._make_planner()
         cold_planner.environment.config.mode = "decode"
+        cold_planner.environment.config.ais_perf_model = profile
         cold_engine = cold_planner._ensure_engine()
         cold_planner.environment.controller = connector
         await cold_planner._refresh_and_update_capabilities()

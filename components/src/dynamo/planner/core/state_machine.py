@@ -232,6 +232,8 @@ class PlannerScalingState(LoadScalingMixin, ThroughputScalingMixin):
         prefill_fpms: Optional[list[ForwardPassMetrics]] = None,
         decode_fpms: Optional[list[ForwardPassMetrics]] = None,
         agg_fpms: Optional[list[ForwardPassMetrics]] = None,
+        *,
+        predicted_symmetric_decode: bool = False,
     ) -> None:
         if self._is_easy:
             logger.debug("Skipping benchmark FPM loading in easy mode")
@@ -245,7 +247,9 @@ class PlannerScalingState(LoadScalingMixin, ThroughputScalingMixin):
                 f"Bootstrapped prefill perf model with {len(prefill_fpms)} FPMs"
             )
         if decode_fpms and self._has_decode and not self._is_agg:
-            self._decode_regression.load_benchmark_fpms(decode_fpms)
+            self._decode_regression.load_benchmark_fpms(
+                decode_fpms, predicted_symmetric=predicted_symmetric_decode
+            )
             logger.info(f"Bootstrapped decode perf model with {len(decode_fpms)} FPMs")
 
     def begin_tick(self) -> None:

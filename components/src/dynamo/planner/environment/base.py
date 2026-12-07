@@ -390,14 +390,13 @@ class PlannerEnvironmentImpl(PlannerEnvironment):
     def _refresh_component_worker_info(
         self, sub_type: SubComponentType, component_state, get_worker_info
     ) -> None:
-        refresh_decode_topology = (
+        refresh_decode_metadata = (
             sub_type == SubComponentType.DECODE
             and self.config.backend == "vllm"
             and self.config.mode in ("decode", "disagg")
-            and self.config.ais_perf_model is None
         )
         if (
-            not refresh_decode_topology
+            not refresh_decode_metadata
             and component_state.info is not None
             and component_state.info.max_num_batched_tokens is not None
         ):
@@ -417,7 +416,7 @@ class PlannerEnvironmentImpl(PlannerEnvironment):
             component_state.info = fresh
             return
 
-        if refresh_decode_topology:
+        if refresh_decode_metadata:
             if fresh.registered_metadata:
                 # A replacement card is authoritative, including withdrawn fields.
                 component_state.info.registered_metadata = True

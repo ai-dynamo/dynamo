@@ -148,16 +148,21 @@ class PlannerEnginePerfModel:
     # ------------------------------------------------------------------
 
     def update_capabilities(self, capabilities: Optional[EngineCapabilities]) -> None:
-        unprofiled_decode = (
-            self._worker_type == "decode" and self._config.ais_perf_model is None
+        track_decode_worker = self._worker_type == "decode" and (
+            self._config.ais_perf_model is None
+            or (
+                self._config.backend == "vllm"
+                and self._capabilities is not None
+                and self._capabilities.data_parallel_size is not None
+            )
         )
-        if unprofiled_decode:
+        if track_decode_worker:
             previous_geometry = (
                 self._attention_dp_size() or 1,
                 self._effective_speculative_nextn(),
             )
         self._capabilities = capabilities
-        if unprofiled_decode and previous_geometry != (
+        if track_decode_worker and previous_geometry != (
             self._attention_dp_size() or 1,
             self._effective_speculative_nextn(),
         ):
@@ -449,13 +454,26 @@ class PlannerEnginePerfModel:
         ):
             self._engine_model.observe_load_tick(iterations)
 
-    def load_benchmark_fpms(self, fpms: list[ForwardPassMetrics]) -> None:
+    def load_benchmark_fpms(
+        self, fpms: list[ForwardPassMetrics], *, predicted_symmetric: bool = False
+    ) -> None:
         valid = [fpm for fpm in fpms if self._is_supported_fpm(fpm)]
         if not valid:
             return
         for fpm in valid:
             self._observe_for_next_request(fpm)
-        self._tune(self._iteration_groups_from_list(valid))
+        if predicted_symmetric:
+            # Offline replay predicts each balanced step using a per-rank
+            # workload. Only these synthetic samples have known rank alignment.
+            ranks = range(self._attention_dp_size() or 1)
+            self._tune(
+                [
+                    [msgspec.structs.replace(fpm, dp_rank=rank) for rank in ranks]
+                    for fpm in valid
+                ]
+            )
+        else:
+            self._tune(self._iteration_groups_from_list(valid))
 
     def _observe_for_next_request(self, fpm: ForwardPassMetrics) -> None:
         scheduled = fpm.scheduled_requests

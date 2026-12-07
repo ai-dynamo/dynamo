@@ -803,6 +803,7 @@ class OrchestratorEngineAdapter:
         prefill_fpms: Optional[Sequence[Any]] = None,
         decode_fpms: Optional[Sequence[Any]] = None,
         agg_fpms: Optional[Sequence[Any]] = None,
+        predicted_symmetric_decode: bool = False,
     ) -> None:
         """Build regression models from benchmark FPMs and install them on
         the orchestrator's shared store. Synchronous; does NOT bootstrap
@@ -813,6 +814,7 @@ class OrchestratorEngineAdapter:
             prefill_fpms=list(prefill_fpms) if prefill_fpms else None,
             decode_fpms=list(decode_fpms) if decode_fpms else None,
             agg_fpms=list(agg_fpms) if agg_fpms else None,
+            predicted_symmetric_decode=predicted_symmetric_decode,
         )
         self.install_regressions(
             prefill=getattr(self._scaling_state, "_prefill_regression", None),

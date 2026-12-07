@@ -431,6 +431,58 @@ def test_replay_engine_caps_keeps_single_rank_defaults():
     assert caps.num_gpu == 1
 
 
+def test_offline_dp_decode_bootstraps_native_regression(monkeypatch):
+    class Session:
+        def predict_prefill(self, batch_size, isl, prefix):
+            return 2.0
+
+        def predict_decode(self, batch_size, isl, osl):
+            return 8.0 + batch_size * 0.1 + isl * 0.002
+
+    monkeypatch.setattr(replay_planner, "create_session", lambda **_: Session())
+
+    def args(role, ranks):
+        return {
+            "dp_size": ranks,
+            "engine": {
+                "worker_type": role,
+                "max_num_batched_tokens": 256,
+                "max_num_seqs": 128,
+                "num_gpu_blocks": 8192,
+                "block_size": 16,
+                "timing_model": {
+                    "type": "external",
+                    "provider": "ais",
+                    "config": {
+                        "model": "example/model",
+                        "system": "h200_sxm",
+                        "backend": "vllm",
+                        "worker_type": role,
+                        "attention_dp": ranks,
+                    },
+                },
+            },
+        }
+
+    with replay_planner.prepare_planner_replay(
+        extra_engine_args=None,
+        prefill_engine_args=args("prefill", 1),
+        decode_engine_args=args("decode", 2),
+        planner_config_arg=PlannerConfig(
+            mode="disagg",
+            backend="vllm",
+            optimization_target="sla",
+            enable_throughput_scaling=True,
+            enable_load_scaling=False,
+            load_min_observations=4,
+        ),
+    ) as adapter:
+        model = adapter._engine._orchestrator.get_regression("decode")
+        assert adapter._bootstrap_metadata["status"] == "installed"
+        assert model.has_sufficient_data()
+        assert model.find_engine_capacity_rps(isl=512, osl=128) is not None
+
+
 @pytest.mark.parametrize(
     "identity_source", ["legacy_metadata", "canonical_metadata", "engine_config"]
 )
@@ -464,9 +516,15 @@ def test_disagg_bootstrap_uses_role_specific_performance_model_identities(
             return False
 
         def install_benchmark_fpms(
-            self, *, agg_fpms=None, prefill_fpms=None, decode_fpms=None
+            self,
+            *,
+            agg_fpms=None,
+            prefill_fpms=None,
+            decode_fpms=None,
+            predicted_symmetric_decode=False,
         ):
             assert agg_fpms is None
+            assert not predicted_symmetric_decode
             self.prefill_fpms = prefill_fpms
             self.decode_fpms = decode_fpms
 

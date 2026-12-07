@@ -349,6 +349,7 @@ class ReplayPlannerAdapter:
         prefill_fpms: Optional[list[ForwardPassMetrics]] = None,
         decode_fpms: Optional[list[ForwardPassMetrics]] = None,
         agg_fpms: Optional[list[ForwardPassMetrics]] = None,
+        predicted_symmetric_decode: bool = False,
     ) -> None:
         """Install AIC benchmark FPMs into the regression model(s).
 
@@ -358,10 +359,14 @@ class ReplayPlannerAdapter:
         Without this, replay's throughput regression stays empty and
         planner-in-the-loop scaling decisions diverge from live planner
         behavior."""
+        options = (
+            {"predicted_symmetric_decode": True} if predicted_symmetric_decode else {}
+        )
         self._engine.install_regressions_from_fpms(  # type: ignore[attr-defined]
             prefill_fpms=prefill_fpms,
             decode_fpms=decode_fpms,
             agg_fpms=agg_fpms,
+            **options,
         )
 
     def set_bootstrap_metadata(self, metadata: dict[str, Any]) -> None:
