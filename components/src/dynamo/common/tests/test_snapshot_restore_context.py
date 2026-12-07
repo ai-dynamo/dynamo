@@ -528,3 +528,29 @@ on_reap(hook)
 follow()
 """
     assert run_standby(tmp_path, scenario) == 4
+
+
+@pytest.mark.parametrize("sentinel", ["restore-complete", "restore-failed"])
+def test_standby_starts_worker_cold_after_used_restore(monkeypatch, tmp_path, sentinel):
+    """A restarted container must not wait for a restore its Pod already used."""
+    (tmp_path / sentinel).touch()
+    monkeypatch.setenv(SNAPSHOT_CONTROL_DIR_ENV, str(tmp_path))
+    monkeypatch.setenv(SNAPSHOT_RESTORE_STANDBY_ENV, "1")
+    monkeypatch.setattr(
+        sys, "orig_argv", ["python3", "-m", "dynamo.vllm", "--model", "m"]
+    )
+    calls = []
+
+    def fake_execve(path, argv, env):
+        calls.append((path, argv, env))
+        raise SystemExit(0)
+
+    monkeypatch.setattr(restore_context.os, "execve", fake_execve)
+    with pytest.raises(SystemExit):
+        restore_context.maybe_run_restore_standby_mode()
+    [(path, argv, env)] = calls
+    assert path == sys.executable
+    assert argv == [sys.executable, "-m", "dynamo.vllm", "--model", "m"]
+    assert SNAPSHOT_RESTORE_STANDBY_ENV not in env
+    assert SNAPSHOT_CONTROL_DIR_ENV not in env
+    assert not (tmp_path / SNAPSHOT_RESTORE_CONTEXT_FILE).exists()

@@ -18,6 +18,7 @@ from dynamo.common.snapshot.constants import (
     KUBERNETES_OPTIONAL_ENV_NAMES,
     KUBERNETES_REQUIRED_ENV_NAMES,
     RESTORE_COMPLETE_FILE,
+    RESTORE_FAILED_FILE,
     RESTORE_RUNTIME_ENV_NAMES,
     SNAPSHOT_CONTROL_DIR,
     SNAPSHOT_CONTROL_DIR_ENV,
@@ -311,11 +312,26 @@ def maybe_run_restore_standby_mode() -> None:
 
     Snapshot restores the worker as a child of this process, PID 1 of the
     restore container. This process forwards SIGTERM and SIGINT to it, so it
-    drains, and exits with its status once it is gone.
+    drains, and exits with its status once it is gone. Snapshot restores a Pod
+    once, so a restarted container whose Pod already used its restore starts
+    the worker cold instead.
     """
 
     if os.environ.get(SNAPSHOT_RESTORE_STANDBY_ENV) != "1":
         return
+
+    control_dir = Path(os.environ.get(SNAPSHOT_CONTROL_DIR_ENV, SNAPSHOT_CONTROL_DIR))
+    if any(
+        (control_dir / name).exists()
+        for name in (RESTORE_COMPLETE_FILE, RESTORE_FAILED_FILE)
+    ):
+        logger.warning("This Pod's restore was already used; starting the worker cold")
+        cold_env = {
+            name: value
+            for name, value in os.environ.items()
+            if name not in (SNAPSHOT_RESTORE_STANDBY_ENV, SNAPSHOT_CONTROL_DIR_ENV)
+        }
+        os.execve(sys.executable, [sys.executable, *sys.orig_argv[1:]], cold_env)
 
     write_snapshot_restore_context()
     sys.exit(_follow_restored_worker())
