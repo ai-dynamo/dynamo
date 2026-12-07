@@ -8,7 +8,14 @@ edition.workspace = true
 license.workspace = true
 publish = false
 
+[[bin]]
+name = "switchyard-global-frontend"
+path = "src/main.rs"
+
 [dependencies]
+anyhow.workspace = true
+dynamo-global-frontend = { path = "../../../lib/global/frontend" }
+tokio.workspace = true
 async-trait.workspace = true
 dynamo-model-selector.workspace = true
 serde.workspace = true

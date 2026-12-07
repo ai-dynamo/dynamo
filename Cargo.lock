@@ -2888,7 +2888,6 @@ dependencies = [
  "dynamo-metrics",
  "dynamo-model-card",
  "dynamo-model-selector",
- "dynamo-model-selector-switchyard",
  "dynamo-pool-relay",
  "dynamo-runtime",
  "futures",
@@ -3503,13 +3502,16 @@ dependencies = [
 name = "dynamo-model-selector-switchyard"
 version = "1.8.0"
 dependencies = [
+ "anyhow",
  "async-trait",
+ "dynamo-global-frontend",
  "dynamo-model-selector",
  "serde",
  "serde_json",
  "switchyard-protocol",
  "switchyard-runner",
  "switchyard-translation",
+ "tokio",
 ]
 
 [[package]]

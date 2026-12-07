@@ -5,12 +5,13 @@ SPDX-License-Identifier: Apache-2.0
 
 # Embedded Switchyard model selection
 
-Build from the Dynamo repository root with the optional Switchyard feature. The
+Run the example binary from the Dynamo repository root. Its `main.rs` registers
+the embedded Switchyard selector and starts the Global Frontend. The
 selector loads its runner configuration once at startup. Relative route paths
 resolve from the process working directory.
 
 ```sh
-cargo run --locked -p dynamo-global-frontend --features switchyard -- \
+cargo run --locked -p dynamo-model-selector-switchyard --bin switchyard-global-frontend -- \
   --model-selector-config examples/router/switchyard-model-selector/selector.yaml \
   --pool local/dynamo/small=Qwen/Qwen3-0.6B@http://127.0.0.1:8001 \
   --pool local/dynamo/large=Qwen/Qwen3-1.7B@http://127.0.0.1:8002

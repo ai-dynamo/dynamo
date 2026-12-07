@@ -15,11 +15,7 @@ repository.workspace = true
 name = "global-frontend"
 path = "src/main.rs"
 
-[features]
-switchyard = ["dep:dynamo-model-selector-switchyard"]
-
 [dependencies]
-dynamo-model-selector-switchyard = { path = "../../../examples/router/switchyard-model-selector", optional = true }
 dynamo-metrics = { workspace = true }
 dynamo-global-common = { workspace = true, features = ["grpc"] }
 dynamo-global-view-receiver = { path = "../view-receiver" }
