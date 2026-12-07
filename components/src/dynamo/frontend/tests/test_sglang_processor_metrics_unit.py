@@ -202,6 +202,7 @@ def _load_processor_module(
         _effective_reasoning_parser_name=lambda *_args, **_kwargs: None,
         _get_history_tool_calls_count=lambda *_args, **_kwargs: 0,
         _guided_output_requires_reasoning=lambda *_args, **_kwargs: False,
+        _is_named_tool_choice=lambda *_args, **_kwargs: False,
         _with_thinking_template_kwargs=lambda request, _default: dict(request),
         convert_tools=lambda *_args, **_kwargs: None,
         create_parsers=lambda *_args, **_kwargs: (None, None),
