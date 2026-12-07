@@ -162,21 +162,23 @@ on:
         required: false
         type: string
         default: ''
+    # Optional so the workflow can be called for forked pull requests, which
+    # have no secrets. Untrusted runs do not use them.
     secrets:
       AWS_DEFAULT_REGION:
-        required: true
+        required: false
       AWS_ACCOUNT_ID:
-        required: true
+        required: false
       AZURE_ACR_HOSTNAME:
-        required: true
+        required: false
       AZURE_ACR_USER:
-        required: true
+        required: false
       AZURE_ACR_PASSWORD:
-        required: true
+        required: false
       HF_TOKEN:
         required: false
       DD_API_KEY:
-        required: true
+        required: false
       TRITON_ARTIFACTORY_USER:
         required: false # TODO: Make this required once credentials are available to CI.
       TRITON_ARTIFACTORY_TOKEN:

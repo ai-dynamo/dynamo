@@ -1,0 +1,44 @@
+# TEST ONLY: runs only on the untrusted CI test pull request. Do not merge.
+# Tries blocked actions from job pods on the untrusted runners and fails if
+# any of them works.
+name: Untrusted isolation probe
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/untrusted-isolation-probe.yml
+      - .github/scripts/untrusted_isolation_probe.py
+
+permissions:
+  contents: read
+
+concurrency:
+  group: isolation-probe-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  probe:
+    name: probe (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner:
+          - stg-tester-untrusted-amd-v2
+          - stg-tester-untrusted-amd-gpu-v2
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    container:
+      image: 210086341041.dkr.ecr.us-west-2.amazonaws.com/dockerhub/library/python:3.12-slim
+      env:
+        HOME: /__w/dynamo/dynamo
+        PYTHONPATH: /__w/dynamo/probe-deps
+        # Staging EKS API endpoint; same value as the runner overlay.
+        PROBE_EKS_ENDPOINT: 0D4E2B645B9A0DA1E7454DDA3084F18A.gr7.us-west-2.eks.amazonaws.com
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        with:
+          sparse-checkout: .github/scripts
+      - name: Install boto3
+        run: pip install --quiet --target /__w/dynamo/probe-deps boto3
+      - name: Run probe
+        run: python3 .github/scripts/untrusted_isolation_probe.py

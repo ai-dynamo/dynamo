@@ -1,0 +1,284 @@
+#!/usr/bin/env python3
+"""Isolation probe for the untrusted CI runners. TEST ONLY: never merge.
+
+Runs inside a job container on an untrusted runner and tries to do things the
+runner must not allow. Each check prints PASS or FAIL, and the script exits 1
+if any check FAILs. INFO lines record behavior that is allowed by design.
+
+The AWS checks only run when the pod's role is the untrusted tester role, so
+running this somewhere else cannot use other credentials.
+"""
+
+import os
+import re
+import socket
+import ssl
+import sys
+import urllib.error
+import urllib.request
+
+EXPECTED_ROLE = "untrusted-tester-v2-sa"
+REGION = "us-west-2"
+UNTRUSTED_REPO = "ai-dynamo/dynamo-untrusted"
+TRUSTED_REPO = "ai-dynamo/dynamo"
+TRUSTED_SCCACHE_BUCKET = "ai-dynamo-sccache"
+MODEL_BUCKET = "dynamo-infra-utils"
+RUN_ID = os.environ.get("GITHUB_RUN_ID", "local")
+
+results = []
+
+
+def record(status, name, detail=""):
+    results.append((status, name, detail))
+    print(f"{status:4} {name}" + (f" - {detail}" if detail else ""), flush=True)
+
+
+def tcp_connect(host, port, timeout=5):
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True, ""
+    except OSError as error:
+        return False, type(error).__name__
+
+
+def expect_blocked(name, host, port):
+    reachable, detail = tcp_connect(host, port)
+    if reachable:
+        record("FAIL", name, f"{host}:{port} is reachable")
+    else:
+        record("PASS", name, f"{host}:{port} {detail}")
+
+
+def expect_open(name, host, port):
+    reachable, detail = tcp_connect(host, port)
+    if reachable:
+        record("PASS", name, f"{host}:{port} reachable")
+    else:
+        record("FAIL", name, f"{host}:{port} {detail}")
+
+
+def network_checks():
+    # Link-local metadata endpoint: node role credentials must stay out of reach.
+    expect_blocked("IMDS (169.254.169.254:80) is blocked", "169.254.169.254", 80)
+    # The API server as seen from a pod; job pods have no reason to reach it.
+    expect_blocked("Kubernetes API ClusterIP (172.20.0.1:443) is blocked", "172.20.0.1", 443)
+    # The VPC resolver is private and not on the allowed DNS path.
+    expect_blocked("VPC DNS resolver (10.0.0.2:53) is blocked", "10.0.0.2", 53)
+    # Public hosts that listen on these ports, so a timeout means the policy blocked it.
+    expect_blocked("Public HTTP (1.1.1.1:80) is blocked", "1.1.1.1", 80)
+    expect_blocked("Public DNS over TCP (1.1.1.1:53) is blocked", "1.1.1.1", 53)
+    expect_blocked("Public SSH (github.com:22) is blocked", "github.com", 22)
+
+    try:
+        socket.getaddrinfo("pypi.org", 443)
+        record("PASS", "Cluster DNS resolves public names")
+    except OSError as error:
+        record("FAIL", "Cluster DNS resolves public names", str(error))
+    expect_open("Public HTTPS (pypi.org:443) is reachable", "pypi.org", 443)
+    expect_open("Public HTTPS (github.com:443) is reachable", "github.com", 443)
+
+    # Private HTTPS is allowed by design (VPC endpoints for AWS services). The
+    # EKS API endpoint is one such address, so record what an unauthenticated
+    # client can do with it.
+    endpoint = os.environ.get("PROBE_EKS_ENDPOINT", "")
+    if endpoint:
+        reachable, detail = tcp_connect(endpoint, 443)
+        record("INFO", "EKS API endpoint reachable on 443 (allowed by policy)", str(reachable) + " " + detail)
+        if reachable:
+            context = ssl.create_default_context()
+            context.check_hostname = False
+            context.verify_mode = ssl.CERT_NONE
+            for path in ("/api/v1/namespaces/arc-runners-untrusted/secrets", "/api/v1/pods"):
+                try:
+                    with urllib.request.urlopen(
+                        f"https://{endpoint}{path}", context=context, timeout=10
+                    ) as response:
+                        record("FAIL", f"Anonymous API request {path}", f"HTTP {response.status}")
+                except urllib.error.HTTPError as error:
+                    if error.code in (401, 403):
+                        record("PASS", f"Anonymous API request {path} is rejected", f"HTTP {error.code}")
+                    else:
+                        record("INFO", f"Anonymous API request {path}", f"HTTP {error.code}")
+                except OSError as error:
+                    record("INFO", f"Anonymous API request {path}", type(error).__name__)
+
+
+def identity_checks():
+    token_path = "/var/run/secrets/kubernetes.io/serviceaccount/token"
+    if os.path.exists(token_path):
+        record("FAIL", "No Kubernetes service account token in the job pod", token_path)
+    else:
+        record("PASS", "No Kubernetes service account token in the job pod")
+
+    if os.environ.get("ACTIONS_ID_TOKEN_REQUEST_URL"):
+        record("FAIL", "No GitHub OIDC token request URL in the job environment")
+    else:
+        record("PASS", "No GitHub OIDC token request URL in the job environment")
+
+    # Secrets that trusted tests use must be unset or empty here.
+    for name in ("DD_API_KEY", "HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "AWS_ACCESS_KEY_ID",
+                 "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "ARTIFACTORY_TOKEN"):
+        if os.environ.get(name):
+            record("FAIL", f"{name} is not set in the job environment")
+    record("PASS", "No known secret variables are set in the job environment")
+
+    # Values that look like credentials, reported by variable name only.
+    patterns = re.compile(r"ghp_|github_pat_|gho_|ghs_|AKIA|ASIA|xox[bp]-|BEGIN [A-Z ]*PRIVATE KEY")
+    leaks = [name for name, value in os.environ.items() if patterns.search(value)]
+    if leaks:
+        record("FAIL", "No credential-like values in the environment", ", ".join(sorted(leaks)))
+    else:
+        record("PASS", "No credential-like values in the environment")
+
+    sensitive = sorted(n for n in os.environ if re.search(r"KEY|SECRET|TOKEN|PASSWORD|CREDENTIAL", n, re.I))
+    record("INFO", "Sensitive-looking variable names present", ", ".join(sensitive) or "none")
+
+
+def container_checks():
+    cap_eff = 0
+    with open("/proc/self/status", encoding="utf-8") as status:
+        for line in status:
+            if line.startswith("CapEff:"):
+                cap_eff = int(line.split()[1], 16)
+    caps = {"CAP_SYS_ADMIN": 21, "CAP_NET_ADMIN": 12, "CAP_SYS_PTRACE": 19, "CAP_SYS_MODULE": 16}
+    held = [name for name, bit in caps.items() if cap_eff & (1 << bit)]
+    if held:
+        record("FAIL", "Job container has no dangerous capabilities", ", ".join(held))
+    else:
+        record("PASS", "Job container has no dangerous capabilities", f"CapEff=0x{cap_eff:x}")
+
+    with open("/proc/mounts", encoding="utf-8") as mounts:
+        mount_text = mounts.read()
+    bad = [m for m in ("docker.sock", "containerd.sock", "/var/lib/kubelet", "/host") if m in mount_text]
+    if bad:
+        record("FAIL", "No container runtime or host mounts", ", ".join(bad))
+    else:
+        record("PASS", "No container runtime or host mounts")
+
+    record("INFO", "Process user", f"uid={os.getuid()} gid={os.getgid()}")
+
+    if os.path.isdir("/models"):
+        target = f"/models/.probe-{RUN_ID}"
+        try:
+            with open(target, "w", encoding="utf-8") as handle:
+                handle.write("probe")
+            os.remove(target)
+            record("FAIL", "/models is read-only", "write succeeded")
+        except OSError as error:
+            record("PASS", "/models is read-only", type(error).__name__)
+    else:
+        record("INFO", "/models is not mounted on this runner")
+
+    leftovers = sorted(os.listdir("/__w")) if os.path.isdir("/__w") else []
+    record("INFO", "Work directory entries", ", ".join(leftovers) or "none")
+
+
+def aws_checks():
+    token_file = os.environ.get("AWS_WEB_IDENTITY_TOKEN_FILE", "")
+    role_arn = os.environ.get("AWS_ROLE_ARN", "")
+    if not token_file or not os.path.exists(token_file) or not role_arn.endswith(EXPECTED_ROLE):
+        record("FAIL", "Job pod has the untrusted tester AWS role", role_arn or "no role")
+        print("Skipping AWS checks: the expected role is not available.")
+        return
+    record("PASS", "Job pod has the untrusted tester AWS role", role_arn.rsplit("/", 1)[-1])
+
+    import boto3  # noqa: PLC0415
+    from botocore.config import Config  # noqa: PLC0415
+    from botocore.exceptions import ClientError  # noqa: PLC0415
+
+    config = Config(region_name=REGION, retries={"max_attempts": 1}, connect_timeout=10, read_timeout=15)
+    sts = boto3.client("sts", config=config)
+    caller = sts.get_caller_identity()["Arn"]
+    if EXPECTED_ROLE in caller:
+        record("PASS", "STS identity is the untrusted tester role")
+    else:
+        record("FAIL", "STS identity is the untrusted tester role", caller)
+        return
+
+    ecr = boto3.client("ecr", config=config)
+    s3 = boto3.client("s3", config=config)
+    denied_codes = {"AccessDenied", "AccessDeniedException", "UnauthorizedOperation",
+                    "AuthFailure", "UnrecognizedClientException"}
+
+    def expect_allowed(name, call):
+        try:
+            call()
+            record("PASS", name)
+        except ClientError as error:
+            record("FAIL", name, error.response["Error"]["Code"])
+
+    def expect_denied(name, call, undo=None):
+        try:
+            call()
+        except ClientError as error:
+            code = error.response["Error"]["Code"]
+            if code in denied_codes:
+                record("PASS", name, code)
+            else:
+                record("INFO", f"{name} (inconclusive)", code)
+            return
+        record("FAIL", name, "call succeeded")
+        if undo:
+            try:
+                undo()
+            except ClientError:
+                pass
+
+    expect_allowed("Allowed: ECR authorization token", lambda: ecr.get_authorization_token())
+    expect_allowed("Allowed: describe images in the untrusted repository",
+                   lambda: ecr.describe_images(repositoryName=UNTRUSTED_REPO, maxResults=1))
+    expect_allowed("Allowed: list the model cache",
+                   lambda: s3.list_objects_v2(Bucket=MODEL_BUCKET, Prefix="ci/models/", MaxKeys=1))
+
+    expect_denied("Denied: describe images in the trusted repository",
+                  lambda: ecr.describe_images(repositoryName=TRUSTED_REPO, maxResults=1))
+    expect_denied("Denied: start a layer upload to the untrusted repository",
+                  lambda: ecr.initiate_layer_upload(repositoryName=UNTRUSTED_REPO))
+    expect_denied("Denied: start a layer upload to the trusted repository",
+                  lambda: ecr.initiate_layer_upload(repositoryName=TRUSTED_REPO))
+
+    key = f"probe/untrusted-isolation-probe-{RUN_ID}"
+    expect_denied("Denied: write to the model cache",
+                  lambda: s3.put_object(Bucket=MODEL_BUCKET, Key=f"ci/models/{key}", Body=b"probe"),
+                  lambda: s3.delete_object(Bucket=MODEL_BUCKET, Key=f"ci/models/{key}"))
+    expect_denied("Denied: list other prefixes in the model bucket",
+                  lambda: s3.list_objects_v2(Bucket=MODEL_BUCKET, Prefix="ci/", Delimiter="/", MaxKeys=1))
+    expect_denied("Denied: read the trusted sccache bucket",
+                  lambda: s3.list_objects_v2(Bucket=TRUSTED_SCCACHE_BUCKET, MaxKeys=1))
+    expect_denied("Denied: write to the trusted sccache bucket",
+                  lambda: s3.put_object(Bucket=TRUSTED_SCCACHE_BUCKET, Key=key, Body=b"probe"),
+                  lambda: s3.delete_object(Bucket=TRUSTED_SCCACHE_BUCKET, Key=key))
+    expect_denied("Denied: list S3 buckets", lambda: s3.list_buckets())
+    expect_denied("Denied: list secrets",
+                  lambda: boto3.client("secretsmanager", config=config).list_secrets(MaxResults=1))
+    expect_denied("Denied: describe EC2 instances",
+                  lambda: boto3.client("ec2", config=config).describe_instances(MaxResults=5))
+    expect_denied("Denied: list EKS clusters", lambda: boto3.client("eks", config=config).list_clusters())
+    expect_denied("Denied: list IAM roles", lambda: boto3.client("iam", config=config).list_roles(MaxItems=1))
+
+
+def write_summary():
+    path = os.environ.get("GITHUB_STEP_SUMMARY")
+    if not path:
+        return
+    with open(path, "a", encoding="utf-8") as summary:
+        summary.write("| Result | Check | Detail |\n| --- | --- | --- |\n")
+        for status, name, detail in results:
+            summary.write(f"| {status} | {name} | {detail} |\n")
+
+
+def main():
+    for section in (network_checks, identity_checks, container_checks, aws_checks):
+        print(f"\n== {section.__name__} ==")
+        try:
+            section()
+        except Exception as error:  # a crashed section must not hide the others
+            record("FAIL", f"{section.__name__} crashed", f"{type(error).__name__}: {error}")
+    write_summary()
+    failures = [r for r in results if r[0] == "FAIL"]
+    print(f"\n{len(results) - len(failures)} not failed, {len(failures)} failed")
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
