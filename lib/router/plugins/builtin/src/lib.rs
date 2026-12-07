@@ -10,6 +10,7 @@
 //! dynamo-kv-router.
 
 mod default;
+pub mod duru;
 mod output_length;
 pub mod router_modes;
 mod sticky_min_load;
