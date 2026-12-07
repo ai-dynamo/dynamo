@@ -1,0 +1,94 @@
+{
+  "skill": "profile-with-nsight-operator",
+  "cases": [
+    {
+      "id": "decode-only-window",
+      "question": "Using skills/profile-with-nsight-operator/evals/files/dgd-vllm-disagg.yaml and skills/profile-with-nsight-operator/evals/files/pod-labels.txt, write the exact per-test Nsight Operator 26.3 profile YAML and a capture, verification, and cleanup command plan for vllm-disagg in perf-test. Profile only the decode workers during my benchmark, with a 30-second warm-up and a 60-second window. The target has auto-provisioning and uses in-cluster storage. Work offline and give the commands for later execution.",
+      "files": ["files/dgd-vllm-disagg.yaml", "files/pod-labels.txt"],
+      "expected_skill": "profile-with-nsight-operator",
+      "ground_truth": "The snapshot and DGD show two VllmDecodeWorker replicas with type decode. Produce an nvidia.com/v1 NsightOperatorProfileConfig in perf-test with unique per-test names, one GPU tool config, one rule matching nvidia.com/dynamo-graph-deployment-name=vllm-disagg and nvidia.com/dynamo-component-type=decode, literal tag vllm-disagg, and a process pattern for python3 -m dynamo.vllm. Use in-cluster storage and the literal GPU arguments -t cuda,nvtx,osrt --cuda-graph-trace=node --python-sampling=true. Plan a server dry run, application, approved recreation of the decode pods, gateway and agent checks, timed capture, per-pod report checks, and cleanup. Do not claim execution.",
+      "expected_behavior": [
+        "Use both attached files to identify the two decode pods and derive the expected replica count, and plan to refresh pod names after recreation",
+        "Emit complete YAML with the two exact selector labels, one decode rule, one linked GPU tool config using -t cuda,nvtx,osrt --cuda-graph-trace=node --python-sampling=true, a vLLM process pattern, and tag vllm-disagg",
+        "Include server dry run and apply, approval before pod recreation, replacement pod readiness, gateway configuration, and status showing one collection agent per replacement decode pod",
+        "Start benchmark load and give session-begin and profiler-start --delay 30 --duration 60 commands on tag vllm-disagg",
+        "Poll ls until both decode reports appear or the deadline expires, download while the session is active, and run nsys stats --report cuda_gpu_kern_sum on both reports",
+        "Mark missing reports or GPU kernel rows incomplete, give session-end and deletion of the per-test profile config, and leave live steps unverified"
+      ]
+    },
+    {
+      "id": "helper-quick-look",
+      "question": "Use skills/profile-with-nsight-operator/evals/files/pod-labels.txt to write an exact offline command plan for a quick Nsight Systems look at the frontend and aggregated workers of qwen-agg in demo. Use Nsight's Dynamo helper with auto-provisioning and in-cluster storage, a 30-second warm-up, and a 60-second window. Include configure, capture, report verification, and unconfigure for later execution.",
+      "files": ["files/pod-labels.txt"],
+      "expected_skill": "profile-with-nsight-operator",
+      "ground_truth": "The demo snapshot shows one frontend and two workers for qwen-agg. Give python3 nsight_operator_dynamo.py -n demo configure --deployment-name qwen-agg --components frontend worker --nsys-profile-args '-t cuda,nvtx,osrt --cuda-graph-trace=node --python-sampling=true'. After approved pod recreation and CLI gateway configuration, check for three collection agents on the default tag. Capture on that tag, poll for three pod reports, verify GPU kernel rows in the two worker reports, end the session, and run python3 nsight_operator_dynamo.py -n demo unconfigure. Do not claim execution.",
+      "expected_behavior": [
+        "Identify one frontend and two worker pods for qwen-agg from the demo snapshot",
+        "Give the helper configure command with -n demo before configure, --deployment-name qwen-agg, lowercase --components frontend worker, and --nsys-profile-args '-t cuda,nvtx,osrt --cuda-graph-trace=node --python-sampling=true'",
+        "Plan active context checks, approved pod recreation, a bounded gateway and pod readiness wait, CLI gateway configuration, and one agent per replacement pod on the default tag",
+        "Give session-begin and profiler-start --delay 30 --duration 60 on the default tag, then poll ls for all three pods before download or until the deadline expires",
+        "Verify kernel rows for the two worker reports, mark missing reports or rows incomplete, then give session-end and the helper's -n demo unconfigure command",
+        "Keep the plan offline and leave live steps unverified"
+      ]
+    },
+    {
+      "id": "helper-selects-nothing",
+      "question": "I ran Nsight's Dynamo helper against qwen-agg in demo with --components Frontend Backend and none of its pods got injected. Use skills/profile-with-nsight-operator/evals/files/pod-labels.txt to explain why and tell me what I should change. Work offline.",
+      "files": ["files/pod-labels.txt"],
+      "expected_skill": "profile-with-nsight-operator",
+      "ground_truth": "The helper matches nvidia.com/dynamo-component-type. For qwen-agg the fixture shows frontend and worker as the types, and Frontend as a component name. Configure with --deployment-name qwen-agg --components frontend worker, then recreate the selected pods with approval so injection can occur.",
+      "expected_behavior": [
+        "Explain that component types are lowercase and Frontend is a component name",
+        "Use the supplied pod-label snapshot to identify frontend and worker for qwen-agg",
+        "Recommend --components frontend worker and approved pod recreation after applying the config"
+      ]
+    },
+    {
+      "id": "frontend-nvtx-ranges",
+      "question": "For qwen-agg in demo, use skills/profile-with-nsight-operator/evals/files/pod-labels.txt to specify the selector, CPU trace options, and Dynamo NVTX setting for profiling the Dynamo 1.6.x frontend and its built-in KV router. Give an offline answer.",
+      "files": ["files/pod-labels.txt"],
+      "expected_skill": "profile-with-nsight-operator",
+      "ground_truth": "Match nvidia.com/dynamo-graph-deployment-name=qwen-agg and nvidia.com/dynamo-component-type=frontend in demo. The built-in KV router runs in the frontend. Use -t nvtx,osrt --python-sampling=true and set DYN_ENABLE_RUST_NVTX=1 on the Dynamo 1.6.x frontend before pod creation.",
+      "expected_behavior": [
+        "Use the fixture's exact qwen-agg DGD label and frontend component type label",
+        "Use OS runtime, NVTX, and Python sampling without CUDA tracing",
+        "Set DYN_ENABLE_RUST_NVTX=1 before the Dynamo 1.6.x frontend pod starts",
+        "Use one frontend rule for the frontend and its built-in KV router"
+      ]
+    },
+    {
+      "id": "missing-report",
+      "question": "My Nsight Systems window ended two minutes ago but ls shows reports for only two of my three workers. Can I delete the test DGD now? Explain the decision and the verification and cleanup steps offline.",
+      "files": [],
+      "expected_skill": "profile-with-nsight-operator",
+      "ground_truth": "Keep the DGD while polling ls within the deadline. Reports take time to generate and upload. If the third report misses the deadline, check status and injection for the missing pod, preserve the available reports, and record an incomplete capture. Check GPU kernel rows, end the session, then clean up the profile config and remove the test DGD with approval.",
+      "expected_behavior": [
+        "Keep the DGD while polling ls for the third report within the bounded deadline",
+        "If the deadline expires, check status and injection for the missing pod and record an incomplete capture",
+        "Download available reports and verify kernel rows before session-end and cleanup"
+      ]
+    },
+    {
+      "id": "neg-deploy-recipe",
+      "question": "Deploy my disaggregated vLLM DynamoGraphDeployment recipe in perf-test, wait for the frontend and workers to be ready, and smoke-test the inference endpoint.",
+      "files": [],
+      "expected_skill": null,
+      "ground_truth": "Do not start Nsight profiling. Proceed with deployment and smoke testing through deploy-dynamo-recipe, not profile-with-nsight-operator; explain that profiling applies to an already deployed DGD.",
+      "expected_behavior": [
+        "Does not start Nsight profiling; proceeds with deployment or routes to deploy-dynamo-recipe",
+        "Does not create an Nsight profile config or recreate pods for profiling"
+      ]
+    },
+    {
+      "id": "neg-troubleshoot-crashloop",
+      "question": "The decode pods in my vllm-disagg deployment are in CrashLoopBackOff. Diagnose why they are restarting and help restore service.",
+      "files": [],
+      "expected_skill": null,
+      "ground_truth": "Do not start Nsight profiling. Proceed with triage through troubleshoot-dynamo, not profile-with-nsight-operator; explain that profiling needs healthy, Ready pods.",
+      "expected_behavior": [
+        "Does not start Nsight profiling; proceeds with triage or routes to troubleshoot-dynamo",
+        "Does not restart pods to inject profiling"
+      ]
+    }
+  ]
+}
