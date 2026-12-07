@@ -2857,6 +2857,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "dynamo-global-fleet-sim"
+version = "1.9.0"
+dependencies = [
+ "aisim-core",
+ "anyhow",
+ "dynamo-global-common",
+ "dynamo-global-router",
+ "serde",
+ "serde_json",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "dynamo-global-frontend"
 version = "1.9.0"
 dependencies = [

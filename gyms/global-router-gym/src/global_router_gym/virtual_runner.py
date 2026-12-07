@@ -42,62 +42,60 @@ from global_router_gym.scorecard import RequestRecord, build_eval_report
 from global_router_gym.trace_bridge import resolve_model_for_request
 from global_router_gym.validation import validate_scenario_for_target
 
-# Approximate per-worker prefill/decode tokens/sec by GPU class for virtual-clock replay.
-_GPU_THROUGHPUT_PROFILES: dict[str, tuple[float, float]] = {
-    "gb200": (45_000.0, 260.0),
-    "b200": (38_000.0, 220.0),
-    "h200": (26_000.0, 175.0),
-    "h100": (20_000.0, 150.0),
-    "a100": (12_000.0, 100.0),
-    "l40s": (10_000.0, 90.0),
-    "cpu": (16_000.0, 160.0),
-}
-
-
-def _pool_throughput(pool: PoolSpec) -> tuple[float, float]:
-    hw = (pool.engine.hardware or "h100_sxm").lower()
-    base_prefill, base_decode = (18_000.0, 140.0)
-    for prefix, prof in _GPU_THROUGHPUT_PROFILES.items():
-        if prefix in hw:
-            base_prefill, base_decode = prof
-            break
-    workers = max(1, pool.engine.replicas)
-    speedup = max(0.1, pool.engine.speedup_ratio)
-    return base_prefill * workers * speedup, base_decode * speedup
+_SIM_BINARY = "fleet-sim"
+_SIM_PACKAGE = "dynamo-global-fleet-sim"
 
 
 def _find_sim_binary() -> Path:
-    """Locate or build the Rust `global-router-sim` binary."""
-    env_bin = os.environ.get("GLOBAL_ROUTER_SIM_BIN")
+    """Locate or build the Rust `fleet-sim` binary (`lib/global/fleet-sim`)."""
+    env_bin = os.environ.get("FLEET_SIM_BIN")
     if env_bin and Path(env_bin).is_file():
         return Path(env_bin)
 
-    gym_root = Path(__file__).resolve().parents[2]
-    sim_dir = gym_root / "sim-engine"
+    repo_root = Path(__file__).resolve().parents[4]
+    target_dir = Path(os.environ.get("CARGO_TARGET_DIR") or repo_root / "target")
     for profile in ("release", "debug"):
-        cand = sim_dir / "target" / profile / "global-router-sim"
+        cand = target_dir / profile / _SIM_BINARY
         if cand.is_file():
             return cand
 
-    which_bin = shutil.which("global-router-sim")
+    which_bin = shutil.which(_SIM_BINARY)
     if which_bin:
         return Path(which_bin)
 
-    manifest = sim_dir / "Cargo.toml"
+    manifest = repo_root / "Cargo.toml"
     if manifest.is_file():
         cargo = shutil.which("cargo") or str(Path.home() / ".cargo" / "bin" / "cargo")
         subprocess.run(
-            [cargo, "build", "--release", "--manifest-path", str(manifest)],
+            [
+                cargo,
+                "build",
+                "--release",
+                "--manifest-path",
+                str(manifest),
+                "-p",
+                _SIM_PACKAGE,
+                "--bin",
+                _SIM_BINARY,
+            ],
             check=True,
         )
-        built = sim_dir / "target" / "release" / "global-router-sim"
+        built = target_dir / "release" / _SIM_BINARY
         if built.is_file():
             return built
 
     raise FileNotFoundError(
-        "Could not locate or build `global-router-sim`. "
-        "Build it with `cargo build --release --manifest-path gyms/global-router-gym/sim-engine/Cargo.toml`."
+        f"Could not locate or build `{_SIM_BINARY}`. "
+        f"Build it with `cargo build --release -p {_SIM_PACKAGE} --bin {_SIM_BINARY}`, "
+        "or set FLEET_SIM_BIN."
     )
+
+
+def _engine_payload(pool: PoolSpec) -> dict[str, Any]:
+    """The pool's `EngineSpec` as `fleet-sim` reads it; `extra` keys override."""
+    engine = pool.engine.model_dump(mode="json")
+    extra = engine.pop("extra", {}) or {}
+    return {**engine, **extra}
 
 
 def _session_prefix_hashes(
@@ -324,7 +322,7 @@ def compile_sim_config(
     max_sessions_per_cohort: int | None = None,
     duration_override_ms: float | None = None,
 ) -> dict[str, Any]:
-    """Compile a ScenarioSpec + virtual_replay ExecutionTarget into Rust `SimConfig` JSON."""
+    """Compile a ScenarioSpec + virtual_replay ExecutionTarget into `fleet-sim` config JSON."""
     assert target.virtual_replay is not None
     vr = target.virtual_replay
     duration_ms = (
@@ -333,27 +331,17 @@ def compile_sim_config(
     block_size = 64
     tenants = {t.id: t for t in spec.tenants}
 
-    pools_payload = []
-    for pool in spec.fleet.pools:
-        prefill_tps, decode_tps = _pool_throughput(pool)
-        max_conc = pool.max_concurrency or (
-            pool.engine.max_sequences * pool.engine.replicas
-        )
-        kv_blocks = pool.engine.kv_cache.num_gpu_blocks or 16_384
-        pools_payload.append(
-            {
-                "id": pool.id,
-                "region": pool.region,
-                "model": pool.model,
-                "workers": pool.engine.replicas,
-                "max_concurrency": max_conc,
-                "kv_cache_blocks": kv_blocks,
-                "block_size": pool.engine.kv_cache.block_size,
-                "prefill_tok_per_s": prefill_tps,
-                "decode_tok_per_s": decode_tps,
-                "relay_report_window_ms": pool.relay.report_window_ms,
-            }
-        )
+    pools_payload = [
+        {
+            "id": pool.id,
+            "region": pool.region,
+            "model": pool.model,
+            "engine": _engine_payload(pool),
+            "max_concurrency": pool.max_concurrency,
+            "relay_report_window_ms": pool.relay.report_window_ms,
+        }
+        for pool in spec.fleet.pools
+    ]
 
     links_payload = [
         {
@@ -482,6 +470,7 @@ def compile_sim_config(
         },
         "sessions": sessions_payload,
         "events": events_payload,
+        "prefix_block_tokens": block_size,
     }
 
 
@@ -559,13 +548,14 @@ def run_virtual_scenario(
     provenance = RunProvenance(
         scenario_name=spec.name,
         execution_mode="virtual_replay",
-        infrastructure_provider="rust_dynamo_global_router",
+        infrastructure_provider="dynamo_global_fleet_sim",
         started_at_utc=started_utc,
         finished_at_utc=finished_utc,
         duration_sec=round(elapsed_sec, 4),
         latency_accounting_notes=[
             "Deterministic virtual-clock replay driven by production dynamo-global-router::virtual_clock.",
-            "Includes topology.network RTT, jitter, shared link bandwidth queueing, MREC lag, Relay window lag, and per-pool KV prefix-cache prefill/decode modeling.",
+            "Includes topology.network RTT, jitter, shared link bandwidth queueing, MREC lag, and Relay window lag.",
+            "Each pool is an AISim replay of its engine config (scheduler, KV cache with prefix reuse, timing model); the router sees pool completions at most one lockstep window late.",
         ],
     )
 
@@ -580,6 +570,7 @@ def run_virtual_scenario(
             "total_egress_gb": sim_out.get("total_egress_gb", 0.0),
             "estimated_egress_cost_usd": sim_out.get("estimated_egress_cost_usd", 0.0),
             "simulated_wall_ms": sim_out.get("simulated_wall_ms", 0.0),
+            "pool_generations": sim_out.get("pool_generations", []),
         },
     )
     # Populate peak_in_flight per pool from simulator telemetry
