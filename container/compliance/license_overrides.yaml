@@ -334,6 +334,8 @@ overrides:
   - { ecosystem: dpkg, name: libnvvm-13-5,                     license: LicenseRef-NVIDIA-Proprietary, source: "NVIDIA CUDA Toolkit EULA" }
   # NVIDIA's apt repository keyring package; its license metadata is empty.
   - { ecosystem: dpkg, name: cuda-keyring,                     license: LicenseRef-NVIDIA-Proprietary, source: "NVIDIA CUDA apt repository keyring" }
+  # arm64 only: the CUDA compatibility libraries; the copyright file is read as GPL-3 like the toolkit packages above.
+  - { ecosystem: dpkg, name: cuda-compat-orin-13-5,            license: LicenseRef-NVIDIA-Proprietary, source: "NVIDIA CUDA Toolkit EULA" }
   - { ecosystem: dpkg, name: mlnx-dpdk,                        license: "BSD-3-Clause", source: "Mellanox build of upstream DPDK — https://www.dpdk.org/about/legal/" }
   # TRT-LLM 1.3.0rc27's base removes this package and keeps its ld.so.conf.d conffile.
   # The .deb (DOCA 3.5.0 repo) ships no copyright file; its only SPDX tags are BSD-3-Clause.
