@@ -70,7 +70,7 @@ def _open_bounded_image(image_bytes: bytes) -> Image.Image:
                     f"Inline image exceeds {_MAX_IMAGE_PIXELS} decoded pixels"
                 )
             return source.convert("RGB")
-    except (Image.DecompressionBombError, OSError) as exc:
+    except (Image.DecompressionBombError, OSError, SyntaxError) as exc:
         if is_image_decode_server_error(exc):
             raise
         raise ValueError("Inline image could not be decoded") from exc

@@ -125,6 +125,20 @@ def test_preprocess_normalizes_invalid_image_errors():
         encoder.preprocess(_image_data_url(b"not-an-image"))
 
 
+def test_preprocess_normalizes_broken_png_chunk_errors():
+    encoder = Qwen35VisionEncoder()
+    encoder._processor = SimpleNamespace(image_processor=_FakeImageProcessor())
+    data = bytearray(base64.b64decode(_png_data_url().partition(",")[2]))
+    idat = data.index(b"IDAT")
+    length = int.from_bytes(data[idat - 4 : idat], "big")
+    data[idat - 4 : idat] = (length - 8).to_bytes(4, "big")
+
+    with pytest.raises(ValueError, match="could not be decoded") as raised:
+        encoder.preprocess(_image_data_url(bytes(data)))
+
+    assert isinstance(raised.value.__cause__, SyntaxError)
+
+
 @pytest.mark.parametrize("stage", ["open", "convert"])
 @pytest.mark.parametrize(
     "error",
