@@ -58,7 +58,7 @@ to it — edit only the canonical copy. Discovery through them needs a checkout 
 - `dynamo-issue-first` — start work from a tracked issue and reference it from the PR
 - `repo-codeowners` — who reviews a change, fixing the `codeowners` check, changing review routing
 - `dynamo-release-cherry-pick` — land a fix on a release branch: cherry-pick, release-only fix, or external Cherry-Pick Request
-- `dependency-upgrade` — upgrade a dependency to a new release by following earlier upgrade PRs and recorded decisions, and open a tracked PR
+- `dependency-upgrade` — upgrade AIPerf to a new release from the notes of earlier upgrades, and open a tracked PR
 
 **Design proposals (DEPs):**
 

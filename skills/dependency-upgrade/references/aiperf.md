@@ -8,6 +8,9 @@ SPDX-License-Identifier: CC-BY-4.0
 Kept up to date by each AIPerf upgrade pull request; see the
 [dependency-upgrade skill](../SKILL.md).
 
+- **Published as:** `aiperf` on PyPI.
+- **Release notes:** [ai-dynamo/aiperf releases](https://github.com/ai-dynamo/aiperf/releases).
+
 ## Upgrades
 
 | Version | Pull request |
@@ -36,6 +39,17 @@ Kept up to date by each AIPerf upgrade pull request; see the
 
 - `recipes/` and `examples/`, including their AIPerf image tags and digests.
 - `benchmarks/incluster/` job images.
+
+## Validation
+
+```bash
+python3 -m pytest tests/dependencies -q
+pre-commit run --files <changed files>
+```
+
+`tests/dependencies/test_aiperf_consistency.py` checks that the pins agree and
+that Dynamo's Python, Pillow, and zstandard ranges accept AIPerf's. Changes to
+`container/` also need full CI, which builds the images.
 
 ## Decisions
 
