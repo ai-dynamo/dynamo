@@ -6,11 +6,18 @@ from io import BytesIO
 from pathlib import Path
 
 import pytest
+from huggingface_hub import hf_hub_download, try_to_load_from_cache
 from pytest_httpserver import HTTPServer
 
 from dynamo.common.utils.paths import WORKSPACE_DIR
 from tests.serve.lora_utils import MinioLoraConfig, MinioService
 from tests.utils.port_utils import allocate_port, deallocate_port
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    config.addinivalue_line(
+        "markers", "hf_test_image: serve the cached Hugging Face image"
+    )
 
 
 def pytest_collection_modifyitems(config, items):
@@ -46,6 +53,56 @@ def pytest_collection_modifyitems(config, items):
 # Shared constants for multimodal testing
 IMAGE_SERVER_PORT = allocate_port(8765)
 MULTIMODAL_IMG_URL = f"http://localhost:{IMAGE_SERVER_PORT}/llm-graphic.png"
+_HF_IMAGE_REPO = "huggingface/documentation-images"
+_HF_IMAGE_PATH = "diffusers/inpaint.png"
+_HF_IMAGE_REVISION = "6501adaed8ac2f637c2d67867f43ce0aa2d8ec4b"
+HF_INPAINT_IMG_URL = f"http://localhost:{IMAGE_SERVER_PORT}/{_HF_IMAGE_PATH}"
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtestloop(session: pytest.Session):
+    if (
+        not session.config.option.collectonly
+        and not session.config.getoption("--models-dir")
+        and any(item.get_closest_marker("hf_test_image") for item in session.items)
+        and not isinstance(
+            try_to_load_from_cache(
+                _HF_IMAGE_REPO,
+                _HF_IMAGE_PATH,
+                repo_type="dataset",
+                revision=_HF_IMAGE_REVISION,
+            ),
+            str,
+        )
+    ):
+        # Prefetch before the GPU scheduler switches Hugging Face Hub to offline mode.
+        hf_hub_download(
+            _HF_IMAGE_REPO,
+            _HF_IMAGE_PATH,
+            repo_type="dataset",
+            revision=_HF_IMAGE_REVISION,
+        )
+    return (yield)
+
+
+@pytest.fixture(scope="session")
+def hf_test_image(pytestconfig):
+    models_dir = pytestconfig.getoption("--models-dir")
+    cache_dir = None
+    if models_dir:
+        root = Path(models_dir)
+        cache_dir = root / "hub" if (root / "hub").is_dir() else root
+    path = hf_hub_download(
+        _HF_IMAGE_REPO,
+        _HF_IMAGE_PATH,
+        repo_type="dataset",
+        revision=_HF_IMAGE_REVISION,
+        cache_dir=cache_dir,
+        local_files_only=True,
+    )
+    return Path(path).read_bytes()
+
+
 # A yellow triangle sweeping left to right on a near-black background, 320x240,
 # 10 frames. Deliberately one unmistakable object rather than a test pattern: the
 # assertion below needs a word a vision model reliably reaches for.
@@ -159,7 +216,7 @@ def httpserver_listen_address():
 
 
 @pytest.fixture(scope="function")
-def image_server(httpserver: HTTPServer):
+def image_server(httpserver: HTTPServer, request: pytest.FixtureRequest):
     """
     Provide an HTTP server that serves test images for multimodal inference.
 
@@ -167,8 +224,8 @@ def image_server(httpserver: HTTPServer):
     a deterministic synthetic image. It's designed for testing multimodal
     inference capabilities where models need to fetch images via HTTP.
 
-    Currently serves:
-        - /llm-graphic.png - synthetic green-square PNG used by multimodal serve tests
+    Serves /llm-graphic.png and, for tests marked hf_test_image, the
+    cached Hugging Face image at /diffusers/inpaint.png.
 
     The handler honors `Range: bytes=A-B` and returns 206 Partial Content.
     The MM-routing dim-fetch path (`fetch_image_dims_uncached`) strictly
@@ -207,6 +264,10 @@ def image_server(httpserver: HTTPServer):
         return Response(image_data, status=200, content_type="image/png")
 
     httpserver.expect_request("/llm-graphic.png").respond_with_handler(_handler)
+    if request.node.get_closest_marker("hf_test_image"):
+        httpserver.expect_request(f"/{_HF_IMAGE_PATH}").respond_with_data(
+            request.getfixturevalue("hf_test_image"), content_type="image/png"
+        )
 
     # Serve the video fixtures over http (VP9 + the H.264/H.265 NVDEC clips) for
     # multimodal video tests. Guard against unpulled Git-LFS pointer files.

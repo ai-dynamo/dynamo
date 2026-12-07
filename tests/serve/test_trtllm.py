@@ -17,6 +17,7 @@ from tests.serve.common import (
     run_serve_deployment,
 )
 from tests.serve.conftest import (
+    HF_INPAINT_IMG_URL,
     MULTIMODAL_VIDEO_EXPECTED,
     MULTIMODAL_VIDEO_H264_URL,
     MULTIMODAL_VIDEO_H265_URL,
@@ -315,6 +316,7 @@ trtllm_configs = {
             pytest.mark.gpu_2,
             pytest.mark.trtllm,
             pytest.mark.multimodal,
+            pytest.mark.hf_test_image,
             pytest.mark.nightly,
         ],
         # Must match the disagg engine configs shipped in disagg_multimodal.sh
@@ -326,7 +328,8 @@ trtllm_configs = {
         frontend_port=DefaultPort.FRONTEND.value,
         timeout=900,
         delayed_start=60,
-        request_payloads=[multimodal_payload_default()],
+        request_payloads=[multimodal_payload_default(HF_INPAINT_IMG_URL)],
+        env={"DYN_MM_ALLOW_INTERNAL": "1"},
     ),
     "aggregated_multimodal_router": TRTLLMConfig(
         name="aggregated_multimodal_router",
@@ -419,6 +422,7 @@ trtllm_configs = {
             pytest.mark.gpu_1,
             pytest.mark.trtllm,
             pytest.mark.multimodal,
+            pytest.mark.hf_test_image,
             pytest.mark.pre_merge,
             pytest.mark.profiled_vram_gib(15.0),
             pytest.mark.requested_trtllm_kv_tokens(1056),
@@ -429,11 +433,13 @@ trtllm_configs = {
         delayed_start=120,
         request_payloads=[
             multimodal_payload_default(
+                HF_INPAINT_IMG_URL,
                 text="Describe what you see in this image.",
                 expected_response=["mountain", "rock", "trees", "road"],
             )
         ],
         env={
+            "DYN_MM_ALLOW_INTERNAL": "1",
             "PREFILL_CUDA_VISIBLE_DEVICES": "0",
             "DECODE_CUDA_VISIBLE_DEVICES": "0",
             "ENCODE_CUDA_VISIBLE_DEVICES": "0",
@@ -447,6 +453,7 @@ trtllm_configs = {
             pytest.mark.gpu_1,
             pytest.mark.trtllm,
             pytest.mark.multimodal,
+            pytest.mark.hf_test_image,
             pytest.mark.pre_merge,
             pytest.mark.profiled_vram_gib(15.0),
             pytest.mark.requested_trtllm_kv_tokens(1056),
@@ -458,11 +465,13 @@ trtllm_configs = {
         health_check_workers=True,
         request_payloads=[
             multimodal_payload_default(
+                HF_INPAINT_IMG_URL,
                 text="Describe what you see in this image.",
                 expected_response=["mountain", "rock", "trees", "road"],
             )
         ],
         env={
+            "DYN_MM_ALLOW_INTERNAL": "1",
             "PREFILL_CUDA_VISIBLE_DEVICES": "0",
             "DECODE_CUDA_VISIBLE_DEVICES": "0",
             # Make worker /health readiness depend on a successful one-token
@@ -478,6 +487,7 @@ trtllm_configs = {
             pytest.mark.gpu_1,
             pytest.mark.trtllm,
             pytest.mark.multimodal,
+            pytest.mark.hf_test_image,
             pytest.mark.pre_merge,
             pytest.mark.profiled_vram_gib(15.0),
             pytest.mark.requested_trtllm_kv_tokens(1056),
@@ -488,11 +498,13 @@ trtllm_configs = {
         delayed_start=120,
         request_payloads=[
             multimodal_payload_default(
+                HF_INPAINT_IMG_URL,
                 text="Describe what you see in this image.",
                 expected_response=["mountain", "rock", "trees", "road"],
             )
         ],
         env={
+            "DYN_MM_ALLOW_INTERNAL": "1",
             "ENCODE_CUDA_VISIBLE_DEVICES": "0",
         },
     ),
@@ -517,6 +529,7 @@ trtllm_configs = {
             pytest.mark.gpu_2,
             pytest.mark.trtllm,
             pytest.mark.multimodal,
+            pytest.mark.hf_test_image,
             pytest.mark.pre_merge,
             pytest.mark.timeout(
                 900
@@ -542,6 +555,7 @@ trtllm_configs = {
             )
         ],
         env={
+            "TEST_IMAGE_URL": HF_INPAINT_IMG_URL,
             "ENCODE_CUDA_VISIBLE_DEVICES": "0",
             "PD_CUDA_VISIBLE_DEVICES": "1",
         },
@@ -677,6 +691,7 @@ trtllm_configs = {
             pytest.mark.gpu_1,
             pytest.mark.trtllm,
             pytest.mark.multimodal,
+            pytest.mark.hf_test_image,
             # TODO: --frontend-decoding triggers OpenAIPreprocessor.new_with_parts
             # which constructs a real NixlAgent in the frontend. ai-dynamo-runtime
             # is built in runtime_wheel_builder before NIXL is installed, so
@@ -701,6 +716,7 @@ trtllm_configs = {
         delayed_start=60,
         request_payloads=[
             multimodal_payload_default(
+                HF_INPAINT_IMG_URL,
                 text="Describe what you see in this image.",
                 expected_response=["mountain", "rock", "trees", "road"],
             ),
@@ -708,6 +724,7 @@ trtllm_configs = {
         ],
         env={
             "AGG_ENGINE_ARGS": "/workspace/examples/backends/trtllm/engine_configs/qwen3-vl-2b-instruct/agg.yaml",
+            "DYN_MM_ALLOW_INTERNAL": "1",
             "DYN_TRTLLM_FRONTEND_DECODING": "true",
         },
     ),
