@@ -113,7 +113,7 @@ func TestProjectedPodSupportsControllerContract(t *testing.T) {
 			Kind:       "PodClique",
 			Name:       "graph-0-worker-ldr",
 			UID:        "pclq-uid-1",
-			Controller: ptr.To(true),
+			Controller: new(true),
 		}}
 		newPod.Labels[groveLabelPCSG] = "graph-0-worker"
 		newPod.Labels[groveLabelPCSGReplicaIndex] = "0"

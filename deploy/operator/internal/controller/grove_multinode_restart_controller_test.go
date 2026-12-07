@@ -24,7 +24,6 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
-	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -33,7 +32,7 @@ import (
 
 func groveOwner(apiVersion, kind, name string, uid types.UID) []metav1.OwnerReference {
 	return []metav1.OwnerReference{{
-		APIVersion: apiVersion, Kind: kind, Name: name, UID: uid, Controller: ptr.To(true),
+		APIVersion: apiVersion, Kind: kind, Name: name, UID: uid, Controller: new(true),
 	}}
 }
 
@@ -132,7 +131,7 @@ func TestGroveMultinodeRestart_RecreatesOnlyOptedInReplica(t *testing.T) {
 	}
 	forcedSingle := nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec{
 		ComponentName: "single-forced",
-		Experimental:  &nvidiacomv1beta1.ExperimentalSpec{Grove: &nvidiacomv1beta1.GroveSpec{ForceScalingGroup: ptr.To(true)}},
+		Experimental:  &nvidiacomv1beta1.ExperimentalSpec{Grove: &nvidiacomv1beta1.GroveSpec{ForceScalingGroup: new(true)}},
 	}
 	allPods := []string{"frontend", "spoofed-0", "wkr-0-ldr", "wkr-0-wkr", "wkr-1-ldr"}
 
