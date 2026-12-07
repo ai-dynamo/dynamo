@@ -60,12 +60,12 @@ spec:
               properties:
                 clusterId:
                   description: |-
-                    ClusterID is the Relay's stable logical cluster ID across restarts. With
-                    globalDiscovery, it names the pool, so it cannot contain a slash or a control
-                    character.
+                    ClusterID is the Relay's stable logical cluster ID across restarts. It is a
+                    DNS-1123 subdomain, the format of a cluster's ID in its ClusterSet
+                    (KEP-2149). With globalDiscovery, it names the pool.
                   maxLength: 128
                   minLength: 1
-                  pattern: ^[^[:space:]\p{Z}\x85\x1c-\x1f](.*[^[:space:]\p{Z}\x85\x1c-\x1f])?$
+                  pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
                   type: string
                 globalDiscovery:
                   description: |-
@@ -77,11 +77,12 @@ spec:
                     frontends:
                       description: |-
                         Frontends are the HTTP(S) URLs that Global Routers send the pool's
-                        requests to, each absolute, with a host, and with no comma or surrounding
-                        white space. Only a Global Discovery Service that takes pools from
-                        registrations, rather than from MCS, needs them.
+                        requests to, each absolute, with a host, made only of the characters that
+                        RFC 3986 allows in a URL, and with no comma. Only a Global Discovery Service
+                        that takes pools from registrations, rather than from MCS, needs them.
                       items:
                         maxLength: 512
+                        pattern: ^[-A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%]+$
                         type: string
                       maxItems: 16
                       type: array
@@ -114,9 +115,6 @@ spec:
                     - fieldPath: .frontends
                       message: frontends must not contain a comma, which separates them in the Relay's settings
                       rule: '!has(self.frontends) || self.frontends.all(f, !f.contains('',''))'
-                    - fieldPath: .frontends
-                      message: frontends must not have surrounding whitespace, which the Relay strips
-                      rule: '!has(self.frontends) || self.frontends.all(f, f == f.trim())'
                 podTemplate:
                   description: |-
                     PodTemplate configures Relay Pods. Its main container needs an image with
@@ -8579,8 +8577,8 @@ spec:
               type: object
               x-kubernetes-validations:
                 - fieldPath: .clusterId
-                  message: clusterId cannot contain '/' or control characters when globalDiscovery is set
-                  rule: '!has(self.globalDiscovery) || !self.clusterId.matches(r''[/\p{Cc}]'')'
+                  message: clusterId must be a DNS-1123 subdomain when globalDiscovery is set
+                  rule: '!has(self.globalDiscovery) || self.clusterId.matches(r''^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$'')'
             status:
               description: DynamoPoolRelayStatus reports listener availability. It does not report KV or model readiness.
               properties:

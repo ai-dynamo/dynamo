@@ -10,16 +10,20 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
+// The spec rule repeats the clusterId format because Kubernetes ratchets a field's
+// own rules while its value is unchanged: only this rule stops a relay stored with
+// an older clusterId from setting globalDiscovery.
+
 // DynamoPoolRelaySpec configures Relay Pods for the DGD with the same name and namespace.
-// +kubebuilder:validation:XValidation:rule=`!has(self.globalDiscovery) || !self.clusterId.matches(r'[/\p{Cc}]')`,message="clusterId cannot contain '/' or control characters when globalDiscovery is set",fieldPath=".clusterId"
+// +kubebuilder:validation:XValidation:rule=`!has(self.globalDiscovery) || self.clusterId.matches(r'^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$')`,message="clusterId must be a DNS-1123 subdomain when globalDiscovery is set",fieldPath=".clusterId"
 type DynamoPoolRelaySpec struct {
-	// ClusterID is the Relay's stable logical cluster ID across restarts. With
-	// globalDiscovery, it names the pool, so it cannot contain a slash or a control
-	// character.
+	// ClusterID is the Relay's stable logical cluster ID across restarts. It is a
+	// DNS-1123 subdomain, the format of a cluster's ID in its ClusterSet
+	// (KEP-2149). With globalDiscovery, it names the pool.
 	// +required
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=128
-	// +kubebuilder:validation:Pattern=`^[^[:space:]\p{Z}\x85\x1c-\x1f](.*[^[:space:]\p{Z}\x85\x1c-\x1f])?$`
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`
 	ClusterID string `json:"clusterId"`
 
 	// PodTemplate configures Relay Pods. Its main container needs an image with
@@ -48,7 +52,6 @@ type DynamoPoolRelaySpec struct {
 // Routers send its requests.
 // +kubebuilder:validation:XValidation:rule="!has(self.frontends) || self.frontends.all(f, isURL(f) && url(f).getScheme() in ['http', 'https'] && size(url(f).getHostname()) > 0)",message="each frontend must be an absolute HTTP(S) URL with a hostname",fieldPath=".frontends"
 // +kubebuilder:validation:XValidation:rule="!has(self.frontends) || self.frontends.all(f, !f.contains(','))",message="frontends must not contain a comma, which separates them in the Relay's settings",fieldPath=".frontends"
-// +kubebuilder:validation:XValidation:rule="!has(self.frontends) || self.frontends.all(f, f == f.trim())",message="frontends must not have surrounding whitespace, which the Relay strips",fieldPath=".frontends"
 type DynamoPoolRelayGlobalDiscovery struct {
 	// URL is the root of the Global Discovery Service, an absolute HTTP(S) URL with
 	// a host.
@@ -66,13 +69,14 @@ type DynamoPoolRelayGlobalDiscovery struct {
 	Region string `json:"region"`
 
 	// Frontends are the HTTP(S) URLs that Global Routers send the pool's
-	// requests to, each absolute, with a host, and with no comma or surrounding
-	// white space. Only a Global Discovery Service that takes pools from
-	// registrations, rather than from MCS, needs them.
+	// requests to, each absolute, with a host, made only of the characters that
+	// RFC 3986 allows in a URL, and with no comma. Only a Global Discovery Service
+	// that takes pools from registrations, rather than from MCS, needs them.
 	// +optional
 	// +listType=set
 	// +kubebuilder:validation:MaxItems=16
 	// +kubebuilder:validation:items:MaxLength=512
+	// +kubebuilder:validation:items:Pattern=`^[-A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%]+$`
 	Frontends []string `json:"frontends,omitempty"`
 }
 
