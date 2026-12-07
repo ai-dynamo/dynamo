@@ -4,6 +4,8 @@
 //! Agent-group fairness accounting and admission decisions.
 
 pub mod events;
+#[cfg(target_os = "linux")]
+pub mod transport;
 
 use thiserror::Error;
 
