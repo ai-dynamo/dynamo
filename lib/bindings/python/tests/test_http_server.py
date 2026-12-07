@@ -676,7 +676,9 @@ async def test_image_fetch_recovery_advice_survives_http_and_sse(
     http_server, unused_tcp_port_factory, monkeypatch, origin_status, after_commit
 ):
     monkeypatch.setenv("DYN_MM_ALLOW_INTERNAL", "1")
-    monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
+    monkeypatch.setenv("DYN_MM_ALLOW_REMOTE_URLS", "1")
+    monkeypatch.setenv("NO_PROXY", "localhost,127.0.0.1,::1")
+    monkeypatch.setenv("no_proxy", "localhost,127.0.0.1,::1")
     origin_port = unused_tcp_port_factory()
     release_origin = asyncio.Event()
 

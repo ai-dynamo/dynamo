@@ -797,6 +797,9 @@ def make_multimodal_configs(
         gpu = topo_cfg.gpu_marker or profile.gpu_marker
         topo_env = {
             "DYN_MM_ALLOW_INTERNAL": "1",
+            "DYN_MM_ALLOW_REMOTE_URLS": "1",
+            "NO_PROXY": "localhost,127.0.0.1,::1",
+            "no_proxy": "localhost,127.0.0.1,::1",
             "DYN_MM_LOCAL_PATH": str(WORKSPACE_DIR),
             **topo_cfg.env,
         }

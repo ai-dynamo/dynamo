@@ -788,6 +788,9 @@ sglang_configs = {
         ],
         env={
             "DYN_MM_ALLOW_INTERNAL": "1",
+            "DYN_MM_ALLOW_REMOTE_URLS": "1",
+            "NO_PROXY": "localhost,127.0.0.1,::1",
+            "no_proxy": "localhost,127.0.0.1,::1",
             # Decode all 10 frames in the fixture so the routing sequence is
             # materially larger than the shared text prefix.
             "DYN_MM_VIDEO_NUM_FRAMES": "10",
@@ -884,6 +887,9 @@ sglang_configs = {
             # worker refuses the URL before NVDEC sees it and falls back to the
             # URL path, which has no decoder in this image.
             "DYN_MM_ALLOW_INTERNAL": "1",
+            "DYN_MM_ALLOW_REMOTE_URLS": "1",
+            "NO_PROXY": "localhost,127.0.0.1,::1",
+            "no_proxy": "localhost,127.0.0.1,::1",
             # Permits the file:// payload below. The local branch reads through
             # read_local_media_bytes instead of fetching, then joins the same
             # NVDEC routing, so without a file:// case that read, its policy
@@ -951,6 +957,9 @@ sglang_configs = {
             # opt-in is required here for the same reason as in the nvdec config
             # above, not because the two tests differ.
             "DYN_MM_ALLOW_INTERNAL": "1",
+            "DYN_MM_ALLOW_REMOTE_URLS": "1",
+            "NO_PROXY": "localhost,127.0.0.1,::1",
+            "no_proxy": "localhost,127.0.0.1,::1",
             # SGLang's video path decodes with decord; the shipped image omits it
             # as a media-codec carrier, so install it for this test only.
             "DYN_TEST_ONLY_PIP_INSTALL": VALIDATED_SPECS["decord2"],

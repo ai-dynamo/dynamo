@@ -608,7 +608,12 @@ vllm_configs = {
             "--dyn-tool-call-parser",
             "hermes",
         ],
-        env={"DYN_MM_ALLOW_INTERNAL": "1"},
+        env={
+            "DYN_MM_ALLOW_INTERNAL": "1",
+            "DYN_MM_ALLOW_REMOTE_URLS": "1",
+            "NO_PROXY": "localhost,127.0.0.1,::1",
+            "no_proxy": "localhost,127.0.0.1,::1",
+        },
         delayed_start=0,
         timeout=600,
         request_payloads=[

@@ -878,6 +878,11 @@ _EGRESS_ENV = (
 )
 
 
+@pytest.fixture(autouse=True)
+def _default_remote_url_policy(monkeypatch):
+    monkeypatch.delenv("DYN_MM_ALLOW_REMOTE_URLS", raising=False)
+
+
 @pytest.fixture
 def clean_egress_env(monkeypatch):
     """No ambient proxy, internal-access opt-in, or timeout override."""
