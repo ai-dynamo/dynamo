@@ -3314,7 +3314,16 @@ mod tests {
         let pool = dynamo_global_common::PoolKey::new("test-dc", "dynamo", "blue").unwrap();
         for (config, expected) in [
             (
-                // A region is optional, since MCS mode needs none, but checked.
+                // A region is optional, since MCS mode needs none: without one,
+                // the next check is reached.
+                PoolRelayConfig {
+                    routing_pool: Some(pool.clone()),
+                    ..PoolRelayConfig::default()
+                },
+                "routing_pool requires global_discovery_url and WAN transport",
+            ),
+            (
+                // A region that is given is checked.
                 PoolRelayConfig {
                     routing_pool: Some(pool.clone()),
                     routing_pool_region: Some(" us-east-1".to_owned()),

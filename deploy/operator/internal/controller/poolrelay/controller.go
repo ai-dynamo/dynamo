@@ -583,7 +583,7 @@ func render(relay *v1alpha1.DynamoPoolRelay, namespaces []string) ([]client.Obje
 		return nil, nil, err
 	}
 
-	// A relay with a globalDiscovery block registers its pool.
+	// A globalDiscovery block becomes the Relay's Global Discovery settings.
 	if relay.Spec.GlobalDiscovery != nil {
 		env = append(env, registrationEnv(relay)...)
 	}

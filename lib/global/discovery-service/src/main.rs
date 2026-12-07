@@ -306,18 +306,37 @@ fn parse_router(value: &str) -> Result<RouterReplica, String> {
     })
 }
 
-/// `<cluster>=<region>`, each non-empty, without surrounding whitespace or
-/// control characters.
+/// `<cluster>=<region>`. The cluster is non-empty, without surrounding
+/// whitespace or control characters. The region has a label value's format,
+/// as a DynamoPoolRelay's `spec.globalDiscovery.region` does.
 fn parse_cluster_region(value: &str) -> Result<(String, PoolLocation), String> {
     let (cluster, region) = value
         .split_once('=')
         .ok_or("expected <cluster>=<region>".to_owned())?;
-    let rule = "must be non-empty, without surrounding whitespace or control characters";
     if !PoolKey::is_valid_part(cluster) {
-        return Err(format!("the cluster {rule}"));
+        return Err(
+            "the cluster must be non-empty, without surrounding whitespace or control characters"
+                .to_owned(),
+        );
     }
-    let location = PoolLocation::in_region(region).ok_or(format!("the region {rule}"))?;
+    let rule = "the region must be 1 to 63 letters, digits, `-`, `_` or `.`, beginning and \
+                ending with a letter or digit";
+    if !is_label_value(region) {
+        return Err(rule.to_owned());
+    }
+    let location = PoolLocation::in_region(region).ok_or(rule.to_owned())?;
     Ok((cluster.to_owned(), location))
+}
+
+/// A non-empty Kubernetes label value.
+fn is_label_value(value: &str) -> bool {
+    let edge = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric());
+    value.len() <= 63
+        && edge(value.chars().next())
+        && edge(value.chars().next_back())
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
 fn parse_dynamodb_endpoint(value: &str) -> Result<Url, String> {
@@ -852,10 +871,13 @@ mod tests {
 
     #[test]
     fn cluster_regions_are_checked_when_parsed() {
+        let longest = format!("aws-texas={}", "a".repeat(63));
         let args = parse_args(karmada(&[
             "--cluster-region",
             "aws-ohio=us-east-2",
-            "--cluster-region=aws-west=us-west-2",
+            "--cluster-region=aws-west=us_west.2",
+            "--cluster-region",
+            &longest,
         ]))
         .unwrap();
         let regions = args
@@ -865,9 +887,26 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(
             regions,
-            [("aws-ohio", "us-east-2"), ("aws-west", "us-west-2")]
+            [
+                ("aws-ohio", "us-east-2"),
+                ("aws-west", "us_west.2"),
+                ("aws-texas", &longest["aws-texas=".len()..]),
+            ]
         );
-        for value in ["aws-ohio", "=us-east-2", "aws-ohio=", "aws-ohio= us-east-2"] {
+        // A region has a label value's format, as the DynamoPoolRelay's does.
+        let too_long = format!("aws-ohio={}", "a".repeat(64));
+        for value in [
+            "aws-ohio",
+            "=us-east-2",
+            "aws-ohio=",
+            "aws-ohio= us-east-2",
+            "aws-ohio=us east-2",
+            "aws-ohio=-us-east-2",
+            "aws-ohio=us-east-2.",
+            "aws-ohio=us/east-2",
+            "aws-ohio=us-éast-2",
+            &too_long,
+        ] {
             let error = parse_args(karmada(&["--cluster-region", value])).unwrap_err();
             assert_eq!(error.kind(), ErrorKind::ValueValidation, "{value}: {error}");
         }

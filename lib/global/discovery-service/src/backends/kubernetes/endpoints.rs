@@ -9,8 +9,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 
 use crate::pool_discovery::{
-    Completeness, Directory, DiscoveryError, RouterReplica, RouterReplicaEvent, RouterReplicaId,
-    Snapshot, WatchEvent, WatchStream,
+    Directory, DiscoveryError, RouterReplica, RouterReplicaId, Snapshot, WatchStream,
 };
 use async_trait::async_trait;
 use k8s_openapi::api::discovery::v1::EndpointSlice;
@@ -18,7 +17,7 @@ use kube::{Api, Client};
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
-use super::cache::{SliceDirectory, SliceIndex, SliceKey, ready_endpoints, tcp_port};
+use super::cache::{Change, SliceDirectory, SliceIndex, SliceKey, ready_endpoints, tcp_port};
 use super::mcs::{self, McsImplementation};
 
 /// A Service exported through MCS, such as the Global Router's. It need not
@@ -35,7 +34,7 @@ pub struct ExportedService {
 
 /// Ready replicas from a Service's imported slices, named
 /// `<source cluster>/<pod>`, or `<source cluster>/<address>` when a slice
-/// does not name the pod. Lists are `Exact` unless the watch keeps failing.
+/// does not name the pod. A replica that leaves stays listed for a minute.
 #[derive(Debug)]
 pub struct McsReplicaDirectory(SliceDirectory<ReplicaIndex>);
 
@@ -139,16 +138,19 @@ struct ReplicaIndex {
 }
 
 impl ReplicaIndex {
-    /// A replica in several slices is served at its IPv4 address if it has
-    /// one, as on a dual-stack cluster, so its URL does not depend on how the
-    /// slices are named. Otherwise from the first slice in key order.
     fn served(&self, id: &RouterReplicaId) -> Option<&RouterReplica> {
-        let listed = self.replicas.get(id)?;
-        listed
-            .values()
-            .find(|endpoint| matches!(endpoint.url.host(), Some(url::Host::Ipv4(_))))
-            .or_else(|| listed.values().next())
+        served_from(self.replicas.get(id)?)
     }
+}
+
+/// A replica in several slices is served at its IPv4 address if it has one,
+/// as on a dual-stack cluster, so its URL does not depend on how the slices
+/// are named. Otherwise from the first slice in key order.
+fn served_from(listed: &BTreeMap<SliceKey, RouterReplica>) -> Option<&RouterReplica> {
+    listed
+        .values()
+        .find(|endpoint| matches!(endpoint.url.host(), Some(url::Host::Ipv4(_))))
+        .or_else(|| listed.values().next())
 }
 
 impl SliceIndex for ReplicaIndex {
@@ -161,13 +163,17 @@ impl SliceIndex for ReplicaIndex {
         naming.replicas(slice)
     }
 
+    fn key(replica: &RouterReplica) -> &RouterReplicaId {
+        &replica.replica
+    }
+
     /// Touches only the replicas this slice lists now or listed before.
     fn upsert(
         &mut self,
         _naming: &ReplicaNaming,
         key: SliceKey,
         entry: Option<Vec<RouterReplica>>,
-    ) -> Vec<RouterReplicaEvent> {
+    ) -> Vec<Change<RouterReplica>> {
         let old = self.slices.remove(&key).unwrap_or_default();
         let new = entry.unwrap_or_default();
         let touched: HashSet<RouterReplicaId> = old
@@ -202,9 +208,9 @@ impl SliceIndex for ReplicaIndex {
         before
             .into_iter()
             .filter_map(|(id, before)| match (before, self.served(&id)) {
-                (Some(_), None) => Some(WatchEvent::Removed(id)),
+                (Some(before), None) => Some(Change::Removed(before)),
                 (before, Some(after)) if before.as_ref() != Some(after) => {
-                    Some(WatchEvent::Upserted(after.clone()))
+                    Some(Change::Upserted(after.clone()))
                 }
                 _ => None,
             })
@@ -217,7 +223,7 @@ impl SliceIndex for ReplicaIndex {
         &mut self,
         _naming: &ReplicaNaming,
         entries: HashMap<SliceKey, Vec<RouterReplica>>,
-    ) -> bool {
+    ) -> Vec<RouterReplica> {
         let before = std::mem::take(&mut self.replicas);
         for (key, endpoints) in &entries {
             for endpoint in endpoints {
@@ -231,18 +237,23 @@ impl SliceIndex for ReplicaIndex {
             .into_iter()
             .filter(|(_, endpoints)| !endpoints.is_empty())
             .collect();
-        before.keys().any(|id| !self.replicas.contains_key(id))
+        before
+            .into_iter()
+            .filter(|(id, _)| !self.replicas.contains_key(id))
+            .filter_map(|(_, listed)| served_from(&listed).cloned())
+            .collect()
     }
 
-    fn snapshot(&self) -> Snapshot<RouterReplica> {
-        Snapshot {
-            items: self
-                .replicas
-                .keys()
-                .filter_map(|id| self.served(id).cloned())
-                .collect(),
-            completeness: Completeness::Exact,
-        }
+    fn items(&self) -> Vec<RouterReplica> {
+        self.replicas
+            .values()
+            .filter_map(served_from)
+            .cloned()
+            .collect()
+    }
+
+    fn contains(&self, id: &RouterReplicaId) -> bool {
+        self.replicas.contains_key(id)
     }
 
     fn is_empty(&self) -> bool {
@@ -265,6 +276,7 @@ mod tests {
         KARMADA_SLICE_MANAGER, KUBERNETES_SERVICE_NAME_LABEL, MANAGED_BY_LABEL,
     };
     use super::*;
+    use crate::pool_discovery::{Completeness, WatchEvent};
 
     const ROUTER: &str = "global-router";
 
@@ -422,8 +434,8 @@ mod tests {
         assert!(served(&cache).is_empty());
     }
 
-    #[test]
-    fn changes_publish_added_and_removed() {
+    #[tokio::test(start_paused = true)]
+    async fn changes_publish_added_and_removed() {
         let cache = cache();
         sync(&cache, Vec::new());
         let mut receiver = cache.events.subscribe();
@@ -435,63 +447,90 @@ mod tests {
                 Err(_) => return None,
             }
         };
+        let router = |address, ready| {
+            slice(
+                "ohio",
+                "a1b2c",
+                &[(address, Some(ready), Some("global-router-0"))],
+            )
+        };
 
-        let one = slice(
-            "ohio",
-            "a1b2c",
-            &[("10.42.0.5", Some(true), Some("global-router-0"))],
-        );
-        cache.apply(watcher::Event::Apply(one.clone()));
+        cache.apply(watcher::Event::Apply(router("10.42.0.5", true)));
         assert!(
             matches!(next_event().unwrap(), WatchEvent::Upserted(e) if e.replica == id("ohio/global-router-0"))
         );
-        cache.apply(watcher::Event::Apply(one.clone()));
+        cache.apply(watcher::Event::Apply(router("10.42.0.5", true)));
         assert!(next_event().is_none());
         // The pod moves to a new address: the replica changes.
-        cache.apply(watcher::Event::Apply(slice(
-            "ohio",
-            "a1b2c",
-            &[("10.42.0.9", Some(true), Some("global-router-0"))],
-        )));
+        cache.apply(watcher::Event::Apply(router("10.42.0.9", true)));
         assert!(
             matches!(next_event().unwrap(), WatchEvent::Upserted(e) if e.url.as_str() == "http://10.42.0.9:50051/")
         );
-        // It stops being Ready.
-        cache.apply(watcher::Event::Apply(slice(
-            "ohio",
-            "a1b2c",
-            &[("10.42.0.9", Some(false), Some("global-router-0"))],
-        )));
+        // It stops being Ready. It stays listed for the hold, and watchers
+        // learn it left only then.
+        cache.apply(watcher::Event::Apply(router("10.42.0.9", false)));
+        assert!(cache.read().index.replicas.is_empty());
+        assert!(next_event().is_none());
+        assert_eq!(served(&cache).len(), 1);
+        tokio::time::advance(REMOVAL_HOLD).await;
+        cache.recheck();
         assert!(
             matches!(next_event().unwrap(), WatchEvent::Removed(r) if r == id("ohio/global-router-0"))
         );
-        assert!(cache.read().index.replicas.is_empty());
+        assert!(served(&cache).is_empty());
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_router_list_that_is_empty_or_lost_a_replica_is_partial() {
+    async fn a_router_list_that_is_empty_or_refilling_is_partial() {
         // PoolRelays keep the routers they know while the list is partial, so
-        // an MCS implementation that drops imports for a while cuts no stream.
+        // an MCS implementation that drops imports for a while, and imports
+        // them again one by one, cuts no stream.
         let complete = |cache: &SliceCache<ReplicaIndex>| {
             cache.snapshot().unwrap().completeness == Completeness::Exact
         };
         let cache = cache();
         sync(&cache, Vec::new());
         assert!(!complete(&cache));
-        let two = [
-            ("10.42.0.5", Some(true), Some("global-router-0")),
-            ("10.42.0.6", Some(true), Some("global-router-1")),
-        ];
-        cache.apply(watcher::Event::Apply(slice("ohio", "a1b2c", &two)));
-        assert!(complete(&cache));
-        cache.apply(watcher::Event::Apply(slice("ohio", "a1b2c", &two[..1])));
+        cache.apply(watcher::Event::Apply(slice(
+            "ohio",
+            "a1b2c",
+            &[("10.42.0.5", Some(true), Some("global-router-0"))],
+        )));
         assert!(!complete(&cache));
         tokio::time::advance(REMOVAL_HOLD).await;
         assert!(complete(&cache));
     }
 
-    #[test]
-    fn replica_in_two_slices_stays_until_both_drop_it() {
+    #[tokio::test(start_paused = true)]
+    async fn a_replica_that_leaves_stays_listed_for_a_while() {
+        let cache = cache();
+        let two = [
+            ("10.42.0.5", Some(true), Some("global-router-0")),
+            ("10.42.0.6", Some(true), Some("global-router-1")),
+        ];
+        sync(&cache, vec![slice("ohio", "a1b2c", &two)]);
+        tokio::time::advance(REMOVAL_HOLD).await;
+        let complete_list = |cache: &SliceCache<ReplicaIndex>| {
+            let snapshot = cache.snapshot().unwrap();
+            assert_eq!(snapshot.completeness, Completeness::Exact);
+            served(cache)
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect::<Vec<_>>()
+        };
+        // The list stays complete and keeps the replica that left, so
+        // PoolRelays keep their streams to it for the hold.
+        cache.apply(watcher::Event::Apply(slice("ohio", "a1b2c", &two[..1])));
+        assert_eq!(
+            complete_list(&cache),
+            ["ohio/global-router-0", "ohio/global-router-1"]
+        );
+        tokio::time::advance(REMOVAL_HOLD).await;
+        assert_eq!(complete_list(&cache), ["ohio/global-router-0"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn replica_in_two_slices_stays_until_both_drop_it() {
         let cache = cache();
         let first = slice(
             "ohio",
@@ -506,10 +545,16 @@ mod tests {
         sync(&cache, vec![first.clone(), second]);
         assert_eq!(served(&cache).len(), 1);
         let mut events = cache.events.subscribe();
+        let listed = |cache: &SliceCache<ReplicaIndex>| {
+            cache.read().index.contains(&id("ohio/global-router-0"))
+        };
         cache.apply(watcher::Event::Delete(first));
         assert!(events.try_recv().is_err());
-        assert_eq!(served(&cache).len(), 1);
+        assert!(listed(&cache));
         cache.apply(watcher::Event::Delete(slice("ohio", "d3e4f", &[])));
+        assert!(!listed(&cache));
+        tokio::time::advance(REMOVAL_HOLD).await;
+        cache.recheck();
         assert!(matches!(events.try_recv().unwrap(), WatchEvent::Removed(_)));
         assert!(served(&cache).is_empty());
     }
@@ -561,8 +606,8 @@ mod tests {
         assert_eq!(ids, ["ohio/global-router-0", "west/global-router-0"]);
     }
 
-    #[test]
-    fn relist_replaces_everything() {
+    #[tokio::test(start_paused = true)]
+    async fn relist_replaces_everything() {
         let cache = cache();
         sync(
             &cache,
@@ -584,8 +629,15 @@ mod tests {
         let WatchEvent::Resync(snapshot) = events.try_recv().unwrap() else {
             panic!("expected Resync");
         };
-        let ids: Vec<RouterReplicaId> = snapshot.items.into_iter().map(|e| e.replica).collect();
-        assert_eq!(ids, [id("west/global-router-1")]);
+        // The replica the relist no longer lists stays listed for the hold.
+        let mut ids: Vec<String> = snapshot.items.into_iter().map(|e| e.replica.0).collect();
+        ids.sort();
+        assert_eq!(ids, ["ohio/global-router-0", "west/global-router-1"]);
+        tokio::time::advance(REMOVAL_HOLD).await;
+        cache.recheck();
+        assert!(
+            matches!(events.try_recv().unwrap(), WatchEvent::Removed(r) if r == id("ohio/global-router-0"))
+        );
         assert_eq!(
             served(&cache),
             [(

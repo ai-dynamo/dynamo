@@ -104,7 +104,8 @@ operator does not manage your Relay.
 To let Global Routers send requests to the pool, set `globalDiscovery` on the `DynamoPoolRelay`.
 The Relay then finds the Global Routers through the Global Discovery Service and publishes the pool
 to them as `<clusterId>/<namespace>/<name>`. When the Global Discovery Service runs with
-`--pool-discovery registrations`, the Relay also registers the pool with it.
+`--pool-discovery registrations`, and `region` and `frontends` are set, the Relay also registers the
+pool with it.
 
 ```yaml
 spec:
@@ -119,15 +120,18 @@ spec:
 - `url` is the root of the Global Discovery Service, and is required. The API server accepts only
   an absolute `http` or `https` URL with a host. The Relay parses the URL again when it starts, and
   does not start with one that it cannot parse, such as a URL with a port above 65535.
-- `region` is the region that the pool registers in, and is optional. Only a Global Discovery
-  Service run with `--pool-discovery registrations` needs it: without it, the Relay does not
-  register the pool. With MCS, the service finds each pool's region through MCS. When set, it has
-  the format of a Kubernetes label value, like the `topology.kubernetes.io/region` label: 1 to 63
-  letters, digits, `-`, `_` and `.`, starting and ending with a letter or digit.
-- `frontends` are the HTTP(S) URLs that Global Routers send the pool's requests to. Only a Global
-  Discovery Service run with `--pool-discovery registrations` needs them; with MCS, it finds the
-  frontends through the imported frontend Services. The API server accepts only absolute `http` and
-  `https` URLs with a host, and rejects a frontend that is listed twice, contains a comma, or has a
+- `region` is the region that the pool registers in. Set it together with `frontends`, or
+  neither: the API server rejects one without the other. Only a Global Discovery Service run with
+  `--pool-discovery registrations` needs them: without them, the Relay does not register the pool.
+  With MCS, the service places each pool by its cluster instead, as
+  [Global Discovery Service Configuration](../../reference/components/global-discovery-service-configuration.md)
+  describes. The region has the format of a Kubernetes label value, like the
+  `topology.kubernetes.io/region` label: 1 to 63 letters, digits, `-`, `_` and `.`, starting and
+  ending with a letter or digit.
+- `frontends` are the HTTP(S) URLs that Global Routers send the pool's requests to. With MCS, the
+  service finds the frontends through the imported frontend Services. The API server accepts only
+  absolute `http` and `https` URLs with a host, and rejects an empty list, a frontend that is listed
+  twice, contains a comma, or has a
   character that RFC 3986 does not allow in a URL, such as white space or a non-ASCII letter: the
   operator joins the frontends with commas, and the Relay splits them there. Like `url`, the Relay
   parses each frontend again when it starts, and does not start with one that it cannot parse, such

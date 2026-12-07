@@ -76,24 +76,26 @@ spec:
                   properties:
                     frontends:
                       description: |-
-                        Frontends are the HTTP(S) URLs that Global Routers send the pool's
-                        requests to, each absolute, with a host, made only of the characters that
-                        RFC 3986 allows in a URL, and with no comma. Only a Global Discovery Service
-                        that takes pools from registrations, rather than from MCS, needs them.
+                        Frontends are the HTTP(S) URLs that Global Routers send the pool's requests
+                        to, each absolute, with a host, made only of the characters that RFC 3986
+                        allows in a URL, and with no comma. Set them together with region; like it,
+                        only a Global Discovery Service run with --pool-discovery registrations reads
+                        them.
                       items:
                         maxLength: 512
                         pattern: ^[-A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%]+$
                         type: string
                       maxItems: 16
+                      minItems: 1
                       type: array
                       x-kubernetes-list-type: set
                     region:
                       description: |-
                         Region is the region that the pool registers in, in the format of the
-                        topology.kubernetes.io/region label value. Only a Global Discovery Service
-                        run with --pool-discovery registrations needs it, and without it the pool
-                        is not registered. One that finds pools through MCS takes their regions
-                        from MCS instead.
+                        topology.kubernetes.io/region label value. Set it together with frontends. Only
+                        a Global Discovery Service run with --pool-discovery registrations reads it; one
+                        that finds pools through MCS places each pool by its cluster instead (see that
+                        service's --cluster-region).
                       maxLength: 63
                       minLength: 1
                       pattern: ^[A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?$
@@ -116,6 +118,8 @@ spec:
                     - fieldPath: .frontends
                       message: frontends must not contain a comma, which separates them in the Relay's settings
                       rule: '!has(self.frontends) || self.frontends.all(f, !f.contains('',''))'
+                    - message: region and frontends must be set together
+                      rule: has(self.region) == has(self.frontends)
                 podTemplate:
                   description: |-
                     PodTemplate configures Relay Pods. Its main container needs an image with

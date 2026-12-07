@@ -167,6 +167,10 @@ pub(crate) fn target<'a>(frontends: &Cursors<PoolId>, pool: &'a Pool) -> Option<
     Some(PoolTarget { pool, frontend })
 }
 
+/// More keys than one process routes for at once. Past it, the cursors start
+/// over, so keys no longer in use, such as pools that went away, are dropped.
+const MAX_CURSORS: usize = 4096;
+
 /// One rotating cursor per key.
 #[derive(Debug)]
 pub(crate) struct Cursors<K: Eq + Hash>(DashMap<K, AtomicUsize>);
@@ -190,11 +194,15 @@ impl<K: Eq + Hash> Cursors<K> {
         }
         let turn = match self.0.get(key) {
             Some(cursor) => cursor.fetch_add(1, Ordering::Relaxed),
-            None => self
-                .0
-                .entry(key.to_owned())
-                .or_default()
-                .fetch_add(1, Ordering::Relaxed),
+            None => {
+                if self.0.len() >= MAX_CURSORS {
+                    self.0.clear();
+                }
+                self.0
+                    .entry(key.to_owned())
+                    .or_default()
+                    .fetch_add(1, Ordering::Relaxed)
+            }
         };
         Some(turn % count)
     }
@@ -265,6 +273,20 @@ pub(crate) mod tests {
         assert_eq!(picks(&selector, "llama", &llama), "llama-a");
         assert_eq!(picks(&selector, "qwen", &qwen), "qwen-b");
         assert_eq!(picks(&selector, "llama", &llama), "llama-b");
+    }
+
+    #[test]
+    fn cursors_start_over_past_their_cap() {
+        let cursors = Cursors::<String>::default();
+        for key in 0..MAX_CURSORS {
+            cursors.next(key.to_string().as_str(), 2);
+        }
+        // A key in use keeps its cursor.
+        assert_eq!(cursors.next("0", 2), Some(1));
+        assert_eq!(cursors.0.len(), MAX_CURSORS);
+        // A new one past the cap drops the rest.
+        assert_eq!(cursors.next("new", 2), Some(0));
+        assert_eq!(cursors.0.len(), 1);
     }
 
     #[test]

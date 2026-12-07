@@ -9,8 +9,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::pool_discovery::{
-    Completeness, Directory, DiscoveryError, PoolEvent, PoolListing, Snapshot, WatchEvent,
-    WatchStream,
+    Directory, DiscoveryError, PoolListing, Snapshot, WatchEvent, WatchStream,
 };
 use async_trait::async_trait;
 use dynamo_global_common::{PoolKey, PoolLocation, address_identity};
@@ -20,14 +19,14 @@ use kube::{Api, Client};
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
-use super::cache::{SliceDirectory, SliceIndex, SliceKey, ready_endpoints, tcp_port};
+use super::cache::{Change, SliceDirectory, SliceIndex, SliceKey, ready_endpoints, tcp_port};
 use super::mcs::{self, McsImplementation};
 use super::regions::ClusterRegions;
 
 /// One pool per (source cluster, namespace, DGD name) from imported
 /// EndpointSlices, which MCS merges across clusters. One watch, started on
-/// first use, feeds a cache that serves `list` and every watcher; lists are
-/// `Exact` unless it keeps failing. [`ClusterRegions`] places each pool as it
+/// first use, feeds a cache that serves `list` and every watcher; a pool that
+/// leaves stays listed for a minute. [`ClusterRegions`] places each pool as it
 /// is read, so a watcher sees a new region with the pool's next event.
 #[derive(Debug)]
 pub struct McsPoolDirectory {
@@ -93,13 +92,27 @@ impl McsPoolDirectory {
             regions: Arc::new(regions),
         })
     }
+
+    /// `read`, once the regions have been read for the first time. Both run
+    /// at once, so a caller that gives up early has still started the region
+    /// watch, and later callers do not wait for it again.
+    async fn with_regions<T>(
+        &self,
+        read: impl Future<Output = Result<T, DiscoveryError>>,
+    ) -> Result<T, DiscoveryError> {
+        let first_read = async {
+            self.regions.first_read().await;
+            Ok(())
+        };
+        let (value, ()) = tokio::try_join!(read, first_read)?;
+        Ok(value)
+    }
 }
 
 #[async_trait]
 impl Directory<PoolListing, PoolKey> for McsPoolDirectory {
     async fn list(&self) -> Result<Snapshot<PoolListing>, DiscoveryError> {
-        let mut snapshot = self.slices.list().await?;
-        self.regions.first_read().await;
+        let mut snapshot = self.with_regions(self.slices.list()).await?;
         self.regions.locate(&mut snapshot.items);
         Ok(snapshot)
     }
@@ -108,8 +121,9 @@ impl Directory<PoolListing, PoolKey> for McsPoolDirectory {
         &self,
         cancel_token: Option<CancellationToken>,
     ) -> Result<WatchStream<PoolListing, PoolKey>, DiscoveryError> {
-        let events = self.slices.list_and_watch(cancel_token).await?;
-        self.regions.first_read().await;
+        let events = self
+            .with_regions(self.slices.list_and_watch(cancel_token))
+            .await?;
         let regions = Arc::clone(&self.regions);
         Ok(Box::pin(events.map(move |event| {
             event.map(|event| match event {
@@ -262,6 +276,8 @@ struct PoolState {
 struct PoolIndex {
     slices: HashMap<SliceKey, SliceEntry>,
     pools: HashMap<PoolKey, PoolState>,
+    /// How many pools are live.
+    live: usize,
 }
 
 impl SliceIndex for PoolIndex {
@@ -274,24 +290,28 @@ impl SliceIndex for PoolIndex {
         naming.slice(slice)
     }
 
+    fn key(listing: &PoolListing) -> &PoolKey {
+        &listing.key
+    }
+
     /// One slice changed or went away. Touches only that slice's pool.
     fn upsert(
         &mut self,
         naming: &PoolNaming,
         key: SliceKey,
         entry: Option<SliceEntry>,
-    ) -> Vec<PoolEvent> {
+    ) -> Vec<Change<PoolListing>> {
         let old_pool = self.slices.remove(&key).map(|old| old.pool);
         let new_pool = entry.as_ref().map(|entry| entry.pool.clone());
         if let Some(entry) = entry {
             self.slices.insert(key.clone(), entry);
         }
-        let mut events = Vec::new();
+        let mut changes = Vec::new();
         if let Some(pool) = old_pool.filter(|pool| new_pool.as_ref() != Some(pool)) {
             if let Some(state) = self.pools.get_mut(&pool) {
                 state.slices.remove(&key);
             }
-            events.extend(self.rebuild(naming, &pool));
+            changes.extend(self.rebuild(naming, &pool));
         }
         if let Some(pool) = new_pool {
             self.pools
@@ -299,20 +319,18 @@ impl SliceIndex for PoolIndex {
                 .or_default()
                 .slices
                 .insert(key);
-            events.extend(self.rebuild(naming, &pool));
+            changes.extend(self.rebuild(naming, &pool));
         }
-        events
+        changes
     }
 
     /// A relist: every slice at once. Rebuilds every pool; the cache
     /// publishes one `Resync` instead of per-pool events.
-    fn replace(&mut self, naming: &PoolNaming, slices: HashMap<SliceKey, SliceEntry>) -> bool {
-        let live: Vec<PoolKey> = self
-            .pools
-            .iter()
-            .filter(|(_, pool)| pool.listing.is_some())
-            .map(|(key, _)| key.clone())
-            .collect();
+    fn replace(
+        &mut self,
+        naming: &PoolNaming,
+        slices: HashMap<SliceKey, SliceEntry>,
+    ) -> Vec<PoolListing> {
         self.slices = slices;
         for pool in self.pools.values_mut() {
             pool.slices.clear();
@@ -325,36 +343,37 @@ impl SliceIndex for PoolIndex {
                 .insert(key.clone());
         }
         let pools: Vec<PoolKey> = self.pools.keys().cloned().collect();
-        for pool in &pools {
-            self.rebuild(naming, pool);
-        }
-        live.iter().any(|key| {
-            self.pools
-                .get(key)
-                .is_none_or(|pool| pool.listing.is_none())
-        })
+        pools
+            .iter()
+            .filter_map(|pool| match self.rebuild(naming, pool) {
+                Some(Change::Removed(listing)) => Some(listing),
+                _ => None,
+            })
+            .collect()
     }
 
-    fn snapshot(&self) -> Snapshot<PoolListing> {
-        Snapshot {
-            items: self
-                .pools
-                .values()
-                .filter_map(|pool| pool.listing.clone())
-                .collect(),
-            completeness: Completeness::Exact,
-        }
+    fn items(&self) -> Vec<PoolListing> {
+        self.pools
+            .values()
+            .filter_map(|pool| pool.listing.clone())
+            .collect()
+    }
+
+    fn contains(&self, key: &PoolKey) -> bool {
+        self.pools
+            .get(key)
+            .is_some_and(|pool| pool.listing.is_some())
     }
 
     fn is_empty(&self) -> bool {
-        self.pools.values().all(|pool| pool.listing.is_none())
+        self.live == 0
     }
 }
 
 impl PoolIndex {
-    /// Recomputes one pool from its slices. Returns the event to publish if
-    /// the listing changed.
-    fn rebuild(&mut self, naming: &PoolNaming, key: &PoolKey) -> Option<PoolEvent> {
+    /// Recomputes one pool from its slices. Returns what changed, if the
+    /// listing did.
+    fn rebuild(&mut self, naming: &PoolNaming, key: &PoolKey) -> Option<Change<PoolListing>> {
         let state = self.pools.get(key)?;
         // Every Ready PoolRelay pod streams the pool's state: the operator runs
         // active-active replicas, each reports to every router, and routers
@@ -402,11 +421,13 @@ impl PoolIndex {
         let state = self.pools.get_mut(key)?;
         if relays.is_empty() {
             naming.forget_frontendless(key);
-            let was_live = state.listing.take().is_some();
+            let listing = state.listing.take();
             if state.slices.is_empty() {
                 self.pools.remove(key);
             }
-            return was_live.then(|| WatchEvent::Removed(key.clone()));
+            let listing = listing?;
+            self.live -= 1;
+            return Some(Change::Removed(listing));
         }
         // A region that a slice names comes first, from the first such slice in
         // key order, so every service instance lists the same one.
@@ -444,8 +465,10 @@ impl PoolIndex {
                  check that its frontend Service is exported and its frontends are Ready"
             );
         }
-        state.listing = Some(listing.clone());
-        Some(WatchEvent::Upserted(listing))
+        if state.listing.replace(listing.clone()).is_none() {
+            self.live += 1;
+        }
+        Some(Change::Upserted(listing))
     }
 }
 
@@ -471,31 +494,55 @@ mod tests {
         SERVICE_NAME_LABEL, SOURCE_CLUSTER_LABEL,
     };
     use super::*;
+    use crate::pool_discovery::Completeness;
 
     const SUFFIX: &str = "-pool-relay";
 
-    /// A Kubernetes API that lists `slices` and Karmada's `clusters`, or
-    /// answers 404 for them without `clusters`, never answers for them if
-    /// `clusters` is `"hang"`, and holds every watch open. Also returns how
-    /// many lists of clusters it has answered.
+    /// How the fake API answers lists of Karmada's `Cluster`s.
+    #[derive(Clone)]
+    enum Clusters {
+        /// These clusters, once `ready` is set; until then 503.
+        Listed {
+            items: serde_json::Value,
+            ready: Arc<std::sync::atomic::AtomicBool>,
+        },
+        /// This status. A 404 has the plain-text body an API server gives
+        /// for a resource it does not serve.
+        Status(u16),
+        /// Never.
+        Hang,
+    }
+
+    impl Clusters {
+        fn listed(items: serde_json::Value) -> Self {
+            Self::Listed {
+                items,
+                ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            }
+        }
+    }
+
+    /// A Kubernetes API that lists `slices`, or never answers for them
+    /// without, answers lists of Karmada's clusters as `clusters` says, and
+    /// holds every watch open. Also returns how many lists of clusters it has
+    /// been asked for.
     async fn fake_api(
-        slices: &[EndpointSlice],
-        clusters: Option<serde_json::Value>,
+        slices: Option<&[EndpointSlice]>,
+        clusters: Clusters,
     ) -> (Client, Arc<std::sync::atomic::AtomicUsize>) {
+        use axum::response::IntoResponse;
+        use std::sync::atomic::Ordering::SeqCst;
+
         let cluster_lists = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counted = Arc::clone(&cluster_lists);
-        let lists = [
+        let slices = slices.map(|slices| {
             serde_json::json!({
                 "apiVersion": "discovery.k8s.io/v1", "kind": "EndpointSliceList",
                 "metadata": {"resourceVersion": "1"}, "items": slices,
-            }),
-            serde_json::json!({
-                "apiVersion": "cluster.karmada.io/v1alpha1", "kind": "ClusterList",
-                "metadata": {"resourceVersion": "1"}, "items": clusters,
-            }),
-        ];
+            })
+        });
         let app = axum::Router::new().fallback(move |request: axum::extract::Request| {
-            let [slices, clusters] = lists.clone();
+            let (slices, clusters) = (slices.clone(), clusters.clone());
             let counted = Arc::clone(&counted);
             async move {
                 let query = request.uri().query().unwrap_or_default();
@@ -506,23 +553,33 @@ mod tests {
                     .uri()
                     .path()
                     .starts_with("/apis/cluster.karmada.io/");
-                if karmada {
-                    counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    if clusters["items"] == "hang" {
-                        std::future::pending::<()>().await;
-                    }
+                if !karmada {
+                    let Some(slices) = slices else {
+                        return std::future::pending().await;
+                    };
+                    return axum::Json(slices).into_response();
                 }
-                match (karmada, clusters["items"].is_null()) {
-                    (true, true) => {
-                        let status = serde_json::json!({
-                            "kind": "Status", "apiVersion": "v1", "status": "Failure",
-                            "reason": "NotFound", "code": 404,
+                counted.fetch_add(1, SeqCst);
+                let code = match clusters {
+                    Clusters::Listed { items, ready } if ready.load(SeqCst) => {
+                        let list = serde_json::json!({
+                            "apiVersion": "cluster.karmada.io/v1alpha1", "kind": "ClusterList",
+                            "metadata": {"resourceVersion": "1"}, "items": items,
                         });
-                        (axum::http::StatusCode::NOT_FOUND, axum::Json(status))
+                        return axum::Json(list).into_response();
                     }
-                    (true, false) => (axum::http::StatusCode::OK, axum::Json(clusters)),
-                    (false, _) => (axum::http::StatusCode::OK, axum::Json(slices)),
+                    Clusters::Listed { .. } => 503,
+                    Clusters::Status(code) => code,
+                    Clusters::Hang => return std::future::pending().await,
+                };
+                let status = axum::http::StatusCode::from_u16(code).unwrap();
+                if code == 404 {
+                    return (status, "404 page not found\n").into_response();
                 }
+                let body = serde_json::json!({
+                    "kind": "Status", "apiVersion": "v1", "status": "Failure", "code": code,
+                });
+                (status, axum::Json(body)).into_response()
             }
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -532,29 +589,20 @@ mod tests {
         (client, cluster_lists)
     }
 
-    /// Lists pools from clusters `east`, `west` and `north` through
-    /// `clusters`, with `--cluster-region` for `east` and `west`, and
-    /// returns each cluster's listed region.
-    async fn listed_regions(clusters: Option<serde_json::Value>) -> HashMap<String, String> {
-        let slices = ["east", "west", "north"]
-            .map(|cluster| slice(cluster, "mocker", "a1b2c", &[("10.43.0.1", true)]));
-        let (client, _) = fake_api(&slices, clusters).await;
-        let configured = [("east", "eu-west-9"), ("west", "us-west-2")].map(|(cluster, region)| {
-            (cluster.to_owned(), PoolLocation::in_region(region).unwrap())
-        });
-        let regions = ClusterRegions::new(HashMap::from(configured), Some(client.clone()));
-        let pools = McsPoolDirectory::new(
+    /// A directory of the pools `client` lists, placed by `regions`.
+    fn directory(client: Client, regions: ClusterRegions) -> McsPoolDirectory {
+        McsPoolDirectory::new(
             client,
             McsImplementation::Karmada,
             SUFFIX.to_owned(),
             naming().frontends,
             regions,
         )
-        .unwrap();
-        let listed = tokio::time::timeout(Duration::from_secs(2), pools.list())
-            .await
-            .expect("a list waited for regions that cannot be read")
-            .unwrap();
+        .unwrap()
+    }
+
+    /// Each pool's cluster and region, as listed.
+    fn regions_of(listed: Snapshot<PoolListing>) -> HashMap<String, String> {
         listed
             .items
             .into_iter()
@@ -562,10 +610,45 @@ mod tests {
             .collect()
     }
 
+    /// Lists pools from clusters `east`, `west` and `north` through
+    /// `clusters`, with `--cluster-region` for `east` and `west`, and
+    /// returns each cluster's listed region.
+    /// Pools from clusters `east`, `west` and `north`.
+    fn three_clusters() -> [EndpointSlice; 3] {
+        ["east", "west", "north"]
+            .map(|cluster| slice(cluster, "mocker", "a1b2c", &[("10.43.0.1", true)]))
+    }
+
+    /// `--cluster-region` for `east` and `west`.
+    fn configured_regions() -> HashMap<String, PoolLocation> {
+        HashMap::from(
+            [("east", "eu-west-9"), ("west", "us-west-2")].map(|(cluster, region)| {
+                (cluster.to_owned(), PoolLocation::in_region(region).unwrap())
+            }),
+        )
+    }
+
+    /// Lists pools from [`three_clusters`] through `clusters`, with
+    /// [`configured_regions`], and returns each cluster's listed region.
+    async fn listed_regions(clusters: Clusters) -> HashMap<String, String> {
+        let (client, _) = fake_api(Some(&three_clusters()), clusters).await;
+        let regions = ClusterRegions::new(configured_regions(), Some(client.clone()));
+        let pools = directory(client, regions);
+        let listed = tokio::time::timeout(Duration::from_secs(2), pools.list())
+            .await
+            .expect("a list waited for regions that cannot be read")
+            .unwrap();
+        regions_of(listed)
+    }
+
+    fn karmada_cluster(name: &str, region: &str) -> serde_json::Value {
+        serde_json::json!({"metadata": {"name": name}, "spec": {"region": region}})
+    }
+
     #[tokio::test]
     async fn a_listed_pool_takes_its_clusters_region() {
-        let cluster = |name: &str, region: &str| serde_json::json!({"metadata": {"name": name}, "spec": {"region": region}});
-        let regions = listed_regions(Some(serde_json::json!([cluster("east", "us-east-2")]))).await;
+        let karmada = serde_json::json!([karmada_cluster("east", "us-east-2")]);
+        let regions = listed_regions(Clusters::listed(karmada)).await;
         // Karmada wins over the flag, which places the clusters Karmada
         // leaves out; a cluster neither places is named after itself.
         assert_eq!(regions["east"], "us-east-2");
@@ -574,15 +657,47 @@ mod tests {
 
         // A member cluster serves no Cluster objects: the flag places what it
         // can, and the list does not wait.
-        let regions = listed_regions(None).await;
+        let regions = listed_regions(Clusters::Status(404)).await;
         assert_eq!(regions["east"], "eu-west-9");
         assert_eq!(regions["west"], "us-west-2");
         assert_eq!(regions["north"], "north");
     }
 
     #[tokio::test]
+    async fn regions_read_late_reach_later_lists() {
+        // Karmada's clusters cannot be read at first, as while its API
+        // server starts, so the first list waits only `FIRST_READ_WAIT`.
+        let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let clusters = Clusters::Listed {
+            items: serde_json::json!([karmada_cluster("east", "us-east-2")]),
+            ready: Arc::clone(&ready),
+        };
+        let (client, _) = fake_api(Some(&three_clusters()), clusters).await;
+        let regions = ClusterRegions::new(configured_regions(), Some(client.clone()));
+        let pools = directory(client, regions);
+        let first = regions_of(pools.list().await.unwrap());
+        assert_eq!(first["east"], "eu-west-9");
+
+        // Once the watch reads them, the next list places the pool there.
+        ready.store(true, std::sync::atomic::Ordering::SeqCst);
+        let placed = async {
+            loop {
+                let regions = regions_of(pools.list().await.unwrap());
+                if regions["east"] == "us-east-2" {
+                    return regions;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        };
+        let regions = tokio::time::timeout(Duration::from_secs(30), placed)
+            .await
+            .expect("a list never took the region read late");
+        assert_eq!(regions["west"], "us-west-2");
+    }
+
+    #[tokio::test]
     async fn the_region_watch_rarely_asks_where_no_cluster_objects_are_served() {
-        let (client, cluster_lists) = fake_api(&[], None).await;
+        let (client, cluster_lists) = fake_api(Some(&[]), Clusters::Status(404)).await;
         let regions = ClusterRegions::new(HashMap::new(), Some(client));
         regions.first_read().await;
         // kube's backoff would list again within about a second.
@@ -591,28 +706,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_region_watch_retries_other_errors_soon() {
+        // A missing permission or an API server that is not ready yet is not
+        // an API server without Karmada's clusters.
+        for code in [403, 503] {
+            let (client, cluster_lists) = fake_api(Some(&[]), Clusters::Status(code)).await;
+            let regions = ClusterRegions::new(HashMap::new(), Some(client));
+            // Polled once, so the watch starts.
+            assert!(regions.first_read().now_or_never().is_none());
+            let retried = async {
+                while cluster_lists.load(std::sync::atomic::Ordering::SeqCst) < 2 {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(10), retried)
+                .await
+                .unwrap_or_else(|_| panic!("{code}: the watch did not list again"));
+        }
+    }
+
+    #[tokio::test]
     async fn a_cluster_list_that_hangs_holds_lists_back_once() {
         let slices = [slice("east", "mocker", "a1b2c", &[("10.43.0.1", true)])];
-        let (client, _) = fake_api(&slices, Some(serde_json::json!("hang"))).await;
+        let (client, cluster_lists) = fake_api(Some(&slices), Clusters::Hang).await;
         let regions = ClusterRegions::new(HashMap::new(), Some(client.clone()));
-        let pools = McsPoolDirectory::new(
-            client,
-            McsImplementation::Karmada,
-            SUFFIX.to_owned(),
-            naming().frontends,
-            regions,
-        )
-        .unwrap();
-        // A caller that gives up first, as a readiness probe does, does not
-        // keep later lists waiting.
-        let early = tokio::time::timeout(Duration::from_millis(200), pools.list()).await;
-        assert!(early.is_err());
+        let pools = directory(client, regions);
+        // A caller that gives up once the cluster list hangs, as a readiness
+        // probe does, does not keep later lists waiting.
+        let asked = async {
+            while cluster_lists.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::select! {
+            _ = pools.list() => panic!("a list did not wait for regions"),
+            () = asked => {}
+        }
         tokio::time::sleep(FIRST_READ_WAIT).await;
-        let listed = tokio::time::timeout(Duration::from_millis(500), pools.list())
+        let listed = tokio::time::timeout(FIRST_READ_WAIT / 2, pools.list())
             .await
             .expect("a list still waited for regions")
             .unwrap();
         assert_eq!(listed.items[0].location.region, "east");
+    }
+
+    #[tokio::test]
+    async fn a_list_starts_the_region_watch_before_its_slices_arrive() {
+        // The slice list never answers, so a caller gives up before it does.
+        let (client, cluster_lists) = fake_api(None, Clusters::Hang).await;
+        let regions = ClusterRegions::new(HashMap::new(), Some(client.clone()));
+        let pools = directory(client, regions);
+        let asked = async {
+            while cluster_lists.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let listing = async {
+            tokio::select! {
+                _ = pools.list() => panic!("a list answered without slices"),
+                () = asked => {}
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), listing)
+            .await
+            .expect("the region watch waited for the slices");
     }
 
     fn naming() -> PoolNaming {
@@ -776,6 +933,8 @@ mod tests {
         let cache = cache();
         let ready = || slice("west", "mocker", "a1b2c", &[("10.43.0.1", true)]);
         sync(&cache, vec![ready()]);
+        // The first sync is partial for a while.
+        tokio::time::advance(REMOVAL_HOLD).await;
         // A relist that keeps failing. kube sends `Init` before each attempt;
         // the watch drops it (see `retried`), and the cache does not count it
         // as a working watch either.
@@ -1229,8 +1388,8 @@ mod tests {
         assert!(cache.snapshot().unwrap().items.is_empty());
     }
 
-    #[test]
-    fn changes_publish_added_and_removed() {
+    #[tokio::test(start_paused = true)]
+    async fn changes_publish_added_and_removed() {
         let cache = cache();
         sync(&cache, Vec::new());
         let mut receiver = cache.events.subscribe();
@@ -1244,24 +1403,40 @@ mod tests {
         };
 
         let live = slice("west", "mocker", "a1b2c", &[("10.43.0.1", true)]);
+        let unready = slice("west", "mocker", "a1b2c", &[("10.43.0.1", false)]);
         cache.apply(watcher::Event::Apply(live.clone()));
         assert!(matches!(next_event().unwrap(), WatchEvent::Upserted(_)));
         cache.apply(watcher::Event::Apply(live.clone()));
         assert!(next_event().is_none());
-        // The Relay stops being Ready.
-        cache.apply(watcher::Event::Apply(slice(
-            "west",
-            "mocker",
-            "a1b2c",
-            &[("10.43.0.1", false)],
-        )));
+        // The Relay stops being Ready, and is Ready again within the hold:
+        // watchers hear only that it is back.
+        cache.apply(watcher::Event::Apply(unready.clone()));
+        assert!(next_event().is_none());
+        cache.apply(watcher::Event::Apply(live.clone()));
+        assert!(matches!(next_event().unwrap(), WatchEvent::Upserted(_)));
+        tokio::time::advance(REMOVAL_HOLD).await;
+        cache.recheck();
+        assert!(next_event().is_none());
+
+        // Not Ready for good: watchers learn the pool left once its hold runs
+        // out.
+        cache.apply(watcher::Event::Apply(unready));
+        tokio::time::advance(REMOVAL_HOLD / 2).await;
+        cache.recheck();
+        assert!(next_event().is_none());
+        tokio::time::advance(REMOVAL_HOLD / 2).await;
+        cache.recheck();
         assert!(
             matches!(next_event().unwrap(), WatchEvent::Removed(k) if k == key("west", "mocker"))
         );
-        // Ready again.
+        assert!(next_event().is_none());
+
+        // So does a deleted slice.
         cache.apply(watcher::Event::Apply(live.clone()));
         assert!(matches!(next_event().unwrap(), WatchEvent::Upserted(_)));
         cache.apply(watcher::Event::Delete(live));
+        tokio::time::advance(REMOVAL_HOLD).await;
+        cache.recheck();
         assert!(matches!(next_event().unwrap(), WatchEvent::Removed(_)));
         assert!(cache.read().index.pools.is_empty());
     }
@@ -1319,6 +1494,8 @@ mod tests {
         let cache = cache();
         let ready = || slice("west", "mocker", "a1b2c", &[("10.43.0.1", true)]);
         sync(&cache, vec![ready()]);
+        tokio::time::advance(REMOVAL_HOLD).await;
+        cache.recheck();
         let mut events = cache.events.subscribe();
         let mut next_resync = || match events.try_recv() {
             Ok(WatchEvent::Resync(snapshot)) => Some(snapshot.completeness),
@@ -1383,6 +1560,8 @@ mod tests {
             &cache,
             vec![slice("west", "mocker", "a1b2c", &[("10.43.0.1", true)])],
         );
+        tokio::time::advance(REMOVAL_HOLD).await;
+        cache.recheck();
         let mut events = cache.events.subscribe();
         let (errors, watch) = futures::channel::mpsc::unbounded();
         let stop = CancellationToken::new();
@@ -1413,47 +1592,90 @@ mod tests {
         following.await.unwrap();
     }
 
+    /// The clusters of the pools a complete list names, sorted.
+    fn complete_list(cache: &SliceCache<PoolIndex>) -> Vec<String> {
+        let snapshot = cache.snapshot().unwrap();
+        assert_eq!(snapshot.completeness, Completeness::Exact);
+        let mut clusters: Vec<String> = snapshot
+            .items
+            .into_iter()
+            .map(|pool| pool.key.cluster_id().to_owned())
+            .collect();
+        clusters.sort();
+        clusters
+    }
+
     #[tokio::test(start_paused = true)]
-    async fn a_list_that_lost_a_pool_stays_partial_for_a_while() {
+    async fn a_pool_that_leaves_stays_listed_for_a_while() {
         let cache = cache();
         let west = || slice("west", "mocker", "a1b2c", &[("10.43.0.1", true)]);
         let ohio = || slice("ohio", "mocker", "d3e4f", &[("10.42.0.1", true)]);
         sync(&cache, vec![west(), ohio()]);
-        assert_eq!(completeness(&cache), Completeness::Exact);
+        tokio::time::advance(REMOVAL_HOLD).await;
+        assert_eq!(complete_list(&cache), ["ohio", "west"]);
 
         // An MCS implementation drops a healthy cluster's import for a while,
-        // as when its registry restarts. Readers keep what a partial list
-        // leaves out, so the pool keeps its traffic.
+        // as when its registry restarts. Complete lists keep the pool, so it
+        // keeps its traffic, while other pools' changes still reach readers.
         cache.apply(watcher::Event::Delete(ohio()));
         assert!(listing(&cache, &key("ohio", "mocker")).is_none());
+        assert_eq!(complete_list(&cache), ["ohio", "west"]);
+        tokio::time::advance(REMOVAL_HOLD / 2).await;
+        cache.apply(watcher::Event::Apply(ohio()));
+        tokio::time::advance(REMOVAL_HOLD).await;
+        cache.recheck();
+        assert_eq!(complete_list(&cache), ["ohio", "west"]);
+
+        // A pool that stays gone leaves once its hold runs out.
+        cache.apply(watcher::Event::Delete(ohio()));
+        tokio::time::advance(REMOVAL_HOLD / 2).await;
+        assert_eq!(complete_list(&cache), ["ohio", "west"]);
+        tokio::time::advance(REMOVAL_HOLD / 2).await;
+        assert_eq!(complete_list(&cache), ["west"]);
+
+        // So does one that a relist no longer lists.
+        sync(&cache, vec![west(), ohio()]);
+        sync(&cache, vec![west()]);
+        assert_eq!(complete_list(&cache), ["ohio", "west"]);
+        tokio::time::advance(REMOVAL_HOLD).await;
+        assert_eq!(complete_list(&cache), ["west"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_list_is_partial_while_empty_and_while_it_refills() {
+        // An MCS implementation that dropped every import, as during an outage
+        // of its store, looks the same as no pools at all, and it imports them
+        // again one by one. It may also still be importing when this replica
+        // starts.
+        let cache = cache();
+        let west = || slice("west", "mocker", "a1b2c", &[("10.43.0.1", true)]);
+        let ohio = || slice("ohio", "mocker", "d3e4f", &[("10.42.0.1", true)]);
+        sync(&cache, vec![west()]);
+        assert_eq!(completeness(&cache), Completeness::Estimated);
+        cache.apply(watcher::Event::Apply(ohio()));
+        tokio::time::advance(REMOVAL_HOLD).await;
+        assert_eq!(complete_list(&cache), ["ohio", "west"]);
+
+        // Every import goes away for longer than the hold.
+        cache.apply(watcher::Event::Delete(west()));
+        cache.apply(watcher::Event::Delete(ohio()));
+        assert_eq!(completeness(&cache), Completeness::Estimated);
+        tokio::time::advance(REMOVAL_HOLD * 2).await;
+        cache.recheck();
+        assert!(cache.snapshot().unwrap().items.is_empty());
+
+        // The first import back does not make a complete list of one pool.
+        cache.apply(watcher::Event::Apply(west()));
         assert_eq!(completeness(&cache), Completeness::Estimated);
         tokio::time::advance(REMOVAL_HOLD / 2).await;
         cache.apply(watcher::Event::Apply(ohio()));
         assert_eq!(completeness(&cache), Completeness::Estimated);
         tokio::time::advance(REMOVAL_HOLD / 2).await;
-        assert_eq!(completeness(&cache), Completeness::Exact);
-
-        // So does a relist that no longer lists a pool.
-        sync(&cache, vec![west()]);
-        assert_eq!(completeness(&cache), Completeness::Estimated);
-        tokio::time::advance(REMOVAL_HOLD).await;
-        assert_eq!(completeness(&cache), Completeness::Exact);
-    }
-
-    #[test]
-    fn an_empty_list_is_never_complete() {
-        // An MCS implementation that dropped every import, as during an outage
-        // of its store, looks the same as no pools at all.
-        let cache = cache();
-        sync(&cache, Vec::new());
-        assert_eq!(completeness(&cache), Completeness::Estimated);
-        let live = slice("west", "mocker", "a1b2c", &[("10.43.0.1", true)]);
-        cache.apply(watcher::Event::Apply(live));
-        assert_eq!(completeness(&cache), Completeness::Exact);
+        assert_eq!(complete_list(&cache), ["ohio", "west"]);
     }
 
     #[tokio::test(start_paused = true)]
-    async fn the_watch_ends_a_hold_that_runs_out() {
+    async fn the_watch_ends_holds_that_run_out() {
         let cache = cache();
         let ohio = slice("ohio", "mocker", "d3e4f", &[("10.42.0.1", true)]);
         let west = slice("west", "mocker", "a1b2c", &[("10.43.0.1", true)]);
@@ -1465,33 +1687,42 @@ mod tests {
             let (cache, stop) = (Arc::clone(&cache), stop.clone());
             async move { follow(watch, "test", &cache, &stop).await }
         });
-        slices
-            .unbounded_send(Ok(watcher::Event::Delete(ohio)))
-            .unwrap();
-        let removed = tokio::time::timeout(Duration::from_secs(1), events.recv()).await;
-        assert!(matches!(removed, Ok(Ok(WatchEvent::Removed(_)))));
-        let held = tokio::time::timeout(Duration::from_secs(1), events.recv()).await;
-        assert!(
-            matches!(held, Ok(Ok(WatchEvent::Resync(s))) if s.completeness == Completeness::Estimated)
-        );
-
-        // No watch event comes, so only the loop's timer can end the hold.
+        // No watch event comes, so only the loop's timer can end the first
+        // sync's hold.
         tokio::time::advance(REMOVAL_HOLD).await;
         let resync = tokio::time::timeout(Duration::from_secs(1), events.recv()).await;
         assert!(
             matches!(resync, Ok(Ok(WatchEvent::Resync(s))) if s.completeness == Completeness::Exact)
         );
+
+        // A pool that leaves stays listed, so watchers hear nothing until its
+        // hold runs out, and then only from the timer.
+        slices
+            .unbounded_send(Ok(watcher::Event::Delete(ohio)))
+            .unwrap();
+        while listing(&cache, &key("ohio", "mocker")).is_some() {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::advance(REMOVAL_HOLD / 2).await;
+        assert!(events.try_recv().is_err());
+        tokio::time::advance(REMOVAL_HOLD / 2).await;
+        let removed = tokio::time::timeout(Duration::from_secs(1), events.recv()).await;
+        assert!(matches!(removed, Ok(Ok(WatchEvent::Removed(k))) if k == key("ohio", "mocker")));
+        assert_eq!(completeness(&cache), Completeness::Exact);
+        assert!(events.try_recv().is_err());
         stop.cancel();
         following.await.unwrap();
     }
 
-    #[test]
-    fn relist_replaces_everything() {
+    #[tokio::test(start_paused = true)]
+    async fn relist_replaces_everything() {
         let cache = cache();
         sync(
             &cache,
             vec![slice("west", "old", "a1b2c", &[("10.43.0.1", true)])],
         );
+        tokio::time::advance(REMOVAL_HOLD).await;
+        cache.recheck();
         let mut events = cache.events.subscribe();
         cache.apply(watcher::Event::Init);
         cache.apply(watcher::Event::InitApply(slice(
@@ -1506,12 +1737,19 @@ mod tests {
         let WatchEvent::Resync(snapshot) = events.try_recv().unwrap() else {
             panic!("expected Resync");
         };
-        let keys: Vec<PoolKey> = snapshot
+        // The pool the relist no longer lists stays listed for the hold.
+        let mut names: Vec<String> = snapshot
             .items
             .into_iter()
-            .map(|listing| listing.key)
+            .map(|listing| listing.key.dgd_name().to_owned())
             .collect();
-        assert_eq!(keys, [key("west", "new")]);
+        names.sort();
+        assert_eq!(names, ["new", "old"]);
+        assert!(listing(&cache, &key("west", "old")).is_none());
+        assert!(events.try_recv().is_err());
+        tokio::time::advance(REMOVAL_HOLD).await;
+        cache.recheck();
+        assert!(matches!(events.try_recv(), Ok(WatchEvent::Removed(k)) if k == key("west", "old")));
         assert!(events.try_recv().is_err());
     }
 
@@ -1538,7 +1776,7 @@ mod tests {
         assert!(listing(&cache, &key("west", "kept")).is_some());
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn watch_starts_with_added_then_resync() {
         let cache = cache();
         let cancel = CancellationToken::new();
@@ -1562,6 +1800,9 @@ mod tests {
             "a1b2c",
             &[],
         )));
+        // The pool stays listed for the hold.
+        tokio::time::advance(REMOVAL_HOLD).await;
+        cache.recheck();
         assert!(matches!(
             stream.next().await,
             Some(Ok(WatchEvent::Removed(_)))

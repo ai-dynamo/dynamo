@@ -25,7 +25,9 @@ rules:
   - apiGroups: ["discovery.k8s.io"]
     resources: ["endpointslices"]
     verbs: ["get", "list", "watch"]
-  # Each member's region, on the Karmada control plane.
+  # Member Clusters' regions. Only the Karmada control plane serves them: this
+  # rule is used when KUBECONFIG points the service there. Reading this
+  # cluster, it takes regions from --cluster-region.
   - apiGroups: ["cluster.karmada.io"]
     resources: ["clusters"]
     verbs: ["get", "list", "watch"]

@@ -977,23 +977,11 @@ func TestRelayRegistersWithGlobalDiscovery(t *testing.T) {
 			},
 		},
 		{
-			name:            "no frontends sets no frontends",
-			globalDiscovery: &v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/", Region: "us-west-2"},
+			name:            "the URL alone sets no region and no frontends, so the pool is not registered",
+			globalDiscovery: &v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/"},
 			want: map[string]string{
 				"DYN_RELAY_GLOBAL_DISCOVERY_URL": "http://discovery:8080/",
 				"DYN_RELAY_ROUTING_POOL":         "east/inference/green",
-				"DYN_RELAY_ROUTING_POOL_REGION":  "us-west-2",
-			},
-		},
-		{
-			name: "no region sets no region",
-			globalDiscovery: &v1alpha1.DynamoPoolRelayGlobalDiscovery{
-				URL: "http://discovery:8080/", Frontends: []string{"http://green-a.example.com:8000"},
-			},
-			want: map[string]string{
-				"DYN_RELAY_GLOBAL_DISCOVERY_URL":   "http://discovery:8080/",
-				"DYN_RELAY_ROUTING_POOL":           "east/inference/green",
-				"DYN_RELAY_ROUTING_POOL_FRONTENDS": "http://green-a.example.com:8000",
 			},
 		},
 		{

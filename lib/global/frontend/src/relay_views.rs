@@ -283,6 +283,16 @@ impl RelayGatedPoolCatalog {
     pub fn subscribe(&self) -> watch::Receiver<Arc<PoolSnapshot>> {
         self.inner.snapshot.subscribe()
     }
+
+    /// Whether discovery lists `pool`, so that its Relays' views can route.
+    pub(crate) fn has_candidate(&self, pool: &PoolId) -> bool {
+        self.inner
+            .discovery
+            .borrow()
+            .pools()
+            .iter()
+            .any(|candidate| &candidate.id == pool)
+    }
 }
 
 /// A receiving task owns this guard. Dropping the task withdraws its Relay view.

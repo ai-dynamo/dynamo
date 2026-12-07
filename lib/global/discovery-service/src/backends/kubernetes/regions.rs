@@ -40,6 +40,9 @@ pub struct ClusterRegions {
     karmada: Option<KarmadaRegions>,
     /// Clusters already logged as having no region.
     unplaced: Mutex<HashSet<String>>,
+    /// Clusters already logged as placed by Karmada, not their configured
+    /// region.
+    overridden: Mutex<HashSet<String>>,
 }
 
 impl ClusterRegions {
@@ -52,6 +55,7 @@ impl ClusterRegions {
             configured,
             karmada: karmada.map(KarmadaRegions::new),
             unplaced: Mutex::default(),
+            overridden: Mutex::default(),
         }
     }
 
@@ -71,12 +75,38 @@ impl ClusterRegions {
             .filter(|listing| listing.location.region.is_empty())
         {
             let cluster = listing.key.cluster_id();
-            listing.location = self
+            let karmada = self
                 .karmada
                 .as_ref()
-                .and_then(|karmada| karmada.location(cluster))
-                .or_else(|| self.configured.get(cluster).cloned())
-                .unwrap_or_else(|| self.stand_in(cluster));
+                .and_then(|karmada| karmada.location(cluster));
+            listing.location = match (karmada, self.configured.get(cluster)) {
+                (Some(karmada), Some(configured)) => {
+                    if karmada.region != configured.region {
+                        self.warn_overridden(cluster, &karmada, configured);
+                    }
+                    karmada
+                }
+                (Some(karmada), None) => karmada,
+                (None, Some(configured)) => configured.clone(),
+                (None, None) => self.stand_in(cluster),
+            };
+        }
+    }
+
+    fn warn_overridden(&self, cluster: &str, karmada: &PoolLocation, configured: &PoolLocation) {
+        let mut overridden = self
+            .overridden
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !overridden.contains(cluster) {
+            overridden.insert(cluster.to_owned());
+            tracing::warn!(
+                cluster,
+                karmada_region = %karmada.region,
+                cluster_region = %configured.region,
+                "the member Cluster's spec.region and --cluster-region name different regions \
+                 for this pool cluster; its pools are listed in the member Cluster's region"
+            );
         }
     }
 
@@ -86,8 +116,9 @@ impl ClusterRegions {
             tracing::warn!(
                 cluster,
                 "no region is known for this pool cluster, so its pools are listed with the \
-                 cluster's name as their region; set the region in the member Cluster's \
-                 spec.region with Karmada, or with --cluster-region"
+                 cluster's name as their region; set --cluster-region for it, or a usable \
+                 spec.region on its member Cluster when this service reads Karmada's control \
+                 plane"
             );
         }
         PoolLocation {
@@ -118,6 +149,8 @@ struct KarmadaRegions {
     settled: watch::Sender<bool>,
     watching: OnceLock<()>,
     stop: CancellationToken,
+    /// Each member and `spec.region` already logged as unusable.
+    unusable: Mutex<HashSet<(String, String)>>,
 }
 
 impl KarmadaRegions {
@@ -132,16 +165,39 @@ impl KarmadaRegions {
             settled: watch::Sender::new(false),
             watching: OnceLock::new(),
             stop: CancellationToken::new(),
+            unusable: Mutex::default(),
         }
     }
 
-    /// A member's location, from its usable `spec.region`.
+    /// A member's location, from its `spec.region`. A region that cannot be
+    /// used is logged once for each value.
     fn location(&self, cluster: &str) -> Option<PoolLocation> {
         self.ensure_watching();
         let member = self
             .store
             .find(|member| member.metadata.name.as_deref() == Some(cluster))?;
-        PoolLocation::in_region(member.data.get("spec")?.get("region")?.as_str()?)
+        let region = member
+            .data
+            .get("spec")?
+            .get("region")
+            .filter(|region| !region.is_null())?;
+        let location = region.as_str().and_then(PoolLocation::in_region);
+        if location.is_none()
+            && self
+                .unusable
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert((cluster.to_owned(), region.to_string()))
+        {
+            tracing::warn!(
+                cluster,
+                %region,
+                "the member Cluster's spec.region cannot be a pool region: it must be a \
+                 non-empty string without surrounding whitespace or control characters; its \
+                 pools are placed as if it named none"
+            );
+        }
+        location
     }
 
     /// The watch settles on every path, so no caller waits longer than
@@ -270,12 +326,8 @@ fn not_served(error: &watcher::Error) -> bool {
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn a_slices_region_then_a_configured_one_then_the_name_places_a_pool() {
-        let east = PoolLocation::in_region("us-east-2").unwrap();
-        let regions = ClusterRegions::new(HashMap::from([("east".to_owned(), east)]), None);
-        regions.first_read().await;
-        let listing = |cluster: &str, region: &str| PoolListing {
+    fn listing(cluster: &str, region: &str) -> PoolListing {
+        PoolListing {
             key: dynamo_global_common::PoolKey::new(cluster, "dynamo", "mocker").unwrap(),
             location: PoolLocation {
                 region: region.to_owned(),
@@ -284,7 +336,82 @@ mod tests {
             },
             frontends: Vec::new(),
             relay_identities: Vec::new(),
+        }
+    }
+
+    /// Karmada's regions, read from `clusters` rather than a watch.
+    fn karmada_regions(clusters: &[serde_json::Value]) -> KarmadaRegions {
+        // The watch counts as started, so this client is never asked.
+        let config = kube::Config::new("http://127.0.0.1:1".parse().unwrap());
+        let karmada = KarmadaRegions::new(Client::try_from(config).unwrap());
+        karmada.watching.set(()).unwrap();
+        let mut writer = karmada.writer.lock().unwrap().take().unwrap();
+        for cluster in clusters {
+            let cluster = serde_json::from_value(cluster.clone()).unwrap();
+            writer.apply_watcher_event(&watcher::Event::Apply(cluster));
+        }
+        karmada
+    }
+
+    #[tokio::test]
+    async fn karmada_regions_that_override_the_flag_or_cannot_be_used_are_logged() {
+        let member = |name: &str, spec: serde_json::Value| serde_json::json!({"metadata": {"name": name}, "spec": spec});
+        let karmada = karmada_regions(&[
+            member("east", serde_json::json!({"region": "us-east-2"})),
+            member("west", serde_json::json!({"region": " us-west-1"})),
+            member("north", serde_json::json!({"region": 7})),
+            member("south", serde_json::json!({})),
+        ]);
+        let configured = [("east", "eu-west-9"), ("west", "us-west-2")].map(|(cluster, region)| {
+            (cluster.to_owned(), PoolLocation::in_region(region).unwrap())
+        });
+        let regions = ClusterRegions {
+            karmada: Some(karmada),
+            ..ClusterRegions::new(HashMap::from(configured), None)
         };
+        let mut listings = ["east", "west", "north", "south"].map(|cluster| listing(cluster, ""));
+        regions.locate(&mut listings);
+        let regions_of = |listings: &[PoolListing]| {
+            listings
+                .iter()
+                .map(|listing| listing.location.region.clone())
+                .collect::<Vec<_>>()
+        };
+        // Karmada wins over the flag; a region that cannot be used is
+        // ignored, and a member without one falls back quietly.
+        assert_eq!(
+            regions_of(&listings),
+            ["us-east-2", "us-west-2", "north", "south"]
+        );
+        let overridden = regions.overridden.lock().unwrap().clone();
+        assert_eq!(overridden, HashSet::from(["east".to_owned()]));
+        let unusable = regions
+            .karmada
+            .as_ref()
+            .unwrap()
+            .unusable
+            .lock()
+            .unwrap()
+            .clone();
+        assert_eq!(
+            unusable,
+            HashSet::from([
+                ("west".to_owned(), "\" us-west-1\"".to_owned()),
+                ("north".to_owned(), "7".to_owned()),
+            ])
+        );
+        let unplaced = regions.unplaced.lock().unwrap().clone();
+        assert_eq!(
+            unplaced,
+            HashSet::from(["north".to_owned(), "south".to_owned()])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_slices_region_then_a_configured_one_then_the_name_places_a_pool() {
+        let east = PoolLocation::in_region("us-east-2").unwrap();
+        let regions = ClusterRegions::new(HashMap::from([("east".to_owned(), east)]), None);
+        regions.first_read().await;
         let mut listings = [
             listing("east", "eu-west-3"),
             listing("east", ""),
