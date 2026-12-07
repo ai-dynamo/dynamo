@@ -1154,8 +1154,7 @@ async fn sglang_native_http_unready_degrades_to_grpc() {
 }
 
 // With a long startup deadline, the readiness wait gives up after its own
-// timeout (10 seconds) and the engine starts on gRPC, instead of waiting out
-// the startup deadline.
+// 10-second timeout and the engine starts on gRPC.
 #[tokio::test]
 async fn sglang_native_http_unready_does_not_wait_out_the_startup_deadline() {
     tokio::time::timeout(

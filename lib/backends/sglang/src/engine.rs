@@ -371,9 +371,8 @@ impl LLMEngine for SglangEngine {
             self.bootstrap_host.clone(),
             node.bootstrap_ports[0],
         )?;
-        // Before native HTTP readiness, which may spend the rest of a startup
-        // deadline shorter than its own timeout: the worker group's DNS lookup
-        // needs some of it.
+        // Before native HTTP readiness, which may use up a short startup
+        // deadline: the worker group's DNS lookup needs some of it.
         let kv_event_sources = discover_kv_event_sources(&node, &mut config, deadline).await?;
         let ready_deadline = native_http_ready_deadline(Instant::now(), deadline);
         let native_http = self
