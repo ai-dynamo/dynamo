@@ -491,12 +491,13 @@ vllm_configs = {
             pytest.mark.requested_vllm_kv_cache_bytes(
                 1_023_525_000
             ),  # KV cache cap (2x safety over min=511_762_432)
-            pytest.mark.timeout(300),  # ~6x observed 50s
+            pytest.mark.timeout(960),  # 900s readiness plus requests and cleanup
             # post_merge: cumulative sequential test time exceeds 35-min job budget.
             # Move back to pre_merge once GPU tests run in parallel.
             pytest.mark.post_merge,
         ],
         model="Qwen/Qwen3-0.6B",
+        timeout=900,
         delayed_start=10,
         health_check_workers=True,
         request_payloads=[
@@ -512,10 +513,11 @@ vllm_configs = {
             pytest.mark.gpu_1,
             pytest.mark.profiled_vram_gib(7.3),
             pytest.mark.requested_vllm_kv_cache_bytes(1_023_525_000),
-            pytest.mark.timeout(300),
+            pytest.mark.timeout(960),  # 900s readiness plus requests and cleanup
             pytest.mark.post_merge,
         ],
         model="Qwen/Qwen3-0.6B",
+        timeout=900,
         delayed_start=10,
         health_check_workers=True,
         env={"DYN_CHAT_PROCESSOR": "vllm"},
@@ -532,10 +534,11 @@ vllm_configs = {
             pytest.mark.gpu_1,
             pytest.mark.profiled_vram_gib(7.3),
             pytest.mark.requested_vllm_kv_cache_bytes(1_023_525_000),
-            pytest.mark.timeout(300),
+            pytest.mark.timeout(960),  # 900s readiness plus requests and cleanup
             pytest.mark.post_merge,
         ],
         model="Qwen/Qwen3-0.6B",
+        timeout=900,
         delayed_start=10,
         health_check_workers=True,
         env={

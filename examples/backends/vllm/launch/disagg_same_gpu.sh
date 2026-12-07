@@ -81,12 +81,9 @@ python3 -m "$WORKER_MODULE" \
   $GPU_MEM_ARGS \
   --max-model-len "$MAX_MODEL_LEN" &
 
-# Wait for decode worker to initialize before starting prefill worker.
-# Both workers share one GPU; without this wait they compete for GPU memory
-# during model loading and the scheduler OOMs.
-# || true: don't let set -e kill the script on timeout (wait_for_ready returns 1).
+# Avoid concurrent model loading on the shared GPU.
 DECODE_SYSTEM_PORT=$SYSTEM_PORT_DECODE
-wait_for_ready "http://localhost:${DECODE_SYSTEM_PORT}/health" 45 || true
+wait_for_ready "http://localhost:${DECODE_SYSTEM_PORT}/health" 300
 
 # run prefill worker with metrics on port 8082
 CUDA_VISIBLE_DEVICES=$CUDA_VISIBLE_DEVICES \
