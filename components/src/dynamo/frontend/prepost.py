@@ -165,6 +165,18 @@ def _named_tool_choice_name(tool_choice: Any) -> str | None:
     return tool_choice["function"]["name"]
 
 
+# Parsers that write their own markup do not bound the tool name, so cap what
+# a drop warning copies from model output.
+_MAX_LOGGED_TOOL_NAME_CHARS = 64
+_MAX_LOGGED_TOOL_NAMES = 4
+
+
+def _tool_name_for_log(name: str) -> str:
+    if len(name) <= _MAX_LOGGED_TOOL_NAME_CHARS:
+        return repr(name)
+    return f"{name[:_MAX_LOGGED_TOOL_NAME_CHARS]!r}... ({len(name)} chars)"
+
+
 def _is_forced_tool_choice(tool_choice: Any) -> bool:
     return tool_choice == "required" or _is_named_tool_choice(tool_choice)
 
@@ -1715,11 +1727,16 @@ class StreamingPostProcessor:
                 ]
                 if dropped_names:
                     logger.warning(
-                        "request %s: dropping tool calls that do not match the "
-                        "named tool_choice %r: %s",
+                        "request %s: dropping %d tool call(s) that do not match "
+                        "the named tool_choice %r: %s%s",
                         self.request_id,
+                        len(dropped_names),
                         self._selected_tool_name,
-                        dropped_names,
+                        ", ".join(
+                            _tool_name_for_log(name)
+                            for name in dropped_names[:_MAX_LOGGED_TOOL_NAMES]
+                        ),
+                        ", ..." if len(dropped_names) > _MAX_LOGGED_TOOL_NAMES else "",
                     )
             for i, tool_call in enumerate(tool_calls):
                 self._add_tool_call_from_extracted(i, tool_call)
@@ -1775,7 +1792,7 @@ class StreamingPostProcessor:
                         "named tool_choice %r: %s",
                         self.request_id,
                         self._selected_tool_name,
-                        name,
+                        _tool_name_for_log(name),
                     )
                     continue
                 client_index = len(self._accepted_tool_call_indices)

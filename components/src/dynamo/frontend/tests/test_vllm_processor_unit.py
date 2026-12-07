@@ -5088,6 +5088,13 @@ class TestToolCallGuidedDecoding:
         )
         assert json.loads(arguments) == {"city": "Paris"}
 
+    def test_drop_warning_bounds_model_generated_tool_names(self):
+        # Markup parsers take everything up to a delimiter as the name.
+        assert prepost_module._tool_name_for_log("search_books") == "'search_books'"
+        logged = prepost_module._tool_name_for_log("x" * 10_000)
+        assert len(logged) < 100
+        assert logged.endswith("(10000 chars)")
+
     def test_structural_tag_builder_error_uses_forced_json_fallback(self, tokenizer):
         class RaisingParser(_FakeStructuralTagParser):
             def get_structural_tag(self, request, *, reasoning=False):
