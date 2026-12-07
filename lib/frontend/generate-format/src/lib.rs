@@ -18,7 +18,7 @@ use std::sync::{Arc, OnceLock};
 use axum::extract::rejection::{BytesRejection, JsonRejection, MissingJsonContentType};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use dynamo_runtime::error::DynamoError;
+use dynamo_error::DynamoError;
 use serde_json::{Value, json};
 
 use dynamo_frontend_protocols::worker::llm_backend::{LLMEngineOutput, PreprocessedRequest};
@@ -93,7 +93,7 @@ impl From<JsonRejection> for ClientError {
         if error.status() == StatusCode::UNPROCESSABLE_ENTITY {
             dynamo_metrics::request::record_failure(
                 &DynamoError::builder()
-                    .class(dynamo_runtime::error::ErrorClass::InvalidRequest)
+                    .class(dynamo_error::ErrorClass::InvalidRequest)
                     .build(),
             );
             let message = error.body_text();
@@ -334,7 +334,7 @@ pub mod test_formats {
                 None if prefill => {}
                 None => {
                     return Err(DynamoError::builder()
-                        .class(dynamo_runtime::error::ErrorClass::BackendProtocol)
+                        .class(dynamo_error::ErrorClass::BackendProtocol)
                         .message("missing opaque SGLang response")
                         .build());
                 }
