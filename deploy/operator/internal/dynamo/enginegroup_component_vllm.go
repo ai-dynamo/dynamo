@@ -13,6 +13,7 @@ import (
 
 	api "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
+	"github.com/ai-dynamo/dynamo/deploy/operator/internal/semanticenv"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/utils/ptr"
 )
@@ -24,7 +25,14 @@ func ResolveVLLMComponentEngineGroup(component *api.DynamoComponentDeploymentSha
 	// Resolve inherited environment before validating visibility, ports and native geometry.
 	component = component.DeepCopy()
 	if main := GetMainContainer(component); main != nil {
-		main.Env = MergeEnvs(parentEnv, main.Env)
+		environment, err := semanticenv.Compose(
+			semanticenv.Layer{Source: "spec.env", Env: parentEnv},
+			semanticenv.Layer{Source: "podTemplate.env", Env: main.Env},
+		)
+		if err != nil {
+			return VLLMProfileGeometrySource{}, ResolvedVLLMElasticEPProfile{}, fmt.Errorf("resolve Engine Group environment: %w", err)
+		}
+		main.Env = environment
 	}
 	// The first integration owns one world with one dedicated, scalar-GPU main container per allocation.
 	if !IsWorkerComponent(string(component.ComponentType)) || ptr.Deref(component.Replicas, 1) != 1 ||
