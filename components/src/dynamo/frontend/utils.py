@@ -109,6 +109,11 @@ def random_uuid() -> str:
     return f"{uuid.uuid4().int & _MASK_64_BITS:016x}"
 
 
+def request_id_from_context(context: Any | None) -> str:
+    """Use the Dynamo context id when available, otherwise generate a local id."""
+    return context.id() if context is not None else random_uuid()
+
+
 def random_call_id() -> str:
     """Generate a random tool call ID in OpenAI format."""
     return f"call_{uuid.uuid4().int & _MASK_64_BITS:016x}"
@@ -341,7 +346,7 @@ def backend_invalid_argument_to_http_error(exc: BaseException) -> HttpError | No
 
     Rust's HTTP service already performs this recovery
     (``extract_backend_error_if_present`` in
-    ``lib/llm/src/http/service/openai.rs``), but the Python chat processors do
+    ``lib/frontend/llm/src/http/service/openai.rs``), but the Python chat processors do
     not go through it, so they need their own. Mirror its status rules: honour
     an explicit code, and otherwise fall back to 400 -- the prefix itself is
     the discriminator proving the argument was invalid.
