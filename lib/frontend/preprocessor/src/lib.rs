@@ -1625,6 +1625,14 @@ impl ImageRoutingInputs<'_> {
             );
             return None;
         }
+        // Adjacent pads form one image run in vLLM's KV events.
+        if matches!(self.prompt_layout, RoutingImagePromptLayout::RepeatedPad)
+            && token_ids
+                .windows(2)
+                .any(|pair| pair[0] == image_token_id && pair[1] == image_token_id)
+        {
+            return None;
+        }
         let dimensions: Vec<(u32, u32)> = images
             .iter()
             .map(|image| (image.width, image.height))
@@ -1698,30 +1706,31 @@ impl ImageRoutingInputs<'_> {
         if matches!(self.prompt_layout, RoutingImagePromptLayout::KimiK3 { .. }) {
             return None;
         }
-        // vLLM merges adjacent placeholders into one object in its KV events.
-        if token_ids
-            .windows(2)
-            .any(|pair| pair[0] == self.image_token_id && pair[1] == self.image_token_id)
-        {
+        let placeholder_count = token_ids
+            .iter()
+            .filter(|&&token_id| token_id == self.image_token_id)
+            .count();
+        if placeholder_count != data_urls.len() || self.counter.uses_request_context_budget() {
             return None;
         }
         let images: Vec<MmImageEntry> = data_urls
             .iter()
             .map(|url| {
-                let rest = url.strip_prefix("data:")?;
-                let (width, height) =
-                    OpenAIPreprocessor::data_url_image_dims(rest, self.dimension_policy).ok()?;
+                let mm_hash = OpenAIPreprocessor::hash_image_url(url);
+                let (width, height) = OpenAIPreprocessor::cached_data_url_image_dims(
+                    mm_hash,
+                    url,
+                    self.dimension_policy,
+                )
+                .ok()?;
                 Some(MmImageEntry {
-                    mm_hash: OpenAIPreprocessor::hash_image_url(url),
+                    mm_hash,
                     width,
                     height,
                 })
             })
             .collect::<Option<_>>()?;
-        // Native Generate runs image budgeting on dummy text with no text tokens.
-        let text_prompt_len = self.counter.uses_request_context_budget().then_some(0);
-        let (mut expanded, expanded_prompt_len) =
-            self.expand(&images, token_ids, text_prompt_len)?;
+        let (mut expanded, expanded_prompt_len) = self.expand(&images, token_ids, None)?;
         let total_tokens = expanded.len().div_ceil(self.block_size) * self.block_size;
         expanded.resize(total_tokens, 0);
         let mm_hashes = images.iter().map(|image| image.mm_hash).collect();
@@ -5569,6 +5578,9 @@ impl OpenAIPreprocessor {
         url: &str,
         dimension_policy: RoutingImageDimensionPolicy,
     ) -> Result<(u32, u32)> {
+        if url.starts_with("data:") {
+            return Self::cached_data_url_image_dims(mm_hash, url, dimension_policy);
+        }
         use moka::future::Cache;
         use std::sync::LazyLock;
 
@@ -5683,6 +5695,33 @@ impl OpenAIPreprocessor {
                 Err(e) => anyhow::bail!("image header parse failed after 64KB: {}", e),
             }
         }
+    }
+
+    #[cfg(feature = "mm-routing")]
+    fn cached_data_url_image_dims(
+        mm_hash: u64,
+        url: &str,
+        dimension_policy: RoutingImageDimensionPolicy,
+    ) -> Result<(u32, u32)> {
+        use moka::sync::Cache;
+        use std::sync::LazyLock;
+
+        static DIM_CACHE: LazyLock<Cache<(u64, RoutingImageDimensionPolicy), (u32, u32)>> =
+            LazyLock::new(|| {
+                Cache::builder()
+                    .max_capacity(100_000)
+                    .time_to_live(std::time::Duration::from_secs(24 * 60 * 60))
+                    .build()
+            });
+        let rest = url
+            .strip_prefix("data:")
+            .ok_or_else(|| anyhow::anyhow!("expected an inline data URI"))?;
+        DIM_CACHE
+            .try_get_with((mm_hash, dimension_policy), || {
+                Self::data_url_image_dims(rest, dimension_policy)
+                    .map_err(ImageDimFetchFailure::from_error)
+            })
+            .map_err(|error| error.to_error())
     }
 
     /// Dimensions of an inline image after validating the whole data payload.
@@ -14985,6 +15024,24 @@ mod tests {
             "extra placeholder must fail closed at the production boundary"
         );
 
+        let two_images = [0x1234, 0x5678].map(|mm_hash| MmRoutingEntry::Image {
+            mm_hash,
+            width: 1,
+            height: 1,
+        });
+        assert!(
+            preprocessor
+                .build_mm_exact_routing_info(&two_images, &[7, 10, 10, 8], None)
+                .is_none(),
+            "chat must reject adjacent pads too"
+        );
+        assert!(
+            preprocessor
+                .build_mm_exact_routing_info(&two_images, &[7, 10, 8, 10, 9], None)
+                .is_some(),
+            "separated chat image pads remain supported"
+        );
+
         let routing = GenerateImageRouting {
             tokenizer: preprocessor.tokenizer.clone(),
             counter: preprocessor.image_token_counter.take().unwrap(),
@@ -15173,15 +15230,6 @@ mod tests {
         );
 
         let url = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
-        let mm_hash = OpenAIPreprocessor::hash_image_url(url);
-        let entries = [mm_hash; 3].map(|mm_hash| MmRoutingEntry::Image {
-            mm_hash,
-            width: 1,
-            height: 1,
-        });
-        let expected = preprocessor
-            .build_mm_exact_routing_info(&entries, &[7, 18, 8, 18, 9, 18, 10], Some(0))
-            .unwrap();
         let generate = GenerateImageRouting {
             tokenizer: preprocessor.tokenizer.clone(),
             counter: preprocessor.image_token_counter.take().unwrap(),
@@ -15191,13 +15239,16 @@ mod tests {
             block_size: 16,
             dimension_policy: RoutingImageDimensionPolicy::Encoded,
         };
-        let (actual, hashes) = generate
-            .data_url_image_routing(&[7, 18, 8, 18, 9, 18, 10], &[url; 3])
-            .expect("native Generate uses a zero text budget");
-        assert_eq!(hashes, [mm_hash; 3]);
-        assert_eq!(actual.expanded_prompt_len, expected.expanded_prompt_len);
-        assert_eq!(actual.routing_token_ids, expected.routing_token_ids);
-        assert_eq!(actual.block_mm_infos, expected.block_mm_infos);
+        for text_len in [4, 4000] {
+            let mut token_ids = vec![7; text_len];
+            token_ids.extend([18, 8, 18, 9, 18]);
+            assert!(
+                generate
+                    .data_url_image_routing(&token_ids, &[url; 3])
+                    .is_none(),
+                "Generate must fail closed without a verified text budget"
+            );
+        }
     }
 
     #[cfg(feature = "mm-routing")]
