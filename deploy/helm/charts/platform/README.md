@@ -1173,9 +1173,9 @@ dynamo-operator:
     outputCopierImage: registry.example.com/tools/kubectl:approved
 ```
 
-Replace the example reference with your image's repository and tag or digest. Copy the full
-manifest list and preserve its bytes to keep a multi-architecture digest; otherwise use the digest
-reported by your registry. With the [standalone operator chart](components/operator/README.md#installation),
+Replace the example reference with your image's repository and tag or digest. If you pin by digest
+and mirror the image, copy the full manifest list so the multi-architecture digest stays the same;
+otherwise use the digest your registry reports for the copy. With the [standalone operator chart](components/operator/README.md#installation),
 use `dgdr.outputCopierImage`. Both set `OperatorConfiguration.dgdr.outputCopierImage`.
 
 Custom images must provide `/bin/sh` with `set -o pipefail` support (for example bash),

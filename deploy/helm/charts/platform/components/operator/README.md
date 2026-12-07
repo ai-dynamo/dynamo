@@ -29,3 +29,5 @@ helm upgrade --install dynamo-operator ./deploy/helm/charts/platform/components/
   --set discoveryBackend=kubernetes \
   --set global.grove.enabled=true
 ```
+
+Omit `--set global.grove.enabled=true` if you do not use Grove.
