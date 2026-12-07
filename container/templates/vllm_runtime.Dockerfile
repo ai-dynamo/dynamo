@@ -317,12 +317,12 @@ RUN --mount=type=bind,source=./container/deps/vllm/protected_packages.txt,target
     bash /tmp/install_vllm_omni.sh
 {% else %}
 # No vLLM-Omni release supports this base image (see context.yaml), so the Omni
-# layer is left out. Install the packages Dynamo imports that Omni used to bring:
-# imageio for video encoding and scipy for audio resampling. Floors are Omni's.
-RUN --mount=type=cache,id=uv-root-{{ context.dynamo.uv_version }},target=/root/.cache/uv,sharing=locked \
+# layer is left out. Install the packages Dynamo imports that Omni used to bring.
+RUN --mount=type=bind,source=./container/deps/requirements.vllm.no-omni.txt,target=/tmp/requirements.vllm.no-omni.txt \
+    --mount=type=cache,id=uv-root-{{ context.dynamo.uv_version }},target=/root/.cache/uv,sharing=locked \
     export UV_CACHE_DIR=/root/.cache/uv && \
     uv pip install {{ "--system" if device == "cuda" else "--python /opt/venv/bin/python" }} --no-deps \
-        "imageio>=2.37.0" "scipy>=1.11.0"
+        --requirement /tmp/requirements.vllm.no-omni.txt
 {% endif %}
 
 {% if device == "xpu" %}

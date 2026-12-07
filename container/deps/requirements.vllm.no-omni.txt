@@ -1,0 +1,14 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Extra Python dependencies for a vllm runtime image built without the
+# vLLM-Omni layer (context.yaml vllm_omni_ref: ""). Installed with --no-deps
+# alongside requirements.vllm.txt. Dynamo imports these packages, which
+# vLLM-Omni used to bring in; the floors are the ones vLLM-Omni declares.
+
+# dynamo.common.utils.video_utils encodes video with imageio. Its requirements,
+# numpy and pillow, are in the base image.
+imageio>=2.37.0
+# The realtime transcription handler resamples audio with scipy.signal. Its
+# requirement, numpy, is in the base image.
+scipy>=1.11.0
