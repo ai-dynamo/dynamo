@@ -57,12 +57,18 @@ def mirrored(image, dockerhub_mirror):
     return image
 
 
-def plan(base, head, dockerhub_mirror=None):
+def plan(base=None, head="HEAD", dockerhub_mirror=None):
+    after = images(head)
+    if not base:
+        return [
+            {"engine": engine, "image": mirrored(after[engine][0], dockerhub_mirror)}
+            for engine in ENGINES
+        ]
     changed = git("diff", "--name-only", base, head).splitlines()
     shared = any(
         path in SHARED_FILES or path.startswith(SHARED_DIRS) for path in changed
     )
-    before, after = images(base), images(head)
+    before = images(base)
     return [
         {"engine": engine, "image": mirrored(after[engine][0], dockerhub_mirror)}
         for engine in ENGINES
@@ -78,7 +84,7 @@ def plan(base, head, dockerhub_mirror=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--base", required=True)
+    parser.add_argument("--base")
     parser.add_argument("--head", default="HEAD")
     parser.add_argument("--github-output")
     parser.add_argument(

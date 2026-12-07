@@ -67,7 +67,7 @@ impl fmt::Display for ServerMode {
 }
 
 /// SGLang release this mocker matches, checked by `sglang_sidecar_mocker.rs::parity_with_live_engine`.
-pub const ENGINE_VERSION: &str = "0.5.23";
+pub const ENGINE_VERSION: &str = "1.0.0";
 
 /// Discovery metadata and deterministic generation settings for the service.
 #[derive(Clone, Debug)]

@@ -9,11 +9,16 @@ on:
   workflow_call:
     inputs:
       base_sha:
-        required: true
+        required: false
         type: string
+        default: ''
       builder_name:
         required: true
         type: string
+      fresh_builder:
+        required: false
+        type: boolean
+        default: false
     secrets:
       HF_TOKEN:
         required: false
@@ -40,9 +45,14 @@ jobs:
           ECR_HOSTNAME: ${{ vars.ECR_REGISTRY }}
         run: |
           set -euo pipefail
-          git fetch --no-tags --depth=1 origin "$BASE_SHA"
           python3 -m pip install 'PyYAML==6.0.3'
-          python3 lib/mocker/servers/parity/plan.py --base "$BASE_SHA" \
+          python3 -m unittest discover -s lib/mocker/servers/parity -p 'test_*.py'
+          base_args=()
+          if [ -n "$BASE_SHA" ]; then
+            git fetch --no-tags --depth=1 origin "$BASE_SHA"
+            base_args=(--base "$BASE_SHA")
+          fi
+          python3 lib/mocker/servers/parity/plan.py "${base_args[@]}" \
             --dockerhub-mirror "${ECR_HOSTNAME}/dockerhub/" \
             --github-output "$GITHUB_OUTPUT"
 
@@ -62,6 +72,7 @@ jobs:
           builder_name: ${{ inputs.builder_name }}
           flavor: general
           arch: linux/amd64,linux/arm64
+          fresh_builder: ${{ inputs.fresh_builder }}
           namespace: ${{ vars.BUILDKIT_NAMESPACE }}
       - name: Build test executables
         env:

@@ -30,7 +30,8 @@ CUDA runtime image in `container/context.yaml` changes, when its mocker server
 under `lib/mocker/servers/<engine>/` (or SGLang's testkit integration test)
 changes, or when shared mocker core (`lib/mocker/src/`, `lib/mocker/Cargo.toml`),
 `lib/sidecar/Dockerfile`, or the shared parity code/workflow changes. `plan.py`
-makes that selection.
+makes that selection. Nightly CI (`.github/workflows/nightly-ci.yml`) runs all
+three engines daily.
 
 ## After an engine bump
 
