@@ -166,7 +166,7 @@ def test_child_is_killed_when_it_ignores_sigterm(monkeypatch, sleeper):
 
 def test_child_dies_with_its_parent(sleeper):
     """A rank killed without stop() must not leave its GMS children behind."""
-    parent = subprocess.Popen(
+    with subprocess.Popen(
         [
             sys.executable,
             "-c",
@@ -179,11 +179,10 @@ def test_child_dies_with_its_parent(sleeper):
         ],
         stdout=subprocess.PIPE,
         text=True,
-    )
-    child_pid = int(parent.stdout.readline())
-    time.sleep(1.0)
-    parent.kill()
-    parent.wait()
+    ) as parent:
+        child_pid = int(parent.stdout.readline())
+        time.sleep(1.0)
+        parent.kill()
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline and _alive(child_pid):
         time.sleep(0.1)
