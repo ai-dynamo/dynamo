@@ -318,6 +318,7 @@ impl NativeHttp {
     /// Refuses a `--language-only` engine: SGLang's Rust server (through v1.0.0) never calls
     /// its encoder (sgl-project/sglang#48705). Warns and continues if `/server_info` is unreadable.
     pub(crate) async fn refuse_language_only(&self, deadline: Instant) -> Result<(), DynamoError> {
+        let deadline = deadline.min(Instant::now() + Duration::from_secs(5));
         let endpoint = self.endpoint.with_path("/server_info");
         let info = async {
             self.client
@@ -335,7 +336,7 @@ impl NativeHttp {
                 return Ok(());
             }
             Err(_) => {
-                tracing::warn!(%endpoint, "SGLang /server_info exceeded the startup deadline; not checking for --language-only");
+                tracing::warn!(%endpoint, "SGLang /server_info probe timed out; not checking for --language-only");
                 return Ok(());
             }
         };
