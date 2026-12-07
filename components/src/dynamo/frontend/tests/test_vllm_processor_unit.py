@@ -23,7 +23,6 @@ from _tool_guidance_parity import (
     parity_tool,
     tool_choice_value,
 )
-from tokenizers.decoders import DecodeStream
 from transformers import AutoTokenizer
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionToolsParam
 from vllm.reasoning import ReasoningParserManager
@@ -7324,6 +7323,8 @@ class TestOneTokenReasoningParserStreaming:
     def test_deepseek_r1_multi_token_chunks(self, tokenizer, chunk_size):
         """A real parser and tokenizer; the worker text comes from DecodeStream,
         which holds back a character until its last token arrives."""
+        from tokenizers.decoders import DecodeStream
+
         ids = tokenizer.encode(
             "<think>Suy nghĩ 🤔 về câu hỏi.\nBước 2 ✅</think>Câu trả lời 😀",
             add_special_tokens=False,
