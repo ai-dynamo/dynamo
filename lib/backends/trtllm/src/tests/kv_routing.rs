@@ -322,8 +322,8 @@ async fn discovery_keeps_events_load_and_dp_targeting_independent() {
 
 /// Drives `monitor` until `observed` holds; the monitor must not finish first.
 /// The timeout only bounds a failure.
-async fn drive_monitor_until(
-    monitor: &mut (impl Future<Output = dynamo_backend_common::DynamoError> + Unpin),
+async fn drive_monitor_until<T: std::fmt::Debug>(
+    monitor: &mut (impl Future<Output = T> + Unpin),
     what: &str,
     observed: impl Fn() -> bool,
 ) {
@@ -420,12 +420,13 @@ async fn follower_shutdown_cancels_initial_reconnect() {
     use dynamo_runtime::{DistributedRuntime, Runtime};
     use tokio_util::sync::CancellationToken;
 
-    // Reserve the port without listening so other tests cannot take it.
-    let unreachable = tokio::net::TcpSocket::new_v4().unwrap();
-    unreachable.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-    let address = unreachable.local_addr().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let options = TrtllmEngineOptions::new(
-        GrpcEndpoint::parse(&format!("http://{address}"), "--grpc-endpoint").unwrap(),
+        GrpcEndpoint::parse(
+            &format!("http://{}", listener.local_addr().unwrap()),
+            "--grpc-endpoint",
+        )
+        .unwrap(),
         "model-source".to_string(),
     );
     let drt = DistributedRuntime::new(
@@ -445,18 +446,28 @@ async fn follower_shutdown_cancels_initial_reconnect() {
         source_owners: Default::default(),
     };
     let cancel = CancellationToken::new();
-    let shutdown = cancel.clone();
-    let relay = crate::headless::relay(drt, options, node, cancel);
-    let signal = async move {
-        tokio::time::sleep(Duration::from_millis(25)).await;
-        shutdown.cancel();
-    };
-    tokio::time::timeout(Duration::from_secs(1), async {
-        let (result, ()) = tokio::join!(relay, signal);
-        result.expect("clean cancellation");
+    let relay = crate::headless::relay(
+        drt,
+        options,
+        node,
+        cancel.clone(),
+        RoutingSupervision::default(),
+    );
+    tokio::pin!(relay);
+    let (socket, _) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::select! {
+            connection = listener.accept() => connection.unwrap(),
+            result = &mut relay => panic!("relay ended before reconnect: {result:?}"),
+        }
     })
     .await
-    .expect("follower must stop promptly");
+    .expect("follower never attempted reconnect");
+    cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(1), relay)
+        .await
+        .expect("follower must stop promptly")
+        .expect("clean cancellation");
+    drop(socket);
 }
 
 #[tokio::test]
