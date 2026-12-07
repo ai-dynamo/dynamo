@@ -26,26 +26,156 @@ targets = [
 
 [licenses]
 confidence-threshold = 0.93
-allow = [
-    "MIT-0",
-    "MIT",
-    "Apache-2.0",
-    "Apache-2.0 WITH LLVM-exception",
-    "ISC",
-    "0BSD",
-    "BSD-2-Clause",
-    "BSD-3-Clause",
-    "OpenSSL",
-    "Unicode-3.0",
-    "BSL-1.0",
-    "MPL-2.0",
-    "CDLA-Permissive-2.0",
-    "Zlib",
-    "NCSA",
-    "CC0-1.0",
-    "Unicode-DFS-2016",
-    "WTFPL"
-]
+# Keep global allowances to the six OSRB self-checkout licenses.
+allow = ["Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "ISC", "MIT", "Zlib"]
+
+# Exact versions found in the reviewed Dynamo 1.7.0 release inventory.
+# Release and distribution approvals are tracked separately.
+[[licenses.exceptions]]
+name = "borrow-or-share"
+version = "=0.2.4"
+allow = ["MIT-0"]
+
+[[licenses.exceptions]]
+name = "colored"
+version = "=3.1.1"
+allow = ["MPL-2.0"]
+
+[[licenses.exceptions]]
+name = "icu_collections"
+version = "=2.2.0"
+allow = ["Unicode-3.0"]
+
+[[licenses.exceptions]]
+name = "icu_locale_core"
+version = "=2.2.0"
+allow = ["Unicode-3.0"]
+
+[[licenses.exceptions]]
+name = "icu_normalizer"
+version = "=2.2.0"
+allow = ["Unicode-3.0"]
+
+[[licenses.exceptions]]
+name = "icu_normalizer_data"
+version = "=2.2.0"
+allow = ["Unicode-3.0"]
+
+[[licenses.exceptions]]
+name = "icu_properties"
+version = "=2.2.0"
+allow = ["Unicode-3.0"]
+
+[[licenses.exceptions]]
+name = "icu_properties_data"
+version = "=2.2.0"
+allow = ["Unicode-3.0"]
+
+[[licenses.exceptions]]
+name = "icu_provider"
+version = "=2.2.0"
+allow = ["Unicode-3.0"]
+
+[[licenses.exceptions]]
+name = "litemap"
+version = "=0.8.2"
+allow = ["Unicode-3.0"]
+
+[[licenses.exceptions]]
+name = "notify"
+version = "=6.1.1"
+allow = ["CC0-1.0"]
+
+[[licenses.exceptions]]
+name = "option-ext"
+version = "=0.2.0"
+allow = ["MPL-2.0"]
+
+[[licenses.exceptions]]
+name = "potential_utf"
+version = "=0.1.5"
+allow = ["Unicode-3.0"]
+
+[[licenses.exceptions]]
+name = "target-lexicon"
+version = "=0.12.16"
+allow = ["Apache-2.0 WITH LLVM-exception"]
+
+[[licenses.exceptions]]
+name = "tiny-keccak"
+version = "=2.0.2"
+allow = ["CC0-1.0"]
+
+[[licenses.exceptions]]
+name = "tinystr"
+version = "=0.8.3"
+allow = ["Unicode-3.0"]
+
+[[licenses.exceptions]]
+name = "unicode-ident"
+version = "=1.0.24"
+allow = ["Unicode-3.0"]
+
+[[licenses.exceptions]]
+name = "unicode_names2"
+version = "=1.3.0"
+allow = ["Unicode-DFS-2016"]
+
+[[licenses.exceptions]]
+name = "webpki-roots"
+version = "=0.26.11"
+allow = ["CDLA-Permissive-2.0"]
+
+[[licenses.exceptions]]
+name = "webpki-roots"
+version = "=1.0.11"
+allow = ["CDLA-Permissive-2.0"]
+
+[[licenses.exceptions]]
+name = "writeable"
+version = "=0.6.3"
+allow = ["Unicode-3.0"]
+
+[[licenses.exceptions]]
+name = "xxhash-rust"
+version = "=0.8.15"
+allow = ["BSL-1.0"]
+
+[[licenses.exceptions]]
+name = "yoke"
+version = "=0.8.2"
+allow = ["Unicode-3.0"]
+
+[[licenses.exceptions]]
+name = "yoke-derive"
+version = "=0.8.2"
+allow = ["Unicode-3.0"]
+
+[[licenses.exceptions]]
+name = "zerofrom"
+version = "=0.1.8"
+allow = ["Unicode-3.0"]
+
+[[licenses.exceptions]]
+name = "zerofrom-derive"
+version = "=0.1.7"
+allow = ["Unicode-3.0"]
+
+[[licenses.exceptions]]
+name = "zerotrie"
+version = "=0.2.4"
+allow = ["Unicode-3.0"]
+
+[[licenses.exceptions]]
+name = "zerovec"
+version = "=0.11.6"
+allow = ["Unicode-3.0"]
+
+[[licenses.exceptions]]
+name = "zerovec-derive"
+version = "=0.11.3"
+allow = ["Unicode-3.0"]
+
 
 # TODO exceptions
 # MIT: https://github.com/guidance-ai/llguidance
