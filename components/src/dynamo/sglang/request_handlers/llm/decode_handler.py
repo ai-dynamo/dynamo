@@ -20,6 +20,7 @@ from dynamo.common.multimodal.image_loader import (
     ImageLoader,
     image_cache_scope_from_request,
     is_image_decode_error,
+    is_image_decode_server_error,
 )
 from dynamo.common.multimodal.video_loader import VideoLoader
 from dynamo.common.output_token_limit import cap_sglang_output_tokens
@@ -81,13 +82,17 @@ _IMAGE_DECODE_ERROR_MESSAGE = (
 )
 
 
-def _raise_if_image_decode_error(exc: Exception, image_data: Any) -> None:
+def _raise_if_image_decode_error(exc: BaseException, image_data: Any) -> None:
     """Raise InvalidArgument when SGLang could not decode a client image.
 
     SGLang decodes image_data itself. Its Pillow error arrives raw (500) or
     wrapped in ValueError (400 with a generic body).
     """
-    if image_data and is_image_decode_error(exc):
+    if not image_data:
+        return
+    if is_image_decode_server_error(exc):
+        raise RuntimeError("The image decoder failed") from exc
+    if is_image_decode_error(exc):
         raise InvalidArgument(_IMAGE_DECODE_ERROR_MESSAGE) from exc
 
 

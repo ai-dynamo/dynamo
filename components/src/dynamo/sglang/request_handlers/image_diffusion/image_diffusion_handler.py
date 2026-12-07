@@ -27,11 +27,23 @@ from dynamo.sglang.args import Config
 from dynamo.sglang.media_protocol import SGLangCreateImageRequest
 from dynamo.sglang.publisher import DynamoSglangPublisher
 from dynamo.sglang.request_handlers.handler_base import BaseGenerativeHandler
+from dynamo.sglang.request_handlers.llm.decode_handler import (
+    _raise_if_image_decode_error,
+)
 
 logger = logging.getLogger(__name__)
 
 # The engine's ceiling on denoising steps; a larger request is clamped.
 MAX_NUM_INFERENCE_STEPS = 50
+
+
+def _validate_reference_image(path: str) -> None:
+    try:
+        with Image.open(path) as image:
+            image.load()
+    except (OSError, SyntaxError) as exc:
+        _raise_if_image_decode_error(exc, path)
+        raise
 
 
 class ImageDiffusionWorkerHandler(BaseGenerativeHandler):
@@ -247,6 +259,7 @@ class ImageDiffusionWorkerHandler(BaseGenerativeHandler):
                         IMAGE_FETCH_ERROR_MESSAGES.get(exc.status)
                         or f"input_reference could not be fetched (HTTP {exc.status})"
                     ) from exc
+                await asyncio.to_thread(_validate_reference_image, args["image_path"])
 
             result = await asyncio.to_thread(
                 self.generator.generate,

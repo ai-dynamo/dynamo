@@ -58,6 +58,24 @@ def _is_host_resource_error(e: OSError) -> bool:
     return e.errno is None and _PILLOW_CODEC_OOM_MESSAGE in str(e)
 
 
+def is_image_decode_server_error(exc: BaseException) -> bool:
+    """Detect resource faults and decoder failures that may be allocation faults."""
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, MemoryError) or (
+            isinstance(current, OSError)
+            and (
+                _is_host_resource_error(current)
+                or str(current) == "could not create decoder object"
+            )
+        ):
+            return True
+        current = current.__cause__
+    return False
+
+
 def is_image_decode_error(exc: BaseException) -> bool:
     """True when ``exc``, or an exception it was raised from, is Pillow
     rejecting the image bytes.
@@ -66,6 +84,8 @@ def is_image_decode_error(exc: BaseException) -> bool:
     re-raise it with ``from``, so the ``__cause__`` chain is followed. As in
     ``ImageLoader``, Pillow's ``SyntaxError`` (a broken PNG chunk) is bad data.
     """
+    if is_image_decode_server_error(exc):
+        return False
     seen: set[int] = set()
     current: BaseException | None = exc
     wrapped_by_decoder = False

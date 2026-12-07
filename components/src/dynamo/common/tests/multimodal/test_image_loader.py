@@ -1154,8 +1154,9 @@ def _corrupt_idat_png_bytes() -> bytes:
 
 def _pillow_decode_error(data: bytes) -> BaseException:
     try:
-        Image.open(BytesIO(data)).convert("RGB")
-    except Exception as e:
+        with Image.open(BytesIO(data)) as image:
+            image.load()
+    except (OSError, SyntaxError) as e:
         return e
     raise AssertionError("Pillow decoded the bytes")
 
@@ -1199,13 +1200,13 @@ def _raised_from(error: BaseException, cause: BaseException) -> BaseException:
             True,
             id="broken-png-chunk",
         ),
-        # Pillow 13 raises this for a truncated WebP.
+        # This message can also mean a decoder allocation failed.
         pytest.param(
             _raised_from(
                 ValueError("Could not decode image: could not create decoder object"),
                 OSError("could not create decoder object"),
             ),
-            True,
+            False,
             id="wrapped-decoder-error",
         ),
         pytest.param(

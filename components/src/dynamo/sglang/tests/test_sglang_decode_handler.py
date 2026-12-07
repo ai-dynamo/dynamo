@@ -502,6 +502,12 @@ async def test_error_abort_preserves_http_error_before_output(
     abort_context.notify_first_token.assert_not_called()
 
 
+def _wrapped_image_error(error):
+    wrapped = ValueError("Could not decode image")
+    wrapped.__cause__ = error
+    return wrapped
+
+
 def _pillow_decode_oserror():
     return OSError("broken data stream when reading image file")
 
@@ -512,17 +518,42 @@ def _pillow_decode_oserror():
 )
 @pytest.mark.parametrize("use_sglang_tokenizer", [False, True])
 @pytest.mark.parametrize(
-    ("make_error", "with_image", "classified"),
+    ("make_error", "with_image", "classified", "server_error"),
     [
-        pytest.param(_pillow_decode_oserror, True, True, id="raw-pillow-error"),
+        pytest.param(_pillow_decode_oserror, True, True, False, id="raw-pillow-error"),
         pytest.param(
-            lambda: RuntimeError("CUDA error"), True, False, id="engine-fault"
+            lambda: RuntimeError("CUDA error"), True, False, False, id="engine-fault"
         ),
-        pytest.param(_pillow_decode_oserror, False, False, id="text-only-request"),
+        pytest.param(
+            _pillow_decode_oserror, False, False, False, id="text-only-request"
+        ),
+        pytest.param(
+            lambda: _wrapped_image_error(OSError("could not create decoder object")),
+            True,
+            False,
+            True,
+            id="wrapped-webp-allocation",
+        ),
+        pytest.param(
+            lambda: _wrapped_image_error(
+                OSError("out of memory when reading image file")
+            ),
+            True,
+            False,
+            True,
+            id="wrapped-codec-oom",
+        ),
+        pytest.param(
+            lambda: _wrapped_image_error(MemoryError("allocation failed")),
+            True,
+            False,
+            True,
+            id="wrapped-memory-error",
+        ),
     ],
 )
 async def test_generate_classifies_engine_image_decode_errors(
-    serving_mode, use_sglang_tokenizer, make_error, with_image, classified
+    serving_mode, use_sglang_tokenizer, make_error, with_image, classified, server_error
 ):
     """An image SGLang cannot decode is a client error; other faults stay 5xx."""
     handler = _new_decode_handler(
@@ -556,7 +587,9 @@ async def test_generate_classifies_engine_image_decode_errors(
             "image_url": [{"Url": "data:image/png;base64,iVBORw0KGgo="}]
         }
 
-    expected = InvalidArgument if classified else type(error)
+    expected = (
+        InvalidArgument if classified else RuntimeError if server_error else type(error)
+    )
     with pytest.raises(expected) as caught:
         await anext(handler.generate(request, _Context()))
 
@@ -567,6 +600,8 @@ async def test_generate_classifies_engine_image_decode_errors(
             "Invalid or truncated image data: the image could not be decoded"
         )
         assert caught.value.__cause__ is error
+    elif server_error:
+        assert caught.value.__cause__ is error
     else:
         assert caught.value is error
 
@@ -576,17 +611,42 @@ async def test_generate_classifies_engine_image_decode_errors(
     "serving_mode", [DisaggregationMode.AGGREGATED, DisaggregationMode.DECODE]
 )
 @pytest.mark.parametrize(
-    ("make_error", "with_image", "classified"),
+    ("make_error", "with_image", "classified", "server_error"),
     [
-        pytest.param(_pillow_decode_oserror, True, True, id="raw-pillow-error"),
+        pytest.param(_pillow_decode_oserror, True, True, False, id="raw-pillow-error"),
         pytest.param(
-            lambda: RuntimeError("CUDA error"), True, False, id="engine-fault"
+            lambda: RuntimeError("CUDA error"), True, False, False, id="engine-fault"
         ),
-        pytest.param(_pillow_decode_oserror, False, False, id="text-only-request"),
+        pytest.param(
+            _pillow_decode_oserror, False, False, False, id="text-only-request"
+        ),
+        pytest.param(
+            lambda: _wrapped_image_error(OSError("could not create decoder object")),
+            True,
+            False,
+            True,
+            id="wrapped-webp-allocation",
+        ),
+        pytest.param(
+            lambda: _wrapped_image_error(
+                OSError("out of memory when reading image file")
+            ),
+            True,
+            False,
+            True,
+            id="wrapped-codec-oom",
+        ),
+        pytest.param(
+            lambda: _wrapped_image_error(MemoryError("allocation failed")),
+            True,
+            False,
+            True,
+            id="wrapped-memory-error",
+        ),
     ],
 )
 async def test_native_generate_classifies_engine_image_decode_errors(
-    serving_mode, make_error, with_image, classified
+    serving_mode, make_error, with_image, classified, server_error
 ):
     """Native /generate maps an undecodable image like the chat path does."""
     handler = _new_decode_handler(serving_mode=serving_mode)
@@ -617,7 +677,9 @@ async def test_native_generate_classifies_engine_image_decode_errors(
             "bootstrap_room": 123,
         }
 
-    expected = InvalidArgument if classified else type(error)
+    expected = (
+        InvalidArgument if classified else RuntimeError if server_error else type(error)
+    )
     with pytest.raises(expected) as caught:
         await anext(handler.generate(request, _Context()))
 
@@ -626,6 +688,8 @@ async def test_native_generate_classifies_engine_image_decode_errors(
         assert str(caught.value) == (
             "Invalid or truncated image data: the image could not be decoded"
         )
+        assert caught.value.__cause__ is error
+    elif server_error:
         assert caught.value.__cause__ is error
     else:
         assert caught.value is error
