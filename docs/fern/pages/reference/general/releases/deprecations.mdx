@@ -279,6 +279,18 @@ With one config that has no `worker_type` and without `--router-prefill-load-wor
 
   > **Migrate:** Update `DYN_LOG` filters from `dynamo_llm::mocker=<level>` to `dynamo_mocker_engine=<level>`, and import moved Rust items directly from their owner crates above. `dynamo-llm` does not re-export them.
 
+<span className="dynref-badge dynref-badge--blue">Behavioral</span> **The frontend host owns the model catalog, the request metrics, and the system routes for every input.** The HTTP, KServe gRPC, and interactive text frontends now start through one host in `dynamo-llm` that discovers models, builds the routers, registers the frontend metrics, serves `/health`, `/live`, and `/metrics`, and drains requests in flight on shutdown. For a client, the HTTP frontend changes only in when a model route is on (see the table). The KServe gRPC frontend no longer starts an HTTP service with every model route disabled: the host serves its system routes on `--grpc-metrics-port`.
+
+| Area | Before | Now |
+| :---- | :---- | :---- |
+| KServe gRPC frontend, `/metrics` | The model configuration and migration metrics were not populated, and the `dynamo_router_*` metrics were not registered | Served, as on the HTTP frontend |
+| KServe gRPC frontend, `--grpc-metrics-port` | Also answered `/v1/models` (the discovered models), `/openapi.json`, and `/docs` | Serves `/health`, `/live`, and `/metrics` |
+| KServe gRPC frontend, shutdown | Stopped accepting connections and waited for open streams | Reports not ready and rejects new inference RPCs while it drains. An open stream ends when the drain starts if it is idle, and after its current response if not. RPCs still running after `DYN_HTTP_GRACEFUL_SHUTDOWN_TIMEOUT_SECS` (default 5 s) are cancelled, then it stops |
+| HTTP frontend, which model routes are on | A route turned on when a registered model card named its model type | A route is on while a registered model has an engine for it |
+| HTTP frontend given a TLS certificate or key file that is missing or invalid | A missing file failed after the trace sinks had started; an unreadable or invalid file failed after discovery had started | Fails before the trace sinks, discovery, or any listener starts |
+
+  > **Migrate:** A probe that read `/v1/models` on the KServe gRPC metrics port uses `/health` on that port. The model list is no longer served there; check a model by name with the gRPC `ModelReady` or `ModelMetadata` call. The TLS flags still apply to the HTTP frontend's own port only; the KServe gRPC metrics port stays plain HTTP.
+
 <span className="dynref-badge dynref-badge--blue">Behavioral</span> **Selecting `velo` while TLS is configured uses the tcp response plane** ([#17885](https://github.com/ai-dynamo/dynamo/pull/17885)). Velo has no TLS. A process that selects `velo` while any `DYN_TCP_TLS_*` path is set or `DYN_TCP_TLS_INSECURE` is true now runs on tcp and logs one warning, instead of refusing to start.
 
 <span className="dynref-badge dynref-badge--blue">Behavioral</span> **Frontend HTTP server log targets follow the move into `dynamo-http-server`.** The frontend's listener, service stages, scrape route, and connection monitor moved out of the `dynamo-llm` crate into `dynamo-http-server`, so their log lines report a `dynamo_http_server` target. The request metrics moved into `dynamo-metrics`; see the entry on metrics log targets.
