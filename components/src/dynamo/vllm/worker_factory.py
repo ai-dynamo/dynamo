@@ -154,6 +154,9 @@ def _snapshot_uses_instrumented_scheduler(vllm_config: VllmConfig) -> bool:
 # Must outlast the executor's TP-worker shutdown (5 s, then SIGTERM and 4 s more)
 # plus EngineCore's own teardown. vLLM uses the same value on ROCm.
 _ENGINE_CLEANUP_WINDOW_S = 15.0
+# Seconds a worker may hold its registration for every rank's KV offloading
+# tier to finish its deferred setup; unset or 0 registers at once.
+_KV_CONNECTOR_READY_ENV = "DYN_VLLM_KV_CONNECTOR_READY_TIMEOUT_SECS"
 
 
 def _engine_shutdown_timeout(vllm_config: VllmConfig) -> float:
@@ -1721,6 +1724,56 @@ SetupFpmRelayFn = Callable[..., Optional[list]]
 SetupMetricsCollectionFn = Callable[..., None]
 
 
+def _kv_connector_ready(_worker: Any) -> bool:
+    """Whether this rank's KV offloading tiers finished their deferred setup.
+
+    Runs on each vLLM worker through collective_rpc. A connector without a
+    deferred host tier counts as ready.
+    """
+    from vllm.distributed.kv_transfer import (
+        get_kv_transfer_group,
+        has_kv_transfer_group,
+    )
+
+    if not has_kv_transfer_group():
+        return True
+    connector = get_kv_transfer_group()
+    for child in getattr(connector, "_connectors", (connector,)):
+        tier = getattr(getattr(child, "connector_worker", None), "worker", None)
+        if tier is not None and not tier.is_ready():
+            return False
+    return True
+
+
+async def wait_for_kv_connector_ready(engine_client: AsyncLLM) -> None:
+    """Hold registration until every rank's KV offloading tier is set up.
+
+    A worker that registers while its tier still faults in and pins host
+    memory serves with every rank sharing the CPU with that setup. Bounded by
+    DYN_VLLM_KV_CONNECTOR_READY_TIMEOUT_SECS; past it the worker registers
+    anyway, as vLLM serves without the tier when its setup fails.
+
+    Args:
+        engine_client: The engine whose ranks to ask.
+    """
+    timeout_s = float(os.environ.get(_KV_CONNECTOR_READY_ENV) or 0)
+    if timeout_s <= 0:
+        return
+    started = _time.monotonic()
+    while not all(await engine_client.collective_rpc(_kv_connector_ready)):
+        if _time.monotonic() - started > timeout_s:
+            logger.warning(
+                "KV connector not ready on every rank after %.0fs; registering",
+                timeout_s,
+            )
+            return
+        await asyncio.sleep(1)
+    logger.info(
+        "KV connector ready on every rank after %.1fs",
+        _time.monotonic() - started,
+    )
+
+
 @dataclass
 class _WorkerLifecycle:
     """Owns the engine and handler of a prefill, decode, or aggregated worker.
@@ -2707,6 +2760,7 @@ class WorkerFactory:
             worker_type
         )
 
+        await wait_for_kv_connector_ready(engine_client)
         await self.register_vllm_model(
             model_input,
             model_type,

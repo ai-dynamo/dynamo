@@ -5271,3 +5271,32 @@ async def test_transcription_worker_publishes_metrics_and_cleans_up(
     factory.setup_metrics_collection.assert_called_once_with(config, endpoint, ANY)
     handler.cleanup.assert_called_once()
     prometheus_temp_dir.cleanup.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "timeout, answers, polls",
+    [
+        ("", [[False]], 0),
+        ("60", [[False, True], [True, True]], 2),
+        ("0.01", None, None),
+    ],
+)
+def test_registration_waits_for_every_rank_kv_connector(
+    monkeypatch, timeout, answers, polls
+):
+    """A worker registers once every rank's offloading tier is set up."""
+    from dynamo.vllm import worker_factory as worker_factory_module
+
+    monkeypatch.setenv("DYN_VLLM_KV_CONNECTOR_READY_TIMEOUT_SECS", timeout)
+    monkeypatch.setattr(worker_factory_module.asyncio, "sleep", AsyncMock())
+    rpc = (
+        AsyncMock(return_value=[False, True])
+        if answers is None
+        else AsyncMock(side_effect=answers)
+    )
+    engine = Mock(collective_rpc=rpc)
+    asyncio.run(worker_factory_module.wait_for_kv_connector_ready(engine))
+    if polls is not None:
+        assert engine.collective_rpc.await_count == polls
+    else:
+        assert engine.collective_rpc.await_count >= 1
