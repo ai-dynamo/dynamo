@@ -3,6 +3,8 @@
 
 //! The sidecar engine driven against the in-process fake.
 
+use tonic_v14 as tonic;
+
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 

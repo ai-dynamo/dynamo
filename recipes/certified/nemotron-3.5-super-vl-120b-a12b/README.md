@@ -6,7 +6,7 @@ SPDX-License-Identifier: Apache-2.0
 # Nemotron 3.5 Super VL Certified Recipe
 
 Deploy `nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4` with vLLM on B200 GPUs, using the
-Dynamo 1.7.0 enterprise images `dynamo-frontend-enterprise` and `vllm-runtime-enterprise`. The
+Dynamo 1.7.1 enterprise images `dynamo-frontend-enterprise` and `vllm-runtime-enterprise`. The
 recipes are tuned for agentic coding traffic like the SWE-bench Pro trace: long, multi-turn
 prompts with high prefix reuse.
 
@@ -30,7 +30,7 @@ disaggregated target transfers KV cache between workers with NIXL over UCX on RD
 ## Prerequisites
 
 - A Kubernetes cluster with the Dynamo platform installed from the enterprise Helm chart, release
-  1.7.0. See
+  1.7.1. See
   [Dynamo Enterprise Certified Recipes](../README.md#prerequisites).
 - 4 B200 GPUs for the aggregated target, or 5 for the disaggregated target.
 - Nodes with room for 16 CPUs, 328 GiB of memory, and 128 GiB of ephemeral storage per worker
@@ -131,62 +131,42 @@ calls with `qwen3_coder`.
 
 ## Multimodal Workloads
 
-The manifests are tuned for the SWE-bench Pro trace. To serve image or video requests,
-reserve GPU memory for passing multimodal inputs between vLLM processes: add these arguments to
-every worker, after `--gpu-memory-utilization`:
+The manifests serve text, image, and video requests. They set these multimodal options, which
+NIM Factory image and video accuracy testing used:
 
-```yaml
-- --mm-ipc-gpu-memory-gb
-- "10"
-```
-
-Raise the request size limits for large images and videos. Add these variables to the frontend
-and every worker; `DYN_HTTP_BODY_LIMIT_MB` applies only to the frontend:
-
-```yaml
-- name: DYN_TCP_MAX_MESSAGE_SIZE
-  value: "2147483648"
-- name: DYN_MM_MAX_DATA_URL_MB
-  value: "1024"
-- name: DYN_HTTP_BODY_LIMIT_MB
-  value: "1024"
-```
-
-To sample up to 256 frames from each video, in place of the default 32, add this variable to
-every worker, and to the frontend if it decodes video (`--frontend-decoding`):
-
-```yaml
-- name: DYN_MM_VIDEO_NUM_FRAMES
-  value: "256"
-```
-
-To serve video on the disaggregated target, make two more changes. A large inline video can take
-longer than the default 5 s request timeout to reach a prefill worker, and the decode worker
-reloads each video before it pulls KV from prefill, which can take minutes under load. Prefill
-releases unread KV blocks after 30 s by default, and decode then generates from stale KV.
-
-- Add this variable to the frontend and every worker:
-
-  ```yaml
-  - name: DYN_TCP_REQUEST_TIMEOUT
-    value: "120"
-  ```
-
-- Add `"kv_lease_duration":2400` to the `NixlConnector` settings in `KV_TRANSFER_CONFIG` on the
-  prefill and decode workers. On prefill, it goes in the `NixlConnector` entry inside the
-  `MultiConnector`. On decode, the value becomes:
-
-  ```yaml
-  - name: KV_TRANSFER_CONFIG
-    value: '{"kv_connector":"NixlConnector","kv_role":"kv_consumer","kv_buffer_device":"cuda","kv_connector_extra_config":{"backends":["UCX"],"kv_lease_duration":2400}}'
-  ```
+- `--mm-ipc-gpu-memory-gb 10` on every worker reserves GPU memory for passing multimodal inputs
+  between vLLM processes.
+- `DYN_TCP_MAX_MESSAGE_SIZE=2147483648` and `DYN_MM_MAX_DATA_URL_MB=1024` on the frontend and
+  every worker, and `DYN_HTTP_BODY_LIMIT_MB=1024` on the frontend, raise the request size limits
+  for large images and videos.
+- `DYN_MM_VIDEO_NUM_FRAMES=256` on every worker samples up to 256 frames from each video, in
+  place of the default 32. If you add `--frontend-decoding`, set it on the frontend too.
+- The disaggregated manifest also sets `DYN_TCP_REQUEST_TIMEOUT=120` on the frontend and every
+  worker, and `"kv_lease_duration":2400` in the `NixlConnector` settings of `KV_TRANSFER_CONFIG`
+  on the prefill and decode workers. A large inline video can take longer than the default 5 s
+  request timeout to reach a prefill worker, and the decode worker reloads each video before it
+  pulls KV from prefill, which can take minutes under load. Prefill releases unread KV blocks
+  after 30 s by default, and decode then generates from stale KV.
 
 The 2400 s lease covers the longest KV pull wait seen in Video-MME testing, about 1,180 s; raise
 it if your decode queue runs longer. Prefill holds the KV blocks of abandoned requests for the
 whole lease. See [#16155](https://github.com/ai-dynamo/dynamo/issues/16155) and
 [vllm-project/vllm#61229](https://github.com/vllm-project/vllm/issues/61229).
 
-NIM Factory image and video accuracy testing used these settings.
+### Reproducing the Benchmark Results
+
+The reported performance results come from a text-only workload and were measured without these
+multimodal options. To reproduce them, remove these settings from the manifest before you deploy:
+
+- On every worker, the `--mm-ipc-gpu-memory-gb` argument and its `"10"` value.
+- On the frontend and every worker, `DYN_TCP_MAX_MESSAGE_SIZE`, `DYN_MM_MAX_DATA_URL_MB`, and, on
+  the frontend, `DYN_HTTP_BODY_LIMIT_MB`.
+- On every worker, `DYN_MM_VIDEO_NUM_FRAMES`.
+- On the disaggregated target, `DYN_TCP_REQUEST_TIMEOUT` on the frontend and every worker, and
+  `"kv_lease_duration":2400` from both `NixlConnector` settings.
+
+Dropping `--mm-ipc-gpu-memory-gb` returns the GPU memory it reserves, which the benchmark runs
+left to the KV cache. There are no performance results for image and video requests.
 
 ## Benchmark
 
