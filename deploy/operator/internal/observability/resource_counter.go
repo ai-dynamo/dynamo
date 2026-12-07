@@ -150,7 +150,7 @@ func countResourcesByState[T any, PT StateProvider](
 		}
 	}
 
-	// Delete the combinations exported on an earlier tick that have no resources now
+	// Delete only stale combinations, as a gauge reset would hide current series from a scrape
 	for namespace, stateCounts := range reportedCounts[resourceType] {
 		for state := range stateCounts {
 			if counts[namespace][state] == 0 {
