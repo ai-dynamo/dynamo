@@ -777,6 +777,15 @@ impl ModelRuntimeConfig {
         Self::default()
     }
 
+    /// Whether this worker's KV transfer must stay in its domain
+    /// (`kv_transfer_enforcement: required`).
+    pub fn requires_kv_transfer_domain(&self) -> bool {
+        matches!(
+            self.kv_transfer_enforcement,
+            Some(KvTransferEnforcement::Required)
+        )
+    }
+
     pub fn validate_config(&self) -> Result<(), String> {
         self.validate().map_err(|error| error.to_string())
     }

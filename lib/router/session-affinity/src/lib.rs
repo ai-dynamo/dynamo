@@ -614,6 +614,22 @@ impl SessionAffinity {
         session_id: &str,
         requested_target: Option<AffinityTarget>,
     ) -> Result<Option<AffinityTarget>, AffinityError> {
+        let Some(target) = self.bound_target(session_id)? else {
+            return Ok(None);
+        };
+        validate_bound_target(session_id, target, requested_target)?;
+        tracing::debug!(
+            session_id = %session_id,
+            worker_id = target.worker_id,
+            dp_rank = ?target.dp_rank,
+            "Session affinity hit: reusing pinned worker"
+        );
+        Ok(Some(target))
+    }
+
+    /// The worker `session_id` is bound to, if the binding is live. Unlike
+    /// [`Self::query_target`] it neither checks a requested target nor logs a hit.
+    pub fn bound_target(&self, session_id: &str) -> Result<Option<AffinityTarget>, AffinityError> {
         self.validate_session_id(session_id)?;
         let Some(entry) = self.inner.entries.get(session_id) else {
             return Ok(None);
@@ -630,13 +646,6 @@ impl SessionAffinity {
         if *active_leases == 0 && *idle_deadline <= self.inner.now() {
             return Ok(None);
         }
-        validate_bound_target(session_id, *target, requested_target)?;
-        tracing::debug!(
-            session_id = %session_id,
-            worker_id = target.worker_id,
-            dp_rank = ?target.dp_rank,
-            "Session affinity hit: reusing pinned worker"
-        );
         Ok(Some(*target))
     }
 

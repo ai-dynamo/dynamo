@@ -6,6 +6,7 @@ use crate::{
     FindBestMatchAdmission,
     routing_host::{kv_selection::SelectionOutcome, request_guard::RouteObservation},
 };
+use dynamo_router_protocol::worker::WorkerId;
 
 impl RoutingHost {
     #[allow(clippy::too_many_arguments)]
@@ -17,6 +18,7 @@ impl RoutingHost {
         affinity_target: Option<AffinityTarget>,
         planned_worker: Option<WorkerWithDpRank>,
         admission: FindBestMatchAdmission,
+        allowed_worker_ids: Option<&HashSet<WorkerId>>,
         budget: &CleanupBudget,
     ) -> Result<SelectionOutcome, Error> {
         let context_id = request.context().id().to_string();
@@ -48,6 +50,7 @@ impl RoutingHost {
                     policy_class,
                     session_context,
                     admission,
+                    allowed_worker_ids: allowed_worker_ids.cloned(),
                 },
             )
             .instrument(tracing::info_span!("kv_router.select_worker"));
@@ -82,6 +85,7 @@ impl RoutingHost {
             affinity_target,
             None,
             FindBestMatchAdmission::WithAdmission,
+            None,
             budget,
         )
         .await?
@@ -226,6 +230,7 @@ impl RoutingHost {
                     target,
                     None,
                     FindBestMatchAdmission::WithoutAdmission,
+                    None,
                     &budget,
                 )
             })
@@ -276,6 +281,7 @@ impl RoutingHost {
                         target,
                         planned_worker,
                         FindBestMatchAdmission::WithAdmission,
+                        None,
                         budget,
                     )
                     .await?
@@ -361,9 +367,12 @@ impl RoutingHost {
             .await
     }
 
+    /// Whether the prefill worker selection would choose is past `threshold`. Selection reads
+    /// `allowed_worker_ids`, when given, in place of the request's allowlist.
     pub(crate) async fn prefill_worker_busy(
         &self,
         request: &SingleIn<PreprocessedRequest>,
+        allowed_worker_ids: Option<&HashSet<WorkerId>>,
         threshold: f64,
     ) -> Result<bool, Error> {
         // A local budget is sound here and only here: the probe is pinned to
@@ -383,6 +392,7 @@ impl RoutingHost {
                     target,
                     None,
                     FindBestMatchAdmission::WithoutAdmission,
+                    allowed_worker_ids,
                     &budget,
                 )
             })

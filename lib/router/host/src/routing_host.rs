@@ -572,7 +572,7 @@ impl RoutingHost {
         let session_id = self
             .group_binding_id(request, None, phase)
             .unwrap_or(session_id);
-        affinity.query_target(&session_id, None).ok().flatten()
+        affinity.bound_target(&session_id).ok().flatten()
     }
 
     fn affinity_target_is_valid(&self, target: AffinityTarget) -> bool {

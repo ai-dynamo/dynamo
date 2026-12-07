@@ -67,7 +67,8 @@ pub trait PrefillEndpointProvider: Send + Sync {
     ) -> anyhow::Result<RuntimeConfigWatch>;
 
     /// What the prefill hop needs from this worker's runtime config, in one read of the
-    /// endpoint's configs: the hop asks once per request. Fails when the worker's KV transfer
+    /// endpoint's configs. The hop asks once per dispatched request, and once per prefill
+    /// worker when it rebuilds its decode-reachability set. Fails when the worker's KV transfer
     /// topology is required and cannot be derived.
     fn prefill_worker_info(
         &self,

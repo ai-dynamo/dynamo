@@ -2721,7 +2721,9 @@ impl ModelManager {
             return false;
         };
         let configs = rx.borrow();
-        has_required_kv_transfer_policy(&configs)
+        configs
+            .values()
+            .any(ModelRuntimeConfig::requires_kv_transfer_domain)
     }
 
     /// What the prefill hop needs from a selected prefill worker's runtime config, in one read
@@ -2770,7 +2772,10 @@ fn kv_transfer_constraints_for_missing_worker(
         worker_ids = ?configs.keys().collect::<Vec<_>>(),
         "selected prefill worker missing from runtime configs for topology routing"
     );
-    if has_required_kv_transfer_policy(configs) {
+    if configs
+        .values()
+        .any(ModelRuntimeConfig::requires_kv_transfer_domain)
+    {
         anyhow::bail!(
             "selected prefill worker {worker_id} missing from runtime configs for endpoint {endpoint_id}; \
              cannot derive KV transfer topology constraints for required policy"
@@ -2879,15 +2884,6 @@ impl PrefillEndpointProvider for ModelManager {
         )
         .await
     }
-}
-
-fn has_required_kv_transfer_policy(configs: &HashMap<WorkerId, ModelRuntimeConfig>) -> bool {
-    configs.values().any(|config| {
-        matches!(
-            config.kv_transfer_enforcement,
-            Some(KvTransferEnforcement::Required)
-        )
-    })
 }
 
 #[cfg(test)]

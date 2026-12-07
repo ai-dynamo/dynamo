@@ -12,7 +12,6 @@ use tokio::sync::{OwnedSemaphorePermit, watch};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use dynamo_kv_hints::KvTransferEnforcement;
 use dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig;
 use dynamo_router_protocol::worker::WorkerId;
 use dynamo_runtime::{
@@ -711,14 +710,16 @@ impl PrefillRouter {
         request: &SingleIn<PreprocessedRequest>,
         binding: &PrefillBinding,
     ) -> Option<HashSet<WorkerId>> {
-        if self.skips_steering(request, binding) {
-            return None;
-        }
         let prefill_router = binding.router.kv_router_if_enabled()?;
+        // The cached answer first: it keeps the cache current for every request and returns
+        // before the session lookup when nothing is excluded.
         let reachable = self.decode_reachable_prefill_workers(
             &binding.endpoint_id,
             &prefill_router.workers_with_configs,
         )?;
+        if self.skips_steering(request, binding) {
+            return None;
+        }
         narrowed_allowlist(request.routing.as_ref(), &reachable)
     }
 
@@ -755,7 +756,9 @@ impl PrefillRouter {
         // were the same watch, a nested borrow could deadlock against a writer.
         let prefill_workers = {
             let configs = prefill_configs.borrow();
-            has_required_kv_transfer_policy(&configs)
+            configs
+                .values()
+                .any(ModelRuntimeConfig::requires_kv_transfer_domain)
                 .then(|| configs.keys().copied().collect::<Vec<_>>())
         };
         let required = prefill_workers.is_some();
@@ -1232,16 +1235,6 @@ fn narrowed_allowlist(
     (!narrowed.is_empty()).then_some(narrowed)
 }
 
-/// Whether some worker in `configs` requires its KV-transfer domain.
-fn has_required_kv_transfer_policy(configs: &HashMap<WorkerId, ModelRuntimeConfig>) -> bool {
-    configs.values().any(|config| {
-        matches!(
-            config.kv_transfer_enforcement,
-            Some(KvTransferEnforcement::Required)
-        )
-    })
-}
-
 /// The taints carried by the workers in `peers` that are in `available` (when known).
 fn available_peer_taints(
     peers: &HashMap<WorkerId, ModelRuntimeConfig>,
@@ -1342,6 +1335,7 @@ mod tests {
             timing::RoutingData,
         },
     };
+    use dynamo_kv_hints::KvTransferEnforcement;
     use dynamo_model_card::local_model::runtime_config::topology_taint;
 
     const MAX_ROOM: u64 = i64::MAX as u64;
@@ -1952,6 +1946,8 @@ mod tests {
         let router = active_conditional_router_with_provider(
             KvRouterConfig {
                 conditional_disagg_enabled: true,
+                // Any running prefill makes a worker busy for the probe.
+                conditional_disagg_prefill_busy_threshold: Some(0.0),
                 ..Default::default()
             },
             Arc::new(TopologyProvider {
@@ -2267,6 +2263,286 @@ mod tests {
         );
         drop(router);
         decode.runtime.shutdown();
+    }
+
+    #[tokio::test]
+    async fn dispatch_check_does_not_answer_from_a_stale_or_inexact_cache() {
+        let endpoint_id = EndpointId::from("test.prefill.generate");
+        let (router, _prefill_workers, prefill_configs) =
+            router_with_prefill_workers(HashMap::from([
+                (1, required_prefill_in("a")),
+                (2, required_prefill_in("b")),
+            ]));
+        let mut rack_x = ModelRuntimeConfig {
+            topology_domains: HashMap::from([
+                ("zone".to_string(), "b".to_string()),
+                ("rack".to_string(), "x".to_string()),
+            ]),
+            ..Default::default()
+        };
+        rack_x.add_topology_taints();
+        let decode =
+            kv_decode_host(HashMap::from([(7, decode_in("a")), (8, rack_x.clone())])).await;
+        router.set_decode_routing_host(decode.host.clone()).unwrap();
+        decode.client.override_discovered_instances(vec![7, 8]);
+        let dispatch_to = |worker_id| {
+            let mut request = inference_request();
+            router.prepare_prefill_dispatch(
+                &mut request,
+                AffinityTarget::worker(worker_id),
+                &endpoint_id,
+            )
+        };
+
+        // Both zones have a decode: nothing is excluded, and the cache holds both zones.
+        assert_eq!(
+            router.decode_reachable_prefill_workers(&endpoint_id, &prefill_configs),
+            None
+        );
+        assert!(dispatch_to(2).is_ok());
+
+        // The cached union holds zone a and rack x, but no one decode worker has both.
+        let zone_a_rack_x = RoutingConstraints {
+            required_taints: HashSet::from([
+                topology_taint("zone", "a"),
+                topology_taint("rack", "x"),
+            ]),
+            ..Default::default()
+        };
+        assert!(router.ensure_decode_can_satisfy(1, &zone_a_rack_x).is_err());
+
+        // Zone b's decode is marked down after the cache was filled; nothing steers again.
+        decode.client.override_instance_avail(vec![7]);
+        assert!(dispatch_to(2).is_err());
+
+        // Up and cached again, then it leaves discovery.
+        decode.client.override_instance_avail(vec![7, 8]);
+        assert_eq!(
+            router.decode_reachable_prefill_workers(&endpoint_id, &prefill_configs),
+            None
+        );
+        assert!(dispatch_to(2).is_ok());
+        decode
+            .workers
+            .send_replace(HashMap::from([(7, decode_in("a"))]));
+        assert!(dispatch_to(2).is_err());
+        assert!(dispatch_to(1).is_ok());
+        drop(router);
+        decode.runtime.shutdown();
+    }
+
+    /// Records each prefill request it is sent and leaves it running.
+    #[derive(Default)]
+    struct RecordingPrefillDispatch {
+        /// The worker and the allowlist of each request sent.
+        sent: std::sync::Mutex<Vec<(WorkerId, Option<HashSet<WorkerId>>)>>,
+    }
+
+    #[async_trait]
+    impl
+        dynamo_runtime::pipeline::StreamingDispatch<PreprocessedRequest, Annotated<LLMEngineOutput>>
+        for RecordingPrefillDispatch
+    {
+        async fn generate(
+            &self,
+            request: SingleIn<dynamo_runtime::pipeline::AddressedRequest<PreprocessedRequest>>,
+        ) -> Result<ManyOut<Annotated<LLMEngineOutput>>, Error> {
+            let (addressed, context) = request.transfer(());
+            let (content, _, instance) = addressed.into_parts();
+            self.sent.lock().unwrap().push((
+                instance.expect("selected worker instance").id(),
+                content
+                    .routing
+                    .and_then(|routing| routing.allowed_worker_ids),
+            ));
+            Ok(ResponseStream::new(
+                Box::pin(stream::pending()),
+                context.context(),
+            ))
+        }
+
+        async fn generate_bidirectional(
+            &self,
+            _instance: dynamo_runtime::component::Instance,
+            _address: String,
+            _input: dynamo_runtime::pipeline::ManyIn<PreprocessedRequest>,
+        ) -> Result<ManyOut<Annotated<LLMEngineOutput>>, Error> {
+            unreachable!("prefill requests are unary")
+        }
+    }
+
+    /// A KV prefill binding over workers 1 and 2, whose configs are `configs`, that sends
+    /// through `dispatch`.
+    async fn kv_prefill_binding(
+        configs: RuntimeConfigWatch,
+        dispatch: Arc<RecordingPrefillDispatch>,
+    ) -> (
+        Arc<PrefillBinding>,
+        watch::Sender<Vec<dynamo_runtime::component::Instance>>,
+        dynamo_runtime::Runtime,
+    ) {
+        use dynamo_router_protocol::worker_type::WorkerType;
+        use dynamo_runtime::{DistributedRuntime, Runtime, distributed::DistributedConfig};
+
+        let runtime = Runtime::from_current().unwrap();
+        let distributed =
+            DistributedRuntime::new(runtime.clone(), DistributedConfig::process_local())
+                .await
+                .unwrap();
+        let endpoint = distributed
+            .namespace(format!("prefill-{}", Uuid::new_v4().simple()))
+            .unwrap()
+            .component("prefill")
+            .unwrap()
+            .endpoint("generate");
+        let endpoint_id = endpoint.id();
+        let mut client = endpoint.client().await.unwrap();
+        let instances = [1, 2]
+            .into_iter()
+            .map(|instance_id| dynamo_runtime::component::Instance {
+                namespace: endpoint_id.namespace.clone(),
+                component: endpoint_id.component.clone(),
+                endpoint: endpoint_id.name.clone(),
+                instance_id,
+                transport: dynamo_runtime::component::TransportType::Nats(format!(
+                    "prefill.{instance_id}"
+                )),
+                device_type: None,
+                request_plane_codec: None,
+            })
+            .collect();
+        let (instances, instance_source) = watch::channel(instances);
+        client.instance_source = Arc::new(instance_source);
+        let chooser = Arc::new(
+            KvRouter::new_with_worker_role(
+                endpoint,
+                client.clone(),
+                configs,
+                None,
+                16,
+                SelectionPolicySource::Registry,
+                Some(KvRouterConfig {
+                    use_kv_events: false,
+                    router_track_active_blocks: false,
+                    skip_initial_worker_wait: true,
+                    ..Default::default()
+                }),
+                None,
+                Some(WorkerType::Prefill),
+                "prefill",
+                None,
+                false,
+                None,
+                None,
+            )
+            .await
+            .unwrap(),
+        );
+        let router = RoutingHost::builder(client.clone(), RouterMode::KV)
+            .kv_router(chooser)
+            .dispatch(dispatch as crate::LlmDispatch)
+            .build()
+            .await
+            .unwrap();
+        client.override_discovered_instances(vec![1, 2]);
+        client.override_instance_avail(vec![1, 2]);
+        let binding = Arc::new(PrefillBinding {
+            target_id: WorkerSetTargetId::Legacy(endpoint_id.clone()),
+            endpoint_id,
+            router: Arc::new(router),
+            prefill_router_mode: RouterMode::KV,
+            encoder_result_requires_prefill: false,
+        });
+        (binding, instances, runtime)
+    }
+
+    #[tokio::test]
+    async fn steered_prefill_dispatch_sends_the_callers_allowlist() {
+        // Worker 1's zone has no decode.
+        let (router, _prefill_workers, prefill_configs) =
+            router_with_prefill_workers(HashMap::from([
+                (1, required_prefill_in("b")),
+                (2, required_prefill_in("a")),
+            ]));
+        let decode = kv_decode_host(HashMap::from([(7, decode_in("a"))])).await;
+        router.set_decode_routing_host(decode.host.clone()).unwrap();
+        let dispatch = Arc::new(RecordingPrefillDispatch::default());
+        let (binding, _instances, prefill_runtime) =
+            kv_prefill_binding(prefill_configs, dispatch.clone()).await;
+
+        let mut in_flight = Vec::new();
+        for callers in [None, Some(HashSet::from([1, 2, 3]))] {
+            let mut request = inference_request();
+            request.routing_mut().allowed_worker_ids = callers.clone();
+            in_flight.push(
+                router
+                    .dispatch_prefill(
+                        SingleIn::new(request),
+                        &binding,
+                        EncoderHandoff::None,
+                        Context::new(()).context(),
+                    )
+                    .await
+                    .unwrap(),
+            );
+            let (worker_id, sent) = dispatch.sent.lock().unwrap().pop().unwrap();
+            assert_eq!(worker_id, 2, "selection is steered off worker 1");
+            assert_eq!(sent, callers, "the worker gets the caller's allowlist");
+        }
+        drop(in_flight);
+        drop(router);
+        decode.runtime.shutdown();
+        prefill_runtime.shutdown();
+    }
+
+    #[tokio::test]
+    async fn prefill_busy_probe_reads_the_steered_workers() {
+        // Worker 1 is idle but its zone has no decode; worker 2 is running a prefill.
+        let (router, _prefill_workers, prefill_configs) =
+            router_with_prefill_workers(HashMap::from([
+                (1, required_prefill_in("b")),
+                (2, required_prefill_in("a")),
+            ]));
+        let decode = kv_decode_host(HashMap::from([(7, decode_in("a"))])).await;
+        router.set_decode_routing_host(decode.host.clone()).unwrap();
+        decode.client.override_discovered_instances(vec![7, 8]);
+        let dispatch = Arc::new(RecordingPrefillDispatch::default());
+        let (binding, _instances, prefill_runtime) =
+            kv_prefill_binding(prefill_configs, dispatch.clone()).await;
+        router.binding.store(Some(binding.clone()));
+        let mut pinned = inference_request();
+        pinned.routing_mut().prefill_worker_id = Some(2);
+        let running = router
+            .dispatch_prefill(
+                SingleIn::new(pinned),
+                &binding,
+                EncoderHandoff::None,
+                Context::new(()).context(),
+            )
+            .await
+            .unwrap();
+        let probe = || async {
+            router
+                .peek_prefill_chosen_worker_busy(&SingleIn::new(inference_request()))
+                .await
+                .unwrap()
+        };
+
+        assert_eq!(
+            probe().await,
+            Some(true),
+            "dispatch can choose only worker 2"
+        );
+
+        // Zone b's decode registers: dispatch, and so the probe, can choose idle worker 1.
+        decode
+            .workers
+            .send_replace(HashMap::from([(7, decode_in("a")), (8, decode_in("b"))]));
+        assert_eq!(probe().await, Some(false));
+        drop(running);
+        drop(router);
+        decode.runtime.shutdown();
+        prefill_runtime.shutdown();
     }
 
     #[tokio::test]

@@ -153,6 +153,19 @@ impl AffinityCoordinator {
             .map_err(affinity_error)
     }
 
+    /// The worker `session_id` is bound to, without checking a requested target or logging a
+    /// hit.
+    pub(crate) fn bound_target(
+        &self,
+        session_id: &SessionAffinityId,
+    ) -> Result<Option<AffinityTarget>, Error> {
+        self.inner
+            .table
+            .bound_target(session_id.as_str())
+            .map(|target| target.map(from_table))
+            .map_err(affinity_error)
+    }
+
     pub(crate) fn mode(&self) -> SessionAffinityMode {
         self.inner.table.mode()
     }

@@ -3274,7 +3274,12 @@ async fn query_only_selection_bypasses_classifier_and_request_lifecycle() {
     assert!(selection.request_lifecycle.is_none());
     assert!(operation.is_none());
     drop(selection);
-    assert!(!router.prefill_worker_busy(&request, 0.5).await.unwrap());
+    assert!(
+        !router
+            .prefill_worker_busy(&request, None, 0.5)
+            .await
+            .unwrap()
+    );
     assert_eq!(calls.load(Ordering::Relaxed), 0);
     assert!(observations_rx.try_recv().is_err());
 
@@ -4058,7 +4063,12 @@ async fn prefill_busy_probe_does_not_admit_a_request() {
     let (router, runtime) = router(None).await;
     let request = Context::new(request());
 
-    assert!(!router.prefill_worker_busy(&request, 0.5).await.unwrap());
+    assert!(
+        !router
+            .prefill_worker_busy(&request, None, 0.5)
+            .await
+            .unwrap()
+    );
     let loads = potential_loads(&router).await;
     assert!(loads.iter().all(|load| load.active_requests == 0));
     assert_eq!(router.request_metrics.requests_started_total.get(), 0);

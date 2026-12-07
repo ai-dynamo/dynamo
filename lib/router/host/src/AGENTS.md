@@ -36,8 +36,9 @@ depend on is in [`../AGENTS.md`](../AGENTS.md).
   - `conditional_bypass.rs`: conditional disaggregation's decision to skip remote prefill.
   - `query.rs`: `reserve_prefill_worker`, the prefill-only booking used by the Runtime EPP.
   - `provider.rs`: `PrefillEndpointProvider`, the only way the prefill hop reaches the model
-    manager: one per-worker runtime-config lookup per request (`prefill_worker_info`) and the
-    `KvRouter` of the prefill worker set.
+    manager: the per-worker runtime-config lookup (`prefill_worker_info`, once per dispatch
+    and once per worker when the decode-reachability set is rebuilt) and the `KvRouter` of the
+    prefill worker set.
 - `encoder_router.rs`: `EncoderRouter`, the optional encode hop for multimodal inputs.
   - `encoder_router/cleanup.rs`: releases unused outputs at their original encoder.
 - `worker_set_target.rs`: the worker set an encode or prefill hop targets, and the id its
