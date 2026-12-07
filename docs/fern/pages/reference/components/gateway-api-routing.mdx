@@ -134,15 +134,15 @@ Gateway topology.
   Includes active prompt-side prefill tokens in worker load accounting.
 </ParamField>
 
-The following settings add diagnostics for tracing latency through the EPP. The metrics they control are in [Endpoint Picker Metrics](../observability/metrics-catalog.mdx#endpoint-picker-metrics).
-
 <ParamField path="DYN_EPP_MAX_REQUEST_BODY_BYTES" type="integer" default="47185920">
   The largest request body, in bytes, the EPP buffers for one request. A request whose body exceeds it gets HTTP 413 and is never routed. The default, 45 MiB, matches the Frontend's default HTTP body limit. A value of `0` or one that does not parse uses the default.
 </ParamField>
 
 <ParamField path="DYN_EPP_MAX_RESPONSE_BODY_BYTES" type="integer" default="47185920">
-  The largest non-streaming response body, in bytes, the EPP buffers for one request. A response whose body exceeds it ends the ext_proc stream with a gRPC `RESOURCE_EXHAUSTED` error, and the gateway handles it according to its failure mode. Streamed (SSE) responses are not buffered and are not affected. A value of `0` or one that does not parse uses the default.
+  The largest non-streaming response body, in bytes, the EPP buffers for one request. A response whose body exceeds it ends the ext_proc stream with a gRPC `RESOURCE_EXHAUSTED` error, and the gateway handles it according to its [failure mode](#endpoint-picker-failure-mode). Streamed (SSE) responses are not buffered and are not affected. A value of `0` or one that does not parse uses the default.
 </ParamField>
+
+The following settings add diagnostics for tracing latency through the EPP. The metrics they control are in [Endpoint Picker Metrics](../observability/metrics-catalog.mdx#endpoint-picker-metrics).
 
 <ParamField path="DYN_EPP_TASK_METRICS" type="boolean" default="false">
   Records `dynamo_epp_task_poll_seconds` and `dynamo_epp_task_schedule_delay_seconds`, and logs an "EPP runtime stall" warning for each task poll, task wait or event-loop delay of 20 ms or more, with the task's kind, spawn site and id. A watcher task writes these lines, never the task that stalled, at most 10 per second. Adds clock reads to every task wake and poll. Takes effect in a binary that builds its runtime with `dynamo_ext_proc::build_runtime()`, as `dynamo-ext-proc` does; any other binary logs a warning instead.
