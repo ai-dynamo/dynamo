@@ -12,6 +12,7 @@ import (
 
 	"github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
+	"github.com/ai-dynamo/dynamo/deploy/operator/internal/semanticenv"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
@@ -23,7 +24,14 @@ func ResolveSGLangComponentEngineGroup(component *v1beta1.DynamoComponentDeploym
 	// Resolve only explicitly declared parent/component environment, with component precedence.
 	component = component.DeepCopy()
 	if main := GetMainContainer(component); main != nil {
-		main.Env = MergeEnvs(parentEnv, main.Env)
+		environment, err := semanticenv.Compose(
+			semanticenv.Layer{Source: "spec.env", Env: parentEnv},
+			semanticenv.Layer{Source: "podTemplate.env", Env: main.Env},
+		)
+		if err != nil {
+			return ResolvedSGLangElasticEPProfile{}, fmt.Errorf("resolve Engine Group environment: %w", err)
+		}
+		main.Env = environment
 	}
 	// Unsupported lifecycle combinations must never fall through to ordinary DGD rendering.
 	if !IsWorkerComponent(string(component.ComponentType)) || ptr.Deref(component.Replicas, 1) != 1 {

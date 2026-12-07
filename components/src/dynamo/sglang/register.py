@@ -43,6 +43,7 @@ from dynamo.llm import (
 )
 from dynamo.sglang._compat import (
     filter_supported_async_generate_kwargs,
+    sglang_request_token_limit,
     sglang_uses_mla_backend,
     supports_disagg_prefill_cancel_anytime,
 )
@@ -55,6 +56,7 @@ from dynamo.sglang.capacity import (
     model_card_dp_rank_bounds,
     per_rank_max_running_requests,
     runtime_capacity,
+    sglang_attention_tp_size,
     sglang_dp_layout,
 )
 from dynamo.sglang.engine_generate import (
@@ -84,15 +86,17 @@ def publish_sglang_structural_tag_reasoning_policy(
     engine: Optional[sgl.Engine],
     server_args: ServerArgs,
 ) -> None:
-    """Advertise the native gate that consumes reasoning before guided output."""
+    """Advertise whether a native gate can defer guided output until reasoning ends."""
     # vLLM also publishes grammar timing through runtime metadata.
     # SGLang's exclusion additionally depends on require_reasoning per request.
     parser = getattr(server_args, "reasoning_parser", None)
-    if (
-        engine is None
-        or not parser
-        or getattr(server_args, "skip_tokenizer_init", False)
-    ):
+    if not parser:
+        # Only a known absence proves that the native gate cannot defer JSON.
+        runtime_config.set_engine_specific(
+            TOOL_CALL_STRUCTURAL_TAG_REASONING_GATE_RUNTIME_KEY, json.dumps(False)
+        )
+        return
+    if engine is None or getattr(server_args, "skip_tokenizer_init", False):
         return
     tokenizer = getattr(engine.tokenizer_manager, "tokenizer", None)
     if (
@@ -103,8 +107,8 @@ def publish_sglang_structural_tag_reasoning_policy(
         )
     ):
         return
-    # Match the scheduler's gate initialization, including disabled gates when
-    # the reasoning terminator cannot be encoded by the initialized tokenizer.
+    # SGLang rejects an unencodable reasoning terminator. Failure to verify it
+    # here must not advertise immediate grammar activation.
     reasoner = ReasoningParser(
         model_type=parser, stream_reasoning=False, tokenizer=tokenizer
     )
@@ -134,7 +138,7 @@ def _supports_systemone_serial(
     output_type: ModelType,
     worker_type: WorkerType,
 ) -> bool:
-    """Gate the serialized SGLang 0.5.19/0.5.22/0.5.23 execution profile.
+    """Gate the serialized SGLang 0.5.19/0.5.22/0.5.23/1.0.0 execution profile.
 
     CUDA is the qualified deployment; device support is not validated here,
     and XPU remains unqualified.
@@ -161,10 +165,13 @@ def _supports_systemone_serial(
     if not eligible:
         return False
     installed = version("sglang")
-    if re.fullmatch(r"0\.5\.(?:19|22|23)(?:\+cu[0-9]+)?", installed) is None:
+    if (
+        re.fullmatch(r"(?:0\.5\.(?:19|22|23)|1\.0\.0)(?:\+cu[0-9]+)?", installed)
+        is None
+    ):
         logging.warning(
             "Decision scoring is disabled: the serial worker uses SGLang %s; "
-            "the qualified CUDA profiles require SGLang 0.5.19, 0.5.22, or 0.5.23",
+            "the qualified CUDA profiles require SGLang 0.5.19, 0.5.22, 0.5.23, or 1.0.0",
             installed,
         )
         return False
@@ -501,8 +508,21 @@ def _get_mooncake_runtime_data(server_args: ServerArgs) -> Optional[dict[str, An
             getattr(server_args, "hicache_storage_backend_extra_config", None)
         )
 
-    tp_size = int(getattr(server_args, "tp_size", 1) or 1)
+    # The TP width SGLang's storage keys are built from.
+    tp_size = sglang_attention_tp_size(server_args)
     pp_size = int(getattr(server_args, "pp_size", 1) or 1)
+    page_size = int(getattr(server_args, "page_size", 1) or 1)
+
+    prefetch_threshold = None
+    if not linker:
+        # SGLang loads nothing from Mooncake for a hit shorter than this.
+        raw_threshold = extra_config.get("prefetch_threshold", 256)
+        try:
+            prefetch_threshold = max(int(raw_threshold), page_size)
+        except (TypeError, ValueError):
+            logging.warning(
+                "Ignoring non-integer Mooncake prefetch_threshold=%r", raw_threshold
+            )
 
     try:
         is_mla_model = sglang_uses_mla_backend(server_args)
@@ -541,7 +561,7 @@ def _get_mooncake_runtime_data(server_args: ServerArgs) -> Optional[dict[str, An
     return {
         "backend": "mooncake",
         "tenant_id": _mooncake_tenant_id(extra_config),
-        "page_size": int(getattr(server_args, "page_size", 1) or 1),
+        "page_size": page_size,
         "tp_size": tp_size,
         "pp_size": pp_size,
         "is_mla_model": is_mla_model,
@@ -555,6 +575,7 @@ def _get_mooncake_runtime_data(server_args: ServerArgs) -> Optional[dict[str, An
         ),
         "key_layout": "linker" if linker else "hicache",
         "kv_events_endpoint": os.getenv("DYN_MOONCAKE_KV_EVENTS_ENDPOINT") or None,
+        "prefetch_threshold": prefetch_threshold,
     }
 
 
@@ -590,9 +611,11 @@ def _get_token_budget(engine: sgl.Engine, server_args: ServerArgs) -> TokenBudge
     tokenizer_manager = engine.tokenizer_manager
 
     return TokenBudget(
-        # Speculative decoding reserves draft-token space inside context_len.
+        # Speculative decoding reserves draft-token space inside the request limit.
         combined_limit=max(
-            0, tokenizer_manager.context_len - tokenizer_manager.num_reserved_tokens
+            0,
+            sglang_request_token_limit(tokenizer_manager)
+            - tokenizer_manager.num_reserved_tokens,
         ),
         reject_prompt_overflow=not server_args.allow_auto_truncate,
         reject_total_overflow=(
@@ -652,8 +675,14 @@ async def get_runtime_config(
     # set reasoning parser and tool call parser
     runtime_config.reasoning_parser = dynamo_args.dyn_reasoning_parser
     runtime_config.tool_call_parser = dynamo_args.dyn_tool_call_parser
-    # Multimodal and diffusion handlers do not forward the per-request gate.
-    if llm_handler and not getattr(server_args, "dllm_algorithm", None):
+    # Frontend-decoded media uses the regular LLM handlers, which forward the
+    # reasoning gate. Dedicated multimodal pipelines register through an encoder;
+    # diffusion handlers do not forward the gate.
+    if (
+        not dynamo_args.multimodal_worker
+        and not dynamo_args.multimodal_encode_worker
+        and not getattr(server_args, "dllm_algorithm", None)
+    ):
         publish_sglang_structural_tag_reasoning_policy(
             runtime_config, engine, server_args
         )

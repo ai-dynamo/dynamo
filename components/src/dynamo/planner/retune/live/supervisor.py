@@ -43,7 +43,9 @@ thread with a timeout):
   leader of the round's epoch or the budget has passed.
 - outbox: write each decision, conditional on the state's ``leader_term``
   being this process's term and on the resourceVersion read; N consecutive
-  failures re-initialize.
+  failures re-initialize. Once an applied decision is written, its Planner
+  fields go to ``host.retune_decision_persisted``; a decision dropped
+  before that has its Planner fields discarded from the controller.
 
 Local leadership loss, a failed outbox, and a controller rebuild share one
 path: clear ``initialized``, stop the outbox writer and the in-flight
@@ -84,6 +86,7 @@ from dynamo.planner.config.planner_config import (
     live_retune_min_lease_seconds,
 )
 from dynamo.planner.plugins.orchestrator.engine_adapter import RetuneHooks
+from dynamo.planner.retune.domains import retune_history_seconds
 from dynamo.planner.retune.live.contracts import (
     LABEL_DGD_UID,
     ActuationReport,
@@ -96,7 +99,9 @@ from dynamo.planner.retune.live.contracts import (
     KubeError,
     KubeNotFound,
     NullMetrics,
+    PodInstance,
     PremiseReport,
+    RetuneCapability,
     RetuneKube,
     RetuneMetricsSink,
     SweepRegistry,
@@ -115,7 +120,6 @@ from dynamo.planner.retune.live.state import (
     deploy,
     deployed_off,
     has_decision,
-    maps_equal,
     merge_initials,
     record_decision,
     reset,
@@ -154,7 +158,8 @@ async def _to_thread(call: Callable[[], Any]) -> Any:
 class SpecEvaluation:
     """One evaluation of the DGD spec (frontend parse and spec premises).
 
-    ``inputs`` is the live ``RetuneInputs``, ``None`` iff P4 fails.
+    ``inputs`` is the live ``RetuneInputs``, ``None`` when P4 or the
+    operator-published/process-bound capability is unavailable.
     ``spec_replicas`` maps worker type to the DGD spec replicas (``None``
     when the workers cannot be resolved). ``dgd`` carries the DGD's current
     uid and the routers' dynamo namespace.
@@ -166,6 +171,8 @@ class SpecEvaluation:
     spec_replicas: Optional[dict[str, int]]
     dgd: DgdRef
     generation: Optional[int] = None
+    capability: Optional[RetuneCapability] = None
+    target_pending: bool = False
 
 
 # DGD object -> evaluation; may raise (the round is then skipped).
@@ -194,6 +201,7 @@ class ActuatorLike(Protocol):
         *,
         initials: Mapping[str, Mapping[str, float]],
         expected_frontends: int,
+        router_hosts: Optional[Mapping[str, Sequence[PodInstance]]] = None,
     ) -> ActuationReport:
         ...
 
@@ -202,7 +210,9 @@ class ActuatorLike(Protocol):
 
 
 # (DgdRef, startup maps per worker type) -> actuator
-ActuatorFactory = Callable[[DgdRef, dict[str, dict[str, float]]], ActuatorLike]
+ActuatorFactory = Callable[
+    [DgdRef, dict[str, dict[str, float]], Optional[RetuneCapability]], ActuatorLike
+]
 SweepRunner = Callable[..., SweepResult]
 
 
@@ -219,6 +229,11 @@ class LiveRetuneHost(Protocol):
     async def replace_live_retune(
         self, inputs: Optional[RetuneInputs], *, generation: int
     ) -> None:
+        ...
+
+    def retune_decision_persisted(self, decision: RetuneDecision) -> None:
+        """Apply a persisted ``applied`` decision's Planner fields (in the
+        background; must not block)."""
         ...
 
 
@@ -245,6 +260,8 @@ class SupervisorSettings:
     # stop (a blocked filesystem call cannot be interrupted; later rounds
     # wait for it instead of piling up threads).
     reconcile_budget_s: float = 120.0
+    # Scaling sweeps read this much complete trace history before their window.
+    trace_history_s: float = 0.0
     # Legacy clean-up of a removed retune: roll back what it deployed, then
     # delete the Requests and both Leases.
     decommission: bool = False
@@ -306,6 +323,7 @@ class SupervisorSettings:
             router_keys=tuple(sorted(router_keys)),
             lease_duration_s=float(dgdr.lease_duration_seconds),
             actuator_interval_s=float(dgdr.actuator_interval_seconds),
+            trace_history_s=retune_history_seconds(config),
         )
 
 
@@ -592,7 +610,7 @@ class LiveRetuneSupervisor:
         identity: str,
         premise_evaluator: PremiseEvaluator,
         actuator_factory: ActuatorFactory,
-        fingerprint_fn: Callable[[Optional[FrontendStartup]], str],
+        fingerprint_fn: Callable[[SpecEvaluation], str],
         resolver_factory: Optional[ResolverFactory] = None,
         reconciler: Optional[Any] = None,
         metrics: Optional[RetuneMetricsSink] = None,
@@ -646,10 +664,13 @@ class LiveRetuneSupervisor:
         self._evaluation = evaluation
         self._p14_ok: Optional[bool] = None
         self._spec_ok = bool(evaluation.report.spec_ok)
-        self._fingerprint = fingerprint_fn(evaluation.startup)
+        self._fingerprint = fingerprint_fn(evaluation)
         self._resolver = self._make_resolver(evaluation.startup)
+        self._actuator_capability = evaluation.capability
         self._actuator = actuator_factory(
-            evaluation.dgd, self._actuator_maps(evaluation.startup)
+            evaluation.dgd,
+            self._actuator_maps(evaluation.startup),
+            evaluation.capability,
         )
         self._log_report(evaluation.report)
 
@@ -676,6 +697,11 @@ class LiveRetuneSupervisor:
         self._canary_ok: Optional[bool] = None
         self._canary_at: Optional[float] = None
         self._last_report: Optional[ActuationReport] = None
+        # A publication gap must not turn a missing report into an unchecked binding.
+        self._trace_storage_observed = False
+        self._trace_ready_since: Optional[float] = None
+        # (P12, admin API disabled) as last logged; a change is logged once.
+        self._p12_logged: Optional[tuple[bool, bool]] = None
         # (deploy_seq, monotonic since) of a converged rollback.
         self._rollback_since: Optional[tuple[int, float]] = None
 
@@ -782,14 +808,32 @@ class LiveRetuneSupervisor:
     def ready(self) -> bool:
         """Whether a due window may launch (spec, controller and health)."""
 
-        return (
-            self._spec_ok
-            and self._controller_ok
-            and self._evaluation.spec_replicas is not None
-            and self._canary_ok is True
-            and self._p12_ok()
-            and not self._settings.decommission
-        )
+        return not self.not_ready_reasons()
+
+    def not_ready_reasons(self) -> list[str]:
+        """The launch conditions that fail now; ``ready()`` when none."""
+
+        reasons: list[str] = []
+        if self._evaluation.target_pending:
+            reasons.append("operator target publication pending")
+        if self._capability_pending():
+            reasons.append("previous Retune binding is still rolling back")
+        if not self._spec_ok:
+            spec = list(self._evaluation.report.reasons) or ["P14 parity"]
+            reasons.append("spec: " + "; ".join(spec))
+        if not self._controller_ok:
+            reasons.append("no retune controller")
+        if self._evaluation.spec_replicas is None:
+            reasons.append("worker replicas unknown")
+        if self._canary_ok is not True:
+            reasons.append(
+                "P11 canary pending" if self._canary_ok is None else "P11 canary failed"
+            )
+        if not self._p12_ok():
+            reasons.append(self._p12_detail())
+        if self._settings.decommission:
+            reasons.append("decommissioning")
+        return reasons
 
     def retune_inputs(self) -> Optional[RetuneInputs]:
         """Inputs for the engine's first controller; ``None`` if P4 fails."""
@@ -810,7 +854,7 @@ class LiveRetuneSupervisor:
         """What the actuator converges to now (``None``: nothing)."""
 
         state = self.state
-        if not self._initialized or state is None:
+        if not self._initialized or state is None or self._evaluation.target_pending:
             return None
         if state.rollback_pending:
             # Only an active planner resets a router it never latched
@@ -840,11 +884,13 @@ class LiveRetuneSupervisor:
         """Whether window ``k`` may launch now; see the module docstring."""
 
         reason: Optional[GateReason]
-        _, end_s, _ = window
+        start_s, end_s, _ = window
         state = self.state
         if not self.is_leader():
             reason = "not_leader"
         elif not self._initialized or state is None or not self.ready():
+            reason = "not_ready"
+        elif not self._trace_window_ready(start_s):
             reason = "not_ready"
         elif (
             state.last_window_end_ms is not None
@@ -857,7 +903,19 @@ class LiveRetuneSupervisor:
             if (k, reason) not in self._skips_seen:
                 self._skips_seen.append((k, reason))
                 self._metrics.skipped(reason)
-                logger.info("retune gate: window %d %s", k, reason)
+                if reason == "not_ready":
+                    why = self.not_ready_reasons()
+                    if not self._trace_window_ready(start_s):
+                        why.append(
+                            "waiting for a complete post-rollout trace window and history"
+                        )
+                    if not self._initialized or state is None:
+                        why.insert(0, "state not initialized")
+                    logger.warning(
+                        "retune gate: window %d not_ready: %s", k, "; ".join(why)
+                    )
+                else:
+                    logger.info("retune gate: window %d %s", k, reason)
             return GateResult(reason=reason)
         # Set by the controller's drop_pending (local loss, rebuild, stop).
         return GateResult(
@@ -872,6 +930,7 @@ class LiveRetuneSupervisor:
         return (
             self.is_leader()
             and self._initialized
+            and not self._evaluation.target_pending
             and int(generation) == self._generation
         )
 
@@ -898,20 +957,26 @@ class LiveRetuneSupervisor:
                 failure_reason="sweep_error",
             )
 
-    def on_effects(self, effects: PlannerEffects) -> None:
-        """Enqueue the tick's decisions; never raises into the tick."""
+    def on_effects(self, effects: PlannerEffects) -> list[RetuneDecision]:
+        """Enqueue the tick's decisions and return them, or ``[]`` when they
+        are dropped; never raises into the tick. Their Planner fields apply
+        once written (``outbox_round``)."""
 
         decisions = list(effects.retune_decisions or ())
         if not decisions:
-            return
-        if not (self.is_leader() and self._initialized):
+            return []
+        if not (self.is_leader() and self._initialized) or any(
+            not self._trace_window_ready(decision.window_start_s)
+            for decision in decisions
+        ):
             logger.warning(
-                "retune: dropping %d decision(s) %s: not an initialized leader",
+                "retune: dropping %d decision(s) %s: leadership or complete trace window unavailable",
                 len(decisions),
                 [decision.decision_id for decision in decisions],
             )
+            self._discard_planner_changes(decisions)
             self._rewind_now()
-            return
+            return []
         router_parameters = effects.router_parameters
         for decision in decisions:
             self._outbox.append(
@@ -929,6 +994,7 @@ class LiveRetuneSupervisor:
                 )
             )
         self._outbox_wake.set()
+        return decisions
 
     # ------------------------------------------------------------ lifecycle
 
@@ -1052,6 +1118,8 @@ class LiveRetuneSupervisor:
         """Write the queued decisions in order; stop at the first failure."""
 
         while self._outbox and not self._stopping:
+            if self._evaluation.target_pending:
+                return
             entry = self._outbox[0]
             if not self._entry_current(entry):
                 self._outbox.popleft()
@@ -1059,12 +1127,17 @@ class LiveRetuneSupervisor:
                     "retune outbox: dropped %s of an earlier term/generation",
                     entry.decision.decision_id,
                 )
+                self._discard_planner_changes([entry.decision])
                 continue
             outcome = await self._write_decision(entry)
             if outcome in ("ok", "already", "discarded"):
                 if self._outbox and self._outbox[0] is entry:
                     self._outbox.popleft()
                 self._write_failures = 0
+                if outcome == "discarded":
+                    self._discard_planner_changes([entry.decision])
+                else:
+                    self._decision_persisted(entry.decision)
                 continue
             if outcome == "lost_term":
                 self._request_reinit("the state's leader_term is not ours")
@@ -1101,12 +1174,25 @@ class LiveRetuneSupervisor:
         the DGD identity changed."""
 
         old = self._evaluation
+        if evaluation.target_pending and old.dgd == evaluation.dgd:
+            self._trace_ready_since = None
+            self._evaluation = dataclasses.replace(
+                old, target_pending=True, generation=evaluation.generation
+            )
+            if not old.target_pending:
+                self._epoch += 1
+                self._rollback_since = None
+                self._last_report = None
+                await self._cancel(self._round_task)
+            return
         startup_changed = _startup_key(old.startup) != _startup_key(evaluation.startup)
         p14 = None if startup_changed else self._p14_ok
         spec_ok = bool(evaluation.report.spec_ok) and p14 is not False
         reasons = []
         if startup_changed:
             reasons.append("startup changed")
+        if old.capability != evaluation.capability:
+            reasons.append("Retune capability changed")
         if spec_ok != self._spec_ok:
             reasons.append(f"spec_ok {self._spec_ok} -> {spec_ok}")
         if bool(old.report.p4_ok) != bool(evaluation.report.p4_ok):
@@ -1207,11 +1293,35 @@ class LiveRetuneSupervisor:
             snapshot = await self._read_own_snapshot()
             if snapshot is None:
                 return False
-            # Claim: only leader_term, conditional on the resourceVersion.
+            # Claim the term and its authoritative cleanup binding together,
+            # conditional on the resourceVersion.
             for attempt in range(_CLAIM_ATTEMPTS):
                 if not current():
                     return False
+                if (
+                    snapshot.state is not None
+                    and snapshot.state.capability is None
+                    and deployed_off(snapshot.state, None)
+                ):
+                    # Target publication (or this Pod's launch binding) cannot
+                    # identify the endpoints an older Planner previously tuned.
+                    logger.warning(
+                        "retune: legacy state has no checkpointed binding and may own deployed policies; "
+                        "finish rollback with the previous Planner before upgrading; state is retained"
+                    )
+                    return False
                 claimed = claim(snapshot.state, dgd_uid=self._dgd.uid, term=term)
+                # Remember only operator-published wiring under the owned state
+                # Lease. It remains usable for rollback after opt-out or restart.
+                desired = self._evaluation.capability
+                binding_transition = (
+                    claimed.capability is not None
+                    and desired is not None
+                    and claimed.capability != desired
+                    and deployed_off(claimed, None)
+                )
+                if desired is not None and not binding_transition:
+                    claimed = dataclasses.replace(claimed, capability=desired)
                 try:
                     snapshot = await self._io(self._store.write, claimed, snapshot)
                     break
@@ -1228,14 +1338,24 @@ class LiveRetuneSupervisor:
                 self._metrics.failure("state_write")
                 return False
             assert snapshot.state is not None
+            if not settings.decommission and (
+                self._evaluation.target_pending
+                or (not snapshot.state.has_deployment and desired is None)
+            ):
+                self._snapshot = snapshot
+                return False
+            if self._actuator_capability != snapshot.state.capability:
+                await self._swap_actuator(
+                    self._evaluation, capability=snapshot.state.capability
+                )
             now_s = self._clock()
             plan = plan_initialization(
                 snapshot.state,
-                spec_ok=self._spec_ok,
+                spec_ok=self._spec_ok and not binding_transition,
                 advisory=settings.advisory or settings.decommission,
                 fingerprint=self._fingerprint,
                 startup_flat=self._startup_flat(),
-                startup_by_wt=self._startup_by_wt(),
+                startup_by_wt=None if binding_transition else self._startup_by_wt(),
                 router_keys=self._router_keys(),
                 promote=settings.promote_last_advisory,
                 now_ms=int(round(now_s * 1000.0)),
@@ -1281,12 +1401,47 @@ class LiveRetuneSupervisor:
             return False
         self._initialized = True
         self._rollback_since = None
+        self._warn_planner_reset(plan.state)
         if self._background:
             self._outbox_task = asyncio.create_task(
                 self._outbox_loop(), name="planner-retune-outbox"
             )
         self._outbox_wake.set()
         return True
+
+    def _warn_planner_reset(self, state: RetuneState) -> None:
+        """Report applied Planner changes a restart did not restore.
+
+        Router parameters live in the frontends and survive a Planner
+        restart; Planner fields live in this process, which starts from its
+        configuration. Retune does not restore them (restoring a predictor
+        needs a warmup): the next window's baseline is the running
+        configuration, and a later sweep may choose the change again.
+        """
+
+        config = getattr(self._host, "config", None)
+        if config is None:
+            return
+        last = next(
+            (
+                item
+                for item in reversed(state.history)
+                if item.get("outcome") == "applied" and item.get("planner")
+            ),
+            None,
+        )
+        if last is None:
+            return
+        planner = last["planner"]
+        running = {key: getattr(config, key, None) for key in planner}
+        if running != planner:
+            logger.warning(
+                "retune: Planner fields %s of decision %s are not restored after "
+                "the restart; the Planner runs %s",
+                planner,
+                last.get("decision_id"),
+                running,
+            )
 
     async def _read_own_snapshot(self) -> Optional[StateSnapshot]:
         """Read the state; drop a snapshot of another DGD uid.
@@ -1352,6 +1507,7 @@ class LiveRetuneSupervisor:
         self._rollback_since = None
         # Health is re-established by the next term's first actuator round.
         self._last_report = None
+        self._trace_ready_since = None
         await self._cancel(self._outbox_task)
         self._outbox_task = None
         await self._cancel(self._round_task)
@@ -1361,6 +1517,7 @@ class LiveRetuneSupervisor:
         await self._cancel(self._reconcile_task)
         self._reconcile_task = None
         dropped = len(self._outbox)
+        unwritten = [entry.decision for entry in self._outbox]
         self._outbox.clear()
         self._write_failures = 0
         controller = self._controller()
@@ -1370,6 +1527,7 @@ class LiveRetuneSupervisor:
                     controller.drop_pending()
                 except Exception:
                     logger.exception("retune: drop_pending failed")
+                self._discard_planner_changes(unwritten)
                 self._rewind(controller)
         if was:
             logger.info(
@@ -1430,6 +1588,8 @@ class LiveRetuneSupervisor:
                 except (KubeError, asyncio.TimeoutError) as error:
                     logger.warning("retune state write (%s) failed: %s", what, error)
                     snapshot = await self._reread()
+                    if epoch != self._epoch:
+                        return "discarded"
                     if (
                         snapshot is not None
                         and snapshot.state is not None
@@ -1538,6 +1698,10 @@ class LiveRetuneSupervisor:
             item["by_wt"] = entry.router_parameters
         elif decision.outcome == "advisory":
             item["by_wt"] = self._resolve_by_wt(flat)
+        if decision.planner_changes and decision.outcome in ("applied", "advisory"):
+            # The Planner fields the decision changes (or recommends). A
+            # restarted Planner does not restore them (_warn_planner_reset).
+            item["planner"] = dict(decision.planner_changes)
         details = decision.details
         image = {
             key: details[key]
@@ -1556,6 +1720,7 @@ class LiveRetuneSupervisor:
             and entry.term_seq == self._term_seq
             and entry.generation == self._generation
             and entry.fingerprint == self._fingerprint
+            and self._trace_window_ready(entry.decision.window_start_s)
         )
 
     # ----------------------------------------------------------- actuation
@@ -1615,11 +1780,36 @@ class LiveRetuneSupervisor:
             target,
             initials=state.initials,
             expected_frontends=max(1, startup.replicas if startup is not None else 1),
+            router_hosts=state.router_hosts,
         )
-        if epoch != self._epoch:
+        if epoch != self._epoch or self._evaluation.target_pending:
             return None
         self._last_report = report
-        if startup is not None and report.parity_ok is not None:
+        if report.trace_storage_ready is not None:
+            self._trace_storage_observed = True
+        if report.trace_storage_ready is True:
+            if self._trace_ready_since is None:
+                self._trace_ready_since = self._clock()
+        elif report.trace_storage_ready is False:
+            lost_complete_trace = self._trace_ready_since is not None
+            self._trace_ready_since = None
+            if lost_complete_trace:
+                # Fence queued results now; normal reinitialization aborts the sweep.
+                self._epoch += 1
+                self._request_reinit("frontend trace storage changed")
+                return None
+        p12 = (self._p12_ok(), bool(report.admin_api_disabled))
+        if p12 != self._p12_logged:
+            if p12[0]:
+                logger.info("retune: P12 ok (every frontend's routers answer)")
+            else:
+                logger.warning("retune: P12 fails: %s", self._p12_detail())
+            self._p12_logged = p12
+        if (
+            startup is not None
+            and report.parity_ok is not None
+            and self._actuator_capability == self._evaluation.capability
+        ):
             if report.parity_ok != self._p14_ok:
                 logger.info(
                     "retune: P14 parity %s -> %s", self._p14_ok, report.parity_ok
@@ -1630,21 +1820,28 @@ class LiveRetuneSupervisor:
     async def _persist_initials(
         self, report: ActuationReport
     ) -> Optional[WriteOutcome]:
-        """Merge the newly latched initials into the state and drop those of
-        routers that are gone; ``None`` when nothing changes."""
+        """Checkpoint initials and process ownership before policy changes.
+
+        Keep retired ownership through rollback's convergence interval so a
+        restart or the next round can still prove those processes vanished.
+        """
 
         state = self.state
         if state is None:
             return None
-        merged = merge_initials(state, report.new_initials, keep=report.seen_router_ids)
-        if maps_equal(merged.initials, state.initials):
+        keep = None if state.rollback_pending else frozenset(report.seen_router_ids)
+        merged = merge_initials(
+            state, report.new_initials, keep=keep, router_hosts=report.router_hosts
+        )
+        if merged == state:
             return None
         latched = dict(report.new_initials)
-        keep = frozenset(report.seen_router_ids)
 
         def mutate(current: RetuneState) -> Union[RetuneState, None, object]:
-            new = merge_initials(current, latched, keep=keep)
-            return _ALREADY if maps_equal(new.initials, current.initials) else new
+            new = merge_initials(
+                current, latched, keep=keep, router_hosts=report.router_hosts
+            )
+            return _ALREADY if new == current else new
 
         outcome = await self._write_state(mutate, "initials")
         if outcome == "lost_term":
@@ -1671,6 +1868,7 @@ class LiveRetuneSupervisor:
         if now - since[1] < self._settings.lease_duration_s:
             return
         expected = since[0]
+        capability = self._evaluation.capability or state.capability
         entry = {
             "decision_id": f"rolled_back-{expected}",
             "outcome": "rolled_back",
@@ -1680,12 +1878,28 @@ class LiveRetuneSupervisor:
         }
 
         def mutate(current: RetuneState) -> Union[RetuneState, None, object]:
-            return rollback_complete(current, expected_deploy_seq=expected, entry=entry)
+            if (
+                not current.rollback_pending
+                and current.deploy_seq == expected
+                and current.capability == capability
+            ):
+                return _ALREADY
+            completed = rollback_complete(
+                current, expected_deploy_seq=expected, entry=entry
+            )
+            if completed is not None:
+                completed = dataclasses.replace(completed, capability=capability)
+            return completed
 
         outcome = await self._write_state(mutate, "rollback complete")
         self._rollback_since = None
-        if outcome == "ok":
+        if outcome in ("ok", "already"):
             logger.info("retune: rollback complete (deploy_seq %d)", expected)
+            if (
+                self._actuator_capability != self._evaluation.capability
+                and self._evaluation.capability is not None
+            ):
+                self._request_reinit("previous Retune binding rolled back")
         elif outcome == "lost_term":
             self._request_reinit("the state's leader_term is not ours")
 
@@ -1723,6 +1937,7 @@ class LiveRetuneSupervisor:
         return (
             not self._stopping
             and self._initialized
+            and not self._evaluation.target_pending
             and epoch == self._epoch
             and self.is_leader()
         )
@@ -1738,7 +1953,12 @@ class LiveRetuneSupervisor:
     def _start_reconcile(self, epoch: int) -> None:
         """Start one reconciler round in its own task, unless one still runs."""
 
-        if self._reconciler is None or not self._reconcile_allowed(epoch):
+        if (
+            self._reconciler is None
+            or self._evaluation.capability is None
+            or self._capability_pending()
+            or not self._reconcile_allowed(epoch)
+        ):
             return
         if self.reconcile_running():
             logger.debug("retune reconciler: the previous round is still running")
@@ -1886,7 +2106,11 @@ class LiveRetuneSupervisor:
             self._p14_ok = None
         self._evaluation = evaluation
         self._spec_ok = bool(evaluation.report.spec_ok) and self._p14_ok is not False
-        self._fingerprint = self._fingerprint_fn(evaluation.startup)
+        self._fingerprint = self._fingerprint_fn(evaluation)
+        capability_changed = old.capability != evaluation.capability
+        if capability_changed:
+            self._canary_ok = None
+            self._canary_at = None
         if startup_changed:
             self._resolver = self._make_resolver(evaluation.startup)
         if old.dgd != evaluation.dgd:
@@ -1919,15 +2143,33 @@ class LiveRetuneSupervisor:
                 "retune: moving the reconciler to DGD uid %s failed", dgd.uid
             )
 
-    async def _swap_actuator(self, evaluation: SpecEvaluation) -> None:
+    def _capability_pending(self) -> bool:
+        state = self.state
+        desired = self._evaluation.capability
+        return state is not None and desired is not None and state.capability != desired
+
+    async def _swap_actuator(
+        self,
+        evaluation: SpecEvaluation,
+        *,
+        capability: Optional[RetuneCapability] = None,
+    ) -> None:
         """A new actuator for a new DGD identity or dynamo namespace."""
 
+        if capability is None:
+            capability = evaluation.capability or (
+                self._actuator_capability
+                if self._dgd.uid == evaluation.dgd.uid
+                else None
+            )
         self._dgd = evaluation.dgd
+        self._actuator_capability = capability
         previous = self._actuator
         self._actuator = self._actuator_factory(
-            evaluation.dgd, self._actuator_maps(evaluation.startup)
+            evaluation.dgd, self._actuator_maps(evaluation.startup), capability
         )
         self._last_report = None
+        self._trace_ready_since = None
         await self._close_actuator(previous)
 
     def _actuator_maps(
@@ -1988,14 +2230,53 @@ class LiveRetuneSupervisor:
             logger.exception("retune: resolving router point %s failed", dict(flat))
             return None
 
+    def _trace_window_ready(self, start_s: float) -> bool:
+        report = self._last_report
+        if not self._trace_storage_observed:
+            return True
+        return (
+            report is not None
+            and report.trace_storage_ready is True
+            and self._trace_ready_since is not None
+            and start_s - self._settings.trace_history_s >= self._trace_ready_since
+        )
+
     def _p12_ok(self) -> bool:
         """P12 from the last actuator round (routers present, admin API on)."""
 
         report = self._last_report
-        if report is None or report.admin_api_disabled:
+        if (
+            report is None
+            or report.admin_api_disabled
+            or report.trace_storage_ready is False
+            or self._actuator_capability != self._evaluation.capability
+        ):
             return False
         present = report.routers_present
         return bool(report.converged if present is None else present)
+
+    def _p12_detail(self) -> str:
+        """Why P12 fails, from the last actuator round."""
+
+        report = self._last_report
+        if report is None:
+            return "P12: no router round yet"
+        if report.trace_storage_ready is False:
+            return "P12: frontend trace storage has not converged to the bound PVC"
+        if report.admin_api_disabled:
+            return (
+                "P12: a frontend serves no /router_policy the planner can reach: "
+                "its operator-bound admin listener is off or "
+                "answers 404 (DYN_ENABLE_FRONTEND_ADMIN_API, "
+                "DYN_FRONTEND_ADMIN_HOST, DYN_FRONTEND_ADMIN_PORT)"
+            )
+        errors = ", ".join(
+            f"{kind} x{count}"
+            for kind, count in sorted(report.errors.items(), key=lambda kv: str(kv[0]))
+        )
+        return "P12: not every ready frontend has its routers" + (
+            f" (errors: {errors})" if errors else ""
+        )
 
     def _last_decided_k(self) -> Optional[int]:
         state = self.state
@@ -2018,6 +2299,42 @@ class LiveRetuneSupervisor:
         controller = self._controller()
         if controller is not None:
             self._rewind(controller)
+
+    def _decision_persisted(self, decision: RetuneDecision) -> None:
+        """Hand a written ``applied`` decision's Planner fields to the host."""
+
+        if decision.outcome != "applied" or not decision.planner_changes:
+            return
+        host = self._host
+        try:
+            if host is None:
+                raise RuntimeError("no planner host")
+            host.retune_decision_persisted(decision)
+        except Exception:
+            logger.exception(
+                "retune: applying the Planner fields of %s failed",
+                decision.decision_id,
+            )
+            self._discard_planner_changes([decision])
+
+    def _discard_planner_changes(self, decisions: Sequence[RetuneDecision]) -> None:
+        """Forget the Planner fields of ``applied`` decisions that will not be
+        applied, so the controller's current point is the running
+        configuration again."""
+
+        controller = self._controller()
+        if controller is None:
+            return
+        for decision in decisions:
+            if decision.outcome != "applied" or not decision.planner_changes:
+                continue
+            try:
+                controller.discard_planner_changes(decision.planner_changes)
+            except Exception:
+                logger.exception(
+                    "retune: discarding the Planner fields of %s failed",
+                    decision.decision_id,
+                )
 
     def _engine(self) -> Any:
         """The host's engine adapter; ``None`` before ``start`` or without one."""
