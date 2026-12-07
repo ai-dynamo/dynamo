@@ -259,7 +259,20 @@ resilience:
     model: Qwen/Qwen3.5-27B
 ```
 
-All shorthand flags have `DYN_GLOBAL_MODEL_SELECTOR_*` environment variables.
+| Flag | Environment variable | Default | Description |
+|---|---|---|---|
+| `--model-selector-config` | `DYN_GLOBAL_MODEL_SELECTOR_CONFIG` | Unset | Load a YAML or JSON config file. Mutually exclusive with the shorthand flags below. |
+| `--model-selector` | `DYN_GLOBAL_MODEL_SELECTOR` | Unset | Select a built-in type (`static`, `header`, `http`, or `ext-proc`). |
+| `--model-selector-url` | `DYN_GLOBAL_MODEL_SELECTOR_URL` | Unset | Endpoint URL, required for `http` and `ext-proc`. |
+| `--model-selector-header` | `DYN_GLOBAL_MODEL_SELECTOR_HEADER` | `X-Gateway-Model-Name` | Header carrying the selected model for `header` and `ext-proc`. |
+| `--model-selector-route` | `DYN_GLOBAL_MODEL_SELECTOR_ROUTES` | Unset | Map `<virtual>=<target>` for `static`. At least one route is required. Repeat the flag for additional routes. |
+| `--model-selector-virtual-model` | `DYN_GLOBAL_MODEL_SELECTOR_VIRTUAL_MODELS` | `auto` | Virtual model IDs handled by `header`, `http`, or `ext-proc`. The `static` selector takes its virtual IDs from route keys. |
+| `--model-selector-handle-all` | `DYN_GLOBAL_MODEL_SELECTOR_HANDLE_ALL` | `false` | Run the selector for every requested model. |
+| `--model-selector-timeout-ms` | `DYN_GLOBAL_MODEL_SELECTOR_TIMEOUT_MS` | `500` | Deadline for one selection call, in milliseconds. |
+| `--model-selector-max-body-bytes` | `DYN_GLOBAL_MODEL_SELECTOR_MAX_BODY_BYTES` | `2097152` (2 MiB) | Largest request body passed to a selector that reads it. Set to `0` to disable the limit. |
+| `--model-selector-breaker-failures` | `DYN_GLOBAL_MODEL_SELECTOR_BREAKER_FAILURES` | `5` | Consecutive backend failures before the circuit breaker opens. |
+| `--model-selector-breaker-cooldown-ms` | `DYN_GLOBAL_MODEL_SELECTOR_BREAKER_COOLDOWN_MS` | `5000` | Milliseconds before one probe request retests an open breaker. |
+| `--model-selector-fallback-model` | `DYN_GLOBAL_MODEL_SELECTOR_FALLBACK_MODEL` | Unset | Concrete model to use on selector failure, timeout, or an open breaker. By default the error is returned. Explicit selector rejections propagate even with a fallback. |
 
 ## Relay-initiated state
 
