@@ -703,7 +703,7 @@ fn content_parts_become_the_workers_multimodal_input() {
         Some(std::collections::HashMap::from([(
             "image_url".to_string(),
             vec![
-                data_url_image_identity(screenshot),
+                data_url_identity(screenshot),
                 Some("seen-before".to_string()),
                 None,
             ],
@@ -840,7 +840,10 @@ fn content_parts_routing_matches_worker_events_and_preserves_execution_payload()
         );
     }
 
-    let image_identity = format!("{}{}", mm_hashes[0], "0".repeat(48));
+    let image_identity = format!(
+        "xxh3-128:{:032x}",
+        xxhash_rust::xxh3::xxh3_128(image_a.as_bytes())
+    );
     let mixed = project(
         &json!({
             "token_ids": [10, 99, 11, 99],
@@ -940,5 +943,34 @@ fn content_parts_routing_matches_worker_events_and_preserves_execution_payload()
             "{name}"
         );
         assert_eq!(routed.extra_args, unrouted.extra_args, "{name}");
+    }
+
+    // Fallback identities must not enable image-token rewriting in KV events.
+    let worker_tokens = [10, 99, 99, 11];
+    let fallback_hash = dynamo_kv_hashing::routing::compute_block_hash_for_seq(
+        &worker_tokens,
+        4,
+        dynamo_kv_hashing::routing::BlockHashOptions::default(),
+    )[0];
+    for request in [&unrouted, &mixed] {
+        let uuid = request.multi_modal_uuids.as_ref().unwrap()["image_url"][0]
+            .as_ref()
+            .unwrap();
+        let mm_extra_info =
+            dynamo_kv_events::zmq_wire::extra_keys_to_block_mm_infos(Some(vec![Some(vec![
+                dynamo_kv_events::zmq_wire::ExtraKeyItem::HashWithUnsignedOffset((uuid.clone(), 0)),
+            ])]))
+            .and_then(|infos| infos.into_iter().next().flatten());
+        let event_block = dynamo_kv_events::zmq_wire::create_stored_block_from_parts(
+            4,
+            0,
+            &worker_tokens,
+            dynamo_kv_events::zmq_wire::StoredBlockOptions {
+                mm_extra_info,
+                image_token_id: Some(99),
+                ..Default::default()
+            },
+        );
+        assert_eq!(event_block.tokens_hash, fallback_hash);
     }
 }
