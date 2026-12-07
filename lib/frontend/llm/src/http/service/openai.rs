@@ -12982,8 +12982,6 @@ mod tests {
             StatusCode::SERVICE_UNAVAILABLE
         );
 
-        // A nameless request: nothing to serve it is a 404, several candidates is
-        // the client's to fix.
         assert_eq!(
             ErrorMessage::from_model_error(&ModelManagerError::NoModelRegistered).0,
             StatusCode::NOT_FOUND
