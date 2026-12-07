@@ -239,7 +239,7 @@ engine spec schema version 30.
 
 The new release no longer packages its operation-latency tables. The first process in a container
 that needs them downloads them from the public Hugging Face dataset `ai-dynamo/aisim-data`, at the
-revision the release pins, into `AISIM_DATA_CACHE` (default `~/.cache/aisim`), and verifies their
+revision the release pins, into `AISIM_DATA_CACHE` (default `~/.cache/aisim/data`), and verifies their
 hashes. The download is about 250 MiB, and the tables that the process then writes next to it take
 about 250 MiB more. Later processes that share the cache make no network call. Without the tables
 and without network access, the process fails with `MissingDataError`.
