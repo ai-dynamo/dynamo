@@ -288,6 +288,7 @@ impl
         request: SingleIn<NvCreateChatCompletionRequest>,
     ) -> Result<ManyOut<Annotated<NvCreateChatCompletionStreamResponse>>, Error> {
         let runtime_config = self.runtime_config.clone();
+        let responses_truncation = self.envelope.responses_truncation_plan(&request);
         let mut request_scope = self.envelope.begin_chat(&request);
         let stage = ChatResponseStage::new(&request, request.id().to_string(), &mut request_scope);
         generate_python_stream(
@@ -318,9 +319,12 @@ impl
                     }
                     return Ok(object.unbind());
                 }
-                let value = request
+                let mut value = request
                     .python_chat_processor_request_json(runtime_config.configured_parsers())
                     .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))?;
+                if let Some(plan) = responses_truncation {
+                    value["_dynamo_responses_truncation"] = plan;
+                }
                 Ok(pythonize(py, &value)?.unbind())
             },
             move |stream, ctx, request_id| chat_response_stream(stream, ctx, request_id, stage),

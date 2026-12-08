@@ -3385,6 +3385,44 @@ class TestPreprocessChatRequest:  # FRONTEND.1 — chat-template input preproces
                 reasoning_parser_name=None,
             )
 
+    def test_responses_auto_truncation_rerenders_sglang_prompt(self, tokenizer):
+        messages = [
+            {"role": "system", "content": "Keep instructions"},
+            {"role": "user", "content": "Older question"},
+            {"role": "assistant", "content": "Older answer"},
+            {"role": "user", "content": "Latest question"},
+        ]
+
+        class Renderer:
+            def __init__(self):
+                self.histories = []
+
+            def render(self, request, *, messages, **kwargs):
+                self.histories.append(messages)
+                return RenderedPrompt(
+                    token_ids=[1, 2, 3] if len(messages) == 4 else [4, 5]
+                )
+
+        renderer = Renderer()
+        result = preprocess_chat_request(
+            {
+                "model": MODEL,
+                "messages": messages,
+                "_dynamo_responses_truncation": {
+                    "input_limit": 2,
+                    "message_count": 4,
+                    "retries": [{"start": 1, "end": 3}],
+                },
+            },
+            tokenizer=tokenizer,
+            tool_call_parser_name=None,
+            reasoning_parser_name=None,
+            prompt_renderer=renderer,
+        )
+
+        assert renderer.histories == [messages, [messages[0], messages[-1]]]
+        assert result.prompt_token_ids == [4, 5]
+
     def test_legacy_guided_constraint_matching_forced_tool_is_allowed(self, tokenizer):
         """An explicit constraint identical to the generated one displaces nothing.
 

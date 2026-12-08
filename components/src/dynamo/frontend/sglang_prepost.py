@@ -28,6 +28,7 @@ from dynamo.common.utils.guided_json import admits_only_empty_object
 from dynamo.llm.exceptions import InvalidArgument
 
 from .responses_history import responses_history_recipients, responses_tools_request
+from .responses_truncation import shorter_histories
 from .sglang_deepseek import DeepSeekRecipeOutputParser
 from .sglang_prompt_renderer import (
     KimiK3PromptRenderer,
@@ -881,12 +882,23 @@ def preprocess_chat_request(
         filter_named_choice=not kimi_k3_bridge,
     )
 
-    rendered = prompt_renderer.render(
-        request,
-        messages=messages,
-        template_tools=template_tools,
-        resolved_responses_template=resolved_responses_template,
-    )
+    truncation = request.get("_dynamo_responses_truncation")
+    retries = None
+    while True:
+        rendered = prompt_renderer.render(
+            request,
+            messages=messages,
+            template_tools=template_tools,
+            resolved_responses_template=resolved_responses_template,
+        )
+        if truncation is None or len(rendered.token_ids) <= truncation["input_limit"]:
+            break
+        if retries is None:
+            retries = shorter_histories(truncation, messages)
+        shorter = next(retries, None)
+        if shorter is None:
+            break
+        messages = shorter
     prompt_token_ids = rendered.token_ids
     rendered_image_urls = rendered.image_urls
 
