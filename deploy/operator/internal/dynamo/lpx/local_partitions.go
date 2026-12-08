@@ -20,17 +20,37 @@ import (
 
 const localPartitionIDsEnv = "LPX_LOCAL_PARTITION_IDS"
 
+// selectRemoteUnits returns the units that run on LPUs, the roots of the units
+// that run on the Cyborg GPU, and for each unit of the build in its order the
+// number of scheduler partitions that the request has for it. A unit is one
+// Cyborg partition: a local unit has no scheduler partition, and each other unit
+// has one for each reservation.
+//
+// A nil selection is the mode with no local unit: each unit then runs on LPUs,
+// and the roots are nil.
 func selectRemoteUnits(
 	selection *dynamov1beta1.LPXLocalPartitions,
 	pipeline Pipeline,
 	units deploymentcapnpv1.LpuUnit_List,
-) ([]deploymentcapnpv1.LpuUnit, []int, error) {
+) ([]deploymentcapnpv1.LpuUnit, []int, []int, error) {
 	remote := make([]deploymentcapnpv1.LpuUnit, 0, units.Len())
+	partitions := make([]int, units.Len())
+
+	// Without a selection, each unit is remote and needs a reservation.
 	if selection == nil {
 		for i := range units.Len() {
-			remote = append(remote, units.At(i))
+			reservations, err := units.At(i).Reservations()
+			if err != nil {
+				return nil, nil, nil, fmt.Errorf("reading unit reservations: %w", err)
+			}
+			// A unit without a reservation has no scheduler partition, and the layout
+			// would give it as a unit that runs on the Cyborg GPU.
+			if reservations.Len() == 0 {
+				return nil, nil, nil, fmt.Errorf("lpuUnit has no root partition")
+			}
+			remote, partitions[i] = append(remote, units.At(i)), reservations.Len()
 		}
-		return remote, nil, nil
+		return remote, nil, partitions, nil
 	}
 
 	// A unit's root is the first partition of its first reservation; the root owns every member.
@@ -39,19 +59,20 @@ func selectRemoteUnits(
 	for i := range units.Len() {
 		reservations, err := units.At(i).Reservations()
 		if err != nil {
-			return nil, nil, fmt.Errorf("reading unit reservations: %w", err)
+			return nil, nil, nil, fmt.Errorf("reading unit reservations: %w", err)
 		}
+		partitions[i] = reservations.Len()
 		if reservations.Len() == 0 {
-			return nil, nil, fmt.Errorf("lpuUnit has no root partition")
+			return nil, nil, nil, fmt.Errorf("lpuUnit has no root partition")
 		}
 		for j := range reservations.Len() {
 			ids, err := reservations.At(j).PartitionIds()
 			if err != nil {
-				return nil, nil, fmt.Errorf("reading unit members: %w", err)
+				return nil, nil, nil, fmt.Errorf("reading unit members: %w", err)
 			}
 			if j == 0 {
 				if ids.Len() == 0 {
-					return nil, nil, fmt.Errorf("lpuUnits reservation has no root partition")
+					return nil, nil, nil, fmt.Errorf("lpuUnits reservation has no root partition")
 				}
 				roots[i] = int(ids.At(0))
 			}
@@ -63,7 +84,7 @@ func selectRemoteUnits(
 
 	// Only a hybrid pipeline has a Cyborg GPU to run local units.
 	if pipeline != PipelineHybrid {
-		return nil, nil, fmt.Errorf("%w: localPartitions requires a hybrid build with a Cyborg conductor", ErrUnsupportedRuntime)
+		return nil, nil, nil, fmt.Errorf("%w: localPartitions requires a hybrid build with a Cyborg conductor", ErrUnsupportedRuntime)
 	}
 
 	local := make(map[int]bool)
@@ -77,10 +98,10 @@ func selectRemoteUnits(
 			id := int(requested)
 			owner, exists := runtimeOwner[id]
 			if !exists {
-				return nil, nil, fmt.Errorf("localPartitions references partition %d, which the build does not contain", id)
+				return nil, nil, nil, fmt.Errorf("localPartitions references partition %d, which the build does not contain", id)
 			}
 			if owner != id {
-				return nil, nil, fmt.Errorf(
+				return nil, nil, nil, fmt.Errorf(
 					"localPartitions references partition %d of the unit that starts at partition %d; select %d",
 					id, owner, owner,
 				)
@@ -89,11 +110,13 @@ func selectRemoteUnits(
 		}
 	}
 	for i, root := range roots {
-		if !local[root] {
-			remote = append(remote, units.At(i))
+		if local[root] {
+			partitions[i] = 0
+			continue
 		}
+		remote = append(remote, units.At(i))
 	}
-	return remote, slices.Sorted(maps.Keys(local)), nil
+	return remote, slices.Sorted(maps.Keys(local)), partitions, nil
 }
 
 // applyLocalPartitionIDs publishes the operator-owned selection. An empty value

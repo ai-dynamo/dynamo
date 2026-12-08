@@ -177,51 +177,58 @@ pub(crate) fn invalid_argument_error(message: impl Into<String>) -> anyhow::Erro
         .into()
 }
 
-/// `fancy-regex` runtime errors, in `Display` and `Debug` form, raised when
-/// one long run of similar characters exceeds the split regex's fixed
-/// backtracking limits.
-const REGEX_LIMIT_FAILURES: [&str; 4] = [
+/// fancy-regex's backtracking limits, as its `Display` text (a returned error)
+/// and its `Debug` text (tiktoken-rs unwraps the error, so it reaches us in a
+/// panic message). Inputs such as a very long run of one character hit them.
+const SPLIT_REGEX_LIMIT_MARKERS: [&str; 4] = [
     "Max stack size exceeded for backtracking",
     "Max limit for backtracking count exceeded",
     "RuntimeError(StackOverflow)",
     "RuntimeError(BacktrackLimitExceeded)",
 ];
 
-/// Run a tokenizer encode of request text. When the split regex hits its
-/// backtracking limit, tekken returns an error and `tiktoken-rs` panics; both
-/// become `InvalidArgument`, since the request text caused them. Any other
-/// error or panic, such as a thread-pool startup failure, passes through
-/// unchanged.
-pub fn encode_request_text<T>(encode: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
-    let is_regex_limit = |failure: &str| {
-        REGEX_LIMIT_FAILURES
+const UNTOKENIZABLE_PROMPT_MESSAGE: &str = "prompt could not be tokenized: it may contain an \
+     extremely long run of repeated characters or whitespace";
+
+/// Run a tokenizer call on request input of `input_len` bytes. A failure of the
+/// tokenizer's split regex depends on the input, so it is returned as an
+/// invalid-argument error. Other errors are returned and other panics resume.
+fn encode_request_input<T>(
+    input_len: usize,
+    encode: impl FnOnce() -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    let is_split_regex_limit = |text: &str| {
+        SPLIT_REGEX_LIMIT_MARKERS
             .iter()
-            .any(|limit| failure.contains(limit))
+            .any(|marker| text.contains(marker))
     };
     let failure = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(encode)) {
         Ok(Ok(value)) => return Ok(value),
         Ok(Err(error)) => {
             let failure = format!("{error:#}");
-            if !is_regex_limit(&failure) {
+            if !is_split_regex_limit(&failure) {
                 return Err(error);
             }
             failure
         }
-        Err(payload) => {
-            let failure = payload
-                .downcast_ref::<&str>()
-                .map(|message| message.to_string())
-                .or_else(|| payload.downcast_ref::<String>().cloned());
+        Err(panic) => {
+            let failure = panic
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| panic.downcast_ref::<&str>().copied());
             match failure {
-                Some(failure) if is_regex_limit(&failure) => failure,
-                _ => std::panic::resume_unwind(payload),
+                Some(failure) if is_split_regex_limit(failure) => failure.to_owned(),
+                _ => std::panic::resume_unwind(panic),
             }
         }
     };
-    tracing::warn!(%failure, "Prompt could not be tokenized");
-    Err(invalid_argument_error(format!(
-        "The prompt could not be tokenized: {failure}"
-    )))
+    tracing::warn!(input_len, %failure, "Tokenizer failed on request input");
+    Err(DynamoError::builder()
+        .error_type(ErrorType::InvalidArgument)
+        .message(UNTOKENIZABLE_PROMPT_MESSAGE)
+        .public_message(UNTOKENIZABLE_PROMPT_MESSAGE)
+        .build()
+        .into())
 }
 
 // Preserves terminal versus recoverable failures when moka shares a
@@ -3567,14 +3574,16 @@ impl OpenAIPreprocessor {
 
     /// Encode a string to it's tokens
     pub fn tokenize(&self, s: &str) -> anyhow::Result<Encoding> {
-        self.tokenizer.encode(s)
+        encode_request_input(s.len(), || self.tokenizer.encode(s))
     }
 
     /// Encode a rendered prompt while preserving model-specific special-token
     /// boundaries.
     pub fn tokenize_rendered_prompt(&self, prompt: &RenderedPrompt) -> anyhow::Result<Encoding> {
         match prompt.encode_segments() {
-            Some(segments) => self.tokenizer.encode_segments(&segments),
+            Some(segments) => encode_request_input(prompt.as_str().len(), || {
+                self.tokenizer.encode_segments(&segments)
+            }),
             None => self.tokenize(prompt.as_str()),
         }
     }
@@ -3638,9 +3647,7 @@ impl OpenAIPreprocessor {
             }
             .into());
         }
-        let prompt_ids = encode_request_text(|| self.tokenize_rendered_prompt(&prompt))?
-            .token_ids()
-            .to_vec();
+        let prompt_ids = self.tokenize_rendered_prompt(&prompt)?.token_ids().to_vec();
         if prompt_ids.len() > max_prompt_tokens {
             return Err(SystemOnePromptTooLong {
                 tokens: prompt_ids.len(),
@@ -3648,9 +3655,7 @@ impl OpenAIPreprocessor {
             }
             .into());
         }
-        let flat_prompt_ids = encode_request_text(|| self.tokenize(prompt.as_str()))?
-            .token_ids()
-            .to_vec();
+        let flat_prompt_ids = self.tokenize(prompt.as_str())?.token_ids().to_vec();
         if flat_prompt_ids != prompt_ids {
             return Err(invalid_argument_error(
                 "/v1/systemone requires a chat prompt whose rendered text round-trips to the same token IDs",
@@ -3660,9 +3665,7 @@ impl OpenAIPreprocessor {
         let mut label_ids = Vec::with_capacity(labels.len());
         for label in labels {
             let with_label = format!("{}{label}", prompt.as_str());
-            let encoded = encode_request_text(|| self.tokenize(&with_label))?
-                .token_ids()
-                .to_vec();
+            let encoded = self.tokenize(&with_label)?.token_ids().to_vec();
             if encoded.len() != prompt_ids.len() + 1
                 || encoded[..prompt_ids.len()] != prompt_ids
                 || label_ids.contains(&encoded[prompt_ids.len()])
@@ -5808,9 +5811,10 @@ impl OpenAIPreprocessor {
             prompt.to_string()
         };
         let tokenizer = self.tokenizer.clone();
-        let encoding =
-            tokio::task::spawn_blocking(move || encode_request_text(|| tokenizer.encode(&owned)))
-                .await??;
+        let encoding = tokio::task::spawn_blocking(move || {
+            encode_request_input(owned.len(), || tokenizer.encode(&owned))
+        })
+        .await??;
         if let Some(t) = tracker {
             t.record_tokenize_latency(encode_start.elapsed());
         }
@@ -5843,7 +5847,9 @@ impl OpenAIPreprocessor {
             let segments = prompt
                 .encode_segments()
                 .expect("prompt was checked for rendered segments");
-            encode_request_text(|| tokenizer.encode_segments(&segments))
+            encode_request_input(prompt.as_str().len(), || {
+                tokenizer.encode_segments(&segments)
+            })
         })
         .await??;
         if let Some(t) = tracker {
@@ -5895,9 +5901,9 @@ impl OpenAIPreprocessor {
         let mut all_token_ids = match &request.inner.input {
             dynamo_protocols::types::EmbeddingInput::String(s) => {
                 let tokenizer = embedding_tokenizers.tokenizer(effective_add_special_tokens)?;
-                let text = s.clone();
+                let owned = s.clone();
                 let encoding = tokio::task::spawn_blocking(move || {
-                    encode_request_text(|| tokenizer.encode(&text))
+                    encode_request_input(owned.len(), || tokenizer.encode(&owned))
                 })
                 .await??;
                 vec![encoding.token_ids().to_vec()]
@@ -5905,11 +5911,12 @@ impl OpenAIPreprocessor {
             dynamo_protocols::types::EmbeddingInput::StringArray(arr) => {
                 let tokenizer = embedding_tokenizers.tokenizer(effective_add_special_tokens)?;
                 let input_strs: Vec<String> = arr.to_vec();
+                let input_len = input_strs.iter().map(String::len).sum();
                 let encodings = tokio::task::spawn_blocking({
                     let tokenizer = tokenizer.clone();
                     let strs = input_strs.clone();
                     move || {
-                        encode_request_text(|| {
+                        encode_request_input(input_len, || {
                             tokenizer
                                 .encode_batch(&strs.iter().map(|s| s.as_str()).collect::<Vec<_>>())
                         })
@@ -9733,6 +9740,80 @@ mod token_data_tests {
         assert_rejected(&preprocessor, &[0, 3]).await;
     }
 
+    #[tokio::test]
+    async fn untokenizable_prompt_is_rejected_as_invalid_argument() {
+        // A long run of one character exceeds fancy-regex's backtrack limit in
+        // the split pattern: the TikToken backend panics on it, Tekken returns Err.
+        let content = " ".repeat(1_000_000);
+        for dir in [
+            "../llm/tests/data/sample-models/mock-tiktoken",
+            "../llm/tests/data/sample-models/mock-mistral-tekken",
+        ] {
+            let mdc = ModelDeploymentCard::load_from_disk(dir, None).unwrap();
+            let tokenizer = mdc.tokenizer().unwrap();
+            let preprocessor = OpenAIPreprocessor::new_for_completions(mdc, tokenizer).unwrap();
+            let error = preprocessor
+                .preprocess_request(&user_request(&content), None)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                error
+                    .downcast_ref::<DynamoError>()
+                    .map(DynamoError::error_type),
+                Some(ErrorType::InvalidArgument),
+                "{dir}: {error:#}"
+            );
+            let public_message = error
+                .downcast_ref::<DynamoError>()
+                .and_then(DynamoError::public_message);
+            assert!(
+                public_message.is_some_and(|m| m.starts_with("prompt could not be tokenized")),
+                "{dir}: {public_message:?}"
+            );
+            let message = format!("{error:#}");
+            assert!(
+                !message.contains("panicked") && !message.contains("unwrap"),
+                "{dir}: {message}"
+            );
+            // System One and the gateway tokenize synchronously through these.
+            let error = preprocessor
+                .render_systemone_question(
+                    "test-model",
+                    &content,
+                    None,
+                    &["A".to_string(), "B".to_string()],
+                    (usize::MAX, usize::MAX),
+                )
+                .unwrap_err();
+            assert_eq!(
+                error
+                    .downcast_ref::<DynamoError>()
+                    .and_then(DynamoError::public_message),
+                Some(UNTOKENIZABLE_PROMPT_MESSAGE),
+                "{dir}: {error:#}"
+            );
+            preprocessor
+                .preprocess_request(&user_request("hello"), None)
+                .await
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn unrelated_tokenizer_failures_are_not_invalid_argument() {
+        let error =
+            encode_request_input::<()>(1, || anyhow::bail!("tokenizer file missing")).unwrap_err();
+        assert!(error.downcast_ref::<DynamoError>().is_none(), "{error:#}");
+        let panic = std::panic::catch_unwind(|| {
+            encode_request_input::<()>(1, || panic!("failed to spawn rayon thread"))
+        })
+        .unwrap_err();
+        assert_eq!(
+            panic.downcast_ref::<&str>(),
+            Some(&"failed to spawn rayon thread")
+        );
+    }
+
     #[test]
     fn added_tokens_in_tokenizer_json_encode_as_ordinary_text() {
         // Only tokenizer.json lists `<x>`, as `special: false` like DeepSeek-R1's
@@ -9861,76 +9942,6 @@ mod token_data_tests {
     fn completion(prompt: serde_json::Value) -> NvCreateCompletionRequest {
         serde_json::from_value(serde_json::json!({"model": "test-model", "prompt": prompt}))
             .unwrap()
-    }
-
-    /// A very long regex match overflows the `fancy-regex` backtrack stack:
-    /// tiktoken panics, tekken returns an error. Both must be `InvalidArgument`.
-    #[tokio::test]
-    async fn untokenizable_prompt_is_invalid_argument() {
-        fn assert_invalid_argument(dir: &str, result: Result<impl Sized, anyhow::Error>) {
-            let Err(error) = result else {
-                panic!("{dir}: expected a tokenizer failure");
-            };
-            assert_eq!(
-                error
-                    .downcast_ref::<DynamoError>()
-                    .map(DynamoError::error_type),
-                Some(ErrorType::InvalidArgument),
-                "{dir}: {error:#}"
-            );
-        }
-
-        const TIKTOKEN_DIR: &str = "../llm/tests/data/sample-models/mock-tiktoken";
-        const TEKKEN_DIR: &str = "../llm/tests/data/sample-models/mock-mistral-tekken";
-        for (dir, prompt) in [
-            (TIKTOKEN_DIR, format!("{}hi", " ".repeat(1_000_000))),
-            (TEKKEN_DIR, "A".repeat(1_000_000)),
-        ] {
-            let mdc = ModelDeploymentCard::load_from_disk(dir, None).unwrap();
-            let tokenizer = mdc.tokenizer().unwrap();
-            let completions = OpenAIPreprocessor::new_for_completions(mdc, tokenizer).unwrap();
-            let result = completions
-                .preprocess_request(&completion(prompt.into()), None)
-                .await;
-            assert_invalid_argument(dir, result);
-        }
-
-        // The tiktoken fixture has no chat template; tekken covers chat.
-        let mdc = ModelDeploymentCard::load_from_disk(TEKKEN_DIR, None).unwrap();
-        let chat = OpenAIPreprocessor::new(mdc).unwrap();
-        let result = chat
-            .preprocess_request(&user_request(&"A".repeat(1_000_000)), None)
-            .await;
-        assert_invalid_argument(TEKKEN_DIR, result);
-
-        // SystemOne encodes on the calling thread.
-        let labels = ["yes".to_string(), "no".to_string()];
-        let result = chat.render_systemone_question(
-            "test-model",
-            &"A".repeat(1_000_000),
-            None,
-            &labels,
-            (usize::MAX, usize::MAX),
-        );
-        assert_invalid_argument(TEKKEN_DIR, result);
-    }
-
-    /// Only the regex backtracking limit is the request's fault: any other
-    /// tokenizer error or panic passes through unchanged.
-    #[test]
-    fn other_tokenizer_failures_pass_through() {
-        let error =
-            encode_request_text::<()>(|| Err(anyhow::anyhow!("thread pool failed"))).unwrap_err();
-        assert!(error.downcast_ref::<DynamoError>().is_none(), "{error:#}");
-
-        let panic = std::panic::catch_unwind(|| {
-            encode_request_text::<()>(|| panic!("The global thread pool has not been initialized"))
-        })
-        .unwrap_err();
-        assert_eq!(
-            panic.downcast_ref::<&str>(),
-            Some(&"The global thread pool has not been initialized")
-        );
     }
 
     #[tokio::test]
