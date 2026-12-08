@@ -216,38 +216,40 @@ async fn open_sessions_stay_on_their_replica_until_the_pool_is_withdrawn() {
     assert!(policy.generate(input()).await.is_err());
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn the_pool_is_lost_after_consecutive_failed_health_rounds_only() {
-    let (client, estimate) = replica(b"a", DOWN).await;
-    let policy = pool("test", vec![client]);
-    let lost = policy.engine_lost();
-    tokio::pin!(lost);
-    let rounds = |count: u32| HEALTH_CHECK_INTERVAL * count;
+    // One failed round, two served rounds, then failed rounds only.
+    let mut served = [false, true, true]
+        .into_iter()
+        .chain(std::iter::repeat(false));
+    let started = tokio::time::Instant::now();
+    lost_after(HEALTH_CHECK_INTERVAL, || {
+        let served = served.next().unwrap();
+        async move {
+            match served {
+                true => Ok(()),
+                false => Err(cannot_connect("no scheduler serves")),
+            }
+        }
+    })
+    .await;
+    // Rounds four to six are the first three failed rounds in a row. The pool would be
+    // lost in round one without the count, and in round five if a served round did not
+    // reset it.
+    assert_eq!(started.elapsed(), HEALTH_CHECK_INTERVAL * 6);
+}
 
-    // The first round fails and the next two succeed.
-    assert!(
-        tokio::time::timeout(rounds(3) / 2, &mut lost)
-            .await
-            .is_err(),
-        "one failed round must not withdraw the pool"
-    );
-    estimate.store(1, Ordering::Relaxed);
-    assert!(tokio::time::timeout(rounds(2), &mut lost).await.is_err());
+#[tokio::test]
+async fn a_health_round_fails_only_when_no_replica_serves() {
+    let down = Client::new(Endpoint::from_static("http://127.0.0.1:1").connect_lazy());
+    let (serving, estimate) = replica(b"a", 1).await;
+    let policy = pool("test", vec![down, serving]);
+    policy.check().await.unwrap();
 
     estimate.store(DOWN, Ordering::Relaxed);
-    // Two more rounds fail. With the first round that makes three failed rounds, but the
-    // served rounds in between reset the count, so the pool stays.
-    assert!(
-        tokio::time::timeout(rounds(2), &mut lost).await.is_err(),
-        "only failed rounds in a row may withdraw the pool"
-    );
-    let error = tokio::time::timeout(rounds(LOST_AFTER_FAILED_ROUNDS + 1), &mut lost)
-        .await
-        .expect("a pool with no serving replica must be reported lost");
-    assert!(
-        error.to_string().contains("replica-0: Unavailable"),
-        "{error}"
-    );
+    let error = policy.check().await.unwrap_err().to_string();
+    assert!(error.contains("replica-0: Unavailable"), "{error}");
+    assert!(error.contains("replica-1: Unavailable: down"), "{error}");
 }
 
 #[tokio::test]
