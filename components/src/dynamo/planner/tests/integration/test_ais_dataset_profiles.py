@@ -306,15 +306,18 @@ def test_profile_estimates_next_request_with_existing_planner_logic(dataset_prof
 
 
 @pytest.mark.parametrize("role", ["prefill", "decode", "aggregated"])
-def test_dataset_preserves_builtin_planner_estimates(tmp_path, monkeypatch, role):
+def test_dataset_preserves_builtin_planner_estimates(
+    tmp_path, monkeypatch, role, aisim_systems
+):
+    monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
     monkeypatch.setenv("HF_HUB_OFFLINE", "1")
     monkeypatch.setenv("TRANSFORMERS_OFFLINE", "1")
-    bundled = Path(engine.__file__).parents[1] / "systems"
     # The data files are stored per version. Use the version that the pinned
     # AISim marks as current, as the profiler does.
     vllm_version = perf_database.get_latest_database_version(
-        "b200_sxm", "vllm", systems_paths=str(bundled)
+        "b200_sxm", "vllm", systems_paths=str(aisim_systems)
     )
+    assert vllm_version is not None
     root = tmp_path / "dataset"
     systems = root / "systems"
     artifacts = []
@@ -341,11 +344,11 @@ def test_dataset_preserves_builtin_planner_estimates(tmp_path, monkeypatch, role
 
     # Retain the published tables unchanged and compile their actual op graphs.
     files = [
-        bundled / "b200_sxm.yaml",
-        *sorted((bundled / "data/b200_sxm").glob(f"*/vllm/{vllm_version}/*")),
+        aisim_systems / "b200_sxm.yaml",
+        *sorted((aisim_systems / "data/b200_sxm").glob(f"*/vllm/{vllm_version}/*")),
     ]
     for source in files:
-        relative = str(source.relative_to(bundled))
+        relative = str(source.relative_to(aisim_systems))
         retain(
             "systems/" + relative,
             source.read_bytes(),
@@ -415,7 +418,7 @@ def test_dataset_preserves_builtin_planner_estimates(tmp_path, monkeypatch, role
         identity=identity.model_dump(),
         requested_settings=None,
         artifacts=artifacts,
-        provenance={"source": "bundled operation tables"},
+        provenance={"source": "release-pinned AISim operation tables"},
         evidence_gaps=[],
     )
     (root / "manifest.json").write_text(json.dumps(manifest))

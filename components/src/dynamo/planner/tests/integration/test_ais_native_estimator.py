@@ -5,10 +5,6 @@
 
 from __future__ import annotations
 
-import os
-import subprocess
-import sys
-
 import pytest
 from aisim_core.sdk.engine import compile_engine
 
@@ -68,20 +64,9 @@ def _capabilities() -> EngineCapabilities:
     )
 
 
-@pytest.mark.timeout(600)
 def test_planner_uses_native_ais_for_estimates_and_capacity(
-    monkeypatch: pytest.MonkeyPatch,
+    aisim_systems, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            "from aisim_core.data.default_systems import default_systems_path; default_systems_path()",
-        ],
-        env={**os.environ, "HF_HUB_OFFLINE": "0"},
-        check=True,
-        timeout=540,
-    )
     monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
     assert compile_engine
     prefill_model = PlannerEnginePerfModel(
