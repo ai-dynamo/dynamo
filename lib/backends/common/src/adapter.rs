@@ -149,7 +149,9 @@ impl<T> Drop for CancelMonitorGuard<T> {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct EngineAdapter {
+    admission_gate: Option<Arc<crate::admission_gate::BackendAdmissionGate>>,
     engine: Arc<dyn LLMEngine>,
     mode: DisaggregationMode,
     first_token_source: Option<FirstTokenSource>,
@@ -168,12 +170,21 @@ impl EngineAdapter {
         request_tracker: Arc<RequestTracker>,
     ) -> Self {
         Self {
+            admission_gate: None,
             engine,
             mode,
             first_token_source: None,
             request_tracker,
             engine_cleanup: CancellationToken::new(),
         }
+    }
+
+    pub(crate) fn with_admission_gate(
+        mut self,
+        gate: Arc<crate::admission_gate::BackendAdmissionGate>,
+    ) -> Self {
+        self.admission_gate = Some(gate);
+        self
     }
 
     pub(crate) fn with_first_token_source(mut self, source: FirstTokenSource) -> Self {
@@ -284,12 +295,35 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
         &self,
         input: SingleIn<PreprocessedRequest>,
     ) -> Result<ManyOut<Annotated<LLMEngineOutput>>, Error> {
-        let (request, handle) = input.into_parts();
-        let ctx: Arc<dyn AsyncEngineContext> = handle.context();
-        let request_guard = match self.request_tracker.try_acquire() {
+        let ctx = input.context();
+        // The request belongs to the drain as soon as it enters the worker,
+        // including time spent waiting for an engine slot.
+        let guard = match self.request_tracker.try_acquire() {
             Ok(guard) => guard,
             Err(error) => return Ok(draining_response(ctx, error)),
         };
+        if let Some(gate) = &self.admission_gate
+            && !(self.mode.is_encode()
+                && input.is_encoder_result_release()
+                && self.engine.is_cleanup_request(&input))
+        {
+            let rank = crate::admission_gate::AdmissionRequest::dp_rank(&*input);
+            return gate
+                .admit(&ctx, rank, self.generate_tracked(input, guard))
+                .await;
+        }
+        self.generate_tracked(input, guard).await
+    }
+}
+
+impl EngineAdapter {
+    async fn generate_tracked(
+        &self,
+        input: SingleIn<PreprocessedRequest>,
+        request_guard: RequestGuard,
+    ) -> Result<ManyOut<Annotated<LLMEngineOutput>>, Error> {
+        let (request, handle) = input.into_parts();
+        let ctx: Arc<dyn AsyncEngineContext> = handle.context();
         let is_release = request
             .extra_args
             .as_ref()
@@ -971,29 +1005,35 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn adapter_tracks_request_until_response_stream_is_dropped() {
+    async fn shutdown_drains_the_admission_queue_and_rejects_later_arrivals() {
         let (engine, _) = MockEngine::new(vec![chunk::token(11)]);
         let tracker = RequestTracker::new();
         let adapter = EngineAdapter::with_request_tracker(
             engine,
             DisaggregationMode::Aggregated,
             Arc::clone(&tracker),
-        );
+        )
+        .with_admission_gate(crate::admission_gate::BackendAdmissionGate::with_test_capacity(1, 1));
 
         let input = Context::new(make_request(vec![1]));
         let stream = adapter.generate(input).await.unwrap();
         assert_eq!(tracker.inflight(), 1);
 
+        let mut queued = Box::pin(adapter.generate(Context::new(make_request(vec![2]))));
+        assert!(futures::poll!(&mut queued).is_pending());
+        assert_eq!(tracker.inflight(), 2);
         tracker.stop_accepting();
         let rejected = adapter
-            .generate(Context::new(make_request(vec![2])))
+            .generate(Context::new(make_request(vec![3])))
             .await
             .expect("a closed gate answers with a stream");
         let rejected: Vec<_> = rejected.collect().await;
         assert!(rejected.len() == 1 && rejected[0].err().is_some());
-        assert_eq!(tracker.inflight(), 1);
+        assert_eq!(tracker.inflight(), 2);
 
         drop(stream);
+        let response: Vec<_> = queued.await.unwrap().collect().await;
+        assert_eq!(response[0].data.as_ref().unwrap().token_ids, [11]);
         tokio::task::yield_now().await;
         assert_eq!(tracker.inflight(), 0);
     }

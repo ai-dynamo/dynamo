@@ -415,21 +415,23 @@ struct SelectedInstance {
     permit: Option<OccupancyPermit>,
 }
 
-/// At most one `list_and_watch` per endpoint, across all `PushRouter`
+/// At most one removal watcher per runtime endpoint, across all `PushRouter`
 /// instances. Entry removed on watcher exit so a later router can re-arm.
-static ENDPOINT_WATCHER_ACTIVE: std::sync::OnceLock<dashmap::DashMap<EndpointId, ()>> =
+static ENDPOINT_WATCHER_ACTIVE: std::sync::OnceLock<dashmap::DashMap<RuntimeEndpointId, ()>> =
     std::sync::OnceLock::new();
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct RuntimeEndpointId {
-    connection_id: u64,
+    // The watch task owns the endpoint and therefore this manager until its
+    // guard releases the key. A Kubernetes discovery ID may cover several DRTs.
+    network_manager: usize,
     endpoint_id: EndpointId,
 }
 
 impl RuntimeEndpointId {
     fn for_endpoint(endpoint: &Endpoint) -> Self {
         Self {
-            connection_id: endpoint.drt().connection_id(),
+            network_manager: Arc::as_ptr(&endpoint.drt().network_manager()).addr(),
             endpoint_id: endpoint.id(),
         }
     }
@@ -439,6 +441,40 @@ impl RuntimeEndpointId {
 static ENDPOINT_CACHE_INDEXER_WATCHER_ACTIVE: std::sync::OnceLock<
     dashmap::DashMap<RuntimeEndpointId, ()>,
 > = std::sync::OnceLock::new();
+
+struct InstanceWatcherGuard(RuntimeEndpointId);
+
+impl Drop for InstanceWatcherGuard {
+    fn drop(&mut self) {
+        if let Some(map) = ENDPOINT_WATCHER_ACTIVE.get() {
+            map.remove(&self.0);
+        }
+    }
+}
+
+// Each task monitors only one withdrawn process. Dropping it on re-addition
+// or at runtime shutdown also cancels an in-progress probe.
+type WithdrawalMonitors = tokio_stream::StreamMap<
+    (u64, String),
+    futures::stream::Once<tokio_util::task::AbortOnDropHandle<()>>,
+>;
+
+async fn monitor_withdrawal<T, U>(
+    dispatch: &dyn StreamingDispatch<T, U>,
+    monitors: &mut WithdrawalMonitors,
+    instance: &Instance,
+) where
+    T: Data + Serialize,
+    U: Data + for<'de> Deserialize<'de> + MaybeError,
+{
+    let key = (instance.id(), instance.transport.address().to_string());
+    if !monitors.contains_key(&key)
+        && let Some(monitor) = dispatch.on_route_withdrawn(instance).await
+    {
+        let task = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(monitor));
+        monitors.insert(key, futures::stream::once(task));
+    }
+}
 
 /// Watch discovery for instance removals and cancel pending response-stream
 /// registrations on the removed instance, unblocking queued requests with
@@ -460,10 +496,10 @@ fn spawn_instance_removal_watcher<T, U>(
 
     // One watcher per endpoint: if one is already running, skip.
     let guard = ENDPOINT_WATCHER_ACTIVE.get_or_init(dashmap::DashMap::new);
-    let endpoint_id = endpoint.id();
+    let endpoint_id = RuntimeEndpointId::for_endpoint(&endpoint);
     if guard.insert(endpoint_id.clone(), ()).is_some() {
         tracing::debug!(
-            ?endpoint_id,
+            ?endpoint_id.endpoint_id,
             "Instance removal watcher already running for this endpoint, skipping"
         );
         return;
@@ -474,18 +510,13 @@ fn spawn_instance_removal_watcher<T, U>(
     tokio::spawn(async move {
         // Release on every exit path (including panic); a leaked entry
         // silently disables removal cancellation until process restart.
-        struct GuardRelease(EndpointId);
-        impl Drop for GuardRelease {
-            fn drop(&mut self) {
-                if let Some(map) = ENDPOINT_WATCHER_ACTIVE.get() {
-                    map.remove(&self.0);
-                }
-            }
-        }
-        let _release = GuardRelease(endpoint_id);
+        let _release = InstanceWatcherGuard(endpoint_id);
 
         let namespace = endpoint.component().namespace().name();
         let component = endpoint.component().name().to_string();
+
+        let mut instances = HashMap::<EndpointInstanceId, Instance>::new();
+        let mut monitors = WithdrawalMonitors::new();
 
         // Reconnect on transient discovery failure; cancel-aware backoff.
         const RECONNECT_BACKOFF: std::time::Duration = std::time::Duration::from_secs(5);
@@ -514,18 +545,41 @@ fn spawn_instance_removal_watcher<T, U>(
                 tokio::select! {
                     event = stream.next() => {
                         match event {
-                            Some(Ok(DiscoveryEvent::Removed(id))) => {
-                                if let DiscoveryInstanceId::Endpoint(eid) = &id {
-                                    dispatch.on_instance_removed(eid).await;
+                            Some(Ok(DiscoveryEvent::Removed(DiscoveryInstanceId::Endpoint(id)))) => {
+                                if let Some(instance) = instances.remove(&id) {
+                                    monitor_withdrawal(dispatch.as_ref(), &mut monitors, &instance).await;
+                                } else {
+                                    // A duplicate removal carries no generation. A running
+                                    // monitor already owns this worker's pending registrations.
+                                    if !monitors.keys().any(|(worker, _)| *worker == id.instance_id) {
+                                        dispatch.on_instance_removed(&id).await;
+                                    }
                                 }
                             }
-                            Some(Ok(DiscoveryEvent::Added(DiscoveryInstance::Endpoint(inst)))) => {
-                                let eid: EndpointInstanceId = inst.endpoint_instance_id();
-                                dispatch.on_instance_added(&eid).await;
+                            Some(Ok(DiscoveryEvent::Added(DiscoveryInstance::Endpoint(instance)))) => {
+                                let id = instance.endpoint_instance_id();
+                                let address = instance.transport.address();
+                                if let Some(old) = instances.get(&id)
+                                    && old.transport.address() != address
+                                {
+                                    monitor_withdrawal(dispatch.as_ref(), &mut monitors, old).await;
+                                }
+                                monitors.remove(&(instance.id(), address.to_string()));
+                                dispatch.on_route_added(&instance).await;
+                                instances.insert(id, instance);
                             }
-                            Some(Ok(DiscoveryEvent::Added(_)))
-                            | Some(Ok(DiscoveryEvent::ModelTaintsUpdated(_)))
-                            | Some(Ok(DiscoveryEvent::Resync(_))) => {}
+                            Some(Ok(DiscoveryEvent::Resync(snapshot))) => {
+                                let present: HashSet<_> = snapshot.iter().map(DiscoveryInstance::id).collect();
+                                let absent: Vec<_> = instances.keys().filter(|id| {
+                                    !present.contains(&DiscoveryInstanceId::Endpoint((*id).clone()))
+                                }).cloned().collect();
+                                for id in absent {
+                                    if let Some(instance) = instances.remove(&id) {
+                                        monitor_withdrawal(dispatch.as_ref(), &mut monitors, &instance).await;
+                                    }
+                                }
+                            }
+                            Some(Ok(_)) => {}
                             Some(Err(e)) => {
                                 tracing::warn!(
                                     endpoint = %endpoint_name,
@@ -541,6 +595,7 @@ fn spawn_instance_removal_watcher<T, U>(
                             }
                         }
                     }
+                    _ = monitors.next(), if !monitors.is_empty() => {}
                     _ = cancel_token.cancelled() => {
                         break 'reconnect;
                     }
@@ -565,7 +620,6 @@ fn spawn_multimodal_cache_cleanup_watcher(
     let watcher_id = RuntimeEndpointId::for_endpoint(&endpoint);
     if guard.insert(watcher_id.clone(), ()).is_some() {
         tracing::debug!(
-            connection_id = watcher_id.connection_id,
             ?watcher_id.endpoint_id,
             "Multimodal cache cleanup watcher already running for this runtime endpoint, skipping"
         );
@@ -737,6 +791,28 @@ where
         StreamingDispatch::<T, U>::on_instance_removed(self.request_plane.as_ref(), id).await;
         for direct in self.drt.direct_dispatch_entries() {
             direct.on_instance_removed(id).await;
+        }
+    }
+
+    async fn on_route_withdrawn(
+        &self,
+        instance: &Instance,
+    ) -> Option<futures::future::BoxFuture<'static, ()>> {
+        let id = instance.endpoint_instance_id();
+        for direct in self.drt.direct_dispatch_entries() {
+            direct.on_instance_removed(&id).await;
+        }
+        if is_direct(instance) {
+            return None;
+        }
+        Some(self.request_plane.monitor_withdrawn_instance(instance))
+    }
+
+    async fn on_route_added(&self, instance: &Instance) {
+        self.request_plane.restore_route(instance);
+        let id = instance.endpoint_instance_id();
+        for direct in self.drt.direct_dispatch_entries() {
+            direct.on_instance_added(&id).await;
         }
     }
 
@@ -2862,7 +2938,8 @@ mod tests {
         use tracing::instrument::WithSubscriber;
 
         let _interest_guard = crate::test_utils::tracing_interest_guard();
-        const SECRET: &str = "opaque:///private-reference?token=private-token";
+        const WORKER_DIAGNOSTIC: &str = "file:///fixture-model.bin?shard=fixture-shard";
+        const CAUSE_DIAGNOSTIC: &str = "fixture-batch.json";
         let (client, rt) = options_test_client("test_fault_log_privacy").await;
         let instance_id = client.instance_ids()[0];
         let router =
@@ -2884,14 +2961,14 @@ mod tests {
             for (router, dp_rank) in [(&direct, None), (&router, Some(4)), (&router, None)] {
                 let error = DynamoError::builder()
                     .error_type(ErrorType::CannotConnect)
-                    .message(SECRET)
+                    .message(WORKER_DIAGNOSTIC)
                     .cause(
                         DynamoError::builder()
                             .error_type(dp_rank.map_or(
                                 ErrorType::WorkerOverloaded,
                                 ErrorType::WorkerRankOverloaded,
                             ))
-                            .message(SECRET)
+                            .message(CAUSE_DIAGNOSTIC)
                             .build(),
                     )
                     .build();
@@ -2902,12 +2979,12 @@ mod tests {
                         tracing::Span::none(),
                     )
                     .unwrap_err();
-                assert!(returned.to_string().contains(SECRET));
+                assert!(returned.to_string().contains(WORKER_DIAGNOSTIC));
                 assert!(is_worker_overloaded(returned.as_ref()));
             }
             let fault = DynamoError::builder()
                 .error_type(ErrorType::CannotConnect)
-                .message(SECRET)
+                .message(WORKER_DIAGNOSTIC)
                 .build();
             let returned = router
                 .wrap_with_fault_detection(
@@ -2916,7 +2993,7 @@ mod tests {
                     tracing::Span::none(),
                 )
                 .unwrap_err();
-            assert!(returned.to_string().contains(SECRET));
+            assert!(returned.to_string().contains(WORKER_DIAGNOSTIC));
             let response = TestResponse::from_err(fault);
             let input = ResponseStream::new(
                 Box::pin(tokio_stream::iter([response])),
@@ -2926,7 +3003,7 @@ mod tests {
                 .wrap_with_fault_detection(Ok(input), instance_id, tracing::Span::none())
                 .unwrap();
             let returned = stream.next().await.unwrap().err().unwrap();
-            assert_eq!(returned.message(), SECRET);
+            assert_eq!(returned.message(), WORKER_DIAGNOSTIC);
         }
         .with_subscriber(subscriber)
         .await;
@@ -2937,8 +3014,8 @@ mod tests {
         assert!(logs.contains("Leaving instance"), "{logs}");
         assert!(logs.contains("Marking instance"), "{logs}");
         assert!(logs.contains("Reporting instance"), "{logs}");
-        for secret in [SECRET, "private-reference", "private-token"] {
-            assert!(!logs.contains(secret), "worker diagnostic leaked: {logs}");
+        for part in ["fixture-model.bin", "fixture-shard", CAUSE_DIAGNOSTIC] {
+            assert!(!logs.contains(part), "worker diagnostic leaked: {logs}");
         }
         assert!(logs.contains("capacity.worker_overloaded"), "{logs}");
         assert!(
@@ -3858,21 +3935,17 @@ mod tests {
         };
 
         // Mimic the production code's pre-spawn dedup insert.
+        let endpoint_id = RuntimeEndpointId {
+            network_manager: 1,
+            endpoint_id,
+        };
         let map = ENDPOINT_WATCHER_ACTIVE.get_or_init(dashmap::DashMap::new);
         map.insert(endpoint_id.clone(), ());
 
         let endpoint_id_clone = endpoint_id.clone();
         let join = tokio::spawn(async move {
             // Same shape as in spawn_instance_removal_watcher.
-            struct GuardRelease(EndpointId);
-            impl Drop for GuardRelease {
-                fn drop(&mut self) {
-                    if let Some(map) = ENDPOINT_WATCHER_ACTIVE.get() {
-                        map.remove(&self.0);
-                    }
-                }
-            }
-            let _release = GuardRelease(endpoint_id_clone);
+            let _release = InstanceWatcherGuard(endpoint_id_clone);
             panic!("simulated watcher-task panic");
         });
 
@@ -3895,20 +3968,16 @@ mod tests {
             name: "normal-test-endpoint".to_string(),
         };
 
+        let endpoint_id = RuntimeEndpointId {
+            network_manager: 1,
+            endpoint_id,
+        };
         let map = ENDPOINT_WATCHER_ACTIVE.get_or_init(dashmap::DashMap::new);
         map.insert(endpoint_id.clone(), ());
 
         let endpoint_id_clone = endpoint_id.clone();
         tokio::spawn(async move {
-            struct GuardRelease(EndpointId);
-            impl Drop for GuardRelease {
-                fn drop(&mut self) {
-                    if let Some(map) = ENDPOINT_WATCHER_ACTIVE.get() {
-                        map.remove(&self.0);
-                    }
-                }
-            }
-            let _release = GuardRelease(endpoint_id_clone);
+            let _release = InstanceWatcherGuard(endpoint_id_clone);
             // task body returns normally
         })
         .await
@@ -3938,7 +4007,7 @@ mod tests {
         let second = RuntimeEndpointId::for_endpoint(&endpoint(&second));
 
         assert_eq!(first.endpoint_id, second.endpoint_id);
-        assert_ne!(first.connection_id, second.connection_id);
+        assert_ne!(first.network_manager, second.network_manager);
         assert_ne!(first, second);
 
         runtime.shutdown();

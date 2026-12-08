@@ -1743,6 +1743,17 @@ impl DistributedRuntime {
         })
     }
 
+    /// Wait for frontend request draining and transport cleanup.
+    fn shutdown_frontend<'p>(&self, py: Python<'p>) -> PyResult<Bound<'p, PyAny>> {
+        let inner = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            inner
+                .shutdown_frontend()
+                .await
+                .map_err(|error| pyo3::exceptions::PyRuntimeError::new_err(error.to_string()))
+        })
+    }
+
     /// The response transport this runtime uses ("tcp", "quic" or "velo"),
     /// after the default and the TLS fallback are applied.
     #[getter]
@@ -1941,7 +1952,8 @@ impl Endpoint {
         })
     }
 
-    #[pyo3(signature = (generator, graceful_shutdown = true, metrics_labels = None, health_check_payload = None, *, track_response_completion = false))]
+    #[pyo3(signature = (generator, graceful_shutdown = true, metrics_labels = None, health_check_payload = None, *, track_response_completion = false, _shutdown_tracker = None))]
+    #[allow(clippy::too_many_arguments)]
     fn serve_endpoint<'p>(
         &self,
         py: Python<'p>,
@@ -1950,7 +1962,9 @@ impl Endpoint {
         metrics_labels: Option<Vec<(String, String)>>,
         health_check_payload: Option<&Bound<'p, PyDict>>,
         track_response_completion: bool,
+        _shutdown_tracker: Option<PyRef<'_, shutdown::ShutdownRequestTracker>>,
     ) -> PyResult<Bound<'p, PyAny>> {
+        let requests = _shutdown_tracker.map(|tracker| tracker.inner.clone());
         // The network engines read the role per request, so one recorded later
         // by `register_model` takes effect from then on, through the gate of
         // the worker this endpoint serves for.
@@ -2004,6 +2018,7 @@ impl Endpoint {
                     self.event_loop.clone(),
                     backend_role,
                     admission,
+                    requests,
                 )),
                 python_payload::PythonIngressPayloadAdapter,
             )
@@ -2015,7 +2030,7 @@ impl Endpoint {
                 generator,
                 self.event_loop.clone(),
             )?);
-            let network_engine = Arc::new(engine.network_engine(backend_role, admission));
+            let network_engine = Arc::new(engine.network_engine(backend_role, admission, requests));
             let ingress = PythonServerStreamingIngress::for_engine_with_adapter(
                 network_engine,
                 python_payload::PythonIngressPayloadAdapter,

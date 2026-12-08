@@ -27,12 +27,12 @@ use dynamo_runtime::protocols::EndpointId;
 use dynamo_runtime::system_health::ReadinessHold;
 use dynamo_runtime::telemetry::LifecycleOperationRole;
 use dynamo_runtime::traits::DistributedRuntimeProvider;
-use dynamo_runtime::worker::EXIT_CODE_SHUTDOWN_TIMEOUT;
+use dynamo_runtime::worker::{EXIT_CODE_SHUTDOWN_TIMEOUT, force_exit_on_shutdown_timeout};
 use dynamo_runtime::{DistributedRuntime, Runtime};
 use tokio_util::sync::CancellationToken;
 
 use crate::adapter::{EngineAdapter, RawEngineAdapter};
-use crate::admission_gate::{AdmissionEngine, WorkerAdmissionGate};
+use crate::admission_gate::WorkerAdmissionGate;
 use crate::disagg::DisaggregationMode;
 use crate::engine::{
     EngineConfig, KvEventSource, LLMEngine, MetricsBindings, MetricsCtx, RawEngine,
@@ -614,17 +614,14 @@ impl Worker {
                 &mut signal_handle,
             )
             .await;
-        let teardown_bound = self
-            .shutdown_budget
-            .and_then(|budget| budget.remaining())
-            .unwrap_or_else(crate::shutdown::graceful_shutdown_timeout);
+        let budget = self.arm_shutdown_budget();
+        let teardown_bound = budget
+            .allowance(Stage::Runtime)
+            .unwrap_or_else(cleanup_timeout);
         let teardown_bound = self.cleanup_deadline.map_or(teardown_bound, |deadline| {
             teardown_bound.min(deadline.saturating_duration_since(std::time::Instant::now()))
         });
         let runtime_started = std::time::Instant::now();
-        let budget = self
-            .shutdown_budget
-            .unwrap_or_else(ShutdownBudget::unbounded);
         self.observe_stage(&StageOutcome::new(
             Stage::Runtime,
             StageReason::Started,
@@ -698,13 +695,15 @@ impl Worker {
         if let Some(shutdown) = shutdown {
             let token = shutdown.clone();
             let started_at = Arc::clone(&self.shutdown_started_at);
-            let config = self.config.shutdown;
+            let total = force_exit_deadline(&self.config.shutdown);
+            runtime.register_worker_shutdown_timeout(total);
             *signal_handle = Some(tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
                 async move {
                     token.cancelled().await;
-                    let _ = started_at.set(std::time::Instant::now());
-                    *watchdog.lock().unwrap_or_else(|e| e.into_inner()) =
-                        Some(Self::arm_hard_watchdog(force_exit_deadline(&config)));
+                    let origin = *started_at.get_or_init(std::time::Instant::now);
+                    *watchdog.lock().unwrap_or_else(|e| e.into_inner()) = Some(
+                        Self::arm_hard_watchdog(total.saturating_sub(origin.elapsed())),
+                    );
                 },
             )));
             return self.run_with_shutdown(runtime, drt, shutdown).await;
@@ -744,10 +743,11 @@ impl Worker {
                     _ = sigint.recv() => tracing::info!("SIGINT received"),
                     _ = signal_token.cancelled() => {}
                 }
-                let _ = started_at.set(std::time::Instant::now());
-                *watchdog.lock().unwrap_or_else(|e| e.into_inner()) = Some(
-                    Self::arm_hard_watchdog(force_exit_deadline(&shutdown_config)),
-                );
+                let origin = *started_at.get_or_init(std::time::Instant::now);
+                let remaining =
+                    force_exit_deadline(&shutdown_config).saturating_sub(origin.elapsed());
+                *watchdog.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(Self::arm_hard_watchdog(remaining));
                 signal_token.cancel();
 
                 // Keep listening. Tokio installs its `sigaction` process-wide and
@@ -765,7 +765,7 @@ impl Worker {
                  exiting immediately with code {}. Engine cleanup may not have run.",
                     EXIT_CODE_SHUTDOWN_TIMEOUT
                 );
-                std::process::exit(EXIT_CODE_SHUTDOWN_TIMEOUT);
+                force_exit_on_shutdown_timeout();
             },
         )));
 
@@ -821,7 +821,7 @@ impl Worker {
                                 deadline.as_secs(),
                                 EXIT_CODE_SHUTDOWN_TIMEOUT,
                             );
-                            std::process::exit(EXIT_CODE_SHUTDOWN_TIMEOUT);
+                            force_exit_on_shutdown_timeout();
                         }
                     };
                     match lost {
@@ -1248,26 +1248,18 @@ impl Worker {
     ///
     /// The OS thread does not need Tokio or the GIL. Only explicit completion
     /// after runtime teardown disarms it; dropping a cancelled run does not.
-    ///
-    /// `eprintln!`, not `tracing!` — the subscriber may be behind the same blocked
-    /// thread this exists to escape. `process::exit` runs no destructors, which is
-    /// the point of a last resort.
     fn arm_hard_watchdog(deadline: Duration) -> std::sync::mpsc::Sender<()> {
         let (complete, receiver) = std::sync::mpsc::channel();
         let started = std::time::Instant::now();
         std::thread::spawn(move || {
-            if receiver.recv_timeout(deadline).is_ok() {
+            if receiver
+                .recv_timeout(deadline.saturating_sub(started.elapsed()))
+                .is_ok()
+            {
                 return;
             }
             std::thread::sleep(deadline.saturating_sub(started.elapsed()));
-            eprintln!(
-                "ERROR: graceful shutdown exceeded {}s and the runtime did not force-exit \
-             (an engine cleanup that blocks rather than awaits will do this); \
-             force-exiting with code {}. Engine resources may not have been released.",
-                deadline.as_secs(),
-                EXIT_CODE_SHUTDOWN_TIMEOUT,
-            );
-            std::process::exit(EXIT_CODE_SHUTDOWN_TIMEOUT);
+            force_exit_on_shutdown_timeout();
         });
         complete
     }
@@ -1341,24 +1333,20 @@ impl Worker {
         // without this an engine could hang the process indefinitely.
         // Pre-cleanup stages withhold this allowance inside the total deadline.
         // An exhausted deadline cannot be extended by cleanup.
-        let budget = match self.shutdown_budget {
-            None => ShutdownBudget::from_config(&self.config.shutdown).stage_max(Stage::Cleanup),
-            Some(armed) => armed
-                .allowance(Stage::Cleanup)
-                .unwrap_or_else(cleanup_timeout),
-        };
+        let budget = self.arm_shutdown_budget();
+        let allowance = budget
+            .allowance(Stage::Cleanup)
+            .unwrap_or_else(cleanup_timeout);
         // Runtime teardown spends what is left of this same cleanup allowance.
         // The total watchdog remains armed until both stages have finished.
-        self.cleanup_deadline = Some(cleanup_start + budget);
+        self.cleanup_deadline = Some(cleanup_start + allowance);
         self.observe_stage(&StageOutcome::new(
             Stage::Cleanup,
             StageReason::Started,
             Duration::ZERO,
-            &self
-                .shutdown_budget
-                .unwrap_or_else(ShutdownBudget::unbounded),
+            &budget,
         ));
-        let cleanup_reason = match tokio::time::timeout(budget, self.engine.cleanup()).await {
+        let cleanup_reason = match tokio::time::timeout(allowance, self.engine.cleanup()).await {
             Ok(Ok(())) => {
                 tracing::info!("Engine cleanup complete");
                 StageReason::Completed
@@ -1370,7 +1358,7 @@ impl Worker {
             }
             Err(_) => {
                 tracing::error!(
-                    timeout_secs = budget.as_secs(),
+                    timeout_secs = allowance.as_secs(),
                     "engine cleanup exceeded its budget; abandoning it and continuing shutdown. \
                      Set {} to override.",
                     CLEANUP_TIMEOUT_ENV
@@ -1383,9 +1371,7 @@ impl Worker {
             Stage::Cleanup,
             cleanup_reason,
             cleanup_start.elapsed(),
-            &self
-                .shutdown_budget
-                .unwrap_or_else(ShutdownBudget::unbounded),
+            &budget,
         );
         // Logged as well as measured: every other stage emits a record, and a
         // log-only consumer was seeing six stages where there are seven.
@@ -1515,7 +1501,6 @@ impl Worker {
                 {
                     engine_adapter = engine_adapter.with_first_token_source(source);
                 }
-                let engine_adapter = Arc::new(engine_adapter);
                 let lifecycle_role = match self.config.disaggregation_mode {
                     DisaggregationMode::Prefill => LifecycleOperationRole::Prefill,
                     DisaggregationMode::Decode => LifecycleOperationRole::Decode,
@@ -1528,17 +1513,8 @@ impl Worker {
                 // the adapter directly, outside admission.
                 let admission_gate = self.admission_gate.get()?;
                 admission_gate.record_model_card(local_model.card());
-                let admitted_engine = if self.config.disaggregation_mode.is_encode() {
-                    AdmissionEngine::new_with_cleanup(admission_gate, engine_adapter.clone(), {
-                        let engine = engine.clone();
-                        move |request| {
-                            request.is_encoder_result_release()
-                                && engine.is_cleanup_request(request)
-                        }
-                    })
-                } else {
-                    AdmissionEngine::new(admission_gate, engine_adapter.clone())
-                };
+                let admitted_engine =
+                    Arc::new(engine_adapter.clone().with_admission_gate(admission_gate));
                 let ingress =
                     Ingress::for_engine_with_lifecycle_role(admitted_engine, lifecycle_role)
                         .map_err(|e| {
@@ -1547,7 +1523,9 @@ impl Worker {
                                 format!("ingress: {e}"),
                             )
                         })?;
-                let probe = Arc::new(crate::adapter::JsonProbeAdapter::new(engine_adapter));
+                let probe = Arc::new(crate::adapter::JsonProbeAdapter::new(Arc::new(
+                    engine_adapter,
+                )));
                 (ingress, probe)
             }
             EngineKind::Raw(engine) => {
@@ -3669,22 +3647,21 @@ mod tests {
     /// the post-signal deadline) could hang the process forever.
     #[tokio::test(start_paused = true)]
     async fn cleanup_once_is_bounded_when_engine_hangs() {
-        let mut worker = worker_with(Arc::new(HangingCleanupEngine));
-        worker.config.shutdown.cleanup_timeout_secs = Some(0.1);
-        worker.state = LifecycleState::StartFailed;
-        let started = tokio::time::Instant::now();
+        for (total, cleanup) in [(1.0, 0.1), (0.1, 1.0)] {
+            let mut worker = worker_with(Arc::new(HangingCleanupEngine));
+            worker.config.shutdown.total_secs = Some(total);
+            worker.config.shutdown.cleanup_timeout_secs = Some(cleanup);
+            worker.state = LifecycleState::StartFailed;
+            let started = tokio::time::Instant::now();
 
-        // Outer guard is far larger than the cleanup budget: if cleanup_once
-        // were still unbounded this would hang rather than fail.
-        tokio::time::timeout(Duration::from_secs(3600), worker.cleanup_once())
-            .await
-            .expect("cleanup_once must be bounded; it hung past the outer guard");
+            tokio::time::timeout(Duration::from_secs(10), worker.cleanup_once())
+                .await
+                .expect("failed startup must still bound engine cleanup");
 
-        // State advances despite the timeout so shutdown continues to
-        // transport teardown instead of retrying a wedged teardown.
-        assert_eq!(worker.state, LifecycleState::Stopped);
-        assert_eq!(started.elapsed(), Duration::from_millis(100));
-        assert!(worker.cleanup_abandoned);
+            assert_eq!(worker.state, LifecycleState::Stopped);
+            assert_eq!(started.elapsed(), Duration::from_millis(100));
+            assert!(worker.cleanup_abandoned);
+        }
     }
 
     // The pre-start shutdown path is handled in `run_inner` via a

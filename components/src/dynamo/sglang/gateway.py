@@ -235,47 +235,26 @@ def child_shutdown_timeout() -> float:
     return get_grace_period_seconds() + CHILD_DRAIN_AND_CLEANUP_SECS
 
 
-def start_parent_watchdog(
-    parent_pid: int,
-    on_parent_death: Optional[Callable[[], None]] = None,
-    poll_seconds: float = 2.0,
-) -> threading.Thread:
-    """The leader owns the schedulers; a child that outlives it would stay registered
-    and fail every request. Ask the kernel for SIGTERM on parent death and poll as a
-    fallback for the window before the flag is set and for non-Linux hosts."""
-    if on_parent_death is None:
-
-        def on_parent_death() -> None:
-            logging.error(
-                "gateway parent pid=%d is gone; shutting down child pid=%d",
-                parent_pid,
-                os.getpid(),
-            )
-            os.kill(os.getpid(), signal.SIGTERM)
-
+def start_parent_watchdog(parent_pid: int) -> None:
+    """Shut down once when the gateway parent that owns the schedulers exits."""
     try:
         libc = ctypes.CDLL("libc.so.6", use_errno=True)
-        libc.prctl(1, signal.SIGTERM)  # PR_SET_PDEATHSIG
+        armed = libc.prctl(1, signal.SIGTERM) == 0  # PR_SET_PDEATHSIG
     except (OSError, AttributeError):
-        pass
+        armed = False
+
+    # The parent may have died before prctl. There is no engine to attach to.
+    if os.getppid() != parent_pid:
+        raise RuntimeError("Gateway parent exited before the child could attach")
+    if armed:
+        return
 
     def poll() -> None:
-        while True:
-            try:
-                os.kill(parent_pid, 0)
-            except ProcessLookupError:
-                on_parent_death()
-                return
-            except PermissionError:
-                pass
-            if os.getppid() != parent_pid:
-                on_parent_death()
-                return
-            threading.Event().wait(poll_seconds)
+        while os.getppid() == parent_pid:
+            time.sleep(2.0)
+        os.kill(os.getpid(), signal.SIGTERM)
 
-    thread = threading.Thread(target=poll, name="gateway-parent-watchdog", daemon=True)
-    thread.start()
-    return thread
+    threading.Thread(target=poll, name="gateway-parent-watchdog", daemon=True).start()
 
 
 def metrics_fanout_endpoint() -> Optional[str]:

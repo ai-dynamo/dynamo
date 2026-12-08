@@ -552,7 +552,7 @@ struct RegistrationShard {
 
 #[derive(Default)]
 struct ServerIndexes {
-    registration_instance: HashMap<Uuid, EndpointInstanceId>,
+    registration_instance: HashMap<Uuid, (EndpointInstanceId, Option<Uuid>)>,
     instance_registrations: HashMap<EndpointInstanceId, Vec<Uuid>>,
     removed_instances: InstanceTombstones,
     connection_bundles: HashMap<usize, Uuid>,
@@ -841,15 +841,24 @@ impl QuicResponseServer {
     }
 
     pub async fn associate_instance(&self, registration_id: Uuid, id: &EndpointInstanceId) -> bool {
+        self.associate_process(registration_id, id, None).await
+    }
+
+    async fn associate_process(
+        &self,
+        registration_id: Uuid,
+        id: &EndpointInstanceId,
+        incarnation: Option<Uuid>,
+    ) -> bool {
         let mut indexes = self.state.indexes.lock();
-        if indexes.removed_instances.contains(id) {
+        if indexes.removed_instances.contains_process(id, incarnation) {
             drop(indexes);
             remove_registration(&self.state, registration_id);
             return false;
         }
         indexes
             .registration_instance
-            .insert(registration_id, id.clone());
+            .insert(registration_id, (id.clone(), incarnation));
         indexes
             .instance_registrations
             .entry(id.clone())
@@ -889,6 +898,37 @@ impl QuicResponseServer {
 
 #[async_trait::async_trait]
 impl super::RegisteredResponsePlane for QuicResponseServer {
+    fn withdraw_instance(&self, id: &EndpointInstanceId, incarnation: Option<Uuid>) -> Vec<Uuid> {
+        let mut indexes = self.state.indexes.lock();
+        indexes.removed_instances.insert_process(id, incarnation);
+        indexes
+            .instance_registrations
+            .get(id)
+            .into_iter()
+            .flatten()
+            .filter(|rid| {
+                indexes
+                    .registration_instance
+                    .get(rid)
+                    .is_some_and(|(_, owner)| *owner == incarnation)
+            })
+            .copied()
+            .collect()
+    }
+
+    fn has_withdrawn_streams(&self, streams: &[Uuid]) -> bool {
+        let indexes = self.state.indexes.lock();
+        streams
+            .iter()
+            .any(|id| indexes.registration_instance.contains_key(id))
+    }
+
+    fn cancel_withdrawn_streams(&self, streams: &[Uuid]) {
+        for &id in streams {
+            remove_registration(&self.state, id);
+        }
+    }
+
     fn register_stream(
         self: Arc<Self>,
         context: Arc<dyn AsyncEngineContext>,
@@ -897,8 +937,13 @@ impl super::RegisteredResponsePlane for QuicResponseServer {
         Ok(QuicResponseServer::register_response(&self, context))
     }
 
-    async fn associate_instance(&self, registration_id: Uuid, id: &EndpointInstanceId) -> bool {
-        QuicResponseServer::associate_instance(self, registration_id, id).await
+    async fn associate_process(
+        &self,
+        registration_id: Uuid,
+        id: &EndpointInstanceId,
+        incarnation: Option<Uuid>,
+    ) -> bool {
+        QuicResponseServer::associate_process(self, registration_id, id, incarnation).await
     }
 
     async fn cancel_response(&self, registration_id: Uuid) {
@@ -907,6 +952,14 @@ impl super::RegisteredResponsePlane for QuicResponseServer {
 
     async fn cancel_instance_streams(&self, id: &EndpointInstanceId) -> usize {
         QuicResponseServer::cancel_instance_streams(self, id).await
+    }
+
+    fn restore_process(&self, id: &EndpointInstanceId, incarnation: Option<Uuid>) {
+        self.state
+            .indexes
+            .lock()
+            .removed_instances
+            .restore_process(id, incarnation);
     }
 
     async fn clear_instance_tombstone(&self, id: &EndpointInstanceId) {
@@ -959,7 +1012,7 @@ fn remove_registration_data(state: &ServerState, registration_id: Uuid) {
 
 fn remove_registration(state: &ServerState, registration_id: Uuid) {
     let mut indexes = state.indexes.lock();
-    if let Some(instance) = indexes.registration_instance.remove(&registration_id)
+    if let Some((instance, _)) = indexes.registration_instance.remove(&registration_id)
         && let Some(registrations) = indexes.instance_registrations.get_mut(&instance)
     {
         registrations.retain(|candidate| *candidate != registration_id);
@@ -973,7 +1026,7 @@ fn remove_registration(state: &ServerState, registration_id: Uuid) {
 
 fn fail_registration(state: &ServerState, registration_id: Uuid, reason: &str) {
     let mut indexes = state.indexes.lock();
-    if let Some(instance) = indexes.registration_instance.remove(&registration_id)
+    if let Some((instance, _)) = indexes.registration_instance.remove(&registration_id)
         && let Some(registrations) = indexes.instance_registrations.get_mut(&instance)
     {
         registrations.retain(|candidate| *candidate != registration_id);
@@ -3341,7 +3394,7 @@ mod tests {
             let mut indexes = state.indexes.lock();
             indexes
                 .registration_instance
-                .insert(full_id, instance.clone());
+                .insert(full_id, (instance.clone(), None));
             indexes
                 .instance_registrations
                 .insert(instance.clone(), vec![full_id]);
@@ -3428,7 +3481,7 @@ mod tests {
                 let mut indexes = state.indexes.lock();
                 indexes
                     .registration_instance
-                    .insert(registration_id, instance.clone());
+                    .insert(registration_id, (instance.clone(), None));
                 indexes
                     .instance_registrations
                     .insert(instance.clone(), vec![registration_id]);

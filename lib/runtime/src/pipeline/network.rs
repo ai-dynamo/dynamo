@@ -513,10 +513,35 @@ pub trait ResponseService {
     async fn register(&self, options: StreamOptions) -> PendingConnections;
 }
 
+// A process-specific address protects pending requests when a replacement Pod
+// reuses the same discovery ID. Legacy clients forward the address verbatim.
+pub(crate) fn process_address_suffix() -> &'static str {
+    static SUFFIX: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| format!("-p{}", uuid::Uuid::new_v4().simple()));
+    &SUFFIX
+}
+
+pub(crate) fn address_incarnation(address: &str) -> Option<uuid::Uuid> {
+    let (_, nonce) = address.rsplit_once("-p")?;
+    (nonce.len() == 32)
+        .then(|| uuid::Uuid::try_parse_ascii(nonce.as_bytes()).ok())
+        .flatten()
+}
+
+pub(crate) const WORKER_LIVENESS_PROBE: &[u8] = b"DynamoWorkerLiveness/1";
+
 /// A response plane that registers each response stream by id and leaves any
 /// request stream to the TCP callback server. QUIC and Velo work this way.
 #[async_trait]
 pub(crate) trait RegisteredResponsePlane: Send + Sync {
+    /// Fence new registrations and capture those owned by this worker when it withdrew.
+    fn withdraw_instance(
+        &self,
+        instance: &crate::discovery::EndpointInstanceId,
+        incarnation: Option<uuid::Uuid>,
+    ) -> Vec<uuid::Uuid>;
+    fn has_withdrawn_streams(&self, streams: &[uuid::Uuid]) -> bool;
+    fn cancel_withdrawn_streams(&self, streams: &[uuid::Uuid]);
     /// QUIC ignores `defer_cancellation_until_prologue`.
     fn register_stream(
         self: Arc<Self>,
@@ -526,10 +551,20 @@ pub(crate) trait RegisteredResponsePlane: Send + Sync {
 
     /// Link a registration to its worker. Returns `false` and cancels the
     /// registration when discovery has just removed that worker.
+    #[cfg(test)]
     async fn associate_instance(
         &self,
         registration_id: uuid::Uuid,
         instance: &crate::discovery::EndpointInstanceId,
+    ) -> bool {
+        self.associate_process(registration_id, instance, None)
+            .await
+    }
+    async fn associate_process(
+        &self,
+        registration_id: uuid::Uuid,
+        instance: &crate::discovery::EndpointInstanceId,
+        incarnation: Option<uuid::Uuid>,
     ) -> bool;
 
     async fn cancel_response(&self, registration_id: uuid::Uuid);
@@ -540,6 +575,11 @@ pub(crate) trait RegisteredResponsePlane: Send + Sync {
         instance: &crate::discovery::EndpointInstanceId,
     ) -> usize;
 
+    fn restore_process(
+        &self,
+        instance: &crate::discovery::EndpointInstanceId,
+        incarnation: Option<uuid::Uuid>,
+    );
     async fn clear_instance_tombstone(&self, instance: &crate::discovery::EndpointInstanceId);
 }
 

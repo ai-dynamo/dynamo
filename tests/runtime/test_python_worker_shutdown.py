@@ -3,12 +3,14 @@
 
 import asyncio
 import uuid
+from pathlib import Path
 
 import httpx
 import pytest
 
 from dynamo._core import DistributedRuntime
 from dynamo.common.utils.worker_shutdown import WorkerShutdown, serve_endpoint
+from dynamo.llm import ModelInput, ModelType, WorkerType, register_model
 
 pytestmark = [
     pytest.mark.pre_merge,
@@ -55,12 +57,14 @@ async def test_python_draining_rejection_survives_transport(
     runtime_services_dynamic_ports,
     dynamo_dynamic_ports,
 ):
-    """A closed gate must reach the caller as Unavailable on either transport."""
+    """Drain already-queued work, and return Unavailable to later callers."""
     system_port = dynamo_dynamic_ports.system_ports[0]
     monkeypatch.setenv("DYN_SYSTEM_PORT", str(system_port))
     monkeypatch.setenv("DYN_GRACEFUL_SHUTDOWN_GRACE_PERIOD_SECS", "0")
     monkeypatch.setenv("DYN_WORKER_GRACEFUL_SHUTDOWN_TIMEOUT", "5")
     monkeypatch.setenv("DYN_WORKER_SHUTDOWN_CLEANUP_TIMEOUT_SECS", "1")
+    monkeypatch.setenv("DYN_BACKEND_ADMISSION_ENGINE_REQUEST_LIMIT", "1")
+    monkeypatch.setenv("DYN_BACKEND_ADMISSION_REQUEST_QUEUE_LIMIT", "2")
     runtime = DistributedRuntime(
         asyncio.get_running_loop(),
         discovery_backend,
@@ -73,18 +77,38 @@ async def test_python_draining_rejection_survives_transport(
     cleanup_entered = asyncio.Event()
     release_cleanup = asyncio.Event()
 
+    occupied = asyncio.Event()
+    release_slot = asyncio.Event()
+
     async def pull_handler(request, context=None):
+        if request.get("hold"):
+            occupied.set()
+            await release_slot.wait()
         yield {"value": 1}
 
     async def push_handler(request, context=None, response_sender=None):
-        if response_sender is None:
-            yield {"value": 1}
-        else:
-            response_sender.send({"value": 1})
+        async for item in pull_handler(request, context):
+            if response_sender is None:
+                yield item
+            else:
+                response_sender.send(item)
+        if response_sender is not None:
             response_sender.close()
 
     async def worker():
         try:
+            model = (
+                Path(__file__).resolve().parents[2]
+                / "lib/frontend/llm/tests/data/sample-models/TinyLlama_v1.1"
+            )
+            await register_model(
+                ModelInput.Tokens,
+                ModelType.Chat,
+                endpoint,
+                str(model),
+                worker_type=WorkerType.Aggregated,
+                ignore_weights=True,
+            )
             await serve_endpoint(
                 endpoint, push_handler if push else pull_handler, shutdown=shutdown
             )
@@ -98,13 +122,26 @@ async def test_python_draining_rejection_survives_transport(
     try:
         client = await endpoint.client()
         instances = await asyncio.wait_for(client.wait_for_instances(), 10)
-        stream = await client.direct({}, instances[0], annotated=False)
-        assert [item async for item in stream] == [{"value": 1}]
-        shutdown.accepting = False
+
+        async def request(body):
+            stream = await client.direct(body, instances[0], annotated=False)
+            return [item async for item in stream]
+
+        first = asyncio.create_task(request({"hold": True}))
+        await asyncio.wait_for(occupied.wait(), 5)
+        queued = asyncio.create_task(request({}))
+        async with asyncio.timeout(5):
+            while shutdown.inflight != 2:
+                await asyncio.sleep(0.01)
+        assert not queued.done()
+        shutdown.stop_admission()
         stream = await client.direct({}, instances[0])
         with pytest.raises(ValueError, match="Unavailable: worker is not accepting"):
             async for _ in stream:
                 pytest.fail("a draining worker emitted data")
+        release_slot.set()
+        assert await first == [{"value": 1}]
+        assert await queued == [{"value": 1}]
         requested = True
         if request_plane == "tcp" and not push:
             entered = asyncio.Event()
@@ -159,6 +196,7 @@ async def test_python_draining_rejection_survives_transport(
                 for line in samples
             )
     finally:
+        release_slot.set()
         release_cleanup.set()
         if not requested:
             shutdown.request_shutdown()

@@ -235,12 +235,6 @@ class OmniHandler(BaseOmniHandler):
             media_output_http_url: Base URL for rewriting media paths in responses.
         """
         self._image_edit_limits = ImageEditLimits.from_env()
-        super().__init__(
-            runtime=runtime,
-            config=config,
-            default_sampling_params=default_sampling_params,
-            shutdown_event=shutdown_event,
-        )
         self.media_output_fs = media_output_fs
         self.media_output_http_url = media_output_http_url
         self._image_loader = ImageLoader()
@@ -262,13 +256,23 @@ class OmniHandler(BaseOmniHandler):
             image_png_compression_level=config.image_png_compression_level,
         )
 
-        # Audio/TTS handler — composition, not inheritance.
-        self.audio = AudioGenerationHandler(
+        super().__init__(
+            runtime=runtime,
             config=config,
-            engine_client=self.engine_client,
-            media_output_fs=media_output_fs,
-            media_output_http_url=media_output_http_url,
+            default_sampling_params=default_sampling_params,
+            shutdown_event=shutdown_event,
         )
+        try:
+            # Audio/TTS handler — composition, not inheritance.
+            self.audio = AudioGenerationHandler(
+                config=config,
+                engine_client=self.engine_client,
+                media_output_fs=media_output_fs,
+                media_output_http_url=media_output_http_url,
+            )
+        except BaseException:
+            self.cleanup()
+            raise
 
     @functools.cached_property
     def _lora_enabled(self) -> bool:

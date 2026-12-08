@@ -416,7 +416,7 @@ async def worker(argv: list[str] | None = None) -> None:
 
         async def close_artifacts() -> None:
             # A request can still be finalizing its upload after engine cleanup.
-            await shutdown.idle.wait()
+            await shutdown.wait_for_idle()
             await close_configured_artifact_runtime()
 
         shutdown.finalize_worker = close_artifacts

@@ -96,6 +96,15 @@ JsonLike = Any
 
 RequestHandler = Callable[..., AsyncIterator[JsonLike]]
 
+class _ShutdownRequestTracker:
+    @property
+    def accepting(self) -> bool: ...
+    @property
+    def inflight(self) -> int: ...
+    def acquire(self) -> object: ...
+    def stop_accepting(self) -> None: ...
+    async def wait_for_idle(self) -> None: ...
+
 class _ShutdownSignals:
     def __init__(self, timeout_secs: float, parent_fd: Optional[int]) -> None: ...
     def intercept(self, sig: int) -> None: ...
@@ -186,6 +195,10 @@ class DistributedRuntime:
         """
         ...
 
+    async def shutdown_frontend(self) -> None:
+        """Wait for the HTTP drain window and subsequent transport teardown."""
+        ...
+
     @property
     def response_plane(self) -> str:
         """
@@ -270,7 +283,7 @@ class Endpoint:
 
     async def first_token_source(self, worker_type: WorkerType) -> Optional[FirstTokenSource]: ...
 
-    async def serve_endpoint(self, handler: RequestHandler, graceful_shutdown: bool = True, metrics_labels: Optional[List[Tuple[str, str]]] = None, health_check_payload: Optional[Dict[str, Any]] = None, *, track_response_completion: bool = False) -> None:
+    async def serve_endpoint(self, handler: RequestHandler, graceful_shutdown: bool = True, metrics_labels: Optional[List[Tuple[str, str]]] = None, health_check_payload: Optional[Dict[str, Any]] = None, *, track_response_completion: bool = False, _shutdown_tracker: Optional[_ShutdownRequestTracker] = None) -> None:
         """
         Serve an endpoint discoverable by all connected clients at
         `{{ namespace }}/components/{{ component_name }}/endpoints/{{ endpoint_name }}`

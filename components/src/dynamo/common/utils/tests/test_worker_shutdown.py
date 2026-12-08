@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 
+from dynamo._core import WorkerDraining
 from dynamo.common.utils import worker_shutdown as ws
 from dynamo.sglang.shutdown import defer_engine_signals
 
@@ -100,7 +101,7 @@ def test_shutdown_drains_admitted_stream_before_engine_and_runtime(shutdown_env)
         late_endpoint.serve_endpoint.assert_not_called()
         while shutdown.accepting:
             await asyncio.sleep(0)
-        with pytest.raises(ws.WorkerDraining):
+        with pytest.raises(WorkerDraining):
             await anext(shutdown.wrap(generate)({}, None))
         assert not stop.is_set()
         release.set()
@@ -187,6 +188,7 @@ def test_delayed_child_signal_keeps_parent_deadline(shutdown_env, monkeypatch):
                     """
 import asyncio, sys
 from unittest.mock import Mock, patch
+from dynamo._core import WorkerDraining
 from dynamo.common.utils import worker_shutdown as ws
 async def main():
     child = ws.WorkerShutdown(None, [], asyncio.Event())
@@ -348,10 +350,10 @@ def test_push_handler_keeps_sender_and_releases_admission_on_close(shutdown_env)
         assert "response_sender" in inspect.signature(wrapped).parameters
         stream = wrapped({}, response_sender=sender)
         assert await anext(stream) == 1
-        assert not shutdown.idle.is_set()
+        assert shutdown.inflight == 1
         await stream.aclose()
         assert closed.is_set()
-        assert shutdown.idle.is_set()
+        assert shutdown.inflight == 0
 
     asyncio.run(run())
 
@@ -441,7 +443,17 @@ def test_native_watchdog_exits_even_when_python_holds_gil():
         [
             sys.executable,
             "-c",
-            "from dynamo._core import ShutdownWatchdog; import ctypes; watchdog = ShutdownWatchdog(0.05); ctypes.PyDLL(None).sleep(10)",
+            """
+import ctypes
+import os
+from dynamo._core import ShutdownWatchdog
+
+reader, writer = os.pipe()
+os.close(reader)
+os.dup2(writer, 2)
+watchdog = ShutdownWatchdog(0.05)
+ctypes.PyDLL(None).sleep(10)
+""",
         ],
         capture_output=True,
         timeout=10,

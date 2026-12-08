@@ -240,6 +240,11 @@ def test_worker_lifecycle_gives_engine_core_a_cleanup_window(
 
     engine_client.shutdown.assert_called_once_with(timeout=expected_timeout)
 
+    lifecycle.shutdown = Mock(started=True, cleanup_remaining=Mock(return_value=1.25))
+    engine_client.shutdown.reset_mock()
+    lifecycle.cleanup()
+    engine_client.shutdown.assert_called_once_with(timeout=1.25)
+
 
 @pytest.mark.asyncio
 async def test_custom_encoder_preserves_primary_error_when_cleanup_fails(caplog):
@@ -1075,7 +1080,7 @@ async def test_classify_worker_registers_classify_and_pooling(
     runtime.endpoint.return_value = endpoint
 
     engine_client = Mock()
-    vllm_config = Mock(model_config=Mock())
+    vllm_config = Mock(model_config=Mock(), shutdown_timeout=5.0)
     engine_tuple: EngineSetupResult = (
         engine_client,
         vllm_config,
@@ -2087,7 +2092,7 @@ async def test_embedding_worker_registration_and_cleanup(
     runtime.endpoint.return_value = endpoint
 
     engine_client = Mock()
-    engine_client.shutdown.side_effect = lambda: cleanup_order.append("client")
+    engine_client.shutdown.side_effect = lambda **kw: cleanup_order.append("client")
     engine_cleanup_resource = Mock()
     engine_cleanup_resource.cleanup.side_effect = lambda: cleanup_order.append(
         "resource"
@@ -2095,7 +2100,7 @@ async def test_embedding_worker_registration_and_cleanup(
     setup_vllm_engine = Mock(
         return_value=(
             engine_client,
-            Mock(),
+            SimpleNamespace(shutdown_timeout=5),
             Mock(),
             engine_cleanup_resource,
             Mock(),
@@ -5235,7 +5240,9 @@ async def test_transcription_worker_reuses_snapshot_engine(
 
     setup_vllm_engine.assert_not_called()
     stat_logger_factory.bind_endpoint.assert_called_once_with(endpoint)
-    sync_fpm_worker_id.assert_awaited_once_with(engine_client, vllm_config, "worker-1")
+    sync_fpm_worker_id.assert_awaited_once_with(
+        engine_client, vllm_config, "worker-1", factory.shutdown
+    )
     factory.setup_metrics_collection.assert_called_once_with(config, endpoint, ANY)
     assert register_vllm_model.await_args.args[4] is engine_client
     assert register_vllm_model.await_args.args[5] is vllm_config
@@ -5338,7 +5345,8 @@ async def test_transcription_worker_publishes_metrics_and_cleans_up(
             shutdown.request_shutdown()
         await owner
 
-    engine_client.shutdown.assert_called_once_with(timeout=vllm_config.shutdown_timeout)
+    engine_client.shutdown.assert_called_once()
+    assert 0 < engine_client.shutdown.call_args.kwargs["timeout"] <= 0.5
     stat_logger_factory_cls.assert_called_once_with(endpoint=endpoint)
     assert setup_vllm_engine.call_args.args[1] is stat_logger_factory
     stat_logger_factory.set_num_gpu_blocks_all.assert_called_once_with(128)

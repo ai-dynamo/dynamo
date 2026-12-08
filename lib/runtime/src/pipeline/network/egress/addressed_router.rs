@@ -765,6 +765,68 @@ impl AddressedPushRouter {
         }
     }
 
+    // Stop accepting registrations on this route immediately. Monitor only the
+    // captured subjects, so losing an old process cannot cancel a replacement.
+    pub(super) fn monitor_withdrawn_instance(
+        &self,
+        instance: &Instance,
+    ) -> futures::future::BoxFuture<'static, ()> {
+        use crate::pipeline::network::{WORKER_LIVENESS_PROBE, address_incarnation};
+
+        let id = instance.endpoint_instance_id();
+        let tcp = self.request_callbacks.clone();
+        let incarnation = address_incarnation(instance.transport.address());
+        let subjects = tcp.withdraw_instance(&id, incarnation);
+        let registered = match &self.responses {
+            ResponseServer::Tcp(_) => None,
+            ResponseServer::Registered(plane) => {
+                Some((plane.clone(), plane.withdraw_instance(&id, incarnation)))
+            }
+        };
+        let address = instance.transport.address().to_string();
+        let client = self.req_client.clone();
+        Box::pin(async move {
+            while tcp.has_withdrawn_streams(&subjects)
+                || registered
+                    .as_ref()
+                    .is_some_and(|(plane, ids)| plane.has_withdrawn_streams(ids))
+            {
+                // The request-plane ACK timeout can be disabled. A lost worker
+                // must still release these response registrations.
+                let probe = client.send_request(
+                    address.clone(),
+                    bytes::Bytes::from_static(WORKER_LIVENESS_PROBE),
+                    Default::default(),
+                );
+                let alive = incarnation.is_some()
+                    && matches!(
+                        tokio::time::timeout(std::time::Duration::from_secs(5), probe).await,
+                        Ok(Ok(reply)) if reply.as_ref() == WORKER_LIVENESS_PROBE
+                    );
+                if !alive {
+                    tcp.cancel_withdrawn_streams(&subjects).await;
+                    if let Some((plane, ids)) = &registered {
+                        plane.cancel_withdrawn_streams(ids);
+                    }
+                    return;
+                }
+                // A positive reply proves the original process is still serving.
+                // Recheck until the last response arrives or the process exits.
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+        })
+    }
+
+    pub(super) fn restore_route(&self, instance: &Instance) {
+        let id = instance.endpoint_instance_id();
+        let incarnation =
+            crate::pipeline::network::address_incarnation(instance.transport.address());
+        self.request_callbacks.restore_process(&id, incarnation);
+        if let ResponseServer::Registered(plane) = &self.responses {
+            plane.restore_process(&id, incarnation);
+        }
+    }
+
     /// Clear the tombstone after an instance reappears in discovery.
     pub async fn clear_instance_tombstone(&self, instance_id: &EndpointInstanceId) {
         match &self.responses {
@@ -863,11 +925,18 @@ impl AddressedPushRouter {
             .and_then(|r| tcp_subject_of(&r.connection_info));
         if let Some(inst) = instance {
             let instance_id = inst.endpoint_instance_id();
+            let incarnation =
+                crate::pipeline::network::address_incarnation(inst.transport.address());
             let associated = match &self.responses {
                 ResponseServer::Tcp(responses) => match response_subject.as_deref() {
                     Some(subject) => {
                         responses
-                            .associate_instance(subject, send_subject.as_deref(), &instance_id)
+                            .associate_process(
+                                subject,
+                                send_subject.as_deref(),
+                                &instance_id,
+                                incarnation,
+                            )
                             .await
                     }
                     None => false,
@@ -876,7 +945,7 @@ impl AddressedPushRouter {
                     let response_ok = match response_registration {
                         Some(registration_id) => {
                             responses
-                                .associate_instance(registration_id, &instance_id)
+                                .associate_process(registration_id, &instance_id, incarnation)
                                 .await
                         }
                         None => false,
@@ -884,7 +953,7 @@ impl AddressedPushRouter {
                     let request_ok = match send_subject.as_deref() {
                         Some(subject) => {
                             self.request_callbacks
-                                .associate_request_instance(subject, &instance_id)
+                                .associate_request_process(subject, &instance_id, incarnation)
                                 .await
                         }
                         None => true,
@@ -1275,6 +1344,22 @@ where
     /// Release per-instance transport state when discovery removes an instance.
     async fn on_instance_removed(&self, _id: &EndpointInstanceId) {}
 
+    /// Withdraw a known route. A transport may monitor its outstanding streams until worker loss.
+    async fn on_route_withdrawn(
+        &self,
+        instance: &Instance,
+    ) -> Option<futures::future::BoxFuture<'static, ()>> {
+        self.on_instance_removed(&instance.endpoint_instance_id())
+            .await;
+        None
+    }
+
+    /// Restore only the process advertised by this route.
+    async fn on_route_added(&self, instance: &Instance) {
+        self.on_instance_added(&instance.endpoint_instance_id())
+            .await;
+    }
+
     /// Discovery-driven notification when an instance (re)appears — the request
     /// plane clears its tombstone.
     async fn on_instance_added(&self, _id: &EndpointInstanceId) {}
@@ -1321,6 +1406,17 @@ where
                 "Cancelled stream registrations for removed instance (discovery-driven cleanup)"
             );
         }
+    }
+
+    async fn on_route_withdrawn(
+        &self,
+        instance: &Instance,
+    ) -> Option<futures::future::BoxFuture<'static, ()>> {
+        Some(self.monitor_withdrawn_instance(instance))
+    }
+
+    async fn on_route_added(&self, instance: &Instance) {
+        self.restore_route(instance);
     }
 
     async fn on_instance_added(&self, id: &EndpointInstanceId) {

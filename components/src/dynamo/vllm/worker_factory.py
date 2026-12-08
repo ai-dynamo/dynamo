@@ -158,14 +158,17 @@ def _snapshot_uses_instrumented_scheduler(vllm_config: VllmConfig) -> bool:
 _ENGINE_CLEANUP_WINDOW_S = 15.0
 
 
-def _engine_shutdown_timeout(vllm_config: VllmConfig) -> float:
-    """Seconds EngineCore gets to exit before vLLM force-kills it."""
-    if vllm_config.shutdown_timeout > 0:
-        return float(vllm_config.shutdown_timeout)
-    # Forwarding vLLM's default 0 would SIGKILL EngineCore and its TP workers at
-    # once; VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS (or ROCm's 15 s) still wins.
-    window = get_engine_process_shutdown_timeout(0, 0)
-    return window if window else _ENGINE_CLEANUP_WINDOW_S
+def _engine_shutdown_timeout(
+    vllm_config: VllmConfig, shutdown: WorkerShutdown | None = None
+) -> float:
+    """Bound EngineCore teardown by both vLLM's timeout and the worker deadline."""
+    window = float(vllm_config.shutdown_timeout)
+    if window <= 0:
+        # A zero window would kill EngineCore and its TP workers immediately.
+        window = get_engine_process_shutdown_timeout(0, 0) or _ENGINE_CLEANUP_WINDOW_S
+    if shutdown is not None and shutdown.started:
+        return min(window, shutdown.cleanup_remaining())
+    return window
 
 
 async def _sync_fpm_worker_id(
@@ -201,7 +204,10 @@ async def _sync_fpm_worker_id(
 
 
 async def _sync_fpm_worker_id_or_shutdown(
-    engine_client: AsyncLLM, vllm_config: VllmConfig, new_worker_id: str
+    engine_client: AsyncLLM,
+    vllm_config: VllmConfig,
+    new_worker_id: str,
+    shutdown: WorkerShutdown | None = None,
 ) -> None:
     """``_sync_fpm_worker_id``, shutting the engine down on failure.
 
@@ -211,7 +217,9 @@ async def _sync_fpm_worker_id_or_shutdown(
         await _sync_fpm_worker_id(engine_client, vllm_config, new_worker_id)
     except BaseException:
         try:
-            engine_client.shutdown(timeout=_engine_shutdown_timeout(vllm_config))
+            engine_client.shutdown(
+                timeout=_engine_shutdown_timeout(vllm_config, shutdown)
+            )
         except Exception:
             logger.exception(
                 "Failed to shut down the restored engine after the FPM worker_id "
@@ -1736,6 +1744,7 @@ class _WorkerLifecycle:
     vllm_config: Optional[VllmConfig] = None
     handler: Optional[BaseWorkerHandler | TranscriptionWorkerHandler] = None
     shutdown_event: asyncio.Event | None = None
+    shutdown: WorkerShutdown | None = None
 
     def __enter__(self) -> "_WorkerLifecycle":
         return self
@@ -1766,7 +1775,7 @@ class _WorkerLifecycle:
         finally:
             if self.engine_client is not None and self.vllm_config is not None:
                 self.engine_client.shutdown(
-                    timeout=_engine_shutdown_timeout(self.vllm_config)
+                    timeout=_engine_shutdown_timeout(self.vllm_config, self.shutdown)
                 )
 
 
@@ -1924,7 +1933,7 @@ class WorkerFactory:
             factory.bind_endpoint(generate_endpoint)
 
             await _sync_fpm_worker_id_or_shutdown(
-                engine_client, vllm_config, fpm_worker_id
+                engine_client, vllm_config, fpm_worker_id, self.shutdown
             )
         else:
             factory = StatLoggerFactory(endpoint=generate_endpoint)
@@ -2033,7 +2042,9 @@ class WorkerFactory:
             raise
         finally:
             try:
-                engine_client.shutdown(timeout=vllm_config.shutdown_timeout)
+                engine_client.shutdown(
+                    timeout=_engine_shutdown_timeout(vllm_config, self.shutdown)
+                )
             finally:
                 if prometheus_temp_dir is not None:
                     prometheus_temp_dir.cleanup()
@@ -2187,7 +2198,7 @@ class WorkerFactory:
             os.environ[ENV_FPM_WORKER_ID] = fpm_worker_id
             stat_logger_factory.bind_endpoint(generate_endpoint)
             await _sync_fpm_worker_id_or_shutdown(
-                engine_client, vllm_config, fpm_worker_id
+                engine_client, vllm_config, fpm_worker_id, self.shutdown
             )
         else:
             # Publish engine metrics like the realtime worker: without a stat
@@ -2209,6 +2220,7 @@ class WorkerFactory:
                 engine_client=engine_client,
                 vllm_config=vllm_config,
                 shutdown_event=shutdown_event,
+                shutdown=self.shutdown,
             ) as lifecycle:
                 _, dp_size = get_dp_range_for_worker(vllm_config)
                 stat_logger_factory.set_num_gpu_blocks_all(
@@ -2392,7 +2404,9 @@ class WorkerFactory:
                 handler.cleanup()
             finally:
                 try:
-                    engine_client.shutdown()
+                    engine_client.shutdown(
+                        timeout=_engine_shutdown_timeout(vllm_config, self.shutdown)
+                    )
                 finally:
                     if engine_cleanup_resource is not None:
                         if (
@@ -2479,7 +2493,9 @@ class WorkerFactory:
             try:
                 handler.cleanup()
             finally:
-                engine_client.shutdown(timeout=vllm_config.shutdown_timeout)
+                engine_client.shutdown(
+                    timeout=_engine_shutdown_timeout(vllm_config, self.shutdown)
+                )
 
     def _maybe_create_failover_metrics(self, config: Config, generate_endpoint):
         """Create + register per-engine failover metrics (shadow mode only).
@@ -2543,7 +2559,9 @@ class WorkerFactory:
         """
         Instantiate and serve
         """
-        with _WorkerLifecycle(shutdown_event=shutdown_event) as lifecycle:
+        with _WorkerLifecycle(
+            shutdown_event=shutdown_event, shutdown=self.shutdown
+        ) as lifecycle:
             try:
                 await self._run_decode_worker(
                     runtime,
@@ -2866,7 +2884,9 @@ class WorkerFactory:
         shutdown_endpoints: list,
         snapshot_engine: Optional[SnapshotEngineSetupResult] = None,
     ) -> None:
-        with _WorkerLifecycle(shutdown_event=shutdown_event) as lifecycle:
+        with _WorkerLifecycle(
+            shutdown_event=shutdown_event, shutdown=self.shutdown
+        ) as lifecycle:
             try:
                 await self._run_prefill_worker(
                     runtime,
@@ -2931,7 +2951,7 @@ class WorkerFactory:
             os.environ[ENV_FPM_WORKER_ID] = fpm_worker_id
 
             await _sync_fpm_worker_id_or_shutdown(
-                engine_client, vllm_config, fpm_worker_id
+                engine_client, vllm_config, fpm_worker_id, self.shutdown
             )
         else:
             factory = StatLoggerFactory(endpoint=generate_endpoint)

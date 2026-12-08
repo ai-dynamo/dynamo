@@ -350,9 +350,10 @@ fn build_transport_type_inner(
             let address = crate::pipeline::network::manager::get_actual_tcp_rpc_address()?;
             Ok(tcp_transport_type(address, endpoint_id, connection_id))
         }
-        RequestPlaneMode::Nats => Ok(TransportType::Nats(nats::instance_subject(
-            endpoint_id,
-            connection_id,
+        RequestPlaneMode::Nats => Ok(TransportType::Nats(format!(
+            "{}{}",
+            nats::instance_subject(endpoint_id, connection_id),
+            crate::pipeline::network::process_address_suffix()
         ))),
     }
 }
@@ -364,8 +365,9 @@ fn tcp_transport_type(
 ) -> TransportType {
     // Clients forward the discovered path unchanged; ingress uses the same key.
     TransportType::Tcp(format!(
-        "{address}/{}",
-        tcp::instance_path(endpoint_id, connection_id)
+        "{address}/{}{}",
+        tcp::instance_path(endpoint_id, connection_id),
+        crate::pipeline::network::process_address_suffix()
     ))
 }
 
@@ -523,7 +525,13 @@ mod tests {
             ),
         ] {
             let transport = tcp_transport_type(address.parse().unwrap(), &endpoint_id, 0x2a);
-            assert_eq!(transport.address(), expected);
+            assert_eq!(
+                transport.address(),
+                format!(
+                    "{expected}{}",
+                    crate::pipeline::network::process_address_suffix()
+                )
+            );
             assert!(!transport.address().starts_with("0.0.0.0"));
             assert!(!transport.address().starts_with("[::]"));
         }

@@ -24,6 +24,7 @@ use tokio_util::sync::CancellationToken;
 use dynamo_backend_common::admission_gate::{
     AdmissionRequest, AdmissionResponse, WorkerAdmissionGate,
 };
+use dynamo_backend_common::lifecycle::RequestTracker;
 use dynamo_runtime::dynamo_nvtx_keyed_range;
 use dynamo_runtime::error::{BackendError, DynamoError, ErrorType};
 use dynamo_runtime::logging::get_distributed_tracing_context;
@@ -38,6 +39,7 @@ pub use dynamo_runtime::{
 };
 
 use crate::PyAsyncRequestStream;
+use crate::shutdown::ShutdownRequestGuard;
 use dynamo_runtime::pipeline::ManyIn;
 
 use super::context::{Context, callable_accepts_kwarg};
@@ -255,11 +257,13 @@ impl PythonAsyncEngine {
         &self,
         backend_role: BackendRole,
         admission: WorkerAdmissionGate,
+        requests: Option<Arc<RequestTracker>>,
     ) -> PythonNetworkEngine {
         PythonNetworkEngine {
             engine: self.0.clone(),
             backend_role,
             admission,
+            requests,
         }
     }
 }
@@ -290,6 +294,7 @@ impl
             &self.engine,
             request,
             Some(request_scope),
+            None,
             move |py, request| {
                 // Ordinary Chat Completions retain direct typed serialization.
                 if request.responses_tools.is_none() {
@@ -368,6 +373,7 @@ pub(crate) struct PythonNetworkEngine {
     engine: PythonServerStreamingEngine,
     backend_role: BackendRole,
     admission: WorkerAdmissionGate,
+    requests: Option<Arc<RequestTracker>>,
 }
 
 #[async_trait::async_trait]
@@ -385,10 +391,26 @@ impl AsyncEngine<SingleIn<PythonPayload>, ManyOut<EncodedPythonResponse>, Error>
         let context = request.context();
         let dp_rank = request.dp_rank();
         let uses_admission = self.backend_role.uses_admission();
+        let guard = match self
+            .requests
+            .as_ref()
+            .map(RequestTracker::try_acquire)
+            .transpose()
+        {
+            Ok(guard) => guard.map(ShutdownRequestGuard::new),
+            Err(error) => {
+                let frame = EncodedPythonResponse::draining(payload_codec, error)?;
+                return Ok(ResponseStream::new(
+                    Box::pin(tokio_stream::once(frame)),
+                    context,
+                ));
+            }
+        };
         let generate = generate_python_stream(
             &self.engine,
             request,
             None,
+            guard,
             |_py, request| Ok(request.into_inner()),
             move |stream, ctx, request_id| {
                 encoded_python_response_stream(
@@ -471,6 +493,7 @@ where
             self,
             request,
             None,
+            None,
             |py, request| Ok(pythonize(py, &request)?.unbind()),
             buffered_typed_response_stream::<Resp>,
         )
@@ -482,6 +505,7 @@ async fn generate_python_stream<Req, Resp, ToPythonInput, ForwardResponses>(
     engine: &PythonServerStreamingEngine,
     request: SingleIn<Req>,
     request_scope: Option<RequestScope>,
+    guard: Option<ShutdownRequestGuard>,
     to_python_input: ToPythonInput,
     forward_responses: ForwardResponses,
 ) -> Result<ManyOut<Resp>, Error>
@@ -514,10 +538,15 @@ where
         engine.generator.clone(),
         engine.event_loop.clone(),
         move |py| to_python_input(py, request),
-        py_context.map(|py_context| {
-            move |py: Python<'_>| {
-                Py::new(py, py_context).map(|context| vec![("context", context.into_any())])
+        (py_context.is_some() || guard.is_some()).then_some(move |py: Python<'_>| {
+            let mut kwargs = Vec::new();
+            if let Some(context) = py_context {
+                kwargs.push(("context", Py::new(py, context)?.into_any()));
             }
+            if let Some(guard) = guard {
+                kwargs.push(guard.into_kwarg(py)?);
+            }
+            Ok(kwargs)
         }),
         dynamo_runtime::nvtx::request_key(&id),
     )

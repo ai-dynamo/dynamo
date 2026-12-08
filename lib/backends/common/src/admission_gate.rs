@@ -1666,6 +1666,15 @@ impl BackendAdmissionGate {
         )
     }
 
+    #[cfg(test)]
+    pub(super) fn with_test_capacity(active: usize, queued: usize) -> Arc<Self> {
+        Self::new(ExplicitLimits {
+            engine_request_limit: Some(active),
+            request_queue_limit: Some(queued),
+            ..Default::default()
+        })
+    }
+
     /// Build the gate and log its configuration, with no capacity detected
     /// yet.
     fn with_metrics(explicit: ExplicitLimits, metrics: BackendAdmissionMetrics) -> Arc<Self> {

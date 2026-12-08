@@ -199,15 +199,22 @@ async def embedding_child():
         asyncio.get_running_loop(), "mem", "tcp", event_plane="zmq"
     )
     shutdown = WorkerShutdown(runtime, [], asyncio.Event())
+    request = None
     if len(sys.argv) > 3 and sys.argv[3] == "drain":
-        shutdown.inflight = 1
-        shutdown.idle.clear()
+
+        async def handler():
+            yield None
+
+        request = shutdown.wrap(handler)()
+        await anext(request)
 
     async def worker():
         print("CHILD_READY", flush=True)
         try:
             await asyncio.Event().wait()
         finally:
+            if request is not None:
+                await request.aclose()
             await asyncio.sleep(float(sys.argv[2]))
 
     # Bound the child even if the outer probe fails before signalling it.

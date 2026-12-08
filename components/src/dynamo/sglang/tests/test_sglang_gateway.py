@@ -231,30 +231,37 @@ def test_system_port_untouched_when_disabled(not_a_child, monkeypatch, value):
     assert gateway.ENV_SYSTEM_PORT_BASE not in os.environ
 
 
-def test_parent_watchdog_fires_when_parent_is_gone():
-    import threading
-
-    died = threading.Event()
-    dead_pid = 2**22 - 7  # above pid_max on every default Linux, so never alive
-    thread = gateway.start_parent_watchdog(
-        dead_pid, on_parent_death=died.set, poll_seconds=0.01
+def test_parent_watchdog_rejects_orphan_before_attach(monkeypatch):
+    monkeypatch.setattr(
+        gateway.ctypes, "CDLL", lambda *a, **kw: SimpleNamespace(prctl=lambda *args: 0)
     )
-    assert died.wait(5)
-    thread.join(5)
-    assert not thread.is_alive()
+    monkeypatch.setattr(gateway.os, "getppid", lambda: 1)
+    with pytest.raises(RuntimeError, match="Gateway parent exited"):
+        gateway.start_parent_watchdog(42)
 
 
-def test_parent_watchdog_stays_quiet_while_parent_lives():
-    import os
-    import threading
-    import time
+@pytest.mark.parametrize("prctl_result", [0, -1])
+def test_parent_watchdog_polls_only_without_kernel_notification(
+    monkeypatch, prctl_result
+):
+    from unittest.mock import Mock
 
-    died = threading.Event()
-    gateway.start_parent_watchdog(
-        os.getppid(), on_parent_death=died.set, poll_seconds=0.01
-    )
-    time.sleep(0.1)
-    assert not died.is_set()
+    libc = SimpleNamespace(prctl=Mock(return_value=prctl_result))
+    monkeypatch.setattr(gateway.ctypes, "CDLL", lambda *args, **kwargs: libc)
+    parent = Mock(side_effect=[42, 1])
+    monkeypatch.setattr(gateway.os, "getppid", parent)
+    terminate = Mock()
+    monkeypatch.setattr(gateway.os, "kill", terminate)
+    thread = Mock()
+    monkeypatch.setattr(gateway.threading, "Thread", thread)
+
+    gateway.start_parent_watchdog(42)
+    if prctl_result == 0:
+        thread.assert_not_called()
+    else:
+        thread.return_value.start.assert_called_once_with()
+        thread.call_args.kwargs["target"]()
+        terminate.assert_called_once_with(gateway.os.getpid(), gateway.signal.SIGTERM)
 
 
 def test_gateway_engine_id_and_shutdown_budget(monkeypatch):

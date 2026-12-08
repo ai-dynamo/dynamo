@@ -21,7 +21,7 @@ from typing import Any
 
 from dynamo._core import (
     ShutdownWatchdog,
-    WorkerDraining,
+    _ShutdownRequestTracker,
     _ShutdownSignals,
     worker_shutdown_timeout_secs,
 )
@@ -132,10 +132,7 @@ class WorkerShutdown:
         # Gateway parents delegate discovery and request draining to children.
         self.notify_children: Callable[[], None] | None = None
         self.wait_for_children: Callable[[], Awaitable[None]] | None = None
-        self.accepting = True
-        self.inflight = 0
-        self.idle = asyncio.Event()
-        self.idle.set()
+        self._requests = _ShutdownRequestTracker()
         self._worker: asyncio.Task | None = None
         self._sequence: asyncio.Task | None = None
         self._watchdog: ShutdownWatchdog | None = None
@@ -148,27 +145,37 @@ class WorkerShutdown:
         self._metrics = None
         self._child_deadline_fd: int | None = None
 
+    @property
+    def inflight(self) -> int:
+        return self._requests.inflight
+
+    @property
+    def accepting(self) -> bool:
+        return self._requests.accepting
+
+    def stop_admission(self) -> None:
+        self._requests.stop_accepting()
+
+    async def wait_for_idle(self) -> None:
+        await self._requests.wait_for_idle()
+
     def wrap(self, handler: Callable) -> Callable:
         """Keep admission and tracking outside the backend generator's body."""
 
         # Rust inspects the original signature through __wrapped__, retaining
         # context injection and TRT-LLM's response_sender transport selection.
         @wraps(handler)
-        async def tracked(*args, **kwargs):
-            if not self.accepting:
-                # Raised on the first stream poll, preserving the typed rejection
-                # through both pull and push response transports.
-                raise WorkerDraining("worker is not accepting new requests")
-            self.inflight += 1
-            self.idle.clear()
+        async def tracked(*args, _dynamo_shutdown_guard=None, **kwargs):
+            # Network ingress admits before waiting for engine capacity. Local
+            # and bidirectional requests enter here on the first stream poll.
+            if _dynamo_shutdown_guard is None:
+                _dynamo_shutdown_guard = self._requests.acquire()
             try:
                 async with aclosing(handler(*args, **kwargs)) as stream:
                     async for item in stream:
                         yield item
             finally:
-                self.inflight -= 1
-                if self.inflight == 0:
-                    self.idle.set()
+                del _dynamo_shutdown_guard
 
         return tracked
 
@@ -344,13 +351,13 @@ class WorkerShutdown:
             await self._stage(
                 "router_grace", asyncio.sleep(grace), self._drain_remaining()
             )
-        self.accepting = False
+        self.stop_admission()
         self._observe_stage("stop_admission", "completed", 0.0)
         logger.info("shutdown stage=stop_admission reason=completed")
 
         await self._stage(
             "inflight",
-            self.idle.wait(),
+            self.wait_for_idle(),
             min(self._caps["inflight"], self._drain_remaining()),
         )
         if self.wait_for_children is not None:
@@ -535,14 +542,15 @@ async def serve_endpoint(
         if shutdown._metrics is None:
             shutdown._metrics = endpoint.metrics.shutdown_metrics()
         handler = shutdown.wrap(handler)
+        if not bidirectional:
+            kwargs["_shutdown_tracker"] = shutdown._requests
     try:
         if bidirectional:
             await endpoint.serve_bidirectional_endpoint(handler, **kwargs)
         else:
             await endpoint.serve_endpoint(handler, **kwargs)
-    except Exception:
+    finally:
         if shutdown is not None and shutdown.started:
-            # Registration can lose the race with the runtime fence. Do not
-            # unwind the engine owner while other admitted requests still drain.
+            # A serve loop can finish as discovery is withdrawn. Keep its engine
+            # alive until admission, request drain and engine controls have settled.
             await shutdown.shutdown_event.wait()
-        raise

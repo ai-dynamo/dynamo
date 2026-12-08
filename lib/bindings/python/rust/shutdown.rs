@@ -1,12 +1,75 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+use std::sync::Arc;
 use std::sync::mpsc::{self, Sender};
 use std::time::{Duration, Instant};
 
+use dynamo_backend_common::lifecycle::{RequestGuard, RequestTracker};
 use pyo3::prelude::*;
 
 mod signals;
+
+/// One gate shared by network requests, local health checks and bidirectional workers.
+#[pyclass(name = "_ShutdownRequestTracker", frozen)]
+pub(crate) struct ShutdownRequestTracker {
+    pub(crate) inner: Arc<RequestTracker>,
+}
+
+#[pymethods]
+impl ShutdownRequestTracker {
+    #[new]
+    fn new() -> Self {
+        Self {
+            inner: RequestTracker::new(),
+        }
+    }
+
+    fn stop_accepting(&self) {
+        self.inner.stop_accepting();
+    }
+
+    #[getter]
+    fn accepting(&self) -> bool {
+        self.inner.is_accepting()
+    }
+
+    #[getter]
+    fn inflight(&self) -> u64 {
+        self.inner.inflight()
+    }
+
+    fn wait_for_idle<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let tracker = self.inner.clone();
+        crate::future_into_py(py, async move {
+            tracker.wait_for_idle().await;
+            Ok(())
+        })
+    }
+
+    fn acquire(&self) -> PyResult<ShutdownRequestGuard> {
+        self.inner
+            .try_acquire()
+            .map(ShutdownRequestGuard::new)
+            .map_err(|error| crate::errors::WorkerDraining::new_err(error.message().to_owned()))
+    }
+}
+
+/// The Python generator owns the guard until its cleanup has completed.
+#[pyclass(name = "_ShutdownRequestGuard", frozen)]
+pub(crate) struct ShutdownRequestGuard {
+    _guard: RequestGuard,
+}
+
+impl ShutdownRequestGuard {
+    pub(crate) fn new(guard: RequestGuard) -> Self {
+        Self { _guard: guard }
+    }
+
+    pub(crate) fn into_kwarg(self, py: Python<'_>) -> PyResult<(&'static str, Py<PyAny>)> {
+        Ok(("_dynamo_shutdown_guard", Py::new(py, self)?.into_any()))
+    }
+}
 
 /// Last-resort exit independent of both the Python GIL and the async runtime.
 #[pyclass]
@@ -35,9 +98,8 @@ impl ShutdownWatchdog {
                 {
                     // Dropping the Python handle must not disarm or advance the deadline.
                     std::thread::sleep(timeout.saturating_sub(origin.elapsed()));
-                    // No Python, tracing subscriber, or async executor is needed here.
-                    eprintln!("graceful shutdown deadline exceeded; force-exiting 70");
-                    std::process::exit(70);
+                    // Even stderr and process-exit hooks can block during teardown.
+                    unsafe { libc::_exit(dynamo_runtime::worker::EXIT_CODE_SHUTDOWN_TIMEOUT) }
                 }
             })
             .map_err(|err| pyo3::exceptions::PyRuntimeError::new_err(err.to_string()))?;
@@ -60,6 +122,7 @@ fn worker_shutdown_timeout_secs() -> u64 {
 }
 
 pub fn add_to_module(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_class::<ShutdownRequestTracker>()?;
     module.add_class::<ShutdownWatchdog>()?;
     module.add_class::<signals::ShutdownSignals>()?;
     module.add_function(wrap_pyfunction!(worker_shutdown_timeout_secs, module)?)?;

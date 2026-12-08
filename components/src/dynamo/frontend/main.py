@@ -641,17 +641,8 @@ async def async_main():
 
 
 async def graceful_shutdown(runtime: DistributedRuntime) -> None:
-    """Handle graceful shutdown of the distributed runtime.
-
-    Awaits the teardown rather than only starting it: ``shutdown()`` merely
-    spawns the three-phase sequence, so returning here lets the interpreter
-    exit before in-flight requests drain and before the transports are torn
-    down.
-
-    Args:
-        runtime: The DistributedRuntime instance to shut down.
-    """
-    await runtime.shutdown_and_wait()
+    """Finish admitted frontend requests and await transport teardown."""
+    await runtime.shutdown_frontend()
 
 
 def main() -> None:

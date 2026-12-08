@@ -136,6 +136,21 @@ impl RequestTracker {
         self.state.load(Ordering::Acquire) & INFLIGHT_MASK
     }
 
+    pub fn is_accepting(&self) -> bool {
+        self.state.load(Ordering::Acquire) & ACCEPTING_BIT != 0
+    }
+
+    /// Wait for all admitted requests to release their guards.
+    pub async fn wait_for_idle(&self) {
+        loop {
+            let changed = self.changed.notified();
+            if self.inflight() == 0 {
+                return;
+            }
+            changed.await;
+        }
+    }
+
     fn release(&self) {
         let previous = self.state.fetch_sub(1, Ordering::AcqRel);
         let previous_inflight = previous & INFLIGHT_MASK;
@@ -288,21 +303,9 @@ pub async fn stage_await_inflight(
     let started = Instant::now();
     let allowance = budget.allowance(Stage::Inflight);
 
-    let wait = async {
-        loop {
-            // Register for the notification before re-reading the count, so a
-            // release between the two cannot be missed.
-            let changed = tracker.changed.notified();
-            if tracker.inflight() == 0 {
-                return;
-            }
-            changed.await;
-        }
-    };
-
     let reason = tokio::select! {
         _ = cancel.cancelled() => StageReason::Cancelled,
-        result = maybe_timeout(allowance, wait) => match result {
+        result = maybe_timeout(allowance, tracker.wait_for_idle()) => match result {
             Ok(()) => StageReason::Completed,
             Err(()) => StageReason::TimedOut,
         },
@@ -324,10 +327,7 @@ pub async fn stage_await_inflight(
 /// Prefill-only: an aggregated or decode worker has no transfer a peer could
 /// still be pulling from, so the stage is skipped outright.
 ///
-/// An engine that returns `None` cannot report transfer state. Today that
-/// means waiting out the whole budget and reporting `Unsupported`, which is
-/// honest but is a fixed delay — engines should implement the predicate, and a
-/// declared fallback policy is the follow-up.
+/// Apply the configured fallback when the engine cannot report transfer state.
 pub async fn stage_kv_quiescence(
     quiescence: &dyn QuiescenceCheck,
     mode: DisaggregationMode,
@@ -353,21 +353,6 @@ pub async fn stage_kv_quiescence(
         .kv_fallback_override()
         .or_else(kv_transfer_fallback_override)
         .unwrap_or_else(|| quiescence.kv_transfer_fallback());
-    if policy == KvTransferFallback::Skip {
-        tracing::info!(
-            policy = policy.as_str(),
-            "shutdown: skipping the KV-transfer stage by declared policy"
-        );
-        let outcome = StageOutcome::new(
-            Stage::KvTransfer,
-            StageReason::Skipped,
-            started.elapsed(),
-            budget,
-        );
-        outcome.log();
-        return outcome;
-    }
-
     let allowance = budget.allowance(Stage::KvTransfer);
 
     // Tracks whether the engine ever reported a value, so a timeout can say
@@ -381,8 +366,9 @@ pub async fn stage_kv_quiescence(
         let mut last_heartbeat = Instant::now();
         loop {
             match quiescence.is_quiescent().await {
-                Ok(Some(true)) => return true,
+                Ok(Some(true)) => return StageReason::Completed,
                 Ok(Some(false)) => ever_reported = true,
+                Ok(None) if policy == KvTransferFallback::Skip => return StageReason::Skipped,
                 Ok(None) => {}
                 Err(error) => {
                     tracing::debug!(%error, "is_quiescent raised; treating as not quiescent");
@@ -412,10 +398,7 @@ pub async fn stage_kv_quiescence(
     let reason = tokio::select! {
         _ = cancel.cancelled() => StageReason::Cancelled,
         result = maybe_timeout(allowance, poll) => match result {
-            Ok(true) => StageReason::Completed,
-            // `poll` only returns on quiescence, so a non-timeout exit is
-            // unreachable; treat defensively as completed.
-            Ok(false) => StageReason::Completed,
+            Ok(reason) => reason,
             Err(()) if ever_reported => StageReason::TimedOut,
             // A zero allowance grants exactly one poll, and a real
             // `is_quiescent` — a PyO3 call, an RPC — is `Pending` on that poll,
@@ -498,6 +481,38 @@ mod tests {
         assert_eq!(started.elapsed(), Duration::from_secs(1));
         assert_eq!(outcome.reason, StageReason::Failed);
         assert_eq!(outcome.detail.as_deref(), Some("query failed"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn kv_skip_fallback_applies_only_when_the_engine_cannot_report_transfers() {
+        struct Transfers(Option<bool>);
+        #[async_trait::async_trait]
+        impl QuiescenceCheck for Transfers {
+            async fn is_quiescent(&self) -> Result<Option<bool>> {
+                Ok(self.0)
+            }
+        }
+        let config = crate::shutdown::ShutdownConfig {
+            total_secs: Some(10.0),
+            kv_transfer_timeout_secs: Some(1.0),
+            cleanup_timeout_secs: Some(1.0),
+            kv_transfer_fallback: Some(KvTransferFallback::Skip),
+            ..Default::default()
+        };
+        for (reported, expected) in [
+            (None, StageReason::Skipped),
+            (Some(true), StageReason::Completed),
+            (Some(false), StageReason::TimedOut),
+        ] {
+            let outcome = stage_kv_quiescence(
+                &Transfers(reported),
+                DisaggregationMode::Prefill,
+                &ShutdownBudget::from_config(&config),
+                &CancellationToken::new(),
+            )
+            .await;
+            assert_eq!(outcome.reason, expected);
+        }
     }
 
     #[test]

@@ -49,7 +49,31 @@ impl PushEndpoint {
         instance_id: u64,
         system_health: Arc<Mutex<SystemHealth>>,
     ) -> Result<()> {
-        let mut endpoint = endpoint;
+        self.start_subscriptions(
+            std::iter::once(endpoint).collect(),
+            crate::protocols::EndpointId {
+                namespace,
+                component: component_name,
+                name: endpoint_name,
+            },
+            instance_id,
+            system_health,
+        )
+        .await
+    }
+
+    pub(super) async fn start_subscriptions(
+        self,
+        mut endpoints: futures::stream::SelectAll<Endpoint>,
+        id: crate::protocols::EndpointId,
+        instance_id: u64,
+        system_health: Arc<Mutex<SystemHealth>>,
+    ) -> Result<()> {
+        let crate::protocols::EndpointId {
+            namespace,
+            component: component_name,
+            name: endpoint_name,
+        } = id;
 
         let inflight = Arc::new(AtomicU64::new(0));
         let notify = Arc::new(Notify::new());
@@ -65,22 +89,15 @@ impl PushEndpoint {
             let req = tokio::select! {
                 biased;
 
-                // await on service request
-                req = endpoint.next() => {
-                    req
-                }
-
-                // process shutdown
-                _ = self.cancellation_token.cancelled() => {
-                    tracing::info!("PushEndpoint received cancellation signal, shutting down service");
-                    if let Err(e) = endpoint.stop().await {
-                        tracing::warn!("Failed to stop NATS service: {:?}", e);
-                    }
-                    break;
-                }
+                _ = self.cancellation_token.cancelled() => break,
+                req = endpoints.next() => req,
             };
 
             if let Some(req) = req {
+                if req.message.payload.as_ref() == crate::pipeline::network::WORKER_LIVENESS_PROBE {
+                    let _ = req.respond(Ok(req.message.payload.clone())).await;
+                    continue;
+                }
                 let response = "".to_string();
                 if let Err(e) = req.respond(Ok(response.into())).await {
                     tracing::warn!(
@@ -165,13 +182,34 @@ impl PushEndpoint {
             .copied()
             .unwrap_or_else(crate::runtime::graceful_shutdown_timeout);
         if self.graceful_shutdown {
-            super::drain_inflight(
+            let drain = super::drain_inflight(
                 inflight,
                 notify,
                 endpoint_name_local.as_str(),
                 drain_timeout,
-            )
-            .await;
+            );
+            tokio::pin!(drain);
+            // Keep proving ownership of admitted requests while closing admission.
+            // Poll the drain concurrently so a stalled NATS reply cannot extend it.
+            let answer_probes = async {
+                while let Some(req) = endpoints.next().await {
+                    let response = if req.message.payload.as_ref()
+                        == crate::pipeline::network::WORKER_LIVENESS_PROBE
+                    {
+                        req.message.payload.clone()
+                    } else {
+                        bytes::Bytes::from_static(
+                            crate::pipeline::network::ACK_UNAVAILABLE_PREFIX.as_bytes(),
+                        )
+                    };
+                    let _ = req.respond(Ok(response)).await;
+                }
+            };
+            tokio::select! {
+                biased;
+                _ = &mut drain => {}
+                _ = answer_probes => { drain.await; },
+            }
         } else {
             tracing::info!(
                 endpoint_name = endpoint_name_local.as_str(),
@@ -179,6 +217,11 @@ impl PushEndpoint {
             );
         }
 
+        for endpoint in endpoints.iter_mut() {
+            if let Err(error) = endpoint.stop().await {
+                tracing::warn!(%error, "Failed to stop NATS endpoint");
+            }
+        }
         Ok(())
     }
 }
