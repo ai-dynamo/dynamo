@@ -234,8 +234,8 @@ struct Registered {
 
 impl EnginePluginRegistry {
     /// Register an engine type and the hosts it supports. List [`EngineHost::Direct`] only once
-    /// the engine's direct mode is built and tested. A name that is already registered fails
-    /// rather than replacing it.
+    /// the engine's direct mode is built and tested. A host listed twice counts once. A name
+    /// that is already registered fails rather than replacing it.
     pub fn register(
         &mut self,
         name: impl Into<String>,
@@ -252,8 +252,19 @@ impl EnginePluginRegistry {
         if self.engines.contains_key(&name) {
             return Err(EnginePluginRegistryError::Duplicate { name });
         }
-        let hosts = hosts.to_vec();
-        self.engines.insert(name, Registered { hosts, provider });
+        let mut supported = Vec::with_capacity(hosts.len());
+        for host in hosts {
+            if !supported.contains(host) {
+                supported.push(*host);
+            }
+        }
+        self.engines.insert(
+            name,
+            Registered {
+                hosts: supported,
+                provider,
+            },
+        );
         Ok(())
     }
 
@@ -357,6 +368,22 @@ mod tests {
         assert_eq!(
             error.to_string(),
             r#"engine type "sidecar-only" is not supported in direct mode; it supports: sidecar"#
+        );
+    }
+
+    #[test]
+    fn a_host_listed_twice_is_supported_once() {
+        let mut registry = EnginePluginRegistry::default();
+        let hosts = [EngineHost::Sidecar, EngineHost::Sidecar];
+        registry.register("echo", &hosts, provider()).unwrap();
+        assert_eq!(registry.hosts("echo"), Some(&[EngineHost::Sidecar][..]));
+        let Err(error) = registry.resolve(EngineHost::Direct, "echo", &EngineParameters::empty())
+        else {
+            panic!("direct mode must refuse a sidecar-only engine type");
+        };
+        assert!(
+            error.to_string().ends_with("it supports: sidecar"),
+            "{error}"
         );
     }
 
