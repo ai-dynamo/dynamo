@@ -241,8 +241,11 @@ at most one day.
   RFC 3339, UTC), `next_store_port`, `escalated`, and `recovered`. Each file
   is replaced atomically (temporary file, fsync, rename, fsync of the
   directory). A missing state directory is created at start (a dry run
-  creates nothing), and the parent
-  of each directory created is synced too. The record is written before any
+  creates nothing), and the parent of each directory created is synced too.
+  Every start (except a dry run) also syncs the state directory's
+  ancestors, up to the first one the controller may not read or whose
+  filesystem cannot sync directories, in case an earlier start stopped
+  before it could. The record is written before any
   order is sent; a round that cannot be recorded is not sent and the
   controller escalates. Once the round recovers the world, `recovered` is
   set.

@@ -85,7 +85,8 @@ pub trait RoundStore: Send + Sync {
 /// atomically (temporary file, fsync, rename, fsync of the directory). The
 /// directory is created on the first write (and the parent of each directory
 /// created is synced), so reading (as `--dry-run` does) changes nothing on
-/// disk.
+/// disk. Every [`RoundStore::begin_epoch`] also syncs the directory's
+/// ancestors, in case an earlier start stopped before it could.
 #[derive(Clone, Debug)]
 pub struct FileRoundStore {
     dir: PathBuf,
@@ -123,6 +124,9 @@ impl RoundStore for FileRoundStore {
             .checked_add(1)
             .with_context(|| format!("the epoch in {} cannot grow", self.dir.display()))?;
         write_json_atomic(&self.epoch_path(), &EpochFile { epoch })?;
+        // An earlier start may have stopped after creating the directory and
+        // before syncing its parents; this start then found it existing.
+        sync_ancestors(&self.dir)?;
         Ok(epoch)
     }
 
@@ -228,6 +232,39 @@ fn create_state_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Syncs every ancestor of `dir` up to the root, so the entry of each
+/// directory on the way is durable, whichever start created it. `dir` itself
+/// is synced by every write. Stops at the first ancestor the controller may
+/// not read (it cannot sync that one, nor could it have created the ones
+/// above), or whose filesystem cannot sync directories.
+fn sync_ancestors(dir: &Path) -> Result<()> {
+    let dir = std::path::absolute(dir)
+        .with_context(|| format!("cannot resolve state directory {}", dir.display()))?;
+    for ancestor in dir.ancestors().skip(1) {
+        let file = match File::open(ancestor) {
+            Ok(file) => file,
+            Err(error) if error.kind() == ErrorKind::PermissionDenied => break,
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("cannot open directory {}", ancestor.display()));
+            }
+        };
+        match file.sync_all() {
+            Ok(()) => {}
+            // EINVAL: this filesystem cannot sync directories (autofs,
+            // squashfs, erofs). The state directory's filesystem can (every
+            // write syncs it), so this ancestor lies above its mount and holds
+            // nothing the controller created.
+            Err(error) if error.kind() == ErrorKind::InvalidInput => break,
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("cannot sync directory {}", ancestor.display()));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn sync_dir(dir: &Path) -> Result<()> {
     File::open(dir)
         .and_then(|dir| dir.sync_all())
@@ -301,6 +338,29 @@ mod tests {
         assert!(store.epoch_path().is_file());
         // The directory exists now, so this write creates nothing.
         assert_eq!(store.begin_epoch().unwrap(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_ancestor_ends_the_ancestor_sync() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // `locked` may be entered but not listed, so it cannot be opened to
+        // sync it (unless the tests run as root). Starting must still work.
+        let parent = tempfile::tempdir().unwrap();
+        let locked = parent.path().join("locked");
+        fs::create_dir(&locked).unwrap();
+        let dir = locked.join("state");
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o300)).unwrap();
+        if File::open(&locked).is_ok() {
+            eprintln!("running as root: the PermissionDenied stop is not exercised");
+        }
+        let store = FileRoundStore::new(&dir, "w");
+        let epoch = store.begin_epoch();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(epoch.unwrap(), 1);
+        sync_ancestors(&dir).unwrap();
     }
 
     #[test]
