@@ -874,9 +874,8 @@ async def parse_args(args: list[str]) -> Config:
         parsed_args.enable_forward_pass_metrics = True
         logging.info("Enabled forward_pass_metrics from %s", fpm_source)
 
-    # Every attention-CP rank of a DP rank binds the same FPM socket, so all
-    # but one fail with "Address already in use". DeepSeek V4 derives the CP
-    # size from --enable-prefill-cp alone, so check both raw fields.
+    # All attention-CP ranks of a DP rank bind the same FPM socket. DeepSeek V4
+    # sets the CP size from --enable-prefill-cp alone, so check both fields.
     if (
         getattr(parsed_args, "enable_forward_pass_metrics", False)
         and (
