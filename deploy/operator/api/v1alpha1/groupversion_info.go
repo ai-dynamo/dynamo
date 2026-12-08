@@ -70,6 +70,8 @@ func addKnownTypes(scheme *runtime.Scheme) error {
 		&DynamoModelList{},
 		&DynamoPoolRelay{},
 		&DynamoPoolRelayList{},
+		&DynamoPowerRequest{},
+		&DynamoPowerRequestList{},
 	)
 	metav1.AddToGroupVersion(scheme, GroupVersion)
 	return nil

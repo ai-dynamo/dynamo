@@ -32,6 +32,7 @@ Package v1alpha1 contains API Schema definitions for the nvidia.com v1alpha1 API
 - [DynamoGraphDeploymentScalingAdapter](#dynamographdeploymentscalingadapter)
 - [DynamoModel](#dynamomodel)
 - [DynamoPoolRelay](#dynamopoolrelay)
+- [DynamoPowerRequest](#dynamopowerrequest)
 
 
 
@@ -815,6 +816,104 @@ _Appears in:_
 | `endpoint` _string_ | Endpoint is the cluster-local `<dgd>-pool-relay.<namespace>.svc:5561` address.<br />It is empty after withdrawal or a failed reconciliation. |  | Optional: \{\} <br /> |
 | `availableReplicas` _integer_ | AvailableReplicas is the number of Relay Pods the Deployment reports available. |  | Optional: \{\} <br /> |
 | `conditions` _[Condition](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#condition-v1-meta) array_ | Conditions includes Ready for listener availability, not model or KV readiness.<br />Its reason is ListenerAvailable, DeploymentProgressing, DGDNotFound,<br />DGDTerminating, UnsupportedDiscovery, UnsupportedSourceScope, NoWorkers,<br />InvalidConfiguration, ReconcileFailed, or ResourceOwnershipConflict.<br />With multi-cluster export configured, Conditions also includes Exported: True<br />with reason Exported once the pool's Services are exported, or False with<br />reason Withdrawn, ServiceNotOwned, InvalidServiceName, ServiceNameTooLong,<br />NoFrontend, ClusterIDMismatch, or ExportFailed. |  | Optional: \{\} <br /> |
+
+
+#### DynamoPowerFallback
+
+
+
+DynamoPowerFallback is the cap that power-agent applies on its own when the controller goes quiet.
+
+
+
+_Appears in:_
+- [DynamoPowerRequestSpec](#dynamopowerrequestspec)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `watts` _integer_ | Watts is the cap, in watts, for every GPU that this request covers once the fallback starts. |  | Maximum: 10000 <br />Minimum: 1 <br />Required: \{\} <br /> |
+| `afterSeconds` _integer_ | AfterSeconds is how long power-agent waits for a higher decisionNumber before it applies<br />Watts. The lower bound keeps a short API or watch delay from starting the fallback; the<br />upper bound is one day. |  | Maximum: 86400 <br />Minimum: 30 <br />Required: \{\} <br /> |
+
+
+#### DynamoPowerGPUCap
+
+
+
+DynamoPowerGPUCap is the cap for one GPU.
+
+
+
+_Appears in:_
+- [DynamoPowerRequestSpec](#dynamopowerrequestspec)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `gpuUUID` _string_ | GPUUUID is the GPU's UUID as NVML and power-agent report it, for example<br />GPU-0b0a5d5a-ec0b-c0f1-d3e4-1234567890ab. |  | MaxLength: 40 <br />Pattern: `^GPU-[0-9a-f]\{8\}-[0-9a-f]\{4\}-[0-9a-f]\{4\}-[0-9a-f]\{4\}-[0-9a-f]\{12\}$` <br />Required: \{\} <br /> |
+| `watts` _integer_ | Watts is the cap, in watts, for this GPU. |  | Maximum: 10000 <br />Minimum: 1 <br />Required: \{\} <br /> |
+
+
+#### DynamoPowerPodCap
+
+
+
+DynamoPowerPodCap is the cap for every GPU of one Pod.
+
+
+
+_Appears in:_
+- [DynamoPowerRequestSpec](#dynamopowerrequestspec)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `podName` _string_ | PodName is the name of a Pod in this namespace. |  | MaxLength: 253 <br />MinLength: 1 <br />Pattern: `^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$` <br />Required: \{\} <br /> |
+| `watts` _integer_ | Watts is the cap, in watts, for each GPU of the Pod. |  | Maximum: 10000 <br />Minimum: 1 <br />Required: \{\} <br /> |
+
+
+#### DynamoPowerRequest
+
+
+
+DynamoPowerRequest carries one power controller's GPU power caps for one pool of Pods in its
+namespace. The controller writes it, and Kubernetes RBAC decides who may. power-agent, on each
+GPU node it serves, applies the caps to the GPUs of the selected Pods whose
+nvidia.com/dynamo-power-controller label names the controller, and publishes each GPU's result
+on its /metrics, so this resource has no status. This version defines the API only: power-agent
+does not act on it yet.
+
+
+
+
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `apiVersion` _string_ | `nvidia.com/v1alpha1` | | |
+| `kind` _string_ | `DynamoPowerRequest` | | |
+| `metadata` _[ObjectMeta](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#objectmeta-v1-meta)_ | Refer to Kubernetes API documentation for fields of `metadata`. |  | Optional: \{\} <br /> |
+| `spec` _[DynamoPowerRequestSpec](#dynamopowerrequestspec)_ |  |  | Required: \{\} <br /> |
+
+
+#### DynamoPowerRequestSpec
+
+
+
+DynamoPowerRequestSpec holds one power controller's GPU power caps for one pool of Pods.
+A GPU gets the cap of its gpuCaps entry, else the cap of its Pod's podCaps entry, else defaultWatts.
+Every cap is in watts per GPU. power-agent still refuses a cap outside the GPU's own allowed range.
+
+
+
+_Appears in:_
+- [DynamoPowerRequest](#dynamopowerrequest)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `controller` _string_ | Controller names the power controller that writes this request. power-agent applies the<br />request only to Pods in this namespace whose nvidia.com/dynamo-power-controller label has<br />this value. It cannot change after the request is created. |  | MaxLength: 63 <br />MinLength: 1 <br />Pattern: `^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$` <br />Required: \{\} <br /> |
+| `podSelector` _[LabelSelector](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#labelselector-v1-meta)_ | PodSelector selects the pool's Pods in this namespace, for example by the<br />nvidia.com/dynamo-graph-deployment-name and nvidia.com/dynamo-component labels.<br />It must name at least one label or expression, because an empty selector selects every Pod. |  | Required: \{\} <br /> |
+| `decisionNumber` _integer_ | DecisionNumber counts the controller's decisions. The controller raises it with every<br />write, including a write that only renews the request without changing a cap, and<br />power-agent reports the number it applied. It can never go down, so a stale copy of the<br />controller cannot overwrite a newer decision. |  | Minimum: 1 <br />Required: \{\} <br /> |
+| `defaultWatts` _integer_ | DefaultWatts is the cap for every GPU of a selected Pod that has no podCaps entry, such<br />as a replacement Pod, so that no new Pod runs uncapped until the controller's next decision. |  | Maximum: 10000 <br />Minimum: 1 <br />Required: \{\} <br /> |
+| `podCaps` _[DynamoPowerPodCap](#dynamopowerpodcap) array_ | PodCaps sets one cap for every GPU of a named Pod. An entry for a Pod that podSelector<br />does not select has no effect. |  | MaxItems: 2048 <br />Optional: \{\} <br /> |
+| `gpuCaps` _[DynamoPowerGPUCap](#dynamopowergpucap) array_ | GPUCaps sets the cap of one GPU, named by its UUID. It overrides the podCaps entry of the<br />Pod that holds the GPU. An entry for a GPU that no selected Pod holds has no effect. |  | MaxItems: 4096 <br />Optional: \{\} <br /> |
+| `fallback` _[DynamoPowerFallback](#dynamopowerfallback)_ | Fallback is the cap that power-agent applies when the controller stops renewing this request. |  | Required: \{\} <br /> |
 
 
 #### EPPConfig
