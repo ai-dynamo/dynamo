@@ -688,8 +688,13 @@ PY
 
 {% endif -%}
 {% if device == "cuda" %}
-# Omni's soxr dependency is only needed for unsupported Breeze voice cloning.
-RUN python3 -m pip uninstall --yes soxr
+# Omni's soxr (LGPL libsoxr) is denied by the license policy. Omni installs it into
+# system Python while bare `python3` may be a base-image venv, so purge both.
+RUN set -eux; \
+    for py in /usr/bin/python3 "$(command -v python3)"; do \
+        "${py}" -m pip uninstall --yes soxr; \
+        if "${py}" -c "import soxr" 2>/dev/null; then echo "ERROR: soxr still in ${py}" >&2; exit 1; fi; \
+    done
 
 RUN vllm-rs --help >/dev/null
 {% else %}
