@@ -159,7 +159,7 @@ sglang:
     # subtracts the whole base so compliance only attributes what Dynamo adds.
     enterprise:
       cuda13.0:
-        baseline_sbom: dynamo@60693f7c
+        baseline_sbom: dynamo@2da0fe57
   xpu:
     base_image: lmsysorg/sglang
     base_image_tag: v0.5.23-xpu
