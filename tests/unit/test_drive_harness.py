@@ -16,7 +16,7 @@ try:
 
     pytestmark = [pytest.mark.unit, pytest.mark.gpu_0, pytest.mark.pre_merge]
 except ImportError:
-    pass
+    pytest = None
 
 if importlib.util.find_spec("acp") is None:
     acp = ModuleType("acp")
@@ -29,6 +29,13 @@ _MODULE_PATH = (
     Path(__file__).resolve().parents[2]
     / "skills/dynamo-agent-harness/scripts/drive_harness.py"
 )
+if not _MODULE_PATH.is_file():
+    if pytest is not None:
+        pytest.skip(
+            f"skill script not present in container: {_MODULE_PATH}",
+            allow_module_level=True,
+        )
+    raise unittest.SkipTest(f"skill script not present in container: {_MODULE_PATH}")
 _SPEC = importlib.util.spec_from_file_location("drive_harness", _MODULE_PATH)
 assert _SPEC is not None and _SPEC.loader is not None
 drive_harness = importlib.util.module_from_spec(_SPEC)

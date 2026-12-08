@@ -14,12 +14,19 @@ try:
 
     pytestmark = [pytest.mark.unit, pytest.mark.gpu_0, pytest.mark.pre_merge]
 except ImportError:
-    pass
+    pytest = None
 
 _MODULE_PATH = (
     Path(__file__).resolve().parents[2]
     / "skills/dynamo-router-starter/scripts/check_router_health.py"
 )
+if not _MODULE_PATH.is_file():
+    if pytest is not None:
+        pytest.skip(
+            f"skill script not present in container: {_MODULE_PATH}",
+            allow_module_level=True,
+        )
+    raise unittest.SkipTest(f"skill script not present in container: {_MODULE_PATH}")
 _SPEC = importlib.util.spec_from_file_location("check_router_health", _MODULE_PATH)
 assert _SPEC is not None and _SPEC.loader is not None
 check_router_health = importlib.util.module_from_spec(_SPEC)
