@@ -413,7 +413,6 @@ where
                     })
                 {
                     data.finish_reason = Some(FinishReason::EoS);
-                    data.stop_reason = None;
                     if let Some(text) = &mut data.text
                         && let Some(marker) = decode_token_text(&self.tokenizer, id, false)
                         && !text.ends_with(&marker)
@@ -453,8 +452,9 @@ where
                 // instead of using the text fast path. Text-only output cannot
                 // honor these options; don't silently return trimmed or empty
                 // content. Empty stop trailers are valid after this choice emitted IDs.
-                let require_local_stop_text = self.weight_version_token_counts.is_none()
-                    && (self.no_stop_trim || self.retain_model_stop_token_text);
+                let require_local_stop_text = self.no_stop_trim
+                    || (self.weight_version_token_counts.is_none()
+                        && self.retain_model_stop_token_text);
                 if require_local_stop_text
                     && let Some(data) = &output.data
                     && data.token_ids.is_empty()
@@ -1562,7 +1562,7 @@ mod tests {
     use dynamo_frontend_protocols::openai::{
         DeltaGeneratorExt, chat_completions::DeltaGenerator, delta_common::DeltaGeneratorOptions,
     };
-    use dynamo_frontend_protocols::worker::llm_backend::TopLogprob;
+    use dynamo_frontend_protocols::worker::llm_backend::{TopLogprob, WeightVersionSpan};
     use dynamo_frontend_protocols::worker::{OutputOptions, SamplingOptions};
     use dynamo_runtime::pipeline::{AsyncEngine, Error, ResponseStream};
     use dynamo_tokenizers::traits;
@@ -1571,8 +1571,6 @@ mod tests {
 
     #[test]
     fn weight_versions_cover_each_choice_across_chunks() {
-        use dynamo_frontend_protocols::worker::llm_backend::WeightVersionSpan;
-
         let mut counts = [0, 0];
         let first = LLMEngineOutput {
             index: Some(1),
@@ -2352,6 +2350,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn attributed_no_stop_trim_requires_and_decodes_raw_tokens() {
+        for token_ids in [vec![101, 103], vec![]] {
+            let spans = Arc::new(if token_ids.is_empty() {
+                vec![]
+            } else {
+                vec![WeightVersionSpan {
+                    version: "1".into(),
+                    start: 0,
+                    end: 2,
+                }]
+            });
+            let input = PreprocessedRequest::builder()
+                .model("test-model".to_string())
+                .token_ids(vec![])
+                .stop_conditions(StopConditions::default())
+                .sampling_options(SamplingOptions::default())
+                .return_weight_versions(true)
+                .output_options(OutputOptions {
+                    no_stop_trim: Some(true),
+                    ..Default::default()
+                })
+                .build()
+                .unwrap();
+            let tokenizer: Arc<dyn traits::Tokenizer> = Arc::new(CandidateDecoder);
+            let backend = Backend::from_tokenizer(Tokenizer::from(tokenizer));
+            let engine: ServerStreamingEngine<PreprocessedRequest, Annotated<LLMEngineOutput>> =
+                Arc::new(SyntheticSglangStopEngine {
+                    outputs: Some(vec![LLMEngineOutput {
+                        token_ids: token_ids.clone(),
+                        text: Some("Okay".into()),
+                        finish_reason: Some(FinishReason::Stop),
+                        weight_versions: Some(Arc::clone(&spans)),
+                        ..Default::default()
+                    }]),
+                });
+            let mut stream = Operator::generate(backend.as_ref(), SingleIn::new(input), engine)
+                .await
+                .unwrap();
+            let output = stream.next().await.unwrap();
+            if token_ids.is_empty() {
+                let error = output.error.expect("missing IDs must be rejected");
+                assert_eq!(error.class(), ErrorClass::BackendProtocol);
+                assert!(
+                    error
+                        .to_string()
+                        .contains("no_stop_trim requires backend token IDs")
+                );
+            } else {
+                let output = output.data.unwrap();
+                assert_eq!(output.text.as_deref(), Some("Okay<|user|>"));
+                assert_eq!(output.token_ids, token_ids);
+                assert_eq!(output.weight_versions, Some(spans));
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn test_no_stop_trim_terminal_trailers_require_ids_per_choice() {
         for (index, text, tokens, should_fail) in [
             (0, None, None, false),
@@ -2416,6 +2471,52 @@ mod tests {
                 assert_eq!(trailer.finish_reason, Some(FinishReason::Stop));
             }
             assert!(stream.next().await.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn attributed_model_eos_preserves_explicit_user_stop_reason() {
+        for stop_reason in [None, Some(StopReason::Int(104))] {
+            let tokenizer: Arc<dyn traits::Tokenizer> = Arc::new(CandidateDecoder);
+            let backend = Backend::from_tokenizer(Tokenizer::from(tokenizer));
+            let request = PreprocessedRequest::builder()
+                .model("test-model".to_string())
+                .token_ids(vec![])
+                .eos_token_ids(vec![104])
+                .stop_conditions(StopConditions {
+                    stop_token_ids: stop_reason.is_some().then_some(vec![104]),
+                    ..Default::default()
+                })
+                .sampling_options(SamplingOptions::default())
+                .return_weight_versions(true)
+                .output_options(OutputOptions {
+                    retain_model_stop_token_text: Some(true),
+                    ..Default::default()
+                })
+                .build()
+                .unwrap();
+            let engine: ServerStreamingEngine<PreprocessedRequest, Annotated<LLMEngineOutput>> =
+                Arc::new(SyntheticSglangStopEngine {
+                    outputs: Some(vec![LLMEngineOutput {
+                        token_ids: vec![101, 104],
+                        text: Some("Okay".into()),
+                        finish_reason: Some(FinishReason::Stop),
+                        stop_reason: stop_reason.clone(),
+                        weight_versions: Some(Arc::new(vec![WeightVersionSpan {
+                            version: "1".into(),
+                            start: 0,
+                            end: 2,
+                        }])),
+                        ..Default::default()
+                    }]),
+                });
+            let mut stream = Operator::generate(backend.as_ref(), SingleIn::new(request), engine)
+                .await
+                .unwrap();
+            let output = stream.next().await.unwrap().data.unwrap();
+            assert_eq!(output.finish_reason, Some(FinishReason::EoS));
+            assert_eq!(output.stop_reason, stop_reason);
+            assert_eq!(output.text.as_deref(), Some("Okay<|return|>"));
         }
     }
 
