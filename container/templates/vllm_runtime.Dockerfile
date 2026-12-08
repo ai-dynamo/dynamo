@@ -22,6 +22,8 @@ USER root
 RUN dpkg -l | awk '/^rc/ {print $2}' | xargs -r dpkg --purge
 # Dynamo resets the NIM entrypoint and never starts the NIM nginx proxy.
 RUN rm -rf /opt/nim/.local/nginx
+# Dynamo installs into the system Python, which the base marks externally managed.
+RUN rm -f /usr/lib/python3*/EXTERNALLY-MANAGED
 {% endif %}
 
 {% set has_transformers_pin = context.vllm[device_key].transformers_version is defined -%}
