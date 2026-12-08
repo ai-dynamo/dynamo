@@ -43,9 +43,7 @@ from a local checkout, in any browser. [More ways to open it](#open-the-leaderbo
 The Overview tab:
 
 1. **Six tabs.** Each is a standalone page of the same report.
-2. **Validated results.** Only results that pass validation are scored: 360 of
-   360. Dynamo-MPC's 60 are summary metrics, validated as far as metrics go
-   ([summary results](leaderboards/60traces/README.md#summary-results)).
+2. **Validated results.** Only results that pass validation are scored: 360 of 360.
 3. **Leader** of each serving topology.
 4. **Mean rank** of every planner; lower is better.
 5. **Opens the full leaderboard** of that topology.
@@ -57,8 +55,7 @@ topology.
 The marks †, ‡, §, ¶ and ‖ by a planner's name point to its footnote below the
 tables of a page: what the planner is, as in the table below. †, ‡, ¶ and ‖
 also say that the settings of Dynamo-planner, Dynamo-MPC, KEDA and Reactive
-were selected per trace, on that trace (in-sample). ‡ says as well that
-Dynamo-MPC's results are saved as summary metrics; see
+were selected per trace, on that trace (in-sample); see
 [Current standings](#current-standings).
 
 | Planner | What it is |
@@ -215,8 +212,7 @@ the disaggregated matrix.
    the objective: `24.68×` is a mean TTFT of 49,350.4 ms against an objective
    of 2,000 ms.
 4. **Diagnose.** Every red cell explains itself from the saved queue and fleet
-   history of that run. A red cell of Dynamo-MPC, whose results are summary
-   metrics, explains itself from those metrics.
+   history of that run.
 
 | Flag | Rule |
 | --- | --- |
@@ -272,8 +268,7 @@ address names the trace (`traces.html#A-HT-S03`), so a view can be shared.
 2. **Trace facts.** Dataset, regime, length, requests, objectives, fleet and ceiling.
 3. **Goodput per GPU** ranks the planners on this trace.
 4. **Latency.** Mean, P95 and P99 TTFT, mean ITL and P95 end-to-end latency. The
-   badges are multiples of the objective. Dynamo-MPC's two P95 values are
-   empty: its results are summary metrics.
+   badges are multiples of the objective.
 5. **Scaling activity.** Scale events are changes of a pool's worker count;
    oscillations are reversals, a pool scaled one way and then back.
 6. **SLO status.** The flag of the Latency & SLO tab.
@@ -286,9 +281,7 @@ three serve 50.0%.
 
 ![Traces tab: arrivals, queue, latency, cache use, workers and GPUs of every planner over the time of the trace](docs/images/leaderboard/trace-behavior.png)
 
-1. **One line per planner.** The checkboxes hide and show planners. Dynamo-MPC
-   has no line: its results are saved without their time series, and the note
-   above the charts says so.
+1. **One line per planner.** The checkboxes hide and show planners.
 2. **Zoom and move.** Scroll over a chart to zoom around the pointer. Drag to
    pick a period, or choose "Drag to move" to slide along the trace; Shift swaps
    the two. The buttons and the arrow, `+`, `-` and `0` keys do the same, and a
@@ -307,15 +300,15 @@ appears only for a run that recorded it; no run of the current results did.
 Each point is a mean over a time bucket, and a trace has at most 600 points:
 5 seconds to 20 minutes each, by trace length. The six hours shown explain the
 table above: Reactive holds 3 workers and KEDA holds 3 for most of the time,
-Dynamo-Agent moves between about 2 and 4.5, and Dynamo-planner and Static stay
-at 2 while their ITL is above the 50 ms objective in most buckets.
+Dynamo-Agent moves between about 2 and 4.5, and Dynamo-MPC, Dynamo-planner and
+Static stay at 2 while their ITL is above the 50 ms objective in most buckets.
 
 ### Current standings
 
 The runs of Dynamo-planner, KEDA, Reactive and Static, 60 each, were replayed
 on 2026-12-07 (UTC) on this tree. Dynamo-planner, KEDA and Reactive ran each
 trace with its own settings ([how they reproduce](docs/reproducibility.md)).
-Dynamo-MPC's 60 runs were replayed on 2026-12-04 (UTC) on this tree, each
+Dynamo-MPC's 60 runs were replayed on 2026-12-08 (UTC) on this tree, each
 trace with its own settings
 ([per-trace settings](docs/mpc.md#per-trace-settings-for-the-60-traces)).
 Dynamo-Agent's 60 runs were replayed on 2026-12-05 and 2026-12-06 (UTC) on
@@ -329,12 +322,6 @@ These tables are those of the report pages and of
 runs behind them are in
 [aggregated-runs.csv](leaderboards/60traces/aggregated-runs.csv) and
 [disaggregated-runs.csv](leaderboards/60traces/disaggregated-runs.csv).
-
-Dynamo-MPC's results are saved as summary metrics. The result files and the
-telemetry of its runs were not kept, so the report ranks them and shows their
-metrics, but has no time series, no P95 values and no audit of the GPUs in
-use for Dynamo-MPC
-([summary results](leaderboards/60traces/README.md#summary-results)).
 
 The configuration of Dynamo-planner, KEDA, Reactive and Dynamo-MPC for a trace
 was selected on that trace, by the score that ranks it, so their ranks are

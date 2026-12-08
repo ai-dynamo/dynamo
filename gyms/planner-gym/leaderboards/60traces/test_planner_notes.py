@@ -10,15 +10,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
-from build_leaderboards import (
-    DATASET_PAGE,
-    PAGES,
-    PLANNER_NOTES,
-    PLANNERS,
-    SUMMARY_NOTES,
-    TRACE_PAGE,
-    planner_notes,
-)
+from build_leaderboards import DATASET_PAGE, PAGES, PLANNER_NOTES, PLANNERS, TRACE_PAGE
 
 pytestmark = [pytest.mark.pre_merge, pytest.mark.unit, pytest.mark.gpu_0]
 
@@ -41,25 +33,9 @@ def test_the_notes_state_per_trace_selection_and_one_configuration_for_the_other
     assert list(PLANNER_NOTES) == ["planner", "mpc", "knowline31b", "keda", "reactive"]
 
 
-def test_a_planner_with_summary_results_says_so_in_its_note():
-    assert planner_notes({}) == PLANNER_NOTES
-    notes = planner_notes({"mpc": 60})
-    assert list(notes) == list(PLANNER_NOTES)
-    assert notes["mpc"] == PLANNER_NOTES["mpc"] + SUMMARY_NOTES["mpc"]
-    for said in (
-        "saved as summary metrics only",
-        "no time series, no P95 values and no audit of the GPUs in use",
-    ):
-        assert said in notes["mpc"]
-    for planner in ("planner", "knowline31b", "keda", "reactive"):
-        assert notes[planner] == PLANNER_NOTES[planner]
-
-
 def test_saved_report_and_pages_carry_the_notes():
     report = json.loads((ROOT / "leaderboards.json").read_text())
-    # Dynamo-MPC's 60 saved results are summaries of its per-trace runs.
-    assert report["summary_results"] == {"mpc": 60}
-    expected = planner_notes(report["summary_results"])
+    expected = PLANNER_NOTES
     assert report["planner_notes"] == expected
     assert list(report["planner_notes"]) == list(PLANNER_NOTES)
     assert report["planners"] == PLANNERS

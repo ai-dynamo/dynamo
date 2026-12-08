@@ -151,8 +151,7 @@ from the telemetry that run saved. Prefix cache reuse is empty in every run
 of the current results, so the page draws no chart of it. A run without an
 entry has no curve: the page
 names the planners it has no series for, and draws Static's fixed fleet as
-constants. Dynamo-MPC's results are [summaries](#summary-results) and have no
-series; their P95 TTFT and P95 end-to-end latency are empty in the table. A series is accepted only for the selected result: its source must
+constants. A series is accepted only for the selected result: its source must
 be the result file with the selected SHA-256, or the telemetry file with the
 SHA-256 that result recorded, and its arrivals must add up to the trace's
 requests. `publish_latest.py` drops the series of a result it replaces.
@@ -185,8 +184,7 @@ requests that produced it.
 
 ## Inputs and validation
 
-`inputs/results.json` contains one current record for each of 300 dynamic jobs:
-a completed result, a pending one, or a [summary](#summary-results).
+`inputs/results.json` contains one current record for each of 300 dynamic jobs.
 Unfinished replacements contain no previous result or score. `plan.json` defines
 the expected case/controller pairs and the resource policy.
 `publish_latest.py` does not rewrite it: its configuration hashes are not those
@@ -232,8 +230,7 @@ Default worker bounds reserve one worker per active pool and impose no additiona
 The plan records baseline GPUs and maximum GPUs separately.
 Import rejects configured or executed budgets that differ from
 this campaign policy. Import and publication both require a resident-GPU audit
-of every result that has a result file; a [summary](#summary-results) has
-none.
+of every result.
 Active, starting and draining workers all consume that budget. Retired results
 are removed; pending replacements do not enter scores or ranks.
 
@@ -309,57 +306,13 @@ The current exporter and campaign scheduler call `scripts/audit_gpu_usage.py`.
 It checks resident GPUs from native telemetry, including active, starting and
 draining worker IDs, and publication requires its audit receipt.
 
-## Summary results
-
-A summary is a result saved as its metrics only, for a run whose result file
-and telemetry were not kept. Dynamo-MPC's 60 results are summaries: its runs
-with [per-trace settings](../../docs/mpc.md#per-trace-settings-for-the-60-traces)
-on the simulator release Dynamo pins
-([Dynamo-MPC's row](../../docs/reproducibility.md#dynamo-mpcs-row)).
-`SUMMARY_PLANNERS` in `build_leaderboards.py` names the planners a summary is
-accepted for; today that is Dynamo-MPC alone.
-
-A summary record in `inputs/results.json` has `saved_status: "summary"`, no
-fingerprint, and a `summary` with three keys:
-
-- `metrics`: exactly the nine scorecard metrics, which are goodput per GPU,
-  goodput, good rate, GPU hours, mean and P99 TTFT, mean ITL, oscillations and
-  scale events;
-- `settings`: the planner settings the run added to its job config;
-- `simulator`: the simulator version of the run.
-
-What the build checks for a summary, beside a result that has its file and
-telemetry:
-
-| Check or content | Result with file and telemetry | Summary |
-| --- | --- | --- |
-| Ranks, wins, good rate, GPU hours | Yes | Yes |
-| Goodput agrees with the trace's full request count and window | Checked | Checked |
-| Goodput per GPU agrees with goodput and GPU hours | Checked | Checked |
-| Trace fingerprint, SLOs, measurement window and worker limits of the run | Checked | Not recorded |
-| GPUs in use within the ceiling | Every moment, from telemetry | The mean fleet only |
-| Time series on the Traces tab | Yes | None |
-| P95 TTFT and P95 end-to-end latency | Yes | None |
-| Explanation of a red result | From its queue and fleet history | From its metrics only |
-
-Every page states this in Dynamo-MPC's footnote and in the methodology. The
-run tables (`aggregated-runs.csv`, `disaggregated-runs.csv`) give `Summary` as
-the source of such a row.
-
-To publish a summary, write one JSON file per run and pass their directory to
-`publish_latest.py`. A file has `job_id`, `plan_job` (the job's `id`,
-`case_id`, `planner` and `trace_sha256`), `saved_status: "summary"`,
-`source: "Summary"`, an empty `source_path`, `source_sha256: null`,
-`source_bytes: 0` and the `summary`. A run exported with its result file and
-telemetry replaces a summary the usual way.
-
 ## Tests and browser check
 
 Run `python -m pytest -q test_leaderboards.py` for evidence and ranking checks,
 `python -m pytest -q test_engines.py` for the engine settings and the pages
 a build writes and removes, `python -m pytest -q test_publish_latest.py`
-for publication, and `python -m pytest -q test_summary_results.py` for
-summary results and the standings of the Planner Gym README.
+for publication, and `python -m pytest -q test_readme_standings.py` for the
+standings of the Planner Gym README.
 `CHROME_ENDPOINT=http://127.0.0.1:9222 node check_browser.mjs` checks the six
 tabs in Chrome and writes `browser-validation.json`. The receipt records the
 SHA-256 of every page it checked. It is written only when all six pass and

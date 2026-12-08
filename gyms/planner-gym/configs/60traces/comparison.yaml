@@ -12,6 +12,8 @@ dynamo_planner_config: dynamo-planner-config.json
 # KEDA's and Reactive's settings for each case; paths relative to this file.
 keda_config: keda-config.json
 reactive_config: reactive-config.json
+# Dynamo-MPC's settings for each case; path relative to this file.
+dynamo_mpc_config: dynamo-mpc-config.json
 timeout_s: 259200
 knowline:
   provider: self_hosted

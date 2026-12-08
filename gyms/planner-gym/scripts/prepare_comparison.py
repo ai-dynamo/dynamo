@@ -48,6 +48,21 @@ RUNNER_PLANNER_CONFIG = {"report_interval_hours": None, "live_dashboard_port": 0
 RESOURCE_PLANNER_KEYS = {"min_endpoint", "prefill_min_endpoint", "decode_min_endpoint"}
 # The resource policy also sets the pool bounds of the KEDA and Reactive adapters.
 RESOURCE_AUTOSCALER_KEYS = {"min_prefill", "max_prefill", "min_decode", "max_decode"}
+# Dynamo-MPC's bounds come from the resource policy, and its latency objectives
+# and cold-start delay from the case.
+CASE_MPC_KEYS = {
+    "min_replicas",
+    "max_replicas",
+    "slo_ttft_ms",
+    "slo_itl_ms",
+    "cold_start_s",
+}
+# The keys of an adapter's config that a per-case file cannot set, and who sets them.
+RESERVED_AUTOSCALER_KEYS = {
+    "keda": (RESOURCE_AUTOSCALER_KEYS, "the resource policy"),
+    "reactive": (RESOURCE_AUTOSCALER_KEYS, "the resource policy"),
+    "mpc": (CASE_MPC_KEYS, "the resource policy or the case"),
+}
 PLANNER_CONFIGS_SCHEMA_VERSION = 1
 # Planners that can have a per-case file: the policy key that names the file,
 # and the field of a job that holds the case's mapping.
@@ -55,6 +70,7 @@ PER_CASE = {
     "planner": ("dynamo_planner_config", "planner_config"),
     "keda": ("keda_config", "autoscaler_config"),
     "reactive": ("reactive_config", "autoscaler_config"),
+    "mpc": ("dynamo_mpc_config", "autoscaler_config"),
 }
 # Where make_config puts the mapping of each job field.
 PER_CASE_TARGET = {
@@ -144,18 +160,16 @@ def load_planner_configs(policy: dict, policy_dir: Path) -> dict | None:
 
 
 def load_autoscaler_configs(policy: dict, policy_dir: Path) -> dict[str, dict]:
-    """Read the optional per-case KEDA and Reactive files named by the policy.
+    """Read the optional per-case KEDA, Reactive and Dynamo-MPC files named by the policy.
 
     The result maps a planner to the cases of its file. A planner without a
     file is absent.
     """
     configs = {}
-    for planner in ("keda", "reactive"):
+    for planner, (reserved, owner) in RESERVED_AUTOSCALER_KEYS.items():
         path = per_case_path(policy, policy_dir, PER_CASE[planner][0])
         if path is not None:
-            configs[planner] = _load_per_case(
-                path, "config", RESOURCE_AUTOSCALER_KEYS, "the resource policy"
-            )
+            configs[planner] = _load_per_case(path, "config", reserved, owner)
     return configs
 
 
@@ -175,9 +189,9 @@ def build_jobs(
     """
     rows = {row["benchmark_id"]: row for row in references}
     parallel = policy["parallel"]
-    other = sorted(set(autoscaler_configs or {}) - {"keda", "reactive"})
+    other = sorted(set(autoscaler_configs or {}) - set(RESERVED_AUTOSCALER_KEYS))
     if other:
-        raise ValueError(f"autoscaler_configs: not keda or reactive: {other}")
+        raise ValueError(f"autoscaler_configs: not keda, reactive or mpc: {other}")
     per_case = {"planner": planner_configs, **(autoscaler_configs or {})}
     case_ids = {case["case_id"] for case in catalog["cases"]}
     for planner, (key, field) in PER_CASE.items():
@@ -359,6 +373,9 @@ def make_config(
             "slo_ttft_ms": profile["ttft_ms"],
             "slo_itl_ms": profile["itl_ms"],
             "cold_start_s": decode["runtime"]["cold_start_delay_s"],
+            # The case's settings follow the keys above, which the per-case
+            # file cannot set, except the forward model.
+            **job.get("autoscaler_config", {}),
         }
     if planner == "planner":
         backend["planner_config"] = {
@@ -413,8 +430,8 @@ def check_config(text: str, path: Path, job: dict, source: Path | None) -> None:
 
     ``source`` is the per-case file of the job's planner, or None. An error
     about the mapping that comes from that file (``backend.planner_config``
-    of a Dynamo job, ``backend.autoscalers[0].config`` of a KEDA or Reactive
-    job) also names the file.
+    of a Dynamo job, ``backend.autoscalers[0].config`` of a KEDA, Reactive or
+    Dynamo-MPC job) also names the file.
     """
     label = job["id"]
     try:

@@ -101,16 +101,29 @@ saved Dynamo-planner results were made with this file on that release
 ([Dynamo-planner's row](reproducibility.md#dynamo-planners-row)). Remove the key
 to run Dynamo-planner with the gym's defaults in every case.
 
-Dynamo-MPC has settings for each case as well, in
-[dynamo-mpc-config.json](../configs/60traces/dynamo-mpc-config.json)
-([how they were selected](mpc.md#per-trace-settings-for-the-60-traces)).
-Its saved results were run with them
-([Dynamo-MPC's row](reproducibility.md#dynamo-mpcs-row)). Preparation does not
-read that file: a campaign runs Dynamo-MPC with one configuration on all 60
-cases.
+To do: optimize Dynamo-Agent per trace
+([Current standings](../README.md#current-standings)).
 
-To do: read Dynamo-MPC's file in preparation, and optimize Dynamo-Agent per
-trace ([Current standings](../README.md#current-standings)).
+### Dynamo-MPC settings for each case
+
+The optional policy key `dynamo_mpc_config` names a JSON file with the same
+format and the same path rules. A case's mapping holds settings of the `mpc`
+adapter, for example `{"scale_down_penalty": 100}`. Preparation merges it into
+`backend.autoscalers[0].config` of the case's Dynamo-MPC job, after the keys it
+sets itself; `{}` keeps the adapter's defaults. The file names every case of
+the catalog. `min_replicas`, `max_replicas`, `slo_ttft_ms`, `slo_itl_ms` and
+`cold_start_s` are reserved: they come from the resource policy and the case.
+The Match Config check rejects a key that the adapter does not have and a
+value of the wrong type or outside its range; the error names the file and
+the case. `run_campaign.py` copies the file into the workspace as
+`dynamo-mpc-config.json`.
+
+`comparison.yaml` sets the key:
+[dynamo-mpc-config.json](../configs/60traces/dynamo-mpc-config.json)
+([how the settings were selected](mpc.md#per-trace-settings-for-the-60-traces)).
+The saved Dynamo-MPC results were run with these settings
+([Dynamo-MPC's row](reproducibility.md#dynamo-mpcs-row)). Remove the key to run
+Dynamo-MPC with the adapter defaults in every case.
 
 ### KEDA and Reactive settings for each case
 

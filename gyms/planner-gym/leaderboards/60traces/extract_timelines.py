@@ -466,8 +466,7 @@ def timeline_jobs(report):
         for case in page["cases"]:
             widths = setup[case["case_id"]]["gpus_per_worker"]
             for planner, row in case["rows"].items():
-                # A summary result has no result file or telemetry to reduce.
-                if row["status"] != "completed" or row.get("summary_only"):
+                if row["status"] != "completed":
                     continue
                 replay = row.get("runtime", {}).get("replay", {})
                 job = {

@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "description": "Dynamo-MPC settings for each case: the keys the case adds to `config` of its `type: mpc` autoscaler, beside those that scripts/prepare_comparison.py sets. An empty mapping adds none and leaves the Match Config defaults. Each mapping was selected on its own case by goodput per GPU; docs/mpc.md describes the selection. scripts/prepare_comparison.py does not read this file.",
+  "description": "Dynamo-MPC settings for each case: the keys the case adds to `config` of its `type: mpc` autoscaler, beside those that scripts/prepare_comparison.py sets. An empty mapping adds none and leaves the Match Config defaults. Each mapping was selected on its own case by goodput per GPU; docs/mpc.md describes the selection. The policy key dynamo_mpc_config of comparison.yaml names this file, and scripts/prepare_comparison.py merges a case's mapping into its Dynamo-MPC job.",
   "cases": {
     "A-HT-S01": {},
     "A-HT-S02": {},

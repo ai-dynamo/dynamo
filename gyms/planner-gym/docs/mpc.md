@@ -214,9 +214,11 @@ both on the simulator release Dynamo pins:
    defaults. A case keeps that setting where it scored more than 1% above the
    defaults.
 
-Each case was then replayed once with its entry on this tree, on 2026-12-04
-(UTC). These 60 runs are Dynamo-MPC's results in the report and its row in
-the [current standings](../README.md#current-standings). Their metrics are in
+Each case was then replayed with its entry on this tree: once on 2026-12-04
+(UTC), and again on 2026-12-08 (UTC) with exactly the same goodput per GPU.
+The 60 runs of 2026-12-08 are Dynamo-MPC's results in the report and its row
+in the [current standings](../README.md#current-standings)
+([Dynamo-MPC's row](reproducibility.md#dynamo-mpcs-row)). Their metrics are in
 [aggregated-runs.csv](../leaderboards/60traces/aggregated-runs.csv) and
 [disaggregated-runs.csv](../leaderboards/60traces/disaggregated-runs.csv).
 
@@ -232,15 +234,11 @@ D-LC: the corrected prefill capacity is lower than the modelled one, so the
 controller holds more prefill workers. On D-HT the mean good rate rises from
 66.5% to 81.1% and the GPU-hours from 10,563 to 14,115.
 
-The report holds these runs as summaries. Only their summary metrics were
-kept, not their result files and telemetry, so the report ranks them and
-shows their metrics but has no time series, no P95 values and no audit of the
-GPUs in use for Dynamo-MPC
-([summary results](../leaderboards/60traces/README.md#summary-results)).
-Campaign preparation does not read the file. To run a case with its entry,
-add the entry's keys to `config` of the `mpc` autoscaler in the job config
-that `scripts/prepare_comparison.py` writes for the case
-(`configs/<case>/mpc.yaml` in its output directory).
+The policy key `dynamo_mpc_config` of
+[comparison.yaml](../configs/60traces/comparison.yaml) names the file, and
+campaign preparation merges a case's entry into `config` of the `mpc`
+autoscaler of its job
+([format and checks](comparison-60.md#dynamo-mpc-settings-for-each-case)).
 
 ## Runtime requirement
 

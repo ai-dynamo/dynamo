@@ -855,8 +855,9 @@ def prepare_tiny_campaign(
 ):
     """Run the preparation entry point on four cases with one-request traces.
 
-    ``autoscaler_configs`` maps ``keda_config`` or ``reactive_config`` to the
-    cases of the file ``<key>.json`` that the policy then names.
+    ``autoscaler_configs`` maps ``keda_config``, ``reactive_config`` or
+    ``dynamo_mpc_config`` to the cases of the file ``<key>.json`` that the
+    policy then names.
     """
     source = tmp_path / "source"
     if not source.exists():
@@ -878,7 +879,7 @@ def prepare_tiny_campaign(
     # The policy lives outside the case directory: the per-case file is
     # resolved against the policy file.
     policy = yaml.safe_load((ROOT / "configs/60traces/comparison.yaml").read_text())
-    for key in ("dynamo_planner_config", "keda_config", "reactive_config"):
+    for key, _ in prepare.PER_CASE.values():
         policy.pop(key, None)
     directory = tmp_path / f"policy-{name}"
     directory.mkdir()
@@ -1165,7 +1166,7 @@ def test_policy_with_a_per_case_file_needs_the_planner_configs(campaign):
 
 def test_autoscaler_configs_can_be_left_out_when_the_policy_names_no_file(campaign):
     _, policy = campaign
-    for key in ("keda_config", "reactive_config"):
+    for key in ("keda_config", "reactive_config", "dynamo_mpc_config"):
         policy.pop(key, None)
     catalog = json.loads((ROOT / "configs/60traces/catalog.json").read_text())
     references = [
@@ -1459,7 +1460,7 @@ def test_per_case_autoscaler_file_errors_stop_the_preparation(
     assert not (tmp_path / "bad").exists()
 
 
-@pytest.mark.parametrize("key", ["keda_config", "reactive_config"])
+@pytest.mark.parametrize("key", ["keda_config", "reactive_config", "dynamo_mpc_config"])
 def test_autoscaler_file_is_loaded_like_the_planner_file(campaign, tmp_path, key):
     _, policy = campaign
     catalog = json.loads((ROOT / "configs/60traces/catalog.json").read_text())
@@ -1479,17 +1480,18 @@ def test_autoscaler_file_is_loaded_like_the_planner_file(campaign, tmp_path, key
     with pytest.raises(ValueError, match=message):
         prepare.load_autoscaler_configs({key: "link.json"}, tmp_path / "policy")
     # Only ``key`` is named, so that its file is the one reported as missing.
-    for other in ("keda_config", "reactive_config"):
+    for other in ("keda_config", "reactive_config", "dynamo_mpc_config"):
         policy.pop(other, None)
     policy[key] = "by-case.json"
     message = f"names {key}: pass the result of load_autoscaler_configs as"
     for missing in (None, {}):
         with pytest.raises(ValueError, match=message):
             prepare.build_jobs(catalog, [], policy, planner_configs, missing)
-    # Only the two controllers can have settings here; "planner" would
+    # Only the three controllers can have settings here; "planner" would
     # replace planner_configs.
-    for planner in ("planner", "mpc"):
-        with pytest.raises(ValueError, match=f"not keda or reactive: .'{planner}'"):
+    for planner in ("planner", "static"):
+        message = f"not keda, reactive or mpc: .'{planner}'"
+        with pytest.raises(ValueError, match=message):
             prepare.build_jobs(catalog, [], policy, planner_configs, {planner: {}})
 
 
@@ -1538,4 +1540,136 @@ def test_committed_autoscaler_file_is_valid_for_every_case(campaign, tmp_path, p
         # The published result ran with exactly this configuration.
         if job["id"] in published:
             ran = published[job["id"]]
+            assert resolved.backend.autoscalers[0].config == ran, job["id"]
+
+
+MPC_BY_CASE = {
+    "A-HT-S01": {"scale_down_penalty": 100},
+    "A-LC-S05": {},
+    "D-HT-S05": {"scale_up_penalty": 15, "horizon": 2},
+    "D-LC-L01": {"poll_interval_s": 30, "rho_window_s": 1800},
+}
+
+
+def test_per_case_mpc_file_changes_only_the_mpc_jobs(tmp_path, monkeypatch):
+    plain = prepare_tiny_campaign(tmp_path, monkeypatch, "plain")
+    before = {j["id"]: j for j in json.loads((plain / "plan.json").read_text())["jobs"]}
+    output = prepare_tiny_campaign(
+        tmp_path,
+        monkeypatch,
+        "tuned",
+        autoscaler_configs={"dynamo_mpc_config": MPC_BY_CASE},
+    )
+    plan = json.loads((output / "plan.json").read_text())
+    assert sorted(j["id"] for j in plan["jobs"]) == sorted(before)
+    assert {j["planner"] for j in plan["jobs"] if "autoscaler_config" in j} == {"mpc"}
+    for job in plan["jobs"]:
+        data = (output / job["config"]).read_bytes()
+        old = (plain / job["config"]).read_bytes()
+        assert job["config_sha256"] == hashlib.sha256(data).hexdigest()
+        if job["planner"] != "mpc":
+            assert job == before[job["id"]] and data == old
+            continue
+        case = MPC_BY_CASE[job["case_id"]]
+        assert job.pop("autoscaler_config") == case
+        # Only the configuration hash of a job with settings changes.
+        assert (job == before[job["id"]]) == (not case)
+        assert (data == old) == (not case)
+        prepared = yaml.safe_load(old)["backend"]["autoscalers"][0]["config"]
+        config = yaml.safe_load(data)["backend"]["autoscalers"][0]["config"]
+        # The case's settings follow the keys that preparation sets itself.
+        assert prepare.CASE_MPC_KEYS < set(prepared)
+        assert list(config.items()) == list({**prepared, **case}.items())
+
+
+MPC_RESERVED = (
+    r"dynamo_mpc_config\.json: \S+: keys set by the resource policy or the case: "
+)
+
+
+@pytest.mark.parametrize(
+    ("case", "value", "message"),
+    [
+        (D, None, r"dynamo_mpc_config\.json: no autoscaler_config for D-LC-L01"),
+        (A, {"max_replicas": 9}, MPC_RESERVED + r".'max_replicas'.$"),
+        (D, {"horizon": 2, "slo_ttft_ms": 100}, MPC_RESERVED + r".'slo_ttft_ms'.$"),
+        (A, {"cold_start_s": 1}, MPC_RESERVED + r".'cold_start_s'.$"),
+        (A, {"scale_down": 3}, "config: unknown fields: .'scale_down'."),
+        (D, {"horizon": 0}, r"config\.horizon: must be > 0"),
+        (A, {"horizon": 2.5}, r"config\.horizon: expected an integer"),
+        (D, {"forward_model": "other"}, r"config\.forward_model: expected one of"),
+    ],
+    ids=[
+        "case_missing",
+        "reserved_max_replicas",
+        "reserved_slo",
+        "reserved_cold_start",
+        "unknown_key",
+        "horizon_zero",
+        "float_for_integer",
+        "forward_model",
+    ],
+)
+def test_per_case_mpc_file_errors_stop_the_preparation(
+    tmp_path, monkeypatch, case, value, message
+):
+    by_case = dict.fromkeys(TINY_CASES, {}) | {case: value}
+    if value is None:
+        del by_case[case]
+    error = ValueError
+    if message.startswith("config"):
+        error = MatchConfigError
+        message = (
+            rf"^{case}-mpc \(autoscaler_config of {case} in "
+            rf"\S*dynamo_mpc_config\.json\): backend\.autoscalers\[0\]\.{message}"
+        )
+    files = {"dynamo_mpc_config": by_case}
+    with pytest.raises(error, match=message) as caught:
+        prepare_tiny_campaign(tmp_path, monkeypatch, "bad", autoscaler_configs=files)
+    assert "dynamo_mpc_config.json" in str(caught.value) and case in str(caught.value)
+    assert not (tmp_path / "bad").exists()
+
+
+def test_committed_mpc_file_is_valid_for_every_case(campaign, tmp_path):
+    jobs, policy = campaign
+    # A KeyError here: the committed policy no longer names the file.
+    source = ROOT / "configs/60traces" / policy["dynamo_mpc_config"]
+    cases = json.loads(source.read_text())["cases"]
+    catalog = json.loads((ROOT / "configs/60traces/catalog.json").read_text())
+    assert sorted(cases) == sorted(c["case_id"] for c in catalog["cases"])
+    fixture = tmp_path / "tiny.jsonl"
+    fixture.write_text(TINY_TRACE)
+    selected = [job for job in jobs if job["planner"] == "mpc"]
+    assert len(selected) == 60
+    results = ROOT / "leaderboards/60traces/inputs/results.json"
+    published = {
+        record["job_id"]: record
+        for record in json.loads(results.read_text())["records"]
+    }
+    for job in selected:
+        case = cases[job["case_id"]]
+        assert isinstance(case, dict) and job.get("autoscaler_config") == case
+        assert not prepare.CASE_MPC_KEYS & set(case)
+        base = yaml.safe_load(
+            (ROOT / f"configs/60traces/{job['case_id']}.yaml").read_text()
+        )
+        config_path = tmp_path / f"{job['id']}.yaml"
+        config = prepare.make_config(base, job, policy, config_path, tmp_path)
+        trace = config["evaluations"]["traces"][0]
+        if "path" in trace:
+            trace["path"] = str(fixture)
+        else:
+            trace["paths"] = [str(fixture)]
+        written = dict(config["backend"]["autoscalers"][0]["config"])
+        # The check of a preparation: its error names the job, the case and the file.
+        prepare.check_config(yaml.safe_dump(config), config_path, job, source)
+        # Next to what preparation sets itself, only the case's settings.
+        assert set(written) - set(case) <= prepare.CASE_MPC_KEYS | {"forward_model"}
+        resolved = parse_match_config(config, source_path=config_path)
+        assert case.items() <= resolved.backend.autoscalers[0].config.items(), job["id"]
+        # The published result ran with these settings: it holds the
+        # configuration it ran with. A pending one has no run to compare.
+        record = published[job["id"]]
+        if record["saved_status"] == "completed":
+            ran = record["report"]["results"][0]["runtime"]["autoscaler_config"]
             assert resolved.backend.autoscalers[0].config == ran, job["id"]

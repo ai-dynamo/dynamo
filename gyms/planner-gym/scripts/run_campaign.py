@@ -26,6 +26,7 @@ PER_CASE_COPIES = {
     "dynamo_planner_config": PLANNER_CONFIG_COPY,
     "keda_config": "keda-config.json",
     "reactive_config": "reactive-config.json",
+    "dynamo_mpc_config": "dynamo-mpc-config.json",
 }
 
 

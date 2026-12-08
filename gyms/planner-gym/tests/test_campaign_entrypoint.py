@@ -513,8 +513,18 @@ def test_cpu_policy_error_names_the_per_case_file_the_user_wrote(
     assert list(workspace.iterdir()) == []
 
 
-def test_cpu_policy_copies_the_keda_and_reactive_files(monkeypatch, tmp_path):
-    names = {"keda_config": "keda.json", "reactive_config": "tuned/reactive.json"}
+def test_every_per_case_file_of_preparation_has_a_workspace_copy():
+    keys = {key for key, _ in prepare.PER_CASE.values()}
+    assert set(campaign.PER_CASE_COPIES) == keys
+    assert len(set(campaign.PER_CASE_COPIES.values())) == len(campaign.PER_CASE_COPIES)
+
+
+def test_cpu_policy_copies_the_keda_reactive_and_mpc_files(monkeypatch, tmp_path):
+    names = {
+        "keda_config": "keda.json",
+        "reactive_config": "tuned/reactive.json",
+        "dynamo_mpc_config": "mpc.json",
+    }
     policy_path = tmp_path / "policy/policy.yaml"
     (policy_path.parent / "tuned").mkdir(parents=True)
     texts = {

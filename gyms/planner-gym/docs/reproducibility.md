@@ -21,8 +21,8 @@ simulator release that Dynamo pins:
   ([next section](#what-the-saved-results-were-run-on)).
 - **Dynamo-Agent:** runs of 2026-12-05 and 2026-12-06 (UTC)
   ([Dynamo-Agent's row](#dynamo-agents-row)).
-- **Dynamo-MPC:** runs of 2026-12-04 (UTC), each trace with its own settings,
-  saved as summary metrics ([Dynamo-MPC's row](#dynamo-mpcs-row)).
+- **Dynamo-MPC:** runs of 2026-12-08 (UTC), each trace with its own settings
+  ([Dynamo-MPC's row](#dynamo-mpcs-row)).
 
 ## What the saved results were run on
 
@@ -113,29 +113,26 @@ Dynamo-Agent runs one configuration on all 60 cases.
 
 ## Dynamo-MPC's row
 
-Dynamo-MPC's 60 saved results are summaries: for each case the nine scorecard
-metrics of one run, the settings it ran with and the simulator version. The
-runs were made on 2026-12-04 (UTC) on this tree, with the controller of commit
-[`a723ed3db6`](https://github.com/yimingzhang2026/dynamo/commit/a723ed3db6f6003952f5a864241898d4fa0f3da5)
-and AISimulate `0.15.0.dev202611230000000114`. Each case ran with its entry of
+Dynamo-MPC's 60 saved results were run on 2026-12-08 (UTC) on this tree, at
+commit
+[`c422030c66`](https://github.com/yimingzhang2026/dynamo/commit/c422030c6613aeb3f1bd6e27b096843149522af1),
+with AISimulate `0.15.0.dev202611230000000114`. Each case ran with its entry of
 [dynamo-mpc-config.json](../configs/60traces/dynamo-mpc-config.json);
 [Dynamo-MPC's guide](mpc.md#per-trace-settings-for-the-60-traces) describes
 how the entries were selected. They were selected on the case they are scored
 on, so Dynamo-MPC's ranks are in-sample.
 
-The result files and the telemetry of these runs were not kept. The report
-ranks the runs and shows their metrics. It has no time series, no P95 TTFT or
-end-to-end latency and no audit of the GPUs in use for them, and their records
-carry no fingerprint.
-[Summary results](../leaderboards/60traces/README.md#summary-results) lists
-what the report checks instead.
+Each of these 60 runs repeated the run of 2026-12-04 (UTC) that its settings
+were selected by, and had exactly its goodput per GPU. Each run kept its
+telemetry; the results were exported with `export_completed.py` and published
+with `publish_latest.py`, which replaced Dynamo-MPC's 60 records and kept the
+others.
 
-Campaign preparation does not read the settings file. To repeat a run, prepare
-the case's Dynamo-MPC job with `scripts/prepare_comparison.py`, add the keys
-of the case's entry to `config` of the `mpc` autoscaler in
-`configs/<case>/mpc.yaml` of the output directory, and run that config. A
-repeat that keeps its result file and telemetry can replace the summary:
-export it with `export_completed.py` and publish it with `publish_latest.py`.
+The policy key `dynamo_mpc_config` of `comparison.yaml` names the settings
+file, and preparation merges a case's mapping into
+`backend.autoscalers[0].config` of its Dynamo-MPC job
+([format and checks](comparison-60.md#dynamo-mpc-settings-for-each-case)), so
+a prepared Dynamo-MPC job repeats the saved run.
 
 ## Dynamo-Agent's row
 
@@ -189,11 +186,10 @@ performance data of this version but answers for it only on request, so the
 campaign scripts set `AIC_ALLOW_UNLISTED_VERSIONS=1` for their replays; set it
 yourself to run a case's config by hand. The model, controller parameters,
 seeds, observation/decision intervals, SLOs and resource policy are defined in
-the current configs and controller code. For Dynamo-planner, KEDA, Reactive
-and Static such a run is expected to repeat the saved goodput per GPU. So is
-a run of Dynamo-MPC with the settings of its case, which preparation does not
-add ([Dynamo-MPC's row](#dynamo-mpcs-row)). For Dynamo-Agent it is a new
-measurement, as the last paragraphs of this page explain.
+the current configs and controller code. For Dynamo-planner, KEDA, Reactive,
+Dynamo-MPC and Static such a run is expected to repeat the saved goodput per
+GPU. For Dynamo-Agent it is a new measurement, as the last paragraphs of this
+page explain.
 
 Follow [input preparation](../data/README.md) to reconstruct the 60 traces.
 The content-addressed converters/scalers and `reproduction/cases.json` specify
@@ -210,8 +206,9 @@ isolation and continuation are integrated into its scheduler. Completed cases
 are preserved. KnowLine uses `PelaAI/KnowLine-31B-Gen1` revision
 `8f052a8130e599b53e5324c34f0f5ff90696e1c6` and the documented serving stack.
 
-The jobs of Dynamo-planner, KEDA and Reactive take their per-case settings
-from the policy (`dynamo_planner_config`, `keda_config`, `reactive_config`).
+The jobs of Dynamo-planner, KEDA, Reactive and Dynamo-MPC take their per-case
+settings from the policy (`dynamo_planner_config`, `keda_config`,
+`reactive_config`, `dynamo_mpc_config`).
 
 To run only some planners, prepare the plan and launch it in two steps instead
 of `run_campaign.py`, which does both. Install the replay runtime first, as
@@ -220,12 +217,12 @@ under [Run the benchmark](../README.md#run-the-benchmark).
 ```bash
 python scripts/prepare_comparison.py --output runs/comparison
 python scripts/run_comparison.py runs/comparison/plan.json \
-  --rolling --execute --keep-going --planners planner keda reactive static
+  --rolling --execute --keep-going --planners planner keda reactive mpc static
 ```
 
 `--planners` limits the launch to the named planners; the other jobs stay
-pending. The example launches the 240 jobs of the four planners whose saved
-results the plan repeats as it is. `--resume-pending` is required on every launch after the first one of
+pending. The example launches the 300 jobs of the five planners that need no
+model server. `--resume-pending` is required on every launch after the first one of
 a plan. The default policy also plans the Dynamo-Agent jobs (`knowline31b`),
 which need the model server.
 
