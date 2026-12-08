@@ -11,6 +11,10 @@ homepage.workspace = true
 repository.workspace = true
 description = "Experimental direct-mode action engine for gRPC policy schedulers"
 
+[package.metadata.cargo-machete]
+# Used by the protobuf code that tonic-build generates in OUT_DIR.
+ignored = ["prost"]
+
 [dependencies]
 async-stream.workspace = true
 async-trait.workspace = true
