@@ -214,6 +214,16 @@ try{
   const digest=await sha256(filename);
   await navigate(filename);
   assert.deepEqual(await evaluate(`[...document.querySelectorAll('.nav a:not([hidden])')].map(a=>[a.getAttribute('href'),a.textContent,a.getAttribute('aria-current')])`),Object.entries(tabs).map(([href,name])=>[href,name,href===filename?'page':null]),filename+' navigation');
+  // The link back to the Dynamo Hub shows only on a page that the hub serves, so not here. Shown, it is the first
+  // line of the page, above the top bar, and fits a phone.
+  assert.deepEqual(await evaluate(`[document.getElementById('hub-link').hidden,document.querySelector('.topbar').getBoundingClientRect().top,document.querySelector('#hub-link a').href,...['ai-dynamo.org','www.ai-dynamo.org','','127.0.0.1','docs.nvidia.com','notai-dynamo.org','ai-dynamo.org.example.com'].map(onHub)]`),[true,0,'https://ai-dynamo.org/#dashboards',true,true,false,false,false,false,false],filename+' hub link');
+  await resize(360,844);
+  assert.deepEqual(await evaluate(`(()=>{const bar=document.getElementById('hub-link');bar.hidden=false;const link=bar.querySelector('a').getBoundingClientRect(),top=document.querySelector('.topbar').getBoundingClientRect().top,shown={first:bar.getBoundingClientRect().top===0&&top===bar.getBoundingClientRect().bottom,inside:link.left>=0&&link.right<=360&&link.height>0,fits:document.documentElement.scrollWidth<=360,text:bar.textContent};bar.hidden=true;return shown;})()`),{first:true,inside:true,fits:true,text:'← All dashboards'},filename+' hub link shown');
+  // Printed, the page has no such line: the print rules hide it with the top bar.
+  await call('Emulation.setEmulatedMedia',{media:'print'});
+  assert.equal(await evaluate(`(()=>{const bar=document.getElementById('hub-link');bar.hidden=false;const shown=getComputedStyle(bar).display;bar.hidden=true;return shown;})()`),'none',filename+' hub link in print');
+  await call('Emulation.setEmulatedMedia',{media:''});
+  await call('Emulation.clearDeviceMetricsOverride');await frames();
   // A planner's note (what the planner is; Dynamo-planner, Dynamo-MPC, KEDA and Reactive: a configuration selected
   // per trace, in-sample) is shown on every page with results
   // outside the folded notes, the folded notes repeat it, and every ranking row of that planner carries the mark

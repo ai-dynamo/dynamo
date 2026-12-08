@@ -19,6 +19,12 @@ Run `python build_leaderboards.py` to regenerate the six standalone pages:
 `datasets.html` and `traces.html`. They work offline. Every page is as wide as
 its window.
 
+Every page has a line with a link to the dashboards of the
+[Dynamo Hub](https://ai-dynamo.org/#dashboards), above its top bar. The line
+shows only when the page is served from `ai-dynamo.org` or one of its
+subdomains; opened from a checkout or any other address, the page has no such
+line.
+
 `datasets.html` is written when `inputs/engines.json` and the arrival series
 of the Traces tab are present. Without them the other pages are complete and
 none links a Datasets tab. A build removes from its output a page it does not
@@ -329,12 +335,17 @@ standings of the Planner Gym README.
 tabs in Chrome and writes `browser-validation.json`. The receipt records the
 SHA-256 of every page it checked. It is written only when all six pass and
 none changed during the run, so a receipt whose digests differ from the pages
-beside it belongs to an earlier build. A report with pending results is
-checked against the traces and planners it holds. The check covers:
+beside it belongs to an earlier build. `test_leaderboards.py` fails on such a
+receipt: run the browser check again after every build, and commit the receipt
+with the pages. The Dynamo Hub copies the pages only when the receipt matches
+them. A report with pending results is checked against the traces and planners
+it holds. The check covers:
 
-- every tab: the navigation, the planner notes, where the GPU allowance is
-  stated, no sideways scroll at 360, 390 and 650 px, and content that fills a
-  2,560 px window with its charts drawn again at that width;
+- every tab: the navigation, the link to the Dynamo Hub (hidden here; shown,
+  it is the first line of the page and fits 360 px; never printed), the
+  planner notes, where the GPU allowance is stated, no sideways scroll at 360,
+  390 and 650 px, and content that fills a 2,560 px window with its charts
+  drawn again at that width;
 - Aggregated and Disaggregated: the rank calculations, the filters and the
   dialogs;
 - Overview, Aggregated and Disaggregated: the chart of goodput per GPU against
