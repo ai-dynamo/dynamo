@@ -65,7 +65,7 @@ After the scope check, choose one of two execution modes before using tools:
 - **Offline policy / grading question:** If asked how to grade or interpret a supplied
   candidate (tier, tag resolvability, `status: experimental`, multi-node schema, or llm-d
   rules), answer directly and completely using this skill and the supplied facts. Do not run
-  shell commands, read files, make network probes, or write files to disk. State every
+  cluster or network commands and do not write dossier files to disk. State every
   applicable grading condition, what would be recorded in an immutable recipe dossier
   snapshot with its SHA256 in `index.md`, and which tiers to walk next. Describe unverified
   facts as unknown; do not claim a live lookup or a written snapshot. The scan-only fetch,
