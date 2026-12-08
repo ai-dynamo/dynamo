@@ -332,6 +332,30 @@ async fn pipelined_stock_observations_are_answered_in_order() {
 }
 
 #[tokio::test]
+async fn a_frame_that_ends_the_session_waits_for_earlier_stock_replies() {
+    let (client, _) = replica(b"a", 1).await;
+    let ends = [
+        ActionFrame::text("not MessagePack"),
+        ActionFrame::close(Some(1000), None),
+    ];
+    for end in ends {
+        let policy = pool("test", vec![client.clone()]);
+        let frames = futures::stream::iter([stock("slow"), end]);
+        let mut session = policy
+            .generate(Context::new(RequestStream::new(Box::pin(frames))))
+            .await
+            .unwrap();
+        let mut reply = async || session.next().await.unwrap().0.data.unwrap();
+        assert_eq!(reply().await.data.as_ref(), b"a", "metadata comes first");
+        assert!(
+            reply().await.data.ends_with(b"slow"),
+            "the Close must not overtake the reply to the stock observation"
+        );
+        assert_eq!(reply().await.kind, ActionFrameKind::Close);
+    }
+}
+
+#[tokio::test]
 async fn tagged_replies_carry_the_scheduler_status() {
     let (client, _) = replica(b"a", 1).await;
     for (script, remaining_ms, expected) in [

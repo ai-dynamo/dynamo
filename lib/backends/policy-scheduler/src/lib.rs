@@ -24,6 +24,7 @@ use dynamo_runtime::{
 };
 use futures::{FutureExt, StreamExt, stream::FuturesUnordered};
 use openpi::PolicyRequest;
+use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 use tonic::transport::Channel;
 use uuid::Uuid;
@@ -357,21 +358,39 @@ impl ActionEngine for Policy {
         let session = Uuid::new_v4().to_string();
         let stream = async_stream::stream! {
             yield ActionResponse::from_data(ActionFrame::binary(info.metadata));
+            // Stock clients match replies to requests by order. Each stock frame, and a
+            // frame that ends the session, takes a turn in arrival order and waits for the
+            // turn before it. The turn is taken while the frame is mapped, because the order
+            // in which the buffered futures are first polled is not specified. Tagged
+            // requests take no turn: they can return a busy or superseded status while an
+            // earlier forward is still running.
+            let mut last_turn: Option<oneshot::Receiver<()>> = None;
             // Limit both outstanding observations and buffered replies per robot.
-            let stock_order = tokio::sync::Mutex::new(());
             let replies = input.enumerate().map(|(index, frame)| {
                 let client = client.clone();
-                let session = &session;
-                let stock_order = &stock_order;
+                let request = PolicyRequest::decode(frame, &session, index as u64);
+                let turn = match &request {
+                    Ok(request) if request.tagged => None,
+                    _ => {
+                        let (done, next) = oneshot::channel::<()>();
+                        Some((last_turn.replace(next), done))
+                    }
+                };
                 async move {
-                    // Stock clients correlate replies by order. Tagged requests can return
-                    // a busy or superseded status while an earlier forward is still running.
-                    let request = match PolicyRequest::decode(frame, session, index as u64) {
-                        Ok(request) => request,
-                        Err(close) => return close,
+                    // Dropping `_done` with this reply starts the next turn.
+                    let _done = match turn {
+                        Some((before, done)) => {
+                            if let Some(before) = before {
+                                let _ = before.await;
+                            }
+                            Some(done)
+                        }
+                        None => None,
                     };
-                    let _order = if request.tagged { None } else { Some(stock_order.lock().await) };
-                    request.predict(client, UNBUDGETED_PREDICT_TIMEOUT).await
+                    match request {
+                        Ok(request) => request.predict(client, UNBUDGETED_PREDICT_TIMEOUT).await,
+                        Err(close) => close,
+                    }
                 }
             }).buffer_unordered(MAX_PENDING_PER_SESSION);
             // Built once per session. A new pair per reply would lock the pool's waiter list
