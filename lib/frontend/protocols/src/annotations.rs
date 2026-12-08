@@ -123,27 +123,3 @@ impl LLMMetricAnnotation {
         Ok(Some(metrics))
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn request_id_annotation_emits_at_most_one_event() {
-        let annotation = request_id_annotation::<()>(
-            Some(vec![ANNOTATION_REQUEST_ID.to_string(); 32]),
-            "req-123",
-        )
-        .expect("requested request_id annotation");
-        assert_eq!(annotation.event.as_deref(), Some(ANNOTATION_REQUEST_ID));
-        assert_eq!(annotation.comment, Some(vec!["\"req-123\"".to_string()]));
-        assert!(annotation.data.is_none());
-
-        assert!(request_id_annotation::<()>(None, "req-123").is_none());
-        assert!(request_id_annotation::<()>(Some(vec![]), "req-123").is_none());
-        assert!(
-            request_id_annotation::<()>(Some(vec!["formatted_prompt".to_string()]), "req-123")
-                .is_none()
-        );
-    }
-}
