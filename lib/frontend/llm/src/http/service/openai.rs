@@ -2312,6 +2312,8 @@ async fn embeddings(
 ) -> Result<Response, ErrorResponse> {
     let body = read_json_request_body(&headers, body).await?;
     let mut request: NvCreateEmbeddingRequest = parse_json_request("embeddings", &body)?;
+    // As in handler_completions: release the raw body before the response is awaited.
+    drop(body);
     // return a 503 if the service or model is not ready
     check_ready(&state)?;
     check_model_serving_ready(&state, &request.inner.model)?;
@@ -2466,6 +2468,8 @@ async fn classify(
 ) -> Result<Response, ErrorResponse> {
     let body = read_json_request_body(&headers, body).await?;
     let mut request: NvCreateClassifyRequest = parse_json_request("classify", &body)?;
+    // As in handler_completions: release the raw body before the response is awaited.
+    drop(body);
     // return a 503 if the service or model is not ready
     check_ready(&state)?;
     check_model_serving_ready(&state, &request.model)?;
@@ -2822,6 +2826,8 @@ async fn pooling(
 ) -> Result<Response, ErrorResponse> {
     let body = read_json_request_body(&headers, body).await?;
     let mut request: NvCreatePoolingRequest = parse_json_request("pooling", &body)?;
+    // As in handler_completions: release the raw body before the response is awaited.
+    drop(body);
     // return a 503 if the service or model is not ready
     check_ready(&state)?;
     check_model_serving_ready(&state, &request.model)?;
@@ -6639,6 +6645,8 @@ async fn images(
 ) -> Result<Response, ErrorResponse> {
     let body = read_json_request_body(&headers, body).await?;
     let mut request: NvCreateImageRequest = parse_json_request("images", &body)?;
+    // As in handler_completions: release the raw body before the response is awaited.
+    drop(body);
     super::image_edits::prepare(&mut request)?;
     images_with_request(state, headers, request).await
 }
@@ -6815,6 +6823,8 @@ async fn videos(
 ) -> Result<Response, ErrorResponse> {
     let body = read_json_request_body(&headers, body).await?;
     let mut request: NvCreateVideoRequest = parse_json_request("videos", &body)?;
+    // As in handler_completions: release the raw body before the response is awaited.
+    drop(body);
     // return a 503 if the service or model is not ready
     check_ready(&state)?;
     check_model_serving_ready(&state, &request.model)?;
@@ -6953,6 +6963,8 @@ async fn video_stream(
 ) -> Result<Response, ErrorResponse> {
     let body = read_json_request_body(&headers, body).await?;
     let mut request: NvCreateVideoRequest = parse_json_request("video stream", &body)?;
+    // As in handler_completions: release the raw body before the response is awaited.
+    drop(body);
     check_ready(&state)?;
     check_model_serving_ready(&state, &request.model)?;
 
@@ -7155,6 +7167,8 @@ async fn handler_audio_speech(
 ) -> Result<Response, ErrorResponse> {
     let body = read_json_request_body(&headers, body).await?;
     let mut request: NvCreateAudioSpeechRequest = parse_json_request("audio speech", &body)?;
+    // As in handler_completions: release the raw body before the response is awaited.
+    drop(body);
     // return a 503 if the service is not ready
     // (per-model readiness check is deferred until after we resolve the
     // Option<String> model field; see below)

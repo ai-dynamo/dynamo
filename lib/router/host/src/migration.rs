@@ -617,7 +617,7 @@ where
         if slf.attempts.has_remaining() {
             slf.exceed_max_seq_len(0); // disable migration if prompt len > max_seq_len
         }
-        slf.release_replay_prompt_if_final();
+        slf.release_replay_state_if_final();
         Ok(slf)
     }
 
@@ -709,7 +709,7 @@ where
             let error = DynamoError::from(err.as_ref());
             tracing::warn!(class = %error.class(), reason = %error.reason(), "Cannot recreate stream");
         } else {
-            self.release_replay_prompt_if_final();
+            self.release_replay_state_if_final();
             return None;
         }
         self.track_response(&response);
@@ -1052,10 +1052,11 @@ where
         }
     }
 
-    /// Once no further attempt can be dispatched, the prompt is only replay state: the
-    /// dispatched attempt holds its own reference for as long as it needs one. Release it so a
-    /// long prompt is not pinned for the rest of the response stream.
-    fn release_replay_prompt_if_final(&mut self) {
+    /// Once no further attempt can be dispatched, the prompt and any URL or inline media are
+    /// only replay state: the dispatched attempt holds what it needs for as long as it needs
+    /// it. Release both so a long prompt or a large inline payload is not pinned for the rest
+    /// of the response stream.
+    fn release_replay_state_if_final(&mut self) {
         if !self.attempts.has_remaining() && !self.request.token_ids.is_empty() {
             self.request.token_ids = Arc::default();
         }
@@ -1136,7 +1137,7 @@ where
                 self.metrics
                     .inc_migration_max_seq_len_exceeded(&self.model_name);
                 self.attempts.disable();
-                self.release_replay_prompt_if_final();
+                self.release_replay_state_if_final();
                 return true;
             }
         }
@@ -2431,7 +2432,6 @@ mod tests {
 
     const INLINE_VIDEO: &str = "data:video/mp4;base64,AAAAIGZ0eXBpc29t";
 
-    /// Wraps `MockEngine` and records the media each dispatched attempt carried.
     struct MediaRecordingEngine {
         inner: MockEngine,
         seen: Arc<std::sync::Mutex<Vec<Option<MultimodalDataMap>>>>,
@@ -2541,7 +2541,6 @@ mod tests {
         assert_inline_video(&seen[0], "the first attempt");
     }
 
-    /// A retry must still replay the media; only after the last retry is it released.
     #[tokio::test]
     async fn test_retry_manager_replays_media_then_releases_after_last_retry() {
         let (mut retry_manager, seen) =
