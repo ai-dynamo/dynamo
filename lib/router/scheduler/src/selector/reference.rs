@@ -47,6 +47,48 @@ struct DefaultScoringContext {
     has_tier_overlap_blocks: bool,
 }
 
+/// The `prefix_affinity_weight * missing_prefix_blocks` term of a worker's score.
+#[derive(Clone, Copy)]
+struct PrefixAffinityTerm {
+    weight: f64,
+    missing_prefix_blocks: f64,
+}
+
+impl PrefixAffinityTerm {
+    fn new(weight: f64, request_blocks: f64, device_overlap_blocks: f64) -> Self {
+        Self {
+            weight,
+            missing_prefix_blocks: (request_blocks - device_overlap_blocks).max(0.0),
+        }
+    }
+
+    fn cost(self) -> f64 {
+        if self.weight == 0.0 {
+            0.0
+        } else {
+            self.weight * self.missing_prefix_blocks
+        }
+    }
+
+    /// Debug-row formula suffix; empty while the weight is zero so those rows keep their shape.
+    fn formula(self) -> &'static str {
+        if self.weight == 0.0 {
+            ""
+        } else {
+            " + prefix_affinity_weight * missing_prefix_blocks"
+        }
+    }
+
+    /// Debug-row value suffix matching `formula`.
+    fn values(self) -> String {
+        if self.weight == 0.0 {
+            String::new()
+        } else {
+            format!(" + {:.3} * {:.3}", self.weight, self.missing_prefix_blocks)
+        }
+    }
+}
+
 impl std::fmt::Debug for DefaultWorkerSelector {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
@@ -269,14 +311,16 @@ impl<C: Borrow<SelectionConfig>> DefaultWorkerScorer<C> {
             // avoids inverting taint preference among negative-score workers.
             let overlap_adjusted_decode_blocks =
                 (decode_cost_blocks - overlap_credit_blocks).max(0.0);
-            let mut logit = overlap_adjusted_decode_blocks + active_request_cost_blocks;
             // The credit here only offsets decode load, so it has the same cap as the
             // prefill path below; charge missing prefix blocks the same way.
-            if kv_router_config.prefix_affinity_weight() != 0.0 {
-                let missing_prefix_blocks =
-                    (request.request_blocks() as f64 - device_overlap_blocks).max(0.0);
-                logit += kv_router_config.prefix_affinity_weight() * missing_prefix_blocks;
-            }
+            let prefix_affinity = PrefixAffinityTerm::new(
+                kv_router_config.prefix_affinity_weight(),
+                request.request_blocks() as f64,
+                device_overlap_blocks,
+            );
+            let logit = overlap_adjusted_decode_blocks
+                + active_request_cost_blocks
+                + prefix_affinity.cost();
             // Stamped for the same reason as the two rows below: this row is emitted from the
             // `SchedulerQueueActor` task, so the logging layer cannot attach request identity to
             // it, and this branch returns early without reaching them.
@@ -284,10 +328,12 @@ impl<C: Borrow<SelectionConfig>> DefaultWorkerScorer<C> {
                 request_id = info.request_id().unwrap_or("-"),
                 worker_type = self.worker_type,
                 "{formula_name} for worker_id={} dp_rank={:?} with {effective_overlap_blocks:.2} effective cached blocks: {logit:.3} \
-                 = max(0, decode_blocks - overlap_credit_blocks) + active_request_cost_blocks \
-                 = max(0, {decode_cost_blocks:.3} - {overlap_credit_blocks:.3}) + {active_request_cost_blocks:.3}",
+                 = max(0, decode_blocks - overlap_credit_blocks) + active_request_cost_blocks{} \
+                 = max(0, {decode_cost_blocks:.3} - {overlap_credit_blocks:.3}) + {active_request_cost_blocks:.3}{}",
                 worker.worker_id,
                 worker.dp_rank,
+                prefix_affinity.formula(),
+                prefix_affinity.values(),
             );
             return logit;
         }
@@ -308,19 +354,26 @@ impl<C: Borrow<SelectionConfig>> DefaultWorkerScorer<C> {
         let raw_prefill_blocks = raw_prefill_tokens as f64 / request.block_size() as f64;
         let adjusted_prefill_blocks = (raw_prefill_blocks - overlap_credit_blocks).max(0.0);
         let prefill_cost_blocks = weights.prefill_load_scale * adjusted_prefill_blocks;
-        let mut logit = prefill_cost_blocks + decode_cost_blocks + active_request_cost_blocks;
         // Load-only decode routing (decode without prefill tracking and with zero overlap
         // credit) ignores the prompt, so it never charges missing prefix blocks.
-        if kv_router_config.prefix_affinity_weight() != 0.0
-            && (self.worker_type != "decode" || request.tracks_prefill_tokens())
-        {
-            // Charge each prompt block this worker lacks. The overlap credit is capped at the
-            // request's own prefill, so it alone cannot outweigh transient decode load on the
-            // worker that already holds a resumed prefix.
-            let missing_prefix_blocks =
-                (request.request_blocks() as f64 - device_overlap_blocks).max(0.0);
-            logit += kv_router_config.prefix_affinity_weight() * missing_prefix_blocks;
-        }
+        let prefix_affinity_weight =
+            if self.worker_type != "decode" || request.tracks_prefill_tokens() {
+                kv_router_config.prefix_affinity_weight()
+            } else {
+                0.0
+            };
+        // Charge each prompt block this worker lacks. The overlap credit is capped at the
+        // request's own prefill, so it alone cannot outweigh transient decode load on the
+        // worker that already holds a resumed prefix.
+        let prefix_affinity = PrefixAffinityTerm::new(
+            prefix_affinity_weight,
+            request.request_blocks() as f64,
+            device_overlap_blocks,
+        );
+        let logit = prefill_cost_blocks
+            + decode_cost_blocks
+            + active_request_cost_blocks
+            + prefix_affinity.cost();
 
         // These rows are emitted from the `SchedulerQueueActor` task, which `scheduling::queue`
         // spawns without the caller's request span, so the logging layer cannot attach
@@ -334,13 +387,15 @@ impl<C: Borrow<SelectionConfig>> DefaultWorkerScorer<C> {
                 worker_type = self.worker_type,
                 "{formula_name} for worker_id={} dp_rank={:?} with {effective_overlap_blocks:.2} effective cached blocks, \
                  {} shared blocks beyond the local prefix (multiplier={shared_cache_multiplier:.2}): {logit:.3} \
-                 = prefill_load_scale * adjusted_prefill_blocks + decode_blocks + active_request_cost_blocks \
-                 = {prefill_load_scale:.3} * {adjusted_prefill_blocks:.3} + {decode_cost_blocks:.3} + {active_request_cost_blocks:.3} \
+                 = prefill_load_scale * adjusted_prefill_blocks + decode_blocks + active_request_cost_blocks{} \
+                 = {prefill_load_scale:.3} * {adjusted_prefill_blocks:.3} + {decode_cost_blocks:.3} + {active_request_cost_blocks:.3}{} \
                  (raw_prefill_blocks: {:.3}, overlap_credit_blocks: {overlap_credit_blocks:.3}, \
                  overlap_credit_decay: {overlap_credit_decay:.3})",
                 worker.worker_id,
                 worker.dp_rank,
                 remote_blocks,
+                prefix_affinity.formula(),
+                prefix_affinity.values(),
                 raw_prefill_blocks,
                 shared_cache_multiplier = weights.shared_cache_multiplier,
                 prefill_load_scale = weights.prefill_load_scale
@@ -350,12 +405,14 @@ impl<C: Borrow<SelectionConfig>> DefaultWorkerScorer<C> {
                 request_id = info.request_id().unwrap_or("-"),
                 worker_type = self.worker_type,
                 "{formula_name} for worker_id={} dp_rank={:?} with {effective_overlap_blocks:.2} effective cached blocks: {logit:.3} \
-                 = prefill_load_scale * adjusted_prefill_blocks + decode_blocks + active_request_cost_blocks \
-                 = {prefill_load_scale:.3} * {adjusted_prefill_blocks:.3} + {decode_cost_blocks:.3} + {active_request_cost_blocks:.3} \
+                 = prefill_load_scale * adjusted_prefill_blocks + decode_blocks + active_request_cost_blocks{} \
+                 = {prefill_load_scale:.3} * {adjusted_prefill_blocks:.3} + {decode_cost_blocks:.3} + {active_request_cost_blocks:.3}{} \
                  (raw_prefill_blocks: {:.3}, overlap_credit_blocks: {overlap_credit_blocks:.3}, \
                  overlap_credit_decay: {overlap_credit_decay:.3})",
                 worker.worker_id,
                 worker.dp_rank,
+                prefix_affinity.formula(),
+                prefix_affinity.values(),
                 raw_prefill_blocks,
                 prefill_load_scale = weights.prefill_load_scale
             );
