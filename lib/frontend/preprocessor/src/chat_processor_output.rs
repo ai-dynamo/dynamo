@@ -294,8 +294,7 @@ impl ChatResponseStage {
             })
         };
 
-        let mut writer = MessageWriter::default();
-        OpenAIPreprocessor::transform_postprocessor_stream(
+        let chunks = OpenAIPreprocessor::transform_postprocessor_stream(
             outputs,
             Box::new(self.generator),
             context,
@@ -303,18 +302,23 @@ impl ChatResponseStage {
             false,
             None,
             self.mm_counts,
-        )
-        .scan(false, move |ended, mut chunk| {
-            if *ended {
-                return std::future::ready(None);
+        );
+        async_stream::stream! {
+            futures::pin_mut!(chunks);
+            let mut writer = MessageWriter::default();
+            while let Some(mut chunk) = chunks.next().await {
+                let ended = mismatched.load(Ordering::Relaxed);
+                let parts = pending.lock().unwrap().take();
+                if let Some(data) = chunk.data.as_mut() {
+                    writer.write(data, parts);
+                }
+                yield chunk;
+                // Polling again would wait on a processor that may never yield.
+                if ended {
+                    return;
+                }
             }
-            *ended = mismatched.load(Ordering::Relaxed);
-            let parts = pending.lock().unwrap().take();
-            if let Some(data) = chunk.data.as_mut() {
-                writer.write(data, parts);
-            }
-            std::future::ready(Some(chunk))
-        })
+        }
     }
 }
 
@@ -326,6 +330,7 @@ mod tests {
     use dynamo_frontend_protocols::worker::{OutputOptions, SamplingOptions, StopConditions};
     use dynamo_model_card::model_card::ModelDeploymentCard;
     use dynamo_runtime::pipeline::{AsyncEngineContextProvider, Context};
+    use std::time::Duration;
 
     fn step(value: serde_json::Value) -> Annotated<ChatProcessorItem> {
         Annotated::from_data(ChatProcessorItem::Parsed(Box::new(
@@ -339,7 +344,10 @@ mod tests {
         items: Vec<Annotated<ChatProcessorItem>>,
     ) -> Vec<serde_json::Value> {
         let mut out = Vec::new();
-        for chunk in respond_annotated(request, items).await.0 {
+        for chunk in respond_annotated(request, futures::stream::iter(items))
+            .await
+            .0
+        {
             assert!(chunk.error.is_none(), "{:?}", chunk.error);
             if let Some(data) = chunk.data {
                 out.push(serde_json::to_value(&data).unwrap());
@@ -350,7 +358,7 @@ mod tests {
 
     async fn respond_annotated(
         request: serde_json::Value,
-        items: Vec<Annotated<ChatProcessorItem>>,
+        items: impl Stream<Item = Annotated<ChatProcessorItem>> + Send + Unpin + 'static,
     ) -> (Vec<Annotated<Chunk>>, Arc<dyn AsyncEngineContext>) {
         let mut body = request;
         body["model"] = "m".into();
@@ -373,10 +381,7 @@ mod tests {
         scope.complete_request(&mut routed);
         scope.record_prompt(&routed.token_ids);
 
-        let chunks = stage
-            .stream(futures::stream::iter(items), request.context())
-            .collect()
-            .await;
+        let chunks = stage.stream(items, request.context()).collect().await;
         (chunks, request.context())
     }
 
@@ -536,26 +541,39 @@ mod tests {
     }
 
     /// The first item with data picks the stream's kind. An item of the other kind is an
-    /// error, so one response never carries two ids.
-    #[tokio::test]
+    /// error, so one response never carries two ids. The response ends at the error even
+    /// when the processor then stays pending.
+    #[tokio::test(start_paused = true)]
     async fn a_stream_keeps_its_first_kind() {
         let parsed = || step(serde_json::json!({"delta": {"content": "x"}, "token_ids": [10]}));
+        let then_pending = |items: Vec<Annotated<ChatProcessorItem>>| {
+            futures::stream::iter(items).chain(futures::stream::pending())
+        };
+        let timeout = Duration::from_secs(5);
 
-        let (chunks, context) = respond_annotated(
-            serde_json::json!({"stream": true}),
-            vec![finished_chunk(), parsed(), parsed()],
+        let (chunks, context) = tokio::time::timeout(
+            timeout,
+            respond_annotated(
+                serde_json::json!({"stream": true}),
+                then_pending(vec![finished_chunk(), parsed()]),
+            ),
         )
-        .await;
+        .await
+        .expect("the response ends at the error");
         assert_eq!(chunks.len(), 2, "the response ends at the error");
         assert_eq!(chunks[0].data.as_ref().unwrap().inner.id, "from-processor");
         assert!(chunks[1].data.is_none() && chunks[1].error.is_some());
         assert!(context.is_stopped());
 
-        let (chunks, context) = respond_annotated(
-            serde_json::json!({"stream": true}),
-            vec![parsed(), finished_chunk(), parsed()],
+        let (chunks, context) = tokio::time::timeout(
+            timeout,
+            respond_annotated(
+                serde_json::json!({"stream": true}),
+                then_pending(vec![parsed(), finished_chunk()]),
+            ),
         )
-        .await;
+        .await
+        .expect("the response ends at the error");
         assert_eq!(chunks.len(), 2, "the response ends at the error");
         assert_eq!(chunks[0].data.as_ref().unwrap().inner.id, "chatcmpl-req-1");
         assert!(chunks[1].data.is_none() && chunks[1].error.is_some());
