@@ -145,7 +145,6 @@ impl PolicyParameters {
     }
 }
 
-/// Register the linear cost policy, its deprecated alias, and the `kvcr` preset.
 pub(crate) fn register(
     registry: &mut RouterPluginRegistry,
 ) -> Result<(), WorkerSelectionPolicyRegistryError> {
