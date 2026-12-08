@@ -507,11 +507,9 @@ mod tests {
     /// A query-only request with a load projection for each listed worker and none for the rest.
     fn request_with_loads(loads: &[(WorkerWithDpRank, usize)]) -> SchedulingRequest {
         let mut request = SchedulingRequest {
-            accounting_attribution: Default::default(),
             mode: ScheduleMode::QueryOnly { request_id: None },
             token_seq: None,
             isl_tokens: 16,
-            lora_name: None,
             caller_hints: Default::default(),
             affinity_target: None,
             pinned_worker: None,

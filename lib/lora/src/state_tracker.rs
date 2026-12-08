@@ -73,6 +73,10 @@ impl LoraObservedSnapshot {
         self.loaded_locations.keys().cloned().collect()
     }
 
+    pub fn contains_lora(&self, name: &str) -> bool {
+        self.loaded_locations.contains_key(name)
+    }
+
     pub fn list_workers(&self) -> Vec<WorkerWithDpRank> {
         self.worker_capacity.keys().copied().collect()
     }

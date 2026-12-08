@@ -1,146 +1,107 @@
 ---
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 title: GPU Sharing
-subtitle: Packing many small models onto a shared GPU and understanding the performance tradeoffs
+subtitle: Run several models on one GPU, and choose between time-slicing, HAMi, MPS, and MIG
 ---
 
-GPU sharing enables many lightly-used models to run on the same GPU. Dynamo offers multiple paths - MIG, MPS, HAMi and GPU fractions, offering various levels of isolation - to enable sharing a GPU. This page compares serving one model per GPU against packing two models onto a GPU and walks you through evaluating the throughput and latency tradeoffs involved.
+import { SharingMethodPicker, SharingMethod } from "@/components/SharingMethodPicker";
 
-![The baseline runs one model per GPU. HAMi runs two models with memory caps while the CUDA driver time-slices the SMs. GPU fractions give each model half the memory and cap it at half the SMs, running concurrently.](../../../assets/img/gpu-sharing-modes.svg)
+Many deployments serve models that each use only a small part of a GPU: per-customer fine-tunes, embedding and guardrail models next to a main model, or a family of task-specific models behind one product. Giving each model a dedicated GPU leaves most of that GPU idle. GPU sharing puts several models on one GPU, so the same models need fewer GPUs. There are four ways to do it, and they differ in whether the models run at the same time, and in how much of the GPU each model gets to itself.
 
-## Setup
+**GPU fractions** is how Dynamo shares a GPU with MPS on Kubernetes: KAI-Scheduler places each worker on a share of a GPU, and CUDA Multi-Process Service (MPS) v3 enforces that share, so the models run at the same time, each within its own compute and memory limit.
 
-We ran the same models on an 8× A100 node with Qwen3-4B, with a fixed input length of 2048 tokens, and a fixed output length of 256 tokens.
+<Warning>
+GPU fractions is experimental. It depends on KAI-Scheduler and node agents built from pull requests that are not yet merged upstream, and on NVIDIA driver r615 or newer.
+</Warning>
 
-The results are pessimistic: they assume no KV caching between requests, so the entire 2048-token input sequence length (ISL) is computed on every request.
+## Four Ways to Share a GPU
 
-| Configuration | Models | Placement | Isolation |
-|---|---|---|---|
-| Baseline | 8 | One model per GPU | Dedicated GPU (baseline) |
-| HAMi | 16 | Two models per GPU | Memory limits only; the CUDA driver time-slices the two models |
-| GPU fractions | 16 | Two models per GPU | Memory limit and an MPS compute cap; the two models run concurrently |
+From left to right, the models get more of the GPU at the same time. Each row of the figure is a GPU resource, and shows whether the models take turns on it, share it, or each get their own part of it.
 
-In the HAMi and GPU fractions configurations, each model receives half of the GPU memory. With GPU fractions, each model's MPS compute limit is also set to half of the GPU's streaming multiprocessors (SMs).
+<SharingMethodPicker
+  size={[1096, 396]}
+  regions={[[24, 62, 250, 318], [290, 62, 250, 318], [556, 62, 250, 318], [822, 62, 250, 318]]}
+  initial={2}
+  hint="Select a method in the figure to read how it works."
+>
+<img src="../../../assets/img/gpu-sharing-isolation.svg" alt="Time-slicing: A and B take turns on the SMs, memory is not capped, bandwidth and L2 are shared, faults are separate. HAMi: the same turn-taking with memory caps. MPS: A and B run at the same time under SM and memory caps; bandwidth, L2, and faults are shared. MIG: hardware walls around SMs, memory, bandwidth, L2, and faults." />
+<SharingMethod title="Time-slicing">
 
-- **Time-slicing:** both models share all of the GPU's SMs, and the CUDA driver context switches between them, so one model's work waits while the other's runs.
-- **GPU fractioning:** each model gets a memory cap and an MPS limit on the share of SMs it can use, so both models can run concurrently instead of taking turns. The limit caps a model's share. It does not reserve specific SMs.
+Time-slicing is what a GPU does by default when several processes use it. Each process keeps its own CUDA context, and the GPU runs one context at a time, so one model's kernels wait while the other's run, even when the running model leaves most of the streaming multiprocessors (SMs) idle. Nothing caps a model's memory or compute.
 
-The configurations are built from these components:
+Because each process has its own context, a fault stops only the model that caused it. On Kubernetes, the NVIDIA device plugin can advertise one GPU as several equal replicas.
 
-- **KAI-Scheduler:** an open-source Kubernetes scheduler that can place a pod on a fraction of a GPU. A pod asks for a share with `gpu-fraction: "0.5"`. Both shared configurations use it. The baseline requests whole GPUs.
-- **HAMi:** a resource isolator that enforces a per-pod GPU memory cap. It does not partition compute, so the CUDA driver time-slices the models on a GPU.
-- **MPS:** the CUDA Multi-Process Service lets processes share a GPU at the same time and caps the share of SMs each client can use. MPS v3 namespaces give each pod its own limits.
-- **GPU fractions:** KAI-Scheduler and kai-gpu-fractioning, built from forks, with each pod running in its own MPS namespace. The scheduler tracks compute as well as memory, MPS enforces the SM share limit, and the driver enforces the memory cap.
+</SharingMethod>
+<SharingMethod title="HAMi">
 
-## GPU Sharing Benchmark Results (Experimental)
+[HAMi](https://project-hami.io/) loads a library, HAMi-core, into each container that intercepts CUDA calls. It enforces a memory cap per container, and a compute share as a limit on SM utilization over time. The containers still have separate contexts, so the GPU still time-slices between them, and a fault stays with the model that caused it. HAMi can also manage MIG instances.
 
-<Note>
-These results are experimental. More extensive benchmarks are coming soon. Any performance results on this page are purely illustrative and are not indicative of optimal performance. Your deployment or configuration may vary.
-</Note>
+HAMi also caps each model's memory, but doesn't let the models run at the same time. That difference shows up as throughput: in the A100 benchmark, both configurations used KAI-Scheduler and gave each model half the memory, and only the compute sharing differed.
 
-### Throughput
+</SharingMethod>
+<SharingMethod title="MPS (GPU fractions)">
 
-Concurrency, `c`, is defined as the number of concurrent requests each model has in flight. A shared GPU hosts two models, so HAMi and GPU fractions at `c=1` place the same two requests on each GPU as vanilla at `c=2`. The first column, **Requests resident/GPU**, is that shared quantity. Each row compares the three configurations under the same pressure on the hardware.
+![Without MPS, process A and process B each have their own context and take turns on the GPU. With MPS, both connect to one MPS server, and their kernels run on the GPU at the same time.](../../../assets/img/gpu-sharing-mps-server.svg)
 
-| Requests resident/GPU | Baseline concurrency | HAMi and Fractions concurrency | tok/s per GPU Baseline | tok/s per GPU HAMi | tok/s per GPU Fractions | HAMi % of Baseline | Fractions % of Baseline |
-|---:|---:|---:|---:|---:|---:|---:|---:|
-| 2 | 2 | 1 | 227.5 | 101.1 | 144.4 | 44.5% | 63.5% |
-| 4 | 4 | 2 | 429.1 | 193.0 | 259.2 | 45.0% | 60.4% |
-| 8 | 8 | 4 | 671.2 | 343.9 | 456.1 | 51.2% | 68.0% |
-| 16 | 16 | 8 | 929.2 | 572.0 | 722.8 | 61.6% | 77.8% |
-| 32 | 32 | 16 | 1,141.8 | 831.4 | 1,003.4 | 72.8% | 87.9% |
+With MPS, every model connects as a client to an MPS server, which schedules the clients' work together, so kernels from different models run on the GPU at the same time. On Volta and newer GPUs, each client submits its work to the GPU directly, and the server only arbitrates the resources the clients share. Each model gets two limits:
 
-Note that we expect degradation in the model performance since we are sharing the compute of the gpu between two distinct models. We highlight that using the fractional gpu method, limiting each model's share of the SMs and HBM memory, we get better performance packing multiple models onto one gpu than when using the previous state of the art, KAI+HAMi, only partitioning the memory and time-slicing the compute.
+- **Active thread percentage:** a ceiling on its share of the SMs, such as 30%. It is a ceiling, not a reservation: when the percentages add up to more than 100, the models compete for the same SMs.
+- **Pinned memory limit:** a cap on the memory it can allocate. An allocation past the cap fails with an out-of-memory error.
 
-<details>
-<summary>TTFT p50 (ms)</summary>
+Each model keeps its own address space and cannot read another model's memory.
 
-| Requests resident/GPU | Baseline concurrency | HAMi and Fractions concurrency | TTFT p50 Baseline (ms) | TTFT p50 HAMi (ms) | TTFT p50 Fractions (ms) | HAMi % of Baseline | Fractions % of Baseline |
-|---:|---:|---:|---:|---:|---:|---:|---:|
-| 2 | 2 | 1 | 48.6 | 216 | 185 | 444.4% | 380.7% |
-| 4 | 4 | 2 | 49.0 | 374 | 347 | 763.3% | 708.2% |
-| 8 | 8 | 4 | 331.5 | 571 | 549 | 172.2% | 165.6% |
-| 16 | 16 | 8 | 431.0 | 731 | 739 | 169.6% | 171.5% |
-| 32 | 32 | 16 | 481.8 | 777 | 786 | 161.3% | 163.1% |
+Under GPU fractions, each model gets its own MPS v3 namespace, capped at its share. Each model can have a different share, and the pod can't raise its own limits, apart from one known issue with per-GPU memory entries that [Set Up GPU Sharing on Kubernetes](set-up-gpu-sharing.mdx#check-for-silent-limit-failures) describes.
 
-</details>
+What MPS doesn't divide is where the models still affect each other:
 
-<details>
-<summary>ITL p50 (ms)</summary>
+- **Memory bandwidth.** Decoding reads a model's full weights on every step, so decode is usually limited by memory bandwidth, not SMs. Two models on one GPU each read their own weights, and MPS doesn't divide the bandwidth between them.
+- **The L2 cache.** One model's working set can evict another's.
+- **Power.** When every model on a GPU is busy, the GPU can reach its power limit and lower its clocks.
+- **The fault domain.** A memory fault or trap in one model stops every model on its GPU. See [Fault Isolation](fault-isolation.mdx) for what spreads and how to place models around it.
 
-| Requests resident/GPU | Baseline concurrency | HAMi and Fractions concurrency | ITL p50 Baseline (ms) | ITL p50 HAMi (ms) | ITL p50 Fractions (ms) | HAMi % of Baseline | Fractions % of Baseline |
-|---:|---:|---:|---:|---:|---:|---:|---:|
-| 2 | 2 | 1 | 8.61 | 19.0 | 13.2 | 220.7% | 153.3% |
-| 4 | 4 | 2 | 9.13 | 19.3 | 14.1 | 211.4% | 154.4% |
-| 8 | 8 | 4 | 11.00 | 21.1 | 15.4 | 191.8% | 140.0% |
-| 16 | 16 | 8 | 15.56 | 25.2 | 19.3 | 162.0% | 124.0% |
-| 32 | 32 | 16 | 26.20 | 35.6 | 28.9 | 135.9% | 110.3% |
+</SharingMethod>
+<SharingMethod title="MIG">
 
-</details>
+Multi-Instance GPU (MIG) splits a GPU in hardware into up to seven instances. Each has its own SMs, memory, memory controllers, L2 cache, and fault domain, so it is the only approach where one model's memory traffic can't slow another and a crash can't spread.
 
-### Cost per 1M Output Tokens
+The cost is flexibility. Instances come in fixed profiles, so each model's share is rounded up to the next profile and the difference is unused. On an H100 80GB, a model that needs 30% of the SMs and 24 GB gets a `3g.40gb` instance, with 43% of the SMs and 40 GB. Repartitioning needs the instance to be empty, so on Kubernetes the MIG manager drains the GPU first. [Size Model's Share of a GPU](size-model-share.mdx#compare-with-mig-profiles) works through what that rounding costs.
 
-This table compares the cost of serving 16 models when each model receives the same traffic. Serving 16 models with one model per GPU requires leasing two 8× A100 nodes, while GPU fractions serves all 16 on one node. The baseline is extrapolated from the 8-model run by doubling its throughput. Both configurations are priced at a normalized $1.00 per node-hour; multiply the $/1M columns by your node-hour price to get your cost. The percentage column does not depend on the price.
+</SharingMethod>
+</SharingMethodPicker>
 
-Unlike the tables above, rows here are matched on concurrency per model, not requests per GPU.
+<table style={{ tableLayout: "fixed", width: "100%", fontSize: "0.85em" }}>
+<colgroup>
+<col style={{ width: "20%" }} />
+<col style={{ width: "20%" }} />
+<col style={{ width: "20%" }} />
+<col style={{ width: "20%" }} />
+<col style={{ width: "20%" }} />
+</colgroup>
+<thead>
+<tr><th></th><th>Time-slicing</th><th>HAMi</th><th>MPS (GPU fractions)</th><th>MIG</th></tr>
+</thead>
+<tbody>
+<tr><td><strong>Models run at the same time</strong></td><td>No, they take turns</td><td>No, they take turns</td><td>Yes</td><td>Yes</td></tr>
+<tr><td><strong>Compute limit per model</strong></td><td>None</td><td>A limit on SM utilization over time</td><td>A ceiling on the share of SMs, any size</td><td>Fixed slices, 1/7 to 7/7 of the SMs</td></tr>
+<tr><td><strong>Memory limit per model</strong></td><td>None</td><td>Yes, any size</td><td>Yes, any size</td><td>Fixed slices, by profile</td></tr>
+<tr><td><strong>Memory bandwidth and L2 cache</strong></td><td>Shared</td><td>Shared</td><td>Shared</td><td>Partitioned per instance</td></tr>
+<tr><td><strong>A fault in one model affects</strong></td><td>Only that model</td><td>Only that model</td><td>Every model on the GPU, for memory faults and traps</td><td>Only its own instance</td></tr>
+<tr><td><strong>Maximum number of models per GPU</strong></td><td>Any</td><td>Any</td><td>Up to 60 MPS clients</td><td>Up to 7</td></tr>
+<tr><td><strong>How a model's share of the GPU is changed</strong></td><td>Not applicable</td><td>Restart its pod</td><td>Restart its pod; neighbors keep running</td><td>Empty the instance; on Kubernetes, drain and repartition the GPU</td></tr>
+<tr><td><strong>Throughput per GPU, two models per GPU</strong> ¹</td><td>Not measured</td><td>44.5% to 72.8% of a dedicated GPU</td><td>60.4% to 87.9% of a dedicated GPU, with lower ITL than HAMi at every load</td><td>Not measured</td></tr>
+<tr><td><strong>Kubernetes deployment</strong></td><td>NVIDIA device plugin, equal replicas</td><td>HAMi, alone or with KAI-Scheduler</td><td>KAI-Scheduler GPU fractions (experimental, driver r615+)</td><td>GPU Operator MIG manager</td></tr>
+<tr><td><strong>Best for</strong></td><td>Dev clusters with bursty, latency-tolerant traffic</td><td>Memory and compute caps when the models don't need to run at the same time</td><td>Distinct, lightly loaded models that trust each other, packed tightly</td><td>Tenants that must not affect each other, or strict tail-latency targets</td></tr>
+</tbody>
+</table>
 
-| Concurrency per model | Baseline tok/s (2 nodes) | Baseline $/1M | Fractions tok/s (1 node) | Fractions $/1M | Fractions cost vs Baseline |
-|---:|---:|---:|---:|---:|---:|
-| 1 | 1,782 | $0.3118 | 1,155 | $0.2405 | -22.9% |
-| 2 | 3,640 | $0.1526 | 2,074 | $0.1339 | -12.2% |
-| 4 | 6,866 | $0.0809 | 3,649 | $0.0761 | -5.9% |
-| 8 | 10,740 | $0.0517 | 5,782 | $0.0480 | -7.1% |
-| 16 | 14,868 | $0.0374 | 8,027 | $0.0346 | -7.4% |
-| 32 | 18,268 | $0.0304 | 9,059 | $0.0307 | +0.8% |
+¹ 16 Qwen3-4B models on one 8× A100 40GB node, from 2 to 32 requests resident per GPU. In this run, HAMi capped memory only. See [Benchmark GPU Fractions](benchmark-gpu-fractions.mdx).
 
-$/1M is the hourly node cost divided by output tokens per hour, scaled to one million tokens. Only output tokens are counted. At light per-model load, a dedicated GPU sits mostly idle, and packing two models onto it recovers that idle capacity. At 32 concurrent requests per model, the dedicated GPUs are busy enough that the cost advantage disappears.
+## How to Enable GPU Sharing
 
-## How to Read the Benchmark
-
-Read across a row to confirm that latency meets your requirements, then use **Fractions % of Baseline** to decide whether giving up that share of throughput is worth one GPU saved per pair of models.
-
-<AccordionGroup>
-  <Accordion title="Rows are matched on load per GPU">
-  Each row compares the configurations at the same number of requests resident on each GPU. A shared GPU hosts two models, so HAMi and GPU fractions at concurrency `c` match the baseline at concurrency `2c`.
-
-  Comparing rows at equal `c` instead would give the shared configurations twice the load of the baseline and make them look better than they are.
-  </Accordion>
-  <Accordion title="Latency columns">
-  **TTFT p50** (time to first token) and **ITL p50** (inter-token latency) are per-request medians. Sharing always costs latency, because each model runs on only part of the GPU. Treat these columns as a check that latency is still acceptable for your service. GPU fractions matches or beats HAMi on ITL in every row, and ITL stays under 30 ms throughout.
-  </Accordion>
-  <Accordion title="Throughput columns">
-  **tok/s per GPU** is output tokens per second per GPU, summed across all models on that GPU. The absolute values depend on this model, GPU, and prompt shape, so they do not carry over to your workload.
-  </Accordion>
-  <Accordion title="Percentage columns">
-  **Fractions % of Baseline** answers the deployment question directly: when you put two models on one GPU instead of giving each its own, how much of that GPU's throughput do you keep?
-
-  Base decisions on the percentage columns for three reasons:
-
-  1. **They cancel out the setup.** Model size, GPU type, and sequence lengths shift all three configurations together. A ratio against a dedicated baseline at the same load isolates the cost of sharing, which makes it the number most likely to transfer to your workload.
-  2. **They map to a GPU-count decision.** At one request per model, GPU fractions keeps 63.5%: one GPU serves two distinct models at about 63% of the throughput a dedicated GPU would deliver, rising to 87.9% at 16 requests per model. For every pair of models that can tolerate that, you free a whole GPU. In this benchmark, 16 models run on 8 GPUs instead of 16.
-  3. **They separate how the GPU is shared from the fact that it is shared.** HAMi and GPU fractions both pay the cost of splitting a GPU. The 15 to 20 point gap between them is the gain from limiting each model's share of compute with MPS instead of time-slicing it. Under time-slicing, one model's kernels wait behind the other's. With MPS limits, both models' kernels can run at the same time. The limit caps a model's share of SMs but does not guarantee that its kernels start immediately when its neighbor is busy.
-  </Accordion>
-  <Accordion title="Why sharing costs throughput">
-  Each decode step reads the model's full weights from GPU memory, and at low load that read dominates the step time. One model serving two requests reads its weights once per step for both. Two models serving one request each read two sets of weights, which roughly doubles the memory traffic for the same output. At low load this duplication dominates, and GPU fractions keeps about 63% of dedicated throughput.
-
-  As load rises, each step does more compute per weight read, so the duplicated reads matter less. GPU fractions climbs to about 88% of dedicated throughput at 32 requests per GPU.
-  </Accordion>
-</AccordionGroup>
-
-## Reproducing the Results
-
-The manifests, scripts, and step-by-step guides for every configuration are in the [`examples/gpu-sharing`](https://github.com/ai-dynamo/dynamo/tree/main/examples/gpu-sharing) directory on GitHub. Start with its [README](https://github.com/ai-dynamo/dynamo/blob/main/examples/gpu-sharing/README.md), which covers the shared workload, the files, and the commands.
-
-## Appendix: Node Throughput at Equal Per-Model Concurrency
-
-This table compares total node output throughput (tok/s) with every configuration at the same per-model concurrency. The shared configurations run 16 models on 8 GPUs, so each GPU carries twice as many in-flight requests as in the vanilla configuration at the same `c/model`.
-
-| c/model | Vanilla (8 models) | HAMi (16 models) | HAMi % of vanilla | Fractions (16 models) | Fractions % of vanilla |
-|---:|---:|---:|---:|---:|---:|
-| 1 | 891 | 809 | 90.8% | 1,155 | 129.6% |
-| 2 | 1,820 | 1,544 | 84.8% | 2,074 | 114.0% |
-| 4 | 3,433 | 2,751 | 80.1% | 3,649 | 106.3% |
-| 8 | 5,370 | 4,576 | 85.2% | 5,782 | 107.7% |
-| 16 | 7,434 | 6,651 | 89.5% | 8,027 | 108.0% |
-| 32 | 9,134 | 7,544 | 82.6% | 9,059 | 99.2% |
+1. **Check that your models should share a GPU.** Sharing pays off only for distinct models that each leave a GPU mostly idle. [When to Share a GPU](when-to-share-a-gpu.mdx) tells you what to use instead if they don't.
+2. **Choose a method** from the table above. Most distinct, lightly loaded models that trust each other fit GPU fractions; tenants that must not affect each other need MIG.
+3. **Size each model's share on one GPU.** Measure the compute and memory each model needs to meet its latency targets, and work out how many models fit on a GPU, before you set up a cluster. See [Size Model's Share of a GPU](size-model-share.mdx).
+4. **Set up the method on Kubernetes,** and give each Dynamo worker its share. See [Set Up GPU Sharing on Kubernetes](set-up-gpu-sharing.mdx).
+5. **Benchmark against dedicated GPUs** with every model loaded at once, and adjust the shares. See [Benchmark GPU Fractions](benchmark-gpu-fractions.mdx).
+6. **Plan for faults** before you go to production, so a crash in one model can't take down the ones that matter most. See [Fault Isolation](fault-isolation.mdx).

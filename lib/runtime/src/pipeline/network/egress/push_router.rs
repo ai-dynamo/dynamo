@@ -4,7 +4,8 @@
 use super::{AsyncEngineContextProvider, ResponseStream};
 use crate::error::{BackendError, DynamoError, ErrorType, match_error_chain};
 use crate::pipeline::network::egress::route_span::{
-    get_route_trace_context, record_route_error, record_route_span_start, wrap_route_span,
+    error_type_from_chain, get_route_trace_context, record_route_error, record_route_span_start,
+    wrap_route_span,
 };
 use crate::{
     component::{Client, DeviceType, Endpoint, Instance, RoutingInstances},
@@ -2037,10 +2038,17 @@ where
                             // ranks may still have room, which a lease on the
                             // whole worker would withhold.
                             ErrorType::WorkerRankOverloaded(dp_rank) => tracing::debug!(
-                                "Leaving instance {instance_id} routable: its overload is limited to DP rank {dp_rank}: {err}"
+                                instance_id,
+                                dp_rank,
+                                class = %refusal.class(),
+                                reason = %refusal.reason(),
+                                "Leaving instance routable: overload is limited to one DP rank"
                             ),
                             _ if self.router_mode.is_direct_routing() => tracing::debug!(
-                                "Leaving instance {instance_id} routable in direct mode; its refusal goes back to the caller: {err}"
+                                instance_id,
+                                class = %refusal.class(),
+                                reason = %refusal.reason(),
+                                "Leaving instance routable in direct mode; returning refusal to caller"
                             ),
                             // Backpressure: the worker said "my queue is full,
                             // retry later". A bounded lease prevents an immediate
@@ -2049,14 +2057,19 @@ where
                             // remain unchanged. This is not a fault quarantine.
                             _ => {
                                 tracing::debug!(
-                                    "Marking instance {instance_id} overloaded due to backpressure: {err}"
+                                    instance_id,
+                                    class = %refusal.class(),
+                                    reason = %refusal.reason(),
+                                    "Marking instance overloaded due to backpressure"
                                 );
                                 self.client.mark_overloaded_immediate(instance_id);
                             }
                         }
                     } else if is_inhibited(err.as_ref()) {
                         tracing::debug!(
-                            "Reporting instance {instance_id} down due to error: {err}"
+                            instance_id,
+                            error_type = ?error_type_from_chain(err.as_ref()),
+                            "Reporting instance down due to error"
                         );
                         self.client.report_instance_down(instance_id);
                     }
@@ -2077,7 +2090,10 @@ where
                 && is_inhibited(&err)
             {
                 tracing::debug!(
-                    "Reporting instance {instance_id} down due to migratable error: {err}"
+                    instance_id,
+                    class = %err.class(),
+                    reason = %err.reason(),
+                    "Reporting instance down due to migratable error"
                 );
                 client.report_instance_down(instance_id);
             }
@@ -2837,6 +2853,98 @@ mod tests {
             "a real connection failure still reports the worker down"
         );
 
+        rt.shutdown();
+    }
+
+    #[tokio::test]
+    async fn fault_detection_logs_do_not_expose_worker_diagnostics() {
+        use std::io::{Read, Seek, SeekFrom};
+        use tracing::instrument::WithSubscriber;
+
+        let _interest_guard = crate::test_utils::tracing_interest_guard();
+        const SECRET: &str = "opaque:///private-reference?token=private-token";
+        let (client, rt) = options_test_client("test_fault_log_privacy").await;
+        let instance_id = client.instance_ids()[0];
+        let router =
+            PushRouter::<u64, TestResponse>::for_test(client.clone(), RouterMode::RoundRobin)
+                .await
+                .unwrap();
+        let direct = PushRouter::<u64, TestResponse>::from_client(client, RouterMode::Direct)
+            .await
+            .unwrap();
+        let mut output = tempfile::tempfile().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .without_time()
+            .with_ansi(false)
+            .with_writer(output.try_clone().unwrap())
+            .finish();
+
+        async {
+            for (router, dp_rank) in [(&direct, None), (&router, Some(4)), (&router, None)] {
+                let error = DynamoError::builder()
+                    .error_type(ErrorType::CannotConnect)
+                    .message(SECRET)
+                    .cause(
+                        DynamoError::builder()
+                            .error_type(dp_rank.map_or(
+                                ErrorType::WorkerOverloaded,
+                                ErrorType::WorkerRankOverloaded,
+                            ))
+                            .message(SECRET)
+                            .build(),
+                    )
+                    .build();
+                let returned = router
+                    .wrap_with_fault_detection(
+                        Err(error.into()),
+                        instance_id,
+                        tracing::Span::none(),
+                    )
+                    .unwrap_err();
+                assert!(returned.to_string().contains(SECRET));
+                assert!(is_worker_overloaded(returned.as_ref()));
+            }
+            let fault = DynamoError::builder()
+                .error_type(ErrorType::CannotConnect)
+                .message(SECRET)
+                .build();
+            let returned = router
+                .wrap_with_fault_detection(
+                    Err(fault.clone().into()),
+                    instance_id,
+                    tracing::Span::none(),
+                )
+                .unwrap_err();
+            assert!(returned.to_string().contains(SECRET));
+            let response = TestResponse::from_err(fault);
+            let input = ResponseStream::new(
+                Box::pin(tokio_stream::iter([response])),
+                Context::new(()).context(),
+            );
+            let mut stream = router
+                .wrap_with_fault_detection(Ok(input), instance_id, tracing::Span::none())
+                .unwrap();
+            let returned = stream.next().await.unwrap().err().unwrap();
+            assert_eq!(returned.message(), SECRET);
+        }
+        .with_subscriber(subscriber)
+        .await;
+
+        output.seek(SeekFrom::Start(0)).unwrap();
+        let mut logs = String::new();
+        output.read_to_string(&mut logs).unwrap();
+        assert!(logs.contains("Leaving instance"), "{logs}");
+        assert!(logs.contains("Marking instance"), "{logs}");
+        assert!(logs.contains("Reporting instance"), "{logs}");
+        for secret in [SECRET, "private-reference", "private-token"] {
+            assert!(!logs.contains(secret), "worker diagnostic leaked: {logs}");
+        }
+        assert!(logs.contains("capacity.worker_overloaded"), "{logs}");
+        assert!(
+            logs.contains(&format!("instance_id={instance_id}")),
+            "{logs}"
+        );
         rt.shutdown();
     }
 

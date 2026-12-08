@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 
-use dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig;
+use dynamo_model_card_types::parser_family::ConfiguredParsers;
 use dynamo_protocols::types::{
     ChatCompletionRequestMessage as Message, ChatCompletionRequestMessageContentPartText,
     ChatCompletionRequestToolMessageContent as ToolContent,
@@ -160,12 +160,12 @@ impl NvCreateChatCompletionRequest {
     /// Alternate history for an in-process positional renderer selected by Python.
     pub fn python_positional_tool_history(
         &self,
-        runtime_config: &ModelRuntimeConfig,
+        parsers: ConfiguredParsers<'_>,
     ) -> anyhow::Result<Option<Vec<Message>>> {
         let can_select_positional_renderer = [
             Some(self.inner.model.as_str()),
-            runtime_config.tool_call_parser.as_deref(),
-            runtime_config.reasoning_parser.as_deref(),
+            parsers.tool_call_parser,
+            parsers.reasoning_parser,
         ]
         .into_iter()
         .flatten()
@@ -329,7 +329,7 @@ mod tests {
             ]}))
             .unwrap();
         let normalized = request
-            .python_positional_tool_history(&Default::default())
+            .python_positional_tool_history(Default::default())
             .unwrap()
             .unwrap();
         PromptToolHistory::Positional.prepare_request(&mut request);

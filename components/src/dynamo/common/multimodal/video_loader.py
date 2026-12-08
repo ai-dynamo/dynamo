@@ -418,7 +418,12 @@ class VideoLoader:
             max(0, round(float(timestamp) * source_fps))
             for timestamp in sampled_timestamps
         ]
-        total_num_frames = max(frame_count, round(source_duration * source_fps))
+        # A shortened final interval can round the duration below its last source frame.
+        total_num_frames = max(
+            frame_count,
+            round(source_duration * source_fps),
+            max(frame_indices, default=-1) + 1,
+        )
         return {
             "fps": source_fps,
             "duration": source_duration,

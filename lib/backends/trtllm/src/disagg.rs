@@ -14,11 +14,13 @@
 //! field-for-field; it is written by the prefill worker and read by the decode
 //! worker, and never interpreted in between.
 
+use prost_types_v14 as prost_types;
+
 use dynamo_backend_common::DynamoError;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use dynamo_backend_common::transport::{json_to_struct, struct_to_json};
+use dynamo_backend_common::transport::{json_to_struct_v14, struct_to_json_v14};
 
 use crate::client;
 use crate::proto as pb;
@@ -102,7 +104,7 @@ pub(crate) fn session_to_json(session: pb::KvSessionRef) -> Result<Value, Dynamo
             })
             .collect(),
         dp_rank,
-        attributes: struct_to_json(attributes_struct, "TensorRT-LLM", ATTRIBUTES)?,
+        attributes: struct_to_json_v14(attributes_struct, "TensorRT-LLM", ATTRIBUTES)?,
     };
     serde_json::to_value(handoff).map_err(|error| {
         client::protocol_error(format!("prefill handoff could not be encoded: {error}"))
@@ -139,7 +141,7 @@ pub(crate) fn session_from_json(value: &Value) -> Result<pb::KvSessionRef, Dynam
             })
             .collect(),
         dp_rank: handoff.dp_rank,
-        attributes_struct: Some(json_to_struct(handoff.attributes, ATTRIBUTES)?),
+        attributes_struct: Some(json_to_struct_v14(handoff.attributes, ATTRIBUTES)?),
     })
 }
 

@@ -107,6 +107,8 @@ def _remove_disaggregation_mode_args(args: list[str]) -> list[str]:
 
 class VllmV1ConfigModifier(BaseConfigModifier):
     BACKEND = "vllm"
+    # vLLM DP ranks share one physical worker group rather than DGD replicas.
+    DATA_PARALLEL_USES_WORKER_GPU_COUNT = True
     # vllm uses a different arg for model path
     WORKER_MODEL_PATH_ARG = "--model"
     # vllm reads the context window cap from --max-model-len
@@ -404,9 +406,6 @@ class VllmV1ConfigModifier(BaseConfigModifier):
             cfg, backend="vllm", sub_component_type=component_type
         )
 
-        # Set up resources
-        setup_worker_component_resources(worker_service, tp_size, num_gpus_per_node)
-
         # Get and validate args
         args = validate_and_get_worker_args(worker_service, backend="vllm")
         args = break_arguments(args)
@@ -416,6 +415,14 @@ class VllmV1ConfigModifier(BaseConfigModifier):
         args = set_argument_value(args, "--tensor-parallel-size", str(tp_size))
 
         get_main_container(worker_service).args = args
+        setup_worker_component_resources(
+            worker_service,
+            tp_size,
+            num_gpus_per_node,
+            data_parallel_uses_worker_gpu_count=(
+                cls.DATA_PARALLEL_USES_WORKER_GPU_COUNT
+            ),
+        )
 
         return cfg.model_dump()
 
@@ -501,9 +508,6 @@ class VllmV1ConfigModifier(BaseConfigModifier):
             cfg, backend="vllm", sub_component_type=component_type
         )
 
-        # Set up resources with multinode configuration
-        setup_worker_component_resources(worker_service, tep_size, num_gpus_per_node)
-
         # Get and validate args
         args = validate_and_get_worker_args(worker_service, backend="vllm")
         args = break_arguments(args)
@@ -524,6 +528,14 @@ class VllmV1ConfigModifier(BaseConfigModifier):
             args = append_argument(args, "--enable-expert-parallel")
 
         get_main_container(worker_service).args = args
+        setup_worker_component_resources(
+            worker_service,
+            tep_size,
+            num_gpus_per_node,
+            data_parallel_uses_worker_gpu_count=(
+                cls.DATA_PARALLEL_USES_WORKER_GPU_COUNT
+            ),
+        )
         return cfg.model_dump()
 
     @classmethod
@@ -546,9 +558,6 @@ class VllmV1ConfigModifier(BaseConfigModifier):
         worker_service = get_worker_component_from_config(
             cfg, backend="vllm", sub_component_type=component_type
         )
-
-        # Set up resources with multinode configuration
-        setup_worker_component_resources(worker_service, dep_size, num_gpus_per_node)
 
         # Get and validate args
         args = validate_and_get_worker_args(worker_service, backend="vllm")
@@ -578,6 +587,14 @@ class VllmV1ConfigModifier(BaseConfigModifier):
             args = append_argument(args, "--enable-expert-parallel")
 
         get_main_container(worker_service).args = args
+        setup_worker_component_resources(
+            worker_service,
+            dep_size,
+            num_gpus_per_node,
+            data_parallel_uses_worker_gpu_count=(
+                cls.DATA_PARALLEL_USES_WORKER_GPU_COUNT
+            ),
+        )
         return cfg.model_dump()
 
     @classmethod

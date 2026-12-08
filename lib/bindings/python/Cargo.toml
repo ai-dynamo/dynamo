@@ -7,7 +7,7 @@
 
 [package]
 name = "dynamo-py3"
-version = "1.8.0"
+version = "1.9.0"
 edition = "2024"
 authors = ["NVIDIA"]
 license = "Apache-2.0"
@@ -78,7 +78,7 @@ dynamo-model-card = { path = "../../model-card" }
 dynamo-error = { path = "../../error", features = ["http"] }
 dynamo-mocker = { path = "../../mocker" }
 dynamo-mocker-engine = { path = "../../mocker/engine" }
-dynamo-parsers = { version = "=11.0.16" }
+dynamo-parsers = { version = "=12.0.2" }
 dynamo-backend-common = { path = "../../backends/common" }
 dynamo-fpm = { path = "../../fpm" }
 dynamo-kv-state-agent = { path = "../../router/kv-state-agent" }

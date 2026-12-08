@@ -295,7 +295,6 @@ fn lease_operation<'a>(
     track_active_blocks: bool,
 ) -> SelectionOperation<'a> {
     SelectionOperation {
-        accounting_attribution: Default::default(),
         key: default_key(),
         prompt,
         router_config_override: None,
@@ -1288,7 +1287,7 @@ impl SharedKvCache for RecordingSharedCache {
 }
 
 #[tokio::test]
-async fn explicit_reservation_preserves_legacy_adapter_attribution() {
+async fn explicit_adapter_reservation_preserves_booking_without_demand_labels() {
     let (outbound_tx, mut outbound_rx) = mpsc::channel(16);
     let (inbound_tx, inbound_rx) = mpsc::channel(16);
     let channels = parking_lot::Mutex::new(Some(HostReplicaChannels {
@@ -1324,111 +1323,114 @@ async fn explicit_reservation_preserves_legacy_adapter_attribution() {
         added.data,
         ActiveSequenceEventData::AddRequest { .. }
     ));
-    assert_eq!(added.lora_name.as_deref(), Some(name));
+    assert!(
+        serde_json::to_value(&added)
+            .unwrap()
+            .get("lora_name")
+            .is_none()
+    );
     let scheduler = &core.entry(&default_key()).unwrap().scheduler;
-    assert_eq!(scheduler.get_active_lora_counts().get(name), Some(&1));
+    assert!(scheduler.has_request("explicit-accounting"));
     core.free_reservation("explicit-accounting").await.unwrap();
     let freed = tokio::time::timeout(Duration::from_secs(5), outbound_rx.recv())
         .await
         .unwrap()
         .unwrap();
     assert!(matches!(freed.data, ActiveSequenceEventData::Free));
-    assert_eq!(freed.lora_name.as_deref(), Some(name));
-    assert!(scheduler.get_active_lora_counts().is_empty());
+    assert!(
+        serde_json::to_value(&freed)
+            .unwrap()
+            .get("lora_name")
+            .is_none()
+    );
+    assert!(!scheduler.has_request("explicit-accounting"));
 }
 
 #[tokio::test]
-async fn accounting_attribution_preserves_routing_identity_and_reservation_replay() {
-    use crate::AccountingAttribution;
-
-    struct AdapterFilter;
-    impl LoraWorkerFilter for AdapterFilter {
-        fn filter_worker_ids_for_lora(&self, name: &str, available: &[WorkerId]) -> Vec<WorkerId> {
-            assert_eq!(name, "dynamo-lora-legacy-alias");
-            available.iter().copied().filter(|id| *id == 2).collect()
-        }
-    }
-
-    for attribution in [
-        AccountingAttribution::UseRoutingName,
-        AccountingAttribution::Exclude,
-    ] {
-        for replay in [false, true] {
-            let (outbound_tx, mut outbound_rx) = mpsc::channel(16);
-            let (inbound_tx, inbound_rx) = mpsc::channel(16);
-            let channels = parking_lot::Mutex::new(Some(HostReplicaChannels {
-                outbound: Some(outbound_tx),
-                inbound_tx,
-                inbound_rx,
-                process_id: 7,
-                ingress_observer: None,
-            }));
-            let core = core_with_host(SelectionHost {
-                eligibility: HostEligibility {
-                    lora_worker_filter: Some(Arc::new(AdapterFilter)),
-                },
-                replication: HostReplication {
-                    channels: Some(Arc::new(move |_| channels.lock().take())),
-                    ..HostReplication::default()
-                },
-                ..SelectionHost::default()
-            });
-            core.upsert_worker(worker(1)).await.unwrap();
-            core.upsert_worker(worker(2)).await.unwrap();
-            let mut prompt = prompt();
-            prompt.lora_name = Some("dynamo-lora-legacy-alias".into());
-            let expected_hashes = prompt.view().block_hashes_for_indexer(4, false).unwrap();
-            let mut operation = lease_operation(prompt.view(), "accounting", true);
-            operation.accounting_attribution = attribution;
-            operation.return_routing_hashes = true;
-            operation.admission = if replay {
-                SelectionAdmission::Query {
-                    request_id: Some("accounting".into()),
-                }
-            } else {
-                SelectionAdmission::Book {
-                    selection_id: "accounting".into(),
-                }
-            };
-            operation.replay_id = replay.then(|| "accounting".into());
-            let SelectionOutcome::Selected(selected) =
-                core.run_selection(operation).await.result.unwrap()
-            else {
-                panic!("selection must succeed");
-            };
-            assert_eq!(selected.response.best_worker.worker_id, 2);
-            assert_eq!(selected.routing_hashes, Some(expected_hashes));
-            if replay {
-                assert!(outbound_rx.try_recv().is_err());
-                core.create_reservation(replay_reservation("accounting"))
-                    .await
-                    .unwrap();
+async fn eligibility_refresh_preserves_adapter_hash_isolation_and_reservation_replay() {
+    for replay in [false, true] {
+        let (outbound_tx, mut outbound_rx) = mpsc::channel(16);
+        let (inbound_tx, inbound_rx) = mpsc::channel(16);
+        let channels = parking_lot::Mutex::new(Some(HostReplicaChannels {
+            outbound: Some(outbound_tx),
+            inbound_tx,
+            inbound_rx,
+            process_id: 7,
+            ingress_observer: None,
+        }));
+        let core = core_with_host(SelectionHost {
+            replication: HostReplication {
+                channels: Some(Arc::new(move |_| channels.lock().take())),
+                ..HostReplication::default()
+            },
+            ..SelectionHost::default()
+        });
+        core.upsert_worker(worker(1)).await.unwrap();
+        core.upsert_worker(worker(2)).await.unwrap();
+        let mut prompt = prompt();
+        let base_hashes = prompt.view().block_hashes_for_indexer(4, false).unwrap();
+        prompt.lora_name = Some("dynamo-lora-legacy-alias".into());
+        let expected_hashes = prompt.view().block_hashes_for_indexer(4, false).unwrap();
+        assert_ne!(expected_hashes, base_hashes);
+        let mut operation = lease_operation(prompt.view(), "accounting", true);
+        operation.return_routing_hashes = true;
+        operation.admission = if replay {
+            SelectionAdmission::Query {
+                request_id: Some("accounting".into()),
             }
-            let expected_name = (attribution == AccountingAttribution::UseRoutingName)
-                .then(|| "dynamo-lora-legacy-alias".to_string());
-            let added = tokio::time::timeout(Duration::from_secs(5), outbound_rx.recv())
+        } else {
+            SelectionAdmission::Book {
+                selection_id: "accounting".into(),
+            }
+        };
+        operation.replay_id = replay.then(|| "accounting".into());
+        let refresh: crate::types::RequestEligibilityRefresh =
+            Arc::new(|_| Some(Arc::new(HashSet::from([2]))));
+        let SelectionOutcome::Selected(selected) = core
+            .run_selection_with_refresh(operation, true, Some(refresh))
+            .await
+            .result
+            .unwrap()
+        else {
+            panic!("selection must succeed");
+        };
+        assert_eq!(selected.response.best_worker.worker_id, 2);
+        assert_eq!(selected.routing_hashes, Some(expected_hashes));
+        if replay {
+            assert!(outbound_rx.try_recv().is_err());
+            core.create_reservation(replay_reservation("accounting"))
                 .await
-                .unwrap()
                 .unwrap();
-            assert!(matches!(
-                added.data,
-                ActiveSequenceEventData::AddRequest { .. }
-            ));
-            assert_eq!(added.lora_name, expected_name);
-            let scheduler = &core.entry(&default_key()).unwrap().scheduler;
-            assert_eq!(
-                scheduler.get_active_lora_counts().len(),
-                usize::from(expected_name.is_some())
-            );
-            core.free_reservation("accounting").await.unwrap();
-            let freed = tokio::time::timeout(Duration::from_secs(5), outbound_rx.recv())
-                .await
-                .unwrap()
-                .unwrap();
-            assert!(matches!(freed.data, ActiveSequenceEventData::Free));
-            assert_eq!(freed.lora_name, expected_name);
-            assert!(scheduler.get_active_lora_counts().is_empty());
         }
+        let added = tokio::time::timeout(Duration::from_secs(5), outbound_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            added.data,
+            ActiveSequenceEventData::AddRequest { .. }
+        ));
+        assert!(
+            serde_json::to_value(&added)
+                .unwrap()
+                .get("lora_name")
+                .is_none()
+        );
+        let scheduler = &core.entry(&default_key()).unwrap().scheduler;
+        assert!(scheduler.has_request("accounting"));
+        core.free_reservation("accounting").await.unwrap();
+        let freed = tokio::time::timeout(Duration::from_secs(5), outbound_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(freed.data, ActiveSequenceEventData::Free));
+        assert!(
+            serde_json::to_value(&freed)
+                .unwrap()
+                .get("lora_name")
+                .is_none()
+        );
+        assert!(!scheduler.has_request("accounting"));
     }
 }
 
@@ -1670,7 +1672,7 @@ async fn injected_load_providers_restrict_selection() {
     let provider_state = Arc::clone(&available);
     let core = core_with_host(SelectionHost {
         load: HostLoad {
-            available_workers: Some(Arc::new(move |_| provider_state.lock().clone())),
+            available_workers: Some(Arc::new(move || provider_state.lock().clone())),
             overloaded_workers: Some(Arc::new(|| Some(Arc::new(HashSet::from([1]))))),
             ..HostLoad::default()
         },
@@ -2544,7 +2546,6 @@ async fn replaced_claim_cannot_remove_or_overwrite_a_new_reservation(
         track_prefill_tokens: false,
         expected_output_tokens: None,
         prefill_load_hint: None,
-        lora_name: None,
     };
     let old_entry = core.entry(&key).unwrap();
     let new_entry = core.entry(&other_key).unwrap();
@@ -2752,7 +2753,6 @@ async fn early_peer_accounting_follows_host_policy_without_granting_eligibility(
                     },
                     router_id: 99,
                     origin: Default::default(),
-                    lora_name: None,
                 })
                 .await
                 .unwrap();
@@ -2819,7 +2819,6 @@ async fn mirrored_replica_bookings_are_indexed_until_freed() {
         data,
         router_id: 99,
         origin: Default::default(),
-        lora_name: None,
     };
     let add = |request_id: &str| {
         peer_event(
@@ -3705,7 +3704,6 @@ async fn worker_free_releases_the_local_booking_without_republishing() {
             data: ActiveSequenceEventData::Free,
             router_id: 1,
             origin: dynamo_slot_tracker::host::ActiveSequenceEventOrigin::Worker,
-            lora_name: None,
         })
         .await
         .unwrap();

@@ -91,7 +91,6 @@ impl HarnessService {
             .enable_chat_endpoints(true)
             .enable_cmpl_endpoints(true)
             .enable_responses_endpoints(true)
-            .enable_anthropic_endpoints(true)
             .build()
             .expect("failed to build harness HTTP service");
 

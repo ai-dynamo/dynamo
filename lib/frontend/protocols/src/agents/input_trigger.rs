@@ -44,9 +44,9 @@ fn classify_create_chat_completion_request(request: &CreateChatCompletionRequest
             InputTrigger::ToolResult
         }
         ChatCompletionRequestMessage::Assistant(_) => InputTrigger::Other,
-        ChatCompletionRequestMessage::System(_) | ChatCompletionRequestMessage::Developer(_) => {
-            InputTrigger::Other
-        }
+        ChatCompletionRequestMessage::Root(_)
+        | ChatCompletionRequestMessage::System(_)
+        | ChatCompletionRequestMessage::Developer(_) => InputTrigger::Other,
     }
 }
 

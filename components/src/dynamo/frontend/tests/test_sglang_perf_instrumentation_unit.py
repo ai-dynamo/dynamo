@@ -56,9 +56,7 @@ def test_generator_with_debug_perf_logs_timings(fresh_counters, caplog):
         output = asyncio.run(collect())
 
     content = "".join(
-        choice["delta"].get("content", "")
-        for item in output
-        for choice in item.get("data", {}).get("choices", [])
+        item["delta"].get("content") or "" for item in output if "delta" in item
     )
     assert content == "A"
     assert "[perf] sglang generator enter: active_requests=1" in caplog.text

@@ -131,9 +131,12 @@ the writer started. The nested `fpm` object is the canonical payload. A `counter
 from sampling, local queue pressure, an upstream ZMQ drop, a crash, or node loss.
 
 A payload can also carry `iteration_id`, the engine's number for the iteration that the payload
-reports. Payloads with the same `iteration_id` from the data-parallel ranks of one worker belong to
-the same iteration. TensorRT-LLM workers set it on completed passes. Heartbeats, and publishers
-whose engine does not number its iterations, omit it or set it to `null`.
+reports. A publisher sets it only when the data-parallel ranks of a worker step together: payloads
+with the same `iteration_id` from the ranks of one worker belong to the same iteration, and the id
+rises with each iteration and never repeats, so a counter that starts again cannot be used as it
+is. TensorRT-LLM workers set it on completed passes. Heartbeats omit it or set it to `null`. So do
+publishers whose ranks step on their own, even when each rank counts its steps, because a consumer
+reads equal ids as one iteration.
 
 ## Consuming the Raw FPM Stream
 

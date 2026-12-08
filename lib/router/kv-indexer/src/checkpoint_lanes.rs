@@ -1,0 +1,467 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+//! Event lanes of the recurrent checkpoint table.
+//!
+//! [`KvCacheGroupResidency`] changes with tagged KV events, clears and worker
+//! removals. The task that delivers one only queues it: a lane, an OS thread
+//! with a FIFO queue, applies it, as [`crate::ThreadPoolIndexer`] does for the
+//! attention indexes.
+//!
+//! An owner's changes all take one lane, so they are applied in the order
+//! they were queued. A worker's lane is picked by its id, so that one lane
+//! holds every rank of the worker; a cache owner's by its digest.
+//!
+//! The lanes start with the first tagged event or declared owner. A fleet
+//! without hybrid workers starts none and queues nothing: its table stays
+//! empty, so a clear or a removal has nothing to do there.
+
+use std::sync::{Arc, OnceLock};
+
+use tokio::sync::oneshot;
+use tokio_util::sync::CancellationToken;
+
+use crate::approximate_lru::await_lane_reply;
+use crate::kv_cache_groups::cleared_owners;
+use crate::prelude::{
+    KvCacheEventData, KvCacheGroupKind, ResidencyOwner, ResidencyOwnerKeyExt, RouterEvent,
+    WorkerId, WorkerWithDpRank,
+};
+use crate::{KvCacheGroupResidency, KvRouterError, panic_payload_message};
+
+enum Task {
+    /// A tagged `Stored` or `Removed`.
+    Event(RouterEvent),
+    Declare(ResidencyOwner),
+    Clear(ResidencyOwner),
+    RemoveWorker(WorkerId),
+    RemoveWorkerRank(WorkerWithDpRank),
+    /// Answered once the lane has applied everything queued before it.
+    Barrier(oneshot::Sender<()>),
+}
+
+struct Lane {
+    tasks: flume::Sender<Task>,
+    /// Cancelled when the lane's thread exits, also by a panic.
+    exited: CancellationToken,
+}
+
+impl Lane {
+    fn spawn(index: usize, table: Arc<KvCacheGroupResidency>) -> Self {
+        let (tasks, queued) = flume::unbounded::<Task>();
+        let exited = CancellationToken::new();
+        let thread_exited = exited.clone();
+        std::thread::Builder::new()
+            .name(format!("kv-ckpt-{index}"))
+            .spawn(move || {
+                let _exited = thread_exited.drop_guard();
+                let applied = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    apply_queued(&table, &queued)
+                }));
+                if let Err(panic_payload) = applied {
+                    tracing::error!(
+                        lane = index,
+                        panic_message = %panic_payload_message(&*panic_payload),
+                        "Checkpoint lane panicked; its thread is now dead"
+                    );
+                }
+            })
+            .expect("failed to spawn a checkpoint lane thread");
+        Self { tasks, exited }
+    }
+
+    fn send(&self, task: Task) -> Result<(), KvRouterError> {
+        self.tasks
+            .send(task)
+            .map_err(|_| KvRouterError::IndexerOffline)
+    }
+}
+
+/// Runs until the lanes are dropped.
+fn apply_queued(table: &KvCacheGroupResidency, queued: &flume::Receiver<Task>) {
+    while let Ok(task) = queued.recv() {
+        match task {
+            Task::Event(event) => {
+                table.apply(&event);
+            }
+            Task::Declare(owner) => table.declare_layout(owner),
+            Task::Clear(owner) => table.clear_checkpoints(owner),
+            Task::RemoveWorker(worker_id) => table.remove_worker(worker_id),
+            Task::RemoveWorkerRank(worker) => table.remove_worker_rank(worker),
+            Task::Barrier(applied) => {
+                // The waiter may have gone.
+                let _ = applied.send(());
+            }
+        }
+    }
+}
+
+/// Completes once the lanes have applied what was queued before it. Empty
+/// when nothing was queued; dropping it waits for nothing.
+#[derive(Default)]
+pub(crate) struct LaneBarrier {
+    replies: Vec<(oneshot::Receiver<()>, CancellationToken)>,
+}
+
+impl LaneBarrier {
+    fn after(&mut self, lane: &Lane) -> Result<(), KvRouterError> {
+        let (applied, reply) = oneshot::channel();
+        lane.send(Task::Barrier(applied))?;
+        self.replies.push((reply, lane.exited.clone()));
+        Ok(())
+    }
+
+    pub(crate) async fn wait(self) -> Result<(), KvRouterError> {
+        for (reply, exited) in self.replies {
+            await_lane_reply(reply, &exited).await?;
+        }
+        Ok(())
+    }
+}
+
+/// The checkpoint table and the lanes that apply its changes.
+pub(crate) struct CheckpointLanes {
+    table: Arc<KvCacheGroupResidency>,
+    lane_count: usize,
+    lanes: OnceLock<Box<[Lane]>>,
+}
+
+impl CheckpointLanes {
+    pub(crate) fn new(table: Arc<KvCacheGroupResidency>, lane_count: usize) -> Self {
+        assert!(lane_count > 0, "checkpoint lanes must be non-zero");
+        Self {
+            table,
+            lane_count,
+            lanes: OnceLock::new(),
+        }
+    }
+
+    /// The table, for dumps. Its changes go through the lanes.
+    pub(crate) fn table(&self) -> &KvCacheGroupResidency {
+        &self.table
+    }
+
+    /// `None` until a change was queued: the table is empty until then.
+    fn started(&self) -> Option<&[Lane]> {
+        self.lanes.get().map(|lanes| &**lanes)
+    }
+
+    fn start(&self) -> &[Lane] {
+        self.lanes.get_or_init(|| {
+            (0..self.lane_count)
+                .map(|index| Lane::spawn(index, self.table.clone()))
+                .collect()
+        })
+    }
+
+    fn lane<'a>(&self, lanes: &'a [Lane], owner: ResidencyOwner) -> &'a Lane {
+        let key = match owner {
+            ResidencyOwner::Worker(worker) => worker.worker_id,
+            ResidencyOwner::CacheOwner(_) => u64::from_be_bytes(
+                owner.compact_key().digest()[..8]
+                    .try_into()
+                    .expect("residency owner digest is 16 bytes"),
+            ),
+        };
+        &lanes[(key % self.lane_count as u64) as usize]
+    }
+
+    /// Queue the event's part in checkpoint presence.
+    ///
+    /// A tagged event belongs to presence alone, so `None` comes back in its
+    /// place: the event was queued on its owner's lane, or dropped because
+    /// the table keeps nothing for its group kind or owner. An untagged event
+    /// comes back for the attention indexes; an untagged clear also clears
+    /// the checkpoints of the owners it names.
+    ///
+    /// The barrier completes once the lanes have applied a clear, and is
+    /// empty for any other event.
+    pub(crate) fn admit(
+        &self,
+        event: RouterEvent,
+    ) -> (Option<RouterEvent>, Result<LaneBarrier, KvRouterError>) {
+        let is_clear = matches!(&event.event.data, KvCacheEventData::Cleared);
+        let Some(tag) = event.kv_cache_group else {
+            let cleared = if is_clear {
+                self.clear_event(&event)
+            } else {
+                Ok(LaneBarrier::default())
+            };
+            return (Some(event), cleared);
+        };
+        if tag.kind != KvCacheGroupKind::RecurrentCheckpoint {
+            return (None, Ok(LaneBarrier::default()));
+        }
+        let Ok(owner) = event.residency_owner() else {
+            return (None, Ok(LaneBarrier::default()));
+        };
+        if is_clear {
+            return (None, self.clear_event(&event));
+        }
+        let lanes = self.start();
+        let queued = self.lane(lanes, owner).send(Task::Event(event));
+        (None, queued.map(|()| LaneBarrier::default()))
+    }
+
+    fn clear_event(&self, event: &RouterEvent) -> Result<LaneBarrier, KvRouterError> {
+        let mut barrier = LaneBarrier::default();
+        let Some(lanes) = self.started() else {
+            return Ok(barrier);
+        };
+        for owner in cleared_owners(event).into_iter().flatten() {
+            let lane = self.lane(lanes, owner);
+            lane.send(Task::Clear(owner))?;
+            barrier.after(lane)?;
+        }
+        Ok(barrier)
+    }
+
+    /// See [`KvCacheGroupResidency::declare_layout`]. The declaration is
+    /// queued behind the owner's earlier changes, so that it does not
+    /// overtake a removal of the same owner.
+    pub(crate) fn declare(&self, owner: ResidencyOwner) {
+        let lanes = self.start();
+        if let Err(error) = self.lane(lanes, owner).send(Task::Declare(owner)) {
+            tracing::error!(%error, ?owner, "Failed to queue a recurrent layout declaration");
+        }
+    }
+
+    /// Queue a clear of a worker rank's checkpoints. The barrier completes
+    /// once the rank's lane has applied it.
+    pub(crate) fn clear_worker(
+        &self,
+        worker: WorkerWithDpRank,
+    ) -> Result<LaneBarrier, KvRouterError> {
+        let owner = ResidencyOwner::worker(worker);
+        self.queue_with_barrier(owner, Task::Clear(owner))
+    }
+
+    /// Queue the retirement of every rank of a worker. The barrier completes
+    /// once the worker's lane has applied it.
+    pub(crate) fn remove_worker(&self, worker_id: WorkerId) -> Result<LaneBarrier, KvRouterError> {
+        // Every rank of the worker has the lane its id picks.
+        let any_rank = ResidencyOwner::worker(WorkerWithDpRank::new(worker_id, 0));
+        self.queue_with_barrier(any_rank, Task::RemoveWorker(worker_id))
+    }
+
+    /// Queue the retirement of one rank of a worker. The barrier completes
+    /// once the rank's lane has applied it.
+    pub(crate) fn remove_worker_rank(
+        &self,
+        worker: WorkerWithDpRank,
+    ) -> Result<LaneBarrier, KvRouterError> {
+        self.queue_with_barrier(
+            ResidencyOwner::worker(worker),
+            Task::RemoveWorkerRank(worker),
+        )
+    }
+
+    fn queue_with_barrier(
+        &self,
+        owner: ResidencyOwner,
+        task: Task,
+    ) -> Result<LaneBarrier, KvRouterError> {
+        let mut barrier = LaneBarrier::default();
+        if let Some(lanes) = self.started() {
+            let lane = self.lane(lanes, owner);
+            lane.send(task)?;
+            barrier.after(lane)?;
+        }
+        Ok(barrier)
+    }
+
+    /// Wait until every lane has applied what was queued before this call.
+    pub(crate) async fn flush(&self) -> Result<(), KvRouterError> {
+        let mut barrier = LaneBarrier::default();
+        for lane in self.started().unwrap_or_default() {
+            barrier.after(lane)?;
+        }
+        barrier.wait().await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::prelude::{
+        ExternalSequenceBlockHash, KvCacheEvent, KvCacheGroupTag, KvCacheRemoveData,
+        KvCacheStoreData, KvCacheStoredBlockData, LocalBlockHash, StorageTier,
+    };
+
+    const DEVICE: StorageTier = StorageTier::Device;
+
+    fn lanes(lane_count: usize) -> CheckpointLanes {
+        CheckpointLanes::new(Arc::new(KvCacheGroupResidency::new()), lane_count)
+    }
+
+    fn event(worker: WorkerWithDpRank, data: KvCacheEventData) -> RouterEvent {
+        RouterEvent::with_storage_tier(
+            worker.worker_id,
+            KvCacheEvent {
+                event_id: 1,
+                dp_rank: worker.dp_rank,
+                data,
+            },
+            DEVICE,
+        )
+    }
+
+    fn tagged(event: RouterEvent) -> RouterEvent {
+        event.with_kv_cache_group(KvCacheGroupTag {
+            kind: KvCacheGroupKind::RecurrentCheckpoint,
+        })
+    }
+
+    fn stored(hash: u64) -> KvCacheEventData {
+        KvCacheEventData::Stored(KvCacheStoreData {
+            parent_hash: None,
+            start_position: None,
+            blocks: vec![KvCacheStoredBlockData {
+                block_hash: ExternalSequenceBlockHash(hash),
+                tokens_hash: LocalBlockHash(0),
+                mm_extra_info: None,
+            }],
+        })
+    }
+
+    fn removed(hash: u64) -> KvCacheEventData {
+        KvCacheEventData::Removed(KvCacheRemoveData {
+            block_hashes: vec![ExternalSequenceBlockHash(hash)],
+        })
+    }
+
+    fn has_checkpoint(lanes: &CheckpointLanes, worker: WorkerWithDpRank, hash: u64) -> bool {
+        lanes.table().holds(
+            ResidencyOwner::worker(worker),
+            ExternalSequenceBlockHash(hash),
+            DEVICE,
+        )
+    }
+
+    /// Queue an event that checkpoint presence consumes.
+    fn consume(lanes: &CheckpointLanes, event: RouterEvent) -> LaneBarrier {
+        let (passed_on, queued) = lanes.admit(event);
+        assert!(passed_on.is_none());
+        queued.unwrap()
+    }
+
+    /// Queue an event that goes on to the attention indexes.
+    fn pass_on(lanes: &CheckpointLanes, event: RouterEvent) -> LaneBarrier {
+        let (passed_on, queued) = lanes.admit(event);
+        assert!(passed_on.is_some());
+        queued.unwrap()
+    }
+
+    /// A fleet without hybrid workers pays for no thread and queues nothing:
+    /// its events pass through, and its clears and removals return at once.
+    #[tokio::test]
+    async fn a_fleet_without_checkpoints_starts_no_lane() {
+        let lanes = lanes(2);
+        let worker = WorkerWithDpRank::new(7, 0);
+
+        assert!(
+            pass_on(&lanes, event(worker, stored(11)))
+                .replies
+                .is_empty()
+        );
+        assert!(
+            pass_on(&lanes, event(worker, KvCacheEventData::Cleared))
+                .replies
+                .is_empty()
+        );
+        assert!(lanes.clear_worker(worker).unwrap().replies.is_empty());
+        assert!(lanes.remove_worker_rank(worker).unwrap().replies.is_empty());
+        assert!(
+            lanes
+                .remove_worker(worker.worker_id)
+                .unwrap()
+                .replies
+                .is_empty()
+        );
+        lanes.flush().await.unwrap();
+
+        // A tagged event the table keeps nothing for is dropped, not queued.
+        let mut unknown = tagged(event(worker, stored(11)));
+        unknown.kv_cache_group.as_mut().unwrap().kind = KvCacheGroupKind::Unknown;
+        assert!(consume(&lanes, unknown).replies.is_empty());
+
+        assert!(lanes.started().is_none());
+        assert!(!lanes.table().is_active());
+    }
+
+    /// The delivering task only queues a change. The owner's lane applies its
+    /// changes in the order they were queued, whatever queued them: a tagged
+    /// event, an untagged clear, a declaration or a removal.
+    #[tokio::test]
+    async fn an_owner_s_changes_are_applied_in_the_order_they_were_queued() {
+        let lanes = lanes(2);
+        let worker = WorkerWithDpRank::new(7, 0);
+        let sibling = WorkerWithDpRank::new(7, 1);
+        let other = WorkerWithDpRank::new(8, 0);
+
+        // A removal queued before a declaration does not undo it.
+        lanes.declare(ResidencyOwner::worker(other));
+        let removed_first = lanes.remove_worker(other.worker_id).unwrap();
+        lanes.declare(ResidencyOwner::worker(other));
+        removed_first.wait().await.unwrap();
+
+        for hash in 0..1_000 {
+            consume(&lanes, tagged(event(worker, stored(hash))));
+        }
+        consume(&lanes, tagged(event(worker, removed(1))));
+        // An untagged clear names the worker rank, not its sibling.
+        consume(&lanes, tagged(event(sibling, stored(5))));
+        let cleared = pass_on(&lanes, event(worker, KvCacheEventData::Cleared));
+        consume(&lanes, tagged(event(worker, stored(2_000))));
+
+        lanes.flush().await.unwrap();
+        cleared.wait().await.unwrap();
+        assert!((0..1_000).all(|hash| !has_checkpoint(&lanes, worker, hash)));
+        assert!(has_checkpoint(&lanes, worker, 2_000));
+        assert!(has_checkpoint(&lanes, sibling, 5));
+        assert!(lanes.table().is_hybrid(other));
+    }
+
+    /// A clear, a rank reset and a removal are complete when their wait
+    /// returns: no flush is needed to see them.
+    #[tokio::test]
+    async fn a_clear_and_a_removal_are_applied_when_their_wait_returns() {
+        let lanes = lanes(3);
+        let worker = WorkerWithDpRank::new(7, 0);
+        let sibling = WorkerWithDpRank::new(7, 1);
+
+        consume(&lanes, tagged(event(worker, stored(11))));
+        pass_on(&lanes, event(worker, KvCacheEventData::Cleared))
+            .wait()
+            .await
+            .unwrap();
+        assert!(!has_checkpoint(&lanes, worker, 11));
+        assert!(lanes.table().is_hybrid(worker));
+
+        // A tagged clear is consumed, and waits the same way.
+        consume(&lanes, tagged(event(worker, stored(12))));
+        consume(&lanes, tagged(event(worker, KvCacheEventData::Cleared)))
+            .wait()
+            .await
+            .unwrap();
+        assert!(!has_checkpoint(&lanes, worker, 12));
+
+        consume(&lanes, tagged(event(worker, stored(13))));
+        lanes.clear_worker(worker).unwrap().wait().await.unwrap();
+        assert!(!has_checkpoint(&lanes, worker, 13));
+
+        consume(&lanes, tagged(event(sibling, stored(14))));
+        let removed = lanes.remove_worker_rank(worker).unwrap();
+        removed.wait().await.unwrap();
+        assert!(!lanes.table().is_hybrid(worker));
+        assert!(has_checkpoint(&lanes, sibling, 14));
+
+        // A whole-worker removal reaches every rank through one lane.
+        consume(&lanes, tagged(event(worker, stored(15))));
+        let removed = lanes.remove_worker(worker.worker_id).unwrap();
+        removed.wait().await.unwrap();
+        assert!(!lanes.table().is_hybrid(worker));
+        assert!(!lanes.table().is_hybrid(sibling));
+        assert!(!lanes.table().is_active());
+    }
+}

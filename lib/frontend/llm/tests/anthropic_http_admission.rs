@@ -9,7 +9,7 @@ use std::time::Duration;
 use dynamo_model_card::model_card::ModelDeploymentCard;
 use dynamo_protocols::types::ChatCompletionToolChoiceOption;
 use dynamo_runtime::config::environment_names::llm::{
-    DYN_ENABLE_ANTHROPIC_API, DYN_HTTP_BODY_LIMIT_MB, DYN_HTTP_GRACEFUL_SHUTDOWN_TIMEOUT_SECS,
+    DYN_HTTP_BODY_LIMIT_MB, DYN_HTTP_GRACEFUL_SHUTDOWN_TIMEOUT_SECS,
 };
 use reqwest::StatusCode;
 use serde_json::{Value, json};
@@ -29,8 +29,7 @@ mod scripted_chat_engine;
 use http_harness::{HarnessService, MODEL, load_agent_fixture};
 use scripted_chat_engine::ScriptedChatEngine;
 
-const ENV: [(&str, Option<&str>); 3] = [
-    (DYN_ENABLE_ANTHROPIC_API, Some("1")),
+const ENV: [(&str, Option<&str>); 2] = [
     (DYN_HTTP_GRACEFUL_SHUTDOWN_TIMEOUT_SECS, Some("0")),
     (DYN_HTTP_BODY_LIMIT_MB, Some("1")),
 ];

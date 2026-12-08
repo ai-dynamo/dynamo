@@ -10,7 +10,7 @@ use serde_bytes::ByteBuf;
 
 use crate::event::KvCacheEventData;
 use crate::placement::{PlacementEvent, PlacementOwner};
-use crate::residency::StorageTier;
+use crate::residency::{KvCacheGroupKind, KvCacheGroupTag, StorageTier};
 use dynamo_kv_hashing::ExternalSequenceBlockHash;
 use dynamo_kv_hashing::multimodal::{BlockExtraInfo, BlockMmObjectInfo};
 use dynamo_kv_hashing::routing::{BlockHashOptions, compute_block_hash_for_seq};
@@ -914,6 +914,459 @@ fn test_normalizer_ignores_map_serialized_non_main_attention_kind() {
 }
 
 #[test]
+fn test_normalizer_keeps_map_serialized_mamba_kind() {
+    #[derive(serde::Serialize)]
+    struct MapBlockStoredEvent {
+        #[serde(rename = "type")]
+        event_type: &'static str,
+        block_hashes: Vec<u64>,
+        parent_block_hash: Option<u64>,
+        token_ids: Vec<u32>,
+        block_size: usize,
+        group_idx: Option<u32>,
+        kv_cache_spec_kind: Option<&'static str>,
+    }
+
+    let event = MapBlockStoredEvent {
+        event_type: "BlockStored",
+        block_hashes: vec![11],
+        parent_block_hash: None,
+        token_ids: vec![10, 11],
+        block_size: 2,
+        group_idx: Some(1),
+        kv_cache_spec_kind: Some("mamba"),
+    };
+    let encoded = rmp_serde::to_vec_named(&(0.0, vec![event], Some(0_i32)))
+        .expect("serialize raw event batch");
+    let mut batch = decode_event_batch(&encoded).expect("deserialize raw event batch");
+    let decoded = batch.events.pop().expect("batch should contain event");
+    // The engine has one recurrent group, so its store is a whole checkpoint.
+    let mut normalizer = ZmqEventNormalizer::new(2).with_recurrent_groups(Some(vec![1]));
+
+    assert_event_metadata(&decoded, Some(1), Some(KvCacheSpecKind::Mamba), None);
+    let worker = WorkerWithDpRank::new(3, 0);
+    let kept = normalizer
+        .preprocess_with_reason(decoded, worker)
+        .expect("a complete recurrent checkpoint is kept");
+    let placement = normalizer
+        .normalize_preprocessed(kept, 7, worker)
+        .expect("converts")
+        .placement;
+    assert_eq!(
+        placement.kv_cache_group,
+        Some(KvCacheGroupTag {
+            kind: KvCacheGroupKind::RecurrentCheckpoint,
+        })
+    );
+}
+
+fn recurrent_store(group_idx: u32, hashes: &[u64], medium: Option<&str>) -> RawKvEvent {
+    RawKvEvent::BlockStored {
+        block_hashes: hashes
+            .iter()
+            .map(|&hash| BlockHashValue::Unsigned(hash))
+            .collect(),
+        parent_block_hash: None,
+        token_ids: Vec::new(),
+        block_size: 2,
+        medium: medium.map(str::to_string),
+        lora_name: None,
+        cache_namespace: None,
+        block_mm_infos: None,
+        is_eagle: None,
+        group_idx: Some(group_idx),
+        kv_cache_spec_kind: Some(KvCacheSpecKind::Mamba),
+        kv_cache_spec_sliding_window: None,
+        locality: None,
+        ownership: None,
+        session_id: None,
+    }
+}
+
+fn recurrent_removal(group_idx: u32, hashes: &[u64], medium: Option<&str>) -> RawKvEvent {
+    RawKvEvent::BlockRemoved {
+        block_hashes: hashes
+            .iter()
+            .map(|&hash| BlockHashValue::Unsigned(hash))
+            .collect(),
+        medium: medium.map(str::to_string),
+        group_idx: Some(group_idx),
+        kv_cache_spec_kind: Some(KvCacheSpecKind::Mamba),
+        kv_cache_spec_sliding_window: None,
+        locality: None,
+        ownership: None,
+    }
+}
+
+/// Hashes of the tagged event a recurrent group's event turns into, or the
+/// reason it was filtered.
+fn checkpoint_change(
+    normalizer: &mut ZmqEventNormalizer,
+    raw: RawKvEvent,
+    worker: WorkerWithDpRank,
+) -> Result<(bool, Vec<u64>, StorageTier), ZmqEventFilterReason> {
+    let raw = normalizer.preprocess_with_reason(raw, worker)?;
+    let event = normalizer
+        .normalize_preprocessed(raw, 1, worker)
+        .expect("converts");
+    assert_eq!(
+        event.placement.kv_cache_group,
+        Some(KvCacheGroupTag {
+            kind: KvCacheGroupKind::RecurrentCheckpoint,
+        })
+    );
+    let tier = event.placement.tier;
+    Ok(match event.event.data {
+        KvCacheEventData::Stored(data) => (
+            true,
+            data.blocks.iter().map(|block| block.block_hash.0).collect(),
+            tier,
+        ),
+        KvCacheEventData::Removed(data) => (
+            false,
+            data.block_hashes.iter().map(|hash| hash.0).collect(),
+            tier,
+        ),
+        KvCacheEventData::Cleared => panic!("a group event is never a clear"),
+    })
+}
+
+/// The engine reports each recurrent group on its own. One event is published
+/// when the last group arrives and one when the first leaves; the others change
+/// no checkpoint and are filtered before they take an event id.
+#[test]
+fn recurrent_groups_are_joined_into_one_event_per_checkpoint() {
+    let worker = WorkerWithDpRank::new(3, 0);
+    let mut normalizer = ZmqEventNormalizer::new(2).with_recurrent_groups(Some(vec![0, 1, 2]));
+    let unchanged = Err(ZmqEventFilterReason::CheckpointUnchanged);
+
+    assert_eq!(
+        checkpoint_change(&mut normalizer, recurrent_store(0, &[11], None), worker),
+        unchanged
+    );
+    assert_eq!(
+        checkpoint_change(&mut normalizer, recurrent_store(2, &[11], None), worker),
+        unchanged
+    );
+    assert_eq!(
+        checkpoint_change(&mut normalizer, recurrent_store(1, &[11], None), worker),
+        Ok((true, vec![11], StorageTier::Device))
+    );
+
+    // The first group to leave ends the checkpoint; the rest change nothing.
+    assert_eq!(
+        checkpoint_change(&mut normalizer, recurrent_removal(1, &[11], None), worker),
+        Ok((false, vec![11], StorageTier::Device))
+    );
+    assert_eq!(
+        checkpoint_change(&mut normalizer, recurrent_removal(0, &[11], None), worker),
+        unchanged
+    );
+    assert_eq!(
+        checkpoint_change(&mut normalizer, recurrent_removal(1, &[11], None), worker),
+        unchanged
+    );
+    // Groups 0 and 1 come back; group 2 never left.
+    assert_eq!(
+        checkpoint_change(&mut normalizer, recurrent_store(0, &[11], None), worker),
+        unchanged
+    );
+    assert_eq!(
+        checkpoint_change(&mut normalizer, recurrent_store(1, &[11], None), worker),
+        Ok((true, vec![11], StorageTier::Device))
+    );
+}
+
+/// One event of a group can name several hashes: only those whose checkpoint
+/// changes are published, and the rest of the event is not lost.
+#[test]
+fn recurrent_join_keeps_only_the_hashes_whose_checkpoint_changed() {
+    let worker = WorkerWithDpRank::new(3, 0);
+    let mut normalizer = ZmqEventNormalizer::new(2).with_recurrent_groups(Some(vec![4, 9]));
+
+    assert_eq!(
+        checkpoint_change(
+            &mut normalizer,
+            recurrent_store(4, &[11, 12, 13], None),
+            worker
+        ),
+        Err(ZmqEventFilterReason::CheckpointUnchanged)
+    );
+    assert_eq!(
+        checkpoint_change(&mut normalizer, recurrent_store(9, &[12, 14], None), worker),
+        Ok((true, vec![12], StorageTier::Device))
+    );
+    assert_eq!(
+        checkpoint_change(
+            &mut normalizer,
+            recurrent_store(9, &[11, 12, 13], None),
+            worker
+        ),
+        Ok((true, vec![11, 13], StorageTier::Device))
+    );
+    // 11 and 12 were complete, 14 never was, 99 is unknown.
+    assert_eq!(
+        checkpoint_change(
+            &mut normalizer,
+            recurrent_removal(4, &[11, 12, 14, 99], None),
+            worker
+        ),
+        Ok((false, vec![11, 12], StorageTier::Device))
+    );
+    assert_eq!(normalizer.recurrent_presence.len(), 4);
+    // Group 9 stored hash 12 twice, so it takes two removals to leave it.
+    for (group, hashes) in [
+        (9, vec![11, 12, 13, 14]),
+        (9, vec![12]),
+        (4, vec![11, 12, 13, 14]),
+    ] {
+        let _ = checkpoint_change(
+            &mut normalizer,
+            recurrent_removal(group, &hashes, None),
+            worker,
+        );
+    }
+    assert!(
+        normalizer.recurrent_presence.is_empty() && normalizer.recurrent_copies.is_empty(),
+        "a hash no group holds is forgotten"
+    );
+}
+
+/// A declared recurrent group's store is judged by its own block size, apart
+/// from the worker's full-block history, which is about the routed attention
+/// group.
+#[test]
+fn recurrent_stores_have_their_own_size_checks_and_leave_the_block_history_alone() {
+    let worker = WorkerWithDpRank::new(3, 0);
+    let mut normalizer = ZmqEventNormalizer::new(2).with_recurrent_groups(Some(vec![0, 1]));
+    let sized = |block_size: usize| {
+        let mut store = recurrent_store(0, &[11], None);
+        let RawKvEvent::BlockStored {
+            block_size: size, ..
+        } = &mut store
+        else {
+            unreachable!()
+        };
+        *size = block_size;
+        store
+    };
+
+    // No block geometry: the placeholder of a publisher without
+    // self-describing offload events.
+    assert_eq!(
+        normalizer.preprocess_with_reason(sized(0), worker).err(),
+        Some(ZmqEventFilterReason::RecurrentPlaceholder)
+    );
+    // Another size than the indexer's block names no checkpoint, whether or
+    // not the worker has stored a full attention block yet.
+    for block_size in [1, 4] {
+        assert_eq!(
+            normalizer
+                .preprocess_with_reason(sized(block_size), worker)
+                .err(),
+            Some(ZmqEventFilterReason::RecurrentBlockSize)
+        );
+    }
+    // A full recurrent store does not prove the worker's attention block
+    // size.
+    assert_eq!(
+        normalizer.preprocess_with_reason(sized(2), worker).err(),
+        Some(ZmqEventFilterReason::CheckpointUnchanged)
+    );
+    assert!(normalizer.full_block_workers.is_empty());
+    assert_eq!(
+        ZmqEventFilterReason::RecurrentPlaceholder.as_label(),
+        "recurrent_placeholder"
+    );
+    assert_eq!(
+        ZmqEventFilterReason::RecurrentBlockSize.as_label(),
+        "recurrent_block_size"
+    );
+}
+
+/// vLLM can cache one hash in several physical blocks: two cold requests that
+/// reach the same checkpoint each store it. It reports a removal for every
+/// block it evicts, so the checkpoint ends with the last copy of a group, not
+/// the first.
+#[test]
+fn recurrent_join_counts_the_stores_of_a_group() {
+    let worker = WorkerWithDpRank::new(3, 0);
+    let mut normalizer = ZmqEventNormalizer::new(2).with_recurrent_groups(Some(vec![0, 1]));
+    let unchanged = Err(ZmqEventFilterReason::CheckpointUnchanged);
+
+    assert_eq!(
+        checkpoint_change(&mut normalizer, recurrent_store(0, &[11], None), worker),
+        unchanged
+    );
+    assert_eq!(
+        checkpoint_change(&mut normalizer, recurrent_store(1, &[11], None), worker),
+        Ok((true, vec![11], StorageTier::Device))
+    );
+    // The second request stores both groups again: nothing new to publish.
+    for group in [0, 1] {
+        assert_eq!(
+            checkpoint_change(&mut normalizer, recurrent_store(group, &[11], None), worker),
+            unchanged
+        );
+    }
+    // The spare copy is evicted. The engine still holds the checkpoint.
+    for group in [0, 1] {
+        assert_eq!(
+            checkpoint_change(
+                &mut normalizer,
+                recurrent_removal(group, &[11], None),
+                worker
+            ),
+            unchanged
+        );
+    }
+    assert!(normalizer.recurrent_copies.is_empty());
+    assert_eq!(
+        checkpoint_change(&mut normalizer, recurrent_removal(0, &[11], None), worker),
+        Ok((false, vec![11], StorageTier::Device))
+    );
+    assert_eq!(
+        checkpoint_change(&mut normalizer, recurrent_removal(1, &[11], None), worker),
+        unchanged
+    );
+    assert!(normalizer.recurrent_presence.is_empty());
+
+    // Copies are counted per tier, and a clear forgets them with the rest.
+    for medium in [None, Some("CPU"), None] {
+        for group in [0, 1] {
+            let _ = checkpoint_change(
+                &mut normalizer,
+                recurrent_store(group, &[12], medium),
+                worker,
+            );
+        }
+    }
+    assert_eq!(normalizer.recurrent_copies.len(), 2);
+    assert_eq!(
+        checkpoint_change(
+            &mut normalizer,
+            recurrent_removal(0, &[12], Some("CPU")),
+            worker
+        ),
+        Ok((false, vec![12], StorageTier::HostPinned)),
+        "host memory held one copy"
+    );
+    assert!(
+        normalizer
+            .preprocess(RawKvEvent::AllBlocksCleared { ownership: None }, worker)
+            .is_some()
+    );
+    assert!(normalizer.recurrent_presence.is_empty() && normalizer.recurrent_copies.is_empty());
+}
+
+/// A source with idempotent stores reports one removal however often it
+/// stored a block, so the first removal of a group ends the checkpoint.
+#[test]
+fn recurrent_join_is_set_like_for_idempotent_stores() {
+    let worker = WorkerWithDpRank::new(3, 0);
+    let mut normalizer = ZmqEventNormalizer::new(2)
+        .with_recurrent_groups(Some(vec![0, 1]))
+        .with_idempotent_stores(true);
+    for _ in 0..2 {
+        for group in [0, 1] {
+            let _ = checkpoint_change(&mut normalizer, recurrent_store(group, &[11], None), worker);
+        }
+    }
+    assert!(normalizer.recurrent_copies.is_empty());
+    assert_eq!(
+        checkpoint_change(&mut normalizer, recurrent_removal(1, &[11], None), worker),
+        Ok((false, vec![11], StorageTier::Device))
+    );
+}
+
+/// A checkpoint is complete in a tier only when every group is resident in
+/// that tier, and workers and ranks do not complete each other's checkpoints.
+#[test]
+fn recurrent_join_is_per_tier_and_per_worker() {
+    let worker = WorkerWithDpRank::new(3, 0);
+    let other_rank = WorkerWithDpRank::new(3, 1);
+    let mut normalizer = ZmqEventNormalizer::new(2).with_recurrent_groups(Some(vec![0, 1]));
+    let unchanged = Err(ZmqEventFilterReason::CheckpointUnchanged);
+
+    assert_eq!(
+        checkpoint_change(&mut normalizer, recurrent_store(0, &[11], None), worker),
+        unchanged
+    );
+    assert_eq!(
+        checkpoint_change(
+            &mut normalizer,
+            recurrent_store(1, &[11], Some("CPU")),
+            worker
+        ),
+        unchanged,
+        "one group on the device and one in host memory is not a checkpoint"
+    );
+    assert_eq!(
+        checkpoint_change(&mut normalizer, recurrent_store(1, &[11], None), other_rank),
+        unchanged
+    );
+    assert_eq!(
+        checkpoint_change(
+            &mut normalizer,
+            recurrent_store(0, &[11], Some("CPU")),
+            worker
+        ),
+        Ok((true, vec![11], StorageTier::HostPinned))
+    );
+    assert_eq!(
+        checkpoint_change(&mut normalizer, recurrent_store(1, &[11], None), worker),
+        Ok((true, vec![11], StorageTier::Device))
+    );
+    // Leaving the device does not end the host-memory checkpoint.
+    assert_eq!(
+        checkpoint_change(&mut normalizer, recurrent_removal(0, &[11], None), worker),
+        Ok((false, vec![11], StorageTier::Device))
+    );
+    assert_eq!(
+        checkpoint_change(
+            &mut normalizer,
+            recurrent_removal(0, &[11], Some("CPU")),
+            worker
+        ),
+        Ok((false, vec![11], StorageTier::HostPinned))
+    );
+}
+
+/// A clear is published untagged and drops the worker's checkpoints
+/// downstream, so the groups must start over here as well. Otherwise the next
+/// store of a group that "was already there" would publish nothing, for good.
+#[test]
+fn all_blocks_cleared_restarts_the_recurrent_join_for_that_worker() {
+    let worker = WorkerWithDpRank::new(3, 0);
+    let other = WorkerWithDpRank::new(4, 0);
+    let mut normalizer = ZmqEventNormalizer::new(2).with_recurrent_groups(Some(vec![0, 1]));
+    for target in [worker, other] {
+        for group in [0, 1] {
+            let _ = checkpoint_change(&mut normalizer, recurrent_store(group, &[11], None), target);
+        }
+    }
+    assert!(
+        normalizer
+            .preprocess(RawKvEvent::AllBlocksCleared { ownership: None }, worker)
+            .is_some()
+    );
+    assert_eq!(
+        checkpoint_change(&mut normalizer, recurrent_store(1, &[11], None), worker),
+        Err(ZmqEventFilterReason::CheckpointUnchanged),
+        "group 0 is gone with the clear"
+    );
+    assert_eq!(
+        checkpoint_change(&mut normalizer, recurrent_store(0, &[11], None), worker),
+        Ok((true, vec![11], StorageTier::Device))
+    );
+    // The other worker kept its checkpoint.
+    assert_eq!(
+        checkpoint_change(&mut normalizer, recurrent_removal(0, &[11], None), other),
+        Ok((false, vec![11], StorageTier::Device))
+    );
+}
+
+#[test]
 fn test_normalizer_metadata_is_dp_rank_scoped() {
     let store: RawKvEvent = from_slice(&sequence_with_cache_spec_kind(
         TestEventKind::BlockStored,
@@ -1149,6 +1602,105 @@ fn test_normalizer_treats_empty_namespace_as_absent() {
 }
 
 #[test]
+fn test_mamba_events_do_not_touch_attention_cache_namespaces() {
+    let worker = WorkerWithDpRank::new(3, 0);
+    let mut normalizer = ZmqEventNormalizer::new(2).with_recurrent_groups(Some(vec![1]));
+    // Attention store in a namespace, then a Mamba store and removal at the
+    // same positional hash: the attention namespace state must be unchanged.
+    let attention = RawKvEvent::BlockStored {
+        block_hashes: vec![BlockHashValue::Unsigned(21)],
+        parent_block_hash: None,
+        token_ids: vec![10, 11],
+        block_size: 2,
+        medium: None,
+        lora_name: None,
+        cache_namespace: Some("tenant-a".to_string()),
+        block_mm_infos: None,
+        is_eagle: None,
+        group_idx: Some(0),
+        kv_cache_spec_kind: Some(KvCacheSpecKind::FullAttention),
+        kv_cache_spec_sliding_window: None,
+        locality: None,
+        ownership: None,
+        session_id: None,
+    };
+    assert!(normalizer.preprocess(attention, worker).is_some());
+    let before = normalizer.cache_namespaces.clone();
+
+    let mamba_store = RawKvEvent::BlockStored {
+        block_hashes: vec![BlockHashValue::Unsigned(21)],
+        parent_block_hash: None,
+        token_ids: vec![10, 11],
+        block_size: 2,
+        medium: None,
+        lora_name: None,
+        cache_namespace: Some(String::new()),
+        block_mm_infos: None,
+        is_eagle: None,
+        group_idx: Some(1),
+        kv_cache_spec_kind: Some(KvCacheSpecKind::Mamba),
+        kv_cache_spec_sliding_window: None,
+        locality: None,
+        ownership: None,
+        session_id: None,
+    };
+    let kept = normalizer.preprocess(mamba_store, worker).expect("kept");
+    let RawKvEvent::BlockStored {
+        cache_namespace, ..
+    } = &kept
+    else {
+        panic!("expected BlockStored");
+    };
+    assert_eq!(
+        cache_namespace, &None,
+        "empty namespace is still normalised"
+    );
+    assert_eq!(normalizer.cache_namespaces, before);
+
+    assert!(
+        normalizer
+            .preprocess(recurrent_removal(1, &[21], None), worker)
+            .is_some()
+    );
+    assert_eq!(normalizer.cache_namespaces, before);
+}
+
+#[test]
+fn test_normalizer_tags_mamba_group_store_and_learned_removal() {
+    let raw_event: RawKvEvent = from_slice(&sequence_with_cache_spec_kind(
+        TestEventKind::BlockStored,
+        Some(0),
+        "mamba",
+    ))
+    .expect("valid raw event");
+    let remove: RawKvEvent =
+        from_slice(&block_removed_sequence(Some(0), None)).expect("valid remove event");
+    let mut normalizer = ZmqEventNormalizer::new(2).with_recurrent_groups(Some(vec![0]));
+    let worker = WorkerWithDpRank::new(3, 0);
+    let tag = Some(KvCacheGroupTag {
+        kind: KvCacheGroupKind::RecurrentCheckpoint,
+    });
+
+    let stored = normalizer.preprocess(raw_event, worker).expect("kept");
+    let stored = normalizer
+        .normalize_preprocessed(stored, 1, worker)
+        .expect("converts");
+    assert_eq!(stored.placement.kv_cache_group, tag);
+    assert_eq!(
+        stored.into_router_event().unwrap().kv_cache_group,
+        tag,
+        "the tag must survive into the RouterEvent"
+    );
+
+    // The removal carries only group_idx; the kind was learned from the store.
+    let removed = normalizer.preprocess(remove, worker).expect("kept");
+    let removed = normalizer
+        .normalize_preprocessed(removed, 2, worker)
+        .expect("converts");
+    assert_eq!(removed.placement.kv_cache_group, tag);
+}
+
+#[test]
 fn test_normalizer_ignores_non_main_attention_kind_with_group_idx_zero() {
     let raw_event: RawKvEvent = from_slice(&sequence_with_cache_spec_kind(
         TestEventKind::BlockStored,
@@ -1159,6 +1711,23 @@ fn test_normalizer_ignores_non_main_attention_kind_with_group_idx_zero() {
     let remove: RawKvEvent =
         from_slice(&block_removed_sequence(Some(0), None)).expect("valid remove event");
     let mut normalizer = ZmqEventNormalizer::new(2);
+    let worker = WorkerWithDpRank::new(3, 0);
+
+    assert!(normalizer.preprocess(raw_event, worker).is_none());
+    assert!(normalizer.preprocess(remove, worker).is_none());
+}
+
+#[test]
+fn test_normalizer_ignores_sliding_window_group_with_group_idx_zero() {
+    let raw_event: RawKvEvent = from_slice(&sequence_with_cache_spec_kind(
+        TestEventKind::BlockStored,
+        Some(0),
+        "sliding_window",
+    ))
+    .expect("valid raw event");
+    let remove: RawKvEvent =
+        from_slice(&block_removed_sequence(Some(0), None)).expect("valid remove event");
+    let mut normalizer = ZmqEventNormalizer::new(2).with_recurrent_groups(Some(vec![0, 1, 2]));
     let worker = WorkerWithDpRank::new(3, 0);
 
     assert!(normalizer.preprocess(raw_event, worker).is_none());
@@ -1924,6 +2493,86 @@ fn test_unrecognized_media_do_not_pollute_cache_namespace_state() {
         panic!("expected BlockStored");
     };
     assert_eq!(cache_namespace.as_deref(), Some("tenant-a"));
+}
+
+/// A removal names only its group. The declared group list classifies it as
+/// recurrent even before any store taught the group's kind, so it never
+/// reaches the attention index; with no checkpoint to end, it is filtered.
+#[test]
+fn declared_mamba_group_zero_removal_before_first_store_is_not_an_attention_removal() {
+    let remove: RawKvEvent = from_slice(&block_removed_sequence(Some(0), None)).unwrap();
+    let worker = WorkerWithDpRank::new(7, 0);
+    let mut normalizer = ZmqEventNormalizer::new(2).with_recurrent_groups(Some(vec![0, 1, 2]));
+    assert_eq!(
+        normalizer.preprocess_with_reason(remove, worker).err(),
+        Some(ZmqEventFilterReason::CheckpointUnchanged)
+    );
+}
+
+/// An unlearned group 0 falls back to main attention only on a normalizer
+/// with no declared recurrent groups, as before the declaration existed.
+/// With a declaration, a group it does not name is still learned from its
+/// first store, so a removal ahead of that store is filtered.
+#[test]
+fn an_unlearned_group_zero_removal_is_admitted_only_without_a_declaration() {
+    let worker = WorkerWithDpRank::new(7, 0);
+    let removal = || -> RawKvEvent { from_slice(&block_removed_sequence(Some(0), None)).unwrap() };
+
+    let mut undeclared = ZmqEventNormalizer::new(2);
+    assert!(undeclared.preprocess_with_reason(removal(), worker).is_ok());
+
+    let mut declared = ZmqEventNormalizer::new(2).with_recurrent_groups(Some(vec![1, 2]));
+    assert_eq!(
+        declared.preprocess_with_reason(removal(), worker).err(),
+        Some(ZmqEventFilterReason::UnlearnedGroupIdx)
+    );
+}
+
+#[test]
+fn default_mode_filters_recurrent_groups_on_every_medium() {
+    let worker = WorkerWithDpRank::new(7, 0);
+    for medium in ["GPU", "STORAGE"] {
+        let mut normalizer = ZmqEventNormalizer::new(4);
+        for (payload, reason) in [
+            (
+                serde_json::json!({"type":"BlockStored", "block_hashes":[11], "token_ids":[], "block_size":4, "medium":medium, "group_idx":0, "kv_cache_spec_kind":"mamba"}),
+                ZmqEventFilterReason::NonMainAttentionKind,
+            ),
+            (
+                serde_json::json!({"type":"BlockRemoved", "block_hashes":[11], "medium":medium, "group_idx":0}),
+                ZmqEventFilterReason::NonMainAttentionGroup,
+            ),
+        ] {
+            let raw: RawKvEvent = from_slice(&rmp_serde::to_vec_named(&payload).unwrap()).unwrap();
+            assert_eq!(
+                normalizer.preprocess_with_reason(raw, worker).unwrap_err(),
+                reason,
+                "{medium}"
+            );
+        }
+    }
+    // On a medium the router does not know, a recurrent event is counted
+    // under the label every other event gets there.
+    let mut normalizer = ZmqEventNormalizer::new(4);
+    let payload = serde_json::json!({"type":"BlockStored", "block_hashes":[11], "token_ids":[], "block_size":4, "medium":"FS", "group_idx":0, "kv_cache_spec_kind":"mamba"});
+    let raw: RawKvEvent = from_slice(&rmp_serde::to_vec_named(&payload).unwrap()).unwrap();
+    assert_eq!(
+        normalizer.preprocess_with_reason(raw, worker).unwrap_err(),
+        ZmqEventFilterReason::UnknownMedium
+    );
+}
+
+#[test]
+fn malformed_checkpoint_keeps_its_allocated_event_id_as_a_noop() {
+    let raw: RawKvEvent = from_slice(&rmp_serde::to_vec_named(&serde_json::json!({"type":"BlockStored", "block_hashes":[11], "parent_block_hash":11, "token_ids":[], "block_size":4, "group_idx":0, "kv_cache_spec_kind":"mamba"})).unwrap()).unwrap();
+    let mut normalizer = ZmqEventNormalizer::new(4).with_recurrent_groups(Some(vec![0]));
+    let event = normalizer
+        .normalize(raw, 77, WorkerWithDpRank::new(7, 0))
+        .unwrap();
+    assert_eq!(event.event.event_id, 77);
+    assert!(
+        matches!(&event.event.data, KvCacheEventData::Removed(data) if data.block_hashes.is_empty())
+    );
 }
 
 /// vLLM's CPU offload tier publishes a HostPinned placeholder with the same hash,

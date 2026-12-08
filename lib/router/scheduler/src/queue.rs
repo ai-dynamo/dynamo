@@ -128,6 +128,7 @@ pub struct ClassQueueStats {
 
 struct QueuedRequest {
     request: SchedulingRequest,
+    eligibility_refresh: Option<crate::types::RequestEligibilityRefresh>,
     attempt_tx: Option<oneshot::Sender<AttemptId>>,
     lifecycle_transfer: Option<Arc<AdmissionLifecycleTransfer>>,
     enqueue_at: Instant,
@@ -248,13 +249,15 @@ struct QueueEligibility {
 impl QueueEligibility {
     /// `affinity_target` is the one `request` selects under: its own, or for a queued head
     /// the dispatch gate's.
-    fn with<C: WorkerConfigLike, R>(
+    #[allow(clippy::too_many_arguments)]
+    fn with_refresh<C: WorkerConfigLike, R>(
         &self,
         request: &SchedulingRequest,
         affinity_target: Option<WorkerAffinityTarget>,
         workers: &watch::Receiver<HashMap<WorkerId, C>>,
         full_ranks: &FullRankCounts,
         selection: bool,
+        refresh: Option<&crate::types::RequestEligibilityRefresh>,
         handle: impl FnOnce(
             &watch::Ref<'_, HashMap<WorkerId, C>>,
             RoutingEligibility<'_>,
@@ -263,7 +266,11 @@ impl QueueEligibility {
             Option<&Arc<HashSet<WorkerId>>>,
         ) -> R,
     ) -> R {
-        let available = self.available.as_ref().and_then(|ids| ids.get(request));
+        let available = match (refresh, self.available.as_ref()) {
+            (None, provider) => provider.and_then(|ids| ids.get()),
+            (Some(refresh), Some(provider)) => provider.refreshed(refresh),
+            (Some(refresh), None) => crate::types::narrow_available_workers(None, refresh),
+        };
         let exclusive = self.exclusive && affinity_target.is_some();
         let overloaded = if selection || exclusive {
             self.overloaded.as_ref().and_then(|provider| provider())
@@ -322,6 +329,7 @@ struct AdmissionContext {
     due_at: Option<Instant>,
     attempt_tx: Option<oneshot::Sender<AttemptId>>,
     lifecycle_transfer: Option<Arc<AdmissionLifecycleTransfer>>,
+    eligibility_refresh: Option<crate::types::RequestEligibilityRefresh>,
 }
 
 /// The host's reject thresholds as its provider reports them now, when any is configured.
@@ -400,6 +408,7 @@ enum AdmissionCommand {
     },
     Enqueue {
         request: SchedulingRequest,
+        eligibility_refresh: Option<crate::types::RequestEligibilityRefresh>,
         attempt_tx: Option<oneshot::Sender<AttemptId>>,
         block_hashes: Option<Vec<LocalBlockHash>>,
         prepared: Option<Box<PreparedAdmission>>,
@@ -409,6 +418,7 @@ enum AdmissionCommand {
     },
     SelectWithoutAdmission {
         request: SchedulingRequest,
+        eligibility_refresh: Option<crate::types::RequestEligibilityRefresh>,
         resp_tx: oneshot::Sender<Result<AdvisorySchedulingResponse, KvSchedulerError>>,
     },
     Update {
@@ -887,12 +897,35 @@ impl<
 
     pub async fn enqueue_admitted_with_block_hashes_and_lease(
         &self,
+        request: SchedulingRequest,
+        block_hashes: Option<Vec<LocalBlockHash>>,
+        lease: Option<Box<RequestLifecycleLease>>,
+        attempt_tx: Option<oneshot::Sender<AttemptId>>,
+        classified_request: Option<ClassifyRequest>,
+        ingress_at: Instant,
+    ) -> Option<Box<RequestLifecycleLease>> {
+        self.enqueue_with_refresh(
+            request,
+            block_hashes,
+            lease,
+            attempt_tx,
+            classified_request,
+            ingress_at,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn enqueue_with_refresh(
+        &self,
         mut request: SchedulingRequest,
         block_hashes: Option<Vec<LocalBlockHash>>,
         lease: Option<Box<RequestLifecycleLease>>,
         attempt_tx: Option<oneshot::Sender<AttemptId>>,
         classified_request: Option<ClassifyRequest>,
         ingress_at: Instant,
+        eligibility_refresh: Option<crate::types::RequestEligibilityRefresh>,
     ) -> Option<Box<RequestLifecycleLease>> {
         if self.capacity_updates.is_some()
             && lease.is_none()
@@ -905,8 +938,17 @@ impl<
         }
 
         let queue_metadata = match classified_request {
-            Some(classified) => self.validate_classification(&mut request, classified, ingress_at),
-            None => self.default_queue_metadata(&request, ingress_at),
+            Some(classified) => self.validate_classification_with_refresh(
+                &mut request,
+                classified,
+                ingress_at,
+                eligibility_refresh.as_ref(),
+            ),
+            None => self.default_queue_metadata_with_refresh(
+                &request,
+                ingress_at,
+                eligibility_refresh.as_ref(),
+            ),
         };
         let queue_metadata = match queue_metadata {
             Ok(metadata) => metadata,
@@ -927,10 +969,11 @@ impl<
             request.respond(Err(KvSchedulerError::SubscriberShutdown));
             return None;
         };
-        let prepared = self.prepare_candidates(&request);
+        let prepared = self.prepare_candidates(&request, eligibility_refresh.as_ref());
         let (ack_tx, ack_rx) = oneshot::channel();
         slot.send(AdmissionCommand::Enqueue {
             request,
+            eligibility_refresh,
             attempt_tx,
             // Kept only by a queue that refreshes overlap after a long wait.
             block_hashes: block_hashes
@@ -958,27 +1001,42 @@ impl<
         ingress_at: Instant,
         worker_inputs: WorkerInputs,
     ) -> (ClassifyRequest, WorkerInputRows) {
-        self.with_queue_eligibility(request, |workers, eligibility, base| {
-            let reject_thresholds = self
-                .reject_thresholds
-                .as_ref()
-                .map(|provider| provider())
-                .unwrap_or_default();
-            classify_inputs(
-                workers,
-                request,
-                eligibility,
-                base,
-                ingress_at,
-                reject_thresholds,
-                worker_inputs,
-            )
-        })
+        self.build_classify_request_with_refresh(request, ingress_at, worker_inputs, None)
+    }
+
+    pub(crate) fn build_classify_request_with_refresh(
+        &self,
+        request: &SchedulingRequest,
+        ingress_at: Instant,
+        worker_inputs: WorkerInputs,
+        eligibility_refresh: Option<&crate::types::RequestEligibilityRefresh>,
+    ) -> (ClassifyRequest, WorkerInputRows) {
+        self.with_queue_eligibility(
+            request,
+            eligibility_refresh,
+            |workers, eligibility, base| {
+                let reject_thresholds = self
+                    .reject_thresholds
+                    .as_ref()
+                    .map(|provider| provider())
+                    .unwrap_or_default();
+                classify_inputs(
+                    workers,
+                    request,
+                    eligibility,
+                    base,
+                    ingress_at,
+                    reject_thresholds,
+                    worker_inputs,
+                )
+            },
+        )
     }
 
     fn with_queue_eligibility<R>(
         &self,
         request: &SchedulingRequest,
+        eligibility_refresh: Option<&crate::types::RequestEligibilityRefresh>,
         handle: impl FnOnce(&HashMap<WorkerId, C>, RoutingEligibility<'_>, RoutingEligibility<'_>) -> R,
     ) -> R {
         let mut full_ranks = FullRankCounts::default();
@@ -991,25 +1049,27 @@ impl<
             self.slots
                 .record_full_worker_ranks_at(Instant::now(), &mut full_ranks);
         }
-        self.eligibility.with(
+        self.eligibility.with_refresh(
             request,
             request.affinity_target,
             &self.workers_with_configs,
             &full_ranks,
             false,
+            eligibility_refresh,
             |workers, eligibility, base, _, _| handle(workers, eligibility, base),
         )
     }
 
-    fn default_queue_metadata(
+    fn default_queue_metadata_with_refresh(
         &self,
         request: &SchedulingRequest,
         ingress_at: Instant,
+        eligibility_refresh: Option<&crate::types::RequestEligibilityRefresh>,
     ) -> Result<QueueMetadata, KvSchedulerError> {
         let class_index = self
             .profile
             .resolve_class_index(request.policy_class.as_deref())?;
-        Ok(self.queue_metadata(request, class_index, ingress_at))
+        Ok(self.queue_metadata(request, class_index, ingress_at, eligibility_refresh))
     }
 
     fn queue_metadata(
@@ -1017,12 +1077,14 @@ impl<
         request: &SchedulingRequest,
         class_index: usize,
         ingress_at: Instant,
+        eligibility_refresh: Option<&crate::types::RequestEligibilityRefresh>,
     ) -> QueueMetadata {
-        let cached_tokens = self.with_queue_eligibility(request, |workers, eligibility, _| {
-            SchedulingContext::new(request, workers)
-                .with_eligibility(eligibility)
-                .best_cached_tokens()
-        });
+        let cached_tokens =
+            self.with_queue_eligibility(request, eligibility_refresh, |workers, eligibility, _| {
+                SchedulingContext::new(request, workers)
+                    .with_eligibility(eligibility)
+                    .best_cached_tokens()
+            });
         let snapshot = QueueSnapshot::new(request.isl_tokens, cached_tokens);
         QueueMetadata {
             class_index,
@@ -1050,6 +1112,16 @@ impl<
         request: &mut SchedulingRequest,
         classified_request: ClassifyRequest,
         ingress_at: Instant,
+    ) -> Result<QueueMetadata, KvSchedulerError> {
+        self.validate_classification_with_refresh(request, classified_request, ingress_at, None)
+    }
+
+    fn validate_classification_with_refresh(
+        &self,
+        request: &mut SchedulingRequest,
+        classified_request: ClassifyRequest,
+        ingress_at: Instant,
+        eligibility_refresh: Option<&crate::types::RequestEligibilityRefresh>,
     ) -> Result<QueueMetadata, KvSchedulerError> {
         let ClassificationOverrides {
             policy_class,
@@ -1095,7 +1167,8 @@ impl<
                 .profile
                 .resolve_class_index(request.policy_class.as_deref())?,
         };
-        let mut metadata = self.queue_metadata(request, class_index, ingress_at);
+        let mut metadata =
+            self.queue_metadata(request, class_index, ingress_at, eligibility_refresh);
         if let Some(cost) = scheduling_cost_tokens {
             metadata.snapshot.scheduling_cost_tokens = cost;
         }
@@ -1112,10 +1185,23 @@ impl<
         &self,
         request: SchedulingRequest,
     ) -> Result<AdvisorySchedulingResponse, KvSchedulerError> {
+        self.select_without_admission_with_refresh(request, None)
+            .await
+    }
+
+    pub(crate) async fn select_without_admission_with_refresh(
+        &self,
+        request: SchedulingRequest,
+        eligibility_refresh: Option<crate::types::RequestEligibilityRefresh>,
+    ) -> Result<AdvisorySchedulingResponse, KvSchedulerError> {
         request.eligibility().validate_pinned_worker_allowed()?;
 
         let (resp_tx, resp_rx) = oneshot::channel();
-        let command = AdmissionCommand::SelectWithoutAdmission { request, resp_tx };
+        let command = AdmissionCommand::SelectWithoutAdmission {
+            request,
+            eligibility_refresh,
+            resp_tx,
+        };
         if self.admission_tx.send(command).await.is_err() {
             return Err(KvSchedulerError::SubscriberShutdown);
         }
@@ -1402,7 +1488,6 @@ mod tests {
                     expected_output_tokens: None,
                     prefill_load_hint: None,
                     worker,
-                    lora_name: None,
                 },
                 Instant::now(),
             )
@@ -2096,7 +2181,6 @@ mod tests {
     ) {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let req = SchedulingRequest {
-            accounting_attribution: Default::default(),
             mode: ScheduleMode::Tracked {
                 request_id: request_id.to_string(),
             },
@@ -2108,7 +2192,6 @@ mod tests {
             worker_loads: FxHashMap::default(),
             track_prefill_tokens: true,
             router_config_override: None,
-            lora_name: None,
             caller_hints: Default::default(),
             policy_class: None,
             session_context: None,
@@ -2249,7 +2332,6 @@ mod tests {
                         expected_output_tokens: None,
                         prefill_load_hint: None,
                         worker: target,
-                        lora_name: None,
                     },
                     decay_now(),
                 )
@@ -2333,7 +2415,7 @@ mod tests {
         let available = Arc::new(StdMutex::new(None));
         let available_provider: WorkerAvailabilityProvider = {
             let available = Arc::clone(&available);
-            Arc::new(move |_| available.lock().unwrap().clone())
+            Arc::new(move || available.lock().unwrap().clone())
         };
         let overloaded = Arc::new(StdMutex::new(None));
         let overloaded_provider: OverloadedWorkerProvider = {
@@ -2488,7 +2570,9 @@ mod tests {
             (Some(WorkerWithDpRank::new(9, 0).into()), 48),
         ] {
             request.affinity_target = target;
-            let metadata = queue.default_queue_metadata(&request, now).unwrap();
+            let metadata = queue
+                .default_queue_metadata_with_refresh(&request, now, None)
+                .unwrap();
             assert_eq!(metadata.snapshot.cached_tokens, cached, "{target:?}");
             assert_eq!(
                 metadata.snapshot.scheduling_cost_tokens,
@@ -2576,7 +2660,7 @@ mod tests {
         let a = WorkerWithDpRank::new(0, 0);
         let b = WorkerWithDpRank::new(1, 0);
         let overload: OverloadedWorkerProvider = Arc::new(|| Some(HashSet::from([1]).into()));
-        let available: WorkerAvailabilityProvider = Arc::new(|_| Some(HashSet::from([0]).into()));
+        let available: WorkerAvailabilityProvider = Arc::new(|| Some(HashSet::from([0]).into()));
         for (overload, available) in [(Some(overload), None), (None, Some(available))] {
             let (queue, slots) = make_queue_with_providers(2, 16, 64, overload, available);
             let (mut request, _rx) = make_request("excluded-affinity", 48);
@@ -2584,7 +2668,7 @@ mod tests {
             request.overlap.effective_cached_tokens.insert(a, 32);
             request.overlap.effective_cached_tokens.insert(b, 48);
             let metadata = queue
-                .default_queue_metadata(&request, Instant::now())
+                .default_queue_metadata_with_refresh(&request, Instant::now(), None)
                 .unwrap();
             assert_eq!(metadata.snapshot.cached_tokens, 32);
             let selection = queue.select_without_admission(request).await.unwrap();
@@ -2631,7 +2715,7 @@ mod tests {
         request.affinity_target = Some(b.into());
         request.overlap.effective_cached_tokens.insert(a, 32);
         let metadata = queue
-            .default_queue_metadata(&request, Instant::now())
+            .default_queue_metadata_with_refresh(&request, Instant::now(), None)
             .unwrap();
         assert_eq!(metadata.snapshot.cached_tokens, 32);
         assert_eq!(metadata.snapshot.scheduling_cost_tokens, 16);
@@ -2670,7 +2754,7 @@ mod tests {
                 "unavailable" => {
                     let changed = Arc::clone(&changed);
                     actor.eligibility.available =
-                        Some(Arc::new(AvailableWorkerIds::new(Arc::new(move |_| {
+                        Some(Arc::new(AvailableWorkerIds::new(Arc::new(move || {
                             Some(if changed.load(Ordering::Relaxed) {
                                 HashSet::from([0]).into()
                             } else {
@@ -2724,7 +2808,7 @@ mod tests {
                 probe.overlap.effective_cached_tokens.insert(a, 32);
                 assert_eq!(
                     queue
-                        .default_queue_metadata(&probe, Instant::now())
+                        .default_queue_metadata_with_refresh(&probe, Instant::now(), None)
                         .unwrap()
                         .snapshot
                         .cached_tokens,
@@ -3008,7 +3092,7 @@ mod tests {
 
         let (request, response_rx) = make_request("expires-during-refresh", 64);
         let mut queue_metadata = queue
-            .default_queue_metadata(&request, Instant::now())
+            .default_queue_metadata_with_refresh(&request, Instant::now(), None)
             .unwrap();
         queue_metadata.due_at = Some(Instant::now() + Duration::from_secs(30));
         let (ack_tx, ack_rx) = oneshot::channel();
@@ -3016,6 +3100,7 @@ mod tests {
             .admission_tx
             .send(AdmissionCommand::Enqueue {
                 request,
+                eligibility_refresh: None,
                 attempt_tx: None,
                 block_hashes: Some(vec![LocalBlockHash(42)]),
                 prepared: None,
@@ -3137,6 +3222,7 @@ mod tests {
                 due_at,
                 attempt_tx: None,
                 lifecycle_transfer: None,
+                eligibility_refresh: None,
             }
         }
     }
@@ -3157,12 +3243,13 @@ mod tests {
             adjust: impl FnOnce(&mut QueueMetadata, &SchedulingRequest),
         ) -> bool {
             let mut queue_metadata = self
-                .default_queue_metadata(&request, Instant::now())
+                .default_queue_metadata_with_refresh(&request, Instant::now(), None)
                 .expect("test request names a configured policy class");
             adjust(&mut queue_metadata, &request);
             let (ack_tx, ack_rx) = oneshot::channel();
             let command = AdmissionCommand::Enqueue {
                 request,
+                eligibility_refresh: None,
                 attempt_tx: None,
                 block_hashes: None,
                 prepared,
@@ -3348,7 +3435,7 @@ mod tests {
         let mut actor = actor_for_test(&queue, &slots);
         let metadata = |request: &SchedulingRequest| {
             queue
-                .default_queue_metadata(request, Instant::now())
+                .default_queue_metadata_with_refresh(request, Instant::now(), None)
                 .unwrap()
         };
 
@@ -3365,12 +3452,13 @@ mod tests {
             None,
             None,
             head_metadata,
+            None,
         );
         let (mut next, _next_rx) = make_request("next", 64);
         in_session(&mut next, "a");
         let mut next_metadata = metadata(&next);
         next_metadata.lane_key = keyed_by_session(&next);
-        actor.handle_enqueue(next, None, None, None, None, next_metadata);
+        actor.handle_enqueue(next, None, None, None, None, next_metadata, None);
         actor.handle_update(Some(RecheckScope::All));
         assert_eq!(actor.gate_recheck_at, None);
 
@@ -3485,7 +3573,7 @@ mod tests {
             let prepared_queue = make_prepared_queue_with(workers, 1, false, picker);
             let queue = &prepared_queue.queue;
             let (later, later_rx) = make_request("later", 64);
-            let prepared = queue.prepare_candidates(&later);
+            let prepared = queue.prepare_candidates(&later, None);
             assert!(prepared.is_some());
 
             let (earlier, earlier_rx) = make_request("earlier", 64);
@@ -3521,7 +3609,7 @@ mod tests {
         // The caller reads worker 0 while it holds a booking.
         let held = book_directly(&prepared_queue.slots, "held");
         let (request, mut rx) = make_request("request", 64);
-        let prepared = prepared_queue.queue.prepare_candidates(&request);
+        let prepared = prepared_queue.queue.prepare_candidates(&request, None);
         assert!(prepared.is_some());
 
         // A lease dropped after the actor booked its request is the release the actor applies.
@@ -3548,7 +3636,7 @@ mod tests {
     async fn turn_prepared_rows_last_one_turn_and_no_refresh() {
         let prepared_queue = make_prepared_queue();
         let (request, _rx) = make_request("request", 64);
-        let prepare = || prepared_queue.queue.prepare_candidates(&request);
+        let prepare = || prepared_queue.queue.prepare_candidates(&request, None);
         let mut turn_prepared = TurnPrepared::default();
 
         // The turn that received the request takes its rows, once.
@@ -3626,7 +3714,6 @@ mod tests {
                     track_prefill_tokens: false,
                     prefill_load_hint: None,
                     worker,
-                    lora_name: None,
                 },
                 Instant::now(),
             )
@@ -3645,7 +3732,7 @@ mod tests {
             )
             .unwrap();
         let (request, mut rx) = make_request("prepared-progress", 16);
-        let prepared = queue.prepare_candidates(&request);
+        let prepared = queue.prepare_candidates(&request, None);
         assert!(prepared.is_some());
         slots
             .update_output_if_booking(
@@ -3693,7 +3780,10 @@ mod tests {
             ),
         );
         let (last, _last_rx) = make_request("last", 64);
-        let mut prepared = prepared_queue.queue.prepare_candidates(&last).unwrap();
+        let mut prepared = prepared_queue
+            .queue
+            .prepare_candidates(&last, None)
+            .unwrap();
 
         // The most commands ahead of a caller when it sends: the rest of a full channel and
         // the batch the actor took. Each books, which is one actor write.
@@ -3728,7 +3818,7 @@ mod tests {
         for change in ["configuration", "availability", "overload"] {
             let prepared_queue = make_prepared_queue();
             let (request, rx) = make_request("request", 64);
-            let prepared = prepared_queue.queue.prepare_candidates(&request);
+            let prepared = prepared_queue.queue.prepare_candidates(&request, None);
             // Each change rules worker 0 out after the rows were prepared.
             match change {
                 "configuration" => prepared_queue.cfg_tx.send_modify(|configs| {
@@ -3774,7 +3864,7 @@ mod tests {
         *prepared_queue.reject.lock().unwrap() = half_budget_reject();
         let select = |request_id: &'static str| async move {
             let (request, rx) = make_request(request_id, 16);
-            let prepared = queue.prepare_candidates(&request);
+            let prepared = queue.prepare_candidates(&request, None);
             enqueue_prepared(queue, request, prepared).await;
             rx.await.unwrap()
         };
@@ -3826,7 +3916,7 @@ mod tests {
             fill(&mut actor, worker_id);
         }
         let (request, mut rx) = make_request("request", 16);
-        let prepared = prepared_queue.queue.prepare_candidates(&request);
+        let prepared = prepared_queue.queue.prepare_candidates(&request, None);
         fill(&mut actor, 0);
 
         // The actor judges again the rank it wrote, in the caller's load: a pass of its
@@ -3851,7 +3941,7 @@ mod tests {
         // full, routes like any request.
         let (mut request, rx) = make_request("request", 16);
         request.affinity_target = Some(dynamo_session_affinity::WorkerAffinityTarget::new(0, None));
-        let prepared = queue.prepare_candidates(&request);
+        let prepared = queue.prepare_candidates(&request, None);
         assert!(prepared.is_some());
         enqueue_prepared(queue, request, prepared).await;
         assert_eq!(
@@ -3872,7 +3962,7 @@ mod tests {
         // the request to worker 1 in the turn it arrives.
         let (mut request, rx) = make_request("request", 16);
         request.affinity_target = Some(dynamo_session_affinity::WorkerAffinityTarget::new(0, None));
-        let prepared = queue.prepare_candidates(&request);
+        let prepared = queue.prepare_candidates(&request, None);
         assert!(prepared.is_some());
         enqueue_prepared(queue, request, prepared).await;
         assert_eq!(rx.await.unwrap().unwrap().best_worker, gate_target);
@@ -3892,7 +3982,7 @@ mod tests {
             (WorkerWithDpRank::new(0, 0), 3),
             (WorkerWithDpRank::new(1, 0), 1),
         ]);
-        let prepared = queue.prepare_candidates(&request);
+        let prepared = queue.prepare_candidates(&request, None);
         enqueue_prepared(queue, request, prepared).await;
         let response = rx.await.unwrap().unwrap();
         assert_eq!(response.best_worker, WorkerWithDpRank::new(1, 0));
@@ -3913,7 +4003,7 @@ mod tests {
             ),
         );
         let (request, mut rx) = make_request("request", 64);
-        let prepared = prepared_queue.queue.prepare_candidates(&request);
+        let prepared = prepared_queue.queue.prepare_candidates(&request, None);
         assert!(prepared.is_some());
 
         // Worker 0 leaves after the actor last advanced the generation.
@@ -3972,18 +4062,18 @@ mod tests {
 
             let (active, mut active_rx) = make_request("active", 64);
             let metadata = queue
-                .default_queue_metadata(&active, Instant::now())
+                .default_queue_metadata_with_refresh(&active, Instant::now(), None)
                 .unwrap();
-            assert!(actor.handle_enqueue(active, None, None, None, None, metadata));
+            assert!(actor.handle_enqueue(active, None, None, None, None, metadata, None));
             actor.handle_update(None);
             assert_eq!(active_rx.try_recv().unwrap().unwrap().best_worker, worker);
 
             let (mut older, mut older_rx) = make_request("older-pinned", 64);
             older.pinned_worker = Some(worker);
             let metadata = queue
-                .default_queue_metadata(&older, Instant::now())
+                .default_queue_metadata_with_refresh(&older, Instant::now(), None)
                 .unwrap();
-            assert!(actor.handle_enqueue(older, None, None, None, None, metadata));
+            assert!(actor.handle_enqueue(older, None, None, None, None, metadata, None));
             actor.handle_update(None);
             assert!(older_rx.try_recv().is_err());
 
@@ -3993,9 +4083,9 @@ mod tests {
             }
             let (later, mut later_rx) = make_request("later-shared", 64);
             let metadata = queue
-                .default_queue_metadata(&later, Instant::now())
+                .default_queue_metadata_with_refresh(&later, Instant::now(), None)
                 .unwrap();
-            assert!(actor.handle_enqueue(later, None, None, None, None, metadata));
+            assert!(actor.handle_enqueue(later, None, None, None, None, metadata, None));
             // Force enqueue processing before the capacity select branch.
             actor.handle_update(None);
             assert_eq!(older_rx.try_recv().unwrap().unwrap().best_worker, worker);
@@ -4047,7 +4137,11 @@ mod tests {
             permits
                 .next()
                 .unwrap()
-                .send(AdmissionCommand::SelectWithoutAdmission { request, resp_tx });
+                .send(AdmissionCommand::SelectWithoutAdmission {
+                    request,
+                    eligibility_refresh: None,
+                    resp_tx,
+                });
             responses.push(resp_rx);
             queue.capacity_changed(Some(WorkerWithDpRank::new(0, 0)));
         }
@@ -4185,7 +4279,7 @@ mod tests {
         request.pinned_worker = Some(stale);
         assert!(
             actor
-                .select_without_admission_inner(request, Instant::now())
+                .select_without_admission_inner_with_refresh(request, Instant::now(), None)
                 .is_err()
         );
         assert_eq!(actor.projected_loads.capacity(), capacity);
@@ -5191,11 +5285,11 @@ mod tests {
         let (mut probe, _probe_rx) = make_request("probe", 64);
         probe.policy_class = Some("latency".to_string());
         let uncached = queue
-            .default_queue_metadata(&probe, Instant::now())
+            .default_queue_metadata_with_refresh(&probe, Instant::now(), None)
             .unwrap();
         probe.overlap.effective_cached_tokens.insert(worker, 48);
         let cached = queue
-            .default_queue_metadata(&probe, Instant::now())
+            .default_queue_metadata_with_refresh(&probe, Instant::now(), None)
             .unwrap();
         assert_eq!((uncached.class_index, cached.class_index), (1, 1));
         assert_eq!(uncached.snapshot, QueueSnapshot::new(64, 0));
@@ -5303,7 +5397,9 @@ mod tests {
 
         let (long, mut long_rx) = make_request("long", 64);
         let ingress_at = Instant::now();
-        let metadata = queue.default_queue_metadata(&long, ingress_at).unwrap();
+        let metadata = queue
+            .default_queue_metadata_with_refresh(&long, ingress_at, None)
+            .unwrap();
         // The class due time is resolved for every class, but only EDF orders by it.
         assert_eq!(metadata.due_at, None);
         assert_eq!(
@@ -5379,7 +5475,7 @@ mod tests {
         let (mut request, _rx) = make_request("timed", 16);
         let class_due_at = |request: &SchedulingRequest| {
             queue
-                .default_queue_metadata(request, ingress_at)
+                .default_queue_metadata_with_refresh(request, ingress_at, None)
                 .unwrap()
                 .class_due_at
         };
@@ -5705,7 +5801,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn hard_availability_provider_filters_unpinned_and_pinned_selection() {
         let available_worker_provider: WorkerAvailabilityProvider =
-            Arc::new(|_| Some(Arc::new(HashSet::from([1]))));
+            Arc::new(|| Some(Arc::new(HashSet::from([1]))));
         let (queue, slots) =
             make_queue_with_providers(2, 16, 256, None, Some(available_worker_provider));
 
@@ -5729,21 +5825,298 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn queue_snapshot_excludes_workers_unavailable_to_the_request() {
-        let provider: WorkerAvailabilityProvider = Arc::new(|request| {
-            assert_eq!(request.lora_name.as_deref(), Some("adapter"));
-            Some(Arc::new(HashSet::from([1])))
-        });
-        let (queue, _slots) = make_queue_with_providers(2, 16, 256, None, Some(provider));
+    async fn request_refresh_cannot_widen_live_availability_caller_allow_list_or_pin() {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let provider: WorkerAvailabilityProvider =
+                Arc::new(|| Some(Arc::new(HashSet::from([1]))));
+            let (queue, slots) = make_queue_with_providers(2, 16, 256, None, Some(provider));
+            for (allowed, pinned, empty, succeeds) in [
+                (None, None, false, true),
+                (Some(HashSet::from([0])), None, false, false),
+                (None, Some(WorkerWithDpRank::new(0, 0)), false, false),
+                (None, None, true, false),
+            ] {
+                let (mut request, _) = make_request("refresh-probe", 256);
+                request.allowed_worker_ids = allowed;
+                request.pinned_worker = pinned;
+                let refresh: crate::types::RequestEligibilityRefresh = Arc::new(move |_| {
+                    Some(Arc::new(if empty {
+                        HashSet::new()
+                    } else {
+                        HashSet::from([0, 1, 99])
+                    }))
+                });
+                let result = queue
+                    .select_without_admission_with_refresh(request, Some(refresh))
+                    .await;
+                if succeeds {
+                    assert_eq!(result.unwrap().response.best_worker.worker_id, 1);
+                } else {
+                    assert!(matches!(result, Err(KvSchedulerError::NoEndpoints)));
+                }
+                slots.assert_completely_drained(decay_now());
+            }
+        })
+        .await
+        .expect("eligibility selection must finish");
+    }
+
+    #[tokio::test]
+    async fn queued_request_refresh_observes_withdrawn_eligibility_before_booking() {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let (queue, slots) = make_queue(1, 16, 64, Some(0.0));
+            let (active, active_rx) = make_request("busy", 64);
+            queue.enqueue(active).await;
+            active_rx.await.unwrap().unwrap();
+            let eligible = Arc::new(AtomicBool::new(true));
+            let refresh: crate::types::RequestEligibilityRefresh = {
+                let eligible = Arc::clone(&eligible);
+                Arc::new(move |_| {
+                    Some(Arc::new(if eligible.load(Ordering::SeqCst) {
+                        HashSet::from([0])
+                    } else {
+                        HashSet::new()
+                    }))
+                })
+            };
+            let (request, response_rx) = make_request("withdrawn", 64);
+            queue
+                .enqueue_with_refresh(
+                    request,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Instant::now(),
+                    Some(refresh),
+                )
+                .await;
+            assert_eq!(queue.pending_count(), 1);
+            eligible.store(false, Ordering::SeqCst);
+            slots
+                .mark_prefill_completed(&"busy".to_string(), decay_now())
+                .unwrap();
+            slots.free(&"busy".to_string(), decay_now()).unwrap();
+            queue.update().await;
+            assert!(matches!(
+                response_rx.await.unwrap(),
+                Err(KvSchedulerError::NoEndpoints)
+            ));
+            assert_eq!(queue.pending_count(), 0);
+            slots.assert_completely_drained(decay_now());
+        })
+        .await
+        .expect("withdrawn eligibility must reject");
+    }
+
+    #[tokio::test]
+    async fn request_refresh_keeps_caller_prepared_rows_when_eligibility_matches() {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let prepared = make_prepared_queue();
+            let refresh: crate::types::RequestEligibilityRefresh =
+                Arc::new(|_| Some(Arc::new(HashSet::from([1]))));
+            let (request, rx) = make_request("refreshed", 16);
+            prepared
+                .queue
+                .enqueue_with_refresh(
+                    request,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Instant::now(),
+                    Some(refresh),
+                )
+                .await;
+            assert_eq!(rx.await.unwrap().unwrap().best_worker.worker_id, 1);
+            assert_eq!(prepared.prepared_selections(), 1);
+            prepared
+                .slots
+                .free(&"refreshed".to_string(), decay_now())
+                .unwrap();
+            let (request, rx) = make_request("base", 16);
+            prepared.queue.enqueue(request).await;
+            rx.await.unwrap().unwrap();
+            assert_eq!(prepared.prepared_selections(), 2);
+            prepared
+                .slots
+                .free(&"base".to_string(), decay_now())
+                .unwrap();
+            prepared.slots.assert_completely_drained(decay_now());
+        })
+        .await
+        .expect("prepared eligibility selections must finish");
+    }
+
+    #[tokio::test]
+    async fn request_refresh_discards_rows_with_stale_eligibility() {
+        let prepared_queue = make_prepared_queue();
+        let mut actor = actor_with_selector_for_test(
+            &prepared_queue.queue,
+            &prepared_queue.slots,
+            counting_policy(
+                &prepared_queue.prepared_selections,
+                false,
+                Box::new(LeastLoaded),
+            ),
+        );
+        let eligible = Arc::new(AtomicU64::new(0));
+        let refresh: crate::types::RequestEligibilityRefresh = {
+            let eligible = Arc::clone(&eligible);
+            Arc::new(move |_| Some(Arc::new(HashSet::from([eligible.load(Ordering::Relaxed)]))))
+        };
+        let (request, mut rx) = make_request("refreshed", 16);
+        let prepared = prepared_queue
+            .queue
+            .prepare_candidates(&request, Some(&refresh));
+        assert!(prepared.is_some());
+        eligible.store(1, Ordering::Relaxed);
+        let context = AdmissionContext {
+            eligibility_refresh: Some(refresh),
+            ..AdmissionContext::untracked(0, None)
+        };
+        assert_eq!(
+            actor.admit_one(context, request, Instant::now(), prepared),
+            Admission::Booked
+        );
+        assert_eq!(rx.try_recv().unwrap().unwrap().best_worker.worker_id, 1);
+        assert_eq!(prepared_queue.prepared_selections(), 0);
+    }
+
+    #[tokio::test]
+    async fn request_refresh_does_not_reuse_another_heads_class_room_answer() {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let (queue, slots) = make_queue(2, 16, 64, Some(0.0));
+            let only = |id| -> crate::types::RequestEligibilityRefresh {
+                Arc::new(move |_| Some(Arc::new(HashSet::from([id]))))
+            };
+            let (mut busy, rx) = make_request("busy", 64);
+            busy.pinned_worker = Some(WorkerWithDpRank::new(1, 0));
+            queue.enqueue(busy).await;
+            rx.await.unwrap().unwrap();
+            let (waiting, mut waiting_rx) = make_request("waiting", 64);
+            let mut waiting_class = queue
+                .build_classify_request(&waiting, Instant::now(), WorkerInputs::NONE)
+                .0;
+            waiting_class.set_lane_key("waiting");
+            queue
+                .enqueue_with_refresh(
+                    waiting,
+                    None,
+                    None,
+                    None,
+                    Some(waiting_class),
+                    Instant::now(),
+                    Some(only(1)),
+                )
+                .await;
+            assert_eq!(queue.pending_count(), 1);
+            let (ready, ready_rx) = make_request("ready", 64);
+            let mut ready_class = queue
+                .build_classify_request(&ready, Instant::now(), WorkerInputs::NONE)
+                .0;
+            ready_class.set_lane_key("ready");
+            queue
+                .enqueue_with_refresh(
+                    ready,
+                    None,
+                    None,
+                    None,
+                    Some(ready_class),
+                    Instant::now(),
+                    Some(only(0)),
+                )
+                .await;
+            assert_eq!(ready_rx.await.unwrap().unwrap().best_worker.worker_id, 0);
+            assert!(matches!(
+                waiting_rx.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ));
+            slots
+                .mark_prefill_completed(&"busy".to_string(), decay_now())
+                .unwrap();
+            slots.free(&"busy".to_string(), decay_now()).unwrap();
+            queue.update().await;
+            assert_eq!(waiting_rx.await.unwrap().unwrap().best_worker.worker_id, 1);
+            free_requests(&slots, &["ready", "waiting"]);
+            slots.assert_completely_drained(decay_now());
+        })
+        .await
+        .expect("eligible lane must not remain blocked");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn request_refresh_rechecks_eligibility_after_held_overlap_refresh() {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let refresher = Arc::new(BlockingRefresher::new(RefreshedOverlap::default()));
+            let (queue, slots) = make_queue_with_blocking_refresher(
+                1,
+                16,
+                64,
+                Some(0.0),
+                Arc::clone(&refresher),
+                ADMISSION_CHANNEL_CAPACITY,
+            );
+            let (busy, busy_rx) = make_request("busy", 64);
+            queue.enqueue(busy).await;
+            busy_rx.await.unwrap().unwrap();
+            let allowed = Arc::new(AtomicBool::new(true));
+            let refresh: crate::types::RequestEligibilityRefresh = {
+                let allowed = Arc::clone(&allowed);
+                Arc::new(move |_| {
+                    Some(Arc::new(if allowed.load(Ordering::SeqCst) {
+                        HashSet::from([0])
+                    } else {
+                        HashSet::new()
+                    }))
+                })
+            };
+            let (waiting, waiting_rx) = make_request("waiting", 64);
+            queue
+                .enqueue_with_refresh(
+                    waiting,
+                    Some(vec![LocalBlockHash(42)]),
+                    None,
+                    None,
+                    None,
+                    Instant::now(),
+                    Some(refresh),
+                )
+                .await;
+            assert_eq!(queue.pending_count(), 1);
+            tokio::time::advance(Duration::from_secs(11)).await;
+            slots
+                .mark_prefill_completed(&"busy".to_string(), decay_now())
+                .unwrap();
+            slots.free(&"busy".to_string(), decay_now()).unwrap();
+            queue.update().await;
+            refresher.wait_for_calls(1).await;
+            assert_eq!(queue.pending_count(), 1);
+            allowed.store(false, Ordering::SeqCst);
+            refresher.release_one();
+            assert!(matches!(
+                waiting_rx.await.unwrap(),
+                Err(KvSchedulerError::NoEndpoints)
+            ));
+            slots.assert_completely_drained(decay_now());
+        })
+        .await
+        .expect("post-refresh eligibility must finish");
+    }
+
+    #[tokio::test]
+    async fn queue_snapshot_uses_request_eligibility_refresh() {
+        let refresh: crate::types::RequestEligibilityRefresh =
+            Arc::new(|_| Some(Arc::new(HashSet::from([1]))));
+        let (queue, _slots) = make_queue_with_providers(2, 16, 256, None, None);
         let (mut request, _response) = make_request("adapter-request", 256);
-        request.lora_name = Some("adapter".to_string());
         request.overlap.effective_cached_tokens = FxHashMap::from_iter([
             (WorkerWithDpRank::from_worker_id(0), 224),
             (WorkerWithDpRank::from_worker_id(1), 32),
         ]);
         assert_eq!(
             queue
-                .default_queue_metadata(&request, Instant::now())
+                .default_queue_metadata_with_refresh(&request, Instant::now(), Some(&refresh))
                 .unwrap()
                 .snapshot
                 .cached_tokens,
@@ -5751,7 +6124,12 @@ mod tests {
         );
         assert_eq!(
             queue
-                .build_classify_request(&request, Instant::now(), WorkerInputs::NONE)
+                .build_classify_request_with_refresh(
+                    &request,
+                    Instant::now(),
+                    WorkerInputs::NONE,
+                    Some(&refresh)
+                )
                 .0
                 .scheduling_cost_tokens(),
             224
@@ -5760,7 +6138,7 @@ mod tests {
         request.pinned_worker = Some(WorkerWithDpRank::from_worker_id(0));
         assert_eq!(
             queue
-                .default_queue_metadata(&request, Instant::now())
+                .default_queue_metadata_with_refresh(&request, Instant::now(), Some(&refresh))
                 .unwrap()
                 .snapshot
                 .cached_tokens,
@@ -5768,7 +6146,12 @@ mod tests {
         );
         assert_eq!(
             queue
-                .build_classify_request(&request, Instant::now(), WorkerInputs::NONE)
+                .build_classify_request_with_refresh(
+                    &request,
+                    Instant::now(),
+                    WorkerInputs::NONE,
+                    Some(&refresh)
+                )
                 .0
                 .scheduling_cost_tokens(),
             256
@@ -6254,7 +6637,6 @@ mod tests {
                         expected_prefill_duration: None,
                     }),
                     worker,
-                    lora_name: None,
                 },
                 decay_now(),
             )
@@ -6570,13 +6952,14 @@ mod tests {
         let (cancelled, cancelled_rx) = make_request("cancelled", isl);
         let lease = queue.new_request_lifecycle_lease(Some("cancelled"));
         let queue_metadata = queue
-            .default_queue_metadata(&cancelled, Instant::now())
+            .default_queue_metadata_with_refresh(&cancelled, Instant::now(), None)
             .unwrap();
         let (ack_tx, ack_rx) = oneshot::channel();
         queue
             .admission_tx
             .send(AdmissionCommand::Enqueue {
                 request: cancelled,
+                eligibility_refresh: None,
                 attempt_tx: None,
                 block_hashes: None,
                 prepared: None,
@@ -6687,24 +7070,45 @@ mod tests {
         Sel: WorkerSelector<SimpleWorkerConfig> + Send + 'static,
         RF: OverlapScoresRefresh + Send + Sync + 'static,
     {
+        enqueue_to_class_with_refresh(queue, id, policy_class, due_at, block_hashes, None).await
+    }
+
+    async fn enqueue_to_class_with_refresh<Sel, RF>(
+        queue: &SchedulerQueue<NoopSequencePublisher, SimpleWorkerConfig, Sel, RF>,
+        id: &str,
+        policy_class: &str,
+        due_at: Option<Instant>,
+        block_hashes: Option<Vec<LocalBlockHash>>,
+        eligibility_refresh: Option<crate::types::RequestEligibilityRefresh>,
+    ) -> SchedulingResponseReceiver
+    where
+        Sel: WorkerSelector<SimpleWorkerConfig> + Send + 'static,
+        RF: OverlapScoresRefresh + Send + Sync + 'static,
+    {
         let (mut request, response_rx) = make_request(id, 64);
         request.policy_class = Some(policy_class.to_string());
         let ingress_at = Instant::now();
         let classified = due_at.map(|due_at| {
             let mut classified = queue
-                .build_classify_request(&request, ingress_at, WorkerInputs::NONE)
+                .build_classify_request_with_refresh(
+                    &request,
+                    ingress_at,
+                    WorkerInputs::NONE,
+                    eligibility_refresh.as_ref(),
+                )
                 .0;
             classified.set_due_at(due_at);
             classified
         });
         queue
-            .enqueue_admitted_with_block_hashes_and_lease(
+            .enqueue_with_refresh(
                 request,
                 block_hashes,
                 None,
                 None,
                 classified,
                 ingress_at,
+                eligibility_refresh,
             )
             .await;
         response_rx
@@ -6803,10 +7207,20 @@ mod tests {
         due_at: Option<Instant>,
     ) -> bool {
         let now = Instant::now();
-        let mut metadata = queue.default_queue_metadata(&request, now).unwrap();
+        let mut metadata = queue
+            .default_queue_metadata_with_refresh(&request, now, None)
+            .unwrap();
         metadata.due_at = due_at;
         metadata.lane_key = keyed_by_session(&request);
-        actor.handle_enqueue(request, None, lifecycle_transfer, None, None, metadata)
+        actor.handle_enqueue(
+            request,
+            None,
+            lifecycle_transfer,
+            None,
+            None,
+            metadata,
+            None,
+        )
     }
 
     struct BlockedSharedHead {
@@ -7006,13 +7420,13 @@ mod tests {
         let at = |millis| Some(start + Duration::from_millis(millis));
         let metadata = |request: &SchedulingRequest| {
             queue
-                .default_queue_metadata(request, Instant::now())
+                .default_queue_metadata_with_refresh(request, Instant::now(), None)
                 .unwrap()
         };
 
         let (active, mut active_rx) = make_request("active", 64);
         let active_metadata = metadata(&active);
-        assert!(actor.handle_enqueue(active, None, None, None, None, active_metadata));
+        assert!(actor.handle_enqueue(active, None, None, None, None, active_metadata, None));
         actor.handle_update(Some(RecheckScope::All));
         active_rx.try_recv().unwrap().unwrap();
         assert_eq!(actor.pending.next_due_at(0), None);
@@ -7026,13 +7440,14 @@ mod tests {
             Some(Arc::clone(&head_transfer)),
             None,
             None,
-            head_metadata
+            head_metadata,
+            None,
         ));
         assert_eq!(actor.pending.next_due_at(0), at(100));
         tokio::time::advance(Duration::from_millis(50)).await;
         let (later, mut later_rx) = make_request("later", 64);
         let later_metadata = metadata(&later);
-        assert!(actor.handle_enqueue(later, None, None, None, None, later_metadata));
+        assert!(actor.handle_enqueue(later, None, None, None, None, later_metadata, None));
         assert_eq!(actor.pending.next_due_at(0), at(100));
 
         // Cancelling the head moves the class's due time to its successor's.
@@ -7060,7 +7475,7 @@ mod tests {
 
         let (refill, _refill_rx) = make_request("refill", 64);
         let refill_metadata = metadata(&refill);
-        assert!(actor.handle_enqueue(refill, None, None, None, None, refill_metadata));
+        assert!(actor.handle_enqueue(refill, None, None, None, None, refill_metadata, None));
         assert_eq!(actor.pending.next_due_at(0), at(250));
         // The cancelled head was never counted as a rejection.
         assert_eq!(class_outcomes(&queue, 0), (4, 1, 0));
@@ -7567,11 +7982,11 @@ mod tests {
         request: SchedulingRequest,
     ) {
         let mut metadata = queue
-            .default_queue_metadata(&request, Instant::now())
+            .default_queue_metadata_with_refresh(&request, Instant::now(), None)
             .unwrap();
         metadata.lane_key = keyed_by_session(&request);
         let block_hashes = Some(vec![LocalBlockHash(42)]);
-        assert!(actor.handle_enqueue(request, None, None, block_hashes, None, metadata));
+        assert!(actor.handle_enqueue(request, None, None, block_hashes, None, metadata, None));
         actor.handle_update(None);
     }
 
@@ -7925,7 +8340,7 @@ mod tests {
         let (mut cancelled, _cancelled_rx) = make_request("cancelled", 64);
         in_session(&mut cancelled, "cancelled");
         let mut metadata = queue
-            .default_queue_metadata(&cancelled, Instant::now())
+            .default_queue_metadata_with_refresh(&cancelled, Instant::now(), None)
             .unwrap();
         metadata.lane_key = keyed_by_session(&cancelled);
         assert!(actor.handle_enqueue(
@@ -7935,6 +8350,7 @@ mod tests {
             None,
             None,
             metadata,
+            None,
         ));
         tokio::time::advance(Duration::from_secs(11)).await;
         free_requests(&slots, &["active-0", "active-1"]);
@@ -8915,12 +9331,10 @@ mod tests {
         // Once armed, that call for "crossing" takes 10 ms of the clock, as slow gate work or
         // preemption would. Selecting "crossing" would fail.
         let slow_gate = Arc::new(AtomicBool::new(false));
-        let available_workers: WorkerAvailabilityProvider = {
+        let refresh: crate::types::RequestEligibilityRefresh = {
             let slow_gate = Arc::clone(&slow_gate);
-            Arc::new(move |request| {
-                if request.mode.request_id() == Some("crossing")
-                    && slow_gate.swap(false, Ordering::Relaxed)
-                {
+            Arc::new(move |_| {
+                if slow_gate.swap(false, Ordering::Relaxed) {
                     advance_paused_clock(Duration::from_millis(10));
                 }
                 None
@@ -8938,18 +9352,19 @@ mod tests {
             }
         });
         let (queue, slots) =
-            make_queue_with_selector_and_availability(profile, selector, available_workers);
+            make_queue_with_selector_and_availability(profile, selector, Arc::new(|| None));
         let start = Instant::now();
         // Admitting the busy request from the second queue starts the next DRR ring at the
         // first.
         let active = enqueue_to_class(&queue, "active", "second", None, None).await;
         active.await.unwrap().unwrap();
-        let crossing = enqueue_to_class(
+        let crossing = enqueue_to_class_with_refresh(
             &queue,
             "crossing",
             "first",
             Some(start + Duration::from_secs(12)),
             None,
+            Some(refresh),
         )
         .await;
         let mut successor = enqueue_to_class(&queue, "successor", "first", None, None).await;
@@ -9079,7 +9494,7 @@ mod tests {
         let slow_check = Arc::new(AtomicBool::new(false));
         let available_workers: WorkerAvailabilityProvider = {
             let slow_check = Arc::clone(&slow_check);
-            Arc::new(move |_| {
+            Arc::new(move || {
                 if slow_check.swap(false, Ordering::Relaxed) {
                     advance_paused_clock(Duration::from_millis(200));
                 }

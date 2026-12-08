@@ -261,13 +261,6 @@ fn resolve_model_token_with_config(
             return None;
         }
     };
-    tracing::debug!(
-        target: "mm_routing",
-        model_id = %model_id,
-        image_token_id = token_id,
-        spec = "nemotron-nano-omni",
-        "resolved image-placeholder token id"
-    );
     Some(token_id)
 }
 
@@ -320,12 +313,23 @@ pub fn resolve_routing_tokens(
 ) -> RoutingTokens {
     let tokenizer_config = read_json(model_dir, "tokenizer_config.json");
 
-    let image_token_id = counter
-        .and_then(ImageRoutingProcessor::placeholder_token_id)
-        .or_else(|| {
-            let config = read_json(model_dir, "config.json")?;
-            resolve_model_token_with_config(model_id, &config)
-        });
+    let resolved = match counter.and_then(ImageRoutingProcessor::placeholder_token_id) {
+        Some(token_id) => Some((token_id, "image routing processor")),
+        None => read_json(model_dir, "config.json")
+            .and_then(|config| resolve_model_token_with_config(model_id, &config))
+            .map(|token_id| (token_id, "nemotron config.json")),
+    };
+    // The MM router e2e test checks for this line at startup.
+    if let Some((token_id, source)) = resolved {
+        tracing::debug!(
+            target: "mm_routing",
+            model_id = %model_id,
+            image_token_id = token_id,
+            source,
+            "resolved image-placeholder token id"
+        );
+    }
+    let image_token_id = resolved.map(|(token_id, _)| token_id);
     let image_prompt_kind =
         image_token_id.and(counter.and_then(ImageRoutingProcessor::routing_prompt_kind));
     let bos_token_string = tokenizer_config

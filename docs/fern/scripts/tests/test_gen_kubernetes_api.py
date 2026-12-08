@@ -52,7 +52,7 @@ EXPECTED_TYPE_COUNTS = {
     "nvidia.com/v1alpha1": 74,
     "nvidia.com/v1beta1": 80,
     "nvidia.com/v1beta2": 42,
-    "operator.config.dynamo.nvidia.com/v1alpha1": 31,
+    "operator.config.dynamo.nvidia.com/v1alpha1": 32,
 }
 EXPECTED_OPERATOR_DEFAULT_SECTIONS = (
     "Pod Specification Defaults",

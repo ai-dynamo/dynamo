@@ -17,9 +17,11 @@ pub mod local_model;
 pub mod media_config;
 pub mod model_card;
 pub mod model_type;
-pub mod parser_family;
 pub mod readiness;
 pub mod reasoning_field;
 pub mod request_template;
 pub mod router_config;
-pub mod tensor_model;
+
+// These live in `dynamo-model-card-types`, so the frontend protocols name them without
+// the runtime; they keep their paths here.
+pub use dynamo_model_card_types::{parser_family, tensor_model};

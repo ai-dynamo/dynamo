@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use dynamo_runtime::error::DynamoError;
+use dynamo_error::DynamoError;
 use futures::{Stream, StreamExt, TryStreamExt};
 
 use super::{CompletionEcho, NvCreateCompletionResponse};
@@ -482,7 +482,7 @@ mod tests {
 
     #[tokio::test]
     async fn preserves_typed_error_after_partial_output() {
-        use dynamo_runtime::error::{BackendError, ErrorType};
+        use dynamo_error::{BackendError, ErrorType};
 
         let error = DynamoError::builder()
             .error_type(ErrorType::Backend(BackendError::InvalidArgument))

@@ -402,13 +402,6 @@ fn unsupported_sampling_controls_are_rejected() {
             },
             "include_stop_str_in_output",
         ),
-        (
-            SamplingOptions {
-                logit_bias: Some(std::collections::HashMap::from([(18, -10.0)])),
-                ..Default::default()
-            },
-            "logit_bias",
-        ),
     ] {
         let mut request = request();
         request.sampling_options = options;
@@ -417,6 +410,19 @@ fn unsupported_sampling_controls_are_rejected() {
             label,
         );
     }
+}
+
+#[test]
+fn logit_bias_reaches_native_sampling_params() {
+    let mut request = request();
+    request.sampling_options.logit_bias = Some(HashMap::from([(18, -10.0), (42, 5.5)]));
+
+    let mapped = build(&request, DisaggregationMode::Aggregated).unwrap();
+
+    assert_eq!(
+        sampling(&mapped).logit_bias,
+        HashMap::from([("18".to_string(), -10.0), ("42".to_string(), 5.5)])
+    );
 }
 
 #[test]

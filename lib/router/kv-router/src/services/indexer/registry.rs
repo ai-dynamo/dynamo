@@ -413,14 +413,14 @@ enum Removal {
 /// Workers sharing a slot also wait on each other's removals.
 const WORKER_LOCK_SLOTS: usize = 256;
 
-/// Held by every registration and removal of one worker, until a removal is queued.
+/// Held by every registration and removal of one worker, until its removal call returns.
 type WorkerLockGuard = tokio::sync::OwnedMutexGuard<()>;
 
-/// Joins the listeners, then enqueues the removal behind everything they sent.
+/// Joins the listeners, then removes behind everything they sent.
 ///
 /// Both run in a task of their own: the worker has already left the registry, so a
 /// caller dropped in between (a client gone from `/unregister`) must not leave it indexed.
-/// The task also keeps `worker_lock` until the removal is queued, so a new registration
+/// The task also keeps `worker_lock` until the removal call returns, so a new registration
 /// of this worker cannot index blocks the removal would then delete.
 async fn join_then_remove(
     worker_lock: WorkerLockGuard,
@@ -1852,7 +1852,7 @@ mod tests {
         future.poll(&mut Context::from_waker(Waker::noop()))
     }
 
-    /// A re-registration of the worker waits until its removal is queued, so the removal
+    /// A re-registration of the worker waits until its removal call returns, so the removal
     /// cannot delete what the new listener indexes. Other workers register meanwhile.
     #[tokio::test]
     async fn reregistration_waits_for_removal() {

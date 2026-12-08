@@ -1,0 +1,47 @@
+{
+  "checks": [
+    {
+      "name": "node:target",
+      "status": "ok",
+      "detail": "pod qwen-vllm-disagg-demo-prefillworker-0"
+    },
+    {
+      "name": "ib-devices",
+      "status": "ok",
+      "detail": "issm0\nrdma_cm\numad0\nuverbs0"
+    },
+    {
+      "name": "ibv-devinfo",
+      "status": "ok",
+      "detail": "1 HCA found:\n\tmlx5_0"
+    },
+    {
+      "name": "ib-link",
+      "status": "warn",
+      "detail": "no Active IB port"
+    },
+    {
+      "name": "gpudirect-peermem",
+      "status": "ok",
+      "detail": "nvidia_peermem         16384  0"
+    },
+    {
+      "name": "gdrcopy",
+      "status": "ok",
+      "detail": "/dev/gdrdrv"
+    },
+    {
+      "name": "gpu-topology",
+      "status": "ok",
+      "detail": "NVLink (NV#) present"
+    }
+  ],
+  "counts": {
+    "ok": 6,
+    "warn": 1,
+    "fail": 0,
+    "skipped": 0
+  },
+  "fast_path_status": "fallback-suspected",
+  "verdict": "potential transport gaps or fallback risk; verify before trusting disagg"
+}

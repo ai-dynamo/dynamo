@@ -151,6 +151,31 @@ pub fn apply_prune_removes(
     }
 }
 
+/// Applies the routing decisions queued so far, and no more than were queued on entry, so
+/// producers that keep sending cannot hold the actor here.
+fn apply_queued_routing_decisions(
+    trie: &mut RadixTree,
+    routing_rx: &mut mpsc::Receiver<RoutingDecisionRequest>,
+    prune_manager: &Option<WorkerPruneManager>,
+    event_id_counter: &mut u64,
+) {
+    // Without a prune manager a routing decision is not stored, so there is nothing to order.
+    if prune_manager.is_none() {
+        return;
+    }
+    for _ in 0..routing_rx.len() {
+        let Ok(routing_req) = routing_rx.try_recv() else {
+            break;
+        };
+        apply_routing_decision_with_prune_tracking(
+            trie,
+            routing_req,
+            prune_manager,
+            event_id_counter,
+        );
+    }
+}
+
 struct PendingMutationReceivers<'a> {
     mutation_rx: &'a mut mpsc::Receiver<MutationRequest>,
     routing_rx: &'a mut mpsc::Receiver<RoutingDecisionRequest>,
@@ -264,14 +289,20 @@ impl KvEventSender {
 /// KV events and removals share this FIFO, so a removal never overtakes events
 /// queued before it.
 ///
-/// NOTE: this only orders mutations already in this queue. Routing decisions
-/// (`routing_rx`) are applied after pending mutations (#18519).
+/// Routing decisions arrive on their own queue (`routing_rx`), which the actor polls after
+/// this one. A removal therefore first applies the decisions queued so far, so a decision
+/// recorded before the removal cannot re-add what it removes.
+///
+/// NOTE: the queued decisions are counted when the removal is dequeued, not when it was
+/// sent, so a decision for the removed worker or rank sent in between is removed too.
 fn apply_mutation(
     trie: &mut RadixTree,
     approximate_lru_lane: &mut ApproximateLruLane,
     mutation: MutationRequest,
     counters: &PreBoundEventCounters,
     prune_manager: &Option<WorkerPruneManager>,
+    routing_rx: &mut mpsc::Receiver<RoutingDecisionRequest>,
+    event_id_counter: &mut u64,
 ) {
     match mutation {
         MutationRequest::Event(event) => {
@@ -281,6 +312,7 @@ fn apply_mutation(
             let _ = resp.send(apply_event_with_counters(trie, event, counters));
         }
         MutationRequest::RemoveWorker { worker_id } => {
+            apply_queued_routing_decisions(trie, routing_rx, prune_manager, event_id_counter);
             approximate_lru_lane.forget_worker(worker_id);
             trie.remove_worker(worker_id);
             if let Some(pm) = prune_manager {
@@ -292,6 +324,7 @@ fn apply_mutation(
             dp_rank,
             resp,
         } => {
+            apply_queued_routing_decisions(trie, routing_rx, prune_manager, event_id_counter);
             approximate_lru_lane.forget_rank(WorkerWithDpRank::new(worker_id, dp_rank));
             trie.remove_worker_dp_rank(worker_id, dp_rank);
             if let Some(pm) = prune_manager {
@@ -320,6 +353,8 @@ fn drain_pending_mutations(
             mutation,
             counters,
             prune_manager,
+            receivers.routing_rx,
+            event_id_counter,
         );
     }
 
@@ -523,6 +558,8 @@ impl KvIndexer {
                                     mutation,
                                     &counters,
                                     &prune_manager,
+                                    &mut routing_rx,
+                                    &mut event_id_counter,
                                 );
                             }
 
@@ -1076,7 +1113,7 @@ impl Drop for KvIndexer {
 #[cfg(test)]
 mod fifo_reset_tests {
     use super::*;
-    use crate::testing::{create_store_event, make_store_event_with_dp_rank};
+    use crate::testing::{create_store_event, make_store_event_with_dp_rank, query_scores};
 
     #[tokio::test]
     async fn post_reset_event_survives_fifo_rank_reset() {
@@ -1245,6 +1282,105 @@ mod fifo_reset_tests {
             scores.scores.get(&WorkerWithDpRank::new(8, 0)),
             Some(&4),
             "other worker's stores were not applied"
+        );
+    }
+
+    /// A parked indexer whose TTL is long enough that nothing expires during a test.
+    fn parked_ttl_indexer() -> (KvIndexer, oneshot::Sender<()>) {
+        parked_indexer_with(
+            CancellationToken::new(),
+            Some(ApproximateRetentionConfig::Ttl(PruneConfig {
+                ttl: std::time::Duration::from_secs(120),
+            })),
+        )
+    }
+
+    /// Routing decisions still queued behind the parked actor.
+    fn queued_routing_decisions(indexer: &KvIndexer) -> usize {
+        indexer.routing_tx.max_capacity() - indexer.routing_tx.capacity()
+    }
+
+    async fn record_routing_decision(
+        indexer: &KvIndexer,
+        worker: WorkerWithDpRank,
+        hashes: &[u64],
+    ) {
+        let local_hashes: Vec<_> = hashes.iter().copied().map(LocalBlockHash).collect();
+        let sequence_hashes = compute_seq_hash_for_block(&local_hashes);
+        indexer
+            .process_routing_decision_with_hashes(worker, local_hashes, sequence_hashes)
+            .await
+            .unwrap();
+    }
+    #[tokio::test]
+    async fn routing_decision_queued_before_remove_worker_does_not_resurrect_it() {
+        let hashes = [11, 12, 13, 14];
+        let (indexer, release) = parked_ttl_indexer();
+        record_routing_decision(&indexer, WorkerWithDpRank::new(7, 0), &hashes).await;
+        record_routing_decision(&indexer, WorkerWithDpRank::new(8, 0), &hashes).await;
+        indexer.remove_worker(7).await;
+        assert_eq!(
+            queued_routing_decisions(&indexer),
+            2,
+            "decisions must still be queued when the removal is sent"
+        );
+        release.send(()).unwrap();
+        indexer.flush().await;
+
+        let scores = query_scores(&indexer, &hashes).await;
+        assert!(
+            !scores.scores.contains_key(&WorkerWithDpRank::new(7, 0)),
+            "removed worker came back from a queued routing decision"
+        );
+        assert_eq!(
+            scores.scores.get(&WorkerWithDpRank::new(8, 0)),
+            Some(&4),
+            "other worker's routing decision was not applied"
+        );
+    }
+
+    /// An acknowledged rank reset must apply the routing decisions queued before it: the rank
+    /// is empty once the reset returns and stays empty, and the sibling rank keeps its blocks.
+    #[tokio::test]
+    async fn routing_decision_queued_before_rank_reset_does_not_resurrect_it() {
+        let hashes = [11, 12, 13, 14];
+        let removed = WorkerWithDpRank::new(7, 0);
+        let sibling = WorkerWithDpRank::new(7, 1);
+        let (indexer, release) = parked_ttl_indexer();
+        record_routing_decision(&indexer, removed, &hashes).await;
+        record_routing_decision(&indexer, sibling, &hashes).await;
+        let (reset, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(indexer.reset_worker_dp_rank_and_wait(7, 0), async {
+                while queued_mutations(&indexer) != 1 {
+                    tokio::task::yield_now().await;
+                }
+                assert_eq!(
+                    queued_routing_decisions(&indexer),
+                    2,
+                    "decisions must still be queued when the reset is sent"
+                );
+                release.send(()).unwrap();
+            })
+        })
+        .await
+        .expect("rank reset did not return");
+        reset.unwrap();
+
+        let scores = query_scores(&indexer, &hashes).await;
+        assert!(
+            !scores.scores.contains_key(&removed),
+            "rank is not empty when the reset returns"
+        );
+        indexer.flush().await;
+        let scores = query_scores(&indexer, &hashes).await;
+        assert!(
+            !scores.scores.contains_key(&removed),
+            "reset dp_rank came back from a queued routing decision"
+        );
+        assert_eq!(
+            scores.scores.get(&sibling),
+            Some(&4),
+            "sibling dp_rank's routing decision was not applied"
         );
     }
 }

@@ -559,6 +559,8 @@ mod socket_tests {
                 Some(0),
                 None,
                 false,
+                false,
+                None,
                 Some(ZmqRecoveryConfig {
                     replay_endpoint: replay.get_socket().get_last_endpoint().unwrap().unwrap(),
                     dp_rank: 0,

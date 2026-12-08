@@ -1117,7 +1117,6 @@ pub use dynamo_scheduler::LocalScheduler;
     note = "moved to dynamo_kv_indexer::LogicalNode; removed in 1.10.0"
 )]
 pub type LogicalNode = dynamo_kv_indexer::LogicalNode;
-pub use dynamo_worker_selection::LoraWorkerFilter;
 #[deprecated(
     since = "1.8.0",
     note = "moved to dynamo_kv_indexer::LowerTierContinuation; removed in 1.10.0"
@@ -1418,7 +1417,6 @@ pub mod scheduling {
         pub use dynamo_scheduler::WorkerSelector;
     }
 
-    pub use dynamo_scheduler::AccountingAttribution;
     pub use dynamo_scheduler::AdmissionAttempt;
     #[deprecated(
         since = "1.8.0",
@@ -1448,7 +1446,6 @@ pub mod scheduling {
     pub type InvalidEffectivePrefillTokens = dynamo_scheduler::InvalidEffectivePrefillTokens;
     pub use dynamo_scheduler::KvSchedulerError;
     pub use dynamo_scheduler::LocalScheduler;
-    pub use dynamo_worker_selection::LoraWorkerFilter;
     #[deprecated(
         since = "1.8.0",
         note = "moved to dynamo_scheduler::NonMaxOverlapSelection; removed in 1.10.0"
@@ -1629,11 +1626,6 @@ pub mod services {
             note = "moved to dynamo_scheduler::HostCache; removed in 1.10.0"
         )]
         pub type HostCache = dynamo_scheduler::HostCache;
-        #[deprecated(
-            since = "1.8.0",
-            note = "moved to dynamo_scheduler::HostEligibility; removed in 1.10.0"
-        )]
-        pub type HostEligibility = dynamo_scheduler::HostEligibility;
         #[deprecated(
             since = "1.8.0",
             note = "moved to dynamo_scheduler::HostLoad; removed in 1.10.0"

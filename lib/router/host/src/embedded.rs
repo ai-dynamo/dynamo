@@ -23,8 +23,8 @@ use dynamo_router_protocol::worker::DEFAULT_MAX_BATCHED_TOKENS;
 use dynamo_router_protocol::worker::{WorkerId, WorkerWithDpRank};
 use dynamo_router_protocol::worker_type::WorkerType;
 use dynamo_scheduler::host::{
-    CatalogReconciler, DEFAULT_MODEL_NAME, HostCache, HostEligibility, HostHints, HostLoad,
-    HostReplication, HostTelemetry, KvEventIngress, KvIndexSource, NonMaxOverlapSelectionObserver,
+    CatalogReconciler, DEFAULT_MODEL_NAME, HostCache, HostHints, HostLoad, HostReplication,
+    HostTelemetry, KvEventIngress, KvIndexSource, NonMaxOverlapSelectionObserver,
     OverloadedWorkerProvider, PrefillLoadEstimator, RejectThresholdsProvider, SelectionHost,
     SelectionOperation, SelectionOutcome, SelectionPartition, SelectionRun, SelectionScheduler,
     WorkerAvailabilityProvider, WorkerCatalogSource, WorkerConfigLike, WorkerRequest,
@@ -55,7 +55,6 @@ pub(crate) struct EmbeddedSelectionArgs {
     pub available_worker_provider: WorkerAvailabilityProvider,
     pub registration_availability_provider: RegistrationAvailabilityProvider,
     pub shared_cache: Option<Arc<dyn dynamo_scheduler::host::SharedKvCache>>,
-    pub lora_worker_filter: Option<Arc<dyn dynamo_worker_selection::host::LoraWorkerFilter>>,
     /// Builds and feeds the router's index from the runtime; the partition
     /// takes its index from it.
     pub ingress: Arc<dyn KvEventIngress>,
@@ -283,9 +282,6 @@ impl EmbeddedSelection {
                 shared: args.shared_cache,
                 index: KvIndexSource::Owned(args.ingress),
             },
-            eligibility: HostEligibility {
-                lora_worker_filter: args.lora_worker_filter,
-            },
             telemetry: HostTelemetry {
                 scheduler_load: Some(Arc::new(SenderLoadSink {
                     sender: args.scheduler_load,
@@ -415,18 +411,18 @@ impl EmbeddedSelection {
         self.partition.key()
     }
 
-    /// Run one selection through the shared core.
-    pub(crate) async fn run_selection(
+    pub(crate) async fn run_selection_with_refresh(
         &self,
         operation: SelectionOperation<'_>,
         allow_cache_credit: bool,
+        refresh: Option<dynamo_scheduler::host::RequestEligibilityRefresh>,
     ) -> SelectionRun {
         // Keep the selection state out of the frontend's nested request future.
-        let run = Box::pin(
-            self.service
-                .core()
-                .run_selection_with_cache_credit(operation, allow_cache_credit),
-        )
+        let run = Box::pin(self.service.core().run_selection_with_refresh(
+            operation,
+            allow_cache_credit,
+            refresh,
+        ))
         .await;
         self.observe_queue(match &run.result {
             Ok(SelectionOutcome::QueueRejected { rejection }) => Some(rejection),

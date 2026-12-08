@@ -76,7 +76,6 @@ fn generate_openapi() -> anyhow::Result<()> {
         .enable_cmpl_endpoints(true)
         .enable_embeddings_endpoints(true)
         .enable_responses_endpoints(true)
-        .enable_anthropic_endpoints(true)
         .enable_batch_endpoints(true)
         .enable_admin_api(true)
         .build()

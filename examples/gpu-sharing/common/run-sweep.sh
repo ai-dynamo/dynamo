@@ -30,6 +30,10 @@
 #                  kai-gpu-fractions)                         (default: 16)
 #   NAME_PREFIX    DGD name prefix; DGDs are <prefix>-01..NN  (default: qwen3-4b)
 #   NAMESPACE      namespace the DGDs run in                  (default: default)
+#   SERVED_MODEL   model name the frontends serve, sent as -m (default: Qwen/Qwen3-4B)
+#   TOKENIZER      Hugging Face tokenizer for AIPerf          (default: Qwen/Qwen3-4B)
+#   TOKENIZER_REVISION  tokenizer revision; defaults to the pinned Qwen3-4B
+#                  revision for the default tokenizer, and to none otherwise
 #   RESULTS_DIR    output root                                (default: ./results)
 #   CONCURRENCIES  space-separated per-model concurrencies    (default: "1 2 4 8 16 32")
 #   AIPERF         aiperf binary            (default: ${AIPERF_VENV:-$HOME/.aiperf-venv}/bin/aiperf)
@@ -43,6 +47,17 @@ RUN_LABEL="${1:?Usage: ./run-sweep.sh <run-label>}"
 NUM_MODELS="${NUM_MODELS:-16}"
 NAME_PREFIX="${NAME_PREFIX:-qwen3-4b}"
 NAMESPACE="${NAMESPACE:-default}"
+SERVED_MODEL="${SERVED_MODEL:-Qwen/Qwen3-4B}"
+TOKENIZER="${TOKENIZER:-Qwen/Qwen3-4B}"
+if [ "${TOKENIZER}" = "Qwen/Qwen3-4B" ]; then
+  TOKENIZER_REVISION="${TOKENIZER_REVISION-1cfa9a7208912126459214e8b04321603b3df60c}"
+else
+  TOKENIZER_REVISION="${TOKENIZER_REVISION:-}"
+fi
+TOKENIZER_ARGS=(--tokenizer "${TOKENIZER}")
+if [ -n "${TOKENIZER_REVISION}" ]; then
+  TOKENIZER_ARGS+=(--tokenizer-revision "${TOKENIZER_REVISION}")
+fi
 RESULTS_DIR="${RESULTS_DIR:-./results}"
 CONCURRENCIES="${CONCURRENCIES:-1 2 4 8 16 32}"
 AIPERF="${AIPERF:-${AIPERF_VENV:-${HOME}/.aiperf-venv}/bin/aiperf}"
@@ -92,7 +107,7 @@ for c in ${CONCURRENCIES}; do
   for idx in "${!workers[@]}"; do
     worker="${workers[$idx]}"
     "${AIPERF}" profile \
-      -m Qwen/Qwen3-4B \
+      -m "${SERVED_MODEL}" \
       --url "http://${ips[$idx]}:8000" \
       --endpoint-type chat \
       --streaming \
@@ -103,8 +118,7 @@ for c in ${CONCURRENCIES}; do
       --concurrency "${c}" \
       --request-count "${req}" \
       --warmup-request-count "${warm}" \
-      --tokenizer Qwen/Qwen3-4B \
-      --tokenizer-revision 1cfa9a7208912126459214e8b04321603b3df60c \
+      "${TOKENIZER_ARGS[@]}" \
       --random-seed 42 \
       --export-level raw \
       --artifact-dir "${OUT}/worker-${worker}" \

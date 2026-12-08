@@ -1216,7 +1216,6 @@ sglang_configs = {
             # TODO: profile once DYN-2261 is fixed (uses agg.sh, profiler works)
         ],
         model="Qwen/Qwen3-0.6B",
-        env={"DYN_ENABLE_ANTHROPIC_API": "1"},
         frontend_port=DefaultPort.FRONTEND.value,
         request_payloads=[
             anthropic_messages_payload_default(),

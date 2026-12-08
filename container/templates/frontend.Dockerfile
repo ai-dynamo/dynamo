@@ -15,37 +15,6 @@ FROM ${EPP_IMAGE} AS epp
 # LICENSE texts for those crates. /epp ships in no wheel, so that SBOM is the
 # only thing that puts its crates into the frontend's NOTICES and OSRB bundle.
 
-# Build `crick` as a wheel in an isolated stage so the C toolchain never
-# reaches the final frontend image. aiperf depends on crick==0.0.8,
-# which publishes no manylinux aarch64 wheel — without this, arm64 builds
-# fall back to sdist and fail in the final stage where gcc is intentionally
-# absent. amd64 has a prebuilt manylinux_x86_64 wheel on PyPI, so the build
-# is gated on TARGETARCH=arm64; amd64 ships an empty /wheels and uv pulls
-# crick straight from PyPI in the final stage. /wheels is created either
-# way so the COPY --from=crick_builder in the final stage always succeeds.
-FROM ${FRONTEND_IMAGE} AS crick_builder
-ARG PYTHON_VERSION
-ARG TARGETARCH
-RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
-    mkdir -p /wheels \
-    && if [ "$TARGETARCH" = "arm64" ]; then \
-        apt-get update -y \
-        && apt-get install -y --no-install-recommends \
-            ca-certificates \
-            gcc \
-            libc6-dev \
-            python${PYTHON_VERSION}-dev \
-            python${PYTHON_VERSION}-venv \
-        && apt-get clean \
-        && rm -rf /var/lib/apt/lists/* \
-        && {% include "templates/verify_ca_certificates.Dockerfile" %}; \
-    fi
-RUN if [ "$TARGETARCH" = "arm64" ]; then \
-        python${PYTHON_VERSION} -m venv /tmp/buildenv \
-        && /tmp/buildenv/bin/pip install --no-cache-dir --upgrade pip wheel \
-        && /tmp/buildenv/bin/pip wheel --no-cache-dir --no-deps crick==0.0.8 -w /wheels; \
-    fi
-
 FROM ${FRONTEND_IMAGE} AS pre_frontend
 
 ARG PYTHON_VERSION
@@ -152,8 +121,6 @@ ENV PATH="/opt/dynamo/venv/bin:$PATH"
 COPY --chown=dynamo: --from=dynamo_base /opt/uv/bin/uv /opt/uv/bin/uvx /opt/uv/bin/
 ENV PATH=/opt/uv/bin:${PATH}
 COPY --chown=dynamo: --from=wheel_builder /opt/dynamo/dist/*.whl /opt/dynamo/wheelhouse/
-# crick wheel pre-built in the crick_builder stage; see comment near the top.
-COPY --chown=dynamo: --from=crick_builder /wheels/ /opt/dynamo/wheelhouse/extra/
 
 # Create virtual environment
 RUN --mount=type=cache,id=uv-dynamo-{{ context.dynamo.uv_version }},target=/home/dynamo/.cache/uv,uid=1000,gid=0,mode=0775,sharing=shared \
@@ -169,26 +136,20 @@ RUN --mount=type=cache,id=uv-dynamo-{{ context.dynamo.uv_version }},target=/home
 # purpose, so take the newest release that has a wheel rather than building an sdist.
 RUN --mount=type=bind,source=./container/deps/requirements.common.txt,target=/tmp/requirements.common.txt \
     --mount=type=bind,source=./container/deps/requirements.frontend.txt,target=/tmp/requirements.frontend.txt \
-    --mount=type=bind,source=./container/deps/overrides.frontend.txt,target=/tmp/overrides.frontend.txt \
     --mount=type=cache,id=uv-dynamo-{{ context.dynamo.uv_version }},target=/home/dynamo/.cache/uv,uid=1000,gid=0,mode=0775,sharing=shared \
     export UV_CACHE_DIR=/home/dynamo/.cache/uv UV_HTTP_TIMEOUT=300 UV_HTTP_RETRIES=5 && \
     uv pip install \
         --only-binary python-rapidjson \
-        --overrides /tmp/overrides.frontend.txt \
         --requirement /tmp/requirements.common.txt \
         --requirement /tmp/requirements.frontend.txt
 
 ARG ENABLE_GPU_MEMORY_SERVICE
 ARG NIXL_REF
 # In an ideal world, we'd use a mirror of PyPI for much more reliable downloads.
-# UV_FIND_LINKS points at the crick wheel pre-built in the crick_builder stage;
-# uv prefers it over the sdist on arm64 where no manylinux aarch64 wheel exists.
-RUN --mount=type=bind,source=./container/deps/overrides.frontend.txt,target=/tmp/overrides.frontend.txt \
-    --mount=type=cache,id=uv-dynamo-{{ context.dynamo.uv_version }},target=/home/dynamo/.cache/uv,uid=1000,gid=0,mode=0775,sharing=shared \
+RUN --mount=type=cache,id=uv-dynamo-{{ context.dynamo.uv_version }},target=/home/dynamo/.cache/uv,uid=1000,gid=0,mode=0775,sharing=shared \
     echo "${NIXL_REF}" | grep -qE '^v[0-9]+\.[0-9]+\.[0-9]+$' || { echo "NIXL_REF must be a vX.Y.Z release tag; got '${NIXL_REF}'" >&2; exit 1; } && \
-    export UV_CACHE_DIR=/home/dynamo/.cache/uv UV_FIND_LINKS=/opt/dynamo/wheelhouse/extra && \
+    export UV_CACHE_DIR=/home/dynamo/.cache/uv && \
     uv pip install \
-    --overrides /tmp/overrides.frontend.txt \
     /opt/dynamo/wheelhouse/ai_dynamo_runtime*.whl \
     /opt/dynamo/wheelhouse/ai_dynamo*any.whl && \
     # The meta package requires both backends unconditionally (its cu12/cu13
@@ -207,7 +168,7 @@ RUN --mount=type=bind,source=./container/deps/overrides.frontend.txt,target=/tmp
     fi && \
     cd /workspace/benchmarks && \
     export UV_HTTP_TIMEOUT=300 UV_HTTP_RETRIES=5 && \
-    uv pip install --overrides /tmp/overrides.frontend.txt .
+    uv pip install .
 
 # Setup environment for all users
 USER root

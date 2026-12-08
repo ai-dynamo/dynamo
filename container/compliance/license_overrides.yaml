@@ -410,6 +410,13 @@ overrides:
   - { ecosystem: python, name: sgl-deep-ep,                license: "MIT",          source: "SGLang DeepEP — https://github.com/sgl-project/DeepEP/blob/main/LICENSE" }
   - { ecosystem: python, name: webencodings,               license: "BSD-3-Clause", source: "webencodings upstream — https://github.com/gsnedders/python-webencodings/blob/master/LICENSE" }
 
+  # --- Sglang v1.0.0 runtime — Python packages with missing license metadata ---
+  # The v1.0.0-cu130-runtime image resolves azure-identity to 1.4.1, which pulls
+  # in msal-extensions 0.2.2 and portalocker 1.7.1; neither declares an SPDX
+  # license. Each wheel's bundled LICENSE file confirms the license below.
+  - { ecosystem: python, name: msal-extensions,            license: "MIT",          source: "msal-extensions upstream — https://github.com/AzureAD/microsoft-authentication-extensions-for-python/blob/0.2.2/LICENSE" }
+  - { ecosystem: python, name: portalocker,                license: "PSF-2.0",      source: "portalocker upstream — https://github.com/wolph/portalocker/blob/v1.7.1/LICENSE" }
+
   # --- Sglang cuda12.9 — Go module additions (UNKNOWN from syft) ---
   # All well-known projects; syft can't run go-license-detector against
   # compiled binaries so license comes back UNKNOWN.

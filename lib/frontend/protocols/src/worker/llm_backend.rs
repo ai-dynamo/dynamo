@@ -7,10 +7,10 @@ use std::ops::Deref;
 pub use super::FinishReason;
 pub use super::preprocessor::PreprocessedRequest;
 use crate::TokenIdType;
+use dynamo_error::DynamoError;
+use dynamo_error::maybe_error::MaybeError;
 use dynamo_protocols::types::CompletionUsage;
 use dynamo_protocols::types::StopReason;
-use dynamo_runtime::error::DynamoError;
-use dynamo_runtime::protocols::maybe_error::MaybeError;
 
 pub type TokenType = Option<String>;
 pub type LogProbs = Vec<f64>;

@@ -87,6 +87,28 @@ def test_state_agent_config_rejects_ambiguous_identity_and_host_before_start():
     )
 
 
+def test_state_agent_worker_rejects_recurrent_kv_events(monkeypatch):
+    """Recurrent checkpoint events need a direct publisher, so a state-agent
+    worker refuses the option at startup."""
+    config = _config({"4": _owner("a")})
+    config.headless = False
+    config.realtime = False
+    config.embedding_worker = False
+    config.classify_worker = False
+    config.disaggregation_mode = state_agent.DisaggregationMode.AGGREGATED
+
+    monkeypatch.delenv("DYN_VLLM_RECURRENT_KV_EVENTS", raising=False)
+    state_agent.validate_state_agent_worker(config)
+
+    monkeypatch.setenv("DYN_VLLM_RECURRENT_KV_EVENTS", "1")
+    with pytest.raises(ValueError, match="require a direct publisher"):
+        state_agent.validate_state_agent_worker(config)
+
+    # A worker without a state agent is not this check's concern.
+    config.engine_args.kv_transfer_config.kv_connector_extra_config = {}
+    state_agent.validate_state_agent_worker(config)
+
+
 @pytest.mark.asyncio
 async def test_closed_lifecycle_rejects_and_closes_late_owner():
     lifecycle = state_agent.StateAgentLifecycle()

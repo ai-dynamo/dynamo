@@ -168,7 +168,6 @@ async fn active_sequences_replay_matches_sequential_direct_oracle() -> anyhow::R
                 expected_prefill_duration: None,
             }),
             worker: WorkerWithDpRank::from_worker_id(0),
-            lora_name: None,
         },
         now,
     )?;

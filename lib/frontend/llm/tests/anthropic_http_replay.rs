@@ -14,7 +14,7 @@ use dynamo_protocols::types::{
     CompletionUsage,
 };
 use dynamo_runtime::config::environment_names::llm::{
-    DYN_DISABLE_FRONTEND_NVEXT, DYN_ENABLE_ANTHROPIC_API, DYN_HTTP_GRACEFUL_SHUTDOWN_TIMEOUT_SECS,
+    DYN_DISABLE_FRONTEND_NVEXT, DYN_HTTP_GRACEFUL_SHUTDOWN_TIMEOUT_SECS,
 };
 use dynamo_runtime::error::{BackendError, DynamoError, ErrorType as DynamoErrorType};
 use futures::StreamExt;
@@ -34,10 +34,7 @@ use http_harness::{
 };
 use scripted_chat_engine::{Script, ScriptedChatEngine};
 
-const ENV: [(&str, Option<&str>); 2] = [
-    (DYN_ENABLE_ANTHROPIC_API, Some("1")),
-    (DYN_HTTP_GRACEFUL_SHUTDOWN_TIMEOUT_SECS, Some("0")),
-];
+const ENV: [(&str, Option<&str>); 1] = [(DYN_HTTP_GRACEFUL_SHUTDOWN_TIMEOUT_SECS, Some("0"))];
 
 #[tokio::test]
 async fn sse_parser_requires_anthropic_termination() {

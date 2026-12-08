@@ -3,6 +3,8 @@
 
 //! Building an OpenEngine `GenerateRequest` from a Dynamo request.
 
+use prost_types_v14 as prost_types;
+
 use std::collections::HashMap;
 
 use super::*;
@@ -1249,9 +1251,9 @@ fn decode_with_kv_does_not_reconsume_the_encoder_reference() {
 
 #[test]
 fn the_prompt_codec_writes_the_message_prost_writes() {
-    use dynamo_backend_common::transport::encode_prompt_request;
+    use dynamo_backend_common::transport::v14::encode_prompt_request;
     use pb::generate_request::Input;
-    use prost::Message;
+    use prost_v14::Message;
 
     // `sampling` follows the input (field 4), so prost writes the prompt before it. The codec
     // writes every other field, then the prompt, each as prost writes it.

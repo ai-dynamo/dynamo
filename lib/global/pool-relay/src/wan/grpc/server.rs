@@ -31,7 +31,7 @@ use super::protocol::{FILE_DESCRIPTOR_SET, KvEventRelayServer};
 use super::service::{KvEventRelayService, KvEventRelayServiceConfig, SubscriberLimits};
 use super::serving_load::serving_load_update;
 use super::source::GrpcPublicationSource;
-use crate::RelayPublicationSource;
+use crate::publication::RelayPublicationSource;
 use crate::serving_load::ServingLoadSnapshot;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

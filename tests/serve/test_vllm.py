@@ -179,7 +179,7 @@ vllm_configs = {
         model="Qwen/Qwen3-0.6B",
         request_payloads=[
             completion_default_payload({}, 32),
-            completion_default_payload({"max_tokens": 64}, 64),
+            completion_default_payload({"max_tokens": 64}, 32),
         ],
     ),
     "aggregated": VLLMConfig(

@@ -143,6 +143,7 @@ impl<
     pub(super) fn prepare_candidates(
         &self,
         request: &SchedulingRequest,
+        eligibility_refresh: Option<&crate::types::RequestEligibilityRefresh>,
     ) -> Option<Box<PreparedAdmission>> {
         if request.pinned_worker.is_some() {
             return None;
@@ -152,22 +153,24 @@ impl<
         // Load before reading the configuration: a change after this load
         // advances the generation before the actor selects with these rows.
         let workers_generation = self.workers_generation.load(AtomicOrdering::Acquire);
-        let (mut candidates, available_worker_ids, overloaded_worker_ids) = self.eligibility.with(
-            request,
-            request.affinity_target,
-            &self.workers_with_configs,
-            &FullRankCounts::default(),
-            true,
-            |workers, eligibility, _, available, overloaded| {
-                let candidates = preparer.prepare(WorkerSelectionInput::configured(
-                    workers,
-                    request,
-                    eligibility,
-                    self.block_size,
-                ))?;
-                Some((candidates, available.cloned(), overloaded.cloned()))
-            },
-        )?;
+        let (mut candidates, available_worker_ids, overloaded_worker_ids) =
+            self.eligibility.with_refresh(
+                request,
+                request.affinity_target,
+                &self.workers_with_configs,
+                &FullRankCounts::default(),
+                true,
+                eligibility_refresh,
+                |workers, eligibility, _, available, overloaded| {
+                    let candidates = preparer.prepare(WorkerSelectionInput::configured(
+                        workers,
+                        request,
+                        eligibility,
+                        self.block_size,
+                    ))?;
+                    Some((candidates, available.cloned(), overloaded.cloned()))
+                },
+            )?;
         let load = self.prepare_load(request, preparer.inputs().contains(WorkerInputs::LOAD));
         candidates.fill_loads(request, &load.loads);
         Some(Box::new(PreparedAdmission {
@@ -323,8 +326,8 @@ impl<
             || (!(self.eligibility.exclusive && request.affinity_target.is_some())
                 && request.kv_transfer_candidates.is_none());
         let prepared = prepared?;
-        // Availability and overload are each one shared snapshot until they change, so
-        // these usually compare pointers.
+        // Global availability and overload usually compare snapshot pointers. A per-request
+        // refresh may return equal worker IDs in a new allocation.
         (!workers.has_changed()
             && full_ranks_keep_rows
             && prepared.workers_generation == self.workers_generation.load(AtomicOrdering::Relaxed)

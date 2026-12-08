@@ -515,7 +515,7 @@ struct Dispatch {
 impl Dispatch {
     async fn run(
         self,
-        engine: dynamo_frontend_protocols::types::openai::generate::GenerateStreamingEngine,
+        engine: dynamo_discovery::types::openai::generate::GenerateStreamingEngine,
         context: Context<PreprocessedRequest>,
     ) -> Response {
         let Self {

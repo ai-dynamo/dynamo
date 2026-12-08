@@ -28,7 +28,7 @@ from dynamo.common.utils.guided_json import admits_only_empty_object
 from dynamo.llm.exceptions import InvalidArgument
 
 from .responses_history import responses_history_recipients, responses_tools_request
-from .sglang_deepseek import DeepSeekRecipeOutputParser, RenderedDeepSeekPrompt
+from .sglang_deepseek import DeepSeekRecipeOutputParser
 from .sglang_prompt_renderer import (
     KimiK3PromptRenderer,
     PromptRenderer,
@@ -38,6 +38,7 @@ from .sglang_prompt_renderer import (
 from .sglang_tool_call_markers import (
     _callable_accepts_kwarg,
     _normalize_sglang_parser_name,
+    _normalize_sglang_tool_call_parser_name,
     _parser_tokenizer_kwargs,
     tool_call_marker_strings,
     tool_call_marker_token_ids,
@@ -363,7 +364,9 @@ def create_parsers(
         ):
             tool_call_parser = JsonArrayParser()
         elif tool_call_parser_name:
-            tool_call_parser_name = _normalize_sglang_parser_name(tool_call_parser_name)
+            tool_call_parser_name = _normalize_sglang_tool_call_parser_name(
+                tool_call_parser_name
+            )
             tool_call_parser = FunctionCallParser(
                 tools=sglang_tools,
                 tool_call_parser=tool_call_parser_name,
@@ -616,7 +619,9 @@ def build_tool_call_guided_decoding(
                 for tool in guidance_tools or []
                 if tool.function.name == sglang_tool_choice.function.name
             ]
-        tool_call_parser_name = _normalize_sglang_parser_name(tool_call_parser_name)
+        tool_call_parser_name = _normalize_sglang_tool_call_parser_name(
+            tool_call_parser_name
+        )
         try:
             parser = FunctionCallParser(
                 tools=guidance_tools,
@@ -882,12 +887,8 @@ def preprocess_chat_request(
         template_tools=template_tools,
         resolved_responses_template=resolved_responses_template,
     )
-    if isinstance(rendered, RenderedDeepSeekPrompt):
-        prompt_token_ids = rendered.token_ids
-        rendered_image_urls = rendered.image_urls
-    else:
-        prompt_token_ids = rendered
-        rendered_image_urls = None
+    prompt_token_ids = rendered.token_ids
+    rendered_image_urls = rendered.image_urls
 
     # A known GLM prompt state overrides the thinking flags, as in the Rust
     # preprocessor; the request's template kwargs stay as rendered.
@@ -1115,6 +1116,7 @@ class SglangStreamingPostProcessor:
         sglang_tools: list[SglangTool] | None = None,
         tool_call_parser_name: str | None = None,
         named_zero_arg_tool: str | None = None,
+        named_tool: str | None = None,
         eos_token_ids: list[int] | None = None,
         prompt_token_ids: list[int] | None = None,
         stop_strings: set[str] | None = None,
@@ -1132,10 +1134,11 @@ class SglangStreamingPostProcessor:
         self._separate_reasoning = separate_reasoning
         self.history_tool_calls_count = history_tool_calls_count
         self._sglang_tools = sglang_tools or []
-        self._tool_call_parser_name = _normalize_sglang_parser_name(
+        self._tool_call_parser_name = _normalize_sglang_tool_call_parser_name(
             tool_call_parser_name
         )
         self._named_zero_arg_tool = named_zero_arg_tool
+        self._named_tool = named_tool or named_zero_arg_tool
         self._fast_plain_text = tool_call_parser is None and reasoning_parser is None
         # Preserve special tokens when a parser is active so tool-call and
         # reasoning delimiters remain visible during incremental decoding.
@@ -1500,6 +1503,15 @@ class SglangStreamingPostProcessor:
     def has_pending_stop_text(self) -> bool:
         return bool(self._pending_stop_text)
 
+    @property
+    def undecoded_token_count(self) -> int:
+        """Count the latest generated IDs whose text is not decoded yet.
+
+        A stop string found in that text can still drop them, so they are not
+        final. Zero for a request without stop strings.
+        """
+        return len(self._pending_decode_ids) if self._stop_strings else 0
+
     def _matched_stop_string(self, stop_reason: Any) -> str | None:
         if isinstance(stop_reason, str):
             return stop_reason if stop_reason in self._stop_strings else None
@@ -1830,6 +1842,28 @@ class SglangStreamingPostProcessor:
             return "", ""
         return "", normal_text
 
+    def _parse_tool_call_chunk(self, text: str) -> tuple[str, list[ToolCallItem]]:
+        """Stream-parse *text*; with the delimiter gate, *text* is a whole call.
+
+        A released call ends at its closing delimiter id, so whitespace the
+        parser emits after the last call is the separator before that
+        delimiter, which SGLang 1.0 parsers return when they step through the
+        whole chunk at once.
+        """
+        assert self.tool_call_parser is not None
+        parse_segments = getattr(self.tool_call_parser, "parse_stream_segments", None)
+        # SGLang 0.5.23 lacks parse_stream_segments. Remove the fallback when
+        # min supported version is 1.0.0+.
+        if not self._marker_by_id or parse_segments is None:
+            return self.tool_call_parser.parse_stream_chunk(text)
+        segments = parse_segments(text)
+        if len(segments) > 1 and not segments[-1][1] and not segments[-1][0].strip():
+            segments = segments[:-1]
+        return (
+            "".join(segment_text for segment_text, _ in segments),
+            [call for _, calls in segments for call in calls],
+        )
+
     def _release_tool_call(self) -> tuple[str, str]:
         """Hand the held call to the parser, or to content if any delimiter
         inside it was spelled from sub-words rather than emitted as its id."""
@@ -2047,12 +2081,11 @@ class SglangStreamingPostProcessor:
                 )
                 parsed_text, tool_calls = result.normal_text, result.calls
             else:
-                parsed_text, tool_calls = self.tool_call_parser.parse_stream_chunk(
-                    parser_text
-                )
+                parsed_text, tool_calls = self._parse_tool_call_chunk(parser_text)
             content_text = parsed_text
-            if self._named_zero_arg_tool is not None:
-                # The exact regex emits the argument object, not user-visible text.
+            if self._is_json_array_parser:
+                # Forced calls may use native markup when JSON guidance is not
+                # enforced. Hold it for finish-time recovery, not answer text.
                 content_text = ""
 
             for tc in tool_calls:
@@ -2100,9 +2133,14 @@ class SglangStreamingPostProcessor:
             # When guided decoding is not enforced the streaming parser
             # can misidentify words in the prompt (e.g. a person's name)
             # as function names.
+            full_text = "".join(self._tool_text_parts)
+            # JSON-looking or model-native tool output stays hidden if recovery fails.
+            tool_markup = bool(
+                re.match(r'\s*(?:\[\s*(?:\{|]|$)|\{\s*(?:"|}|$))', full_text)
+            )
             known_names = (
-                {self._named_zero_arg_tool}
-                if self._named_zero_arg_tool is not None
+                {self._named_tool}
+                if self._named_tool is not None
                 else (
                     {t.function.name for t in self._sglang_tools}
                     if self._sglang_tools
@@ -2131,20 +2169,25 @@ class SglangStreamingPostProcessor:
                 idx not in self._tool_call_args for idx in self._tool_call_names
             )
             should_reparse = False
-            full_text = ""
+            # A complete early call does not prove streaming saw the whole array.
             # A call released whole by the delimiter gate reaches the
             # streaming parser in one chunk, and that parser reports one
             # event per chunk, so the full text is authoritative.
-            if missing_names or missing_args or self._released_whole_call:
-                full_text = "".join(self._tool_text_parts)
+            if (
+                self._is_json_array_parser
+                or missing_names
+                or missing_args
+                or self._released_whole_call
+            ):
                 # Skip the re-parse when the accumulated text has no
                 # tool-call markers.  Avoids wasted `parse_non_stream`
                 # work on plain-text responses (common when tools are
                 # offered but the model replies without calling any) and
                 # guards against detectors that raise on arbitrary input.
-                should_reparse = bool(
-                    full_text
-                ) and self.tool_call_parser.has_tool_call(full_text)
+                should_reparse = bool(full_text) and (
+                    self._is_json_array_parser
+                    or self.tool_call_parser.has_tool_call(full_text)
+                )
 
             if should_reparse:
                 if self._is_json_array_parser:
@@ -2170,6 +2213,12 @@ class SglangStreamingPostProcessor:
                         not final_calls
                         and self._tool_call_parser_name
                         and self._sglang_tools
+                        # Both Hunyuan dialects start with this prefix. Avoid
+                        # scanning the tokenizer vocabulary for ordinary text.
+                        and (
+                            self._tool_call_parser_name != "hunyuan"
+                            or "<tool_calls" in full_text
+                        )
                     ):
                         try:
                             fcp = FunctionCallParser(
@@ -2179,7 +2228,10 @@ class SglangStreamingPostProcessor:
                                     FunctionCallParser, self.tokenizer
                                 ),
                             )
-                            _, final_calls = fcp.parse_non_stream(full_text)
+                            native_tool_markup = fcp.has_tool_call(full_text)
+                            tool_markup = tool_markup or native_tool_markup
+                            if native_tool_markup:
+                                _, final_calls = fcp.parse_non_stream(full_text)
                         except (
                             ValueError,
                             KeyError,
@@ -2238,21 +2290,24 @@ class SglangStreamingPostProcessor:
                     dropped_names,
                 )
 
-            if self._named_zero_arg_tool is not None and not self._tool_call_names:
-                # A backend that cannot enforce the regex may return ordinary text.
-                # It was held back to avoid leaking the exact `{}` argument payload,
-                # so restore it when no zero-argument tool call was recovered.
-                fallback_content = "".join(self._tool_text_parts)
-                if fallback_content.strip() != "{}":
-                    delta["content"] = (delta.get("content") or "") + fallback_content
+            if self._is_json_array_parser and not self._tool_call_names:
+                # Preserve the zero-argument fallback; other forced choices restore
+                # only ordinary text, never unrecovered tool markup.
+                restore_text = (
+                    full_text.strip() != "{}"
+                    if self._named_zero_arg_tool is not None
+                    else not tool_markup
+                )
+                if restore_text:
+                    delta["content"] = (delta.get("content") or "") + full_text
                     has_content = True
 
         if finish_reason and self._tool_call_names:
             tool_calls_out: list[dict[str, Any]] = []
-            for idx in sorted(self._tool_call_names):
+            for output_index, idx in enumerate(sorted(self._tool_call_names)):
                 tool_calls_out.append(
                     {
-                        "index": idx,
+                        "index": output_index,
                         "id": self._tool_call_ids[idx],
                         "type": "function",
                         "function": {

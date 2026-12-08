@@ -50,8 +50,10 @@ from dynamo.sglang._compat import (
 )
 from dynamo.sglang.args import (
     CUDA_COREDUMP_WAIT_ENV,
+    MAX_NEW_TOKENS_LIMIT_ENV,
     _default_cuda_coredump_wait,
     _diffusion_generator_kwargs,
+    _export_output_token_limit,
     _forward_pass_metrics_source,
     _normalize_multimodal_disaggregation_args,
     parse_args,
@@ -67,12 +69,6 @@ from dynamo.sglang.publisher import finish_worker_teardown
 from dynamo.sglang.request_handlers.handler_base import BaseWorkerHandler
 from dynamo.sglang.request_handlers.llm.decode_handler import DecodeWorkerHandler
 from dynamo.sglang.tests.conftest import make_cli_args_fixture
-
-try:
-    from sglang.multimodal_gen.runtime.loader.utils import checkpoint_component_sizes
-except ImportError:
-    # SGLang 0.5.22 has no sizing check. Remove when minimum is 0.5.23+.
-    checkpoint_component_sizes = None
 
 try:
     from dynamo.sglang import register as sglang_register
@@ -180,6 +176,21 @@ def clean_coredump_env(monkeypatch):
     return monkeypatch
 
 
+@pytest.mark.parametrize(
+    ("existing", "limit", "expected"),
+    [(None, None, None), (None, 32, "32"), ("16", 32, "16"), ("64", 32, "32")],
+)
+def test_output_ceiling_reaches_sglang_scheduler(
+    monkeypatch, existing, limit, expected
+):
+    if existing is None:
+        monkeypatch.delenv(MAX_NEW_TOKENS_LIMIT_ENV, raising=False)
+    else:
+        monkeypatch.setenv(MAX_NEW_TOKENS_LIMIT_ENV, existing)
+    _export_output_token_limit(limit)
+    assert os.environ.get(MAX_NEW_TOKENS_LIMIT_ENV) == expected
+
+
 def test_cuda_coredump_wait_skipped_when_coredumps_disabled(clean_coredump_env):
     from sglang.srt.environ import envs
 
@@ -285,10 +296,6 @@ def _resolve_text_encoder_precisions(kwargs: dict, encoders: list[str]) -> dict:
 )
 @pytest.mark.parametrize(
     "index_cached", [True, False], ids=["index-cached", "weights-only"]
-)
-@pytest.mark.skipif(
-    checkpoint_component_sizes is None,
-    reason="SGLang 0.5.22 has no memory sizing check",
 )
 def test_diffusers_text_encoder_precision_kwargs_sizes_every_encoder(
     tmp_path, encoders, index_cached, monkeypatch
@@ -524,14 +531,16 @@ def _cpu_engine_when_no_accelerator(monkeypatch):
     if torch.cuda.is_available():
         yield
         return
-    from sglang.srt.utils import common as _sgl_common
+    # The package re-exports both probes from utils.common (0.5.23) and
+    # utils.device (1.0).
+    import sglang.srt.utils as _sgl_utils
 
     monkeypatch.setenv("SGLANG_USE_CPU_ENGINE", "1")
-    _sgl_common.is_cpu.cache_clear()
-    _sgl_common.get_device.cache_clear()
+    _sgl_utils.is_cpu.cache_clear()
+    _sgl_utils.get_device.cache_clear()
     yield
-    _sgl_common.is_cpu.cache_clear()
-    _sgl_common.get_device.cache_clear()
+    _sgl_utils.is_cpu.cache_clear()
+    _sgl_utils.get_device.cache_clear()
 
 
 @pytest.mark.parametrize(
@@ -1064,8 +1073,29 @@ async def test_kimi_k3_dcp_defers_automatic_backend_until_engine_resolution(
         assert config.server_args is resolved
 
 
+def _sglang_accepts_nsa_alias() -> bool:
+    try:
+        from sglang.srt.arg_groups.choices import removed_choice_message
+    except ImportError:
+        # SGLang 0.5.23 keeps nsa as a deprecated dsa alias.
+        return True
+    return removed_choice_message("attention_backend", "nsa") is None
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("backend", ["dsa", "nsa"])
+@pytest.mark.parametrize(
+    "backend",
+    [
+        "dsa",
+        pytest.param(
+            "nsa",
+            marks=pytest.mark.skipif(
+                not _sglang_accepts_nsa_alias(),
+                reason="SGLang 1.0 removed the nsa alias",
+            ),
+        ),
+    ],
+)
 async def test_parse_args_accepts_sparse_mla_dcp_when_engine_supports_it(
     monkeypatch, mock_sglang_cli, tmp_path, backend
 ):
@@ -1798,7 +1828,7 @@ async def test_tool_call_parser_both_flags_error(mock_sglang_cli):
         "--dyn-tool-call-parser",
         "hermes",
         "--tool-call-parser",
-        "qwen25",
+        "qwen",
     )
 
     with pytest.raises(SystemExit):
@@ -2365,6 +2395,9 @@ def test_systemone_serial_capability_registration_gate(
         ("0.5.22+cu130", True),
         ("0.5.23", True),
         ("0.5.23+cu130", True),
+        ("1.0.0", True),
+        ("1.0.0+cu130", True),
+        ("1.0.1", False),
         ("0.5.19+debug", False),
         ("0.5.22+debug", False),
         ("0.5.22+cu130.debug", False),

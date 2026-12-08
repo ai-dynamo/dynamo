@@ -113,6 +113,8 @@ class FpmObservations:
     prefill: Optional[dict[tuple[str, int], ForwardPassMetrics]] = None
     decode: Optional[dict[tuple[str, int], ForwardPassMetrics]] = None
     unavailable_reasons: dict[str, str] = field(default_factory=dict)
+    # Runtime FPM keys are joined to decimal discovery instance IDs; other providers own their IDs.
+    has_discovery_worker_ids: bool = False
 
 
 @dataclass
