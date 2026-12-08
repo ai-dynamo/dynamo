@@ -555,8 +555,8 @@ impl std::fmt::Display for UnknownPolicyClassRefusal {
 fn map_scheduler_error(error: dynamo_scheduler::host::KvSchedulerError) -> anyhow::Error {
     // Keep the two overload cases apart. A single overloaded worker can be
     // retried elsewhere; a pool with no free worker cannot, and migrating it
-    // would just bounce the request around. A filter rejection or an empty
-    // candidate set is unavailable, not overload, and becomes HTTP 503.
+    // would just bounce the request around. A filter rejection or a pool with
+    // no eligible worker is unavailable, not overload, and becomes HTTP 503.
     let unknown_policy_class = matches!(
         error,
         dynamo_scheduler::host::KvSchedulerError::UnknownPolicyClass(_)
@@ -571,8 +571,12 @@ fn map_scheduler_error(error: dynamo_scheduler::host::KvSchedulerError) -> anyho
         dynamo_scheduler::host::KvSchedulerError::DeadlineExceeded => {
             (ErrorType::DeadlineExceeded, false)
         }
-        dynamo_scheduler::host::KvSchedulerError::NoEndpoints
-        | dynamo_scheduler::host::KvSchedulerError::AllEligibleWorkersFiltered => {
+        dynamo_scheduler::host::KvSchedulerError::AllEligibleWorkersFiltered => {
+            (ErrorType::Unavailable, false)
+        }
+        dynamo_scheduler::host::KvSchedulerError::NoEndpoints => {
+            // The frontend logs Unavailable errors only at debug level.
+            tracing::warn!("KV router cannot route request: {error}");
             (ErrorType::Unavailable, false)
         }
         dynamo_scheduler::host::KvSchedulerError::UnknownPolicyClass(_) => {
@@ -2060,16 +2064,6 @@ mod tests {
     use dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig;
 
     #[test]
-    fn no_endpoints_maps_to_unavailable() {
-        let error = map_scheduler_error(KvSchedulerError::NoEndpoints);
-        let dynamo_error = error
-            .downcast_ref::<DynamoError>()
-            .expect("no eligible worker should produce a DynamoError");
-
-        assert_eq!(dynamo_error.error_type(), ErrorType::Unavailable);
-    }
-
-    #[test]
     fn all_filtered_workers_map_to_unavailable() {
         let error = map_scheduler_error(KvSchedulerError::AllEligibleWorkersFiltered);
         let dynamo_error = error
@@ -2077,6 +2071,19 @@ mod tests {
             .expect("filtered workers should produce a DynamoError");
 
         assert_eq!(dynamo_error.error_type(), ErrorType::Unavailable);
+
+        let error = map_scheduler_error(KvSchedulerError::NoEndpoints);
+        let dynamo_error = dynamo_error::http::find_canonical_error_in_chain(error.as_ref())
+            .expect("no eligible worker should produce a DynamoError");
+        assert_eq!(dynamo_error.error_type(), ErrorType::Unavailable);
+        assert_eq!(
+            dynamo_error.message(),
+            "no endpoints available to route work"
+        );
+        assert!(matches!(
+            dynamo_error::http::http_action_for_error(dynamo_error),
+            dynamo_error::http::ClientErrorAction::Respond { status, .. } if status.as_u16() == 503
+        ));
 
         let error = map_scheduler_error(KvSchedulerError::AllEligibleWorkersOverloaded);
         let dynamo_error = error
@@ -3699,13 +3706,17 @@ mod tests {
                     );
                     router.free("queued").await.unwrap();
                 }
-                None => {
-                    let error = result.err().expect("no eligible worker");
-                    let dynamo_error = error
+                None => assert_eq!(
+                    result
+                        .err()
+                        .expect("no eligible worker")
                         .downcast_ref::<DynamoError>()
-                        .expect("no eligible worker should produce a DynamoError");
-                    assert_eq!(dynamo_error.error_type(), ErrorType::Unavailable);
-                }
+                        .map(|error| (error.error_type(), error.message())),
+                    Some((
+                        ErrorType::Unavailable,
+                        "no endpoints available to route work"
+                    ))
+                ),
             }
             assert_eq!(router.pending_count(), 0);
             for id in ["busy-a", "busy-b"] {
