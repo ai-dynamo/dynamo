@@ -4234,6 +4234,7 @@ dependencies = [
  "dynamo-runtime",
  "dynamo-scheduler",
  "dynamo-slot-tracker",
+ "dynamo-state-sync-core",
  "dynamo-tokens",
  "futures",
  "parking_lot",
@@ -4252,6 +4253,21 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+]
+
+[[package]]
+name = "dynamo-state-sync-core"
+version = "1.9.0"
+dependencies = [
+ "dashmap",
+ "fastrand",
+ "parking_lot",
+ "rmp-serde",
+ "serde",
+ "thiserror 2.0.18",
+ "tokio",
+ "tokio-util",
+ "tracing",
 ]
 
 [[package]]

@@ -20,11 +20,14 @@
 //! - `direct_zmq_fan_in`, `direct_zmq_sub_pool`: the direct-ZMQ subscription the sync channels
 //!   share.
 
+pub use dynamo_state_sync_core as core;
+
 pub mod direct_zmq_fan_in;
 pub mod direct_zmq_sub_pool;
 pub mod indexer;
 pub mod load;
 pub mod membership;
 pub mod metrics;
+pub mod replica_bus;
 pub mod runtime_configs;
 pub mod sequence;

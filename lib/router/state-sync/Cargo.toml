@@ -32,6 +32,7 @@ dynamo-router-protocol = { workspace = true }
 dynamo-runtime = { workspace = true }
 dynamo-scheduler = { workspace = true }
 dynamo-slot-tracker = { workspace = true }
+dynamo-state-sync-core = { workspace = true }
 dynamo-tokens = { workspace = true }
 
 # workspace
