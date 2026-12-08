@@ -65,6 +65,9 @@ pub(super) fn upgrade(
                     }
                     // Flush the automatic reply even when the peer already sent Close.
                     let _ = writer.close().await;
+                    // Read through the peer's Close. Dropping the socket with frames
+                    // unread resets the connection, and the peer can lose our Close.
+                    while let Some(Ok(_)) = reader.next().await {}
                 } => {},
                 _ = cancel.cancelled() => {},
                 _ = tokio::time::sleep(CLOSE_DRAIN_TIMEOUT) => {},

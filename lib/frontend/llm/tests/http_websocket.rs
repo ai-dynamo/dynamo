@@ -730,6 +730,44 @@ async fn realtime_websocket_recovers_after_unknown_model() {
     let _ = handle.await;
 }
 
+/// A close the server starts must finish the closing handshake. The frames the client
+/// sent before it saw the Close are read, so the connection ends without a reset.
+#[tokio::test]
+async fn server_close_reads_the_client_frames_and_close_reply() {
+    let (listener, port) = bind_random_port().await;
+    let service = HttpService::builder().port(port).build().unwrap();
+    service
+        .enable_model_endpoint(EndpointType::Actions, true)
+        .unwrap();
+    let token = CancellationToken::new();
+    let handle = service.spawn_with_listener(token.clone(), listener).await;
+    wait_for_health(port).await;
+
+    // No policy is registered, so the route sends its error and closes at once.
+    let url = format!("ws://127.0.0.1:{port}/v1/realtime/robot/openpi");
+    let (mut ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+    for _ in 0..8 {
+        let _ = ws.send(Message::Binary(vec![0x80; 1024].into())).await;
+    }
+    let mut frames = Vec::new();
+    while let Some(frame) = tokio::time::timeout(Duration::from_secs(3), ws.next())
+        .await
+        .expect("the server must end the connection")
+    {
+        frames.push(frame.expect("the connection must close without a reset"));
+    }
+    token.cancel();
+    let _ = handle.await;
+
+    assert!(
+        matches!(
+            frames.as_slice(),
+            [Message::Text(_), Message::Close(Some(_))]
+        ),
+        "expected the policy error and a Close: {frames:?}"
+    );
+}
+
 #[tokio::test]
 #[serial_test::serial]
 async fn realtime_shutdown_closes_upgrades_before_and_after_engine_selection() {
