@@ -24,7 +24,9 @@ use dynamo_discovery::types::openai::chat_completions::{
     NvCreateChatCompletionRequest, OpenAIChatCompletionsStreamingEngine,
 };
 use dynamo_discovery::{ModelManager, ModelManagerError, ModelWatcher};
+use dynamo_llm::http::service::service_v2::HttpService;
 use dynamo_metrics::request::Metrics;
+use dynamo_model_card::endpoint_type::EndpointType;
 use dynamo_model_card::router_config::RouterConfig;
 use dynamo_runtime::config::environment_names::runtime::DYN_RUNTIME_INHIBITED_DURATION_SECS;
 use dynamo_runtime::discovery::DiscoveryQuery;
@@ -35,10 +37,11 @@ use dynamo_runtime::pipeline::{
 };
 use dynamo_runtime::protocols::annotated::Annotated;
 use dynamo_runtime::protocols::maybe_error::MaybeError;
-use dynamo_runtime::{DistributedRuntime, Runtime};
+use dynamo_runtime::{CancellationToken, DistributedRuntime, Runtime};
 use futures::stream::BoxStream;
-use futures::{FutureExt, StreamExt};
+use futures::{FutureExt, SinkExt, StreamExt};
 use tokio::sync::Notify;
+use tokio_tungstenite::tungstenite::Message;
 
 const MODEL: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -661,6 +664,18 @@ async fn watch_hosted_policies(
     urls: &[&str],
     policy: impl Fn(&str) -> Arc<dyn ActionEngine> + Send + Sync + 'static,
 ) -> (DistributedRuntime, Arc<ModelManager>) {
+    let manager = Arc::new(ModelManager::new());
+    let drt = watch_hosted_policies_in(manager.clone(), namespace, urls, policy).await;
+    (drt, manager)
+}
+
+/// [`watch_hosted_policies`] into a catalog the caller owns, such as an HTTP service's.
+async fn watch_hosted_policies_in(
+    manager: Arc<ModelManager>,
+    namespace: &str,
+    urls: &[&str],
+    policy: impl Fn(&str) -> Arc<dyn ActionEngine> + Send + Sync + 'static,
+) -> DistributedRuntime {
     let runtime = Runtime::from_current().unwrap();
     let drt = DistributedRuntime::new(runtime, DistributedConfig::process_local())
         .await
@@ -683,10 +698,9 @@ async fn watch_hosted_policies(
         .await
         .unwrap();
 
-    let manager = Arc::new(ModelManager::new());
     let watcher = Arc::new(ModelWatcher::new(
         drt.clone(),
-        manager.clone(),
+        manager,
         RouterConfig::default(),
         0,
         None,
@@ -701,7 +715,7 @@ async fn watch_hosted_policies(
         .await
         .unwrap();
     tokio::spawn(watcher.clone().watch(models, filter));
-    (drt, manager)
+    drt
 }
 
 /// Open a session with the one policy registered, the way the frontend does, and send
@@ -754,6 +768,54 @@ async fn an_action_policy_is_served_through_the_router_the_watcher_builds() {
         .await;
     assert_eq!(echoed, frames);
     drt.shutdown();
+}
+
+/// An OpenPI client reaches a hosted policy end to end: the WebSocket route, the router
+/// the watcher builds from the policy's card, and the direct dispatch.
+#[tokio::test]
+async fn an_openpi_client_reaches_a_hosted_policy_through_the_route() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let service = HttpService::builder().port(port).build().unwrap();
+    // The frontend enables the route when a policy's card is added.
+    service
+        .enable_model_endpoint(EndpointType::Actions, true)
+        .unwrap();
+    let manager = service.state().manager_clone();
+    let drt = watch_hosted_policies_in(manager, "direct-openpi-route", &[A], |_| {
+        Arc::new(EchoPolicy)
+    })
+    .await;
+    let shutdown = CancellationToken::new();
+    let server = service
+        .spawn_with_listener(shutdown.clone(), listener)
+        .await;
+
+    let url = format!("ws://127.0.0.1:{port}/v1/realtime/robot/openpi");
+    let observation = vec![0x81, 0xa1, b'k', 0x01];
+    // Until the service is ready and the router has the policy's card and its instance,
+    // the route refuses the upgrade or answers with an error and a Close.
+    let echoed = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if let Ok((mut socket, _)) = tokio_tungstenite::connect_async(&url).await
+                && socket
+                    .send(Message::Binary(observation.clone().into()))
+                    .await
+                    .is_ok()
+                && let Some(Ok(Message::Binary(echoed))) = socket.next().await
+            {
+                break echoed;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the route must reach the hosted policy");
+    assert_eq!(echoed.as_ref(), observation);
+
+    shutdown.cancel();
+    drt.shutdown();
+    let _ = server.await;
 }
 
 /// How many of `sessions` further sessions the router sends to a policy that fails to

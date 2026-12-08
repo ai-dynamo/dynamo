@@ -33,12 +33,38 @@ impl PolicyScheduler for Scheduler {
     async fn predict(&self, request: Request<Observation>) -> Result<Response<Prediction>, Status> {
         let request = request.into_inner();
         // A test scripts the scheduler with the last word of its observation.
-        if request.observation.ends_with(b"hang") {
+        let script = request.observation;
+        let ends = |word: &[u8]| script.ends_with(word);
+        if ends(b"hang") {
             std::future::pending::<()>().await;
         }
+        if ends(b"slow") {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        let failure = [
+            (&b"busy"[..], tonic::Code::ResourceExhausted),
+            (b"superseded", tonic::Code::Aborted),
+            (b"invalid", tonic::Code::InvalidArgument),
+            (b"late", tonic::Code::DeadlineExceeded),
+            (b"broken", tonic::Code::Internal),
+        ]
+        .into_iter()
+        .find(|(word, _)| ends(word));
+        if let Some((_, code)) = failure {
+            return Err(Status::new(code, "scripted"));
+        }
         Ok(Response::new(Prediction {
-            request_id: request.request_id,
-            action: Bytes::from_static(self.name),
+            request_id: if ends(b"wrong-id") {
+                "another-request".into()
+            } else {
+                request.request_id
+            },
+            // Echo an observation whose replies a test tells apart.
+            action: if ends(b"slow") || ends(b"fast") {
+                script
+            } else {
+                Bytes::from_static(self.name)
+            },
         }))
     }
 }
@@ -48,6 +74,21 @@ fn stock(script: &str) -> ActionFrame {
     ActionFrame::binary(
         rmp_serde::to_vec(&std::collections::BTreeMap::from([("script", script)])).unwrap(),
     )
+}
+
+/// A `predict/1` request whose observation scripts the test scheduler.
+fn tagged(request_id: &str, remaining_ms: Option<u32>, script: &str) -> ActionFrame {
+    let observation = serde_bytes::Bytes::new(script.as_bytes());
+    let envelope = (
+        "predict/1",
+        request_id,
+        "arm",
+        "episode",
+        7,
+        remaining_ms,
+        observation,
+    );
+    ActionFrame::binary(rmp_serde::to_vec(&envelope).unwrap())
 }
 
 const BUDGET: Duration = Duration::from_secs(5);
@@ -237,6 +278,94 @@ async fn an_unbudgeted_predict_gives_up_on_a_silent_scheduler() {
         .expect("a Predict call with no budget must still end");
     assert_eq!(reply.kind, ActionFrameKind::Text);
     assert_eq!(reply.data.as_ref(), b"policy scheduler: deadline_exceeded");
+}
+
+#[tokio::test]
+async fn pipelined_stock_observations_are_answered_in_order() {
+    let (client, _) = replica(b"a", 1).await;
+    let policy = pool("test", vec![client]);
+    // The scheduler answers the second observation first.
+    let frames = futures::stream::iter([stock("slow"), stock("fast")]);
+    let mut session = policy
+        .generate(Context::new(RequestStream::new(Box::pin(frames))))
+        .await
+        .unwrap();
+    let mut reply = async || session.next().await.unwrap().0.data.unwrap().data;
+    assert_eq!(reply().await.as_ref(), b"a", "metadata comes first");
+    for script in ["slow", "fast"] {
+        assert!(
+            reply().await.ends_with(script.as_bytes()),
+            "the reply to {script} is out of order"
+        );
+    }
+}
+
+#[tokio::test]
+async fn tagged_replies_carry_the_scheduler_status() {
+    let (client, _) = replica(b"a", 1).await;
+    for (script, remaining_ms, expected) in [
+        ("busy", None, "busy"),
+        ("superseded", None, "superseded"),
+        ("invalid", None, "invalid_argument"),
+        ("late", None, "deadline_exceeded"),
+        ("broken", None, "unavailable"),
+        // The request's own budget runs out, which tonic reports as Cancelled.
+        ("hang", Some(50), "deadline_exceeded"),
+    ] {
+        let frame = tagged("request-1", remaining_ms, script);
+        let request = PolicyRequest::decode(frame, "session", 0).unwrap();
+        let reply = request.predict(client.clone(), BUDGET).await;
+        let (version, id, status, action): (&str, &str, &str, &serde_bytes::Bytes) =
+            rmp_serde::from_slice(&reply.data).unwrap();
+        assert_eq!(
+            (version, id, status),
+            ("result/1", "request-1", expected),
+            "{script}"
+        );
+        assert!(action.is_empty(), "{script}");
+    }
+}
+
+#[tokio::test]
+async fn a_reply_for_another_request_closes_the_session() {
+    let (client, _) = replica(b"a", 1).await;
+    let frame = tagged("request-1", None, "wrong-id");
+    let request = PolicyRequest::decode(frame, "session", 0).unwrap();
+    let reply = request.predict(client, BUDGET).await;
+    assert_eq!(
+        (reply.kind, reply.code),
+        (ActionFrameKind::Close, Some(1011))
+    );
+}
+
+#[test]
+fn a_text_frame_is_unsupported_data() {
+    let frame = ActionFrame::text("observation");
+    let Err(reply) = PolicyRequest::decode(frame, "session", 0) else {
+        panic!("expected a protocol error");
+    };
+    assert_eq!(
+        (reply.kind, reply.code),
+        (ActionFrameKind::Close, Some(1003))
+    );
+}
+
+#[tokio::test]
+async fn a_pool_needs_distinct_schedulers_and_a_model_name() {
+    let build = |urls: &[&str], model: &str| {
+        let specs = urls
+            .iter()
+            .map(|url| DirectEngineSpec {
+                url: url.to_string(),
+            })
+            .collect();
+        direct_pool(specs, "namespace".into(), Some(model.into()))
+    };
+    let (pools, _) = build(&["http://b:1", "http://a:1"], "test").ok().unwrap();
+    assert_eq!(pools[0].url, "policy-scheduler:http://a:1,http://b:1");
+    assert!(build(&["http://a:1", "http://a:1"], "test").is_err());
+    assert!(build(&[], "test").is_err());
+    assert!(build(&["http://a:1"], "").is_err());
 }
 
 #[test]
