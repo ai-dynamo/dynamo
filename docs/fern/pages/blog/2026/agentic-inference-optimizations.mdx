@@ -106,7 +106,7 @@ A coding agent follows a sequential pattern: long prefill, tool call, extend pre
 
 ### KV-Aware Placement
 
-Without cache-aware routing, turn 2 of a conversation has a ~1/N chance of landing on the same worker as turn 1. Every miss is a full prefix recomputation which is a significant performance bottleneck and extremely costly for an end user. Dynamo's router maintains a global index of which KV cache blocks exist on which workers. The [Flash Indexer post](flash-indexer.mdx) covers the six iterations that got this indexer to 170M ops/s (**planetary** scale KV routing). On every request, the router queries the index for per-worker overlap scores and selects the worker that minimizes the combined cost of cache miss and current decode load. This cost function is tunable, and we show below how teams can build custom agent aware routing strategies on top of it.
+Without cache-aware routing, turn 2 of a conversation has a ~1/N chance of landing on the same worker as turn 1. Every miss is a full prefix recomputation which is a significant performance bottleneck and extremely costly for an end user. Dynamo's router maintains a global index of which KV cache blocks exist on which workers. The [Flash Indexer post](flash-indexer.mdx) covers the six iterations that got this indexer to 170M ops/s (**planetary** scale KV routing). The default two-tier policy prefers the largest GPU-resident prefix match if it clears the cache threshold and active-request load is not heavily imbalanced. Otherwise, it picks a least-loaded worker. The additive policy is still available for deployments that want to combine cache and load into one tunable cost.
 
 ### Priority Scheduling
 
@@ -123,7 +123,7 @@ Once dispatched, SGLang, vLLM, and TRT-LLM may interpret engine priority differe
 
 ### Agentic Workload Routing Strategies
 
-A research agent with a 200K context window needs workers with enough free KV capacity to hold its full state. The router's default cost function (overlap score + decode load) handles the common case, but teams with domain-specific workloads can use the router's Python bindings to implement custom routing strategies. The core `KvRouter` class provides `best_worker()` for querying routing decisions, `get_potential_loads()` for per-worker load inspection, and `generate()` for routing + dispatch in one call. Custom routers register on the same service mesh as the default components:
+A research agent with a 200K context window needs workers with enough free KV capacity to hold its full state. For domain-specific placement like this, use the router's Python bindings to implement a custom routing strategy. The core `KvRouter` class provides `best_worker()` for querying routing decisions, `get_potential_loads()` for per-worker load inspection, and `generate()` for routing + dispatch in one call. Custom routers register on the same service mesh as the default components:
 
 ```python
 # Query per-worker load and overlap for custom routing logic
