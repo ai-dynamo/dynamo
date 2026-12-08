@@ -18,7 +18,6 @@ from unittest.mock import Mock, patch
 import pytest
 import torch
 from vllm.v1.engine.exceptions import EngineGenerateError
-from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
 import dynamo.llm as dynamo_llm
 from dynamo.llm.exceptions import HttpError, InvalidArgument
@@ -519,11 +518,12 @@ def test_pd_connector_records_offload_hits(monkeypatch, offload):
     nixl_child.get_loaded_kv_cache_group_ids.assert_not_called()
 
     # Cache-hit sources come from the offloading child, per request, instead
-    # of the base connector's EXTERNAL_UNSPECIFIED fallback.
+    # of the base connector's EXTERNAL_UNSPECIFIED fallback. CacheHitSource is
+    # a StrEnum, so its values stand in for the members.
     hit_sources = {
-        "hit-async": {CacheHitSource.HOST: 384, CacheHitSource.DISK: 128},
-        "hit-sync": {CacheHitSource.HOST: 256},
-        "pending": {CacheHitSource.DISK: 128},
+        "hit-async": {"host": 384, "disk": 128},
+        "hit-sync": {"host": 256},
+        "pending": {"disk": 128},
     }
     offload_child.get_external_cache_hit_sources.side_effect = (
         lambda request, num_external_tokens: hit_sources[request.request_id]
