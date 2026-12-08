@@ -1253,11 +1253,13 @@ class SglangStreamingPostProcessor:
         self._json_escape = False
         self._json_reasoning_tail = ""
         self._json_watch_reasoning = True
-        self._json_reasoning_closer = (
-            reasoning_parser.detector.think_end_token
-            if reasoning_parser is not None
-            else json_reasoning_closer
-        )
+        self._json_reasoning_closer = None
+        if self._structured_json:
+            self._json_reasoning_closer = (
+                reasoning_parser.detector.think_end_token
+                if reasoning_parser is not None
+                else json_reasoning_closer
+            )
         # Text since the genuine opening id, as ``(text, delimiters whose id
         # it carries)``. Released to the parser at the genuine closing id (or
         # finish) only if no delimiter inside was spelled from sub-words;
