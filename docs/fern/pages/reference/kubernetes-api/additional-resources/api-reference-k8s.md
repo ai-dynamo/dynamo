@@ -1517,7 +1517,7 @@ _Appears in:_
 | `runtimeNamespace` _string_ | RuntimeNamespace is the effective Dynamo runtime namespace for this<br />component. Worker components may include a generation suffix; non-workers and<br />Grove-backed workers use the base namespace. During rolling updates, worker<br />status keeps the old active revision namespace until cutover completes. |  | Optional: \{\} <br /> |
 | `servedModelName` _string_ | ServedModelName is the effective primary model identity exposed by this<br />component's serving role in combined mode. Native sidecars omit this field;<br />Kubernetes Planner reads their registered model identity. During rolling<br />updates, worker status keeps the old active revision until cutover completes. |  | Optional: \{\} <br /> |
 | `runtimeComponentName` _string_ | RuntimeComponentName is an explicit Dynamo runtime component identity<br />resolved from the serving role's endpoint override in combined mode.<br />Native sidecars omit this field; Kubernetes Planner reads their registered<br />component identity. During rolling updates, worker status keeps the old<br />active revision value until cutover completes. |  | Optional: \{\} <br /> |
-| `gpuPowerLimitWatts` _integer_ | GPUPowerLimitWatts is the effective per-GPU power limit propagated to the<br />component's Pods. Omission means no power limit is configured. |  | Minimum: 1 <br />Optional: \{\} <br /> |
+| `gpuPowerLimitWatts` _integer_ | GPUPowerLimitWatts is the per-GPU power limit from workload template annotations, when present. |  | Minimum: 1 <br />Optional: \{\} <br /> |
 | `gpusPerEngine` _integer_ | GPUsPerEngine is the number of GPUs assigned to one inference engine in a<br />service replica, across all of its nodes. Independent auxiliary GPU<br />allocations are excluded. A present zero means the engine itself has no<br />GPUs; consult GPUsPerReplica for auxiliary allocations. |  | Minimum: 0 <br />Optional: \{\} <br /> |
 | `gpusPerReplica` _integer_ | GPUsPerReplica is the unique GPU allocation added when this service scales<br />by one replica, across all nodes, application and initialization phases,<br />and provider-owned Pods. Scalar GPUs use the Kubernetes effective Pod<br />scheduling footprint; shared DRA claims are counted once. A present zero<br />records a successful non-GPU resolution; omission means no current shape<br />is available. |  | Minimum: 0 <br />Optional: \{\} <br /> |
 | `replicas` _integer_ | Replicas is the total number of non-terminated replicas.<br />Required for all component kinds. |  | Minimum: 0 <br />Required: \{\} <br /> |
@@ -1834,7 +1834,7 @@ _Appears in:_
 | `runtimeNamespace` _string_ | runtimeNamespace is the effective Dynamo runtime namespace for this<br />component. Worker components may include a generation suffix; non-workers<br />use the base namespace. During rolling updates, worker status keeps the old<br />active revision namespace until cutover completes. |  | Optional: \{\} <br /> |
 | `servedModelName` _string_ | servedModelName is the effective primary model identity exposed by this<br />component's serving role in combined mode. Native sidecars omit this field;<br />Kubernetes Planner reads their registered model identity. During rolling<br />updates, worker status keeps the old active revision until cutover completes. |  | Optional: \{\} <br /> |
 | `runtimeComponentName` _string_ | runtimeComponentName is an explicit Dynamo runtime component identity<br />resolved from the serving role's endpoint override in combined mode.<br />Native sidecars omit this field; Kubernetes Planner reads their registered<br />component identity. During rolling updates, worker status keeps the old<br />active revision value until cutover completes. |  | Optional: \{\} <br /> |
-| `gpuPowerLimitWatts` _integer_ | gpuPowerLimitWatts is the effective per-GPU power limit propagated to the<br />component's Pods. Omission means no power limit is configured. |  | Minimum: 1 <br />Optional: \{\} <br /> |
+| `gpuPowerLimitWatts` _integer_ | gpuPowerLimitWatts is the per-GPU power limit from workload template annotations, when present. |  | Minimum: 1 <br />Optional: \{\} <br /> |
 | `gpusPerEngine` _integer_ | gpusPerEngine is the number of GPUs assigned to one inference engine in a<br />component replica, across all of its nodes. Independent auxiliary GPU<br />allocations are excluded. A present zero means the engine itself has no<br />GPUs; consult gpusPerReplica for auxiliary allocations. |  | Minimum: 0 <br />Optional: \{\} <br /> |
 | `gpusPerReplica` _integer_ | gpusPerReplica is the unique GPU allocation added when this component<br />scales by one replica, across all nodes, application and initialization<br />phases, and provider-owned Pods. Scalar GPUs use the Kubernetes effective<br />Pod scheduling footprint; shared DRA claims are counted once. A present<br />zero records a successful non-GPU resolution; omission means no current<br />shape is available. |  | Minimum: 0 <br />Optional: \{\} <br /> |
 | `replicas` _integer_ | replicas is the total number of non-terminated replicas. |  | Minimum: 0 <br />Required: \{\} <br /> |
@@ -2439,6 +2439,7 @@ _Appears in:_
 | `failover` _[FailoverSpec](#failoverspec)_ | failover configures active-passive GPU failover for this component.<br />Requires `gpuMemoryService` to also be set, and `failover.mode` must<br />match `gpuMemoryService.mode` (enforced by the validation webhook). |  | Optional: \{\} <br /> |
 | `grove` _[GroveSpec](#grovespec)_ | grove groups Grove-specific rendering options. |  | Optional: \{\} <br /> |
 | `checkpoint` _[ComponentCheckpointConfig](#componentcheckpointconfig)_ | checkpoint configures container-image snapshotting and restore for<br />this component. Set `checkpoint.enabled: true` to opt in. Without<br />checkpointRef, the DGD controller creates a DGD-scoped SnapshotJob and<br />later restores pods in the same DGD generation from its PodSnapshot.<br />With checkpointRef, the DGD restores from the named<br />PodSnapshot in the same namespace. The user-facing shape of this field is<br />still settling, which is why it lives under `experimental` in v1beta1<br />instead of at the top level. |  | Optional: \{\} <br /> |
+| `power` _[PowerSpec](#powerspec)_ | power configures the runtime GPU power limit for a worker in a DynamoGraphDeployment. |  | Optional: \{\} <br /> |
 
 
 #### FailoverSpec
@@ -2925,6 +2926,22 @@ _Appears in:_
 | --- | --- | --- | --- |
 | `score` _float_ | score is the DGD-level scheduler placement score aggregated from<br />relevant scheduler placement units. Normalized to [0.0, 1.0] where higher<br />is better and 1.0 represents the best possible placement. Aggregation<br />uses the minimum across placement units so the value is a worst-placement<br />signal for the graph. Scores are only comparable across DGDs that share<br />the same scheduler scoring contract and version. |  | Maximum: 1 <br />Minimum: 0 <br />Optional: \{\} <br /> |
 | `state` _[PlacementScoreState](#placementscorestate)_ | state indicates placement score reporting state. See PlacementScoreState<br />for the semantics of each value. |  | Enum: [Reported Partial Unsupported Unknown] <br />Optional: \{\} <br /> |
+
+
+#### PowerSpec
+
+
+
+PowerSpec configures runtime GPU power management for a worker component.
+
+
+
+_Appears in:_
+- [ExperimentalSpec](#experimentalspec)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `limitWattsPerGPU` _integer_ | limitWattsPerGPU is the requested power limit in watts per GPU. |  | Minimum: 1 <br />Required: \{\} <br /> |
 
 
 #### ProfilingPhase
@@ -4247,6 +4264,22 @@ _Appears in:_
 | `profile` _string_ | Profile is the localhost seccomp profile path. Empty falls back to<br />DefaultSeccompProfile. Ignored when Disabled is true. |  | Optional: \{\} <br /> |
 
 
+#### DGDRConfiguration
+
+
+
+DGDRConfiguration holds operator-wide profiling Job settings.
+
+
+
+_Appears in:_
+- [OperatorConfiguration](#operatorconfiguration)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `outputCopierImage` _string_ | OutputCopierImage is a complete image reference for the output-copier sidecar.<br />Empty uses the bundled kubectl image. The image must provide<br />/bin/sh with set -o pipefail support, kubectl and the copier's shell utilities.<br />Per-request profiling Job container image overrides take precedence.<br />Existing Jobs keep their image. |  | Optional: \{\} <br /> |
+
+
 #### DRAConfiguration
 
 
@@ -4628,6 +4661,7 @@ OperatorConfiguration is the Schema for the operator configuration.
 | `discovery` _[DiscoveryConfiguration](#discoveryconfiguration)_ | Discovery backend configuration |  | Required: \{\} <br /> |
 | `multiCluster` _[MultiClusterConfiguration](#multiclusterconfiguration)_ | MultiCluster configures exporting Global Router pools to other clusters. |  | Optional: \{\} <br /> |
 | `gpu` _[GPUConfiguration](#gpuconfiguration)_ | GPU discovery configuration |  | Required: \{\} <br /> |
+| `dgdr` _[DGDRConfiguration](#dgdrconfiguration)_ | DGDR configures profiling Jobs created for v1beta1 deployment requests. |  | Optional: \{\} <br /> |
 | `logging` _[LoggingConfiguration](#loggingconfiguration)_ | Logging configuration |  | Required: \{\} <br /> |
 | `security` _[SecurityConfiguration](#securityconfiguration)_ | HTTP/2 and TLS settings |  | Required: \{\} <br /> |
 | `lpx` _[LPXConfiguration](#lpxconfiguration)_ | LPX scheduler integration and model-registry configuration. |  | Required: \{\} <br /> |

@@ -8,6 +8,12 @@
 ##################################
 
 FROM ${RUNTIME_IMAGE}:${RUNTIME_IMAGE_TAG} AS pre_runtime
+{% if variant == "enterprise" %}
+# The NIM base image ends as its non-root `nim` user.
+USER root
+# Dynamo resets the NIM entrypoint and never starts the NIM nginx proxy.
+RUN rm -rf /opt/nim/.local/nginx
+{% endif %}
 
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && \
     rm -rf /var/lib/apt/lists/* && \
@@ -83,9 +89,23 @@ RUN apt-get update && \
 {% endif %}
 
 # Create dynamo user with group 0 for OpenShift compatibility
+{%- if variant == "enterprise" %}
+# The NIM base already occupies UID 1000 with its own service account. Rename it
+# instead of deleting it so the files it owns keep a valid owner; `-d` without
+# `-m` repoints HOME and leaves the NIM home in place. The occupant is resolved
+# by UID because its name has changed across base releases.
+RUN occupant="$(getent passwd 1000 | cut -d: -f1 || true)" \
+    && if [ -z "${occupant}" ]; then \
+        useradd -u 1000 -m -s /bin/bash -g 0 dynamo; \
+    elif [ "${occupant}" != "dynamo" ]; then \
+        usermod -l dynamo -d /home/dynamo -s /bin/bash -g 0 "${occupant}"; \
+    fi \
+    && [ "$(id -u dynamo)" -eq 1000 ] \
+{%- else %}
 RUN userdel -r ubuntu > /dev/null 2>&1 || true \
     && useradd -m -s /bin/bash -g 0 dynamo \
     && [ `id -u dynamo` -eq 1000 ] \
+{%- endif %}
     && mkdir -p /home/dynamo/.cache /opt/dynamo \
     # Non-recursive chown - only the directories themselves, not contents
     && chown dynamo:0 /home/dynamo /home/dynamo/.cache /opt/dynamo /workspace \
@@ -291,7 +311,7 @@ RUN --mount=type=bind,source=./container/deps/requirements.sglang.txt,target=/tm
 # CUDA only. On XPU the codec-bearing wheels from the SGLang install are not
 # purged yet; both devices get the in-tree VP9 ffmpeg below. Matches the
 # equivalent purge in vllm_runtime.Dockerfile.
-{% if device == "cuda" %}
+{% if device == "cuda" and variant != "enterprise" %}{# The enterprise base's own PyAV and LGPL FFmpeg libraries are kept as shipped. #}
 RUN set -eux; \
     # The upstream runtime image installs Ubuntu's full GPL/LGPL ffmpeg
     # dependency closure. Remove the packages (and their dpkg metadata) before
@@ -347,6 +367,20 @@ RUN set -eux; \
         -o -name 'libfaac*.so*' -o -name 'libvo-aacenc*.so*' \
         -o -name 'libaacplus*.so*' \) -delete; \
     ldconfig
+{% endif %}
+{% if device == "cuda" and variant == "enterprise" %}
+# The base's torchcodec imports but cannot load libtorchcodec, because its FFmpeg
+# libraries carry a -nimlgpl suffix. Dynamo treats an importable torchcodec as a
+# working software decoder and skips NVDEC, so remove it as the purge above does.
+# pip skips distributions outside the NIM venv, so delete from the module's own
+# site-packages.
+RUN set -eux; \
+    for mod in torchcodec decord decord2; do \
+        site="$(python3 -c "import importlib.util,os; s=importlib.util.find_spec('${mod}'); print(os.path.dirname(s.submodule_search_locations[0]) if s else '')")"; \
+        [ -n "${site}" ] || continue; \
+        rm -rf "${site}/${mod}" "${site}/${mod}.libs" "${site}/${mod}"-*.dist-info; \
+    done; \
+    python3 -c "import importlib.util,sys; sys.exit(1 if any(importlib.util.find_spec(m) for m in ('torchcodec','decord','decord2')) else 0)"
 {% endif %}
 
 # Drop the Nsight efa_metrics plugin the CUDA floor carries: a Go NIC sampler

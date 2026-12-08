@@ -44,7 +44,7 @@ async fn generate(engine: &impl LLMEngine, tokens: Vec<u32>) {
     }
 }
 
-pub async fn check_kv_events(engine: &impl LLMEngine, block_size: u32) {
+pub async fn check_kv_events(engine: &impl LLMEngine, block_size: u32, evict: bool) {
     let sources = engine.kv_event_sources().await.unwrap();
     assert_eq!(sources.len(), 1);
     let KvEventSource::Zmq {
@@ -89,6 +89,7 @@ pub async fn check_kv_events(engine: &impl LLMEngine, block_size: u32) {
             expected_rank: None,
             engine_owned_mm_identity: false,
             idempotent_stores: false,
+            recurrent_groups: None,
             recovery: None,
         }),
         false,
@@ -120,7 +121,7 @@ pub async fn check_kv_events(engine: &impl LLMEngine, block_size: u32) {
         Arc::new(KvIndexerMetrics::new_unregistered()),
         100,
     );
-    let prompt = vec![11, 22, 33, 44, 55, 66, 77, 88];
+    let prompt: Vec<u32> = (1_000..1_000 + 2 * block_size).collect();
     let prompt_hashes = compute_block_hash_for_seq(&prompt, block_size, Default::default());
     let expected_blocks = u32::try_from(prompt_hashes.len()).unwrap();
     assert!(expected_blocks > 0);
@@ -164,34 +165,35 @@ pub async fn check_kv_events(engine: &impl LLMEngine, block_size: u32) {
     .await
     .expect("stored prompt did not reach the router index");
 
-    // The test engine has eight blocks. Force eviction with unrelated prompts.
-    for n in 200..212 {
-        generate(engine, vec![n; 2 * block_size as usize]).await;
-    }
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let (_, events) = subscriber.next().await.unwrap().unwrap();
-            for event in events {
-                assert_eq!(event.event.dp_rank, 0);
-                assert!(event.event.event_id > last_event_id.unwrap());
-                last_event_id = Some(event.event.event_id);
-                if let KvCacheEventData::Removed(data) = &event.event.data {
-                    stored_hashes.retain(|hash| !data.block_hashes.contains(hash));
-                }
-                indexer.apply_event_with_buffer(event).await.unwrap();
-            }
-            let scores = indexer
-                .find_matches_for_request(&prompt, None, None, None)
-                .await
-                .unwrap();
-            if stored_hashes.is_empty() && scores.scores.values().all(|&blocks| blocks == 0) {
-                break;
-            }
+    if evict {
+        // The test engine has eight blocks. Force eviction with unrelated prompts.
+        for n in 200..212 {
+            generate(engine, vec![n; 2 * block_size as usize]).await;
         }
-    })
-    .await
-    .expect("eviction did not remove the prompt from the router index");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let (_, events) = subscriber.next().await.unwrap().unwrap();
+                for event in events {
+                    assert_eq!(event.event.dp_rank, 0);
+                    assert!(event.event.event_id > last_event_id.unwrap());
+                    last_event_id = Some(event.event.event_id);
+                    if let KvCacheEventData::Removed(data) = &event.event.data {
+                        stored_hashes.retain(|hash| !data.block_hashes.contains(hash));
+                    }
+                    indexer.apply_event_with_buffer(event).await.unwrap();
+                }
+                let scores = indexer
+                    .find_matches_for_request(&prompt, None, None, None)
+                    .await
+                    .unwrap();
+                if stored_hashes.is_empty() && scores.scores.values().all(|&blocks| blocks == 0) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("eviction did not remove the prompt from the router index");
+    }
     relay.shutdown();
     cancel.cancel();
-    engine.cleanup().await.unwrap();
 }

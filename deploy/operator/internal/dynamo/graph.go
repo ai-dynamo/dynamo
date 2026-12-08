@@ -568,6 +568,14 @@ func generateSingleDCDFromNormalized(
 	deployment.Namespace = parentDGD.Namespace
 	component = &deployment.Spec.DynamoComponentDeploymentSharedSpec
 
+	// Keep graph-level power intent out of the child spec and worker identity.
+	if component.Experimental != nil {
+		component.Experimental.Power = nil
+		if *component.Experimental == (v1beta1.ExperimentalSpec{}) {
+			component.Experimental = nil
+		}
+	}
+
 	// Persist the policy snapshot only at the child API boundary; in-memory
 	// normalized components retain authored environment provenance.
 	if compatibility.OrderedEnvironmentVariables.Enabled(parentDGD.Annotations) && shouldApplyKvTransferPolicyToWorkerComponent(component, parentDGD) {

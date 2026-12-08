@@ -95,6 +95,40 @@ func TestBugDGD_ExplicitFalseForceScalingGroupRoundTrips(t *testing.T) {
 	}
 }
 
+func TestBugDGD_AlphaCheckpointEditPreservesPower(t *testing.T) {
+	t.Log("Convert a worker with native checkpoint settings and hub-only experimental fields")
+	in := &v1beta1.DynamoGraphDeployment{
+		Name: "power", Namespace: "ns",
+		Spec: v1beta1.DynamoGraphDeploymentSpec{
+			Components: []v1beta1.DynamoComponentDeploymentSharedSpec{{
+				ComponentName: "worker",
+				ComponentType: v1beta1.ComponentTypeWorker,
+				Experimental: &v1beta1.ExperimentalSpec{
+					Grove:      &v1beta1.GroveSpec{ForceScalingGroup: new(true)},
+					Checkpoint: &v1beta1.ComponentCheckpointConfig{Enabled: true, CheckpointRef: new("old")},
+					Power:      &v1beta1.PowerSpec{LimitWattsPerGPU: 350},
+				},
+			}},
+		},
+	}
+	var alpha DynamoGraphDeployment
+	if err := alpha.ConvertFrom(in); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Log("Edit a native alpha field and check that both hub-only fields survive")
+	alpha.Spec.Services["worker"].Checkpoint.CheckpointRef = new("new")
+	var out v1beta1.DynamoGraphDeployment
+	if err := alpha.ConvertTo(&out); err != nil {
+		t.Fatal(err)
+	}
+	want := in.Spec.Components[0].Experimental.DeepCopy()
+	want.Checkpoint.CheckpointRef = new("new")
+	if diff := cmp.Diff(want, out.Spec.Components[0].Experimental); diff != "" {
+		t.Fatalf("experimental (-want +got):\n%s", diff)
+	}
+}
+
 func TestBugDGD_SpokeServiceAndExtraVolumeMountsCompose(t *testing.T) {
 	in := &DynamoGraphDeployment{
 		Name: "volume-mounts", Namespace: "ns",

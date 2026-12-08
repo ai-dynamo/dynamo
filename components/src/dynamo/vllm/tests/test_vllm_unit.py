@@ -141,6 +141,38 @@ def test_kv_event_block_size_falls_back_to_cache_config():
     assert get_configured_kv_event_block_size(vllm_config) == 16
 
 
+@pytest.mark.parametrize(
+    ("scheduling_options", "expected_budget"),
+    [
+        ({}, 256),
+        ({"max_num_scheduled_tokens": None}, 256),
+        ({"max_num_scheduled_tokens": 64}, 64),
+        ({"max_num_scheduled_tokens": 256}, 256),
+        ({"max_num_scheduled_tokens": 512}, 256),
+    ],
+    ids=["missing", "none", "smaller", "equal", "larger"],
+)
+def test_get_engine_cache_info_publishes_effective_token_budget(
+    scheduling_options, expected_budget
+):
+    engine = SimpleNamespace(
+        vllm_config=SimpleNamespace(
+            additional_config=None,
+            cache_config=SimpleNamespace(num_gpu_blocks=16, block_size=16),
+            scheduler_config=SimpleNamespace(
+                max_num_seqs=128,
+                max_num_batched_tokens=256,
+                **scheduling_options,
+            ),
+        )
+    )
+
+    info = _load_vllm_main().get_engine_cache_info(engine)
+
+    assert info["max_num_batched_tokens"] == expected_budget
+    assert info["max_num_seqs"] == 128
+
+
 def test_custom_jinja_template_invalid_path(mock_vllm_cli):
     """Test that invalid file path raises FileNotFoundError."""
     invalid_path = "/nonexistent/path/to/template.jinja"
@@ -748,6 +780,39 @@ def test_pinned_tekken_backend_serves_mixed_structured_outputs() -> None:
 
 
 @pytest.mark.parametrize(
+    "engine_parser,structural_tag,expected",
+    [
+        # Unset engine parser: the validated frontend parser is applied.
+        ("", None, "deepseek_v41"),
+        # An explicit engine-side parser always wins.
+        ("deepseek_r1", None, "deepseek_r1"),
+        # The frontend tag owns the boundary: the engine parser stays unset.
+        ("", {"scope": "always", "reasoning_boundary": "structural_tag"}, ""),
+    ],
+)
+def test_engine_reasoning_parser_defaults_from_dyn_reasoning_parser(
+    monkeypatch, engine_parser, structural_tag, expected
+):
+    vllm_main = _load_vllm_main()
+
+    monkeypatch.setattr(vllm_main, "cached_tokenizer_from_config", lambda _: object())
+    monkeypatch.setattr(
+        vllm_main.ReasoningParserManager,
+        "get_reasoning_parser",
+        classmethod(lambda cls, name: lambda tokenizer: None),
+    )
+    config = SimpleNamespace(
+        dyn_reasoning_parser="deepseek_v41", structural_tag=structural_tag
+    )
+    outputs = SimpleNamespace(reasoning_parser=engine_parser, enable_in_reasoning=False)
+    vllm_main.configure_engine_reasoning_parser_for_structured_outputs(
+        config,
+        SimpleNamespace(structured_outputs_config=outputs, model_config=object()),
+    )
+    assert outputs.reasoning_parser == expected
+
+
+@pytest.mark.parametrize(
     ("hf_config", "expected"),
     [
         (SimpleNamespace(video_token_id=101, video_token_index=202), 101),
@@ -793,6 +858,117 @@ def test_kv_event_publisher_receives_video_token_id(monkeypatch):
     assert publishers is not None and len(publishers) == 1
     assert publisher.call_args.kwargs["image_token_id"] == 100
     assert publisher.call_args.kwargs["video_token_id"] == 200
+
+
+def _hybrid_vllm_config() -> SimpleNamespace:
+    """A hybrid model in the geometry ``recurrent_kv_layout`` supports."""
+    unit = 576
+    return SimpleNamespace(
+        cache_config=SimpleNamespace(
+            block_size=unit,
+            prefix_match_unit=None,
+            enable_prefix_caching=True,
+            mamba_cache_mode="align",
+        ),
+        parallel_config=SimpleNamespace(
+            decode_context_parallel_size=1,
+            prefill_context_parallel_size=1,
+        ),
+        speculative_config=None,
+        kv_transfer_config=None,
+        additional_config={
+            "dynamo_kv_event_block_size": unit,
+            "dynamo_kv_cache_groups": [
+                {"group_idx": 0, "kind": "mamba", "block_size": unit},
+                {"group_idx": 1, "kind": "mamba", "block_size": unit},
+                {"group_idx": 2, "kind": "full_attention", "block_size": unit},
+            ],
+        },
+    )
+
+
+@pytest.mark.parametrize(
+    "kv_events_config", [None, SimpleNamespace(enable_kv_cache_events=False)]
+)
+def test_recurrent_kv_events_without_kv_events_fail_startup(
+    monkeypatch, kv_events_config
+):
+    """A hybrid worker that publishes no KV events must not start with the
+    option on: a router would wait for checkpoints that never arrive."""
+    vllm_main = _load_vllm_main()
+    config = SimpleNamespace(
+        engine_args=SimpleNamespace(
+            enable_prefix_caching=True, kv_events_config=kv_events_config
+        )
+    )
+    vllm_config = _hybrid_vllm_config()
+    runtime_config = SimpleNamespace(set_engine_specific=Mock())
+
+    monkeypatch.setenv("DYN_VLLM_RECURRENT_KV_EVENTS", "1")
+    with pytest.raises(ValueError, match="requires KV cache events"):
+        vllm_main.setup_kv_event_publisher(config, SimpleNamespace(), vllm_config)
+    vllm_main.publish_recurrent_kv_layout(runtime_config, vllm_config)
+    runtime_config.set_engine_specific.assert_not_called()
+
+    # Without the option the same worker starts and publishes nothing.
+    monkeypatch.delenv("DYN_VLLM_RECURRENT_KV_EVENTS")
+    assert (
+        vllm_main.setup_kv_event_publisher(config, SimpleNamespace(), vllm_config)
+        is None
+    )
+
+
+def test_recurrent_layout_is_advertised_only_after_publisher_setup(monkeypatch):
+    vllm_main = _load_vllm_main()
+    publisher = Mock()
+    monkeypatch.setattr(vllm_main, "KvEventPublisher", publisher)
+    monkeypatch.setattr(vllm_main, "get_dp_range_for_worker", lambda _: (0, 1))
+    monkeypatch.setattr(vllm_main, "_resolve_image_token_id", lambda *_: None)
+    monkeypatch.setattr(vllm_main, "_resolve_video_token_id", lambda _: None)
+    monkeypatch.setattr(
+        vllm_main.ZmqEventPublisher,
+        "offset_endpoint_port",
+        lambda endpoint, data_parallel_rank: endpoint,
+    )
+    monkeypatch.setenv("DYN_VLLM_RECURRENT_KV_EVENTS", "1")
+    config = SimpleNamespace(
+        engine_args=SimpleNamespace(
+            enable_prefix_caching=True,
+            kv_events_config=SimpleNamespace(
+                enable_kv_cache_events=True,
+                endpoint="tcp://*:5557",
+            ),
+        ),
+        enable_local_indexer=True,
+        kv_state_endpoint=None,
+    )
+    vllm_config = _hybrid_vllm_config()
+    runtime_config = SimpleNamespace(set_engine_specific=Mock())
+
+    # A worker type that sets up no publisher (realtime, embedding) advertises
+    # nothing, even with the option on.
+    vllm_main.publish_recurrent_kv_layout(runtime_config, vllm_config)
+    runtime_config.set_engine_specific.assert_not_called()
+
+    # Neither does a worker whose publisher could not be constructed.
+    publisher.side_effect = RuntimeError("publisher setup failed")
+    with pytest.raises(RuntimeError, match="publisher setup failed"):
+        vllm_main.setup_kv_event_publisher(config, SimpleNamespace(), vllm_config)
+    vllm_main.publish_recurrent_kv_layout(runtime_config, vllm_config)
+    runtime_config.set_engine_specific.assert_not_called()
+    publisher.side_effect = None
+
+    publishers = vllm_main.setup_kv_event_publisher(
+        config, SimpleNamespace(), vllm_config
+    )
+    assert publishers is not None and len(publishers) == 1
+    assert publisher.call_args.kwargs["recurrent_groups"] == [0, 1]
+
+    vllm_main.publish_recurrent_kv_layout(runtime_config, vllm_config)
+    runtime_config.set_engine_specific.assert_called_once_with(
+        "kv_cache_group_layout_v1",
+        json.dumps({"recurrent_groups": [0, 1]}),
+    )
 
 
 @pytest.mark.parametrize("load_format", ["modelexpress", "mx"])
