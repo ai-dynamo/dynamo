@@ -43,7 +43,7 @@ Question branches in one request share a cache namespace and are pinned to the f
 
 A worker adapter can advertise `worker_canonical_decision_v1` after initializing its executor. It must be an aggregated worker without required peers. Dynamo sends the complete validated request with the resolved model name and the input-token budget. The adapter must enforce that limit and the model context limit before starting inference, bound its own preparation work, and cancel and settle engine requests before releasing worker capacity. Use a fresh worker-controlled cache scope per request or disable caching. Caller metadata cannot establish a cache scope. Report measured usage for the complete request.
 
-Canonical decision routing uses round robin when the worker set is configured for KV routing because tokenization happens on the worker. Direct routing leaves canonical decisions unavailable and permits the model's other configured serving surfaces.
+Canonical decision routing uses round robin when the worker set is configured for KV routing, because the worker, not the frontend, tokenizes the prompt. Other router modes keep their configured policy. In Direct mode, canonical decisions are unavailable, but the model's other serving surfaces still work.
 
 The advertised decision profile participates in the discovery checksum for the entire worker set, including other serving surfaces. To introduce canonical decisions or change a profile while serving traffic, register the new replicas under a different endpoint or namespace, verify readiness, then drain the old replicas. Replicas that advertise different profiles on the same endpoint and serving group cannot join the incumbent group, even with the decision API disabled.
 
