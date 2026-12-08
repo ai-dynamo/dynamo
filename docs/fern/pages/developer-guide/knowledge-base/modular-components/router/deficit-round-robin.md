@@ -138,7 +138,8 @@ unbounded burst while preserving work they had already earned.
 
 A head is dispatchable when the dispatch gate, if one is installed, lets it go
 and its eligible workers are not all above the class busy threshold once each
-counts the head's own prompt tokens not cached on it; a pinned head is checked
+counts, with `--router-track-prefill-tokens` on (the default), the head's own
+prompt tokens not cached on it; a pinned head is checked
 against its pinned worker. If no eligible endpoint remains, the
 candidate proceeds to worker selection so the router can return the appropriate
 error instead of parking it indefinitely. Eligibility continues to enforce exact

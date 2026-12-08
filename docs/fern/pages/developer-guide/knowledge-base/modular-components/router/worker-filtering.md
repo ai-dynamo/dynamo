@@ -29,7 +29,7 @@ Busy thresholds are worker filters. They are configured separately from the queu
 
 When a threshold is exceeded, worker monitoring reports that worker as overloaded. The scheduler then excludes that worker from normal candidate selection. The thresholds can be updated at runtime through the [`/busy_threshold` admin endpoint](../../../../reference/components/frontend-configuration.mdx#admin).
 
-The KV router judges the prefill thresholds for each request: a rank is busy when its active prefill tokens plus the request's own prompt tokens not cached on that rank exceed the threshold. A rank with no active prefill tokens is never prefill-busy, so a prompt larger than the threshold still runs on an idle worker.
+The KV router judges the prefill thresholds for each request: a rank is busy when its active prefill tokens plus, with `--router-track-prefill-tokens` on (the default), the request's own prompt tokens not cached on that rank exceed the threshold. A rank with no active prefill tokens is never prefill-busy, so a prompt larger than the threshold still runs on an idle worker.
 
 Busy filtering preserves error classification:
 
@@ -41,7 +41,7 @@ Busy filtering preserves error classification:
 
 `--router-queue-threshold` is not candidate eligibility. It is admission backpressure.
 
-When queueing is enabled, the router checks active prefill tokens for the request's eligible workers, counting the request's own prompt tokens not cached on each, as the busy thresholds do. If all eligible workers are above the configured fraction of `max_num_batched_tokens`, the request waits in the router queue. The request is scored only after capacity frees up, so dispatch uses fresh load and cache state.
+When queueing is enabled, the router checks active prefill tokens for the request's eligible workers, counting, with `--router-track-prefill-tokens` on (the default), the request's own prompt tokens not cached on each, as the busy thresholds do. If all eligible workers are above the configured fraction of `max_num_batched_tokens`, the request waits in the router queue. The request is scored only after capacity frees up, so dispatch uses fresh load and cache state.
 
 Queueing does not permanently remove a worker from the candidate set. It delays the routing decision; busy-threshold overload filtering removes overloaded workers from candidate selection.
 

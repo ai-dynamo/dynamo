@@ -190,7 +190,7 @@ policy_classes:
 
 The `type` selects the registered provider; `parameters` supplies its configuration. Unknown types, duplicate registrations, and invalid parameters stop startup. Omit `request_classifier` to use Dynamo's pass-through behavior.
 
-The policy class enables queueing when every eligible worker's active prefill tokens, with the request's own prompt tokens not cached on it, exceed its `max_num_batched_tokens`. Requests wait in the router until a worker is available or the two-second budget expires. Without a busy threshold, requests proceed to workers, where the classifier's deadline cannot limit their wait. See [Policy-Class Queues](configuration-and-tuning.md#policy-class-queues) to tune queueing for your workload.
+The policy class enables queueing when every eligible worker's active prefill tokens, with the request's own prompt tokens not cached on it when `--router-track-prefill-tokens` is on (the default), exceed its `max_num_batched_tokens`. Requests wait in the router until a worker is available or the two-second budget expires. Without a busy threshold, requests proceed to workers, where the classifier's deadline cannot limit their wait. See [Policy-Class Queues](configuration-and-tuning.md#policy-class-queues) to tune queueing for your workload.
 
 ## Available Inputs and Decisions
 

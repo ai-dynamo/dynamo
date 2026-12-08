@@ -35,8 +35,8 @@ The checks use OR logic. If you configure more than one threshold, exceeding any
 marks that data-parallel rank as busy. A worker is rejected only after all of its ranks are busy, and a
 request is shed only when every eligible worker is busy.
 
-With `--router-mode kv`, a prefill threshold counts a rank's active prefill tokens plus the request's
-own prompt tokens not cached on that rank. A rank with no active prefill tokens is never prefill-busy,
+With `--router-mode kv` and `--router-track-prefill-tokens` on (the default), a prefill threshold
+counts a rank's active prefill tokens plus the request's own prompt tokens not cached on that rank. A rank with no active prefill tokens is never prefill-busy,
 so a prompt larger than the threshold still runs on an idle worker.
 
 Start conservatively, observe the rejection rate and latency, and then raise the limits. For example,
