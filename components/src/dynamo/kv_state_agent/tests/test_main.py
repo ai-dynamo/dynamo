@@ -17,6 +17,7 @@ pytestmark = [pytest.mark.gpu_0, pytest.mark.pre_merge, pytest.mark.unit]
 async def test_sigterm_shuts_the_host_down(monkeypatch: pytest.MonkeyPatch) -> None:
     serving = asyncio.Event()
     shutdown = asyncio.Event()
+    unregistered: list[str] = []
 
     class FakeHost:
         def __init__(self, *_args: object) -> None:
@@ -31,14 +32,22 @@ async def test_sigterm_shuts_the_host_down(monkeypatch: pytest.MonkeyPatch) -> N
         async def shutdown(self) -> None:
             shutdown.set()
 
-    class FakeRuntime:
-        def endpoint(self, _name: str) -> "FakeRuntime":
-            return self
+    class FakeEndpoint:
+        def __init__(self, name: str) -> None:
+            self.name = name
 
         async def serve_endpoint(self, *_args: object, **_kwargs: object) -> None:
             serving.set()
             await asyncio.Event().wait()
 
+        async def unregister_endpoint_instance(self) -> None:
+            unregistered.append(self.name)
+
+    class FakeRuntime:
+        def endpoint(self, name: str) -> FakeEndpoint:
+            return FakeEndpoint(name)
+
+    monkeypatch.setenv("DYN_NAMESPACE", "test")
     monkeypatch.setattr("sys.argv", ["kv_state_agent"])
     monkeypatch.setattr(agent_main, "KvStateAgentHost", FakeHost)
 
@@ -48,3 +57,4 @@ async def test_sigterm_shuts_the_host_down(monkeypatch: pytest.MonkeyPatch) -> N
     await worker
 
     assert shutdown.is_set()
+    assert unregistered == ["test.kv_state_agent.health"]

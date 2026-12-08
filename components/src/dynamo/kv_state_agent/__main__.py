@@ -70,6 +70,7 @@ async def worker(runtime: DistributedRuntime) -> None:
         args.max_slots,
         args.slots_per_socket,
     )
+    health_endpoint = runtime.endpoint(f"{namespace}.kv_state_agent.health")
     await host.start()
     health_task: asyncio.Future[Any] | None = None
     termination_task: asyncio.Future[Any] | None = None
@@ -77,7 +78,7 @@ async def worker(runtime: DistributedRuntime) -> None:
     try:
         diagnostics = HostDiagnostics(host)
         health_task = asyncio.ensure_future(
-            runtime.endpoint(f"{namespace}.kv_state_agent.health").serve_endpoint(
+            health_endpoint.serve_endpoint(
                 diagnostics.health,
                 graceful_shutdown=True,
                 metrics_labels=[("service", "kv_state_agent")],
@@ -107,6 +108,7 @@ async def worker(runtime: DistributedRuntime) -> None:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         await host.shutdown()
+        await health_endpoint.unregister_endpoint_instance()
         logger.info("KV state-agent host stopped")
 
 
