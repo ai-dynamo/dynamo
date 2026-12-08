@@ -16,6 +16,7 @@ mod client;
 mod convert;
 mod engine;
 pub mod generate_format;
+mod kv_hints;
 mod lora;
 mod model;
 

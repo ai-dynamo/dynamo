@@ -356,6 +356,7 @@ impl LLMEngine for MockerBackend {
                 context_length: Some(self.context_length),
                 kv_cache_block_size: Some(self.engine_args.block_size as u32),
                 total_kv_blocks: Some(self.engine_args.num_gpu_blocks as u64),
+                cache_owner_capacity_blocks: None,
                 max_num_seqs: (self.engine_args.max_num_seqs != usize::MAX)
                     .then_some(self.engine_args.max_num_seqs as u64),
                 max_num_batched_tokens: (self.engine_args.max_num_batched_tokens != usize::MAX)

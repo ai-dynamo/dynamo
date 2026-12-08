@@ -38,6 +38,7 @@ futures = { workspace = true }
 pep440_rs = "0.7"
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 tracing = { workspace = true }

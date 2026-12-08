@@ -47,6 +47,7 @@ struct FakeVllm {
     model_info_override: Arc<Mutex<Option<pb::ModelInfo>>>,
     server_info_override: Arc<Mutex<Option<pb::ServerInfo>>>,
     kv_ranks_override: Arc<Mutex<Option<Vec<u32>>>>,
+    hang_kv_event_sources: bool,
     reject: Arc<AtomicBool>,
     hang: Arc<AtomicBool>,
     hang_before_headers: Arc<AtomicBool>,
@@ -191,10 +192,18 @@ impl pb::inference_server::Inference for FakeVllm {
         let request_kv = request
             .kv
             .as_ref()
-            .and_then(|kv| kv.kv_transfer_params.clone())
-            .map(|value| struct_to_json_v14(value, "vLLM", "kv_transfer_params"))
-            .transpose()
-            .map_err(|error| Status::invalid_argument(error.to_string()))?;
+            .and_then(|kv| kv.kv_transfer_params_encoding.clone())
+            .map(|encoding| match encoding {
+                pb::kv_cache_parameters::KvTransferParamsEncoding::KvTransferParams(value) => {
+                    struct_to_json_v14(value, "vLLM", "kv_transfer_params")
+                        .map_err(|error| Status::invalid_argument(error.to_string()))
+                }
+                pb::kv_cache_parameters::KvTransferParamsEncoding::KvTransferParamsJson(raw) => {
+                    serde_json::from_str(&raw)
+                        .map_err(|error| Status::invalid_argument(error.to_string()))
+                }
+            })
+            .transpose()?;
         let is_prefill = request_kv
             .as_ref()
             .and_then(|kv| kv.get("do_remote_decode"))
@@ -252,6 +261,7 @@ impl pb::inference_server::Inference for FakeVllm {
                 } else {
                     Vec::new()
                 },
+                ..Default::default()
             };
             yield pb::GenerateResponse {
                 prompt_info: Some(prompt_info),
@@ -422,6 +432,9 @@ impl pb::control_server::Control for FakeVllm {
         &self,
         _request: Request<pb::GetKvEventSourcesRequest>,
     ) -> Result<Response<pb::GetKvEventSourcesResponse>, Status> {
+        if self.hang_kv_event_sources {
+            std::future::pending::<()>().await;
+        }
         Ok(Response::new(pb::GetKvEventSourcesResponse {
             sources: self
                 .kv_ranks_override
@@ -772,6 +785,31 @@ async fn collect_result(
         .collect::<Vec<_>>()
         .await;
     items.into_iter().collect()
+}
+
+#[tokio::test]
+async fn startup_deadline_covers_kv_event_source_discovery() {
+    let server = FakeServer::start(FakeVllm {
+        hang_kv_event_sources: true,
+        ..Default::default()
+    })
+    .await;
+    let mut options = options(&server.endpoint);
+    options.transport.startup_deadline = std::time::Duration::from_secs(2);
+    options.kv_transfer_config = Some(json!({"kv_connector_extra_config": {
+        "dynamo_state_agent": {"raw_advertise_host": "10.1.2.3"},
+    }}));
+    let (engine, _) = VllmEngine::connect(options).await.unwrap();
+    let error = tokio::time::timeout(std::time::Duration::from_secs(5), engine.start(0))
+        .await
+        .expect("engine startup should time out")
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("GetKvEventSources exceeded the total vLLM startup deadline"),
+        "{error}"
+    );
 }
 
 #[tokio::test]
@@ -1679,7 +1717,7 @@ async fn assert_encoder_cache_handoff(mut source_request: PreprocessedRequest) {
                 .kv
                 .as_ref()
                 .expect("encode cache parameters")
-                .ec_transfer_params
+                .ec_transfer_params_encoding
                 .is_none()
         );
     }
@@ -1713,16 +1751,17 @@ async fn assert_encoder_cache_handoff(mut source_request: PreprocessedRequest) {
             .cloned()
             .expect("downstream request");
         assert_eq!(wire_media(&downstream_wire), expected_media, "{topology}");
-        let forwarded_ec = struct_to_json_v14(
-            downstream_wire
-                .kv
-                .as_ref()
-                .and_then(|kv| kv.ec_transfer_params.clone())
-                .expect("forwarded EC metadata"),
-            "vLLM",
-            "ec_transfer_params",
-        )
-        .expect("EC metadata JSON");
+        let Some(pb::kv_cache_parameters::EcTransferParamsEncoding::EcTransferParams(
+            forwarded_ec_struct,
+        )) = downstream_wire
+            .kv
+            .as_ref()
+            .and_then(|kv| kv.ec_transfer_params_encoding.clone())
+        else {
+            panic!("{topology}: missing forwarded EC metadata");
+        };
+        let forwarded_ec = struct_to_json_v14(forwarded_ec_struct, "vLLM", "ec_transfer_params")
+            .expect("EC metadata JSON");
         assert_eq!(forwarded_ec, expected_ec, "{topology}");
 
         if mode.is_prefill() {
@@ -1759,13 +1798,15 @@ async fn assert_encoder_cache_handoff(mut source_request: PreprocessedRequest) {
                 .expect("decode request");
             assert_eq!(wire_media(&decode_wire), expected_media);
             let decode_cache = decode_wire.kv.expect("decode cache parameters");
-            assert!(decode_cache.kv_transfer_params.is_some());
-            let decode_ec = struct_to_json_v14(
-                decode_cache.ec_transfer_params.expect("decode EC metadata"),
-                "vLLM",
-                "ec_transfer_params",
-            )
-            .expect("decode EC metadata JSON");
+            assert!(decode_cache.kv_transfer_params_encoding.is_some());
+            let Some(pb::kv_cache_parameters::EcTransferParamsEncoding::EcTransferParams(
+                decode_ec_struct,
+            )) = decode_cache.ec_transfer_params_encoding
+            else {
+                panic!("missing decode EC metadata");
+            };
+            let decode_ec = struct_to_json_v14(decode_ec_struct, "vLLM", "ec_transfer_params")
+                .expect("decode EC metadata JSON");
             assert_eq!(decode_ec, expected_ec);
         }
     }
@@ -2571,12 +2612,13 @@ async fn prefill_decode_handoff_is_opaque_and_repeatable() {
 
         let requests = server.service.requests.lock().await;
         let decode_wire = requests.last().unwrap().kv.as_ref().unwrap();
-        let decoded = struct_to_json_v14(
-            decode_wire.kv_transfer_params.clone().unwrap(),
-            "vLLM",
-            "kv_transfer_params",
-        )
-        .unwrap();
+        let Some(pb::kv_cache_parameters::KvTransferParamsEncoding::KvTransferParams(
+            decode_kv_struct,
+        )) = decode_wire.kv_transfer_params_encoding.clone()
+        else {
+            panic!("missing decode kv_transfer_params");
+        };
+        let decoded = struct_to_json_v14(decode_kv_struct, "vLLM", "kv_transfer_params").unwrap();
         // Every field round-trips opaquely except remote_port, which the sidecar
         // stringifies so vLLM builds a valid NIXL side-channel URL (a protobuf
         // Struct number would reach the engine as `20097.0`).

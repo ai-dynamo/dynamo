@@ -74,9 +74,19 @@ impl KvStateAttachmentOwner {
         worker_id: WorkerId,
         descriptors: Vec<KvStateAttachmentDescriptor>,
     ) -> Result<Arc<Self>> {
+        let shutdown = endpoint.component().drt().primary_token();
+        Self::start_with_shutdown(endpoint, worker_id, descriptors, &shutdown).await
+    }
+
+    pub(crate) async fn start_with_shutdown(
+        endpoint: Endpoint,
+        worker_id: WorkerId,
+        descriptors: Vec<KvStateAttachmentDescriptor>,
+        shutdown: &CancellationToken,
+    ) -> Result<Arc<Self>> {
         validate_descriptors(&descriptors)?;
         let component = endpoint.component().clone();
-        let host = discover_single_host(&component).await?;
+        let host = discover_single_host(&component, shutdown).await?;
         let producer_instance = producer_instance(&endpoint).await?;
 
         let intents = materialize_intents(&host, &producer_instance, worker_id, descriptors)?;
@@ -88,7 +98,7 @@ impl KvStateAttachmentOwner {
             registrations: Arc::new(Mutex::new(Vec::new())),
             closed: AtomicBool::new(false),
         });
-        register_transaction(owner.clone()).await?;
+        register_transaction(owner.clone(), shutdown).await?;
         Ok(owner)
     }
 
@@ -191,15 +201,15 @@ fn validate_descriptors(descriptors: &[KvStateAttachmentDescriptor]) -> Result<(
 /// Resolve the single live V2 state-agent host for this component's namespace.
 async fn discover_single_host(
     component: &dynamo_runtime::component::Component,
+    shutdown: &CancellationToken,
 ) -> Result<KvStateHostAdvertisement> {
     let namespace = component.namespace().name();
     let discovery = component.drt().discovery();
-    let shutdown = component.drt().primary_token();
     await_single_host(
         discovery.as_ref(),
         &namespace,
         host_discovery_timeout(|key| std::env::var_os(key)),
-        &shutdown,
+        shutdown,
     )
     .await
 }
@@ -244,7 +254,12 @@ async fn await_single_host(
     // restarts. TODO(#13044): watch and reselect the host after startup when
     // rolling host replacement and Kubernetes lifecycle are supported.
     if timeout.is_zero() {
-        return match list_single_host(discovery, namespace).await? {
+        let host = tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => anyhow::bail!("shutdown before the KV state-agent host appeared"),
+            result = list_single_host(discovery, namespace) => result?,
+        };
+        return match host {
             Some(host) => Ok(host),
             None => Err(exactly_one_host_error(0)),
         };
@@ -369,11 +384,15 @@ async fn producer_instance(endpoint: &Endpoint) -> Result<Instance> {
     })
 }
 
-async fn register_transaction(owner: Arc<KvStateAttachmentOwner>) -> Result<()> {
+async fn register_transaction(
+    owner: Arc<KvStateAttachmentOwner>,
+    shutdown: &CancellationToken,
+) -> Result<()> {
     let (finished, result) = oneshot::channel();
+    let (accept, accepted) = oneshot::channel();
     let discovery = owner.component.drt().discovery();
     let host = owner.host.clone();
-    let intents = owner.intents.values().cloned().collect();
+    let mut intents = owner.intents.values().cloned().collect::<Vec<_>>();
     let registrations = owner.registrations.clone();
     let lease = owner.component.drt().primary_token();
     owner
@@ -382,31 +401,43 @@ async fn register_transaction(owner: Arc<KvStateAttachmentOwner>) -> Result<()> 
         .runtime()
         .secondary()
         .spawn(async move {
-            run_registration_transaction(discovery, host, intents, registrations, lease, finished)
-                .await;
+            let outcome = register_all(
+                discovery.clone(),
+                &host,
+                &mut intents,
+                registrations.clone(),
+                lease.clone(),
+            )
+            .await;
+            finish_registration(discovery, registrations, lease, finished, accepted, outcome).await;
         });
-    result
-        .await
-        .context("state-agent intent transaction task terminated")?
+    await_registration(result, accept, shutdown).await
 }
 
-async fn run_registration_transaction(
+async fn await_registration(
+    result: oneshot::Receiver<Result<()>>,
+    accept: oneshot::Sender<()>,
+    shutdown: &CancellationToken,
+) -> Result<()> {
+    tokio::select! {
+        biased;
+        _ = shutdown.cancelled() => anyhow::bail!("shutdown during KV state-agent intent registration"),
+        outcome = result => outcome.context("state-agent intent transaction task terminated")??,
+    }
+    accept
+        .send(())
+        .map_err(|_| anyhow::anyhow!("state-agent intent transaction task terminated"))
+}
+
+async fn finish_registration(
     discovery: Arc<dyn Discovery>,
-    host: KvStateHostAdvertisement,
-    mut intents: Vec<KvStateAttachmentIntent>,
     registrations: Arc<Mutex<Vec<DiscoveryInstance>>>,
     lease: CancellationToken,
     finished: oneshot::Sender<Result<()>>,
+    accepted: oneshot::Receiver<()>,
+    outcome: Result<()>,
 ) {
-    let outcome = register_all(
-        discovery.clone(),
-        &host,
-        &mut intents,
-        registrations.clone(),
-        lease.clone(),
-    )
-    .await;
-    if finished.send(outcome).is_err() {
+    if finished.send(outcome).is_err() || accepted.await.is_err() {
         let registrations = std::mem::take(&mut *registrations.lock().await);
         cleanup_registrations_required(discovery, registrations, lease).await;
     }
@@ -712,21 +743,34 @@ mod tests {
     async fn cancelled_registration_transaction_rolls_back_every_intent() {
         let discovery = ControlledDiscovery::new(None, Some(2));
         let registrations = Arc::new(Mutex::new(Vec::new()));
-        let intents = materialize_intents(&host(), &instance("producer", 11), 17, descriptors())
-            .unwrap()
-            .into_values()
-            .collect();
+        let mut intents: Vec<_> =
+            materialize_intents(&host(), &instance("producer", 11), 17, descriptors())
+                .unwrap()
+                .into_values()
+                .collect();
         let (finished, result) = oneshot::channel();
-        let task = tokio::spawn(run_registration_transaction(
-            discovery.clone(),
-            host(),
-            intents,
-            registrations.clone(),
-            CancellationToken::new(),
-            finished,
-        ));
+        let (accept, accepted) = oneshot::channel();
+        let shutdown = CancellationToken::new();
+        let task = tokio::spawn({
+            let discovery = discovery.clone();
+            let registrations = registrations.clone();
+            async move {
+                let lease = CancellationToken::new();
+                let outcome = register_all(
+                    discovery.clone(),
+                    &host(),
+                    &mut intents,
+                    registrations.clone(),
+                    lease.clone(),
+                )
+                .await;
+                finish_registration(discovery, registrations, lease, finished, accepted, outcome)
+                    .await;
+            }
+        });
         discovery.registration_paused.notified().await;
-        drop(result);
+        shutdown.cancel();
+        assert!(await_registration(result, accept, &shutdown).await.is_err());
         discovery.continue_registration.notify_one();
         task.await.unwrap();
 

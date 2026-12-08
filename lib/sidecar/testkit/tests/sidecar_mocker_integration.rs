@@ -7,6 +7,12 @@ use dynamo_backend_common::{
     LLMEngine, LLMEngineOutput, PreprocessedRequest,
 };
 use dynamo_frontend_protocols::worker::preprocessor::{PrefillResult, RoutingHints};
+use dynamo_kv_indexer::host::KvStateProtocolVersion;
+use dynamo_runtime::component::{Instance, TransportType};
+use dynamo_runtime::discovery::{
+    DiscoveryInstance, DiscoveryQuery, DiscoverySpec, EventScope, EventSourceQuery,
+};
+use dynamo_runtime::pipeline::AsyncEngine;
 use dynamo_sidecar_testkit::assert::{failure, terminal};
 use dynamo_sidecar_testkit::bounded;
 use dynamo_sidecar_testkit::control::{
@@ -14,11 +20,19 @@ use dynamo_sidecar_testkit::control::{
     StreamPoint,
 };
 use dynamo_sidecar_testkit::fixtures::{Outputs, collect, request};
+use dynamo_state_sync::membership::kv_state_agent::{
+    KV_STATE_ATTACHMENT_INTENT_TOPIC_V2, KV_STATE_HOST_TOPIC_V2, KvStateAttachmentIntent,
+    KvStateHostAdvertisement,
+};
 use futures::{StreamExt, poll, stream::BoxStream};
 use serde_json::json;
 
 #[allow(dead_code)]
 mod support;
+
+#[path = "support/process.rs"]
+#[allow(dead_code)]
+mod process;
 
 use support::sglang::{self as sglang_fixture, http};
 use support::vllm as vllm_fixture;
@@ -36,6 +50,141 @@ fn after_token_responses(count: usize, action: StreamAction) -> RequestPlan {
         }),
         ..Default::default()
     }
+}
+
+#[tokio::test]
+async fn vllm_worker_attaches_state_agent_and_forwards_lossless_fetch() {
+    use dynamo_frontend_protocols::worker::preprocessor::{KvHint, KvHintAction};
+    use dynamo_vllm::proto::{KvEventSource, kv_hint_action::PayloadEncoding};
+
+    let env = process::Environment::new().await;
+    let control = Controller::default();
+    let mut fixture = vllm_fixture::Fixture::start(
+        control.clone(),
+        FixtureConfig {
+            model: env.model.clone(),
+            ..Default::default()
+        },
+    )
+    .await;
+    let owner = "01010101010101010101010101010101:02020202020202020202020202020202/0303030303030303/00000000000000000000000000000000";
+    let topic = "b63c8253127ddaf1";
+    fixture.set_kv_event_sources(vec![KvEventSource {
+        endpoint: "tcp://127.0.0.1:23084".into(),
+        transport: "zmq".into(),
+        topic: topic.into(),
+        data_parallel_rank: Some(0),
+        ..Default::default()
+    }]);
+    let host = Instance {
+        namespace: env.namespace.clone(),
+        component: "kv_state_agent".into(),
+        endpoint: "control".into(),
+        instance_id: 1,
+        transport: TransportType::Tcp("tcp://127.0.0.1:28001".into()),
+        device_type: None,
+        request_plane_codec: None,
+    };
+    let discovery = env.runtime.discovery();
+    discovery
+        .register(DiscoverySpec::EventSource {
+            scope: EventScope::Component {
+                namespace: env.namespace.clone(),
+                component: host.component.clone(),
+            },
+            topic: KV_STATE_HOST_TOPIC_V2.into(),
+            publisher_id: host.instance_id,
+            metadata: serde_json::to_value(KvStateHostAdvertisement {
+                protocol_version: KvStateProtocolVersion::V2,
+                host_instance: host.clone(),
+                control_target: host.clone(),
+                max_slots: 1,
+            })
+            .unwrap(),
+        })
+        .await
+        .unwrap();
+    let intents = DiscoveryQuery::EventSources(EventSourceQuery::topic(
+        env.namespace.as_str(),
+        host.component.as_str(),
+        KV_STATE_ATTACHMENT_INTENT_TOPIC_V2,
+    ));
+    let transfer = json!({"kv_connector_extra_config": {
+        "dynamo_state_agent": {"raw_advertise_host": "10.1.2.3", "cache_owner_ids": {"0": owner}},
+        "secondary_tiers": [{"type": "kvcr", "router_capabilities": ["router_hint"],
+            "secondary_g2_slots": 12, "control_advertise_host": "10.1.2.3", "control_ports": [17771]}]
+    }}).to_string();
+    let mut worker = env.spawn_with_args::<vllm_fixture::Fixture>(
+        &fixture.endpoint(),
+        DisaggregationMode::Aggregated,
+        5,
+        &["--vllm-kv-transfer-config", &transfer],
+    );
+    let router = env.ready("backend").await;
+    let cards = env.cards().await;
+    let [card] = cards.as_slice() else {
+        panic!("expected one Worker card")
+    };
+    assert_eq!(
+        card.runtime_config.kv_event_source_mode.as_deref(),
+        Some("state_agent_v2")
+    );
+    assert_eq!(card.runtime_config.cache_owner_capacity_blocks, Some(12));
+    assert!(
+        !card
+            .runtime_config
+            .runtime_data
+            .contains_key("router_hint_source_control_endpoints")
+    );
+    let published = discovery.list(intents.clone()).await.unwrap();
+    let [DiscoveryInstance::EventSource { metadata, .. }] = published.as_slice() else {
+        panic!("expected one state-agent attachment intent");
+    };
+    let intent: KvStateAttachmentIntent = serde_json::from_value(metadata.clone()).unwrap();
+    assert_eq!(intent.cache_owner_id.to_string(), owner);
+    assert_eq!(intent.target_host, host);
+    assert_eq!(intent.raw_topic, topic);
+    let endpoint = "tcp://10.1.2.3:17771";
+    assert_eq!(
+        intent.router_hint_source.unwrap().source_control_endpoint,
+        endpoint
+    );
+
+    let id = "lossless-fetch";
+    let handle = control.request(id, RequestPlan::default());
+    let mut request = env.request(id, 3);
+    let hash = (1_u64 << 53) + 1;
+    let payload = json!({"source_control_endpoint": endpoint, "block_hashes": [hash]});
+    request.kv_hint = Some(KvHint::new(
+        id,
+        vec![KvHintAction {
+            action_id: id.into(),
+            action_type: "kv.fetch".into(),
+            action_version: "1.0".into(),
+            payload: serde_json::from_value(payload.clone()).unwrap(),
+        }],
+    ));
+    let stream = bounded("send fetch through Worker", router.generate(request))
+        .await
+        .unwrap();
+    let result = process::outputs(stream).await;
+    terminal(result, &handle.tokens(), 4, FinishReason::Length);
+    let hints = handle.native_request().unwrap().kv_hints.unwrap();
+    let [action] = hints.actions.as_slice() else {
+        panic!("expected one native KV hint");
+    };
+    assert_eq!(action.action_type, "kv.fetch");
+    let Some(PayloadEncoding::PayloadJson(json)) = &action.payload_encoding else {
+        panic!("expected lossless JSON");
+    };
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(json).unwrap(),
+        payload
+    );
+
+    worker.shutdown().await;
+    assert!(discovery.list(intents).await.unwrap().is_empty());
+    fixture.shutdown().await;
 }
 
 async fn checkpoint_outputs<P: Protocol>(
@@ -1144,6 +1293,43 @@ async fn http_checkpoint(
 // publishes its worker group, whose lookup must not find the startup deadline
 // already spent by the readiness wait.
 #[tokio::test]
+async fn sglang_inventory_preserves_legacy_event_sources_for_direct_mode() {
+    use dynamo_sglang::proto::KvEventSource as NativeKvEventSource;
+
+    let fixture =
+        sglang_fixture::Fixture::start(Controller::default(), FixtureConfig::default()).await;
+    fixture.override_discovery(
+        None,
+        vec![Box::new(|info| {
+            let deployment = info.deployment_info.as_mut().unwrap();
+            deployment.enable_hierarchical_cache = true;
+            deployment.page_size = Some(64);
+            deployment.kv_event_sources = vec![NativeKvEventSource {
+                dp_rank: 0,
+                block_size: 64,
+                endpoint: "tcp://worker:23081".into(),
+                topic: "legacy".into(),
+            }];
+            info.internal_states = vec![json!({
+                "kv_hint_sources": [{"dp_rank":0,"source_control_endpoint":"tcp://worker:24100",
+                    "capabilities":["router_hint","kvcr_inventory"],
+                    "cache_owner_id":"01010101010101010101010101010101:02020202020202020202020202020202/0303030303030303/00000000000000000000000000000000"}],
+                "kv_event_sources": [{"dp_rank":0,"endpoint":"tcp://worker:23080",
+                    "block_size":64,"topic":"inventory","format":"dynamo"}],
+            }).to_string()];
+        })],
+    );
+    let engine = fixture.engine().await;
+    engine.start(0).await.unwrap();
+    assert_eq!(engine.inventory_sources().await.unwrap().len(), 1);
+    let events = engine.kv_event_sources().await.unwrap();
+    assert!(
+        matches!(events.as_slice(), [dynamo_backend_common::KvEventSource::Zmq { topic, .. }] if topic == "legacy")
+    );
+    engine.cleanup().await.unwrap();
+}
+
+#[tokio::test]
 async fn sglang_native_http_unready_degrades_to_grpc() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -1379,13 +1565,25 @@ async fn vllm_generation_controls_preserve_values_over_grpc() {
             terminal(outputs, &handle.tokens(), 3, FinishReason::Length);
             let wire = handle.native_request().expect("native request");
             match control {
-                "reasoning_parser_kwargs" => assert_eq!(
-                    wire.engine_reasoning_gate
-                        .as_ref().unwrap()
-                        .chat_template_kwargs.as_ref().unwrap()
-                        .fields["enable_thinking"].kind,
-                    Some(prost_types_v14::value::Kind::BoolValue(false)),
-                ),
+                "reasoning_parser_kwargs" => {
+                    let Some(
+                        pb::engine_reasoning_gate::ChatTemplateKwargsEncoding::ChatTemplateKwargs(
+                            kwargs,
+                        ),
+                    ) = wire
+                        .engine_reasoning_gate
+                        .as_ref()
+                        .unwrap()
+                        .chat_template_kwargs_encoding
+                        .as_ref()
+                    else {
+                        panic!("missing chat_template_kwargs");
+                    };
+                    assert_eq!(
+                        kwargs.fields["enable_thinking"].kind,
+                        Some(prost_types_v14::value::Kind::BoolValue(false)),
+                    );
+                }
                 "reasoning_ended" => assert_eq!(
                     wire.engine_reasoning_gate.as_ref().unwrap().reasoning_ended,
                     Some(false)

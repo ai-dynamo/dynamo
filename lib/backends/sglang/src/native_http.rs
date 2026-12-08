@@ -69,6 +69,17 @@ pub(crate) fn request(
     body.insert("input_ids".into(), serde_json::json!(request.token_ids));
     body.insert("rid".into(), Value::String(rid.clone()));
     body.insert("stream".into(), Value::Bool(true));
+    body.remove("kv_hints");
+    if let Some(hint) = request.kv_hint.as_ref().filter(|_| {
+        matches!(
+            mode,
+            DisaggregationMode::Aggregated | DisaggregationMode::Prefill
+        )
+    }) {
+        let hint = serde_json::to_value(protocol::kv_hint_to_proto(hint))
+            .map_err(|error| client::protocol_error(format!("invalid KV hint: {error}")))?;
+        body.insert("kv_hints".into(), hint);
+    }
 
     let routing = request.routing.as_ref();
     if let Some(priority) = routing.and_then(|routing| routing.priority) {
@@ -833,6 +844,85 @@ mod tests {
         assert!(native.body.get("priority").is_none());
         assert!(native.body.get("routed_dp_rank").is_none());
         assert_eq!(native.body["lora_path"], "old-adapter");
+    }
+
+    #[test]
+    fn native_request_forwards_lossless_router_hints() {
+        use dynamo_backend_common::{KvHint, KvHintAction};
+        use dynamo_frontend_protocols::worker::preprocessor::BootstrapInfo;
+
+        let hash = u64::MAX;
+        let mut canonical = canonical_request();
+        canonical.extra_args = Some(json!({"sglang_tito": {"kv_hints": {"message_id": "stale"}}}));
+        canonical.kv_hint = Some(KvHint::new(
+            "router",
+            vec![KvHintAction {
+                action_id: "fetch".into(),
+                action_type: "kv.fetch".into(),
+                action_version: "1.0".into(),
+                payload: [("block_hashes".into(), json!([hash]))].into(),
+            }],
+        ));
+        let native = request(
+            &canonical,
+            "rid",
+            DisaggregationMode::Aggregated,
+            target(None, None),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(native.body["kv_hints"]["message_id"], "router");
+        assert_eq!(
+            native.body["kv_hints"]["actions"][0]["payload"]["block_hashes"],
+            json!([hash])
+        );
+        let decoded = serde_json::from_value::<pb::GenerateRequest>(native.body).unwrap();
+        let Some(pb::kv_hints_envelope_or_list::Value::One(hints)) =
+            decoded.kv_hints.and_then(|envelope| envelope.value)
+        else {
+            panic!("expected one KV hints envelope");
+        };
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(hints.actions[0].payload.as_deref().unwrap())
+                .unwrap()["block_hashes"],
+            json!([hash])
+        );
+
+        let prefill = request(
+            &canonical,
+            "rid",
+            DisaggregationMode::Prefill,
+            target(Some("worker"), Some(1234)),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(prefill.body["kv_hints"]["message_id"], "router");
+
+        canonical.bootstrap_info = Some(BootstrapInfo {
+            bootstrap_host: "worker".into(),
+            bootstrap_port: 1234,
+            ..Default::default()
+        });
+        let decode = request(
+            &canonical,
+            "rid",
+            DisaggregationMode::Decode,
+            target(None, None),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(decode.body.get("kv_hints").is_none());
+
+        canonical.kv_hint = None;
+        let native = request(
+            &canonical,
+            "rid",
+            DisaggregationMode::Aggregated,
+            target(None, None),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(native.body.get("kv_hints").is_none());
     }
 
     #[test]

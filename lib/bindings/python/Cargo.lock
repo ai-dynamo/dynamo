@@ -2177,6 +2177,7 @@ dependencies = [
  "prost 0.14.4",
  "prost-types 0.13.5",
  "prost-types 0.14.4",
+ "rand 0.9.4",
  "rmp-serde",
  "serde",
  "serde_json",
@@ -2534,7 +2535,6 @@ dependencies = [
  "dynamo-state-sync",
  "futures",
  "prometheus",
- "rand 0.9.4",
  "serde",
  "serde_json",
  "tokio",
@@ -3571,6 +3571,7 @@ dependencies = [
  "prost-types 0.14.4",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tokio",
  "tokio-util",
  "tonic 0.14.6",
@@ -3589,6 +3590,7 @@ dependencies = [
  "dynamo-backend-common",
  "dynamo-sidecar-common",
  "dynamo-vllm",
+ "serde_json",
 ]
 
 [[package]]
@@ -10494,9 +10496,8 @@ dependencies = [
 
 [[package]]
 name = "vllm-proto"
-version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "556c39cab83e7b52b85503df323ea8bcc8a65a217be9bd4219d8d831ae20d31b"
+version = "0.7.0"
+source = "git+https://github.com/vllm-project/vllm?rev=9ee2a58385840d2860afd6d3875aec51f306cd8d#9ee2a58385840d2860afd6d3875aec51f306cd8d"
 dependencies = [
  "prost 0.14.4",
  "prost-types 0.14.4",

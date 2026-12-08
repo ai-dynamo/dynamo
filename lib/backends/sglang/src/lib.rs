@@ -28,6 +28,7 @@ pub mod direct;
 mod discovery;
 mod engine;
 pub mod generate_format;
+mod kv_hints;
 mod listeners;
 mod native_http;
 mod node;

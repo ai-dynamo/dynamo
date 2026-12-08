@@ -46,6 +46,7 @@ dynamo-rl = { workspace = true }
 dynamo-router-protocol = { workspace = true }
 
 anyhow = { workspace = true }
+rand = { workspace = true }
 arc-swap = "1.9.1"
 async-stream = { workspace = true }
 async-trait = { workspace = true }

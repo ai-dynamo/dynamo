@@ -44,6 +44,7 @@ pub struct Fixture {
     scripted: Arc<Mutex<HashMap<String, Vec<pb::GenerateResponse>>>>,
     served_model_name: Arc<Mutex<Option<String>>>,
     reasoning_parser: Arc<Mutex<String>>,
+    kv_event_sources: Arc<Mutex<Option<Vec<pb::KvEventSource>>>>,
     readiness: watch::Sender<Option<bool>>,
     health_received: watch::Receiver<bool>,
     health: tonic_health::server::HealthReporter,
@@ -63,6 +64,10 @@ impl Fixture {
 
     pub fn set_reasoning_parser(&self, parser: &str) {
         *self.reasoning_parser.lock().unwrap() = parser.to_owned();
+    }
+
+    pub fn set_kv_event_sources(&self, sources: Vec<pb::KvEventSource>) {
+        *self.kv_event_sources.lock().unwrap() = Some(sources);
     }
 
     pub fn respond(&self, request_id: &str, responses: Vec<pb::GenerateResponse>) {
@@ -101,12 +106,14 @@ impl SidecarFixture for Fixture {
         let scripted = Arc::new(Mutex::new(HashMap::new()));
         let served_model_name = Arc::new(Mutex::new(None));
         let reasoning_parser = Arc::new(Mutex::new(String::new()));
+        let kv_event_sources = Arc::new(Mutex::new(None));
         let controlled = ControlledService {
             inner: service.clone(),
             control,
             scripted: scripted.clone(),
             served_model_name: served_model_name.clone(),
             reasoning_parser: reasoning_parser.clone(),
+            kv_event_sources: kv_event_sources.clone(),
         };
         let control_service = controlled.clone();
         let health = tonic_health::server::HealthReporter::new();
@@ -147,6 +154,7 @@ impl SidecarFixture for Fixture {
             scripted,
             served_model_name,
             reasoning_parser,
+            kv_event_sources,
             readiness,
             health_received,
             health,
@@ -219,17 +227,11 @@ impl WireFixture for Fixture {
         assert_eq!(native.temperature, request.sampling_options.temperature);
         assert_eq!(
             native.decoding.as_ref().unwrap().presence_penalty,
-            request
-                .sampling_options
-                .presence_penalty
-                .unwrap_or_default()
+            request.sampling_options.presence_penalty
         );
         assert_eq!(
             native.decoding.as_ref().unwrap().frequency_penalty,
-            request
-                .sampling_options
-                .frequency_penalty
-                .unwrap_or_default()
+            request.sampling_options.frequency_penalty
         );
         assert!(native.response.as_ref().unwrap().output_logprobs);
         assert!(native.response.as_ref().unwrap().prompt_logprobs);
@@ -360,6 +362,7 @@ struct ControlledService {
     scripted: Arc<Mutex<HashMap<String, Vec<pb::GenerateResponse>>>>,
     served_model_name: Arc<Mutex<Option<String>>>,
     reasoning_parser: Arc<Mutex<String>>,
+    kv_event_sources: Arc<Mutex<Option<Vec<pb::KvEventSource>>>>,
 }
 
 impl ControlledService {
@@ -419,6 +422,17 @@ macro_rules! delegate_control {
                 Ok(response)
             }
 
+            async fn get_kv_event_sources(
+                &self,
+                request: Request<pb::GetKvEventSourcesRequest>,
+            ) -> Result<Response<pb::GetKvEventSourcesResponse>, Status> {
+                let sources = self.kv_event_sources.lock().unwrap().clone();
+                match sources {
+                    Some(sources) => Ok(Response::new(pb::GetKvEventSourcesResponse { sources })),
+                    None => self.inner.get_kv_event_sources(request).await,
+                }
+            }
+
             $(
                 async fn $method(
                     &self,
@@ -438,7 +452,6 @@ delegate_control! {
     load_lora(pb::LoadLoraRequest) -> pb::LoadLoraResponse;
     unload_lora(pb::UnloadLoraRequest) -> pb::UnloadLoraResponse;
     list_loras(pb::ListLorasRequest) -> pb::ListLorasResponse;
-    get_kv_event_sources(pb::GetKvEventSourcesRequest) -> pb::GetKvEventSourcesResponse;
     pause_generation(pb::PauseGenerationRequest) -> pb::PauseGenerationResponse;
     resume_generation(pb::ResumeGenerationRequest) -> pb::ResumeGenerationResponse;
     is_paused(pb::IsPausedRequest) -> pb::IsPausedResponse;
@@ -608,7 +621,12 @@ impl HandoffFixture for Fixture {
             .into_iter()
             .find_map(|response| response.outputs?.finish_info?.kv_transfer_params)
             .expect("native prefill handoff");
-        let mut forwarded = decode_wire.kv.unwrap().kv_transfer_params.unwrap();
+        let Some(pb::kv_cache_parameters::KvTransferParamsEncoding::KvTransferParams(
+            mut forwarded,
+        )) = decode_wire.kv.unwrap().kv_transfer_params_encoding
+        else {
+            panic!("missing decode kv_transfer_params");
+        };
         assert_eq!(
             forwarded.fields["mocker_request_id"].kind,
             Some(prost_types_v14::value::Kind::StringValue(id.to_string()))

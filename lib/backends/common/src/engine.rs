@@ -138,6 +138,8 @@ pub struct LlmRegistration {
     /// means "not advertised"; the planner treats the backend as having
     /// no KV-capacity hint.
     pub total_kv_blocks: Option<u64>,
+    /// Per-rank CacheOwner capacity in router KV blocks, when known.
+    pub cache_owner_capacity_blocks: Option<u64>,
     /// Maximum number of concurrent in-flight sequences.
     pub max_num_seqs: Option<u64>,
     /// Maximum tokens the engine will process in a single batched step.
@@ -325,6 +327,13 @@ pub trait LLMEngine: Send + Sync + 'static {
     /// KV event sources advertised by this engine, one per dp_rank.
     /// Empty by default (engine opts out of KV-aware routing).
     async fn kv_event_sources(&self) -> Result<Vec<KvEventSource>, DynamoError> {
+        Ok(Vec::new())
+    }
+
+    /// Raw inventory streams owned by the engine and consumed by a state agent.
+    async fn inventory_sources(
+        &self,
+    ) -> Result<Vec<crate::state_agent::InventorySource>, DynamoError> {
         Ok(Vec::new())
     }
 
