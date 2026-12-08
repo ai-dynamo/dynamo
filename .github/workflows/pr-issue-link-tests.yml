@@ -23,13 +23,12 @@ name: PR Issue Link Tests
 on:
   pull_request:
     paths:
-      - ".github/workflows/pr-issue-link.yml"
-      - ".github/workflows/pr-issue-link-tests.yml"
+      - ".github/workflows/*.yml"
+      - ".github/workflows/*.yaml"
       - ".github/workflows/pr_issue_link.py"
       - ".github/workflows/test_pr_issue_link.py"
       - ".github/workflows/release_line.py"
       - ".github/workflows/test_release_line.py"
-      - ".github/workflows/linear-release-sync.yml"
 
 jobs:
   unit-tests:
