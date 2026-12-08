@@ -6468,13 +6468,13 @@ fn listed_hints_reject_every_non_kv_mode() {
         r#"
 worker_selection:
   aggregated:
-    type: dynamo-default-cost-fn
+    type: dynamo-linear-cost-fn
     hints:
       - type: some_hint
   prefill:
-    type: dynamo-default-cost-fn
+    type: dynamo-linear-cost-fn
     hints: []
-  decode: dynamo-default-cost-fn
+  decode: dynamo-linear-cost-fn
 "#,
     )
     .unwrap();

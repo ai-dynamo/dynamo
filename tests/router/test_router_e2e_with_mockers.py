@@ -1510,7 +1510,7 @@ def test_disagg_per_role_policy_file(
     }
     policy_file = tmp_path / "policy.yaml"
     policy_file.write_text(
-        "worker_selection:\n  prefill: dynamo-default-cost-fn\n  decode: round-robin\n"
+        "worker_selection:\n  prefill: dynamo-linear-cost-fn\n  decode: round-robin\n"
     )
 
     with launch_disagg_workers(

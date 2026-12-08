@@ -295,7 +295,7 @@ def run_disagg_kv_event_publisher_disabled_test(
         extra_env={
             "DYN_LOGGING_JSONL": "1",
             "DYN_LOG": "info",
-            "DYN_ROUTER_DECODE_POLICY": "dynamo-default-cost-fn",
+            "DYN_ROUTER_DECODE_POLICY": "dynamo-linear-cost-fn",
         },
     ) as frontend:
         with worker_context_factory(shared_namespace) as (

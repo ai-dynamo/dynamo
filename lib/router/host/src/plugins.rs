@@ -146,7 +146,7 @@ mod tests {
         let file = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(
             file.path(),
-            "worker_selection:\n  aggregated: dynamo-default-cost-fn\n  prefill: default\n",
+            "worker_selection:\n  aggregated: dynamo-linear-cost-fn\n  prefill: default\n",
         )
         .unwrap();
         let config = KvRouterConfig {

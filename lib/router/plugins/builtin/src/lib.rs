@@ -199,7 +199,7 @@ worker_selection:
       - type: kv_fetch
         parameters: {min_additional_blocks: 2}
   decode: kvcr
-  aggregated: dynamo-default-cost-fn
+  aggregated: dynamo-linear-cost-fn
 "#,
             ))
             .unwrap();
@@ -213,7 +213,7 @@ worker_selection:
         // Any other policy runs it only when its role lists it.
         let listed = registry
             .resolve_hint_policies(&config(
-                "worker_selection:\n  prefill:\n    type: dynamo-default-cost-fn\n    hints:\n      - type: kv_fetch\n",
+                "worker_selection:\n  prefill:\n    type: dynamo-linear-cost-fn\n    hints:\n      - type: kv_fetch\n",
             ))
             .unwrap();
         assert_eq!(listed.names(WorkerType::Prefill), ["kv_fetch"]);

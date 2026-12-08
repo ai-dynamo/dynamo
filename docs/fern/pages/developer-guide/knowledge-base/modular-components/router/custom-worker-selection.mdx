@@ -789,12 +789,12 @@ The [example README](https://github.com/ai-dynamo/dynamo/blob/main/examples/rout
 
 ## Default Policy Plugin
 
-To give a worker role its own default-policy settings, select `dynamo-default-cost-fn`:
+To give a worker role its own additive policy settings, select `dynamo-linear-cost-fn`:
 
 ```yaml
 worker_selection:
   aggregated:
-    type: dynamo-default-cost-fn
+    type: dynamo-linear-cost-fn
     parameters:
       overlap_score_credit: 1.0
       prefill_load_scale: 1.0

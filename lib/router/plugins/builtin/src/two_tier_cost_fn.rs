@@ -3,7 +3,7 @@
 
 //! Two-tier worker-selection cost function.
 //!
-//! The `dynamo-default-cost-fn` selector folds cache overlap and load into one additive cost. This policy
+//! The `dynamo-linear-cost-fn` selector folds cache overlap and load into one additive cost. This policy
 //! instead ranks on two tiers, taking the first that applies. For each eligible worker it reads
 //! device and host-pinned KV overlap and active-request count, then:
 //!
@@ -26,14 +26,14 @@
 //! (`DYN_ROUTER_HOST_CACHE_HIT_WEIGHT`, default 0.75), the same one the built-in selector uses.
 //! Setting it to 0.0 reproduces the ported router's device-only cache ranking.
 //!
-//! Ties between equally ranked workers resolve on candidate row order, which the host leaves
-//! unspecified. This matches the ported implementation; note that Dynamo's built-in selector
-//! instead samples uniformly among ties.
+//! Ties between equally ranked workers are sampled uniformly.
 
 use std::cell::RefCell;
 use std::sync::Arc;
 
 use dynamo_kv_router::plugins::worker_selection::*;
+
+use crate::default::sample_minimum;
 
 /// Policy type selected under a `worker_selection` role.
 pub const POLICY_TYPE: &str = "dynamo-two-tier-cost-fn";
@@ -112,7 +112,9 @@ thread_local! {
 }
 
 fn least_loaded(load: &[u64], rows: impl Iterator<Item = usize>) -> Option<usize> {
-    rows.min_by_key(|&row| load[row])
+    sample_minimum(rows.map(|row| (row, load[row])), u64::MAX, |ties| {
+        fastrand::usize(0..ties)
+    })
 }
 
 /// Add disjoint device and host matches with weighted host credit.
@@ -286,6 +288,25 @@ mod tests {
             Box::new(TwoTierCostFnPicker { parameters }),
         );
         case.select(&policy).unwrap()
+    }
+
+    #[test]
+    fn samples_ties_in_both_tiers_and_the_fallback() {
+        fastrand::seed(42);
+        for (device_blocks, active_requests) in [(0, 0), (8, 4)] {
+            let workers = [
+                (A, device_blocks, active_requests),
+                (B, device_blocks, active_requests),
+            ];
+            let observed = (0..32)
+                .map(|_| select(workers))
+                .collect::<std::collections::HashSet<_>>();
+            assert_eq!(observed, [worker(A), worker(B)].into());
+        }
+        let chosen = (0..32)
+            .map(|_| least_loaded(&[0, 40, 0], 0..3).unwrap())
+            .collect::<std::collections::HashSet<_>>();
+        assert_eq!(chosen, [0, 2].into());
     }
 
     #[test]

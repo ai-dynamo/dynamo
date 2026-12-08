@@ -5,14 +5,14 @@
 # KV fetch hints without the `kvcr` scorer.
 worker_selection:
   aggregated:
-    type: dynamo-default-cost-fn
+    type: dynamo-linear-cost-fn
     hints:
       - type: kv_fetch
   prefill:
-    type: dynamo-default-cost-fn
+    type: dynamo-linear-cost-fn
     hints:
       - type: kv_fetch
   decode:
-    type: dynamo-default-cost-fn
+    type: dynamo-linear-cost-fn
     hints:
       - type: kv_fetch

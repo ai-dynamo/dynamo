@@ -8,6 +8,28 @@ use parking_lot::Mutex;
 use std::cell::Cell;
 use std::sync::Arc;
 
+pub(crate) fn sample_minimum<T: PartialOrd>(
+    costs: impl Iterator<Item = (usize, T)>,
+    mut best_cost: T,
+    mut sample: impl FnMut(usize) -> usize,
+) -> Option<usize> {
+    let mut best = None;
+    let mut ties = 0;
+    for (row, cost) in costs {
+        if cost < best_cost {
+            best = Some(row);
+            best_cost = cost;
+            ties = 1;
+        } else if cost == best_cost {
+            ties += 1;
+            if sample(ties) == 0 {
+                best = Some(row);
+            }
+        }
+    }
+    best
+}
+
 fn softmax_sample_index<T>(
     entries: &[T],
     cost: impl Fn(&T) -> f64,
@@ -103,23 +125,15 @@ impl WorkerPicker for DefaultPicker {
             return Ok(0);
         }
         if self.temperature == 0.0 && self.rng.is_none() {
-            let mut best_row = 0;
-            let mut best_cost = f64::INFINITY;
-            let mut ties = 0;
-            for (row, candidate) in candidates.iter().enumerate() {
-                let cost = candidate.cost();
-                if cost < best_cost {
-                    best_row = row;
-                    best_cost = cost;
-                    ties = 1;
-                } else if cost == best_cost {
-                    ties += 1;
-                    if fastrand::usize(0..ties) == 0 {
-                        best_row = row;
-                    }
-                }
-            }
-            return Ok(best_row);
+            return Ok(sample_minimum(
+                candidates
+                    .iter()
+                    .map(ScoredWorkerCandidate::cost)
+                    .enumerate(),
+                f64::INFINITY,
+                |ties| fastrand::usize(0..ties),
+            )
+            .unwrap_or(0));
         }
         let mut buffers = SAMPLING_BUFFERS.take();
         let row = self.sample(candidates, &mut buffers);
@@ -153,22 +167,12 @@ impl DefaultPicker {
         });
         let mut rng = rng.lock();
         let selected = if self.temperature == 0.0 {
-            let mut best = 0;
-            let mut best_cost = f64::INFINITY;
-            let mut ties = 0;
-            for (index, (_, cost)) in buffers.entries.iter().enumerate() {
-                if *cost < best_cost {
-                    best = index;
-                    best_cost = *cost;
-                    ties = 1;
-                } else if *cost == best_cost {
-                    ties += 1;
-                    if rng.usize(0..ties) == 0 {
-                        best = index;
-                    }
-                }
-            }
-            best
+            sample_minimum(
+                buffers.entries.iter().map(|&(_, cost)| cost).enumerate(),
+                f64::INFINITY,
+                |ties| rng.usize(0..ties),
+            )
+            .unwrap_or(0)
         } else {
             softmax_sample_index(
                 &buffers.entries,

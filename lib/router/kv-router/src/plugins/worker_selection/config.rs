@@ -9,7 +9,7 @@
 //! worker_selection:
 //!   aggregated: dynamo-two-tier-cost-fn        # a policy type with default parameters
 //!   decode:
-//!     type: dynamo-default-cost-fn             # a policy type with parameters
+//!     type: dynamo-linear-cost-fn             # a policy type with parameters
 //!     parameters:
 //!       router_temperature: 0.5
 //!     hints:                                   # optional: the role's hints, in run order

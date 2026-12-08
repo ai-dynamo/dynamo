@@ -46,7 +46,7 @@ fn builtin_default_does_not_opt_into_custom_frontend_restrictions() {
 
 #[test]
 fn builtin_registration_preserves_classifiers_and_resolves_mixed_pools() {
-    for selection in ["default", "dynamo-default-cost-fn"] {
+    for selection in ["default", "dynamo-linear-cost-fn"] {
         let mut registry = dynamo_router_policies::default_registry();
         registry
             .register_request_classifier(
@@ -88,6 +88,27 @@ worker_selection:
             ));
         }
     }
+}
+
+#[test]
+fn legacy_additive_name_resolves_to_the_linear_policy() {
+    let mut registry = dynamo_router_policies::default_registry();
+    dynamo_router_policies::register(&mut registry).unwrap();
+    let policies = ["dynamo-default-cost-fn", "dynamo-linear-cost-fn"].map(|name| {
+        let (_file, config) = config(&format!(
+            "worker_selection:\n  aggregated:\n    type: {name}\n    parameters:\n      router_temperature: 0.5\n"
+        ));
+        let factory = registry.resolve(&config).unwrap().unwrap();
+        factory(WorkerSelectionPolicyContext::new(
+            &SelectionConfig::from(&config),
+            WorkerType::Aggregated,
+            RoutingPartitionRef::new("model", "default"),
+        ))
+        .runtime_config()
+        .unwrap()
+    });
+    assert_eq!(policies[0].parameters(), policies[1].parameters());
+    assert_eq!(policies[0].parameters()["router_temperature"], 0.5);
 }
 
 #[test]

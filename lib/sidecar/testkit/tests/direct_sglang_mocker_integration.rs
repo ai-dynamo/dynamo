@@ -9,8 +9,6 @@ use std::time::Duration;
 
 use dynamo_backend_common::DisaggregationMode;
 use dynamo_backend_common::direct::{DirectEngineOptions, DirectEngineSpec, serve_direct_engines};
-use dynamo_model_card::router_config::RouterConfig;
-use dynamo_router_host::plugins::{install_router_plugin_registry, router_plugin_registry};
 use dynamo_router_protocol::worker_type::WorkerType;
 use dynamo_runtime::pipeline::RouterMode;
 use dynamo_sglang::direct::direct_engine_factory;
@@ -55,7 +53,7 @@ impl Engine {
 /// request through it: the host registers each engine on its own, and the
 /// frontend, ready at its first model, admits each engine and the prefill role
 /// on its own too.
-async fn direct_frontend(env: &Environment, engines: &[&Engine], config: RouterConfig) -> Frontend {
+async fn direct_frontend(env: &Environment, engines: &[&Engine], mode: RouterMode) -> Frontend {
     let options = DirectEngineOptions {
         namespace: env.namespace.clone(),
         ..Default::default()
@@ -72,7 +70,7 @@ async fn direct_frontend(env: &Environment, engines: &[&Engine], config: RouterC
     )
     .await
     .unwrap();
-    let frontend = Frontend::start_with_router_config(env, config).await;
+    let frontend = Frontend::start_with_router_mode(env, mode).await;
     bounded("every direct engine serves", async {
         while engines.iter().any(|engine| engine.served() == 0) {
             // A request the frontend cannot route yet fails; the next one is sent.
@@ -99,7 +97,7 @@ async fn round_robin_reaches_every_engine() {
     let env = Environment::process_local().await;
     let a = Engine::start(&env, DisaggregationMode::Aggregated).await;
     let b = Engine::start(&env, DisaggregationMode::Aggregated).await;
-    let frontend = direct_frontend(&env, &[&a, &b], RouterConfig::default()).await;
+    let frontend = direct_frontend(&env, &[&a, &b], RouterMode::RoundRobin).await;
 
     let (a_before, b_before) = (a.served(), b.served());
     for _ in 0..4 {
@@ -116,32 +114,10 @@ async fn round_robin_reaches_every_engine() {
 
 #[tokio::test]
 async fn kv_routing_follows_the_engines_own_kv_events() {
-    temp_env::async_with_vars(
-        [("DYN_ROUTER_WORKER_SELECTION_POLICY", None::<&str>)],
-        check_kv_routing_follows_the_engines_own_kv_events(),
-    )
-    .await;
-}
-
-async fn check_kv_routing_follows_the_engines_own_kv_events() {
-    let mut registry = router_plugin_registry();
-    dynamo_router_policies::register(&mut registry).unwrap();
-    assert!(install_router_plugin_registry(registry));
-    let policy_file = tempfile::NamedTempFile::new().unwrap();
-    std::fs::write(
-        policy_file.path(),
-        "worker_selection:\n  aggregated: dynamo-default-cost-fn\n",
-    )
-    .unwrap();
-    let mut config = RouterConfig {
-        router_mode: RouterMode::KV,
-        ..Default::default()
-    };
-    config.kv_router_config.router_policy_config = Some(policy_file.path().display().to_string());
     let env = Environment::process_local().await;
     let a = Engine::start(&env, DisaggregationMode::Aggregated).await;
     let b = Engine::start(&env, DisaggregationMode::Aggregated).await;
-    let frontend = direct_frontend(&env, &[&a, &b], config).await;
+    let frontend = direct_frontend(&env, &[&a, &b], RouterMode::KV).await;
 
     // A request caches its prompt on one engine, which publishes the blocks on
     // its own ZMQ socket; the frontend subscribes to it directly. Once the
@@ -198,7 +174,7 @@ async fn disaggregated_requests_use_the_engines_that_report_prefill_and_decode()
     let env = Environment::process_local().await;
     let prefill = Engine::start(&env, DisaggregationMode::Prefill).await;
     let decode = Engine::start(&env, DisaggregationMode::Decode).await;
-    let frontend = direct_frontend(&env, &[&prefill, &decode], RouterConfig::default()).await;
+    let frontend = direct_frontend(&env, &[&prefill, &decode], RouterMode::RoundRobin).await;
 
     // The mock reports only loopback for its host, so the prefill engine's
     // bootstrap host is the host it is dialed at. A sidecar would advertise its
