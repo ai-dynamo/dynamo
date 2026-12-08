@@ -17163,7 +17163,9 @@ mod tests {
                 assert_eq!(dispatched.token_ids, expected.token_ids);
                 assert_eq!(dispatched.stop_conditions.max_tokens, Some(8));
             } else {
-                let error = result.err().expect("over-budget input must fail");
+                let Err(error) = result else {
+                    panic!("over-budget input must fail");
+                };
                 assert!(
                     matches!(
                         error
