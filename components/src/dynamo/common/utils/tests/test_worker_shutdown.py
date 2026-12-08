@@ -16,6 +16,8 @@ from dynamo.common.utils import worker_shutdown as ws
 from dynamo.sglang.shutdown import defer_engine_signals
 
 pytestmark = [
+    # Waiting on the native tracker starts Tokio threads that cannot survive fork.
+    pytest.mark.forked,
     pytest.mark.unit,
     pytest.mark.gpu_0,
     pytest.mark.pre_merge,

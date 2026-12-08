@@ -153,6 +153,7 @@ async def test_shutdown_without_artifact_config_does_not_touch_runtime(
     close_artifact_runtime.assert_not_awaited()
 
 
+@pytest.mark.forked
 @pytest.mark.asyncio
 async def test_artifact_shutdown_waits_for_accepted_work_and_survives_transport_failure(
     monkeypatch, tmp_path, vllm_main

@@ -18,6 +18,7 @@ from dynamo.sglang.drain_controls import configure_worker_drain
 pytestmark = [pytest.mark.unit, pytest.mark.gpu_0, pytest.mark.pre_merge]
 
 
+@pytest.mark.forked
 @pytest.mark.asyncio
 async def test_sigterm_without_system_listener_preserves_grace_and_rejects_late_work(
     monkeypatch,

@@ -5250,6 +5250,7 @@ async def test_transcription_worker_reuses_snapshot_engine(
     handler.cleanup.assert_called_once()
 
 
+@pytest.mark.forked
 @pytest.mark.asyncio
 async def test_transcription_worker_publishes_metrics_and_cleans_up(
     monkeypatch: pytest.MonkeyPatch,
