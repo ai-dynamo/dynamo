@@ -18,7 +18,12 @@ from dynamo.planner.config.planner_config import AISPerfModelSpec, PlannerConfig
 from dynamo.planner.core.perf_model import ais_adapter
 from dynamo.planner.core.perf_model.ais_adapter import PlannerEnginePerfModel
 from dynamo.planner.core.state_machine import PlannerScalingState
-from dynamo.planner.core.types import EngineCapabilities, WorkerCapabilities
+from dynamo.planner.core.types import (
+    EngineCapabilities,
+    FpmObservations,
+    WorkerCapabilities,
+    WorkerCounts,
+)
 
 pytestmark = [
     pytest.mark.gpu_0,
@@ -159,6 +164,76 @@ def _decode_fpm(
             sum_decode_kv_tokens=kv_tokens,
         ),
     )
+
+
+def test_benchmark_tunes_ais_without_seeding_next_prefill(fake_engine_factory):
+    fake = _FakeEngineModel(
+        diagnostics={"source": "aic", "readiness": "ready"},
+        queued_prefill_time=0.125,
+    )
+    _install_fake_engine(fake_engine_factory, fake)
+    model = PlannerEnginePerfModel(
+        worker_type="prefill", config=_config(), capabilities=_caps()
+    )
+    benchmark = _prefill_fpm(scheduled_tokens=8192)
+    model.load_benchmark_fpms([benchmark])
+    queued = [_prefill_fpm(queued_tokens=4096)]
+
+    assert fake.tuned_iterations == [[benchmark]]
+    assert model.has_sufficient_data()
+    assert (
+        model.estimate_queued_prefill_time(queued, max_num_batched_tokens=1024) is None
+    )
+    assert model.estimate_queued_prefill_time(
+        queued, max_num_batched_tokens=1024, add_next_request=False
+    ) == pytest.approx(0.125)
+
+    model.add_observations({("w0", 0): _prefill_fpm(scheduled_tokens=512)})
+    assert model.avg_isl == pytest.approx(512.0)
+    assert model.estimate_queued_prefill_time(
+        queued, max_num_batched_tokens=1024, queue_scale=0.0
+    ) == pytest.approx(0.125)
+
+
+@pytest.mark.parametrize("mode", ["prefill", "agg"])
+def test_cold_ttft_does_not_authorize_scale_down(fake_engine_factory, mode):
+    class LowLatencyModel(_FakeEngineModel):
+        def get_scheduled_decode_itl(self, _metrics_by_rank):
+            return 0.001
+
+    _install_fake_engine(
+        fake_engine_factory,
+        LowLatencyModel(
+            diagnostics={"source": "aic", "readiness": "ready"},
+            queued_prefill_time=0.001,
+        ),
+    )
+    config = _config().model_copy(
+        update={
+            "mode": mode,
+            "optimization_target": "sla",
+            "enable_load_scaling": True,
+            "enable_throughput_scaling": False,
+        }
+    )
+    state = PlannerScalingState(
+        config, WorkerCapabilities(prefill=_caps(), decode=_caps())
+    )
+    model = state._agg_regression if mode == "agg" else state._prefill_regression
+    model.load_benchmark_fpms([_prefill_fpm(scheduled_tokens=8192)])
+    state.observe_worker_counts(WorkerCounts(ready_num_prefill=2, ready_num_decode=2))
+    active = {
+        ("w0", 0): _prefill_fpm(queued_tokens=256),
+        ("w1", 0): _decode_fpm(worker_id="w1"),
+    }
+    observations = FpmObservations(prefill=active, decode=active)
+
+    assert state.advance_load(observations) is None
+
+    model.add_observations({("w0", 0): _prefill_fpm(scheduled_tokens=512)})
+    decision = state.advance_load(observations)
+    assert decision is not None
+    assert (decision.num_decode if mode == "agg" else decision.num_prefill) == 1
 
 
 def test_ais_diagnostics_gate_sufficient_data(fake_engine_factory):
@@ -409,7 +484,7 @@ def test_ais_none_result_remains_unavailable(fake_engine_factory):
         config=_config(min_observations=1),
         capabilities=_caps(),
     )
-    model.load_benchmark_fpms([_prefill_fpm(scheduled_tokens=256, wall_time=0.02)])
+    model.add_observations({("w0", 0): _prefill_fpm(scheduled_tokens=256)})
 
     result = model.estimate_queued_prefill_time(
         [_prefill_fpm(queued_tokens=512)],
@@ -440,7 +515,7 @@ def test_flat_bootstrap_fpms_skip_aic_tuning_for_attention_dp(fake_engine_factor
 
     assert fake.tuned_iterations == []
     assert model.num_observations == 0
-    assert model.avg_isl == 256
+    assert model.avg_isl == 0
 
 
 def test_capacity_request_passes_kv_hit_rate(fake_engine_factory):
@@ -575,3 +650,44 @@ def test_adapter_does_not_expose_legacy_prediction_passthroughs():
         "find_best_engine_agg_rps",
     ):
         assert not hasattr(PlannerEnginePerfModel, name)
+
+
+def test_two_rank_regression_model_answers_decode_capacity():
+    """AISimulate rejects a rank that holds KV tokens without a decode request."""
+    config = PlannerConfig(
+        mode="disagg",
+        optimization_target="sla",
+        ais_perf_model=[
+            {
+                "worker_type": worker_type,
+                "model": "example/model",
+                "system": "unprofiled",
+                "backend": "vllm",
+                "estimation_mode": "fpm_regression",
+                "attention_dp": 2,
+            }
+            for worker_type in ("prefill", "decode")
+        ],
+    )
+    model = PlannerEnginePerfModel(
+        worker_type="decode", config=config, capabilities=_caps()
+    )
+    for batch in range(1, 17):
+        model.add_observations(
+            {
+                ("w0", rank): ForwardPassMetrics(
+                    worker_id="w0",
+                    dp_rank=rank,
+                    wall_time=0.004 + 0.0001 * batch,
+                    scheduled_requests=ScheduledRequestMetrics(
+                        num_decode_requests=batch, sum_decode_kv_tokens=batch * 250
+                    ),
+                )
+                for rank in range(2)
+            }
+        )
+
+    capacity = model.find_engine_capacity_rps(isl=200, osl=100, itl_sla_ms=50.0)
+
+    assert capacity is not None
+    assert capacity.rps > 0

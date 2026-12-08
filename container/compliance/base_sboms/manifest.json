@@ -90,11 +90,10 @@
       "baseline_image": "nvidia/cuda",
       "baseline_sbom": "cuda@0230b7f2-amd64.cdx.json",
       "baseline_tag": "13.0.3-cudnn-devel-ubuntu24.04",
-      "capture_note": "lmsysorg/sglang is built on this nvidia/cuda cudnn-devel base; the vendor image layout is not layer-prefix preserving, so layer-prefix validation was skipped. Registry digest and CUDA 13.0.3 metadata were verified locally; full from-image delta policy validation runs in CI.",
-      "from_digest": "sha256:3ce6da3e5ea0fee2dac6a23b528cb294fedd31ca74a55a4511f709c5e01e8652",
+      "capture_note": "lmsysorg/sglang:v1.0.0-cu130-runtime is built directly on nvidia/cuda:13.0.3-cudnn-devel-ubuntu24.04 (all 15 baseline layers match verbatim on amd64 and arm64); baseline SBOM cuda@0230b7f2 is unchanged.",
+      "from_digest": "sha256:3770a68e212566200004d4f526fc1d518762a59f281e83817b8e1220a61ebec0",
       "from_image": "lmsysorg/sglang",
-      "from_tag": "v0.5.23-cu130-runtime",
-      "layer_prefix_check_skipped": true,
+      "from_tag": "v1.0.0-cu130-runtime",
       "platform": "linux/amd64"
     },
     {
@@ -102,31 +101,30 @@
       "baseline_image": "nvidia/cuda",
       "baseline_sbom": "cuda@0230b7f2-arm64.cdx.json",
       "baseline_tag": "13.0.3-cudnn-devel-ubuntu24.04",
-      "capture_note": "lmsysorg/sglang is built on this nvidia/cuda cudnn-devel base; the vendor image layout is not layer-prefix preserving, so layer-prefix validation was skipped. Registry digest and CUDA 13.0.3 metadata were verified locally; full from-image delta policy validation runs in CI.",
-      "from_digest": "sha256:3ce6da3e5ea0fee2dac6a23b528cb294fedd31ca74a55a4511f709c5e01e8652",
+      "capture_note": "lmsysorg/sglang:v1.0.0-cu130-runtime is built directly on nvidia/cuda:13.0.3-cudnn-devel-ubuntu24.04 (all 15 baseline layers match verbatim on amd64 and arm64); baseline SBOM cuda@0230b7f2 is unchanged.",
+      "from_digest": "sha256:3770a68e212566200004d4f526fc1d518762a59f281e83817b8e1220a61ebec0",
       "from_image": "lmsysorg/sglang",
-      "from_tag": "v0.5.23-cu130-runtime",
-      "layer_prefix_check_skipped": true,
+      "from_tag": "v1.0.0-cu130-runtime",
       "platform": "linux/arm64"
     },
     {
-      "baseline_digest": "sha256:813f751bc2c7ed867a53915dedde1c153ca94758e931d989e9c25835f9ba1814",
+      "baseline_digest": "sha256:f3b53b04cc781ddfe5c6918a95c6a1e1c85c22cbdc99dadd8949f8b10dee8c61",
       "baseline_image": "nvcr.io/nvidia/tensorrt-llm/release",
-      "baseline_sbom": "release@813f751b-amd64.cdx.json",
-      "baseline_tag": "1.4.0rc4",
-      "from_digest": "sha256:813f751bc2c7ed867a53915dedde1c153ca94758e931d989e9c25835f9ba1814",
+      "baseline_sbom": "release@f3b53b04-amd64.cdx.json",
+      "baseline_tag": "1.4.0rc5",
+      "from_digest": "sha256:f3b53b04cc781ddfe5c6918a95c6a1e1c85c22cbdc99dadd8949f8b10dee8c61",
       "from_image": "nvcr.io/nvidia/tensorrt-llm/release",
-      "from_tag": "1.4.0rc4",
+      "from_tag": "1.4.0rc5",
       "platform": "linux/amd64"
     },
     {
-      "baseline_digest": "sha256:813f751bc2c7ed867a53915dedde1c153ca94758e931d989e9c25835f9ba1814",
+      "baseline_digest": "sha256:f3b53b04cc781ddfe5c6918a95c6a1e1c85c22cbdc99dadd8949f8b10dee8c61",
       "baseline_image": "nvcr.io/nvidia/tensorrt-llm/release",
-      "baseline_sbom": "release@813f751b-arm64.cdx.json",
-      "baseline_tag": "1.4.0rc4",
-      "from_digest": "sha256:813f751bc2c7ed867a53915dedde1c153ca94758e931d989e9c25835f9ba1814",
+      "baseline_sbom": "release@f3b53b04-arm64.cdx.json",
+      "baseline_tag": "1.4.0rc5",
+      "from_digest": "sha256:f3b53b04cc781ddfe5c6918a95c6a1e1c85c22cbdc99dadd8949f8b10dee8c61",
       "from_image": "nvcr.io/nvidia/tensorrt-llm/release",
-      "from_tag": "1.4.0rc4",
+      "from_tag": "1.4.0rc5",
       "platform": "linux/arm64"
     },
     {
@@ -178,6 +176,26 @@
       "from_image": "nvcr.io/nvidia/vllm-base-enterprise-nightly",
       "from_tag": "20261110-90f0ff8",
       "platform": "linux/arm64"
+    },
+    {
+      "baseline_digest": "sha256:05cefb68f0f626317ecb263e24f082c227bed0328c42b4e515f3433ea59600b1",
+      "baseline_image": "nvcr.io/nvidia/sglang-base-enterprise-nightly",
+      "baseline_sbom": "sglang-base-enterprise-nightly@05cefb68-amd64.cdx.json",
+      "baseline_tag": "20261207-c9de9fc",
+      "from_digest": "sha256:05cefb68f0f626317ecb263e24f082c227bed0328c42b4e515f3433ea59600b1",
+      "from_image": "nvcr.io/nvidia/sglang-base-enterprise-nightly",
+      "from_tag": "20261207-c9de9fc",
+      "platform": "linux/amd64"
+    },
+    {
+      "baseline_digest": "sha256:05cefb68f0f626317ecb263e24f082c227bed0328c42b4e515f3433ea59600b1",
+      "baseline_image": "nvcr.io/nvidia/sglang-base-enterprise-nightly",
+      "baseline_sbom": "sglang-base-enterprise-nightly@05cefb68-arm64.cdx.json",
+      "baseline_tag": "20261207-c9de9fc",
+      "from_digest": "sha256:05cefb68f0f626317ecb263e24f082c227bed0328c42b4e515f3433ea59600b1",
+      "from_image": "nvcr.io/nvidia/sglang-base-enterprise-nightly",
+      "from_tag": "20261207-c9de9fc",
+      "platform": "linux/arm64"
     }
   ],
   "entry_schema": {
@@ -192,6 +210,6 @@
     "platform": "platform pinned for layer-prefix verification, e.g. linux/amd64"
   },
   "format": "CycloneDX 1.6 JSON, slim filter (drop properties/hashes/dependencies; keep evidence). Hard cap 5 MB per file.",
-  "generated_at": "2026-11-19T10:34:15+00:00",
+  "generated_at": "2026-12-08T07:58:12+00:00",
   "schema_version": 2
 }

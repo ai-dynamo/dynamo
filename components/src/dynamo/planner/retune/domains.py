@@ -179,6 +179,7 @@ def scaling_point_error(point: Mapping[str, Any], config: PlannerConfig) -> str 
 
     Checks only what ``PlannerConfig`` validation would reject and the point
     can be dropped for without validating a full candidate: both modes off,
+    a mode off under ``throughput_mode: feedforward`` (fixed at startup),
     a load interval not shorter than the throughput interval with both on,
     and an interval that ``scheduling.scale_interval_seconds`` (fixed at
     startup) does not divide. ``None`` when it can run.
@@ -190,6 +191,11 @@ def scaling_point_error(point: Mapping[str, Any], config: PlannerConfig) -> str 
     throughput_interval = _point_value(point, config, THROUGHPUT_INTERVAL)
     if not throughput and not load:
         return "turns both scaling modes off"
+    if config.throughput_mode == "feedforward" and not (throughput and load):
+        return (
+            "turns a scaling mode off, and throughput_mode 'feedforward' "
+            "(fixed at startup) needs both"
+        )
     if throughput and load and load_interval >= throughput_interval:
         return (
             f"has load_adjustment_interval_seconds {load_interval} not shorter "
