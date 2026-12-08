@@ -30,6 +30,7 @@ raises the actionable unsupported-codec error built by
 
 from __future__ import annotations
 
+import errno
 import functools
 import importlib.util
 import logging
@@ -125,6 +126,11 @@ def nvdec_available() -> bool:
             warnings.simplefilter("ignore")
             import PyNvVideoCodec  # noqa: F401
     except Exception as exc:  # noqa: BLE001
+        if isinstance(exc, MemoryError) or (
+            isinstance(exc, OSError)
+            and exc.errno in (errno.EMFILE, errno.ENFILE, errno.ENOMEM)
+        ):
+            raise
         # Two very different situations reach here, and they need different
         # log levels. The wheel being absent is normal on CPU-only images, so
         # it stays at debug. The wheel being *installed* but unimportable is a

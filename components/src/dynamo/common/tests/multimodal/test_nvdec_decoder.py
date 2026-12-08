@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import errno
 import logging
 import sys
 import types
@@ -125,6 +126,28 @@ def _force_import_failure(monkeypatch, exc):
         return real_import(name, *args, **kwargs)
 
     monkeypatch.setattr(builtins, "__import__", fake_import)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        MemoryError("Cannot allocate memory"),
+        OSError(errno.ENOMEM, "Cannot allocate memory"),
+        OSError(errno.EMFILE, "Too many open files"),
+        OSError(errno.ENFILE, "Too many open files in system"),
+    ],
+)
+def test_nvdec_import_resource_fault_does_not_disable_decoder(monkeypatch, error):
+    with monkeypatch.context() as failing_import:
+        _force_import_failure(failing_import, error)
+        with pytest.raises(type(error)) as raised:
+            nd.nvdec_available()
+        assert raised.value is error
+        assert nd.nvdec_available.cache_info().currsize == 0
+
+    monkeypatch.delenv(nd.DISABLE_ENV, raising=False)
+    monkeypatch.setitem(sys.modules, "PyNvVideoCodec", _fake_pynv())
+    assert nd.nvdec_available() is True
 
 
 def test_installed_but_unimportable_warns_about_video_capability(monkeypatch, caplog):

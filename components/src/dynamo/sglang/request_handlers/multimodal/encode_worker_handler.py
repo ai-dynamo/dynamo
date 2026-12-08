@@ -120,7 +120,12 @@ def _software_video_decoder_imports() -> bool:
         try:
             importlib.import_module(module)
             return True
-        except Exception:  # noqa: BLE001 - broken installs count as absent
+        except Exception as exc:  # noqa: BLE001 - broken installs count as absent
+            if isinstance(exc, MemoryError) or (
+                isinstance(exc, OSError)
+                and exc.errno in (errno.EMFILE, errno.ENFILE, errno.ENOMEM)
+            ):
+                raise
             continue
     return False
 

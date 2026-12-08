@@ -1031,6 +1031,40 @@ async def test_vp9_with_software_decoder_passes_bytes_through(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.timeout(5)
+@pytest.mark.parametrize("module", ["torchcodec", "decord"])
+@pytest.mark.parametrize(
+    "error",
+    [
+        MemoryError("Cannot allocate memory"),
+        OSError(errno.ENOMEM, "Cannot allocate memory"),
+        OSError(errno.EMFILE, "Too many open files"),
+        OSError(errno.ENFILE, "Too many open files in system"),
+    ],
+)
+async def test_video_preflight_preserves_decoder_import_resource_fault(
+    monkeypatch, module, error
+):
+    url = "https://example.com/clip.webm"
+    monkeypatch.setattr(ewh, "validate_media_url", AsyncMock(return_value=url))
+    monkeypatch.setattr(ewh, "fetch_bytes", AsyncMock(return_value=b"vp9-bytes"))
+    monkeypatch.setattr(ewh, "probe_video_codec", lambda _content: "vp9")
+    monkeypatch.setattr(ewh, "should_use_nvdec", lambda _codec: False)
+    errors = [error] if module == "torchcodec" else [ImportError("absent"), error]
+    import_decoder = Mock(side_effect=errors)
+    monkeypatch.setattr(ewh.importlib, "import_module", import_decoder)
+
+    with pytest.raises(type(error)) as raised:
+        await _bare_handler()._maybe_nvdec_decoder(url)
+
+    assert raised.value is error
+    expected_modules = (
+        ["torchcodec"] if module == "torchcodec" else ["torchcodec", "decord"]
+    )
+    assert [args.args[0] for args in import_decoder.call_args_list] == expected_modules
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(5)
 @pytest.mark.parametrize(
     "error",
     [
