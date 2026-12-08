@@ -156,8 +156,8 @@ fn reserve_error(nbytes: usize, error: std::collections::TryReserveError) -> any
 ///
 /// Returns `Ok(None)` for non-JPEG inputs, missing libturbojpeg, or decoder
 /// failures that the caller should pass to the standard `image` fallback.
-/// Configured resource limits return `Err` because falling back should not
-/// bypass them.
+/// Configured resource limits and allocation failures return `Err` because
+/// falling back should not bypass them or retry allocation.
 pub(crate) fn decode_jpeg(
     bytes: &[u8],
     max_width: Option<u32>,
@@ -178,7 +178,11 @@ pub(crate) fn decode_jpeg(
     //   configured limits; a successful decode initializes that full layout.
     unsafe {
         let Some(handle) = TurboJpegHandle::new(tj) else {
-            return Ok(None);
+            return Err(DynamoError::builder()
+                .error_type(ErrorType::Internal)
+                .message("The JPEG decoder could not be created")
+                .build()
+                .into());
         };
 
         let (mut w, mut h, mut subsamp, mut colorspace) = (0_i32, 0_i32, 0_i32, 0_i32);
