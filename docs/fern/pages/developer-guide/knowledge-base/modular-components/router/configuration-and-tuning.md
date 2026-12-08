@@ -659,10 +659,12 @@ the speculative decoding depth as `nextn` in the config.
 > v1.9 removed the inputs that v1.8 deprecated: `--ais-perf-config`, `--ais-backend`,
 > `--ais-system`, `--ais-model-path`, `--ais-backend-version`, `--ais-tp-size`,
 > `--ais-moe-tp-size`, `--ais-moe-ep-size`, `--ais-attention-dp-size`, `--ais-nextn`, their
-> `--aic-*` spellings, and their `DYN_AIS_*` environment variables. A removed flag is an
-> argument error, for example `unrecognized arguments: --ais-backend vllm`, and a removed
-> environment variable is not read. For the config key that replaces each input, see
-> [Deprecations](../../../../reference/general/releases/deprecations.mdx#v190).
+> `--aic-*` spellings, and their `DYN_AIS_*` environment variables. On `dynamo.router` a
+> removed flag is an argument error, for example `unrecognized arguments: --ais-backend vllm`;
+> `dynamo.frontend` logs `Unknown arguments specified: ['--ais-backend', 'vllm']` and exits. A
+> removed environment variable is not read. For the config key that replaces each input, see
+> the v1.8.0 entry of
+> [Deprecations](../../../../reference/general/releases/deprecations.mdx#v180).
 
 ## KV Event Transport
 

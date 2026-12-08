@@ -132,7 +132,7 @@ def use_planner_profile_data(args: argparse.Namespace) -> ProfileDataResult:
     A lookup-table file stays in ``args.planner_profile_data``. A profiler
     results directory becomes the AIS perf model value of ``args``, tuned for
     ``--model-path``, ``--engine-type`` and ``--ais-nextn``. With
-    ``--extra-engine-args`` the profile data is not used for timing, as before.
+    ``--extra-engine-args`` the profile data is not used for timing.
 
     The result owns the temporary directory of that AIS perf model: keep it
     until the workers have stopped.

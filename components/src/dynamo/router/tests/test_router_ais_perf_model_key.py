@@ -140,7 +140,6 @@ def test_predict_use_engine_sets_marker(section):
     hook_config = _hook_config(result)
     assert hook_config["ais_perf_config"] is None
     assert hook_config["ais_perf_config_from_engine"] is True
-    # The config is kept as written.
     assert result.config.get("ais_perf_model") == section.get("ais_perf_model")
 
 
@@ -419,3 +418,29 @@ def test_search_space_plan_with_ais_candidate_reads_engine_perf_model():
     assert "ais_perf_model" not in plan.state
     assert _hook_config(result)["ais_perf_config"] == estimator
     assert result.config == {**_AIS, **_KNOBS, "ais_perf_model": _USE_ENGINE}
+
+
+@pytest.mark.parametrize(
+    ("load_model", "error"),
+    [
+        pytest.param(
+            {"prefill_load_model": {"type": "ais"}}, ValueError, id="type written"
+        ),
+        pytest.param({}, InfeasibleCandidate, id="type by default"),
+    ],
+)
+def test_search_space_plan_without_engine_perf_model(load_model, error):
+    provider = create_provider()
+    plan = provider.generate_search_space(
+        {"policy": {"choices": ["kv_router"]}, **load_model, **_KNOB_CHOICES},
+        _recommendation_context().sweep,
+    )
+
+    # As in a recommendation: only a section that wrote the ais load model
+    # stops the search; a default choice is a candidate to leave out.
+    with pytest.raises(ValueError) as raised:
+        provider.materialize_replay(
+            plan, _selection(), _candidate(agg_timing_model={"type": "polynomial"})
+        )
+
+    assert type(raised.value) is error

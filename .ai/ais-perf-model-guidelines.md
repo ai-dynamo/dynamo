@@ -25,11 +25,13 @@ APIs, or construct a private native engine to bypass this interface.
 - The loader's error texts belong to AISimulate. Tests check the exception
   type and the prefix Dynamo adds, not the text.
 - v1.9 removed the inputs that v1.8 deprecated: the per-field `--ais-*` flags
-  and `DYN_AIS_*` variables, `--ais-perf-config`, the mocker's
+  with their `--aic-*` spellings and `DYN_AIS_*` variables, `--ais-perf-config`,
+  the mocker's
   `--ais-perf-model` without a value, the Planner's `roles` and
   `dataset_profiles` keys, and `ais_perf_config=` of the replay API. Do not add
   them back, and do not add code that translates them. A removed flag is an
-  ordinary argument error. The one exception is the `--ais-nextn` entry of the
+  ordinary argument error; `dynamo.frontend` logs it as an unknown argument
+  and exits. The one exception is the `--ais-nextn` entry of the
   router argument group: without it argparse reads the flag as an abbreviation
   of `--ais-nextn-accept-rates`.
 - In a simulation config, `router.ais_perf_model` defaults to `{use: engine}`.

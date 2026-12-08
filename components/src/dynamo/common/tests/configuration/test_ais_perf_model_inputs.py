@@ -187,9 +187,7 @@ def test_removed_variables_are_not_read(monkeypatch):
             "set --ais-perf-model or DYN_AIS_PERF_MODEL"
         ),
     ):
-        config = _frontend(AIS)
-        config.validate()
-        config.ais_perf_kwargs()
+        _frontend(AIS).validate()
 
 
 def test_accept_rates_are_checked():

@@ -238,7 +238,6 @@ def test_legacy_identity_shape_is_rejected():
         )
 
 
-# What a config that still holds the form removed in v1.9 ends with.
 @pytest.mark.parametrize(
     "value,key",
     [

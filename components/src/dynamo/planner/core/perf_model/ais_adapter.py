@@ -126,7 +126,6 @@ class PlannerEnginePerfModel:
         self._capabilities = capabilities
         self._engine_model: Optional[AISCoreEnginePerfModel] = None
         self._engine_model_key: Optional[tuple[Any, ...]] = None
-        # Keep prepared inputs alive across limit changes and model rebuilds.
         # The config or list of configs the resolved entry was read from: the
         # files it names are read once, and again only when the value changes.
         self._written_perf_model: Any = None

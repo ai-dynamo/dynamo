@@ -1004,7 +1004,7 @@ def build_aic_interpolation_spec(
     """Build an ``AICInterpolationSpec`` for rapid-mode AIC consumers.
 
     Consumed by both the planner (to bootstrap perf models in-process) and
-    the mocker (via ``--ais-perf-model`` flags injected into worker args).
+    the mocker (via one ``--ais-perf-model`` argument added to each worker).
     Returns ``None`` when any of the following hold:
 
     * neither a throughput-scaling Planner with a rapid sweep nor a mocker in

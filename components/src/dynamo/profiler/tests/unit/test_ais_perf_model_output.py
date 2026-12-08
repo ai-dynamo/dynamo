@@ -179,7 +179,6 @@ def test_generated_arguments_build_engine_args(
 
     timing = engine_args["engine"]["timing_model"]["config"]
     assert (timing["backend"], timing["worker_type"]) == (backend, worker)
-    # Every key the profiler wrote reaches the engine as written.
     assert {key: timing[key] for key in written} == written
 
 

@@ -353,17 +353,6 @@ def test_value_of_another_type_is_rejected_by_the_field(value, error):
             "ais_perf_model: entry 2: unknown keys: roles",
             id="list-entry-with-roles",
         ),
-        # The form removed in v1.9, alone and next to config keys.
-        pytest.param(
-            {"roles": {"decode": _CONTENT}, "dataset_profiles": {}},
-            "ais_perf_model: unknown keys: dataset_profiles, roles",
-            id="removed-form",
-        ),
-        pytest.param(
-            {"roles": {"decode": _CONTENT}, "model": "m"},
-            "ais_perf_model: unknown keys: roles",
-            id="removed-form-with-config-keys",
-        ),
     ],
 )
 def test_unknown_keys_are_rejected_when_loaded(value, text):

@@ -52,18 +52,14 @@ class AisPerfConfigBase(ConfigBase):
     ais_perf_model = None
     router_prefill_load_worker_type = None
 
-    def ais_perf_input(self) -> tuple[str | None, str | None]:
-        """Return the AIS perf model value and the name of the input that gave it.
+    def ais_perf_input(self) -> str | None:
+        """Return the AIS perf model value, or ``None`` when none is set.
 
-        A typed ``--ais-perf-model`` wins over ``DYN_AIS_PERF_MODEL``. Both
-        items are ``None`` when neither is set.
+        A typed ``--ais-perf-model`` wins over ``DYN_AIS_PERF_MODEL``.
         """
         if self.ais_perf_model is not None:
-            return self.ais_perf_model, "--ais-perf-model"
-        value = env_value(AIS_PERF_MODEL_ENV)
-        if value is not None:
-            return value, AIS_PERF_MODEL_ENV
-        return None, None
+            return self.ais_perf_model
+        return env_value(AIS_PERF_MODEL_ENV)
 
     def router_worker_type(self) -> str | None:
         """Return the worker type chosen for the AIS perf model, or ``None``.
@@ -86,7 +82,7 @@ class AisPerfConfigBase(ConfigBase):
         The value of the AIS perf model is not read here.
         """
         if getattr(self, "router_prefill_load_model", None) == "ais":
-            if self.ais_perf_input()[0] is not None:
+            if self.ais_perf_input() is not None:
                 self.router_worker_type()
             return
         if self.ais_perf_model is not None:
@@ -125,7 +121,7 @@ class AisPerfConfigBase(ConfigBase):
         A relative path in the value starts at the working directory.
         """
         self.check_renamed_env_vars()
-        value, _ = self.ais_perf_input()
+        value = self.ais_perf_input()
         if value is None:
             raise ValueError(
                 "--router-prefill-load-model=ais requires an AIS perf model: "

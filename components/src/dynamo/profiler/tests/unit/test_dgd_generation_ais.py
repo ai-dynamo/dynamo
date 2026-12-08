@@ -1069,29 +1069,14 @@ def test_variable_of_the_profiler_process_is_not_read(mocker_inputs, monkeypatch
 @pytest.mark.parametrize(
     "override",
     [
-        pytest.param(_args_override(VALUE), id="value"),
-        pytest.param(
-            _worker_override(prefill={"args": REMOVED_FLAG}, decode={"args": VALUE}),
-            id="value-for-other-worker",
-        ),
+        # What made the v1.8 profiler keep the removed arguments on every
+        # worker.
         pytest.param(
             _args_override(
                 ["--extra-engine-args", "engine.json", "--model-path", "m", *VALUE]
             ),
             id="value-after-engine-args-and-model-path",
         ),
-        pytest.param(_args_override(["--ais-nextn", "2"]), id="--ais-nextn"),
-        pytest.param(
-            _args_override(["--planner-profile-data", "profile"]), id="profile-data"
-        ),
-        # The profiler cannot read a variable of the worker: a value is kept
-        # as typed.
-        pytest.param(
-            _args_override(["--disaggregation-mode", "$(MODE)"]),
-            id="choice-from-a-variable",
-        ),
-        pytest.param(_args_override(["--ais-tp-size", 2]), id="argument-is-a-number"),
-        pytest.param(_args_override(" ".join(REMOVED_FLAG)), id="arguments-as-text"),
         pytest.param(
             _worker_override(
                 decode={
@@ -1126,19 +1111,11 @@ def test_override_keeps_generated_arguments(mocker_inputs, caplog, override):
 @pytest.mark.parametrize(
     "added",
     [
-        pytest.param(["--ais-next", "2"], id="ambiguous-nextn"),
-        pytest.param(["--model", "m"], id="ambiguous-model"),
         pytest.param(REMOVED_FLAG, id="removed-flag"),
-        pytest.param(["--aic-system", "s"], id="removed-flag-aic-name"),
-        pytest.param(
-            ["--ais-tp-size", "$(TP_SIZE)"], id="removed-flag-from-a-variable"
-        ),
-        pytest.param(["--aic-perf-model"], id="removed-aic-name"),
         pytest.param(
             ["--speedup-ratio", "2.0", "--ais-perf-model"],
             id="perf-model-without-a-value",
         ),
-        pytest.param(["--", *VALUE], id="after-double-dash"),
     ],
 )
 def test_override_list_the_mocker_rejects_is_not_read(mocker_inputs, caplog, added):

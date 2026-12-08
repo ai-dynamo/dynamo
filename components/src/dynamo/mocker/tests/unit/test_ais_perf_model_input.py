@@ -239,7 +239,6 @@ def test_value_keeps_every_identity_key(mode, worker_type):
     )
 
 
-# What a command line that still holds a removed input ends with.
 @pytest.mark.parametrize(
     "argv, message",
     [

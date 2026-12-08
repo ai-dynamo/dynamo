@@ -88,7 +88,6 @@ def test_reads_the_argument_list_of_another_mocker(monkeypatch):
     # The other mocker's variable is empty, which counts as unset.
     set_ais_perf_model_source(namespace, "")
 
-    # A removed flag is not a mocker flag any more.
     assert rest == ["--ais-sys", "h100_sxm", "--not-a-flag", "x"]
     assert namespace.ais_perf_model_value == "theirs.yaml"
     assert namespace.ais_perf_model_source == "--ais-perf-model"

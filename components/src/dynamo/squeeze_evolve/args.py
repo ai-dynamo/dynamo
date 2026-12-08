@@ -78,9 +78,9 @@ class SqueezeEvolveRunConfig(KvRouterConfigBase, AisPerfConfigBase):
             tier_concurrency=self.tier_concurrency,
         )
 
-    def ais_perf_input(self) -> tuple[None, None]:
+    def ais_perf_input(self) -> None:
         """Return no value: ``--ais-perf-model`` and its variable are not read."""
-        return None, None
+        return None
 
     def _tiers_with_ais_perf_model(self) -> list[int]:
         """Return the index of each tier that writes ``ais_perf_model``."""

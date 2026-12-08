@@ -303,7 +303,9 @@ value is a `RuntimeError` whose message starts with `AIS model construction fail
 <Note>
 v1.9 removed the `ais_perf_config` keyword of both functions, which v1.8 deprecated. Passing it
 is a `TypeError`: `run_trace_replay() got an unexpected keyword argument 'ais_perf_config'`. Use
-`router_ais_perf_model=`. A `planner_config` that writes `ais_perf_model` with the `roles` or
+`router_ais_perf_model=` and write the fields of the old `AisPerfConfig` object as a config: the
+object itself is rejected, because the keyword takes a file path, inline JSON, one config or a
+list of configs. A `planner_config` that writes `ais_perf_model` with the `roles` or
 `dataset_profiles` keys is rejected when it is read: `ais_perf_model: unknown keys: roles`.
 </Note>
 

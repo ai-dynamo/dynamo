@@ -332,11 +332,18 @@ class DynamoRouterSweepConfigProvider:
                 for mode in _deployment_modes(context.core_search_space)
             }
         )
+        load_model = search_spec.get("prefill_load_model")
         return AdapterSearchPlan(
             fragment=fragment,
             state={
                 "search_space": space.model_dump(mode="json"),
                 "public_schema": public_schema,
+                # As in a recommendation section: ais is a default choice only
+                # when the section does not write the load model type.
+                "ais_perf_model_by_default": not (
+                    isinstance(load_model, Mapping)
+                    and load_model.get("type") is not None
+                ),
             },
             potential_runtime_hooks=(_HOOK,) if kv_router_possible else (),
         )
