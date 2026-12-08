@@ -6,6 +6,7 @@ use bytes::Bytes;
 use dynamo_runtime::pipeline::{Context, RequestStream};
 use std::sync::atomic::AtomicU64;
 use tokio_stream::wrappers::TcpListenerStream;
+use tonic::transport::Endpoint;
 use tonic::{Request, Response, Status};
 use wire::{
     Observation, Prediction,

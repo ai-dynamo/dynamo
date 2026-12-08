@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::transport::pool::connect_pool_with;
-use crate::transport::{GrpcChannelPool, GrpcEndpoint, GrpcTransportConfig};
+use crate::transport::{GrpcChannelPool, GrpcEndpoint, GrpcTransportConfig, lazy_channel};
 use crate::{BackendError, ErrorType};
 use tokio::net::UnixListener;
 use tokio::sync::oneshot;
@@ -236,6 +236,54 @@ async fn a_unix_socket_endpoint_waits_for_its_socket_then_serves_rpcs() {
     .await
     .expect("the channel reconnects to the restarted engine");
     server.stop().await;
+}
+
+/// A lazily connected channel reaches an engine on a Unix socket, once the engine serves
+/// it. Tonic gives a custom connector a placeholder URI for such an endpoint, so dialing
+/// it through the TCP connector would never open the socket.
+#[tokio::test]
+async fn a_lazy_channel_dials_a_unix_socket() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let path = dir.path().join("engine.sock");
+    let endpoint = GrpcEndpoint::parse(&format!("unix://{}", path.display()), "--test-endpoint")
+        .expect("valid Unix socket endpoint");
+    let channel = lazy_channel(&endpoint, |endpoint| {
+        endpoint.connect_timeout(Duration::from_millis(500))
+    })
+    .expect("a lazy channel");
+    assert!(
+        health(channel.clone()).await.is_err(),
+        "nothing serves the socket yet"
+    );
+
+    let server = UnixServer::serve(&path);
+    assert_eq!(
+        health(channel).await.expect("health over the socket"),
+        ServingStatus::Serving as i32
+    );
+    assert_eq!(*server.authorities.lock().unwrap(), ["localhost"]);
+    server.stop().await;
+}
+
+/// The same channel over TCP, through the connector that rejects a self-connect.
+#[tokio::test]
+async fn a_lazy_channel_dials_a_tcp_endpoint() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let address = listener.local_addr().expect("address");
+    let (_, service) = tonic_health::server::health_reporter();
+    tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(service)
+            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+    );
+    let endpoint = GrpcEndpoint::parse(&address.to_string(), "--test-endpoint").unwrap();
+    let channel = lazy_channel(&endpoint, |endpoint| endpoint).expect("a lazy channel");
+    assert_eq!(
+        health(channel).await.expect("health over TCP"),
+        ServingStatus::Serving as i32
+    );
 }
 
 #[test]

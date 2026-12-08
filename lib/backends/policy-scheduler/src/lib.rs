@@ -16,7 +16,7 @@ use dynamo_backend_common::{
     direct::{DirectEngineFactory, DirectEngineSpec},
     error::{cannot_connect, engine_shutdown, invalid_argument},
     experimental::actions::{ActionEngine, ActionFrame, ActionFrameKind, ActionResponse},
-    transport::lazy_channel,
+    transport::{GrpcEndpoint, lazy_channel},
 };
 use dynamo_runtime::{
     engine::{AsyncEngineContextProvider, ResponseStream},
@@ -25,7 +25,7 @@ use dynamo_runtime::{
 use futures::{FutureExt, StreamExt, stream::FuturesUnordered};
 use openpi::PolicyRequest;
 use tokio_util::sync::CancellationToken;
-use tonic::transport::{Channel, Endpoint};
+use tonic::transport::Channel;
 use uuid::Uuid;
 
 mod wire {
@@ -218,17 +218,19 @@ pub fn direct_pool(
     let clients: Vec<_> = urls
         .into_iter()
         .map(|url| {
-            let endpoint = Endpoint::from_shared(url.clone())
-                .map_err(|e| invalid_argument(e.to_string()))?
-                .connect_timeout(PROBE_TIMEOUT)
-                // A host that vanishes sends no FIN or RST. Fail its calls in flight and
-                // reconnect, instead of waiting for TCP to give up on the connection.
-                .http2_keep_alive_interval(KEEPALIVE_INTERVAL)
-                .keep_alive_timeout(KEEPALIVE_TIMEOUT)
-                .keep_alive_while_idle(true);
+            let endpoint = GrpcEndpoint::parse(&url, "--engine-url")?;
             // The host probes a scheduler that is down every 1 to 30 s, so dial through
-            // the shared connector, which rejects a loopback socket connected to itself.
-            let client = Client::new(lazy_channel(&endpoint))
+            // the shared transport, which rejects a loopback socket connected to itself.
+            let channel = lazy_channel(&endpoint, |endpoint| {
+                endpoint
+                    .connect_timeout(PROBE_TIMEOUT)
+                    // A host that vanishes sends no FIN or RST. Fail its calls in flight and
+                    // reconnect, instead of waiting for TCP to give up on the connection.
+                    .http2_keep_alive_interval(KEEPALIVE_INTERVAL)
+                    .keep_alive_timeout(KEEPALIVE_TIMEOUT)
+                    .keep_alive_while_idle(true)
+            })?;
+            let client = Client::new(channel)
                 .max_encoding_message_size(MAX_RPC_BYTES)
                 .max_decoding_message_size(MAX_RPC_BYTES);
             Ok((url, client))
