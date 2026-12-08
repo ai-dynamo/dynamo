@@ -398,6 +398,76 @@ def test_omni_router_with_stage_configs_path_valid(tmp_path):
 # --- realtime deploy profile selection ---
 
 
+@pytest.mark.parametrize(
+    ("endpoint_env", "legacy_env", "options", "expected_types"),
+    [
+        (None, None, [], "chat,completions"),
+        (None, None, ["--endpoint-types", "realtime"], "none"),
+        ("realtime", None, [], "none"),
+        (None, None, ["--endpoint-types", " Realtime "], "none"),
+        (None, None, ["--realtime"], "none"),
+        (None, "true", [], "none"),
+        (None, "false", [], "chat,completions"),
+        (None, "true", ["--no-realtime"], "chat,completions"),
+        ("realtime", None, ["--endpoint-types", "chat"], "chat"),
+        (None, "true", ["--endpoint-types", "chat"], "chat"),
+        ("chat", "true", [], "chat"),
+        ("chat", None, ["--realtime"], "none"),
+        ("realtime", None, ["--no-realtime"], "chat,completions"),
+        (None, None, ["--realtime", "--endpoint-types", "chat"], "chat"),
+    ],
+)
+def test_realtime_endpoint_selector(
+    monkeypatch, tmp_path, endpoint_env, legacy_env, options, expected_types
+):
+    monkeypatch.delenv("DYN_ENDPOINT_TYPES", raising=False)
+    monkeypatch.delenv("DYN_OMNI_REALTIME", raising=False)
+    if endpoint_env is not None:
+        monkeypatch.setenv("DYN_ENDPOINT_TYPES", endpoint_env)
+    if legacy_env is not None:
+        monkeypatch.setenv("DYN_OMNI_REALTIME", legacy_env)
+    monkeypatch.setattr(
+        sys, "argv", ["dynamo.vllm.omni", "--model", str(tmp_path), *options]
+    )
+    legacy_used = legacy_env is not None or any(
+        option in {"--realtime", "--no-realtime"} for option in options
+    )
+    warning = (
+        pytest.warns(FutureWarning, match="deprecated.*--endpoint-types realtime")
+        if legacy_used
+        else contextlib.nullcontext()
+    )
+
+    with warning:
+        config = parse_omni_args()
+
+    assert config.realtime is (expected_types == "none")
+    assert config.endpoint_types == expected_types
+
+
+@pytest.mark.parametrize("source", ["cli", "environment"])
+@pytest.mark.parametrize(
+    "endpoint_types", ["chat,realtime", "realtime,completions", "none,realtime"]
+)
+def test_realtime_rejects_mixed_endpoint_types(
+    monkeypatch, tmp_path, source, endpoint_types
+):
+    monkeypatch.delenv("DYN_ENDPOINT_TYPES", raising=False)
+    monkeypatch.delenv("DYN_OMNI_REALTIME", raising=False)
+    options = ["--endpoint-types", endpoint_types]
+    if source == "environment":
+        monkeypatch.setenv("DYN_ENDPOINT_TYPES", endpoint_types)
+        options = []
+    monkeypatch.setattr(
+        sys, "argv", ["dynamo.vllm.omni", "--model", str(tmp_path), *options]
+    )
+
+    with pytest.raises(
+        ValueError, match="cannot combine realtime.*alone.*separate worker"
+    ):
+        parse_omni_args()
+
+
 @pytest.fixture
 def qwen3_omni_pipeline(monkeypatch):
     """Resolve any model to the Qwen3-Omni pipeline, without a model download."""

@@ -23,7 +23,7 @@ bash examples/backends/vllm/launch/agg_omni_realtime.sh
 ```
 
 The launcher serves `Qwen/Qwen3-Omni-30B-A3B-Instruct` with
-`python -m dynamo.vllm.omni --realtime --output-modalities audio`. The worker
+`python -m dynamo.vllm.omni --endpoint-types realtime --output-modalities audio`. The worker
 runs each committed utterance as a vLLM-Omni duplex session, so it needs a deploy
 profile with `session_mode: duplex`. For Qwen3-Omni it uses vLLM-Omni's
 `qwen3_omni_duplex_mrv2.yaml`, which places the thinker on one GPU and the
@@ -31,6 +31,14 @@ talker and Code2Wav on a second GPU. To use another profile, or to serve a
 different duplex-capable Omni model, pass `--stage-configs-path` (or set
 `DYN_OMNI_STAGE_CONFIGS_PATH`) with the launcher's `--model` option. The worker
 stops at startup if the profile is not a duplex profile.
+
+Set `DYN_ENDPOINT_TYPES=realtime` as an environment alternative to
+`--endpoint-types realtime`. The worker rejects mixed chat and realtime
+endpoints, such as `--endpoint-types chat,realtime`.
+
+> [!WARNING]
+> **Deprecated.** `--realtime` and `DYN_OMNI_REALTIME=true` remain aliases.
+> Use `--endpoint-types realtime` or `DYN_ENDPOINT_TYPES=realtime` for new deployments.
 
 ## Stream Audio
 

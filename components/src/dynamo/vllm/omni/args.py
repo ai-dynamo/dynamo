@@ -23,6 +23,7 @@ from dynamo.common.configuration.groups.runtime_args import (
     DynamoRuntimeConfig,
 )
 from dynamo.common.configuration.utils import (
+    Deprecated,
     add_argument,
     add_negatable_bool_argument,
     env_or_default,
@@ -102,10 +103,12 @@ class OmniArgGroup(ArgGroup):
             help=(
                 "Path to vLLM-Omni stage configuration YAML file (optional). "
                 "If omitted, vLLM-Omni uses the model's default profile; with "
-                "--realtime, the worker uses qwen3_omni_duplex_mrv2.yaml for "
+                "--endpoint-types realtime, the worker uses "
+                "qwen3_omni_duplex_mrv2.yaml for "
                 "Qwen3-Omni. Other duplex-capable models have no default duplex "
-                "profile, so --realtime needs this path for them. Models without "
-                "vLLM-Omni duplex support cannot use --realtime."
+                "profile, so --endpoint-types realtime needs this path for them. "
+                "Models without "
+                "vLLM-Omni duplex support cannot use --endpoint-types realtime."
             ),
         )
 
@@ -452,6 +455,10 @@ class OmniArgGroup(ArgGroup):
             flag_name="--realtime",
             env_var="DYN_OMNI_REALTIME",
             default=False,
+            deprecated=Deprecated(
+                "--endpoint-types realtime or DYN_ENDPOINT_TYPES=realtime",
+                remove_in="a future release",
+            ),
             help=(
                 "Serve a ModelType.Realtime bidirectional endpoint (OpenAI "
                 "Realtime API) backed by vLLM-Omni duplex sessions, instead of "
@@ -529,6 +536,21 @@ class OmniConfig(DynamoRuntimeConfig):
         return config
 
     def validate(self) -> None:
+        endpoint_types = {
+            value.strip().lower()
+            for value in self.endpoint_types.split(",")
+            if value.strip()
+        }
+        if "realtime" in endpoint_types:
+            if endpoint_types != {"realtime"}:
+                raise ValueError(
+                    "Omni cannot combine realtime with other --endpoint-types. "
+                    "Use --endpoint-types realtime alone for duplex serving, "
+                    "or start a separate worker for the other endpoint types."
+                )
+            self.realtime = True
+        if self.realtime:
+            self.endpoint_types = "none"
         DynamoRuntimeConfig.validate(self)
         if self.diffusion.layerwise_num_gpu_layers is not None:
             raise ValueError(
@@ -568,7 +590,7 @@ class OmniConfig(DynamoRuntimeConfig):
             raise ValueError("--stage-id and --omni-router are mutually exclusive")
         if self.realtime and (self.stage_id is not None or self.omni_router):
             raise ValueError(
-                "--realtime cannot be combined with --stage-id or --omni-router"
+                "--endpoint-types realtime cannot be combined with --stage-id or --omni-router"
             )
         if self.no_guardrails and (
             self.stage_id is not None or self.omni_router or self.realtime
@@ -663,6 +685,12 @@ def parse_omni_args() -> OmniConfig:
 
     dynamo_runtime_argspec.add_arguments(parser)
     omni_argspec.add_arguments(parser)
+    parser._option_string_actions["--endpoint-types"].help = (
+        "Endpoint types to enable: chat, completions, none, or realtime. "
+        "Use --endpoint-types realtime alone for vLLM-Omni duplex sessions; "
+        "it cannot be combined with other endpoint types.\n"
+        "env var: DYN_ENDPOINT_TYPES | default: chat,completions"
+    )
 
     vg = parser.add_argument_group(
         "vLLM-Omni Engine Options. Please refer to vLLM-Omni documentation for more details."
@@ -680,6 +708,18 @@ def parse_omni_args() -> OmniConfig:
         vg._group_actions.append(action)
 
     args, unknown = parser.parse_known_args()
+    options = sys.argv[1:]
+    if "--" in options:
+        options = options[: options.index("--")]
+    legacy_cli = any(token in {"--realtime", "--no-realtime"} for token in options)
+    canonical_cli = any(
+        token.split("=", 1)[0] in {"--endpoint-types", "--dyn-endpoint-types"}
+        for token in options
+    )
+    if canonical_cli or ("DYN_ENDPOINT_TYPES" in os.environ and not legacy_cli):
+        args.realtime = False
+    elif legacy_cli:
+        args.endpoint_types = "realtime" if args.realtime else "chat,completions"
     config = OmniConfig.from_cli_args(args)
 
     if config.endpoint is None:
