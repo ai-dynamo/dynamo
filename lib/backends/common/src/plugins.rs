@@ -129,12 +129,6 @@ pub type EngineProvider =
 #[derive(Debug, Clone, PartialEq)]
 pub struct EngineParameters(serde_json::Value);
 
-impl Default for EngineParameters {
-    fn default() -> Self {
-        Self::empty()
-    }
-}
-
 impl EngineParameters {
     /// No parameters: an empty mapping, which a struct whose fields all have defaults accepts.
     pub fn empty() -> Self {
