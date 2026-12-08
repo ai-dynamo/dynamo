@@ -902,6 +902,67 @@ def test_build_dgd_config_sglang_renames_removed_cuda_graph_args(
     assert "--cuda-graph-max-bs-decode=128" in args
 
 
+@pytest.mark.parametrize(
+    "mode, role", [("agg", "worker"), ("disagg", "decode"), ("disagg", "prefill")]
+)
+def test_build_dgd_config_sglang_translates_removed_dp_attention_args(
+    mode: str, role: str
+) -> None:
+    """Generated --dp N --enable-dp-attention must become SGLang 1.0's --attn-dp-size N."""
+    modifier = CONFIG_MODIFIERS["sglang"]
+    worker_args = [
+        "--tensor-parallel-size",
+        "4",
+        "--data-parallel-size",
+        "4",
+        "--enable-dp-attention",
+        "--max-running-requests",
+        "512",
+    ]
+    dgd_config = modifier.build_dgd_config(
+        mode=mode,
+        model_name="Qwen/Qwen3-30B-A3B",
+        image="example/sglang:test",
+        agg_cli_args=list(worker_args),
+        agg_gpus=4,
+        prefill_cli_args=list(worker_args),
+        prefill_gpus=4,
+        decode_cli_args=list(worker_args),
+        decode_gpus=4,
+        num_gpus_per_node=8,
+    )
+
+    container = _main_container(_component_by_type(dgd_config, role))
+    args = container["args"]
+
+    assert "--enable-dp-attention" not in args
+    assert not any(
+        arg == key or arg.startswith(f"{key}=")
+        for arg in args
+        for key in ("--data-parallel-size", "--dp-size", "--dp")
+    )
+    assert args.count("--attn-dp-size") == 1
+    assert args[args.index("--attn-dp-size") + 1] == "4"
+    assert args[args.index("--tensor-parallel-size") + 1] == "4"
+    assert container["resources"]["limits"]["nvidia.com/gpu"] == "4"
+
+
+def test_build_dgd_config_sglang_keeps_data_parallel_without_dp_attention() -> None:
+    """Without DP attention, --data-parallel-size still counts SGLang replicas."""
+    modifier = CONFIG_MODIFIERS["sglang"]
+    dgd_config = modifier.build_dgd_config(
+        mode="disagg",
+        model_name="Qwen/Qwen3-0.6B",
+        image="example/sglang:test",
+        decode_cli_args=["--tensor-parallel-size", "1", "--data-parallel-size", "2"],
+    )
+
+    args = _main_container(_component_by_type(dgd_config, "decode"))["args"]
+
+    assert args[args.index("--data-parallel-size") + 1] == "2"
+    assert "--attn-dp-size" not in args
+
+
 def test_sglang_prefill_dp_limits_use_attn_dp_size() -> None:
     normalized = _normalize_prefill_dp_limits(
         ["--attn-dp-size", "2", "--max-running-requests", "1"]

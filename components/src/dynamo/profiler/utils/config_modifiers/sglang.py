@@ -17,6 +17,7 @@ from dynamo.profiler.utils.config import (
     get_component_name_by_type,
     get_main_container,
     get_worker_component_from_config,
+    remove_all_argument_occurrences,
     remove_valued_arguments,
     set_argument_value,
     set_unique_argument_value,
@@ -88,6 +89,26 @@ def _rename_legacy_cuda_graph_args(args: list[str]) -> list[str]:
             arg = f"{new_name}{sep}{value}"
         renamed.append(arg)
     return renamed
+
+
+# Generator templates still emit --dp N --enable-dp-attention, which SGLang
+# 1.0.0 rejects. Attention DP runs inside the TP group, so the legacy DP size
+# is dropped rather than kept as a replica count.
+def _translate_legacy_dp_attention_args(args: list[str]) -> list[str]:
+    if "--enable-dp-attention" not in args:
+        return args
+    dp_size = _arg_value_any(args, _LEGACY_DP_ARGS) or "1"
+    translated = [arg for arg in args if arg != "--enable-dp-attention"]
+    for key in _LEGACY_DP_ARGS:
+        translated = remove_all_argument_occurrences(translated, key)
+    if not any(_has_arg(translated, key) for key in _ATTN_DP_ARGS):
+        logger.info(
+            "Translating removed SGLang arg --enable-dp-attention to "
+            "--attn-dp-size %s",
+            dp_size,
+        )
+        translated = append_argument(translated, ["--attn-dp-size", dp_size])
+    return translated
 
 
 def _ensure_safe_prefill_cuda_graph_bs(args: list[str]) -> list[str]:
@@ -209,7 +230,11 @@ class SGLangConfigModifier(BaseConfigModifier):
     ) -> list[str]:
         if role == SubComponentType.PREFILL:
             # Rename before the prefill safety check so it sees generated values.
-            args = _normalize_prefill_dp_limits(_rename_legacy_cuda_graph_args(args))
+            args = _normalize_prefill_dp_limits(
+                _translate_legacy_dp_attention_args(
+                    _rename_legacy_cuda_graph_args(args)
+                )
+            )
         # SGLang treats a missing --disaggregation-mode as aggregated serving.
         finalized = set_unique_argument_value(
             break_arguments(args), "--disaggregation-mode", role.value
@@ -230,7 +255,9 @@ class SGLangConfigModifier(BaseConfigModifier):
     ) -> None:
         super()._apply_worker_config(
             component,
-            _rename_legacy_cuda_graph_args(cli_args),
+            _translate_legacy_dp_attention_args(
+                _rename_legacy_cuda_graph_args(cli_args)
+            ),
             replicas,
             gpus,
             num_gpus_per_node=num_gpus_per_node,
