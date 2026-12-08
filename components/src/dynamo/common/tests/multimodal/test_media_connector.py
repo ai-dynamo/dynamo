@@ -454,3 +454,48 @@ class TestImageLoaderCache:
         loader._cache_put("url2", _make_pil_image())
 
         assert len(loader._image_cache) == 0
+
+
+def _placeholder_import_error(module: str) -> ImportError:
+    """vLLM's lazy-import placeholder: a generic ImportError from the
+    ModuleNotFoundError that names the module."""
+    try:
+        try:
+            raise ModuleNotFoundError(f"No module named '{module}'", name=module)
+        except ModuleNotFoundError as mnfe:
+            raise ImportError("Please install vllm[audio] for audio support") from mnfe
+    except ImportError as outer:
+        return outer
+
+
+@pytest.mark.vllm
+@pytest.mark.asyncio
+@pytest.mark.parametrize("url", ["data:audio/wav;base64,AAAA", "https://example.com/a"])
+async def test_connector_names_missing_decoder_module(url, monkeypatch):
+    """A missing audio decoder names its module on both the data: path, which
+    vLLM decodes, and the http(s) path, which decodes after dynamo's fetch."""
+    connector_class = getattr(media_connector_module, "DynamoMediaConnector", None)
+    if connector_class is None:
+        pytest.skip("vLLM is not installed")
+
+    monkeypatch.setattr(media_connector_module, "validate_media_url", AsyncMock())
+    monkeypatch.setattr(
+        media_connector_module, "fetch_bytes", AsyncMock(return_value=b"x")
+    )
+    monkeypatch.setattr(
+        connector_class.__mro__[1],
+        "load_from_url_async",
+        AsyncMock(side_effect=_placeholder_import_error("soundfile")),
+    )
+    connector = object.__new__(connector_class)
+    connector.allowed_media_domains = None
+    media_io = _stub_media_io()
+    media_io.load_bytes.side_effect = _placeholder_import_error("soundfile")
+
+    with pytest.raises(ImportError) as exc_info:
+        await connector.load_from_url_async(url, media_io)
+
+    assert exc_info.value.name == "soundfile"
+    assert "missing module 'soundfile': No module named 'soundfile'" in str(
+        exc_info.value
+    )

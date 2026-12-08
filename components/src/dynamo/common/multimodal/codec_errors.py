@@ -103,6 +103,38 @@ def _install_hint(backend: str, package: str, module: str) -> str:
     return hint
 
 
+def missing_module(exc: BaseException) -> ImportError | None:
+    """Return the first ImportError in exc's chain that names its module.
+
+    vLLM's lazy-import placeholder raises a generic ImportError with no
+    ``name``; the ModuleNotFoundError naming the module sits further down
+    ``__cause__``/``__context__``.
+    """
+    seen: set[int] = set()
+    pending: list[BaseException] = [exc]
+    while pending and len(seen) < 8:
+        current = pending.pop(0)
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        if isinstance(current, ImportError) and current.name:
+            return current
+        pending.extend(
+            link
+            for link in (current.__cause__, current.__context__)
+            if link is not None
+        )
+    return None
+
+
+def describe_import_error(exc: ImportError) -> str:
+    """``str(exc)``, plus the module a chained ImportError names, if any."""
+    missing = missing_module(exc)
+    if missing is None or missing is exc:
+        return str(exc)
+    return f"{exc}; missing module '{missing.name}': {missing.msg}"
+
+
 def _with_cause(message: str, cause: str | None) -> str:
     """Append the underlying decoder text so diagnostics survive the wrap.
 

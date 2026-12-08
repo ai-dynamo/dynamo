@@ -32,6 +32,7 @@ from dynamo.common.http.url_validator import (
     check_remote_url_allowed,
     validate_media_url,
 )
+from dynamo.common.multimodal.codec_errors import describe_import_error, missing_module
 from dynamo.common.multimodal.image_loader import (
     INKLING2_MODEL_TYPES,
     ImageLoader,
@@ -191,6 +192,21 @@ try:
             URL, as ImageLoader applies to images, and DYN_MM_LOCAL_PATH for
             a local file.
             """
+            try:
+                return await self._load_from_url_async(url, media_io, fetch_timeout)
+            except ImportError as exc:
+                # vLLM's missing-decoder ImportError hides the module name in
+                # its cause chain; surface it, as AudioLoader does.
+                missing = missing_module(exc)
+                if missing is None or missing is exc:
+                    raise
+                raise ImportError(
+                    describe_import_error(exc), name=missing.name
+                ) from exc
+
+        async def _load_from_url_async(
+            self, url: str, media_io: Any, fetch_timeout: float | None
+        ) -> Any:
             policy = UrlValidationPolicy.from_env()
             await validate_media_url(url, policy)
             if url[:5].lower() == "data:":

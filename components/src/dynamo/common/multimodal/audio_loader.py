@@ -25,6 +25,7 @@ from dynamo.common.http.url_validator import (
 from dynamo.common.multimodal.codec_errors import (
     MissingMediaDecoderError,
     audio_decoder_missing,
+    describe_import_error,
 )
 from dynamo.common.utils import nvtx_utils as _nvtx
 from dynamo.common.utils.runtime import run_async
@@ -36,30 +37,6 @@ logger = logging.getLogger(__name__)
 # Constants for multimodal data variants
 URL_VARIANT_KEY: Final = "Url"
 DECODED_VARIANT_KEY: Final = "Decoded"
-
-
-def _missing_module(exc: BaseException) -> ImportError | None:
-    """Return the first ImportError in exc's chain that names its module.
-
-    vLLM's lazy-import placeholder raises a generic ImportError with no
-    ``name``; the ModuleNotFoundError naming the module sits further down
-    ``__cause__``/``__context__``.
-    """
-    seen: set[int] = set()
-    pending: list[BaseException] = [exc]
-    while pending and len(seen) < 8:
-        current = pending.pop(0)
-        if id(current) in seen:
-            continue
-        seen.add(id(current))
-        if isinstance(current, ImportError) and current.name:
-            return current
-        pending.extend(
-            link
-            for link in (current.__cause__, current.__context__)
-            if link is not None
-        )
-    return None
 
 
 def _create_nixl_connector() -> Any:
@@ -223,10 +200,7 @@ class AudioLoader:
             # an unpinned stack; point at the validated bounded install
             # instead. NVDEC never decodes audio, so there is no hardware
             # alternative to mention.
-            cause = str(exc)
-            missing = _missing_module(exc)
-            if missing is not None:
-                cause = f"{cause}; missing module '{missing.name}': {missing.msg}"
+            cause = describe_import_error(exc)
             logger.error(
                 "No audio decoder available loading '%s': %s",
                 describe_media_source(audio_url),
