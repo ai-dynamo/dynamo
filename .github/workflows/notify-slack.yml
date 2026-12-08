@@ -31,6 +31,7 @@ on:
 jobs:
   notify-slack:
     name: Notify Slack
+    if: false
     runs-on: ${{ inputs.runs_on }}
     permissions:
       contents: read
