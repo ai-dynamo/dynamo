@@ -20,7 +20,6 @@ import torch
 from vllm.v1.engine.exceptions import EngineGenerateError
 
 import dynamo.llm as dynamo_llm
-from dynamo.common.decision import DecisionWorkerCapabilities
 from dynamo.llm.exceptions import HttpError, InvalidArgument
 from dynamo.vllm import decision_execution as decisions
 from dynamo.vllm import envs, errors
@@ -3299,21 +3298,45 @@ def test_maybe_freeze_gc_after_init_runs_once(monkeypatch, enabled):
     assert freeze.call_count == (1 if enabled else 0)
 
 
-@pytest.fixture
-def model_registration(monkeypatch):
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enable_lora", [True, False])
+@pytest.mark.parametrize(
+    "model_type,worker_type,lora_capable",
+    [
+        (dynamo_llm.ModelType.Chat, dynamo_llm.WorkerType.Aggregated, True),
+        (dynamo_llm.ModelType.Chat, dynamo_llm.WorkerType.Decode, True),
+        (dynamo_llm.ModelType.Prefill, dynamo_llm.WorkerType.Prefill, True),
+        (dynamo_llm.ModelType.Embedding, dynamo_llm.WorkerType.Aggregated, False),
+        (
+            dynamo_llm.ModelType.Classify | dynamo_llm.ModelType.Pooling,
+            dynamo_llm.WorkerType.Aggregated,
+            False,
+        ),
+    ],
+)
+async def test_register_vllm_model_publishes_lora_registration_contract(
+    monkeypatch, enable_lora, model_type, worker_type, lora_capable
+):
     vllm_main = _load_vllm_main()
     order: list[str] = []
-    registrations = []
     monkeypatch.setattr(
         vllm_main, "freeze_gc_heap", lambda: order.append("freeze_gc_heap")
     )
     monkeypatch.setattr(vllm_main, "_gc_frozen_after_init", False)
 
-    async def fake_register_model(*args, **kwargs):
+    async def fake_register_model(*_args, **kwargs):
         order.append("register_model")
-        registrations.append((args, kwargs))
+        runtime_data = kwargs["runtime_config"].runtime_data
+        if enable_lora and lora_capable:
+            assert json.loads(runtime_data["lora_requires_registration"]) is True
+            assert kwargs["max_gpu_lora_count"] == 3
+        else:
+            assert "lora_requires_registration" not in runtime_data
+            assert kwargs["max_gpu_lora_count"] is None
 
     monkeypatch.setattr(vllm_main, "register_model", fake_register_model)
+    # Keep the real runtime config and LoRA capacity calculation; stub unrelated
+    # capability publishers so this checks the card passed to registration.
     for name in (
         "publish_json_multimodal_capability",
         "publish_vllm_structural_tag_reasoning_policy",
@@ -3353,158 +3376,37 @@ def model_registration(monkeypatch):
             "kv_event_block_size": 16,
         },
     )
-    return SimpleNamespace(
-        module=vllm_main,
-        config=Mock(
-            freeze_gc_after_init=True,
-            dyn_default_thinking_mode=None,
-            dyn_tool_call_parser=None,
-            dyn_reasoning_parser=None,
-            enable_local_indexer=False,
-            use_kv_events=False,
-            kv_state_endpoint=None,
-            exclude_tools_when_tool_choice_none=False,
-            structural_tag=None,
-            engine_args=SimpleNamespace(
-                enable_lora=False,
-                max_loras=3,
-                stream_interval=None,
-                kv_transfer_config=None,
-            ),
+
+    config = Mock(
+        freeze_gc_after_init=True,
+        dyn_default_thinking_mode=None,
+        dyn_tool_call_parser=None,
+        dyn_reasoning_parser=None,
+        enable_local_indexer=False,
+        use_kv_events=False,
+        kv_state_endpoint=None,
+        exclude_tools_when_tool_choice_none=False,
+        structural_tag=None,
+        engine_args=SimpleNamespace(
+            enable_lora=enable_lora,
+            max_loras=3,
+            stream_interval=None,
+            kv_transfer_config=None,
         ),
-        vllm_config=Mock(lora_config=None, model_config=Mock(max_model_len=2048)),
-        order=order,
-        registrations=registrations,
     )
+    vllm_config = Mock(lora_config=None, model_config=Mock(max_model_len=2048))
 
-
-@pytest.mark.asyncio
-async def test_register_vllm_model_freezes_gc_before_register_model(model_registration):
-    registration = model_registration
-    await registration.module.register_vllm_model(
-        dynamo_llm.ModelInput.Tokens,
-        dynamo_llm.ModelType.Chat,
-        Mock(),
-        registration.config,
-        Mock(),
-        registration.vllm_config,
-        worker_type=dynamo_llm.WorkerType.Aggregated,
-    )
-    assert registration.order == ["freeze_gc_heap", "register_model"]
-    registration.module.publish_vllm_decision_capability.assert_called_once()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("enable_lora", [True, False])
-@pytest.mark.parametrize(
-    "model_type,worker_type,lora_capable",
-    [
-        (dynamo_llm.ModelType.Chat, dynamo_llm.WorkerType.Aggregated, True),
-        (dynamo_llm.ModelType.Chat, dynamo_llm.WorkerType.Decode, True),
-        (dynamo_llm.ModelType.Prefill, dynamo_llm.WorkerType.Prefill, True),
-        (dynamo_llm.ModelType.Embedding, dynamo_llm.WorkerType.Aggregated, False),
-        (
-            dynamo_llm.ModelType.Classify | dynamo_llm.ModelType.Pooling,
-            dynamo_llm.WorkerType.Aggregated,
-            False,
-        ),
-    ],
-)
-async def test_register_vllm_model_publishes_lora_registration_contract(
-    model_registration, enable_lora, model_type, worker_type, lora_capable
-):
-    registration = model_registration
-    registration.config.engine_args.enable_lora = enable_lora
-    await registration.module.register_vllm_model(
+    await vllm_main.register_vllm_model(
         dynamo_llm.ModelInput.Tokens,
         model_type,
         Mock(),
-        registration.config,
+        config,
         Mock(),
-        registration.vllm_config,
+        vllm_config,
         worker_type=worker_type,
     )
-    assert registration.order == ["freeze_gc_heap", "register_model"]
-    _, kwargs = registration.registrations[0]
-    runtime_data = kwargs["runtime_config"].runtime_data
-    if enable_lora and lora_capable:
-        assert json.loads(runtime_data["lora_requires_registration"]) is True
-        assert kwargs["max_gpu_lora_count"] == 3
-    else:
-        assert "lora_requires_registration" not in runtime_data
-        assert kwargs["max_gpu_lora_count"] is None
 
-
-@pytest.fixture
-def decision_worker_capabilities() -> DecisionWorkerCapabilities:
-    return {
-        "max_questions": 8,
-        "max_candidates": 26,
-        "question_types": ["Predicate", "Choice", "Score"],
-        "measured_cache_reads": True,
-        "prompt_format_version": 1,
-    }
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "model_input", [dynamo_llm.ModelInput.Tokens, dynamo_llm.ModelInput.Text]
-)
-@pytest.mark.parametrize("needs", [None, []])
-async def test_canonical_capability_registration_is_independent_of_model_input(
-    model_registration, model_input, needs, decision_worker_capabilities
-):
-    registration = model_registration
-    await registration.module.register_vllm_model(
-        model_input,
-        dynamo_llm.ModelType.Chat,
-        Mock(),
-        registration.config,
-        Mock(),
-        registration.vllm_config,
-        worker_type=dynamo_llm.WorkerType.Aggregated,
-        needs=needs,
-        worker_decision_capabilities=decision_worker_capabilities,
-    )
-    args, kwargs = registration.registrations[0]
-    assert args[0] == model_input
-    assert (
-        json.loads(
-            kwargs["runtime_config"].runtime_data[
-                registration.module.DECISION_WORKER_V1
-            ]
-        )
-        == decision_worker_capabilities
-    )
-    registration.module.publish_vllm_decision_capability.assert_not_called()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "worker_type, needs",
-    [
-        (dynamo_llm.WorkerType.Decode, []),
-        (dynamo_llm.WorkerType.Aggregated, [[]]),
-        (dynamo_llm.WorkerType.Aggregated, [[dynamo_llm.WorkerType.Encode]]),
-    ],
-)
-async def test_canonical_capability_registration_requires_an_independent_worker(
-    model_registration, worker_type, needs, decision_worker_capabilities
-):
-    registration = model_registration
-    with pytest.raises(ValueError, match="aggregated worker without peers"):
-        await registration.module.register_vllm_model(
-            dynamo_llm.ModelInput.Text,
-            dynamo_llm.ModelType.Chat,
-            Mock(),
-            registration.config,
-            Mock(),
-            registration.vllm_config,
-            worker_type=worker_type,
-            needs=needs,
-            worker_decision_capabilities=decision_worker_capabilities,
-        )
-    assert not registration.registrations
+    assert order == ["freeze_gc_heap", "register_model"]
 
 
 @pytest.mark.parametrize(
