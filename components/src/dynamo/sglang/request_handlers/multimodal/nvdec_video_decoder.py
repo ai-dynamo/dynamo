@@ -49,6 +49,7 @@ import numpy as np
 from dynamo.common.multimodal.nvdec_decoder import (
     _frame_to_rgb_hwc,
     _gpu_id,
+    _mp4_index_incomplete,
     _source_fps,
 )
 
@@ -80,6 +81,11 @@ class NvdecVideoDecoder(VideoDecoderWrapper):  # type: ignore[misc,valid-type]
 
         if gpu_id is None:
             gpu_id = _gpu_id()
+        if _mp4_index_incomplete(data):
+            raise ValueError(
+                "MP4 is truncated before its first decodable sample; not opening "
+                "it on NVDEC"
+            )
 
         # SimpleDecoder takes a PATH and reads frames lazily, so the file must
         # outlive __init__. Mirrors what the parent's decord-bytes branch does.

@@ -35,6 +35,7 @@ import importlib.util
 import logging
 import math
 import os
+import struct
 import tempfile
 import warnings
 
@@ -91,6 +92,47 @@ def probe_video_codec(data: bytes) -> str | None:
         if marker in data:
             return codec
     return None
+
+
+def _iter_mp4_boxes(buf: memoryview):
+    """Yield ``(type, payload)`` for each complete ISO-BMFF box in ``buf``.
+
+    Stops at the first box whose header or body runs past the end of ``buf``.
+    """
+    offset = 0
+    while offset + 8 <= len(buf):
+        size, box_type = struct.unpack_from(">I4s", buf, offset)
+        header = 8
+        if size == 1:
+            if offset + 16 > len(buf):
+                return
+            (size,) = struct.unpack_from(">Q", buf, offset + 8)
+            header = 16
+        elif size == 0:
+            size = len(buf) - offset
+        if size < header or offset + size > len(buf):
+            return
+        yield box_type, buf[offset + header : offset + size]
+        offset += size
+
+
+def _mp4_index_incomplete(data: bytes) -> bool:
+    """True for MP4 bytes whose index ends before any sample can be located.
+
+    That is an MP4 with no complete ``moov`` box, or a fragmented MP4 (``moov``
+    holds ``mvex``) with no complete ``moof`` box. PyNvVideoCodec 2.2.4 does not
+    raise on these: ``SimpleDecoder`` kills the process while opening them
+    (SIGSEGV, or SIGABRT from an uncaught C++ exception). Bytes that do not start
+    with an ``ftyp`` box are not judged here and return False.
+    """
+    if data[4:8] != b"ftyp":
+        return False
+    top = list(_iter_mp4_boxes(memoryview(data)))
+    moov = next((payload for box, payload in top if box == b"moov"), None)
+    if moov is None:
+        return True
+    fragmented = any(box == b"mvex" for box, _ in _iter_mp4_boxes(moov))
+    return fragmented and not any(box == b"moof" for box, _ in top)
 
 
 def should_use_nvdec(codec: str | None) -> bool:
@@ -264,6 +306,11 @@ def decode_video_nvdec(
         gpu_id = _gpu_id()
     if num_frames < 1:
         raise ValueError(f"num_frames must be >= 1, got {num_frames}")
+    if _mp4_index_incomplete(data):
+        raise ValueError(
+            "MP4 is truncated before its first decodable sample; not opening it "
+            "on NVDEC"
+        )
 
     # SimpleDecoder takes a file PATH (not bytes) and reads frames lazily, so the
     # temp file must stay alive for the whole decode -- keep it inside the context.

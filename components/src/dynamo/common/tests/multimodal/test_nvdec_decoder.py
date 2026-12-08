@@ -334,6 +334,42 @@ def test_decode_raises_on_empty_stream(monkeypatch):
         nd.decode_video_nvdec(b"x", num_frames=5)
 
 
+def _box(box_type: bytes, payload: bytes = b"") -> bytes:
+    return (8 + len(payload)).to_bytes(4, "big") + box_type + payload
+
+
+_FTYP = _box(b"ftyp", b"isom")
+_FRAGMENTED_MOOV = _box(b"moov", _box(b"mvhd") + _box(b"mvex", _box(b"trex")))
+
+
+@pytest.mark.parametrize(
+    "data,incomplete",
+    [
+        (_FTYP + _box(b"moov", _box(b"mvhd")) + _box(b"mdat", b"x"), False),
+        (_FTYP + _box(b"mdat", b"x") + _box(b"moov", _box(b"mvhd")), False),
+        (_FTYP + _FRAGMENTED_MOOV + _box(b"moof") + _box(b"mdat", b"x"), False),
+        # Only the tail of the media data is missing; the index is whole.
+        (_FTYP + _box(b"moov", _box(b"mvhd")) + _box(b"mdat", b"xxxx")[:-2], False),
+        (_FTYP + _box(b"mdat", b"x"), True),  # no moov at all
+        (_FTYP + _box(b"moov", _box(b"mvhd"))[:-2], True),  # moov cut short
+        (_FTYP + _FRAGMENTED_MOOV, True),  # fragmented, no moof
+        (_FTYP + _FRAGMENTED_MOOV + _box(b"moof", b"tfhd")[:-2], True),
+        (b"\x1aE\xdf\xa3....V_MPEG4/ISO/AVC....", False),  # not ISO-BMFF
+        (b"", False),
+    ],
+)
+def test_mp4_index_incomplete(data, incomplete):
+    assert nd._mp4_index_incomplete(data) is incomplete
+
+
+def test_decode_rejects_mp4_without_a_complete_index(monkeypatch):
+    # The fake decoder would happily "decode" these bytes; the real one crashes
+    # the process, so the rejection must happen before it is opened.
+    monkeypatch.setitem(sys.modules, "PyNvVideoCodec", _fake_pynv())
+    with pytest.raises(ValueError, match="truncated"):
+        nd.decode_video_nvdec(_FTYP + _FRAGMENTED_MOOV, num_frames=5)
+
+
 def test_decode_rejects_bad_num_frames(monkeypatch):
     monkeypatch.setitem(sys.modules, "PyNvVideoCodec", _fake_pynv())
     with pytest.raises(ValueError):
