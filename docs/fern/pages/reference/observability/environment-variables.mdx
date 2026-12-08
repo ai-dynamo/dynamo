@@ -10,7 +10,7 @@ frontend, router, or worker that should emit a signal. For local procedures, see
 [Observe a Local Deployment](../../cli/operations/observability.mdx) and
 [Observe a Local Deployment](../../cli/operations/observability.mdx#check-deployment-health).
 
-The canonical list of variable names lives in [`lib/runtime/src/config/environment_names.rs`](https://github.com/ai-dynamo/dynamo/blob/main/lib/runtime/src/config/environment_names.rs), which groups them by area (logging, OTLP, system server, canary, request trace). The logging and OTLP variables are read in [`lib/runtime/src/logging.rs`](https://github.com/ai-dynamo/dynamo/blob/main/lib/runtime/src/logging.rs) `setup_logging()`; the `DYN_SYSTEM_*` and health variables are read by the system-status server. The backend log-level variables (`VLLM_LOGGING_LEVEL`, `TLLM_LOG_LEVEL`) are read by the respective engines, not the Dynamo runtime.
+The canonical list of observability variable names lives in [`lib/env-names/src/lib.rs`](https://github.com/ai-dynamo/dynamo/blob/main/lib/env-names/src/lib.rs), which groups them by area (logging, OTLP, system server, canary, request trace). The logging and OTLP variables are read in [`lib/runtime/src/logging.rs`](https://github.com/ai-dynamo/dynamo/blob/main/lib/runtime/src/logging.rs) `setup_logging()`; the `DYN_SYSTEM_*` and health variables are read by the system-status server. The backend log-level variables (`VLLM_LOGGING_LEVEL`, `TLLM_LOG_LEVEL`) are read by the respective engines, not the Dynamo runtime.
 
 Every variable on this page is set the same way whether you run locally or on Kubernetes — the same name, only the value or convention differs. A few fields note an **Operator preset**: the value the Dynamo operator injects on Kubernetes, which your own configuration overrides. Kubernetes-only *metrics enablement* is controlled by CRD annotations and Helm values rather than environment variables — see [Operator Metrics](operator-metrics.mdx#kubernetes-enablement-knobs).
 
@@ -141,8 +141,26 @@ Every Dynamo process reads its own environment at startup, so set these on each 
 ## OpenTelemetry (traces and logs)
 
 <ParamField path="OTEL_EXPORT_ENABLED" type="boolean" default="false">
-  Master switch for OTLP export. Gates both traces and runtime logs. Request trace records require the separate `otel` request-trace sink.
+  Default switch for OTLP export of traces and runtime logs. `OTEL_TRACES_EXPORTER` and `OTEL_LOGS_EXPORTER` override it for their own signal, so either signal can be exported or suppressed regardless of this value; when they are unset or blank, this value decides. Request trace records are not controlled by any of these variables and require the separate `otel` request-trace sink.
 </ParamField>
+
+<ParamField path="OTEL_TRACES_EXPORTER" type="string">
+  Per-signal switch for trace export. `otlp` exports traces even when `OTEL_EXPORT_ENABLED` is unset; `none` turns them off even when it is `true`. Unset or blank defers to `OTEL_EXPORT_ENABLED`.
+
+  This differs from the OpenTelemetry specification: unset does not mean `otlp`, and only a single value is supported. Lists such as `otlp,console` and any other value disable trace export and log a startup warning.
+
+  <span className="enum-values"><span className="enum-label">Allowed values:</span> <Badge intent="note" minimal>otlp</Badge> <Badge intent="note" minimal>none</Badge></span>
+</ParamField>
+
+<ParamField path="OTEL_LOGS_EXPORTER" type="string">
+  Per-signal switch for log export, with the same values, fallback, and differences from the OpenTelemetry specification as `OTEL_TRACES_EXPORTER`. For example, `OTEL_EXPORT_ENABLED=true` with `OTEL_LOGS_EXPORTER=none` exports traces only.
+
+  <span className="enum-values"><span className="enum-label">Allowed values:</span> <Badge intent="note" minimal>otlp</Badge> <Badge intent="note" minimal>none</Badge></span>
+</ParamField>
+
+<Note>
+  `OTEL_TRACES_EXPORTER`, `OTEL_LOGS_EXPORTER`, and the `OTEL_EXPORTER_OTLP_*` variables are standard OpenTelemetry names. Another OpenTelemetry SDK in the same process, such as a Python engine run under `opentelemetry-instrument`, reads them too and applies the specification's defaults.
+</Note>
 
 <ParamField path="OTEL_EXPORTER_OTLP_ENDPOINT" type="string">
   Generic endpoint for traces and logs. For `grpc`, Dynamo uses it as-is. For `http/protobuf`, Dynamo appends `/v1/traces` or `/v1/logs`. When unset, each signal uses its protocol default.
@@ -325,7 +343,7 @@ These variables tune the vLLM worker's self-benchmark collector (`--benchmark-mo
 
   Models whose decode timing depends on KV content (MoE models, or models with recurrent-state layers) use native prefill when every cache group is `FullAttentionSpec`, a finite `SlidingWindowSpec`, or a Mamba/KDA state group, and at least one group is a finite window or a state group: each point prefills its own requests to the exact admission context, and the same requests continue into decode, so window history and recurrent state are computed by the model instead of borrowed from a chain at another depth. This covers Inkling's convolution cache and hybrid models such as GLM-5.3-Flash. It does not require expert parallelism or prefix caching, and `--benchmark-hybrid-live-state` has no effect when it applies. The cache-group check accepts subclasses, so MLA attention (`MLAAttentionSpec`), sliding-window MLA (`SlidingWindowMLASpec`), and k-pool tail (`KpoolTailSpec`) groups pass the per-group check; circular-buffer (`CircularBufferSpec`) groups do not. Dense attention-only models keep synthetic KV, which is correct by construction for them. The artifact records `kvwarm.initialization_strategy = "native_exact_context"`. Each decode execution, including eager warm-up replicas and repeated coordinates, prefills its own requests and shares no prefix with other executions, so the untimed prefill per sweep is about the sum of `total_kv_read_tokens` over the decode executions.
 
-  Other eligible configurations use shared prefill chains and require prefix caching. By default, chain eligibility requires a MoE model with expert parallelism and no recurrent-state layers. With `DYN_BENCHMARK_RANDOMIZE_KDA_STATE=true`, hybrid MoE models keep the shared-chain random-state strategy, also without expert parallelism: their attention KV is real and their recurrent states remain synthetic. This option disables the native exact-context strategy, even for layouts that qualify for it.
+  Other eligible configurations use shared prefill chains and require prefix caching. By default, chain eligibility requires a MoE model with no recurrent-state layers, with or without expert parallelism. Pure tensor parallelism balances each expert across ranks, but expert activation still depends on content, so it also requires real KV preparation. With `DYN_BENCHMARK_RANDOMIZE_KDA_STATE=true`, hybrid MoE models keep the shared-chain random-state strategy: their attention KV is real and their recurrent states remain synthetic. This option disables the native exact-context strategy, even for layouts that qualify for it.
 
   Both strategies require a loadable tokenizer and enough seeding dataset content for the model length. Configurations that do not meet these requirements skip warm-up and record the reason. A point whose warm-up footprint exceeds the cache pool is recorded in `kvwarm.capacity_fallbacks` and measured on synthetic KV (`fake_fallback`), or dropped from the grid under attention data parallelism. Under attention data parallelism the decision is group-wide: if any rank is ineligible, every rank uses synthetic KV; in an eligible group, a generated point that the plan cannot cover is dropped from the grid and one whose warm-up stage fails on any rank is skipped (`stage_failed_under_attention_dp`), while an explicit benchmark point (`DYN_BENCHMARK_POINTS_FILE`) in either case raises an error instead. Outside attention data parallelism, points the plan cannot cover and points whose warm-up stage fails fall back to synthetic KV (`fake_fallback`). Failed initialization never marks synthetic state as `real_kv`.
 </ParamField>
@@ -434,6 +452,10 @@ See [Measurement Protocol in the Self-Benchmark Artifact](forward-pass-metrics-t
 
 <ParamField path="DYN_REQUEST_TRACE_FILE_ROLL_LINES" type="integer">
   Optional gzip roll threshold in records.
+</ParamField>
+
+<ParamField path="DYN_REQUEST_TRACE_FILE_ROLL_INTERVAL_SECS" type="integer">
+  Optional gzip roll threshold in seconds. A `jsonl_gz` segment that holds at least one record closes this long after its first record, checked once per `DYN_REQUEST_TRACE_FILE_FLUSH_INTERVAL_MS`. Unset or `0` disables it. See [Segment rolls](request-traces.mdx#segment-rolls).
 </ParamField>
 
 <ParamField path="DYN_REQUEST_TRACE_S3_BUCKET" type="string">

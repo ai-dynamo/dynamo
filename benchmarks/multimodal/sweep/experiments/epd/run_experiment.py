@@ -31,7 +31,7 @@ from PIL import Image
 from transformers import AutoTokenizer
 
 SCRIPT_DIR = Path(__file__).resolve().parent
-EXPECTED_AIPERF_VERSION = "0.13.0"
+EXPECTED_AIPERF_VERSION = "0.14.0"
 TOPOLOGY_ALIASES = {
     "aggregate": "aggregate",
     "agg": "aggregate",
@@ -475,6 +475,7 @@ def aiperf_command(
         "--use-server-token-count",
         "--export-level",
         "raw",
+        "--no-export-outputs-json",
         "--request-rate",
         decimal_text(cell.qps),
         "--request-count",

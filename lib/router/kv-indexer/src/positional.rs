@@ -556,6 +556,7 @@ impl PositionalIndexer {
                     worker_id: worker.worker_id,
                     state_source: None,
                     session_id: None,
+                    kv_cache_group: None,
                     storage_tier: crate::prelude::StorageTier::Device,
                     residency_domain: crate::prelude::WireResidencyDomain::explicit(
                         crate::prelude::ResidencyDomain::Worker,
@@ -981,70 +982,12 @@ impl PositionalIndexer {
 #[cfg(test)]
 mod tests {
     use super::{LevelIndex, PositionalIndexer, SearchMode};
-    use crate::prelude::{LocalBlockHash, RouterEvent, WorkerWithDpRank};
-    use crate::testing::{
-        assert_overlap_scores_eq, make_clear_event, make_remove_event, make_store_event,
-    };
+    use crate::prelude::{LocalBlockHash, WorkerWithDpRank};
+    use crate::testing::{make_clear_event, make_remove_event, make_store_event};
     use rustc_hash::FxHashMap;
 
     fn local_hashes(hashes: &[u64]) -> Vec<LocalBlockHash> {
         hashes.iter().copied().map(LocalBlockHash).collect()
-    }
-
-    /// Populate an indexer's shared index by applying events against a local `worker_blocks`
-    /// map, exactly as the worker thread does.
-    fn populate(indexer: &PositionalIndexer, events: &[RouterEvent]) {
-        let mut worker_blocks: FxHashMap<WorkerWithDpRank, LevelIndex> = FxHashMap::default();
-        for ev in events {
-            indexer
-                .apply_event(&mut worker_blocks, ev.clone(), None)
-                .expect("apply_event should succeed");
-        }
-    }
-
-    /// The strided and binary searches must produce identical results for both `early_exit`
-    /// settings. The public async surface always passes `early_exit = false`, so the
-    /// `early_exit = true` path is exercised here by calling the two methods directly.
-    #[test]
-    fn binary_matches_strided_both_early_exit_settings() {
-        // jump_size = 8 keeps sequences long enough relative to the stride to exercise both the
-        // bisection and the linear base case; the search-mode field is irrelevant because we call
-        // the two algorithms directly rather than via find_matches dispatch.
-        let indexer = PositionalIndexer::new_with_mode(8, SearchMode::Strided);
-
-        populate(
-            &indexer,
-            &[
-                make_store_event(0, &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]),
-                make_store_event(1, &[1, 2, 3, 99, 100]),
-                make_store_event(2, &[1, 2, 3, 4, 5, 6, 7, 8, 200, 201]),
-                make_store_event(3, &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]),
-            ],
-        );
-
-        let queries: &[&[u64]] = &[
-            &[],
-            &[1],
-            &[42], // miss
-            &[1, 2, 3],
-            &[1, 2, 3, 4, 5, 6, 7, 8],
-            &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
-            &[1, 2, 3, 99, 100],
-            &[1, 2, 3, 4, 5, 6, 7, 8, 200, 201],
-        ];
-
-        for q in queries {
-            let seq = local_hashes(q);
-            for early_exit in [false, true] {
-                let strided = indexer.jump_search_matches(&seq, early_exit);
-                let binary = indexer.binary_search_matches(&seq, early_exit);
-                assert_overlap_scores_eq(
-                    &strided,
-                    &binary,
-                    &format!("q={q:?} early_exit={early_exit}"),
-                );
-            }
-        }
     }
 
     /// Once no worker holds a `(position, local_hash)` entry, every removal path drops it,

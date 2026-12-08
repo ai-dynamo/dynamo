@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! The selection service under test, built as the frontend builds its embedded
-//! selection (`lib/llm/src/kv_router/embedded.rs`), with a host-fed index in place
+//! selection (`lib/router/host/src/embedded.rs`), with a host-fed index in place
 //! of the event plane. Frontend glue (Prometheus gauges, the request lease
 //! manager, replica publishing) is reduced to no-ops; the routing code is not.
 
@@ -21,10 +21,9 @@ use dynamo_router_protocol::identity::{DEFAULT_ROUTING_GROUP, RoutingPartitionId
 use dynamo_router_protocol::worker::WorkerId;
 use dynamo_router_protocol::worker_type::WorkerType;
 use dynamo_scheduler::host::{
-    CatalogReconciler, DEFAULT_MODEL_NAME, HostCache, HostEligibility, HostHints, HostLoad,
-    HostReplicaChannels, HostReplicaSyncFactory, HostReplication, HostTelemetry, KvEventIngress,
-    KvIndexSource, RejectThresholdsProvider, SchedulerLoadSink, SelectionHost, SelectionPartition,
-    WorkerRequest,
+    CatalogReconciler, DEFAULT_MODEL_NAME, HostCache, HostHints, HostLoad, HostReplicaChannels,
+    HostReplicaSyncFactory, HostReplication, HostTelemetry, KvEventIngress, KvIndexSource,
+    RejectThresholdsProvider, SchedulerLoadSink, SelectionHost, SelectionPartition, WorkerRequest,
 };
 use dynamo_slot_tracker::host::{
     ActiveSequenceEvent, BusyThresholds, ReplicaRequestLeaseObserver, ReplicaWorkerPolicy,
@@ -34,7 +33,7 @@ use tokio::sync::mpsc;
 
 use super::corpus::WorkloadParams;
 
-/// `lib/llm/src/kv_router/sequence.rs` sizes both replica channels this way.
+/// `lib/router/state-sync/src/sequence.rs` sizes both replica channels this way.
 const REPLICA_EVENT_CHANNEL_CAPACITY: usize = 100_000;
 /// The bench's router identity on the replica channels; distinct from every worker ID.
 const BENCH_ROUTER_ID: u64 = u64::MAX;
@@ -133,7 +132,7 @@ impl BenchHost {
         let workers = workers(params);
         let threads = router.router_event_threads as usize;
 
-        // As `lib/llm/src/kv_router/indexer/mod.rs` builds the concurrent index.
+        // As `lib/router/state-sync/src/indexer/mod.rs` builds the concurrent index.
         let metrics = Arc::new(KvIndexerMetrics::new_unregistered());
         let indexer = Indexer::Concurrent {
             primary: Arc::new(ThreadPoolIndexer::new_with_metrics(
@@ -159,7 +158,7 @@ impl BenchHost {
         let load = HostLoad {
             prefill_estimator: None,
             overloaded_workers: Some(Arc::new(move || Some(Arc::clone(&none_overloaded)))),
-            available_workers: Some(Arc::new(move |_| Some(Arc::clone(&all_workers)))),
+            available_workers: Some(Arc::new(move || Some(Arc::clone(&all_workers)))),
             reject_thresholds: busy
                 .is_configured()
                 .then(|| Arc::new(move || busy) as RejectThresholdsProvider),
@@ -202,7 +201,6 @@ impl BenchHost {
                 shared: None,
                 index: KvIndexSource::Owned(Arc::new(HostIngress(indexer.clone()))),
             },
-            eligibility: HostEligibility::default(),
             telemetry: HostTelemetry {
                 scheduler_load: Some(Arc::new(NoopLoadSink)),
             },

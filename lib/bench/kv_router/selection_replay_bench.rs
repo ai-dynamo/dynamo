@@ -22,7 +22,7 @@ use dynamo_bench::kv_router_common::issuer::{
     parse_cpu_list, pin_current_thread_to_cpus, validate_cpu_partition,
 };
 use dynamo_kv_router::config::KvRouterConfig;
-use dynamo_slot_tracker::host::BusyThresholds;
+use dynamo_slot_tracker::host::{BusyThresholds, BusyThresholdsHostExt};
 use serde::Serialize;
 
 use corpus::{Corpus, Omitted, WorkloadParams};
@@ -93,7 +93,8 @@ struct Args {
     /// Fixed mode: the scale that offers this many window requests per second.
     #[arg(long)]
     target_rate: Option<f64>,
-    /// Saturation mode: admissions allowed in flight at once.
+    /// Saturation mode: a request is issued while fewer admissions than this are
+    /// unanswered and not in the router's queue.
     #[arg(long, default_value_t = 512)]
     admission_window: usize,
 
@@ -196,11 +197,10 @@ fn main() -> Result<()> {
     });
 
     let router = router_config(args.router_config_json.as_deref())?;
-    let busy = BusyThresholds {
-        prefill_busy_threshold: args.active_prefill_tokens_threshold,
-        prefill_busy_threshold_frac: args.active_prefill_tokens_threshold_frac,
-        decode_busy_threshold_frac: args.active_decode_blocks_threshold,
-    };
+    let busy = BusyThresholds::default()
+        .with_prefill_busy_threshold(args.active_prefill_tokens_threshold)
+        .with_prefill_busy_threshold_frac(args.active_prefill_tokens_threshold_frac)
+        .with_decode_busy_threshold_frac(args.active_decode_blocks_threshold);
 
     // The router's runtime and indexer threads inherit this thread's CPUs.
     pin_current_thread_to_cpus(&backend_cpus)?;
@@ -269,9 +269,21 @@ fn print_summary(result: &RunResult) {
     let (p50_ms, p99_ms) = result.admission_latency_ns.map_or((0.0, 0.0), |stats| {
         (stats.p50 as f64 / 1e6, stats.p99 as f64 / 1e6)
     });
+    // Saturation: what set the rate, with both of the router's shares beside it so a
+    // rate set partly by each is visible.
+    let percent = |share: Option<f64>| share.unwrap_or(0.0) * 100.0;
+    let bottleneck = result.bottleneck.map_or(String::new(), |bottleneck| {
+        format!(
+            "bottleneck {} (waited {:.0}% of the window on an admission slot, {:.0}% on event \
+             application), ",
+            bottleneck.label(),
+            percent(result.admission_wait_share),
+            percent(result.index_wait_share)
+        )
+    });
     println!(
-        "{mode}: {:.0} req/s admitted, admission p50 {p50_ms:.3} ms p99 {p99_ms:.3} ms, \
-         in-flight median {}, index backlog max {} end {}, kept_up={} {}",
+        "{mode}: {:.0} req/s admitted, {bottleneck}admission p50 {p50_ms:.3} ms p99 {p99_ms:.3} \
+         ms, in-flight median {}, index backlog max {} end {}, kept_up={} {}",
         result.achieved_rps,
         result.booked_in_flight.map_or(0, |stats| stats.p50),
         result.max_index_backlog,
