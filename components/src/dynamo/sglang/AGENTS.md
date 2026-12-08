@@ -64,8 +64,8 @@ before snapshot preparation and runtime creation): `--gateway-workers N` sets th
 `PortArgs.init_new` reads the raw field; `--tokenizer-worker-num N` alone means N gateways; a tokenizer count
 above 1 that differs from `--gateway-workers` is an error. Gateway mode is rejected for the direct-engine workers
 (embedding, rerank, multimodal, diffusion), with `--enable-lora` (dynamic LoRA state would
-live in one child), with `--enable-forward-pass-metrics` (the schedulers stamp FPM with the
-non-serving leader's identity) and in snapshot mode.
+live in one child), with `--enable-forward-pass-metrics` on a multi-node engine (only the
+leader node's child 0 re-stamps the schedulers' FPM) and in snapshot mode.
 
 Ports and metrics: the leader gives `DYN_SYSTEM_PORT` to child 0 and runs without a system
 status server; the other children bind a random system port (`DYN_SYSTEM_PORT=0`, logged by the
@@ -85,6 +85,12 @@ its own routing usage. Each child's model card carries `dynamo.sglang.gateway_en
 (`host:leader_pid`) and `dynamo.sglang.gateway_workers`, so anything that counts workers or sums
 per-worker capacity from discovery can collapse the N instances of one engine. Only child 0's
 system port is fixed; sibling health lives on random ports, so fixed probes see one of N processes.
+Forward-pass metrics follow the KV metrics owner: the schedulers stamp FPM with the leader's
+identity, which serves no requests, so child 0 relays the frames and re-stamps their `worker_id`
+with its own (`forward_pass_metrics_worker_id`, `FpmEventRelay.for_ranks(worker_id=)`). A
+sibling whose own id differs from the stamped one sets `dynamo.fpm.publisher = false` on its
+model card, so `FpmEventSubscriber` does not count it as missing FPM; with Kubernetes discovery
+every process of the pod shares one id and the flag stays off.
 
 Lifecycle: the leader owns the engine subprocesses and the shared memory, runs the deferred
 shutdown handlers, and terminates and reaps the children with the worker's own shutdown budget

@@ -87,6 +87,20 @@ def owns_engine_metrics() -> bool:
     return gateway_child_index() == 0
 
 
+def forward_pass_metrics_worker_id(generate_endpoint) -> Optional[str]:
+    """Identity child 0 re-stamps on the shared schedulers' forward-pass metrics.
+
+    The leader starts the schedulers before any child has an endpoint, so their
+    frames carry the leader's identity, which no child registers with etcd or file
+    discovery; with Kubernetes discovery all processes of a pod share one id. Child 0, the
+    process that owns the engine's metrics, relays them under its own identity;
+    its siblings publish none and say so on their model cards. ``None`` outside
+    gateway mode, where the schedulers already stamp the serving identity."""
+    if not is_gateway_child():
+        return None
+    return str(generate_endpoint.connection_id())
+
+
 def effective_gateway_workers(server_args, dynamo_args) -> int:
     """Gateway count implied by ``--gateway-workers`` and ``--tokenizer-worker-num``.
 
@@ -127,16 +141,20 @@ def validate_gateway_mode(server_args, dynamo_args, count: int) -> None:
             "gateway mode is not supported with --enable-lora: dynamic LoRA state "
             "lives in each gateway process"
         )
-    if getattr(resolved_server_args(server_args), "enable_forward_pass_metrics", False):
+    effective = resolved_server_args(server_args)
+    if (
+        getattr(effective, "enable_forward_pass_metrics", False)
+        and (getattr(effective, "nnodes", 1) or 1) > 1
+    ):
         port_hint = (
             " DYN_FORWARDPASS_METRIC_PORT is set and enables these metrics automatically."
             if os.environ.get("DYN_FORWARDPASS_METRIC_PORT")
             else ""
         )
         raise ValueError(
-            "gateway mode is not supported with --enable-forward-pass-metrics: the "
-            "schedulers stamp forward-pass metrics with the identity of the process "
-            "that created the engine, which serves no requests in gateway mode."
+            "gateway mode with forward-pass metrics is not supported on a "
+            "multi-node engine yet: only the leader node's gateway child 0 "
+            "re-stamps the schedulers' metrics."
             f"{port_hint} To keep these metrics, use one gateway "
             "(--gateway-workers 1 and --tokenizer-worker-num 1)."
         )

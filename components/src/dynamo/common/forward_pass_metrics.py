@@ -44,6 +44,11 @@ logger = logging.getLogger(__name__)
 
 FPM_VERSION: int = 1
 
+# Model-card runtime-data key a worker sets to ``False`` when another process
+# publishes its engine's FPM (the SGLang gateway, where child 0 relays the shared
+# schedulers' metrics). Must match ``dynamo_fpm::FPM_PUBLISHER_KEY``.
+FPM_PUBLISHER_KEY: str = "dynamo.fpm.publisher"
+
 
 class WelfordAccumulator:
     """Welford's online algorithm for count / sum / population-variance.

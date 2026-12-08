@@ -11,6 +11,7 @@
 //! `dynamo_backend_common::kv_publisher::KvEventPublisher`, but is much simpler:
 //! no event transformation, no batching, no local indexer — just raw byte relay.
 
+pub mod msgpack;
 mod publish_policy;
 
 use publish_policy::{Frame, PublishPolicy, Sampler};
@@ -36,6 +37,12 @@ use dynamo_runtime::transports::zmq::sockets::{
 };
 
 const FPM_TOPIC: &str = "forward-pass-metrics";
+
+/// Model-card runtime-data key a worker sets to `false` when another process
+/// publishes the forward pass metrics of its engine under that process's
+/// identity, as in the SGLang multi-process gateway, where one child relays
+/// the shared schedulers' metrics. Consumers then expect no FPM from it.
+pub const FPM_PUBLISHER_KEY: &str = "dynamo.fpm.publisher";
 const FPM_VERSION: i32 = 1;
 /// Matches Python `_FpmPublisherThread.HEARTBEAT_INTERVAL`.
 const IDLE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(1);
@@ -125,6 +132,21 @@ impl FpmEventRelay {
         first_rank: u32,
         zmq_endpoints: Vec<String>,
     ) -> Result<Self> {
+        Self::for_ranks_with_worker_id(endpoint, first_rank, zmq_endpoints, None)
+    }
+
+    /// Like [`FpmEventRelay::for_ranks`], but re-stamps every frame's
+    /// `worker_id` with `worker_id` when one is given.
+    ///
+    /// For an engine whose schedulers were started before the identity of the
+    /// process that serves its requests was known (the SGLang multi-process
+    /// gateway), so the frames carry a placeholder identity.
+    pub fn for_ranks_with_worker_id(
+        endpoint: Endpoint,
+        first_rank: u32,
+        zmq_endpoints: Vec<String>,
+        worker_id: Option<String>,
+    ) -> Result<Self> {
         anyhow::ensure!(
             !zmq_endpoints.is_empty(),
             "expected at least one FPM IPC endpoint"
@@ -146,6 +168,7 @@ impl FpmEventRelay {
                 trace,
                 EngineProgress::new(&endpoint),
                 sampler,
+                worker_id.clone(),
             ));
             Ok(())
         };
@@ -171,6 +194,7 @@ impl FpmEventRelay {
         trace: Option<dynamo_telemetry::fpm_trace::FpmTrace>,
         mut progress: EngineProgress,
         mut sampler: Sampler<bytes::Bytes>,
+        worker_id: Option<String>,
     ) {
         let mut socket: Option<SubSocket> = None;
         let mut backoff = Backoff::new(Duration::from_millis(100), Duration::from_secs(5));
@@ -199,7 +223,18 @@ impl FpmEventRelay {
                             let mut frames = multipart_message(frames);
                             // ZMQ multipart: [topic, seq, payload]
                             if frames.len() == 3 {
-                                let payload = bytes::Bytes::from(frames.swap_remove(2));
+                                let mut payload = bytes::Bytes::from(frames.swap_remove(2));
+                                if let Some(worker_id) = worker_id.as_deref() {
+                                    match msgpack::restamp_worker_id(&payload, worker_id) {
+                                        Some(restamped) => payload = restamped.into(),
+                                        None => {
+                                            tracing::warn!(
+                                                "FPM relay: frame has no worker_id to re-stamp; dropping it"
+                                            );
+                                            continue;
+                                        }
+                                    }
+                                }
                                 // Before the publish, so a slow event plane does not
                                 // delay this frame's signal to the health check.
                                 let frame = if sampler.policy.is_on_change() {
@@ -747,6 +782,7 @@ mod tests {
             None,
             EngineProgress::new(&endpoint),
             Sampler::new(PublishPolicy::Full, 0, 1),
+            None,
         );
         tokio::pin!(relay);
         assert!(futures::poll!(&mut relay).is_pending());
