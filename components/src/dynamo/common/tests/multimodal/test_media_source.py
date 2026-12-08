@@ -196,20 +196,22 @@ def test_decode_data_uri_round_trips_a_large_payload(extra_bytes: int) -> None:
 
 
 @pytest.mark.parametrize(
-    "bad_body",
-    [
-        "A" * 4096 + "AA==" + "AAAA",
-        "A" * 4096 + "!!!!",
-        "A" * 4096 + "éAA",
-        "A" * 4097,
-        "A" * 4096 + "\nAAA",
-        "QUJD\ud800",
-    ],
-    ids=["embedded-padding", "symbol", "non-ascii", "length", "newline", "surrogate"],
+    "tail",
+    ["AA==AAAA", "!!!!", "éAA", "A", "\nAAA"],
+    ids=["embedded-padding", "symbol", "non-ascii", "length", "newline"],
 )
-def test_decode_data_uri_rejects_malformed_base64(bad_body: str) -> None:
+def test_decode_data_uri_rejects_malformed_base64(tail: str) -> None:
+    # A body this long is decoded with the GIL released.
+    bad_body = "A" * 4096 + tail
     with pytest.raises(UrlValidationError, match="Malformed base64"):
         decode_data_uri(f"data:image/jpeg;base64,{bad_body}")
+
+
+def test_decode_data_uri_rejects_a_lone_surrogate() -> None:
+    # Built here and not passed as a parameter: test reports are written as
+    # UTF-8, which cannot hold a lone surrogate.
+    with pytest.raises(UrlValidationError, match="Malformed base64"):
+        decode_data_uri("data:image/jpeg;base64,QUJD\ud800")
 
 
 def test_decode_data_uri_accepts_padding_after_a_complete_quartet() -> None:
@@ -222,11 +224,13 @@ def test_decode_data_uri_accepts_padding_after_a_complete_quartet() -> None:
         decode_data_uri(url, max_bytes=2)
 
 
-@pytest.mark.parametrize("body", ["", "QUJD", "QQ==", "QUJD" + "=" * 5000, "=" * 9000])
-def test_padding_len_counts_every_trailing_pad(body: str) -> None:
+@pytest.mark.parametrize(
+    ("symbols", "padding"),
+    [("", 0), ("QUJD", 0), ("QQ", 2), ("QUJD", 5000), ("", 9000)],
+)
+def test_padding_len_counts_every_trailing_pad(symbols: str, padding: int) -> None:
     """The count walks back in blocks, so that it never copies the payload."""
-    expected = len(body) - len(body.rstrip("="))
-    assert media_source_module._padding_len(body) == expected
+    assert media_source_module._padding_len(symbols + "=" * padding) == padding
 
 
 def test_decode_data_uri_finds_the_payload_after_non_ascii_metadata() -> None:

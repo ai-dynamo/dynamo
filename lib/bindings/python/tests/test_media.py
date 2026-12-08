@@ -69,12 +69,18 @@ def test_b64decode_ignores_padding_after_a_complete_quartet(encoded: str) -> Non
         "QU JD",
         "QUJD-_==",
         "QUJDéQQ",
-        "A" * 4096 + "!AAA",
     ],
 )
 def test_b64decode_rejects_malformed_input(malformed: str) -> None:
     with pytest.raises(ValueError):
         b64decode(malformed)
+
+
+def test_b64decode_rejects_a_bad_character_in_a_long_input() -> None:
+    """A long input is decoded with the GIL released. Its error must still
+    reach the caller."""
+    with pytest.raises(ValueError):
+        b64decode("A" * 4096 + "!AAA")
 
 
 def test_b64decode_starts_at_a_character_index() -> None:
@@ -88,8 +94,12 @@ def test_b64decode_starts_at_a_character_index() -> None:
     assert b64decode(non_ascii, non_ascii.index(",") + 1) == b"ABC"
 
 
-@pytest.mark.parametrize("text", ["", "abc", "héllo ✓", "x" * (3 * 1024 * 1024)])
-def test_sha256_hex_matches_hashlib(text: str) -> None:
+@pytest.mark.parametrize(
+    ("unit", "repeats"),
+    [("", 1), ("abc", 1), ("héllo ✓", 1), ("x", 3 * 1024 * 1024)],
+)
+def test_sha256_hex_matches_hashlib(unit: str, repeats: int) -> None:
+    text = unit * repeats
     assert sha256_hex(text) == hashlib.sha256(text.encode()).hexdigest()
 
 
