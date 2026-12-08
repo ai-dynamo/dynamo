@@ -113,6 +113,7 @@ cat <<EOF | add_node_selector
     - name: $NAME
       type: worker
       replicas: 1
+      sharedMemorySize: 4Gi
       podTemplate:
         metadata:
           labels:
@@ -174,16 +175,10 @@ cat <<EOF | add_node_selector
                 - name: model-cache
                   mountPath: $HF_CACHE_DIR
                   readOnly: true
-                - name: shm
-                  mountPath: /dev/shm
           volumes:
             - name: model-cache
               hostPath:
                 path: $HF_CACHE_DIR
                 type: Directory
-            - name: shm
-              emptyDir:
-                medium: Memory
-                sizeLimit: 4Gi
 EOF
 done

@@ -36,6 +36,7 @@ spec:
     - name: qwen3-4b-01
       type: worker
       replicas: 1
+      sharedMemorySize: 4Gi
       podTemplate:
         metadata:
           labels:
@@ -97,20 +98,15 @@ spec:
                 - name: model-cache
                   mountPath: /opt/hf-cache
                   readOnly: true
-                - name: shm
-                  mountPath: /dev/shm
           volumes:
             - name: model-cache
               hostPath:
                 path: /opt/hf-cache
                 type: Directory
-            - name: shm
-              emptyDir:
-                medium: Memory
-                sizeLimit: 4Gi
     - name: qwen3-4b-02
       type: worker
       replicas: 1
+      sharedMemorySize: 4Gi
       podTemplate:
         metadata:
           labels:
@@ -172,14 +168,8 @@ spec:
                 - name: model-cache
                   mountPath: /opt/hf-cache
                   readOnly: true
-                - name: shm
-                  mountPath: /dev/shm
           volumes:
             - name: model-cache
               hostPath:
                 path: /opt/hf-cache
                 type: Directory
-            - name: shm
-              emptyDir:
-                medium: Memory
-                sizeLimit: 4Gi
