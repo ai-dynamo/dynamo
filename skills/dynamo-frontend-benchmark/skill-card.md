@@ -1,5 +1,5 @@
 ## Description: <br>
-Benchmark and profile the Dynamo frontend (dynamo.frontend HTTP + tokenizer + KV router) against mock workers (dynamo.mocker). Use when measuring frontend throughput/latency, A/B-testing a frontend change, or on-CPU/off-CPU profiling the frontend or mock workers to find bottlenecks; do not use for Kubernetes Nsight GPU profiling (dynamo-profile-with-nsight-operator), deploying production GPU recipes (dynamo-deploy-recipe), router mode quick smoke checks (dynamo-router-starter), or diagnosing crashing cluster pods (dynamo-troubleshoot). <br>
+Benchmark and profile the Dynamo frontend (dynamo.frontend HTTP + tokenizer + KV router) against mock workers (dynamo.mocker). Use when measuring frontend throughput/latency, A/B-testing a frontend change, or on-CPU/off-CPU profiling the frontend or mock workers to find bottlenecks; do not use for Kubernetes Nsight GPU profiling (profile-with-nsight-operator), deploying production GPU recipes (deploy-dynamo-recipe), router mode quick smoke checks (dynamo-router-starter), or diagnosing crashing cluster pods (troubleshoot-dynamo). <br>
 
 This skill is ready for commercial/non-commercial use. <br>
 

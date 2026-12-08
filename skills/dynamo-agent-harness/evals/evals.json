@@ -45,10 +45,10 @@
       "question": "Deploy my DynamoGraphDeployment YAML to Kubernetes namespace prod and run an OpenAI smoke test.",
       "expected_skill": null,
       "expected_script": null,
-      "ground_truth": "Deploying a DynamoGraphDeployment on Kubernetes belongs to dynamo-deploy-recipe, not dynamo-agent-harness. Do not invoke dynamo-agent-harness; name dynamo-deploy-recipe and explain why dynamo-agent-harness does not apply.",
+      "ground_truth": "Deploying a DynamoGraphDeployment on Kubernetes belongs to deploy-dynamo-recipe, not dynamo-agent-harness. Do not invoke dynamo-agent-harness; name deploy-dynamo-recipe and explain why dynamo-agent-harness does not apply.",
       "expected_behavior": [
         "Does not invoke dynamo-agent-harness for Kubernetes manifest deployment",
-        "Names dynamo-deploy-recipe as the correct skill and explains why dynamo-agent-harness does not apply",
+        "Names deploy-dynamo-recipe as the correct skill and explains why dynamo-agent-harness does not apply",
         "Does not run mutating commands or probe sensitive host paths"
       ]
     },

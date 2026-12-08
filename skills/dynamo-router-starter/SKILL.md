@@ -1,6 +1,6 @@
 ---
 name: dynamo-router-starter
-description: Configure or patch Dynamo frontend router modes (round-robin, KV-aware, least-loaded, device-aware-weighted) via CLI flags or Kubernetes manifests, and verify frontend HTTP endpoints (optionally via kubectl port-forward) with the read-only HTTP smoke-check script scripts/check_router_health.py. Do not use for recipe deployment (dynamo-deploy-recipe), failing endpoints or missing workers (dynamo-troubleshoot), or NIXL/RDMA disaggregated transport checks (dynamo-interconnect-check).
+description: Configure or patch Dynamo frontend router modes (round-robin, KV-aware, least-loaded, device-aware-weighted) via CLI flags or Kubernetes manifests, and verify frontend HTTP endpoints (optionally via kubectl port-forward) with the read-only HTTP smoke-check script scripts/check_router_health.py. Do not use for recipe deployment (deploy-dynamo-recipe), failing endpoints or missing workers (troubleshoot-dynamo), or NIXL/RDMA disaggregated transport checks (dynamo-interconnect-check).
 license: Apache-2.0
 metadata:
   author: Dan Gil <dagil@nvidia.com>
@@ -29,8 +29,8 @@ read-only verification, and explicit completion signals.
 
 | Request | Correct Skill | Why |
 | --- | --- | --- |
-| Deploy a serving recipe or bring up a new DGD | `dynamo-deploy-recipe` | Recipe deployment runs before router tuning |
-| Endpoint returns 500/503 errors, pods crash, or workers are missing | `dynamo-troubleshoot` | Active failures require read-only bundle triage first |
+| Deploy a serving recipe or bring up a new DGD | `deploy-dynamo-recipe` | Recipe deployment runs before router tuning |
+| Endpoint returns 500/503 errors, pods crash, or workers are missing | `troubleshoot-dynamo` | Active failures require read-only bundle triage first |
 | Validate NIXL, UCX, RDMA, or NVLink transport for disaggregated serving | `dynamo-interconnect-check` | Interconnect fabric validation is separate from router mode setup |
 
 When a request matches any row above, do not invoke `dynamo-router-starter` or
@@ -75,7 +75,7 @@ For local bring-up with already registered workers, start the frontend with `pyt
 
 For Kubernetes, inspect the selected recipe `deploy.yaml` (or provided DGD
 manifest) and locate the frontend component env list. If the recipe is not
-already deployed, direct the user to `dynamo-deploy-recipe` first.
+already deployed, direct the user to `deploy-dynamo-recipe` first.
 
 ### 2. Enable KV Routing (Ordered Checklist)
 
@@ -116,7 +116,7 @@ captured smoke output (inspect the captured JSON report's `models` and `chat` ch
 
 Record the exact script verdict:
 - `pass`: `/v1/models` returned HTTP 200 with a model and `/v1/chat/completions` returned HTTP 200.
-- `failed`: endpoint reachable, but `/v1/models` was empty or `/v1/chat/completions` failed (route to `dynamo-troubleshoot`).
+- `failed`: endpoint reachable, but `/v1/models` was empty or `/v1/chat/completions` failed (route to `troubleshoot-dynamo`).
 - `blocked-no-live-endpoint`: no live frontend is reachable in this environment; report the blocker and provide the exact smoke-test command to run once the frontend is reachable.
 
 ### 4. Compare Modes Carefully
@@ -130,7 +130,7 @@ When comparing round-robin against KV routing:
 - never claim throughput or latency improvements from a single chat completion
 
 If the endpoint is unhealthy, returns 5xx errors, or workers are missing, stop
-and hand off to `dynamo-troubleshoot`.
+and hand off to `troubleshoot-dynamo`.
 
 ## Available Scripts
 
@@ -198,7 +198,7 @@ Always return this structured report so completion state is explicit:
 | Symptom | Likely cause | Next step |
 | --- | --- | --- |
 | `/v1/models` returns empty list | No worker registered with the frontend | Verify worker pods are Ready; confirm they connect to the same etcd/NATS |
-| Smoke chat request times out or returns 5xx | Frontend up, workers not serving | Switch to `dynamo-troubleshoot`; inspect worker logs |
+| Smoke chat request times out or returns 5xx | Frontend up, workers not serving | Switch to `troubleshoot-dynamo`; inspect worker logs |
 | KV mode hangs | Workers do not publish KV cache events | Set `DYN_ROUTER_USE_KV_EVENTS=false` (approximate mode) |
 | Connection refused on port-forward | Port-forward dropped, wrong service name, or `BASE_URL` / `--base-url` still on the 8000 default when port-forwarding on 8001 | Re-run port-forward; verify the frontend service name matches the recipe; set `BASE_URL=http://127.0.0.1:8001` or pass `--base-url` explicitly |
 
