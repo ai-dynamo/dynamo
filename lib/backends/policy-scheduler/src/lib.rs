@@ -230,19 +230,19 @@ impl Policy {
     }
 }
 
-/// Runs one health round per `interval` and returns the error of the round that makes
-/// `LOST_AFTER_FAILED_ROUNDS` failed rounds in a row.
+/// Runs one health round per `HEALTH_CHECK_INTERVAL` and returns the error of the round
+/// that makes `LOST_AFTER_FAILED_ROUNDS` failed rounds in a row.
 ///
 /// One failed round is not a lost pool: a scheduler that is busy in a long forward, or whose
 /// connection was reset, answers the next one, and withdrawing the pool ends every open
 /// episode.
-async fn lost_after<F>(interval: Duration, mut round: impl FnMut() -> F) -> DynamoError
+async fn lost_after<F>(mut round: impl FnMut() -> F) -> DynamoError
 where
     F: Future<Output = Result<(), DynamoError>>,
 {
     let mut failed = 0;
     loop {
-        tokio::time::sleep(interval).await;
+        tokio::time::sleep(HEALTH_CHECK_INTERVAL).await;
         match round().await {
             Ok(()) => failed = 0,
             Err(e) => {
@@ -329,7 +329,7 @@ impl ActionEngine for Policy {
     }
 
     async fn engine_lost(&self) -> DynamoError {
-        lost_after(HEALTH_CHECK_INTERVAL, || self.check()).await
+        lost_after(|| self.check()).await
     }
 
     async fn cleanup(&self) -> Result<(), DynamoError> {

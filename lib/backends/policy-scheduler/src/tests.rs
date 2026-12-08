@@ -223,7 +223,7 @@ async fn the_pool_is_lost_after_consecutive_failed_health_rounds_only() {
         .into_iter()
         .chain(std::iter::repeat(false));
     let started = tokio::time::Instant::now();
-    lost_after(HEALTH_CHECK_INTERVAL, || {
+    lost_after(|| {
         let served = served.next().unwrap();
         async move {
             match served {
