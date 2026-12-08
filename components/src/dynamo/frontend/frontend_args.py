@@ -22,9 +22,11 @@ from dynamo.common.configuration.groups.kv_router_args import (
 from dynamo.common.configuration.groups.router_args import (
     RouterArgGroup,
     RouterConfigBase,
+    resolve_router_mode,
 )
 from dynamo.common.configuration.utils import (
     ArgEnv,
+    Deprecated,
     add_argument,
     add_negatable_bool_argument,
     env_or_default,
@@ -40,6 +42,17 @@ _MAX_SESSION_AFFINITY_TTL_SECS = 31_536_000
 # --dyn-chat-processor values Dynamo implements; any other value names a custom
 # chat processor, resolved by dynamo.frontend.main.
 BUILTIN_CHAT_PROCESSORS = ("dynamo", "vllm", "sglang")
+
+
+class _ReplaceEnvList(argparse.Action):
+    """Collect a repeatable flag into a list. The first value on the command
+    line replaces the list from the environment variable; argparse's ``append``
+    would add to it."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        current = getattr(namespace, self.dest)
+        given = [] if current is self.default else current
+        setattr(namespace, self.dest, [*given, values])
 
 
 def _parse_chat_template_kwargs(value: str) -> Dict[str, Any]:
@@ -228,11 +241,15 @@ class FrontendConfig(RouterConfigBase, KvRouterConfigBase, AisPerfConfigBase):
 
     discovery_backend: str
     request_plane: str
-    response_plane: str = "tcp"
+    direct: bool
+    direct_backend: str
+    engine_urls: list[str]
+    response_plane: Optional[str] = None
     event_plane: Optional[str] = None
     chat_processor: str
+    tool_call_parser: Optional[str] = None
+    reasoning_parser: Optional[str] = None
     chat_processor_config: Optional[Dict[str, Any]] = None
-    enable_anthropic_api: bool
     enable_systemone_api: bool
     strip_anthropic_preamble: bool
     reject_media: bool
@@ -242,6 +259,7 @@ class FrontendConfig(RouterConfigBase, KvRouterConfigBase, AisPerfConfigBase):
     enable_streaming_reasoning_dispatch: bool
     reasoning_field_name: str
     exclude_tools_when_tool_choice_none: bool
+    isolate_tool_call_markers: bool
     default_chat_template_kwargs: Optional[Dict[str, Any]] = None
     preprocess_workers: Optional[int]
     tokenizer_backend: str
@@ -278,6 +296,11 @@ class FrontendConfig(RouterConfigBase, KvRouterConfigBase, AisPerfConfigBase):
         elif self.preprocess_workers < 0:
             raise ValueError("--dyn-preprocess-workers must be >= 0")
 
+        # Check what was asked for before --load-aware forces KV routing, so a
+        # policy file with a conflicting --router-mode still fails.
+        self.router_mode = resolve_router_mode(
+            self.router_mode, self.router_policy_config
+        )
         if self.load_aware:
             self.router_mode = "kv"
         self.apply_router_config()
@@ -318,6 +341,28 @@ class FrontendConfig(RouterConfigBase, KvRouterConfigBase, AisPerfConfigBase):
             raise ValueError(
                 f"--migration-limit must be between 0 and {_U32_MAX} (0=disabled)"
             )
+        if self.direct:
+            if not self.engine_urls:
+                raise ValueError("--direct requires at least one --engine-url")
+            if self.interactive or self.kserve_grpc_server:
+                mode_flag = (
+                    "--interactive" if self.interactive else "--kserve-grpc-server"
+                )
+                raise ValueError(
+                    "--direct is only supported by the HTTP frontend, "
+                    f"so it cannot be combined with {mode_flag}"
+                )
+            if self.serve_indexer or self.use_remote_indexer:
+                indexer_flag = (
+                    "--serve-indexer" if self.serve_indexer else "--use-remote-indexer"
+                )
+                # Direct mode's discovery is process-local: no other router can
+                # find a served index, and this one cannot find a remote one.
+                raise ValueError(f"--direct cannot be combined with {indexer_flag}")
+            # Direct engines are registered in the frontend's own discovery.
+            self.discovery_backend = "mem"
+        elif self.engine_urls:
+            raise ValueError("--engine-url requires --direct")
         if self.migration_max_seq_len is not None and (
             self.migration_max_seq_len < 1 or self.migration_max_seq_len > _U32_MAX
         ):
@@ -343,10 +388,11 @@ class FrontendConfig(RouterConfigBase, KvRouterConfigBase, AisPerfConfigBase):
                 f"--tokenizer: invalid value '{self.tokenizer_backend}' "
                 f"(choose from {sorted(self._VALID_TOKENIZER_BACKENDS)})"
             )
-        if self.ais_perf_config is not None and self.router_prefill_load_model != "ais":
+        if self.isolate_tool_call_markers and self.chat_processor != "sglang":
             raise ValueError(
-                "--ais-perf-config requires --router-prefill-load-model=ais"
+                "--isolate-tool-call-markers requires --dyn-chat-processor=sglang"
             )
+        self.validate_ais_perf_inputs()
         if self.router_prefill_load_model == "ais":
             if self.router_mode != "kv":
                 raise ValueError(
@@ -622,7 +668,7 @@ class FrontendArgGroup(ArgGroup):
 
         # Router options (shared with dynamo.router)
         RouterArgGroup(
-            default_router_mode="round-robin",
+            default_router_mode=None,
             include_frontend_only=True,
             env=self.env,
         ).add_arguments(parser)
@@ -719,7 +765,8 @@ class FrontendArgGroup(ArgGroup):
             env_var="DYN_GRPC_METRICS_PORT",
             default=8788,
             help=(
-                "HTTP metrics port for gRPC service (u16). Only used with --kserve-grpc-server. "
+                "HTTP port for the gRPC service's system routes (/health, /live, "
+                "/metrics) (u16). Only used with --kserve-grpc-server. "
                 "Defaults to 8788."
             ),
             arg_type=int,
@@ -747,6 +794,52 @@ class FrontendArgGroup(ArgGroup):
                 "'dynamo.frontend.routes' entry-point group, or a 'module:function' "
                 "path. May be repeated. DYN_FRONTEND_ROUTE_EXTENSIONS accepts "
                 "whitespace-separated values."
+            ),
+            env=self.env,
+        )
+
+        add_negatable_bool_argument(
+            g,
+            flag_name="--direct",
+            env_var="DYN_DIRECT",
+            default=False,
+            help=(
+                "Dial inference engines directly over their native gRPC API, with no "
+                "Dynamo sidecar beside them, instead of discovering Dynamo workers. "
+                "Requires --engine-url. Routing, disaggregated prefill/decode serving "
+                "and request migration work as they do with sidecars. Uses in-process "
+                "discovery, so --discovery-backend is ignored. The switch is explicit so that a "
+                "stray DYN_ENGINE_URLS fails startup instead of changing how the "
+                "frontend discovers workers."
+            ),
+            env=self.env,
+        )
+        add_argument(
+            g,
+            flag_name="--direct-backend",
+            env_var="DYN_DIRECT_BACKEND",
+            default="sglang",
+            choices=["sglang"],
+            help=(
+                "Engine family behind --engine-url in --direct mode: SGLang's Rust "
+                "server (SGLANG_RUST_SERVER=1, v0.5.23 or later) with --grpc-port and "
+                "--incremental-streaming-output."
+            ),
+            env=self.env,
+        )
+        add_argument(
+            g,
+            flag_name="--engine-url",
+            env_var="DYN_ENGINE_URLS",
+            default=[],
+            dest="engine_urls",
+            action=_ReplaceEnvList,
+            help=(
+                "Engine gRPC endpoint to route to in --direct mode, as host:port, "
+                "http://host:port or grpc://host:port. May be repeated; list one URL "
+                "per SGLang node. Each engine reports its own role "
+                "(aggregated, prefill or decode). DYN_ENGINE_URLS accepts "
+                "whitespace-separated values, and is ignored when --engine-url is given."
             ),
             env=self.env,
         )
@@ -780,8 +873,12 @@ class FrontendArgGroup(ArgGroup):
             g,
             flag_name="--response-plane",
             env_var="DYN_RESPONSE_PLANE",
-            default="tcp",
-            help="Select the response transport. Frontend and workers must match.",
+            default=None,
+            help=(
+                "Select the response transport. Frontend and workers must match. "
+                "When unset, the runtime uses tcp. velo has no TLS, so it falls "
+                "back to tcp while any DYN_TCP_TLS_* setting is present."
+            ),
             choices=["tcp", "quic", "velo"],
             env=self.env,
         )
@@ -796,14 +893,15 @@ class FrontendArgGroup(ArgGroup):
             choices=["nats", "zmq"],
             env=self.env,
         )
+        # TODO(release 1.9): Remove this Anthropic no-op flag (Messages is on by default since 1.8).
         add_negatable_bool_argument(
             g,
             flag_name="--enable-anthropic-api",
             env_var="DYN_ENABLE_ANTHROPIC_API",
-            default=False,
-            help=(
-                "[EXPERIMENTAL] Enable Anthropic Messages API endpoint (/v1/messages). "
-                "This feature is experimental and may change."
+            default=None,
+            help=argparse.SUPPRESS,
+            deprecated=Deprecated(
+                "nothing: /v1/messages is on by default", remove_in="v1.9"
             ),
             env=self.env,
         )
@@ -927,6 +1025,23 @@ class FrontendArgGroup(ArgGroup):
             ),
             env=self.env,
         )
+        add_negatable_bool_argument(
+            g,
+            flag_name="--isolate-tool-call-markers",
+            env_var="DYN_ISOLATE_TOOL_CALL_MARKERS",
+            default=False,
+            help=(
+                "Tokenize message content that contains the tool-call parser's "
+                "delimiters (for example a literal <tool_call> in a tool result) as "
+                "plain sub-words instead of the delimiter tokens, so the model cannot "
+                "copy a delimiter token out of untrusted input and have it parsed as "
+                "a real tool call. Requests whose content the chat template rewrites "
+                "are rejected rather than encoded unsafely. Requires "
+                "--dyn-chat-processor=sglang. Evaluate against your model before "
+                "enabling."
+            ),
+            env=self.env,
+        )
         add_argument(
             g,
             flag_name="--dyn-chat-processor",
@@ -966,7 +1081,7 @@ class FrontendArgGroup(ArgGroup):
             help=(
                 "[EXPERIMENTAL] Enable performance instrumentation for diagnosing preprocessing bottlenecks. "
                 "Logs per-function timing, request concurrency, and hot-path section durations. "
-                "Supported with '--dyn-chat-processor vllm' and '--dyn-chat-processor sglang'."
+                "Supported with '--dyn-chat-processor sglang' only; ignored by other processors."
             ),
             env=self.env,
         )

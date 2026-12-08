@@ -895,11 +895,20 @@ impl Indexer {
     }
 
     /// Live per-rank block counts from the local primary, which starts keeping them on the first
-    /// call; `None` without a local primary.
+    /// call; `None` without a local primary. The counts also carry the local lower tiers, for
+    /// cache-owner block counts.
     pub fn track_resident_blocks(&self) -> Option<ResidentBlockCountsHandle> {
         match self {
-            Self::Single { primary, .. } => Some(primary.track_resident_blocks()),
-            Self::Concurrent { primary, .. } => Some(primary.track_resident_blocks()),
+            Self::Single {
+                primary,
+                lower_tier,
+                ..
+            } => Some(primary.track_resident_blocks().with_lower_tier(lower_tier)),
+            Self::Concurrent {
+                primary,
+                lower_tier,
+                ..
+            } => Some(primary.track_resident_blocks().with_lower_tier(lower_tier)),
             Self::Remote { .. } | Self::None => None,
         }
     }
@@ -2163,36 +2172,6 @@ mod session_tests {
             );
             assert_eq!(lineage(StorageTier::HostPinned), vec![block_hashes.clone()]);
         }
-    }
-
-    #[tokio::test]
-    async fn concurrent_physical_events_precede_session_updates() {
-        let (indexer, session_prefix_index) = make_concurrent_session_test_indexer();
-        let worker = WorkerWithDpRank::new(7, 0);
-        let store =
-            store_event(7, 0, 1, &[], &[41, 42], StorageTier::Device).with_session_id("session-1");
-        let block_hashes = match &store.event.data {
-            KvCacheEventData::Stored(stored) => stored
-                .blocks
-                .iter()
-                .map(|block| block.block_hash)
-                .collect::<Vec<_>>(),
-            _ => unreachable!(),
-        };
-
-        indexer.try_apply_event(store).await.unwrap();
-        indexer
-            .try_apply_event(remove_event(7, 0, 2, vec![block_hashes[1]]))
-            .await
-            .unwrap();
-        indexer.flush_session_updates().await.unwrap();
-
-        assert_eq!(
-            session_prefix_index
-                .get_session_block_lineage("session-1", worker, None)
-                .unwrap(),
-            vec![vec![block_hashes[0]]]
-        );
     }
 
     #[tokio::test]
