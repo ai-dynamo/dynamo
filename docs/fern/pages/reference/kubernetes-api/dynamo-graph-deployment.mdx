@@ -147,10 +147,7 @@ Both fields retain their native hub/spoke conversion mapping. Converting between
 
 Set `spec.components[].experimental.power.limitWattsPerGPU` on a `worker`, `prefill`, or `decode` component in a DGD without Planner. The value must be a positive integer in watts. This feature is validated for Grove and single-node components on the component workload provider. Admission rejects it for multinode components on the component provider and for the `disaggregatedset` provider as limits of the validated scope.
 
-The following fragments show a component with a runtime limit and a component that admission rejects because it also sets a legacy cap.
-
 ```yaml
-# Accepted
 components:
   - name: decode
     type: decode
@@ -159,21 +156,8 @@ components:
         limitWattsPerGPU: 350
 ```
 
-```yaml
-# Rejected
-components:
-  - name: decode
-    type: decode
-    experimental:
-      power:
-        limitWattsPerGPU: 350
-    podTemplate:
-      metadata:
-        annotations:
-          dynamo.nvidia.com/gpu-power-limit: "300"
-```
-
-The conflict check also rejects a runtime limit when the graph sets the cap in `spec.annotations` or the same service has a preserved v1alpha1 cap annotation. A legacy cap on a different component can coexist with a runtime limit. Switching to or from a component's legacy pod-template cap requires recreating the DGD. Graph-level and preserved service annotations retain their existing update behavior.
+A runtime cap conflicts with `dynamo.nvidia.com/gpu-power-limit` on that component's Pod template, in graph-level `spec.annotations`, or in the same service's preserved `v1alpha1` annotations.
+Recreate the DGD to switch between a component's legacy Pod-template cap and a runtime cap.
 
 Adding or changing the runtime limit patches eligible running Pods without triggering a rollout. New Pods start without the annotation and receive it after creation. If you change the image at the same time, the normal image rollout applies. Removing the runtime limit stops updates for that component. Its existing Pods retain the last annotation until replacement.
 
