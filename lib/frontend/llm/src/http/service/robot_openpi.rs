@@ -207,6 +207,7 @@ where
             }
             Some(Err(error)) => {
                 tracing::debug!(%error, "robot OpenPI client socket error");
+                // Matches only while this crate and axum share one tungstenite; see Cargo.toml.
                 let oversized = matches!(
                     error.into_inner().downcast_ref::<WebSocketError>(),
                     Some(WebSocketError::Capacity(
