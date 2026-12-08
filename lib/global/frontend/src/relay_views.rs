@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::collections::{BTreeSet, HashSet};
+use std::net::IpAddr;
 use std::sync::Arc;
 
 use dynamo_global_common::PoolId;
@@ -11,6 +12,7 @@ use parking_lot::Mutex;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
+use crate::discovery::RelayAddresses;
 use crate::{DiscoveredPools, PoolSnapshot, RelayPoolState};
 
 type View = Arc<RelayPoolState>;
@@ -101,6 +103,9 @@ pub(crate) enum ReceiveError {
 
 struct Inner {
     discovery: watch::Receiver<Arc<PoolSnapshot>>,
+    /// The addresses of the PoolRelays that Global Discovery lists for each
+    /// pool. `None` for pools from other sources.
+    relays: Option<watch::Receiver<Arc<RelayAddresses>>>,
     snapshot: watch::Sender<Arc<PoolSnapshot>>,
     views: Mutex<Views>,
     signals: Option<Arc<PoolSignals>>,
@@ -211,7 +216,7 @@ impl RelayGatedPoolCatalog {
         let models = Models::Configured {
             requires_view: |_| true,
         };
-        Self::build(discovery, cancel, signals, models)
+        Self::build(discovery, None, cancel, signals, models)
     }
     /// Static pools without a configured Relay retain their existing eligibility.
     pub fn for_subscriptions(
@@ -222,7 +227,7 @@ impl RelayGatedPoolCatalog {
         let models = Models::Configured {
             requires_view: |pool| pool.relay.is_some(),
         };
-        Self::build(discovery, cancel, Some(signals), models)
+        Self::build(discovery, None, cancel, Some(signals), models)
     }
     /// Routes each discovered pool for every model its live views report
     /// ready, aliases and adapters included; its load counts them all.
@@ -231,10 +236,12 @@ impl RelayGatedPoolCatalog {
         cancel: CancellationToken,
         signals: Option<Arc<PoolSignals>>,
     ) -> Self {
-        Self::build(discovered.0, cancel, signals, Models::Reported)
+        let relays = Some(discovered.relays);
+        Self::build(discovered.pools, relays, cancel, signals, Models::Reported)
     }
     fn build(
         discovery: watch::Receiver<Arc<PoolSnapshot>>,
+        relays: Option<watch::Receiver<Arc<RelayAddresses>>>,
         cancel: CancellationToken,
         signals: Option<Arc<PoolSignals>>,
         models: Models,
@@ -242,6 +249,7 @@ impl RelayGatedPoolCatalog {
         let (snapshot, _) = watch::channel(Arc::new(PoolSnapshot::default()));
         let inner = Arc::new(Inner {
             discovery: discovery.clone(),
+            relays,
             snapshot,
             views: Mutex::new(Views::new()),
             signals,
@@ -292,6 +300,14 @@ impl RelayGatedPoolCatalog {
             .pools()
             .iter()
             .any(|candidate| &candidate.id == pool)
+    }
+
+    /// When discovery lists PoolRelays for `pool`, but not the one at `relay`,
+    /// the addresses it lists. An IPv4-mapped `relay` is its IPv4 address.
+    pub(crate) fn relay_mismatch(&self, pool: &PoolId, relay: IpAddr) -> Option<Vec<IpAddr>> {
+        let relays = self.inner.relays.as_ref()?.borrow();
+        let listed = relays.get(pool)?;
+        (!listed.contains(&relay.to_canonical())).then(|| listed.clone())
     }
 }
 
@@ -757,7 +773,10 @@ mod tests {
             dynamo_global_router::InFlightTracker::new(),
         )));
         let catalog = RelayGatedPoolCatalog::for_discovery(
-            DiscoveredPools(candidates),
+            DiscoveredPools {
+                pools: candidates,
+                relays: watch::channel(Arc::default()).1,
+            },
             cancel.clone(),
             Some(signals.clone()),
         );

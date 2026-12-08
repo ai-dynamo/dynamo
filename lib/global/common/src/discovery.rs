@@ -188,22 +188,28 @@ pub struct PoolListing {
     /// Local frontends the Global Router sends requests to.
     #[serde(default)]
     pub frontends: Vec<Url>,
-    /// The PoolRelays allowed to stream this pool's state, by each identity
-    /// they can connect with. A pool runs active-active PoolRelay replicas,
-    /// each reporting to every router, and routers dedupe the overlapping
-    /// reports. On a trusted network these are the addresses of every Ready
-    /// replica's pod, as [`address_identity`] writes them: two per pod on a
-    /// dual-stack cluster. Empty when the service does not know the PoolRelays.
+    /// The PoolRelays that stream this pool's state, by identity: on a trusted
+    /// network, the Ready PoolRelay addresses that the pool's imported
+    /// EndpointSlices list, as [`address_identity`] writes them. Routers warn
+    /// about a state stream for the pool from another address. Empty when the
+    /// service does not know the PoolRelays.
     #[serde(default)]
     pub relay_identities: Vec<String>,
 }
 
 /// Names a PoolRelay by one of its addresses on a trusted network, as
 /// `ip:<address>`. An IPv4-mapped IPv6 address is written as IPv4, as
-/// EndpointSlices list it. A router matches a connecting PoolRelay against
-/// [`PoolListing::relay_identities`] with this.
+/// EndpointSlices list it. [`parse_address_identity`] reads it back.
 pub fn address_identity(address: IpAddr) -> String {
     format!("ip:{}", address.to_canonical())
+}
+
+/// The address that `identity` names when it has the form that
+/// [`address_identity`] writes, and `None` for any other identity. An
+/// IPv4-mapped IPv6 address comes back as IPv4.
+pub fn parse_address_identity(identity: &str) -> Option<IpAddr> {
+    let address: IpAddr = identity.strip_prefix("ip:")?.parse().ok()?;
+    Some(address.to_canonical())
 }
 
 /// `GET /routers` reply: every Global Router replica.
@@ -265,6 +271,30 @@ mod tests {
         let mapped: IpAddr = "::ffff:10.43.66.175".parse().unwrap();
         assert_eq!(address_identity(mapped), "ip:10.43.66.175");
         assert_eq!(address_identity("fd00::2".parse().unwrap()), "ip:fd00::2");
+    }
+
+    #[test]
+    fn an_address_identity_parses_back_to_its_address() {
+        let address = |text: &str| Some(text.parse::<IpAddr>().unwrap());
+        for text in ["10.43.66.175", "fd00::2"] {
+            let identity = address_identity(text.parse().unwrap());
+            assert_eq!(parse_address_identity(&identity), address(text));
+        }
+        // Other ways to write the same addresses.
+        assert_eq!(
+            parse_address_identity("ip:::ffff:10.43.66.175"),
+            address("10.43.66.175")
+        );
+        assert_eq!(parse_address_identity("ip:fd00:0:0::2"), address("fd00::2"));
+        // Identities of other kinds name no address.
+        for other in [
+            "10.43.66.175",
+            "ip:",
+            "ip:relay.dynamo",
+            "spiffe://east/relay",
+        ] {
+            assert_eq!(parse_address_identity(other), None);
+        }
     }
 
     #[test]
