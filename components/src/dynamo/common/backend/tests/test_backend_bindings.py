@@ -601,7 +601,6 @@ def test_python_worker_config_forwards_shutdown_to_the_rust_config(monkeypatch):
         ),
     )
     shim = worker_mod.Worker(MagicMock(), cfg)
-    monkeypatch.setenv("DYN_RESPONSE_PLANE", cfg.response_plane)
 
     with pytest.raises(_StopBeforeRuntime):
         asyncio.run(shim.run())

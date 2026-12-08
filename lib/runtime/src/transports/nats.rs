@@ -1124,12 +1124,17 @@ impl NatsQueue {
     }
 }
 
-/// The NATS subject / inbox to talk to an instance on.
-/// TODO: Do we need to sanitize the names?
+pub(crate) fn endpoint_subject_suffix(endpoint: &str, instance_id: u64) -> String {
+    format!("{endpoint}-{instance_id:x}")
+}
+
+/// The stable NATS subject for callers addressing a remote worker by ID.
 pub fn instance_subject(endpoint_id: &EndpointId, instance_id: u64) -> String {
     format!(
-        "{}_{}.{}-{:x}",
-        endpoint_id.namespace, endpoint_id.component, endpoint_id.name, instance_id,
+        "{}_{}.{}",
+        endpoint_id.namespace,
+        endpoint_id.component,
+        endpoint_subject_suffix(&endpoint_id.name, instance_id)
     )
 }
 

@@ -19,27 +19,68 @@ pub(crate) const TOMBSTONE_TTL: Duration = Duration::from_secs(5);
 /// the race between `cancel_instance_streams` and a later `associate_instance`
 /// for the same instance. Expired entries are pruned on every insert and lookup.
 #[derive(Default)]
-pub(crate) struct InstanceTombstones(HashMap<EndpointInstanceId, Instant>);
+pub(crate) struct InstanceTombstones(
+    HashMap<EndpointInstanceId, HashMap<Option<uuid::Uuid>, Instant>>,
+);
 
 impl InstanceTombstones {
     pub(crate) fn insert(&mut self, instance: &EndpointInstanceId) {
-        let now = Instant::now();
-        self.prune(now);
-        self.0.insert(instance.clone(), now);
+        self.insert_process(instance, None);
     }
 
+    pub(crate) fn insert_process(
+        &mut self,
+        instance: &EndpointInstanceId,
+        incarnation: Option<uuid::Uuid>,
+    ) {
+        let now = Instant::now();
+        self.prune(now);
+        self.0
+            .entry(instance.clone())
+            .or_default()
+            .insert(incarnation, now);
+    }
+
+    #[cfg(test)]
     pub(crate) fn contains(&mut self, instance: &EndpointInstanceId) -> bool {
+        self.contains_process(instance, None)
+    }
+
+    pub(crate) fn contains_process(
+        &mut self,
+        instance: &EndpointInstanceId,
+        incarnation: Option<uuid::Uuid>,
+    ) -> bool {
         self.prune(Instant::now());
-        self.0.contains_key(instance)
+        self.0.get(instance).is_some_and(|removed| {
+            removed.contains_key(&None) || removed.contains_key(&incarnation)
+        })
     }
 
     pub(crate) fn remove(&mut self, instance: &EndpointInstanceId) {
         self.0.remove(instance);
     }
 
+    pub(crate) fn restore_process(
+        &mut self,
+        instance: &EndpointInstanceId,
+        incarnation: Option<uuid::Uuid>,
+    ) {
+        if let Some(removed) = self.0.get_mut(instance) {
+            removed.remove(&None);
+            removed.remove(&incarnation);
+            if removed.is_empty() {
+                self.0.remove(instance);
+            }
+        }
+    }
+
     fn prune(&mut self, now: Instant) {
-        self.0
-            .retain(|_, removed| now.saturating_duration_since(*removed) < TOMBSTONE_TTL);
+        self.0.retain(|_, generations| {
+            generations
+                .retain(|_, removed| now.saturating_duration_since(*removed) < TOMBSTONE_TTL);
+            !generations.is_empty()
+        });
     }
 }
 

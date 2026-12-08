@@ -1,10 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{
-    future::Future,
-    sync::{Arc, OnceLock},
-};
+use std::{future::Future, sync::Arc};
 
 use dynamo_backend_common::{DynamoError, LLMEngine, RuntimeConfig, Worker, WorkerConfig};
 use dynamo_runtime::system_status_server::SystemProbePolicy;
@@ -65,9 +62,6 @@ where
         let mut sigterm =
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
         let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
-        let total = dynamo_runtime::worker::graceful_shutdown_timeout();
-        let deadline = Arc::new(OnceLock::new());
-        let signal_deadline = deadline.clone();
         let signal_token = shutdown.clone();
         let signal_runtime = runtime.clone();
         let signal_handle = tokio::spawn(async move {
@@ -75,7 +69,7 @@ where
                 _ = sigterm.recv() => tracing::info!("SIGTERM received"),
                 _ = sigint.recv() => tracing::info!("SIGINT received"),
             }
-            let deadline = *signal_deadline.get_or_init(|| Instant::now() + total);
+            let deadline = signal_runtime.worker_shutdown_deadline();
             signal_token.cancel();
             signal_runtime.mark_shutting_down();
             tokio::select! {
@@ -83,11 +77,11 @@ where
                 _ = sigint.recv() => tracing::warn!("Second shutdown signal received; exiting immediately"),
                 _ = tokio::time::sleep_until(deadline) => tracing::error!("Sidecar shutdown deadline exceeded"),
             }
-            std::process::exit(dynamo_runtime::worker::EXIT_CODE_SHUTDOWN_TIMEOUT);
+            dynamo_runtime::worker::force_exit_on_shutdown_timeout();
         });
 
         let result = task(runtime.clone(), shutdown.clone()).await;
-        let deadline = *deadline.get_or_init(|| Instant::now() + total);
+        let deadline = runtime.worker_shutdown_deadline();
         shutdown.cancel();
         // A serving Worker may already have joined teardown. Bootstrap failures
         // and telemetry-only tasks leave it to this process owner.

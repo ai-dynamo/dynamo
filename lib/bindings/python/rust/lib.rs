@@ -1741,6 +1741,17 @@ impl DistributedRuntime {
         })
     }
 
+    /// Wait for frontend request draining and transport cleanup.
+    fn shutdown_frontend<'p>(&self, py: Python<'p>) -> PyResult<Bound<'p, PyAny>> {
+        let inner = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            inner
+                .shutdown_frontend()
+                .await
+                .map_err(|error| pyo3::exceptions::PyRuntimeError::new_err(error.to_string()))
+        })
+    }
+
     /// The response transport this runtime uses ("tcp", "quic" or "velo"),
     /// after the default and the TLS fallback are applied.
     #[getter]

@@ -143,7 +143,7 @@ struct State {
     rx_cancellations: HashMap<String, tokio_util::sync::CancellationToken>,
     /// subject UUID -> EndpointInstanceId. Full 4-field key isolates services
     /// that share an endpoint name across namespaces/components.
-    subject_instance: HashMap<String, EndpointInstanceId>,
+    subject_instance: HashMap<String, (EndpointInstanceId, Option<uuid::Uuid>)>,
     /// EndpointInstanceId -> tagged subject UUIDs, for batch cancellation on
     /// removal. The `StreamType` tag tells `cancel_instance_streams` which
     /// of `rx_subjects` / `tx_subjects` holds the registration so both halves
@@ -254,8 +254,19 @@ impl TcpStreamServer {
         send_subject: Option<&str>,
         id: &EndpointInstanceId,
     ) -> bool {
+        self.associate_process(recv_subject, send_subject, id, None)
+            .await
+    }
+
+    pub(crate) async fn associate_process(
+        &self,
+        recv_subject: &str,
+        send_subject: Option<&str>,
+        id: &EndpointInstanceId,
+        incarnation: Option<uuid::Uuid>,
+    ) -> bool {
         let mut state = self.state.lock();
-        if state.removed_instances.contains(id) {
+        if state.removed_instances.contains_process(id, incarnation) {
             // Instance was already removed -- cancel immediately.
             tracing::warn!(
                 recv_subject,
@@ -277,9 +288,11 @@ impl TcpStreamServer {
         }
         state
             .subject_instance
-            .insert(recv_subject.to_string(), id.clone());
+            .insert(recv_subject.to_string(), (id.clone(), incarnation));
         if let Some(s) = send_subject {
-            state.subject_instance.insert(s.to_string(), id.clone());
+            state
+                .subject_instance
+                .insert(s.to_string(), (id.clone(), incarnation));
         }
         let entry = state.instance_subjects.entry(id.clone()).or_default();
         entry.insert((StreamType::Response, recv_subject.to_string()));
@@ -292,14 +305,23 @@ impl TcpStreamServer {
     /// Associate a request-only callback registration with a backend instance.
     /// QUIC response mode still uses TCP for bidirectional request callbacks.
     pub async fn associate_request_instance(&self, subject: &str, id: &EndpointInstanceId) -> bool {
+        self.associate_request_process(subject, id, None).await
+    }
+
+    pub(crate) async fn associate_request_process(
+        &self,
+        subject: &str,
+        id: &EndpointInstanceId,
+        incarnation: Option<uuid::Uuid>,
+    ) -> bool {
         let mut state = self.state.lock();
-        if state.removed_instances.contains(id) {
+        if state.removed_instances.contains_process(id, incarnation) {
             state.tx_subjects.remove(subject);
             return false;
         }
         state
             .subject_instance
-            .insert(subject.to_string(), id.clone());
+            .insert(subject.to_string(), (id.clone(), incarnation));
         state
             .instance_subjects
             .entry(id.clone())
@@ -316,7 +338,7 @@ impl TcpStreamServer {
         if let Some(token) = state.rx_cancellations.remove(subject) {
             token.cancel();
         }
-        if let Some(key) = state.subject_instance.remove(subject)
+        if let Some((key, _)) = state.subject_instance.remove(subject)
             && let Some(subjects) = state.instance_subjects.get_mut(&key)
         {
             subjects.remove(&(StreamType::Response, subject.to_string()));
@@ -334,12 +356,50 @@ impl TcpStreamServer {
     pub async fn cancel_send_stream(&self, subject: &str) {
         let mut state = self.state.lock();
         state.tx_subjects.remove(subject);
-        if let Some(key) = state.subject_instance.remove(subject)
+        if let Some((key, _)) = state.subject_instance.remove(subject)
             && let Some(subjects) = state.instance_subjects.get_mut(&key)
         {
             subjects.remove(&(StreamType::Request, subject.to_string()));
             if subjects.is_empty() {
                 state.instance_subjects.remove(&key);
+            }
+        }
+    }
+
+    pub(crate) fn withdraw_instance(
+        &self,
+        id: &EndpointInstanceId,
+        incarnation: Option<uuid::Uuid>,
+    ) -> HashSet<(StreamType, String)> {
+        let mut state = self.state.lock();
+        state.removed_instances.insert_process(id, incarnation);
+        state
+            .instance_subjects
+            .get(id)
+            .into_iter()
+            .flatten()
+            .filter(|(_, subject)| {
+                state
+                    .subject_instance
+                    .get(subject)
+                    .is_some_and(|(_, owner)| *owner == incarnation)
+            })
+            .cloned()
+            .collect()
+    }
+
+    pub(crate) fn has_withdrawn_streams(&self, streams: &HashSet<(StreamType, String)>) -> bool {
+        let state = self.state.lock();
+        streams
+            .iter()
+            .any(|(_, subject)| state.subject_instance.contains_key(subject))
+    }
+
+    pub(crate) async fn cancel_withdrawn_streams(&self, streams: &HashSet<(StreamType, String)>) {
+        for (kind, subject) in streams {
+            match kind {
+                StreamType::Response => self.cancel_recv_stream(subject).await,
+                StreamType::Request => self.cancel_send_stream(subject).await,
             }
         }
     }
@@ -371,6 +431,13 @@ impl TcpStreamServer {
             state.subject_instance.remove(subject);
         }
         count
+    }
+
+    pub(crate) fn restore_process(&self, id: &EndpointInstanceId, incarnation: Option<uuid::Uuid>) {
+        self.state
+            .lock()
+            .removed_instances
+            .restore_process(id, incarnation);
     }
 
     /// Drop the tombstone for an instance that has reappeared in discovery,
@@ -434,7 +501,7 @@ impl TcpStreamServer {
     fn take_request_stream(state: &Mutex<State>, subject: &str) -> Option<RequestedSendConnection> {
         let mut state = state.lock();
         let connection = state.tx_subjects.remove(subject);
-        if let Some(key) = state.subject_instance.remove(subject)
+        if let Some((key, _)) = state.subject_instance.remove(subject)
             && let Some(subjects) = state.instance_subjects.get_mut(&key)
         {
             subjects.remove(&(StreamType::Request, subject.to_string()));
@@ -458,7 +525,7 @@ impl TcpStreamServer {
     fn finish_response_stream(state: &Mutex<State>, subject: &str) -> bool {
         let mut state = state.lock();
         let is_pending = state.rx_cancellations.remove(subject).is_some();
-        if let Some(key) = state.subject_instance.remove(subject)
+        if let Some((key, _)) = state.subject_instance.remove(subject)
             && let Some(subjects) = state.instance_subjects.get_mut(&key)
         {
             subjects.remove(&(StreamType::Response, subject.to_string()));
@@ -528,7 +595,7 @@ impl ResponseService for TcpStreamServer {
                 tokio::spawn(async move {
                     let mut state = cleanup_state.lock();
                     state.tx_subjects.remove(&cleanup_subject);
-                    if let Some(key) = state.subject_instance.remove(&cleanup_subject)
+                    if let Some((key, _)) = state.subject_instance.remove(&cleanup_subject)
                         && let Some(subjects) = state.instance_subjects.get_mut(&key)
                     {
                         subjects.remove(&(StreamType::Request, cleanup_subject.clone()));
@@ -579,7 +646,7 @@ impl ResponseService for TcpStreamServer {
                     if let Some(token) = state.rx_cancellations.remove(&cleanup_subject) {
                         token.cancel();
                     }
-                    if let Some(key) = state.subject_instance.remove(&cleanup_subject)
+                    if let Some((key, _)) = state.subject_instance.remove(&cleanup_subject)
                         && let Some(subjects) = state.instance_subjects.get_mut(&key)
                     {
                         subjects.remove(&(StreamType::Response, cleanup_subject.clone()));
@@ -2011,6 +2078,40 @@ mod tests {
         let cancelled = server.cancel_instance_streams(&id20).await;
         assert_eq!(cancelled, 1);
         assert!(prov3.await.is_err());
+    }
+
+    #[tokio::test]
+    async fn withdrawal_only_tombstones_and_cancels_the_original_process() {
+        let server = test_server().await;
+        let id = make_eid("ns", "comp", "generate", 42);
+        let old = Some(uuid::Uuid::new_v4());
+        let replacement = Some(uuid::Uuid::new_v4());
+        let (first, old_waiter) = register_and_get_subject(&server).await;
+        let (second, mut new_waiter) = register_and_get_subject(&server).await;
+        assert!(server.associate_process(&first, None, &id, old).await);
+        assert!(
+            server
+                .associate_process(&second, None, &id, replacement)
+                .await
+        );
+        let pending = server.withdraw_instance(&id, old);
+        server.restore_process(&id, replacement);
+        let (stale, stale_waiter) = register_and_get_subject(&server).await;
+        assert!(!server.associate_process(&stale, None, &id, old).await);
+        assert!(stale_waiter.await.is_err());
+        let (late, _waiter) = register_and_get_subject(&server).await;
+        assert!(
+            server
+                .associate_process(&late, None, &id, replacement)
+                .await
+        );
+        server.cancel_withdrawn_streams(&pending).await;
+        assert!(old_waiter.await.is_err());
+        assert!(matches!(
+            new_waiter.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+        assert_eq!(server.cancel_instance_streams(&id).await, 2);
     }
 
     #[tokio::test]
