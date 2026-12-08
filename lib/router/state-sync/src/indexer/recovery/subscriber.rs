@@ -17,11 +17,9 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    IndexerRecoveryTarget, RecoveryTarget,
-    broker_zmq::run_broker_zmq_supervisor,
-    direct_zmq::run_direct_zmq_supervisor,
-    source_health, start_state_agent_router, wait_for_retry,
-    worker_query::{WorkerQueryClient, WorkerRecoveryLimits},
+    IndexerRecoveryTarget, RecoveryTarget, broker_zmq::run_broker_zmq_supervisor,
+    direct_zmq::run_direct_zmq_supervisor, source_health, start_state_agent_router, wait_for_retry,
+    worker_query::WorkerQueryClient,
 };
 use crate::{
     indexer::{Indexer, KvEventSourceRequirement},
@@ -596,7 +594,8 @@ pub async fn start_target_subscriber<T: RecoveryTarget>(
         component.clone(),
         target,
         membership_watch.clone(),
-        WorkerRecoveryLimits::shared(recovery_semaphore),
+        recovery_semaphore.clone(),
+        recovery_semaphore,
         recovery_attempt_timeout,
         cancel.child_token(),
     )
