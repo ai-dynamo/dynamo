@@ -127,10 +127,17 @@ reduce serving capacity during replacement. Pod counts and declared GPU requests
 establish how many GPUs are allocated or actively computing; check pod scheduling, container state,
 and GPU telemetry separately.
 
-For a strict GPU budget, enforce workload resource limits through admission or scheduler policies.
 The desired replica count and `rollingUpdate.maxUnavailable` do not cap GPU requests across all
-pods, including terminating pods. Plan for replacement startup to wait when those policies prevent
-an additional allocation, and validate that the remaining workers meet your serving SLOs.
+pods, including terminating pods. To cap the namespace's requested whole GPUs, set a
+[ResourceQuota](https://kubernetes.io/docs/concepts/policy/resource-quotas/#quota-for-extended-resources)
+on `requests.nvidia.com/gpu`. While a terminating worker is still charged to quota, a replacement
+that exceeds the quota is rejected with `403 Forbidden`, even if the cluster has an idle GPU.
+Look for a failed pod creation; the replacement cannot be created until quota is available.
+
+To cap allocations, use a scheduler policy that enforces the allocation limit. An admitted
+replacement pod can exist and remain Pending until the scheduler can allocate resources, while
+all three pods still declare GPU requests. In either case, validate that the remaining workers
+meet your serving SLOs while replacement is delayed.
 
 ### Configure native minimum availability
 
