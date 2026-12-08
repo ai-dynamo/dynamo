@@ -130,6 +130,7 @@ jobs:
       - operator-integration
       - helm-chart-tests
       - power-agent
+      - mocker-parity
       - sidecar-build
       - vllm-build
       - vllm-local-dev-build
@@ -364,6 +365,19 @@ jobs:
 # ============================================================================
 # Sidecar
 # ============================================================================
+
+  mocker-parity:
+    name: mocker-parity
+    needs: changed-files
+    permissions:
+      actions: read
+      contents: read
+    uses: $/.github/workflows/shared-mocker-parity.yml
+    with:
+      base_sha: ${{ needs.changed-files.outputs.merge_base_sha }}
+      builder_name: ${{ needs.changed-files.outputs.builder_name }}
+    secrets:
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
 
   sidecar-build:
     name: dynamo-sidecar
@@ -2083,6 +2097,7 @@ jobs:
       - changed-files
       - operator
       - power-agent
+      - mocker-parity
       - sidecar-build
       - planner-test
       - planner-copy-to-acr
