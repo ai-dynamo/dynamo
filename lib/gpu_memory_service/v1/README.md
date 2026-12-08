@@ -246,7 +246,8 @@ child process, so the weights are freed with it:
 
 - After it commits its weights, the rank serves them to peers under the key
   (`v1.snapshot.mx_source`). A donor that exits without being stopped is
-  logged at error level; peers restoring from the rank then wait and reload.
+  logged at error level; peers restoring from the rank then find no source
+  there.
 - Suspend stops serving, takes a position-weighted checksum of every live
   weight region (whole Parameter storage; each 32-bit word times a hash of
   its index), empties Torch's cache of the checksum's temporaries, and stops

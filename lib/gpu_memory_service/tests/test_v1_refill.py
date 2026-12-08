@@ -329,10 +329,7 @@ def test_donor_that_dies_unstopped_is_reported(monkeypatch, caplog, sleeper):
         record.getMessage()
         for record in caplog.records
         if record.levelno == logging.ERROR
-    ] == [
-        "GMS V1 donor for k exited with 1; peers restoring from this rank wait "
-        "DYN_GMS_MX_WAIT_SECS, then reload their weights from files"
-    ]
+    ] == ["GMS V1 donor for k exited with 1; peers find no weight source on this rank"]
 
 
 def test_donor_stops_after_a_failed_start(monkeypatch):

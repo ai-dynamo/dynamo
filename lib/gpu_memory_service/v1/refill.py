@@ -243,11 +243,10 @@ class Donor:
         """Log at error level when ``child`` ends without stop()."""
         if (status := child.wait()) is not None:
             logger.error(
-                "GMS V1 donor for %s exited with %d; peers restoring from this "
-                "rank wait %s, then reload their weights from files",
+                "GMS V1 donor for %s exited with %d; peers find no weight "
+                "source on this rank",
                 self._source_key,
                 status,
-                WAIT_ENV,
             )
 
     def stop(self) -> None:
