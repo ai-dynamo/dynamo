@@ -1,13 +1,30 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-import importlib
+import importlib.util
 import io
 import json
+import sys
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
-check_router_health = importlib.import_module("check_router_health")
+try:
+    import pytest
+
+    pytestmark = [pytest.mark.unit, pytest.mark.gpu_0, pytest.mark.pre_merge]
+except ImportError:
+    pass
+
+_MODULE_PATH = (
+    Path(__file__).resolve().parents[2]
+    / "skills/dynamo-router-starter/scripts/check_router_health.py"
+)
+_SPEC = importlib.util.spec_from_file_location("check_router_health", _MODULE_PATH)
+assert _SPEC is not None and _SPEC.loader is not None
+check_router_health = importlib.util.module_from_spec(_SPEC)
+sys.modules["check_router_health"] = check_router_health
+_SPEC.loader.exec_module(check_router_health)
 
 
 class LoopbackUrlTest(unittest.TestCase):
@@ -41,6 +58,7 @@ class LoopbackUrlTest(unittest.TestCase):
             "127.0.0.1:8000",
             "http://",
             "http://[::1",
+            "http://127.0.0.1:80a",
             "",
         ):
             with self.subTest(url=url):

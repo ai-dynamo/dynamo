@@ -122,7 +122,7 @@ if [[ "${ISOLATE:-0}" == "1" ]]; then
     # PID is a descendant of systemd-run/sudo; resolve the python process.
     FRONTEND_PID=""
     for _ in $(seq 1 20); do
-        FRONTEND_PID="$(ps -eo pid=,args= 2>/dev/null | PAT="${DYN_PY} -m dynamo.frontend --router-mode kv" SELF="$$" awk 'ENVIRON["PAT"] != "" && index($0, ENVIRON["PAT"]) > 0 && $1 != ENVIRON["SELF"] { print $1; exit }' || true)"
+        FRONTEND_PID="$(ps -eww -o pid=,args= 2>/dev/null | PAT="${DYN_PY} -m dynamo.frontend --router-mode kv" SELF="$$" awk 'ENVIRON["PAT"] != "" && index($0, ENVIRON["PAT"]) > 0 && $1 != ENVIRON["SELF"] && !($0 ~ /(^|[[:space:]])(sudo|systemd-run)[[:space:]]/) { print $1; exit }' || true)"
         [[ -n "$FRONTEND_PID" ]] && break
         sleep 0.5
     done

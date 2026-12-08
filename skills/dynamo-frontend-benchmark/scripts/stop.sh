@@ -38,14 +38,14 @@ terminate_scoped_stragglers() {
     local label="$1"
     local pattern="$2"
     local pids
-    pids="$(ps -eo pid=,args= 2>/dev/null | PAT="$pattern" SELF="$$" awk 'ENVIRON["PAT"] != "" && index($0, ENVIRON["PAT"]) > 0 && $1 != ENVIRON["SELF"] { print $1 }' || true)"
+    pids="$(ps -eww -o pid=,args= 2>/dev/null | PAT="$pattern" SELF="$$" awk 'ENVIRON["PAT"] != "" && index($0, ENVIRON["PAT"]) > 0 && $1 != ENVIRON["SELF"] { print $1 }' || true)"
     if [[ -n "$pids" ]]; then
         echo "[stop] terminating scoped $label straggler pid(s): $pids"
         # shellcheck disable=SC2086
         kill $pids 2>/dev/null || true
     fi
 }
-terminate_scoped_stragglers "mocker" "${DYN_PY} -m dynamo.mocker"
+terminate_scoped_stragglers "mocker" "${DYN_PY} -m dynamo.mocker --model-path ${MODEL}"
 terminate_scoped_stragglers "frontend" "${DYN_PY} -m dynamo.frontend --router-mode kv"
 
 # Wait for :8000 to free.

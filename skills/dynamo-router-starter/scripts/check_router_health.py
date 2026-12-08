@@ -42,6 +42,7 @@ def is_loopback_url(url: str) -> tuple[bool, str | None]:
         parsed = urllib.parse.urlparse(url)
         scheme = parsed.scheme
         hostname = parsed.hostname
+        _ = parsed.port
     except ValueError:
         return False, f"unsupported or incomplete URL: {url!r}"
     if scheme not in ("http", "https") or not hostname:

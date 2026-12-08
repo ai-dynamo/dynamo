@@ -1,6 +1,6 @@
 ---
 name: dynamo-agent-harness
-description: Drives persistent Claude Code, Codex, or OpenCode coding-agent CLI sessions through a Dynamo OpenAI/Anthropic-compatible endpoint over Agent Client Protocol (ACP) via scripts/drive_harness.py (default read-only verify mode; opt-in act mode with explicit --auto-approve for autonomous tool approval) and inspects local JSONL request traces (request-trace.jsonl) offline with jq. Use when delegating a bounded task to a coding-agent harness served by Dynamo, continuing across multiple turns, exercising tool calls, or validating request traces; do not use to deploy Dynamo (dynamo-deploy-recipe), benchmark the frontend (dynamo-frontend-benchmark), configure router modes (dynamo-router-starter), or troubleshoot cluster pods (dynamo-troubleshoot).
+description: Drives persistent Claude Code, Codex, or OpenCode coding-agent CLI sessions through a Dynamo OpenAI/Anthropic-compatible endpoint over Agent Client Protocol (ACP) via scripts/drive_harness.py (default read-only verify mode; opt-in act mode with explicit --auto-approve for autonomous tool approval). Use when delegating a bounded task to a coding-agent harness served by Dynamo, continuing across multiple turns, exercising tool calls, or validating agent request traces; do not use to deploy Dynamo (dynamo-deploy-recipe), benchmark the frontend (dynamo-frontend-benchmark), configure router modes (dynamo-router-starter), or troubleshoot cluster pods (dynamo-troubleshoot).
 license: Apache-2.0
 metadata:
   author: NVIDIA
@@ -109,13 +109,7 @@ The driver hides their incompatible model, mode, gateway-auth, and environment c
 
 ## Validate traces
 
-When request tracing is enabled, group rows by `agent_context.session_id` and inspect the trigger sequence:
-
-```bash
-jq -r '[.agent_context.session_id, .agent_context.input_trigger] | @tsv' request-trace.jsonl
-```
-
-Foreground turns should normally begin with `user_message`; tool feedback should appear as `tool_result`. Harness title, memory, or continuation traffic may produce additional `user_message` or `other` rows.
+When request tracing is enabled, group rows by `agent_context.session_id` and inspect the trigger sequence using `jq -r '[.agent_context.session_id, .agent_context.input_trigger] | @tsv' request-trace.jsonl`. Foreground turns should normally begin with `user_message`; tool feedback should appear as `tool_result`. Harness title, memory, or continuation traffic may produce additional `user_message` or `other` rows.
 
 ## Examples
 
@@ -138,11 +132,7 @@ After receiving the `ready` JSON record (capturing `ready.session_id`), write on
 {"close":true}
 ```
 
-Inspect recorded request traces by session and trigger:
-
-```bash
-jq -r '[.agent_context.session_id, .agent_context.input_trigger] | @tsv' request-trace.jsonl
-```
+Inspect recorded request traces by session and trigger with `jq -r '[.agent_context.session_id, .agent_context.input_trigger] | @tsv' request-trace.jsonl`.
 
 Negative-case handoff (frontend benchmarking):
 

@@ -362,8 +362,7 @@ async def run(args: argparse.Namespace) -> None:
     sys.stderr.write(
         f"[drive_harness] starting harness={args.harness} "
         f"base_url={_redact_url_for_log(root_url)} "
-        f"api_key_env={args.api_key_env} cwd={cwd} "
-        f"capability={args.capability} auto_approve={auto_approve}\n"
+        f"cwd={cwd} capability={args.capability} auto_approve={auto_approve}\n"
     )
     sys.stderr.flush()
 

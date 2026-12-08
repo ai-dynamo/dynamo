@@ -2,14 +2,21 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import argparse
-import importlib
 import importlib.util
 import io
 import json
 import sys
 import unittest
+from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
+
+try:
+    import pytest
+
+    pytestmark = [pytest.mark.unit, pytest.mark.gpu_0, pytest.mark.pre_merge]
+except ImportError:
+    pass
 
 if importlib.util.find_spec("acp") is None:
     acp = ModuleType("acp")
@@ -18,7 +25,15 @@ if importlib.util.find_spec("acp") is None:
     acp.text_block = lambda text: text
     sys.modules["acp"] = acp
 
-drive_harness = importlib.import_module("drive_harness")
+_MODULE_PATH = (
+    Path(__file__).resolve().parents[2]
+    / "skills/dynamo-agent-harness/scripts/drive_harness.py"
+)
+_SPEC = importlib.util.spec_from_file_location("drive_harness", _MODULE_PATH)
+assert _SPEC is not None and _SPEC.loader is not None
+drive_harness = importlib.util.module_from_spec(_SPEC)
+sys.modules["drive_harness"] = drive_harness
+_SPEC.loader.exec_module(drive_harness)
 
 
 class EmptyClient:
@@ -331,10 +346,14 @@ class CliAndExitCodeTest(unittest.TestCase):
     def test_keyboard_interrupt_returns_130(self) -> None:
         dummy_args = argparse.Namespace()
         stderr = io.StringIO()
+
+        def _interrupt(coro):
+            coro.close()
+            raise KeyboardInterrupt
+
         with (
             patch.object(drive_harness, "parse_args", return_value=dummy_args),
-            patch.object(drive_harness, "run", return_value=None),
-            patch.object(drive_harness.asyncio, "run", side_effect=KeyboardInterrupt),
+            patch.object(drive_harness.asyncio, "run", side_effect=_interrupt),
             patch.object(drive_harness.sys, "stderr", stderr),
         ):
             rc = drive_harness.main()
