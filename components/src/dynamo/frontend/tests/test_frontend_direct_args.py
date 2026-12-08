@@ -93,7 +93,4 @@ def test_an_unknown_direct_backend_fails_when_the_entrypoint_args_are_built() ->
         match=r'--direct-backend: unknown engine type "toy"; available: .*sglang',
     ):
         EntrypointArgs(EngineType.Dynamic, direct_backend="toy", engine_urls=urls)
-    assert isinstance(
-        EntrypointArgs(EngineType.Dynamic, direct_backend="sglang", engine_urls=urls),
-        EntrypointArgs,
-    )
+    EntrypointArgs(EngineType.Dynamic, direct_backend="sglang", engine_urls=urls)
