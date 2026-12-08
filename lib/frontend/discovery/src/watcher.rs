@@ -21,10 +21,9 @@ use dynamo_runtime::{
 use dynamo_scheduler::host::PrefillLoadEstimator;
 
 use crate::WorkerSet;
+use crate::types::experimental::actions::{ActionFrame, ActionResponse};
+use crate::types::generic::realtime::{DynamoRealtimeClientEvent, RealtimeServerEvent};
 use dynamo_frontend_protocols::request_state::tracker::WORKER_TYPE_DECODE;
-use dynamo_frontend_protocols::types::generic::realtime::{
-    DynamoRealtimeClientEvent, RealtimeServerEvent,
-};
 use dynamo_frontend_protocols::worker::preprocessor::PreprocessedEmbeddingRequest;
 use dynamo_frontend_protocols::{
     openai::{
@@ -45,6 +44,7 @@ use dynamo_frontend_protocols::{
 use dynamo_metrics::request::Metrics;
 use dynamo_model_card::{
     json::canonicalize_json_object_keys,
+    local_model::NativeParserOverrides,
     local_model::runtime_config::{
         DISAGG_PREFILL_CANCEL_ANYTIME_V1, SGLANG_QWEN_VIDEO_PROCESSOR_CONTRACT_RUNTIME_KEY,
         TokenizerBackend, VLLM_INFERENCE_V1_GENERATE_CAPABILITY,
@@ -222,6 +222,7 @@ pub struct ModelWatcher {
     tokenizer_backend: Option<TokenizerBackend>,
     /// Frontend-level tokenizer fallback override for discovered model cards.
     tokenizer_fallback_enabled: Option<bool>,
+    native_parser_overrides: NativeParserOverrides,
     /// Worker capabilities accepted by the frontend's engine-native Generate routes.
     /// Keep raw pipelines out of default-off and backend-mismatched paths.
     generate_engine_capabilities: Vec<&'static str>,
@@ -254,6 +255,7 @@ const ALL_MODEL_TYPES: &[ModelType] = &[
     ModelType::Videos,
     ModelType::TensorBased,
     ModelType::Realtime,
+    ModelType::Actions,
     ModelType::Classify,
     ModelType::Pooling,
     ModelType::Rerank,
@@ -337,6 +339,7 @@ impl ModelWatcher {
             local_model_path: None,
             tokenizer_backend: None,
             tokenizer_fallback_enabled: None,
+            native_parser_overrides: NativeParserOverrides::default(),
             generate_engine_capabilities: Vec::new(),
             systemone_enabled: false,
             plugins,
@@ -345,6 +348,10 @@ impl ModelWatcher {
 
     pub fn set_notify_on_model_update(&mut self, tx: Sender<ModelUpdate>) {
         self.model_update_tx = Some(tx);
+    }
+
+    pub fn set_native_parser_overrides(&mut self, overrides: NativeParserOverrides) {
+        self.native_parser_overrides = overrides;
     }
 
     pub fn set_local_model_path(&mut self, path: Option<PathBuf>) {
@@ -404,6 +411,10 @@ impl ModelWatcher {
         discovery_stream: DiscoveryStream,
         namespace_filter: NamespaceFilter,
     ) {
+        // Build a worker's pipeline from its card while the worker starts. Routing still waits
+        // for its endpoint, which discovery lists only once the worker is ready.
+        self.drt.discovery().include_starting_model_cards();
+
         let dispatch_handle = self.model_update_tx.clone().map(|external_tx| {
             let (dispatch_tx, mut dispatch_rx) = tokio::sync::mpsc::unbounded_channel();
             *self.model_update_dispatch.lock() = Some(dispatch_tx);
@@ -448,6 +459,14 @@ impl ModelWatcher {
         // The reserved representative and canonical MDC/cache identity stay unchanged.
         spec.encoder_policy.project(card);
 
+        let native_parser_overrides = (self.chat_engine_factory.is_none()
+            && card.model_input == ModelInput::Tokens
+            && should_validate_parser_version(card))
+        .then_some(&self.native_parser_overrides);
+        // The preprocessor and the HTTP response parser both consume the serving card.
+        if let Some(overrides) = native_parser_overrides {
+            overrides.apply_parser_names(&mut card.runtime_config);
+        }
         validate_card_parser_version(card, self.chat_engine_factory.is_some())?;
 
         validate_policy_worker_role(card, &self.plugins)?;
@@ -493,6 +512,9 @@ impl ModelWatcher {
         // Build the WorkerSet with all applicable engines
         let mut worker_set =
             WorkerSet::new(namespace.clone(), spec.mdc_checksum.clone(), card.clone());
+        if let Some(overrides) = native_parser_overrides {
+            worker_set.native_parser_overrides = overrides.clone();
+        }
         worker_set.set_input_policy(crate::chat_input::ChatInputPolicy::from_card(card));
         worker_set.set_excludes_images(spec.excludes_images);
         let mut tokenizer = None;
@@ -513,6 +535,8 @@ impl ModelWatcher {
             excludes_images: spec.excludes_images,
         });
         worker_set.set_instance_watcher(instance_watcher);
+        crate::lora::catalog::attach_runtime_configs(&mut worker_set, &self.manager, &endpoint)
+            .await?;
 
         // A surface-less Encode worker is reached only through EncoderRouter.
         // Register it for serving readiness, publish its endpoint to any
@@ -1110,6 +1134,18 @@ impl ModelWatcher {
                 worker_set.realtime_engine = Some(Arc::new(realtime_router));
             }
 
+            if card.model_type.supports_actions() {
+                // `Text` is overloaded for Actions too; frames pass through opaque.
+                let action_router =
+                    PushRouter::<ActionFrame, ActionResponse>::from_client_with_options(
+                        client.clone(),
+                        router_config.router_mode,
+                        dynamo_router_host::plugins::push_router_options(),
+                    )
+                    .await?;
+                worker_set.action_engine = Some(Arc::new(action_router));
+            }
+
             if card.model_type.is_empty() {
                 tracing::info!(
                     model_name = card.name(),
@@ -1190,7 +1226,7 @@ impl ModelWatcher {
             // prefill is routed off `worker_type`.)
             anyhow::bail!(
                 "Unsupported model configuration: {} with {} input. Supported combinations: \
-                Tokens+(Chat|Completions), Text+(Chat|Completions|Images|Audios|Transcriptions|Videos|Embeddings|Classify|Pooling|Rerank|Realtime), \
+                Tokens+(Chat|Completions), Text+(Chat|Completions|Images|Audios|Transcriptions|Videos|Embeddings|Classify|Pooling|Rerank|Realtime|Actions), \
                 Tokens+Embeddings, Tensor+TensorBased",
                 card.model_type,
                 card.model_input.as_str()
@@ -1266,6 +1302,13 @@ impl ControllerHost for ModelWatcher {
             role_routing::serving_set_routing(card.router_config.as_ref(), &self.router_config)
                 .router_mode;
         anyhow::ensure!(
+            !card.model_type.supports_actions()
+                || matches!(router_mode, RouterMode::RoundRobin | RouterMode::Random),
+            "model '{}': action policies require round-robin or random routing; got {}",
+            card.name(),
+            router_mode.telemetry_label(),
+        );
+        anyhow::ensure!(
             card.model_input != ModelInput::Text || !router_mode.is_kv_routing(),
             "model '{}': KV routing is incompatible with text-input workers (e.g. vLLM \
              --use-vllm-tokenizer) because it requires frontend tokenization; enable frontend \
@@ -1282,7 +1325,8 @@ impl ControllerHost for ModelWatcher {
             worker_set_key: worker_set_key(&endpoint_id, card.model_type, card.worker_type),
         };
         let mdc_checksum = card.mdcsum().to_string();
-        let projection_fingerprint = lora_projection_fingerprint(&card)?;
+        let projection_fingerprint =
+            lora_projection_fingerprint(&card, self.manager.lora_enabled())?;
         let video_contract = qwen_video_contract_digest(&card);
         let excludes_images = super::worker_set::card_excludes_images(&card);
         Ok(Some(DesiredInstance {
@@ -1568,6 +1612,12 @@ impl ControllerHost for ModelWatcher {
 
 fn validate_card_shape(card: &ModelDeploymentCard) -> anyhow::Result<()> {
     anyhow::ensure!(!card.name().is_empty(), "model name cannot be empty");
+    anyhow::ensure!(
+        !card.model_type.supports_actions() || card.model_input == ModelInput::Text,
+        "model '{}': action policies require text input; got {}",
+        card.name(),
+        card.model_input.as_str(),
+    );
     let worker_type = effective_worker_type(card.worker_type, card.model_type);
     if worker_type == WorkerType::Prefill {
         anyhow::ensure!(
@@ -1659,13 +1709,17 @@ fn validate_policy_worker_role(
     Ok(())
 }
 
-fn lora_projection_fingerprint(card: &ModelDeploymentCard) -> anyhow::Result<String> {
+fn lora_projection_fingerprint(
+    card: &ModelDeploymentCard,
+    lora_enabled: bool,
+) -> anyhow::Result<String> {
     let mut value = serde_json::json!({
         "display_name": &card.display_name,
         "aliases": &card.aliases,
         "lora": &card.lora,
         "base_capacity": card.runtime_config.max_gpu_lora_count,
         "requires_registration": card.runtime_config.runtime_flag_enabled(dynamo_lora::LORA_REQUIRES_REGISTRATION),
+        "runtime_lora_v2": lora_enabled && crate::lora::catalog::advertises_runtime_lora(card),
     });
     canonicalize_json_object_keys(&mut value);
     Ok(blake3::hash(&serde_json::to_vec(&value)?).to_string())
@@ -2117,6 +2171,79 @@ mod tests {
             "unexpected construction failure: {error:#}"
         );
         fixture.runtime.shutdown();
+    }
+
+    #[tokio::test]
+    async fn native_parser_overrides_are_visible_to_output_parsing() {
+        let runtime = Runtime::from_current().unwrap();
+        let drt = DistributedRuntime::new(runtime.clone(), DistributedConfig::process_local())
+            .await
+            .unwrap();
+        let worker_id = drt.discovery().instance_id();
+        let mut watcher = ModelWatcher::new(
+            drt,
+            Arc::new(ModelManager::new()),
+            RouterConfig::default(),
+            0,
+            None,
+            None,
+            None,
+            Arc::new(Metrics::new()),
+        );
+        watcher.set_native_parser_overrides(NativeParserOverrides {
+            tool_call_parser: Some("glm47".to_string()),
+            ..Default::default()
+        });
+
+        let model_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../llm/tests/data/sample-models/mock-llama-3.1-8b-instruct");
+        let mut card = ModelDeploymentCard::load_from_disk(model_path, None).unwrap();
+        card.model_type = ModelType::Chat;
+        card.model_input = ModelInput::Tokens;
+        card.worker_type = Some(WorkerType::Aggregated);
+        card.runtime_config.tool_call_parser = Some("hermes".to_string());
+        card.runtime_config.reasoning_parser = Some("glm45".to_string());
+
+        let DiscoveryEvent::Added(discovery) =
+            discovered_card("parser-overrides", worker_id, &card)
+        else {
+            unreachable!()
+        };
+        let desired = watcher
+            .normalize(discovery, &NamespaceFilter::Global)
+            .unwrap()
+            .unwrap();
+        let spec = GroupSpec {
+            key: desired.group_key.clone(),
+            mdc_checksum: desired.mdc_checksum.clone(),
+            fingerprint: desired.mdc_checksum.clone(),
+            generation: 1,
+            video_contract: desired.video_contract.clone(),
+            excludes_images: desired.excludes_images,
+            encoder_policy: crate::controller::EncoderPolicy::from_card(&desired.card),
+            representative: desired,
+        };
+        let (_admission_tx, admission_rx) = tokio::sync::watch::channel(vec![worker_id]);
+        let prepared = watcher
+            .prepare_worker_set(&spec, admission_rx, runtime.child_token())
+            .await
+            .unwrap();
+        let worker_set = prepared.worker_set.as_ref().unwrap();
+        assert!(worker_set.chat_engine.is_some());
+        let options = worker_set.parsing_options();
+        assert_eq!(options.tool_call_parser.as_deref(), Some("glm47"));
+        assert_eq!(options.reasoning_parser.as_deref(), Some("glm45"));
+        assert_eq!(worker_set.mdcsum(), spec.mdc_checksum);
+        assert_eq!(
+            spec.representative
+                .card
+                .runtime_config
+                .tool_call_parser
+                .as_deref(),
+            Some("hermes")
+        );
+
+        runtime.shutdown();
     }
 
     #[test]
@@ -3282,7 +3409,7 @@ request_classifier:
             mcid,
             endpoint_id,
             mdc_checksum: card.mdcsum().to_string(),
-            projection_fingerprint: lora_projection_fingerprint(&card).unwrap(),
+            projection_fingerprint: lora_projection_fingerprint(&card, false).unwrap(),
             video_contract: qwen_video_contract_digest(&card),
             excludes_images: super::super::worker_set::card_excludes_images(&card),
             card,
@@ -3380,7 +3507,7 @@ request_classifier:
                 mcid,
                 endpoint_id,
                 mdc_checksum: card.mdcsum().to_string(),
-                projection_fingerprint: lora_projection_fingerprint(&card).unwrap(),
+                projection_fingerprint: lora_projection_fingerprint(&card, false).unwrap(),
                 video_contract: qwen_video_contract_digest(&card),
                 excludes_images: super::super::worker_set::card_excludes_images(&card),
                 card,
@@ -3413,6 +3540,86 @@ request_classifier:
                 "{router_mode:?}: transcription engine not registered"
             );
         }
+    }
+
+    #[test]
+    fn actions_require_text_input_even_when_combined_with_other_model_types() {
+        let mut card = ModelDeploymentCard::with_name_only("robot");
+        for (input, other_type) in [
+            (ModelInput::Tokens, ModelType::Chat),
+            (ModelInput::Tensor, ModelType::TensorBased),
+        ] {
+            card.model_input = input;
+            card.model_type = ModelType::Actions | other_type;
+            assert!(
+                validate_card_shape(&card)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("require text input")
+            );
+        }
+        card.model_input = ModelInput::Text;
+        card.model_type = ModelType::Actions;
+        validate_card_shape(&card).unwrap();
+    }
+
+    #[tokio::test]
+    async fn actions_require_round_robin_or_random_after_worker_override() {
+        let runtime = Runtime::from_current().unwrap();
+        let drt = DistributedRuntime::new(runtime.clone(), DistributedConfig::process_local())
+            .await
+            .unwrap();
+        for frontend_mode in [RouterMode::RoundRobin, RouterMode::LeastLoaded] {
+            let watcher = ModelWatcher::new(
+                drt.clone(),
+                Arc::new(ModelManager::new()),
+                RouterConfig {
+                    router_mode: frontend_mode,
+                    ..Default::default()
+                },
+                0,
+                None,
+                None,
+                None,
+                Arc::new(Metrics::new()),
+            );
+            for (worker_mode, supported) in [
+                (None, frontend_mode == RouterMode::RoundRobin),
+                (Some(RouterMode::RoundRobin), true),
+                (Some(RouterMode::Random), true),
+                (Some(RouterMode::Direct), false),
+                (Some(RouterMode::KV), false),
+                (Some(RouterMode::LeastLoaded), false),
+                (Some(RouterMode::DeviceAwareWeighted), false),
+                (Some(RouterMode::PowerOfTwoChoices), false),
+            ] {
+                let mut card = ModelDeploymentCard::with_name_only("robot");
+                card.model_type = ModelType::Actions;
+                card.model_input = ModelInput::Text;
+                card.router_config = worker_mode.map(|router_mode| RouterConfig {
+                    router_mode,
+                    ..Default::default()
+                });
+                let DiscoveryEvent::Added(instance) = discovered_card("policies", 1, &card) else {
+                    unreachable!();
+                };
+                let result = watcher.normalize(instance, &NamespaceFilter::Global);
+                if supported {
+                    assert!(result.unwrap().is_some());
+                } else {
+                    let message = result.unwrap_err().to_string();
+                    assert!(
+                        message.contains("require round-robin or random"),
+                        "{message}"
+                    );
+                    assert!(
+                        message.contains(worker_mode.unwrap_or(frontend_mode).telemetry_label()),
+                        "{message}"
+                    );
+                }
+            }
+        }
+        runtime.shutdown();
     }
 
     #[tokio::test]
@@ -3695,7 +3902,7 @@ request_classifier:
             mcid,
             endpoint_id,
             mdc_checksum: card.mdcsum().to_string(),
-            projection_fingerprint: lora_projection_fingerprint(&card).unwrap(),
+            projection_fingerprint: lora_projection_fingerprint(&card, false).unwrap(),
             video_contract: qwen_video_contract_digest(&card),
             excludes_images: super::super::worker_set::card_excludes_images(&card),
             card,
@@ -3735,7 +3942,7 @@ request_classifier:
         watcher.chat_engine_factory = Some(Arc::new(|_, _, _| {
             Box::pin(async {
                 Ok(Arc::new(UncalledEngine)
-                    as dynamo_frontend_protocols::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine)
+                    as crate::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine)
             })
         }));
         assert!(!spec.representative.card.is_systemone_serial_eligible());
@@ -3774,7 +3981,7 @@ request_classifier:
         watcher.chat_engine_factory = Some(Arc::new(|_, _, _| {
             Box::pin(async {
                 Ok(Arc::new(UncalledEngine)
-                    as dynamo_frontend_protocols::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine)
+                    as crate::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine)
             })
         }));
 
@@ -3804,7 +4011,7 @@ request_classifier:
             mcid,
             endpoint_id,
             mdc_checksum: card.mdcsum().to_string(),
-            projection_fingerprint: lora_projection_fingerprint(&card).unwrap(),
+            projection_fingerprint: lora_projection_fingerprint(&card, false).unwrap(),
             video_contract: qwen_video_contract_digest(&card),
             excludes_images: true,
             card,
@@ -4387,7 +4594,7 @@ request_classifier:
 
     #[tokio::test]
     async fn parser_validation_respects_engine_factory_ownership() {
-        use dynamo_frontend_protocols::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine;
+        use crate::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine;
         use std::sync::atomic::Ordering;
 
         const SCENARIO: &str = "DYNAMO_FACTORY_PARSER_SCENARIO";

@@ -461,10 +461,7 @@ impl
             return next.generate(context.map(|_| request)).await;
         }
         let binding = self.binding.load_full();
-        crate::routing_policy::check_stage(
-            &request,
-            crate::routing_policy::ExecutionStage::Encoder,
-        )?;
+        crate::lora_routing::check_stage(&request, dynamo_lora::policy::Stage::Encoder)?;
         let mut encode_request = request.clone();
         if let Some(routing) = &mut encode_request.routing {
             routing.backend_instance_id = None;
@@ -803,8 +800,10 @@ mod tests {
         let calls_before = encode_calls.load(Ordering::SeqCst);
         let downstream = Arc::new(CaptureEngine::default());
         let mut runtime_request = multimodal_request();
-        runtime_request.routing_mut().lora_resolution_version =
-            Some(dynamo_lora::runtime::RUNTIME_LORA_PROTOCOL_VERSION);
+        runtime_request
+            .routing_mut()
+            .runtime_lora
+            .lora_resolution_version = Some(dynamo_lora::runtime::RUNTIME_LORA_PROTOCOL_VERSION);
         let result = router
             .generate(SingleIn::new(runtime_request.clone()), downstream.clone())
             .await;
@@ -833,7 +832,11 @@ mod tests {
         assert_eq!(encode_calls.load(Ordering::SeqCst), calls_before);
         let text_request = downstream.request.lock().unwrap().take().unwrap();
         assert_eq!(
-            text_request.routing.unwrap().lora_resolution_version,
+            text_request
+                .routing
+                .unwrap()
+                .runtime_lora
+                .lora_resolution_version,
             Some(dynamo_lora::runtime::RUNTIME_LORA_PROTOCOL_VERSION)
         );
         assert!(text_request.encoder_result.is_none());

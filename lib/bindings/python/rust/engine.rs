@@ -4,6 +4,9 @@
 use dynamo_frontend_protocols::openai::chat_completions::{
     NvCreateChatCompletionRequest, NvCreateChatCompletionStreamResponse,
 };
+use dynamo_preprocessor::chat_processor_output::{
+    ChatProcessorItem, ChatResponseStage, ParsedOutput,
+};
 use dynamo_preprocessor::request_envelope::{RequestEnvelope, RequestScope};
 
 use std::pin::Pin;
@@ -134,32 +137,52 @@ where
     Ok(stream)
 }
 
+fn blocking_task_failed(step: &str, error: tokio::task::JoinError) -> PyErr {
+    pyo3::exceptions::PyRuntimeError::new_err(format!(
+        "failed to offload the python {step} to a blocking task: {error}"
+    ))
+}
+
+/// Each `__anext__` call and the end-of-stream check that follows the last one run on a
+/// blocking task, for the reason given on [`invoke_generator`].
 fn demand_driven_python_stream(
     locals: TaskLocals,
     generator: Bound<'_, PyAny>,
     nvtx_key: Option<u64>,
 ) -> PyResult<PyItemStream> {
-    let anext = generator.getattr("__anext__")?.unbind();
+    let anext = Arc::new(generator.getattr("__anext__")?.unbind());
     let stream = futures::stream::unfold((anext, locals), move |(anext, locals)| async move {
-        // Only the GIL-bound `__anext__` call is annotated. The `.await` below is
-        // the Python generator (and, for a worker, the engine) producing the item,
-        // so leaving it outside the range keeps engine time out of the bridge cost.
-        let nvtx_anext = dynamo_nvtx_keyed_range!("pybridge.anext_call", nvtx_key);
-        let next = Python::attach(|py| {
-            pyo3_async_runtimes::into_future_with_locals(&locals, anext.bind(py).call0()?)
-        });
-        drop(nvtx_anext);
-        let item = match next {
-            Ok(next) => next.await,
-            Err(error) => Err(error),
+        let call = {
+            let (anext, locals) = (anext.clone(), locals.clone());
+            tokio::task::spawn_blocking(move || {
+                // Covers GIL acquisition plus the `__anext__` call. The `.await` below is
+                // the Python generator (and, for a worker, the engine) producing the item,
+                // so leaving it outside the range keeps engine time out of the bridge cost.
+                let _nvtx = dynamo_nvtx_keyed_range!("pybridge.anext_call", nvtx_key);
+                Python::attach(|py| {
+                    pyo3_async_runtimes::into_future_with_locals(&locals, anext.bind(py).call0()?)
+                })
+            })
         };
-        if item.as_ref().is_err_and(|error| {
-            Python::attach(|py| error.is_instance_of::<pyo3::exceptions::PyStopAsyncIteration>(py))
-        }) {
-            None
-        } else {
-            Some((item, (anext, locals)))
-        }
+        let item = match call.await {
+            Ok(Ok(next)) => next.await,
+            Ok(Err(error)) => Err(error),
+            Err(join) => Err(blocking_task_failed("__anext__ call", join)),
+        };
+        let error = match item {
+            Ok(item) => return Some((Ok(item), (anext, locals))),
+            Err(error) => error,
+        };
+        // Telling the end of the stream from a failure reads the exception's type.
+        let failure = tokio::task::spawn_blocking(move || {
+            Python::attach(|py| {
+                (!error.is_instance_of::<pyo3::exceptions::PyStopAsyncIteration>(py))
+                    .then_some(error)
+            })
+        })
+        .await
+        .unwrap_or_else(|join| Some(blocking_task_failed("end-of-stream check", join)));
+        failure.map(|error| (Err(error), (anext, locals)))
     });
     Ok(Box::pin(stream))
 }
@@ -265,7 +288,8 @@ impl
         request: SingleIn<NvCreateChatCompletionRequest>,
     ) -> Result<ManyOut<Annotated<NvCreateChatCompletionStreamResponse>>, Error> {
         let runtime_config = self.runtime_config.clone();
-        let request_scope = self.envelope.begin_chat(&request);
+        let mut request_scope = self.envelope.begin_chat(&request);
+        let stage = ChatResponseStage::new(&request, request.id().to_string(), &mut request_scope);
         generate_python_stream(
             &self.engine,
             request,
@@ -282,7 +306,7 @@ impl
                         dict.set_item("chat_template_tools", pythonize(py, tools.as_ref())?)?;
                     }
                     let positional_history = request
-                        .python_positional_tool_history(&runtime_config)
+                        .python_positional_tool_history(runtime_config.configured_parsers())
                         .map_err(|error| {
                             pyo3::exceptions::PyValueError::new_err(error.to_string())
                         })?;
@@ -295,11 +319,11 @@ impl
                     return Ok(object.unbind());
                 }
                 let value = request
-                    .python_chat_processor_request_json(&runtime_config)
+                    .python_chat_processor_request_json(runtime_config.configured_parsers())
                     .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))?;
                 Ok(pythonize(py, &value)?.unbind())
             },
-            buffered_typed_response_stream::<NvCreateChatCompletionStreamResponse>,
+            move |stream, ctx, request_id| chat_response_stream(stream, ctx, request_id, stage),
         )
         .await
     }
@@ -524,37 +548,68 @@ fn depythonize_annotated<Resp>(
 where
     Resp: for<'de> Deserialize<'de>,
 {
-    let is_envelope = bound
-        .cast::<PyDict>()
-        .ok()
-        .and_then(|d| {
-            d.get_item(pyo3::intern!(bound.py(), "_dynamo_annotated"))
-                .ok()
-                .flatten()
-        })
-        .and_then(|v| v.is_truthy().ok())
-        .unwrap_or(false);
-
-    if is_envelope {
+    if dict_flag(bound, pyo3::intern!(bound.py(), "_dynamo_annotated")) {
         depythonize::<Annotated<Resp>>(bound)
     } else {
         depythonize::<Resp>(bound).map(Annotated::from_data)
     }
 }
 
+/// Whether `bound` is a dict whose `flag` entry is truthy.
+fn dict_flag(bound: &Bound<'_, PyAny>, flag: &Bound<'_, pyo3::types::PyString>) -> bool {
+    bound
+        .cast::<PyDict>()
+        .ok()
+        .and_then(|dict| dict.get_item(flag).ok().flatten())
+        .and_then(|value| value.is_truthy().ok())
+        .unwrap_or(false)
+}
+
+/// Converts one object a Python generator yielded. The GIL is held.
+type DecodeItem<Resp> =
+    for<'py> fn(&Bound<'py, PyAny>) -> Result<Annotated<Resp>, pythonize::PythonizeError>;
+
+/// A chat processor yields a finished response chunk, or a parsed step tagged
+/// `_dynamo_parsed: True` for Dynamo to build the chunk from.
+fn decode_chat_item(
+    bound: &Bound<'_, PyAny>,
+) -> Result<Annotated<ChatProcessorItem>, pythonize::PythonizeError> {
+    if dict_flag(bound, pyo3::intern!(bound.py(), "_dynamo_parsed")) {
+        let parsed = depythonize::<ParsedOutput>(bound)?;
+        Ok(Annotated::from_data(ChatProcessorItem::Parsed(Box::new(
+            parsed,
+        ))))
+    } else {
+        Ok(
+            depythonize_annotated::<NvCreateChatCompletionStreamResponse>(bound)?
+                .map_data(|chunk| Ok(ChatProcessorItem::Chunk(Box::new(chunk)))),
+        )
+    }
+}
+
 async fn process_item<Resp>(
     item: Result<Py<PyAny>, PyErr>,
     nvtx_key: Option<u64>,
+    decode: DecodeItem<Resp>,
 ) -> Result<Annotated<Resp>, ResponseProcessingError>
 where
-    Resp: Data + for<'de> Deserialize<'de>,
+    Resp: Data,
 {
-    let item = item.map_err(|e| ResponseProcessingError::Dynamo(map_python_exception(e)))?;
+    let item = match item {
+        Ok(item) => item,
+        Err(error) => {
+            // Classifying the exception reads it under the GIL.
+            let error = tokio::task::spawn_blocking(move || map_python_exception(error))
+                .await
+                .map_err(|e| ResponseProcessingError::Offload(e.to_string()))?;
+            return Err(ResponseProcessingError::Dynamo(error));
+        }
+    };
     let response = tokio::task::spawn_blocking(move || {
         // Per-response Python->Rust deserialization: pure Dynamo overhead paid
         // once per streamed chunk.
         let _nvtx = dynamo_nvtx_keyed_range!("pybridge.decode_response", nvtx_key);
-        Python::attach(|py| depythonize_annotated::<Resp>(&item.into_bound(py)))
+        Python::attach(|py| decode(&item.into_bound(py)))
     })
     .await
     .map_err(|e| ResponseProcessingError::Offload(e.to_string()))?
@@ -645,9 +700,10 @@ fn spawn_response_forwarder<Resp>(
     stream: PyItemStream,
     ctx: Arc<dyn AsyncEngineContext>,
     request_id: String,
+    decode: DecodeItem<Resp>,
 ) -> mpsc::Receiver<Annotated<Resp>>
 where
-    Resp: Data + for<'de> Deserialize<'de>,
+    Resp: Data,
 {
     let (tx, rx) = mpsc::channel::<Annotated<Resp>>(RESPONSE_CHANNEL_DEPTH);
 
@@ -673,7 +729,7 @@ where
 
             let mut done = false;
 
-            let response = match process_item::<Resp>(item, nvtx_key).await {
+            let response = match process_item::<Resp>(item, nvtx_key, decode).await {
                 Ok(response) => response,
                 Err(e) => {
                     done = true;
@@ -687,9 +743,13 @@ where
                                 e
                             ))
                         }
-                        ResponseProcessingError::Dynamo(dynamo_err) => {
-                            Annotated::from_err(dynamo_err)
-                        }
+                        ResponseProcessingError::Dynamo(dynamo_err) => Annotated {
+                            data: None,
+                            id: None,
+                            event: Some("error".to_string()),
+                            comment: None,
+                            error: Some(dynamo_err),
+                        },
                         ResponseProcessingError::Offload(e) => Annotated::from_error(format!(
                             "critical error: failed to offload the python async generator to a new thread: {}",
                             e
@@ -736,8 +796,27 @@ where
     Resp: Data + for<'de> Deserialize<'de>,
 {
     Box::pin(ReceiverStream::new(spawn_response_forwarder::<Resp>(
-        stream, ctx, request_id,
+        stream,
+        ctx,
+        request_id,
+        depythonize_annotated::<Resp>,
     )))
+}
+
+/// The response to a chat request a Python chat processor serves.
+fn chat_response_stream(
+    stream: PyItemStream,
+    ctx: Arc<dyn AsyncEngineContext>,
+    request_id: String,
+    stage: ChatResponseStage,
+) -> DataStream<Annotated<NvCreateChatCompletionStreamResponse>> {
+    let items = ReceiverStream::new(spawn_response_forwarder(
+        stream,
+        ctx.clone(),
+        request_id,
+        decode_chat_item,
+    ));
+    Box::pin(stage.stream(items, ctx))
 }
 
 /// [`unbuffered_python_response_stream`], with each item encoded into the
