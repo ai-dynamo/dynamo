@@ -86,7 +86,7 @@ vllm:
   cuda13.0:
     base_image: nvcr.io/nvidia/cuda-dl-base
     runtime_image: vllm/vllm-openai
-    base_image_tag: 25.11-cuda13.0-devel-ubuntu24.04
+    base_image_tag: 26.05-cuda13.2-devel-ubuntu24.04
     runtime_image_tag: v0.35.0
     python_version: "3.14"
     # vLLM-Omni 0.34.0 caps Requires-Python <3.14; re-pin once a v0.35 / Python 3.14 release is published.
