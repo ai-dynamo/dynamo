@@ -486,13 +486,16 @@ async def test_undetected_codec_is_client_unsupported_media(monkeypatch, media_i
     assert exc_info.value.message == "Unsupported video media"
 
 
-# ISO-BMFF with an MPEG-4 Part 2 brand. No H.264/HEVC/AV1/VP8/VP9 marker.
-_MP4V_CONTAINER = b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 8
+# A complete MP4; the tests below simulate an unidentified codec.
+_MP4_CONTAINER = (
+    Path(__file__).resolve().parents[6]
+    / "lib/frontend/llm/tests/data/media/240p_10.mp4"
+).read_bytes()
 # FLV v1 and the ASF header GUID. The probe names neither flv1 nor WMV2.
 _FLV_CONTAINER = b"FLV\x01" + b"\x00" * 8
 _ASF_CONTAINER = bytes.fromhex("3026b2758e66cf11a6d900aa0062ce6c") + b"\x00" * 8
 _UNNAMED_CONTAINERS = [
-    pytest.param(_MP4V_CONTAINER, id="mp4"),
+    pytest.param(_MP4_CONTAINER, id="mp4"),
     pytest.param(_FLV_CONTAINER, id="flv"),
     pytest.param(_ASF_CONTAINER, id="asf"),
 ]
