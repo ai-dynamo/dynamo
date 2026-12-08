@@ -1410,10 +1410,16 @@ impl<P: SequencePublisher + 'static> ActiveSequencesMultiWorker<P> {
         )
     }
 
-    /// Count full ranks from derived snapshots without materializing request load rows.
-    pub fn record_full_worker_ranks_at(&self, decay_now: Instant, full_ranks: &mut FullRankCounts) {
+    /// Count `ranks` that are full from derived snapshots without materializing request load
+    /// rows; a rank that is not registered is skipped.
+    pub fn record_full_ranks_at(
+        &self,
+        decay_now: Instant,
+        ranks: impl IntoIterator<Item = WorkerWithDpRank>,
+        full_ranks: &mut FullRankCounts,
+    ) {
         self.prompt_registry
-            .record_full_worker_ranks_at(decay_now, full_ranks);
+            .record_full_ranks_at(decay_now, ranks, full_ranks);
     }
 
     /// `worker`'s `additional_active_blocks` in a projection of `token_sequence`, computed

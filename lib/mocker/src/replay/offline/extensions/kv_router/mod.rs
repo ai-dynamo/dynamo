@@ -40,14 +40,15 @@ use dynamo_scheduler::host::{
     CacheHitWeights, OverlapAnalysis, OverlapSignals, RoutingConstraints, ScheduleMode,
     SchedulingContext, SchedulingRequest, TrackingHashAlgorithm, TrackingHashContext,
     TrackingHashScope, WorkerCapacityExt, WorkerSelectionInput, WorkerSelector,
+    effective_prefill_tokens,
 };
 use dynamo_session_affinity::host::{
     AcquireStep, AffinityError, AffinityLease, AffinityTarget, Hold, SessionAffinity,
     SessionAffinityConfig, subagent_group_affinity_id,
 };
 use dynamo_slot_tracker::host::{
-    ActiveSequencesMultiWorker, BusyRanksExt, PrefillLoadHint, SequenceRequest, WorkerDpRange,
-    WorkerLoadProjection,
+    ActiveSequencesMultiWorker, BusyRanksExt, PrefillLoadHint, PrefillTokenDeltas, SequenceRequest,
+    WorkerDpRange, WorkerLoadProjection,
 };
 use dynamo_tokens::SequenceHash;
 use dynamo_worker_selection::host::CallerHints;
@@ -571,6 +572,21 @@ struct PendingRequest {
 impl PendingRequest {
     fn request_id(&self) -> String {
         self.uuid.to_string()
+    }
+
+    /// The prefill tokens booking this request adds to each rank, as
+    /// [`SchedulingRequest::prefill_token_deltas`] counts them.
+    fn prefill_token_deltas(&self) -> PrefillTokenDeltas {
+        if !self.track_prefill_tokens {
+            return PrefillTokenDeltas::none();
+        }
+        let by_worker = self
+            .overlap
+            .effective_cached_tokens
+            .iter()
+            .map(|(&worker, &cached)| (worker, effective_prefill_tokens(self.isl_tokens, cached)))
+            .collect();
+        PrefillTokenDeltas::new(self.isl_tokens, by_worker)
     }
 
     /// Build the selector input, moving `token_seq` and the KV fetch candidates
@@ -1829,6 +1845,7 @@ impl OfflineReplayRouter {
         class: &PolicyClassConfig,
         request: &PendingRequest,
     ) -> bool {
+        let request_tokens = request.prefill_token_deltas();
         match request.affinity_hold.as_ref().and_then(Hold::target) {
             Some(target) => {
                 workers
@@ -1838,15 +1855,17 @@ impl OfflineReplayRouter {
                             WorkerWithDpRank::new(target.worker_id, rank),
                             WorkerCapacity::of(config),
                             worker_loads,
+                            &request_tokens,
                         ),
                         None => class.busy_thresholds.worker_is_full(
                             target.worker_id,
                             config,
                             worker_loads,
+                            &request_tokens,
                         ),
                     })
             }
-            None => Self::all_workers_busy_with(worker_loads, workers, class),
+            None => Self::all_workers_busy_with(worker_loads, workers, class, &request_tokens),
         }
     }
 
@@ -1854,11 +1873,12 @@ impl OfflineReplayRouter {
         worker_loads: &FxHashMap<WorkerWithDpRank, WorkerLoadProjection>,
         workers_with_configs: &HashMap<WorkerId, ReplayWorkerConfig>,
         class: &PolicyClassConfig,
+        request_tokens: &PrefillTokenDeltas,
     ) -> bool {
         let limits = class.busy_thresholds;
-        workers_with_configs
-            .iter()
-            .all(|(&worker_id, config)| limits.worker_is_full(worker_id, config, worker_loads))
+        workers_with_configs.iter().all(|(&worker_id, config)| {
+            limits.worker_is_full(worker_id, config, worker_loads, request_tokens)
+        })
     }
 
     fn snapshot_for(&self, request: &mut PendingRequest) -> QueueSnapshot {
@@ -2265,6 +2285,12 @@ mod tests {
             1.0,
         )
         .unwrap();
+        // With the initializer's prefill done, the idle worker takes the waiter even when its
+        // prefix was evicted.
+        policy
+            .router
+            .on_prefill_completed(initializer[0].uuid, 1.0)
+            .unwrap();
         let released = <super::KvRouterPlacement as PlacementPolicy<DirectRequest>>::advance_clock(
             &mut policy,
             1.0,

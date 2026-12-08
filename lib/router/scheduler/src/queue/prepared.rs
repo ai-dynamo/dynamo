@@ -195,7 +195,7 @@ impl<
             request.token_seq.as_deref().filter(|_| overlap),
             decay_now,
             &mut loads,
-            reset_full_ranks(&mut full_ranks, limits),
+            reset_full_ranks(&mut full_ranks, limits, request),
         );
         PreparedLoad {
             loads,
@@ -252,11 +252,12 @@ impl<
                 // The host's reject thresholds are judged in the same pass that projects each
                 // rank's load, so selection only consults the ranks found full: no second read
                 // per rank.
+                let full_ranks = reset_full_ranks(&mut self.full_ranks, limits, &request);
                 self.slots.project_worker_loads_into(
                     request.token_seq.as_deref().filter(|_| project_overlap),
                     decay_now,
                     &mut request.worker_loads,
-                    reset_full_ranks(&mut self.full_ranks, limits),
+                    full_ranks,
                 );
             }
         }

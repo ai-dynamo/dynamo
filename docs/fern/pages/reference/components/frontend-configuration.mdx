@@ -654,7 +654,9 @@ With the flat flags, MoE models require `ais_tp_size * ais_attention_dp_size == 
   Deprecated; will be removed in v1.7. Use `--active-prefill-tokens-threshold-frac`.
 
   Absolute active-prefill-token threshold. A numeric value greater than or equal to `0` independently
-  enables this check. Uses OR logic with the fractional prefill threshold.
+  enables this check. Uses OR logic with the fractional prefill threshold. With `--router-mode kv`,
+  the check counts the request's own prompt tokens not cached on the worker, and a worker with no
+  active prefill tokens always passes it.
 
   Environment variable: `DYN_ACTIVE_PREFILL_TOKENS_THRESHOLD`
 </ParamField>
@@ -662,6 +664,8 @@ With the flat flags, MoE models require `ais_tp_size * ais_attention_dp_size == 
 <ParamField path="--active-prefill-tokens-threshold-frac" type="float" default="null">
   Non-negative fraction of `max_num_batched_tokens` used as the active-prefill-token threshold. A
   numeric value independently enables this check. Uses OR logic with the absolute prefill threshold.
+  With `--router-mode kv`, the check counts the request's own prompt tokens not cached on the worker,
+  and a worker with no active prefill tokens always passes it.
 
   Environment variable: `DYN_ACTIVE_PREFILL_TOKENS_THRESHOLD_FRAC`
 </ParamField>

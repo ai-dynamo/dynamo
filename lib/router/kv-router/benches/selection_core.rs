@@ -249,15 +249,17 @@ fn core_with_config(
 /// measures the reject check itself on the selection path. It runs without KV events and
 /// its workers register no event endpoint: the check never reads the cache, and in
 /// `cargo test` mode every 4096-worker core that listens holds thousands of sockets until
-/// the process exits.
+/// the process exits. With `target`, the class-queue gate is on too and worker 1 holds the
+/// prompt, so a request that targets worker 1 is judged at the gate on its cached tokens.
 fn core_with_reject_thresholds(
     runtime: &tokio::runtime::Runtime,
     workers: u64,
     reject: bool,
+    target: bool,
 ) -> SelectionCore {
     let config = KvRouterConfig {
         use_kv_events: false,
-        router_queue_threshold: None,
+        router_queue_threshold: target.then_some(1.0),
         ..Default::default()
     };
     let reject_thresholds = reject.then(|| {
@@ -280,6 +282,9 @@ fn core_with_reject_thresholds(
     )
     .expect("core");
     upsert_workers(runtime, &core, workers, false, false);
+    if target {
+        runtime.block_on(seed_prefix(&core, 1, usize::MAX));
+    }
     core
 }
 
@@ -493,38 +498,34 @@ fn bench_queue_gate(c: &mut Criterion) {
 }
 
 /// The host's reject thresholds on the selection path: with `reject_on` the queue judges
-/// every eligible worker's ranks before selecting; nothing is ever shed.
+/// every eligible worker's ranks before selecting; nothing is ever shed. `reject_on_target`
+/// adds the class-queue gate and an exclusive affinity target on a worker that holds the
+/// prompt, so the gate also judges every rank for each head, on its cached tokens.
 fn bench_reject_thresholds(c: &mut Criterion) {
     let mut group = c.benchmark_group("selection_core/select_and_reserve_then_free");
     group.measurement_time(Duration::from_secs(5));
     group.throughput(Throughput::Elements(1));
     for &workers in &[64u64, 512, 4096] {
-        for reject in [false, true] {
+        for (name, reject, target) in [
+            ("no_hints_reject_off", false, false),
+            ("no_hints_reject_on", true, false),
+            ("no_hints_reject_on_target", true, true),
+        ] {
             let runtime = runtime();
-            let core = core_with_reject_thresholds(&runtime, workers, reject);
+            let core = core_with_reject_thresholds(&runtime, workers, reject, target);
             let mut sequence = 0u64;
-            group.bench_with_input(
-                BenchmarkId::new(
-                    if reject {
-                        "no_hints_reject_on"
-                    } else {
-                        "no_hints_reject_off"
-                    },
-                    workers,
-                ),
-                &core,
-                |b, core| {
-                    b.iter(|| {
-                        sequence += 1;
-                        let id = format!("reject-{sequence}");
-                        let request = reserve_request(id.clone());
-                        runtime.block_on(async {
-                            core.select_and_reserve(request).await.expect("reserve");
-                            core.free_reservation(&id).await.expect("free");
-                        });
+            group.bench_with_input(BenchmarkId::new(name, workers), &core, |b, core| {
+                b.iter(|| {
+                    sequence += 1;
+                    let id = format!("reject-{sequence}");
+                    let mut request = reserve_request(id.clone());
+                    request.affinity_target = target.then(|| WorkerWithDpRank::new(1, 0).into());
+                    runtime.block_on(async {
+                        core.select_and_reserve(request).await.expect("reserve");
+                        core.free_reservation(&id).await.expect("free");
                     });
-                },
-            );
+                });
+            });
         }
     }
     group.finish();

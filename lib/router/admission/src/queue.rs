@@ -42,9 +42,9 @@ pub enum QueueLane {
 pub enum BlockReason {
     /// Every eligible worker is past the class's busy thresholds.
     Capacity,
-    /// As `Capacity`, for a head whose eligible workers are the class's: every such head in a
-    /// class gets the same answer, so a capacity recheck asks one of them and, while it is
-    /// still refused, leaves the rest blocked without a visit.
+    /// As `Capacity`, for a head whose eligible workers are the class's: the class's best such
+    /// head answers for all of them, so a capacity recheck asks only it and, while it is still
+    /// refused, leaves the rest blocked without a visit.
     SharedCapacity,
     /// The dispatch gate holds the head.
     Gate,

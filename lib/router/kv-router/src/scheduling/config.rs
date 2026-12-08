@@ -544,7 +544,8 @@ pub struct KvRouterConfig {
     pub router_approximate_cache_policy: ApproximateCachePolicyKind,
 
     /// Queue threshold fraction for prefill token capacity.
-    /// When set, requests are queued if all workers exceed this fraction of max_num_batched_tokens.
+    /// When set, requests are queued if all workers exceed this fraction of max_num_batched_tokens,
+    /// counting the request's own prompt tokens not cached on each.
     /// If None, queueing is disabled and all requests go directly to ready.
     /// Disabled by default. Must be >= 0. Use 0.0 for maximum queueing sensitivity.
     pub router_queue_threshold: Option<f64>,

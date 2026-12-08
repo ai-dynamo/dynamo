@@ -545,19 +545,24 @@ impl PromptRegistry {
         true
     }
 
-    pub(super) fn record_full_worker_ranks_at(
+    /// Judge `ranks` alone at `decay_now` in `full_ranks`, starting its count over. A rank
+    /// that is not registered is skipped.
+    pub(super) fn record_full_ranks_at(
         &self,
         decay_now: Instant,
+        ranks: impl IntoIterator<Item = WorkerWithDpRank>,
         full_ranks: &mut FullRankCounts,
     ) {
         full_ranks.clear();
         let loads = self.loads.read();
-        for (index, worker, load) in loads.iter_indexed() {
-            full_ranks.record(
-                worker,
-                loads.capacity_at(index),
-                &load.projection(decay_now, 0),
-            );
+        for worker in ranks {
+            if let Some((index, load)) = loads.get_indexed(worker) {
+                full_ranks.record(
+                    worker,
+                    loads.capacity_at(index),
+                    &load.projection(decay_now, 0),
+                );
+            }
         }
     }
 
@@ -933,7 +938,7 @@ mod tests {
 
         let mut projections = FxHashMap::default();
         let mut full_ranks = FullRankCounts::default();
-        full_ranks.reset(limits);
+        full_ranks.reset(limits, PrefillTokenDeltas::none());
         registry.project_worker_loads_into(
             None,
             decay_now,
@@ -947,8 +952,8 @@ mod tests {
         );
         assert_eq!(projections[&worker_a].active_decode_blocks, 7);
         let mut count_only = FullRankCounts::default();
-        count_only.reset(limits);
-        registry.record_full_worker_ranks_at(decay_now, &mut count_only);
+        count_only.reset(limits, PrefillTokenDeltas::none());
+        registry.record_full_ranks_at(decay_now, [worker_a, worker_b, worker_c], &mut count_only);
         for worker_id in [1, 2, 3] {
             for dp_size in [1, 2] {
                 assert_eq!(
@@ -967,7 +972,7 @@ mod tests {
         });
         assert!(registry.set_worker_capacity(worker_c, capacity));
         registry.replace_worker_load_state(worker_c, worker_load_snapshot(7));
-        full_ranks.reset(limits);
+        full_ranks.reset(limits, PrefillTokenDeltas::none());
         registry.project_worker_loads_into(
             None,
             decay_now,
@@ -981,7 +986,7 @@ mod tests {
         assert!(full_ranks.worker_is_full(3, 1));
         assert!(!full_ranks.worker_is_full(3, 2), "one rank is counted once");
         assert_eq!(projections.len(), 2);
-        registry.record_full_worker_ranks_at(decay_now, &mut count_only);
+        registry.record_full_ranks_at(decay_now, [worker_a, worker_b, worker_c], &mut count_only);
         for worker_id in [1, 2, 3] {
             for dp_size in [1, 2] {
                 assert_eq!(
@@ -1009,7 +1014,10 @@ mod tests {
 
         let mut projections = FxHashMap::default();
         let mut full_ranks = FullRankCounts::default();
-        full_ranks.reset(BusyThresholds::default().with_decode_busy_threshold_frac(Some(0.5)));
+        full_ranks.reset(
+            BusyThresholds::default().with_decode_busy_threshold_frac(Some(0.5)),
+            PrefillTokenDeltas::none(),
+        );
         let version = registry.project_worker_loads_into(
             None,
             decay_now,

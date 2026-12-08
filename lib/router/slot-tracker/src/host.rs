@@ -15,6 +15,7 @@ pub use crate::multi_worker::{
     ReplicaRequestLeaseObserver, SchedulerLoadSnapshot, SequenceError, SequencePublishQueueError,
     SequencePublisher, SequenceRequest, SequenceSubscriber,
 };
+pub use crate::prefill_tracker::PrefillTokenDeltas;
 pub use crate::prompt_registry::WorkerLoadProjection;
 pub use crate::topology::WorkerDpRange;
 pub use crate::wire::{

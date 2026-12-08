@@ -56,9 +56,11 @@ For each data-parallel rank, the monitor evaluates the configured checks with OR
 
 ```text
 decode_busy = active_decode_blocks / kv_total_blocks > decode_threshold
-absolute_prefill_busy = active_prefill_tokens > absolute_prefill_threshold
+prefill_tokens = 0 if active_prefill_tokens == 0
+                 else active_prefill_tokens + request_uncached_tokens
+absolute_prefill_busy = prefill_tokens > absolute_prefill_threshold
 fractional_prefill_busy =
-    active_prefill_tokens > fractional_prefill_threshold * max_num_batched_tokens
+    prefill_tokens > fractional_prefill_threshold * max_num_batched_tokens
 
 rank_busy = any(configured check is true)
 worker_busy = all(data-parallel ranks are busy)
@@ -68,6 +70,12 @@ The fractional and absolute prefill checks can be enabled separately or together
 `--active-prefill-tokens-threshold`, is deprecated and will be removed in v1.7; use
 `--active-prefill-tokens-threshold-frac`. A worker is not excluded until all of its data-parallel ranks
 are busy, which avoids discarding capacity on ranks that can still admit work.
+
+With `--router-mode kv`, the router judges the prefill checks for each request:
+`request_uncached_tokens` is the request's own prompt tokens not already cached on that rank, so a
+rank just under a threshold does not take a prompt that would carry it far past. A rank with no active
+prefill tokens is never prefill-busy, so a prompt larger than the threshold still runs on an idle
+worker. Other router modes judge the load that workers publish, with `request_uncached_tokens` of 0.
 
 Decode-block rejection depends on the KV router worker-load path. `--router-mode kv` initializes that
 path. `--router-track-output-blocks` adds generated output tokens to the router's observed active-block
