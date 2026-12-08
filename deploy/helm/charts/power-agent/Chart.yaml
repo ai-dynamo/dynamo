@@ -45,7 +45,12 @@ type: application
 # appVersion advances too: chart >=1.4.0 REQUIRES image >=v1.3.0. An older
 # image has no /readyz, so every pod is permanently NotReady and the rollout
 # stalls at the first node. Minor bump per SemVer.
-version: 1.4.0
+# 1.5.0: DEP #17919 — adds a ValidatingAdmissionPolicy and binding
+# (gpuSettingsPolicy.enabled, on by default with cluster-wide RBAC) that let a
+# writer create, update or delete DynamoGPUSettings only under a power
+# controller name it may use. Chart-only change; appVersion unchanged. Minor
+# bump per SemVer.
+version: 1.5.0
 # appVersion tracks the agent image's runtime code. It stayed 1.1.0 across
 # chart 1.2.0 because that bump was values-only (image.digest field, no image
 # code change). Chart 1.3.0 adds managed_state.py to the image COPY, so the
