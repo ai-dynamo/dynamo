@@ -316,6 +316,18 @@ class CliAndExitCodeTest(unittest.TestCase):
         self.assertEqual(ctx.exception.code, 2)
         self.assertIn("--auto-approve requires --capability act", stderr.getvalue())
 
+    def test_redact_url_for_log_strips_userinfo(self) -> None:
+        redacted = drive_harness._redact_url_for_log(
+            "https://user:secret@example.com:8000/prefix"
+        )
+        self.assertEqual(redacted, "https://example.com:8000/prefix")
+        self.assertNotIn("user", redacted)
+        self.assertNotIn("secret", redacted)
+        self.assertEqual(
+            drive_harness._redact_url_for_log("http://[::1]:8000"),
+            "http://[::1]:8000",
+        )
+
     def test_keyboard_interrupt_returns_130(self) -> None:
         dummy_args = argparse.Namespace()
         stderr = io.StringIO()

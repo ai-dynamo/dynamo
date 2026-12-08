@@ -38,7 +38,7 @@ terminate_scoped_stragglers() {
     local label="$1"
     local pattern="$2"
     local pids
-    pids="$(PAT="$pattern" SELF="$$" ps -eo pid=,args= 2>/dev/null | awk 'index($0, ENVIRON["PAT"]) && $1 != ENVIRON["SELF"] { print $1 }' || true)"
+    pids="$(ps -eo pid=,args= 2>/dev/null | PAT="$pattern" SELF="$$" awk 'ENVIRON["PAT"] != "" && index($0, ENVIRON["PAT"]) > 0 && $1 != ENVIRON["SELF"] { print $1 }' || true)"
     if [[ -n "$pids" ]]; then
         echo "[stop] terminating scoped $label straggler pid(s): $pids"
         # shellcheck disable=SC2086

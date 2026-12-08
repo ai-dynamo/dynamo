@@ -40,6 +40,7 @@ class LoopbackUrlTest(unittest.TestCase):
             "ftp://127.0.0.1:8000",
             "127.0.0.1:8000",
             "http://",
+            "http://[::1",
             "",
         ):
             with self.subTest(url=url):

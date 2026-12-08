@@ -38,10 +38,15 @@ EXIT_POLICY_ERROR = 2
 
 
 def is_loopback_url(url: str) -> tuple[bool, str | None]:
-    parsed = urllib.parse.urlparse(url)
-    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+    try:
+        parsed = urllib.parse.urlparse(url)
+        scheme = parsed.scheme
+        hostname = parsed.hostname
+    except ValueError:
         return False, f"unsupported or incomplete URL: {url!r}"
-    host = parsed.hostname.lower()
+    if scheme not in ("http", "https") or not hostname:
+        return False, f"unsupported or incomplete URL: {url!r}"
+    host = hostname.lower()
     if host == "localhost":
         return True, None
     try:

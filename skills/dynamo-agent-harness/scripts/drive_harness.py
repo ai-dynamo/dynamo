@@ -173,6 +173,15 @@ def normalize_base_url(value: str) -> tuple[str, str]:
     return root, f"{root}/v1"
 
 
+def _redact_url_for_log(url: str) -> str:
+    parsed = urlsplit(url)
+    host = parsed.hostname or ""
+    if ":" in host:
+        host = f"[{host}]"
+    netloc = f"{host}:{parsed.port}" if parsed.port is not None else host
+    return f"{parsed.scheme}://{netloc}{parsed.path}"
+
+
 def validate_paths(cwd: Path, additional: list[Path]) -> tuple[Path, list[Path]]:
     resolved_cwd = cwd.resolve()
     if not resolved_cwd.is_dir():
@@ -351,7 +360,8 @@ async def run(args: argparse.Namespace) -> None:
         raise FileNotFoundError(f"executable not found: {config.command[0]}")
 
     sys.stderr.write(
-        f"[drive_harness] starting harness={args.harness} base_url={root_url} "
+        f"[drive_harness] starting harness={args.harness} "
+        f"base_url={_redact_url_for_log(root_url)} "
         f"api_key_env={args.api_key_env} cwd={cwd} "
         f"capability={args.capability} auto_approve={auto_approve}\n"
     )
