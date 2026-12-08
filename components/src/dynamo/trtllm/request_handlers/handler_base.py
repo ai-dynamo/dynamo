@@ -1428,6 +1428,11 @@ class HandlerBase(BaseGenerativeHandler):
             try:
                 generation_result = generate_async(**generate_kwargs)
             except RequestError as e:
+                if (
+                    reports_engine_death(e)
+                    or self.engine.get_health_check_fatal_error() is not None
+                ):
+                    raise self._end_request_on_engine_death(context.id(), e) from e
                 # The engine owns request validation, including its token budget.
                 # Surface pre-submission rejections as 400 without copying its rules.
                 raise InvalidArgument(str(e)) from e

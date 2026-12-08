@@ -1851,6 +1851,32 @@ class TestGenerateLocally:
 
     @pytest.mark.asyncio
     @pytest.mark.core
+    async def test_presubmit_request_error_after_engine_death_is_migratable(self):
+        """A submission refused because the engine already died migrates the
+        request instead of returning 400, and starts the worker exit once."""
+        handler = self._make_handler()
+        handler.engine.get_health_check_fatal_error.return_value = RuntimeError(
+            "CUDA error: unspecified launch failure"
+        )
+        error = RequestError("CUDA error: unspecified launch failure")
+        handler.engine.llm.generate_async = MagicMock(side_effect=error)
+        handler._initiate_shutdown = mock.AsyncMock()
+
+        request = {
+            "token_ids": [1, 2, 3],
+            "stop_conditions": {"max_tokens": 10},
+            "sampling_options": {},
+        }
+        with pytest.raises(EngineShutdown) as exc_info:
+            async for _ in handler.generate_locally(request, self._make_context()):
+                pass
+
+        assert exc_info.value.__cause__ is error
+        await handler._engine_death_shutdown
+        handler._initiate_shutdown.assert_awaited_once_with(error)
+
+    @pytest.mark.asyncio
+    @pytest.mark.core
     async def test_long_encoder_prompt_reaches_engine(self):
         """Let the engine validate decoder length after encoder preprocessing."""
         handler = self._make_handler()
