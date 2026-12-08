@@ -1338,7 +1338,7 @@ mod tests {
     /// wiring that consumes `peer_ips`, which the predicate tests above do not.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn reconcile_retains_draining_peer_until_it_stops_serving() {
-        use dynamo_kv_router::config::kv_router_config_from_dynamo_env;
+        use dynamo_kv_router::config::try_kv_router_config_from_dynamo_env;
         use dynamo_kv_router::services::selection::SelectionServiceBuilder;
 
         // A real replica-sync-enabled service. `register_replica_peer` is a lazy
@@ -1346,7 +1346,7 @@ mod tests {
         // that reconcile maintains via `list_replica_peers`.
         let service = Arc::new(
             SelectionServiceBuilder::new(
-                kv_router_config_from_dynamo_env(),
+                try_kv_router_config_from_dynamo_env().expect("router env config"),
                 WorkerType::Aggregated,
                 dynamo_router_policies::default_registry(),
             )
