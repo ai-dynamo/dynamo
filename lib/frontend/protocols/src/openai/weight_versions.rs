@@ -15,7 +15,13 @@ use super::{
 /// Terminal attribution keyed by OpenAI choice index.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(transparent)]
+#[expect(
+    clippy::box_collection,
+    reason = "Keep the attribution field pointer-sized on every response chunk"
+)]
 pub struct ChoiceWeightVersions(Option<Box<BTreeMap<u32, Arc<Vec<WeightVersionSpan>>>>>);
+
+const _: () = assert!(std::mem::size_of::<ChoiceWeightVersions>() == std::mem::size_of::<usize>());
 
 impl ChoiceWeightVersions {
     pub fn is_empty(&self) -> bool {
