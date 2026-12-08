@@ -40,6 +40,7 @@ from dynamo.sglang._compat import (
     resolved_server_args,
     sglang_default_mla_attention_backend,
     sglang_dsa_supports_decode_context_parallel,
+    sglang_fpm_has_single_cp_owner,
     sglang_uses_mla_backend,
 )
 from dynamo.sglang.backend_args import DynamoSGLangArgGroup, DynamoSGLangConfig
@@ -868,13 +869,40 @@ async def parse_args(args: list[str]) -> Config:
         parsed_args.enable_memory_saver = True
 
     fpm_source = _forward_pass_metrics_source(dynamo_config)
-    if (
-        not snapshot_enabled
-        and fpm_source
-        and not getattr(parsed_args, "enable_forward_pass_metrics", False)
-    ):
+    fpm_explicit = getattr(parsed_args, "enable_forward_pass_metrics", False)
+    if not snapshot_enabled and fpm_source and not fpm_explicit:
         parsed_args.enable_forward_pass_metrics = True
         logging.info("Enabled forward_pass_metrics from %s", fpm_source)
+
+    # Every attention-CP rank of a DP rank binds the same FPM socket, so all
+    # but one fail with "Address already in use". DeepSeek V4 derives the CP
+    # size from --enable-prefill-cp alone, so check both raw fields.
+    if (
+        getattr(parsed_args, "enable_forward_pass_metrics", False)
+        and (
+            (getattr(parsed_args, "attn_cp_size", None) or 1) > 1
+            or getattr(parsed_args, "enable_prefill_cp", False)
+        )
+        and not sglang_fpm_has_single_cp_owner()
+    ):
+        reason = (
+            "the installed SGLang starts a forward-pass metrics publisher on "
+            "every attention context-parallel rank, and those ranks race to bind "
+            "the same socket (--attn-cp-size > 1 or --enable-prefill-cp)"
+        )
+        if fpm_explicit:
+            raise ValueError(
+                f"--enable-forward-pass-metrics is not supported here: {reason}. "
+                "Remove --enable-forward-pass-metrics or run without attention "
+                "context parallelism."
+            )
+        parsed_args.enable_forward_pass_metrics = False
+        logging.warning(
+            "Disabled forward_pass_metrics requested by %s: %s. The Planner will "
+            "not receive forward-pass metrics from this worker.",
+            fpm_source,
+            reason,
+        )
 
     if (
         parsed_args.dllm_algorithm

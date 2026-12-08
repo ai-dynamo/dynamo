@@ -2025,6 +2025,54 @@ async def test_forward_pass_metrics_enabled_from_env(monkeypatch, mock_sglang_cl
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("cp_args", "explicit", "single_owner", "expected"),
+    [
+        (["--attn-cp-size", "4"], False, False, False),
+        (["--enable-prefill-cp", "--cp-strategy", "zigzag"], False, False, False),
+        (["--attn-cp-size", "4"], True, False, ValueError),
+        (["--attn-cp-size", "4"], False, True, True),
+        ([], False, False, True),
+    ],
+)
+async def test_forward_pass_metrics_with_attention_cp(
+    monkeypatch, mock_sglang_cli, caplog, cp_args, explicit, single_owner, expected
+):
+    """All attention-CP ranks would bind one FPM socket unless SGLang picks one."""
+    if explicit:
+        monkeypatch.delenv("DYN_FORWARDPASS_METRIC_PORT", raising=False)
+        cp_args = [*cp_args, "--enable-forward-pass-metrics"]
+    else:
+        monkeypatch.setenv("DYN_FORWARDPASS_METRIC_PORT", "23456")
+    monkeypatch.setattr(
+        "dynamo.sglang.args.sglang_fpm_has_single_cp_owner", lambda: single_owner
+    )
+    seen = {}
+
+    def resolve(parsed_args):
+        seen["fpm"] = parsed_args.enable_forward_pass_metrics
+        return SimpleNamespace(
+            disaggregation_mode="null",
+            dllm_algorithm=None,
+            enable_forward_pass_metrics=parsed_args.enable_forward_pass_metrics,
+            kv_events_config=None,
+            get_model_config=lambda: SimpleNamespace(is_multimodal=False),
+        )
+
+    monkeypatch.setattr("dynamo.sglang.args.ServerArgs.from_cli_args", resolve)
+    mock_sglang_cli("--model", "/tmp", *cp_args)
+
+    if expected is ValueError:
+        with pytest.raises(ValueError, match="attention context-parallel rank"):
+            await parse_args(sys.argv[1:])
+        return
+    with caplog.at_level(logging.WARNING):
+        await parse_args(sys.argv[1:])
+    assert seen["fpm"] is expected
+    assert ("Disabled forward_pass_metrics" in caplog.text) is (not expected)
+
+
+@pytest.mark.asyncio
 async def test_explicit_fpm_port_takes_precedence_over_trace(
     monkeypatch, mock_sglang_cli, caplog
 ):

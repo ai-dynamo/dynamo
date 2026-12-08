@@ -242,6 +242,25 @@ def sglang_dsa_supports_decode_context_parallel(server_args: Any) -> bool | None
     return True
 
 
+@lru_cache(maxsize=1)
+def sglang_fpm_has_single_cp_owner() -> bool:
+    """Whether SGLang starts one FPM publisher per attention-CP group.
+
+    SGLang 0.5.23 and 1.0.0 start a publisher on every attention-CP rank, and
+    those ranks bind the same ``<ipc_name>.<dp_rank>`` socket. Remove this
+    probe once the minimum supported SGLang adds ``attn_cp_rank == 0`` to the
+    ``_init_fpm`` gate (sgl-project/sglang#30038).
+    """
+    try:
+        from sglang.srt.managers.scheduler_components.metrics_reporter import (
+            SchedulerMetricsReporter,
+        )
+
+        return "attn_cp_rank" in inspect.getsource(SchedulerMetricsReporter._init_fpm)
+    except (ImportError, AttributeError, OSError, TypeError):
+        return False
+
+
 def publish_server_args(server_args: Any, *, role: str) -> None:
     """Publish process-wide SGLang configuration when the API is available."""
     if _sglang_publish is not None:
