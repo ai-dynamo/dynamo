@@ -149,18 +149,34 @@ class _Child:
 
 
 class OwnedServer:
-    """This rank's GMS V1 server, run as a child of the worker."""
+    """This rank's GMS V1 server, run as a child of the worker.
+
+    A Snapshot restore can resume the rank on another GPU, so every start
+    resolves the GPU, its sockets and the child's command line again.
+    """
 
     def __init__(self, cuda_device: int):
-        index = gms_device(cuda_device)
-        uuid = device_identity.get_device_uuid(cuda_device)
-        self._sockets = [device_identity.get_socket_path(uuid, d) for d in _DOMAINS]
-        self._child = _Child(
-            ["gpu_memory_service.v1.cli", "--device", str(index), "--gpu-uuid", uuid]
+        self._cuda_device = cuda_device
+        self._sockets: list[str] = []
+        self._child: _Child | None = None
+
+    def _resolve(self) -> tuple[list[str], list[str]]:
+        """The child's argv and the sockets for the GPU the rank has now."""
+        device_identity.invalidate_device_uuid_cache()
+        uuid = device_identity.get_device_uuid(self._cuda_device)
+        index = gms_device(self._cuda_device)
+        sockets = [device_identity.get_socket_path(uuid, d) for d in _DOMAINS]
+        return (
+            ["gpu_memory_service.v1.cli", "--device", str(index), "--gpu-uuid", uuid],
+            sockets,
         )
 
     def start(self, timeout_s: float) -> None:
         """Start the server and wait for both of its sockets."""
+        if self._child is not None and self._child.running:
+            raise RuntimeError("GMS V1 server is already running")
+        argv, self._sockets = self._resolve()
+        self._child = _Child(argv)
         for path in self._sockets:
             if os.path.exists(path):
                 os.unlink(path)
@@ -176,28 +192,38 @@ class OwnedServer:
 
     def stop(self) -> None:
         """Stop the server; its allocations, the weights among them, go away."""
-        self._child.stop()
+        if self._child is not None:
+            self._child.stop()
 
 
 class Donor:
     """Serves this rank's committed weights to restoring peers."""
 
     def __init__(self, cuda_device: int, config: RefillConfig):
-        self._child = _Child(
-            [
-                "gpu_memory_service.v1.snapshot.mx_source",
-                "--device",
-                str(gms_device(cuda_device)),
-                "--source-key",
-                config.source_key,
-            ]
-        )
+        self._cuda_device = cuda_device
+        self._source_key = config.source_key
+        self._child: _Child | None = None
+
+    def _argv(self) -> list[str]:
+        """The child's argv for the GPU the rank has now, as a restore may move it."""
+        device_identity.invalidate_device_uuid_cache()
+        return [
+            "gpu_memory_service.v1.snapshot.mx_source",
+            "--device",
+            str(gms_device(self._cuda_device)),
+            "--source-key",
+            self._source_key,
+        ]
 
     def start(self) -> None:
+        if self._child is not None and self._child.running:
+            raise RuntimeError("GMS V1 donor is already running")
+        self._child = _Child(self._argv())
         self._child.start()
 
     def stop(self) -> None:
-        self._child.stop()
+        if self._child is not None:
+            self._child.stop()
 
 
 def region_checksums(regions: Mapping[int, int], device: int) -> dict[int, int]:

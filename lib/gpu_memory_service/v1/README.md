@@ -250,7 +250,9 @@ child process, so the weights are freed with it:
   weight region (whole Parameter storage; each 32-bit word times a hash of
   its index), and stops the server. A process checkpoint then holds no
   weight memory. The server and donor are children that die with the rank.
-- Resume starts a fresh server. When the weights socket grants RW, the rank
+- Resume starts a fresh server, and the donor after the fill, on the GPU the
+  rank has now: a restore can place it on another GPU, so each start reads
+  the GPU's UUID and GMS index again. When the weights socket grants RW, the rank
   recreates its saved allocation IDs and sizes, fills them from a peer
   serving the same key with the `mx` backend, compares every region with its
   pre-suspend checksum, and only then commits. An RO grant means the weights

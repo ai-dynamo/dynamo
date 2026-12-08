@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import argparse
+import functools
 import importlib
 import os
 import pathlib
@@ -174,16 +175,89 @@ def test_restore_without_p2p_raises_p2p_unavailable(monkeypatch):
         session._fill({}, manager)
 
 
-def test_server_start_fails_when_it_exits(monkeypatch, tmp_path):
+def _fake_gpu(monkeypatch, tmp_path, uuid: str, index: int) -> dict:
+    """Make the rank's GPU report ``uuid`` at GMS index ``index``, behind the
+    real UUID cache; returns the mutable values, so a test can move the rank to
+    another GPU."""
+    gpu = {"uuid": uuid, "index": index}
     monkeypatch.setenv("GMS_SOCKET_DIR", str(tmp_path))
-    monkeypatch.setattr(refill, "gms_device", lambda cuda_device: 0)
     monkeypatch.setattr(
-        refill.device_identity, "get_device_uuid", lambda cuda_device: "GPU-x"
+        refill.device_identity,
+        "get_device_uuid",
+        functools.cache(lambda cuda_device: gpu["uuid"]),
     )
+    monkeypatch.setattr(
+        refill.device_identity,
+        "node_gpus",
+        lambda: [
+            refill.device_identity.Gpu(
+                f"{i:02x}", i, gpu["uuid"] if i == gpu["index"] else f"GPU-{i}"
+            )
+            for i in range(8)
+        ],
+    )
+    return gpu
+
+
+def test_server_start_fails_when_it_exits(monkeypatch, tmp_path):
+    _fake_gpu(monkeypatch, tmp_path, "GPU-x", 0)
     server = refill.OwnedServer(0)
-    server._child = refill._Child(["this_module_does_not_exist"])
+    _, sockets = server._resolve()
+    monkeypatch.setattr(
+        server, "_resolve", lambda: (["this_module_does_not_exist"], sockets)
+    )
     with pytest.raises(RuntimeError, match="exited with 1 at start"):
         server.start(timeout_s=30.0)
+
+
+@pytest.mark.parametrize(
+    ("child", "argv_tail"),
+    [("server", ["--gpu-uuid", "GPU-restore"]), ("donor", ["--source-key", "k"])],
+)
+def test_children_start_on_the_gpu_a_restore_moved_the_rank_to(
+    monkeypatch, tmp_path, child, argv_tail
+):
+    """A server or donor started again after a Snapshot restore onto another GPU
+    runs on that GPU, not on the capture GPU its first start cached."""
+    gpu = _fake_gpu(monkeypatch, tmp_path, "GPU-capture", 0)
+    server = refill.OwnedServer(0)
+    donor = refill.Donor(0, refill.RefillConfig("k", 0.0, 25555))
+    started = []
+
+    def bind_sockets(self):
+        started.append(self._module_argv)
+        for path in server._sockets:
+            pathlib.Path(path).touch()
+
+    monkeypatch.setattr(refill._Child, "start", bind_sockets)
+    monkeypatch.setattr(refill._Child, "exited", lambda self: None)
+    start = {"server": lambda: server.start(timeout_s=1.0), "donor": donor.start}
+    start[child]()
+    gpu.update(uuid="GPU-restore", index=5)
+    start[child]()
+    assert [argv[1:3] for argv in started] == [["--device", "0"], ["--device", "5"]]
+    assert started[1][3:] == argv_tail
+
+
+def test_children_refuse_a_second_start_while_running(monkeypatch, tmp_path):
+    """A start while the child still runs fails instead of orphaning it."""
+    _fake_gpu(monkeypatch, tmp_path, "GPU-x", 0)
+    server = refill.OwnedServer(0)
+    donor = refill.Donor(0, refill.RefillConfig("k", 0.0, 25555))
+
+    def bind_sockets(self):
+        for path in server._sockets:
+            pathlib.Path(path).touch()
+
+    monkeypatch.setattr(refill._Child, "start", bind_sockets)
+    monkeypatch.setattr(refill._Child, "running", property(lambda self: True))
+    monkeypatch.setattr(refill._Child, "exited", lambda self: None)
+    server.start(timeout_s=1.0)
+    donor.start()
+    with pytest.raises(RuntimeError, match="server is already running"):
+        server.start(timeout_s=1.0)
+    with pytest.raises(RuntimeError, match="donor is already running"):
+        donor.start()
 
 
 class _Parsed(Exception):
@@ -191,26 +265,23 @@ class _Parsed(Exception):
 
 
 @pytest.mark.parametrize(
-    "build",
+    "command",
     [
-        lambda: refill.OwnedServer(0),
-        lambda: refill.Donor(0, refill.RefillConfig("k", 0.0, 25555)),
+        lambda: refill.OwnedServer(0)._resolve()[0],
+        lambda: refill.Donor(0, refill.RefillConfig("k", 0.0, 25555))._argv(),
     ],
     ids=["server", "donor"],
 )
-def test_child_command_line_parses(monkeypatch, build):
+def test_child_command_line_parses(monkeypatch, tmp_path, command):
     """Each child's argv is one the module it runs accepts."""
-    monkeypatch.setattr(refill, "gms_device", lambda cuda_device: 3)
-    monkeypatch.setattr(
-        refill.device_identity, "get_device_uuid", lambda cuda_device: "GPU-x"
-    )
+    _fake_gpu(monkeypatch, tmp_path, "GPU-x", 3)
     parse_args = argparse.ArgumentParser.parse_args
 
     def parse_then_stop(parser, *args, **kwargs):
         raise _Parsed(parse_args(parser, *args, **kwargs))
 
     monkeypatch.setattr(argparse.ArgumentParser, "parse_args", parse_then_stop)
-    module, *argv = build()._child._module_argv
+    module, *argv = command()
     with pytest.raises(_Parsed) as parsed:
         importlib.import_module(module).main(argv)
     assert parsed.value.args[0].device == 3
