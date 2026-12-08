@@ -23,7 +23,6 @@ name: PR Issue Link Tests
 on:
   pull_request:
     paths:
-      - ".github/pull_request_template.md"
       - ".github/workflows/pr-issue-link.yml"
       - ".github/workflows/pr-issue-link-tests.yml"
       - ".github/workflows/pr_issue_link.py"
@@ -42,9 +41,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
         with:
-          # The whole directory, not just workflows: one test reads the pull
-          # request template, which carries the second copy of the branch name.
-          sparse-checkout: .github
+          sparse-checkout: .github/workflows
           persist-credentials: false
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
         with:

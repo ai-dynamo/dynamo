@@ -13,11 +13,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Checks that every pull request references an issue: a Linear issue ID in the
-# PR title, description, or branch name, or a GitHub issue reference in the
-# title or description. Referenced issues are verified to exist. The check
-# fails only once the next minor release branch is cut; before that it passes
-# with a warning and the same remediation.
+# Checks that every pull request targeting `main` references an issue: a Linear
+# issue ID in the PR title, description, or branch name, or a GitHub issue
+# reference in the title or description. Referenced issues are verified to exist.
 
 name: PR Issue Link
 
@@ -33,23 +31,9 @@ on:
     # explain away and none to mark required by accident.
     branches: [main]
 
-env:
-  # The check fails pull requests without a link once this branch exists, and
-  # passes them with a warning before it does. Make it a required status check
-  # before the cut, so it switches on at the cut with no further settings
-  # change. Once `release/1.7.0` exists, `main` carries 1.8 work, so the check
-  # first governs what lands for 1.8. The script matches the full branch name,
-  # so model-launch branches like `release/1.6.0-<model>-dev.1` do not trip it.
-  #
-  # A branch, once cut, stays, so the check stays on without maintenance. Do
-  # not bump this for later minors: naming a branch not yet cut switches the
-  # check back off until that cut.
-  #
-  # The pull request template and the script default name this branch too, so
-  # that a contributor reads it before the check fails rather than after. If
-  # the switch-on release moves, change all three together; the unit tests in
-  # `pr-issue-link-tests.yml` fail when they disagree.
-  BLOCKING_BRANCH: "release/1.7.0"
+concurrency:
+  group: pr-issue-link-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
 
 jobs:
   check-issue-link:
