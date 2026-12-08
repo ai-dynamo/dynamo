@@ -52,7 +52,6 @@ const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 const MAX_RPC_BYTES: usize = MAX_FRAME_BYTES + 2 * 1024;
 type Client = PolicySchedulerClient<Channel>;
 
-/// One scheduler of the pool.
 struct Replica {
     url: String,
     client: Client,
