@@ -19,7 +19,7 @@ cargo test -p dynamo-backend-common --lib shutdown::tests -- --test-threads=1
 # process probe owns its signals and ports; no inference engine is launched.
 export PYTEST_DISABLE_PLUGIN_AUTOLOAD=1
 "$SHUTDOWN_PYTHON" -m pytest -c pyproject.toml -o addopts='' \
-    -p pytest_asyncio.plugin -p pytest_timeout \
+    -p pytest_asyncio.plugin -p pytest_timeout -p pytest_forked \
     --confcutdir=components/src/dynamo/common/utils/tests \
     components/src/dynamo/common/utils/tests/test_worker_shutdown.py -q
 "$SHUTDOWN_PYTHON" -m pytest -c pyproject.toml -o addopts='' \
