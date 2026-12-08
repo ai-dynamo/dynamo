@@ -2,10 +2,14 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 title: Planner Configuration (PlannerConfig)
-subtitle: Field reference for the PlannerConfig JSON/YAML object consumed by the Dynamo Planner service.
+subtitle: Field reference for the PlannerConfig JSON/YAML object consumed by the Planner service.
 ---
 
-`PlannerConfig` is the configuration object for the Dynamo Planner. The Planner service parses it with [Pydantic](https://docs.pydantic.dev/), so every field, type, default, and constraint on this page comes from the [`PlannerConfig` model](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/planner/config/planner_config.py). For the deployment workflow and scaling-mode concepts, see the [Planner Guide](../../developer-guide/knowledge-base/modular-components/planner/planner-guide.md); for the autoscaler overview, see the [Planner overview](../../developer-guide/knowledge-base/modular-components/planner/overview.md).
+import { TableCodeStyles } from "@/components/TableCodeStyles";
+
+<TableCodeStyles />
+
+`PlannerConfig` is the configuration object for the Planner. The Planner service parses it with [Pydantic](https://docs.pydantic.dev/), so every field, type, default, and constraint on this page comes from the [`PlannerConfig` model](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/planner/config/planner_config.py). For where each setting fits in the deployment workflow, see [Configure Planner](../../developer-guide/knowledge-base/modular-components/planner/planner-guide.md); for the autoscaler overview, see the [Planner overview](../../developer-guide/knowledge-base/modular-components/planner/overview.md).
 
 ## How the config is loaded
 
@@ -187,6 +191,13 @@ When `optimization_target` is `throughput`, `latency`, or `load`, the Planner fo
     `attention_dp`, MoE axes, quantization, KV block size, and speculation fields
     use the upstream schema. Published worker capabilities must agree with the
     configured identity.
+    Set `attention_dp` to the number of attention-DP ranks in one worker. The
+    Planner does not read the rank count from the worker: with the default of
+    `1`, a capacity answer is the capacity of a single rank.
+    The pinned AISimulate release answers queries only for some backend versions on
+    each system. Any other `backend_version` fails with `UnlistedQueryVersionError`,
+    and the error lists the accepted versions. To use the version that the release
+    marks as current, omit `backend_version` or set it to `current`.
   </ParamField>
   <ParamField path="estimation_mode" type="string" default="auto">
     Key of a config. `auto` searches `op_level`, `fpm_interpolation`, then `fpm_regression`.
@@ -245,15 +256,16 @@ When `optimization_target` is `throughput`, `latency`, or `load`, the Planner fo
 
 Download the AISimulate dataset snapshot into the container image during the image
 build, or mount a local copy before starting Planner. Use the
-generic AISimulate wheel; measurements do not belong inside the wheel. Use matching
-AISimulate Python and Rust releases that support execution profiles through the
-common forward-pass query API. This integration pins Python
-`0.15.0.dev202611130000000104` and Rust `0.15.0-dev.202611130000000104`,
-which include that support. Use version-2 execution profiles; version 1 retains
-its legacy direct-phase queries and must be explicitly migrated and repinned.
-An execution profile is accepted only when its engine spec schema version matches the
-pinned AISimulate release. The move from 0.13 to 0.15 changes that version, so download
-or generate the dataset again.
+generic AISimulate wheel; measurements do not belong inside the wheel. Use the
+AISimulate Python and Rust releases that Dynamo pins (`aisim` in `pyproject.toml`
+and `aisim-core` in `Cargo.toml`), which support execution profiles through the
+common forward-pass query API. Use version-2 execution profiles; version 1 keeps
+its legacy direct-phase queries and must be migrated and repinned explicitly.
+An execution profile is accepted only when the pinned AISimulate release compiles the
+same engine as the one recorded in the profile. A new pin can change the compiled
+engine even when the engine spec schema version stays the same. The profile then
+fails with `compiled baseline differs from the profile basis`. When the AISimulate
+pin changes, download or generate the dataset again.
 
 The following configuration illustrates the paths to supply for a prefill role:
 
@@ -332,6 +344,29 @@ The Planner does not have per-component maximum endpoint fields. `max_gpu_budget
   <span className="enum-values"><span className="enum-label">Allowed values:</span> <Badge intent="note" minimal>frontend</Badge> <Badge intent="note" minimal>router</Badge></span>
 </ParamField>
 
+The next three fields change how the throughput loop sizes a pool and how its result combines with load-based scaling. Each default is the off setting: a config that sets none of them scales exactly as a Planner without these fields. The Planner reads them at startup: the runtime configuration API rejects them and retune does not search them. For the symptom each one addresses, see [When to tune the scaling knobs](../../kubernetes/auto-deployment/dynamo-planner.mdx#when-to-tune-the-scaling-knobs). For the rules, see [Throughput-Based Scaling](../../developer-guide/knowledge-base/modular-components/planner/planner-design.md#throughput-based-scaling) in the Planner design.
+
+<ParamField path="throughput_target_utilization" type="number" default="1.0">
+  Share of the modeled per-replica capacity that throughput sizing plans to use: replicas = `ceil(demand / (throughput_target_utilization × per-replica capacity))`, at least the endpoint floor. The capacity is the request rate that the performance model estimates one replica sustains under the SLA targets. `1.0` sizes at that rate. A value below `1.0` adds headroom. A value above `1.0` plans fewer replicas than the model asks for, for a model that underestimates the capacity. Must be greater than `0` and at most `2`.
+</ParamField>
+
+<ParamField path="throughput_require_eligible_capacity" type="boolean" default="false">
+  What throughput sizing does with a capacity estimate that misses the SLA (no eligible operating point, or a modeled TTFT or ITL above the target). With `false`, the Planner logs a warning and sizes the pool from the estimate. With `true`, the Planner does not size the pool on that throughput tick, and the decision reason is `capacity_misses_sla`.
+
+  While the estimate misses the SLA, the pool has no throughput lower bound. With load-based scaling enabled, the bound is the endpoint floor (at least `1`), so load-based scaling may scale the pool down. With throughput scaling alone, the pool keeps its current replica count. The other pool of a disaggregated deployment is still sized. An estimate at the SLA boundary can flip between throughput ticks.
+</ParamField>
+
+<ParamField path="throughput_mode" type="string" default="floor">
+  How the throughput loop acts next to load-based scaling when both are enabled.
+
+  - `floor`: the replica count sized at a throughput tick is a lower bound that load-based scaling never goes below.
+  - `feedforward`: load-based scaling keeps the replica level, and the sized count only sizes changes. It raises a pool on a load tick where the latency check scales that pool up, or after a throughput tick whose demand rose by at least one replica's share over the mean of the earlier ticks in the last 300 seconds or five throughput intervals, whichever is longer. It is also a scale-down target: on a load tick where every engine of the deployment reports idle, a pool above the target steps down to it, by at most `max_throughput_scaling_replicas`. A sizing is used for at most two throughput intervals. In `disagg` mode the decode pool takes part only while the mean output length times `itl_ms` fits in one throughput interval.
+
+  `feedforward` requires `optimization_target: sla`, `mode` `disagg` or `agg`, `enable_throughput_scaling: true`, and `enable_load_scaling: true`. For the full rules, see [Feedforward Mode](../../developer-guide/knowledge-base/modular-components/planner/planner-design.md#feedforward-mode).
+
+  <span className="enum-values"><span className="enum-label">Allowed values:</span> <Badge intent="note" minimal>floor</Badge> <Badge intent="note" minimal>feedforward</Badge></span>
+</ParamField>
+
 ## Load-based scaling
 
 <ParamField path="load_adjustment_interval_seconds" type="integer" default="5">
@@ -357,6 +392,32 @@ The Planner does not have per-component maximum endpoint fields. `max_gpu_budget
 
 <ParamField path="load_min_observations" type="integer" default="5">
   Minimum observations before load-based scaling decisions begin (cold-start threshold).
+</ParamField>
+
+The next four fields gate the decisions of load-based scaling, and the fifth selects the aggregated ITL estimate. Each default is the off setting: a config that sets none of them scales exactly as a Planner without these fields. Each gate works on its own, with no enabling switch. A scale-down request passes the in-flight veto, the spacing, and the hold, in that order; the pool's cooldown then applies to any change that is left. A request that gives up replicas that are still starting meets the gates like a scale-down. A held tick reports the gate's decision reason; with `global_planner_managed_allocation`, the Planner publishes it as a hold at the current replica count unless a replica of the deployment is still starting. The Planner reads the five fields at startup: the runtime configuration API rejects them and retune does not search them. For the symptom each field addresses, see [When to tune the scaling knobs](../../kubernetes/auto-deployment/dynamo-planner.mdx#when-to-tune-the-scaling-knobs). For the rules, see [Scale-Down Gates and Cooldown](../../developer-guide/knowledge-base/modular-components/planner/planner-design.md#scale-down-gates-and-cooldown) in the Planner design.
+
+<ParamField path="load_scale_down_min_completion_ratio" type="number" default="null">
+  In-flight veto. Blocks load-based scale-downs while in-flight work is growing: over the request-flow window, at least 20 requests arrived and the completed requests are fewer than this fraction of the arrivals. The window is the last 60 seconds, or one reporting interval of the request flow when that is longer. Blocked ticks report the decision reason `scale_down_refused_inflight_growing`. Under `optimization_target: sla`, a pool whose engines are all idle is exempt.
+
+  A live Planner receives the request flow (arrivals, completions, and mean request duration) with the Prometheus traffic pull of throughput ticks only; that pull issues one more query, for the completed requests, when this field or `load_scale_down_spacing_request_factor` is set. When `enable_throughput_scaling` is `false`, this field and `load_scale_down_spacing_request_factor` have no effect, and the Planner logs one warning once it has run without a flow for 300 seconds or two throughput intervals, whichever is longer. With `throughput_metrics_source: router`, the request duration is the mean of `dynamo_component_request_duration_seconds` in the Planner's namespace; while that series has no data, the spacing does not apply. `null` disables the veto. Must be greater than `0` and at most `1`.
+</ParamField>
+
+<ParamField path="load_scale_down_spacing_request_factor" type="number" default="0.0">
+  Minimum time between two load-based scale-downs of the same pool, as a multiple of the observed mean request duration, capped at 600 seconds. Blocked ticks report `scale_down_spacing`. Under `optimization_target: sla`, a pool whose engines are all idle is exempt. The field needs the request flow described under `load_scale_down_min_completion_ratio`; no spacing applies until a request duration is known. `0` disables the spacing. Must be finite and `0` or greater.
+</ParamField>
+
+<ParamField path="load_scale_down_hold_share_ticks" type="number" default="0.0">
+  Number of consecutive load ticks that must request a scale-down of a pool before it is applied, scaled by fleet size: `floor(load_scale_down_hold_share_ticks × G / g)`, where `G` is the GPU count of the ready fleet and `g` the GPU count of one replica of the pool. A result of `0` or `1` adds no delay, so a small fleet is not held. Waiting ticks report `scale_down_pending_consecutive`. Under `optimization_target: sla`, a pool whose engines are all idle is exempt. `0` disables the hold. Must be `0` or greater and at most `100`.
+</ParamField>
+
+<ParamField path="load_scale_cooldown_seconds" type="number" default="0.0">
+  Seconds after a load-based scaling change of a pool during which load-based scaling makes no further change to that pool, scale-ups and idle scale-downs included. Each pool of a disaggregated deployment has its own cooldown: a change of one pool does not hold the other. Held ticks report `scale_cooldown`. A raise to an endpoint floor or to the throughput lower bound is not held, and restarts the cooldown; an aggregated deployment under an `optimization_target` other than `sla` applies its endpoint floor only together with a load decision, so there a held tick delays the raise. When the environment applies none of a change, the cooldown that the change started is cancelled. `0` disables the cooldown. Must be finite and `0` or greater.
+</ParamField>
+
+<ParamField path="load_agg_itl_estimate" type="string" default="worst_case">
+  Aggregated ITL estimate that SLA-mode load scaling compares with `itl_ms`. `worst_case` is the duration of a forward pass that carries a typical prefill. `expected` estimates the mean inter-token latency of a request as `1 / ((1 - s) / T_decode_only + s / T_mixed)`. `T_decode_only` and `T_mixed` are the estimated durations of a decode pass without and with prefill work, and `s` is the share of the decode passes sampled on recent load ticks, one last completed pass per engine and tick, that carried prefill. On average the estimate is at or below the mean inter-token latency. It gets closer as runs of passes with prefill get longer, for example when prompts are prefilled over several passes. When each pass with prefill is followed by a pass without, it is lower, so the Planner scales down sooner than the measured ITL justifies. It falls back to `worst_case` until a decode pass is sampled. Ignored unless `mode` is `agg` and `optimization_target` is `sla`.
+
+  <span className="enum-values"><span className="enum-label">Allowed values:</span> <Badge intent="note" minimal>worst_case</Badge> <Badge intent="note" minimal>expected</Badge></span>
 </ParamField>
 
 <ParamField path="prefill_scale_up_queue_tokens" type="integer" default="null">
@@ -570,7 +631,14 @@ keep the running predictor and the live FPM samples:
   performance model, so turning load scaling on later does not start that model cold.
 
 `scheduling.scale_interval_seconds`, AIS performance models, deployment topology, and
-other fields are rejected by this API.
+other fields are rejected by this API. The rejected fields include the load-scaling gates
+(`load_scale_cooldown_seconds`, `load_scale_down_min_completion_ratio`,
+`load_scale_down_spacing_request_factor`, `load_scale_down_hold_share_ticks`),
+`load_agg_itl_estimate`, `throughput_target_utilization`,
+`throughput_require_eligible_capacity`, and `throughput_mode`. With `throughput_mode: feedforward`,
+an update that turns a scaling mode off is rejected. An update that turns load scaling on
+starts the load-scaling gates over: the cooldown, the hold counts, the spacing, and the
+request flow.
 With [live retune](../../kubernetes/auto-deployment/planner-live-retune.md) (`retune.executor: dgdr`),
 an update of `ttft_ms` or `itl_ms` that changes the retune scoring SLA, because `retune.sla_ttft_ms`
 or `retune.sla_itl_ms` is unset, is rejected with HTTP `422`. To change the SLA, restart the
@@ -636,7 +704,7 @@ are reported by the operation's `state`, `error`, and `error_type` fields.
 
 ## Scheduling and plugin pipeline
 
-The Planner runs the builtin plugin pipeline by default. `scheduling` controls pipeline cadence; `plugin_registration` controls how plugins register, authenticate, and communicate. For the pipeline model, see the [Planner Guide](../../developer-guide/knowledge-base/modular-components/planner/planner-guide.md#scheduling--plugin-pipeline).
+The Planner runs the builtin plugin pipeline by default. `scheduling` controls pipeline cadence; `plugin_registration` controls how plugins register, authenticate, and communicate. For the pipeline model, see [Runtime Pipeline](../../developer-guide/knowledge-base/modular-components/planner/planner-design.md#runtime-pipeline).
 
 <ParamField path="scheduling" type="SchedulingConfig">
   Plugin-pipeline scheduling. Rejects unknown fields.
@@ -694,7 +762,7 @@ The Planner runs the builtin plugin pipeline by default. `scheduling` controls p
       Allow plaintext `grpc://` plugin endpoints. Required to use any `grpc://` endpoint; mTLS support is not yet shipped.
     </ParamField>
     <ParamField path="request_timeout_seconds" type="number" default="5.0">
-      Per-RPC timeout applied to every plugin call. Replay does not apply it to in-process plugins: a replayed tick runs to completion, however long it takes on the host. Must be greater than 0.
+      Per-RPC timeout applied to every plugin call. A plugin that exceeds it raises `PluginTimeoutError`; the stage continues with the remaining plugins. Replay does not apply it to in-process plugins: a replayed tick runs to completion, however long it takes on the host. Must be greater than 0.
     </ParamField>
     <ParamField path="keepalive_time_ms" type="integer" default="30000">
       gRPC keepalive time, in milliseconds.
@@ -804,20 +872,20 @@ The Planner runs the builtin plugin pipeline by default. `scheduling` controls p
     <span className="enum-values"><span className="enum-label">Allowed values:</span> <Badge intent="note" minimal>local</Badge> <Badge intent="note" minimal>dgdr</Badge></span>
   </ParamField>
   <ParamField path="dgdr" type="DgdrExecutorConfig" default="null">
-    Settings of executor `dgdr`. Required when `executor` is `dgdr`, and rejected otherwise. Rejects unknown fields. [Planner Live Retune](../../kubernetes/auto-deployment/planner-live-retune.md) shows a complete example.
+    Settings of executor `dgdr`. Required when `executor` is `dgdr`, and rejected otherwise. Rejects unknown fields. Enable operator-owned wiring with `spec.components[*].retune` on the DGD's Planner component. The Planner consumes an immutable versioned launch contract for storage, admin access, and router startup values, gated by current target publication. Other router settings use existing SDK defaults. Remaining checks reject directly specified unsupported launch flags, but do not evaluate environment lists, variable references, shell scripts, or policy-file contents. They do not establish the complete effective frontend configuration. [Planner Live Retune](../../kubernetes/auto-deployment/planner-live-retune.md) shows a complete example.
   </ParamField>
   <Indent>
-    <ParamField path="claim_name" type="string" required={true}>
-      ReadWriteMany PersistentVolumeClaim, in the DGD namespace, that holds the frontend traces and the window files. The frontends and the Planner mount it.
+    <ParamField path="claim_name" type="string" deprecated={true}>
+      Optional compatibility setting. Trace storage comes from the operator-injected launch contract. An explicitly supplied claim must match that binding; omission does not infer a claim from authored Pod templates.
     </ParamField>
-    <ParamField path="mount_path" type="string" default="/trace">
-      Where the Planner container mounts `claim_name`. Must be absolute.
+    <ParamField path="mount_path" type="string" default="/trace" deprecated={true}>
+      Optional compatibility setting for the absolute trace mount. The launch contract supplies the actual path. An explicitly supplied value must match it.
     </ParamField>
-    <ParamField path="segments_dir" type="string" default="segments">
-      Claim-relative directory of the frontend trace segments, written as `<segments_dir>/<dgd>/<pod>/`. `/`-separated names without empty, `.` or `..` segments. `segments_dir` and `windows_dir` must not contain one another.
+    <ParamField path="segments_dir" type="string" default="segments" deprecated={true}>
+      Optional compatibility setting for the claim-relative frontend trace directory. The launch contract supplies the actual directory; an explicitly supplied value must match it. The layout is `<segments_dir>/<dgd>/<pod>/`.
     </ParamField>
-    <ParamField path="windows_dir" type="string" default="windows">
-      Claim-relative directory of the window files, written as `<windows_dir>/<dgd>/<window_end_ms>-<selection>.jsonl.gz`, where `<selection>` is a digest of the window's start, end and cutoff. Same rules as `segments_dir`.
+    <ParamField path="windows_dir" type="string" default="windows" deprecated={true}>
+      Optional compatibility setting for the claim-relative replay-window directory. The launch contract supplies the actual directory; an explicitly supplied value must match it. Window files use `<windows_dir>/<dgd>/<window_end_ms>-<selection>.jsonl.gz`, where `<selection>` is a digest of the window's start, end, and cutoff.
     </ParamField>
     <ParamField path="phase_seconds" type="number" default="0.0">
       Window phase. Window `k` is `[phase_seconds + k × interval_seconds, phase_seconds + (k+1) × interval_seconds)` in epoch seconds, so a restarted Planner continues the same windows. Must be 0 or greater.
@@ -940,6 +1008,7 @@ The group rules are those of `aisimulate recommend`: to write a knob of a group,
   - Retune never turns scaling off: a point with both modes off is dropped, and a written `disabled` preset is rejected. A retune-only Planner (both flags `false`) rejects `retune.planner` altogether.
   - With both modes on, the load interval must be shorter than the throughput interval, and both intervals must be multiples of `scheduling.scale_interval_seconds`, which is fixed at startup. A written preset entry that breaks either rule is rejected; a point of `{preset: default}` or `{preset: false}` that breaks one is dropped. A null interval in a preset is the running value, except for an enabled mode.
   - Under any `optimization_target` other than `sla`, the Planner always scales on load only: `{preset: default}` keeps the two `load_*` presets, and a written entry or knob that enables throughput scaling is rejected.
+  - With `throughput_mode: feedforward`, which is fixed at startup, both modes must stay on: a written entry that turns one off is rejected, and such a point of `{preset: default}` or `{preset: false}` is dropped.
   - Fields that a point's own modes make inactive take the running value, so equivalent points are replayed once: `load_scaling_down_sensitivity` without load scaling, and the throughput interval, `max_throughput_scaling_replicas` and the predictor without throughput scaling. The load interval stays active either way: it is also the cadence at which live FPM samples refit the performance model.
   - The predictor pre-sweep runs per throughput interval, and a point carries the winner of its own interval, or the running predictor where the pre-sweep picks none. `history_seconds` must cover the largest throughput interval of any point.
   - Applying a point that changes the throughput interval or turns throughput scaling on swaps in a new predictor, warmed on the sweep's history bucketed at the new interval. Other scaling-policy changes keep the running predictor.
@@ -1142,16 +1211,20 @@ The Planner enforces these cross-field rules at startup and rejects a config tha
 - When `ais_perf_model` is set, it must have an entry for every worker type of the mode: `prefill` and `decode` for `disagg`, the matching worker type for `prefill`/`decode`, or `aggregated` for `agg`. One config without `worker_type` covers every worker type. The retired `aic_perf_model` input is rejected. Unknown keys written in the config are rejected when the config is loaded. For a config without `from` that the mode uses, wrong values and a missing `systems_paths` directory or state snapshot are rejected then too, as for the deprecated `roles` form. For a config with `from`, the file it names is read, and its values and keys are checked, when the Planner first uses the config.
 - `scheduling.scale_interval_seconds` must evenly divide `load_adjustment_interval_seconds` and, when throughput scaling is enabled, `throughput_adjustment_interval_seconds`.
 - When both scaling modes are enabled, `load_adjustment_interval_seconds` must be shorter than `throughput_adjustment_interval_seconds`.
+- `load_scale_cooldown_seconds` and `load_scale_down_spacing_request_factor` must be finite and `0` or greater. `load_scale_down_hold_share_ticks` must be `0` or greater and at most `100`. `load_scale_down_min_completion_ratio` must be greater than `0` and at most `1`. `throughput_target_utilization` must be greater than `0` and at most `2`. None of these fields accepts `inf` or `nan`.
+- The four load-scaling gates (`load_scale_cooldown_seconds`, `load_scale_down_min_completion_ratio`, `load_scale_down_spacing_request_factor`, `load_scale_down_hold_share_ticks`) have no enabling switch: each one is accepted on its own. A gate acts only while load-based scaling runs. `load_scale_cooldown_seconds` and `load_scale_down_hold_share_ticks` need nothing else. `load_scale_down_min_completion_ratio` and `load_scale_down_spacing_request_factor` also need the request flow, which a live Planner receives only with `enable_throughput_scaling: true`.
+- `throughput_mode: feedforward` requires `optimization_target: sla`, `enable_throughput_scaling` and `enable_load_scaling` both `true`, and `mode` `disagg` or `agg`.
+- The four load-scaling gates, `load_agg_itl_estimate`, `throughput_target_utilization`, `throughput_require_eligible_capacity`, and `throughput_mode` are fixed at startup: the [system-port reconfiguration API](#system-port-reconfiguration-api) rejects them, and retune does not search them. A retune sweep scores its candidates on a planner that runs with the configured values of these fields. A live retune sweep sends a field to its Runs only when the field is set to a non-default value, and a Run whose Planner image does not know the field rejects that sweep.
 - `retune` has its own cross-field rules, listed with its fields in [Retune](#retune-experimental). A live Planner rejects a `retune` with executor `local`; executor `dgdr` adds the [configuration rules](../../kubernetes/auto-deployment/planner-live-retune.md#deployment-rules) of live retune.
 
 ## Related pages
 
 <CardGroup cols={2}>
-  <Card title="Planner Guide" icon="book" href="../../developer-guide/knowledge-base/modular-components/planner/planner-guide.md">
-    Deployment workflow, scaling modes, and profiler integration.
+  <Card title="Configure Planner" icon="book" href="../../developer-guide/knowledge-base/modular-components/planner/planner-guide.md">
+    Scaling settings, performance models, and periodic retune.
   </Card>
   <Card title="Planner Overview" icon="circle-info" href="../../developer-guide/knowledge-base/modular-components/planner/overview.md">
-    Why LLM inference needs a different autoscaler.
+    What Planner changes, its capabilities, and current limitations.
   </Card>
   <Card title="Simulate Planner Decisions with AISimulate" icon="flask" href="../../developer-guide/knowledge-base/modular-components/planner/aisimulate-planner-replay.mdx">
     Replay a trace through the Planner offline, including retune.

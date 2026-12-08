@@ -85,10 +85,10 @@ NUM_REQUESTS = 100
 BLOCK_SIZE = 16
 ROUTER_OVERLOAD_DEBUG_DYN_LOG = (
     "info,"
-    "dynamo_llm::discovery::worker_monitor=debug,"
-    "dynamo_llm::kv_router=debug,"
+    "dynamo_state_sync=debug,"
+    "dynamo_router_host=debug,dynamo_discovery::shared_cache=debug,dynamo_backend_common::kv_publisher=debug,dynamo_kv_state_agent=debug,"
     "dynamo_runtime::pipeline::network::egress::push_router=debug,"
-    "dynamo_llm::mocker=debug"
+    "dynamo_mocker_engine=debug"
 )
 PLANNER_PROFILE_DATA_DIR = (
     Path(__file__).resolve().parents[2]
@@ -1128,7 +1128,11 @@ def test_mocker_disagg_startup_lifecycle(
     enable_disagg_bootstrap,
 ):
     """A unique P/D topology activates for every meaningful discovery order."""
-    monkeypatch.setenv("DYN_LOG", "info,dynamo_llm::discovery=debug")
+    monkeypatch.setenv(
+        "DYN_LOG",
+        "info,dynamo_discovery=debug,dynamo_state_sync::load::worker_monitor=debug,"
+        "dynamo_state_sync::membership=debug,dynamo_state_sync::runtime_configs=debug",
+    )
     namespace = f"test-namespace-{generate_random_suffix()}"
     frontend_port = allocate_frontend_ports(request, 1)[0]
     mocker_args = {
@@ -1488,6 +1492,50 @@ def test_disagg_per_role_router_modes(
 
 
 @pytest.mark.timeout(180)
+def test_disagg_per_role_policy_file(
+    request,
+    runtime_services_dynamic_ports,
+    predownload_tokenizers,
+    tmp_path,
+):
+    """KV-routed prefill in front of round-robin decode, from a policy file alone.
+
+    The frontend takes only ``--router-policy-config`` and no worker advertises a
+    router configuration.
+    """
+    shared_namespace = f"test-namespace-{generate_random_suffix()}"
+    mocker_args = {
+        "speedup_ratio": SPEEDUP_RATIO,
+        "block_size": BLOCK_SIZE,
+    }
+    policy_file = tmp_path / "policy.yaml"
+    policy_file.write_text(
+        "worker_selection:\n  prefill: dynamo-default-cost-fn\n  decode: round-robin\n"
+    )
+
+    with launch_disagg_workers(
+        request,
+        shared_namespace,
+        "prefill_first",
+        prefill_mocker_args=mocker_args,
+        decode_mocker_args=mocker_args,
+        num_prefill_mockers=2,
+        num_decode_mockers=2,
+        enable_disagg_bootstrap=False,
+    ) as (prefill_workers, decode_workers):
+        _test_disagg_per_role_router_modes(
+            prefill_workers=prefill_workers,
+            decode_workers=decode_workers,
+            block_size=BLOCK_SIZE,
+            request=request,
+            frontend_port=allocate_frontend_ports(request, 1)[0],
+            test_payload=TEST_PAYLOAD,
+            request_plane="nats",
+            router_policy_config=str(policy_file),
+        )
+
+
+@pytest.mark.timeout(180)
 def test_disagg_per_role_session_affinity(
     request,
     runtime_services_dynamic_ports,
@@ -1807,7 +1855,7 @@ def test_update_model_taints_replaces_worker_routing_constraints(
             before_removed_a = read_count(workers.cpu_count_file)
             before_removed_b = read_count(workers.gpu_count_file)
             status, body = await post_chat(session, fast_payload)
-            assert status == 500, (
+            assert status == 503, (
                 "capacity/fast should have been replaced, not retained; "
                 f"status={status} body={body}"
             )

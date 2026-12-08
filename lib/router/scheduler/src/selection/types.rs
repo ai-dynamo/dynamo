@@ -180,6 +180,10 @@ pub struct WorkerCatalogRecord {
     /// (SGLang after sgl-project/sglang#43043). Unset means a legacy source.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engine_owned_mm_identity: Option<bool>,
+    /// The KV event source sends one remove per block however many times it stored
+    /// the block (SGLang). Unset means a remove per store (vLLM).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotent_stores: Option<bool>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub not_schedulable_reasons: Vec<String>,
 }
@@ -212,6 +216,7 @@ impl WorkerCatalogRecord {
             router_hint_source_control_endpoints: req.router_hint_source_control_endpoints,
             kv_event_source_mode: req.kv_event_source_mode,
             engine_owned_mm_identity: req.engine_owned_mm_identity,
+            idempotent_stores: req.idempotent_stores,
             not_schedulable_reasons: Vec::new(),
         }
     }
@@ -316,6 +321,7 @@ impl Default for WorkerRequest {
             router_hint_source_control_endpoints: HashMap::new(),
             kv_event_source_mode: None,
             engine_owned_mm_identity: None,
+            idempotent_stores: None,
         }
     }
 }
@@ -362,6 +368,10 @@ pub struct WorkerRequest {
     /// (SGLang after sgl-project/sglang#43043). Unset means a legacy source.
     #[serde(default, deserialize_with = "strict_bool")]
     pub engine_owned_mm_identity: Option<bool>,
+    /// The KV event source sends one remove per block however many times it stored
+    /// the block (SGLang). Unset means a remove per store (vLLM).
+    #[serde(default, deserialize_with = "strict_bool")]
+    pub idempotent_stores: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -391,6 +401,8 @@ pub struct WorkerPatchRequest {
     pub kv_event_source_mode: Option<String>,
     #[serde(default, deserialize_with = "strict_bool")]
     pub engine_owned_mm_identity: Option<bool>,
+    #[serde(default, deserialize_with = "strict_bool")]
+    pub idempotent_stores: Option<bool>,
 }
 
 impl WorkerCatalogRecord {
@@ -457,6 +469,9 @@ impl WorkerCatalogRecord {
         }
         if patch.engine_owned_mm_identity.is_some() {
             self.engine_owned_mm_identity = patch.engine_owned_mm_identity;
+        }
+        if patch.idempotent_stores.is_some() {
+            self.idempotent_stores = patch.idempotent_stores;
         }
     }
 }
@@ -853,6 +868,9 @@ pub struct ReadyResponse {
     pub workers: Vec<WorkerCatalogRecord>,
 }
 
+/// One model and routing group's load, as `SelectionCore::loads` returns it to in-process
+/// callers. `GET /loads` serializes [`ModelLoadInspection`] instead: a field that endpoint
+/// should report goes there.
 #[derive(Debug, Serialize)]
 pub struct ModelLoadResponse {
     pub model_name: String,
@@ -860,6 +878,32 @@ pub struct ModelLoadResponse {
     pub loads: Vec<PotentialLoad>,
     pub pending_count: usize,
     pub pending_isl_tokens: usize,
+}
+
+/// One model and routing group of the load inspection response (`GET /loads`): what
+/// [`ModelLoadResponse`] reports, plus the two fields that show leftover load.
+#[derive(Debug, Serialize)]
+pub struct ModelLoadInspection {
+    pub model_name: String,
+    pub routing_group: String,
+    pub loads: Vec<WorkerLoadInspection>,
+    pub pending_count: usize,
+    pub pending_isl_tokens: usize,
+    /// Requests the absolute-age expiry guard removed since the selector started. Lease
+    /// expiry is not counted, so this stays `0` on a host that owns request expiry.
+    pub expired_requests: u64,
+}
+
+/// One worker row of [`ModelLoadInspection`].
+#[derive(Debug, Serialize)]
+pub struct WorkerLoadInspection {
+    #[serde(flatten)]
+    pub load: PotentialLoad,
+    /// Seconds since the oldest request still counted on this worker was admitted. Absent
+    /// when the worker has no active request. It is read after `load`, so a request that
+    /// finishes in between leaves a row with `active_requests` above 0 and no age.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oldest_request_age_secs: Option<u64>,
 }
 
 #[cfg(test)]

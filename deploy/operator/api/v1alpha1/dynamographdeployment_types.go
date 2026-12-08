@@ -20,6 +20,7 @@
 package v1alpha1
 
 import (
+	"github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
@@ -116,6 +117,10 @@ type DynamoGraphDeploymentSpec struct {
 	Services map[string]*DynamoComponentDeploymentSharedSpec `json:"services,omitempty"`
 	// Envs are environment variables applied to all services in the deployment unless
 	// overridden by service-specific configuration.
+	// Names must be unique within this list. For origins >= 1.8.0, admission
+	// rejects duplicates even on unchanged updates. Earlier or missing origins
+	// permit only a completely unchanged pre-existing duplicate list; changing
+	// the list requires unique names. Same-named service overrides remain allowed.
 	// +optional
 	Envs []corev1.EnvVar `json:"envs,omitempty"`
 	// BackendFramework specifies the backend framework (e.g., "sglang", "vllm", "trtllm").
@@ -291,6 +296,12 @@ type RollingUpdateStatus struct {
 
 // ServiceReplicaStatus contains replica information for a single service.
 type ServiceReplicaStatus struct {
+	// Retune acknowledges the semantic target binding for a Planner.
+	// This native field shares the beta schema and belongs to the resource's
+	// status.observedGeneration. Omission means current wiring is unavailable.
+	// +optional
+	Retune *v1beta1.RetuneStatus `json:"retune,omitempty"`
+
 	// ComponentKind is the underlying resource kind (e.g., "PodClique", "PodCliqueScalingGroup", "Deployment", "LeaderWorkerSet").
 	// +required
 	ComponentKind ComponentKind `json:"componentKind"`
