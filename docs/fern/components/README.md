@@ -123,6 +123,38 @@ import { TerminalDemo } from "@/components/TerminalDemo";
 />
 ```
 
+### SharingMethodPicker
+
+A figure whose panels act as tabs: clicking a panel shows its explanation
+underneath. Used on the GPU Sharing overview. The page supplies the `<img>`,
+so Fern rewrites its relative path, and one `SharingMethod` of Markdown per
+panel, so the text stays in the page source. `regions` gives each panel's
+`[x, y, width, height]` in the figure's viewBox units, in the same order as the
+`SharingMethod` children.
+
+```mdx
+import { SharingMethodPicker, SharingMethod } from "@/components/SharingMethodPicker";
+
+<SharingMethodPicker
+  size={[1096, 396]}
+  regions={[[24, 62, 250, 318], [290, 62, 250, 318]]}
+  initial={0}
+  hint="Select a method in the figure to read how it works."
+>
+<img src="../../../assets/img/figure.svg" alt="..." />
+<SharingMethod title="First">
+
+Markdown for the first panel.
+
+</SharingMethod>
+<SharingMethod title="Second">
+
+Markdown for the second panel.
+
+</SharingMethod>
+</SharingMethodPicker>
+```
+
 ## Generated Modules
 
 `nightly-selector-data.generated.ts` is gitignored and rebuilt by the docs

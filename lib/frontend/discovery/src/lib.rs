@@ -41,7 +41,9 @@ pub use watcher::{ModelUpdate, ModelWatcher};
 
 pub mod chat_input;
 pub mod engines;
+pub mod experimental;
 pub mod shared_cache;
+pub mod types;
 
 #[cfg(test)]
 #[path = "../../../runtime/src/test_utils.rs"]
