@@ -370,6 +370,48 @@ async def test_load_audio_missing_decoder_is_actionable(carrier_imports):
     assert "NVDEC does not decode audio" in msg
 
 
+def _placeholder_import_error(module: str) -> ImportError:
+    """The chain vLLM's lazy-import placeholder raises: a generic
+    ImportError from ModuleNotFoundError, raised again while handling the
+    first one (ImportError <- MNFE <- ImportError <- MNFE)."""
+
+    def _raise_placeholder() -> None:
+        try:
+            raise ModuleNotFoundError(f"No module named '{module}'", name=module)
+        except ModuleNotFoundError as mnfe:
+            raise ImportError("Please install vllm[audio] for audio support") from mnfe
+
+    try:
+        _raise_placeholder()
+    except ImportError:
+        try:
+            _raise_placeholder()
+        except ImportError as outer:
+            return outer
+    raise AssertionError("unreachable")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("module", ["soundfile", "torchcodec"])
+async def test_load_audio_missing_decoder_names_module(carrier_imports, caplog, module):
+    """A missing decoder module is a server fault, and both the error and the
+    log must name the module; vLLM's outer ImportError has name=None."""
+    loader = AudioLoader()
+    carrier_imports()
+    loader._load_audio_with_vllm = AsyncMock(  # type: ignore[method-assign]
+        side_effect=_placeholder_import_error(module)
+    )
+
+    with caplog.at_level(logging.ERROR):
+        with pytest.raises(MissingMediaDecoderError) as exc_info:
+            await loader.load_audio("https://example.com/x.mp3")
+
+    assert not isinstance(exc_info.value, ValueError)
+    expected = f"missing module '{module}': No module named '{module}'"
+    assert expected in str(exc_info.value)
+    assert expected in caplog.text
+
+
 @pytest.mark.asyncio
 async def test_load_audio_batch_preserves_missing_decoder_error():
     """The batch aggregate wraps failures in a generic Exception; the
