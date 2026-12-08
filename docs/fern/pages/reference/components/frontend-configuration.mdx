@@ -893,10 +893,11 @@ the [sidecar support notes](https://github.com/ai-dynamo/dynamo/blob/main/lib/si
 </ParamField>
 
 <ParamField path="--direct-backend" type="string" default="sglang">
-  Engine family behind `--engine-url`. The only value is `sglang`: SGLang's Rust server
-  (`SGLANG_RUST_SERVER=1`, v0.5.23 or later) started with `--grpc-port` and
-  `--incremental-streaming-output`. SGLang defaults to cumulative output, and the frontend does not
-  serve an engine that reports it.
+  Engine type behind `--engine-url`: one of the engine plugins linked into the build. Dynamo ships
+  `sglang`: SGLang's Rust server (`SGLANG_RUST_SERVER=1`, v0.5.23 or later) started with
+  `--grpc-port` and `--incremental-streaming-output`. SGLang defaults to cumulative output, and the
+  frontend does not serve an engine that reports it. An unknown type fails startup with the list of
+  linked ones.
 
   ```bash
   SGLANG_RUST_SERVER=1 python -m sglang.launch_server --model-path Qwen/Qwen3-0.6B \
