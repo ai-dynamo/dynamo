@@ -15,6 +15,7 @@ use crate::grpc::service::dispatch_error_status;
 pub use crate::grpc::service::grpc_monitor_for_disconnects;
 use crate::http::service::metadata::extract_metadata_from_grpc;
 use dynamo_discovery::types::Annotated;
+use dynamo_frontend_protocols::annotations::request_id_annotation;
 
 use super::kserve;
 
@@ -36,8 +37,8 @@ use crate::grpc::service::kserve::inference::DataType;
 
 use tonic::{Status, metadata::MetadataMap};
 
-/// Dynamo Annotation for the request ID
-pub const ANNOTATION_REQUEST_ID: &str = "request_id";
+// Re-exported so the old per-module path keeps resolving for outside users.
+pub use dynamo_frontend_protocols::annotations::ANNOTATION_REQUEST_ID;
 
 use inference::infer_parameter::ParameterChoice;
 
@@ -135,22 +136,7 @@ pub async fn tensor_response_stream(
     let ctx = stream.context();
 
     // prepare any requested annotations
-    let annotations = annotations.map_or(Vec::new(), |annotations| {
-        annotations
-            .iter()
-            .filter_map(|annotation| {
-                if annotation == ANNOTATION_REQUEST_ID {
-                    Annotated::<NvCreateTensorResponse>::from_annotation(
-                        ANNOTATION_REQUEST_ID,
-                        &request_id,
-                    )
-                    .ok()
-                } else {
-                    None
-                }
-            })
-            .collect::<Vec<_>>()
-    });
+    let annotations = request_id_annotation(annotations, &request_id);
 
     // apply any annotations to the front of the stream
     let stream = stream::iter(annotations).chain(stream);

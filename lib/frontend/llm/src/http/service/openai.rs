@@ -67,6 +67,7 @@ use dynamo_frontend_protocols::agents::{
     },
     session_affinity_header_value,
 };
+use dynamo_frontend_protocols::annotations::request_id_annotation;
 use dynamo_frontend_protocols::openai::chat_completions::{
     aggregator::ChatCompletionAggregator,
     allowed_tools::{AllowedToolsRequest, ToolAllowlist},
@@ -131,9 +132,6 @@ use tracing::Instrument;
 use dynamo_http_server::request::{get_body_limit, is_json_content_type};
 
 pub const DYNAMO_REQUEST_ID_HEADER: &str = "x-dynamo-request-id";
-
-/// Dynamo Annotation for the request ID
-pub const ANNOTATION_REQUEST_ID: &str = "request_id";
 
 const VALIDATION_PREFIX: &str = "Validation: ";
 const BATCH_FILE_STORAGE_NOT_IMPLEMENTED: &str = "Batch file storage is not implemented yet.";
@@ -1399,19 +1397,6 @@ fn copy_context_metadata<T: Send + Sync + 'static, U: Send + Sync + 'static>(
     if let Ok(upstream_elapsed) = source.get::<std::time::Duration>(UPSTREAM_ELAPSED_CONTEXT_KEY) {
         target.insert(UPSTREAM_ELAPSED_CONTEXT_KEY, *upstream_elapsed);
     }
-}
-
-fn request_id_annotation<T>(
-    annotations: Option<Vec<String>>,
-    request_id: &str,
-) -> Option<Annotated<T>> {
-    if !annotations?
-        .iter()
-        .any(|annotation| annotation == ANNOTATION_REQUEST_ID)
-    {
-        return None;
-    }
-    Annotated::from_annotation(ANNOTATION_REQUEST_ID, &request_id).ok()
 }
 
 fn runtime_lora_error_response(error: RuntimeLoraError) -> ErrorResponse {
@@ -7553,6 +7538,7 @@ mod tests {
 
     use super::*;
     use dynamo_discovery::ModelManagerError;
+    use dynamo_frontend_protocols::annotations::ANNOTATION_REQUEST_ID;
     use dynamo_frontend_protocols::nvext::NvExt;
     use dynamo_frontend_protocols::openai::chat_completions::NvCreateChatCompletionRequest;
     use dynamo_frontend_protocols::openai::common_ext::CommonExt;
