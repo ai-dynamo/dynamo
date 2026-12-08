@@ -41,6 +41,7 @@ import os
 import re
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 
 # An owner or repository name is ASCII, starts alphanumeric, and runs to at
@@ -202,9 +203,43 @@ def has_repo_write_permission(repo: str, username: str, token: str) -> bool:
     return status == 200 and body.get("permission") in {"write", "maintain", "admin"}
 
 
-def verify_linear_issue(identifier: str, api_key: str) -> tuple[bool, bool]:
+def fetch_linear_token(client_id: str, client_secret: str) -> str:
+    """Exchange OAuth2 client credentials for a short-lived Linear token."""
+    data = urllib.parse.urlencode(
+        {
+            "grant_type": "client_credentials",
+            "client_id": client_id,
+            "client_secret": client_secret,
+            "scope": "read",
+        }
+    ).encode()
+    req = urllib.request.Request(
+        "https://api.linear.app/oauth/token",
+        data=data,
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            body = json.loads(resp.read().decode() or "{}")
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+        return ""
+    token = body.get("access_token") if isinstance(body, dict) else None
+    return token if isinstance(token, str) else ""
+
+
+def resolve_linear_auth(client_id: str, client_secret: str, api_key: str) -> str:
+    """Return the Linear Authorization header value, or empty on failure."""
+    if client_id and client_secret:
+        token = fetch_linear_token(client_id, client_secret)
+        return f"Bearer {token}" if token else ""
+    if api_key:
+        return api_key
+    return ""
+
+
+def verify_linear_issue(identifier: str, auth_header: str) -> tuple[bool, bool]:
     """Return (exists, api_ok)."""
-    if not api_key:
+    if not auth_header:
         return False, False
     status, body = http_json(
         "https://api.linear.app/graphql",
@@ -212,7 +247,7 @@ def verify_linear_issue(identifier: str, api_key: str) -> tuple[bool, bool]:
             "query": "query($id: String!) { issue(id: $id) { identifier } }",
             "variables": {"id": identifier},
         },
-        headers={"Authorization": api_key, "Content-Type": "application/json"},
+        headers={"Authorization": auth_header, "Content-Type": "application/json"},
     )
     if status == 200:
         issue = (body.get("data") or {}).get("issue")
@@ -233,9 +268,9 @@ def verify_linear_issue(identifier: str, api_key: str) -> tuple[bool, bool]:
     return False, False
 
 
-def linear_issue_has_project(identifier: str, api_key: str) -> tuple[bool, bool]:
+def linear_issue_has_project(identifier: str, auth_header: str) -> tuple[bool, bool]:
     """Return (has_project, api_ok) for a Linear issue that already verified."""
-    if not api_key:
+    if not auth_header:
         return False, False
     status, body = http_json(
         "https://api.linear.app/graphql",
@@ -243,7 +278,7 @@ def linear_issue_has_project(identifier: str, api_key: str) -> tuple[bool, bool]
             "query": "query($id: String!) { issue(id: $id) { project { id } } }",
             "variables": {"id": identifier},
         },
-        headers={"Authorization": api_key, "Content-Type": "application/json"},
+        headers={"Authorization": auth_header, "Content-Type": "application/json"},
     )
     issue = (body.get("data") or {}).get("issue") if status == 200 else None
     if not issue:
@@ -251,14 +286,14 @@ def linear_issue_has_project(identifier: str, api_key: str) -> tuple[bool, bool]
     return bool(issue.get("project")), True
 
 
-def project_warning(identifier: str, api_key: str) -> list[str]:
+def project_warning(identifier: str, auth_header: str) -> list[str]:
     """Warn, never block, when the linked Linear issue sits in no project.
 
     Release tracking reads feature progress from Linear projects, so an issue
     outside one never reaches its feature. An outage stays silent: the warning
     is advisory and must not depend on the API being up.
     """
-    has_project, api_ok = linear_issue_has_project(identifier, api_key)
+    has_project, api_ok = linear_issue_has_project(identifier, auth_header)
     if has_project or not api_ok:
         return []
     print(
@@ -293,6 +328,8 @@ def main() -> int:
     trusted_author = association in {"OWNER", "MEMBER", "COLLABORATOR"}
     needs_permission_check = head_repo.lower() != repo.lower() and not trusted_author
     gh_token = os.environ.get("GITHUB_TOKEN", "")
+    linear_client_id = os.environ.get("LINEAR_CLIENT_ID", "")
+    linear_client_secret = os.environ.get("LINEAR_CLIENT_SECRET", "")
     linear_key = os.environ.get("LINEAR_API_KEY", "")
 
     if author in BOT_AUTHORS:
@@ -416,6 +453,11 @@ def main() -> int:
         and not verified
         and has_repo_write_permission(repo, author, gh_token)
     )
+    linear_auth = (
+        resolve_linear_auth(linear_client_id, linear_client_secret, linear_key)
+        if all_linear_ids and not verified and not is_untrusted_fork
+        else ""
+    )
     fork_linear_ids: list[str] = []
     verified_linear = ""
     decided_linear = False
@@ -433,7 +475,7 @@ def main() -> int:
             # pass, having made no API call at all.
             decided_linear = True
             continue
-        exists, api_ok = verify_linear_issue(identifier, linear_key)
+        exists, api_ok = verify_linear_issue(identifier, linear_auth)
         if exists:
             verified.append(f"Linear issue {identifier}")
             verified_linear = identifier
@@ -459,7 +501,7 @@ def main() -> int:
 
     if verified:
         warning = (
-            project_warning(verified_linear, linear_key) if verified_linear else []
+            project_warning(verified_linear, linear_auth) if verified_linear else []
         )
         summarize(
             ["### PR issue link: found", ""] + [f"- {v}" for v in verified] + warning

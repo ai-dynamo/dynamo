@@ -30,8 +30,13 @@ nothing here touches the network.
 
 from __future__ import annotations
 
+import io
+import json
 import re
 import sys
+import urllib.error
+import urllib.parse
+import urllib.request
 from pathlib import Path
 
 import pytest
@@ -90,6 +95,7 @@ class FakeApi:
         self.github_calls: list[str] = []
         self.repo_calls: list[str] = []
         self.linear_calls: list[str] = []
+        self.linear_auth_headers: list[str] = []
         self.permission_calls: list[str] = []
         self.projects = projects or {}
         self.project_calls: list[str] = []
@@ -106,8 +112,11 @@ class FakeApi:
         self.repo_calls.append(repo)
         return self.repos.get(repo, (True, True))
 
-    def verify_linear_issue(self, identifier: str, api_key: str) -> tuple[bool, bool]:
+    def verify_linear_issue(
+        self, identifier: str, auth_header: str
+    ) -> tuple[bool, bool]:
         self.linear_calls.append(identifier)
+        self.linear_auth_headers.append(auth_header)
         return self.linear.get(identifier, self.default_linear)
 
     def linear_issue_has_project(
@@ -138,6 +147,8 @@ def run(
     # The runner sets GITHUB_STEP_SUMMARY; leaving it set would make these
     # tests append to the real job summary.
     monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+    monkeypatch.delenv("LINEAR_CLIENT_ID", raising=False)
+    monkeypatch.delenv("LINEAR_CLIENT_SECRET", raising=False)
     for key, value in {**ENV_DEFAULTS, **env}.items():
         monkeypatch.setenv(key, value)
     return pr_issue_link.main(), api
@@ -901,3 +912,148 @@ def test_github_issue_link_skips_the_project_lookup(
 
     assert code == 0
     assert api.project_calls == []
+
+
+# ------------------------------------------------------------------
+# Linear OAuth2 client credentials
+# ------------------------------------------------------------------
+
+
+def test_fetch_linear_token_exchanges_client_credentials(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[urllib.request.Request] = []
+
+    class FakeResponse:
+        def __enter__(self) -> FakeResponse:
+            return self
+
+        def __exit__(self, *_: object) -> None:
+            return None
+
+        def read(self) -> bytes:
+            return json.dumps({"access_token": "tok-123"}).encode()
+
+    def fake_urlopen(req: urllib.request.Request, timeout: int = 20) -> FakeResponse:
+        seen.append(req)
+        assert timeout == 20
+        return FakeResponse()
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+
+    assert pr_issue_link.fetch_linear_token("cid", "csec") == "tok-123"
+    assert len(seen) == 1
+    req = seen[0]
+    assert req.full_url == "https://api.linear.app/oauth/token"
+    assert req.get_header("Content-type") == "application/x-www-form-urlencoded"
+    assert isinstance(req.data, bytes)
+    assert urllib.parse.parse_qs(req.data.decode()) == {
+        "grant_type": ["client_credentials"],
+        "client_id": ["cid"],
+        "client_secret": ["csec"],
+        "scope": ["read"],
+    }
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        urllib.error.URLError("offline"),
+        urllib.error.HTTPError(
+            "https://api.linear.app/oauth/token", 401, "Unauthorized", {}, io.BytesIO()
+        ),
+        b"not json",
+        b'{"access_token": 123}',
+        b"{}",
+    ],
+)
+def test_fetch_linear_token_returns_empty_on_error(
+    monkeypatch: pytest.MonkeyPatch, outcome: Exception | bytes
+) -> None:
+    class FakeResponse:
+        def __init__(self, payload: bytes) -> None:
+            self.payload = payload
+
+        def __enter__(self) -> FakeResponse:
+            return self
+
+        def __exit__(self, *_: object) -> None:
+            return None
+
+        def read(self) -> bytes:
+            return self.payload
+
+    def fake_urlopen(req: urllib.request.Request, timeout: int = 20) -> FakeResponse:
+        if isinstance(outcome, Exception):
+            raise outcome
+        return FakeResponse(outcome)
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    assert pr_issue_link.fetch_linear_token("cid", "csec") == ""
+
+
+def test_resolve_linear_auth_prefers_oauth_and_fails_open_without_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(pr_issue_link, "fetch_linear_token", lambda *_: "oauth-tok")
+    assert (
+        pr_issue_link.resolve_linear_auth("cid", "csec", "lin_api_key")
+        == "Bearer oauth-tok"
+    )
+
+    # Configured OAuth failure must fail open rather than falling back to a personal key.
+    monkeypatch.setattr(pr_issue_link, "fetch_linear_token", lambda *_: "")
+    assert pr_issue_link.resolve_linear_auth("cid", "csec", "lin_api_key") == ""
+
+    # Unset OAuth credentials fall back to the raw personal API key.
+    assert pr_issue_link.resolve_linear_auth("", "", "lin_api_key") == "lin_api_key"
+    assert pr_issue_link.resolve_linear_auth("", "", "") == ""
+
+
+def test_main_fetches_oauth_token_lazily(monkeypatch: pytest.MonkeyPatch) -> None:
+    token_calls: list[tuple[str, str]] = []
+
+    def fake_fetch(client_id: str, client_secret: str) -> str:
+        token_calls.append((client_id, client_secret))
+        return "oauth-tok"
+
+    monkeypatch.setattr(pr_issue_link, "fetch_linear_token", fake_fetch)
+
+    # GitHub issue already verified -> no OAuth token exchange.
+    api = FakeApi(github={f"{REPO}#7": (True, True)})
+    code, _ = run(
+        monkeypatch,
+        api,
+        PR_BODY="Fixes #7, refs DYN-1",
+        LINEAR_CLIENT_ID="cid",
+        LINEAR_CLIENT_SECRET="csec",
+    )
+    assert code == 0
+    assert token_calls == []
+
+    # Untrusted fork PR -> no OAuth token exchange.
+    api = FakeApi(write_access=False)
+    code, _ = run(
+        monkeypatch,
+        api,
+        PR_BODY="Closes DYN-1",
+        PR_HEAD_REPO="someone/dynamo",
+        PR_AUTHOR_ASSOCIATION="NONE",
+        LINEAR_CLIENT_ID="cid",
+        LINEAR_CLIENT_SECRET="csec",
+    )
+    assert code == 1
+    assert token_calls == []
+
+    # Trusted PR with multiple Linear candidates -> single OAuth exchange.
+    api = FakeApi(linear={"DYN-1": (False, True), "DYN-2": (True, True)})
+    code, api = run(
+        monkeypatch,
+        api,
+        PR_BODY="refs DYN-1 and DYN-2",
+        LINEAR_CLIENT_ID="cid",
+        LINEAR_CLIENT_SECRET="csec",
+    )
+    assert code == 0
+    assert token_calls == [("cid", "csec")]
+    assert api.linear_auth_headers == ["Bearer oauth-tok", "Bearer oauth-tok"]
