@@ -156,6 +156,27 @@ def _is_named_tool_choice(tool_choice: Any) -> bool:
     return False
 
 
+def _named_tool_choice_name(tool_choice: Any) -> str | None:
+    """The function a named tool choice selects, or None for any other choice."""
+    if not _is_named_tool_choice(tool_choice):
+        return None
+    if isinstance(tool_choice, ChatCompletionNamedToolChoiceParam):
+        return tool_choice.function.name
+    return tool_choice["function"]["name"]
+
+
+# Parsers that write their own markup do not bound the tool name, so cap what
+# a drop warning copies from model output.
+_MAX_LOGGED_TOOL_NAME_CHARS = 64
+_MAX_LOGGED_TOOL_NAMES = 4
+
+
+def _tool_name_for_log(name: str) -> str:
+    if len(name) <= _MAX_LOGGED_TOOL_NAME_CHARS:
+        return repr(name)
+    return f"{name[:_MAX_LOGGED_TOOL_NAME_CHARS]!r}... ({len(name)} chars)"
+
+
 def _is_forced_tool_choice(tool_choice: Any) -> bool:
     return tool_choice == "required" or _is_named_tool_choice(tool_choice)
 
@@ -1304,8 +1325,10 @@ class StreamingPostProcessor:
         stream_response: bool = True,
         uses_dynamo_json_tool_call_fallback: bool = False,
         tool_catalog_names: frozenset[str] | None = None,
+        request_id: str | None = None,
     ) -> None:
         self.tokenizer = tokenizer
+        self.request_id = request_id
         self.request_for_sampling = request_for_sampling
         self.sampling_params = sampling_params
         self.tool_parser = tool_parser
@@ -1395,6 +1418,16 @@ class StreamingPostProcessor:
         self.previous_text = ""
         self.previous_token_ids: list[int] = []
         self.in_progress_tool_calls: dict[int, DeltaToolCall] = {}
+        # The parser may not constrain the tool name, so enforce a named tool_choice
+        # per parser index; only a call's first streaming delta carries its name.
+        self._selected_tool_name = (
+            _named_tool_choice_name(request_for_sampling.tool_choice)
+            if tool_parser is not None or uses_dynamo_json_tool_call_fallback
+            else None
+        )
+        self._accepted_tool_call_indices: dict[int, int] = {}
+        self._rejected_tool_call_indices: set[int] = set()
+        self._unnamed_tool_call_deltas: dict[int, DeltaToolCall] = {}
         # Per-choice tracking (https://github.com/ai-dynamo/dynamo/issues/8636) of whether a tool_call delta was
         # emitted on that choice, keyed by `output.index`. Required because
         # `n > 1` requests stream multiple choices interleaved; a remap on
@@ -1438,13 +1471,8 @@ class StreamingPostProcessor:
             known_tool_names = frozenset(
                 tool.function.name for tool in self.request_for_sampling.tools or []
             )
-        tool_choice = self.request_for_sampling.tool_choice
-        required_tool_name = None
-        if _is_named_tool_choice(tool_choice):
-            if isinstance(tool_choice, ChatCompletionNamedToolChoiceParam):
-                required_tool_name = tool_choice.function.name
-            else:
-                required_tool_name = tool_choice["function"]["name"]
+        required_tool_name = self._selected_tool_name
+        if required_tool_name is not None:
             tool_calls = [
                 {
                     "name": required_tool_name,
@@ -1685,7 +1713,32 @@ class StreamingPostProcessor:
         self._tool_parser_streaming_started = False
         extracted = self.tool_parser.extract_tool_calls(text, self.request_for_sampling)
         if extracted.tools_called:
-            for i, tool_call in enumerate(extracted.tool_calls):
+            tool_calls = extracted.tool_calls
+            if self._selected_tool_name is not None:
+                tool_calls = [
+                    call
+                    for call in tool_calls
+                    if call.function.name == self._selected_tool_name
+                ]
+                dropped_names = [
+                    call.function.name
+                    for call in extracted.tool_calls
+                    if call.function.name != self._selected_tool_name
+                ]
+                if dropped_names:
+                    logger.warning(
+                        "request %s: dropping %d tool call(s) that do not match "
+                        "the named tool_choice %r: %s%s",
+                        self.request_id,
+                        len(dropped_names),
+                        self._selected_tool_name,
+                        ", ".join(
+                            _tool_name_for_log(name)
+                            for name in dropped_names[:_MAX_LOGGED_TOOL_NAMES]
+                        ),
+                        ", ..." if len(dropped_names) > _MAX_LOGGED_TOOL_NAMES else "",
+                    )
+            for i, tool_call in enumerate(tool_calls):
                 self._add_tool_call_from_extracted(i, tool_call)
             return self._compose_delta_message(
                 saved_reasoning, extracted.content or None
@@ -1713,6 +1766,42 @@ class StreamingPostProcessor:
             delta_token_ids=delta_token_ids,
             request=self.request_for_sampling,
         )
+
+    def _admit_streaming_tool_calls(
+        self, tool_calls: list[DeltaToolCall]
+    ) -> list[DeltaToolCall]:
+        """Keep only deltas of calls to the selected tool, with client indices."""
+        admitted: list[DeltaToolCall] = []
+        for tool_delta in tool_calls:
+            index = tool_delta.index
+            if index in self._rejected_tool_call_indices:
+                continue
+            client_index = self._accepted_tool_call_indices.get(index)
+            if client_index is None:
+                held = self._unnamed_tool_call_deltas.pop(index, None)
+                if held is not None:
+                    tool_delta = self._merge_tool_call(held, tool_delta)
+                name = tool_delta.function.name if tool_delta.function else None
+                if not name:
+                    self._unnamed_tool_call_deltas[index] = tool_delta
+                    continue
+                if name != self._selected_tool_name:
+                    self._rejected_tool_call_indices.add(index)
+                    logger.warning(
+                        "request %s: dropping tool call that does not match the "
+                        "named tool_choice %r: %s",
+                        self.request_id,
+                        self._selected_tool_name,
+                        _tool_name_for_log(name),
+                    )
+                    continue
+                client_index = len(self._accepted_tool_call_indices)
+                self._accepted_tool_call_indices[index] = client_index
+            if client_index != index:
+                # Copy: the parser may still hold this delta by its own index.
+                tool_delta = tool_delta.model_copy(update={"index": client_index})
+            admitted.append(tool_delta)
+        return admitted
 
     def _merge_streaming_tool_calls(self, tool_calls: list[DeltaToolCall]) -> None:
         for tool_delta in tool_calls:
@@ -2119,6 +2208,12 @@ class StreamingPostProcessor:
             elif output.finish_reason:
                 choice = self._build_choice(output, {})
         else:
+            if delta_message.tool_calls and self._selected_tool_name is not None:
+                # Filter before the branches below: a chunk whose calls are all
+                # dropped must still reach the finish_reason branch.
+                delta_message.tool_calls = self._admit_streaming_tool_calls(
+                    delta_message.tool_calls
+                )
             if delta_message.tool_calls:
                 self._merge_streaming_tool_calls(delta_message.tool_calls)
 
