@@ -19,6 +19,7 @@ from dynamo.planner.connectors.mdc import (
     select_entry,
     worker_info_from_mdc,
 )
+from dynamo.planner.core.types import PrefillKVAllocation
 
 pytestmark = [
     pytest.mark.gpu_0,
@@ -123,6 +124,58 @@ class TestWorkerInfoFromMdc:
         assert info.max_num_batched_tokens == 8192
         assert info.kv_cache_block_size == 16
         assert info.context_length == 8192
+
+    @pytest.mark.parametrize(
+        ("allocation", "expected"),
+        [
+            ({"block_size": 16, "max_admission_blocks": None}, PrefillKVAllocation(16)),
+            (
+                {"block_size": 16, "max_admission_blocks": 261, "reserved_blocks": 1},
+                PrefillKVAllocation(16, max_admission_blocks=261, reserved_blocks=1),
+            ),
+            (
+                {
+                    "block_size": 16,
+                    "max_admission_blocks": None,
+                    "reserved_blocks": 1,
+                    "lookahead_tokens": 4,
+                    "watermark": 0.25,
+                },
+                PrefillKVAllocation(
+                    16, reserved_blocks=1, lookahead_tokens=4, watermark=0.25
+                ),
+            ),
+            ({"block_size": 16}, None),
+        ],
+    )
+    def test_prefill_kv_allocation_metadata(self, allocation, expected):
+        entry = MdcEntry(
+            card_json=_card(runtime_data={"prefill_kv_allocation": allocation}),
+            component="backend",
+            endpoint="generate",
+        )
+        info = worker_info_from_mdc(entry, SubComponentType.PREFILL, backend="vllm")
+        assert info.prefill_kv_allocation == expected
+
+    @pytest.mark.parametrize("mixed_chunk", [True, False, None])
+    def test_sglang_mixed_chunk_metadata(self, mixed_chunk):
+        chunk = 256 if mixed_chunk else 0
+        runtime_data = {"prefill_page_size": 64}
+        if mixed_chunk is not None:
+            runtime_data.update(
+                enable_mixed_chunk=mixed_chunk, prefill_chunk_size=chunk
+            )
+        entry = MdcEntry(
+            card_json=_card(runtime_data=runtime_data),
+            component="backend",
+            endpoint="generate",
+        )
+        info = worker_info_from_mdc(entry, SubComponentType.DECODE, backend="sglang")
+        assert info.sglang_mixed_chunk is mixed_chunk
+        assert info.sglang_prefill_chunk_size == (
+            None if mixed_chunk is None else chunk
+        )
+        assert info.sglang_prefill_page_size == 64
 
     def test_runtime_data_spec_decode_nextn_populates_worker_info(self):
         entry = MdcEntry(
