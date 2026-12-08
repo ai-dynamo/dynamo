@@ -911,7 +911,7 @@ async fn serve_direct_engines(
     let specs = direct_engine_specs(&direct.urls)?;
     let (specs, factory) = match direct.backend.as_str() {
         "policy-scheduler" => {
-            dynamo_policy_scheduler::direct_pool(specs, options.namespace, model_name)?
+            dynamo_robot_policy::direct_pool(specs, options.namespace, model_name)?
         }
         "sglang" => (specs, dynamo_sglang::direct::direct_engine_factory(options)),
         other => anyhow::bail!(

@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 [package]
-name = "dynamo-policy-scheduler"
+name = "dynamo-robot-policy"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true

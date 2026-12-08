@@ -2859,29 +2859,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "dynamo-policy-scheduler"
-version = "1.9.0"
-dependencies = [
- "async-stream",
- "async-trait",
- "bytes",
- "dynamo-backend-common",
- "dynamo-runtime",
- "futures",
- "prost 0.13.5",
- "rmp",
- "rmp-serde",
- "serde",
- "serde_bytes",
- "tokio",
- "tokio-util",
- "tonic 0.13.1",
- "tonic-build 0.13.1",
- "tracing",
- "uuid",
-]
-
-[[package]]
 name = "dynamo-pool-relay"
 version = "1.9.0"
 dependencies = [
@@ -3045,9 +3022,9 @@ dependencies = [
  "dynamo-mocker-engine",
  "dynamo-model-card",
  "dynamo-parsers",
- "dynamo-policy-scheduler",
  "dynamo-pool-relay",
  "dynamo-preprocessor",
+ "dynamo-robot-policy",
  "dynamo-router-host",
  "dynamo-router-policies",
  "dynamo-router-protocol",
@@ -3121,6 +3098,29 @@ dependencies = [
  "tokio",
  "tracing",
  "url",
+]
+
+[[package]]
+name = "dynamo-robot-policy"
+version = "1.9.0"
+dependencies = [
+ "async-stream",
+ "async-trait",
+ "bytes",
+ "dynamo-backend-common",
+ "dynamo-runtime",
+ "futures",
+ "prost 0.13.5",
+ "rmp",
+ "rmp-serde",
+ "serde",
+ "serde_bytes",
+ "tokio",
+ "tokio-util",
+ "tonic 0.13.1",
+ "tonic-build 0.13.1",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]

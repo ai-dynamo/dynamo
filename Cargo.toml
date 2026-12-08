@@ -49,7 +49,7 @@ members = [
     "lib/frontend/generate-format",
     "lib/frontend/generate-format-catalog",
     "lib/backends/sglang",
-    "lib/backends/policy-scheduler",
+    "lib/backends/robot-policy",
     "lib/backends/vllm",
     "lib/backends/trtllm",
     "lib/backends/lpx",

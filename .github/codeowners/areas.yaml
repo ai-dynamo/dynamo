@@ -1317,7 +1317,7 @@ shared:
   owners:
   - backend-vllm
   - sidecar
-- glob: lib/backends/policy-scheduler/
+- glob: lib/backends/robot-policy/
   owners:
   - frontend
   - sidecar
