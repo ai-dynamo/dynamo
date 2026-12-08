@@ -373,6 +373,91 @@ async fn reconcile_approximate_lru_snapshot(
     Ok(())
 }
 
+/// What an earlier pass found for a worker: the ranks it declared when the
+/// worker is hybrid, `None` when the worker is dense.
+type RecurrentRanksSeen = HashMap<WorkerId, Option<std::ops::Range<u32>>>;
+
+/// The hybrid ranks in `workers` that no earlier pass declared; `seen` holds
+/// them afterwards.
+///
+/// A worker's layout is read once. It follows from the model the worker
+/// serves, which does not change under a worker id, so `seen` keeps dense
+/// workers too and a later pass skips them: a change to one worker's runtime
+/// config does not read the layout of the whole fleet again. A worker that
+/// left is forgotten, so it is read and declared again when it returns.
+///
+/// The caller holds the watch's borrow, which blocks the watch's sender, so
+/// this touches no indexer.
+fn undeclared_recurrent_ranks(
+    workers: &HashMap<WorkerId, ModelRuntimeConfig>,
+    seen: &mut RecurrentRanksSeen,
+) -> Vec<WorkerWithDpRank> {
+    let seen_before = seen.len();
+    let mut still_here = 0;
+    let mut pending = Vec::new();
+    for (&worker_id, config) in workers {
+        let earlier = seen.get(&worker_id);
+        still_here += usize::from(earlier.is_some());
+        // Dense, as an earlier pass found.
+        if matches!(earlier, Some(None)) {
+            continue;
+        }
+        let Ok(ranks) = config.data_parallel_rank_range() else {
+            continue;
+        };
+        // Declared with these ranks on an earlier pass.
+        if earlier.and_then(Option::as_ref) == Some(&ranks) {
+            continue;
+        }
+        // The worker joins its recurrent groups and publishes one event per
+        // complete checkpoint, so the group list only says whether it has any.
+        let is_hybrid = config
+            .runtime_data
+            .get("kv_cache_group_layout_v1")
+            .and_then(|layout| layout.get("recurrent_groups"))
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|groups| !groups.is_empty());
+        if !is_hybrid {
+            seen.insert(worker_id, None);
+            continue;
+        }
+        pending.extend(
+            ranks
+                .clone()
+                .map(|rank| WorkerWithDpRank::new(worker_id, rank)),
+        );
+        seen.insert(worker_id, Some(ranks));
+    }
+    // A worker of an earlier pass has left.
+    if still_here < seen_before {
+        seen.retain(|worker_id, _| workers.contains_key(worker_id));
+    }
+    pending
+}
+
+fn start_recurrent_layout_reconciler(
+    indexer: Indexer,
+    mut workers: RuntimeConfigWatch,
+    cancellation: CancellationToken,
+) {
+    tokio::spawn(async move {
+        // What earlier passes found, so that a change to one worker's
+        // runtime config does not read or declare the whole fleet again.
+        let mut seen = RecurrentRanksSeen::new();
+        loop {
+            // The borrow ends with this statement, before the indexer is touched.
+            let pending = undeclared_recurrent_ranks(&workers.borrow_and_update(), &mut seen);
+            for worker in pending {
+                indexer.declare_recurrent_layout(worker);
+            }
+            tokio::select! {
+                _ = cancellation.cancelled() => break,
+                changed = workers.changed() => if changed.is_err() { break; },
+            }
+        }
+    });
+}
+
 fn start_approximate_lru_reconciler(
     indexer: Indexer,
     mut workers: RuntimeConfigWatch,
@@ -918,6 +1003,16 @@ impl KvRouter {
             let indexer = runtime_ingress.indexer().clone();
             (runtime_ingress.clone(), Some(runtime_ingress), indexer)
         };
+        // Without KV events no checkpoint can arrive, so declaring a worker
+        // hybrid would only take away the credit its recorded prefixes earn.
+        // An indexer that keeps no layouts has nothing to reconcile.
+        if kv_router_config.use_kv_events && indexer.keeps_recurrent_layouts() {
+            start_recurrent_layout_reconciler(
+                indexer.clone(),
+                workers_with_configs.clone(),
+                cancellation_token.clone(),
+            );
+        }
         let approximate_lru_metrics = metrics::ApproximateLruMetrics::from_component(component);
         let configured_policy = kv_router_config.router_approximate_cache_policy.to_string();
         let effective_policy = if matches!(indexer, Indexer::None) {
@@ -2492,6 +2587,151 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A worker advertising what `RecurrentKvLayout.runtime_metadata()` in
+    /// `components/src/dynamo/vllm/cache_info.py` publishes. The worker's unit
+    /// tests pin the same JSON, and the Python binding parses it the same way.
+    fn vllm_hybrid_worker(dp_size: u32) -> ModelRuntimeConfig {
+        let layout: serde_json::Value =
+            serde_json::from_str(r#"{"recurrent_groups": [0, 1]}"#).unwrap();
+        let mut config = ModelRuntimeConfig {
+            data_parallel_size: dp_size,
+            ..Default::default()
+        };
+        config
+            .set_engine_specific("kv_cache_group_layout_v1", layout)
+            .unwrap();
+        config
+    }
+
+    /// One reconciler pass with nothing declared before it, and applied: a
+    /// declaration is queued on the worker's checkpoint lane, and a dump
+    /// waits for the lanes.
+    async fn reconcile_recurrent_layouts(
+        indexer: &Indexer,
+        workers: &HashMap<WorkerId, ModelRuntimeConfig>,
+    ) {
+        for worker in undeclared_recurrent_ranks(workers, &mut HashMap::new()) {
+            indexer.declare_recurrent_layout(worker);
+        }
+        indexer
+            .dump_events()
+            .await
+            .expect("the dump waits for the checkpoint lanes");
+    }
+
+    /// A pass declares what earlier passes did not, and a worker that left
+    /// and returned is declared again.
+    #[test]
+    fn a_reconciler_pass_declares_only_what_is_new() {
+        let mut declared = HashMap::new();
+        let mut workers = HashMap::from([
+            (7, vllm_hybrid_worker(2)),
+            (8, ModelRuntimeConfig::default()),
+        ]);
+        let mut pass = |workers: &HashMap<WorkerId, ModelRuntimeConfig>| {
+            let mut pending = undeclared_recurrent_ranks(workers, &mut declared);
+            pending.sort();
+            pending
+        };
+        let ranks = |worker_id, ranks: std::ops::Range<u32>| -> Vec<WorkerWithDpRank> {
+            ranks
+                .map(|rank| WorkerWithDpRank::new(worker_id, rank))
+                .collect()
+        };
+        assert_eq!(pass(&workers), ranks(7, 0..2));
+        assert!(pass(&workers).is_empty());
+
+        workers.insert(9, vllm_hybrid_worker(1));
+        assert_eq!(pass(&workers), ranks(9, 0..1));
+
+        workers.remove(&7);
+        assert!(pass(&workers).is_empty());
+        workers.insert(7, vllm_hybrid_worker(2));
+        assert_eq!(pass(&workers), ranks(7, 0..2));
+    }
+
+    /// A dense worker is remembered, so a later pass does not read its
+    /// layout again; it is forgotten when it leaves.
+    #[test]
+    fn a_reconciler_pass_reads_a_dense_worker_s_layout_once() {
+        let mut seen = RecurrentRanksSeen::new();
+        let mut workers = HashMap::from([(8, ModelRuntimeConfig::default())]);
+        assert!(undeclared_recurrent_ranks(&workers, &mut seen).is_empty());
+        assert_eq!(seen.get(&8), Some(&None));
+
+        // Under the same worker id the layout is not read a second time.
+        workers.insert(8, vllm_hybrid_worker(1));
+        assert!(undeclared_recurrent_ranks(&workers, &mut seen).is_empty());
+
+        workers.remove(&8);
+        workers.insert(9, ModelRuntimeConfig::default());
+        assert!(undeclared_recurrent_ranks(&workers, &mut seen).is_empty());
+        assert!(!seen.contains_key(&8));
+
+        workers.insert(8, vllm_hybrid_worker(1));
+        assert_eq!(
+            undeclared_recurrent_ranks(&workers, &mut seen),
+            vec![WorkerWithDpRank::new(8, 0)]
+        );
+    }
+
+    fn is_hybrid(indexer: &Indexer, worker: WorkerWithDpRank) -> bool {
+        match indexer {
+            Indexer::Single { lower_tier, .. } | Indexer::Concurrent { lower_tier, .. } => {
+                lower_tier.group_residency().is_hybrid(worker)
+            }
+            _ => false,
+        }
+    }
+
+    #[tokio::test]
+    async fn advertised_recurrent_layout_declares_every_rank_of_the_worker_hybrid() {
+        let indexer = dynamo_kv_indexer::create_indexer(16, 1);
+        let workers = HashMap::from([
+            (7, vllm_hybrid_worker(2)),
+            (8, ModelRuntimeConfig::default()),
+        ]);
+        reconcile_recurrent_layouts(&indexer, &workers).await;
+        for rank in 0..2 {
+            assert!(is_hybrid(&indexer, WorkerWithDpRank::new(7, rank)));
+        }
+        assert!(!is_hybrid(&indexer, WorkerWithDpRank::new(8, 0)));
+    }
+
+    #[tokio::test]
+    async fn approximate_router_leaves_an_advertised_hybrid_worker_dense() {
+        let worker = WorkerWithDpRank::from_worker_id(7);
+        let workers = HashMap::from([(7, vllm_hybrid_worker(1))]);
+        let router = make_router(
+            "recurrent-layout-approximate",
+            workers.clone(),
+            16,
+            fixed_policy(None, worker),
+            None,
+            Some(WorkerType::Decode),
+            "decode",
+            KvRouterConfig {
+                use_kv_events: false,
+                skip_initial_worker_wait: true,
+                router_event_threads: 1,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        // Time for a reconciler's first pass, had one been started. No
+        // checkpoint event can arrive here, so a hybrid worker would lose the
+        // credit of every prefix the router records for it.
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!is_hybrid(&router.indexer, worker));
+        // The declaration would have applied to this index.
+        reconcile_recurrent_layouts(&router.indexer, &workers).await;
+        assert!(is_hybrid(&router.indexer, worker));
+        router.cancellation_token.cancel();
     }
 
     #[tokio::test]
