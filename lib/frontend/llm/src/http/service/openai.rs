@@ -4858,9 +4858,13 @@ async fn chat_completions(
     // with that view, after Beam promotion above, but forward the request unchanged:
     // the preprocessor applies the same normalization after its payload trace snapshot.
     let parsing_request =
-        if dynamo_frontend_protocols::openai::validate::needs_empty_tools_normalization(&request.inner) {
+        if dynamo_frontend_protocols::openai::validate::needs_empty_tools_normalization(
+            &request.inner,
+        ) {
             let mut normalized = (*request).clone();
-            dynamo_frontend_protocols::openai::validate::normalize_empty_tools(&mut normalized.inner);
+            dynamo_frontend_protocols::openai::validate::normalize_empty_tools(
+                &mut normalized.inner,
+            );
             std::borrow::Cow::Owned(normalized)
         } else {
             std::borrow::Cow::Borrowed(&*request)
