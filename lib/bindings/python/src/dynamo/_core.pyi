@@ -3272,10 +3272,11 @@ class EntrypointArgs:
             reject_media_status_code: Optional 4xx/5xx status for a request refused by reject_media (default 415)
             default_chat_template_kwargs: Chat template kwargs that the frontend applies
                 under each request's own kwargs, for every discovered model
-            direct_backend: Engine family the frontend dials directly ("sglang"); set
-                only in --direct mode, where the dynamic engine serves the external
-                engines listed in engine_urls instead of discovered workers
-            engine_urls: Engine gRPC endpoints in --direct mode; each engine
+            direct_backend: Engine type the frontend dials directly: a linked engine
+                plugin, such as "sglang"; set only in --direct mode, where the dynamic
+                engine serves the external engines listed in engine_urls instead of
+                discovered workers
+            engine_urls: Engine endpoints in --direct mode; each engine
                 reports its own role
             native_tool_call_parser: Tool call parser override for the native chat processor
             native_reasoning_parser: Reasoning parser override for the native chat processor

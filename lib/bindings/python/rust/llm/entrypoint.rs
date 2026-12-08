@@ -16,6 +16,7 @@ use pyo3_async_runtimes::TaskLocals;
 
 use dynamo_backend_common::admission_gate::WorkerAdmissionGate;
 use dynamo_backend_common::direct::{DirectEngineOptions, DirectEngineSpec};
+use dynamo_backend_common::plugins::{self, EngineParameters, host::EnginePluginRegistryHostExt};
 use dynamo_discovery::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine;
 use dynamo_discovery::{ChatEngineFactoryCallback, PrefillRoutedEngine};
 use dynamo_kv_indexer::host::ApproximateCachePolicyKind as RsApproximateCachePolicyKind;
@@ -907,10 +908,14 @@ async fn serve_direct_engines(
         namespace,
         model_path,
     };
-    let factory = match direct.backend.as_str() {
-        "sglang" => dynamo_sglang::direct::direct_engine_factory(options),
-        other => anyhow::bail!("--direct-backend {other} is not supported; expected sglang"),
-    };
+    let engine = dynamo_engine_plugins::engine_plugin_registry()
+        .resolve(
+            plugins::EngineHost::Direct,
+            &direct.backend,
+            &EngineParameters::empty(),
+        )
+        .map_err(|error| anyhow::anyhow!("--direct-backend: {error}"))?;
+    let factory = plugins::host::direct_engine_factory(engine, options);
     let specs = direct_engine_specs(&direct.urls)?;
     dynamo_backend_common::direct::serve_direct_engines(drt, specs, factory).await?;
     Ok(())

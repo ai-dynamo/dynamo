@@ -388,6 +388,19 @@ fn register_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
         ));
     }
 
+    // The engine plugins `--direct` frontends dial: the shipped ones first, so a catalog that
+    // reuses one of their names fails here instead of replacing it.
+    #[allow(unused_mut)]
+    let mut engines = dynamo_engine_plugins::default_registry();
+    #[cfg(feature = "custom-engine")]
+    dynamo_engine_catalog::register(&mut engines)
+        .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+    if !dynamo_engine_plugins::install_engine_plugin_registry(engines) {
+        return Err(PyRuntimeError::new_err(
+            "engine plugin registry already installed",
+        ));
+    }
+
     // Size the runtime the bridge may build for itself.
     //
     // `DistributedRuntime::new` gives the bridge a configured runtime, but only when it gets

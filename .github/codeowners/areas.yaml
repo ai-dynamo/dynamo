@@ -233,6 +233,7 @@ areas:
   - examples/custom_backend/
   - lib/backends/common/
   - lib/backends/common/examples/
+  - lib/backends/plugins/
   - lib/sidecar/dynamo-sidecar
   - lib/sidecar/README.md
   - lib/sidecar/SUPPORT_NOTES.md

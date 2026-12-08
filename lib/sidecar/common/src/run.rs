@@ -3,7 +3,9 @@
 
 use std::{future::Future, sync::Arc};
 
-use dynamo_backend_common::{DynamoError, LLMEngine, RuntimeConfig, Worker, WorkerConfig};
+use dynamo_backend_common::{
+    DynamoError, EngineKind, LLMEngine, RuntimeConfig, Worker, WorkerConfig,
+};
 use dynamo_runtime::system_status_server::SystemProbePolicy;
 use dynamo_runtime::{DistributedRuntime, Runtime, logging};
 use tokio_util::sync::CancellationToken;
@@ -22,6 +24,20 @@ pub fn run<E: LLMEngine + 'static>(
     (runtime_config, bootstrap): (
         RuntimeConfig,
         impl Future<Output = EngineBootstrapResult<E>>,
+    ),
+) -> anyhow::Result<()> {
+    run_engine((runtime_config, async move {
+        let (engine, config) = bootstrap.await?;
+        Ok((EngineKind::Llm(Arc::new(engine)), config))
+    }))
+}
+
+/// [`run`] for an engine of any kind the `Worker` serves, as an engine plugin's factory builds
+/// it. The `Worker` rejects a kind it does not serve.
+pub fn run_engine(
+    (runtime_config, bootstrap): (
+        RuntimeConfig,
+        impl Future<Output = EngineBootstrapResult<EngineKind>>,
     ),
 ) -> anyhow::Result<()> {
     run_task(|runtime, shutdown| async move {
@@ -81,9 +97,9 @@ where
     })
 }
 
-async fn run_until_shutdown<E: LLMEngine + 'static>(
+async fn run_until_shutdown(
     runtime_config: RuntimeConfig,
-    bootstrap: impl Future<Output = EngineBootstrapResult<E>>,
+    bootstrap: impl Future<Output = EngineBootstrapResult<EngineKind>>,
     runtime: &Runtime,
     shutdown: CancellationToken,
 ) -> anyhow::Result<()> {
@@ -102,7 +118,7 @@ async fn run_until_shutdown<E: LLMEngine + 'static>(
         runtime_config,
         bootstrap,
         |drt, (engine, config), shutdown| async move {
-            Worker::new(Arc::new(engine), config)
+            Worker::from_kind(engine, config)
                 .run_with_drt(drt, shutdown)
                 .await
                 .map_err(Into::into)
@@ -212,7 +228,10 @@ mod tests {
                             runtime.mark_shutting_down();
                             match outcome {
                                 "pending" => std::future::pending().await,
-                                "success" => Ok((UnstartedEngine, WorkerConfig::default())),
+                                "success" => Ok((
+                                    EngineKind::Llm(Arc::new(UnstartedEngine)),
+                                    WorkerConfig::default(),
+                                )),
                                 "error" => Err(DynamoError::msg("bootstrap failed")),
                                 _ => unreachable!(),
                             }
