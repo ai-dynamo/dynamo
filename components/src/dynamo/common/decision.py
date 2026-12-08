@@ -1,7 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Shared decision-worker contract metadata."""
+"""Discovery metadata for adapters that implement the canonical worker protocol.
+
+Publish capabilities after the adapter initializes its executor and can handle
+requests tagged with DECISION_WORKER_V1.
+"""
 
 from typing import Literal, TypedDict
 

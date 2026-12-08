@@ -8,8 +8,10 @@ client does not launch or download a model; default collection deselects this
 module until the URL is set. Large-model qualification remains
 outside the shared CI GPU budget. Set DYNAMO_DECISION_REQUIRE_SDKS=1 to make
 missing official clients a failure instead of an optional-dependency skip.
-DYNAMO_DECISION_TEST_PROFILE selects the output-token accounting and supported
-template overrides defined in tests.utils.decision_api; the default is sglang.
+DYNAMO_DECISION_TEST_PROFILE selects sglang (default), vllm_causal, or canonical.
+The canonical profile checks request-level usage totals and omits causal template
+overrides. It requires a worker that supports all three question types and
+reports cache reads for the OpenAI endpoint.
 
 Use the server origin without /v1 and the exact registered model alias. The
 recorded client profile is openai==3.26.0 and typesafe-sdk==0.7.2 in an isolated
@@ -32,11 +34,13 @@ import requests
 
 from tests.utils.decision_api import (
     assert_decision_body,
+    assert_decision_usage,
     assert_distribution,
     assert_native_sglang_parity,
     assert_request_headers,
     decision_payload,
     decision_profile,
+    expected_decision_output_tokens,
 )
 
 pytestmark = [
@@ -57,8 +61,8 @@ def external_decision_server():
     model = os.environ.get("DYNAMO_DECISION_TEST_MODEL")
     assert model, "Set the exact registered model in DYNAMO_DECISION_TEST_MODEL"
     profile = os.environ.get("DYNAMO_DECISION_TEST_PROFILE", "sglang")
-    tokens_per_question, _ = decision_profile(profile)
-    return base_url.rstrip("/"), model, tokens_per_question, profile
+    decision_profile(profile)
+    return base_url.rstrip("/"), model, profile
 
 
 def _sdk(module_name):
@@ -71,7 +75,7 @@ def _sdk(module_name):
 
 @pytest.mark.parametrize("dialect", ("oai", "systemone"))
 def test_external_decision_wire_contract(external_decision_server, dialect):
-    base_url, model, tokens_per_question, profile = external_decision_server
+    base_url, model, profile = external_decision_server
     route = "systemone" if dialect == "systemone" else "decisions"
     payload = decision_payload(model, dialect, execution_profile=profile)
     response = requests.post(
@@ -85,12 +89,14 @@ def test_external_decision_wire_contract(external_decision_server, dialect):
         response.json(),
         model,
         dialect,
-        expected_output_tokens=len(payload["questions"]) * tokens_per_question,
+        expected_output_tokens=expected_decision_output_tokens(
+            profile, len(payload["questions"])
+        ),
     )
 
 
 def test_external_openai_sdk_evaluation(external_decision_server):
-    base_url, model, tokens_per_question, profile = external_decision_server
+    base_url, model, profile = external_decision_server
     sdk = _sdk("openai")
     with sdk.OpenAI(
         base_url=f"{base_url}/v1",
@@ -112,7 +118,9 @@ def test_external_openai_sdk_evaluation(external_decision_server):
             result.model_dump(),
             model,
             "oai",
-            expected_output_tokens=len(payload["questions"]) * tokens_per_question,
+            expected_output_tokens=expected_decision_output_tokens(
+                profile, len(payload["questions"])
+            ),
         )
         assert result._request_id == response.headers["x-request-id"]
         typed = client.decisions.create(
@@ -142,7 +150,8 @@ def test_external_openai_sdk_evaluation(external_decision_server):
                 {"type": "predicate", "instructions": "Is this a customer request?"},
             ],
         )
-        answers = typed.model_dump()["answers"]
+        typed_body = typed.model_dump()
+        answers = typed_body["answers"]
         assert [answer.get("name") for answer in answers] == [
             "duplicate",
             "duplicate",
@@ -153,7 +162,13 @@ def test_external_openai_sdk_evaluation(external_decision_server):
         assert [item["value"] for item in candidates] == [True, "true"]
         assert [type(item["value"]) for item in candidates] == [bool, str]
         assert_distribution([item["probability"] for item in candidates])
-        assert typed.usage.output_tokens == len(answers) * tokens_per_question
+        assert_decision_usage(
+            typed_body["usage"],
+            "oai",
+            expected_output_tokens=expected_decision_output_tokens(
+                profile, len(answers)
+            ),
+        )
         assert typed._request_id
         with pytest.raises(sdk.BadRequestError) as error:
             client.decisions.create(
@@ -164,7 +179,7 @@ def test_external_openai_sdk_evaluation(external_decision_server):
 
 
 def test_external_typesafe_sdk_evaluation(external_decision_server):
-    base_url, model, tokens_per_question, profile = external_decision_server
+    base_url, model, profile = external_decision_server
     sdk = _sdk("typesafe_sdk")
     payload = decision_payload(model, "systemone", execution_profile=profile)
     questions = {
@@ -198,7 +213,9 @@ def test_external_typesafe_sdk_evaluation(external_decision_server):
             result.raw_http_response.json(),
             model,
             "systemone",
-            expected_output_tokens=len(questions) * tokens_per_question,
+            expected_output_tokens=expected_decision_output_tokens(
+                profile, len(questions)
+            ),
         )
         with pytest.raises(sdk.TypeSafeUnprocessableEntityError) as error:
             client.system_one(
@@ -212,7 +229,7 @@ def test_external_typesafe_sdk_evaluation(external_decision_server):
 @pytest.mark.sglang
 @pytest.mark.timeout(600)  # Six sequential HTTP calls can each take 60 seconds.
 def test_external_native_sglang_numeric_parity(external_decision_server):
-    base_url, model, _, profile = external_decision_server
+    base_url, model, profile = external_decision_server
     if profile != "sglang":
         pytest.skip("Native SGLang parity applies only to the sglang profile")
     native_url = os.environ.get("DYNAMO_DECISION_NATIVE_URL")
