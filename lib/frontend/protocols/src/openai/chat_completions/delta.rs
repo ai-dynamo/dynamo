@@ -25,10 +25,31 @@ impl NvCreateChatCompletionRequest {
     }
 
     pub fn response_generator(&self, request_id: String) -> DeltaGenerator {
+        self.generator_with(self.inner.stream_options.as_ref(), request_id)
+    }
+
+    /// The generator for a request left as the client sent it. [`Self::response_generator`]
+    /// expects [`Self::enable_usage_for_nonstreaming`] to have rewritten the request first;
+    /// this applies the same rule without changing the request.
+    pub fn response_generator_for_client_request(&self, request_id: String) -> DeltaGenerator {
+        let streaming = self.inner.stream.unwrap_or(false);
+        let mut stream_options = self.inner.stream_options;
+        delta_common::enable_usage_for_nonstreaming(&mut stream_options, streaming);
+        let mut generator = self.generator_with(stream_options.as_ref(), request_id);
+        // SSE drops the root field, so a streaming client gets prompt logprobs through `nvext`.
+        generator.should_return_prompt_logprobs &= !streaming;
+        generator
+    }
+
+    fn generator_with(
+        &self,
+        stream_options: Option<&dynamo_protocols::types::ChatCompletionStreamOptions>,
+        request_id: String,
+    ) -> DeltaGenerator {
         let enable_logprobs =
             self.inner.logprobs.unwrap_or(false) || self.inner.top_logprobs.unwrap_or(0) > 0;
         let options = DeltaGeneratorOptions::new(
-            self.inner.stream_options.as_ref(),
+            stream_options,
             self.return_tokens_as_token_ids,
             enable_logprobs,
             self.nvext(),
@@ -1027,6 +1048,28 @@ mod tests {
                 .to_string()
                 .contains("invalid prompt_logprobs payload")
         );
+    }
+
+    /// The generator for a client's own request returns root prompt logprobs only when the
+    /// client did not ask for a stream.
+    #[test]
+    fn test_client_request_generator_skips_root_prompt_logprobs_when_streaming() {
+        for streaming in [false, true] {
+            let mut request = create_test_request();
+            request.inner.stream = Some(streaming);
+            request.common.prompt_logprobs = Some(1);
+            let mut output = final_backend_output();
+            output.engine_data = Some(Box::new(serde_json::json!({"prompt_logprobs": [
+                null,
+                {"17": {"logprob": -0.25, "rank": 1, "decoded_token": " hello"}}
+            ]})));
+
+            let response = request
+                .response_generator_for_client_request("req-client-stream".to_string())
+                .choice_from_postprocessor(output)
+                .expect("valid prompt logprobs");
+            assert_eq!(response.prompt_logprobs.is_some(), !streaming);
+        }
     }
 
     #[tokio::test]

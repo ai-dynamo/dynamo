@@ -132,7 +132,10 @@ The Rust HTTP server also reads these environment variables, which are not expos
 
   The wait ends when the first non-annotation backend event arrives or the window expires.
   Annotation frames, such as the request ID, do not end the wait. The frontend buffers at most 16 of
-  them; a 17th ends the wait early. For how clients see errors after the wait, see
+  them; a 17th ends the wait early. For chat completions, Responses, and Anthropic messages, a
+  chunk without output does not end the wait either: one with no content, reasoning, refusal, tool
+  call, or finish reason, such as a role-only chunk. The frontend buffers at most 16 of those too,
+  and a 17th ends the wait. For how clients see errors after the wait, see
   [Streaming errors](#streaming-errors).
 </ParamField>
 

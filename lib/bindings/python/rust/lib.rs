@@ -877,6 +877,13 @@ fn register_model<'p>(
         }
     }
 
+    let is_actions = model_type.inner.supports_actions();
+    if is_actions && !matches!(model_input, ModelInput::Text) {
+        return Err(PyValueError::new_err(
+            "register_model: ModelType.Actions requires ModelInput.Text (frames pass through opaque)",
+        ));
+    }
+
     let model_input = match model_input {
         ModelInput::Text => dynamo_model_card::model_type::ModelInput::Text,
         ModelInput::Tokens => dynamo_model_card::model_type::ModelInput::Tokens,
@@ -1005,7 +1012,13 @@ fn register_model<'p>(
         // These model types handle model loading internally. External adapters can
         // opt into the same minimal card without resolving local or HF assets.
         // Ordinary audio registrations retain the builder's metadata and checksum.
-        if is_tensor_based || is_images || is_videos || is_realtime || skip_model_assets {
+        if is_tensor_based
+            || is_images
+            || is_videos
+            || is_realtime
+            || is_actions
+            || skip_model_assets
+        {
             let model_name = model_name.unwrap_or_else(|| source_path.clone());
             let mut card =
                 dynamo_model_card::model_card::ModelDeploymentCard::with_name_only(&model_name);
@@ -1027,15 +1040,13 @@ fn register_model<'p>(
             card.worker_type = worker_type_value;
             card.needs = needs_value.clone();
             card.user_data = user_data_json;
-            // The audio handler resolves aliases to the primary model name.
-            // Preserve the existing alias behavior for other minimal-card types.
-            if is_audios {
+            if is_audios || is_actions {
                 card.set_aliases(model_aliases);
             } else if !model_aliases.is_empty() {
                 tracing::warn!(
                     model_name = %model_name,
                     "Ignoring served-model-name aliases: not supported for \
-                     non-audio minimal model cards"
+                     this minimal model card"
                 );
             }
 
@@ -1443,6 +1454,10 @@ impl ModelType {
     #[classattr]
     const Realtime: Self = ModelType {
         inner: dynamo_model_card::model_type::ModelType::Realtime,
+    };
+    #[classattr]
+    const Actions: Self = ModelType {
+        inner: dynamo_model_card::model_type::ModelType::Actions,
     };
     #[classattr]
     const Classify: Self = ModelType {
