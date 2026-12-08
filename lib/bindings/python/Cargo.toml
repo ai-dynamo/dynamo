@@ -78,7 +78,7 @@ dynamo-model-card = { path = "../../model-card" }
 dynamo-error = { path = "../../error", features = ["http"] }
 dynamo-mocker = { path = "../../mocker" }
 dynamo-mocker-engine = { path = "../../mocker/engine" }
-dynamo-parsers = { version = "=11.0.13" }
+dynamo-parsers = { version = "=12.0.2" }
 dynamo-backend-common = { path = "../../backends/common" }
 dynamo-fpm = { path = "../../fpm" }
 dynamo-kv-state-agent = { path = "../../router/kv-state-agent" }
@@ -180,10 +180,7 @@ debug = true
 strip = false
 
 # Static parser registry from ai-dynamo/frontend-crates#663. Replace
-# with the released versions above once that change is published on crates.io.
+# with the released version above once that change is published on crates.io.
 [patch.crates-io]
-dynamo-parsers = { git = "https://github.com/ai-dynamo/frontend-crates.git", rev = "1740dd8a919168a67ea6da86f07ca3745e3631ff" }
 dynamo-parsers-v2 = { git = "https://github.com/ai-dynamo/frontend-crates.git", rev = "1740dd8a919168a67ea6da86f07ca3745e3631ff" }
-dynamo-protocols = { git = "https://github.com/ai-dynamo/frontend-crates.git", rev = "1740dd8a919168a67ea6da86f07ca3745e3631ff" }
-dynamo-renderer = { git = "https://github.com/ai-dynamo/frontend-crates.git", rev = "1740dd8a919168a67ea6da86f07ca3745e3631ff" }
-dynamo-tokenizers = { git = "https://github.com/ai-dynamo/frontend-crates.git", rev = "1740dd8a919168a67ea6da86f07ca3745e3631ff" }
+dynamo-structural-tag = { git = "https://github.com/ai-dynamo/frontend-crates.git", rev = "1740dd8a919168a67ea6da86f07ca3745e3631ff" }

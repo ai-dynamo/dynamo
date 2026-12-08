@@ -1365,256 +1365,33 @@ fn batch_tool_output_mode(
     }
 }
 
-const GLM_CALL_START: &str = "<tool_call>";
-/// Markers GLM's grammar holds while a prose quote is open.
-const GLM_HELD_MARKERS: [&str; 7] = [
-    GLM_CALL_START,
-    "</tool_call>",
-    "<arg_key>",
-    "</arg_key>",
-    "<arg_value>",
-    "<think>",
-    "</think>",
-];
-
-/// Prose GLM emitted since its grammar last consumed control syntax. Its quotes
-/// decide whether a marker held at EOF is literal.
-#[derive(Default)]
-struct GlmProse {
-    text: String,
-    reasoning: Option<bool>,
-}
-
-impl GlmProse {
-    fn of(events: &[UnifiedParserEvent]) -> Self {
-        let mut prose = Self::default();
-        events.iter().for_each(|event| prose.observe(event));
-        prose
-    }
-
-    fn observe(&mut self, event: &UnifiedParserEvent) {
-        match event {
-            UnifiedParserEvent::Text(text) => self.push(false, text),
-            UnifiedParserEvent::Reasoning(text) => self.push(true, text),
-            UnifiedParserEvent::ToolCall(call) if call.complete => self.text.clear(),
-            _ => {}
-        }
-    }
-
-    fn push(&mut self, reasoning: bool, text: &str) {
-        if self.reasoning != Some(reasoning) {
-            self.text.clear();
-            self.reasoning = Some(reasoning);
-        }
-        self.text.push_str(text);
-    }
-
-    /// The grammar consumed `marker` as control: quotes before it no longer apply.
-    fn control(&mut self, marker: &str) {
-        self.text.clear();
-        match marker {
-            "<think>" => self.reasoning = Some(true),
-            "</think>" => self.reasoning = Some(false),
-            _ => {}
-        }
-    }
-
-    fn resume_state(&self, initial: UnifiedParserStartingState) -> UnifiedParserStartingState {
-        match self.reasoning {
-            _ if initial == UnifiedParserStartingState::Response => initial,
-            Some(true) => UnifiedParserStartingState::Reasoning,
-            Some(false) => UnifiedParserStartingState::None,
-            None => initial,
-        }
-    }
-
-    fn literal(&mut self, initial: UnifiedParserStartingState, text: &str) -> UnifiedParserEvent {
-        let reasoning = self.resume_state(initial) == UnifiedParserStartingState::Reasoning;
-        self.push(reasoning, text);
-        if reasoning {
-            UnifiedParserEvent::Reasoning(text.to_string())
-        } else {
-            UnifiedParserEvent::Text(text.to_string())
-        }
-    }
-}
-
-/// A tool call GLM's grammar can only close at EOF.
-struct GlmUnfinishedCall {
-    /// Offset of the call in the held input.
-    start: usize,
-    /// Events the held input produces before the call.
-    events: Vec<UnifiedParserEvent>,
-}
-
-/// Whether `text` opens a tool call that GLM's grammar owns: a tool name before
-/// the first argument marker.
-fn glm_owns_call(text: &str) -> bool {
-    text.strip_prefix(GLM_CALL_START).is_some_and(|body| {
-        let name = body.split('<').next().unwrap_or(body).trim();
-        !name.is_empty()
-            && name
-                .chars()
-                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.'))
-    })
-}
-
-/// Start of a trailing owned call with no closer after it, which the response
-/// drops as unfinished.
-fn glm_trailing_open_call(content: &str) -> Option<usize> {
-    let start = content.rfind(GLM_CALL_START)?;
-    let call = &content[start..];
-    (glm_owns_call(call) && !call.contains("</tool_call>")).then_some(start)
-}
-
-/// Resolve the input a quote-aware GLM grammar still holds at EOF, as the end of
-/// the response.
-///
-/// A prose quote can hold markers until EOF. A held marker is literal if its
-/// quote closes before the next owned call; otherwise the grammar parses from
-/// it. Returns the call the grammar leaves open, with the events before it.
-/// Their calls are numbered from `calls`, the count already parsed.
-fn resolve_glm_pending(
-    parser: &mut dyn UnifiedParser,
-    pending: &str,
-    mut prose: GlmProse,
-    initial: UnifiedParserStartingState,
-    mut calls: usize,
-) -> anyhow::Result<Option<GlmUnfinishedCall>> {
-    let mut events = Vec::new();
-    let mut start = 0;
-    while pending[start..].contains(GLM_CALL_START) {
-        let rest = &pending[start..];
-        let Some(marker) = GLM_HELD_MARKERS
-            .into_iter()
-            .find(|marker| rest.starts_with(marker))
-        else {
-            break;
-        };
-        let segment_end = rest
-            .match_indices(GLM_CALL_START)
-            .map(|(at, _)| at)
-            .find(|&at| at > 0 && glm_owns_call(&rest[at..]))
-            .unwrap_or(rest.len());
-        let segment = &rest[..segment_end];
-        let can_close = ['"', '\'', '`']
-            .into_iter()
-            .any(|quote| prose.text.contains(quote) && segment.contains(quote));
-        let held = prose.text.len();
-        let quoted = can_close.then(|| format!("{}{segment}", prose.text));
-        let control = quoted.as_deref().map_or(Some(held), |quoted| {
-            first_unquoted_markers_position_after(quoted, &GLM_HELD_MARKERS, held)
-        });
-        if control != Some(held) {
-            let end = control.map_or(segment_end, |end| end - held);
-            events.push(prose.literal(initial, &rest[..end]));
-            start += end;
-            continue;
-        }
-        parser.reset();
-        parser.initialize_request(UnifiedParserInit {
-            starting_state: prose.resume_state(initial),
-            ..UnifiedParserInit::default()
-        })?;
-        let mut output = UnifiedParserOutput::default();
-        parser.parse_into(rest, &mut output)?;
-        let open = parser.has_pending_native_tool_call();
-        let held = parser.reset();
-        // A bare invoke left open recovers at EOF through the grammar's own finish.
-        if open && !held.starts_with(GLM_CALL_START) || !open && held.len() == rest.len() {
-            break;
-        }
-        prose.control(marker);
-        let completed: HashSet<_> = output
-            .events
-            .iter()
-            .filter_map(|event| match event {
-                UnifiedParserEvent::ToolCall(call) if call.complete => Some(call.tool_index),
-                _ => None,
-            })
-            .collect();
-        let offset = calls;
-        for mut event in output.events {
-            if let UnifiedParserEvent::ToolCall(call) = &mut event {
-                // Argument deltas of the call left open never complete.
-                if !completed.contains(&call.tool_index) {
-                    continue;
-                }
-                call.tool_index += offset;
-                calls = calls.max(call.tool_index + 1);
-            }
-            prose.observe(&event);
-            events.push(event);
-        }
-        start = pending.len() - held.len();
-        if open {
-            return Ok(Some(GlmUnfinishedCall { start, events }));
-        }
-    }
-    Ok(None)
-}
-
-/// Start of the tool call GLM's grammar leaves open at the end of `input`.
+/// Ask the registered grammar which native call remains unfinished.
 pub(super) fn glm_unfinished_call(
     family: &str,
     input: &str,
     starting_state: UnifiedParserStartingState,
 ) -> anyhow::Result<Option<usize>> {
-    let mut parser = create_unified_parser_for_family(family, &[])?;
-    parser.initialize_request(UnifiedParserInit {
-        starting_state,
-        ..UnifiedParserInit::default()
-    })?;
-    let mut output = UnifiedParserOutput::default();
-    parser.parse_into(input, &mut output)?;
-    let open = parser.has_pending_native_tool_call();
-    let pending = parser.reset();
-    let held = input.len() - pending.len();
-    if open || !quote_aware_parsing() {
-        return Ok((open && pending.starts_with(GLM_CALL_START)).then_some(held));
-    }
-    let prose = GlmProse::of(&output.events);
-    let call = resolve_glm_pending(parser.as_mut(), &pending, prose, starting_state, 0)?;
-    Ok(call.map(|call| held + call.start))
+    let descriptor = &registration(family)
+        .ok_or_else(|| anyhow::anyhow!("unknown parser family '{family}'"))?
+        .descriptor;
+    unfinished_native_call(descriptor, input, starting_state)
 }
 
-/// Finish a batch GLM parse. Returns whether the output ends inside a tool call.
-fn finish_glm_batch(
-    parser: &mut dyn UnifiedParser,
+fn unfinished_native_call(
+    descriptor: &UnifiedParserDescriptor,
     input: &str,
-    init: &UnifiedParserInit,
-    output: &mut UnifiedParserOutput,
-) -> anyhow::Result<bool> {
-    let open = parser.has_pending_native_tool_call();
-    let held_call = open || (quote_aware_parsing() && input.contains(GLM_CALL_START));
-    if !held_call {
-        output.append(&mut parser.finish()?);
-        return Ok(false);
+    starting_state: UnifiedParserStartingState,
+) -> anyhow::Result<Option<usize>> {
+    let Some(inspect) = descriptor.unfinished_native_call_start else {
+        return Ok(None);
+    };
+    if starting_state == UnifiedParserStartingState::Reasoning
+        && let Some((opener, _)) = descriptor.reasoning_markers
+    {
+        let source = format!("{opener}{input}");
+        return inspect(&source).map(|start| start.map(|start| start.saturating_sub(opener.len())));
     }
-    let pending = parser.reset();
-    if open && pending.starts_with(GLM_CALL_START) {
-        return Ok(true);
-    }
-    if !open {
-        if pending.is_empty() {
-            return Ok(false);
-        }
-        let prose = GlmProse::of(&output.events);
-        let calls = GlmEmitted::of(&output.events).calls;
-        if let Some(call) =
-            resolve_glm_pending(parser, &pending, prose, init.starting_state, calls)?
-        {
-            output.events.extend(call.events);
-            return Ok(true);
-        }
-    }
-    // A bare invoke or literal held input: the grammar's own finish decides.
-    parser.reset();
-    parser.initialize_request(init.clone())?;
-    *output = UnifiedParserOutput::default();
-    parser.parse_into(input, output)?;
-    output.append(&mut parser.finish()?);
-    Ok(false)
+    inspect(input)
 }
 
 /// Merge adjacent same-kind text/reasoning deltas so one `push` does not become three
@@ -1736,7 +1513,6 @@ struct GlmNativeStreamState {
     source: String,
     prefix: Option<std::sync::Arc<str>>,
     starting_state: UnifiedParserStartingState,
-    prose: GlmProse,
     emitted: GlmEmitted,
 }
 
@@ -1749,12 +1525,6 @@ struct GlmEmitted {
 }
 
 impl GlmEmitted {
-    fn of(events: &[UnifiedParserEvent]) -> Self {
-        let mut emitted = Self::default();
-        events.iter().for_each(|event| emitted.observe(event));
-        emitted
-    }
-
     fn observe(&mut self, event: &UnifiedParserEvent) {
         match event {
             UnifiedParserEvent::Text(text) => self.text += text.len(),
@@ -1802,32 +1572,16 @@ impl GlmNativeStreamState {
 
     fn observe(&mut self, events: &[UnifiedParserEvent]) {
         for event in events {
-            self.prose.observe(event);
             self.emitted.observe(event);
         }
     }
 
-    /// Whether the call left open starts at a `<tool_call>` opener. A bare invoke
-    /// left open recovers at EOF instead.
-    fn open_call_has_opener(&self, family: &str) -> anyhow::Result<bool> {
-        if glm_trailing_open_call(&self.source).is_some() {
-            return Ok(true);
-        }
-        let mut parser = create_unified_parser_for_family(family, &[])?;
-        parser.initialize_request(UnifiedParserInit {
-            starting_state: self.starting_state,
-            ..UnifiedParserInit::default()
-        })?;
-        let mut output = UnifiedParserOutput::default();
-        if let Some(prefix) = &self.prefix {
-            parser.parse_into(prefix, &mut output)?;
-        }
-        parser.parse_into(&self.source, &mut output)?;
-        Ok(parser.reset().starts_with(GLM_CALL_START))
-    }
-
     /// The parser's exact flush of the stream, after what it already emitted.
-    fn replay(self, parser: &mut dyn UnifiedParser) -> anyhow::Result<Vec<UnifiedParserEvent>> {
+    fn replay(
+        self,
+        parser: &mut dyn UnifiedParser,
+        source_end: usize,
+    ) -> anyhow::Result<Vec<UnifiedParserEvent>> {
         parser.reset();
         parser.initialize_request(UnifiedParserInit {
             starting_state: self.starting_state,
@@ -1837,7 +1591,7 @@ impl GlmNativeStreamState {
         if let Some(prefix) = &self.prefix {
             parser.parse_into(prefix, &mut output)?;
         }
-        parser.parse_into(&self.source, &mut output)?;
+        parser.parse_into(&self.source[..source_end], &mut output)?;
         output.append(&mut parser.finish()?);
         Ok(self.emitted.unseen(output.events))
     }
@@ -2593,62 +2347,32 @@ impl ChoiceState {
         events
     }
 
-    /// GLM's grammar accepts a last call without its closer at EOF. Report that
-    /// call as truncated and keep what the held input yields before it.
+    /// Keep output before the unfinished call the registered grammar identifies.
     fn finish_glm(&mut self) -> Option<Vec<UnifiedParserEvent>> {
         let NativeGrammarState::Glm(glm) = &mut self.native_grammar_state else {
             return None;
         };
-        let mut glm = std::mem::take(glm);
-        if self.parser.has_pending_native_tool_call() {
-            match glm.open_call_has_opener(&self.descriptor.family) {
-                Ok(true) => {}
-                Ok(false) => return None,
-                Err(error) => {
-                    tracing::warn!(
-                        error = %error,
-                        family = %self.descriptor.family,
-                        "GLM open-call check failed; using the parser's finish"
-                    );
-                    return None;
-                }
+        let glm = std::mem::take(glm);
+        let prefix = glm.prefix.as_deref().unwrap_or_default();
+        let source = format!("{prefix}{}", glm.source);
+        let result = unfinished_native_call(self.descriptor, &source, glm.starting_state).and_then(
+            |start| {
+                let Some(start) = start else {
+                    return Ok(None);
+                };
+                let start = start.saturating_sub(prefix.len());
+                self.suppress_unfinished_call(glm.source.len() - start);
+                glm.replay(self.parser.as_mut(), start).map(Some)
+            },
+        );
+        match result {
+            Ok(events) => events,
+            Err(error) => {
+                self.failed = true;
+                self.parse_error = Some(error);
+                Some(Vec::new())
             }
-            let pending = self.parser.reset();
-            self.suppress_unfinished_call(pending.len());
-            return Some(Vec::new());
         }
-        if !quote_aware_parsing() || !glm.source.contains(GLM_CALL_START) {
-            return None;
-        }
-        let pending = self.parser.reset();
-        if pending.is_empty() {
-            return Some(Vec::new());
-        }
-        let prose = std::mem::take(&mut glm.prose);
-        let calls = glm.emitted.calls;
-        let resolved = match resolve_glm_pending(
-            self.parser.as_mut(),
-            &pending,
-            prose,
-            glm.starting_state,
-            calls,
-        ) {
-            Ok(Some(call)) => {
-                self.suppress_unfinished_call(pending.len() - call.start);
-                Ok(call.events)
-            }
-            Ok(None) => glm.replay(self.parser.as_mut()),
-            Err(error) => Err(error),
-        };
-        Some(resolved.unwrap_or_else(|error| {
-            tracing::warn!(
-                error = %error,
-                family = %self.descriptor.family,
-                "GLM end-of-stream resolution failed; recovering buffered text"
-            );
-            self.failed = true;
-            text_delta(pending)
-        }))
     }
 
     fn suppress_unfinished_call(&mut self, suppressed_bytes: usize) {
@@ -3245,10 +2969,12 @@ fn parse_complete_in_mode(
     let native = matches!(&effective_mode, UnifiedToolOutputMode::Native);
     let glm_native =
         descriptor.native_grammar == dynamo_parsers_v2::unified::NativeGrammar::GlmXml && native;
-    let retained = glm_native
-        .then(|| glm_trailing_open_call(content))
-        .flatten()
-        .unwrap_or(content.len());
+    let unfinished = if glm_native {
+        unfinished_native_call(descriptor, content, UnifiedParserStartingState::None)?
+    } else {
+        None
+    };
+    let retained = unfinished.unwrap_or(content.len());
     let starting_state = policy.batch_starting_state(family, &content[..retained])?;
     let structured_json_end = if policy.owns_structured_json(starting_state, &effective_mode) {
         match StructuredJsonDocument::default().scan(&content[..retained]) {
@@ -3280,19 +3006,15 @@ fn parse_complete_in_mode(
     let mut text = String::new();
     let mut reasoning = String::new();
     let mut tool_calls = Vec::new();
-    let (structured_json, parser_input) = content.split_at(structured_json_end);
+    let (structured_json, parser_input) = content[..retained].split_at(structured_json_end);
     let mut parsed = UnifiedParserOutput::default();
     parser.parse_into(parser_input, &mut parsed)?;
-    let incomplete_native_call = if glm_native {
-        finish_glm_batch(parser.as_mut(), parser_input, &init, &mut parsed)?
+    parsed.append(&mut if confirmed_eos {
+        parser.finish_at_eos()?
     } else {
-        parsed.append(&mut if confirmed_eos {
-            parser.finish_at_eos()?
-        } else {
-            parser.finish()?
-        });
-        false
-    };
+        parser.finish()?
+    });
+    let incomplete_native_call = unfinished.is_some();
     let mut output = UnifiedParserOutput::default();
     output.push_text(structured_json);
     output.append(&mut parsed);

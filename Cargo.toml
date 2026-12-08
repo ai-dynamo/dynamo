@@ -112,7 +112,7 @@ dynamo-lpx = { path = "lib/backends/lpx", version = "1.9.0" }
 dynamo-triton = { path = "lib/backends/triton", version = "1.9.0" }
 dynamo-rl = { path = "lib/rl", version = "1.9.0" }
 dynamo-tokenizers = { version = "=4.3.2" }
-dynamo-renderer = { version = "=10.5.0" }
+dynamo-renderer = { version = "=11.0.1" }
 dynamo-tokens = { path = "lib/tokens", version = "1.9.0" }
 dynamo-truthy = { path = "lib/truthy", version = "1.9.0" }
 dynamo-env-names = { path = "lib/env-names", version = "1.9.0" }
@@ -146,9 +146,9 @@ dynamo-scheduler = { path = "lib/router/scheduler", version = "1.9.0" }
 dynamo-session-affinity = { path = "lib/router/session-affinity", version = "1.9.0" }
 dynamo-slot-tracker = { path = "lib/router/slot-tracker", version = "1.9.0" }
 dynamo-worker-selection = { path = "lib/router/worker-selection", version = "1.9.0" }
-dynamo-protocols = { version = "=10.0.2" }
+dynamo-protocols = { version = "=11.1.0" }
 dynamo-decisions = { version = "=0.1.2", features = ["utoipa"] }
-dynamo-parsers = { version = "=11.0.13" }
+dynamo-parsers = { version = "=12.0.2" }
 
 # Published on crates.io. To see all available versions:
 #   web:          https://crates.io/crates/dynamo-parsers-v2/versions
@@ -311,10 +311,7 @@ debug = true
 strip = false
 
 # Static parser registry from ai-dynamo/frontend-crates#663. Replace
-# with the released versions above once that change is published on crates.io.
+# with the released version above once that change is published on crates.io.
 [patch.crates-io]
-dynamo-parsers = { git = "https://github.com/ai-dynamo/frontend-crates.git", rev = "1740dd8a919168a67ea6da86f07ca3745e3631ff" }
 dynamo-parsers-v2 = { git = "https://github.com/ai-dynamo/frontend-crates.git", rev = "1740dd8a919168a67ea6da86f07ca3745e3631ff" }
-dynamo-protocols = { git = "https://github.com/ai-dynamo/frontend-crates.git", rev = "1740dd8a919168a67ea6da86f07ca3745e3631ff" }
-dynamo-renderer = { git = "https://github.com/ai-dynamo/frontend-crates.git", rev = "1740dd8a919168a67ea6da86f07ca3745e3631ff" }
-dynamo-tokenizers = { git = "https://github.com/ai-dynamo/frontend-crates.git", rev = "1740dd8a919168a67ea6da86f07ca3745e3631ff" }
+dynamo-structural-tag = { git = "https://github.com/ai-dynamo/frontend-crates.git", rev = "1740dd8a919168a67ea6da86f07ca3745e3631ff" }
