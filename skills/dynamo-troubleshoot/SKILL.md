@@ -1,6 +1,6 @@
 ---
-name: troubleshoot-dynamo
-description: Diagnose failed or unhealthy Dynamo deployments using read-only evidence collection. Use when pods, model-cache jobs, PVCs, workers, frontend/router health, endpoints, or benchmark jobs fail; do not use for normal recipe bring-up (deploy-dynamo-recipe), feature or router-mode configuration such as KV routing setup (dynamo-router-starter), or proactive interconnect checks on healthy deployments (dynamo-interconnect-check).
+name: dynamo-troubleshoot
+description: Diagnose failed or unhealthy Dynamo deployments using read-only evidence collection. Use when pods, model-cache jobs, PVCs, workers, frontend/router health, endpoints, or benchmark jobs fail; do not use for normal recipe bring-up (dynamo-deploy-recipe), feature or router-mode configuration such as KV routing setup (dynamo-router-starter), or proactive interconnect checks on healthy deployments (dynamo-interconnect-check).
 license: Apache-2.0
 metadata:
   author: Dan Gil <dagil@nvidia.com>
@@ -31,13 +31,13 @@ without mutating the cluster.
 
 | Request | Correct Skill | Why |
 | --- | --- | --- |
-| Deploy a new serving recipe or perform normal bring-up | `deploy-dynamo-recipe` | Normal deployment comes before failure triage |
+| Deploy a new serving recipe or perform normal bring-up | `dynamo-deploy-recipe` | Normal deployment comes before failure triage |
 | Enable or change router modes (such as KV-aware routing) on a healthy frontend | `dynamo-router-starter` | Feature and router-mode configuration is not failure troubleshooting |
 | Proactively verify NIXL, UCX, RDMA, or NVLink readiness on a healthy disaggregated deployment | `dynamo-interconnect-check` | Healthy-deployment fabric verification belongs to interconnect validation |
 
-When a request matches any row above, do not invoke `troubleshoot-dynamo` or
+When a request matches any row above, do not invoke `dynamo-troubleshoot` or
 run cluster probes. Name the correct sibling skill, explain why
-`troubleshoot-dynamo` does not apply, and stop.
+`dynamo-troubleshoot` does not apply, and stop.
 
 ## Prerequisites
 
@@ -134,11 +134,11 @@ Invoke via the agentskills.io `run_script()` protocol with parameterized argumen
 - **Deployment-scoped triage:** pass `--namespace "${NAMESPACE}" --deployment-name "${DEPLOYMENT_NAME}"` to include `describe dynamographdeployment` output alongside pod descriptions and current plus `--previous` container logs (leaving `--outdir` unset uses the collector's private temporary directory).
 - **Offline bundle triage:** inspect the user-supplied bundle file or directory, fill all 7 Output Contract fields with concrete evidence from the bundle, and give the scoped `scripts/collect_dynamo_debug_bundle.py` command for post-fix verification.
 
-Negative-case handoff examples (when `troubleshoot-dynamo` does not apply):
+Negative-case handoff examples (when `dynamo-troubleshoot` does not apply):
 
-- **KV routing enablement request:** "`troubleshoot-dynamo` is for diagnosing active failures, not configuring router features. Use `dynamo-router-starter` to enable KV-aware routing (`DYN_ROUTER_MODE=kv`) and smoke-test the endpoint."
-- **Normal recipe deployment request:** "`troubleshoot-dynamo` diagnoses failed deployments, not normal bring-up. Use `deploy-dynamo-recipe` to deploy the selected recipe."
-- **Proactive NIXL readiness check on a healthy deployment:** "`troubleshoot-dynamo` handles broken or unhealthy deployments. Because your deployment is running and healthy, use `dynamo-interconnect-check` to validate RDMA/NVLink and NIXL transport readiness."
+- **KV routing enablement request:** "`dynamo-troubleshoot` is for diagnosing active failures, not configuring router features. Use `dynamo-router-starter` to enable KV-aware routing (`DYN_ROUTER_MODE=kv`) and smoke-test the endpoint."
+- **Normal recipe deployment request:** "`dynamo-troubleshoot` diagnoses failed deployments, not normal bring-up. Use `dynamo-deploy-recipe` to deploy the selected recipe."
+- **Proactive NIXL readiness check on a healthy deployment:** "`dynamo-troubleshoot` handles broken or unhealthy deployments. Because your deployment is running and healthy, use `dynamo-interconnect-check` to validate RDMA/NVLink and NIXL transport readiness."
 
 ## Output Contract
 

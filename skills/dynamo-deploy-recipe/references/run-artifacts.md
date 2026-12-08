@@ -5,7 +5,7 @@ SPDX-License-Identifier: Apache-2.0
 
 # Deployment Artifact Contract
 
-Canonical deployment artifact layout for `deploy-dynamo-recipe`.
+Canonical deployment artifact layout for `dynamo-deploy-recipe`.
 
 ## Deployment Root
 

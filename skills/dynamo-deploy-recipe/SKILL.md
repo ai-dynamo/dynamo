@@ -1,6 +1,6 @@
 ---
-name: deploy-dynamo-recipe
-description: Deploy one DynamoGraphDeployment (DGD) manifest on Kubernetes and prove it with a gated OpenAI-compatible smoke test. Supports standalone deployment from a DGD YAML or recipe path as well as optimization-loop handoffs from user-interviewer or hypothesis-challenger; do not use to search or select recipes (find-serving-recipe), configure router modes (dynamo-router-starter), validate NIXL/RDMA transport (dynamo-interconnect-check), or diagnose already-failed clusters (troubleshoot-dynamo).
+name: dynamo-deploy-recipe
+description: Deploy one DynamoGraphDeployment (DGD) manifest on Kubernetes and prove it with a gated OpenAI-compatible smoke test. Supports standalone deployment from a DGD YAML or recipe path as well as optimization-loop handoffs from user-interviewer or hypothesis-challenger; do not use to search or select recipes (dynamo-find-serving-recipe), configure router modes (dynamo-router-starter), validate NIXL/RDMA transport (dynamo-interconnect-check), or diagnose already-failed clusters (dynamo-troubleshoot).
 license: Apache-2.0
 metadata:
   author: NVIDIA Dynamo Team <dynamo@nvidia.com>
@@ -41,13 +41,13 @@ performance, or create new recipes.
 
 | Request | Correct Skill | Why |
 | --- | --- | --- |
-| Search catalogs or choose the best serving recipe for a model and GPU budget | `find-serving-recipe` | Recipe discovery happens before deployment |
+| Search catalogs or choose the best serving recipe for a model and GPU budget | `dynamo-find-serving-recipe` | Recipe discovery happens before deployment |
 | Change or compare router modes (`round-robin`, `kv`, `least-loaded`) on a running frontend | `dynamo-router-starter` | Router tuning runs on an existing deployment |
 | Confirm NIXL/UCX/RDMA/NVLink transport health after a disaggregated deploy | `dynamo-interconnect-check` | Fabric validation runs after pods are up |
-| Diagnose an already-broken deployment, CrashLoopBackOff, or stuck PVC | `troubleshoot-dynamo` | Failure bundle triage comes before redeploy |
+| Diagnose an already-broken deployment, CrashLoopBackOff, or stuck PVC | `dynamo-troubleshoot` | Failure bundle triage comes before redeploy |
 
-When a request matches any row above, do not invoke `deploy-dynamo-recipe`. Name the correct sibling skill, explain why
-`deploy-dynamo-recipe` does not apply, and stop.
+When a request matches any row above, do not invoke `dynamo-deploy-recipe`. Name the correct sibling skill, explain why
+`dynamo-deploy-recipe` does not apply, and stop.
 
 ## Inputs
 
@@ -364,7 +364,7 @@ The nearest README at or above the recipe directory names the prerequisite manif
 
 Negative-case handoff (recipe search):
 
-> Choosing a serving recipe belongs to `find-serving-recipe`, not `deploy-dynamo-recipe`. Run `find-serving-recipe` first to produce a verified recipe dossier, then pass the selected DGD to `deploy-dynamo-recipe`.
+> Choosing a serving recipe belongs to `dynamo-find-serving-recipe`, not `dynamo-deploy-recipe`. Run `dynamo-find-serving-recipe` first to produce a verified recipe dossier, then pass the selected DGD to `dynamo-deploy-recipe`.
 
 ## Required Output
 
@@ -397,10 +397,10 @@ iteration eventually succeeds).
 
 ## Out Of Scope
 
-- catalog search, DGD selection, or DGD substitution (`find-serving-recipe`)
+- catalog search, DGD selection, or DGD substitution (`dynamo-find-serving-recipe`)
 - router mode setup or comparisons (`dynamo-router-starter`)
 - disaggregated NIXL/RDMA transport verification (`dynamo-interconnect-check`)
-- active failure bundle diagnosis (`troubleshoot-dynamo`)
+- active failure bundle diagnosis (`dynamo-troubleshoot`)
 - benchmark execution or AIPerf result parsing
 - optimization hypotheses or challenger reviews
 - authoring new recipes from scratch

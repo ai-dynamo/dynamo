@@ -1,6 +1,6 @@
 ---
-name: find-serving-recipe
-description: Answers "for this model, this hardware, this GPU budget and this workload, what is the best known serving configuration, and how much do I trust it?" by walking an ordered set of recipe catalogs with provenance gates, and writes an immutable recipe dossier recording what was found, where, and at what confidence. Use for baseline selection or mid-engagement candidate hunting before deriving a config from scratch; do not use to deploy a DGD (deploy-dynamo-recipe), configure router modes (dynamo-router-starter), validate NIXL/RDMA transport (dynamo-interconnect-check), or diagnose failures (troubleshoot-dynamo).
+name: dynamo-find-serving-recipe
+description: Answers "for this model, this hardware, this GPU budget and this workload, what is the best known serving configuration, and how much do I trust it?" by walking an ordered set of recipe catalogs with provenance gates, and writes an immutable recipe dossier recording what was found, where, and at what confidence. Use for baseline selection or mid-engagement candidate hunting before deriving a config from scratch; do not use to deploy a DGD (dynamo-deploy-recipe), configure router modes (dynamo-router-starter), validate NIXL/RDMA transport (dynamo-interconnect-check), or diagnose failures (dynamo-troubleshoot).
 license: Apache-2.0
 user-invocable: true
 metadata:
@@ -29,13 +29,13 @@ config as deployable.
 
 | Request | Correct Skill | Why |
 | --- | --- | --- |
-| Deploy a selected `deploy.yaml` or `DynamoGraphDeployment` | `deploy-dynamo-recipe` | This skill only finds and grades recipes; it never deploys |
+| Deploy a selected `deploy.yaml` or `DynamoGraphDeployment` | `dynamo-deploy-recipe` | This skill only finds and grades recipes; it never deploys |
 | Enable or compare frontend router modes (`kv`, `round-robin`, etc.) | `dynamo-router-starter` | Router mode configuration is separate from recipe discovery |
 | Validate NIXL/UCX/RDMA/NVLink transport on a deployed disagg workload | `dynamo-interconnect-check` | Fabric verification runs after deployment |
-| Diagnose crashing pods, stuck PVCs, or failing endpoints | `troubleshoot-dynamo` | Active failure triage belongs to troubleshooting |
+| Diagnose crashing pods, stuck PVCs, or failing endpoints | `dynamo-troubleshoot` | Active failure triage belongs to troubleshooting |
 
-When a request matches any row above, do not invoke `find-serving-recipe`. Name the correct sibling
-skill, explain why `find-serving-recipe` does not apply, and stop.
+When a request matches any row above, do not invoke `dynamo-find-serving-recipe`. Name the correct sibling
+skill, explain why `dynamo-find-serving-recipe` does not apply, and stop.
 
 ## Instructions
 
@@ -254,9 +254,9 @@ Standalone recipe-catalog scan output layout (when no `EXP_ROOT` is set):
 
 Example verdict grading:
 
-- **Tier 4 SemiAnalysis / InferenceX config (or `*-sa/` / `agentic/` port):** Always grade `ceiling-only` (headroom reference only, attach simulated speculative-decoding caveat when applicable, never hand to `deploy-dynamo-recipe`).
+- **Tier 4 SemiAnalysis / InferenceX config (or `*-sa/` / `agentic/` port):** Always grade `ceiling-only` (headroom reference only, attach simulated speculative-decoding caveat when applicable, never hand to `dynamo-deploy-recipe`).
 - **Tier 0 entry with `status: experimental` and target `recommended: true`:** Cap at `hypothesis` (entry-level `status` gates every target), record the failed `status: validated` condition, and continue walking Tier 1+.
-- **Negative-case handoff (deployment request):** "`find-serving-recipe` discovers and grades configurations but never deploys. Pass the selected DGD manifest to `deploy-dynamo-recipe`."
+- **Negative-case handoff (deployment request):** "`dynamo-find-serving-recipe` discovers and grades configurations but never deploys. Pass the selected DGD manifest to `dynamo-deploy-recipe`."
 
 ## Output: the recipe dossier
 
