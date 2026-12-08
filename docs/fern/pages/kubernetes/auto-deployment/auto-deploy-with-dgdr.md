@@ -205,7 +205,10 @@ kubectl create secret generic hf-token-secret \
 
 <Step title="Enable the Planner for runtime autoscaling">
 
-The **Planner** provides runtime autoscaling for disaggregated deployments: it adjusts prefill and decode replica counts to meet your SLA targets as traffic fluctuates. Enable it by setting `features.planner` to a PlannerConfig; DGDR passes the object through to the Planner service and generates Planner support in the final DGD.
+For a complete first deployment with a GPU budget and verification commands, follow
+[Get Started with Planner](planner-get-started.mdx).
+
+The **Planner** provides runtime autoscaling: it adjusts worker replica counts as traffic changes, in aggregated deployments and, with prefill and decode scaled separately, in disaggregated ones. Its default target scales on engine load; TTFT and ITL targets (`ttft_ms`, `itl_ms`) apply only with `optimization_target: sla` (see [Choose a Planner Mode](../../developer-guide/knowledge-base/modular-components/planner/choose-planner-mode.md)). Enable it by setting `features.planner` to a PlannerConfig; DGDR passes the object through to the Planner service and generates Planner support in the final DGD.
 
 ```yaml
 spec:
@@ -270,7 +273,7 @@ deploy the reviewed snapshot, enable `autoApply`:
 
 ```bash
 kubectl patch dgdr my-model -n <namespace> --type=merge \
-  -p '{"spec":{"runtimeVersionOverride":"1.7.0"}}'
+  -p '{"spec":{"runtimeVersionOverride":"1.7.1"}}'
 kubectl patch dgdr my-model -n <namespace> --type=merge \
   -p '{"spec":{"autoApply":true}}'
 ```

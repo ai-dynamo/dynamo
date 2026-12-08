@@ -37,6 +37,7 @@ use super::{
     metrics::process_chat_response_and_observe_metrics as process_response_and_observe_metrics,
     service_v2::{self, BackendErrorCheck},
 };
+use dynamo_discovery::types::Annotated;
 use dynamo_frontend_protocols::ValidateRequest;
 use dynamo_frontend_protocols::agents::input_trigger::classify_anthropic_request;
 use dynamo_frontend_protocols::anthropic::stream_converter::AnthropicStreamConverter;
@@ -54,7 +55,6 @@ use dynamo_frontend_protocols::openai::chat_completions::{
     NvCreateChatCompletionRequest, NvCreateChatCompletionResponse,
     NvCreateChatCompletionStreamResponse, aggregator::ChatCompletionAggregator,
 };
-use dynamo_frontend_protocols::types::Annotated;
 use dynamo_frontend_protocols::unified::UnifiedRequest;
 use dynamo_http_server::disconnect::{ConnectionHandle, create_connection_monitor};
 use dynamo_metrics::request::{CancellationLabels, Endpoint, ErrorType, InflightGuard};
@@ -1170,6 +1170,9 @@ async fn list_models(
     State(state): State<Arc<service_v2::State>>,
     headers: HeaderMap,
 ) -> Result<Response, super::openai::ErrorResponse> {
+    if !headers.contains_key("anthropic-version") {
+        return super::openai::list_models_openai(State(state)).await;
+    }
     super::openai::check_ready(&state)?;
 
     let created = SystemTime::now()
@@ -1183,64 +1186,37 @@ async fn list_models(
     let card_map = build_model_context_map(&state);
     let (cw_override, mot_override) = model_env_overrides();
 
-    if headers.contains_key("anthropic-version") {
-        let created_at = chrono::DateTime::from_timestamp(created as i64, 0)
-            .unwrap_or_default()
-            .format("%Y-%m-%dT%H:%M:%SZ")
-            .to_string();
-        let data: Vec<serde_json::Value> = models
-            .iter()
-            .map(|name| {
-                let mut obj = serde_json::json!({
-                    "id": name,
-                    "display_name": name,
-                    "type": "model",
-                    "created_at": created_at,
-                });
-                if let Some(cw) = resolve_context_window(&state, name, &card_map, cw_override) {
-                    obj["max_input_tokens"] = serde_json::json!(cw);
-                }
-                if let Some(mot) = mot_override {
-                    obj["max_tokens"] = serde_json::json!(mot);
-                }
-                obj
-            })
-            .collect();
-        let first_id = data
-            .first()
-            .and_then(|d| d["id"].as_str().map(String::from));
-        let last_id = data.last().and_then(|d| d["id"].as_str().map(String::from));
-        return Ok(Json(serde_json::json!({
-            "data": data,
-            "has_more": false,
-            "first_id": first_id,
-            "last_id": last_id,
-        }))
-        .into_response());
-    }
-
-    // OpenAI format fallback
+    let created_at = chrono::DateTime::from_timestamp(created as i64, 0)
+        .unwrap_or_default()
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
     let data: Vec<serde_json::Value> = models
         .iter()
         .map(|name| {
             let mut obj = serde_json::json!({
                 "id": name,
-                "object": "model",
-                "created": created,
-                "owned_by": "nvidia",
+                "display_name": name,
+                "type": "model",
+                "created_at": created_at,
             });
             if let Some(cw) = resolve_context_window(&state, name, &card_map, cw_override) {
-                obj["context_window"] = serde_json::json!(cw);
+                obj["max_input_tokens"] = serde_json::json!(cw);
             }
             if let Some(mot) = mot_override {
-                obj["max_output_tokens"] = serde_json::json!(mot);
+                obj["max_tokens"] = serde_json::json!(mot);
             }
             obj
         })
         .collect();
+    let first_id = data
+        .first()
+        .and_then(|d| d["id"].as_str().map(String::from));
+    let last_id = data.last().and_then(|d| d["id"].as_str().map(String::from));
     Ok(Json(serde_json::json!({
-        "object": "list",
         "data": data,
+        "has_more": false,
+        "first_id": first_id,
+        "last_id": last_id,
     }))
     .into_response())
 }
@@ -1255,6 +1231,9 @@ async fn get_model(
     headers: HeaderMap,
     axum::extract::Path(model_id): axum::extract::Path<String>,
 ) -> Result<Response, super::openai::ErrorResponse> {
+    if !headers.contains_key("anthropic-version") {
+        return super::openai::get_model_openai(State(state), axum::extract::Path(model_id)).await;
+    }
     // Strip leading slash from wildcard capture (axum `/{*key}` includes it).
     let model_id = model_id.strip_prefix('/').unwrap_or(&model_id);
 
@@ -1284,39 +1263,23 @@ async fn get_model(
     let (cw_override, mot_override) = model_env_overrides();
     let context_window = resolve_context_window(&state, model_id, &card_map, cw_override);
 
-    if headers.contains_key("anthropic-version") {
-        let created_at = chrono::DateTime::from_timestamp(created as i64, 0)
-            .unwrap_or_default()
-            .format("%Y-%m-%dT%H:%M:%SZ")
-            .to_string();
-        let mut obj = serde_json::json!({
-            "id": model_id,
-            "display_name": model_id,
-            "type": "model",
-            "created_at": created_at,
-        });
-        if let Some(cw) = context_window {
-            obj["max_input_tokens"] = serde_json::json!(cw);
-        }
-        if let Some(mot) = mot_override {
-            obj["max_tokens"] = serde_json::json!(mot);
-        }
-        Ok(Json(obj).into_response())
-    } else {
-        let mut obj = serde_json::json!({
-            "id": model_id,
-            "object": "model",
-            "created": created,
-            "owned_by": "nvidia",
-        });
-        if let Some(cw) = context_window {
-            obj["context_window"] = serde_json::json!(cw);
-        }
-        if let Some(mot) = mot_override {
-            obj["max_output_tokens"] = serde_json::json!(mot);
-        }
-        Ok(Json(obj).into_response())
+    let created_at = chrono::DateTime::from_timestamp(created as i64, 0)
+        .unwrap_or_default()
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    let mut obj = serde_json::json!({
+        "id": model_id,
+        "display_name": model_id,
+        "type": "model",
+        "created_at": created_at,
+    });
+    if let Some(cw) = context_window {
+        obj["max_input_tokens"] = serde_json::json!(cw);
     }
+    if let Some(mot) = mot_override {
+        obj["max_tokens"] = serde_json::json!(mot);
+    }
+    Ok(Json(obj).into_response())
 }
 
 // ---------------------------------------------------------------------------
@@ -1657,7 +1620,7 @@ mod tests {
     async fn anthropic_selection_keeps_canonical_model_after_alias_reassignment() {
         let service = service_v2::HttpService::builder().build().unwrap();
         let state = service.state_clone();
-        let engine: dynamo_frontend_protocols::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine =
+        let engine: dynamo_discovery::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine =
             Arc::new(dynamo_discovery::engines::StreamingEngineAdapter::new(
                 dynamo_discovery::engines::make_echo_engine(),
             ));
@@ -1776,6 +1739,84 @@ mod tests {
         assert_eq!(body.error.error_type, "api_error");
         assert_eq!(body.error.message, "Bad gateway");
         assert!(!body.error.message.contains("PRIVATE_BACKEND_DIAGNOSTIC"));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(failure_metrics)]
+    async fn anthropic_backend_error_rewrap_distinguishes_rate_limit_and_overload() {
+        let cancelled = StatusCode::from_u16(499).unwrap();
+        for (class, status, error_type, metric) in [
+            (
+                Some(ErrorClass::RateLimited),
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limit_error",
+                ErrorType::Overload,
+            ),
+            (
+                Some(ErrorClass::CapacityExhausted),
+                dynamo_error::http::overload_status_code(),
+                "overloaded_error",
+                ErrorType::Overload,
+            ),
+            (
+                Some(ErrorClass::Cancelled),
+                cancelled,
+                "api_error",
+                ErrorType::Cancelled,
+            ),
+            (None, cancelled, "api_error", ErrorType::Cancelled),
+        ] {
+            let event = Annotated::<NvCreateChatCompletionStreamResponse> {
+                data: None,
+                id: None,
+                event: Some("error".into()),
+                comment: class
+                    .is_none()
+                    .then(|| vec![r#"{"code":499,"message":"private worker detail"}"#.into()]),
+                error: class.map(|class| DynamoError::builder().class(class).build()),
+            };
+            let response = super::super::openai::check_for_backend_error(
+                futures::stream::iter([event]),
+                BackendErrorCheck::UntilFirstEvent,
+            )
+            .await
+            .err()
+            .expect("typed backend failure must fail preflight");
+
+            assert_eq!(
+                super::super::openai::extract_error_type_from_response(&response),
+                metric
+            );
+            let response = anthropic_backend_error_response(response);
+            assert_eq!(response.status(), status);
+            let body = axum::body::to_bytes(response.into_body(), get_body_limit())
+                .await
+                .unwrap();
+            let body: AnthropicErrorResponse = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body.error.error_type, error_type);
+        }
+    }
+
+    #[test]
+    fn anthropic_backend_error_types_survive_overload_status_collisions() {
+        for status in ["429", "499"] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "http::service::anthropic::tests::anthropic_backend_error_rewrap_distinguishes_rate_limit_and_overload",
+                ])
+                .env("DYN_HTTP_OVERLOAD_STATUS_CODE", status)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout)
+                        .contains("test result: ok. 1 passed; 0 failed; 0 ignored;"),
+                "overload status {status}:\n{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
     }
 
     #[tokio::test]
