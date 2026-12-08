@@ -39,6 +39,8 @@ from dynamo.common.multimodal.media_source import (
     read_local_media_bytes,
 )
 from dynamo.common.multimodal.nvdec_decoder import (
+    HW_ROUTED_CODECS,
+    _mp4_index_incomplete,
     decode_video_nvdec,
     probe_video_codec,
     should_use_nvdec,
@@ -262,6 +264,12 @@ class VideoLoader:
         or for every clip when ``DYN_DISABLE_NVDEC=1``.
         """
         codec = probe_video_codec(content)
+        # PyNvVideoCodec kills the process opening an H.264/H.265 MP4 whose
+        # index locates no sample, and vLLM's own backend may be
+        # ``pynvvideocodec``. No backend can decode such a clip, so refuse it
+        # before either decoder sees it.
+        if codec in HW_ROUTED_CODECS and _mp4_index_incomplete(content):
+            raise ValueError("MP4 is truncated before its first decodable sample")
         if should_use_nvdec(codec):
             try:
                 return await asyncio.to_thread(

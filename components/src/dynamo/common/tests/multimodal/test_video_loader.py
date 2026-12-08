@@ -3,6 +3,7 @@
 
 import logging
 import sys
+from pathlib import Path
 from unittest.mock import AsyncMock
 
 import numpy as np
@@ -335,6 +336,29 @@ async def test_decode_video_bytes_falls_back_on_nvdec_failure(monkeypatch):
 
     assert result is media_io.result  # NVDEC failure falls back, never raises
     assert media_io.calls == [b"hevc-bytes"]
+
+
+@pytest.mark.asyncio
+async def test_decode_video_bytes_refuses_truncated_mp4_before_any_decoder(
+    monkeypatch,
+):
+    # vLLM's software fallback can itself be PyNvVideoCodec
+    # (VLLM_VIDEO_LOADER_BACKEND=pynvvideocodec), which kills the process
+    # opening these bytes, so neither decoder may see them.
+    media = Path(__file__).resolve().parents[6] / "lib/frontend/llm/tests/data/media"
+    data = (media / "240p_10_h264_frag.mp4").read_bytes()
+    truncated = data[: data.index(b"moof") - 4]
+    monkeypatch.setattr(video_loader_module, "should_use_nvdec", lambda c: True)
+
+    def _nvdec(*a, **k):
+        raise AssertionError("NVDEC must not open a truncated MP4")
+
+    monkeypatch.setattr(video_loader_module, "decode_video_nvdec", _nvdec)
+    media_io = _RecordingMediaIO(np.zeros((1, 2, 2, 3), dtype=np.uint8))
+
+    with pytest.raises(ValueError, match="truncated"):
+        await VideoLoader()._decode_video_bytes(truncated, media_io)
+    assert media_io.calls == []
 
 
 class _RecordingMediaIO:
