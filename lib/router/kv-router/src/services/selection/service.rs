@@ -270,9 +270,9 @@ impl SelectionServiceBuilder {
             );
         }
         let tracking_hash = Arc::new(tracking_hash_context(&self.kv_router_config)?);
-        let indexer_policy = IndexerPolicy::from_config(
-            &dynamo_kv_indexer::config::IndexerConfig::from(&self.kv_router_config),
-        )?;
+        let indexer_policy = IndexerPolicy::from_config(&dynamo_kv_indexer::IndexerConfig::from(
+            &self.kv_router_config,
+        ))?;
         #[cfg(feature = "ingest-zmq")]
         let zmq_ingress = self.zmq_ingress.clone();
         let cancel_token = CancellationToken::new();

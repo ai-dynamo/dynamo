@@ -470,7 +470,6 @@ impl ListenerRecord {
         }
     }
 
-    #[cfg(all(feature = "metrics", feature = "http"))]
     fn status(&self) -> ListenerStatus {
         self.runtime.lock().status
     }
@@ -597,11 +596,6 @@ impl WorkerRegistry {
 
     pub fn index(&self) -> &Arc<IndexRegistry> {
         &self.index
-    }
-
-    /// Set the shape used for indexers created from now on.
-    pub fn set_indexer_policy(&self, policy: IndexerPolicy) {
-        self.index.set_indexer_policy(policy);
     }
 
     pub fn start_listeners(&self) {
@@ -1172,6 +1166,7 @@ mod tests {
                 1,
                 None,
                 false,
+                false,
             )
             .await
             .unwrap();
@@ -1248,6 +1243,7 @@ mod tests {
                 "default".to_string(),
                 1,
                 None,
+                false,
                 false,
             )
             .await
