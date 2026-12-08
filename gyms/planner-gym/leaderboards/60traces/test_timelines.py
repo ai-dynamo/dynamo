@@ -293,20 +293,23 @@ def test_arrivals_must_be_the_benchmark_traces(tmp_path, report, change):
 
 def test_every_selected_replay_names_its_telemetry(report):
     # Static included: its record keeps the fingerprint its replay recorded.
-    replays = [j for j in timeline_jobs(report) if j["planner"] != "knowline31b"]
-    assert len(replays) == 300
+    # Dynamo-MPC's results are summaries: no result file, no telemetry to reduce.
+    selected = timeline_jobs(report)
+    assert not [j for j in selected if j["planner"] == "mpc"]
+    replays = [j for j in selected if j["planner"] != "knowline31b"]
+    assert len(replays) == 240
     assert all(len(j["telemetry"]["sha256"]) == 64 for j in replays)
 
 
 def test_a_time_series_must_belong_to_the_selected_result(tmp_path, report):
     shutil.copytree(ROOT / "inputs", tmp_path / "inputs")
-    job = next(j for j in timeline_jobs(report) if j["planner"] == "mpc")
+    job = next(j for j in timeline_jobs(report) if j["planner"] == "keda")
     path = tmp_path / "inputs/timelines.json"
 
     path.write_text(json.dumps({"runs": {job["job_id"]: series_for(job)}}))
     view = make_trace_view(tmp_path / "inputs", report)
     assert list(view["timelines"]) == [job["job_id"]]
-    assert view["timeline_runs"]["mpc"] == 1
+    assert view["timeline_runs"]["keda"] == 1
 
     stale = series_for(job)
     stale["verified"]["sha256"] = "0" * 64  # the result was replaced
@@ -322,7 +325,7 @@ def test_a_time_series_must_belong_to_the_selected_result(tmp_path, report):
     )
     summary = import_timelines(incoming, tmp_path / "inputs")
     assert summary["runs"] == 1 and list(summary["rejected"]) == ["stale.json"]
-    assert make_trace_view(tmp_path / "inputs", report)["timeline_runs"]["mpc"] == 1
+    assert make_trace_view(tmp_path / "inputs", report)["timeline_runs"]["keda"] == 1
 
 
 def test_traces_page_is_written_checked_and_linked_only_when_built(tmp_path, report):

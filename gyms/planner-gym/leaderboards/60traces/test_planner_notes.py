@@ -9,7 +9,17 @@ import subprocess
 from pathlib import Path
 
 import pytest
-from build_leaderboards import DATASET_PAGE, PAGES, PLANNER_NOTES, PLANNERS, TRACE_PAGE
+from build_leaderboards import (
+    DATASET_PAGE,
+    ONE_CONFIGURATION,
+    PAGES,
+    PER_TRACE_MPC,
+    PLANNER_NOTES,
+    PLANNERS,
+    SUMMARY_NOTES,
+    TRACE_PAGE,
+    planner_notes,
+)
 
 pytestmark = [pytest.mark.pre_merge, pytest.mark.unit, pytest.mark.gpu_0]
 
@@ -25,15 +35,35 @@ def test_the_dynamo_note_states_per_trace_selection_and_one_configuration_for_th
     assert "Every other planner runs one configuration" in NOTE
 
 
+def test_the_notes_follow_dynamo_mpc_summary_results():
+    assert planner_notes({}) == PLANNER_NOTES
+    notes = planner_notes({"mpc": 60})
+    assert list(notes) == list(PLANNER_NOTES)
+    # Dynamo-planner's note no longer counts Dynamo-MPC among the single configurations.
+    assert ONE_CONFIGURATION not in notes["planner"]
+    assert notes["planner"].endswith(PER_TRACE_MPC)
+    assert notes["mpc"] == PLANNER_NOTES["mpc"] + SUMMARY_NOTES["mpc"]
+    for said in (
+        "selected per trace by its goodput per GPU on that same trace (in-sample)",
+        "saved as summary metrics only",
+        "no time series, no P95 values and no audit of the GPUs in use",
+    ):
+        assert said in notes["mpc"]
+    assert notes["knowline31b"] == PLANNER_NOTES["knowline31b"]
+
+
 def test_saved_report_and_pages_carry_the_notes():
     report = json.loads((ROOT / "leaderboards.json").read_text())
-    assert report["planner_notes"] == PLANNER_NOTES
+    # Dynamo-MPC's 60 saved results are summaries of its per-trace runs.
+    assert report["summary_results"] == {"mpc": 60}
+    expected = planner_notes(report["summary_results"])
+    assert report["planner_notes"] == expected
     assert list(report["planner_notes"]) == list(PLANNER_NOTES)
     assert report["planners"] == PLANNERS
     for filename, _ in [*PAGES, DATASET_PAGE, TRACE_PAGE]:
         page = (ROOT / filename).read_text()
         data = page.split('<script id="report-data" type="application/json">', 1)[1]
-        for note in PLANNER_NOTES.values():
+        for note in expected.values():
             assert json.dumps(note)[1:-1] in data.split("</script>", 1)[0], filename
         # The page code that shows it: the mark, the visible line and the notes list.
         for code in (

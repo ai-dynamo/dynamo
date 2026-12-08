@@ -14,16 +14,21 @@ maximum. The fixed Static fleet does not grow. The planner names are the
 leaderboard's; the saved records keep the labels they ran with (`Dynamo`,
 `cloudAI-MPC`, `KnowLine-31B`).
 
-Dynamo-MPC's row in the README's
-[current standings](../README.md#current-standings) is not one of the saved
-results. It comes from later runs on this tree, each trace with its own
-settings ([Dynamo-MPC's guide](mpc.md#per-trace-settings-for-the-60-traces)).
-The report pages keep its saved results.
+The outcomes come from three sets of runs:
+
+- **Dynamo-planner, Static, KEDA and Reactive:** runs on the development
+  branch of this benchmark, on an earlier simulator build
+  ([next section](#what-the-saved-results-were-run-on)).
+- **Dynamo-Agent:** runs on this tree with the simulator release Dynamo pins
+  ([Dynamo-Agent's row](#dynamo-agents-row)).
+- **Dynamo-MPC:** runs on this tree with the same release, each trace with
+  its own settings, saved as summary metrics
+  ([Dynamo-MPC's row](#dynamo-mpcs-row)).
 
 ## What the saved results were run on
 
-The saved results were run on the development branch of this benchmark, before
-it followed Dynamo `main`:
+The saved results of Dynamo-planner, Static, KEDA and Reactive were run on the
+development branch of this benchmark, before it followed Dynamo `main`:
 
 - **Simulator.** AISimulate core `0.13.0-dev.202610240000000082`, with two
   additions that the branch carried in its tree at the time. One is the
@@ -41,8 +46,10 @@ it followed Dynamo `main`:
   branch; they are not part of Dynamo's history.
 
 This tree has neither. It uses Dynamo's own Planner and the simulator release
-that Dynamo pins, `0.15.0-dev.202611230000000114`. That release models the
-engines differently, so a replay on this tree does not repeat a saved score.
+that Dynamo pins, `0.15.0-dev.202611230000000114`, on which the saved results
+of Dynamo-MPC and Dynamo-Agent were run. That release models the engines
+differently, so a replay on this tree does not repeat a score saved on the
+earlier build.
 On the four shortest traces (`A-HT-L04`, `A-LC-L04`, `D-HT-L04`, `D-LC-L04`),
 the goodput per GPU of the five CPU planners on this tree is between 0.70 and
 2.13 times the saved value; 12 of the 20 are within 5%. With the same fixed
@@ -50,28 +57,28 @@ fleet, Static's mean ITL on `A-HT-L04` is 148 ms on this tree and 53 ms in the
 saved result.
 
 A campaign on this tree is therefore a new measurement of all 360 runs, and
-the saved results are to be replaced by one. Until then they reproduce from
-commit `451acbce6d`. The rest of this page describes how they were made.
+the saved results are to be replaced by one. Until then the results of these
+four planners reproduce from commit `451acbce6d`. The rest of this section and
+the next describe how they were made.
 
 All 360 outcomes were replayed again on 2026-11-23 and 2026-11-24 with the
-source of that branch at that time. The saved results of Dynamo-MPC, KEDA,
-Reactive, Static and Dynamo-Agent are these replays. They were not replayed
-after the planner port described under [Dynamo-planner's
-row](#dynamo-planners-row), apart from the control of 23 runs named there.
-Dynamo-planner's results are later runs, described in that section. Each replay
-kept its telemetry, which the report's Traces tab reduces to curves; the raw
-telemetry stays outside Git. Traces, case configurations and resource policy
-are those of the campaign; Dynamo-planner's jobs add their `planner_config`.
-The native runtime build behind the results of the five other planners is the
-campaign's. The records of Dynamo-planner's runs identify their build only by
-the package versions given under [Dynamo-planner's row](#dynamo-planners-row);
-it was not compared with the campaign's build. The Dynamo-MPC controller is the
-one corrected on 2026-11-19 ([Dynamo-MPC](mpc.md)), whose 60 outcomes were
-first replayed that day.
+source of that branch at that time. The saved results of KEDA, Reactive and
+Static are these replays. They were not replayed after the planner port
+described under [Dynamo-planner's row](#dynamo-planners-row), apart from the
+control of 23 runs named there. Dynamo-planner's results are later runs,
+described in that section. Each replay kept its telemetry, which the report's
+Traces tab reduces to curves; the raw telemetry stays outside Git. Traces,
+case configurations and resource policy are those of the campaign;
+Dynamo-planner's jobs add their `planner_config`. The native runtime build
+behind the results of KEDA, Reactive and Static is the campaign's. The records
+of Dynamo-planner's runs identify their build only by the package versions
+given under [Dynamo-planner's row](#dynamo-planners-row); it was not compared
+with the campaign's build.
 
 The replays also show how closely the earlier saved results reproduce. A run's
-telemetry fingerprint is the SHA-256 of all its samples. Dynamo-planner's line
-is about its replays of those two days, which the leaderboard no longer shows.
+telemetry fingerprint is the SHA-256 of all its samples. The lines of
+Dynamo-planner, Dynamo-MPC and Dynamo-Agent are about their replays of those
+two days, which the leaderboard no longer shows.
 
 | Planner | Replays with the same telemetry | Change in goodput per GPU |
 | --- | ---: | --- |
@@ -118,7 +125,7 @@ This tree has no port. It runs Dynamo's Planner as `main` has it, with the
 pull request merged and the changes made to it afterwards.
 
 Dynamo-planner's records name `ai-dynamo` and `ai-dynamo-runtime` `1.7.0` as the
-installed packages. The saved records of the other five planners name
+installed packages. The saved records of KEDA, Reactive and Static name
 `1.7.0.dev20261027`. One control compared the two versions. On 2026-12-01,
 before the last changes of the port, 23 replays (KEDA, Reactive and
 Dynamo-MPC, 7 each, and Static, 2) on 10 cases ran on a workstation whose
@@ -129,9 +136,10 @@ Dynamo-Agent.
 
 Each case's configuration was selected on that same case: it is the best, by
 goodput per GPU, of the shortlisted configurations that were run again on the
-case (5 to 15 per case). Dynamo-planner's ranks are therefore in-sample. The
-other five planners run one configuration on all 60 cases, and their saved
-results did not change. The [per-case
+case (5 to 15 per case). Dynamo-planner's ranks are therefore in-sample.
+Dynamo-MPC's settings are selected per case as well
+([Dynamo-MPC's row](#dynamo-mpcs-row)); Dynamo-Agent, Static, KEDA and
+Reactive run one configuration on all 60 cases. The [per-case
 record](../leaderboards/60traces/per-case-planner-config/README.md) describes
 the selection and its limits.
 
@@ -156,6 +164,49 @@ planner of commit `92d38b4ada`, before the port. The port also changed what the
 planner reads on the 30 HT cases: the KV capacity of one attention-DP rank (HT
 engines have 8), where it was the whole worker's before. The gym's defaults
 were not run with the port or on this tree.
+
+## Dynamo-MPC's row
+
+Dynamo-MPC's 60 saved results are summaries: for each case the nine scorecard
+metrics of one run, the settings it ran with and the simulator version. The
+runs were made on 2026-12-04 (UTC) on this tree, with the controller of commit
+[`a723ed3db6`](https://github.com/yimingzhang2026/dynamo/commit/a723ed3db6f6003952f5a864241898d4fa0f3da5)
+and AISimulate `0.15.0.dev202611230000000114`. Each case ran with its entry of
+[dynamo-mpc-config.json](../configs/60traces/dynamo-mpc-config.json);
+[Dynamo-MPC's guide](mpc.md#per-trace-settings-for-the-60-traces) describes
+how the entries were selected. They were selected on the case they are scored
+on, so Dynamo-MPC's ranks are in-sample.
+
+The result files and the telemetry of these runs were not kept. The report
+ranks the runs and shows their metrics. It has no time series, no P95 TTFT or
+end-to-end latency and no audit of the GPUs in use for them, and their records
+carry no fingerprint.
+[Summary results](../leaderboards/60traces/README.md#summary-results) lists
+what the report checks instead.
+
+Campaign preparation does not read the settings file. To repeat a run, prepare
+the case's Dynamo-MPC job with `scripts/prepare_comparison.py`, add the keys
+of the case's entry to `config` of the `mpc` autoscaler in
+`configs/<case>/mpc.yaml` of the output directory, and run that config. A
+repeat that keeps its result file and telemetry can replace the summary:
+export it with `export_completed.py` and publish it with `publish_latest.py`.
+
+## Dynamo-Agent's row
+
+Dynamo-Agent's 60 saved results were run on 2026-12-05 and 2026-12-06 (UTC) on
+this tree, at commit
+[`c422030c66`](https://github.com/yimingzhang2026/dynamo/commit/c422030c6613aeb3f1bd6e27b096843149522af1),
+with AISimulate `0.15.0.dev202611230000000114` and the benchmark's unchanged
+configuration of the agent. `scripts/run_campaign.py knowline` ran them on two
+GPU nodes. The model made 332,418 decisions, with no decision error and no
+action forced by the resource limits. Each run kept its telemetry; the results
+were exported with `export_completed.py --knowline` and published with
+`publish_latest.py`, which replaced Dynamo-Agent's 60 records and kept the
+others.
+
+Against Dynamo-Agent's earlier results, which were run on the earlier
+simulator build, goodput per GPU is 0.98 times as high in the geometric mean
+over the 60 cases: 0.99 on A-HT, 1.15 on A-LC, 0.81 on D-HT and 1.00 on D-LC.
 
 ## Dynamo-planner's random hash key
 
@@ -257,9 +308,10 @@ which need the model server.
 Rebuilding the saved leaderboard is exact. Fresh KnowLine inference is a new
 measurement: the server runs at temperature 1, and GPU kernels and measured wall
 latency can vary, so pinning the model and runtime does not promise identical
-decisions or scores. The fresh campaign of 2026-11-23, on the same cluster, did
-reproduce all 60 earlier runs sample for sample over 332,445 decisions; only
-the measured wall latencies differed. Saved decision prefixes make continuation
+decisions or scores. A campaign of 2026-11-23, on the same cluster and the
+earlier simulator build, did reproduce all 60 runs of the campaign before it
+sample for sample over 332,445 decisions; only the measured wall latencies
+differed. Saved decision prefixes make continuation
 strict within a campaign; the compact leaderboard evidence does not contain
 every model answer.
 

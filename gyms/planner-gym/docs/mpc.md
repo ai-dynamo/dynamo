@@ -215,10 +215,10 @@ both on the simulator release Dynamo pins:
    defaults.
 
 Each case was then replayed once with its entry on this tree, on 2026-12-04
-(UTC).
-[dynamo-mpc-per-trace-runs.csv](../leaderboards/60traces/dynamo-mpc-per-trace-runs.csv)
-has the settings and the metrics of the 60 runs. They are Dynamo-MPC's row in
-the [current standings](../README.md#current-standings).
+(UTC). These 60 runs are Dynamo-MPC's results in the report and its row in
+the [current standings](../README.md#current-standings). Their metrics are in
+[aggregated-runs.csv](../leaderboards/60traces/aggregated-runs.csv) and
+[disaggregated-runs.csv](../leaderboards/60traces/disaggregated-runs.csv).
 
 Against the defaults on every case, replayed on the same simulator release
 before the corrections, goodput per GPU is 1.18 times as high in the geometric
@@ -232,13 +232,15 @@ D-LC: the corrected prefill capacity is lower than the modelled one, so the
 controller holds more prefill workers. On D-HT the mean good rate rises from
 66.5% to 81.1% and the GPU-hours from 10,563 to 14,115.
 
-The report pages do not show these runs. The pages are built from each run's
-result file and telemetry, and only the summary metrics of these runs were
-kept, so the pages and their `inputs/` still hold Dynamo-MPC's earlier runs,
-which used the defaults on every case. Campaign preparation does not read the
-file either. To run a case with its entry, add the entry's keys to `config` of
-the `mpc` autoscaler in the job config that `scripts/prepare_comparison.py`
-writes for the case (`configs/<case>/mpc.yaml` in its output directory).
+The report holds these runs as summaries. Only their summary metrics were
+kept, not their result files and telemetry, so the report ranks them and
+shows their metrics but has no time series, no P95 values and no audit of the
+GPUs in use for Dynamo-MPC
+([summary results](../leaderboards/60traces/README.md#summary-results)).
+Campaign preparation does not read the file. To run a case with its entry,
+add the entry's keys to `config` of the `mpc` autoscaler in the job config
+that `scripts/prepare_comparison.py` writes for the case
+(`configs/<case>/mpc.yaml` in its output directory).
 
 ## Runtime requirement
 

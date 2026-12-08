@@ -381,10 +381,17 @@ def run(planner, status="completed", **packages):
 
 def test_the_simulator_sentence_follows_the_selected_results():
     old, new = SUPERSEDED_SIMULATOR, "0.15.0.dev202611230000000114"
+    # Saved: Dynamo-MPC and Dynamo-Agent on the pinned release, the other four
+    # planners on the build before it.
     saved = make_report(ROOT / "inputs")["methodology"][-1]
-    assert saved == simulator_note([run("mpc", aisimulate=old)])
-    assert saved.startswith(f"The saved results were run on AISimulate {old}. ")
-    assert "does not repeat a saved score" in saved
+    assert saved == simulator_note(
+        [run("keda", aisimulate=old)] * 240 + [run("mpc", aisim=new)] * 120
+    )
+    assert f"240 on AISimulate {old}, 120 on AISimulate {new}" in saved
+    assert "not directly comparable" in saved
+    single = simulator_note([run("mpc", aisimulate=old)])
+    assert single.startswith(f"The saved results were run on AISimulate {old}. ")
+    assert "does not repeat a saved score" in single
     replaced = simulator_note([run("mpc", aisim=new), run("keda", aisim=new)])
     assert replaced == f"The saved results were run on AISimulate {new}."
     mixed = simulator_note(
@@ -625,18 +632,27 @@ def test_diagnoses_cover_all_red_runs_with_verified_sources(tmp_path):
     report = make_report(ROOT / "inputs")
     diagnoses = report["diagnostics"]["rows"]
     assert diagnoses
-    assert all(d["source_sha256"] for d in diagnoses.values())
     assert all(
         d["basis"] in {"timeline", "summary_inference"} for d in diagnoses.values()
     )
     completed = {
-        row["job_id"]
+        row["job_id"]: row
         for page in report["pages"].values()
         for case in page["cases"]
         for row in case["rows"].values()
         if row["status"] == "completed"
     }
-    assert set(diagnoses) <= completed
+    assert set(diagnoses) <= set(completed)
+    # A diagnosis names the result file it explains. A summary result has none,
+    # and its diagnosis can only be read from its metrics.
+    summaries = {key for key in diagnoses if completed[key].get("summary_only")}
+    assert summaries
+    for key, diagnosis in diagnoses.items():
+        if key in summaries:
+            assert diagnosis["source_sha256"] is None
+            assert diagnosis["basis"] == "summary_inference"
+        else:
+            assert diagnosis["source_sha256"]
     export(report, tmp_path)
     proof = json.loads((tmp_path / "validation.json").read_text())["diagnostics"]
     assert proof["validated_red_results"] == len(diagnoses)

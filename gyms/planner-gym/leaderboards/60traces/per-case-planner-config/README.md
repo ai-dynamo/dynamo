@@ -34,10 +34,13 @@ Both files are written by one export script from the run results and from the
 leaderboard's two run CSVs as they were at commit `92d38b4ada`, before
 Dynamo-planner's row was replaced
 (`git show 92d38b4ada:gyms/planner-gym/leaderboards/60traces/aggregated-runs.csv`,
-and the same for `disaggregated-runs.csv`). The rows of the other five planners
-are the same in today's [aggregated-runs.csv](../aggregated-runs.csv) and
-[disaggregated-runs.csv](../disaggregated-runs.csv). The script and the run
-results are not part of this branch. Generated on 2026-12-02 (UTC).
+and the same for `disaggregated-runs.csv`). The rows of Static, KEDA and
+Reactive are the same in today's [aggregated-runs.csv](../aggregated-runs.csv)
+and [disaggregated-runs.csv](../disaggregated-runs.csv). Those of Dynamo-MPC
+and Dynamo-Agent have been replaced since by runs on this tree, so the ranks
+of today's [standings](../../../README.md#current-standings) differ from the
+ranks recorded here. The script and the run results are not part of this
+branch. Generated on 2026-12-02 (UTC).
 
 ## Summary
 

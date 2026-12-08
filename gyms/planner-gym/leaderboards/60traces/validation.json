@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-03T17:54:54.037666+00:00",
+  "generated_at": "2026-12-08T00:05:28.545135+00:00",
   "counts": {
     "completed": 360
   },
@@ -93,8 +93,8 @@
     },
     {
       "path": "inputs/results.json",
-      "bytes": 2897495,
-      "sha256": "c169fb4a013e8cc332ff1d086a930692b6260615c684ee01c64dc0f72015ab7c"
+      "bytes": 2336203,
+      "sha256": "7738be27e7d96f43a69c73afa0a54bc469be18954e782052eed5ed59d1be37a8"
     }
   ],
   "static_latency": {
@@ -106,20 +106,21 @@
     }
   },
   "diagnostics": {
-    "validated_red_results": 54,
+    "validated_red_results": 52,
     "bases": {
-      "timeline": 54
+      "timeline": 51,
+      "summary_inference": 1
     },
     "input_manifest": [
       {
         "path": "inputs/red-diagnoses.json",
-        "bytes": 38101,
-        "sha256": "df0b8dcd5bd210f2c40f7a30df90b2511c5e16ad5b261e59e68f2032785fa621"
+        "bytes": 36544,
+        "sha256": "13aaa9f763a44adfcf1c686cd4fc50626de2b8d4992e5588e66d5303f66b6c26"
       },
       {
         "path": "inputs/diagnostic-evidence.json",
-        "bytes": 957181,
-        "sha256": "a538496ba6da6d8b43f2502b87f8049c1d1b7ef9e73331bbb06cdad40d1e5a58"
+        "bytes": 903501,
+        "sha256": "0f7fe76fdd2a8eb253d0066c13ae6417d9a9784855289e6d862036c1eacccfb4"
       }
     ]
   },
@@ -129,7 +130,7 @@
     "input_manifest": {
       "path": "inputs/experiment-setup.json",
       "bytes": 35718,
-      "sha256": "5b2e8abc347cb2e0dae9b1c507c02e4c334d1441c2f55894edcd96dd046df221"
+      "sha256": "799c1284543487666160972d0d6f8c07abec54377d9efebe576bb2c32541eece"
     }
   },
   "engines": {
@@ -143,7 +144,7 @@
   "trace_view": {
     "arrival_series": 60,
     "timeline_runs": {
-      "mpc": 60,
+      "mpc": 0,
       "planner": 60,
       "keda": 60,
       "reactive": 60,
@@ -158,8 +159,8 @@
       },
       {
         "path": "inputs/timelines.json",
-        "bytes": 9290493,
-        "sha256": "c5445109fdf49f8c21648cad7cfe8575204f7d1d11ae4b0b1b2d712163c5fb59"
+        "bytes": 7744337,
+        "sha256": "516a54792e792588eb8b98085289dd126f2c85c2cf55fa1b7a66f5e243a13dd6"
       }
     ]
   }

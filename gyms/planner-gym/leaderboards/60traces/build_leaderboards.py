@@ -40,8 +40,12 @@ CORE = ("mpc", "planner", "keda", "reactive", "static", "knowline31b")
 # A footnote per planner: what it is, and what a reader must know about its
 # results. Every page shows the text, and a mark next to the planner's name
 # points to it. The marks follow this order: †, ‡, §.
+# How Dynamo-planner's footnote ends: which of the other planners run one configuration.
+ONE_CONFIGURATION = " Every other planner runs one configuration for all traces."
+PER_TRACE_MPC = " Dynamo-MPC's settings were selected the same way. The other planners run one configuration for all traces."
 PLANNER_NOTES = {
-    "planner": "Dynamo-planner is the Planner built into Dynamo, with its load-based and throughput-based scaling policies. It runs a planner configuration selected per trace by its goodput per GPU on that same trace (in-sample). Every other planner runs one configuration for all traces.",
+    "planner": "Dynamo-planner is the Planner built into Dynamo, with its load-based and throughput-based scaling policies. It runs a planner configuration selected per trace by its goodput per GPU on that same trace (in-sample)."
+    + ONE_CONFIGURATION,
     "mpc": "Dynamo-MPC is a model predictive controller. At every step it forecasts the arrival rate, predicts TTFT and ITL of the candidate fleets with a performance model of the engines over a horizon that covers the cold-start delay, and takes the fleet with the most requests within the latency objectives per GPU-second.",
     "knowline31b": "Dynamo-Agent uses the open decision model KnowLine-31B (PelaAI/KnowLine-31B-Gen1) to make every scaling decision directly: from the measured serving outcomes, the model chooses the next fleet among the feasible options.",
 }
@@ -67,6 +71,41 @@ SIMULATOR_PACKAGES = ("aisim", "aisimulate")
 # release that Dynamo pins. Later releases score the same replays differently
 # (docs/reproducibility.md).
 SUPERSEDED_SIMULATOR = "0.13.0.dev202610240000000082"
+# Planners whose results may be saved as a summary: the metrics of a run whose
+# result file and telemetry were not kept. A summary has no fingerprint, no
+# audit of the GPUs in use and no time series (README.md, "Summary results").
+SUMMARY_PLANNERS = ("mpc",)
+# Added to a planner's footnote while its results are summaries.
+SUMMARY_NOTES = {
+    "mpc": " It runs settings selected per trace by its goodput per GPU on that same trace (in-sample), recorded in configs/60traces/dynamo-mpc-config.json. Its results are saved as summary metrics only: the result files and the telemetry of these runs were not kept, so they have no time series, no P95 values and no audit of the GPUs in use.",
+}
+SUMMARY_METRICS = (
+    "goodput_per_gpu",
+    "goodput_rps",
+    "good_rate",
+    "gpu_hours",
+    "mean_ttft_ms",
+    "p99_ttft_ms",
+    "mean_itl_ms",
+    "oscillation_count",
+    "scale_events",
+)
+
+
+def planner_notes(summaries):
+    """The footnotes of the pages; `summaries` counts the summary results per planner.
+
+    Dynamo-MPC's summary results are its runs with settings selected per trace,
+    which Dynamo-planner's footnote must not count among the single
+    configurations.
+    """
+    notes = {p: PLANNER_NOTES[p] for p in PLANNER_NOTES if p in CORE}
+    if summaries.get("mpc"):
+        notes["planner"] = (
+            notes["planner"].removesuffix(ONE_CONFIGURATION) + PER_TRACE_MPC
+        )
+        notes["mpc"] += SUMMARY_NOTES["mpc"]
+    return notes
 
 
 def finite(value):
@@ -150,6 +189,142 @@ def simulator_note(rows):
     return note
 
 
+def metric_issues(metrics, case):
+    """Why the metrics of a full-trace run cannot be scored; empty when they can."""
+    issues = []
+
+    def require(condition, message):
+        if not condition:
+            issues.append(message)
+
+    for field in ["goodput_per_gpu", "goodput_rps", "good_rate", "gpu_hours"]:
+        require(
+            finite(metrics.get(field)) and metrics[field] >= 0,
+            "Invalid metric: " + field,
+        )
+    if finite(metrics.get("good_rate")):
+        require(metrics["good_rate"] <= 1, "SLO success fraction exceeds one")
+        require(
+            close(
+                metrics.get("goodput_rps"),
+                metrics["good_rate"]
+                * case["scaled_test_requests"]
+                / case["test_duration_s"],
+            ),
+            "Goodput disagrees with the SLO success fraction",
+        )
+    for field in MEAN_LATENCIES:
+        # A mean the run did not report stays unavailable.
+        if metrics.get(field) is not None:
+            require(
+                finite(metrics[field]) and metrics[field] >= 0,
+                "Invalid metric: " + field,
+            )
+    require(
+        finite(metrics.get("gpu_hours")) and metrics["gpu_hours"] > 0,
+        "GPU-hour denominator must be positive",
+    )
+    if (
+        all(
+            finite(metrics.get(k))
+            for k in ["goodput_per_gpu", "goodput_rps", "gpu_hours"]
+        )
+        and metrics["gpu_hours"] > 0
+    ):
+        expected = (
+            metrics["goodput_rps"]
+            * case["test_duration_s"]
+            / 3600
+            / metrics["gpu_hours"]
+        )
+        require(
+            close(metrics["goodput_per_gpu"], expected),
+            "Efficiency disagrees with GPU-hour normalization",
+        )
+    return issues
+
+
+def validate_summary(record, case, expected_job, row):
+    """A result saved as its metrics only, checked as far as metrics go.
+
+    The goodput must be that of the trace's full request count and window, and
+    the mean fleet must fit the GPU ceiling. What a result file and telemetry
+    would prove (the trace fingerprint, the GPUs in use at every moment) is not
+    claimed: the row carries no fingerprint and is marked `summary_only`.
+    """
+    resources = expected_job["resources"]
+    summary = record.get("summary")
+    issues = []
+
+    def require(condition, message):
+        if not condition:
+            issues.append(message)
+
+    require(
+        expected_job["planner"] in SUMMARY_PLANNERS,
+        "Summary results are not accepted for this planner",
+    )
+    require(
+        all(record.get(key) is None for key in ("report", "budget_audit"))
+        and record.get("source_sha256") is None
+        and not record.get("source_bytes")
+        and not record.get("source_path"),
+        "A summary result has no result file, fingerprint or GPU audit",
+    )
+    require(
+        record.get("plan_job", {}).get("trace_sha256") == case["trace_sha256"],
+        "Plan trace hash mismatch",
+    )
+    if not isinstance(summary, dict):
+        summary = {}
+        issues.append("Summary missing")
+    metrics = summary.get("metrics")
+    if not isinstance(metrics, dict) or set(metrics) != set(SUMMARY_METRICS):
+        metrics = {}
+        issues.append("A summary holds exactly the nine scorecard metrics")
+    else:
+        issues.extend(metric_issues(metrics, case))
+        for field in ("p99_ttft_ms", "oscillation_count", "scale_events"):
+            require(
+                finite(metrics[field]) and metrics[field] >= 0,
+                "Invalid metric: " + field,
+            )
+        if finite(metrics["gpu_hours"]):
+            # The mean fleet; the peak was not recorded.
+            mean_gpus = metrics["gpu_hours"] * 3600 / case["test_duration_s"]
+            require(
+                mean_gpus <= resources["gpu_budget"] * (1 + 1e-9),
+                "Mean GPUs exceed the campaign GPU budget",
+            )
+    require(
+        isinstance(summary.get("settings"), dict),
+        "Summary settings must be a mapping",
+    )
+    require(
+        isinstance(summary.get("simulator"), str) and bool(summary.get("simulator")),
+        "Summary names no simulator version",
+    )
+    if issues:
+        row.update(error="; ".join(issues), validation_issues=issues)
+        return row
+    row.update(
+        status="completed",
+        summary_only=True,
+        metrics=metrics,
+        error=None,
+        provenance={"packages": {"aisim": summary["simulator"]}},
+        configuration={"settings": summary["settings"]},
+        # The campaign's limits for this job, as for a pending result: a
+        # summary did not record what the run was held to.
+        runtime={
+            "topology": case["topology"],
+            "gpu_budget": resources["gpu_budget"],
+            "worker_limits": resources["worker_limits"],
+        },
+    )
+    return row
+
+
 def validate_record(record, case, expected_job):
     """Reject partial, mismatched or incompatible reports before ranking."""
     job_id = expected_job["id"]
@@ -188,6 +363,8 @@ def validate_record(record, case, expected_job):
             },
         )
         return row
+    if record.get("saved_status") == "summary":
+        return validate_summary(record, case, expected_job, row)
     if len(records) != 1:
         row.update(
             error="Expected exactly one full-case result",
@@ -327,50 +504,7 @@ def validate_record(record, case, expected_job):
             "KnowLine cumulative decision count mismatch",
         )
     metrics = saved.get("metrics", {})
-    for field in ["goodput_per_gpu", "goodput_rps", "good_rate", "gpu_hours"]:
-        require(
-            finite(metrics.get(field)) and metrics[field] >= 0,
-            "Invalid metric: " + field,
-        )
-    if finite(metrics.get("good_rate")):
-        require(metrics["good_rate"] <= 1, "SLO success fraction exceeds one")
-        require(
-            close(
-                metrics.get("goodput_rps"),
-                metrics["good_rate"]
-                * case["scaled_test_requests"]
-                / case["test_duration_s"],
-            ),
-            "Goodput disagrees with the SLO success fraction",
-        )
-    for field in MEAN_LATENCIES:
-        # A mean the run did not report stays unavailable.
-        if metrics.get(field) is not None:
-            require(
-                finite(metrics[field]) and metrics[field] >= 0,
-                "Invalid metric: " + field,
-            )
-    require(
-        finite(metrics.get("gpu_hours")) and metrics["gpu_hours"] > 0,
-        "GPU-hour denominator must be positive",
-    )
-    if (
-        all(
-            finite(metrics.get(k))
-            for k in ["goodput_per_gpu", "goodput_rps", "gpu_hours"]
-        )
-        and metrics["gpu_hours"] > 0
-    ):
-        expected = (
-            metrics["goodput_rps"]
-            * case["test_duration_s"]
-            / 3600
-            / metrics["gpu_hours"]
-        )
-        require(
-            close(metrics["goodput_per_gpu"], expected),
-            "Efficiency disagrees with GPU-hour normalization",
-        )
+    issues.extend(metric_issues(metrics, case))
     if issues:
         row.update(error="; ".join(issues), validation_issues=issues)
         return row
@@ -1063,6 +1197,7 @@ def make_report(inputs, *, include_diagnostics=True):
             "views": views,
         }
     main_rows = [r for r in rows.values() if r["planner"] in CORE]
+    summaries = Counter(r["planner"] for r in main_rows if r.get("summary_only"))
     report = {
         **({"static_latency": static_latency} if static_latency else {}),
         "schema_version": 5,
@@ -1092,7 +1227,8 @@ def make_report(inputs, *, include_diagnostics=True):
         "case_count": len(cases),
         "planners": {p: PLANNERS[p] for p in CORE},
         "core": list(CORE),
-        "planner_notes": {p: PLANNER_NOTES[p] for p in PLANNER_NOTES if p in CORE},
+        "planner_notes": planner_notes(summaries),
+        "summary_results": dict(summaries),
         "pages": pages,
         "input_manifest": input_manifest,
         "methodology": [
@@ -1101,7 +1237,19 @@ def make_report(inputs, *, include_diagnostics=True):
             "Only traces completed and validated for every compared controller enter a ranking. A failed or invalid result stops the report build; a metric that was not measured stays empty, never zero.",
             f"Every case allows up to {resource_policy_description(plan['policy']['resources'])}. All planners start with that original fleet; Static holds it fixed. The per-case setup lists the exact worker bounds. Active, starting and draining workers share the GPU ceiling.",
             "The main comparison covers Dynamo-planner, Dynamo-MPC, Dynamo-Agent, Static, KEDA and Reactive on 60 traces. Pending results have no score and do not enter ranks.",
-            "Dynamo-planner runs each trace with its own planner configuration, recorded in configs/60traces/dynamo-planner-config.json. Each configuration was selected on the trace it is scored on, by this score, so its ranks are in-sample. The other planners run one configuration on all 60 traces.",
+            "Dynamo-planner runs each trace with its own planner configuration, recorded in configs/60traces/dynamo-planner-config.json. Each configuration was selected on the trace it is scored on, by this score, so its ranks are in-sample. "
+            + (
+                "Dynamo-MPC runs each trace with its own settings, selected the same way and recorded in configs/60traces/dynamo-mpc-config.json, so its ranks are in-sample too. The other planners run one configuration on all 60 traces."
+                if summaries["mpc"]
+                else "The other planners run one configuration on all 60 traces."
+            ),
+            *(
+                [
+                    f"{summaries['mpc']} results of Dynamo-MPC are saved as summary metrics: goodput per GPU, goodput, good rate, GPU hours, mean and P99 TTFT, mean ITL, oscillations and scale events. The result files and the telemetry of these runs were not kept. Their goodput is checked against the trace's full request count and window, and their mean fleet against the GPU ceiling; the trace fingerprint and the GPUs in use at every moment are not verified, and they have no time series and no P95 values."
+                ]
+                if summaries["mpc"]
+                else []
+            ),
             "Dynamo-Agent is a scaling agent built around the open decision model PelaAI/KnowLine-31B-Gen1, whose weights are unchanged and served locally. The agent supplies the measured observations, generates the feasible fleet options, states the efficiency objective and validates every answer before acting. Each completed cell represents one independent full-trace result.",
             "Dynamo-Agent decides worker scaling; throughput, request latency and simulated GPU hours describe the serving workload, not KnowLine inference performance. Decision-call latency is recorded separately and is excluded from simulated time and GPU-hour rankings.",
             "Static uses the current validated fixed-allocation replay in every tab, including ranks, winner highlighting and latency.",
@@ -1199,6 +1347,16 @@ def make_trace_view(inputs, report):
             "oscillation_count": saved["oscillation_count"],
             "scale_events": saved["scale_events"],
         }
+    for case in cases.values():
+        for row in case["rows"].values():
+            if row.get("summary_only"):
+                # What the nine metrics give; a summary has no P95 values.
+                metrics = row["metrics"]
+                details[row["job_id"]] = {
+                    "average_gpus": metrics["gpu_hours"] * 3600 / case["duration_s"],
+                    "oscillation_count": metrics["oscillation_count"],
+                    "scale_events": metrics["scale_events"],
+                }
     timelines = {}
     if (inputs / "timelines.json").exists():
         for job_id, saved in read("timelines.json")["runs"].items():

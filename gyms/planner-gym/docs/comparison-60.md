@@ -107,8 +107,10 @@ to run Dynamo-planner with the gym's defaults in every case.
 Dynamo-MPC has settings for each case as well, in
 [dynamo-mpc-config.json](../configs/60traces/dynamo-mpc-config.json)
 ([how they were selected](mpc.md#per-trace-settings-for-the-60-traces)).
-Preparation does not read that file: the campaign runs Dynamo-MPC with one
-configuration on all 60 cases.
+Its saved results were run with them
+([Dynamo-MPC's row](reproducibility.md#dynamo-mpcs-row)). Preparation does not
+read that file: a campaign runs Dynamo-MPC with one configuration on all 60
+cases.
 
 To do: read Dynamo-MPC's file in preparation, and optimize Dynamo-Agent, KEDA
 and Reactive per trace ([Current standings](../README.md#current-standings)).

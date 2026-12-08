@@ -175,6 +175,16 @@ def merge_exports(inputs, exports, diagnostics, settings):
             if job_id not in jobs or job_id in updates:
                 raise ValueError("Unknown or duplicate exported job: " + job_id)
             job = jobs[job_id]
+            if value.get("saved_status") == "summary":
+                # The metrics of a run whose result file and telemetry were not
+                # kept: there is no GPU audit and no configuration to check.
+                row = validate_record(value, cases[job["case_id"]], job)
+                if row["status"] != "completed":
+                    raise ValueError(
+                        f"Summary validation failed: {job_id}: {row['error']}"
+                    )
+                updates[job_id] = value
+                continue
             budget = job["resources"]["gpu_budget"]
             proof = value["budget_audit"]
             if (
@@ -202,7 +212,7 @@ def merge_exports(inputs, exports, diagnostics, settings):
             updates[job_id] = value
     setups = json.loads((inputs / "experiment-setup.json").read_text())["rows"]
     for key, record in updates.items():
-        config = record.pop("config")
+        config = record.pop("config", None)
         if jobs[key]["planner"] == "knowline31b":
             record["source"] = "KnowLine"
             setups[jobs[key]["case_id"]] = experiment_setup(
@@ -350,7 +360,9 @@ def refresh_diagnostics(inputs, report, directories=()):
                     }
                     continue
                 if (
-                    previous["rows"].get(key, {}).get("source_sha256")
+                    # A summary result has no fingerprint to recognize it by.
+                    row["source_sha256"] is not None
+                    and previous["rows"].get(key, {}).get("source_sha256")
                     == row["source_sha256"]
                     and key in old_evidence
                 ):
