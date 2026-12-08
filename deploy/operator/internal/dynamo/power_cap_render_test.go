@@ -103,7 +103,6 @@ func TestWorkerPowerCapUpgradeBaseline(t *testing.T) {
 					} else {
 						require.Equal(t, powerCapRenderDigest(t, baseline.PCS), powerCapRenderDigest(t, legacyPCS))
 					}
-					require.Empty(t, DesiredWorkerPowerCaps(baseline.DGD))
 
 					t.Log("Keep the hash and rendered resources identical across runtime power edits")
 					for _, experimental := range []*v1beta1.ExperimentalSpec{nil, {}, {Checkpoint: &v1beta1.ComponentCheckpointConfig{Enabled: true}}} {

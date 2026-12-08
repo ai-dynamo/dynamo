@@ -16,7 +16,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/event"
 )
 
-func TestDGDPredicateIgnoresStatusOutput(t *testing.T) {
+func TestDGDPredicateFollowsSpecUpdates(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		change func(*v1beta1.DynamoGraphDeployment)
@@ -25,7 +25,7 @@ func TestDGDPredicateIgnoresStatusOutput(t *testing.T) {
 		{name: "spec edit", change: func(dgd *v1beta1.DynamoGraphDeployment) { dgd.Generation++ }, want: true},
 		{name: "annotation edit", change: func(dgd *v1beta1.DynamoGraphDeployment) {
 			dgd.Annotations = map[string]string{consts.KubeAnnotationWorkloadProvider: "grove"}
-		}, want: true},
+		}},
 		{name: "power condition written", change: func(dgd *v1beta1.DynamoGraphDeployment) {
 			meta.SetStatusCondition(&dgd.Status.Conditions, metav1.Condition{Type: ConditionType, Status: metav1.ConditionFalse, Reason: "PodPatchFailed"})
 		}},
@@ -42,7 +42,7 @@ func TestDGDPredicateIgnoresStatusOutput(t *testing.T) {
 			tc.change(after)
 			after.ResourceVersion = "11"
 
-			t.Log("Desired-input changes wake the controller; its own status output never does")
+			t.Log("Spec changes wake the controller while annotation and status changes do not")
 			require.Equal(t, tc.want, dgdPredicate().Update(event.UpdateEvent{ObjectOld: before, ObjectNew: after}))
 		})
 	}

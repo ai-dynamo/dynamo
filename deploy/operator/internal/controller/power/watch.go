@@ -36,10 +36,9 @@ func Setup(mgr ctrl.Manager, config *configv1alpha1.OperatorConfiguration, runti
 		Complete(&reconciler{client: mgr.GetClient()})
 }
 
-// dgdPredicate admits DGD changes to desired inputs. A status-only update, including this
-// controller's own condition, never wakes it.
+// dgdPredicate admits DGD spec updates, which carry the desired runtime power limits.
 func dgdPredicate() predicate.Predicate {
-	return predicate.Or(predicate.GenerationChangedPredicate{}, predicate.AnnotationChangedPredicate{})
+	return predicate.GenerationChangedPredicate{}
 }
 
 // podPredicate admits changes to Pod membership, the cap, or annotation eligibility.

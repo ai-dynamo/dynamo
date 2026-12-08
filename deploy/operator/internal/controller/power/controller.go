@@ -11,6 +11,7 @@ import (
 	"errors"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 
 	v1beta1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
@@ -59,7 +60,7 @@ func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	// A graph without supported explicit caps carries no condition. Apply the removal even when the
 	// cached DGD shows none: the cache can miss this controller's last write. Once the DGD has status,
 	// an unchanged removal writes nothing.
-	caps := dynamo.DesiredWorkerPowerCaps(dgd)
+	caps := desiredWorkerPowerCaps(dgd)
 	if len(caps) == 0 {
 		return ctrl.Result{}, applyCondition(ctx, r.client, dgd, nil)
 	}
@@ -67,6 +68,22 @@ func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	condition, propagationErr := r.propagate(ctx, dgd, caps)
 	applyErr := applyCondition(ctx, r.client, dgd, &condition)
 	return ctrl.Result{}, errors.Join(propagationErr, applyErr)
+}
+
+// desiredWorkerPowerCaps returns the requested Pod annotation by worker component name. dgd must be non-nil.
+func desiredWorkerPowerCaps(dgd *v1beta1.DynamoGraphDeployment) map[string]string {
+	var caps map[string]string
+	for i := range dgd.Spec.Components {
+		component := &dgd.Spec.Components[i]
+		if !dynamo.IsWorkerComponent(string(component.ComponentType)) || component.Experimental == nil || component.Experimental.Power == nil {
+			continue
+		}
+		if caps == nil {
+			caps = make(map[string]string)
+		}
+		caps[component.ComponentName] = strconv.FormatInt(int64(component.Experimental.Power.LimitWattsPerGPU), 10)
+	}
+	return caps
 }
 
 // propagate reports the observation before writes; a later observation proves convergence.

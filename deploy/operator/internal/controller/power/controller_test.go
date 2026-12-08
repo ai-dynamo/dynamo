@@ -14,7 +14,6 @@ import (
 	v1beta1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
 	podcontroller "github.com/ai-dynamo/dynamo/deploy/operator/internal/controller/pods"
-	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo"
 	grovev1alpha1 "github.com/ai-dynamo/grove/operator/api/core/v1alpha1"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
@@ -140,7 +139,7 @@ func TestPropagate(t *testing.T) {
 					},
 				}).Build()
 				r := &reconciler{client: c}
-				condition, propagationErr := r.propagate(t.Context(), dgd, dynamo.DesiredWorkerPowerCaps(dgd))
+				condition, propagationErr := r.propagate(t.Context(), dgd, desiredWorkerPowerCaps(dgd))
 
 				t.Log("Report the worst Pod outcome and retry only what no watch event will deliver; no owner is ever read")
 				require.Zero(t, ownerReads)
@@ -179,7 +178,7 @@ func TestPropagate(t *testing.T) {
 					require.Equal(t, "350", pod.Annotations[consts.KubeAnnotationGPUPowerLimit])
 					require.Equal(t, "retained", pod.Annotations["other"])
 					t.Log("A later observation establishes convergence")
-					condition, propagationErr = r.propagate(t.Context(), dgd, dynamo.DesiredWorkerPowerCaps(dgd))
+					condition, propagationErr = r.propagate(t.Context(), dgd, desiredWorkerPowerCaps(dgd))
 					require.Equal(t, metav1.ConditionTrue, condition.Status)
 					require.NoError(t, propagationErr)
 				default:
@@ -207,7 +206,7 @@ func TestPropagateOverlappingWorkerGenerations(t *testing.T) {
 	r := &reconciler{client: c}
 
 	t.Log("Deliver the new cap to both generations and wait for the next observation to report convergence")
-	caps := dynamo.DesiredWorkerPowerCaps(dgd)
+	caps := desiredWorkerPowerCaps(dgd)
 	condition, err := r.propagate(t.Context(), dgd, caps)
 	require.NoError(t, err)
 	require.Equal(t, "PodAnnotationMismatch", condition.Reason)
@@ -248,7 +247,7 @@ func TestPropagateMixedPodOutcomes(t *testing.T) {
 				},
 			}).Build()
 			r := &reconciler{client: c}
-			condition, propagationErr := r.propagate(t.Context(), dgd, dynamo.DesiredWorkerPowerCaps(dgd))
+			condition, propagationErr := r.propagate(t.Context(), dgd, desiredWorkerPowerCaps(dgd))
 
 			t.Log("A failed repair outranks a matching Pod and all independent errors are returned")
 			require.Equal(t, metav1.ConditionFalse, condition.Status)
@@ -283,7 +282,7 @@ func TestPropagateFailureMessageIgnoresListOrder(t *testing.T) {
 				},
 			}).Build()
 			r := &reconciler{client: c}
-			condition, propagationErr := r.propagate(t.Context(), dgd, dynamo.DesiredWorkerPowerCaps(dgd))
+			condition, propagationErr := r.propagate(t.Context(), dgd, desiredWorkerPowerCaps(dgd))
 
 			t.Log("The condition names the same Pod in every cache list order, so a retry writes no new message")
 			require.Equal(t, "PodPatchFailed", condition.Reason)
@@ -307,7 +306,7 @@ func TestPropagateMultipleCaps(t *testing.T) {
 	second.Labels[consts.KubeLabelDynamoComponent] = "second"
 	c := testClient(t).WithObjects(dgd, pod, second).Build()
 	r := &reconciler{client: c}
-	_, err := r.propagate(t.Context(), dgd, dynamo.DesiredWorkerPowerCaps(dgd))
+	_, err := r.propagate(t.Context(), dgd, desiredWorkerPowerCaps(dgd))
 	require.NoError(t, err)
 	require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(pod), pod))
 	require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(second), second))
