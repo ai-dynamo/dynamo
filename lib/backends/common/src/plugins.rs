@@ -80,7 +80,12 @@ impl std::fmt::Display for EngineHost {
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct EngineTarget {
-    /// The address the operator gave for the engine's native API. The plugin parses it.
+    /// The address of the engine's native API. The plugin parses it.
+    ///
+    /// The direct host passes the normal form of an `--engine-url`, which the frontend has
+    /// already parsed as a plaintext gRPC endpoint: `http://HOST:PORT`, or `unix:///PATH`. An
+    /// engine whose native API is anything else, such as TLS or WebSockets, cannot be dialed in
+    /// direct mode yet. The sidecar host passes the address its caller gives it, unchanged.
     pub url: String,
     /// The host that will run what the plugin builds.
     pub host: EngineHost,
