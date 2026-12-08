@@ -169,7 +169,14 @@ impl Policy {
     /// wait at most `SELECT_GRACE` for the rest, so a stalled replica cannot hold every new
     /// session for the full probe timeout.
     async fn select(&self, rotation: usize) -> Result<(Client, PolicyInfo), DynamoError> {
-        let mut probes = self.probes(rotation);
+        self.select_from(self.probes(rotation)).await
+    }
+
+    /// `select` over the given probes, so its timing can be tested without a scheduler.
+    async fn select_from<'a>(
+        &'a self,
+        mut probes: FuturesUnordered<impl Future<Output = Probe<'a>>>,
+    ) -> Result<(Client, PolicyInfo), DynamoError> {
         let mut best: Option<(usize, &Replica, PolicyInfo)> = None;
         let mut failures = Vec::new();
         let mut grace = None;

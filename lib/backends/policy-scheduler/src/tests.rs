@@ -128,8 +128,68 @@ fn pool(model: &str, clients: Vec<Client>) -> Policy {
     }
 }
 
+/// A client that is never dialed, for a replica whose probes a test scripts.
+fn undialed() -> Client {
+    Client::new(Endpoint::from_static("http://127.0.0.1:1").connect_lazy())
+}
+
+/// A probe that answers with `estimate` after `delay` milliseconds, or never answers.
+async fn scripted(order: usize, replica: &Replica, answer: Option<(u64, u64)>) -> Probe<'_> {
+    let Some((delay, estimate)) = answer else {
+        return std::future::pending().await;
+    };
+    tokio::time::sleep(Duration::from_millis(delay)).await;
+    let info = PolicyInfo {
+        model: "test".into(),
+        max_batch: 2,
+        estimated_finish_ms: estimate,
+        // Tells a test which replica was selected.
+        queued: order as u64,
+        ..Default::default()
+    };
+    (order, replica, Ok(info))
+}
+
+/// Which replica selection picks, by its place in the rotation, and how long it took, for
+/// probes that answer as `answers` scripts them: `(delay, estimate)` in milliseconds.
+async fn selected(answers: &[Option<(u64, u64)>]) -> (u64, Duration) {
+    let policy = pool("test", answers.iter().map(|_| undialed()).collect());
+    let probes = policy
+        .replicas
+        .iter()
+        .zip(answers)
+        .enumerate()
+        .map(|(order, (replica, answer))| scripted(order, replica, *answer))
+        .collect();
+    let started = tokio::time::Instant::now();
+    let (_, info) = policy.select_from(probes).await.unwrap();
+    (info.queued, started.elapsed())
+}
+
+#[tokio::test(start_paused = true)]
+async fn selection_takes_the_shortest_estimate_and_keeps_rotation_order_for_ties() {
+    assert_eq!(selected(&[Some((1, 1)), Some((1, 20))]).await.0, 0);
+    assert_eq!(selected(&[Some((1, 100)), Some((1, 20))]).await.0, 1);
+    // With equal estimates the first in rotation wins, whichever of them answers first.
+    assert_eq!(selected(&[Some((5, 7)), Some((1, 7))]).await.0, 0);
+    assert_eq!(selected(&[Some((1, 7)), Some((5, 7))]).await.0, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn selection_waits_one_grace_period_after_the_first_answer() {
+    let grace = SELECT_GRACE.as_millis() as u64;
+    let after_first = Duration::from_millis(5) + SELECT_GRACE;
+    // The first replica never answers. Selection ends one grace period after the second
+    // answers, and takes the third, which answered inside it with a shorter estimate.
+    let stalled = [None, Some((5, 20)), Some((40, 3))];
+    assert_eq!(selected(&stalled).await, (2, after_first));
+    // An answer after the grace period is not considered, however short its estimate.
+    let late = [Some((5, 20)), Some((5 + grace + 1, 3))];
+    assert_eq!(selected(&late).await, (0, after_first));
+}
+
 #[tokio::test]
-async fn new_sessions_follow_load_and_open_sessions_stay_on_their_replica() {
+async fn open_sessions_stay_on_their_replica_until_the_pool_is_withdrawn() {
     let (a, estimate) = replica(b"a", 1).await;
     let (b, _) = replica(b"b", 20).await;
     let policy = pool("test", vec![a, b]);
@@ -138,21 +198,14 @@ async fn new_sessions_follow_load_and_open_sessions_stay_on_their_replica() {
             ActionFrame::binary(vec![0x80]),
         ]))))
     };
+    // The metadata and each action name the replica that sent them. Which replica a
+    // session opens on is the selection tests' subject; here it only has to stay there.
     let mut existing = policy.generate(input()).await.unwrap();
-    assert_eq!(
-        existing.next().await.unwrap().0.data.unwrap().data.as_ref(),
-        b"a"
-    );
+    let replica = existing.next().await.unwrap().0.data.unwrap().data;
     estimate.store(100, Ordering::Relaxed);
     let mut next = policy.generate(input()).await.unwrap();
-    assert_eq!(
-        next.next().await.unwrap().0.data.unwrap().data.as_ref(),
-        b"b"
-    );
-    assert_eq!(
-        existing.next().await.unwrap().0.data.unwrap().data.as_ref(),
-        b"a"
-    );
+    assert!(next.next().await.is_some());
+    assert_eq!(existing.next().await.unwrap().0.data.unwrap().data, replica);
     policy.cleanup().await.unwrap();
     let stopped = next.next().await.unwrap().0.data.unwrap();
     assert_eq!(
@@ -161,31 +214,6 @@ async fn new_sessions_follow_load_and_open_sessions_stay_on_their_replica() {
     );
     assert!(next.next().await.is_none());
     assert!(policy.generate(input()).await.is_err());
-}
-
-#[tokio::test]
-async fn a_stalled_replica_does_not_delay_session_selection() {
-    // Accept connections but never answer the HTTP/2 handshake.
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let stalled_url = format!("http://{}", listener.local_addr().unwrap());
-    tokio::spawn(async move {
-        let mut held = Vec::new();
-        while let Ok((socket, _)) = listener.accept().await {
-            held.push(socket);
-        }
-    });
-    let stalled = Client::new(Endpoint::from_shared(stalled_url).unwrap().connect_lazy());
-    let (healthy, _) = replica(b"healthy", 5).await;
-    // Rotation 0 probes the stalled replica first.
-    let policy = pool("test", vec![stalled, healthy]);
-    let started = tokio::time::Instant::now();
-    let (_, info) = policy.select(0).await.unwrap();
-    assert_eq!(info.metadata.as_ref(), b"healthy");
-    assert!(
-        started.elapsed() < PROBE_TIMEOUT / 4,
-        "took {:?}",
-        started.elapsed()
-    );
 }
 
 #[tokio::test]
