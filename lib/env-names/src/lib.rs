@@ -769,7 +769,8 @@ pub mod router {
 
     /// Queue threshold fraction for prefill token capacity.
     /// When set, requests are queued if all workers exceed this fraction of max_num_batched_tokens,
-    /// counting the request's own prompt tokens not cached on each.
+    /// counting, with prefill tracking on (the default), the request's own prompt tokens not
+    /// cached on each.
     pub const DYN_ROUTER_QUEUE_THRESHOLD: &str = "DYN_ROUTER_QUEUE_THRESHOLD";
 
     /// Scheduling policy for the router queue ("fcfs" or "wspt").

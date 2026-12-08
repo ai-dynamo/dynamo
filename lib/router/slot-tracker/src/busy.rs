@@ -37,9 +37,10 @@ impl RankLoad for WorkerLoadProjection {
 
 /// Per-rank load limits, judged for one request. A rank is full once its load passes any
 /// configured limit, where its prefill tokens are those booked plus the request's own prompt
-/// tokens not cached on the rank. A rank with no booked prefill tokens is within the prefill
-/// limits for a request of any size. A plugin asks [`has_room`](Self::has_room); a host builds
-/// one and reads its limits through [`BusyThresholdsHostExt`](crate::host::BusyThresholdsHostExt).
+/// tokens not cached on the rank, which the host counts only with prefill tracking on. A rank
+/// with no booked prefill tokens is within the prefill limits for a request of any size. A
+/// plugin asks [`has_room`](Self::has_room); a host builds one and reads its limits through
+/// [`BusyThresholdsHostExt`](crate::host::BusyThresholdsHostExt).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct BusyThresholds {
     /// Prefill tokens, booked plus the request's uncached ones, above which a rank is full.
