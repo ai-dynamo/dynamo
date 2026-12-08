@@ -444,6 +444,12 @@ impl RoutingInstancesState {
     }
 
     fn report_instance_down(&self, instance_id: u64) {
+        // Streams that fail together on one instance each report it. Only the first report
+        // changes the routable set. The others would rebuild the snapshot and wake every
+        // watcher with the same set.
+        if !self.snapshot.load().routable_id_set.contains(&instance_id) {
+            return;
+        }
         self.update(|current| current.report_instance_down(instance_id), true);
     }
 
@@ -1691,6 +1697,17 @@ mod tests {
 
         state.report_instance_down(2);
         assert!(Arc::ptr_eq(&before, &state.overloaded_ids().unwrap()));
+    }
+
+    #[test]
+    fn reporting_an_instance_that_is_already_down_publishes_nothing() {
+        let (state, mut available) = RoutingInstancesState::new(vec![1, 2, 3]);
+        state.report_instance_down(2);
+        assert_eq!(*available.borrow_and_update(), vec![1, 3]);
+
+        // As when the other streams on that instance fail together with the first.
+        state.report_instance_down(2);
+        assert!(!available.has_changed().unwrap());
     }
 
     #[test]
