@@ -147,6 +147,7 @@ def _apply_router_config(dgd: dict[str, Any], candidate: CandidateLike) -> None:
 
     env_values = {"DYN_ROUTER_MODE": router_mode}
     if policy == "kv_router":
+        env_values["DYN_ROUTER_WORKER_SELECTION_POLICY"] = "dynamo-linear-cost-fn"
         for field, env_name in (
             ("overlap_score_credit", "DYN_ROUTER_KV_OVERLAP_SCORE_CREDIT"),
             ("prefill_load_scale", "DYN_ROUTER_PREFILL_LOAD_SCALE"),

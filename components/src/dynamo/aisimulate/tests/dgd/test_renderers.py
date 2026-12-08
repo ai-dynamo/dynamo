@@ -374,6 +374,7 @@ spec:
     }
     assert env == {
         "DYN_ROUTER_MODE": "kv",
+        "DYN_ROUTER_WORKER_SELECTION_POLICY": "dynamo-linear-cost-fn",
         "DYN_ROUTER_KV_OVERLAP_SCORE_CREDIT": "0.5",
         "DYN_ROUTER_PREFILL_LOAD_SCALE": "0.25",
         "DYN_ROUTER_TEMPERATURE": "0.2",
