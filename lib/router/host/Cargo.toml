@@ -64,6 +64,7 @@ dynamo-kv-router = { workspace = true, features = ["testing"] }
 dynamo-preprocessor = { workspace = true }
 dynamo-runtime = { workspace = true, features = ["testing"] }
 dynamo-state-sync = { workspace = true, features = ["testing"] }
+dynamo-state-sync-core = { workspace = true, features = ["testing"] }
 dynamo-tokenizers = { workspace = true }
 rstest = "0.18.2"
 serial_test = "3"

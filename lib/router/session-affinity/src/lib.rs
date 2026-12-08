@@ -20,6 +20,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use dashmap::{DashMap, mapref::entry::Entry};
 use dynamo_router_protocol::worker::{DpRank, WorkerId, WorkerWithDpRank};
+use dynamo_state_sync_core::{
+    ReplicaBus, ReplicaBusError, StateSyncEvent, StateSyncHandle, StateSyncTopic,
+};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 use tokio::sync::futures::OwnedNotified;
@@ -119,6 +122,77 @@ pub struct AffinityVersion {
 /// Receives every binding this table publishes for its replicas.
 pub trait AffinityReplicaSink: Send + Sync {
     fn publish(&self, session_id: &str, target: AffinityTarget, version: AffinityVersion);
+}
+
+/// Wire payload for replicated session-affinity bindings.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionAffinityUpdate {
+    pub session_id: String,
+    pub worker_id: u64,
+    pub dp_rank: Option<u32>,
+    pub sequence: u64,
+    pub writer_id: u64,
+}
+
+impl SessionAffinityUpdate {
+    pub fn target(&self) -> AffinityTarget {
+        AffinityTarget::new(self.worker_id, self.dp_rank)
+    }
+
+    pub fn version(&self) -> AffinityVersion {
+        AffinityVersion {
+            sequence: self.sequence,
+            writer_id: self.writer_id,
+        }
+    }
+}
+
+/// Predicate controlling whether a replicated worker ID is currently known locally.
+pub type WorkerAcceptFn = Arc<dyn Fn(u64) -> bool + Send + Sync>;
+
+/// Owns the [`StateSyncHandle`] attached to a [`SessionAffinity`] table.
+pub struct SessionAffinityReplicaHandle {
+    handle: StateSyncHandle<SessionAffinityUpdate>,
+}
+
+impl SessionAffinityReplicaHandle {
+    pub fn shutdown_now(&mut self) {
+        self.handle.shutdown_now();
+    }
+}
+
+impl Drop for SessionAffinityReplicaHandle {
+    fn drop(&mut self) {
+        self.shutdown_now();
+    }
+}
+
+struct HandleAffinitySink {
+    handle: StateSyncHandle<SessionAffinityUpdate>,
+    ttl: Duration,
+}
+
+impl AffinityReplicaSink for HandleAffinitySink {
+    fn publish(&self, session_id: &str, target: AffinityTarget, version: AffinityVersion) {
+        let update = SessionAffinityUpdate {
+            session_id: session_id.to_string(),
+            worker_id: target.worker_id,
+            dp_rank: target.dp_rank,
+            sequence: version.sequence,
+            writer_id: version.writer_id,
+        };
+        if let Err(error) = self
+            .handle
+            .try_upsert(session_id.as_bytes(), &update, Some(self.ttl))
+        {
+            tracing::trace!(
+                worker_id = target.worker_id,
+                dp_rank = ?target.dp_rank,
+                %error,
+                "dropping best-effort session affinity update"
+            );
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -430,6 +504,88 @@ impl SessionAffinity {
         installed
     }
 
+    /// Synchronously attach this table to a [`ReplicaBus`] through [`StateSyncHandle`].
+    ///
+    /// Preserves all local session-affinity semantics: advances the Lamport clock
+    /// before checking `accept_worker`, ignores `Initializing` entries, refreshes
+    /// TTL on equal/newer matching updates, and serves/consumes peer snapshots of
+    /// live bindings. Returns `Ok(None)` when replication is already enabled.
+    pub fn attach_replica_bus(
+        &self,
+        bus: &dyn ReplicaBus,
+        topic: StateSyncTopic,
+        accept_worker: WorkerAcceptFn,
+    ) -> Result<Option<SessionAffinityReplicaHandle>, ReplicaBusError> {
+        let weak_for_snap = self.downgrade();
+        let snapshot_provider = Arc::new(move || {
+            weak_for_snap
+                .upgrade()
+                .map(|table| table.live_updates())
+                .unwrap_or_default()
+        });
+
+        let weak_for_recv = self.downgrade();
+        let on_event = Arc::new(
+            move |_ctx: &_, event: StateSyncEvent<SessionAffinityUpdate>| {
+                let Some(table) = weak_for_recv.upgrade() else {
+                    return;
+                };
+                match event {
+                    StateSyncEvent::Delta { item, .. } => {
+                        apply_bus_update(&table, &accept_worker, item);
+                    }
+                    StateSyncEvent::Snapshot { items, .. } => {
+                        for item in items {
+                            apply_bus_update(&table, &accept_worker, item);
+                        }
+                    }
+                    StateSyncEvent::SequenceGap { source_id, missing } => {
+                        tracing::warn!(
+                            publisher_id = source_id,
+                            missing,
+                            "session affinity replica source skipped envelopes"
+                        );
+                    }
+                }
+            },
+        );
+
+        let handle = StateSyncHandle::open(bus, topic, Some(snapshot_provider), on_event)?;
+        let sink = Arc::new(HandleAffinitySink {
+            handle: handle.clone(),
+            ttl: self.inner.ttl,
+        });
+        if !self.enable_replication(bus.replica_id(), sink) {
+            handle.shutdown_now();
+            return Ok(None);
+        }
+        Ok(Some(SessionAffinityReplicaHandle { handle }))
+    }
+
+    fn live_updates(&self) -> Vec<SessionAffinityUpdate> {
+        let now = self.inner.now();
+        self.inner
+            .entries
+            .iter()
+            .filter_map(|entry| match entry.value() {
+                AffinityEntry::Bound {
+                    target,
+                    version,
+                    active_leases,
+                    idle_deadline,
+                    ..
+                } if *active_leases > 0 || *idle_deadline > now => Some(SessionAffinityUpdate {
+                    session_id: entry.key().clone(),
+                    worker_id: target.worker_id,
+                    dp_rank: target.dp_rank,
+                    sequence: version.sequence,
+                    writer_id: version.writer_id,
+                }),
+                _ => None,
+            })
+            .collect()
+    }
+
     pub fn ttl(&self) -> Duration {
         self.inner.ttl
     }
@@ -727,6 +883,10 @@ impl SessionAffinity {
 
     pub fn next_version(&self) -> AffinityVersion {
         self.inner.next_version()
+    }
+
+    pub fn peek_sequence(&self) -> u64 {
+        self.inner.next_sequence.load(Ordering::Relaxed)
     }
 
     /// Active leases on `session_id`; an unfinished initialization has none.
@@ -1184,6 +1344,26 @@ pub fn validate_dispatch_target(
     Ok(())
 }
 
+fn apply_bus_update(
+    table: &SessionAffinity,
+    accept_worker: &WorkerAcceptFn,
+    update: SessionAffinityUpdate,
+) {
+    table.observe_replica_sequence(update.sequence);
+    if !accept_worker(update.worker_id) {
+        return;
+    }
+    let target = update.target();
+    let version = update.version();
+    let outcome = table.apply_replica_update(update.session_id, target, version);
+    tracing::trace!(
+        worker_id = target.worker_id,
+        dp_rank = ?target.dp_rank,
+        ?outcome,
+        "processed best-effort session affinity update"
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1554,5 +1734,81 @@ mod tests {
         drop(lease);
         drop(joined);
         assert_eq!(table.lease_count("s"), Some(0));
+    }
+
+    #[tokio::test]
+    async fn replica_bus_syncs_bindings_filters_unknown_workers_and_recovers_late_joiner() {
+        use dynamo_state_sync_core::InMemoryReplicaCluster;
+
+        let cluster = InMemoryReplicaCluster::new();
+        let bus_a = cluster.new_replica_with_id(101);
+        let bus_b = cluster.new_replica_with_id(102);
+        let topic = StateSyncTopic::system("session_affinity_events");
+
+        let table_a = table();
+        let table_b = table();
+        let _handle_a = table_a
+            .attach_replica_bus(bus_a.as_ref(), topic.clone(), Arc::new(|_| true))
+            .unwrap()
+            .expect("attach A");
+        let _handle_b = table_b
+            .attach_replica_bus(
+                bus_b.as_ref(),
+                topic.clone(),
+                Arc::new(|worker_id| worker_id == 2),
+            )
+            .unwrap()
+            .expect("attach B");
+
+        let init_a = initialize(&table_a);
+        let lease_a = init_a.commit(AffinityTarget::new(2, Some(1))).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while table_b.query_target("s", None).unwrap() != Some(AffinityTarget::new(2, Some(1)))
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("B should learn s -> worker 2");
+
+        // Unknown worker is rejected by B while still advancing B's replica sequence.
+        let before_seq = table_b.peek_sequence();
+        let bumped_seq = before_seq.saturating_add(10_000);
+        table_a.observe_replica_sequence(bumped_seq);
+        let init_unknown = match table_a.try_acquire("unknown-s", None).unwrap() {
+            AcquireStep::Held(Hold::Initialize(init)) => init,
+            _ => panic!("expected initialize"),
+        };
+        let lease_unknown = init_unknown
+            .commit(AffinityTarget::new(9, Some(0)))
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while table_b.peek_sequence() <= bumped_seq {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("B clock should advance past rejected worker update");
+        assert!(table_b.peek_sequence() > bumped_seq);
+        assert_eq!(table_b.query_target("unknown-s", None).unwrap(), None);
+
+        // Late-joining replica C recovers live bindings via snapshot.
+        let bus_c = cluster.new_replica_with_id(103);
+        let table_c = table();
+        let _handle_c = table_c
+            .attach_replica_bus(bus_c.as_ref(), topic, Arc::new(|_| true))
+            .unwrap()
+            .expect("attach C");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while table_c.query_target("s", None).unwrap() != Some(AffinityTarget::new(2, Some(1)))
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("late joiner C should recover binding via snapshot");
+
+        drop(lease_a);
+        drop(lease_unknown);
     }
 }
