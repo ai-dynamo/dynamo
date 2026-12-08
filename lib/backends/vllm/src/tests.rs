@@ -47,6 +47,7 @@ struct FakeVllm {
     model_info_override: Arc<Mutex<Option<pb::ModelInfo>>>,
     server_info_override: Arc<Mutex<Option<pb::ServerInfo>>>,
     kv_ranks_override: Arc<Mutex<Option<Vec<u32>>>>,
+    hang_kv_event_sources: bool,
     reject: Arc<AtomicBool>,
     hang: Arc<AtomicBool>,
     hang_before_headers: Arc<AtomicBool>,
@@ -431,6 +432,9 @@ impl pb::control_server::Control for FakeVllm {
         &self,
         _request: Request<pb::GetKvEventSourcesRequest>,
     ) -> Result<Response<pb::GetKvEventSourcesResponse>, Status> {
+        if self.hang_kv_event_sources {
+            std::future::pending::<()>().await;
+        }
         Ok(Response::new(pb::GetKvEventSourcesResponse {
             sources: self
                 .kv_ranks_override
@@ -781,6 +785,31 @@ async fn collect_result(
         .collect::<Vec<_>>()
         .await;
     items.into_iter().collect()
+}
+
+#[tokio::test]
+async fn startup_deadline_covers_kv_event_source_discovery() {
+    let server = FakeServer::start(FakeVllm {
+        hang_kv_event_sources: true,
+        ..Default::default()
+    })
+    .await;
+    let mut options = options(&server.endpoint);
+    options.transport.startup_deadline = std::time::Duration::from_secs(2);
+    options.kv_transfer_config = Some(json!({"kv_connector_extra_config": {
+        "dynamo_state_agent": {"raw_advertise_host": "10.1.2.3"},
+    }}));
+    let (engine, _) = VllmEngine::connect(options).await.unwrap();
+    let error = tokio::time::timeout(std::time::Duration::from_secs(5), engine.start(0))
+        .await
+        .expect("engine startup should time out")
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("GetKvEventSources exceeded the total vLLM startup deadline"),
+        "{error}"
+    );
 }
 
 #[tokio::test]

@@ -829,9 +829,16 @@ impl LLMEngine for VllmEngine {
                     client::invalid_argument("dynamo_state_agent requires a KV event block size")
                 })?;
             let ranks = observed.data_parallel_range();
-            let events = self
-                .discover_kv_event_sources(&client, ranks, routing_image_token_id)
-                .await?;
+            let events = tokio::time::timeout_at(
+                startup_deadline,
+                self.discover_kv_event_sources(&client, ranks, routing_image_token_id),
+            )
+            .await
+            .map_err(|_| {
+                dynamo_backend_common::error::connection_timeout(
+                    "GetKvEventSources exceeded the total vLLM startup deadline",
+                )
+            })??;
             kv_hints::inventory(
                 transfer,
                 self.mode,
