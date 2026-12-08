@@ -548,7 +548,9 @@ impl EngineAdapter {
         let engine_cleanup = self.engine_cleanup.clone();
         let mapped = async_stream::stream! {
             let finalizer = StreamSpanFinalizer::new(finalizer_span);
-            let mut inner = guard;
+            // Hard kill releases a pending stream to the abort monitor. A soft stop
+            // keeps polling so the engine can return its terminal response.
+            let mut inner = guard.take_until(stream_ctx.killed());
             let mut chunk_count: usize = 0;
             let mut output_token_count: usize = 0;
             let mut signalled = false;
@@ -799,7 +801,7 @@ impl AsyncEngine<SingleIn<serde_json::Value>, ManyOut<Annotated<serde_json::Valu
         let finalizer_span = span.clone();
         let mapped = async_stream::stream! {
             let finalizer = StreamSpanFinalizer::new(finalizer_span);
-            let mut inner = guard;
+            let mut inner = guard.take_until(stream_ctx.killed());
             let mut chunk_count: usize = 0;
             while let Some(item) = inner.next().await {
                 chunk_count += 1;
@@ -819,7 +821,9 @@ impl AsyncEngine<SingleIn<serde_json::Value>, ManyOut<Annotated<serde_json::Valu
             }
             // A raw stream has no terminal-chunk marker (the JSON carries no
             // finish_reason); natural end of the generator IS the terminal.
-            finalizer.mark_completed();
+            if inner.take_result().is_none() {
+                finalizer.mark_completed();
+            }
             tracing::debug!(
                 request_id = stream_ctx.id(),
                 chunks = chunk_count,
@@ -1053,6 +1057,10 @@ mod tests {
                 let _first = stream.next().await.expect("at least one chunk");
                 if is_kill {
                     ctrl.kill();
+                    assert!(
+                        stream.next().await.is_none(),
+                        "queued chunk survived hard kill"
+                    );
                 } else {
                     ctrl.stop_generating();
                 }
@@ -2534,7 +2542,7 @@ mod tests {
     async fn raw_adapter_cancellation_triggers_engine_abort() {
         for is_kill in [false, true] {
             for _ in 0..32 {
-                let engine = RawMockEngine::new(vec![serde_json::json!({"progress": 1})]);
+                let engine = RawMockEngine::new(vec![serde_json::json!({"progress": 1}); 2]);
                 let abort_ct = engine.abort_calls.clone();
                 let abort_calls_at_drop = engine.abort_calls_at_stream_drop.clone();
                 let adapter = RawEngineAdapter::new(engine);
@@ -2545,6 +2553,10 @@ mod tests {
                 let _first = stream.next().await.expect("at least one chunk");
                 if is_kill {
                     ctrl.kill();
+                    assert!(
+                        stream.next().await.is_none(),
+                        "queued chunk survived hard kill"
+                    );
                 } else {
                     ctrl.stop_generating();
                 }
