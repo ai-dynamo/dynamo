@@ -16,6 +16,7 @@ Usage:
 """
 
 import asyncio
+import functools
 import logging
 import os
 from collections.abc import Callable
@@ -101,8 +102,10 @@ def configure_vllm_media_connector(model_config: Any = None) -> None:
 # Lazy registration — only register if vLLM is available.
 try:
     from urllib3.util import parse_url
-    from vllm.multimodal.image import convert_image_mode, normalize_image
     from vllm.multimodal.media import MEDIA_CONNECTOR_REGISTRY, MediaConnector
+    from vllm.multimodal.media.image import ImageMediaIO
+
+    from dynamo.common.multimodal.vllm_image import vllm_rgb
 
     @MEDIA_CONNECTOR_REGISTRY.register("dynamo")
     class DynamoMediaConnector(MediaConnector):
@@ -121,9 +124,7 @@ try:
             if image_kwargs.get(DYNAMO_IMAGE_RGB_PROFILE_KEY) == _INKLING2_RGB_PROFILE:
                 self._image_loader = _get_shared_inkling2_image_loader()
             else:
-                self._image_loader = _get_shared_image_loader(
-                    lambda image: convert_image_mode(normalize_image(image), "RGB")
-                )
+                self._image_loader = _get_shared_image_loader(vllm_rgb)
 
         async def fetch_image_async(
             self,
@@ -137,8 +138,17 @@ try:
             url_spec = parse_url(image_url)
             if url_spec.scheme and url_spec.scheme.lower().startswith("http"):
                 self._assert_url_in_allowed_media_domains(url_spec)
+            # vLLM merges these options from the server config, its renderer
+            # and the request. The loader returns RGB, so only the background
+            # colour applies here; image_mode keeps its old handling below.
+            background = ImageMediaIO(
+                **self.media_io_kwargs.get("image", {})
+            ).rgba_background_color
+            to_rgb: Callable[[Image.Image], Image.Image] | None = None
+            if background != (255, 255, 255):
+                to_rgb = functools.partial(vllm_rgb, background=background)
             try:
-                img = await self._image_loader.load_image(image_url)
+                img = await self._image_loader.load_image(image_url, to_rgb=to_rgb)
             except (UrlValidationError, HttpStatusError, HttpConfigurationError):
                 # These are deliberate client-error verdicts, not signals that
                 # another loader should retry the same rejected URL.

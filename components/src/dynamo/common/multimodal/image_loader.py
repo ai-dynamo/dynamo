@@ -391,7 +391,11 @@ class ImageLoader:
             self._image_cache[key] = image
 
     async def _fetch_and_process(
-        self, key: str | None, image_url: str, max_pixels: int | None = None
+        self,
+        key: str | None,
+        image_url: str,
+        max_pixels: int | None = None,
+        to_rgb: Callable[[Image.Image], Image.Image] | None = None,
     ) -> Image.Image:
         """Fetch image via HTTP(S), decode with PIL, return RGB Image.
 
@@ -411,7 +415,7 @@ class ImageLoader:
                         return await self._open_image(
                             BytesIO(cached_content),
                             max_pixels if max_pixels is not None else self._max_pixels,
-                            self._to_rgb,
+                            to_rgb or self._to_rgb,
                         )
                     except (OSError, ValueError) as exc:
                         if is_image_decode_server_error(exc):
@@ -440,7 +444,7 @@ class ImageLoader:
                 image = await self._open_image(
                     image_data,
                     max_pixels if max_pixels is not None else self._max_pixels,
-                    self._to_rgb,
+                    to_rgb or self._to_rgb,
                 )
             except Image.UnidentifiedImageError:
                 raise
@@ -562,12 +566,18 @@ class ImageLoader:
         *,
         cache_scope: str | None = None,
         max_pixels: int | None = None,
+        to_rgb: Callable[[Image.Image], Image.Image] | None = None,
     ) -> Image.Image:
         """Load one image, optionally with a request-specific remaining pixel budget.
 
         A request-specific budget uses a cancellable private fetch on cache miss;
         it cannot join an in-flight decode with a different budget. Completed
         cache entries remain shareable and are checked against the caller's limit.
+
+        A request-specific ``to_rgb`` replaces the loader's conversion. Cached
+        images were converted with the loader's own, so such a load neither
+        reads nor fills the converted-image cache. The shared cache holds
+        encoded bytes and is still used.
         """
         private_fetch = max_pixels is not None
         if self._max_pixels is not None:
@@ -589,8 +599,10 @@ class ImageLoader:
         if scheme in ("http", "https"):
             key = self._cache_key(normalized_url, cache_scope)
 
-            if key is None:
-                return await self._fetch_and_process(None, normalized_url, max_pixels)
+            if key is None or to_rgb is not None:
+                return await self._fetch_and_process(
+                    key, normalized_url, max_pixels, to_rgb
+                )
 
             cached = self._cached_image(key, max_pixels)
             if cached is not None:
@@ -627,6 +639,9 @@ class ImageLoader:
                 cache_scope,
                 session_scoped_cache=self._session_scoped_cache,
             )
+            if to_rgb is not None:
+                # Cached images were converted with the loader's own to_rgb.
+                key = None
             if key is not None:
                 cached = self._cached_image(key, max_pixels)
                 if cached is not None:
@@ -638,7 +653,9 @@ class ImageLoader:
 
                     image_bytes = decode_data_uri(normalized_url, max_bytes=max_bytes)
                     image_data = BytesIO(image_bytes)
-                image = await self._open_image(image_data, max_pixels, self._to_rgb)
+                image = await self._open_image(
+                    image_data, max_pixels, to_rgb or self._to_rgb
+                )
             except Image.UnidentifiedImageError as e:
                 logger.error(
                     "Unsupported image format decoding: '%s'",
@@ -683,6 +700,7 @@ class ImageLoader:
         *,
         preserve_uuid_slots: Literal[False] = False,
         cache_scope: str | None = None,
+        to_rgb: Callable[[Image.Image], Image.Image] | None = None,
     ) -> list[Image.Image]:
         ...
 
@@ -693,6 +711,7 @@ class ImageLoader:
         *,
         preserve_uuid_slots: Literal[True],
         cache_scope: str | None = None,
+        to_rgb: Callable[[Image.Image], Image.Image] | None = None,
     ) -> list[Image.Image | None]:
         ...
 
@@ -702,6 +721,7 @@ class ImageLoader:
         *,
         preserve_uuid_slots: bool = False,
         cache_scope: str | None = None,
+        to_rgb: Callable[[Image.Image], Image.Image] | None = None,
     ) -> list[Any]:
         """
         Load a batch of images from multimodal data items.
@@ -718,6 +738,7 @@ class ImageLoader:
                 as None. This is enabled only by backends that resolve such slots.
             cache_scope: Stable session or request identifier used when
                 DYN_MM_IMAGE_CACHE_SESSION_SCOPED is enabled.
+            to_rgb: Request-specific conversion for URL images; see load_image.
 
         Returns:
             Loaded images, with None for UUID-only cache slots
@@ -745,7 +766,9 @@ class ImageLoader:
                 # URL path: download and decode in Python backend
                 url = item[URL_VARIANT_KEY]
                 slot_to_future_idx.append(len(image_futures))
-                image_futures.append(self.load_image(url, cache_scope=cache_scope))
+                image_futures.append(
+                    self.load_image(url, cache_scope=cache_scope, to_rgb=to_rgb)
+                )
                 if logger.isEnabledFor(logging.DEBUG):
                     logger.debug(
                         "Preparing to load image from URL: %s",
