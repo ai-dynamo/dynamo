@@ -2537,8 +2537,8 @@ def _test_router_decisions_disagg(
 
             async with aiohttp.ClientSession() as session:
                 for i in range(4):
-                    # Two base copies keep the first extension above the cache-tier threshold.
-                    progressive_content = " ".join([base_content] * (i + 2))
+                    # Three base copies keep the first extension above the cache-tier threshold.
+                    progressive_content = " ".join([base_content] * (i + 3))
 
                     # Create payload with worker_id and timing in extra_fields
                     payload = {
@@ -4081,7 +4081,7 @@ def _test_disagg_per_role_router_modes(
                         "messages": [
                             {
                                 "role": "user",
-                                "content": " ".join([base_content] * (i + 2)),
+                                "content": " ".join([base_content] * (i + 3)),
                             }
                         ],
                         "nvext": {"extra_fields": ["worker_id"]},
