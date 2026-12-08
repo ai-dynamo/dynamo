@@ -772,14 +772,15 @@ defaults for omitted fields.
 | `output_dir` | Non-empty trace directory path on the worker. | Releases with runtime profiling, including `1.4.0rc5`. |
 | `num_steps` | Engine iterations to capture before stopping automatically. Must be a positive integer. | Releases with runtime profiling, including `1.4.0rc5`. |
 | `start_step` | Engine iterations to skip before capturing. Must be a non-negative integer. | Releases with runtime profiling, including `1.4.0rc5`. |
-| `activities` | Non-empty list of case-insensitive activity names, such as `["CPU", "GPU"]`. | Releases with runtime profiling, including `1.4.0rc5`. |
+| `activities` | Non-empty list of activity names: `CPU`, `GPU`, `CUDA`, `MEM`, or `CUDA_PROFILER` (case-insensitive). `MEM` requires a build that exposes `profile_memory`. | Releases with runtime profiling, including `1.4.0rc5`. |
 | `with_stack` | Include stack traces. | Newer builds that expose this field. |
 | `record_shapes` | Record operator input shapes. | Newer builds that expose this field. |
 | `profile_memory` | Track tensor memory allocation and deallocation. | Newer builds that expose this field. |
-| `profile_prefix` | Trace filename prefix of up to 200 UTF-8 bytes. | Newer builds that expose this field. |
+| `profile_prefix` | Non-empty trace filename prefix of up to 200 UTF-8 bytes. Cannot contain `/`, `\`, `..`, or NUL. | Newer builds that expose this field. |
 
-To capture 10 engine iterations on a TensorRT-LLM worker, start profiling and
-send inference requests.
+To capture 10 engine iterations on a TensorRT-LLM worker, start profiling with
+`num_steps` and send inference requests. Profiling stops automatically after
+10 iterations, so you don't need to call `stop_profile`.
 
 ```bash
 curl -X POST http://localhost:9090/engine/control/start_profile \
