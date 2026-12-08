@@ -23,7 +23,7 @@ PLANNERS = (
 )
 TOPOLOGIES = {"aggregated": "Aggregated", "disaggregated": "Disaggregated"}
 ROW = re.compile(
-    r"^\| (\d) \| ([^|]+) \| ([\d.]+) \| ([\d.]+) \| ([\d.]+)% \| ([\d,.]+) \|$",
+    r"^\| ([\d.]+) \| ([^|]+) \| ([\d.]+) \| ([\d.]+) \| ([\d.]+)% \| ([\d,.]+) \|$",
     re.MULTILINE,
 )
 
@@ -63,16 +63,41 @@ def standings(topology):
                 math.fsum(hours),
             )
         )
+    rows.sort()
     return [
         (
-            str(position),
+            position([row[0] for row in rows], rank),
             planner,
             f"{rank:.3f}",
             f"{won:.2f}",
             f"{100 * good:.2f}",
             f"{hours:,.1f}",
         )
-        for position, (rank, planner, won, good, hours) in enumerate(sorted(rows), 1)
+        for rank, planner, won, good, hours in rows
+    ]
+
+
+def position(means, mean):
+    """The place of a mean rank among the sorted `means`, as the report gives it.
+
+    Planners with one mean rank share the mean of their places: two that lead
+    are both at 1.5.
+    """
+    return f"{means.index(mean) + 1 + (means.count(mean) - 1) / 2:g}"
+
+
+def test_planners_with_one_mean_rank_share_their_position():
+    means = [1.5, 1.5, 3.0, 4.2, 4.2, 4.2]
+    assert [position(means, mean) for mean in means] == [
+        "1.5",
+        "1.5",
+        "3",
+        "5",
+        "5",
+        "5",
+    ]
+    assert ROW.findall("| 1.5 | KEDA | 1.500 | 15.00 | 70.00% | 1,234.5 |") == [
+        ("1.5", "KEDA", "1.500", "15.00", "70.00", "1,234.5")
     ]
 
 

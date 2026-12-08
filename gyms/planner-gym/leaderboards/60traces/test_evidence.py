@@ -13,6 +13,7 @@ from build_leaderboards import (
     KNOWLINE_REVISION,
     KNOWLINE_RUN_LABEL,
     PLANNERS,
+    starting_fleet,
 )
 
 ROOT = Path(__file__).parent
@@ -123,6 +124,7 @@ def completed_record(planner="mpc", case_id="A-HT-S01", *, policy=None):
         "topology": case["topology"],
         "gpu_budget": resources["gpu_budget"],
         "worker_limits": copy.deepcopy(resources["worker_limits"]),
+        "initial_replicas": starting_fleet(resources),
         "autoscaler_config": {"model": KNOWLINE_MODEL, "provider": "self_hosted"},
         "jev": decision,
     }

@@ -57,20 +57,18 @@
     "default_settings": "KEDA and Reactive with no setting (the adapter's defaults), one run per case on this simulator release. The two default runs on D-HT-L01 did not finish; their values are null and the default summary rows of disaggregated serving cover the other 29 cases.",
     "other_planners": "Dynamo-MPC and Dynamo-Agent were not run for this record. Dynamo-MPC's score is that of its per-trace runs; Dynamo-Agent's is that of its saved results.",
     "leaderboard_pages": {
-      "note": "The leaderboard pages and leaderboard-summary.csv rank Dynamo-MPC from its rows of the two run CSVs, not from its per-trace runs, so their ranks differ from this record's.",
-      "dynamo_planner_mean_rank": {"aggregated": 2.15, "disaggregated": 1.9333333333333333},
+      "note": "The leaderboard pages and leaderboard-summary.csv rank Dynamo-Agent from its runs of 2026-12-05 and 2026-12-06 (UTC) on this simulator release, not from the earlier results this record takes its score from, so their ranks differ from this record's.",
+      "dynamo_planner_mean_rank": {"aggregated": 2.1333333333333333, "disaggregated": 1.4666666666666666},
       "cases_where_dynamo_planner_has_another_rank": [
-        "A-HT-S03",
-        "A-HT-S08",
-        "A-LC-S08",
-        "D-HT-L01",
+        "A-HT-S04",
+        "A-HT-S05",
+        "A-HT-S09",
         "D-HT-L02",
-        "D-HT-L05",
+        "D-HT-L03",
         "D-HT-S02",
         "D-HT-S03",
-        "D-HT-S04",
         "D-HT-S05",
-        "D-LC-S02"
+        "D-HT-S06"
       ]
     }
   },

@@ -28,17 +28,24 @@ ssh_options=(-o ConnectTimeout=20 -o ServerAliveInterval=30)
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 # The remote directory is shared by every collection of this account, so each
-# one reduces a manifest under a name of its own and removes it afterwards.
+# one reduces a manifest under a name of its own, into an output directory of
+# its own, and removes both afterwards. `timelines` keeps the reduced runs of
+# earlier collections; each collection starts from a copy of it.
 manifest="timeline-manifest.$(basename "$work").json"
+output="timelines.$(basename "$work")"
 
 "$local_python" "$here/extract_timelines.py" manifest --output "$work/$manifest"
-ssh "${ssh_options[@]}" "$host" "mkdir -p $remote"
+ssh "${ssh_options[@]}" "$host" "mkdir -p $remote/timelines && cp -R $remote/timelines $remote/$output"
 rsync -tz "$here/extract_timelines.py" "$work/$manifest" "$host:$remote/"
-# Reduced runs stay on the remote side, so repeating this skips them.
+# A kept run is one this manifest selects; any other is reduced again. Another
+# collection cannot replace a file of this one before it is downloaded.
 status=0
-ssh "${ssh_options[@]}" "$host" "cd $remote && $python extract_timelines.py reduce --manifest $manifest --search $* --output timelines" || status=$?
-ssh "${ssh_options[@]}" "$host" "rm -f $remote/$manifest"
+ssh "${ssh_options[@]}" "$host" "cd $remote && $python extract_timelines.py reduce --manifest $manifest --search $* --output $output" || status=$?
+if [[ $status -eq 0 ]]; then
+    rsync -rtz "$host:$remote/$output/" "$work/timelines/" || status=$?
+fi
+# What this collection reduced is kept for the next one.
+ssh "${ssh_options[@]}" "$host" "cp -R $remote/$output/. $remote/timelines/; rm -rf $remote/$output $remote/$manifest"
 [[ $status -eq 0 ]] || exit "$status"
-rsync -rtz "$host:$remote/timelines/" "$work/timelines/"
 "$local_python" "$here/extract_timelines.py" import "$work/timelines"
 "$local_python" "$here/build_leaderboards.py"

@@ -179,7 +179,19 @@ def test_pending_result_cannot_retain_a_fingerprint(valid_inputs):
 
 
 @pytest.mark.parametrize(
-    "change", ["trace", "slo", "requests", "window", "truncated", "topology", "workers"]
+    "change",
+    [
+        "trace",
+        "slo",
+        "e2e_slo",
+        "requests",
+        "window",
+        "truncated",
+        "topology",
+        "workers",
+        "starting_fleet",
+        "no_starting_fleet",
+    ],
 )
 def test_incomparable_runs_cannot_enter_ranks(valid_inputs, change):
     result = valid_inputs[0]["report"]["results"][0]
@@ -195,8 +207,16 @@ def test_incomparable_runs_cannot_enter_ranks(valid_inputs, change):
         result["evaluation"]["max_requests"] = 100
     elif change == "topology":
         result["runtime"]["topology"] = "incorrect"
+    elif change == "e2e_slo":
+        # A third objective: the scorecard would count its misses as not good.
+        result["evaluation"]["sla"]["e2e_ms"] = 30000.0
     elif change == "workers":
         result["runtime"]["worker_limits"]["max_total"] += 1
+    elif change == "starting_fleet":
+        # Within the budget and the worker limits, but not the campaign's fleet.
+        result["runtime"]["initial_replicas"]["decode"] += 1
+    elif change == "no_starting_fleet":
+        del result["runtime"]["initial_replicas"]
     assert validate_record(*valid_inputs)["status"] == "invalid"
 
 

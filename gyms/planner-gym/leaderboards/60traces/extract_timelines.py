@@ -24,6 +24,7 @@ must have the result's SHA-256, a `telemetry.jsonl` (also inside a
 from __future__ import annotations
 
 import argparse
+import fcntl
 import hashlib
 import json
 import math
@@ -36,7 +37,13 @@ import tempfile
 from array import array
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
+
+try:  # Optional: reads a large results.json as a stream instead of loading it.
+    import ijson
+except ImportError:
+    ijson = None
 
 ROOT = Path(__file__).parent
 SCHEMA_VERSION = 1
@@ -75,6 +82,55 @@ def digest(path):
         while block := stream.read(1 << 20):
             hasher.update(block)
     return hasher.hexdigest()
+
+
+class Hashed:
+    """A binary stream that hashes every byte read from it."""
+
+    def __init__(self, stream):
+        self.stream = stream
+        self.hasher = hashlib.sha256()
+
+    def read(self, size=-1):
+        block = self.stream.read(size)
+        self.hasher.update(block)
+        return block
+
+    def __iter__(self):
+        for line in self.stream:
+            self.hasher.update(line)
+            yield line
+
+    def hexdigest(self):
+        """The SHA-256 of the whole stream; what was not read yet is read now."""
+        while self.read(1 << 20):
+            pass
+        return self.hasher.hexdigest()
+
+
+def lock_path(target):
+    """The lock file of `target`, a directory or a file that writers share.
+
+    It is in the system's temporary directory, so an inputs directory holds
+    nothing but inputs, and every spelling of the target's path names the same
+    file.
+    """
+    name = hashlib.sha256(str(Path(target).resolve()).encode()).hexdigest()[:16]
+    return Path(tempfile.gettempdir()) / f"planner-gym-publish-{name}.lock"
+
+
+@contextmanager
+def exclusive(target):
+    """Let one writer on this machine work on `target` at a time.
+
+    A second writer waits here and then starts from what the first one wrote.
+    """
+    descriptor = os.open(lock_path(target), os.O_RDONLY | os.O_CREAT, 0o644)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(descriptor)
 
 
 def save(path, value):
@@ -418,32 +474,31 @@ class Reducer:
         }
 
 
-def result_samples(path):
+def result_samples(stream):
     """The timeline of a saved `results.json`, without loading the whole file."""
-    try:
-        import ijson
-    except ImportError:  # a few GiB of memory for the largest results
-        with Path(path).open("rb") as stream:
-            yield from json.load(stream)["results"][0]["timeline"]
-        return
-    with Path(path).open("rb") as stream:
+    if ijson is None:  # a few GiB of memory for the largest results
+        yield from json.load(stream)["results"][0]["timeline"]
+    else:
         yield from ijson.items(stream, "results.item.timeline.item", use_float=True)
 
 
-def telemetry_samples(path):
-    with Path(path).open("rb") as stream:
-        for line in stream:
-            yield native_sample(json.loads(line))
+def telemetry_samples(stream):
+    for line in stream:
+        yield native_sample(json.loads(line))
 
 
 def reduce_run(job, kind, path):
+    """The series of one run, and the SHA-256 of the bytes they were read from."""
     reducer = Reducer(job["duration_s"], job["gpus_per_worker"])
-    for sample in (
-        result_samples(path) if kind == "results" else telemetry_samples(path)
-    ):
-        reducer.add(sample)
+    with Path(path).open("rb") as file:
+        stream = Hashed(file)
+        for sample in (
+            result_samples(stream) if kind == "results" else telemetry_samples(stream)
+        ):
+            reducer.add(sample)
+        read = stream.hexdigest()
     series = reducer.series()
-    return {
+    value = {
         "job_id": job["job_id"],
         "case_id": job["case_id"],
         "planner": job["planner"],
@@ -456,6 +511,7 @@ def reduce_run(job, kind, path):
         "sampled_arrivals": sum(v or 0 for v in series["arrivals"]),
         "series": series,
     }
+    return value, read
 
 
 def timeline_jobs(report):
@@ -495,7 +551,10 @@ def timeline_jobs(report):
 
 
 def selected_jobs(inputs):
-    sys.path.insert(0, str(ROOT))
+    # Imported here: the builder imports this module, and `reduce` runs where
+    # the raw results are, with the standard library alone.
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
     from build_leaderboards import make_report
 
     return timeline_jobs(make_report(inputs, include_diagnostics=False))
@@ -528,11 +587,13 @@ def find_and_reduce(manifest, roots, output):
         if job["job_id"] in written:
             return True
         if path.is_file():
-            saved = json.loads(path.read_text())
-            if saved.get("verified", {}).get("sha256") in (
-                job["results"]["sha256"],
-                job.get("telemetry", {}).get("sha256"),
-            ):
+            try:
+                saved = json.loads(path.read_text())
+            except ValueError:
+                saved = None
+            # Kept only if an import would take it: a series of this result
+            # in another version's time buckets is reduced again.
+            if isinstance(saved, dict) and validate_timeline(saved, job) is None:
                 written[job["job_id"]] = "kept"
                 return True
         return False
@@ -541,7 +602,12 @@ def find_and_reduce(manifest, roots, output):
         job = by_hash.get((kind, digest(path)))
         if job is None or done(job):
             return
-        value = reduce_run(job, kind, path)
+        value, read = reduce_run(job, kind, path)
+        if read != job[kind]["sha256"]:
+            # Replaced between the search and the reduction: the series is of
+            # another file than the selected result.
+            print(f"Rejected {shown}: the file changed while it was read", flush=True)
+            return
         if value["sampled_arrivals"] != job["requests"]:
             print(
                 f"Rejected {shown}: telemetry covers {value['sampled_arrivals']} of {job['requests']} requests",
@@ -648,6 +714,14 @@ def import_timelines(directory, inputs):
     """
     jobs = {j["job_id"]: j for j in selected_jobs(inputs)}
     path = inputs / "timelines.json"
+    # One import at a time reads, merges and writes the file: a second one
+    # starts from what the first wrote instead of replacing it.
+    with exclusive(path):
+        return merge_timelines(directory, path, jobs)
+
+
+def merge_timelines(directory, path, jobs):
+    """Merge into `path`; the caller holds `exclusive(path)`."""
     runs = json.loads(path.read_text())["runs"] if path.is_file() else {}
     runs = {
         k: v

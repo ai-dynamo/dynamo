@@ -220,8 +220,8 @@ def import_campaign(campaign, inputs, knowline_campaign=None):
             if state["state"] != "completed":
                 raise ValueError("Incomplete KnowLine case: " + job["case_id"])
             # A completed KnowLine case carries the audit of its last attempt.
-            receipt, session = state, None
             attempt = Path(state["result"]).parent.name
+            receipt, session = state, directory / attempt / "session"
             path = directory / attempt / "results.json"
             config_path = directory / attempt / "config.yaml"
             decision_summary = state["decision_summary"]
@@ -264,7 +264,9 @@ def import_campaign(campaign, inputs, knowline_campaign=None):
                 f"match the campaign policy ({expected_budget}); got "
                 f"{config['backend']['gpu_budget']} and {executed_budget}"
             )
-        audit = resident_audit(receipt, session, expected_budget, job["id"])
+        audit = resident_audit(
+            receipt, session, expected_budget, job["id"], fingerprint
+        )
         record = {
             "job_id": job["id"],
             "plan_job": {

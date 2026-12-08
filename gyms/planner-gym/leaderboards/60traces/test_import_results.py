@@ -111,16 +111,18 @@ def completed_campaign(tmp_path):
         path = campaign / "results" / job["case_id"] / job["planner"] / "results.json"
         path.parent.mkdir(parents=True)
         path.write_text(json.dumps(report))
-        # The receipt of an archived session carries its resident-GPU audit.
+        # The receipt of an archived session carries its resident-GPU audit
+        # and names the result the audit is of.
         budget = config["backend"]["gpu_budget"]
         (path.parent / "COMPLETE.json").write_text(
             json.dumps(
                 {
+                    "results_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
                     "budget_audit": {
                         "gpu_budget": budget,
                         "peak_allocated_gpus": budget,
                         "telemetry_samples": 1,
-                    }
+                    },
                 }
             )
         )
@@ -174,7 +176,12 @@ def test_full_campaign_round_trip_keeps_scores_and_requires_new_diagnoses(
 
 @pytest.mark.parametrize(
     "change,error",
-    [("missing", "No GPU budget audit"), ("resident", "GPU budget audit failed")],
+    [
+        ("missing", "No GPU budget audit"),
+        ("resident", "GPU budget audit failed"),
+        ("another_result", "differs from its completion receipt"),
+        ("unnamed_result", "No GPU budget audit"),
+    ],
 )
 def test_a_result_without_a_passing_resident_gpu_audit_is_not_imported(
     completed_campaign, change, error
@@ -182,11 +189,18 @@ def test_a_result_without_a_passing_resident_gpu_audit_is_not_imported(
     campaign, inputs = completed_campaign
     before = {p.name: p.read_bytes() for p in inputs.glob("*.json")}
     path = campaign / "results/D-LC-S01/keda/COMPLETE.json"
+    receipt = json.loads(path.read_text())
     if change == "missing":
         path.unlink()
-    else:
-        receipt = json.loads(path.read_text())
+    elif change == "resident":
         receipt["budget_audit"]["peak_allocated_gpus"] += 1
+        path.write_text(json.dumps(receipt))
+    elif change == "another_result":
+        # The audit of a run whose result file was replaced afterwards.
+        receipt["results_sha256"] = "0" * 64
+        path.write_text(json.dumps(receipt))
+    else:
+        del receipt["results_sha256"]
         path.write_text(json.dumps(receipt))
     with pytest.raises(ValueError, match=error + ".*D-LC-S01-keda"):
         import_campaign(campaign, inputs)
@@ -219,6 +233,11 @@ def test_bad_executed_static_trace_leaves_all_published_inputs_unchanged(
     report = json.loads(path.read_text())
     report["results"][0]["evaluation"]["trace"]["sha256"] = "wrong-trace"
     path.write_text(json.dumps(report))
+    # The receipt is of this result, so the import reaches the trace check.
+    receipt_path = path.parent / "COMPLETE.json"
+    receipt = json.loads(receipt_path.read_text())
+    receipt["results_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    receipt_path.write_text(json.dumps(receipt))
     with pytest.raises(ValueError, match="Static executed workload"):
         import_campaign(campaign, inputs)
     assert {p.name: p.read_bytes() for p in inputs.glob("*.json")} == before

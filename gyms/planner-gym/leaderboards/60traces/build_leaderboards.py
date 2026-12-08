@@ -207,6 +207,17 @@ def metric_issues(metrics, case):
     return issues
 
 
+def starting_fleet(resources):
+    """The fleet a run of the campaign starts with, as a run records it.
+
+    An aggregated run records its shared workers as decode workers.
+    """
+    workers = resources["initial_workers"]
+    if "aggregate" in workers:
+        return {"prefill": 0, "decode": workers["aggregate"]}
+    return {"prefill": workers["prefill"], "decode": workers["decode"]}
+
+
 def validate_record(record, case, expected_job):
     """Reject partial, mismatched or incompatible reports before ranking."""
     job_id = expected_job["id"]
@@ -302,7 +313,9 @@ def validate_record(record, case, expected_job):
     slo = evaluation.get("sla", {})
     require(
         close(slo.get("ttft_ms"), case["ttft_ms"])
-        and close(slo.get("itl_ms"), case["itl_ms"]),
+        and close(slo.get("itl_ms"), case["itl_ms"])
+        # An end-to-end objective would count more requests as not good.
+        and slo.get("e2e_ms") is None,
         "Latency objectives mismatch",
     )
     raw = saved.get("raw_metrics", {})
@@ -336,6 +349,10 @@ def validate_record(record, case, expected_job):
     require(
         runtime.get("worker_limits") == resources["worker_limits"],
         "Worker limits mismatch",
+    )
+    require(
+        runtime.get("initial_replicas") == starting_fleet(resources),
+        "Starting fleet mismatch",
     )
     if expected_job["planner"] == "knowline31b":
         adapter = runtime.get("autoscaler_config", {})

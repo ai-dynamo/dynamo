@@ -14,7 +14,8 @@ from pathlib import Path
 import publish_latest
 import pytest
 from build_leaderboards import make_report
-from publish_latest import exclusive, lock_path, refresh, write
+from extract_timelines import exclusive, lock_path
+from publish_latest import refresh, write
 from test_evidence import completed_record
 
 pytestmark = [pytest.mark.pre_merge, pytest.mark.unit, pytest.mark.gpu_0]

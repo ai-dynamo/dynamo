@@ -2,14 +2,18 @@
 # SPDX-License-Identifier: Apache-2.0
 """Check the time series of the Traces tab: reduction, identity and the page build."""
 
+import fcntl
 import hashlib
 import json
 import os
 import shutil
 import subprocess
 import tarfile
+import tempfile
+import threading
 from pathlib import Path
 
+import extract_timelines
 import pytest
 from build_leaderboards import check_report, make_report, make_trace_view, write_report
 from extract_timelines import (
@@ -19,6 +23,7 @@ from extract_timelines import (
     bucket_grid,
     find_and_reduce,
     import_timelines,
+    lock_path,
     native_sample,
     save,
     timeline_jobs,
@@ -226,6 +231,53 @@ def test_telemetry_inside_a_session_archive_is_found(tmp_path):
     assert not list((tmp_path / "out").glob("*.tmp"))
 
 
+def test_a_file_replaced_while_it_is_read_is_not_reduced(tmp_path, monkeypatch):
+    raw = tmp_path / "campaign/telemetry.jsonl"
+    raw.parent.mkdir()
+    job = job_for(telemetry_file(raw))
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps({"jobs": [job]}))
+    samples = extract_timelines.telemetry_samples
+
+    def replaced_after_the_search(stream):
+        # Another replay of the same trace writes the file between the search,
+        # which hashed it, and the reduction: same requests, same sample count.
+        other = [dict(s) for s in SNAPSHOTS]
+        other[1]["decode_scheduler_metrics"] = SNAPSHOTS[2]["decode_scheduler_metrics"]
+        telemetry_file(raw, other)
+        with raw.open("rb") as replacement:
+            yield from samples(extract_timelines.Hashed(replacement))
+
+    monkeypatch.setattr(
+        extract_timelines, "telemetry_samples", replaced_after_the_search
+    )
+    summary = find_and_reduce(manifest, [tmp_path / "campaign"], tmp_path / "out")
+    assert summary["reduced"] == 0 and summary["missing"] == ["T-mpc"]
+    assert not (tmp_path / "out/T-mpc.json").exists()
+
+
+def test_a_kept_series_is_one_an_import_would_take(tmp_path):
+    raw = tmp_path / "campaign/telemetry.jsonl"
+    raw.parent.mkdir()
+    job = job_for(telemetry_file(raw))
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps({"jobs": [job]}))
+    find_and_reduce(manifest, [tmp_path / "campaign"], tmp_path / "out")
+    kept = tmp_path / "out/T-mpc.json"
+    good = kept.read_text()
+    # Of this result, but in the time buckets of another version.
+    kept.write_text(json.dumps({**json.loads(good), "bucket_s": 10}))
+    summary = find_and_reduce(manifest, [tmp_path / "campaign"], tmp_path / "out")
+    assert summary["reduced"] == 1 and kept.read_text() == good
+    kept.write_text("not JSON")
+    find_and_reduce(manifest, [tmp_path / "campaign"], tmp_path / "out")
+    assert kept.read_text() == good
+    # A good one is kept as it is, without reading the raw telemetry again.
+    raw.unlink()
+    summary = find_and_reduce(manifest, [tmp_path / "campaign"], tmp_path / "out")
+    assert summary["reduced"] == 1 and summary["missing"] == []
+
+
 def test_telemetry_that_misses_requests_is_not_reduced(tmp_path):
     raw = tmp_path / "campaign/telemetry.jsonl"
     raw.parent.mkdir()
@@ -234,6 +286,12 @@ def test_telemetry_that_misses_requests_is_not_reduced(tmp_path):
     manifest.write_text(json.dumps({"jobs": [job]}))
     summary = find_and_reduce(manifest, [tmp_path / "campaign"], tmp_path / "out")
     assert summary["reduced"] == 0 and summary["missing"] == ["T-mpc"]
+
+
+@pytest.fixture(autouse=True)
+def lock_directory(tmp_path_factory, monkeypatch):
+    """Keep the lock files of these tests out of the machine's temporary directory."""
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path_factory.mktemp("locks")))
 
 
 @pytest.fixture(scope="module")
@@ -325,6 +383,30 @@ def test_a_time_series_must_belong_to_the_selected_result(tmp_path, report):
     assert make_trace_view(tmp_path / "inputs", report)["timeline_runs"]["mpc"] == 1
 
 
+@pytest.mark.timeout(120)
+def test_one_import_at_a_time_merges_into_the_saved_series(tmp_path, report):
+    shutil.copytree(ROOT / "inputs", tmp_path / "inputs")
+    path = tmp_path / "inputs/timelines.json"
+    before = path.read_bytes()
+    finished = threading.Event()
+
+    def run():
+        import_timelines(None, tmp_path / "inputs")
+        finished.set()
+
+    # Another import holds the file: this one waits instead of reading it now.
+    descriptor = os.open(lock_path(path), os.O_RDONLY | os.O_CREAT, 0o644)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        worker = threading.Thread(target=run)
+        worker.start()
+        assert not finished.wait(1)
+    finally:
+        os.close(descriptor)
+    worker.join(60)
+    assert finished.is_set() and path.read_bytes() == before
+
+
 def test_traces_page_is_written_checked_and_linked_only_when_built(tmp_path, report):
     view = make_trace_view(ROOT / "inputs", report)
     write_report(report, tmp_path / "with", trace_view=view)
@@ -407,17 +489,27 @@ def test_each_collection_reduces_the_manifest_it_uploaded(collect):
     for _ in range(2):
         result, commands = collect("user@host", "/opt/python", "/data/campaign")
         assert result.returncode == 0, result.stderr
-        local, make_directory, upload, reduce, remove, download = commands[:6]
+        local, make_directory, upload, reduce, download, remove = commands[:6]
         name = Path(local.split(" --output ")[1]).name
         assert name.startswith("timeline-manifest.") and name.endswith(".json")
-        assert make_directory.endswith("user@host mkdir -p timeline-extract")
+        # Its own output directory too, started from the runs reduced before.
+        output = "timelines." + name.removeprefix("timeline-manifest.").removesuffix(
+            ".json"
+        )
+        assert make_directory.endswith(
+            "user@host mkdir -p timeline-extract/timelines && "
+            f"cp -R timeline-extract/timelines timeline-extract/{output}"
+        )
         assert upload.endswith(f"/{name} user@host:timeline-extract/")
         assert reduce.endswith(
             "cd timeline-extract && /opt/python extract_timelines.py reduce "
-            f"--manifest {name} --search /data/campaign --output timelines"
+            f"--manifest {name} --search /data/campaign --output {output}"
         )
-        assert remove.endswith(f"user@host rm -f timeline-extract/{name}")
-        assert download.startswith("rsync -rtz user@host:timeline-extract/timelines/ ")
+        assert download.startswith(f"rsync -rtz user@host:timeline-extract/{output}/ ")
+        assert remove.endswith(
+            f"user@host cp -R timeline-extract/{output}/. timeline-extract/timelines/; "
+            f"rm -rf timeline-extract/{output} timeline-extract/{name}"
+        )
         names.append(name)
     assert names[0] != names[1]
 

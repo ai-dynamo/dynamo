@@ -5,13 +5,10 @@
 from __future__ import annotations
 
 import argparse
-import fcntl
-import hashlib
 import json
 import os
 import shutil
 import tempfile
-from contextlib import contextmanager
 from pathlib import Path
 
 import yaml
@@ -26,34 +23,10 @@ from build_leaderboards import (
     write_report,
 )
 from extract_engines import CONFIGS
-from extract_timelines import import_timelines, save
+from extract_timelines import exclusive, import_timelines, save
 from import_results import experiment_setup, portable, static_entry
 
 ROOT = Path(__file__).parent
-
-
-def lock_path(inputs):
-    """The lock file of an inputs directory.
-
-    It is in the system's temporary directory, so `inputs` holds nothing but
-    inputs, and every spelling of the directory's path names the same file.
-    """
-    name = hashlib.sha256(str(Path(inputs).resolve()).encode()).hexdigest()[:16]
-    return Path(tempfile.gettempdir()) / f"planner-gym-publish-{name}.lock"
-
-
-@contextmanager
-def exclusive(inputs):
-    """Let one publisher on this machine work on `inputs` at a time.
-
-    A second publisher waits here and then merges into what the first one wrote.
-    """
-    descriptor = os.open(lock_path(inputs), os.O_RDONLY | os.O_CREAT, 0o644)
-    try:
-        fcntl.flock(descriptor, fcntl.LOCK_EX)
-        yield
-    finally:
-        os.close(descriptor)
 
 
 def planner_settings(configs=CONFIGS):

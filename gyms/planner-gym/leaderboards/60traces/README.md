@@ -47,7 +47,9 @@ nothing else.
   and the one below is enlarged where needed so that it shows around it.
 - **One trace:** the large dots are the planners that completed it, with no
   means and no small dots. A regime view that has the picked trace keeps it;
-  one that does not shows all of its own traces.
+  one that does not shows all of its own traces. A view with a single trace to
+  plot is drawn this way too, with "All traces in view" selected: pending
+  results can leave one trace that every planner completed.
 - **Pareto front:** a large dot is on the front when no other large dot shown
   is at least as good on both axes and better on one. The line starts at the
   vertical axis and steps down at each dot of the front to the level of the
@@ -175,8 +177,12 @@ python build_leaderboards.py
 
 `reduce` searches the given directories for `results.json`, `telemetry.jsonl`
 and `session.tar.gz` files, matches them to selected results by content, and
-writes `summary.json` listing the runs it found none for. `collect_timelines.sh
-HOST REMOTE_PYTHON SEARCH_DIR...` runs these steps over SSH.
+writes `summary.json` listing the runs it found none for. It hashes the bytes
+it reduces, so a file that is replaced while it is read is rejected. A reduced
+run in the output directory is kept only if `import` would still take it.
+Imports into one inputs directory take turns. `collect_timelines.sh
+HOST REMOTE_PYTHON SEARCH_DIR...` runs these steps over SSH; each collection
+reduces into a remote directory of its own.
 
 A trace has at most 600 points (150 s each for a 24-hour trace). Each point is
 a mean over its time bucket: gauges are averaged over time, latency over the
@@ -264,11 +270,16 @@ contains everything needed to rebuild the current pages; large raw reports
 are unnecessary for that operation.
 
 `export_completed.py <campaign-directory> <export-directory>` reduces successful
-CPU results; add `--knowline` for KnowLine campaigns. It audits the preserved CPU
-session telemetry or verifies an existing archive receipt. It requires a resident-GPU
-audit and preserves the full-trace metrics and hashes. A saved export is kept
-only for the run that is on disk: a result that is newer than its export, or
-differs from it in size, configuration or receipt, is exported again.
+CPU results; add `--knowline` for KnowLine campaigns. It requires a resident-GPU
+audit of every result and preserves the full-trace metrics and hashes. The audit
+is made from the telemetry of the run's session, or taken from a completion
+receipt that names the result by its SHA-256 (`results_sha256`). A receipt that
+names another result is rejected, and one that names none is not used. A saved
+export is kept only for the run that is on disk: a result that is newer than its
+export, or differs from it in size, content, configuration or receipt, is
+exported again. The export of a job that is no longer completed, or whose new
+export fails, is removed, so the directory holds results of the current
+campaign only.
 
 The saved results were published with `publish_latest.py`. The 240 results of
 Dynamo-planner, KEDA, Reactive and Static are replays of 2026-12-07 (UTC);

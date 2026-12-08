@@ -13,7 +13,7 @@
 // the saved numbers. The figures are written together, once every one of them is captured: a run
 // that stops leaves the saved figures as they were.
 import assert from 'node:assert/strict';
-import {mkdir, writeFile} from 'node:fs/promises';
+import {mkdir, mkdtemp, rename, rm, writeFile} from 'node:fs/promises';
 import {fileURLToPath, pathToFileURL} from 'node:url';
 import path from 'node:path';
 
@@ -156,8 +156,14 @@ try{
  }
  assert.equal(exceptions.length,0,JSON.stringify(exceptions));
  await mkdir(out,{recursive:true});
- for(const {name,data,clip} of shots){
-  await writeFile(path.join(out,name),data);
-  console.log(`${name} ${Math.round(clip.width)} x ${Math.round(clip.height)}`);
- }
+ // Every figure is written beside the saved ones first and moved into place only when all are written: a write
+ // that fails leaves the saved set as it was.
+ const staging=await mkdtemp(path.join(out,'.capture-'));
+ try{
+  for(const {name,data} of shots)await writeFile(path.join(staging,name),data);
+  for(const {name,clip} of shots){
+   await rename(path.join(staging,name),path.join(out,name));
+   console.log(`${name} ${Math.round(clip.width)} x ${Math.round(clip.height)}`);
+  }
+ }finally{await rm(staging,{recursive:true,force:true});}
 }finally{await call('Page.close').catch(()=>{});socket.close();}

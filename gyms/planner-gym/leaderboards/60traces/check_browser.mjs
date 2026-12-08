@@ -134,6 +134,8 @@ async function paretoLayout(beside){
 }
 // A trace dot under the pointer tells its trace and its values; a click on it opens nothing.
 async function dotTip(){
+ // A report with at most one shared trace a topology draws no small dot.
+ if(!await evaluate(`!!document.querySelector('.pareto-dot')`))return;
  const told=await evaluate(`(()=>{
   const dot=document.querySelector('.pareto-dot'),p=dot.dataset.planner,c=allCases.find(c=>c.case_id===dot.dataset.paretoCase),m=c.rows[p].metrics,tip=dot.closest('.pareto-plot').querySelector('.trace-tip');
   const best=Math.max(...report.core.map(p=>c.rows[p].metrics.goodput_per_gpu)),share=v=>v.toLocaleString('en-US',{minimumFractionDigits:1,maximumFractionDigits:1}),digits=v=>v===0?'0':v.toLocaleString('en-US',{maximumSignificantDigits:4});
@@ -150,7 +152,8 @@ async function dotTip(){
 // A trace dot answers for the pointer at its own center, although the wider area of a neighbor reaches there too.
 // Every dot that no planner mark covers is tried with an event at its center, sent to the element that is hit
 // there; then the pointer itself is moved to the center of a dot where a neighbor that does not touch it is hit.
-// The whole campaign has such a dot; a report with fewer results may not.
+// The whole campaign has such a dot, and marks cover less than a third of its dots; a report with fewer results
+// may have no such dot, and the marks of a few traces can cover more of theirs.
 async function dotAim(key,dots){
  const aimed=await evaluate(`(()=>{
   const plot=document.querySelector('[data-pareto="${key}"] .pareto-plot'),tip=plot.querySelector('.trace-tip'),dots=[...plot.querySelectorAll('.pareto-dot')];
@@ -171,7 +174,8 @@ async function dotAim(key,dots){
   }
   return {dots:dots.length,tried,taken,wrong,far,closed:tip.hidden&&!plot.querySelector('.on')};
  })()`);
- assert(aimed.dots===dots&&aimed.tried>=dots*2/3&&(aimed.taken>=1||dots<whole.shared.all*whole.planners)&&!aimed.wrong.length&&aimed.closed,key+' dot under the pointer '+JSON.stringify(aimed));
+ const part=dots<whole.shared.all*whole.planners;
+ assert(aimed.dots===dots&&(aimed.tried>=dots*2/3||part)&&(aimed.taken>=1||part)&&!aimed.wrong.length&&aimed.closed,key+' dot under the pointer '+JSON.stringify(aimed));
  if(!aimed.far)return;
  await call('Input.dispatchMouseEvent',{type:'mouseMoved',x:aimed.far.x,y:aimed.far.y});
  assert.deepEqual(await evaluate(`(()=>{const d=document.querySelector('[data-pareto="${key}"] .pareto-dot.on'),tip=document.querySelector('[data-pareto="${key}"] .trace-tip');return d&&[d.dataset.planner,d.dataset.paretoCase,!tip.hidden&&tip.textContent.includes(d.dataset.paretoCase+' · ')];})()`),[aimed.far.planner,aimed.far.trace,true],key+' pointer on a dot');
@@ -195,7 +199,8 @@ async function held(key){
   return {planners:report.core.length,done,shared:{all:shared('all').length,HT:shared('HT').length,LC:shared('LC').length},probe:shared('all')[0],complete:report.counts.completed===report.expected};
  })()`);
  if(found.complete)assert.deepEqual([found.planners,found.shared,Object.values(found.done).every(n=>n===whole.planners)],[whole.planners,whole.shared,true],key+' whole campaign');
- return {...found,dots:regime=>found.shared[regime]*found.planners};
+ // One trace is drawn alone: its planners as large marks, without small dots.
+ return {...found,dots:(regime,planners=found.planners)=>found.shared[regime]===1?0:found.shared[regime]*planners};
 }
 // The tabs in the order of the navigation, which marks the one shown.
 const tabs={'index.html':'Overview','aggregated.html':'Aggregated','disaggregated.html':'Disaggregated','latency.html':'Latency & SLO','datasets.html':'Datasets','traces.html':'Traces'};
@@ -285,17 +290,22 @@ try{
    await evaluate(`document.querySelector('[data-regime="LC"]').click()`);
    assert.deepEqual([(await pareto(key)).traces,await evaluate(`document.getElementById('pareto-trace').value`)],[has.shared.LC,'']);
    await evaluate(`document.querySelector('[data-regime="all"]').click()`);
+   // A report with no shared trace has no mark to point at and no trace to take out: the chart checks below are
+   // skipped, and the checks of one trace's dialog after them take the report's first trace.
+   const probe=has.probe?`activePage.cases.find(c=>c.case_id==='${has.probe}')`:'activePage.cases[0]',left=has.shared.all-1;
+   if(has.probe){
    // The legend takes a planner out of the chart, of the front and of the table, and puts it back; with none
    // left the chart says so. A mark tells its values on focus.
    const leader=(await pareto(key)).actual.front[0];
    await evaluate(`(()=>{const b=document.querySelector('[data-pareto-planner="${leader}"]');b.focus();b.click();})()`);
    const without=await pareto(key);
-   assert(without.actual.dots===has.shared.all*(has.planners-1)&&!without.actual.marks.includes(leader)&&await evaluate(`document.querySelectorAll('.pareto-plot [data-planner="${leader}"],.pareto-table [data-planner="${leader}"]').length===0&&document.activeElement.matches('[data-pareto-planner="${leader}"][aria-pressed="false"]')`),key+' legend');
+   assert(without.actual.dots===has.dots('all',has.planners-1)&&!without.actual.marks.includes(leader)&&await evaluate(`document.querySelectorAll('.pareto-plot [data-planner="${leader}"],.pareto-table [data-planner="${leader}"]').length===0&&document.activeElement.matches('[data-pareto-planner="${leader}"][aria-pressed="false"]')`),key+' legend');
    await evaluate(`document.querySelectorAll('[data-pareto-planner][aria-pressed="true"]').forEach(b=>b.click())`);
    assert.deepEqual([(await pareto(key)).actual.told,await evaluate(`document.querySelectorAll('.pareto-plot circle,.pareto-plot .pareto-label,.pareto-table tr').length`)],[count(has.shared.all)+' · 0 of '+has.planners+' planners',0],key+' empty legend');
    await evaluate(`document.querySelectorAll('[data-pareto-planner]').forEach(b=>b.click())`);
    assert.equal((await pareto(key)).actual.dots,dots);
-   assert.deepEqual(await evaluate(`(()=>{const m=document.querySelector('.pareto-mark[data-planner="${leader}"]'),tip=document.querySelector('.pareto-plot .trace-tip'),before=tip.hidden,share=v=>(+v).toFixed(1);m.focus();const shown=!tip.hidden&&tip.textContent.includes(report.planners['${leader}'])&&tip.textContent.includes('Mean over ${count(has.shared.all)}')&&tip.textContent.includes('Goodput'+share(m.dataset.x)+'% of requests')&&tip.textContent.includes('Goodput per GPU'+share(m.dataset.y)+'% of best')&&tip.textContent.includes('On the Pareto front')&&m.getAttribute('aria-label').endsWith(report.planner_notes['${leader}']||'on the front');m.blur();return [before,shown,tip.hidden];})()`),[true,true,true],key+' tooltip');
+   // A mark of one trace drawn alone tells the trace and its own values instead of a mean.
+   assert.deepEqual(await evaluate(`(()=>{const m=document.querySelector('.pareto-mark[data-planner="${leader}"]'),tip=document.querySelector('.pareto-plot .trace-tip'),before=tip.hidden,share=v=>(+v).toFixed(1);m.focus();const shown=!tip.hidden&&tip.textContent.includes(report.planners['${leader}'])&&tip.textContent.includes('${has.shared.all===1?has.probe+' · ':'Mean over '+count(has.shared.all)}')&&tip.textContent.includes('${has.shared.all===1?' req/s · ':'Goodput'}'+share(m.dataset.x)+'% of requests')&&tip.textContent.includes('${has.shared.all===1?' req/s per GPU · ':'Goodput per GPU'}'+share(m.dataset.y)+'% of best')&&tip.textContent.includes('On the Pareto front')&&m.getAttribute('aria-label').endsWith(report.planner_notes['${leader}']||'on the front');m.blur();return [before,shown,tip.hidden];})()`),[true,true,true],key+' tooltip');
    await dotTip();await dotAim(key,dots);
    // A redraw keeps the keyboard on its mark. Only a new width redraws: a new height leaves the chart as it is.
    // A printed page gets the chart at the width of a page.
@@ -314,10 +324,13 @@ try{
    // A trace that a planner did not complete is left out of every mean, as it is left out of the ranks, and said
    // so; on its own it shows the planners that completed it and names the other. The trace tried is one that
    // every planner completed.
-   const probe=`activePage.cases.find(c=>c.case_id==='${has.probe}')`,left=has.shared.all-1;
    await evaluate(`(()=>{const c=${probe},views=Object.values(activePage.views);window.kept=views.map(v=>v.core.shared_cases);c.rows.mpc.status='failed';views.forEach(v=>{v.core.shared_cases=v.core.shared_cases.filter(id=>id!==c.case_id);});renderPareto('${key}');})()`);
    const partial=await pareto(key);
-   assert.deepEqual([partial.traces,partial.actual.dots,partial.actual.rows.map(r=>r[4]).join()],[left,left*has.planners,Array(has.planners).fill(left).join()],key+' incomplete trace');
+   // The trace is left out; what remains decides the layout. One trace is drawn alone, without small dots and
+   // without the column that counts the traces, and none leaves no row at all.
+   assert.equal(partial.traces,left,key+' incomplete trace');
+   if(left>1)assert.deepEqual([partial.actual.dots,partial.actual.rows.map(r=>r[4]).join()],[left*has.planners,Array(has.planners).fill(left).join()],key+' incomplete trace');
+   else assert.deepEqual([partial.actual.dots,partial.actual.rows.length,partial.actual.rows.every(r=>r.length===5)],[0,left?has.planners:0,true],key+' incomplete trace');
    await pick(has.probe);
    const rest=await pareto(key);
    assert(rest.traces===1&&rest.actual.marks.length===has.planners-1&&!rest.actual.marks.includes('mpc')&&await evaluate(`document.querySelector('[data-pareto] .footnote').textContent.includes('No result on this trace: '+report.planners.mpc+'.')`),key+' incomplete trace alone');
@@ -338,6 +351,7 @@ try{
    await only(report_core);
    await pick('');
    assert.equal((await pareto(key)).actual.dots,dots);
+   }
    await evaluate(`document.querySelector('[data-regime="all"]').click();showCase(activePage.cases[0].case_id)`);
    assert(await evaluate(`document.getElementById('case-dialog').open&&document.querySelectorAll('.detail-table tbody tr').length===6`));
    assert(await evaluate(`document.querySelector('#case-content a[href="traces.html#'+activePage.cases[0].case_id+'"]')!==null`));
@@ -462,14 +476,17 @@ try{
   }
   if(filename==='traces.html'){
    // Every trace: the table ranks the saved scores, with the planners that have none below them, and the arrival
-   // series is the whole trace.
+   // series is the whole trace. A chart is drawn for the arrivals and for every kind of series a planner of the
+   // trace has: a trace with no series, its Static replay pending too, shows its arrivals alone.
    assert(await evaluate(`document.querySelectorAll('#trace-select option').length===60&&allCases.length===60`));
    const mismatches=await evaluate(`allCases.filter(c=>{
     showTrace(c.case_id,true);
     const all=[...document.querySelectorAll('#trace-leaderboard tbody tr')],rows=all.filter(r=>c.rows[r.dataset.planner].status==='completed'),scores=rows.map(r=>c.rows[r.dataset.planner].metrics.goodput_per_gpu);
     const ranks=rows.map(r=>Number(r.dataset.rank)),expected=scores.map(s=>scores.filter(o=>o>s).length+(scores.filter(o=>o===s).length+1)/2);
     const arrivals=traces.arrivals[c.case_id].counts.reduce((a,b)=>a+b,0);
-    const drawn=traceState.panels.length>=3&&traceState.panels.every(p=>{const g=p.canvas.getContext('2d').getImageData(0,0,p.canvas.width,p.canvas.height).data;for(let i=3;i<g.length;i+=4)if(g[i])return true;return false;});
+    const lines=Object.entries(traceState.data.lines).filter(([p])=>!traceState.hidden.has(p)).map(([,line])=>line.series),kinds=['queued','ttft_ms','itl_ms','kv_utilization','cache_reuse',...(c.topology==='disagg'?['ready_prefill']:[]),'ready_decode','gpus'];
+    const panels=1+kinds.filter(k=>lines.some(s=>s[k]?.some(v=>v!=null))).length;
+    const drawn=traceState.panels.length===panels&&traceState.panels.every(p=>{const g=p.canvas.getContext('2d').getImageData(0,0,p.canvas.width,p.canvas.height).data;for(let i=3;i<g.length;i+=4)if(g[i])return true;return false;});
     return !(all.length===6&&rows.every((r,i)=>r===all[i])&&all.slice(rows.length).every(r=>!('rank' in r.dataset)&&!!r.querySelector('.badge.fail'))&&scores.every((s,i)=>i===0||scores[i-1]>=s)&&ranks.every((r,i)=>r===expected[i])&&arrivals===c.requests&&location.hash==='#'+c.case_id&&drawn);
    }).map(c=>c.case_id)`);
    assert.deepEqual(mismatches,[]);
