@@ -44,7 +44,6 @@ pub(crate) struct Target<'a> {
     pub prefill_rank: Option<u32>,
     /// Every DP rank of the deployment, at least one.
     pub global_dp_size: u32,
-    pub applies_video_sampling: bool,
 }
 
 /// Lower one request to api.v1's single-item Generate form. Also returns the
@@ -140,7 +139,7 @@ pub(crate) fn build_generate_request(
     };
     let routing = request.routing.as_ref();
     let disaggregated = resolve_disaggregated_params(request, mode, target)?;
-    let [image_data, video_data, audio_data] = media_data(request, target.applies_video_sampling)?;
+    let [image_data, video_data, audio_data] = media_data(request)?;
 
     // `routed_dp_rank` is not sent: SGLang's Rust listeners run a request on
     // their own rank, so the rank chose the listener.
@@ -204,10 +203,7 @@ pub(crate) fn build_generate_request(
 /// The request's image, video and audio items, one list per modality. SGLang
 /// matches each list to that modality's placeholder runs in `input_ids`, so
 /// each list keeps the request order.
-fn media_data(
-    request: &PreprocessedRequest,
-    applies_video_sampling: bool,
-) -> Result<[Option<pb::MediaInput>; 3], DynamoError> {
+fn media_data(request: &PreprocessedRequest) -> Result<[Option<pb::MediaInput>; 3], DynamoError> {
     let (mut image_data, mut video_data, mut audio_data) = (Vec::new(), Vec::new(), Vec::new());
     for (key, items) in request.multi_modal_data.iter().flatten() {
         let data = match key.as_str() {
@@ -234,11 +230,6 @@ fn media_data(
         .map(video_sampling)
         .transpose()?
         .unwrap_or_default();
-    if !applies_video_sampling && !video_data.is_empty() && sampling != VideoSampling::default() {
-        return Err(client::invalid_request(
-            "media_io_kwargs video sampling needs SGLang 1.0.0 or later; older SGLang ignores it",
-        ));
-    }
     Ok([
         media_input(image_data, pb::media_item::Value::Source),
         media_input(video_data, |url| sampling.item(url)),

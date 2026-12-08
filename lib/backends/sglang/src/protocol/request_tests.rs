@@ -32,7 +32,6 @@ fn target<'a>(host: Option<&'a str>, port: Option<u16>) -> Target<'a> {
         bootstrap_port: port,
         prefill_rank: None,
         global_dp_size: 1,
-        applies_video_sampling: true,
     }
 }
 
@@ -672,31 +671,6 @@ fn video_sampling_leaves_text_and_image_requests_unchanged() {
 }
 
 #[test]
-fn video_sampling_is_refused_by_sglang_that_ignores_it() {
-    let old = |request: &PreprocessedRequest| {
-        let target = Target {
-            applies_video_sampling: false,
-            ..target(None, None)
-        };
-        build_generate_request(request, "rid", DisaggregationMode::Aggregated, target)
-            .map(|(generate, _)| generate)
-    };
-    let error = old(&media_request(json!({"video": {"num_frames": 8}}))).unwrap_err();
-    assert_eq!(
-        error.public_message(),
-        Some("media_io_kwargs video sampling needs SGLang 1.0.0 or later; older SGLang ignores it")
-    );
-    assert_invalid(error, "SGLang 1.0.0 or later");
-
-    let mapped = old(&media_request(json!({"video": {}, "image": {}}))).unwrap();
-    assert_eq!(mapped.video_data, many(&VIDEOS));
-    let mut image = request();
-    image.multi_modal_data = Some(HashMap::from([("image_url".to_string(), vec![url(IMAGE)])]));
-    image.media_io_kwargs = Some(json!({"video": {"fps": 1}}));
-    assert_eq!(old(&image).unwrap().image_data, many(&[IMAGE]));
-}
-
-#[test]
 fn invalid_media_io_kwargs_are_refused_with_the_accepted_format() {
     for (kwargs, diagnostic) in [
         (
@@ -1111,7 +1085,6 @@ fn ranked(rank: Option<u32>, port: u16, size: u32) -> Target<'static> {
         bootstrap_port: Some(port),
         prefill_rank: rank,
         global_dp_size: size,
-        applies_video_sampling: true,
     }
 }
 
