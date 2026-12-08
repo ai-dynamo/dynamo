@@ -702,7 +702,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     spellings: dict[str, str] = {}
     for token in argv:
         flag = token.split("=", 1)[0]
-        if flag.startswith(("--ais-", "--aic-")):
+        # A flag the parser does not have is left for it to report.
+        if flag.startswith(("--ais-", "--aic-")) and any(
+            option.startswith(flag) for option in parser._option_string_actions
+        ):
             canonical = flag.replace("--aic-", "--ais-", 1)
             if canonical in spellings and spellings[canonical] != flag:
                 parser.error(

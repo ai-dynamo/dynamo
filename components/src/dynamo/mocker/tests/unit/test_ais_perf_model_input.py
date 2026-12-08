@@ -263,6 +263,33 @@ def test_removed_input_is_a_parser_error(argv, message, capsys):
     assert parser_error(argv, capsys) == message
 
 
+# Two spellings of one flag are refused only for a flag the parser still has.
+@pytest.mark.parametrize(
+    "argv, message",
+    [
+        (
+            ["--ais-nextn", "2", "--aic-nextn", "3"],
+            "--ais-nextn and its legacy --aic spelling cannot be combined",
+        ),
+        (
+            ["--ais-m", "1", "--aic-m", "2"],
+            "--ais-m and its legacy --aic spelling cannot be combined",
+        ),
+        (
+            ["--ais-system", "a", "--aic-system", "b"],
+            "unrecognized arguments: --ais-system a --aic-system b",
+        ),
+        (
+            ["--ais-perf-model", "x", "--aic-perf-model", "y"],
+            "unrecognized arguments: --aic-perf-model y",
+        ),
+    ],
+    ids=["kept", "kept-abbreviated", "removed", "removed-aic-next-to-kept-ais"],
+)
+def test_two_spellings_of_a_flag(argv, message, capsys):
+    assert parser_error(argv, capsys) == message
+
+
 def test_hand_built_namespace_with_value_builds_config():
     # The attributes a caller without the parser has to set.
     args = argparse.Namespace(

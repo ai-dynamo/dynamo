@@ -888,14 +888,14 @@ def test_run_trace_replay_hands_the_warmup_to_the_inner_planner(monkeypatch):
     assert received["warmup_observations"] is warmup
 
 
-def _evaluate_candidate(engine, base_planner=None):
+def _evaluate_candidate(engine):
     return sweep.evaluate_candidate(
         "window.jsonl",
         engine,
         1.0,
         RetuneParams(router={}, planner={}),
         {"aggregated": 1},
-        base_planner,
+        None,
         None,
         100.0,
         10.0,

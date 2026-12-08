@@ -1130,6 +1130,25 @@ def test_override_list_the_mocker_rejects_is_not_read(mocker_inputs, caplog, add
 
 
 @pytest.mark.parametrize(
+    "added",
+    [
+        pytest.param(["--ais-next", "2", *VALUE], id="ambiguous-option"),
+        pytest.param([*VALUE, "--speedup-ratio"], id="flag-without-its-value"),
+    ],
+)
+def test_override_command_the_mocker_parser_rejects_is_not_read(
+    mocker_inputs, caplog, added
+):
+    # Each list holds a value, which is refused in a list that is read.
+    override = _worker_override(decode={"command": MOCKER_COMMAND + added})
+    with caplog.at_level(logging.WARNING):
+        workers = _mocker_workers(override)
+
+    assert _ais_arguments(workers) == dict.fromkeys(WORKERS, NEW_AIS_ARGUMENTS)
+    assert caplog.records == []
+
+
+@pytest.mark.parametrize(
     "containers",
     [
         pytest.param({"decode": {"command": MOCKER_COMMAND + VALUE}}, id="value"),
