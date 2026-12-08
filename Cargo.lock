@@ -3770,6 +3770,7 @@ dependencies = [
  "dynamo-kv-router",
  "dynamo-scheduler",
  "dynamo-slot-tracker",
+ "dynamo-worker-selection",
  "fastrand",
  "libc",
  "parking_lot",
@@ -7232,9 +7233,9 @@ dependencies = [
 
 [[package]]
 name = "nixl-sys"
-version = "1.5.0"
+version = "1.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b50b94f1cc19206ca61eb956199a8313069570090e641290bd91bd1c021be17d"
+checksum = "467fa7d1a1a6b30c63928f2246a3e53dfe0a5dc6feebcc769000da1a630b1b00"
 dependencies = [
  "anyhow",
  "bincode",
