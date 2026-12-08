@@ -20,11 +20,23 @@ from typing import Any
 # (dynamo_kv_router::protocols::pad_value_for_mm_hash).
 MM_PAD_SHIFT_VALUE = 1_000_000
 MM_PAD_HASH_MASK = (1 << 30) - 1
+_CONTENT_MM_HASH_PREFIX = "content:"
 
 
 def pad_value_for_mm_hash(mm_hash: int) -> int:
     """Canonical per-image pad_value from a routing-side mm_hash (low 30 bits)."""
     return MM_PAD_SHIFT_VALUE + (mm_hash & MM_PAD_HASH_MASK)
+
+
+def _parse_routing_mm_hash(raw_hash: str) -> int | None:
+    """Extract the leading 64-bit routing hash from a vLLM content digest."""
+    digest = raw_hash.removeprefix(_CONTENT_MM_HASH_PREFIX)
+    if len(digest) < 16:
+        return None
+    try:
+        return int(digest[:16], 16)
+    except ValueError:
+        return None
 
 
 def _is_embed_mask(mm_position: Any) -> list[bool] | None:
@@ -68,8 +80,10 @@ def build_mm_routing_info_from_features(
     for f in mm_features:
         if f.mm_hash is None:
             continue
-        # Hex hash string -> 64-bit int (matching KvRouter's u64), then pad_value.
-        mm_hash = int(f.mm_hash[:16], 16)
+        # Hex hash string (bare or `content:`-tagged) -> 64-bit int, then pad_value.
+        mm_hash = _parse_routing_mm_hash(f.mm_hash)
+        if mm_hash is None:
+            continue
         pad = pad_value_for_mm_hash(mm_hash)
         start = f.mm_position.offset
         end = min(start + f.mm_position.length, n_tokens)
