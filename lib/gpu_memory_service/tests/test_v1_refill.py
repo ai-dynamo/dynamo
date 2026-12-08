@@ -110,7 +110,6 @@ _MAPPINGS = (SimpleNamespace(allocation_id="a", base=0x1000, aligned_size=4096),
 
 def test_fill_waits_for_a_peer(backend):
     backend.errors = [
-        mx_module.NoSourceError("ModelExpress RDMA P2P is unavailable"),
         mx_module.NoSourceError("No RDMA source available"),
         mx_module.NoSourceError("No RDMA source succeeded"),
     ]
@@ -125,11 +124,54 @@ def test_fill_gives_up_without_a_peer(backend):
         refill.fill_from_peer(_MAPPINGS, 0, refill.RefillConfig("k", 0.0, 25555))
 
 
-def test_fill_does_not_retry_a_failed_transfer(backend):
-    backend.errors = [RuntimeError("transfer failed")]
-    with pytest.raises(RuntimeError, match="transfer failed"):
+@pytest.mark.parametrize(
+    "error",
+    [
+        RuntimeError("transfer failed"),
+        mx_module.P2PUnavailableError("ModelExpress RDMA P2P is unavailable"),
+    ],
+    ids=["failed-transfer", "p2p-unavailable"],
+)
+def test_fill_does_not_retry(backend, error):
+    backend.errors = [error, mx_module.NoSourceError("not reached")]
+    with pytest.raises(type(error), match=str(error)):
         refill.fill_from_peer(_MAPPINGS, 0, refill.RefillConfig("k", 60.0, 25555))
     assert backend.restores == []
+    assert len(backend.errors) == 1
+
+
+def test_restore_without_p2p_raises_p2p_unavailable(monkeypatch):
+    """A worker where ModelExpress cannot transfer fails instead of waiting."""
+
+    class _Unavailable:
+        def is_available(self, ctx):
+            return False
+
+    modules = {
+        "modelexpress": SimpleNamespace(),
+        "modelexpress.adapter": SimpleNamespace(StrategyFailed=RuntimeError),
+        "modelexpress.load_strategy": SimpleNamespace(),
+        "modelexpress.load_strategy.context": SimpleNamespace(LoadResult=Mock()),
+        "modelexpress.load_strategy.rdma_strategy": SimpleNamespace(
+            RdmaStrategy=_Unavailable
+        ),
+    }
+    for name, module in modules.items():
+        monkeypatch.setitem(sys.modules, name, module)
+    monkeypatch.setattr(torch.cuda, "set_device", lambda device: None)
+    monkeypatch.setattr(mx_module, "byte_tensors", lambda extents, device: {})
+    manager = Mock()
+    monkeypatch.setattr(
+        mx_module,
+        "mx_load_context",
+        lambda *args, **kwargs: SimpleNamespace(nixl_manager=manager),
+    )
+    config = SimpleNamespace(
+        device=0, backend_config={"mx_rank": 0, "mx_listen_port": 25555}
+    )
+    session = mx_module.MXTransferSession(config, [], manager=Mock())
+    with pytest.raises(mx_module.P2PUnavailableError):
+        session._fill({}, manager)
 
 
 def test_server_start_fails_when_it_exits(monkeypatch, tmp_path):

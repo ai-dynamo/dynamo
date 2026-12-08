@@ -45,6 +45,14 @@ class NoSourceError(RuntimeError):
     """
 
 
+class P2PUnavailableError(RuntimeError):
+    """ModelExpress cannot transfer on this worker; waiting does not change it.
+
+    Raised when RDMA P2P is off, NIXL or RDMA is missing, no metadata server
+    is configured, or the model is not allowed to transfer.
+    """
+
+
 def allocation_tensor_name(index: int) -> str:
     """ModelExpress name of a rank's ``index``-th weight allocation."""
     return f"gms.{index:05d}"
@@ -217,7 +225,7 @@ class MXTransferSession:
         try:
             strategy = _ListenPortRdmaStrategy()
             if not strategy.is_available(ctx):
-                raise NoSourceError("ModelExpress RDMA P2P is unavailable")
+                raise P2PUnavailableError("ModelExpress RDMA P2P is unavailable")
             try:
                 strategy.load(LoadResult(value=None, model=nn.Module()), ctx)
             except StrategyFailed as exc:

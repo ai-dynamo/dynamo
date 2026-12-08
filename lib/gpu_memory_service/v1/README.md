@@ -258,6 +258,9 @@ child process, so the weights are freed with it:
 - While ModelExpress finds no peer (none READY, or a metadata miss), the
   resume retries for up to `DYN_GMS_MX_WAIT_SECS` (default 60). A candidate
   tried earlier may already have written part of the allocations.
+- When ModelExpress cannot transfer on this worker at all (RDMA P2P off,
+  NIXL or RDMA missing, no metadata server, or the model not allowed), the
+  resume fails at once, without waiting or reloading.
 - With no peer by then, `GMSV1Worker` leaves the weights mapped and
   uncommitted, reloads them from the model files with vLLM's
   `reload_weights()`, compares every region with its pre-suspend checksum,
