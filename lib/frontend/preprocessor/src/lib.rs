@@ -1291,7 +1291,7 @@ fn resolve_routing_image_prompt_layout(
             expected_image_token_id.context("Nemotron image context token id is unavailable")?;
         anyhow::ensure!(
             image_context == expected_image_token_id,
-            "Nemotron tokenizer image-context id {image_context} does not match config id {expected_image_token_id}"
+            "Nemotron tokenizer image-context id {image_context} does not match planner id {expected_image_token_id}"
         );
         return Ok(RoutingImagePromptLayout::WrappedRepeatedPad {
             image_start: resolve_atomic_control(
@@ -2179,8 +2179,7 @@ pub struct OpenAIPreprocessor {
     #[cfg(all(feature = "mm-routing", feature = "media-ffmpeg"))]
     video_routing_processor: Option<mm_routing::VideoRoutingProcessor>,
     /// Image-placeholder token id the routing-side sequence fills per image.
-    /// Resolved from the image counter's planner, else from Nemotron's
-    /// `img_context_token_id` in `config.json`. This is the id the backend's
+    /// Resolved from the image counter's planner. This is the id the backend's
     /// HF processor emits in the expanded sequence (the per-patch token for
     /// Qwen-VL families), so block hashes align bit-for-bit with the worker.
     ///
@@ -14464,7 +14463,7 @@ mod tests {
         )
         .unwrap_err();
 
-        assert!(error.to_string().contains("does not match config id"));
+        assert!(error.to_string().contains("does not match planner id"));
     }
 
     #[cfg(feature = "mm-routing")]
@@ -14764,39 +14763,7 @@ mod tests {
     #[tokio::test]
     async fn nemotron_exact_routing_uses_vllm_dummy_text_budget() {
         let model_dir = tempfile::tempdir().unwrap();
-        std::fs::write(
-            model_dir.path().join("config.json"),
-            serde_json::json!({
-                "architectures": [mm_routing::nemotron::MODEL_TYPE],
-                "model_type": mm_routing::nemotron::MODEL_TYPE,
-                "force_image_size": 512,
-                "patch_size": 16,
-                "downsample_ratio": 0.5,
-                "img_context_token": mm_routing::nemotron::IMAGE_CONTEXT,
-                "img_context_token_id": 18,
-                "img_start_token": mm_routing::nemotron::IMAGE_START,
-                "img_end_token": mm_routing::nemotron::IMAGE_END,
-                "vision_config": {
-                    "args": {
-                        "min_num_patches": 1024,
-                        "max_num_patches": 13312
-                    }
-                }
-            })
-            .to_string(),
-        )
-        .unwrap();
-        std::fs::write(
-            model_dir.path().join("preprocessor_config.json"),
-            serde_json::json!({
-                "image_processor_type": "NemotronH_Nano_Omni_Reasoning_V3ImageProcessor",
-                "image_size": 512,
-                "patch_size": 16,
-                "downsample_ratio": 0.5
-            })
-            .to_string(),
-        )
-        .unwrap();
+        mm_routing::dmm::tests::write_nemotron_omni_configs(model_dir.path());
         let counter = mm_routing::image::ImageRoutingProcessor::try_new(
             "nvidia/Nemotron-3-Nano-Omni-30B-A3B-Reasoning-FP8",
             Some(mm_routing::nemotron::MODEL_TYPE),

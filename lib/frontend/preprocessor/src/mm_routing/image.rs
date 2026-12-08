@@ -3,10 +3,8 @@
 
 //! Common image-token accounting and placeholder resolution for MM-aware routing.
 //!
-//! The families that `dynamo-multimodal` plans use its planners. Nemotron,
-//! whose routing contract cannot be expressed by a per-image interface, uses a
-//! focused adapter in this module tree. Other model types get no processor, so
-//! MM-aware routing is off for them.
+//! The families that `dynamo-multimodal` plans use its planners. Other model
+//! types get no processor, so MM-aware routing is off for them.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -16,7 +14,7 @@ use anyhow::{Result, anyhow};
 use dynamo_frontend_protocols::TokenIdType;
 use dynamo_tokenizers::traits::Tokenizer as RuntimeTokenizer;
 
-use super::{dmm, nemotron};
+use super::dmm;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImagePromptKind {
@@ -100,11 +98,12 @@ pub(super) trait ImageRoutingBackend: Send + Sync {
 
 impl ImageRoutingProcessor {
     /// Returns `Err` when the processor configuration is missing or invalid,
-    /// or neither `dynamo-multimodal` nor the Nemotron adapter handles
-    /// `model_type`. Every processor needs `config.json` plus
-    /// `preprocessor_config.json`; `glm5_next`, the Kimi families and
-    /// Qwen3-Omni also accept the nested `processor_config.json` when that file
-    /// is absent, and Qwen3-Omni reads the nested file first. Callers
+    /// or `dynamo-multimodal` does not plan `model_type`. Every processor
+    /// needs `config.json` plus `preprocessor_config.json`; `glm5_next`, the
+    /// Kimi families and Qwen3-Omni also accept the nested
+    /// `processor_config.json` when that file is absent, and Qwen3-Omni reads
+    /// the nested file first. Nemotron 3 Nano Omni needs `config.json` and
+    /// `tokenizer.json`, and checks a processor file only when one exists. Callers
     /// should treat the error as "MM-aware routing disabled for this model"
     /// rather than failing the request: the preprocessor logs a warning and
     /// routes by text prefix only.
@@ -116,18 +115,13 @@ impl ImageRoutingProcessor {
     /// Switching to async would cascade through `OpenAIPreprocessor::new`
     /// and every caller of it.
     pub fn try_new(model_id: &str, model_type: Option<&str>, model_dir: &Path) -> Result<Self> {
-        if let Some(model_type) = model_type.filter(|t| dmm::supports_model_type(t)) {
-            return Ok(Self {
-                processor: Box::new(dmm::DmmImageRoutingBackend::try_new(model_type, model_dir)?),
-                model_id: model_id.to_string(),
-            });
-        }
-        anyhow::ensure!(
-            nemotron::supports_model_type(model_type),
-            "mm-routing: no image processor for model_id={model_id:?} model_type={model_type:?}"
-        );
+        let Some(model_type) = model_type.filter(|t| dmm::supports_model_type(t)) else {
+            anyhow::bail!(
+                "mm-routing: no image processor for model_id={model_id:?} model_type={model_type:?}"
+            );
+        };
         Ok(Self {
-            processor: Box::new(nemotron::NemotronImageTokenCounter::try_new(model_dir)?),
+            processor: Box::new(dmm::DmmImageRoutingBackend::try_new(model_type, model_dir)?),
             model_id: model_id.to_string(),
         })
     }
@@ -242,38 +236,15 @@ impl ImageRoutingProcessor {
     }
 }
 
-fn resolve_model_token_with_config(
-    model_id: &str,
-    config: &serde_json::Value,
-) -> Option<TokenIdType> {
-    if !nemotron::is_nemotron_config(config) {
-        return None;
-    }
-    let token_id = match nemotron::image_context_token_id(config) {
-        Ok(token_id) => token_id,
-        Err(error) => {
-            tracing::warn!(
-                target: "mm_routing",
-                model_id = %model_id,
-                %error,
-                "mm-routing: invalid Nemotron image prompt contract"
-            );
-            return None;
-        }
-    };
-    Some(token_id)
-}
-
 /// Bundle of routing-side token info resolved from a model's HF JSON
 /// configs. All fields default to `None` when the corresponding lookup
 /// fails — callers disable the respective routing path without erroring.
 ///
-/// Built by [`resolve_routing_tokens`]; reads `config.json` and
-/// `tokenizer_config.json` at most once each.
+/// Built by [`resolve_routing_tokens`]; reads `tokenizer_config.json` at
+/// most once.
 pub struct RoutingTokens {
-    /// Image-placeholder token id the chat template emits per image: from the
-    /// counter's planner, else Nemotron's `img_context_token_id` from
-    /// `config.json`. `None` disables MM-aware routing.
+    /// Image-placeholder token id the chat template emits per image, from the
+    /// counter's planner. `None` disables MM-aware routing.
     pub image_token_id: Option<TokenIdType>,
     /// Model-specific shape of the routing-side image prompt, derived from
     /// the same selected vision processor used for image-token counting.
@@ -299,8 +270,7 @@ impl RoutingTokens {
 }
 
 /// Resolve all routing-side token info from a model directory in a single
-/// pass. Reads `config.json` only for the Nemotron placeholder fallback, and
-/// `tokenizer_config.json` once for BOS. Replaces the
+/// pass. Reads `tokenizer_config.json` once for BOS. Replaces the
 /// in-`preprocessor.rs` `read_image_token_id_from_config` /
 /// `read_bos_token_from_config` helpers so config parsing lives next to
 /// the rest of the MM-routing token resolution. `counter` is the processor
@@ -313,23 +283,16 @@ pub fn resolve_routing_tokens(
 ) -> RoutingTokens {
     let tokenizer_config = read_json(model_dir, "tokenizer_config.json");
 
-    let resolved = match counter.and_then(ImageRoutingProcessor::placeholder_token_id) {
-        Some(token_id) => Some((token_id, "image routing processor")),
-        None => read_json(model_dir, "config.json")
-            .and_then(|config| resolve_model_token_with_config(model_id, &config))
-            .map(|token_id| (token_id, "nemotron config.json")),
-    };
+    let image_token_id = counter.and_then(ImageRoutingProcessor::placeholder_token_id);
     // The MM router e2e test checks for this line at startup.
-    if let Some((token_id, source)) = resolved {
+    if let Some(token_id) = image_token_id {
         tracing::debug!(
             target: "mm_routing",
             model_id = %model_id,
             image_token_id = token_id,
-            source,
             "resolved image-placeholder token id"
         );
     }
-    let image_token_id = resolved.map(|(token_id, _)| token_id);
     let image_prompt_kind =
         image_token_id.and(counter.and_then(ImageRoutingProcessor::routing_prompt_kind));
     let bos_token_string = tokenizer_config
@@ -416,6 +379,7 @@ fn extract_bos_token_from_tokenizer_config(cfg: &serde_json::Value) -> Option<St
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mm_routing::nemotron;
     use crate::{
         ModelDeploymentCard, NvCreateChatCompletionRequest, OpenAIPreprocessor,
         RoutingImagePromptLayout,
@@ -530,46 +494,10 @@ mod tests {
         }
     }
 
-    fn write_nemotron_omni_configs(model_dir: &Path) {
-        std::fs::write(
-            model_dir.join("config.json"),
-            serde_json::json!({
-                "architectures": [nemotron::MODEL_TYPE],
-                "model_type": nemotron::MODEL_TYPE,
-                "force_image_size": 512,
-                "patch_size": 16,
-                "downsample_ratio": 0.5,
-                "img_context_token": nemotron::IMAGE_CONTEXT,
-                "img_context_token_id": 18,
-                "img_start_token": nemotron::IMAGE_START,
-                "img_end_token": nemotron::IMAGE_END,
-                "vision_config": {
-                    "args": {
-                        "min_num_patches": 1024,
-                        "max_num_patches": 13312
-                    }
-                }
-            })
-            .to_string(),
-        )
-        .unwrap();
-        std::fs::write(
-            model_dir.join("preprocessor_config.json"),
-            serde_json::json!({
-                "image_processor_type": "NemotronH_Nano_Omni_Reasoning_V3ImageProcessor",
-                "image_size": 512,
-                "patch_size": 16,
-                "downsample_ratio": 0.5
-            })
-            .to_string(),
-        )
-        .unwrap();
-    }
-
     #[test]
     fn routing_tokens_resolve_nemotron_prompt_contract() {
         let model_dir = tempfile::tempdir().unwrap();
-        write_nemotron_omni_configs(model_dir.path());
+        dmm::tests::write_nemotron_omni_configs(model_dir.path());
         let model_id = "nvidia/Nemotron-3-Nano-Omni-30B-A3B-Reasoning-FP8";
         let counter =
             ImageRoutingProcessor::try_new(model_id, Some(nemotron::MODEL_TYPE), model_dir.path())
@@ -598,7 +526,7 @@ mod tests {
     #[test]
     fn nemotron_runtime_requirement_is_owned_by_adapter() {
         let model_dir = tempfile::tempdir().unwrap();
-        write_nemotron_omni_configs(model_dir.path());
+        dmm::tests::write_nemotron_omni_configs(model_dir.path());
         let model_id = "nvidia/Nemotron-3-Nano-Omni-30B-A3B-Reasoning-FP8";
 
         let error = ImageRoutingProcessor::try_new_for_runtime(
@@ -629,27 +557,22 @@ mod tests {
     #[test]
     fn routing_tokens_reject_nemotron_prompt_contract_drift() {
         let model_dir = tempfile::tempdir().unwrap();
-        write_nemotron_omni_configs(model_dir.path());
+        dmm::tests::write_nemotron_omni_configs(model_dir.path());
         let config_path = model_dir.path().join("config.json");
         let mut config: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
         config["img_start_token"] = serde_json::json!("<different>");
         std::fs::write(&config_path, config.to_string()).unwrap();
 
-        let counter = ImageRoutingProcessor::try_new(
-            "nvidia/Nemotron-3-Nano-Omni-30B-A3B-Reasoning-FP8",
-            Some(nemotron::MODEL_TYPE),
-            model_dir.path(),
-        )
-        .unwrap();
-        let resolved = resolve_routing_tokens(
-            "nvidia/Nemotron-3-Nano-Omni-30B-A3B-Reasoning-FP8",
-            model_dir.path(),
-            Some(&counter),
+        let model_id = "nvidia/Nemotron-3-Nano-Omni-30B-A3B-Reasoning-FP8";
+        assert!(
+            ImageRoutingProcessor::try_new(model_id, Some(nemotron::MODEL_TYPE), model_dir.path())
+                .is_err()
         );
-
-        assert_eq!(resolved.image_token_id, None);
-        assert_eq!(resolved.image_prompt_kind, None);
+        assert_eq!(
+            resolve_exact_routing_image_token_id(model_id, model_dir.path()),
+            None
+        );
     }
 
     #[test]

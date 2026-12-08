@@ -4,47 +4,46 @@
 use std::{borrow::Cow, path::Path, sync::Arc};
 
 use anyhow::{Context, Result};
-use serde_json::Value;
+use dynamo_multimodal::registry::processor_sources;
+use serde::Deserialize;
 
 use super::{
     KvEventMmIdentity, QwenVideoPlaceholderTarget, QwenVideoProcessorContract, QwenVideoResizeMode,
     QwenVideoRunlessBoundaryHash, SglangQwenVideoPreprocessContract, VideoRoutingInput,
-    VideoRoutingReplacement,
-    config::{read_json, read_model_config, required_token_id, required_usize},
+    VideoRoutingReplacement, config::read_json, dmm::DmmQwenVideo,
 };
-use dynamo_frontend_protocols::TokenIdType;
 use dynamo_tokenizers::traits::Tokenizer;
 
 const SUPPORTED_MODEL_TYPES: &[&str] = &["qwen3_vl", "qwen3_vl_moe", "qwen3_5", "qwen3_5_moe"];
-
-fn expected_architecture(model_type: &str) -> Option<&'static str> {
-    match model_type {
-        "qwen3_vl" => Some("Qwen3VLForConditionalGeneration"),
-        "qwen3_vl_moe" => Some("Qwen3VLMoeForConditionalGeneration"),
-        "qwen3_5" => Some("Qwen3_5ForConditionalGeneration"),
-        "qwen3_5_moe" => Some("Qwen3_5MoeForConditionalGeneration"),
-        _ => None,
-    }
-}
 
 pub(super) fn supports_model_type(model_type: &str) -> bool {
     SUPPORTED_MODEL_TYPES.contains(&model_type)
 }
 
 pub(super) struct Qwen3VideoRoutingSpec {
-    patch_size: usize,
-    spatial_merge_size: usize,
-    temporal_patch_size: usize,
-    video_min_pixels: usize,
-    video_max_pixels: usize,
-    video_token_id: TokenIdType,
-    vision_start_token_id: TokenIdType,
-    vision_end_token_id: TokenIdType,
+    video: DmmQwenVideo,
+    /// Present for workers on the legacy resize, which `dynamo-multimodal`
+    /// does not implement.
+    legacy_sizing: Option<LegacyVideoSizing>,
     placeholder_target: QwenVideoPlaceholderTarget,
-    resize_mode: QwenVideoResizeMode,
     runless_boundary_hash: QwenVideoRunlessBoundaryHash,
     sglang_preprocess: Option<SglangQwenVideoPreprocessContract>,
     tokenizer: Arc<dyn Tokenizer>,
+}
+
+/// The `video_preprocessor_config.json` values that the legacy resize reads.
+#[derive(Deserialize)]
+struct LegacyVideoSizing {
+    patch_size: usize,
+    merge_size: usize,
+    temporal_patch_size: usize,
+    size: LegacyPixelBounds,
+}
+
+#[derive(Deserialize)]
+struct LegacyPixelBounds {
+    shortest_edge: usize,
+    longest_edge: usize,
 }
 
 struct PreparedVideoInput<'a> {
@@ -82,8 +81,6 @@ impl Qwen3VideoRoutingSpec {
     }
 
     pub(super) fn from_model_dir(
-        model_id: &str,
-        expected_model_type: &str,
         model_dir: &Path,
         tokenizer: Arc<dyn Tokenizer>,
         processor_contract: QwenVideoProcessorContract,
@@ -91,83 +88,34 @@ impl Qwen3VideoRoutingSpec {
         if let Some(contract) = processor_contract.sglang_preprocess {
             contract.validate()?;
         }
-        let expected_architecture = expected_architecture(expected_model_type)
-            .context("mm-routing: Qwen video model_type has no registered architecture")?;
-        let model_config = read_model_config(
-            model_id,
-            expected_model_type,
-            expected_architecture,
-            "Qwen",
-            model_dir,
-        )?;
-
-        let vision_config = model_config
-            .get("vision_config")
-            .context("mm-routing: Qwen vision_config is missing")?;
-        let patch_size = required_usize(vision_config, "patch_size", "Qwen")?;
-        let spatial_merge_size = required_usize(vision_config, "spatial_merge_size", "Qwen")?;
-        let temporal_patch_size = required_usize(vision_config, "temporal_patch_size", "Qwen")?;
-        anyhow::ensure!(
-            patch_size > 0 && spatial_merge_size > 0 && temporal_patch_size > 0,
-            "mm-routing: Qwen video patch and merge sizes must be positive"
-        );
-
-        let video_config = read_json(model_dir, "video_preprocessor_config.json")?;
-        anyhow::ensure!(
-            video_config
-                .get("video_processor_type")
-                .and_then(Value::as_str)
-                == Some("Qwen3VLVideoProcessor"),
-            "mm-routing: unsupported Qwen video_processor_type"
-        );
-        anyhow::ensure!(
-            video_config
-                .get("do_resize")
-                .and_then(Value::as_bool)
-                .unwrap_or(true),
-            "mm-routing: Qwen video routing does not support do_resize=false"
-        );
-        if let Some(cap_pixels_per_frame) = video_config
-            .get("cap_pixels_per_frame")
-            .filter(|value| !value.is_null())
-        {
-            let cap_pixels_per_frame = cap_pixels_per_frame
-                .as_bool()
-                .context("mm-routing: Qwen cap_pixels_per_frame must be boolean")?;
-            anyhow::ensure!(
-                !cap_pixels_per_frame,
-                "mm-routing: Qwen video routing does not support cap_pixels_per_frame=true"
-            );
-        }
-        ensure_matching_value(&video_config, "patch_size", patch_size)?;
-        ensure_matching_value(&video_config, "temporal_patch_size", temporal_patch_size)?;
-        ensure_matching_value(&video_config, "merge_size", spatial_merge_size)?;
-
-        let size = video_config
-            .get("size")
-            .context("mm-routing: Qwen video processor size is missing")?;
-        let video_min_pixels = required_usize(size, "shortest_edge", "Qwen")?;
-        let video_max_pixels = required_usize(size, "longest_edge", "Qwen")?;
-        anyhow::ensure!(
-            video_min_pixels > 0 && video_max_pixels >= video_min_pixels,
-            "mm-routing: invalid Qwen video pixel bounds"
-        );
-
+        let legacy = processor_contract.resize_mode == QwenVideoResizeMode::LegacyCeil;
+        let video = DmmQwenVideo::try_new(model_dir, legacy)?;
+        let legacy_sizing = legacy
+            .then(|| -> Result<LegacyVideoSizing> {
+                let parse = |config: serde_json::Value| {
+                    serde_json::from_value::<LegacyVideoSizing>(config)
+                        .context("mm-routing: invalid Qwen video processor config")
+                };
+                // transformers 4 reads this file. dynamo-multimodal builds the grid from the
+                // entry transformers 5 reads first, so both must agree on the grid.
+                let sizing = parse(read_json(model_dir, "video_preprocessor_config.json")?)?;
+                let grid = parse(
+                    processor_sources(model_dir)?
+                        .video
+                        .context("mm-routing: Qwen video processor config is missing")?,
+                )?;
+                anyhow::ensure!(
+                    (sizing.patch_size, sizing.merge_size, sizing.temporal_patch_size)
+                        == (grid.patch_size, grid.merge_size, grid.temporal_patch_size),
+                    "mm-routing: Qwen video_preprocessor_config.json disagrees with the video processor that dynamo-multimodal resolves"
+                );
+                Ok(sizing)
+            })
+            .transpose()?;
         Ok(Self {
-            patch_size,
-            spatial_merge_size,
-            temporal_patch_size,
-            video_min_pixels,
-            video_max_pixels,
-            video_token_id: required_token_id(&model_config, "video_token_id", "Qwen")?,
-            vision_start_token_id: required_token_id(
-                &model_config,
-                "vision_start_token_id",
-                "Qwen",
-            )?,
-            vision_end_token_id: required_token_id(&model_config, "vision_end_token_id", "Qwen")?,
+            video,
+            legacy_sizing,
             placeholder_target: processor_contract.placeholder_target,
-            resize_mode: processor_contract.resize_mode,
             runless_boundary_hash: processor_contract.runless_boundary_hash,
             sglang_preprocess: processor_contract.sglang_preprocess,
             tokenizer,
@@ -180,59 +128,56 @@ impl Qwen3VideoRoutingSpec {
     ) -> Result<VideoRoutingReplacement> {
         self.validate_input(input)?;
         let prepared = self.prepare_input(input)?;
-        let prepared_input = VideoRoutingInput {
-            frame_count: prepared.frame_count,
-            width: prepared.width,
-            height: prepared.height,
-            source_fps: prepared.source_fps,
-            sampled_timestamps: prepared.sampled_timestamps.as_ref(),
+        let (width, height) = match &self.legacy_sizing {
+            Some(sizing) => {
+                let (height, width) = sizing.resize(
+                    prepared.frame_count,
+                    usize::try_from(prepared.height)
+                        .context("mm-routing: video height exceeds usize")?,
+                    usize::try_from(prepared.width)
+                        .context("mm-routing: video width exceeds usize")?,
+                )?;
+                (
+                    u32::try_from(width).context("mm-routing: resized video width exceeds u32")?,
+                    u32::try_from(height)
+                        .context("mm-routing: resized video height exceeds u32")?,
+                )
+            }
+            None => (prepared.width, prepared.height),
         };
-        let (grid_t, grid_h, grid_w) = self.video_grid(&prepared_input)?;
-        let merge_area = self
-            .spatial_merge_size
-            .checked_mul(self.spatial_merge_size)
-            .context("mm-routing: Qwen spatial merge area overflow")?;
-        let spatial_patches = grid_h
-            .checked_mul(grid_w)
-            .context("mm-routing: Qwen video spatial grid overflow")?;
-        anyhow::ensure!(
-            spatial_patches.is_multiple_of(merge_area),
-            "mm-routing: Qwen video grid is not divisible by the spatial merge area"
-        );
-        let tokens_per_grid = spatial_patches / merge_area;
-        let base_video_tokens = grid_t
-            .checked_mul(tokens_per_grid)
-            .context("mm-routing: Qwen video token count overflow")?;
+        let frame_indices = prepared
+            .sampled_timestamps
+            .iter()
+            .map(|timestamp| {
+                let frame_index = (timestamp * prepared.source_fps).round_ties_even();
+                anyhow::ensure!(
+                    frame_index.is_finite() && frame_index <= u64::MAX as f64,
+                    "mm-routing: Qwen sampled frame index is out of range"
+                );
+                Ok(frame_index as u64)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let replacement_tokens = self.video.expand(
+            width,
+            height,
+            &frame_indices,
+            prepared.source_fps,
+            self.tokenizer.as_ref(),
+        )?;
 
-        let grid_timestamps = self.grid_timestamps(&prepared_input, grid_t)?;
-        let mut replacement_tokens = Vec::with_capacity(
-            base_video_tokens
-                .checked_add(grid_t.saturating_mul(8))
-                .context("mm-routing: Qwen video replacement capacity overflow")?,
-        );
-        for timestamp in grid_timestamps {
-            let timestamp_text = format!("<{timestamp:.1} seconds>");
-            let timestamp_tokens = self.tokenizer.encode(&timestamp_text).with_context(|| {
-                format!("mm-routing: failed to tokenize Qwen video timestamp {timestamp_text:?}")
-            })?;
-            replacement_tokens.extend_from_slice(timestamp_tokens.token_ids());
-            replacement_tokens.push(self.vision_start_token_id);
-            replacement_tokens.extend(std::iter::repeat_n(self.video_token_id, tokens_per_grid));
-            replacement_tokens.push(self.vision_end_token_id);
-        }
-
+        let video_token_id = self.video.video_token_id;
         let target_tokens = match self.placeholder_target {
-            QwenVideoPlaceholderTarget::BareVideoToken => vec![self.video_token_id],
+            QwenVideoPlaceholderTarget::BareVideoToken => vec![video_token_id],
             QwenVideoPlaceholderTarget::VisionWrappedVideoToken => vec![
-                self.vision_start_token_id,
-                self.video_token_id,
-                self.vision_end_token_id,
+                self.video.vision_start_token_id,
+                video_token_id,
+                self.video.vision_end_token_id,
             ],
         };
 
         Ok(VideoRoutingReplacement {
-            placeholder_token_id: self.video_token_id,
-            event_video_token_id: Some(self.video_token_id),
+            placeholder_token_id: video_token_id,
+            event_video_token_id: Some(video_token_id),
             target_tokens,
             replacement_tokens,
         })
@@ -362,67 +307,21 @@ impl Qwen3VideoRoutingSpec {
         );
         Ok(())
     }
+}
 
-    fn video_grid(&self, input: &VideoRoutingInput<'_>) -> Result<(usize, usize, usize)> {
-        let (resized_height, resized_width) = self.smart_resize(
-            input.frame_count,
-            usize::try_from(input.height).context("mm-routing: video height exceeds usize")?,
-            usize::try_from(input.width).context("mm-routing: video width exceeds usize")?,
-        )?;
-        let padded_frames = self.padded_frame_count(input.frame_count)?;
-        Ok((
-            padded_frames / self.temporal_patch_size,
-            resized_height / self.patch_size,
-            resized_width / self.patch_size,
-        ))
-    }
-
-    fn padded_frame_count(&self, frame_count: usize) -> Result<usize> {
-        let temporal_groups = frame_count
-            .checked_add(self.temporal_patch_size - 1)
-            .context("mm-routing: Qwen temporal padding overflow")?
-            / self.temporal_patch_size;
-        temporal_groups
-            .checked_mul(self.temporal_patch_size)
-            .context("mm-routing: Qwen temporal padding overflow")
-    }
-
-    /// Match Transformers' Qwen3VLVideoProcessor.smart_resize.
-    fn smart_resize(
-        &self,
-        num_frames: usize,
-        height: usize,
-        width: usize,
-    ) -> Result<(usize, usize)> {
+impl LegacyVideoSizing {
+    /// `Qwen3VLVideoProcessor.smart_resize` before transformers 5: frames
+    /// below the factor fail, and the frame count rounds up to the temporal
+    /// patch size.
+    fn resize(&self, num_frames: usize, height: usize, width: usize) -> Result<(usize, usize)> {
         let factor = self
             .patch_size
-            .checked_mul(self.spatial_merge_size)
+            .checked_mul(self.merge_size)
             .context("mm-routing: Qwen resize factor overflow")?;
-        let (height, width) = match self.resize_mode {
-            QwenVideoResizeMode::LegacyCeil => {
-                anyhow::ensure!(
-                    height >= factor && width >= factor,
-                    "mm-routing: Qwen video dimensions {width}x{height} are smaller than resize factor {factor}"
-                );
-                (height, width)
-            }
-            QwenVideoResizeMode::RoundTiesEven => {
-                anyhow::ensure!(
-                    num_frames >= self.temporal_patch_size,
-                    "mm-routing: Qwen video frame count {num_frames} is smaller than temporal patch size {}",
-                    self.temporal_patch_size
-                );
-                if height < factor || width < factor {
-                    let scale = (factor as f64 / height as f64).max(factor as f64 / width as f64);
-                    (
-                        (height as f64 * scale) as usize,
-                        (width as f64 * scale) as usize,
-                    )
-                } else {
-                    (height, width)
-                }
-            }
-        };
+        anyhow::ensure!(
+            height >= factor && width >= factor,
+            "mm-routing: Qwen video dimensions {width}x{height} are smaller than resize factor {factor}"
+        );
         let aspect_ratio = height.max(width) as f64 / height.min(width) as f64;
         anyhow::ensure!(
             aspect_ratio <= 200.0,
@@ -432,66 +331,28 @@ impl Qwen3VideoRoutingSpec {
         let mut resized_height =
             (height as f64 / factor as f64).round_ties_even() as usize * factor;
         let mut resized_width = (width as f64 / factor as f64).round_ties_even() as usize * factor;
-        let resize_frames = match self.resize_mode {
-            QwenVideoResizeMode::LegacyCeil => self.padded_frame_count(num_frames)?,
-            // Resize rounds to the nearest temporal group; patchification pads upward.
-            QwenVideoResizeMode::RoundTiesEven => {
-                ((num_frames as f64 / self.temporal_patch_size as f64).round_ties_even() as usize)
-                    .checked_mul(self.temporal_patch_size)
-                    .context("mm-routing: Qwen resize frame count overflow")?
-            }
-        };
+        let resize_frames = num_frames
+            .div_ceil(self.temporal_patch_size)
+            .checked_mul(self.temporal_patch_size)
+            .context("mm-routing: Qwen temporal padding overflow")?;
 
+        let (min_pixels, max_pixels) = (self.size.shortest_edge, self.size.longest_edge);
         let resized_volume = resize_frames as f64 * resized_height as f64 * resized_width as f64;
         let source_volume = num_frames as f64 * height as f64 * width as f64;
-        if resized_volume > self.video_max_pixels as f64 {
-            let beta = (source_volume / self.video_max_pixels as f64).sqrt();
+        if resized_volume > max_pixels as f64 {
+            let beta = (source_volume / max_pixels as f64).sqrt();
             resized_height =
                 ((height as f64 / beta / factor as f64).floor() as usize * factor).max(factor);
             resized_width =
                 ((width as f64 / beta / factor as f64).floor() as usize * factor).max(factor);
-        } else if resized_volume < self.video_min_pixels as f64 {
-            let beta = (self.video_min_pixels as f64 / source_volume).sqrt();
+        } else if resized_volume < min_pixels as f64 {
+            let beta = (min_pixels as f64 / source_volume).sqrt();
             resized_height = (height as f64 * beta / factor as f64).ceil() as usize * factor;
             resized_width = (width as f64 * beta / factor as f64).ceil() as usize * factor;
         }
 
         Ok((resized_height, resized_width))
     }
-
-    fn grid_timestamps(&self, input: &VideoRoutingInput<'_>, grid_t: usize) -> Result<Vec<f64>> {
-        let mut frame_timestamps = Vec::with_capacity(
-            grid_t
-                .checked_mul(self.temporal_patch_size)
-                .context("mm-routing: Qwen timestamp padding overflow")?,
-        );
-        for timestamp in input.sampled_timestamps {
-            let frame_index = (timestamp * input.source_fps).round_ties_even();
-            anyhow::ensure!(
-                frame_index.is_finite() && frame_index <= u64::MAX as f64,
-                "mm-routing: Qwen sampled frame index is out of range"
-            );
-            frame_timestamps.push(frame_index / input.source_fps);
-        }
-        let last = *frame_timestamps
-            .last()
-            .context("mm-routing: Qwen sampled timestamps are empty")?;
-        frame_timestamps.resize(grid_t * self.temporal_patch_size, last);
-
-        Ok(frame_timestamps
-            .chunks_exact(self.temporal_patch_size)
-            .map(|timestamps| (timestamps[0] + timestamps[self.temporal_patch_size - 1]) / 2.0)
-            .collect())
-    }
-}
-
-fn ensure_matching_value(config: &Value, field: &str, expected: usize) -> Result<()> {
-    let actual = required_usize(config, field, "Qwen")?;
-    anyhow::ensure!(
-        actual == expected,
-        "mm-routing: Qwen {field} differs between config.json ({expected}) and video_preprocessor_config.json ({actual})"
-    );
-    Ok(())
 }
 
 fn ceil_to_factor(value: usize, factor: usize) -> Result<usize> {
@@ -555,21 +416,20 @@ fn sglang_smart_resize(
 
 #[cfg(test)]
 mod tests {
+    use dynamo_frontend_protocols::TokenIdType;
     use dynamo_tokenizers::{Encoding, traits::DecodeResult};
 
     use super::*;
 
-    struct TimestampTokenizer;
+    /// Maps each listed text to its ids, and any other text to `[0]`.
+    struct LabelTokenizer(Vec<(&'static str, Vec<TokenIdType>)>);
 
-    impl dynamo_tokenizers::traits::Encoder for TimestampTokenizer {
+    impl dynamo_tokenizers::traits::Encoder for LabelTokenizer {
         fn encode(&self, input: &str) -> anyhow::Result<Encoding> {
-            let ids = match input {
-                "<0.5 seconds>" => vec![10, 11, 12, 13],
-                "<1.0 seconds>" => vec![30, 31, 32, 33],
-                "<2.5 seconds>" => vec![20, 21, 22, 23],
-                _ => anyhow::bail!("unexpected timestamp {input:?}"),
-            };
-            Ok(Encoding::Sp(ids))
+            let ids = self.0.iter().find(|(label, _)| *label == input);
+            Ok(Encoding::Sp(
+                ids.map_or_else(|| vec![0], |(_, ids)| ids.clone()),
+            ))
         }
 
         fn encode_batch(&self, inputs: &[&str]) -> anyhow::Result<Vec<Encoding>> {
@@ -577,7 +437,7 @@ mod tests {
         }
     }
 
-    impl dynamo_tokenizers::traits::Decoder for TimestampTokenizer {
+    impl dynamo_tokenizers::traits::Decoder for LabelTokenizer {
         fn decode(
             &self,
             _token_ids: &[TokenIdType],
@@ -587,42 +447,137 @@ mod tests {
         }
     }
 
-    impl Tokenizer for TimestampTokenizer {}
+    impl Tokenizer for LabelTokenizer {}
 
-    fn spec() -> Qwen3VideoRoutingSpec {
-        Qwen3VideoRoutingSpec {
-            patch_size: 8,
-            spatial_merge_size: 1,
-            temporal_patch_size: 2,
-            video_min_pixels: 1,
-            video_max_pixels: 4096 * 4,
-            video_token_id: 151656,
-            vision_start_token_id: 151652,
-            vision_end_token_id: 151653,
-            placeholder_target: QwenVideoPlaceholderTarget::VisionWrappedVideoToken,
-            resize_mode: QwenVideoResizeMode::LegacyCeil,
-            runless_boundary_hash: QwenVideoRunlessBoundaryHash::MmMetadata,
-            sglang_preprocess: None,
-            tokenizer: Arc::new(TimestampTokenizer),
-        }
+    fn timestamp_tokenizer() -> Arc<dyn Tokenizer> {
+        Arc::new(LabelTokenizer(vec![
+            ("<0.5 seconds>", vec![10, 11, 12, 13]),
+            ("<1.0 seconds>", vec![30, 31, 32, 33]),
+            ("<2.5 seconds>", vec![20, 21, 22, 23]),
+        ]))
     }
 
-    fn production_geometry_spec(resize_mode: QwenVideoResizeMode) -> Qwen3VideoRoutingSpec {
-        Qwen3VideoRoutingSpec {
-            patch_size: 16,
-            spatial_merge_size: 2,
-            temporal_patch_size: 2,
-            video_min_pixels: 4096,
-            video_max_pixels: 25_165_824,
-            video_token_id: 151656,
-            vision_start_token_id: 151652,
-            vision_end_token_id: 151653,
-            placeholder_target: QwenVideoPlaceholderTarget::VisionWrappedVideoToken,
+    /// Patch size, merge size, and the clip pixel bounds.
+    type Geometry = (usize, usize, usize, usize);
+    const TINY: Geometry = (8, 1, 1, 4096 * 4);
+    /// Qwen/Qwen3-VL-8B-Instruct's `video_preprocessor_config.json`.
+    const PRODUCTION: Geometry = (16, 2, 4096, 25_165_824);
+
+    fn write_model_dir(
+        dir: &Path,
+        model_type: &str,
+        [image, video, start, end]: [u32; 4],
+        (patch, merge, min_pixels, max_pixels): Geometry,
+        video_knobs: serde_json::Value,
+    ) {
+        let write = |name: &str, value: serde_json::Value| {
+            std::fs::write(dir.join(name), value.to_string()).unwrap();
+        };
+        write(
+            "config.json",
+            serde_json::json!({
+                "model_type": model_type,
+                "image_token_id": image,
+                "video_token_id": video,
+                "vision_start_token_id": start,
+                "vision_end_token_id": end,
+                "vision_config": {
+                    "patch_size": patch,
+                    "spatial_merge_size": merge,
+                    "temporal_patch_size": 2
+                }
+            }),
+        );
+        write(
+            "preprocessor_config.json",
+            serde_json::json!({
+                "size": {"longest_edge": 16777216, "shortest_edge": 65536},
+                "patch_size": patch,
+                "temporal_patch_size": 2,
+                "merge_size": merge,
+                "image_mean": [0.5, 0.5, 0.5],
+                "image_std": [0.5, 0.5, 0.5],
+                "processor_class": "Qwen3VLProcessor",
+                "image_processor_type": "Qwen2VLImageProcessorFast"
+            }),
+        );
+        let mut video_config = serde_json::json!({
+            "video_processor_type": "Qwen3VLVideoProcessor",
+            "patch_size": patch,
+            "merge_size": merge,
+            "temporal_patch_size": 2,
+            "size": {"shortest_edge": min_pixels, "longest_edge": max_pixels},
+            "image_mean": [0.5, 0.5, 0.5],
+            "image_std": [0.5, 0.5, 0.5]
+        });
+        video_config
+            .as_object_mut()
+            .unwrap()
+            .extend(video_knobs.as_object().unwrap().clone());
+        write("video_preprocessor_config.json", video_config);
+    }
+
+    const QWEN3_VL_IDS: [u32; 4] = [151655, 151656, 151652, 151653];
+
+    fn contract(
+        placeholder_target: QwenVideoPlaceholderTarget,
+        resize_mode: QwenVideoResizeMode,
+    ) -> QwenVideoProcessorContract {
+        QwenVideoProcessorContract {
+            placeholder_target,
             resize_mode,
             runless_boundary_hash: QwenVideoRunlessBoundaryHash::MmMetadata,
             sglang_preprocess: None,
-            tokenizer: Arc::new(TimestampTokenizer),
         }
+    }
+
+    fn spec_for(
+        geometry: Geometry,
+        processor_contract: QwenVideoProcessorContract,
+        tokenizer: Arc<dyn Tokenizer>,
+    ) -> Qwen3VideoRoutingSpec {
+        let dir = tempfile::tempdir().unwrap();
+        write_model_dir(
+            dir.path(),
+            "qwen3_vl",
+            QWEN3_VL_IDS,
+            geometry,
+            serde_json::json!({}),
+        );
+        Qwen3VideoRoutingSpec::from_model_dir(dir.path(), tokenizer, processor_contract).unwrap()
+    }
+
+    fn spec() -> Qwen3VideoRoutingSpec {
+        spec_for(
+            TINY,
+            contract(
+                QwenVideoPlaceholderTarget::VisionWrappedVideoToken,
+                QwenVideoResizeMode::LegacyCeil,
+            ),
+            timestamp_tokenizer(),
+        )
+    }
+
+    fn production_geometry_spec(resize_mode: QwenVideoResizeMode) -> Qwen3VideoRoutingSpec {
+        spec_for(
+            PRODUCTION,
+            contract(
+                QwenVideoPlaceholderTarget::VisionWrappedVideoToken,
+                resize_mode,
+            ),
+            timestamp_tokenizer(),
+        )
+    }
+
+    /// The temporal groups and the pads in each group of a replacement.
+    fn group_shape(
+        spec: &Qwen3VideoRoutingSpec,
+        input: &VideoRoutingInput<'_>,
+    ) -> Result<(usize, usize)> {
+        let tokens = spec.build_replacement(input)?.replacement_tokens;
+        let groups = tokens.iter().filter(|&&token| token == 151652).count();
+        let pads = tokens.iter().filter(|&&token| token == 151656).count();
+        Ok((groups, pads / groups))
     }
 
     fn sglang_preprocess_contract() -> SglangQwenVideoPreprocessContract {
@@ -703,10 +658,8 @@ mod tests {
         };
 
         let error = Qwen3VideoRoutingSpec::from_model_dir(
-            "Qwen/Qwen3-VL-2B-Instruct",
-            "qwen3_vl",
             tempfile::tempdir().unwrap().path(),
-            Arc::new(TimestampTokenizer),
+            timestamp_tokenizer(),
             contract,
         )
         .err()
@@ -749,14 +702,7 @@ mod tests {
         assert!((prepared.source_fps - 3.1).abs() < 1e-9);
         assert_eq!(prepared.sampled_timestamps.first(), Some(&0.0));
         assert!((prepared.sampled_timestamps.last().unwrap() - 10.0).abs() < 1e-9);
-        let prepared_input = VideoRoutingInput {
-            frame_count: prepared.frame_count,
-            width: prepared.width,
-            height: prepared.height,
-            source_fps: prepared.source_fps,
-            sampled_timestamps: &prepared.sampled_timestamps,
-        };
-        assert_eq!(spec.video_grid(&prepared_input).unwrap(), (10, 18, 24));
+        assert_eq!(group_shape(&spec, &input).unwrap(), (10, 18 * 24 / 4));
     }
 
     #[test]
@@ -897,40 +843,6 @@ mod tests {
         );
     }
 
-    struct CheckpointTimestampTokenizer {
-        seconds_token_id: TokenIdType,
-    }
-
-    impl dynamo_tokenizers::traits::Encoder for CheckpointTimestampTokenizer {
-        fn encode(&self, input: &str) -> anyhow::Result<Encoding> {
-            anyhow::ensure!(input == "<0.5 seconds>", "unexpected timestamp {input:?}");
-            Ok(Encoding::Sp(vec![
-                27,
-                15,
-                13,
-                20,
-                self.seconds_token_id,
-                29,
-            ]))
-        }
-
-        fn encode_batch(&self, inputs: &[&str]) -> anyhow::Result<Vec<Encoding>> {
-            inputs.iter().map(|input| self.encode(input)).collect()
-        }
-    }
-
-    impl dynamo_tokenizers::traits::Decoder for CheckpointTimestampTokenizer {
-        fn decode(
-            &self,
-            _token_ids: &[TokenIdType],
-            _skip_special_tokens: bool,
-        ) -> anyhow::Result<DecodeResult> {
-            Ok(DecodeResult::Complete(String::new()))
-        }
-    }
-
-    impl Tokenizer for CheckpointTimestampTokenizer {}
-
     #[test]
     fn replacement_tokens_match_qwen3_checkpoint_tokenizer_golden() {
         let timestamps = [0.0, 1.0];
@@ -941,23 +853,11 @@ mod tests {
             source_fps: 1.0,
             sampled_timestamps: &timestamps,
         };
-        let spec = Qwen3VideoRoutingSpec {
-            patch_size: 16,
-            spatial_merge_size: 2,
-            temporal_patch_size: 2,
-            video_min_pixels: 4096,
-            video_max_pixels: 25_165_824,
-            video_token_id: 151656,
-            vision_start_token_id: 151652,
-            vision_end_token_id: 151653,
-            placeholder_target: QwenVideoPlaceholderTarget::BareVideoToken,
-            resize_mode: QwenVideoResizeMode::LegacyCeil,
-            runless_boundary_hash: QwenVideoRunlessBoundaryHash::MmMetadata,
-            sglang_preprocess: None,
-            tokenizer: Arc::new(CheckpointTimestampTokenizer {
-                seconds_token_id: 6486,
-            }),
-        };
+        let mut spec = production_geometry_spec(QwenVideoResizeMode::LegacyCeil);
+        spec.tokenizer = Arc::new(LabelTokenizer(vec![(
+            "<0.5 seconds>",
+            vec![27, 15, 13, 20, 6486, 29],
+        )]));
 
         assert_eq!(
             spec.build_replacement(&input).unwrap().replacement_tokens,
@@ -969,6 +869,7 @@ mod tests {
 
     #[test]
     fn timestamp_frame_indices_use_ties_to_even_like_worker() {
+        // 1.25 s at 2 fps is frame 2.5, which rounds to frame 2: 1.0 s.
         let timestamps = [1.25, 1.25];
         let input = VideoRoutingInput {
             frame_count: 2,
@@ -978,42 +879,18 @@ mod tests {
             sampled_timestamps: &timestamps,
         };
 
-        assert_eq!(spec().grid_timestamps(&input, 1).unwrap(), vec![1.0]);
-
         let replacement = spec().build_replacement(&input).unwrap();
         assert_eq!(&replacement.replacement_tokens[..4], &[30, 31, 32, 33]);
     }
 
     #[test]
     fn temporal_padding_repeats_the_last_sampled_frame() {
-        struct PaddingTokenizer;
-        impl dynamo_tokenizers::traits::Encoder for PaddingTokenizer {
-            fn encode(&self, input: &str) -> anyhow::Result<Encoding> {
-                let id = match input {
-                    "<0.5 seconds>" => 1,
-                    "<2.5 seconds>" => 2,
-                    "<4.0 seconds>" => 3,
-                    _ => anyhow::bail!("unexpected timestamp {input:?}"),
-                };
-                Ok(Encoding::Sp(vec![id]))
-            }
-            fn encode_batch(&self, inputs: &[&str]) -> anyhow::Result<Vec<Encoding>> {
-                inputs.iter().map(|input| self.encode(input)).collect()
-            }
-        }
-        impl dynamo_tokenizers::traits::Decoder for PaddingTokenizer {
-            fn decode(
-                &self,
-                _token_ids: &[TokenIdType],
-                _skip_special_tokens: bool,
-            ) -> anyhow::Result<DecodeResult> {
-                Ok(DecodeResult::Complete(String::new()))
-            }
-        }
-        impl Tokenizer for PaddingTokenizer {}
-
         let mut spec = spec();
-        spec.tokenizer = Arc::new(PaddingTokenizer);
+        spec.tokenizer = Arc::new(LabelTokenizer(vec![
+            ("<0.5 seconds>", vec![1]),
+            ("<2.5 seconds>", vec![2]),
+            ("<4.0 seconds>", vec![3]),
+        ]));
         let timestamps = [0.0, 1.0, 2.0, 3.0, 4.0];
         let input = VideoRoutingInput {
             frame_count: 5,
@@ -1031,6 +908,7 @@ mod tests {
             .filter(|token| (1..=3).contains(token))
             .collect();
         assert_eq!(timestamp_positions, vec![1, 2, 3]);
+        assert!(!replacement.replacement_tokens.contains(&0));
     }
 
     #[test]
@@ -1063,7 +941,7 @@ mod tests {
             QwenVideoResizeMode::RoundTiesEven,
         ] {
             let spec = production_geometry_spec(resize_mode);
-            for (frame_count, width, height, expected) in cases {
+            for (frame_count, width, height, (t, h, w)) in cases {
                 let timestamps = vec![0.0; frame_count];
                 let input = VideoRoutingInput {
                     frame_count,
@@ -1073,8 +951,8 @@ mod tests {
                     sampled_timestamps: &timestamps,
                 };
                 assert_eq!(
-                    spec.video_grid(&input).unwrap(),
-                    expected,
+                    group_shape(&spec, &input).unwrap(),
+                    (t, h * w / 4),
                     "geometry mismatch for {frame_count} frames at {width}x{height}"
                 );
             }
@@ -1089,16 +967,20 @@ mod tests {
             sampled_timestamps: &timestamps,
         };
         assert_eq!(
-            production_geometry_spec(QwenVideoResizeMode::LegacyCeil)
-                .video_grid(&odd_frame_input)
-                .unwrap(),
-            (3, 76, 256)
+            group_shape(
+                &production_geometry_spec(QwenVideoResizeMode::LegacyCeil),
+                &odd_frame_input
+            )
+            .unwrap(),
+            (3, 76 * 256 / 4)
         );
         assert_eq!(
-            production_geometry_spec(QwenVideoResizeMode::RoundTiesEven)
-                .video_grid(&odd_frame_input)
-                .unwrap(),
-            (3, 70, 236)
+            group_shape(
+                &production_geometry_spec(QwenVideoResizeMode::RoundTiesEven),
+                &odd_frame_input
+            )
+            .unwrap(),
+            (3, 70 * 236 / 4)
         );
     }
 
@@ -1115,166 +997,107 @@ mod tests {
 
         assert!(
             production_geometry_spec(QwenVideoResizeMode::RoundTiesEven)
-                .video_grid(&input)
+                .build_replacement(&input)
                 .is_err()
         );
         assert_eq!(
-            production_geometry_spec(QwenVideoResizeMode::LegacyCeil)
-                .video_grid(&input)
-                .unwrap(),
-            (1, 14, 14)
+            group_shape(
+                &production_geometry_spec(QwenVideoResizeMode::LegacyCeil),
+                &input
+            )
+            .unwrap(),
+            (1, 14 * 14 / 4)
         );
     }
 
     #[test]
     fn parses_qwen35_video_routing_config() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
-            dir.path().join("config.json"),
-            r#"{
-                "model_type": "qwen3_5",
-                "architectures": ["Qwen3_5ForConditionalGeneration"],
-                "video_token_id": 248057,
-                "vision_start_token_id": 248053,
-                "vision_end_token_id": 248054,
-                "vision_config": {
-                    "patch_size": 16,
-                    "spatial_merge_size": 2,
-                    "temporal_patch_size": 2
-                }
-            }"#,
-        )
-        .unwrap();
-        std::fs::write(
-            dir.path().join("video_preprocessor_config.json"),
-            r#"{
-                "video_processor_type": "Qwen3VLVideoProcessor",
-                "patch_size": 16,
-                "merge_size": 2,
-                "temporal_patch_size": 2,
-                "size": {"shortest_edge": 4096, "longest_edge": 25165824}
-            }"#,
-        )
-        .unwrap();
+        write_model_dir(
+            dir.path(),
+            "qwen3_5",
+            [248056, 248057, 248053, 248054],
+            PRODUCTION,
+            serde_json::json!({}),
+        );
 
         let parsed = Qwen3VideoRoutingSpec::from_model_dir(
-            "Qwen/Qwen3.5-4B",
-            "qwen3_5",
             dir.path(),
-            Arc::new(TimestampTokenizer),
-            QwenVideoProcessorContract {
-                placeholder_target: QwenVideoPlaceholderTarget::BareVideoToken,
-                resize_mode: QwenVideoResizeMode::LegacyCeil,
-                runless_boundary_hash: QwenVideoRunlessBoundaryHash::MmMetadata,
-                sglang_preprocess: None,
-            },
+            timestamp_tokenizer(),
+            contract(
+                QwenVideoPlaceholderTarget::BareVideoToken,
+                QwenVideoResizeMode::LegacyCeil,
+            ),
         )
         .unwrap();
 
-        assert_eq!(parsed.video_token_id, 248057);
-        assert_eq!(parsed.vision_start_token_id, 248053);
-        assert_eq!(parsed.vision_end_token_id, 248054);
-        assert_eq!(parsed.video_min_pixels, 4096);
-        assert_eq!(parsed.video_max_pixels, 25_165_824);
+        assert_eq!(parsed.video.video_token_id, 248057);
+        assert_eq!(parsed.video.vision_start_token_id, 248053);
+        assert_eq!(parsed.video.vision_end_token_id, 248054);
     }
 
     #[test]
-    fn rejects_video_processor_geometry_that_differs_from_model_config() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
-            dir.path().join("config.json"),
-            r#"{
-                "model_type": "qwen3_vl",
-                "architectures": ["Qwen3VLForConditionalGeneration"],
-                "video_token_id": 151656,
-                "vision_start_token_id": 151652,
-                "vision_end_token_id": 151653,
-                "vision_config": {
-                    "patch_size": 16,
-                    "spatial_merge_size": 2,
-                    "temporal_patch_size": 2
-                }
-            }"#,
-        )
-        .unwrap();
-        std::fs::write(
-            dir.path().join("video_preprocessor_config.json"),
-            r#"{
-                "video_processor_type": "Qwen3VLVideoProcessor",
-                "patch_size": 14,
-                "merge_size": 2,
-                "temporal_patch_size": 2,
-                "size": {"shortest_edge": 4096, "longest_edge": 25165824}
-            }"#,
-        )
-        .unwrap();
-
-        assert!(
-            Qwen3VideoRoutingSpec::from_model_dir(
-                "Qwen/Qwen3-VL-2B-Instruct",
-                "qwen3_vl",
+    fn video_knobs_dmm_cannot_honor_disable_exact_video_routing() {
+        for knobs in [
+            serde_json::json!({"patch_size": 14}),
+            serde_json::json!({"cap_pixels_per_frame": true, "max_video_tokens": 768}),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            write_model_dir(
                 dir.path(),
-                Arc::new(TimestampTokenizer),
-                QwenVideoProcessorContract {
-                    placeholder_target: QwenVideoPlaceholderTarget::BareVideoToken,
-                    resize_mode: QwenVideoResizeMode::LegacyCeil,
-                    runless_boundary_hash: QwenVideoRunlessBoundaryHash::MmMetadata,
-                    sglang_preprocess: None,
-                },
+                "qwen3_vl",
+                QWEN3_VL_IDS,
+                PRODUCTION,
+                knobs.clone(),
+            );
+            let error = Qwen3VideoRoutingSpec::from_model_dir(
+                dir.path(),
+                timestamp_tokenizer(),
+                contract(
+                    QwenVideoPlaceholderTarget::BareVideoToken,
+                    QwenVideoResizeMode::LegacyCeil,
+                ),
             )
-            .is_err()
-        );
+            .err()
+            .unwrap_or_else(|| panic!("{knobs} must disable exact video routing"));
+            assert!(
+                error.to_string().contains("no Qwen video processor"),
+                "{knobs}"
+            );
+        }
     }
 
     #[test]
-    fn rejects_per_frame_pixel_cap() {
+    fn rejects_legacy_video_config_that_disagrees_with_the_resolved_grid() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
-            dir.path().join("config.json"),
-            r#"{
-                "model_type": "qwen3_vl",
-                "architectures": ["Qwen3VLForConditionalGeneration"],
-                "video_token_id": 151656,
-                "vision_start_token_id": 151652,
-                "vision_end_token_id": 151653,
-                "vision_config": {
-                    "patch_size": 16,
-                    "spatial_merge_size": 2,
-                    "temporal_patch_size": 2
-                }
-            }"#,
-        )
-        .unwrap();
+        write_model_dir(
+            dir.path(),
+            "qwen3_vl",
+            QWEN3_VL_IDS,
+            PRODUCTION,
+            serde_json::json!({}),
+        );
+        let mut video = read_json(dir.path(), "video_preprocessor_config.json").unwrap();
+        let nested = serde_json::json!({ "video_processor": video.clone() });
+        std::fs::write(dir.path().join("processor_config.json"), nested.to_string()).unwrap();
+        video["temporal_patch_size"] = serde_json::json!(0);
         std::fs::write(
             dir.path().join("video_preprocessor_config.json"),
-            r#"{
-                "video_processor_type": "Qwen3VLVideoProcessor",
-                "patch_size": 16,
-                "merge_size": 2,
-                "temporal_patch_size": 2,
-                "cap_pixels_per_frame": true,
-                "max_video_tokens": 768,
-                "size": {"shortest_edge": 4096, "longest_edge": 25165824}
-            }"#,
+            video.to_string(),
         )
         .unwrap();
 
         let error = Qwen3VideoRoutingSpec::from_model_dir(
-            "Qwen/Qwen3-VL-2B-Instruct",
-            "qwen3_vl",
             dir.path(),
-            Arc::new(TimestampTokenizer),
-            QwenVideoProcessorContract {
-                placeholder_target: QwenVideoPlaceholderTarget::BareVideoToken,
-                resize_mode: QwenVideoResizeMode::LegacyCeil,
-                runless_boundary_hash: QwenVideoRunlessBoundaryHash::MmMetadata,
-                sglang_preprocess: None,
-            },
+            timestamp_tokenizer(),
+            contract(
+                QwenVideoPlaceholderTarget::BareVideoToken,
+                QwenVideoResizeMode::LegacyCeil,
+            ),
         )
         .err()
-        .expect("per-frame pixel cap must disable exact video routing");
-
-        assert!(error.to_string().contains("cap_pixels_per_frame=true"));
+        .expect("a flat config that disagrees with the resolved grid must fail at startup");
+        assert!(error.to_string().contains("disagrees"));
     }
 
     #[test]

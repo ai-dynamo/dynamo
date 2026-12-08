@@ -202,8 +202,6 @@ impl VideoRoutingProcessor {
     ) -> Result<Option<Self>> {
         let model = if qwen3::supports_model_type(model_type) {
             SupportedVideoModel::Qwen3(qwen3::Qwen3VideoRoutingSpec::from_model_dir(
-                model_id,
-                model_type,
                 model_dir,
                 tokenizer,
                 contracts
