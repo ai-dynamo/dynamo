@@ -69,7 +69,7 @@ After the scope check, choose one of two execution modes before using tools:
   applicable grading condition, what would be recorded in an immutable recipe dossier
   snapshot with its SHA256 in `index.md`, and which tiers to walk next. Describe unverified
   facts as unknown; do not claim a live lookup or a written snapshot. The scan-only fetch,
-  model-card, and output instructions below do not apply to this mode.
+  model-card, and dossier-writing steps below do not apply to this mode.
 - **Full catalog scan:** If asked to search catalogs for a model, hardware, and GPU budget,
   perform read-only catalog reads and apply the rules below. Before writing any dossier
   files, disclose the exact filesystem write location to the user: resolve

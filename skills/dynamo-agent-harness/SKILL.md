@@ -61,6 +61,8 @@ When a request matches any row above, do not invoke `dynamo-agent-harness`. Name
 
 ### Start a session
 
+For a read-only session, use `--capability verify` (rejects permission requests; no file edits) with a TTY. Wait for `ready.session_id`, send one JSON line per turn to the same process, and always finish with `{"close":true}`.
+
 Default to `verify`. Use `--capability act --auto-approve` only when the user explicitly authorizes tool execution or edits. Without `--auto-approve`, the session stays read-only.
 
 Safety guardrails:
