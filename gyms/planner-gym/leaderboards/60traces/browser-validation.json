@@ -1,0 +1,36 @@
+{
+  "checked_at": "2026-12-08T05:38:55.024Z",
+  "checks": [
+    {
+      "page": "index.html",
+      "status": "passed",
+      "sha256": "957c3bc8ffb3fc69c8c5427128706dbe96fe7ae7cec07355bec4e32118e6e66d"
+    },
+    {
+      "page": "aggregated.html",
+      "status": "passed",
+      "sha256": "b749e4f8bbf3f0ba6e47e106a38bac49058c0ee0cb300ecfcf68bc0d09cc906d"
+    },
+    {
+      "page": "disaggregated.html",
+      "status": "passed",
+      "sha256": "2a4d44ea7b29411f1efba47fac37d018f4fb76e45a8e162320c7220877f862b2"
+    },
+    {
+      "page": "latency.html",
+      "status": "passed",
+      "sha256": "7bbab5e4c6aaa11c71a4af5f5a63f3d93bb538b66c8e63e6ff21dc25a86ea640"
+    },
+    {
+      "page": "datasets.html",
+      "status": "passed",
+      "sha256": "ee252751082f3befbf0de74a130d59fa364e00debf79c1e5e6f7b72a799f030d"
+    },
+    {
+      "page": "traces.html",
+      "status": "passed",
+      "sha256": "71512af63646b880ec48c10f410158ad69d0f245adf956d84cb88f8ffa9eec12"
+    }
+  ],
+  "exceptions": []
+}

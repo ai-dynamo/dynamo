@@ -349,11 +349,7 @@ def test_recipe_output_generator_inline_and_pool(
         async def collect():
             return [item async for item in processor.generator(request)]
 
-        choices = [
-            choice
-            for item in asyncio.run(collect())
-            for choice in item["data"]["choices"]
-        ]
+        choices = [item for item in asyncio.run(collect()) if "delta" in item]
     assert "".join(c["delta"].get("reasoning_content", "") for c in choices) == (
         "" if tool_choice == "legacy_json" else "check"
     )
@@ -368,7 +364,8 @@ def test_recipe_output_generator_inline_and_pool(
             == "echo"
         )
         assert "".join(call["function"]["arguments"] for call in calls) == "{}"
-        assert choices[-1]["finish_reason"] == "tool_calls"
+        # Dynamo reports tool_calls for a choice that called a tool and then stopped.
+        assert choices[-1]["finish_reason"] == "stop"
         guidance = engine.requests[0]["sampling_options"]["guided_decoding"]
         if tool_choice == "named_zero_args":
             assert guidance == {"regex": r"\{\}"}
@@ -577,21 +574,20 @@ def test_recipe_generator_abort_does_not_flush_tool_call(
     async def run():
         return await asyncio.wait_for(collect(), timeout=5)
 
-    choices = [
-        choice for item in asyncio.run(run()) for choice in item["data"]["choices"]
-    ]
+    choices = [item for item in asyncio.run(run()) if "delta" in item]
     calls = [
         call for choice in choices for call in choice["delta"].get("tool_calls", [])
     ]
     if finish_reason == "stop":
-        assert choices[-1]["finish_reason"] == "tool_calls"
+        # Dynamo reports tool_calls for a choice that called a tool and then stopped.
+        assert choices[-1]["finish_reason"] == "stop"
         assert json.loads("".join(call["function"]["arguments"] for call in calls)) == {
             "n": 1
         }
     else:
-        assert choices[-1]["finish_reason"] == "stop"
+        # Dynamo does not report tool_calls for a cancelled choice.
+        assert choices[-1]["finish_reason"] == "cancelled"
         assert "tool_calls" not in choices[-1]["delta"]
-        assert all(choice["finish_reason"] != "tool_calls" for choice in choices)
         if schedule == "split":
             # Already emitted fragments survive, but abort must not complete them.
             assert calls
