@@ -100,7 +100,7 @@ impl RoutedWorkers {
 /// observation and ignore later writes. In disaggregated serving, both prefill and decode
 /// phases may call `record_first_token`; `OnceLock` ensures the prefill phase's TTFT is
 /// preserved. Also used for one-shot metadata: `prefill_start_time`, KV hit info,
-/// ISL/cached tokens, and tokenizer latency.
+/// and ISL/cached tokens.
 ///
 /// **`Mutex` (last-write-wins):** Used for values where later phases should overwrite
 /// earlier ones. `request_finish_time` is updated incrementally at each output block
@@ -110,7 +110,7 @@ impl RoutedWorkers {
 /// which a migration replaces as a whole.
 ///
 /// **`AtomicU64`:** Used for frequently updated counters (`osl_tokens`) and
-/// accumulated detokenize timing, where lock-free updates are beneficial.
+/// accumulated tokenize and detokenize timing.
 #[derive(Debug)]
 pub struct RequestTracker {
     /// When the request was received (monotonic clock for duration calculations)
@@ -168,8 +168,8 @@ pub struct RequestTracker {
     /// runs in background and needs to complete worker recording before phase changes.
     phase_semaphore: Arc<Semaphore>,
 
-    /// How long it took to tokenize the input
-    tokenize_latency: OnceLock<Duration>,
+    /// Total input tokenization time in nanoseconds plus one. Zero means no encode ran.
+    tokenize_total_ns_plus_one: AtomicU64,
 
     /// Accumulated time spent detokenizing output tokens for this request (nanoseconds)
     detokenize_total_ns: AtomicU64,
@@ -246,7 +246,7 @@ impl RequestTracker {
             workers: Mutex::new(RoutedWorkers::default()),
             phase: Mutex::new(RequestPhase::Aggregated),
             phase_semaphore: Arc::new(Semaphore::new(1)),
-            tokenize_latency: OnceLock::new(),
+            tokenize_total_ns_plus_one: AtomicU64::new(0),
             detokenize_total_ns: AtomicU64::new(0),
             detokenize_count: AtomicU64::new(0),
             router_queue_depth: OnceLock::new(),
@@ -490,12 +490,20 @@ impl RequestTracker {
         }
     }
 
-    pub fn record_tokenize_latency(&self, l: Duration) {
-        let _ = self.tokenize_latency.set(l);
+    pub fn record_tokenize_latency(&self, latency: Duration) {
+        let delta_ns = u64::try_from(latency.as_nanos()).unwrap_or(u64::MAX);
+        let _ = self.tokenize_total_ns_plus_one.fetch_update(
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+            |current| Some(current.max(1).saturating_add(delta_ns)),
+        );
     }
 
     pub fn tokenize_latency(&self) -> Option<Duration> {
-        self.tokenize_latency.get().copied()
+        self.tokenize_total_ns_plus_one
+            .load(Ordering::Relaxed)
+            .checked_sub(1)
+            .map(Duration::from_nanos)
     }
 
     pub fn record_detokenize_latency(&self, l: Duration) {
@@ -715,6 +723,19 @@ mod tests {
     use super::*;
     use std::thread;
     use std::time::Duration;
+
+    #[test]
+    fn tokenize_latency_accumulates_all_attempts() {
+        let tracker = RequestTracker::new();
+        assert_eq!(tracker.tokenize_latency(), None);
+
+        tracker.record_tokenize_latency(Duration::ZERO);
+        assert_eq!(tracker.tokenize_latency(), Some(Duration::ZERO));
+
+        tracker.record_tokenize_latency(Duration::from_millis(2));
+        tracker.record_tokenize_latency(Duration::from_millis(3));
+        assert_eq!(tracker.tokenize_latency(), Some(Duration::from_millis(5)));
+    }
 
     #[test]
     fn upstream_elapsed_is_added_once_to_the_arrival_age() {
