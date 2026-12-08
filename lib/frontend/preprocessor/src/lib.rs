@@ -5870,7 +5870,10 @@ impl OpenAIPreprocessor {
         let mut all_token_ids = match &request.inner.input {
             dynamo_protocols::types::EmbeddingInput::String(s) => {
                 let tokenizer = embedding_tokenizers.tokenizer(effective_add_special_tokens)?;
-                let encoding = tokenizer.encode(s)?;
+                let text = s.clone();
+                let encoding = request_encoding(
+                    tokio::task::spawn_blocking(move || tokenizer.encode(&text)).await,
+                )?;
                 vec![encoding.token_ids().to_vec()]
             }
             dynamo_protocols::types::EmbeddingInput::StringArray(arr) => {
