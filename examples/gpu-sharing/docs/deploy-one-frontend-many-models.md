@@ -18,7 +18,7 @@ The other experiments in [Benchmark GPU Fractions](../../../docs/fern/pages/use-
 All commands run from `examples/gpu-sharing` in a checkout of the [Dynamo repository](https://github.com/ai-dynamo/dynamo). The files this guide uses are in [`examples/gpu-sharing/one-frontend-many-models/`](https://github.com/ai-dynamo/dynamo/tree/main/examples/gpu-sharing/one-frontend-many-models).
 
 > [!NOTE]
-> This guide is experimental. It deploys two models on one GPU, which is the configuration that was tested; see [What Was Tested](#what-was-tested). The way the frontend finds the workers of its DGD was observed on Dynamo 1.5.0 and 1.6.2, not taken from a documented contract, and may change in a later release; see [How the Frontend Finds Its Workers](#how-the-frontend-finds-its-workers).
+> This guide is experimental. It deploys two models on one GPU, which is the configuration that was tested; see [What Was Tested](#what-was-tested). The way the frontend finds the workers of its DGD was observed on Dynamo 1.5.0, 1.6.2 and 1.7.1, not taken from a documented contract, and may change in a later release; see [How the Frontend Finds Its Workers](#how-the-frontend-finds-its-workers).
 
 ## Requirements
 
@@ -31,11 +31,11 @@ This guide differs from the other experiments in one requirement:
 
 | Requirement | This guide | Why |
 |---|---|---|
-| Dynamo platform (operator) | 1.6.2 | The other guides pin 1.4.2 |
-| Runtime image | `nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.6.2` | The other guides pin `vllm-runtime:1.3.0` |
+| Dynamo platform (operator) | 1.7.1, installed with the chart defaults | The other guides pin 1.4.2 and install etcd and NATS with it |
+| Runtime image | `nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.7.1` | The other guides pin `vllm-runtime:1.3.0` |
 
 > [!WARNING]
-> The shared scripts default to the older versions: `common/install-dynamo-platform.sh` installs platform 1.4.2 and `common/download-model.sh` pulls `vllm-runtime:1.3.0` unless told otherwise. The commands below set `PLATFORM_VERSION` and `RUNTIME_IMAGE` explicitly; if you drop those variables you silently get the old versions. [What Was Tested](#what-was-tested) lists the versions this guide was run with.
+> `common/download-model.sh` is shared with the other experiments and pulls `vllm-runtime:1.3.0` unless told otherwise. Step 2 sets `RUNTIME_IMAGE` explicitly; if you drop that variable you silently get the old image. [What Was Tested](#what-was-tested) lists the versions this guide was run with.
 
 Pick the GPU node and export its name; every later step uses it:
 
@@ -47,15 +47,18 @@ export GPU_NODE=<node-name>
 ## Step 1: Install the Dynamo Platform
 
 ```bash
-PLATFORM_VERSION=1.6.2 common/install-dynamo-platform.sh
+helm repo add dynamo https://helm.ngc.nvidia.com/nvidia/ai-dynamo
+helm repo update
+helm upgrade --install dynamo-platform dynamo/dynamo-platform --version 1.7.1 \
+  --namespace dynamo-system --create-namespace --wait --timeout 10m
 ```
 
-The script installs the `dynamo-platform` Helm chart into the `dynamo-system` namespace and waits for its pods to be Ready.
+This is the standard install of the `dynamo-platform` Helm chart with its default values, into the `dynamo-system` namespace. This guide does not use `common/install-dynamo-platform.sh`, which the other experiments use: that script also installs etcd and NATS, and this DGD does not need them. Its pods run with Kubernetes discovery, and the tested run had no etcd or NATS pod in the cluster.
 
 ## Step 2: Download the Model to the GPU Node
 
 ```bash
-NODE_NAME="$GPU_NODE" RUNTIME_IMAGE=nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.6.2 common/download-model.sh
+NODE_NAME="$GPU_NODE" RUNTIME_IMAGE=nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.7.1 common/download-model.sh
 ```
 
 This downloads `Qwen/Qwen3-4B` at the pinned revision into the `hostPath` cache `/opt/hf-cache` on the GPU node. Every worker mounts that cache read-only and serves the same weights.
@@ -89,7 +92,7 @@ To use more GPUs, raise `NUM_MODELS` by two per GPU. KAI places each worker pod 
 | `GPU_MEMORY_MI` | `19968` | GPU memory cap per worker, in MiB |
 | `GPU_MEMORY_UTILIZATION` | `0.80` | vLLM `--gpu-memory-utilization`, as a fraction of the cap |
 | `WORKER_CPU_REQUEST`, `WORKER_MEMORY_REQUEST` | `2`, `12Gi` | Host CPU and memory request per worker |
-| `RUNTIME_IMAGE` | `vllm-runtime:1.6.2` | Image for the frontend and the workers |
+| `RUNTIME_IMAGE` | `vllm-runtime:1.7.1` | Image for the frontend and the workers |
 | `NAMESPACE`, `HF_CACHE_DIR`, `NODE_NAME` | `default`, `/opt/hf-cache`, unset | As in the other generators |
 
 The generator takes an optional model snapshot path as its first argument, to serve different weights. The checked-in [`one-frontend-many-models/dgd-2-models.yaml`](https://github.com/ai-dynamo/dynamo/blob/main/examples/gpu-sharing/one-frontend-many-models/dgd-2-models.yaml) is the default output.
@@ -138,7 +141,7 @@ RESULT: PASS
 If it does not pass:
 
 - **`no running frontend or workers found`** (exit 1 before any check): the pods are not Running yet, or the DGD name or `NAMESPACE` is wrong. Check `kubectl get pods -n default -l experiment.nvidia.com/dgd=qwen3-4b-shared`.
-- **`missing` is not `none`**: a worker is Running but the frontend does not list its model, and requests for it return 404. The worker has not finished registering, or it is registered in a different Dynamo namespace (see [How the Frontend Finds Its Workers](#how-the-frontend-finds-its-workers)). Look at the worker's log for the model name it registered and at the frontend's log for the namespace it watches.
+- **`missing` is not `none`**: a worker is Running but the frontend does not list its model, and requests for it return 404. The frontend lists a model shortly after its worker pod turns Ready, so if you ran the script straight after `kubectl wait` returned, wait a few seconds and run it again. Otherwise, the worker has not finished registering, or it is registered in a different Dynamo namespace (see [How the Frontend Finds Its Workers](#how-the-frontend-finds-its-workers)). Look at the worker's log for the model name it registered and at the frontend's log for the namespace it watches.
 - **Fewer than all requests returned 200**: the frontend accepted the request but a worker failed it. Look at that worker's log; the usual causes are the engine still loading, or a request larger than its KV cache.
 - **A worker line says `FAIL`**: the worker finished a different number of requests than were sent to its model, so a request went to the wrong worker or a counter could not be read. Re-run once, since a request that was still finishing when the counters were read also shows up here. If it repeats, compare the `--served-model-name` in each worker's args with the model names the frontend lists.
 
@@ -162,16 +165,18 @@ Two kinds of namespace are involved. The Kubernetes namespace is where the DGD's
 
 Normally a worker sets its Dynamo namespace itself through the `DYN_NAMESPACE` environment variable. The generated workers set none. Instead, the operator does it: it sets `DYN_NAMESPACE_PREFIX` on the frontend to `<k8s-namespace>-<dgd-name>`, here `default-qwen3-4b-shared`, and registers the workers of the DGD under `default-qwen3-4b-shared-<8 hex>`. The suffix identifies the DGD's current worker generation, the set of worker pods created by the current version of the DGD spec, so a rolled-out change gets a fresh suffix. The frontend watches for namespaces with its prefix and lists the models of every worker it finds there. See `DYN_NAMESPACE_PREFIX` in the [Kubernetes API reference](../../../docs/fern/pages/reference/kubernetes-api/additional-resources/api-reference-k8s.md).
 
-This is observed behaviour of the operator and runtime on 1.5.0 and 1.6.2, not a documented contract, and it may change. Two consequences were checked:
+This is observed behaviour of the operator and runtime on 1.5.0, 1.6.2 and 1.7.1, not a documented contract, and it may change. Two consequences were checked:
 
 - **A frontend lists only the models of its own DGD.** With two DGDs that each have a frontend, each frontend lists its own models and returns 404 for the other's. To put a model behind this frontend, add it as a worker in the same DGD (checked on 1.5.0 and 1.6.2).
 - **A DGD can declare more than one frontend component.** Each frontend gets its own Service and serves all the models of the DGD; the frontends do not divide the models between them (checked on 1.5.0 and 1.6.2).
 
 ## What Was Tested
 
-The steps on this page were run as written, with the files in this directory, on one A100 80GB with driver 615.71.09 and the fork builds of KAI-Scheduler and kai-gpu-fractioning. With Dynamo platform and runtime 1.6.2, the two workers and the frontend were Running after about two minutes, the frontend listed both models, and `verify-routing.sh` passed: 7 of 7 requests returned 200 and were counted by the worker of the model they named. The same deployment passed with Dynamo 1.5.0.
+The steps on this page were run as written, with the files in this directory, on one A100 80GB with driver 615.71.09 and the fork builds of KAI-Scheduler and kai-gpu-fractioning. With Dynamo platform and runtime 1.7.1, the two workers and the frontend were Ready 123 seconds after apply, each worker had a 4 GiB `/dev/shm`, the frontend listed both models, and `verify-routing.sh` passed: 7 of 7 requests returned 200 and were counted by the worker of the model they named. A first run of the script, started the moment the pods turned Ready, found no models on the frontend yet and failed; the run a second later passed.
 
-The generator was also run with more workers on that GPU, using smaller shares per worker: four Qwen3-4B models, and a larger number of Qwen3-0.6B models. The frontend listed every model and routed every request correctly in those runs too.
+The same deployment also passed with Dynamo 1.5.0 and 1.6.2. Those two runs installed the platform with `common/install-dynamo-platform.sh`, which adds etcd and NATS, and were made before the workers used `sharedMemorySize`. The two consequences listed in [How the Frontend Finds Its Workers](#how-the-frontend-finds-its-workers) were checked in those runs and not again on 1.7.1.
+
+The generator was also run with more workers on that GPU, using smaller shares per worker: four Qwen3-4B models, and a larger number of Qwen3-0.6B models. The frontend listed every model and routed every request correctly in those runs too. They were made with the earlier versions, not 1.7.1.
 
 Not tested: an A100 40GB, and any layout that spans several GPUs. The other pages that mention versions for this layout point here.
 

@@ -9,7 +9,7 @@ metadata:
   name: qwen3-4b-shared
   namespace: default
   annotations:
-    experiment.nvidia.com/runtime-image: "nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.6.2"
+    experiment.nvidia.com/runtime-image: "nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.7.1"
 spec:
   backendFramework: vllm
   components:
@@ -24,7 +24,7 @@ spec:
         spec:
           containers:
             - name: main
-              image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.6.2
+              image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.7.1
               imagePullPolicy: IfNotPresent
               command:
                 - python3
@@ -61,7 +61,7 @@ spec:
               type: RuntimeDefault
           containers:
             - name: main
-              image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.6.2
+              image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.7.1
               imagePullPolicy: IfNotPresent
               command:
                 - python3
@@ -131,7 +131,7 @@ spec:
               type: RuntimeDefault
           containers:
             - name: main
-              image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.6.2
+              image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.7.1
               imagePullPolicy: IfNotPresent
               command:
                 - python3

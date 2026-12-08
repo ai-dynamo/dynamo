@@ -17,7 +17,7 @@
 #     DYN_NAMESPACE_PREFIX to <k8s-namespace>-<dgd-name> and registers the workers
 #     of the DGD in the Dynamo namespace <k8s-namespace>-<dgd-name>-<8 hex>, the
 #     DGD's worker generation, which the frontend discovers. Observed with operator
-#     and runtime 1.5.0 and 1.6.2.
+#     and runtime 1.5.0, 1.6.2 and 1.7.1.
 #   - --served-model-name gives each worker its own model name,
 #     <MODEL_NAME_PREFIX>-NN, which is also the name of its DGD component.
 #   - The share of the GPU is set per container: gpu-compute.request (fraction of
@@ -40,7 +40,7 @@
 #   GPU_MEMORY_UTILIZATION  vLLM --gpu-memory-utilization            (default: 0.80)
 #   WORKER_CPU_REQUEST      CPU request per worker                   (default: 2)
 #   WORKER_MEMORY_REQUEST   host memory request per worker           (default: 12Gi)
-#   RUNTIME_IMAGE           image for the frontend and the workers   (default: vllm-runtime:1.6.2)
+#   RUNTIME_IMAGE           image for the frontend and the workers   (default: vllm-runtime:1.7.1)
 #   HF_CACHE_DIR            hostPath model cache on the node         (default: /opt/hf-cache)
 #   NAMESPACE               namespace for the DGD                    (default: default)
 #   NODE_NAME               pin the frontend and every worker to this node
@@ -56,7 +56,7 @@ GPU_MEMORY_MI="${GPU_MEMORY_MI:-19968}"
 GPU_MEMORY_UTILIZATION="${GPU_MEMORY_UTILIZATION:-0.80}"
 WORKER_CPU_REQUEST="${WORKER_CPU_REQUEST:-2}"
 WORKER_MEMORY_REQUEST="${WORKER_MEMORY_REQUEST:-12Gi}"
-RUNTIME_IMAGE="${RUNTIME_IMAGE:-nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.6.2}"
+RUNTIME_IMAGE="${RUNTIME_IMAGE:-nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.7.1}"
 HF_CACHE_DIR="${HF_CACHE_DIR:-/opt/hf-cache}"
 NAMESPACE="${NAMESPACE:-default}"
 NODE_NAME="${NODE_NAME:-}"
