@@ -868,7 +868,7 @@ async fn anthropic_messages(
         // before the first event maps to its HTTP status instead of arriving
         // as an SSE error frame behind an HTTP 200.
         let engine_stream = super::openai::until_client_disconnects(
-            super::openai::check_for_backend_error_info(
+            super::openai::check_chat_stream_for_backend_error_info(
                 engine_stream,
                 state.streaming_backend_error_check(),
             ),

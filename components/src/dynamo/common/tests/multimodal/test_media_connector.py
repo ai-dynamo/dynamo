@@ -305,6 +305,66 @@ async def test_connector_image_matches_vllm_connector(exif_orientation, monkeypa
     )
 
 
+@pytest.mark.vllm
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model_type", ["inkling2", "inkling2_loop"])
+async def test_connector_uses_inkling2_checkerboard_without_exif_rotation(
+    model_type, monkeypatch
+):
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    connector_class = getattr(media_connector_module, "DynamoMediaConnector", None)
+    if connector_class is None:
+        pytest.skip("vLLM is not installed")
+
+    monkeypatch.setattr(media_connector_module, "_shared_image_loader", None)
+    monkeypatch.setattr(media_connector_module, "_shared_inkling2_image_loader", None)
+
+    model_config = SimpleNamespace(
+        hf_config=SimpleNamespace(model_type=model_type),
+        multimodal_config=SimpleNamespace(media_io_kwargs=None),
+    )
+    media_connector_module.configure_vllm_media_connector(model_config)
+
+    image = Image.new("RGBA", (16, 8), color=(0, 0, 0, 0))
+    image.putpixel((1, 0), (10, 120, 230, 128))
+    image.putpixel((9, 0), (10, 120, 230, 128))
+    exif = Image.Exif()
+    exif[0x0112] = 6  # 90 CW rotation in EXIF-aware loaders
+    buf = BytesIO()
+    image.save(buf, format="PNG", exif=exif)
+    url = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
+
+    inkling_connector = connector_class(
+        media_io_kwargs=model_config.multimodal_config.media_io_kwargs
+    )
+    loaded = await inkling_connector.fetch_image_async(url)
+
+    assert loaded.mode == "RGB"
+    assert loaded.size == (16, 8)
+    pixels = np.asarray(loaded)
+    assert int(pixels[0, 0, 0]) == 204
+    assert int(pixels[0, 8, 0]) == 153
+    assert tuple(int(c) for c in pixels[0, 1]) == (
+        (10 * 128 + 204 * 127 + 127) // 255,
+        (120 * 128 + 204 * 127 + 127) // 255,
+        (230 * 128 + 204 * 127 + 127) // 255,
+    )
+    assert tuple(int(c) for c in pixels[0, 9]) == (
+        (10 * 128 + 153 * 127 + 127) // 255,
+        (120 * 128 + 153 * 127 + 127) // 255,
+        (230 * 128 + 153 * 127 + 127) // 255,
+    )
+
+    # A default connector in the same process must keep vLLM's EXIF rotation
+    # and white transparency fill without sharing the Inkling 2 cache.
+    default_loaded = await connector_class().fetch_image_async(url)
+    assert default_loaded.size == (8, 16)
+    assert int(np.asarray(default_loaded)[0, 0, 0]) == 255
+
+
 class TestImageLoaderCache:
     """Test the ImageLoader LRU cache used by DynamoMediaConnector."""
 
