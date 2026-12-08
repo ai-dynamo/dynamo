@@ -5737,10 +5737,8 @@ impl OpenAIPreprocessor {
             .build()
     }
 
-    /// Run a tokenizer call on the blocking pool. An encoder error or panic
-    /// depends on the request input (for example a run of repeated characters
-    /// that exceeds the split regex's backtrack limit), so it is returned as an
-    /// invalid-argument error instead of an internal one.
+    /// Run a tokenizer call on the blocking pool. Encoder errors and panics depend
+    /// on request input, so they are returned as invalid-argument errors.
     async fn tokenize_blocking<T: Send + 'static>(
         input_len: usize,
         tokenize: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
