@@ -11,22 +11,25 @@ patches that check to upstream's (NVIDIA/TensorRT-LLM#23407). Delete this file
 with that step.
 """
 
-import importlib.util
 from unittest import mock
 
 import pytest
 
 pytestmark = [
     pytest.mark.trtllm,
+    pytest.mark.core,
     pytest.mark.pre_merge,
     pytest.mark.post_merge,
     pytest.mark.gpu_0,
     pytest.mark.unit,
-    pytest.mark.skipif(
-        importlib.util.find_spec("tensorrt_llm") is None,
-        reason="TRT-LLM images only (the patch is in trtllm_runtime.Dockerfile)",
-    ),
 ]
+
+# TRT-LLM images only (the patch is in trtllm_runtime.Dockerfile). Importing
+# tensorrt_llm also needs libcuda.so.1, which CPU-only runners lack.
+try:
+    from tensorrt_llm._torch.models import modeling_gpt_oss
+except ImportError as e:
+    pytest.skip(f"tensorrt_llm import failed: {e}", allow_module_level=True)
 
 _YARN = {
     "rope_type": "yarn",
@@ -57,7 +60,6 @@ def _init_gpt_oss(config):
     """Run GptOssForCausalLM.__init__ without building the decoder layers."""
     import torch
     from tensorrt_llm._torch.model_config import ModelConfig
-    from tensorrt_llm._torch.models import modeling_gpt_oss
 
     with mock.patch.object(
         modeling_gpt_oss, "Transformer", lambda _config: torch.nn.Module()
