@@ -166,8 +166,6 @@ impl Inner {
                 })
                 .cloned()
                 .collect(),
-            // Any live view ready for a model makes the pool routable for it,
-            // as one ready view does for a configured model.
             Models::Reported => discovery
                 .pools()
                 .iter()

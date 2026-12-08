@@ -154,7 +154,6 @@ impl PoolViewReceiver for ReceiverService {
         &self,
         request: Request<Streaming<PoolViewFrame>>,
     ) -> Result<Response<PublishResult>, Status> {
-        // The address the Relay connects from.
         let relay = request.remote_addr().map(|peer| peer.ip());
         let mut frames = request.into_inner();
         let first = tokio::select! {
