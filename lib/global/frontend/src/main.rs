@@ -4,6 +4,7 @@
 //! Global Frontend. See `dynamo_global_frontend` and the crate's README.
 
 mod affinity;
+mod model_selector;
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -13,13 +14,15 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, ValueEnum};
 use dynamo_global_common::{PoolIdDeriver, PoolKey, RouterRegistration, V1PoolIdDeriver};
 use dynamo_global_frontend::{
-    Metrics, PoolSnapshot, RelayGatedPoolCatalog, affinity_store_ms, app, app_with_selection_core,
-    discover_pools, follow_relays, measure_round_trips, serve, serve_relay_views,
+    Metrics, PoolSnapshot, ProxyOptions, RelayGatedPoolCatalog, affinity_store_ms,
+    app_with_options, app_with_selection_core_options, discover_pools, follow_relays,
+    measure_round_trips, serve, serve_relay_views,
 };
 use dynamo_global_router::{
     AffinitySelector, InFlightTracker, LeastInFlightSelector, Pool, PoolSelector, PoolSignals,
     RoundRobinSelector, SelectionCorePolicy, SelectionCoreSelector,
 };
+use dynamo_model_selector::ModelSelectorRegistry;
 use dynamo_runtime::config::environment_names::logging as env_logging;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
@@ -99,6 +102,8 @@ struct Args {
     session_idle_secs: u64,
     #[command(flatten)]
     affinity: affinity::AffinityArgs,
+    #[command(flatten)]
+    model_selector: model_selector::ModelSelectorArgs,
 }
 
 fn parse_key(key: &str) -> Result<PoolKey, String> {
@@ -277,6 +282,13 @@ async fn run() -> Result<()> {
         .build()
         .context("build the pool HTTP client")?;
     let mut metrics = Metrics::new(args.region.clone(), in_flight.clone());
+    let model_selector_registry = ModelSelectorRegistry::with_builtins();
+    let mut proxy_options = ProxyOptions::default().with_signals(signals.clone());
+    if let Some((selector, stats)) = args.model_selector.build(&model_selector_registry)? {
+        tracing::info!(selector = selector.name(), "model selector enabled");
+        metrics = metrics.with_model_selector(stats);
+        proxy_options = proxy_options.with_model_selector(selector);
+    }
     let app = if let Some(policy) = selection_core_policy {
         let selection_core = Arc::new(SelectionCoreSelector::new(policy, in_flight.clone()).await?);
         // Serve the pools the core has applied, from the first snapshot on,
@@ -299,7 +311,14 @@ async fn run() -> Result<()> {
             .changed()
             .await
             .context("the router core stopped before applying the first pool snapshot")?;
-        app_with_selection_core(applied, selection_core, in_flight, http, metrics)
+        app_with_selection_core_options(
+            applied,
+            selection_core,
+            in_flight,
+            http,
+            metrics,
+            proxy_options,
+        )
     } else {
         // Only `affinity` has affinity metrics to export.
         let mut affinity_metrics = None;
@@ -345,7 +364,7 @@ async fn run() -> Result<()> {
         if let Some((counters, store_ms)) = affinity_metrics {
             metrics = metrics.with_affinity(counters.affinity, counters.cache, store_ms);
         }
-        app(pools, selector, in_flight, http, metrics)
+        app_with_options(pools, selector, in_flight, http, metrics, proxy_options)
     };
     let address = format!("{}:{}", args.host, args.port);
     let listener = tokio::net::TcpListener::bind(&address)
@@ -535,6 +554,71 @@ mod tests {
         );
         assert!(
             Args::try_parse_from([&complete[..], &["--session-idle-secs=0"]].concat()).is_err()
+        );
+    }
+
+    #[test]
+    fn parses_model_selector_cli_flags_and_rejects_conflicts() {
+        let base = [
+            "global-frontend",
+            "--pool=east/dynamo/blue=qwen@http://blue:8000",
+        ];
+        let registry = ModelSelectorRegistry::with_builtins();
+
+        // No model selector configured returns None.
+        let args = Args::try_parse_from(base).unwrap();
+        assert!(args.model_selector.build(&registry).unwrap().is_none());
+
+        // Shorthand ext-proc mode (Switchyard).
+        let args = Args::try_parse_from(
+            [
+                &base[..],
+                &[
+                    "--model-selector=ext-proc",
+                    "--model-selector-url=http://switchyard-preproc:9002",
+                    "--model-selector-fallback-model=qwen",
+                    "--model-selector-timeout-ms=250",
+                ],
+            ]
+            .concat(),
+        )
+        .unwrap();
+        let (selector, _) = args.model_selector.build(&registry).unwrap().unwrap();
+        assert_eq!(selector.name(), "ext-proc");
+        assert!(selector.handles_model("auto"));
+
+        // Shorthand HTTP mode without URL fails validation.
+        let args = Args::try_parse_from([&base[..], &["--model-selector=http"]].concat()).unwrap();
+        assert!(args.model_selector.build(&registry).is_err());
+
+        // Shorthand static mode with routes builds cleanly.
+        let args = Args::try_parse_from(
+            [
+                &base[..],
+                &[
+                    "--model-selector=static",
+                    "--model-selector-route=auto=qwen",
+                ],
+            ]
+            .concat(),
+        )
+        .unwrap();
+        let (selector, _) = args.model_selector.build(&registry).unwrap().unwrap();
+        assert_eq!(selector.name(), "static");
+
+        // Config file conflicts with shorthand flags.
+        assert!(
+            Args::try_parse_from(
+                [
+                    &base[..],
+                    &[
+                        "--model-selector-config=/tmp/selector.yaml",
+                        "--model-selector=http",
+                    ],
+                ]
+                .concat()
+            )
+            .is_err()
         );
     }
 }

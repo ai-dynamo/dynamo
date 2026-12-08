@@ -1,0 +1,47 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "dynamo-model-selector"
+description = "Pluggable pre-routing model selection interface and adapters for Dynamo frontends"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+
+[features]
+default = ["http", "ext-proc"]
+http = ["dep:reqwest"]
+ext-proc = ["dep:prost", "dep:prost-types", "dep:tonic", "dep:tonic-build", "dep:tokio-stream"]
+
+[dependencies]
+async-trait = { workspace = true }
+bytes = { workspace = true }
+http = { workspace = true }
+prost = { workspace = true, optional = true }
+prost-types = { workspace = true, optional = true }
+reqwest = { workspace = true, optional = true }
+serde = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }
+serde_yaml = "0.9.34"
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-stream = { workspace = true, features = ["sync"], optional = true }
+tonic = { workspace = true, features = ["tls-ring", "tls-webpki-roots"], optional = true }
+tracing = { workspace = true }
+url = { workspace = true }
+
+[build-dependencies]
+tonic-build = { workspace = true, optional = true }
+
+[dev-dependencies]
+axum = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
+tokio-stream = { workspace = true, features = ["net", "sync"] }
+
+[package.metadata.cargo-machete]
+# Referenced inside `tonic::include_proto!` generated code, which cargo-machete
+# does not expand.
+ignored = ["prost", "prost-types"]

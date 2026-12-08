@@ -24,6 +24,7 @@ areas:
   - lib/frontend/llm/src/grpc/service.rs
   - lib/frontend/llm/src/grpc/service/
   - lib/http-server/
+  - lib/model-selector/
   - lib/metrics/src/load.rs
   - lib/frontend/llm/src/http.rs
   - lib/frontend/llm/src/http/

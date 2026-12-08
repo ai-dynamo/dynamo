@@ -2877,6 +2877,7 @@ dependencies = [
  "dynamo-llm",
  "dynamo-metrics",
  "dynamo-model-card",
+ "dynamo-model-selector",
  "dynamo-pool-relay",
  "dynamo-runtime",
  "futures",
@@ -3475,6 +3476,29 @@ dependencies = [
  "serde",
  "serde_json",
  "validator",
+]
+
+[[package]]
+name = "dynamo-model-selector"
+version = "1.9.0"
+dependencies = [
+ "async-trait",
+ "axum 0.8.4",
+ "bytes",
+ "http 1.4.1",
+ "prost 0.13.5",
+ "prost-types 0.13.5",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "thiserror 2.0.18",
+ "tokio",
+ "tokio-stream",
+ "tonic 0.13.1",
+ "tonic-build 0.13.1",
+ "tracing",
+ "url",
 ]
 
 [[package]]
@@ -10963,11 +10987,13 @@ dependencies = [
  "prost 0.13.5",
  "socket2 0.5.10",
  "tokio",
+ "tokio-rustls",
  "tokio-stream",
  "tower 0.5.3",
  "tower-layer",
  "tower-service",
  "tracing",
+ "webpki-roots 0.26.11",
  "zstd",
 ]
 
