@@ -134,7 +134,8 @@ def test_model_infer_failure(start_services_with_echo_worker, request_params):
     if "malformed_response" in request_params:
         assert "missing field `data_type`" in str(excinfo.value).lower()
     elif "raise_exception" in request_params:
-        assert "intentional exception" in str(excinfo.value).lower()
+        assert excinfo.value.status() == "StatusCode.INVALID_ARGUMENT"
+        assert excinfo.value.message() == "Invalid request"
 
 
 @pytest.mark.e2e

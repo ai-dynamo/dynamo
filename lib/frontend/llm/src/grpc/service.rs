@@ -152,7 +152,11 @@ mod tests {
         .context("Failed to gather tokens");
         let status = dispatch_error_status(error.as_ref(), "Failed to generate completions");
         assert_eq!(status.code(), tonic::Code::InvalidArgument);
-        assert!(status.message().starts_with("prompt could not be tokenized"));
+        assert!(
+            status
+                .message()
+                .starts_with("prompt could not be tokenized")
+        );
         assert!(!status.message().contains("Failed to gather tokens"));
     }
 }
