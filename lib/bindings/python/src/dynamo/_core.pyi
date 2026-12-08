@@ -1519,6 +1519,7 @@ class FpmEventRelay:
         self,
         endpoint: Endpoint,
         zmq_endpoint: str,
+        worker_id: Optional[str] = None,
     ) -> None:
         """
         Create a relay.
@@ -1527,6 +1528,9 @@ class FpmEventRelay:
             endpoint: Dynamo component endpoint (provides runtime + discovery).
             zmq_endpoint: Local ZMQ PUB address to subscribe to
                 (e.g., "tcp://127.0.0.1:20380").
+            worker_id: When set, re-stamp every frame's ``worker_id`` with it.
+                For engines started before the serving process's identity was
+                known (the SGLang multi-process gateway).
         """
         ...
 

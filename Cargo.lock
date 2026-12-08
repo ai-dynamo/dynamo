@@ -2745,6 +2745,7 @@ dependencies = [
  "flate2",
  "futures",
  "parking_lot",
+ "rmp",
  "rmp-serde",
  "serde",
  "serde_json",

@@ -85,6 +85,19 @@ def owns_engine_metrics() -> bool:
     return gateway_child_index() == 0
 
 
+def forward_pass_metrics_worker_id(generate_endpoint) -> Optional[str]:
+    """Identity child 0 re-stamps on the shared schedulers' forward-pass metrics.
+
+    The leader starts the schedulers before any child has an endpoint, so their
+    frames carry the leader's identity, which no child registers. Child 0, the
+    process that owns the engine's metrics, relays them under its own identity;
+    its siblings publish none and say so on their model cards. ``None`` outside
+    gateway mode, where the schedulers already stamp the serving identity."""
+    if not is_gateway_child():
+        return None
+    return str(generate_endpoint.connection_id())
+
+
 def effective_gateway_workers(server_args, dynamo_args) -> int:
     """Gateway count implied by ``--gateway-workers`` and ``--tokenizer-worker-num``.
 
@@ -125,18 +138,14 @@ def validate_gateway_mode(server_args, dynamo_args, count: int) -> None:
             "gateway mode is not supported with --enable-lora: dynamic LoRA state "
             "lives in each gateway process"
         )
-    if getattr(server_args, "enable_forward_pass_metrics", False):
-        port_hint = (
-            " DYN_FORWARDPASS_METRIC_PORT is set and enables these metrics automatically."
-            if os.environ.get("DYN_FORWARDPASS_METRIC_PORT")
-            else ""
-        )
+    if (
+        getattr(server_args, "enable_forward_pass_metrics", False)
+        and (getattr(server_args, "nnodes", 1) or 1) > 1
+    ):
         raise ValueError(
-            "gateway mode is not supported with --enable-forward-pass-metrics: the "
-            "schedulers stamp forward-pass metrics with the identity of the process "
-            "that created the engine, which serves no requests in gateway mode."
-            f"{port_hint} To keep these metrics, use one gateway "
-            "(--gateway-workers 1 and --tokenizer-worker-num 1)."
+            "gateway mode with forward-pass metrics is not supported on a "
+            "multi-node engine yet: only the leader node's gateway child 0 "
+            "re-stamps the schedulers' metrics"
         )
     if os.environ.get(SNAPSHOT_CONTROL_DIR_ENV):
         raise ValueError(

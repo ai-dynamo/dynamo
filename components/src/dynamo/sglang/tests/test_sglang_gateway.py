@@ -157,23 +157,23 @@ def test_validate_rejects_unsupported_modes(not_a_child, monkeypatch):
         gateway.validate_gateway_mode(_server_args(4), _dyn(), 4)
 
 
-@pytest.mark.parametrize("port", [None, "20380"])
-def test_forward_pass_metrics_gateway_guidance(not_a_child, monkeypatch, port):
-    if port is None:
-        monkeypatch.delenv("DYN_FORWARDPASS_METRIC_PORT", raising=False)
-    else:
-        monkeypatch.setenv("DYN_FORWARDPASS_METRIC_PORT", port)
-
-    with pytest.raises(ValueError, match="forward-pass-metrics") as error:
-        gateway.validate_gateway_mode(
-            _server_args(4, enable_forward_pass_metrics=True), _dyn(), 4
-        )
-    message = str(error.value)
-    assert ("DYN_FORWARDPASS_METRIC_PORT" in message) == (port is not None)
-    assert "--gateway-workers 1" in message and "--tokenizer-worker-num 1" in message
+def test_forward_pass_metrics_gateway_needs_a_single_node_engine(not_a_child):
     gateway.validate_gateway_mode(
-        _server_args(1, enable_forward_pass_metrics=True), _dyn(), 1
+        _server_args(4, enable_forward_pass_metrics=True, nnodes=1), _dyn(), 4
     )
+    with pytest.raises(ValueError, match="multi-node"):
+        gateway.validate_gateway_mode(
+            _server_args(4, enable_forward_pass_metrics=True, nnodes=2), _dyn(), 4
+        )
+
+
+def test_forward_pass_metrics_worker_id_only_in_gateway_children(
+    not_a_child, monkeypatch
+):
+    endpoint = SimpleNamespace(connection_id=lambda: 77)
+    assert gateway.forward_pass_metrics_worker_id(endpoint) is None
+    monkeypatch.setenv(gateway.ENV_PARENT_PID, "4242")
+    assert gateway.forward_pass_metrics_worker_id(endpoint) == "77"
 
 
 def test_validate_engine_routes_need_attach_api(monkeypatch):
