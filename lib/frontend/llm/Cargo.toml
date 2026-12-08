@@ -106,7 +106,7 @@ minijinja = { version = "2.21.0", features = ["loader", "loop_controls", "preser
 axum = { workspace = true, features = ["multipart"] }
 mime = "0.3"
 tokio-rustls = { workspace = true }
-# Keep on the tungstenite that axum's `ws` feature resolves to. robot_openpi.rs downcasts
+# Keep on the tungstenite that axum's `ws` feature resolves to. openpi.rs downcasts
 # axum's WebSocket error to this crate's `tungstenite::Error` to answer an oversized frame
 # with 1009; with two tungstenite versions in the build the downcast never matches.
 tokio-tungstenite = "0.26"

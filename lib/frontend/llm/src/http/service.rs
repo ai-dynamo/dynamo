@@ -36,9 +36,9 @@ pub mod frontend_extension;
 pub mod health;
 pub mod metrics;
 pub mod openapi_docs;
+pub mod openpi;
 pub mod realtime;
 pub mod response_headers;
-pub mod robot_openpi;
 pub mod service_v2;
 pub mod systemone;
 #[cfg(test)]

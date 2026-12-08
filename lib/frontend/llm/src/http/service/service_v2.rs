@@ -1690,7 +1690,7 @@ impl HttpServiceConfigBuilder {
         let (transcriptions_docs, transcriptions_route) =
             super::transcriptions::transcriptions_router(state.clone(), None);
         let (realtime_docs, realtime_route) = super::realtime::realtime_router(state.clone(), None);
-        let (actions_docs, actions_route) = super::robot_openpi::robot_openpi_router(state.clone());
+        let (actions_docs, actions_route) = super::openpi::robot_openpi_router(state.clone());
         let (responses_docs, responses_route) = super::openai::responses_router(
             state.clone(),
             request_template.clone(),
