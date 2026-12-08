@@ -14,12 +14,6 @@ use super::{
 };
 use dynamo_tokenizers::traits::Tokenizer;
 
-const SUPPORTED_MODEL_TYPES: &[&str] = &["qwen3_vl", "qwen3_vl_moe", "qwen3_5", "qwen3_5_moe"];
-
-pub(super) fn supports_model_type(model_type: &str) -> bool {
-    SUPPORTED_MODEL_TYPES.contains(&model_type)
-}
-
 pub(super) struct Qwen3VideoRoutingSpec {
     video: DmmQwenVideo,
     /// Present for workers on the legacy resize, which `dynamo-multimodal`
@@ -949,6 +943,35 @@ mod tests {
     }
 
     #[test]
+    fn worker_contract_selects_every_qwen_video_type_dmm_resolves() {
+        for model_type in ["qwen3_vl", "qwen4_exp", "qwen4_moe"] {
+            let dir = tempfile::tempdir().unwrap();
+            write_model_dir(
+                dir.path(),
+                model_type,
+                QWEN3_VL_IDS,
+                TINY,
+                serde_json::json!({}),
+            );
+            let processor = crate::mm_routing::VideoRoutingProcessor::try_new(
+                "/models/internal-checkpoint",
+                model_type,
+                dir.path(),
+                timestamp_tokenizer(),
+                crate::mm_routing::VideoProcessorContracts {
+                    qwen: Some(contract(
+                        QwenVideoPlaceholderTarget::VisionWrappedVideoToken,
+                        QwenVideoResizeMode::RoundTiesEven,
+                    )),
+                    nemotron: None,
+                },
+            )
+            .unwrap();
+            assert!(processor.is_some(), "{model_type}");
+        }
+    }
+
+    #[test]
     fn video_knobs_dmm_cannot_honor_disable_exact_video_routing() {
         let dir = tempfile::tempdir().unwrap();
         write_model_dir(
@@ -1002,14 +1025,5 @@ mod tests {
         .err()
         .expect("a flat config that disagrees with the resolved grid must fail at startup");
         assert!(error.to_string().contains("disagrees"));
-    }
-
-    #[test]
-    fn supports_only_explicit_qwen3_video_model_types() {
-        for model_type in ["qwen3_vl", "qwen3_vl_moe", "qwen3_5", "qwen3_5_moe"] {
-            assert!(supports_model_type(model_type));
-        }
-        assert!(!supports_model_type("qwen2_5_vl"));
-        assert!(!supports_model_type("my_qwen3_vl_finetune"));
     }
 }

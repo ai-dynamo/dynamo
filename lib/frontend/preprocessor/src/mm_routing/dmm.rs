@@ -20,109 +20,113 @@ use dynamo_multimodal::registry::{ProcessorSpec, spec_from_model_dir};
 use dynamo_frontend_protocols::TokenIdType;
 use dynamo_tokenizers::traits::Tokenizer;
 
-use super::image::{ImagePromptKind, ImageRoutingBackend, ImageRoutingRuntime};
-use super::nemotron;
-
-const QWEN_VL_MODEL_TYPES: &[&str] = &[
-    "qwen2_vl",
-    "qwen2_5_vl",
-    "qwen3_vl",
-    "qwen3_vl_moe",
-    "qwen3_5",
-    "qwen3_5_moe",
-    "qwen3_omni_moe",
-];
-const KIMI_K3_MODEL_TYPES: &[&str] = &["kimi_k3", "kimi_k31"];
-const KIMI_K25_MODEL_TYPE: &str = "kimi_k25";
-const GLM5_NEXT_MODEL_TYPE: &str = "glm5_next";
-
-pub(super) fn supports_model_type(model_type: &str) -> bool {
-    QWEN_VL_MODEL_TYPES.contains(&model_type)
-        || KIMI_K3_MODEL_TYPES.contains(&model_type)
-        || model_type == KIMI_K25_MODEL_TYPE
-        || model_type == GLM5_NEXT_MODEL_TYPE
-        || model_type == nemotron::MODEL_TYPE
-}
+use super::image::{ImagePromptKind, ImageRoutingRuntime};
 
 enum Planner {
     QwenVl(Box<QwenVlProcessor>),
     KimiK3(Box<KimiK3Processor>),
     KimiK25(Box<KimiK25Processor>),
-    Glm5Next(Box<Glm5NextProcessor>),
+    /// The second field is the GLM video placeholder, which this planner
+    /// cannot expand.
+    Glm5Next(Box<Glm5NextProcessor>, Option<TokenIdType>),
     /// Each request plans with its own context budget, so this keeps the spec.
     NemotronVl(Box<NemotronVlSpec>),
 }
 
-pub(super) struct DmmImageRoutingBackend {
+/// Maps image dimensions to model-visible token counts with the checkpoint's
+/// `dynamo-multimodal` planner. Most planners count each image independently;
+/// Nemotron's also consumes request-wide context.
+pub struct ImageRoutingProcessor {
     planner: Planner,
     image_token_id: TokenIdType,
-    video_token_id: Option<TokenIdType>,
+    prompt_kind: ImagePromptKind,
+    model_id: String,
 }
 
-impl DmmImageRoutingBackend {
-    pub(super) fn try_new(model_type: &str, model_dir: &Path) -> Result<Self> {
+impl ImageRoutingProcessor {
+    /// Returns `Err` when `dynamo-multimodal` does not plan the checkpoint's
+    /// `model_type` or refuses its configuration files. Callers
+    /// should treat the error as "MM-aware routing disabled for this model"
+    /// rather than failing the request: the preprocessor logs a warning and
+    /// routes by text prefix only.
+    ///
+    /// Uses sync filesystem I/O. This is intentional: `try_new` is called
+    /// once per model during preprocessor construction (a startup-time path
+    /// already guarded by sync setup like `PromptFormatter::from_mdc` and
+    /// `ModelDeploymentCard::tokenizer`), not from a per-request hot path.
+    /// Switching to async would cascade through `OpenAIPreprocessor::new`
+    /// and every caller of it.
+    pub fn try_new(model_id: &str, model_dir: &Path) -> Result<Self> {
         let spec = spec_from_model_dir(model_dir).with_context(|| {
-            format!("mm-routing: failed to resolve the {model_type:?} image planner configuration")
+            format!("mm-routing: no dynamo-multimodal image planner for model_id={model_id:?}")
         })?;
-        let (planner, image_token_id, video_token_id) = match spec {
-            ProcessorSpec::QwenVl(spec) => {
-                let id = spec.image_token_id;
-                (
-                    Planner::QwenVl(Box::new(QwenVlProcessor::new(spec)?)),
-                    id,
-                    None,
-                )
-            }
-            ProcessorSpec::KimiK3(spec) => {
-                let id = spec.image_token_id;
-                (
-                    Planner::KimiK3(Box::new(KimiK3Processor::new(spec)?)),
-                    id,
-                    None,
-                )
-            }
-            ProcessorSpec::KimiK25(spec) => {
-                let id = spec.image_token_id;
-                (
-                    Planner::KimiK25(Box::new(KimiK25Processor::new(spec)?)),
-                    id,
-                    None,
-                )
-            }
+        let token_id =
+            |id: i32| TokenIdType::try_from(id).context("mm-routing: image token id is negative");
+        let image_token_id = token_id(spec.model_facts()?.token_ids.image)?;
+        // The template already supplies any begin/end delimiters of the other
+        // families; their planners expand only the image placeholder.
+        let (planner, prompt_kind) = match spec {
+            ProcessorSpec::QwenVl(spec) => (
+                Planner::QwenVl(Box::new(QwenVlProcessor::new(spec)?)),
+                ImagePromptKind::RepeatedPad,
+            ),
+            ProcessorSpec::KimiK3(spec) => (
+                Planner::KimiK3(Box::new(KimiK3Processor::new(spec)?)),
+                ImagePromptKind::KimiK3,
+            ),
+            ProcessorSpec::KimiK25(spec) => (
+                Planner::KimiK25(Box::new(KimiK25Processor::new(spec)?)),
+                ImagePromptKind::RepeatedPad,
+            ),
             // The pixel knobs of a full checkpoint select Glm5NextImage; routing needs only its planner.
             ProcessorSpec::Glm5Next(spec)
             | ProcessorSpec::Glm5NextImage(Glm5NextImageSpec { planner: spec, .. }) => {
-                let (id, video_id) = (spec.image_token_id, spec.video_token_id);
+                let video_token_id = spec.video_token_id.map(token_id).transpose()?;
                 (
-                    Planner::Glm5Next(Box::new(Glm5NextProcessor::new(spec)?)),
-                    id,
-                    video_id,
+                    Planner::Glm5Next(Box::new(Glm5NextProcessor::new(spec)?), video_token_id),
+                    ImagePromptKind::RepeatedPad,
                 )
             }
             ProcessorSpec::NemotronVlVllm(spec) => {
-                let id = spec.image_token_id;
                 // Refuse an unplannable spec at startup, not on the first request.
                 NemotronVlProcessor::vllm(spec.clone())?;
-                (Planner::NemotronVl(Box::new(spec)), id, None)
+                let prompt_kind = ImagePromptKind::Wrapped {
+                    image_start: token_id(spec.image_start_token_id)?,
+                    image_end: token_id(spec.image_end_token_id)?,
+                };
+                (Planner::NemotronVl(Box::new(spec)), prompt_kind)
             }
             _ => bail!(
-                "mm-routing: config.json of model_type {model_type:?} resolves to a dynamo-multimodal family that routing does not plan"
+                "mm-routing: model_id={model_id:?} resolves to a dynamo-multimodal family that routing does not plan"
             ),
         };
         Ok(Self {
             planner,
-            image_token_id: TokenIdType::try_from(image_token_id)
-                .context("mm-routing: image token id is negative")?,
-            video_token_id: video_token_id
-                .map(TokenIdType::try_from)
-                .transpose()
-                .context("mm-routing: video token id is negative")?,
+            image_token_id,
+            prompt_kind,
+            model_id: model_id.to_string(),
         })
     }
-}
 
-impl ImageRoutingBackend for DmmImageRoutingBackend {
-    fn count_tokens(&self, width: u32, height: u32) -> Result<usize> {
+    /// Construct a processor and validate that its exact-routing contract is
+    /// supported by the active backend runtime.
+    pub(crate) fn try_new_for_runtime(
+        model_id: &str,
+        model_dir: &Path,
+        runtime: ImageRoutingRuntime,
+    ) -> Result<Self> {
+        let processor = Self::try_new(model_id, model_dir)?;
+        anyhow::ensure!(
+            !matches!(processor.planner, Planner::NemotronVl(_))
+                || runtime == ImageRoutingRuntime::VllmNativeGenerate,
+            "Nemotron image routing requires the vLLM native Generate runtime"
+        );
+        Ok(processor)
+    }
+
+    /// Count one image. Unsupported geometry must disable exact routing;
+    /// callers must not substitute a zero or approximate count on failure.
+    pub fn count_tokens(&self, width: u32, height: u32) -> Result<usize> {
         let image = MediaMetadata::Image { width, height };
         Ok(match &self.planner {
             Planner::QwenVl(processor) => processor.num_media_tokens(&image)?,
@@ -130,7 +134,7 @@ impl ImageRoutingBackend for DmmImageRoutingBackend {
             // the plan's pad run.
             Planner::KimiK3(processor) => processor.plan(width, height)?.num_tokens,
             Planner::KimiK25(processor) => processor.num_media_tokens(&image)?,
-            Planner::Glm5Next(processor) => processor.num_media_tokens(&image)?,
+            Planner::Glm5Next(processor, _) => processor.num_media_tokens(&image)?,
             // One image outside a request has no context budget.
             Planner::NemotronVl(_) => {
                 self.count_tokens_for_images(&[(width, height)], u32::MAX as usize)?[0]
@@ -138,7 +142,10 @@ impl ImageRoutingBackend for DmmImageRoutingBackend {
         })
     }
 
-    fn count_tokens_for_images(
+    /// Return backend-exact image counts for one request. Nemotron shares the
+    /// remaining context budget across the image batch; other families count
+    /// each image independently.
+    pub fn count_tokens_for_images(
         &self,
         dimensions: &[(u32, u32)],
         max_model_len: usize,
@@ -170,47 +177,37 @@ impl ImageRoutingBackend for DmmImageRoutingBackend {
             .collect())
     }
 
-    fn uses_request_context_budget(&self) -> bool {
+    /// Whether exact counting needs a request-wide context budget, as opposed
+    /// to only the independent image dimensions.
+    pub fn uses_request_context_budget(&self) -> bool {
         matches!(self.planner, Planner::NemotronVl(_))
     }
 
-    fn validate_runtime(&self, runtime: ImageRoutingRuntime) -> Result<()> {
-        anyhow::ensure!(
-            !matches!(self.planner, Planner::NemotronVl(_))
-                || runtime == ImageRoutingRuntime::VllmNativeGenerate,
-            "Nemotron image routing requires the vLLM native Generate runtime"
-        );
-        Ok(())
-    }
-
-    fn validate_image_prompt(&self, token_ids: &[TokenIdType]) -> Result<()> {
-        let Planner::Glm5Next(_) = &self.planner else {
-            return Ok(());
-        };
-        // GLM expands video frames with the image token, which this adapter
+    /// Check model-specific layout constraints before expanding placeholders.
+    pub(crate) fn validate_image_prompt(&self, token_ids: &[TokenIdType]) -> Result<()> {
+        // GLM expands video frames with the image token, which this planner
         // cannot model.
-        anyhow::ensure!(
-            self.video_token_id
-                .is_none_or(|video_id| !token_ids.contains(&video_id)),
-            "mm-routing: the prompt carries the GLM video placeholder"
-        );
+        if let Planner::Glm5Next(_, Some(video_token_id)) = &self.planner {
+            anyhow::ensure!(
+                !token_ids.contains(video_token_id),
+                "mm-routing: the prompt carries the GLM video placeholder"
+            );
+        }
         Ok(())
     }
 
-    fn routing_prompt_kind(&self) -> Option<ImagePromptKind> {
-        Some(match self.planner {
-            Planner::KimiK3(_) => ImagePromptKind::KimiK3,
-            Planner::NemotronVl(_) => ImagePromptKind::Nemotron,
-            // The template already supplies any begin/end delimiters; the
-            // planner expands only the image placeholder.
-            Planner::QwenVl(_) | Planner::KimiK25(_) | Planner::Glm5Next(_) => {
-                ImagePromptKind::RepeatedPad
-            }
-        })
+    /// Return the backend-exact prompt shape of the planner's family.
+    pub fn routing_prompt_kind(&self) -> ImagePromptKind {
+        self.prompt_kind
     }
 
-    fn placeholder_token_id(&self) -> Option<TokenIdType> {
-        Some(self.image_token_id)
+    /// The chat-template image placeholder.
+    pub(crate) fn placeholder_token_id(&self) -> TokenIdType {
+        self.image_token_id
+    }
+
+    pub fn model_id(&self) -> &str {
+        &self.model_id
     }
 }
 
@@ -311,7 +308,8 @@ impl TextEncoder for TokenizerText<'_> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::mm_routing::image::{ImageRoutingProcessor, resolve_exact_routing_image_token_id};
+    use crate::mm_routing::image::resolve_exact_routing_image_token_id;
+    use crate::mm_routing::nemotron;
 
     fn write_json(dir: &Path, name: &str, value: &serde_json::Value) {
         std::fs::write(dir.join(name), value.to_string()).unwrap();
@@ -470,9 +468,8 @@ pub(crate) mod tests {
         );
     }
 
-    fn counter(model_type: &str, dir: &Path) -> ImageRoutingProcessor {
-        ImageRoutingProcessor::try_new("/models/internal-checkpoint", Some(model_type), dir)
-            .unwrap()
+    fn counter(dir: &Path) -> ImageRoutingProcessor {
+        ImageRoutingProcessor::try_new("/models/internal-checkpoint", dir).unwrap()
     }
 
     #[test]
@@ -515,7 +512,7 @@ pub(crate) mod tests {
             ("qwen3_5_moe", 248056, qwen3_vl_preprocessor(), qwen3),
         ] {
             let dir = qwen_vl_model_dir(model_type, image_token_id, &preprocessor);
-            let processor = counter(model_type, dir.path());
+            let processor = counter(dir.path());
             for ((w, h), expected) in counts {
                 assert_eq!(
                     processor.count_tokens(w, h).unwrap(),
@@ -527,12 +524,32 @@ pub(crate) mod tests {
             assert!(processor.count_tokens(1, 255).is_err(), "{model_type}");
             assert_eq!(
                 processor.routing_prompt_kind(),
-                Some(ImagePromptKind::RepeatedPad),
+                ImagePromptKind::RepeatedPad,
                 "{model_type}"
             );
             assert_eq!(
                 resolve_exact_routing_image_token_id("/models/internal-checkpoint", dir.path()),
                 Some(image_token_id),
+                "{model_type}"
+            );
+        }
+    }
+
+    #[test]
+    fn qwen4_model_types_take_the_planner_dmm_resolves() {
+        // No Dynamo allowlist: dynamo-multimodal plans these with the
+        // checkpoint's Qwen3-VL image processor.
+        for model_type in ["qwen4_exp", "qwen4_moe"] {
+            let dir = qwen_vl_model_dir(model_type, 151655, &qwen3_vl_preprocessor());
+            let processor = counter(dir.path());
+            assert_eq!(
+                processor.count_tokens(1920, 1080).unwrap(),
+                2040,
+                "{model_type}"
+            );
+            assert_eq!(
+                resolve_exact_routing_image_token_id("/models/internal-checkpoint", dir.path()),
+                Some(151655),
                 "{model_type}"
             );
         }
@@ -553,9 +570,9 @@ pub(crate) mod tests {
 
     #[test]
     fn kimi_k3_counts_the_pad_run_only() {
-        for model_type in KIMI_K3_MODEL_TYPES {
+        for model_type in ["kimi_k3", "kimi_k31"] {
             let dir = kimi_k3_model_dir(model_type);
-            let processor = counter(model_type, dir.path());
+            let processor = counter(dir.path());
             for ((w, h), expected) in KIMI_K3_HF_COUNTS {
                 assert_eq!(
                     processor.count_tokens(*w, *h).unwrap(),
@@ -609,7 +626,7 @@ pub(crate) mod tests {
         // The checkpoint's own navit_resize_image (moonshotai/Kimi-K2.5 94b44e57
         // and Kimi-K2.6 7eb5002f give the same counts).
         let dir = kimi_k25_model_dir();
-        let processor = counter("kimi_k25", dir.path());
+        let processor = counter(dir.path());
         for ((w, h), expected) in [
             ((1, 1), 1),
             ((13, 15), 1),
@@ -626,7 +643,7 @@ pub(crate) mod tests {
         // The template writes the media markers around one pad.
         assert_eq!(
             processor.routing_prompt_kind(),
-            Some(ImagePromptKind::RepeatedPad)
+            ImagePromptKind::RepeatedPad
         );
         assert_eq!(
             resolve_exact_routing_image_token_id("/models/internal-checkpoint", dir.path()),
@@ -685,7 +702,7 @@ pub(crate) mod tests {
     fn qwen3_omni_counts_like_transformers_with_the_thinker_token() {
         // transformers 5.22.2 on Qwen/Qwen3-Omni-30B-A3B-Instruct 26291f79.
         let dir = qwen3_omni_model_dir();
-        let processor = counter("qwen3_omni_moe", dir.path());
+        let processor = counter(dir.path());
         for ((w, h), expected) in [
             ((1, 1), 4),
             ((448, 448), 196),
@@ -700,7 +717,7 @@ pub(crate) mod tests {
         assert!(processor.count_tokens(1, 255).is_err());
         assert_eq!(
             processor.routing_prompt_kind(),
-            Some(ImagePromptKind::RepeatedPad)
+            ImagePromptKind::RepeatedPad
         );
         assert_eq!(
             resolve_exact_routing_image_token_id("/models/internal-checkpoint", dir.path()),
@@ -716,14 +733,7 @@ pub(crate) mod tests {
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         config["do_resize"] = false.into();
         std::fs::write(path, config.to_string()).unwrap();
-        assert!(
-            ImageRoutingProcessor::try_new(
-                "/models/internal-checkpoint",
-                Some("qwen3_vl"),
-                dir.path()
-            )
-            .is_err()
-        );
+        assert!(ImageRoutingProcessor::try_new("/models/internal-checkpoint", dir.path()).is_err());
         assert_eq!(
             resolve_exact_routing_image_token_id("/models/internal-checkpoint", dir.path()),
             None
@@ -733,7 +743,7 @@ pub(crate) mod tests {
     #[test]
     fn glm_checkpoint_drives_counts_and_placeholder_resolution() {
         let dir = glm5_next_model_dir();
-        let processor = counter("glm5_next", dir.path());
+        let processor = counter(dir.path());
         // Pinned HF geometry from frontend-crates' GLM fixture: portrait,
         // landscape, minimum-size upscaling, and an alignment boundary.
         for ((w, h), expected) in [
@@ -747,7 +757,7 @@ pub(crate) mod tests {
         }
         assert_eq!(
             processor.routing_prompt_kind(),
-            Some(ImagePromptKind::RepeatedPad)
+            ImagePromptKind::RepeatedPad
         );
         assert_eq!(
             resolve_exact_routing_image_token_id("custom-checkpoint", dir.path()),
@@ -760,18 +770,13 @@ pub(crate) mod tests {
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         config["image_processor"]["max_image_tokens"] = 64.into();
         std::fs::write(path, config.to_string()).unwrap();
-        assert_eq!(
-            counter("glm5_next", dir.path())
-                .count_tokens(448, 448)
-                .unwrap(),
-            64
-        );
+        assert_eq!(counter(dir.path()).count_tokens(448, 448).unwrap(), 64);
     }
 
     #[test]
     fn glm_count_failures_propagate_through_batch_accounting() {
         let dir = glm5_next_model_dir();
-        let processor = counter("glm5_next", dir.path());
+        let processor = counter(dir.path());
         for dimensions in [(0, 448), (448, 0), (u32::MAX, u32::MAX)] {
             assert!(processor.count_tokens(dimensions.0, dimensions.1).is_err());
             assert!(
@@ -785,7 +790,7 @@ pub(crate) mod tests {
     #[test]
     fn glm_layout_rejects_the_video_placeholder() {
         let dir = glm5_next_model_dir();
-        let processor = counter("glm5_next", dir.path());
+        let processor = counter(dir.path());
         processor
             .validate_image_prompt(&[7, 154830, 154854, 154831, 8, 154830, 154854, 154831, 9])
             .unwrap();
@@ -804,10 +809,7 @@ pub(crate) mod tests {
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         config["image_processor"]["do_resize"] = false.into();
         std::fs::write(path, config.to_string()).unwrap();
-        assert!(
-            ImageRoutingProcessor::try_new("custom-checkpoint", Some("glm5_next"), dir.path())
-                .is_err()
-        );
+        assert!(ImageRoutingProcessor::try_new("custom-checkpoint", dir.path()).is_err());
         assert_eq!(
             resolve_exact_routing_image_token_id("custom-checkpoint", dir.path()),
             None

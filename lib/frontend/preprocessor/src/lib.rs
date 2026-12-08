@@ -1251,11 +1251,8 @@ fn encode_routing_segment(
 fn resolve_routing_image_prompt_layout(
     tokenizer: &dyn Tokenizer,
     kind: mm_routing::image::ImagePromptKind,
-    expected_image_token_id: Option<TokenIdType>,
 ) -> Result<RoutingImagePromptLayout> {
-    if kind == mm_routing::image::ImagePromptKind::RepeatedPad {
-        return Ok(RoutingImagePromptLayout::RepeatedPad);
-    }
+    use mm_routing::image::ImagePromptKind;
 
     let resolve_segmented_control = |label: &str, token: &str| -> Result<TokenIdType> {
         let ids = encode_routing_segment(tokenizer, token, true)?;
@@ -1268,47 +1265,20 @@ fn resolve_routing_image_prompt_layout(
         Ok(ids[0])
     };
 
-    if kind == mm_routing::image::ImagePromptKind::Nemotron {
-        // Nemotron's fixed image controls are already registered as atomic
-        // HF added tokens. Resolve them through the same ordinary `encode`
-        // path used for the rendered request; unlike Kimi-K3, this layout has
-        // no mixed trusted/untrusted segment that requires `encode_segments`.
-        let resolve_atomic_control = |label: &str, token: &str| -> Result<TokenIdType> {
-            let ids = tokenizer.encode(token)?.token_ids().to_vec();
-            if ids.len() != 1 {
-                bail!(
-                    "{label} routing control token {token:?} encoded to {} ids ({ids:?}); expected exactly one",
-                    ids.len()
-                );
-            }
-            Ok(ids[0])
-        };
-        let image_context = resolve_atomic_control(
-            "Nemotron image-context",
-            mm_routing::nemotron::IMAGE_CONTEXT,
-        )?;
-        let expected_image_token_id =
-            expected_image_token_id.context("Nemotron image context token id is unavailable")?;
-        anyhow::ensure!(
-            image_context == expected_image_token_id,
-            "Nemotron tokenizer image-context id {image_context} does not match planner id {expected_image_token_id}"
-        );
-        return Ok(RoutingImagePromptLayout::WrappedRepeatedPad {
-            image_start: resolve_atomic_control(
-                "Nemotron image-start",
-                mm_routing::nemotron::IMAGE_START,
-            )?,
-            image_end: resolve_atomic_control(
-                "Nemotron image-end",
-                mm_routing::nemotron::IMAGE_END,
-            )?,
-        });
-    }
-
-    Ok(RoutingImagePromptLayout::KimiK3 {
-        media_begin: resolve_segmented_control("Kimi-K3 media-begin", "<|media_begin|>")?,
-        media_content: resolve_segmented_control("Kimi-K3 media-content", "<|media_content|>")?,
-        media_end: resolve_segmented_control("Kimi-K3 media-end", "<|media_end|>")?,
+    Ok(match kind {
+        ImagePromptKind::RepeatedPad => RoutingImagePromptLayout::RepeatedPad,
+        ImagePromptKind::Wrapped {
+            image_start,
+            image_end,
+        } => RoutingImagePromptLayout::WrappedRepeatedPad {
+            image_start,
+            image_end,
+        },
+        ImagePromptKind::KimiK3 => RoutingImagePromptLayout::KimiK3 {
+            media_begin: resolve_segmented_control("Kimi-K3 media-begin", "<|media_begin|>")?,
+            media_content: resolve_segmented_control("Kimi-K3 media-content", "<|media_content|>")?,
+            media_end: resolve_segmented_control("Kimi-K3 media-end", "<|media_end|>")?,
+        },
     })
 }
 
@@ -3240,7 +3210,7 @@ impl OpenAIPreprocessor {
             routing_image_prompt_layout,
             bos_token_string,
         ) = match image_token_inputs.as_ref() {
-            Some((model_id, model_type, model_dir)) => {
+            Some((model_id, _, model_dir)) => {
                 // Resolve counter + image-token id independently so the
                 // summary log can name which piece is missing.
                 let (counter, counter_err): (
@@ -3248,7 +3218,6 @@ impl OpenAIPreprocessor {
                     Option<String>,
                 ) = match mm_routing::image::ImageRoutingProcessor::try_new_for_runtime(
                     model_id,
-                    Some(model_type),
                     model_dir,
                     if runtime_has_vllm_generate_capability(&runtime_config) {
                         mm_routing::image::ImageRoutingRuntime::VllmNativeGenerate
@@ -3275,7 +3244,6 @@ impl OpenAIPreprocessor {
                                 match resolve_routing_image_prompt_layout(
                                     tokenizer.as_ref(),
                                     kind,
-                                    routing_tokens.image_token_id,
                                 ) {
                                     Ok(layout) => Some(layout),
                                     Err(e) => {
@@ -14329,7 +14297,6 @@ mod tests {
         let layout = resolve_routing_image_prompt_layout(
             &tokenizer,
             mm_routing::image::ImagePromptKind::KimiK3,
-            None,
         )
         .unwrap();
         let image = MmImageEntry {
@@ -14385,17 +14352,13 @@ mod tests {
     #[test]
     fn nemotron_routing_replacement_preserves_image_wrappers() {
         let tokenizer = RoutingTestTokenizer {
-            // The HF tokenizer backend does not implement segmented encoding;
-            // Nemotron must resolve its fixed added tokens through `encode`.
             atomic_controls: false,
             fail_plain_text: false,
         };
-        let layout = resolve_routing_image_prompt_layout(
-            &tokenizer,
-            mm_routing::image::ImagePromptKind::Nemotron,
-            Some(18),
-        )
-        .unwrap();
+        let layout = RoutingImagePromptLayout::WrappedRepeatedPad {
+            image_start: 19,
+            image_end: 20,
+        };
         let image = MmImageEntry {
             mm_hash: 0x1234,
             width: 224,
@@ -14411,24 +14374,6 @@ mod tests {
 
     #[cfg(feature = "mm-routing")]
     #[test]
-    fn nemotron_layout_rejects_tokenizer_and_config_id_mismatch() {
-        let tokenizer = RoutingTestTokenizer {
-            atomic_controls: true,
-            fail_plain_text: false,
-        };
-
-        let error = resolve_routing_image_prompt_layout(
-            &tokenizer,
-            mm_routing::image::ImagePromptKind::Nemotron,
-            Some(99),
-        )
-        .unwrap_err();
-
-        assert!(error.to_string().contains("does not match planner id"));
-    }
-
-    #[cfg(feature = "mm-routing")]
-    #[test]
     fn kimi_k3_layout_resolution_rejects_non_atomic_control_tokens() {
         let tokenizer = RoutingTestTokenizer {
             atomic_controls: false,
@@ -14438,7 +14383,6 @@ mod tests {
         let error = resolve_routing_image_prompt_layout(
             &tokenizer,
             mm_routing::image::ImagePromptKind::KimiK3,
-            None,
         )
         .unwrap_err();
 
@@ -14552,7 +14496,6 @@ mod tests {
         let planner = KimiK3Processor::new(spec).unwrap();
         let counter = mm_routing::image::ImageRoutingProcessor::try_new(
             "/models/internal-checkpoint",
-            Some("kimi_k3"),
             model_dir.path(),
         )
         .unwrap();
@@ -14568,7 +14511,6 @@ mod tests {
             let layout = resolve_routing_image_prompt_layout(
                 &tokenizer,
                 mm_routing::image::ImagePromptKind::KimiK3,
-                None,
             )
             .unwrap();
             let image = MmImageEntry {
@@ -14604,7 +14546,6 @@ mod tests {
         let layout = resolve_routing_image_prompt_layout(
             &tokenizer,
             mm_routing::image::ImagePromptKind::KimiK3,
-            None,
         )
         .unwrap();
         let image = MmImageEntry {
@@ -14683,7 +14624,6 @@ mod tests {
         let model_dir = mm_routing::dmm::tests::qwen3_vl_model_dir();
         let counter = mm_routing::image::ImageRoutingProcessor::try_new(
             "Qwen/Qwen3-VL-2B-Instruct",
-            Some("qwen3_vl"),
             model_dir.path(),
         )
         .unwrap();
@@ -14727,7 +14667,6 @@ mod tests {
         mm_routing::dmm::tests::write_nemotron_omni_configs(model_dir.path());
         let counter = mm_routing::image::ImageRoutingProcessor::try_new(
             "nvidia/Nemotron-3-Nano-Omni-30B-A3B-Reasoning-FP8",
-            Some(mm_routing::nemotron::MODEL_TYPE),
             model_dir.path(),
         )
         .unwrap();
@@ -14742,17 +14681,11 @@ mod tests {
         };
         preprocessor.image_token_counter = Some(counter);
         preprocessor.routing_image_token_id = Some(18);
-        preprocessor.routing_image_prompt_layout = Some(
-            resolve_routing_image_prompt_layout(
-                &RoutingTestTokenizer {
-                    atomic_controls: true,
-                    fail_plain_text: false,
-                },
-                mm_routing::image::ImagePromptKind::Nemotron,
-                Some(18),
-            )
-            .unwrap(),
-        );
+        preprocessor.routing_image_prompt_layout =
+            Some(RoutingImagePromptLayout::WrappedRepeatedPad {
+                image_start: 19,
+                image_end: 20,
+            });
         preprocessor.context_length = 4096;
         preprocessor.kv_cache_block_size = 16;
 

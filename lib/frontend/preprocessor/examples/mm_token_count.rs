@@ -30,24 +30,13 @@ fn main() -> anyhow::Result<()> {
         .unwrap_or_else(|| "Qwen/Qwen2.5-VL-3B-Instruct".to_string());
 
     // config.json's model_type selects the image planner; model_id is a label.
-    let cfg_path = model_dir.join("config.json");
-    let cfg_json: serde_json::Value = serde_json::from_reader(
-        std::fs::File::open(&cfg_path)
-            .with_context(|| format!("opening {}", cfg_path.display()))?,
-    )?;
-    let model_type = cfg_json
-        .get("model_type")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string());
-
     println!(
-        "model_dir = {}\nmodel_id  = {}\nmodel_type= {:?}",
+        "model_dir = {}\nmodel_id  = {}",
         model_dir.display(),
-        model_id,
-        model_type
+        model_id
     );
 
-    let counter = ImageRoutingProcessor::try_new(&model_id, model_type.as_deref(), &model_dir)?;
+    let counter = ImageRoutingProcessor::try_new(&model_id, &model_dir)?;
     println!("counter for '{}' constructed", counter.model_id());
     anyhow::ensure!(
         !counter.uses_request_context_budget(),
