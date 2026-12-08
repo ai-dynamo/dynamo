@@ -4,6 +4,7 @@
 import asyncio
 import subprocess
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -153,11 +154,17 @@ async def test_shutdown_without_artifact_config_does_not_touch_runtime(
     close_artifact_runtime.assert_not_awaited()
 
 
-@pytest.mark.forked
-@pytest.mark.asyncio
-async def test_artifact_shutdown_waits_for_accepted_work_and_survives_transport_failure(
-    monkeypatch, tmp_path, vllm_main
+@pytest.mark.timeout(60)
+def test_artifact_shutdown_waits_for_accepted_work_and_survives_transport_failure(
+    tmp_path,
 ) -> None:
+    # A fork can inherit the initialized Rust runtime without its worker threads.
+    subprocess.run([sys.executable, __file__, str(tmp_path)], check=True, timeout=50)
+
+
+async def _check_artifact_shutdown(monkeypatch, tmp_path) -> None:
+    from dynamo.vllm import main as vllm_main
+
     monkeypatch.setenv("DYNAMO_ARTIFACT_CONFIG", str(tmp_path / "artifact.json"))
     close_artifact_runtime = AsyncMock()
     monkeypatch.setattr(
@@ -222,3 +229,8 @@ async def test_factory_failure_closes_state_agent_and_artifact_runtime(
 
     lifecycle.close.assert_awaited_once_with()
     close_artifact_runtime.assert_awaited_once_with()
+
+
+if __name__ == "__main__":
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        asyncio.run(_check_artifact_shutdown(monkeypatch, Path(sys.argv[1])))
