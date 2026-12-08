@@ -21,6 +21,8 @@ from huggingface_hub.utils import HFValidationError
 from prometheus_client import REGISTRY, CollectorRegistry, multiprocess
 from vllm.config import VllmConfig
 from vllm.distributed.kv_events import ZmqEventPublisher
+from vllm.reasoning import ReasoningParserManager
+from vllm.tokenizers import cached_tokenizer_from_config
 from vllm.transformers_utils.repo_utils import any_pattern_in_repo_files
 from vllm.usage.usage_lib import UsageContext
 from vllm.utils.gc_utils import freeze_gc_heap
@@ -73,7 +75,11 @@ from dynamo.vllm.worker_factory import WorkerFactory
 from . import envs
 from .args import Config, configure_rl_logprobs_mode, parse_args_with_model_fetch
 from .backend_args import _configured_artifact_router_profile
-from .cache_info import get_configured_kv_event_block_size
+from .cache_info import (
+    DYNAMO_RECURRENT_KV_LAYOUT_KEY,
+    get_configured_kv_event_block_size,
+    recurrent_kv_layout,
+)
 from .capacity import (
     get_metrics_model_name,
     get_spec_decode_runtime_data,
@@ -215,6 +221,65 @@ def publish_vllm_llguidance_lark_grammar(
     runtime_config.set_engine_specific(
         LLGUIDANCE_LARK_GRAMMAR_RUNTIME_KEY,
         json.dumps(backend == "guidance"),
+    )
+
+
+# `--dyn-reasoning-parser` names whose vLLM reasoner of the same name was
+# validated end to end as the structured-output gate (response_format and
+# required/named tool_choice, thinking on and off). The same name does not
+# guarantee a compatible gate (e.g. vLLM's Muse reasoner only reports the end
+# of reasoning once a tool channel opens), so extend this only after the same
+# validation.
+ENGINE_REASONING_PARSERS_FOR_STRUCTURED_OUTPUTS = frozenset({"deepseek_v41"})
+
+
+def configure_engine_reasoning_parser_for_structured_outputs(
+    config: Config, vllm_config: VllmConfig
+) -> None:
+    """Let vLLM's structured outputs wait for the end of reasoning.
+
+    With ``--dyn-reasoning-parser`` the reasoning block is parsed in the Dynamo
+    frontend, but vLLM's grammar backend only knows where reasoning ends through
+    ``structured_outputs_config.reasoning_parser``. Left empty, a
+    ``response_format`` / forced-tool grammar is applied from the first generated
+    token: the model is made to write the JSON inside the reasoning block, the
+    frontend returns it as ``reasoning_content`` and ``content`` is null.
+
+    This also makes ``publish_vllm_structural_tag_reasoning_policy`` publish that
+    the tool tag excludes reasoning, as the engine now owns the boundary.
+    """
+    name = config.dyn_reasoning_parser
+    if not name:
+        return
+    structured_outputs_config = vllm_config.structured_outputs_config
+    if (
+        structured_outputs_config.reasoning_parser
+        or structured_outputs_config.enable_in_reasoning
+    ):
+        return
+    structural_tag = config.structural_tag
+    if structural_tag and structural_tag.get("reasoning_boundary") == "structural_tag":
+        return
+    if name not in ENGINE_REASONING_PARSERS_FOR_STRUCTURED_OUTPUTS:
+        return
+    tokenizer = cached_tokenizer_from_config(vllm_config.model_config)
+    if tokenizer is None:
+        return
+    try:
+        ReasoningParserManager.get_reasoning_parser(name)(tokenizer=tokenizer)
+    except (ValueError, RuntimeError) as e:
+        logger.warning(
+            "Not setting the engine reasoning parser %s for structured outputs: "
+            "it cannot be built for this tokenizer (%s)",
+            name,
+            e,
+        )
+        return
+    structured_outputs_config.reasoning_parser = name
+    logger.info(
+        "Structured outputs start after reasoning: engine reasoning_parser=%s "
+        "(from --dyn-reasoning-parser)",
+        name,
     )
 
 
@@ -549,6 +614,38 @@ def _resolve_video_token_id(vllm_config: VllmConfig) -> Optional[int]:
     return None
 
 
+def _publishes_kv_events(config: Config) -> bool:
+    if not config.engine_args.enable_prefix_caching:
+        return False
+
+    if config.engine_args.kv_events_config is None:
+        return False
+
+    # Check if kv_cache_events are explicitly disabled
+    if not config.engine_args.kv_events_config.enable_kv_cache_events:
+        logger.info(
+            "KV event publishing skipped: enable_kv_cache_events=False in kv_events_config"
+        )
+        return False
+
+    return True
+
+
+def publish_recurrent_kv_layout(
+    runtime_config: ModelRuntimeConfig, vllm_config: VllmConfig
+) -> None:
+    """Advertise the recurrent layout the KV event publisher was set up with.
+
+    Only ``setup_kv_event_publisher`` records one, so a worker that sets up no
+    KV event publisher is not advertised as hybrid.
+    """
+    layout = (vllm_config.additional_config or {}).get(DYNAMO_RECURRENT_KV_LAYOUT_KEY)
+    if isinstance(layout, dict):
+        runtime_config.set_engine_specific(
+            "kv_cache_group_layout_v1", json.dumps(layout)
+        )
+
+
 def setup_kv_event_publisher(
     config: Config,
     generate_endpoint: Endpoint,
@@ -566,17 +663,15 @@ def setup_kv_event_publisher(
     Returns:
         List of KvEventPublisher instances (one per dp_rank) if prefix caching is enabled, None otherwise.
     """
-    if not config.engine_args.enable_prefix_caching:
-        return None
-
-    if config.engine_args.kv_events_config is None:
-        return None
-
-    # Check if kv_cache_events are explicitly disabled
-    if not config.engine_args.kv_events_config.enable_kv_cache_events:
-        logger.info(
-            "KV event publishing skipped: enable_kv_cache_events=False in kv_events_config"
-        )
+    recurrent_layout = recurrent_kv_layout(
+        vllm_config, enabled=env_bool("DYN_VLLM_RECURRENT_KV_EVENTS")
+    )
+    if not _publishes_kv_events(config):
+        if recurrent_layout is not None:
+            raise ValueError(
+                "DYN_VLLM_RECURRENT_KV_EVENTS requires KV cache events: pass "
+                "--kv-events-config with enable_kv_cache_events=true"
+            )
         return None
 
     # Get DP rank range managed by this worker to create publishers for corresponding dp_ranks,
@@ -611,12 +706,25 @@ def setup_kv_event_publisher(
             image_token_id=image_token_id,
             kv_state_endpoint=config.kv_state_endpoint,
             video_token_id=video_token_id,
+            recurrent_groups=(
+                recurrent_layout.recurrent_groups
+                if recurrent_layout is not None
+                else None
+            ),
         )
         kv_publishers.append(kv_publisher)
 
         logger.info(
             f"Worker reading KV events for dp_rank={dp_rank} from {zmq_endpoint}"
         )
+
+    if recurrent_layout is not None and kv_publishers:
+        # Registration advertises the layout from here, so only a worker whose
+        # KV event publishers were all constructed is advertised as hybrid. A
+        # publisher that fails later leaves the worker advertised with no
+        # events: it then gets no checkpoint credit, the safe side.
+        metadata = recurrent_layout.runtime_metadata()
+        vllm_config.additional_config[DYNAMO_RECURRENT_KV_LAYOUT_KEY] = metadata
 
     return kv_publishers if kv_publishers else None
 
@@ -785,6 +893,7 @@ def setup_vllm_engine(
     vllm_config = engine_args.create_engine_config(usage_context=usage_context)
     configure_muse_structural_tag_reasoning(config, vllm_config)
     pin_guidance_for_tekken_checkpoints(vllm_config)
+    configure_engine_reasoning_parser_for_structured_outputs(config, vllm_config)
     disable_hybrid_kv_cache_manager_for_incompatible_pd_connector(vllm_config)
     default_sampling_params = vllm_config.model_config.get_diff_sampling_param()
 
@@ -957,6 +1066,7 @@ async def register_vllm_model(
             (list of alternative AND-sets).
     """
     runtime_config = ModelRuntimeConfig()
+    publish_recurrent_kv_layout(runtime_config, vllm_config)
     max_gpu_lora_count = _base_model_lora_capacity(config, model_type)
     if max_gpu_lora_count is not None:
         # Lazy engine reload requires a locally registered adapter path.
@@ -1135,9 +1245,17 @@ def get_engine_cache_info(engine: AsyncLLM) -> dict[str, Any]:
             "kv_event_block_size": kv_event_block_size,
         }
 
+        scheduler_config = engine.vllm_config.scheduler_config
+        batched_tokens = scheduler_config.max_num_batched_tokens
+        # Older vLLM versions may not expose a separate scheduling limit.
+        scheduled_tokens = getattr(scheduler_config, "max_num_scheduled_tokens", None)
         scheduler_values = {
-            "max_num_seqs": engine.vllm_config.scheduler_config.max_num_seqs,
-            "max_num_batched_tokens": engine.vllm_config.scheduler_config.max_num_batched_tokens,
+            "max_num_seqs": scheduler_config.max_num_seqs,
+            "max_num_batched_tokens": (
+                batched_tokens
+                if scheduled_tokens is None
+                else min(batched_tokens, scheduled_tokens)
+            ),
         }
 
         logging.debug(f"Cache config values: {cache_values}")

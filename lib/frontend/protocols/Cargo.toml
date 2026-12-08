@@ -20,13 +20,15 @@ testing = []
 [dependencies]
 # repo
 dynamo-admission = { workspace = true }
+dynamo-env-names = { workspace = true }
+dynamo-error = { workspace = true }
 dynamo-kv-hashing = { workspace = true }
 dynamo-kv-hints = { workspace = true }
 dynamo-lora = { workspace = true }
-dynamo-model-card = { workspace = true }
+dynamo-model-card-types = { workspace = true }
 dynamo-router-protocol = { workspace = true }
-dynamo-runtime = { workspace = true }
 dynamo-scheduler = { workspace = true }
+dynamo-truthy = { workspace = true }
 
 # published
 dynamo-parsers = { workspace = true }
@@ -66,8 +68,9 @@ sha2 = "0.10"
 utoipa = { version = "5.3", features = ["axum_extras", "rc_schema", "preserve_order"] }
 
 [dev-dependencies]
-dynamo-runtime = { workspace = true, features = ["testing"] }
+dynamo-error = { workspace = true, features = ["http"] }
 rstest = "0.18.2"
+temp-env = "0.3.6"
 tempfile = { workspace = true }
 tokenizers = { version = "0.23.2", default-features = false, features = [
   "onig",
@@ -75,3 +78,4 @@ tokenizers = { version = "0.23.2", default-features = false, features = [
   "rustls-tls",
 ] }
 tokio = { workspace = true, features = ["test-util"] }
+tracing-subscriber = { workspace = true }
