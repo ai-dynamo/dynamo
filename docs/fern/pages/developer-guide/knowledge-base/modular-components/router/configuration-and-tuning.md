@@ -343,8 +343,8 @@ removed in v1.7; use `prefill_busy_threshold_frac`. Both prefill thresholds
 count a worker's active prefill tokens plus, with `--router-track-prefill-tokens`
 on (the default), the request's own prompt tokens not cached on that worker,
 the same as the router's busy thresholds. A worker
-with no active prefill tokens is never prefill-busy, so a prompt larger than
-the threshold still runs on an idle worker.
+with no active prefill tokens is never prefill-busy, so the prefill limits do
+not block a prompt larger than the threshold.
 `decode_busy_threshold_frac` also marks a worker busy when the KV
 blocks its active requests hold exceed that fraction of its `total_kv_blocks`,
 so a worker filled by long-running decodes stops taking new work even after
