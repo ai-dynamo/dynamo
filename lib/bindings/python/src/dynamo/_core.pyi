@@ -2845,6 +2845,45 @@ def run_mocker_synthetic_trace_replay(
     """
     ...
 
+def run_mocker_offline_replay(
+    traffic: Mapping[str, Any],
+    *,
+    extra_engine_args: Optional[Mapping[str, Any]] = None,
+    prefill_engine_args: Optional[Mapping[str, Any]] = None,
+    decode_engine_args: Optional[Mapping[str, Any]] = None,
+    router_config: Optional[KvRouterConfig] = None,
+    ais_perf_config: Optional[AisPerfConfig] = None,
+    num_workers: int = 1,
+    num_prefill_workers: int = 1,
+    num_decode_workers: int = 1,
+    router_mode: Literal["round_robin", "kv_router"] = "round_robin",
+    report_jsonl_path: Optional[str | os.PathLike[str]] = None,
+    model_name: Optional[str] = None,
+    sla_ttft_ms: Optional[float] = None,
+    sla_itl_ms: Optional[float] = None,
+    sla_e2e_ms: Optional[float] = None,
+    capture_per_request: bool = False,
+    capture_planner_details: bool = True,
+    scaling_policy: Optional[Any] = None,
+    capture_telemetry: bool = False,
+    telemetry_sample_interval_ms: float = 1_000.0,
+    telemetry_callback: Optional[ReplayTelemetryCallback] = None,
+    telemetry_jsonl_path: Optional[str | os.PathLike[str]] = None,
+    kv_event_lag_ms: Optional[float] = None,
+    deterministic: bool = False,
+    conversation_affinity: Optional[Dict[str, Any]] = None,
+) -> _OfflineReplayResult:
+    """Replay offline the workload AISim's traffic builder makes from ``traffic``.
+
+    ``traffic`` is the payload AISim's engine stack sends to that builder
+    (``aisim.runner.materialize_runtime_traffic``), so both stacks replay the
+    same requests. The traffic carries its cap on the requests in flight and
+    its ``max_sim_time_ms``; a ``kv_capacity_fraction`` load is sized from the
+    workers' KV capacity. The other arguments work as in
+    ``run_mocker_trace_replay``.
+    """
+    ...
+
 class PoolRelay:
     def __init__(
         self,
@@ -3277,11 +3316,11 @@ class EntrypointArgs:
             reject_media_status_code: Optional 4xx/5xx status for a request refused by reject_media (default 415)
             default_chat_template_kwargs: Chat template kwargs that the frontend applies
                 under each request's own kwargs, for every discovered model
-            direct_backend: Engine family the frontend dials directly ("sglang"); set
+            direct_backend: Engine family the frontend dials directly ("sglang" or "policy-scheduler"); set
                 only in --direct mode, where the dynamic engine serves the external
                 engines listed in engine_urls instead of discovered workers
-            engine_urls: Engine gRPC endpoints in --direct mode; each engine
-                reports its own role
+            engine_urls: Engine gRPC endpoints in --direct mode: one per SGLang node,
+                where each engine reports its own role, or one per policy-scheduler replica
             native_tool_call_parser: Tool call parser override for the native chat processor
             native_reasoning_parser: Reasoning parser override for the native chat processor
         """
