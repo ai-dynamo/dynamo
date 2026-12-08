@@ -15,6 +15,8 @@ from typing import Any
 
 import numpy as np
 
+from dynamo.common.output_token_limit import cap_output_tokens
+
 #: Adapt float32 audio chunks and generated-token feedback to vLLM StreamingInput.
 StreamingInputFactory = Callable[
     [AsyncGenerator[np.ndarray, None], "asyncio.Queue[list[int]]"],
@@ -341,6 +343,7 @@ def build_realtime_text_factories(
     tool_parser: str | None = None,
     reasoning_parser: str | None = None,
     default_chat_template_kwargs: dict[str, Any] | None = None,
+    output_token_limit: int | None = None,
 ) -> tuple[ChatCompletionFactory, TextPrefillFactory]:
     """Bind final-generation and prefix-warming callbacks to one vLLM engine.
 
@@ -415,6 +418,10 @@ def build_realtime_text_factories(
         enable_auto_tools=bool(tool_parser),
         tool_parser=tool_parser,
         default_chat_template_kwargs=default_chat_template_kwargs,
+    )
+    # vLLM resolves omitted budgets against this ceiling, so leave the request field unset.
+    serving.override_max_tokens = cap_output_tokens(
+        getattr(serving, "override_max_tokens", None), output_token_limit
     )
 
     async def create_chat_completion(

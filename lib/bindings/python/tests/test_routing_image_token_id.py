@@ -32,7 +32,10 @@ def nats_and_etcd():
 
 @pytest.fixture
 def glm_model_dir(tmp_path):
-    fixture = Path(__file__).resolve().parents[3] / "llm/tests/data/glm5-next-routing"
+    fixture = (
+        Path(__file__).resolve().parents[3]
+        / "frontend/llm/tests/data/glm5-next-routing"
+    )
     for name in ("config.json", "processor_config.json"):
         shutil.copyfile(fixture / name, tmp_path / name)
     return tmp_path
