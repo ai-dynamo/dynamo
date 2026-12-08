@@ -19553,6 +19553,11 @@ mod tests {
             "no thinking control",
         ] {
             for answer in [closer, escaped, opener, ordinary] {
+                // test_minimax_m3_terminal_finalize_is_not_repeated_at_end_of_stream
+                // covers adaptive guided_json with ordinary JSON.
+                if control == "thinking_mode=adaptive" && answer == ordinary {
+                    continue;
+                }
                 rows.push((
                     format!("guided_json {control} {answer}"),
                     with_control(&guided_json, control),

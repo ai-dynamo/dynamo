@@ -387,6 +387,9 @@ impl UnifiedRequestPolicy {
     /// The closer of the outer reasoning block a structured response's JSON
     /// document follows, when the output does not start in the answer. The
     /// parser handles the reasoning; the document after the closer bypasses it.
+    ///
+    /// Quote-aware parsing already keeps a quoted closer as text, and can keep
+    /// a closer the raw search would match inside reasoning, so it gets no bypass.
     fn structured_json_reasoning_closer(
         self,
         family: &str,
@@ -395,6 +398,7 @@ impl UnifiedRequestPolicy {
     ) -> Option<&'static str> {
         if starting_state == UnifiedParserStartingState::Response
             || !self.owns_structured_json(UnifiedParserStartingState::Response, mode)
+            || quote_aware_parsing()
         {
             return None;
         }
@@ -1529,6 +1533,16 @@ fn invalid_guided_payload_policy(guided_streaming: bool) -> InvalidGuidedPayload
     }
 }
 
+/// Native tool-call openers of a unified parser family.
+fn family_tool_call_start_tokens(family: &str) -> Vec<String> {
+    let tool_parser = if uses_qwen_xml_grammar(family) {
+        QWEN3_TOOL_CALL_PARSER
+    } else {
+        family
+    };
+    native_tool_call_start_tokens(tool_parser).unwrap_or_default()
+}
+
 /// Select the complete-output grammar from the bytes that actually arrived.
 ///
 /// A remote frontend can reconstruct a forced request as guided JSON without seeing
@@ -2456,9 +2470,57 @@ pub struct ChoiceState {
     parse_error: Option<anyhow::Error>,
     /// Leading JSON document of a structured response, while open.
     structured_json: Option<StructuredJsonDocument>,
-    /// Reasoning closer after which a structured response's JSON document
-    /// starts, with any held bytes that may begin it.
-    structured_json_after: Option<(&'static str, String)>,
+    /// Watches for the reasoning closer after which a structured response's
+    /// JSON document starts.
+    structured_json_after: Option<StructuredJsonAfter>,
+}
+
+/// The outer reasoning closer a structured JSON answer follows, while unseen.
+struct StructuredJsonAfter {
+    closer: &'static str,
+    /// Native tool-call openers. A closer after one may be argument text, so the
+    /// parser keeps the rest of the choice.
+    tool_markers: Vec<String>,
+    /// The end of the forwarded text, long enough to hold a split tool-call opener.
+    tail: String,
+    /// Unforwarded bytes that may begin the closer.
+    held: String,
+}
+
+impl StructuredJsonAfter {
+    fn new(family: &str, closer: &'static str) -> Self {
+        Self {
+            closer,
+            tool_markers: family_tool_call_start_tokens(family),
+            tail: String::new(),
+            held: String::new(),
+        }
+    }
+
+    fn opens_tool_call(&self, end: usize) -> bool {
+        let text = format!("{}{}", self.tail, &self.held[..end]);
+        self.tool_markers
+            .iter()
+            .any(|marker| text.contains(marker.as_str()))
+    }
+
+    fn forward(&mut self, end: usize) -> String {
+        let forwarded: String = self.held.drain(..end).collect();
+        self.tail.push_str(&forwarded);
+        let keep = self
+            .tool_markers
+            .iter()
+            .map(String::len)
+            .max()
+            .unwrap_or(0)
+            .saturating_sub(1);
+        let mut cut = self.tail.len().saturating_sub(keep);
+        while !self.tail.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        self.tail.drain(..cut);
+        forwarded
+    }
 }
 
 impl ChoiceState {
@@ -2671,30 +2733,35 @@ impl ChoiceState {
     }
 
     fn own_structured_json_document_after(&mut self, closer: &'static str) {
-        self.structured_json_after = Some((closer, String::new()));
+        self.structured_json_after = Some(StructuredJsonAfter::new(&self.family, closer));
     }
 
     pub fn push(&mut self, text: &str) -> Vec<UnifiedParserEvent> {
         if self.failed {
             return text_delta(text.to_string());
         }
-        if let Some((closer, mut held)) = self.structured_json_after.take() {
-            held.push_str(text);
-            if let Some(at) = held.find(closer) {
+        if let Some(mut after) = self.structured_json_after.take() {
+            after.held.push_str(text);
+            let closer = after.closer;
+            let found = after.held.find(closer);
+            if after.opens_tool_call(found.unwrap_or(after.held.len())) {
+                return self.push(&after.held);
+            }
+            if let Some(at) = found {
                 let end = at + closer.len();
-                let mut events = self.push(&held[..end]);
+                let mut events = self.push(&after.held[..end]);
                 self.own_structured_json_document();
-                events.extend(self.push(&held[end..]));
+                events.extend(self.push(&after.held[end..]));
                 return events;
             }
             // Hold a suffix that may begin the closer, so a split closer is still found.
             let start = (1..closer.len())
                 .rev()
-                .find(|length| held.ends_with(&closer[..*length]))
-                .map_or(held.len(), |length| held.len() - length);
-            let events = self.push(&held[..start]);
-            held.drain(..start);
-            self.structured_json_after = Some((closer, held));
+                .find(|length| after.held.ends_with(&closer[..*length]))
+                .map_or(after.held.len(), |length| after.held.len() - length);
+            let forwarded = after.forward(start);
+            let events = self.push(&forwarded);
+            self.structured_json_after = Some(after);
             return events;
         }
         if let Some(document) = self.structured_json.as_mut() {
@@ -2932,10 +2999,10 @@ impl ChoiceState {
 
     fn finish_with_eos(&mut self, confirmed_eos: bool) -> Vec<UnifiedParserEvent> {
         // A held partial reasoning closer is parsed normally.
-        if let Some((_, held)) = self.structured_json_after.take()
-            && !held.is_empty()
+        if let Some(after) = self.structured_json_after.take()
+            && !after.held.is_empty()
         {
-            let mut events = self.push(&held);
+            let mut events = self.push(&after.held);
             events.extend(self.finish_with_eos(confirmed_eos));
             return events;
         }
@@ -3645,7 +3712,14 @@ fn parse_complete_in_mode(
     } else {
         policy
             .structured_json_reasoning_closer(family, starting_state, &effective_mode)
-            .and_then(|closer| content[..retained].find(closer).map(|at| at + closer.len()))
+            .and_then(|closer| {
+                let at = content[..retained].find(closer)?;
+                // A closer after a tool-call opener may be argument text.
+                let opens_tool_call = family_tool_call_start_tokens(family)
+                    .iter()
+                    .any(|marker| content[..at].contains(marker.as_str()));
+                (!opens_tool_call).then_some(at + closer.len())
+            })
     };
     let (structured_json_start, structured_json_end) = match structured_json_start {
         Some(start) => match StructuredJsonDocument::default().scan(&content[start..retained]) {
@@ -16060,6 +16134,76 @@ pub(crate) mod tests {
                     "{family} {prefill:?} split {split} {raw:?}"
                 );
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn structured_response_closer_after_tool_call_opener_is_left_to_the_parser() {
+        let structured = UnifiedRequestPolicy {
+            structured_response: true,
+            ..Default::default()
+        };
+        let tools = weather_tools();
+        let raw = "plan<tool_call>\n<function=get_weather>\n<parameter=location>\n</think>{\"a\":1}\n</parameter>\n</function>\n</tool_call>";
+        let channels = |output: &[Annotated<NvCreateChatCompletionStreamResponse>]| {
+            let mut channels = (String::new(), String::new(), String::new());
+            for choice in collect_choices(output) {
+                if let Some(ChatCompletionMessageContent::Text(text)) = &choice.delta.content {
+                    channels.0.push_str(text);
+                }
+                if let Some(reasoning) = &choice.delta.reasoning_content {
+                    channels.1.push_str(reasoning);
+                }
+                for call in choice.delta.tool_calls.iter().flatten() {
+                    if let Some(arguments) =
+                        call.function.as_ref().and_then(|f| f.arguments.as_ref())
+                    {
+                        channels.2.push_str(arguments);
+                    }
+                }
+            }
+            channels
+        };
+        let batch = |policy| {
+            let parsed = parse_complete_with_policy(
+                "qwen3",
+                raw,
+                &GuidedToolConstraint::None,
+                &tools,
+                policy,
+            )
+            .unwrap();
+            let calls = parsed
+                .tool_calls
+                .iter()
+                .map(|call| (call.function.name.clone(), call.function.arguments.clone()))
+                .collect::<Vec<_>>();
+            (parsed.text, parsed.reasoning, calls)
+        };
+        assert_eq!(batch(structured), batch(UnifiedRequestPolicy::default()));
+        for split in 0..=raw.len() {
+            let stream = |policy| {
+                apply_stream_with_policy(
+                    futures::stream::iter(vec![
+                        chunk(&raw[..split], false),
+                        chunk(&raw[split..], true),
+                    ]),
+                    Some(tools.clone()),
+                    GuidedToolConstraint::None,
+                    UnifiedParserStartingState::Reasoning,
+                    "qwen3",
+                    false,
+                    policy,
+                )
+                .collect::<Vec<_>>()
+            };
+            let expected = channels(&stream(UnifiedRequestPolicy::default()).await);
+            assert!(!expected.0.contains("{\"a\":1}"), "{expected:?}");
+            assert_eq!(
+                channels(&stream(structured).await),
+                expected,
+                "split {split}"
+            );
         }
     }
 
