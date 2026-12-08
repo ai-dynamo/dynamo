@@ -402,6 +402,7 @@ struct StateFlags {
     audios_endpoints_enabled: AtomicBool,
     transcriptions_endpoints_enabled: AtomicBool,
     realtime_endpoints_enabled: AtomicBool,
+    actions_endpoints_enabled: AtomicBool,
     responses_endpoints_enabled: AtomicBool,
     anthropic_endpoints_enabled: AtomicBool,
     generate_endpoints_enabled: AtomicBool,
@@ -425,6 +426,7 @@ impl StateFlags {
                 .transcriptions_endpoints_enabled
                 .load(Ordering::Relaxed),
             EndpointType::Realtime => self.realtime_endpoints_enabled.load(Ordering::Relaxed),
+            EndpointType::Actions => self.actions_endpoints_enabled.load(Ordering::Relaxed),
             EndpointType::Responses => self.responses_endpoints_enabled.load(Ordering::Relaxed),
             EndpointType::AnthropicMessages => {
                 self.anthropic_endpoints_enabled.load(Ordering::Relaxed)
@@ -470,6 +472,9 @@ impl StateFlags {
             EndpointType::Realtime => self
                 .realtime_endpoints_enabled
                 .store(enabled, Ordering::Relaxed),
+            EndpointType::Actions => self
+                .actions_endpoints_enabled
+                .store(enabled, Ordering::Relaxed),
             EndpointType::Responses => self
                 .responses_endpoints_enabled
                 .store(enabled, Ordering::Relaxed),
@@ -514,6 +519,7 @@ impl State {
                 audios_endpoints_enabled: AtomicBool::new(false),
                 transcriptions_endpoints_enabled: AtomicBool::new(false),
                 realtime_endpoints_enabled: AtomicBool::new(false),
+                actions_endpoints_enabled: AtomicBool::new(false),
                 responses_endpoints_enabled: AtomicBool::new(false),
                 anthropic_endpoints_enabled: AtomicBool::new(false),
                 generate_endpoints_enabled: AtomicBool::new(false),
@@ -605,8 +611,7 @@ impl State {
     }
 
     /// Check the model's local HTTP routes independently of process readiness.
-    /// Tensor-only models have no HTTP inference route. Every HTTP engine
-    /// registered for this model must have its corresponding route enabled.
+    /// Every registered HTTP engine must have its corresponding route enabled.
     pub(crate) fn model_http_routes_ready(&self, model: &dynamo_discovery::Model) -> bool {
         let routes = [
             (model.has_chat_engine(), EndpointType::Chat),
@@ -631,6 +636,7 @@ impl State {
                 EndpointType::Transcriptions,
             ),
             (model.has_realtime_engine(), EndpointType::Realtime),
+            (model.has_action_engine(), EndpointType::Actions),
             (
                 model.has_generate_engine()
                     && (self.generate_api_enabled || !self.systemone_enabled()),
@@ -1684,6 +1690,7 @@ impl HttpServiceConfigBuilder {
         let (transcriptions_docs, transcriptions_route) =
             super::transcriptions::transcriptions_router(state.clone(), None);
         let (realtime_docs, realtime_route) = super::realtime::realtime_router(state.clone(), None);
+        let (actions_docs, actions_route) = super::openpi::robot_openpi_router(state.clone());
         let (responses_docs, responses_route) = super::openai::responses_router(
             state.clone(),
             request_template.clone(),
@@ -1703,6 +1710,7 @@ impl HttpServiceConfigBuilder {
             EndpointType::Transcriptions,
             (transcriptions_docs, transcriptions_route),
         );
+        endpoint_routes.insert(EndpointType::Actions, (actions_docs, actions_route));
         endpoint_routes.insert(EndpointType::Realtime, (realtime_docs, realtime_route));
         endpoint_routes.insert(EndpointType::Responses, (responses_docs, responses_route));
 
@@ -4404,6 +4412,27 @@ mod tests {
             )
             .await;
         }
+    }
+
+    #[test]
+    fn action_policy_with_enabled_route_is_http_ready() {
+        let service = HttpService::builder().build().unwrap();
+        let state = service.state_clone();
+        let mut card = dynamo_model_card::model_card::ModelDeploymentCard::with_name_only("policy");
+        card.model_type = dynamo_model_card::model_type::ModelType::Actions;
+        card.worker_type = Some(dynamo_router_protocol::worker_type::WorkerType::Aggregated);
+        let mut workers =
+            dynamo_discovery::WorkerSet::new("test-ns".to_string(), "worker".to_string(), card);
+        workers.set_action_engine(Arc::new(ReadinessOnlyEngine));
+        state.manager().add_worker_set("policy", "test-ns", workers);
+        // As the watcher does when the policy's card is added.
+        service
+            .enable_model_endpoint(EndpointType::Actions, true)
+            .unwrap();
+
+        let model = state.manager().get_model("policy").unwrap();
+        assert!(model.has_action_engine());
+        assert!(state.model_http_routes_ready(&model));
     }
 
     #[test]
