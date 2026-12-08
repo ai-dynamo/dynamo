@@ -293,6 +293,21 @@ impl ChatResponseStage {
                 output
             })
         };
+        // A step that fails the response is its last: the transform reads its input again
+        // after the error, and the processor may never yield.
+        let outputs = async_stream::stream! {
+            futures::pin_mut!(outputs);
+            while let Some(output) = outputs.next().await {
+                let failed = matches!(
+                    output.data.as_ref().and_then(|data| data.finish_reason.as_ref()),
+                    Some(FinishReason::Error(_))
+                );
+                yield output;
+                if failed {
+                    return;
+                }
+            }
+        };
 
         let chunks = OpenAIPreprocessor::transform_postprocessor_stream(
             outputs,
@@ -577,6 +592,29 @@ mod tests {
         assert_eq!(chunks.len(), 2, "the response ends at the error");
         assert_eq!(chunks[0].data.as_ref().unwrap().inner.id, "chatcmpl-req-1");
         assert!(chunks[1].data.is_none() && chunks[1].error.is_some());
+        assert!(context.is_stopped());
+    }
+
+    /// A parsed step with an error finish reason ends the response at its error, even when
+    /// the processor then stays pending.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_step_ends_the_response() {
+        let items = futures::stream::iter(vec![
+            step(serde_json::json!({"delta": {"content": "x"}, "token_ids": [10]})),
+            step(serde_json::json!({"token_ids": [11], "finish_reason": {"error": "boom"}})),
+        ])
+        .chain(futures::stream::pending());
+
+        let (chunks, context) = tokio::time::timeout(
+            Duration::from_secs(5),
+            respond_annotated(serde_json::json!({"stream": true}), items),
+        )
+        .await
+        .expect("the response ends at the error");
+        assert_eq!(chunks[0].data.as_ref().unwrap().inner.id, "chatcmpl-req-1");
+        assert!(chunks[1].data.is_none());
+        assert!(chunks[1].error.as_ref().unwrap().message().contains("boom"));
+        assert!(chunks[2..].iter().all(|chunk| chunk.error.is_none()));
         assert!(context.is_stopped());
     }
 }
