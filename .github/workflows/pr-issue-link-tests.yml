@@ -23,6 +23,7 @@ name: PR Issue Link Tests
 on:
   pull_request:
     paths:
+      - ".github/pull_request_template.md"
       - ".github/workflows/pr-issue-link.yml"
       - ".github/workflows/pr-issue-link-tests.yml"
       - ".github/workflows/pr_issue_link.py"

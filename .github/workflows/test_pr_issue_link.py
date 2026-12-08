@@ -698,11 +698,24 @@ def _workflow_triggers(workflow: str) -> set[str]:
     return {
         match.group(2)
         for match in re.finditer(
-            r"""^  (["']?)([A-Za-z0-9_-]+)\1:""",
+            r"""^  (["']?)([A-Za-z0-9_-]+)\1[ \t]*:""",
             block.group(1),
             re.MULTILINE,
         )
     }
+
+
+def _workflow_names(workflow: str) -> set[str]:
+    """Return `name:` scalar values in a workflow, stripping trailing comments."""
+    names: set[str] = set()
+    for match in re.finditer(r"^\s+name:[ \t]*(.+)$", workflow, re.MULTILINE):
+        raw = match.group(1).strip()
+        quoted = re.match(r"""^(["'])(.*?)\1(?:\s+#.*)?$""", raw)
+        if quoted:
+            names.add(quoted.group(2))
+        else:
+            names.add(re.sub(r"[ \t]+#.*$", "", raw).strip())
+    return names
 
 
 def test_workflow_triggers_handles_column_zero_comments_and_quoted_keys() -> None:
@@ -714,14 +727,19 @@ def test_workflow_triggers_handles_column_zero_comments_and_quoted_keys() -> Non
         "# column-zero comment inside on:\n"
         '  "create":\n'
         "  'pull_request':\n"
+        "  push :\n"
         "jobs:\n"
         "  check:\n"
+        "    name: Require an issue link # comment\n"
+        '    name: "Quoted # name" # trailing comment\n'
     )
     assert _workflow_triggers(sample) == {
         "pull_request_target",
         "create",
         "pull_request",
+        "push",
     }
+    assert _workflow_names(sample) == {"Require an issue link", "Quoted # name"}
 
 
 def test_the_check_runs_only_against_main() -> None:
@@ -754,11 +772,7 @@ def test_the_workflow_triggers_only_on_pull_request_target() -> None:
 
     tests_workflow = (workflows / "pr-issue-link-tests.yml").read_text()
     assert _workflow_triggers(tests_workflow) == {"pull_request"}
-    job_names = {
-        match.strip().strip("\"'")
-        for match in re.findall(r"^\s+name:\s*(.+)$", tests_workflow, re.MULTILINE)
-    }
-    assert "Require an issue link" not in job_names
+    assert "Require an issue link" not in _workflow_names(tests_workflow)
 
 
 # ------------------------------------------------------------------
