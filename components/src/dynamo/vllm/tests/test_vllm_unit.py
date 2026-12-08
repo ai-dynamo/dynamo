@@ -475,7 +475,6 @@ def test_pd_connector_records_offload_hits(monkeypatch, offload):
     connector = pd.PdConnector(vllm_config=None, role=None, kv_cache_config=None)
     offload_child, nixl_child = connector._connectors
 
-    # Several requests at once, one for each answer the offloading child gives.
     matches = {
         "hit-async": (512, True),
         "hit-sync": (256, False),
