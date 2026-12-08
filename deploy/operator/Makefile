@@ -97,8 +97,9 @@ REGISTRY ?=
 TAG ?= latest
 
 # CUDA versions used by render.py. Override for non-default builds.
-# Valid values are constrained by container/render.py (currently 13.0 / 13.4).
+# Valid values are constrained by container/render.py (currently 13.0 / 13.2 / 13.4).
 CUDA_VERSION ?= 13.0
+CUDA_VERSION_VLLM ?= 13.2
 CUDA_VERSION_TRTLLM ?= 13.4
 # CUDA version for the dynamo-framework images (planner, frontend).
 CUDA_VERSION_DYNAMO ?= 13.0
@@ -148,7 +149,7 @@ rendered_dockerfile = ../../container/$(1)-$(2)-cuda$(3)-$(_arch)-rendered.Docke
 
 PLANNER_DOCKERFILE  = $(call rendered_dockerfile,dynamo,planner,$(CUDA_VERSION_DYNAMO))
 FRONTEND_DOCKERFILE = $(call rendered_dockerfile,dynamo,frontend,$(CUDA_VERSION_DYNAMO))
-VLLM_DOCKERFILE     = $(call rendered_dockerfile,vllm,runtime,$(CUDA_VERSION))
+VLLM_DOCKERFILE     = $(call rendered_dockerfile,vllm,runtime,$(CUDA_VERSION_VLLM))
 TRTLLM_DOCKERFILE   = $(call rendered_dockerfile,trtllm,runtime,$(CUDA_VERSION_TRTLLM))
 SGLANG_DOCKERFILE   = $(call rendered_dockerfile,sglang,runtime,$(CUDA_VERSION))
 
@@ -167,7 +168,7 @@ docker-build-frontend: ## Build the frontend image.
 
 .PHONY: docker-build-vllm
 docker-build-vllm: ## Build the vLLM runtime image.
-	$(RENDER) --framework vllm --target runtime --cuda-version $(CUDA_VERSION)
+	$(RENDER) --framework vllm --target runtime --cuda-version $(CUDA_VERSION_VLLM)
 	$(CONTAINER_TOOL) build -t $(VLLM_IMG) -f $(VLLM_DOCKERFILE) $(BUILD_CONTEXT)
 
 .PHONY: docker-build-trtllm

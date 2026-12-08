@@ -83,7 +83,7 @@ dynamo:
   efa_version: 1.51.0
 
 vllm:
-  cuda13.0:
+  cuda13.2:
     base_image: nvcr.io/nvidia/cuda-dl-base
     runtime_image: vllm/vllm-openai
     base_image_tag: 26.05-cuda13.2-devel-ubuntu24.04
@@ -107,7 +107,8 @@ vllm:
     # self-baseline subtracts the whole base so compliance only attributes what
     # the Dynamo build adds.
     enterprise:
-      cuda13.0:
+      cuda13.2:
+        # The enterprise base still ships CUDA 13.0, so its build base stays on 13.0.
         base_image_tag: 25.11-cuda13.0-devel-ubuntu24.04
         runtime_image: nvcr.io/nvidia/vllm-base-enterprise-nightly
         runtime_image_tag: 20261110-90f0ff8
