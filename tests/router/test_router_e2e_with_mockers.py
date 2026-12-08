@@ -405,6 +405,7 @@ def test_mocker_kv_event_publisher_disabled_diagnostic(
     monkeypatch,
 ):
     monkeypatch.delenv("DYN_ROUTER_WORKER_SELECTION_POLICY", raising=False)
+    monkeypatch.delenv("DYN_ROUTER_PREFILL_POLICY", raising=False)
     monkeypatch.delenv("DYN_ROUTER_DECODE_POLICY", raising=False)
     dp_size = 1 if topology == "aggregated" else 2
     mocker_args = {
