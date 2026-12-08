@@ -21,7 +21,7 @@ use dynamo_global_router::{
 use dynamo_llm::http::service::service_v2::HttpService;
 use dynamo_model_card::endpoint_type::EndpointType;
 use futures::StreamExt;
-use reqwest::StatusCode;
+use reqwest::{StatusCode, header};
 use serde_json::{Value, json};
 use tokio::io::AsyncReadExt;
 use tokio::net::{TcpListener, TcpSocket};
@@ -524,6 +524,21 @@ async fn pool_errors_pass_through() {
     .await;
     assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
     assert_eq!(response.text().await.unwrap(), "pool says no");
+}
+
+#[tokio::test]
+async fn a_pool_without_frontends_returns_retry_after() {
+    let key = PoolKey::new("ohio", "dynamo", "blue").unwrap();
+    let global = global_frontend(vec![Pool::new(&key, MODEL, REGION, Vec::new())]).await;
+
+    let response = post(
+        &global.server.url,
+        "v1/chat/completions",
+        &chat(MODEL, "hi", false),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(response.headers()[header::RETRY_AFTER], "1");
 }
 
 #[tokio::test]

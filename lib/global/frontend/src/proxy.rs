@@ -14,7 +14,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, State};
-use axum::http::{HeaderMap, HeaderName, Method, StatusCode, Uri, header};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -246,12 +246,7 @@ async fn forward(
     if candidates.is_empty() {
         if snapshot.is_model_unavailable(&model) {
             metrics.rejected(error_type::UNAVAILABLE);
-            let message = format!("no pool can serve model {model}");
-            return (
-                [(header::RETRY_AFTER, "1")],
-                error(StatusCode::SERVICE_UNAVAILABLE, message),
-            )
-                .into_response();
+            return unavailable_model(&model, true);
         }
         metrics.rejected(error_type::NOT_FOUND);
         return error(
@@ -304,8 +299,7 @@ async fn forward(
             match failed {
                 None => {
                     metrics.rejected(error_type::UNAVAILABLE);
-                    let message = format!("no pool can serve model {model}");
-                    return error(StatusCode::SERVICE_UNAVAILABLE, message);
+                    return unavailable_model(&model, snapshot.is_model_unavailable(&model));
                 }
                 Some(Failed::Answered(pool, upstream, _)) => {
                     break (pool, upstream, proxy.in_flight.start(&pool.id));
@@ -505,6 +499,17 @@ async fn ready(State(proxy): State<Arc<Proxy>>) -> StatusCode {
     } else {
         StatusCode::SERVICE_UNAVAILABLE
     }
+}
+
+fn unavailable_model(model: &str, retry: bool) -> Response {
+    let message = format!("no pool can serve model {model}");
+    let mut response = error(StatusCode::SERVICE_UNAVAILABLE, message);
+    if retry {
+        response
+            .headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+    }
+    response
 }
 
 /// An error in the OpenAI shape.
