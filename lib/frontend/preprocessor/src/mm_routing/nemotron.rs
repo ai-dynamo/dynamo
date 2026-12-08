@@ -117,7 +117,9 @@ impl NemotronVideoRoutingSpec {
         ensure_config_string(&config, "img_context_token", IMAGE_CONTEXT)?;
         ensure_config_string(&config, "video_context_token", VIDEO_CONTEXT)?;
 
-        let expected_image_context_id = image_context_token_id(&config)?;
+        let expected_image_context_id = json_usize(&config, &["img_context_token_id"])
+            .and_then(|id| TokenIdType::try_from(id).ok())
+            .ok_or_else(|| anyhow!("mm-routing: Nemotron img_context_token_id is missing"))?;
         let image_start_token_id = atomic_token_id(tokenizer.as_ref(), IMAGE_START, "image-start")?;
         let image_end_token_id = atomic_token_id(tokenizer.as_ref(), IMAGE_END, "image-end")?;
         let resolved_image_context_id =
@@ -346,40 +348,6 @@ fn frame_separator(
     format!("{prefix}{}: ", parts.join(" and "))
 }
 
-pub(crate) fn supports_model_type(model_type: Option<&str>) -> bool {
-    model_type.is_some_and(|value| value.eq_ignore_ascii_case(MODEL_TYPE))
-}
-
-pub(crate) fn is_nemotron_config(config: &serde_json::Value) -> bool {
-    supports_model_type(config.get("model_type").and_then(serde_json::Value::as_str))
-        || config
-            .get("architectures")
-            .and_then(serde_json::Value::as_array)
-            .is_some_and(|architectures| {
-                architectures.iter().any(|architecture| {
-                    architecture
-                        .as_str()
-                        .is_some_and(|value| value.eq_ignore_ascii_case(MODEL_TYPE))
-                })
-            })
-}
-
-/// Validate the static prompt replacement contract used by vLLM.
-pub(crate) fn image_context_token_id(config: &serde_json::Value) -> Result<u32> {
-    ensure!(
-        is_nemotron_config(config),
-        "not a Nemotron Nano Omni config"
-    );
-    ensure_config_string(config, "img_start_token", IMAGE_START)?;
-    ensure_config_string(config, "img_end_token", IMAGE_END)?;
-    ensure_config_string(config, "img_context_token", IMAGE_CONTEXT)?;
-    config
-        .get("img_context_token_id")
-        .and_then(serde_json::Value::as_u64)
-        .and_then(|id| u32::try_from(id).ok())
-        .ok_or_else(|| anyhow!("Nemotron img_context_token_id is missing or invalid"))
-}
-
 fn ensure_config_string(config: &serde_json::Value, field: &str, expected: &str) -> Result<()> {
     let actual = config
         .get(field)
@@ -461,7 +429,6 @@ mod tests {
         serde_json::json!({
             "architectures": [MODEL_TYPE],
             "model_type": MODEL_TYPE,
-            "force_image_size": 512,
             "patch_size": 16,
             "downsample_ratio": 0.5,
             "img_context_token": IMAGE_CONTEXT,
@@ -472,20 +439,9 @@ mod tests {
             "vision_config": {
                 "video_target_num_patches": 1024,
                 "video_maintain_aspect_ratio": true,
-                "video_temporal_patch_size": 2,
-                "args": {
-                    "min_num_patches": 1024,
-                    "max_num_patches": 13312
-                }
+                "video_temporal_patch_size": 2
             }
         })
-    }
-
-    #[test]
-    fn rejects_image_prompt_contract_drift() {
-        let mut config = model_config();
-        config["img_end_token"] = serde_json::json!("<different>");
-        assert!(image_context_token_id(&config).is_err());
     }
 
     #[test]
@@ -569,22 +525,28 @@ mod tests {
 
     #[test]
     fn rejects_unsupported_video_contract() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut config = model_config();
-        config["vision_config"]["video_target_img_size"] = serde_json::json!(512);
-        std::fs::write(dir.path().join("config.json"), config.to_string()).unwrap();
+        let edits: [fn(&mut serde_json::Value); 2] = [
+            |config| config["img_end_token"] = serde_json::json!("<different>"),
+            |config| config["vision_config"]["video_target_img_size"] = serde_json::json!(512),
+        ];
+        for edit in edits {
+            let dir = tempfile::tempdir().unwrap();
+            let mut config = model_config();
+            edit(&mut config);
+            std::fs::write(dir.path().join("config.json"), config.to_string()).unwrap();
 
-        assert!(
-            NemotronVideoRoutingSpec::from_model_dir(
-                "nvidia/Nemotron-3-Nano-Omni-30B-A3B-Reasoning-FP8",
-                MODEL_TYPE,
-                dir.path(),
-                Arc::new(VideoTokenizer),
-                NemotronVideoProcessorContract {
-                    video_pruning_rate: 0.5,
-                },
-            )
-            .is_err()
-        );
+            assert!(
+                NemotronVideoRoutingSpec::from_model_dir(
+                    "nvidia/Nemotron-3-Nano-Omni-30B-A3B-Reasoning-FP8",
+                    MODEL_TYPE,
+                    dir.path(),
+                    Arc::new(VideoTokenizer),
+                    NemotronVideoProcessorContract {
+                        video_pruning_rate: 0.5,
+                    },
+                )
+                .is_err()
+            );
+        }
     }
 }

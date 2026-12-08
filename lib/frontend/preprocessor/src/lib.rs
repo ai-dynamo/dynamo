@@ -4421,8 +4421,8 @@ impl OpenAIPreprocessor {
         // image counter is unavailable, failed, or checked addition overflowed.
         #[cfg(feature = "mm-routing")]
         let mut image_tokens = self.image_token_counter.as_ref().and_then(|counter| {
-            // Request-budgeted processors need the rendered text and complete
-            // image batch before they can report an exact metric.
+            // Request-budgeted processors need the complete image batch before
+            // they can report an exact metric.
             (!counter.uses_request_context_budget()).then_some(0usize)
         });
         // A raw/passthrough video, unsupported decoded-video processor, or
@@ -4885,54 +4885,34 @@ impl OpenAIPreprocessor {
                     has_processor_override,
                 );
             #[cfg(feature = "mm-routing")]
-            let request_budgeted_image_counter = self
+            if let Some(counter) = self
                 .image_token_counter
                 .as_ref()
-                .filter(|counter| counter.uses_request_context_budget());
-            #[cfg(feature = "mm-routing")]
-            let image_text_prompt_len = if exact_mm_routing_ready {
-                match request_budgeted_image_counter {
-                    Some(counter) => {
+                .filter(|counter| counter.uses_request_context_budget())
+            {
+                image_tokens = exact_mm_routing_ready
+                    .then(|| {
+                        let dimensions: Vec<_> = mm_routing_entries
+                            .iter()
+                            .filter_map(|entry| match entry {
+                                MmRoutingEntry::Image { width, height, .. } => {
+                                    Some((*width, *height))
+                                }
+                                MmRoutingEntry::Video { .. } => None,
+                            })
+                            .collect();
                         counter
-                            .context_budget_text_len(
-                                self.tokenizer.clone(),
-                                formatted_prompt,
-                                resolved_image_count,
-                            )
-                            .await
-                    }
-                    None => None,
-                }
-            } else {
-                None
-            };
-            #[cfg(feature = "mm-routing")]
-            if let Some(counter) = request_budgeted_image_counter {
-                image_tokens = image_text_prompt_len.and_then(|text_prompt_len| {
-                    let dimensions: Vec<_> = mm_routing_entries
-                        .iter()
-                        .filter_map(|entry| match entry {
-                            MmRoutingEntry::Image { width, height, .. } => Some((*width, *height)),
-                            MmRoutingEntry::Video { .. } => None,
-                        })
-                        .collect();
-                    counter
-                        .count_tokens_for_images(
-                            &dimensions,
-                            self.context_length as usize,
-                            text_prompt_len,
-                        )
-                        .ok()
-                        .and_then(|counts| counts.into_iter().try_fold(0usize, usize::checked_add))
-                });
+                            .count_tokens_for_images(&dimensions, self.context_length as usize)
+                            .ok()
+                            .and_then(|counts| {
+                                counts.into_iter().try_fold(0usize, usize::checked_add)
+                            })
+                    })
+                    .flatten();
             }
             #[cfg(feature = "mm-routing")]
             let mm_routing_info = if exact_mm_routing_ready {
-                self.build_mm_exact_routing_info(
-                    &mm_routing_entries,
-                    token_ids,
-                    image_text_prompt_len,
-                )
+                self.build_mm_exact_routing_info(&mm_routing_entries, token_ids)
             } else {
                 None
             };
@@ -5022,7 +5002,7 @@ impl OpenAIPreprocessor {
                 height: entry.height,
             })
             .collect();
-        if let Some(info) = self.build_mm_exact_routing_info(&entries, token_ids, None) {
+        if let Some(info) = self.build_mm_exact_routing_info(&entries, token_ids) {
             builder.mm_routing_info(Some(info));
         }
         Ok(())
@@ -5033,7 +5013,6 @@ impl OpenAIPreprocessor {
         &self,
         entries: &[MmRoutingEntry],
         token_ids: &[dynamo_frontend_protocols::TokenIdType],
-        image_text_prompt_len: Option<usize>,
     ) -> Option<dynamo_frontend_protocols::worker::preprocessor::MmRoutingInfo> {
         use dynamo_frontend_protocols::worker::preprocessor::MmRoutingInfo;
 
@@ -5123,37 +5102,19 @@ impl OpenAIPreprocessor {
                 .iter()
                 .map(|image| (image.width, image.height))
                 .collect();
-            let text_prompt_len = if counter.uses_request_context_budget() {
-                match image_text_prompt_len {
-                    Some(text_prompt_len) => text_prompt_len,
-                    None => {
-                        tracing::debug!(
+            let n_tokens =
+                match counter.count_tokens_for_images(&dimensions, self.context_length as usize) {
+                    Ok(counts) => counts,
+                    Err(error) => {
+                        tracing::warn!(
                             target: "mm_routing",
                             model = counter.model_id(),
-                            "request text length unavailable for batch image budgeting; skipping MM routing info"
+                            %error,
+                            "request-wide image-token accounting failed; skipping MM routing info"
                         );
                         return None;
                     }
-                }
-            } else {
-                token_ids.len()
-            };
-            let n_tokens = match counter.count_tokens_for_images(
-                &dimensions,
-                self.context_length as usize,
-                text_prompt_len,
-            ) {
-                Ok(counts) => counts,
-                Err(error) => {
-                    tracing::warn!(
-                        target: "mm_routing",
-                        model = counter.model_id(),
-                        %error,
-                        "request-wide image-token accounting failed; skipping MM routing info"
-                    );
-                    return None;
-                }
-            };
+                };
             if let Err(error) = counter.validate_image_prompt(token_ids) {
                 tracing::warn!(
                     target: "mm_routing",
@@ -14747,21 +14708,21 @@ mod tests {
 
         assert!(
             preprocessor
-                .build_mm_exact_routing_info(&image, &[7, 8], None)
+                .build_mm_exact_routing_info(&image, &[7, 8])
                 .is_none(),
             "missing placeholder must fail closed at the production boundary"
         );
         assert!(
             preprocessor
-                .build_mm_exact_routing_info(&image, &[7, 10, 10, 8], None)
+                .build_mm_exact_routing_info(&image, &[7, 10, 10, 8])
                 .is_none(),
             "extra placeholder must fail closed at the production boundary"
         );
     }
 
     #[cfg(feature = "mm-routing")]
-    #[tokio::test]
-    async fn nemotron_exact_routing_uses_vllm_dummy_text_budget() {
+    #[test]
+    fn nemotron_exact_routing_uses_vllm_dummy_text_budget() {
         let model_dir = tempfile::tempdir().unwrap();
         mm_routing::dmm::tests::write_nemotron_omni_configs(model_dir.path());
         let counter = mm_routing::image::ImageRoutingProcessor::try_new(
@@ -14770,17 +14731,6 @@ mod tests {
             model_dir.path(),
         )
         .unwrap();
-        let image_text_prompt_len = counter
-            .context_budget_text_len(
-                Arc::new(RoutingTestTokenizer {
-                    atomic_controls: true,
-                    fail_plain_text: false,
-                }),
-                Some("before<image>middle<image>after<image>"),
-                3,
-            )
-            .await;
-        assert_eq!(image_text_prompt_len, Some(0));
         let mdc = ModelDeploymentCard::load_from_disk(
             "../llm/tests/data/sample-models/mock-llama-3.1-8b-instruct",
             None,
@@ -14812,11 +14762,7 @@ mod tests {
             height: 1080,
         });
         let routing = preprocessor
-            .build_mm_exact_routing_info(
-                &entries,
-                &[7, 18, 8, 18, 9, 18, 10],
-                image_text_prompt_len,
-            )
+            .build_mm_exact_routing_info(&entries, &[7, 18, 8, 18, 9, 18, 10])
             .expect("Nemotron routing info should be exact");
 
         // vLLM 0.28 budgets these three images to 1,323 tokens each. Each
@@ -14828,13 +14774,6 @@ mod tests {
         assert_eq!(routing.routing_token_ids[1325], 20);
         assert_eq!(routing.routing_token_ids[1326], 8);
         assert!(routing.block_mm_infos.is_empty());
-
-        assert!(
-            preprocessor
-                .build_mm_exact_routing_info(&entries, &[7, 18, 8, 18, 9, 18, 10], None)
-                .is_none(),
-            "missing rendered-text length must fail closed"
-        );
     }
 
     #[cfg(feature = "mm-routing")]

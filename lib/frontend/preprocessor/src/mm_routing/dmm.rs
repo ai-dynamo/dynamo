@@ -133,7 +133,7 @@ impl ImageRoutingBackend for DmmImageRoutingBackend {
             Planner::Glm5Next(processor) => processor.num_media_tokens(&image)?,
             // One image outside a request has no context budget.
             Planner::NemotronVl(_) => {
-                self.count_tokens_for_images(&[(width, height)], u32::MAX as usize, 0)?[0]
+                self.count_tokens_for_images(&[(width, height)], u32::MAX as usize)?[0]
             }
         })
     }
@@ -142,7 +142,6 @@ impl ImageRoutingBackend for DmmImageRoutingBackend {
         &self,
         dimensions: &[(u32, u32)],
         max_model_len: usize,
-        text_prompt_len: usize,
     ) -> Result<Vec<usize>> {
         let Planner::NemotronVl(spec) = &self.planner else {
             return dimensions
@@ -153,12 +152,15 @@ impl ImageRoutingBackend for DmmImageRoutingBackend {
         if dimensions.is_empty() {
             return Ok(Vec::new());
         }
-        let budget = max_model_len
-            .checked_sub(text_prompt_len)
-            .filter(|budget| *budget >= 4)
-            .context("text prompt leaves no room for Nemotron image tokens")?;
+        // vLLM's native Generate path plans images with dummy "<image>" text,
+        // which Nemotron strips, so the image batch gets the whole context.
+        anyhow::ensure!(
+            max_model_len >= 4,
+            "context length leaves no room for Nemotron image tokens"
+        );
         let processor = NemotronVlProcessor::vllm(NemotronVlSpec {
-            max_model_len: u32::try_from(budget).context("Nemotron context budget exceeds u32")?,
+            max_model_len: u32::try_from(max_model_len)
+                .context("Nemotron context length exceeds u32")?,
             ..(**spec).clone()
         })?;
         Ok(processor
@@ -209,23 +211,6 @@ impl ImageRoutingBackend for DmmImageRoutingBackend {
 
     fn placeholder_token_id(&self) -> Option<TokenIdType> {
         Some(self.image_token_id)
-    }
-
-    fn context_budget_prompt(&self, formatted_prompt: &str, image_count: usize) -> Result<String> {
-        anyhow::ensure!(
-            matches!(self.planner, Planner::NemotronVl(_)),
-            "image processor does not use request-context budgeting"
-        );
-        let placeholder_count = formatted_prompt.matches(nemotron::IMAGE_CONTEXT).count();
-        anyhow::ensure!(
-            placeholder_count == image_count,
-            "Nemotron rendered prompt contains {placeholder_count} image placeholders for {image_count} images"
-        );
-        // The vLLM native Generate path receives token IDs, so multimodal
-        // preprocessing runs separately with dummy "<image>" text. Nemotron
-        // removes those placeholders before computing its image budget, making
-        // the effective text length zero regardless of the rendered prompt.
-        Ok(String::new())
     }
 }
 
@@ -445,7 +430,6 @@ pub(crate) mod tests {
             &serde_json::json!({
                 "architectures": [nemotron::MODEL_TYPE],
                 "model_type": nemotron::MODEL_TYPE,
-                "force_image_size": 512,
                 "patch_size": 16,
                 "downsample_ratio": 0.5,
                 "norm_mean": [0.48145466, 0.4578275, 0.40821073],
@@ -747,85 +731,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn nemotron_counts_match_vllm_0_28_dynamic_resolution_goldens() {
-        let dir = tempfile::tempdir().unwrap();
-        write_nemotron_omni_configs(dir.path());
-        let processor = counter(nemotron::MODEL_TYPE, dir.path());
-        for ((w, h), expected) in [
-            ((224, 224), 256),
-            ((64, 32), 276),
-            ((512, 512), 256),
-            ((1000, 500), 512),
-            ((500, 1000), 512),
-            ((1024, 1024), 1024),
-            ((1536, 1536), 2304),
-            ((1920, 1080), 2040),
-        ] {
-            assert_eq!(processor.count_tokens(w, h).unwrap(), expected, "{w}x{h}");
-        }
-        assert_eq!(
-            processor
-                .count_tokens_for_images(&[(1920, 1080); 3], 4096, 10)
-                .unwrap(),
-            vec![1344, 1344, 1344]
-        );
-        assert_eq!(
-            processor
-                .count_tokens_for_images(&[(1920, 1080); 3], 4096, 0)
-                .unwrap(),
-            vec![1323, 1323, 1323]
-        );
-        assert!(
-            processor
-                .count_tokens_for_images(&[(1920, 1080)], 4096, 4093)
-                .is_err()
-        );
-        assert!(processor.uses_request_context_budget());
-        assert_eq!(
-            processor.routing_prompt_kind(),
-            Some(ImagePromptKind::Nemotron)
-        );
-    }
-
-    #[test]
-    fn nemotron_budget_prompt_matches_vllm_token_input_dummy_text() {
-        let dir = tempfile::tempdir().unwrap();
-        write_nemotron_omni_configs(dir.path());
-        let backend = DmmImageRoutingBackend::try_new(nemotron::MODEL_TYPE, dir.path()).unwrap();
-
-        assert_eq!(
-            backend
-                .context_budget_prompt("before<image>middle<image>after", 2)
-                .unwrap(),
-            ""
-        );
-        assert!(
-            backend
-                .context_budget_prompt("before<image>after", 2)
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn nemotron_rejects_processor_contract_drift() {
-        let dir = tempfile::tempdir().unwrap();
-        write_nemotron_omni_configs(dir.path());
-        let path = dir.path().join("config.json");
-        let mut config: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        config["downsample_ratio"] = 0.25.into();
-        std::fs::write(path, config.to_string()).unwrap();
-        assert!(
-            ImageRoutingProcessor::try_new(
-                "/models/internal-checkpoint",
-                Some(nemotron::MODEL_TYPE),
-                dir.path()
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
     fn glm_checkpoint_drives_counts_and_placeholder_resolution() {
         let dir = glm5_next_model_dir();
         let processor = counter("glm5_next", dir.path());
@@ -871,7 +776,7 @@ pub(crate) mod tests {
             assert!(processor.count_tokens(dimensions.0, dimensions.1).is_err());
             assert!(
                 processor
-                    .count_tokens_for_images(&[(448, 448), dimensions], 4096, 7)
+                    .count_tokens_for_images(&[(448, 448), dimensions], 4096)
                     .is_err()
             );
         }

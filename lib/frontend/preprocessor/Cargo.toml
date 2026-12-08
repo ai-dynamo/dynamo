@@ -112,9 +112,9 @@ memfile = { version = "0.3.2", optional = true }
 tokio-rayon = { version = "2" }
 ndarray = { version = "0.16" }
 
-# Metadata-only image planners for the families in mm_routing/dmm.rs; routing
-# needs no parallel pixel processing. Pinned exactly: image token counts can
-# change between releases, so re-check a bump against transformers.
+# Metadata-only image and video planners for mm_routing; routing needs no
+# parallel pixel processing. Pinned exactly: token counts can change between
+# releases, so re-check a bump against the engines.
 dynamo-multimodal = { version = "=0.2.41", default-features = false, optional = true }
 
 [dev-dependencies]

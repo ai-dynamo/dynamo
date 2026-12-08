@@ -208,7 +208,7 @@ impl VideoRoutingProcessor {
                     .qwen
                     .context("mm-routing: Qwen video worker contract is missing")?,
             )?)
-        } else if nemotron::supports_model_type(Some(model_type)) {
+        } else if model_type == nemotron::MODEL_TYPE {
             SupportedVideoModel::Nemotron(nemotron::NemotronVideoRoutingSpec::from_model_dir(
                 model_id,
                 model_type,

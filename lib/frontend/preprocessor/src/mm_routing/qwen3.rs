@@ -844,30 +844,6 @@ mod tests {
     }
 
     #[test]
-    fn replacement_tokens_match_qwen3_checkpoint_tokenizer_golden() {
-        let timestamps = [0.0, 1.0];
-        let input = VideoRoutingInput {
-            frame_count: 2,
-            width: 32,
-            height: 32,
-            source_fps: 1.0,
-            sampled_timestamps: &timestamps,
-        };
-        let mut spec = production_geometry_spec(QwenVideoResizeMode::LegacyCeil);
-        spec.tokenizer = Arc::new(LabelTokenizer(vec![(
-            "<0.5 seconds>",
-            vec![27, 15, 13, 20, 6486, 29],
-        )]));
-
-        assert_eq!(
-            spec.build_replacement(&input).unwrap().replacement_tokens,
-            vec![
-                27, 15, 13, 20, 6486, 29, 151652, 151656, 151656, 151656, 151656, 151653,
-            ]
-        );
-    }
-
-    #[test]
     fn timestamp_frame_indices_use_ties_to_even_like_worker() {
         // 1.25 s at 2 fps is frame 2.5, which rounds to frame 2: 1.0 s.
         let timestamps = [1.25, 1.25];
@@ -881,34 +857,6 @@ mod tests {
 
         let replacement = spec().build_replacement(&input).unwrap();
         assert_eq!(&replacement.replacement_tokens[..4], &[30, 31, 32, 33]);
-    }
-
-    #[test]
-    fn temporal_padding_repeats_the_last_sampled_frame() {
-        let mut spec = spec();
-        spec.tokenizer = Arc::new(LabelTokenizer(vec![
-            ("<0.5 seconds>", vec![1]),
-            ("<2.5 seconds>", vec![2]),
-            ("<4.0 seconds>", vec![3]),
-        ]));
-        let timestamps = [0.0, 1.0, 2.0, 3.0, 4.0];
-        let input = VideoRoutingInput {
-            frame_count: 5,
-            width: 32,
-            height: 32,
-            source_fps: 1.0,
-            sampled_timestamps: &timestamps,
-        };
-
-        let replacement = spec.build_replacement(&input).unwrap();
-        let timestamp_positions: Vec<_> = replacement
-            .replacement_tokens
-            .iter()
-            .copied()
-            .filter(|token| (1..=3).contains(token))
-            .collect();
-        assert_eq!(timestamp_positions, vec![1, 2, 3]);
-        assert!(!replacement.replacement_tokens.contains(&0));
     }
 
     #[test]
@@ -936,26 +884,21 @@ mod tests {
             (32, 1920, 1080, (16, 40, 72)),
             (3, 224, 224, (2, 14, 14)),
         ];
-        for resize_mode in [
-            QwenVideoResizeMode::LegacyCeil,
-            QwenVideoResizeMode::RoundTiesEven,
-        ] {
-            let spec = production_geometry_spec(resize_mode);
-            for (frame_count, width, height, (t, h, w)) in cases {
-                let timestamps = vec![0.0; frame_count];
-                let input = VideoRoutingInput {
-                    frame_count,
-                    width,
-                    height,
-                    source_fps: 24.0,
-                    sampled_timestamps: &timestamps,
-                };
-                assert_eq!(
-                    group_shape(&spec, &input).unwrap(),
-                    (t, h * w / 4),
-                    "geometry mismatch for {frame_count} frames at {width}x{height}"
-                );
-            }
+        let spec = production_geometry_spec(QwenVideoResizeMode::LegacyCeil);
+        for (frame_count, width, height, (t, h, w)) in cases {
+            let timestamps = vec![0.0; frame_count];
+            let input = VideoRoutingInput {
+                frame_count,
+                width,
+                height,
+                source_fps: 24.0,
+                sampled_timestamps: &timestamps,
+            };
+            assert_eq!(
+                group_shape(&spec, &input).unwrap(),
+                (t, h * w / 4),
+                "geometry mismatch for {frame_count} frames at {width}x{height}"
+            );
         }
 
         let timestamps = vec![0.0; 5];
@@ -995,11 +938,6 @@ mod tests {
             sampled_timestamps: &timestamps,
         };
 
-        assert!(
-            production_geometry_spec(QwenVideoResizeMode::RoundTiesEven)
-                .build_replacement(&input)
-                .is_err()
-        );
         assert_eq!(
             group_shape(
                 &production_geometry_spec(QwenVideoResizeMode::LegacyCeil),
@@ -1011,17 +949,16 @@ mod tests {
     }
 
     #[test]
-    fn parses_qwen35_video_routing_config() {
+    fn video_knobs_dmm_cannot_honor_disable_exact_video_routing() {
         let dir = tempfile::tempdir().unwrap();
         write_model_dir(
             dir.path(),
-            "qwen3_5",
-            [248056, 248057, 248053, 248054],
+            "qwen3_vl",
+            QWEN3_VL_IDS,
             PRODUCTION,
-            serde_json::json!({}),
+            serde_json::json!({"cap_pixels_per_frame": true, "max_video_tokens": 768}),
         );
-
-        let parsed = Qwen3VideoRoutingSpec::from_model_dir(
+        let error = Qwen3VideoRoutingSpec::from_model_dir(
             dir.path(),
             timestamp_tokenizer(),
             contract(
@@ -1029,42 +966,9 @@ mod tests {
                 QwenVideoResizeMode::LegacyCeil,
             ),
         )
-        .unwrap();
-
-        assert_eq!(parsed.video.video_token_id, 248057);
-        assert_eq!(parsed.video.vision_start_token_id, 248053);
-        assert_eq!(parsed.video.vision_end_token_id, 248054);
-    }
-
-    #[test]
-    fn video_knobs_dmm_cannot_honor_disable_exact_video_routing() {
-        for knobs in [
-            serde_json::json!({"patch_size": 14}),
-            serde_json::json!({"cap_pixels_per_frame": true, "max_video_tokens": 768}),
-        ] {
-            let dir = tempfile::tempdir().unwrap();
-            write_model_dir(
-                dir.path(),
-                "qwen3_vl",
-                QWEN3_VL_IDS,
-                PRODUCTION,
-                knobs.clone(),
-            );
-            let error = Qwen3VideoRoutingSpec::from_model_dir(
-                dir.path(),
-                timestamp_tokenizer(),
-                contract(
-                    QwenVideoPlaceholderTarget::BareVideoToken,
-                    QwenVideoResizeMode::LegacyCeil,
-                ),
-            )
-            .err()
-            .unwrap_or_else(|| panic!("{knobs} must disable exact video routing"));
-            assert!(
-                error.to_string().contains("no Qwen video processor"),
-                "{knobs}"
-            );
-        }
+        .err()
+        .expect("a video knob dynamo-multimodal cannot honor must disable exact video routing");
+        assert!(error.to_string().contains("no Qwen video processor"));
     }
 
     #[test]

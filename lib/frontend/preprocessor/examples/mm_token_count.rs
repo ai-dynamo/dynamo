@@ -52,7 +52,7 @@ fn main() -> anyhow::Result<()> {
     anyhow::ensure!(
         !counter.uses_request_context_budget(),
         "this single-image example cannot report an exact count for request-budgeted processors; \
-         exact counting requires the complete image batch, rendered-text length, and model context length"
+         exact counting requires the complete image batch and the model context length"
     );
 
     let img_bytes = std::fs::read(&image_path)?;

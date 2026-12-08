@@ -7,12 +7,10 @@
 //! types get no processor, so MM-aware routing is off for them.
 
 use std::path::Path;
-use std::sync::Arc;
 
-use anyhow::{Result, anyhow};
+use anyhow::Result;
 
 use dynamo_frontend_protocols::TokenIdType;
-use dynamo_tokenizers::traits::Tokenizer as RuntimeTokenizer;
 
 use super::dmm;
 
@@ -55,7 +53,6 @@ pub(super) trait ImageRoutingBackend: Send + Sync {
         &self,
         dimensions: &[(u32, u32)],
         _max_model_len: usize,
-        _text_prompt_len: usize,
     ) -> Result<Vec<usize>> {
         dimensions
             .iter()
@@ -84,26 +81,11 @@ pub(super) trait ImageRoutingBackend: Send + Sync {
     fn placeholder_token_id(&self) -> Option<TokenIdType> {
         None
     }
-
-    fn context_budget_prompt(
-        &self,
-        _formatted_prompt: &str,
-        _image_count: usize,
-    ) -> Result<String> {
-        Err(anyhow!(
-            "image processor does not use request-context budgeting"
-        ))
-    }
 }
 
 impl ImageRoutingProcessor {
-    /// Returns `Err` when the processor configuration is missing or invalid,
-    /// or `dynamo-multimodal` does not plan `model_type`. Every processor
-    /// needs `config.json` plus `preprocessor_config.json`; `glm5_next`, the
-    /// Kimi families and Qwen3-Omni also accept the nested
-    /// `processor_config.json` when that file is absent, and Qwen3-Omni reads
-    /// the nested file first. Nemotron 3 Nano Omni needs `config.json` and
-    /// `tokenizer.json`, and checks a processor file only when one exists. Callers
+    /// Returns `Err` when `dynamo-multimodal` does not plan `model_type` or
+    /// refuses the checkpoint's configuration files. Callers
     /// should treat the error as "MM-aware routing disabled for this model"
     /// rather than failing the request: the preprocessor logs a warning and
     /// routes by text prefix only.
@@ -150,16 +132,15 @@ impl ImageRoutingProcessor {
     }
 
     /// Return backend-exact image counts for one request. Nemotron shares the
-    /// remaining context budget across the entire image batch; the
-    /// `dynamo-multimodal` planners count each image independently.
+    /// remaining context budget across the image batch; other families count
+    /// each image independently.
     pub fn count_tokens_for_images(
         &self,
         dimensions: &[(u32, u32)],
         max_model_len: usize,
-        text_prompt_len: usize,
     ) -> Result<Vec<usize>> {
         self.processor
-            .count_tokens_for_images(dimensions, max_model_len, text_prompt_len)
+            .count_tokens_for_images(dimensions, max_model_len)
     }
 
     /// Whether exact counting needs a request-wide context budget, as opposed
@@ -175,60 +156,6 @@ impl ImageRoutingProcessor {
 
     pub(crate) fn placeholder_token_id(&self) -> Option<TokenIdType> {
         self.processor.placeholder_token_id()
-    }
-
-    /// Tokenize the model-specific processor text used to derive a request-wide
-    /// image budget without blocking the async frontend runtime.
-    pub(crate) async fn context_budget_text_len(
-        &self,
-        tokenizer: Arc<dyn RuntimeTokenizer>,
-        formatted_prompt: Option<&str>,
-        image_count: usize,
-    ) -> Option<usize> {
-        let prompt = match formatted_prompt {
-            Some(prompt) => prompt,
-            None => {
-                tracing::debug!(
-                    target: "mm_routing",
-                    model = self.model_id(),
-                    "rendered prompt unavailable for request-wide image budgeting; skipping MM routing info"
-                );
-                return None;
-            }
-        };
-        let budget_prompt = match self.processor.context_budget_prompt(prompt, image_count) {
-            Ok(prompt) => prompt,
-            Err(error) => {
-                tracing::warn!(
-                    target: "mm_routing",
-                    model = self.model_id(),
-                    %error,
-                    "rendered prompt does not match its image batch; skipping MM routing info"
-                );
-                return None;
-            }
-        };
-        match tokio::task::spawn_blocking(move || tokenizer.encode(&budget_prompt)).await {
-            Ok(Ok(encoding)) => Some(encoding.token_ids().len()),
-            Ok(Err(error)) => {
-                tracing::warn!(
-                    target: "mm_routing",
-                    model = self.model_id(),
-                    %error,
-                    "failed to tokenize request-budgeted image prompt; skipping MM routing info"
-                );
-                None
-            }
-            Err(error) => {
-                tracing::warn!(
-                    target: "mm_routing",
-                    model = self.model_id(),
-                    %error,
-                    "image-budget tokenizer task failed; skipping MM routing info"
-                );
-                None
-            }
-        }
     }
 
     pub fn model_id(&self) -> &str {
@@ -378,6 +305,8 @@ fn extract_bos_token_from_tokenizer_config(cfg: &serde_json::Value) -> Option<St
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
     use crate::mm_routing::nemotron;
     use crate::{
@@ -413,18 +342,14 @@ mod tests {
         let dimensions = [(1, 1), (2, 1)];
         assert_eq!(
             test_counter(None)
-                .count_tokens_for_images(&dimensions, 4096, 5)
+                .count_tokens_for_images(&dimensions, 4096)
                 .unwrap(),
             [8, 8]
         );
         for width in [1, 2] {
             let counter = test_counter(Some(width));
             assert!(counter.count_tokens(width, 1).is_err());
-            assert!(
-                counter
-                    .count_tokens_for_images(&dimensions, 4096, 5)
-                    .is_err()
-            );
+            assert!(counter.count_tokens_for_images(&dimensions, 4096).is_err());
         }
     }
 
@@ -515,12 +440,14 @@ mod tests {
             resolve_exact_routing_image_token_id(model_id, model_dir.path()),
             Some(18)
         );
+        assert_eq!(counter.count_tokens(1920, 1080).unwrap(), 2040);
         assert_eq!(
             counter
-                .count_tokens_for_images(&[(1920, 1080); 3], 4096, 10)
+                .count_tokens_for_images(&[(1920, 1080); 3], 4086)
                 .unwrap(),
             vec![1344, 1344, 1344]
         );
+        assert!(counter.count_tokens_for_images(&[(1920, 1080)], 3).is_err());
     }
 
     #[test]
