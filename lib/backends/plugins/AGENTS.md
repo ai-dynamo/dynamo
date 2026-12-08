@@ -49,7 +49,7 @@ The frontend installs the shipped engine types and the image's catalog when the 
 ## Test
 
 ```bash
-cargo test -p dynamo-engine-plugins --lib
+cargo test -p dynamo-engine-plugins --lib --test install   # the shipped list, and installing the registry
 cargo test -p dynamo-backend-common --lib plugins
 cargo test -p dynamo-sidecar-common --lib plugin   # run_target
 cargo test -p dynamo-llm --test direct_engines    # the direct host, built through the registry
