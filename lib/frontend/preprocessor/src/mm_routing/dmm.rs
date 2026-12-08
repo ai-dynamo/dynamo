@@ -26,9 +26,7 @@ enum Planner {
     QwenVl(Box<QwenVlProcessor>),
     KimiK3(Box<KimiK3Processor>),
     KimiK25(Box<KimiK25Processor>),
-    /// The second field is the GLM video placeholder, which this planner
-    /// cannot expand.
-    Glm5Next(Box<Glm5NextProcessor>, Option<TokenIdType>),
+    Glm5Next(Box<Glm5NextProcessor>),
     /// Each request plans with its own context budget, so this keeps the spec.
     NemotronVl(Box<NemotronVlSpec>),
 }
@@ -39,8 +37,16 @@ enum Planner {
 pub struct ImageRoutingProcessor {
     planner: Planner,
     image_token_id: TokenIdType,
-    prompt_kind: ImagePromptKind,
     model_id: String,
+}
+
+/// One part of an image's expansion in the routing prompt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ImagePart {
+    /// Fixed ids, such as Nemotron's `<img>` and `</img>`.
+    Tokens(Vec<TokenIdType>),
+    /// The positions that take the image's features.
+    Features(usize),
 }
 
 impl ImageRoutingProcessor {
@@ -60,41 +66,23 @@ impl ImageRoutingProcessor {
         let spec = spec_from_model_dir(model_dir).with_context(|| {
             format!("mm-routing: no dynamo-multimodal image planner for model_id={model_id:?}")
         })?;
-        let token_id =
-            |id: i32| TokenIdType::try_from(id).context("mm-routing: image token id is negative");
-        let image_token_id = token_id(spec.model_facts()?.token_ids.image)?;
-        // The template already supplies any begin/end delimiters of the other
-        // families; their planners expand only the image placeholder.
-        let (planner, prompt_kind) = match spec {
-            ProcessorSpec::QwenVl(spec) => (
-                Planner::QwenVl(Box::new(QwenVlProcessor::new(spec)?)),
-                ImagePromptKind::RepeatedPad,
-            ),
-            ProcessorSpec::KimiK3(spec) => (
-                Planner::KimiK3(Box::new(KimiK3Processor::new(spec)?)),
-                ImagePromptKind::KimiK3,
-            ),
-            ProcessorSpec::KimiK25(spec) => (
-                Planner::KimiK25(Box::new(KimiK25Processor::new(spec)?)),
-                ImagePromptKind::RepeatedPad,
-            ),
+        let image_token_id = TokenIdType::try_from(spec.model_facts()?.token_ids.image)
+            .context("mm-routing: image token id is negative")?;
+        let planner = match spec {
+            ProcessorSpec::QwenVl(spec) => Planner::QwenVl(Box::new(QwenVlProcessor::new(spec)?)),
+            ProcessorSpec::KimiK3(spec) => Planner::KimiK3(Box::new(KimiK3Processor::new(spec)?)),
+            ProcessorSpec::KimiK25(spec) => {
+                Planner::KimiK25(Box::new(KimiK25Processor::new(spec)?))
+            }
             // The pixel knobs of a full checkpoint select Glm5NextImage; routing needs only its planner.
             ProcessorSpec::Glm5Next(spec)
             | ProcessorSpec::Glm5NextImage(Glm5NextImageSpec { planner: spec, .. }) => {
-                let video_token_id = spec.video_token_id.map(token_id).transpose()?;
-                (
-                    Planner::Glm5Next(Box::new(Glm5NextProcessor::new(spec)?), video_token_id),
-                    ImagePromptKind::RepeatedPad,
-                )
+                Planner::Glm5Next(Box::new(Glm5NextProcessor::new(spec)?))
             }
             ProcessorSpec::NemotronVlVllm(spec) => {
                 // Refuse an unplannable spec at startup, not on the first request.
                 NemotronVlProcessor::vllm(spec.clone())?;
-                let prompt_kind = ImagePromptKind::Wrapped {
-                    image_start: token_id(spec.image_start_token_id)?,
-                    image_end: token_id(spec.image_end_token_id)?,
-                };
-                (Planner::NemotronVl(Box::new(spec)), prompt_kind)
+                Planner::NemotronVl(Box::new(spec))
             }
             _ => bail!(
                 "mm-routing: model_id={model_id:?} resolves to a dynamo-multimodal family that routing does not plan"
@@ -103,7 +91,6 @@ impl ImageRoutingProcessor {
         Ok(Self {
             planner,
             image_token_id,
-            prompt_kind,
             model_id: model_id.to_string(),
         })
     }
@@ -134,7 +121,7 @@ impl ImageRoutingProcessor {
             // the plan's pad run.
             Planner::KimiK3(processor) => processor.plan(width, height)?.num_tokens,
             Planner::KimiK25(processor) => processor.num_media_tokens(&image)?,
-            Planner::Glm5Next(processor, _) => processor.num_media_tokens(&image)?,
+            Planner::Glm5Next(processor) => processor.num_media_tokens(&image)?,
             // One image outside a request has no context budget.
             Planner::NemotronVl(_) => {
                 self.count_tokens_for_images(&[(width, height)], u32::MAX as usize)?[0]
@@ -159,18 +146,7 @@ impl ImageRoutingProcessor {
         if dimensions.is_empty() {
             return Ok(Vec::new());
         }
-        // vLLM's native Generate path plans images with dummy "<image>" text,
-        // which Nemotron strips, so the image batch gets the whole context.
-        anyhow::ensure!(
-            max_model_len >= 4,
-            "context length leaves no room for Nemotron image tokens"
-        );
-        let processor = NemotronVlProcessor::vllm(NemotronVlSpec {
-            max_model_len: u32::try_from(max_model_len)
-                .context("Nemotron context length exceeds u32")?,
-            ..(**spec).clone()
-        })?;
-        Ok(processor
+        Ok(nemotron_vllm(spec, max_model_len)?
             .plan_images(&[], dimensions)?
             .into_iter()
             .map(|plan| plan.num_image_tokens as usize)
@@ -183,22 +159,73 @@ impl ImageRoutingProcessor {
         matches!(self.planner, Planner::NemotronVl(_))
     }
 
-    /// Check model-specific layout constraints before expanding placeholders.
-    pub(crate) fn validate_image_prompt(&self, token_ids: &[TokenIdType]) -> Result<()> {
-        // GLM expands video frames with the image token, which this planner
-        // cannot model.
-        if let Planner::Glm5Next(_, Some(video_token_id)) = &self.planner {
-            anyhow::ensure!(
-                !token_ids.contains(video_token_id),
-                "mm-routing: the prompt carries the GLM video placeholder"
-            );
-        }
-        Ok(())
+    /// Each image's expansion, in prompt order, from the family's token
+    /// layout of `input_ids`.
+    pub(crate) fn image_parts(
+        &self,
+        input_ids: &[TokenIdType],
+        dimensions: &[(u32, u32)],
+        max_model_len: usize,
+    ) -> Result<Vec<Vec<ImagePart>>> {
+        let ids = input_ids
+            .iter()
+            .map(|&id| i32::try_from(id))
+            .collect::<Result<Vec<_>, _>>()
+            .context("mm-routing: prompt token id exceeds i32")?;
+        let media: Vec<_> = dimensions
+            .iter()
+            .map(|&(width, height)| MediaMetadata::Image { width, height })
+            .collect();
+        let layout = match &self.planner {
+            Planner::QwenVl(processor) => {
+                let items: Vec<_> = dimensions
+                    .iter()
+                    .map(|&(width, height)| QwenVlMedia::Image { width, height })
+                    .collect();
+                processor.video_layout(&ids, &items, &NoText)?
+            }
+            // The frontend wraps this pad run in the size header, whose ids
+            // dynamo-multimodal reads from a table the checkpoint lacks.
+            Planner::KimiK3(processor) => {
+                return dimensions
+                    .iter()
+                    .map(|&(width, height)| {
+                        Ok(vec![ImagePart::Features(
+                            processor.plan(width, height)?.num_tokens,
+                        )])
+                    })
+                    .collect();
+            }
+            Planner::KimiK25(processor) => processor.layout_from_metadata(&ids, &media)?,
+            Planner::Glm5Next(processor) => processor.layout_from_metadata(&ids, &media)?,
+            Planner::NemotronVl(spec) => {
+                nemotron_vllm(spec, max_model_len)?.layout_from_metadata(&ids, &media)?
+            }
+        };
+        let parts = layout
+            .segments
+            .into_iter()
+            .filter_map(|segment| match segment {
+                Segment::Media { expansion, .. } => Some(expansion),
+                Segment::Text(_) => None,
+            })
+            .map(|expansion| expansion.into_iter().map(image_part).collect())
+            .collect::<Result<Vec<_>>>()?;
+        anyhow::ensure!(
+            parts.len() == dimensions.len(),
+            "mm-routing: image layout holds {} images, expected {}",
+            parts.len(),
+            dimensions.len()
+        );
+        Ok(parts)
     }
 
     /// Return the backend-exact prompt shape of the planner's family.
     pub fn routing_prompt_kind(&self) -> ImagePromptKind {
-        self.prompt_kind
+        match self.planner {
+            Planner::KimiK3(_) => ImagePromptKind::KimiK3,
+            _ => ImagePromptKind::Planner,
+        }
     }
 
     /// The chat-template image placeholder.
@@ -208,6 +235,44 @@ impl ImageRoutingProcessor {
 
     pub fn model_id(&self) -> &str {
         &self.model_id
+    }
+}
+
+/// vLLM's native Generate path plans images with dummy "<image>" text, which
+/// Nemotron strips, so the image batch gets the whole context.
+fn nemotron_vllm(spec: &NemotronVlSpec, max_model_len: usize) -> Result<NemotronVlProcessor> {
+    anyhow::ensure!(
+        max_model_len >= 4,
+        "context length leaves no room for Nemotron image tokens"
+    );
+    Ok(NemotronVlProcessor::vllm(NemotronVlSpec {
+        max_model_len: u32::try_from(max_model_len)
+            .context("Nemotron context length exceeds u32")?,
+        ..spec.clone()
+    })?)
+}
+
+fn image_part(part: ExpansionPart) -> Result<ImagePart> {
+    Ok(match part {
+        ExpansionPart::Feature { n, .. } => ImagePart::Features(n),
+        ExpansionPart::Literal(ids) => ImagePart::Tokens(
+            ids.into_iter()
+                .map(TokenIdType::try_from)
+                .collect::<Result<_, _>>()
+                .context("mm-routing: image layout token id is negative")?,
+        ),
+        _ => bail!("mm-routing: unknown image expansion part"),
+    })
+}
+
+/// An image layout reads no text.
+struct NoText;
+
+impl TextEncoder for NoText {
+    fn encode(&self, _text: &str) -> dynamo_multimodal::Result<Vec<i32>> {
+        Err(MmError::unsupported(
+            "mm-routing: an image layout encodes no text",
+        ))
     }
 }
 
@@ -524,7 +589,7 @@ pub(crate) mod tests {
             assert!(processor.count_tokens(1, 255).is_err(), "{model_type}");
             assert_eq!(
                 processor.routing_prompt_kind(),
-                ImagePromptKind::RepeatedPad,
+                ImagePromptKind::Planner,
                 "{model_type}"
             );
             assert_eq!(
@@ -640,11 +705,7 @@ pub(crate) mod tests {
         ] {
             assert_eq!(processor.count_tokens(w, h).unwrap(), expected, "{w}x{h}");
         }
-        // The template writes the media markers around one pad.
-        assert_eq!(
-            processor.routing_prompt_kind(),
-            ImagePromptKind::RepeatedPad
-        );
+        assert_eq!(processor.routing_prompt_kind(), ImagePromptKind::Planner);
         assert_eq!(
             resolve_exact_routing_image_token_id("/models/internal-checkpoint", dir.path()),
             Some(163605)
@@ -715,10 +776,7 @@ pub(crate) mod tests {
         }
         // transformers refuses an aspect ratio over 200.
         assert!(processor.count_tokens(1, 255).is_err());
-        assert_eq!(
-            processor.routing_prompt_kind(),
-            ImagePromptKind::RepeatedPad
-        );
+        assert_eq!(processor.routing_prompt_kind(), ImagePromptKind::Planner);
         assert_eq!(
             resolve_exact_routing_image_token_id("/models/internal-checkpoint", dir.path()),
             Some(151655)
@@ -755,10 +813,7 @@ pub(crate) mod tests {
         ] {
             assert_eq!(processor.count_tokens(w, h).unwrap(), expected);
         }
-        assert_eq!(
-            processor.routing_prompt_kind(),
-            ImagePromptKind::RepeatedPad
-        );
+        assert_eq!(processor.routing_prompt_kind(), ImagePromptKind::Planner);
         assert_eq!(
             resolve_exact_routing_image_token_id("custom-checkpoint", dir.path()),
             Some(154854)
@@ -788,15 +843,56 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn image_parts_follow_each_planner_layout() {
+        let nemotron = tempfile::tempdir().unwrap();
+        write_nemotron_omni_configs(nemotron.path());
+        let (qwen, kimi, glm) = (
+            qwen3_vl_model_dir(),
+            kimi_k25_model_dir(),
+            glm5_next_model_dir(),
+        );
+        let sizes = [(1, 1), (13, 15), (448, 448), (1024, 768), (1920, 1080)];
+        for (dir, placeholder, wrappers) in [
+            (qwen.path(), 151655, None),
+            (kimi.path(), 163605, None),
+            (glm.path(), 154854, None),
+            (nemotron.path(), 18, Some((19, 20))),
+        ] {
+            let processor = counter(dir);
+            for pair in sizes.windows(2) {
+                let parts = processor
+                    .image_parts(&[7, placeholder, 8, placeholder, 9], pair, 16384)
+                    .unwrap();
+                let expected: Vec<_> = processor
+                    .count_tokens_for_images(pair, 16384)
+                    .unwrap()
+                    .into_iter()
+                    .map(|n| match wrappers {
+                        None => vec![ImagePart::Features(n)],
+                        Some((start, end)) => vec![
+                            ImagePart::Tokens(vec![start]),
+                            ImagePart::Features(n),
+                            ImagePart::Tokens(vec![end]),
+                        ],
+                    })
+                    .collect();
+                assert_eq!(parts, expected, "{} {pair:?}", dir.display());
+            }
+            assert!(processor.image_parts(&[7, 8], &sizes[..1], 16384).is_err());
+        }
+    }
+
+    #[test]
     fn glm_layout_rejects_the_video_placeholder() {
         let dir = glm5_next_model_dir();
         let processor = counter(dir.path());
+        let image = [(448, 448)];
         processor
-            .validate_image_prompt(&[7, 154830, 154854, 154831, 8, 154830, 154854, 154831, 9])
+            .image_parts(&[7, 154830, 154854, 154831, 8], &image, 4096)
             .unwrap();
         assert!(
             processor
-                .validate_image_prompt(&[154854, 154855, 154854])
+                .image_parts(&[154854, 154855], &image, 4096)
                 .is_err()
         );
     }

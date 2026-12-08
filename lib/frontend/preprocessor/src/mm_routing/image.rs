@@ -12,18 +12,11 @@ use dynamo_frontend_protocols::TokenIdType;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImagePromptKind {
-    /// The rendered prompt already contains any model-specific wrapper; only
-    /// the single image pad is replaced by the per-image feature-token run.
-    RepeatedPad,
+    /// The planner's token layout replaces each image placeholder.
+    Planner,
     /// Kimi-K3's renderer emits one structural `<|media_pad|>` per image, but
     /// the backend replaces it with a dimension-bearing media block.
     KimiK3,
-    /// The backend wraps each expanded image-token run in these ids, as vLLM
-    /// does with Nemotron's `<img>` and `</img>`.
-    Wrapped {
-        image_start: TokenIdType,
-        image_end: TokenIdType,
-    },
 }
 
 pub use super::dmm::ImageRoutingProcessor;
@@ -199,7 +192,7 @@ mod tests {
             )
         };
         let model_dir = dmm::tests::qwen3_vl_model_dir();
-        let ids = vec![7, 10, 8, 10, 9];
+        let ids = vec![7, 151655, 8, 151655, 9];
         // Include a successful control and refusals before and after a valid
         // count, so neither partial totals nor cache keys can survive an error.
         // Qwen refuses an aspect ratio over 200.
@@ -227,8 +220,8 @@ mod tests {
             preprocessor.image_token_counter = Some(
                 ImageRoutingProcessor::try_new("test-image-counter", model_dir.path()).unwrap(),
             );
-            preprocessor.routing_image_token_id = Some(10);
-            preprocessor.routing_image_prompt_layout = Some(RoutingImagePromptLayout::RepeatedPad);
+            preprocessor.routing_image_token_id = Some(151655);
+            preprocessor.routing_image_prompt_layout = Some(RoutingImagePromptLayout::Planner);
             let mut builder = PreprocessedRequest::builder();
             builder
                 .model("test-image-counter".to_string())
@@ -264,13 +257,9 @@ mod tests {
         let resolved = resolve_routing_tokens(model_id, model_dir.path(), Some(&counter));
 
         assert!(counter.uses_request_context_budget());
-        let wrapped = ImagePromptKind::Wrapped {
-            image_start: 19,
-            image_end: 20,
-        };
-        assert_eq!(counter.routing_prompt_kind(), wrapped);
+        assert_eq!(counter.routing_prompt_kind(), ImagePromptKind::Planner);
         assert_eq!(resolved.image_token_id, Some(18));
-        assert_eq!(resolved.image_prompt_kind, Some(wrapped));
+        assert_eq!(resolved.image_prompt_kind, Some(ImagePromptKind::Planner));
         assert_eq!(
             resolve_exact_routing_image_token_id(model_id, model_dir.path()),
             Some(18)
