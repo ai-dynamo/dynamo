@@ -1293,6 +1293,43 @@ async fn http_checkpoint(
 // publishes its worker group, whose lookup must not find the startup deadline
 // already spent by the readiness wait.
 #[tokio::test]
+async fn sglang_inventory_preserves_legacy_event_sources_for_direct_mode() {
+    use dynamo_sglang::proto::KvEventSource as NativeKvEventSource;
+
+    let fixture =
+        sglang_fixture::Fixture::start(Controller::default(), FixtureConfig::default()).await;
+    fixture.override_discovery(
+        None,
+        vec![Box::new(|info| {
+            let deployment = info.deployment_info.as_mut().unwrap();
+            deployment.enable_hierarchical_cache = true;
+            deployment.page_size = Some(64);
+            deployment.kv_event_sources = vec![NativeKvEventSource {
+                dp_rank: 0,
+                block_size: 64,
+                endpoint: "tcp://worker:23081".into(),
+                topic: "legacy".into(),
+            }];
+            info.internal_states = vec![json!({
+                "kv_hint_sources": [{"dp_rank":0,"source_control_endpoint":"tcp://worker:24100",
+                    "capabilities":["router_hint","kvcr_inventory"],
+                    "cache_owner_id":"01010101010101010101010101010101:02020202020202020202020202020202/0303030303030303/00000000000000000000000000000000"}],
+                "kv_event_sources": [{"dp_rank":0,"endpoint":"tcp://worker:23080",
+                    "block_size":64,"topic":"inventory","format":"dynamo"}],
+            }).to_string()];
+        })],
+    );
+    let engine = fixture.engine().await;
+    engine.start(0).await.unwrap();
+    assert_eq!(engine.inventory_sources().await.unwrap().len(), 1);
+    let events = engine.kv_event_sources().await.unwrap();
+    assert!(
+        matches!(events.as_slice(), [dynamo_backend_common::KvEventSource::Zmq { topic, .. }] if topic == "legacy")
+    );
+    engine.cleanup().await.unwrap();
+}
+
+#[tokio::test]
 async fn sglang_native_http_unready_degrades_to_grpc() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 

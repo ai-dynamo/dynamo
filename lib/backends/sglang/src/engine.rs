@@ -360,11 +360,7 @@ impl LLMEngine for SglangEngine {
         // Before native HTTP readiness, which may spend the rest of the
         // startup deadline: the worker group's DNS lookup needs some of it.
         let inventory = crate::kv_hints::inventory(&node, mode)?;
-        let kv_event_sources = if inventory.is_empty() {
-            discover_kv_event_sources(&node, &mut config, deadline).await?
-        } else {
-            Vec::new()
-        };
+        let kv_event_sources = discover_kv_event_sources(&node, &mut config, deadline).await?;
         let native_http = self.native_http(&started, &endpoints, deadline).await?;
         if native_http.is_some() {
             config
