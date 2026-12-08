@@ -1028,6 +1028,33 @@ def test_build_dgd_config_sglang_migrates_default_attention_dp(
     assert container["resources"]["limits"]["nvidia.com/gpu"] == "4"
 
 
+def test_build_dgd_config_sglang_legacy_default_attention_dp_prefill_limits() -> None:
+    modifier = CONFIG_MODIFIERS["sglang"]
+    dgd_config = modifier.build_dgd_config(
+        mode="disagg",
+        model_name="Qwen/Qwen3-30B-A3B",
+        image="nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.7.1",
+        prefill_cli_args=[
+            "--tp-size",
+            "4",
+            "--dp-size",
+            "4",
+            "--enable-dp-attention",
+            "--attn-dp-size",
+            "1",
+            "--max-running-requests",
+            "1",
+        ],
+        prefill_gpus=4,
+    )
+    args = _main_container(_component_by_type(dgd_config, "prefill"))["args"]
+    assert "--enable-dp-attention" in args
+    assert args[args.index("--dp-size") + 1] == "4"
+    assert args[args.index("--attn-dp-size") + 1] == "1"
+    assert args[args.index("--max-running-requests") + 1] == "4"
+    assert args[args.index("--cuda-graph-bs-decode") + 1] == "4"
+
+
 def test_build_dgd_config_sglang_preserves_explicit_attention_dp_replicas() -> None:
     modifier = CONFIG_MODIFIERS["sglang"]
     dgd_config = modifier.build_dgd_config(

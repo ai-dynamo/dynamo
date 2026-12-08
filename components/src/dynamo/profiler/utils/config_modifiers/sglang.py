@@ -191,13 +191,17 @@ def _ensure_safe_prefill_cuda_graph_bs(args: list[str]) -> list[str]:
         return args
 
     if max_running_requests_int == 1:
-        dp_size = _int_arg_value(
-            parsed_args,
+        dp_keys = (
             _ATTN_DP_ARGS
             if any(_has_arg(parsed_args, key) for key in _ATTN_DP_ARGS)
-            else _LEGACY_DP_ARGS,
-            default=1,
+            else _LEGACY_DP_ARGS
         )
+        if (
+            _has_arg(parsed_args, "--enable-dp-attention")
+            and _positive_dp_size(parsed_args, _ATTN_DP_ARGS) == 1
+        ):
+            dp_keys = _LEGACY_DP_ARGS
+        dp_size = _int_arg_value(parsed_args, dp_keys, default=1)
         safe_bs = max(1, dp_size)
         args = append_argument(args, ["--cuda-graph-bs-decode", str(safe_bs)])
     return args
@@ -207,10 +211,14 @@ def _normalize_prefill_dp_limits(args: list[str]) -> list[str]:
     """Keep SGLang's per-rank request limit positive under DP attention."""
     args = _ensure_safe_prefill_cuda_graph_bs(args)
     parsed_args = break_arguments(args)
-    if any(_has_arg(parsed_args, key) for key in _ATTN_DP_ARGS):
+    if _has_arg(parsed_args, "--enable-dp-attention"):
+        dp_keys = (
+            _LEGACY_DP_ARGS
+            if _positive_dp_size(parsed_args, _ATTN_DP_ARGS) == 1
+            else _ATTN_DP_ARGS
+        )
+    elif any(_has_arg(parsed_args, key) for key in _ATTN_DP_ARGS):
         dp_keys = _ATTN_DP_ARGS
-    elif _has_arg(parsed_args, "--enable-dp-attention"):
-        dp_keys = _LEGACY_DP_ARGS
     else:
         return args
 
