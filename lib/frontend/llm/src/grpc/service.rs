@@ -11,7 +11,11 @@ use dynamo_runtime::engine::AsyncEngineContext;
 use futures::{Stream, StreamExt};
 use tonic::Status;
 
-use dynamo_error::{http::SanitizedError, request_was_unavailable};
+use dynamo_error::{
+    ErrorClass,
+    http::{SanitizedError, find_canonical_error_in_chain},
+    request_was_unavailable,
+};
 use dynamo_frontend_protocols::types::Annotated;
 use dynamo_http_server::disconnect::ConnectionHandle;
 use dynamo_metrics::request::InflightGuard;
@@ -20,15 +24,19 @@ use dynamo_metrics::request::InflightGuard;
 ///
 /// Worker-scoped and pool-scoped unavailability both mean the request found no
 /// servable worker, so both answer `UNAVAILABLE` (14) and let the client retry.
-/// Anything else is a server fault and keeps `INTERNAL` (13). The unavailable
-/// message is sanitized to match the HTTP frontends; only the internal arm keeps
-/// the caller's context string.
+/// Invalid requests answer `INVALID_ARGUMENT` (3) with a safe public message.
+/// Anything else keeps `INTERNAL` (13) with the caller's context string.
 pub(crate) fn dispatch_error_status(
     error: &(dyn std::error::Error + 'static),
     internal_context: &str,
 ) -> Status {
     if request_was_unavailable(error) {
         return Status::unavailable(SanitizedError::Unavailable.to_string());
+    }
+    if let Some(error) = find_canonical_error_in_chain(error)
+        && error.class() == ErrorClass::InvalidRequest
+    {
+        return Status::invalid_argument(error.public_message().unwrap_or("Invalid request"));
     }
     Status::internal(format!("{internal_context}: {error}"))
 }
@@ -101,6 +109,51 @@ mod tests {
         let status = dispatch_error_status(error(ErrorType::Unknown).as_ref(), "ctx");
         assert_eq!(status.code(), tonic::Code::Internal);
         assert!(status.message().starts_with("ctx: "));
+    }
+
+    #[tokio::test]
+    async fn kserve_untokenizable_completion_maps_to_invalid_argument() {
+        use dynamo_frontend_protocols::openai::completions::NvCreateCompletionRequest;
+        use dynamo_model_card::model_card::ModelDeploymentCard;
+        use dynamo_preprocessor::OpenAIPreprocessor;
+        use kserve::inference::{
+            InferTensorContents, ModelInferRequest, model_infer_request::InferInputTensor,
+        };
+
+        let request = NvCreateCompletionRequest::try_from(ModelInferRequest {
+            model_name: "test-model".to_string(),
+            inputs: vec![InferInputTensor {
+                name: "text_input".to_string(),
+                datatype: "BYTES".to_string(),
+                shape: vec![1],
+                contents: Some(InferTensorContents {
+                    bytes_contents: vec![vec![b'A'; 1_000_000]],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+        let card = ModelDeploymentCard::load_from_disk(
+            "tests/data/sample-models/mock-mistral-tekken",
+            None,
+        )
+        .unwrap();
+        let tokenizer = card.tokenizer().unwrap();
+        let preprocessor = OpenAIPreprocessor::new_for_completions(card, tokenizer).unwrap();
+        let error = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            preprocessor.preprocess_request(&request, None),
+        )
+        .await
+        .expect("tokenization must finish")
+        .unwrap_err()
+        .context("Failed to gather tokens");
+        let status = dispatch_error_status(error.as_ref(), "Failed to generate completions");
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        assert!(status.message().starts_with("prompt could not be tokenized"));
+        assert!(!status.message().contains("Failed to gather tokens"));
     }
 }
 
