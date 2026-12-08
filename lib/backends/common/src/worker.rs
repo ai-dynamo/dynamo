@@ -504,7 +504,8 @@ impl Worker {
     }
 
     /// Build a `Worker` for an engine of any kind, as an engine plugin's factory returns it.
-    /// [`run`](Self::run) rejects a kind the `Worker` does not serve.
+    /// [`run`](Self::run) and [`run_with_drt`](Self::run_with_drt) reject a kind the `Worker`
+    /// does not serve.
     pub fn from_kind(engine: EngineKind, config: WorkerConfig) -> Self {
         Self::with_engine(engine, config)
     }
