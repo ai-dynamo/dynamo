@@ -78,3 +78,13 @@ tests:
           path: webhooks[*].clientConfig.caBundle
       - isNotNullOrEmpty:
           path: metadata.annotations["cert-manager.io/inject-ca-from"]
+
+  - it: omits the CA bundle in auto mode even when a CA bundle is set
+    set:
+      dynamo-operator.webhook.caBundle: Zm9v
+    asserts:
+      - notExists:
+          path: webhooks[*].clientConfig.caBundle
+      - equal:
+          path: webhooks[*].clientConfig.service.name
+          value: RELEASE-NAME-dynamo-operator-webhook-service
