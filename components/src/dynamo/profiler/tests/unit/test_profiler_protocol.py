@@ -620,6 +620,9 @@ def test_build_dgd_config_shapes_multinode_worker_resources() -> None:
     )
 
     decode_component = _component_by_type(dgd_config, "decode")
+    decode_args = _main_container(decode_component)["args"]
+    assert decode_args[decode_args.index("--data-parallel-size") + 1] == "16"
+    assert "--attn-dp-size" not in decode_args
     assert (
         _main_container(decode_component)["resources"]["limits"]["nvidia.com/gpu"]
         == "8"
@@ -945,22 +948,6 @@ def test_build_dgd_config_sglang_translates_removed_dp_attention_args(
     assert args[args.index("--attn-dp-size") + 1] == "4"
     assert args[args.index("--tensor-parallel-size") + 1] == "4"
     assert container["resources"]["limits"]["nvidia.com/gpu"] == "4"
-
-
-def test_build_dgd_config_sglang_keeps_data_parallel_without_dp_attention() -> None:
-    """Without DP attention, --data-parallel-size still counts SGLang replicas."""
-    modifier = CONFIG_MODIFIERS["sglang"]
-    dgd_config = modifier.build_dgd_config(
-        mode="disagg",
-        model_name="Qwen/Qwen3-0.6B",
-        image="example/sglang:test",
-        decode_cli_args=["--tensor-parallel-size", "1", "--data-parallel-size", "2"],
-    )
-
-    args = _main_container(_component_by_type(dgd_config, "decode"))["args"]
-
-    assert args[args.index("--data-parallel-size") + 1] == "2"
-    assert "--attn-dp-size" not in args
 
 
 def test_sglang_prefill_dp_limits_use_attn_dp_size() -> None:
