@@ -36,6 +36,8 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const SELECT_GRACE: Duration = Duration::from_millis(50);
 const HEALTH_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_PENDING_PER_SESSION: usize = 4;
+/// WebSocket close code 1012, Service Restart.
+const POOL_STOPPED: u16 = 1012;
 const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 // Room for the three bounded IDs and protobuf headers around one OpenPI frame.
 const MAX_RPC_BYTES: usize = MAX_FRAME_BYTES + 2 * 1024;
@@ -215,7 +217,12 @@ impl ActionEngine for Policy {
             loop {
                 let frame = tokio::select! {
                     biased;
-                    _ = closed.cancelled() => break,
+                    // 1012, so the client and the route span see a withdrawn pool, not a
+                    // finished session.
+                    _ = closed.cancelled() => ActionFrame::close(
+                        Some(POOL_STOPPED),
+                        Some("policy pool stopped".into()),
+                    ),
                     _ = stop.stopped() => break,
                     frame = replies.next() => match frame { Some(f) => f, None => break },
                 };

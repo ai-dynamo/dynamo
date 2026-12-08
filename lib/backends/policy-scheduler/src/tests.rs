@@ -86,6 +86,11 @@ async fn new_sessions_follow_load_and_open_sessions_stay_on_their_replica() {
         b"a"
     );
     policy.cleanup().await.unwrap();
+    let stopped = next.next().await.unwrap().0.data.unwrap();
+    assert_eq!(
+        (stopped.kind, stopped.code),
+        (ActionFrameKind::Close, Some(1012))
+    );
     assert!(next.next().await.is_none());
     assert!(policy.generate(input()).await.is_err());
 }

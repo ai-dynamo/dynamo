@@ -926,6 +926,9 @@ the [sidecar support notes](https://github.com/ai-dynamo/dynamo/blob/main/lib/si
   either error. The robot decides
   whether the episode and ticks are still current when it applies a chunk.
 
+  When no replica answers, the frontend stops serving the policy and closes every open
+  session with WebSocket code 1012. It serves the policy again once a replica answers.
+
   Environment variable: `DYN_DIRECT_BACKEND`
 </ParamField>
 
