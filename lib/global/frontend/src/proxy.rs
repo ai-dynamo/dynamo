@@ -135,6 +135,7 @@ fn build_router(proxy: Proxy) -> Router {
         .route("/v1/{*route}", post(forward))
         .route("/metrics", get(scrape))
         .route("/health", get(health))
+        .route("/ready", get(ready))
         .route("/live", get(|| async { Json(json!({"status": "live"})) }))
         .fallback(|| async { error(StatusCode::NOT_FOUND, "no such route".to_owned()) })
         .layer(DefaultBodyLimit::max(body_limit()))
@@ -243,6 +244,15 @@ async fn forward(
     let snapshot = proxy.pools.borrow().clone();
     let mut candidates = snapshot.pools_for(&model).collect::<Vec<_>>();
     if candidates.is_empty() {
+        if snapshot.is_model_unavailable(&model) {
+            metrics.rejected(error_type::UNAVAILABLE);
+            let message = format!("no pool can serve model {model}");
+            return (
+                [(header::RETRY_AFTER, "1")],
+                error(StatusCode::SERVICE_UNAVAILABLE, message),
+            )
+                .into_response();
+        }
         metrics.rejected(error_type::NOT_FOUND);
         return error(
             StatusCode::NOT_FOUND,
@@ -486,6 +496,14 @@ async fn health(State(proxy): State<Arc<Proxy>>) -> Response {
     } else {
         let body = Json(json!({"status": "unhealthy", "message": "no pool has a frontend"}));
         (StatusCode::SERVICE_UNAVAILABLE, body).into_response()
+    }
+}
+
+async fn ready(State(proxy): State<Arc<Proxy>>) -> StatusCode {
+    if proxy.pools.borrow().is_ready() {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
     }
 }
 

@@ -28,14 +28,17 @@ Every `POST /v1/...` request (chat completions, completions, Responses,
 embeddings, Anthropic messages, and so on) goes to the same route on the
 selected pool's frontend, with the client's headers except hop-by-hop ones,
 including `x-dynamo-session-id`, `x-request-id`, and `authorization`. The
-answering pool's status, headers, and body come back unchanged, streamed or not,
-including its error responses and SSE keep-alives. A request whose model no pool
-serves gets 404. One whose pool cannot take it, by failing to answer or by
-answering 503 or the overload status, goes to another pool (see
-[Failover](#failover)); the last pool tried answers it, or the Global Frontend
-answers 503 if that pool could not be reached. `/v1/models` lists the
-configured models, `/health` is healthy while some pool has a frontend, and
-`/live` always answers.
+answering pool's status, headers, and body come back unchanged, including its
+error responses and SSE keep-alives. If a pool fails to answer or returns 503
+or the overload status, the Global Frontend can try another pool. If the last
+pool tried fails to send response headers, the Global Frontend returns 503.
+See [Failover](#failover) for retry conditions and limits.
+
+An unknown model gets 404. A discovered model with no routing candidate
+gets 503 with `Retry-After: 1`.
+
+`/v1/models` lists the models in the routing catalog. `/health` is healthy
+while some routing candidate has a frontend, and `/live` always answers.
 
 ## Pool selection
 
@@ -272,9 +275,14 @@ combined with `--pool-relay`; affinity reads the incoming Relay load in this mod
 The receiving listener uses the deployment's trusted network, without mTLS or
 source-IP admission.
 
-Use a discovery readiness probe independent of pool availability, such as
-`/live`. The existing `/health` requires a routable pool, so using it to discover
-new routers could keep Relays from ever finding them.
+Use `/ready` as the readiness probe for client traffic. It returns 200 when the
+frontend has at least one model and every discovered model has a routable pool
+with a frontend URL. A model that loses its last routable pool makes `/ready`
+return 503 while the model remains in discovery.
+
+Use `/live` for Relay discovery and liveness. Relays must be able to find the
+replica before it receives their views. For EndpointSlice-based Relay discovery,
+use a separate Kubernetes Service with `publishNotReadyAddresses: true`.
 
 ## Router self-registration
 

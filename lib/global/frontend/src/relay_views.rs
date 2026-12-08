@@ -141,7 +141,7 @@ impl Inner {
             })
             .cloned()
             .collect();
-        let next = PoolSnapshot::new(pools);
+        let next = PoolSnapshot::with_discovered_pools(pools, discovery.pools());
         self.snapshot.send_if_modified(|current| {
             if **current == next {
                 return false;
