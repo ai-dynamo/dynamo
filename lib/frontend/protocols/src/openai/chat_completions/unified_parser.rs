@@ -1533,15 +1533,6 @@ fn invalid_guided_payload_policy(guided_streaming: bool) -> InvalidGuidedPayload
     }
 }
 
-fn family_tool_call_start_tokens(family: &str) -> Vec<String> {
-    let tool_parser = if uses_qwen_xml_grammar(family) {
-        QWEN3_TOOL_CALL_PARSER
-    } else {
-        family
-    };
-    native_tool_call_start_tokens(tool_parser).unwrap_or_default()
-}
-
 /// Select the complete-output grammar from the bytes that actually arrived.
 ///
 /// A remote frontend can reconstruct a forced request as guided JSON without seeing
@@ -2477,62 +2468,69 @@ pub struct ChoiceState {
 /// The outer reasoning closer a structured JSON answer follows, while unseen.
 struct StructuredJsonAfter {
     closer: &'static str,
-    /// Native tool-call openers. A closer after one may be argument text, so the
-    /// parser keeps the rest of the choice.
-    tool_markers: Vec<String>,
-    /// The end of the forwarded text, long enough to hold a split tool-call opener.
-    tail: String,
     /// Unforwarded bytes that may begin the closer.
     held: String,
+    /// A JSON prefix after a candidate closer, until the parser confirms its channel.
+    probe: Option<StructuredJsonDocument>,
 }
 
 impl StructuredJsonAfter {
-    fn new(family: &str, closer: &'static str) -> Self {
+    fn new(closer: &'static str) -> Self {
         Self {
             closer,
-            tool_markers: family_tool_call_start_tokens(family),
-            tail: String::new(),
             held: String::new(),
+            probe: None,
         }
     }
 
-    fn opens_tool_call(&self, end: usize) -> bool {
-        let held = &self.held[..end];
-        self.tool_markers.iter().any(|marker| {
-            held.contains(marker.as_str())
-                || (1..marker.len()).any(|split| {
-                    marker.is_char_boundary(split)
-                        && self.tail.ends_with(&marker[..split])
-                        && held.starts_with(&marker[split..])
-                })
-        })
-    }
-
-    /// Drop the first `end` held bytes, which the parser has received, keeping
-    /// their end as the tail.
-    fn forwarded(&mut self, end: usize) {
-        let keep = self
-            .tool_markers
-            .iter()
-            .map(String::len)
-            .max()
-            .unwrap_or(0)
-            .saturating_sub(1);
-        let forwarded = &self.held[..end];
-        if forwarded.len() >= keep {
-            self.tail.clear();
+    fn advance<E>(
+        &mut self,
+        mut parse: impl FnMut(&str) -> Result<Vec<UnifiedParserEvent>, E>,
+    ) -> Result<(Vec<UnifiedParserEvent>, Option<StructuredJsonDocument>), E> {
+        let mut events = Vec::new();
+        while !self.held.is_empty() {
+            if let Some(mut document) = self.probe.take() {
+                let end = self.held.chars().next().map_or(0, char::len_utf8);
+                let prefix = &self.held[..end];
+                let scan = document.scan(prefix);
+                if !matches!(
+                    scan,
+                    JsonDocumentScan::NotJson | JsonDocumentScan::Native(_)
+                ) {
+                    let parsed = parse(prefix)?;
+                    // Only parser-emitted answer text proves that this prefix is
+                    // outside reasoning and tool arguments. Never probe a JSON body.
+                    let answer = !prefix.trim().is_empty()
+                        && parsed.iter().any(|event| {
+                            matches!(event, UnifiedParserEvent::Text(text) if text.ends_with(prefix))
+                        });
+                    events.extend(parsed);
+                    self.held.drain(..end);
+                    if answer {
+                        return Ok((events, Some(document)));
+                    }
+                    if matches!(scan, JsonDocumentScan::Pending) {
+                        self.probe = Some(document);
+                    }
+                    continue;
+                }
+            }
+            if let Some(at) = self.held.find(self.closer) {
+                let end = at + self.closer.len();
+                events.extend(parse(&self.held[..end])?);
+                self.held.drain(..end);
+                self.probe = Some(StructuredJsonDocument::default());
+                continue;
+            }
+            let end = (1..self.closer.len())
+                .rev()
+                .find(|length| self.held.ends_with(&self.closer[..*length]))
+                .map_or(self.held.len(), |length| self.held.len() - length);
+            events.extend(parse(&self.held[..end])?);
+            self.held.drain(..end);
+            break;
         }
-        let mut start = forwarded.len().saturating_sub(keep);
-        while !forwarded.is_char_boundary(start) {
-            start += 1;
-        }
-        self.tail.push_str(&forwarded[start..]);
-        let mut cut = self.tail.len().saturating_sub(keep);
-        while !self.tail.is_char_boundary(cut) {
-            cut += 1;
-        }
-        self.tail.drain(..cut);
-        self.held.drain(..end);
+        Ok((events, None))
     }
 }
 
@@ -2746,7 +2744,7 @@ impl ChoiceState {
     }
 
     fn own_structured_json_document_after(&mut self, closer: &'static str) {
-        self.structured_json_after = Some(StructuredJsonAfter::new(&self.family, closer));
+        self.structured_json_after = Some(StructuredJsonAfter::new(closer));
     }
 
     pub fn push(&mut self, text: &str) -> Vec<UnifiedParserEvent> {
@@ -2755,26 +2753,15 @@ impl ChoiceState {
         }
         if let Some(mut after) = self.structured_json_after.take() {
             after.held.push_str(text);
-            let closer = after.closer;
-            let found = after.held.find(closer);
-            if after.opens_tool_call(found.unwrap_or(after.held.len())) {
-                return self.push(&after.held);
+            let (mut events, document) = after
+                .advance::<std::convert::Infallible>(|prefix| Ok(self.push(prefix)))
+                .unwrap_or_else(|never| match never {});
+            if let Some(document) = document {
+                self.structured_json = Some(document);
+                events.extend(self.push(&after.held));
+            } else if !self.failed {
+                self.structured_json_after = Some(after);
             }
-            if let Some(at) = found {
-                let end = at + closer.len();
-                let mut events = self.push(&after.held[..end]);
-                self.own_structured_json_document();
-                events.extend(self.push(&after.held[end..]));
-                return events;
-            }
-            // Hold a suffix that may begin the closer, so a split closer is still found.
-            let start = (1..closer.len())
-                .rev()
-                .find(|length| after.held.ends_with(&closer[..*length]))
-                .map_or(after.held.len(), |length| after.held.len() - length);
-            let events = self.push(&after.held[..start]);
-            after.forwarded(start);
-            self.structured_json_after = Some(after);
             return events;
         }
         if let Some(document) = self.structured_json.as_mut() {
@@ -3719,29 +3706,6 @@ fn parse_complete_in_mode(
         .flatten()
         .unwrap_or(content.len());
     let starting_state = policy.batch_starting_state(family, &content[..retained])?;
-    // The JSON document starts the output, or follows the outer reasoning closer.
-    let structured_json_start = if policy.owns_structured_json(starting_state, &effective_mode) {
-        Some(0)
-    } else {
-        policy
-            .structured_json_reasoning_closer(family, starting_state, &effective_mode)
-            .and_then(|closer| {
-                let at = content[..retained].find(closer)?;
-                // A closer after a tool-call opener may be argument text.
-                let opens_tool_call = family_tool_call_start_tokens(family)
-                    .iter()
-                    .any(|marker| content[..at].contains(marker.as_str()));
-                (!opens_tool_call).then_some(at + closer.len())
-            })
-    };
-    let (structured_json_start, structured_json_end) = match structured_json_start {
-        Some(start) => match StructuredJsonDocument::default().scan(&content[start..retained]) {
-            JsonDocumentScan::Open => (start, retained),
-            JsonDocumentScan::Closed(end) | JsonDocumentScan::Native(end) => (start, start + end),
-            JsonDocumentScan::Pending | JsonDocumentScan::NotJson => (0, 0),
-        },
-        None => (0, 0),
-    };
     let init = UnifiedParserInit {
         prompt_token_ids: if family == "gpt_oss"
             && matches!(&effective_mode, UnifiedToolOutputMode::Native)
@@ -3765,17 +3729,50 @@ fn parse_complete_in_mode(
     let mut text = String::new();
     let mut reasoning = String::new();
     let mut tool_calls = Vec::new();
-    let (outer_reasoning, rest) = content.split_at(structured_json_start);
-    let (structured_json, parser_input) =
-        rest.split_at(structured_json_end - structured_json_start);
     let mut output = UnifiedParserOutput::default();
-    if !outer_reasoning.is_empty() {
-        parser.parse_into(outer_reasoning, &mut output)?;
+    let mut parser_input = &content[..retained];
+    let document = if policy.owns_structured_json(starting_state, &init.tool_output_mode) {
+        Some(StructuredJsonDocument::default())
+    } else if let Some(closer) =
+        policy.structured_json_reasoning_closer(family, starting_state, &init.tool_output_mode)
+    {
+        let mut after = StructuredJsonAfter::new(closer);
+        after.held.push_str(parser_input);
+        let (events, document) = after.advance(|prefix| {
+            let mut parsed = UnifiedParserOutput::default();
+            parser.parse_into(prefix, &mut parsed)?;
+            Ok::<_, anyhow::Error>(parsed.events)
+        })?;
+        output.events.extend(events);
+        parser_input = &content[retained - after.held.len()..retained];
+        document
+    } else {
+        None
+    };
+    let mut bypassed_json = false;
+    if let Some(mut document) = document {
+        let end = match document.scan(parser_input) {
+            JsonDocumentScan::Open | JsonDocumentScan::Pending => parser_input.len(),
+            JsonDocumentScan::Closed(end) | JsonDocumentScan::Native(end) => end,
+            JsonDocumentScan::NotJson => 0,
+        };
+        output.push_text(&parser_input[..end]);
+        bypassed_json = end > 0;
+        parser_input = &parser_input[end..];
     }
-    let mut parsed = UnifiedParserOutput::default();
+    let mut parsed = if glm_native && !bypassed_json {
+        std::mem::take(&mut output)
+    } else {
+        UnifiedParserOutput::default()
+    };
     parser.parse_into(parser_input, &mut parsed)?;
     let incomplete_native_call = if glm_native {
-        finish_glm_batch(parser.as_mut(), parser_input, &init, &mut parsed)?
+        let input = if bypassed_json {
+            parser_input
+        } else {
+            &content[..retained]
+        };
+        finish_glm_batch(parser.as_mut(), input, &init, &mut parsed)?
     } else {
         parsed.append(&mut if confirmed_eos {
             parser.finish_at_eos()?
@@ -3784,7 +3781,6 @@ fn parse_complete_in_mode(
         });
         false
     };
-    output.push_text(structured_json);
     output.append(&mut parsed);
     let completed_indices: HashSet<_> = output
         .events
@@ -16151,13 +16147,22 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn structured_response_closer_after_tool_call_opener_is_left_to_the_parser() {
+    async fn structured_response_after_native_tool_call_keeps_json_markers() {
         let structured = UnifiedRequestPolicy {
             structured_response: true,
             ..Default::default()
         };
-        let tools = weather_tools();
-        let raw = "plan<tool_call>\n<function=get_weather>\n<parameter=location>\n</think>{\"a\":1}\n</parameter>\n</function>\n</tool_call>";
+        let mut tools = weather_tools();
+        tools.push(ToolDefinition {
+            name: "run".to_string(),
+            parameters: Some(serde_json::json!({
+                "type": "object",
+                "properties": {"a": {"type": "integer"}},
+                "required": ["a"]
+            })),
+            strict: None,
+        });
+        let argument_closer = "plan<tool_call><function=get_weather><parameter=city></think>{\"a\":1}</parameter></function></tool_call>";
         let channels = |output: &[Annotated<NvCreateChatCompletionStreamResponse>]| {
             let mut channels = (String::new(), String::new(), String::new());
             for choice in collect_choices(output) {
@@ -16177,7 +16182,7 @@ pub(crate) mod tests {
             }
             channels
         };
-        let batch = |policy| {
+        let batch = |raw, policy| {
             let parsed = parse_complete_with_policy(
                 "qwen3",
                 raw,
@@ -16193,10 +16198,50 @@ pub(crate) mod tests {
                 .collect::<Vec<_>>();
             (parsed.text, parsed.reasoning, calls)
         };
-        assert_eq!(batch(structured), batch(UnifiedRequestPolicy::default()));
-        for split in 0..=raw.len() {
-            let stream = |policy| {
-                apply_stream_with_policy(
+        let answer = r#"{"note":"</think>"}"#;
+        let raw = format!(
+            "<think>check <tool_call><function=run><parameter=a>1</parameter></function></tool_call> now answer</think>{answer}"
+        );
+        let argument_then_answer = format!("{argument_closer} now answer</think>{answer}");
+        let empty_wrapper =
+            format!("<think>check <tool_call></tool_call> now answer</think>{answer}");
+        let cases = [
+            (
+                argument_closer,
+                batch(argument_closer, UnifiedRequestPolicy::default()),
+            ),
+            (
+                raw.as_str(),
+                (
+                    answer.to_string(),
+                    "check  now answer".to_string(),
+                    vec![("run".to_string(), serde_json::json!({"a": 1}).to_string())],
+                ),
+            ),
+            (
+                argument_then_answer.as_str(),
+                (
+                    answer.to_string(),
+                    "plan now answer".to_string(),
+                    vec![(
+                        "get_weather".to_string(),
+                        serde_json::json!({"city": "</think>{\"a\":1}"}).to_string(),
+                    )],
+                ),
+            ),
+            (
+                empty_wrapper.as_str(),
+                (
+                    answer.to_string(),
+                    "check  now answer".to_string(),
+                    Vec::new(),
+                ),
+            ),
+        ];
+        for (raw, expected) in cases {
+            assert_eq!(batch(raw, structured), expected, "batch: {raw}");
+            for split in 0..=raw.len() {
+                let streamed = apply_stream_with_policy(
                     futures::stream::iter(vec![
                         chunk(&raw[..split], false),
                         chunk(&raw[split..], true),
@@ -16206,17 +16251,23 @@ pub(crate) mod tests {
                     UnifiedParserStartingState::Reasoning,
                     "qwen3",
                     false,
-                    policy,
+                    structured,
                 )
                 .collect::<Vec<_>>()
-            };
-            let expected = channels(&stream(UnifiedRequestPolicy::default()).await);
-            assert!(!expected.0.contains("{\"a\":1}"), "{expected:?}");
-            assert_eq!(
-                channels(&stream(structured).await),
-                expected,
-                "split {split}"
-            );
+                .await;
+                let actual = channels(&streamed);
+                assert_eq!(
+                    (actual.0, actual.1),
+                    (expected.0.clone(), expected.1.clone()),
+                    "split {split}: {raw}"
+                );
+                let calls = expected
+                    .2
+                    .iter()
+                    .map(|(_, arguments)| arguments.as_str())
+                    .collect::<String>();
+                assert_eq!(actual.2, calls, "tool arguments at split {split}: {raw}");
+            }
         }
     }
 
@@ -17028,6 +17079,22 @@ pub(crate) mod tests {
                 .map(|call| (call.function.name.clone(), call.function.arguments.clone()))
                 .collect::<Vec<_>>()
         };
+        let reasoning_then_call = "<think>Checking.</think>get_weather<arg_key>city</arg_key><arg_value>Paris</arg_value>";
+        let structured = parse_complete_with_policy(
+            GLM47_UNIFIED_FAMILY,
+            reasoning_then_call,
+            &GuidedToolConstraint::None,
+            &tools,
+            UnifiedRequestPolicy {
+                structured_response: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(structured.reasoning, "Checking.");
+        assert!(structured.text.is_empty());
+        assert!(!structured.incomplete_native_call);
+        assert_eq!(calls(&structured.tool_calls), std::slice::from_ref(&call));
         for input in [
             "Checking. get_weather<arg_key>city</arg_key><arg_value>Paris</arg_value>",
             "Checking. get_weather<arg_key>city</arg_key><arg_value>Paris</arg_value></tool_call>",

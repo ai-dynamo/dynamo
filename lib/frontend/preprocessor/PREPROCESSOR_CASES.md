@@ -144,6 +144,26 @@ chunks / choices.
 
 ---
 
+## PRE.7 — Structured JSON answer projection
+
+**Function:** `OpenAIPreprocessor::answers_with_json_document`
+
+A JSON `response_format` or top-level `guided_json` enables JSON string
+protection in the unified response parser. This classification does not change
+the request's reasoning gate or native grammar selection.
+
+When output starts in reasoning, the parser must emit the JSON prefix as answer
+text before protection starts. A completed native tool call does not turn off
+protection for the later answer. A closer inside an active tool argument remains
+argument data.
+
+**Wrong value silently produces:** missing literal thinking delimiters in JSON
+strings, despite a successful response. The MiniMax M3 preprocessor test checks
+the exact `{"note":"</mm:think>"}` answer with adaptive `guided_json` and with
+`response_format: json_schema` after `<mm:think>Plan.</mm:think>`. The unified
+parser test checks Qwen3 reasoning, a native call, and an answer containing
+`</think>` in unary output and at every streaming split.
+
 ## Per-parser truth table
 
 Walk this table when adding a new parser. **`?`** means unverified —

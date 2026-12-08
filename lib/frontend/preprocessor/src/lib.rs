@@ -19585,6 +19585,19 @@ mod tests {
             closer.to_string(),
             (closer, ""),
         ));
+        let golden = r#"{"note":"</mm:think>"}"#;
+        rows.push((
+            "DYN-5961 guided_json adaptive bare GOLDEN".to_string(),
+            with_control(&guided_json, "thinking_mode=adaptive"),
+            golden.to_string(),
+            (golden, ""),
+        ));
+        rows.push((
+            "DYN-5961 json_schema adaptive after reasoning GOLDEN".to_string(),
+            with_control(&response_format, "thinking_mode=adaptive"),
+            after_reasoning(golden),
+            (golden, "Plan."),
+        ));
         let rows = rows
             .iter()
             .map(|(label, body, output, expected)| {
