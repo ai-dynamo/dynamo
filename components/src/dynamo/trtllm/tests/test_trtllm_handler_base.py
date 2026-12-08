@@ -25,7 +25,7 @@ if not torch.cuda.is_available():
         allow_module_level=True,
     )
 from tensorrt_llm.executor.request import DEFAULT_REQUEST_PRIORITY
-from tensorrt_llm.executor.utils import RequestError
+from tensorrt_llm.executor.utils import EngineDeadError, RequestError
 from tensorrt_llm.llmapi import DisaggregatedParams
 from tensorrt_llm.llmapi.llm import SamplingParams
 from tensorrt_llm.llmapi.llm_args import WaitingQueuePolicy
@@ -1018,6 +1018,7 @@ class TestGenerateLocally:
         handler.additional_metrics = None
         handler.max_seq_len = None
         handler.default_sampling_params = MockSamplingParams()
+        handler.engine.get_health_check_fatal_error.return_value = None
         return handler
 
     def _make_mock_generation_result(self, prompt_logprobs=None):
@@ -1992,6 +1993,61 @@ class TestGenerateLocally:
     @pytest.mark.asyncio
     @pytest.mark.core
     @pytest.mark.parametrize(
+        "error, engine_fatal_error",
+        [
+            (
+                RequestError(
+                    "Event loop terminated with error: void "
+                    "tensorrt_llm::batch_manager::kv_cache_manager::KVCacheManager::"
+                    "discardPendingStats(): KV cache manager is unusable. "
+                    "CUDA driver error: 719 (unspecified launch failure)"
+                ),
+                None,
+            ),
+            (
+                RequestError("request failed"),
+                RuntimeError("CUDA error: unspecified launch failure"),
+            ),
+            (EngineDeadError(RuntimeError("MPI worker rank 0 exited")), None),
+        ],
+        ids=["event-loop-error", "engine-fatal-state", "engine-dead-error"],
+    )
+    async def test_engine_death_during_iteration_is_migratable(
+        self, error, engine_fatal_error
+    ):
+        """An engine-level failure ends the request with EngineShutdown, which
+        the frontend migrates, and starts the worker exit once."""
+        handler = self._make_handler()
+        handler.engine.get_health_check_fatal_error.return_value = engine_fatal_error
+        generation_result = MagicMock()
+        generation_result.abort = MagicMock()
+
+        async def raise_during_iteration(self_mock):
+            raise error
+            yield
+
+        generation_result.__aiter__ = raise_during_iteration
+        handler.engine.llm.generate_async = MagicMock(return_value=generation_result)
+        handler._initiate_shutdown = mock.AsyncMock()
+
+        request = {
+            "token_ids": [1, 2, 3],
+            "stop_conditions": {"max_tokens": 10},
+            "sampling_options": {},
+        }
+        chunks = []
+        with pytest.raises(EngineShutdown) as exc_info:
+            async for chunk in handler.generate_locally(request, self._make_context()):
+                chunks.append(chunk)
+
+        assert chunks == []
+        assert exc_info.value.__cause__ is error
+        await handler._engine_death_shutdown
+        handler._initiate_shutdown.assert_awaited_once_with(error)
+
+    @pytest.mark.asyncio
+    @pytest.mark.core
+    @pytest.mark.parametrize(
         "error_msg",
         [
             'Guided decoding error: [12:00:00] json_schema_converter.cc:1: Unsupported type "invalid_type"',
@@ -2119,16 +2175,13 @@ class TestGenerateLocally:
             "sampling_options": {},
         }
         try:
-            chunks = [
-                chunk
-                async for chunk in handler.generate_locally(
-                    request, self._make_context()
-                )
-            ]
+            with pytest.raises(EngineShutdown):
+                async for _ in handler.generate_locally(request, self._make_context()):
+                    pass
+            await handler._engine_death_shutdown
         finally:
             release.set()
 
-        assert chunks == [{"finish_reason": {"error": str(error)}, "token_ids": []}]
         assert exit_calls == [1]
         handler.runtime.shutdown.assert_called_once()
         engine.shutdown.assert_not_called()
