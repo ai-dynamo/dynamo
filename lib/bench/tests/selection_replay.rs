@@ -230,9 +230,10 @@ fn a_saturation_run_names_what_set_its_rate() {
     // (the bench's own threads, the index): shares of the window they held requests back.
     // Neither past the 5% limit: only the admission window paced the run.
     assert_eq!(Bottleneck::of(0.04, 0.05), Bottleneck::AdmissionSlots);
-    // The index past the limit, for at least twice as long as the bench, whose share
-    // is then the refill after each hold.
+    // The index past the limit and the bench under it.
     assert_eq!(Bottleneck::of(0.04, 0.06), Bottleneck::EventApplication);
+    // Both past the limit, the index for at least twice as long: the bench's share is
+    // then the refill after each hold.
     assert_eq!(Bottleneck::of(0.14, 0.36), Bottleneck::EventApplication);
     assert_eq!(Bottleneck::of(0.125, 0.25), Bottleneck::EventApplication);
     // The bench past the limit and the index short of twice that: the bench held the

@@ -400,7 +400,6 @@ impl Shared {
         outstanding.saturating_sub(self.host.partition.scheduler().pending_count())
     }
 
-    /// Saturation: the index is too far behind to issue a request.
     fn index_behind(&self) -> bool {
         self.index_backlog.load(Ordering::Acquire) > self.index_gate
     }
@@ -1105,7 +1104,6 @@ fn sample(shared: &Shared, mut perf: PerfControl) -> Result<(Vec<Sample>, Option
             window = Some(Counters::read(shared).since(at_open));
             perf.send("disable")?;
         }
-        // In saturation one reading serves the request issuer and the sample.
         let backlog = saturation.then(|| {
             let backlog = index_backlog(shared);
             shared.index_backlog.store(backlog, Ordering::Release);
