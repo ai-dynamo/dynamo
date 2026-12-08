@@ -224,7 +224,7 @@ fn original_prepared_query(
                 "prepared dispatch references missing source entry {source_ordinal} for worker {worker_id}"
             )
         })?;
-    let WorkerTraceEntry::Request(hashes) = &entry.entry else {
+    let WorkerTraceEntry::Request { hashes, .. } = &entry.entry else {
         anyhow::bail!(
             "prepared dispatch query points to non-query source entry {source_ordinal} for worker {worker_id}"
         );

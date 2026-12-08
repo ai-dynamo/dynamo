@@ -281,7 +281,12 @@ hybrid worker can resume a cached prefix only at a block where it holds a state
 checkpoint for every recurrent group, so the router caps its match at its
 deepest checkpoint. The flag implies `--router-lookup`.
 
-- Each worker declares itself hybrid before the run.
+- Each worker declares itself hybrid before the run. The declaration starts
+  the checkpoint table's lanes, so it is made before the coordinator is pinned
+  to `--query-issuer-cpu`: the lanes run on the backend's CPUs.
+- Each lookup passes the most blocks the engine can reuse for the prompt, as
+  the scheduler derives it from the prompt's token count: an engine always
+  computes the final prompt token. The limit caps hybrid workers only.
 - After each store a worker owns, on any tier, the blocks the policy picks
   become checkpoints on that tier. A checkpoint is published as a Dynamo
   worker publishes it: one tagged `Stored`, the engine's recurrent groups

@@ -14,7 +14,8 @@ use dynamo_kv_hashing::routing::compute_seq_hash_for_block;
 use dynamo_kv_indexer::host::{
     Indexer, KvIndexerInterface, KvRouterError, LowerTierIndexers, LowerTierMatchDetails,
     LowerTierQueryOptions, ObservationError, SyncIndexer, ThreadPoolIndexer,
-    ThreadPoolObservationPlan, TieredMatchDetails, query_lower_tiers_with_options,
+    ThreadPoolObservationPlan, TieredMatchDetails, max_reusable_blocks,
+    query_lower_tiers_with_options,
 };
 use dynamo_router_protocol::worker::WorkerWithDpRank;
 use serde::Serialize;
@@ -62,6 +63,9 @@ enum OperationKind {
 struct QuerySpec {
     start: u32,
     len: u32,
+    /// The most blocks the engine can reuse for the prompt, as the scheduler derives it from
+    /// the prompt's token count. It caps hybrid workers in the router's lookup.
+    reusable: u32,
     /// The worker the trace sent the request to.
     worker: u32,
     valid: bool,
@@ -162,6 +166,31 @@ pub struct PreparedOpenLoopTrial {
 }
 
 impl PreparedOpenLoopTrial {
+    /// Declare the trial's workers as hybrid on `router`, and wait until the router lists
+    /// them. Nothing for a router that is not hybrid.
+    ///
+    /// The first declaration starts the threads of the router's checkpoint lanes, and a thread
+    /// inherits the CPU mask of the thread that starts it. A caller that pins itself to the
+    /// query-issuer CPU for the run calls this first, so the lanes get the backend's CPUs.
+    /// [`run_open_loop`] declares the fleet again, which changes nothing for a listed worker.
+    pub async fn declare_hybrid_fleet(&self, router: &RouterRun) -> anyhow::Result<()> {
+        if !router.hybrid {
+            return Ok(());
+        }
+        // In one call, as the frontend's reconciler declares a fleet.
+        let fleet: Vec<_> = self
+            .expected_events_by_worker
+            .iter()
+            .map(|&(worker, _)| WorkerWithDpRank::new(worker, 0))
+            .collect();
+        router.indexer.declare_recurrent_layouts(&fleet);
+        // Every worker is hybrid before the first lookup.
+        if let Some(table) = router.checkpoint_table() {
+            table.flush_checkpoints().await?;
+        }
+        Ok(())
+    }
+
     fn page_touch_untimed(&self) {
         let mut checksum = self.benchmark_duration_ns;
         checksum ^= u64::from(self.block_size);
@@ -169,8 +198,10 @@ impl PreparedOpenLoopTrial {
             checksum ^= hash.0;
         }
         for spec in &self.query_corpus.specs {
-            checksum ^=
-                u64::from(spec.start) ^ u64::from(spec.len) ^ u64::from(u8::from(spec.valid));
+            checksum ^= u64::from(spec.start)
+                ^ u64::from(spec.len)
+                ^ u64::from(spec.reusable)
+                ^ u64::from(u8::from(spec.valid));
         }
         for entry in &self.dispatch {
             checksum ^= entry.deadline_ns
@@ -252,15 +283,20 @@ pub(crate) fn prepare_mooncake_corpus(
             for (source_ordinal, entry) in trace.iter().enumerate() {
                 let deadline_ns = entry.timestamp_us.saturating_mul(1_000);
                 let (payload, query_spec) = match &entry.entry {
-                    WorkerTraceEntry::Request(hashes) => {
+                    WorkerTraceEntry::Request {
+                        hashes,
+                        input_length,
+                    } => {
                         let start = u32::try_from(hash_slab.len())?;
                         let len = u32::try_from(hashes.len())?;
+                        let reusable = max_reusable_blocks(*input_length, prepared.block_size);
                         hash_slab.extend_from_slice(hashes);
                         (
                             MooncakeOperationPayload::Query,
                             QuerySpec {
                                 start,
                                 len,
+                                reusable: u32::try_from(reusable)?,
                                 worker: u32::try_from(worker_id)?,
                                 valid: true,
                             },
@@ -440,14 +476,20 @@ impl RouterRun {
         }
     }
 
-    async fn lookup(&self, hashes: &[LocalBlockHash]) -> Result<TieredMatchDetails, KvRouterError> {
+    /// One lookup, as the scheduler makes it. `reusable_blocks` is the most blocks the engine
+    /// can reuse for the prompt.
+    async fn lookup(
+        &self,
+        hashes: &[LocalBlockHash],
+        reusable_blocks: u32,
+    ) -> Result<TieredMatchDetails, KvRouterError> {
         self.indexer
             .find_tiered_matches_ref_with_limit(
                 hashes,
                 LowerTierQueryOptions {
                     retain_kv_transfer_chain: self.retain_kv_transfer_chain,
                 },
-                Some(hashes.len()),
+                Some(reusable_blocks as usize),
             )
             .await
     }
@@ -529,6 +571,10 @@ struct QueryLaneResult {
     completions: Box<[QueryCompletion]>,
     written: usize,
     failure: QueryLaneFailure,
+    /// When the lane's last routing decision was recorded, if it recorded any. A lookup's
+    /// completion is taken before its decision is recorded, so the run ends here at the
+    /// earliest.
+    last_recorded_ns: Option<u64>,
 }
 
 /// One routing lookup, as the router makes it: CRTC alone, or the device match seeding the
@@ -569,6 +615,7 @@ async fn query_lane_worker<T: SyncIndexer>(
     let mut completions = vec![QueryCompletion::default(); lane.capacity()].into_boxed_slice();
     let mut consumed = 0usize;
     let mut failure = QueryLaneFailure::None;
+    let mut last_recorded_ns = None;
     let _ = ready.send(());
     loop {
         let published = lane.published();
@@ -594,7 +641,7 @@ async fn query_lane_worker<T: SyncIndexer>(
             };
             let started_ns = elapsed_ns(epoch);
             if let Some(router) = &router {
-                let tiered = black_box(router.lookup(hashes).await);
+                let tiered = black_box(router.lookup(hashes, spec.reusable).await);
                 let looked_up_ns = elapsed_ns(epoch);
                 let mut completion = QueryCompletion::routed(id, started_ns, &tiered);
                 // The scheduler drops the result once it has read it, so the lookup's time
@@ -608,6 +655,7 @@ async fn query_lane_worker<T: SyncIndexer>(
                 // After the lookup's time: the router records a decision once it has one.
                 if router.records_decisions {
                     router.record_decision(spec.worker, hashes).await;
+                    last_recorded_ns = Some(elapsed_ns(epoch));
                 }
                 continue;
             }
@@ -644,6 +692,7 @@ async fn query_lane_worker<T: SyncIndexer>(
         completions,
         written: consumed,
         failure,
+        last_recorded_ns,
     }
 }
 
@@ -1232,17 +1281,7 @@ pub async fn run_open_loop<T: SyncIndexer>(
         if trial.totals.cleared_events > 0 {
             anyhow::bail!("a hybrid run does not model a clear, and the corpus has one");
         }
-        // In one call, as the frontend's reconciler declares a fleet.
-        let fleet: Vec<_> = trial
-            .expected_events_by_worker
-            .iter()
-            .map(|&(worker, _)| WorkerWithDpRank::new(worker, 0))
-            .collect();
-        router.indexer.declare_recurrent_layouts(&fleet);
-        // Every worker is hybrid before the first lookup.
-        if let Some(table) = router.checkpoint_table() {
-            table.flush_checkpoints().await?;
-        }
+        trial.declare_hybrid_fleet(router).await?;
     }
     if let Some(lower) = &lower_tier
         && trial.totals.kvcr.stored_events > 0
@@ -1271,7 +1310,7 @@ pub async fn run_open_loop<T: SyncIndexer>(
         let end = start + spec.len as usize;
         let hashes = &trial.query_corpus.hashes[start..end];
         match &router {
-            Some(router) => drop(black_box(router.lookup(hashes).await)),
+            Some(router) => drop(black_box(router.lookup(hashes, spec.reusable).await)),
             None => drop(black_box(lookup(
                 &indexer,
                 lower_tier.as_deref(),
@@ -1514,10 +1553,15 @@ fn last_completion_ns(
     query_results: &[QueryLaneResult],
     snapshot: &dynamo_kv_indexer::host::ThreadPoolObservationSnapshot,
 ) -> Option<u64> {
+    // A lane's last decision is recorded after its last lookup completed.
     let last_query = query_results
         .iter()
-        .flat_map(|lane| &lane.completions[..lane.written])
-        .map(|completion| completion.finished_ns)
+        .flat_map(|lane| {
+            let lookups = lane.completions[..lane.written]
+                .iter()
+                .map(|completion| completion.finished_ns);
+            lookups.chain(lane.last_recorded_ns)
+        })
         .max();
     let last_event = snapshot
         .buffers

@@ -204,7 +204,12 @@ pub struct MooncakeBenchmarkConfig {
 /// A single entry in a worker's merged benchmark timeline.
 #[derive(Clone)]
 pub(crate) enum WorkerTraceEntry {
-    Request(Vec<LocalBlockHash>),
+    Request {
+        hashes: Vec<LocalBlockHash>,
+        /// The prompt's length in tokens: the router derives from it how many blocks the
+        /// engine can reuse.
+        input_length: usize,
+    },
     Event {
         event: KvCacheEvent,
         storage_tier: StorageTier,
@@ -351,14 +356,15 @@ fn merge_event_worker_trace(
             let request = requests.next().expect("peeked request must exist");
             merged.push(WorkerTrace {
                 timestamp_us: request.timestamp_us,
-                entry: WorkerTraceEntry::Request(
-                    request
+                entry: WorkerTraceEntry::Request {
+                    hashes: request
                         .replay_hashes
                         .local_block_hashes
                         .into_iter()
                         .map(LocalBlockHash)
                         .collect(),
-                ),
+                    input_length: request.input_length,
+                },
             });
         } else {
             let event = events.next().expect("peeked event must exist");
@@ -464,7 +470,7 @@ pub(crate) fn prepare_scaled_benchmark(
         let mut checkpoints_live = HashSet::new();
         for entry in timeline {
             match &entry.entry {
-                WorkerTraceEntry::Request(hashes) => {
+                WorkerTraceEntry::Request { hashes, .. } => {
                     totals.requests += 1;
                     totals.request_blocks += hashes.len();
                 }

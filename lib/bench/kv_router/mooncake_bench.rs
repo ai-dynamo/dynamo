@@ -510,6 +510,11 @@ async fn run_backend<T: dynamo_kv_indexer::host::SyncIndexer>(
     open_config: OpenLoopConfig,
 ) -> anyhow::Result<OpenLoopResult> {
     let coordinator_cpus = open_config.backend_cpus.clone();
+    // The fleet's first declaration starts the checkpoint lanes' threads. Declared inside the
+    // run, they would inherit the coordinator's pin to the query-issuer CPU.
+    if let Some(router) = &router {
+        trial.declare_hybrid_fleet(router).await?;
+    }
     if let Some(cpu) = open_config.query_issuer_cpu {
         pin_current_thread_to_cpus(&[cpu])?;
     }
