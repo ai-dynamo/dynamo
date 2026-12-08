@@ -3755,6 +3755,7 @@ dependencies = [
  "dynamo-kv-router",
  "dynamo-scheduler",
  "dynamo-slot-tracker",
+ "dynamo-worker-selection",
  "fastrand",
  "libc",
  "parking_lot",
