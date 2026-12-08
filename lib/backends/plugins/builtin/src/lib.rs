@@ -12,6 +12,9 @@ use std::sync::OnceLock;
 use dynamo_backend_common::plugins::{EnginePluginRegistry, EnginePluginRegistryError};
 
 static INSTALLED: OnceLock<EnginePluginRegistry> = OnceLock::new();
+/// What [`engine_plugin_registry`] returns while nothing is installed. It is kept apart from
+/// `INSTALLED` so that reading the fallback does not make a later install fail.
+static SHIPPED: OnceLock<EnginePluginRegistry> = OnceLock::new();
 
 /// Install the engine plugins a process links, once, at its startup: the Python extension
 /// installs the shipped engines and the image's catalog when it is imported, as it does its
@@ -22,8 +25,10 @@ pub fn install_engine_plugin_registry(registry: EnginePluginRegistry) -> bool {
 
 /// The installed engine plugins, or the shipped ones ([`default_registry`]) when none were
 /// installed.
-pub fn engine_plugin_registry() -> EnginePluginRegistry {
-    INSTALLED.get().cloned().unwrap_or_else(default_registry)
+pub fn engine_plugin_registry() -> &'static EnginePluginRegistry {
+    INSTALLED
+        .get()
+        .unwrap_or_else(|| SHIPPED.get_or_init(default_registry))
 }
 
 /// Register the engine types Dynamo ships. A later catalog that reuses one of these names fails
