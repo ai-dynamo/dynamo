@@ -279,9 +279,8 @@ the Planner reads the same directory, and uses it as its AIS perf model. The mod
 `--model-path` as the model name (the name of the directory when the flag is not given),
 `--engine-type` as the backend and `--ais-nextn` as the speculative decoding depth. The hardware
 and the parallelism are recorded as unknown. Each phase needs at least five measured points; with
-fewer, or with points that do not allow a fit, the mocker does not start. A deprecated AIS input
-next to the directory is an error: `choose one timing provider: AIS or planner_profile_data`.
-With `--extra-engine-args` the directory is not used for timing.
+fewer, or with points that do not allow a fit, the mocker does not start. With
+`--extra-engine-args` the directory is not used for timing.
 
 To keep the tuned models, or to give them to the Python replay API as `ais_perf_model=`, write
 them to a directory that does not exist yet:
@@ -315,81 +314,15 @@ lookup tables:
 - A mocker without `--num-gpu-blocks-override` takes its KV capacity from the profiled decode
   engine (`max_kv_tokens` of the decode data) instead of the default of 16,384 blocks.
 
-The inputs below are deprecated. They still work and print one warning that names the inputs in
-use, for example
-`--ais-perf-model without a value, --ais-backend and --ais-system are deprecated and will be removed in v1.9; use --ais-perf-model VALUE.`
-A deprecated input together with `--ais-perf-model VALUE` or `DYN_AIS_PERF_MODEL` is an error, for
-example `--ais-perf-model cannot be combined with --ais-system`. The `--aic-*` spellings of the
-flat flags are deprecated with them.
-
-<ParamField path="--ais-perf-model (without a value)" type="boolean" default="false" deprecated={true}>
-  **Deprecated.** Use `--ais-perf-model VALUE`. Removed in v1.9.
-
-  Switch form of the flag. It builds the perf model from `--model-path`, `--engine-type` and the
-  flat `--ais-*` flags below. `--aic-perf-model` is the older spelling of the switch and takes no
-  value: `--aic-perf-model takes no value; write --ais-perf-model VALUE`. The switch cannot be
-  combined with `DYN_AIS_PERF_MODEL`:
-  `--ais-perf-model without a value cannot be combined with DYN_AIS_PERF_MODEL`.
-</ParamField>
-
-<ParamField path="--ais-perf-config" type="JSON object or JSON/YAML file" default="null" deprecated={true}>
-  **Deprecated.** Use `--ais-perf-model VALUE`. Removed in v1.9.
-
-  Complete AISimulate `ForwardPassPerfModelConfig`, including immutable worker role,
-  data roots, selection policy and nested estimator controls. Defaults to
-  `estimation_mode: auto` and `fallback_policy: deny`. Do not combine this input
-  with flat AIS identity flags. Cold regression is rejected by Router and Mocker.
-  Mocker and Dynamo Replay require `pp: 1`; pipeline-parallel configurations are rejected.
-</ParamField>
-
-<ParamField path="--ais-system" type="string" default="h200_sxm when AIS is enabled" deprecated={true}>
-  **Deprecated.** Use `--ais-perf-model VALUE`. Removed in v1.9.
-
-  AIS system name used with the deprecated switch. The raw CLI value is unset when omitted; runtime
-  resolution uses `h200_sxm` when AIS modeling is enabled.
-</ParamField>
-
-<ParamField path="--ais-backend" type="string" default="--engine-type" deprecated={true}>
-  **Deprecated.** Use `--ais-perf-model VALUE`. Removed in v1.9.
-
-  Backend used for AIS performance-data lookup. Set it only to model timing for a different backend
-  than the simulated scheduler.
-
-  <span className="enum-values"><span className="enum-label">Allowed values:</span> <Badge intent="note" minimal>vllm</Badge> <Badge intent="note" minimal>sglang</Badge> <Badge intent="note" minimal>trtllm</Badge></span>
-</ParamField>
-
-<ParamField path="--ais-backend-version" type="string" default="auto" deprecated={true}>
-  **Deprecated.** Use `--ais-perf-model VALUE`. Removed in v1.9.
-
-  AIS performance-database version. Use `current`, `previous`, or `next` when the slot is available
-  for the selected system and backend, or specify a version assigned to one of those slots.
-  When unset, uses the release database's `current` slot.
-</ParamField>
-
-<ParamField path="--ais-tp-size" type="integer" default="1" deprecated={true}>
-  **Deprecated.** Use `--ais-perf-model VALUE`. Removed in v1.9.
-
-  Tensor-parallel size for AIS latency prediction. Affects only AIS performance-model lookups, not
-  mocker scheduling.
-</ParamField>
-
-<ParamField path="--ais-moe-tp-size" type="integer" default="null" deprecated={true}>
-  **Deprecated.** Use `--ais-perf-model VALUE`. Removed in v1.9.
-
-  Mixture-of-Experts tensor-parallel size for AIS latency prediction. Required by some MoE models.
-</ParamField>
-
-<ParamField path="--ais-moe-ep-size" type="integer" default="null" deprecated={true}>
-  **Deprecated.** Use `--ais-perf-model VALUE`. Removed in v1.9.
-
-  Mixture-of-Experts expert-parallel size for AIS latency prediction. Required by some MoE models.
-</ParamField>
-
-<ParamField path="--ais-attention-dp-size" type="integer" default="null" deprecated={true}>
-  **Deprecated.** Use `--ais-perf-model VALUE`. Removed in v1.9.
-
-  Attention data-parallel size for AIS latency prediction. Required by some MoE models.
-</ParamField>
+<Note>
+v1.9 removed the AIS inputs that v1.8 deprecated: `--ais-perf-model` without a value,
+`--aic-perf-model`, `--ais-perf-config`, `--ais-system`, `--ais-backend`, `--ais-backend-version`,
+`--ais-tp-size`, `--ais-moe-tp-size`, `--ais-moe-ep-size`, `--ais-attention-dp-size`, and the
+`--aic-*` spellings of these flags. `--ais-perf-model` without a value is the argument error
+`argument --ais-perf-model: expected one argument`, and each of the other flags is an argument
+error such as `unrecognized arguments: --ais-system h200_sxm`. For the config key that replaces
+each flag, see [Deprecations](../general/releases/deprecations.mdx#v190).
+</Note>
 
 <ParamField path="--gpu-memory-utilization" type="float" default="0.9">
   vLLM GPU memory fraction used for AIS KV-capacity estimation.

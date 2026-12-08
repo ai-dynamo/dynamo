@@ -26,19 +26,14 @@ import numpy as np
 import yaml
 from aisim_core.sdk.perf_database import get_latest_database_version
 
-from dynamo.common.ais_perf_model import AIS_OLD_INPUTS_REMOVE_IN, load_document
+from dynamo.common.ais_perf_model import load_document
 from dynamo.common.configuration.utils import join_names
 from dynamo.common.utils.paths import get_workspace_dir
-from dynamo.mocker.args import build_mocker_parser, set_ais_perf_model_attributes
-from dynamo.mocker.config import old_ais_perf_inputs
+from dynamo.mocker.args import build_mocker_parser
 from dynamo.planner.config.aic_interpolation_spec import AICInterpolationSpec
 from dynamo.planner.config.backend_components import MockerComponentName
-from dynamo.planner.config.parallelization import (
-    PickedParallelConfig,
-    picked_to_aic_model_config_kwargs,
-)
+from dynamo.planner.config.parallelization import PickedParallelConfig
 from dynamo.planner.config.planner_config import (
-    AISPerfModelSpec,
     AISPerfModelValue,
     PlannerConfig,
     PlannerPreDeploymentSweepMode,
@@ -49,7 +44,6 @@ from dynamo.profiler.utils.config import (
     get_component_dict,
     get_main_container,
     get_main_container_dict,
-    remove_all_argument_occurrences,
     set_argument_value,
     set_unique_env_value,
 )
@@ -296,10 +290,6 @@ def generate_mocker_config(
     workers so each mocker pod pulls its latency model directly from the
     AIConfigurator SDK at runtime — no NPZ round-trip through the profiler.
 
-    When ``overrides.dgd`` adds an argument that needs the old AIS worker
-    arguments, every worker keeps those instead, unless the override gives
-    ``--ais-perf-model`` a value.
-
     Returns:
         The mocker DGD config dict (no planner, no ConfigMaps).
 
@@ -321,22 +311,10 @@ def generate_mocker_config(
 
     model = dgdr.model
     ais_workers = _mocker_ais_worker_picks(aic_spec)
-    inject_ais_args = _inject_mocker_ais_args
     if ais_workers:
-        override = dgdr.overrides.dgd if dgdr.overrides is not None else None
-        _refuse_ais_perf_model_value_in_command(override)
-        names = _old_ais_override_arguments(override)
-        if names:
-            logger.warning(
-                "overrides.dgd sets %s: the generated mocker workers keep the old "
-                "AIS arguments (--ais-perf-model without a value plus --ais-* "
-                "flags), which are deprecated and will be removed in %s; to end "
-                "this, write --ais-perf-model VALUE in the override and remove its "
-                "old --ais-* arguments",
-                join_names(names),
-                AIS_OLD_INPUTS_REMOVE_IN,
-            )
-            inject_ais_args = _inject_mocker_ais_args_old_form
+        _refuse_ais_perf_model_value_in_command(
+            dgdr.overrides.dgd if dgdr.overrides is not None else None
+        )
     for worker_name in _mocker_worker_names():
         component = get_component_dict(mocker_config, worker_name)
         if component:
@@ -348,7 +326,7 @@ def generate_mocker_config(
             args_list = set_argument_value(args_list, "--model-name", model)
             pick = ais_workers.get(worker_name) if ais_workers else None
             if pick is not None and aic_spec is not None:
-                args_list = inject_ais_args(args_list, aic_spec, pick)
+                args_list = _inject_mocker_ais_args(args_list, aic_spec, pick)
             main_container["args"] = args_list
 
     return mocker_config
@@ -513,45 +491,6 @@ def _inject_mocker_ais_args(
     return args_list
 
 
-def _inject_mocker_ais_args_old_form(
-    args_list: list,
-    aic_spec: AICInterpolationSpec,
-    pick: PickedParallelConfig,
-) -> list:
-    """Inject the deprecated ``--ais-*`` flags onto one mocker worker's args list.
-
-    The mocker simulates vllm/sglang scheduling; for trtllm AIC data we keep
-    the default ``--engine-type`` and only override ``--ais-backend`` so the
-    perf-model lookups point at the correct database.
-    """
-    kwargs = picked_to_aic_model_config_kwargs(pick)
-    if "--ais-perf-model" not in args_list:
-        args_list.append("--ais-perf-model")
-    args_list = set_argument_value(args_list, "--ais-backend", aic_spec.backend)
-    backend_version = get_latest_database_version(
-        system=aic_spec.system, backend=aic_spec.backend
-    )
-    if backend_version is not None:
-        args_list = set_argument_value(
-            args_list, "--ais-backend-version", backend_version
-        )
-    args_list = set_argument_value(args_list, "--ais-system", aic_spec.system)
-    args_list = set_argument_value(args_list, "--ais-tp-size", str(kwargs["tp_size"]))
-    for field in ("moe_tp_size", "moe_ep_size"):
-        flag = "--ais-" + field.replace("_", "-")
-        if kwargs["moe_tp_size"] * kwargs["moe_ep_size"] > 1:
-            args_list = set_argument_value(args_list, flag, str(kwargs[field]))
-        else:
-            # Dense picks use (1, 1) as a sentinel, not an MoE topology.
-            args_list = remove_all_argument_occurrences(args_list, flag)
-    args_list = set_argument_value(
-        args_list, "--ais-attention-dp-size", str(kwargs["attention_dp_size"])
-    )
-    if aic_spec.backend in ("vllm", "sglang"):
-        args_list = set_argument_value(args_list, "--engine-type", aic_spec.backend)
-    return args_list
-
-
 class _OverrideArguments(argparse.ArgumentParser):
     """A parser for an argument list that a deployment override writes.
 
@@ -582,11 +521,8 @@ def _read_as_mocker(args: list[str]) -> Optional[argparse.Namespace]:
 
     What is not a mocker argument is skipped.
     """
-    parser = _mocker_parser()
     try:
-        namespace, _ = parser.parse_known_args(list(args))
-        # The variable of this process is not the worker's.
-        set_ais_perf_model_attributes(parser, namespace, None)
+        namespace, _ = _mocker_parser().parse_known_args(list(args))
     except ValueError:
         return None
     return namespace
@@ -644,33 +580,6 @@ def _refuse_ais_perf_model_value_in_command(override: Any) -> None:
                 "value instead, because the generated args come after the command. "
                 "Write --ais-perf-model VALUE in the container's args list"
             )
-
-
-def _old_ais_override_arguments(override: Any) -> list[str]:
-    """Return the override arguments that need the old AIS worker arguments.
-
-    They are an old ``--ais-*`` flag, ``--extra-engine-args``, ``--model-path``
-    and a ``--ais-perf-model`` without a value; none if any list gives it one.
-    """
-    names: list[str] = []
-    for args in _override_argument_lists(override):
-        read = _read_as_mocker(args)
-        if read is None:
-            continue
-        if read.ais_perf_model_value is not None:
-            # A value anywhere makes every generated worker use the new
-            # argument: the mocker takes the last value typed and refuses an
-            # old flag next to it.
-            return []
-        found = old_ais_perf_inputs(read)
-        if read.extra_engine_args is not None:
-            found.append("--extra-engine-args")
-        if read.model_path is not None:
-            found.append("--model-path")
-        for name in found:
-            if name not in names:
-                names.append(name)
-    return names
 
 
 def add_planner_to_config(
@@ -958,9 +867,6 @@ def _stated_configs(
     A complete config comes checked and with every default. A config that
     takes keys from a source comes with only the keys written next to it.
     """
-    if isinstance(value, AISPerfModelSpec):
-        # A dataset profile is written under its worker type and nothing else.
-        return {role: value.roles.get(role, {"worker_type": role}) for role in roles}
     document = load_document(value)
     stated = {}
     for role in roles:
@@ -1010,18 +916,13 @@ def build_ais_perf_model_spec(
 
     written = planner.ais_perf_model
     if written is not None:
-        # A message names a config the way its form writes it.
-        name, joiner = (
-            ("ais_perf_model.roles.{}", ".")
-            if isinstance(written, AISPerfModelSpec)
-            else ("ais_perf_model entry for {}", ": ")
-        )
         stated = _stated_configs(written, picks)
         not_compared: dict[str, list[str]] = {}
         for role, pick in picks.items():
             if pick is None:
                 raise ValueError(
-                    f"cannot validate {name.format(role)} without a selected deployment"
+                    f"cannot validate ais_perf_model entry for {role} without a "
+                    "selected deployment"
                 )
             selected = _perf_model_config(
                 pick,
@@ -1040,7 +941,7 @@ def build_ais_perf_model_spec(
                     chosen = 1 if chosen is None else chosen
                 if authored != chosen:
                     raise ValueError(
-                        f"{name.format(role)}{joiner}{field}={authored!r} "
+                        f"ais_perf_model entry for {role}: {field}={authored!r} "
                         f"conflicts with selected deployment {field}={chosen!r}"
                     )
         if not_compared:

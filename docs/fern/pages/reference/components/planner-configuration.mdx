@@ -175,12 +175,10 @@ When `optimization_target` is `throughput`, `latency`, or `load`, the Planner fo
   interpolation sweep. The retired `aic_perf_model` and `hf_id` / pick shape
   are rejected.
 
-  The `roles` and `dataset_profiles` keys are the deprecated form of the value. They
-  still work, and the Planner prints one warning that names the keys in use, for example
-  `ais_perf_model.roles is deprecated and will be removed in v1.9; use ais_perf_model with one perf model config or a list of configs (one per worker_type).`
-  `roles` and `dataset_profiles` can be written together when they name different worker
-  types. Either of them next to any other key is an error, for example
-  `ais_perf_model mixes the old form (roles, dataset_profiles) with other keys (model); write one form`.
+  v1.9 removed the `roles` and `dataset_profiles` keys, the form of the value that v1.8
+  deprecated. They are unknown keys now: `ais_perf_model: unknown keys: roles`. Write each
+  item of `roles` as a config of the list, and each item of `dataset_profiles` as a config
+  with `from: {dataset: {root, manifest}}`.
 </ParamField>
 
 <Indent>
@@ -219,37 +217,6 @@ When `optimization_target` is `throughput`, `latency`, or `load`, the Planner fo
     count of 16 maps to `bins_per_axis: [4, 4]`. Unknown fields are rejected by
     AISimulate. See the [AISimulate core API](https://github.com/ai-dynamo/aisimulate/blob/main/docs/core-api.md).
   </ParamField>
-  <ParamField path="roles" type="object" default="{}" deprecated={true}>
-    **Deprecated.** Use a list of configs. Removed in v1.9.
-
-    Maps deployment roles to complete upstream `ForwardPassPerfModelConfig` objects.
-    Supply `prefill` and `decode` for `disagg`, the matching single role for `prefill`
-    or `decode`, and `aggregated` for `agg`. Each key must match `worker_type`.
-    Each required role must appear in exactly one of `roles` and `dataset_profiles`.
-    A role takes the config keys above.
-  </ParamField>
-  <ParamField path="dataset_profiles" type="object" default="{}" deprecated={true}>
-    **Deprecated.** Use `from: {dataset: {root, manifest}}` in a config. Removed in v1.9.
-
-    Maps `prefill`, `decode`, or `aggregated` to an execution-profile manifest in a
-    local AISimulate dataset. The manifest supplies the complete
-    canonical configuration; Planner does not override its model, runtime, or pin.
-  </ParamField>
-  <ParamField path="dataset_profiles.&lt;role&gt;.root" type="string" deprecated={true}>
-    **Deprecated.** Use `from.dataset.root` in a config. Removed in v1.9.
-
-    Required absolute path to the dataset snapshot already installed in the container.
-    Planner performs no downloads and needs no Hugging Face credentials.
-  </ParamField>
-  <ParamField path="dataset_profiles.&lt;role&gt;.manifest" type="string" deprecated={true}>
-    **Deprecated.** Use `from.dataset.manifest` in a config. Removed in v1.9.
-
-    Required path relative to `root`, selecting an execution-profile manifest for that
-    role. AISimulate validates artifact hashes, the compiled graph, and retained inputs.
-    Planner prepares a private temporary directory once per role/source and retains it
-    across worker-limit changes. Provide writable temporary storage and bundled or
-    existing local model metadata. Restart Planner to adopt changed dataset contents.
-  </ParamField>
 </Indent>
 
 ### Local execution-profile datasets
@@ -282,8 +249,11 @@ ais_perf_model:
 
 Set the paths to the installed snapshot and its selected manifest; `manifest` is relative
 to `root`. For disaggregated serving, supply separate `prefill` and `decode` entries. For
-`mode: agg`, use an `aggregated` entry whose profile contains both phase graphs. Restart
-Planner to adopt changed dataset contents. Canonical prepared configs
+`mode: agg`, use an `aggregated` entry whose profile contains both phase graphs. AISimulate
+validates artifact hashes, the compiled graph, and retained inputs. Planner performs no
+downloads and needs no Hugging Face credentials. It prepares each dataset once, in a private
+temporary directory, so provide writable temporary storage, and restart Planner to adopt
+changed dataset contents. Canonical prepared configs
 containing `estimator_config.op_level.execution_profile` also work as a config without `from`.
 
 Planner applies its existing workload estimates, including queue scaling,
@@ -1208,7 +1178,7 @@ The Planner enforces these cross-field rules at startup and rejects a config tha
 - `global_planner_namespace` is required when `environment` is `global-planner`.
 - Under `optimization_target: load`, prefill modes require `prefill_scale_up_queue_tokens` > `prefill_scale_down_queue_tokens`, and decode modes require `decode_scale_up_kv_rate` > `decode_scale_down_kv_rate`.
 - At least one scaling mode must be enabled. Under any `optimization_target` other than `sla`, the Planner forces load scaling on and throughput scaling off and ignores `ttft_ms` / `itl_ms`. The only exception is retune-only mode: `retune` set with both `enable_load_scaling` and `enable_throughput_scaling` explicitly `false` (see [Retune](#retune-experimental)).
-- When `ais_perf_model` is set, it must have an entry for every worker type of the mode: `prefill` and `decode` for `disagg`, the matching worker type for `prefill`/`decode`, or `aggregated` for `agg`. One config without `worker_type` covers every worker type. The retired `aic_perf_model` input is rejected. Unknown keys written in the config are rejected when the config is loaded. For a config without `from` that the mode uses, wrong values and a missing `systems_paths` directory or state snapshot are rejected then too, as for the deprecated `roles` form. For a config with `from`, the file it names is read, and its values and keys are checked, when the Planner first uses the config.
+- When `ais_perf_model` is set, it must have an entry for every worker type of the mode: `prefill` and `decode` for `disagg`, the matching worker type for `prefill`/`decode`, or `aggregated` for `agg`. One config without `worker_type` covers every worker type. The retired `aic_perf_model` input is rejected. Unknown keys written in the config are rejected when the config is loaded. For a config without `from` that the mode uses, wrong values and a missing `systems_paths` directory or state snapshot are rejected then too. For a config with `from`, the file it names is read, and its values and keys are checked, when the Planner first uses the config.
 - `scheduling.scale_interval_seconds` must evenly divide `load_adjustment_interval_seconds` and, when throughput scaling is enabled, `throughput_adjustment_interval_seconds`.
 - When both scaling modes are enabled, `load_adjustment_interval_seconds` must be shorter than `throughput_adjustment_interval_seconds`.
 - `load_scale_cooldown_seconds` and `load_scale_down_spacing_request_factor` must be finite and `0` or greater. `load_scale_down_hold_share_ticks` must be `0` or greater and at most `100`. `load_scale_down_min_completion_ratio` must be greater than `0` and at most `1`. `throughput_target_utilization` must be greater than `0` and at most `2`. None of these fields accepts `inf` or `nan`.

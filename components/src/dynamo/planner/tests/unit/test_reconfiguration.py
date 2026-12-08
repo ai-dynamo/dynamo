@@ -673,7 +673,6 @@ _AIS_CONTENT = {"model": "test-model", "system": "test-system", "backend": "vllm
 @pytest.mark.parametrize(
     "ais_perf_model",
     [
-        pytest.param({"roles": {"decode": _AIS_CONTENT}}, id="old-roles"),
         pytest.param({**_AIS_CONTENT, "tp": 2}, id="one-config"),
         pytest.param(
             [
@@ -684,7 +683,7 @@ _AIS_CONTENT = {"model": "test-model", "system": "test-system", "backend": "vllm
         ),
     ],
 )
-def test_reconfiguration_keeps_every_form(ais_perf_model):
+def test_reconfiguration_keeps_the_ais_perf_model(ais_perf_model):
     config = PlannerConfig(
         namespace="test-ns",
         mode="decode",

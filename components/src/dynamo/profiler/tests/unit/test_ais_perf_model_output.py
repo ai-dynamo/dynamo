@@ -6,9 +6,7 @@
 import copy
 import functools
 import json
-import logging
 import re
-import sys
 from pathlib import Path
 
 import pytest
@@ -24,7 +22,6 @@ try:
         PlannerConfig,
         PlannerPreDeploymentSweepMode,
     )
-    from dynamo.profiler import __main__ as profiler_main
     from dynamo.profiler.utils import dgd_generation
     from dynamo.profiler.utils.dgdr_v1beta1_types import (
         DynamoGraphDeploymentRequestSpec,
@@ -161,7 +158,7 @@ def test_engine_type_is_written_for_an_engine_the_mocker_has(
     ],
 )
 @pytest.mark.usefixtures("no_ais_environment")
-def test_old_and_new_arguments_give_same_engine_args(
+def test_generated_arguments_build_engine_args(
     monkeypatch, installed_database_version, backend, pick, with_version, worker
 ):
     # The version comes from the installed timing data, which the mocker
@@ -174,19 +171,16 @@ def test_old_and_new_arguments_give_same_engine_args(
     interpolation = _interpolation(backend, pick)
     start = _worker_arguments() + ["--disaggregation-mode", worker]
     start += ["--num-gpu-blocks-override", "1024"]
-    old = dgd_generation._inject_mocker_ais_args_old_form(
-        list(start), interpolation, pick
-    )
-    new = dgd_generation._inject_mocker_ais_args(list(start), interpolation, pick)
-    assert ("backend_version" in _perf_model(new)) is with_version
+    arguments = dgd_generation._inject_mocker_ais_args(list(start), interpolation, pick)
+    written = _perf_model(arguments)
+    assert ("backend_version" in written) is with_version
 
-    with pytest.warns(FutureWarning, match=r"use --ais-perf-model VALUE\.$"):
-        old_engine_args = build_mocker_engine_args(parse_args(old))
-    new_engine_args = build_mocker_engine_args(parse_args(new))
+    engine_args = build_mocker_engine_args(parse_args(arguments))
 
-    assert new_engine_args == old_engine_args
-    timing = new_engine_args["engine"]["timing_model"]["config"]
+    timing = engine_args["engine"]["timing_model"]["config"]
     assert (timing["backend"], timing["worker_type"]) == (backend, worker)
+    # Every key the profiler wrote reaches the engine as written.
+    assert {key: timing[key] for key in written} == written
 
 
 def test_profiler_built_planner_value_is_a_list(database_version):
@@ -242,7 +236,7 @@ def test_profiler_built_value_round_trips(database_version):
     assert read_back.ais_perf_model == value
 
 
-def test_user_written_new_form_is_kept_as_written():
+def test_user_written_value_is_kept_as_written():
     written = [
         _config(worker_type="prefill", tp=2),
         _config(
@@ -259,7 +253,7 @@ def test_user_written_new_form_is_kept_as_written():
     assert value is not planner.ais_perf_model
 
 
-def test_user_written_new_form_conflict_text():
+def test_user_written_value_conflict_text():
     planner = _planner("decode", _config(tp=4))
 
     text = (
@@ -288,55 +282,6 @@ def test_model_comes_from_model_path_or_request_model(database_version):
 
     assert _perf_model(served)["model"] == "served/model"
     assert _perf_model(requested)["model"] == interpolation.hf_id
-
-
-@pytest.fixture
-def profiling_runs(monkeypatch):
-    """Replace the profiling run that ``main()`` starts; return the requests it got."""
-    requests = []
-
-    async def run_profile(dgdr, ops):
-        requests.append(dgdr)
-
-    monkeypatch.setattr(profiler_main, "run_profile", run_profile)
-    root = logging.getLogger()
-    handlers, level = list(root.handlers), root.level
-    yield requests
-    # main() configures the root logger and adds a log file handler to it.
-    for handler in root.handlers[:]:
-        if handler not in handlers:
-            root.removeHandler(handler)
-            handler.close()
-    root.setLevel(level)
-
-
-def test_profiler_main_warns_once_for_old_form(monkeypatch, tmp_path, profiling_runs):
-    old_form = {"roles": {"decode": {"model": "m", "system": "s", "backend": "vllm"}}}
-    config = {
-        "model": MODEL,
-        "features": {
-            "planner": {
-                "mode": "decode",
-                "optimization_target": "sla",
-                "ais_perf_model": old_form,
-            }
-        },
-    }
-    argv = ["profiler", "--config", json.dumps(config), "--output-dir", str(tmp_path)]
-    monkeypatch.setattr(sys, "argv", argv)
-
-    text = (
-        "ais_perf_model.roles is deprecated and will be removed in v1.9; use "
-        "ais_perf_model with one perf model config or a list of configs "
-        "(one per worker_type)."
-    )
-    with pytest.warns(FutureWarning, match=f"^{re.escape(text)}$") as caught:
-        profiler_main.main()
-
-    assert len(caught) == 1
-    # The warning points at the line of main() that starts the profiling run.
-    assert caught[0].filename == profiler_main.__file__
-    assert len(profiling_runs) == 1
 
 
 def _argument_lists(node):

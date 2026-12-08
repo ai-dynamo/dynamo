@@ -4,7 +4,6 @@
 """Unit tests for AISimulate and AIConfigurator interpolation in profiler DGD generation."""
 
 import logging
-import re
 from pathlib import Path
 
 import pandas as pd
@@ -740,16 +739,12 @@ def test_profiler_preserves_explicit_estimator_config(tmp_path):
         mode="decode",
         optimization_target="sla",
         ais_perf_model={
-            "roles": {
-                "decode": {
-                    "model": "Qwen/Qwen3-32B",
-                    "system": "h200_sxm",
-                    "backend": "vllm",
-                    "estimation_mode": "fpm_regression",
-                    "systems_paths": [str(tmp_path)],
-                    "estimator_config": {"fpm_regression": {"min_observations": 30}},
-                }
-            }
+            "model": "Qwen/Qwen3-32B",
+            "system": "h200_sxm",
+            "backend": "vllm",
+            "estimation_mode": "fpm_regression",
+            "systems_paths": [str(tmp_path)],
+            "estimator_config": {"fpm_regression": {"min_observations": 30}},
         },
     )
     dgdr = _dgdr(planner=planner)
@@ -799,18 +794,16 @@ def test_profiler_rejects_estimator_identity_that_disagrees_with_deployment(
         mode="decode",
         optimization_target="sla",
         ais_perf_model={
-            "roles": {
-                "decode": {
-                    "model": "Qwen/Qwen3-32B",
-                    "system": "h200_sxm",
-                    "backend": "vllm",
-                    "estimation_mode": "fpm_regression",
-                    **configured,
-                }
-            }
+            "model": "Qwen/Qwen3-32B",
+            "system": "h200_sxm",
+            "backend": "vllm",
+            "estimation_mode": "fpm_regression",
+            **configured,
         },
     )
-    with pytest.raises(ValueError, match=rf"roles\.decode\.{conflict}=.*conflicts"):
+    with pytest.raises(
+        ValueError, match=rf"^ais_perf_model entry for decode: {conflict}=.*conflicts"
+    ):
         build_ais_perf_model_spec(
             _dgdr(planner=planner),
             best_prefill_pick=None,
@@ -838,7 +831,7 @@ def _checked_value(planner: PlannerConfig, prefill_pick=None, decode_pick=None):
 
 # The file an entry names is read by the Planner; here it does not exist.
 _TEMPLATE = "/missing/template.yaml"
-_DATASET_PROFILE = {"root": "/not-mounted-yet/dataset", "manifest": "profile.json"}
+_DATASET = {"root": "/not-mounted-yet/dataset", "manifest": "profile.json"}
 _COMPLETE = {"model": "Qwen/Qwen3-32B", "system": "h200_sxm", "backend": "vllm"}
 _EVERY_FIELD = (
     "model, system, backend, tp, pp, attention_dp, moe_tp_size, moe_ep_size "
@@ -909,12 +902,12 @@ def _generation_warnings(caplog) -> list[str]:
         ),
         pytest.param(
             "disagg",
-            {
-                "roles": {"prefill": {**_COMPLETE, "tp": 2}},
-                "dataset_profiles": {"decode": _DATASET_PROFILE},
-            },
+            [
+                {**_COMPLETE, "worker_type": "prefill", "tp": 2},
+                {"worker_type": "decode", "from": {"dataset": _DATASET}},
+            ],
             f"decode: {_EVERY_FIELD}",
-            id="old-roles-and-dataset-profile",
+            id="list-with-one-dataset-entry",
         ),
     ],
 )
@@ -965,19 +958,13 @@ def test_no_warning_when_every_field_is_compared(caplog, written):
     assert _generation_warnings(caplog) == []
 
 
-@pytest.mark.parametrize(
-    "written,name",
-    [
-        pytest.param(
-            {"roles": {"decode": _COMPLETE}}, "ais_perf_model.roles.decode", id="old"
-        ),
-        pytest.param(dict(_COMPLETE), "ais_perf_model entry for decode", id="config"),
-    ],
-)
-def test_written_value_needs_a_selected_deployment(written, name):
-    planner = _written_planner("decode", written)
+def test_written_value_needs_a_selected_deployment():
+    planner = _written_planner("decode", dict(_COMPLETE))
 
-    with pytest.raises(ValueError, match=f"^cannot validate {re.escape(name)} without"):
+    with pytest.raises(
+        ValueError,
+        match="^cannot validate ais_perf_model entry for decode without",
+    ):
         _checked_value(planner, decode_pick=None)
 
 
@@ -991,15 +978,11 @@ NEW_AIS_ARGUMENTS = [
     "--engine-type",
     "vllm",
 ]
-OLD_AIS_ARGUMENTS = (
-    "--ais-perf-model --ais-backend vllm --ais-backend-version 0.24.0 "
-    "--ais-system h200_sxm --ais-tp-size 2 --ais-attention-dp-size 1 "
-    "--engine-type vllm"
-).split()
 
 # Arguments an override adds to a worker.
 MOCKER_COMMAND = ["python3", "-m", "dynamo.mocker"]
-OLD_FLAG = ["--ais-system", "h100_sxm"]
+# A flag the mocker read until v1.9.
+REMOVED_FLAG = ["--ais-system", "h100_sxm"]
 VALUE = ["--ais-perf-model", "perf_model.yaml"]
 
 
@@ -1074,97 +1057,21 @@ def _ais_arguments(workers: dict[str, list[str]]) -> dict[str, list[str]]:
     }
 
 
-@pytest.mark.parametrize(
-    "override,names",
-    [
-        pytest.param(
-            _args_override(["--speedup-ratio", "2.0", "--ais-perf-model"]),
-            "--ais-perf-model without a value",
-            id="perf-model-without-a-value",
-        ),
-        # The mocker's parser reads the list: an --aic- spelling is named by
-        # the full --ais- name.
-        pytest.param(
-            _args_override(["--aic-system", "s"]), "--ais-system", id="aic-name"
-        ),
-        pytest.param(
-            _args_override(["--extra-engine-args", "engine.json"]),
-            "--extra-engine-args",
-            id="engine-args",
-        ),
-        # The profiler cannot read a variable of the worker: a value is kept
-        # as typed.
-        pytest.param(
-            _args_override(["--ais-tp-size", "$(TP_SIZE)"]),
-            "--ais-tp-size",
-            id="value-from-a-variable",
-        ),
-        pytest.param(
-            _args_override(["--disaggregation-mode", "$(MODE)", *OLD_FLAG]),
-            "--ais-system",
-            id="choice-from-a-variable",
-        ),
-        pytest.param(
-            _worker_override(
-                decode={
-                    "args": ["--model-path", "Qwen/Qwen3-235B-A22B"],
-                    "command": MOCKER_COMMAND + OLD_FLAG,
-                }
-            ),
-            "--ais-system and --model-path",
-            id="command-then-args",
-        ),
-        # A list the mocker rejects is not a value that keeps the new
-        # arguments: the old flag of the other worker still counts.
-        pytest.param(
-            _worker_override(
-                prefill={"args": ["--ais-perf-model", *VALUE]},
-                decode={"args": OLD_FLAG},
-            ),
-            "--ais-system",
-            id="rejected-list-gives-no-value",
-        ),
-        # A service is read whatever its name; so is a spec.components override.
-        pytest.param(
-            _worker_override(VllmDecodeWorker={"args": OLD_FLAG}),
-            "--ais-system",
-            id="other-service-name",
-        ),
-        pytest.param(
-            {"spec": {"components": [_component("prefill", "prefill", args=OLD_FLAG)]}},
-            "--ais-system",
-            id="spec-components",
-        ),
-    ],
-)
-def test_override_without_a_value_keeps_old_arguments_for_every_worker(
-    mocker_inputs, caplog, override, names
-):
-    with caplog.at_level(logging.WARNING):
-        workers = _mocker_workers(override)
-
-    assert _ais_arguments(workers) == dict.fromkeys(WORKERS, OLD_AIS_ARGUMENTS)
-    assert [record.getMessage().partition(": ")[0] for record in caplog.records] == [
-        f"overrides.dgd sets {names}"
-    ]
-
-
 def test_variable_of_the_profiler_process_is_not_read(mocker_inputs, monkeypatch):
-    # The variable would be a value, and a value keeps the new arguments.
+    # The variable is not a value in the command list of the override.
     monkeypatch.setenv(AIS_PERF_MODEL_ENV, "perf_model.yaml")
 
-    workers = _mocker_workers(_args_override(OLD_FLAG))
+    workers = _mocker_workers(_worker_override(decode={"command": MOCKER_COMMAND}))
 
-    assert _ais_arguments(workers) == dict.fromkeys(WORKERS, OLD_AIS_ARGUMENTS)
+    assert _ais_arguments(workers) == dict.fromkeys(WORKERS, NEW_AIS_ARGUMENTS)
 
 
 @pytest.mark.parametrize(
     "override",
     [
-        # A value in any list decides, whatever else the override holds.
-        pytest.param(_args_override(OLD_FLAG + VALUE), id="value-after-old-flag"),
+        pytest.param(_args_override(VALUE), id="value"),
         pytest.param(
-            _worker_override(prefill={"args": OLD_FLAG}, decode={"args": VALUE}),
+            _worker_override(prefill={"args": REMOVED_FLAG}, decode={"args": VALUE}),
             id="value-for-other-worker",
         ),
         pytest.param(
@@ -1173,26 +1080,42 @@ def test_variable_of_the_profiler_process_is_not_read(mocker_inputs, monkeypatch
             ),
             id="value-after-engine-args-and-model-path",
         ),
-        # Not a mocker option, and one that is no old input: the mocker's
-        # list decides, not the prefix.
-        pytest.param(_args_override(["--ais-model-path", "m"]), id="--ais-model-path"),
         pytest.param(_args_override(["--ais-nextn", "2"]), id="--ais-nextn"),
         pytest.param(
             _args_override(["--planner-profile-data", "profile"]), id="profile-data"
         ),
+        # The profiler cannot read a variable of the worker: a value is kept
+        # as typed.
+        pytest.param(
+            _args_override(["--disaggregation-mode", "$(MODE)"]),
+            id="choice-from-a-variable",
+        ),
         pytest.param(_args_override(["--ais-tp-size", 2]), id="argument-is-a-number"),
-        pytest.param(_args_override(" ".join(OLD_FLAG)), id="arguments-as-text"),
+        pytest.param(_args_override(" ".join(REMOVED_FLAG)), id="arguments-as-text"),
         pytest.param(
             _worker_override(
-                decode={"command": ["sh", "-c", " ".join(MOCKER_COMMAND + OLD_FLAG)]}
+                decode={
+                    "command": ["sh", "-c", " ".join(MOCKER_COMMAND + REMOVED_FLAG)]
+                }
             ),
             id="shell-script",
         ),
+        # A service is read whatever its name; so is a spec.components override.
+        pytest.param(
+            _worker_override(VllmDecodeWorker={"args": REMOVED_FLAG}),
+            id="other-service-name",
+        ),
+        pytest.param(
+            {
+                "spec": {
+                    "components": [_component("prefill", "prefill", args=REMOVED_FLAG)]
+                }
+            },
+            id="spec-components",
+        ),
     ],
 )
-def test_override_with_a_value_or_without_old_input_keeps_new_arguments(
-    mocker_inputs, caplog, override
-):
+def test_override_keeps_generated_arguments(mocker_inputs, caplog, override):
     with caplog.at_level(logging.WARNING):
         workers = _mocker_workers(override)
 
@@ -1200,22 +1123,22 @@ def test_override_with_a_value_or_without_old_input_keeps_new_arguments(
     assert caplog.records == []
 
 
-def _with_old_arguments(arguments: list[str]) -> list[str]:
-    """Return a generated worker's arguments with the old AIS arguments instead."""
-    assert arguments[-len(NEW_AIS_ARGUMENTS) :] == NEW_AIS_ARGUMENTS
-    return arguments[: -len(NEW_AIS_ARGUMENTS)] + OLD_AIS_ARGUMENTS
-
-
 @pytest.mark.parametrize(
     "added",
     [
         pytest.param(["--ais-next", "2"], id="ambiguous-nextn"),
-        pytest.param(["--aic-m", "5"], id="ambiguous-mtp-seed"),
-        pytest.param(["--model", "m", *OLD_FLAG], id="ambiguous-model"),
-        pytest.param(["--ais-system"], id="flag-without-its-value"),
-        pytest.param(["--aic-perf-model", "perf_model.yaml"], id="aic-name-with-value"),
-        pytest.param(["--ais-perf-model", *VALUE], id="with-and-without-a-value"),
-        pytest.param(["--", *OLD_FLAG], id="after-double-dash"),
+        pytest.param(["--model", "m"], id="ambiguous-model"),
+        pytest.param(REMOVED_FLAG, id="removed-flag"),
+        pytest.param(["--aic-system", "s"], id="removed-flag-aic-name"),
+        pytest.param(
+            ["--ais-tp-size", "$(TP_SIZE)"], id="removed-flag-from-a-variable"
+        ),
+        pytest.param(["--aic-perf-model"], id="removed-aic-name"),
+        pytest.param(
+            ["--speedup-ratio", "2.0", "--ais-perf-model"],
+            id="perf-model-without-a-value",
+        ),
+        pytest.param(["--", *VALUE], id="after-double-dash"),
     ],
 )
 def test_override_list_the_mocker_rejects_is_not_read(mocker_inputs, caplog, added):
@@ -1224,11 +1147,9 @@ def test_override_list_the_mocker_rejects_is_not_read(mocker_inputs, caplog, add
 
     assert _ais_arguments(workers) == dict.fromkeys(WORKERS, NEW_AIS_ARGUMENTS)
     assert caplog.records == []
-    # The worker that gets the list does not start, and the old arguments
-    # would not change that.
-    for arguments in (workers["decode"], _with_old_arguments(workers["decode"])):
-        with pytest.raises(SystemExit):
-            parse_args(arguments + added)
+    # The worker that gets the list does not start.
+    with pytest.raises(SystemExit):
+        parse_args(workers["decode"] + added)
 
 
 @pytest.mark.parametrize(
@@ -1242,10 +1163,10 @@ def test_override_list_the_mocker_rejects_is_not_read(mocker_inputs, caplog, add
         ),
         pytest.param(
             {
-                "prefill": {"command": MOCKER_COMMAND + OLD_FLAG},
+                "prefill": {"command": MOCKER_COMMAND + REMOVED_FLAG},
                 "decode": {"command": MOCKER_COMMAND + VALUE},
             },
-            id="old-flag-then-value",
+            id="removed-flag-then-value",
         ),
         pytest.param(
             {"decode": {"command": MOCKER_COMMAND + VALUE, "args": VALUE}},
@@ -1264,13 +1185,12 @@ def test_override_value_in_command_is_refused(mocker_inputs, caplog, containers)
 @pytest.mark.parametrize(
     "override",
     [
-        # With generated AIS arguments the first is refused and the second
-        # makes the workers keep the old arguments, with a warning.
+        # With generated AIS arguments the first is refused.
         pytest.param(
             _worker_override(decode={"command": MOCKER_COMMAND + VALUE}),
             id="value-in-command",
         ),
-        pytest.param(_args_override(OLD_FLAG), id="old-flag"),
+        pytest.param(_args_override(REMOVED_FLAG), id="removed-flag"),
     ],
 )
 def test_override_is_not_read_without_generated_ais_arguments(

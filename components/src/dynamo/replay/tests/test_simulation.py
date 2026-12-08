@@ -1256,7 +1256,10 @@ def test_public_prediction_bootstrap_prefers_canonical_worker_policy():
     )
     raw = yaml.safe_load(path.read_text())
     raw.pop("planner")
-    raw["engine"].update(estimation_mode="op_level", database_mode="SOL")
+    raw["engine"]["ais_perf_model"] = {
+        "estimation_mode": "op_level",
+        "database_mode": "SOL",
+    }
     raw["engine"]["workers"]["aggregated"]["timing"] = {"type": "default"}
     deployment = prediction_to_replay_spec(
         CorePredictionConfig.model_validate(raw)
@@ -1585,8 +1588,8 @@ def test_use_engine_marker_without_engine_perf_model_error(
 
     with pytest.raises(
         ValueError,
-        match=r"^router\.ais_perf_model: \{use: engine\} needs an AIS perf model on "
-        f"the {role} engine; it has none$",
+        match=r"^router\.ais_perf_model: \{use: engine\}, the default, needs an AIS "
+        f"perf model on the {role} engine; it has none$",
     ):
         simulation.DynamoReplayRunnerFactory().create(0).run(replay)
 

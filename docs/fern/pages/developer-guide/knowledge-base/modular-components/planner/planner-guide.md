@@ -95,13 +95,12 @@ Planner's sampling defaults. `fpm_sample_bucket_size: 16` corresponds to a
 are rejected, and so is a worker type that appears twice. The retired
 `aic_perf_model` field and `hf_id` / parallel-pick shape are rejected.
 
-> [!WARNING]
-> **Deprecated.** Use a list of configs. Removed in v1.9. The `roles` and
-> `dataset_profiles` keys of `ais_perf_model` still work and print one warning.
-> `dynamo.replay.run_trace_replay` and `run_synthetic_trace_replay` print it too for a
-> `planner_config` written this way. `roles` and `dataset_profiles` can be written
-> together when they name different worker types. Either of them next to any other key
-> of `ais_perf_model` is an error.
+> [!NOTE]
+> v1.9 removed the `roles` and `dataset_profiles` keys of `ais_perf_model`, which v1.8
+> deprecated. They are rejected as unknown keys (`ais_perf_model: unknown keys: roles`),
+> also in a `planner_config` given to `dynamo.replay.run_trace_replay` or
+> `run_synthetic_trace_replay`. Write a list of configs, and a config with
+> `from: {dataset: {root, manifest}}` for a dataset.
 
 At startup, the planner always tries to fetch self-benchmark results from the `get_perf_metrics` Dynamo endpoint. If unavailable, it falls back to rapid-mode AIC interpolation data or profiler-generated data (npz or JSON) at `profile_results_dir` when configured. These sources are converted to ForwardPassMetrics and used to tune or bootstrap the perf model. With `pre_deployment_sweeping_mode: none`, the planner can still start; throughput decisions report `model_not_ready` until native AIS estimates are available or enough live FPMs have warmed the regression fallback.
 

@@ -23,8 +23,7 @@ from aisim.sweeper.provider import (
 )
 
 from dynamo.aisimulate.domains import ContinuousDomain, expand_domain
-from dynamo.common.ais_perf_model import AIS_OLD_INPUTS_REMOVE_IN, router_perf_config
-from dynamo.common.configuration.utils import Deprecated
+from dynamo.common.ais_perf_model import router_perf_config
 
 from .config import (
     ROUTER_KNOB_DEFAULTS,
@@ -49,16 +48,6 @@ _HOOK = RuntimeHookSpec(
     kind="placement_policy",
     api_version=_ROUTER_HOOK_API_VERSION,
 )
-# The deprecated way to give the router an AIS perf model, and its replacement.
-_OLD_ROUTER_SECTION = (
-    "router.prefill_load_model.type: ais without router.ais_perf_model"
-)
-# The old form also works with an engine that has no AIS perf model, where
-# {use: engine} is an error: the replacement names the form for that engine too.
-_NEW_ROUTER_SECTION = (
-    "router.ais_perf_model: {use: engine} (or a perf model config when the "
-    "engine does not use an AIS perf model)"
-)
 
 
 def _deployment_modes(
@@ -68,18 +57,6 @@ def _deployment_modes(
     if not isinstance(raw_modes, list):
         raise TypeError("core deployment_mode must be a list")
     return [str(mode) for mode in raw_modes]
-
-
-def _can_select_ais(public: RouterRecommendationConfig) -> bool:
-    """Return whether a search can pick the KV router with the AIS load model."""
-    policies = (
-        public.policy.choices if isinstance(public.policy, Choices) else [public.policy]
-    )
-    load_model = public.prefill_load_model.type
-    load_models = (
-        load_model.choices if isinstance(load_model, Choices) else [load_model]
-    )
-    return "kv_router" in policies and "ais" in load_models
 
 
 def _has_explicit_load_model_type(public: RouterRecommendationConfig) -> bool:
@@ -97,20 +74,12 @@ def _float_selection(selection: Mapping[str, JSONValue], name: str) -> float:
     return float(value)
 
 
-def _ais_perf_config_from_candidate(
-    context: CandidateContext,
-    *,
-    enabled: bool,
-    core_search_space: Mapping[str, JSONValue],
-    engine_only: bool = False,
-) -> dict[str, JSONValue] | None:
-    """Return the router perf config of a candidate with the AIS load model.
+def _engine_perf_config(context: CandidateContext) -> dict[str, JSONValue] | None:
+    """Return the AIS perf model config of the engine a candidate's router reads.
 
-    With ``engine_only`` the config must come from the candidate's engine:
-    the result is ``None`` when that engine has no AIS perf model.
+    That is the prefill engine of a disaggregated candidate and the aggregated
+    engine otherwise. The result is ``None`` when it has no AIS perf model.
     """
-    if not enabled:
-        return None
     sample = context.sample
     role = "prefill" if str(sample["deployment_mode"]) == "disagg" else "agg"
     resolved = sample.get("forward_pass_estimators", {})
@@ -137,97 +106,7 @@ def _ais_perf_config_from_candidate(
                     if key not in capacity_fields
                 }
             )
-    if engine_only:
-        return None
-    # Fixed/polynomial worker timing does not create a worker estimator. The
-    # Router may still select an AIS load estimate: use the same Core-owned
-    # role request builder, retaining policies, roots and estimator controls.
-    from aisim.sweeper.config import SearchSpace
-    from aisim.sweeper.forward_pass_estimator import ForwardPassEstimatorResolver
-
-    request_space = dict(core_search_space)
-    request_space.setdefault("model_name", sample["model_name"])
-    request_space.setdefault("hardware_sku", sample["hardware_sku"])
-    request_space.setdefault("backend", [sample["backend"]])
-    request_space.setdefault("backend_version", sample.get("backend_version"))
-    prefix = "prefill_" if role == "prefill" else ""
-    request_sample = dict(sample)
-    for field in ("pp", "moe_tp", "moe_ep"):
-        request_sample.setdefault(prefix + field, 1)
-    request_sample.setdefault(role + "_block_size", None)
-    resolver = ForwardPassEstimatorResolver(SearchSpace.model_validate(request_space))
-    return resolver._request(request_sample, role).to_dict()
-
-
-def _ais_perf_config_from_prediction(
-    context: PredictionAdapterContext, *, enabled: bool
-) -> dict[str, JSONValue] | None:
-    if not enabled:
-        return None
-    from dataclasses import fields
-
-    from aisim_core.sdk import ForwardPassPerfModelConfig
-
-    engine = context.engine
-    role = (
-        "prefill"
-        if str(engine.get("mode", "aggregated")) == "disaggregated"
-        else "aggregated"
-    )
-    workers = engine.get("workers")
-    if not isinstance(workers, Mapping) or not isinstance(workers.get(role), Mapping):
-        raise TypeError(f"AIS router load model requires engine.workers.{role}")
-    worker = workers[role]
-    parallel = worker.get("parallelism", {})
-    timing = worker.get("timing", {})
-    # Controls are selected using the upstream schema, including newly added
-    # canonical fields; worker timing settings override engine-level settings.
-    names = {field.name for field in fields(ForwardPassPerfModelConfig)}
-    config = {
-        key: deepcopy(value)
-        for key, value in engine.items()
-        if key in names and value is not None
-    }
-    config.update(
-        {
-            key: deepcopy(value)
-            for key, value in timing.items()
-            if key in names and value is not None
-        }
-    )
-    fpm_parquet_path = timing.get("fpm_parquet_path")
-    if fpm_parquet_path is not None:
-        interpolation = config.setdefault("estimator_config", {}).setdefault(
-            "fpm_interpolation", {}
-        )
-        if interpolation.get("fpm_parquet_path", fpm_parquet_path) != fpm_parquet_path:
-            raise ValueError(
-                "conflicting fpm_parquet_path and "
-                "estimator_config.fpm_interpolation.fpm_parquet_path"
-            )
-        interpolation["fpm_parquet_path"] = fpm_parquet_path
-    config.update(
-        model=engine["model"],
-        system=worker.get("hardware") or engine["hardware"],
-        backend=engine["backend"],
-        worker_type=role,
-        tp=parallel.get("tensor", 1),
-        pp=parallel.get("pipeline", 1),
-        attention_dp=parallel.get("attention_data", 1),
-    )
-    moe_tp, moe_ep = parallel.get("moe_tensor", 1), parallel.get("moe_expert", 1)
-    if moe_tp * moe_ep > 1:
-        config.update(moe_tp_size=moe_tp, moe_ep_size=moe_ep)
-    cache = worker.get("kv_cache", {})
-    if cache.get("block_size") is not None:
-        config["kv_block_size"] = cache["block_size"]
-    speculation = engine.get("speculation")
-    if isinstance(speculation, Mapping):
-        config["speculation"] = {
-            "kind": speculation["kind"],
-            "params": {"num_speculative_tokens": speculation["num_speculative_tokens"]},
-        }
-    return ForwardPassPerfModelConfig(**config).to_dict()
+    return None
 
 
 class DynamoRouterSweepConfigProvider:
@@ -238,9 +117,6 @@ class DynamoRouterSweepConfigProvider:
     config_adapter_api_version = 3
     # Keep the implemented provider ABI independent from the installed consumer.
     api_version = _PROVIDER_API_VERSION
-    # One object warns once about the deprecated router section: a
-    # recommendation compiles a prediction for each candidate it selects.
-    _warned_old_router_section = False
 
     def compile_prediction(
         self,
@@ -263,16 +139,12 @@ class DynamoRouterSweepConfigProvider:
         if public.policy_config is not None:
             router_config["router_policy_config"] = public.policy_config
         written = public.ais_perf_model
-        old_form = written is None and public.prefill_load_model.type == "ais"
         perf_config: dict[str, JSONValue]
-        if written is None:
-            perf_config = {
-                "ais_perf_config": _ais_perf_config_from_prediction(
-                    context, enabled=old_form
-                )
-            }
-        elif written == USE_ENGINE_PERF_MODEL:
-            # The replay runner fills the config from the engine it builds.
+        if public.prefill_load_model.type != "ais":
+            perf_config = {"ais_perf_config": None}
+        elif written is None or written == USE_ENGINE_PERF_MODEL:
+            # {use: engine}, which is also the default: the replay runner
+            # fills the config from the engine it builds.
             perf_config = {"ais_perf_config": None, "ais_perf_config_from_engine": True}
         else:
             worker_type = (
@@ -281,7 +153,7 @@ class DynamoRouterSweepConfigProvider:
                 else "aggregated"
             )
             perf_config = {"ais_perf_config": router_perf_config(written, worker_type)}
-        result = AdapterReplaySpec(
+        return AdapterReplaySpec(
             config=concrete,
             runtime_hooks=(
                 RuntimeHookSpec(
@@ -301,37 +173,15 @@ class DynamoRouterSweepConfigProvider:
                 ),
             ),
         )
-        if old_form and not self._warned_old_router_section:
-            # The flag is set after the call: a warning that a filter turns
-            # into an error was not shown, and the next compile raises it again.
-            Deprecated(_NEW_ROUTER_SECTION, remove_in=AIS_OLD_INPUTS_REMOVE_IN).warn(
-                _OLD_ROUTER_SECTION, stacklevel=2
-            )
-            self._warned_old_router_section = True
-        return result
 
     def compile_recommendation(
         self,
         config: Mapping[str, JSONValue],
         context: RecommendationAdapterContext,
     ) -> AdapterSearchPlan:
-        public = RouterRecommendationConfig.model_validate(config)
-        plan = self._compile_public_search(public, context.sweep)
-        # Only a section that writes the load model type wrote the old form.
-        # Without it ais is a default choice, and those candidates read the
-        # perf model of their engine.
-        old_form = (
-            public.ais_perf_model is None
-            and _has_explicit_load_model_type(public)
-            and _can_select_ais(public)
+        return self._compile_public_search(
+            RouterRecommendationConfig.model_validate(config), context.sweep
         )
-        if old_form and not self._warned_old_router_section:
-            # Set after the call, as in compile_prediction.
-            Deprecated(_NEW_ROUTER_SECTION, remove_in=AIS_OLD_INPUTS_REMOVE_IN).warn(
-                _OLD_ROUTER_SECTION, stacklevel=2
-            )
-            self._warned_old_router_section = True
-        return plan
 
     def _compile_public_search(
         self,
@@ -360,13 +210,14 @@ class DynamoRouterSweepConfigProvider:
                 state={
                     "public_schema": True,
                     "ais_perf_model": deepcopy(written),
-                    "core_search_space": deepcopy(dict(context.core_search_space)),
                 },
             )
-        # A section that writes neither the key nor the load model type
-        # searches ais as a default choice, as if it wrote {use: engine}.
+        # A section that does not write the load model type searches ais as a
+        # default choice: a candidate whose engine has no AIS perf model is
+        # then left out. Without the key the router reads the perf model of
+        # the engine, as with {use: engine}.
         by_default = written is None and not _has_explicit_load_model_type(public)
-        if by_default:
+        if written is None:
             written = USE_ENGINE_PERF_MODEL
         # A written value is read here, once per searched worker type, and
         # the plan keeps what was read: its candidates stay the same when a
@@ -423,7 +274,6 @@ class DynamoRouterSweepConfigProvider:
                     "public_schema": True,
                     "conditional_public": True,
                     **perf_model_state,
-                    "core_search_space": deepcopy(dict(context.core_search_space)),
                 },
                 potential_runtime_hooks=(_HOOK,),
             )
@@ -442,7 +292,6 @@ class DynamoRouterSweepConfigProvider:
             state={
                 "public_schema": True,
                 **perf_model_state,
-                "core_search_space": deepcopy(dict(context.core_search_space)),
             },
             potential_runtime_hooks=(_HOOK,),
         )
@@ -488,7 +337,6 @@ class DynamoRouterSweepConfigProvider:
             state={
                 "search_space": space.model_dump(mode="json"),
                 "public_schema": public_schema,
-                "core_search_space": deepcopy(dict(context.core_search_space)),
             },
             potential_runtime_hooks=(_HOOK,) if kv_router_possible else (),
         )
@@ -549,19 +397,11 @@ class DynamoRouterSweepConfigProvider:
             }
         else:
             concrete_config = {"mode": mode, **router_config}
-        uses_ais = public_schema and load_model == "ais"
-        # Absent in a plan made by generate_search_space, None when the
-        # router section writes the ais load model without the key: both keep
-        # the old sources.
-        written = plan.state.get("ais_perf_model")
-        ais_perf_config: dict[str, JSONValue] | None
-        if not uses_ais or written is None:
-            ais_perf_config = _ais_perf_config_from_candidate(
-                context,
-                enabled=uses_ais,
-                core_search_space=plan.state.get("core_search_space", {}),
-            )
-        else:
+        ais_perf_config: dict[str, JSONValue] | None = None
+        if public_schema and load_model == "ais":
+            # A plan made by generate_search_space has no place for the key:
+            # ais is one of its default choices, read from the engine.
+            written = plan.state.get("ais_perf_model", USE_ENGINE_PERF_MODEL)
             concrete_config["ais_perf_model"] = deepcopy(written)
             worker_type = (
                 "prefill"
@@ -569,14 +409,9 @@ class DynamoRouterSweepConfigProvider:
                 else "aggregated"
             )
             if written == USE_ENGINE_PERF_MODEL:
-                ais_perf_config = _ais_perf_config_from_candidate(
-                    context,
-                    enabled=True,
-                    core_search_space=plan.state.get("core_search_space", {}),
-                    engine_only=True,
-                )
+                ais_perf_config = _engine_perf_config(context)
                 if ais_perf_config is None:
-                    if plan.state.get("ais_perf_model_by_default"):
+                    if plan.state.get("ais_perf_model_by_default", True):
                         # The section did not ask for the ais load model, so
                         # the search goes on without this candidate.
                         raise InfeasibleCandidate(
@@ -584,8 +419,8 @@ class DynamoRouterSweepConfigProvider:
                             f"perf model on the {worker_type} engine; it has none"
                         )
                     raise ValueError(
-                        "router.ais_perf_model: {use: engine} needs an AIS perf "
-                        f"model on the {worker_type} engine; it has none"
+                        "router.ais_perf_model: {use: engine}, the default, needs "
+                        f"an AIS perf model on the {worker_type} engine; it has none"
                     )
             else:
                 ais_perf_config = deepcopy(plan.state["ais_perf_configs"][worker_type])

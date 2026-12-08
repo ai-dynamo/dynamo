@@ -11,9 +11,8 @@ import pytest
 from dynamo.mocker.args import (
     build_mocker_parser,
     parse_args,
-    set_ais_perf_model_attributes,
+    set_ais_perf_model_source,
 )
-from dynamo.mocker.config import old_ais_perf_inputs
 from tests.utils.ais_perf_model import AIS_PERF_MODEL_ENV
 
 pytestmark = [
@@ -84,28 +83,34 @@ def test_reads_the_argument_list_of_another_mocker(monkeypatch):
     parser = build_mocker_parser({})
 
     namespace, rest = parser.parse_known_args(
-        ["--ais-sys", "h100_sxm", "--aic-perf-model", "--not-a-mocker-flag", "x"]
+        ["--ais-perf-m", "theirs.yaml", "--ais-sys", "h100_sxm", "--not-a-flag", "x"]
     )
     # The other mocker's variable is empty, which counts as unset.
-    set_ais_perf_model_attributes(parser, namespace, "")
+    set_ais_perf_model_source(namespace, "")
 
-    assert rest == ["--not-a-mocker-flag", "x"]
-    assert namespace.ais_perf_model_without_value is True
-    assert namespace.ais_perf_model_value is None
-    assert namespace.ais_perf_model_source is None
-    assert old_ais_perf_inputs(namespace) == [
-        "--ais-perf-model without a value",
-        "--ais-system",
-    ]
+    # A removed flag is not a mocker flag any more.
+    assert rest == ["--ais-sys", "h100_sxm", "--not-a-flag", "x"]
+    assert namespace.ais_perf_model_value == "theirs.yaml"
+    assert namespace.ais_perf_model_source == "--ais-perf-model"
 
 
-def test_conflicting_uses_are_an_error_of_the_given_parser():
+@pytest.mark.parametrize("env", ["", "theirs.yaml"])
+def test_value_of_another_mocker_comes_from_its_variable(env, monkeypatch):
+    monkeypatch.setenv(AIS_PERF_MODEL_ENV, "ours.yaml")
+    namespace = build_mocker_parser({}).parse_args([])
+
+    set_ais_perf_model_source(namespace, env)
+
+    assert namespace.ais_perf_model_value == (env or None)
+    assert namespace.ais_perf_model_source == (AIS_PERF_MODEL_ENV if env else None)
+
+
+def test_error_is_an_error_of_the_given_parser():
     class Raising(argparse.ArgumentParser):
         def error(self, message):
             raise ValueError(message)
 
     parser = build_mocker_parser({}, Raising(add_help=False))
 
-    namespace = parser.parse_args(["--ais-perf-model"])
-    with pytest.raises(ValueError, match="without a value cannot be combined with"):
-        set_ais_perf_model_attributes(parser, namespace, "theirs.yaml")
+    with pytest.raises(ValueError, match="--ais-perf-model: expected one argument"):
+        parser.parse_args(["--ais-perf-model"])

@@ -7,8 +7,6 @@
 
 from __future__ import annotations
 
-from copy import deepcopy
-
 import pytest
 
 pytest.importorskip(
@@ -29,13 +27,6 @@ pytestmark = [
     pytest.mark.gpu_0,
     pytest.mark.planner,
 ]
-
-# For tests of the sources that the deprecated router section reads (the AIS
-# load model without ``ais_perf_model``). Its warning is tested in
-# test_router_ais_perf_model_key.py.
-_old_router_section = pytest.mark.filterwarnings(
-    "ignore:router.prefill_load_model.type:FutureWarning"
-)
 
 
 def _sweep_context() -> SweepContext:
@@ -326,103 +317,6 @@ def test_public_router_policy_config_reaches_runtime_config() -> None:
         )
 
 
-@_old_router_section
-def test_public_router_ais_load_model_reaches_runtime_config() -> None:
-    replay_spec = create_provider().compile_prediction(
-        {
-            "policy": "kv_router",
-            "prefill_load_model": {"type": "ais"},
-        },
-        PredictionAdapterContext(
-            engine={
-                "mode": "aggregated",
-                "model": "example/model",
-                "hardware": "h200_sxm",
-                "backend": "vllm",
-                "backend_version": "0.11.0",
-                "workers": {
-                    "aggregated": {
-                        "parallelism": {
-                            "tensor": 1,
-                            "attention_data": 1,
-                            "moe_tensor": 1,
-                            "moe_expert": 1,
-                        }
-                    }
-                },
-            },
-            traffic={},
-            evaluation={},
-        ),
-    )
-
-    hook_config = replay_spec.runtime_hooks[0].config
-    assert hook_config["router_config"]["router_prefill_load_model"] == "ais"
-    from aisim_core.sdk import ForwardPassPerfModelConfig
-
-    assert (
-        hook_config["ais_perf_config"]
-        == ForwardPassPerfModelConfig(
-            backend="vllm",
-            system="h200_sxm",
-            model="example/model",
-            backend_version="0.11.0",
-            worker_type="aggregated",
-        ).to_dict()
-    )
-
-
-@pytest.mark.parametrize("nested_path", [None, "matching", "conflicting"])
-def test_public_router_preserves_external_fpm_path_and_controls(
-    tmp_path, nested_path
-) -> None:
-    roots = [tmp_path / "first", tmp_path / "second"]
-    for root in roots:
-        root.mkdir()
-    fpm_path = str(tmp_path / "forward.parquet")
-    controls = {"correction": {"enabled": False}}
-    if nested_path is not None:
-        controls["fpm_interpolation"] = {
-            "fpm_parquet_path": fpm_path
-            if nested_path == "matching"
-            else str(tmp_path / "other.parquet")
-        }
-    engine = {
-        "mode": "disaggregated",
-        "model": "example/model",
-        "hardware": "h200_sxm",
-        "backend": "vllm",
-        "workers": {
-            "prefill": {
-                "timing": {
-                    "estimation_mode": "fpm_interpolation",
-                    "fpm_parquet_path": fpm_path,
-                    "systems_paths": [str(root) for root in roots],
-                    "estimator_config": controls,
-                },
-            }
-        },
-    }
-    original = deepcopy(engine)
-    context = PredictionAdapterContext(engine=engine, traffic={}, evaluation={})
-    public = {"policy": "kv_router", "prefill_load_model": {"type": "ais"}}
-    if nested_path == "conflicting":
-        with pytest.raises(ValueError, match="conflicting fpm_parquet_path"):
-            create_provider().compile_prediction(public, context)
-    else:
-        with pytest.warns(FutureWarning, match="without router.ais_perf_model"):
-            replay_spec = create_provider().compile_prediction(public, context)
-        perf_config = replay_spec.runtime_hooks[0].config["ais_perf_config"]
-        assert perf_config["worker_type"] == "prefill"
-        assert perf_config["systems_paths"] == [str(root) for root in roots]
-        assert perf_config["estimation_mode"] == "fpm_interpolation"
-        assert perf_config["estimator_config"] == {
-            "correction": {"enabled": False},
-            "fpm_interpolation": {"fpm_parquet_path": fpm_path},
-        }
-    assert engine == original
-
-
 def test_router_public_schema_rejects_internal_fields_and_supports_ranges() -> None:
     adapter = create_provider()
     context = RecommendationAdapterContext(
@@ -524,10 +418,7 @@ def test_mixed_router_policy_preserves_continuous_and_log_ranges() -> None:
     assert round_robin.runtime_hooks == ()
 
 
-@_old_router_section
-def test_candidate_ais_materialization_preserves_independent_router_controls(
-    tmp_path,
-) -> None:
+def test_candidate_ais_materialization_copies_the_engine_perf_model() -> None:
     adapter = create_provider()
     plan = adapter.compile_recommendation(
         {
@@ -563,26 +454,6 @@ def test_candidate_ais_materialization_preserves_independent_router_controls(
         ),
     )
 
-    controls = {"fpm_regression": {"sampling": {"bins_per_axis": [2, 8]}}}
-    plan.state["core_search_space"].update(
-        {
-            "systems_paths": [str(tmp_path)],
-            "role_estimator_controls": {
-                "agg": {
-                    "estimation_mode": "fpm_regression",
-                    "estimator_config": controls,
-                }
-            },
-        }
-    )
-    fallback = adapter.materialize_candidate(plan, selection, context)
-    fallback_config = fallback.runtime_hooks[0].config["ais_perf_config"]
-    assert fallback_config["worker_type"] == "aggregated"
-    assert fallback_config["moe_tp_size"] is None
-    assert fallback_config["moe_ep_size"] is None
-    assert fallback_config["systems_paths"] == [str(tmp_path)]
-    assert fallback_config["estimation_mode"] == "fpm_regression"
-    assert fallback_config["estimator_config"] == controls
     canonical = {
         "model": "example/model",
         "system": "h200_sxm",

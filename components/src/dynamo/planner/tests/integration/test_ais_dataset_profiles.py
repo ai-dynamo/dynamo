@@ -165,11 +165,12 @@ def dataset_profile(request, tmp_path, monkeypatch):
         mode=phase,
         backend="vllm",
         pre_deployment_sweeping_mode="none",
-        ais_perf_model={
-            "dataset_profiles": {
-                phase: {"root": str(root), "manifest": "manifest.json"}
+        ais_perf_model=[
+            {
+                "worker_type": phase,
+                "from": {"dataset": {"root": str(root), "manifest": "manifest.json"}},
             }
-        },
+        ],
     )
     return planner, root, phase
 
@@ -221,10 +222,8 @@ def test_dataset_predicts_after_source_removal_and_capability_rebuild(dataset_pr
     model = _model(restored, phase)
     assert model.has_sufficient_data()
     assert _query(model, phase) == pytest.approx(0.006)
-    prepared = model._profile_directory.name
     shutil.rmtree(root)
     model.update_capabilities(replace(model._capabilities, max_kv_tokens=200))
-    assert model._profile_directory.name == prepared
     assert _query(model, phase) == pytest.approx(0.006)
     # Capability limits and dependency defaults do not change the profile pin.
     assert (
@@ -269,12 +268,17 @@ def test_profile_capacity_uses_existing_planner_workload(dataset_profile):
 def test_dataset_role_mismatch_and_tampering_fail(dataset_profile):
     config, root, phase = dataset_profile
     wrong = "decode" if phase == "prefill" else "prefill"
-    source = config.ais_perf_model.dataset_profiles.pop(phase)
-    config.ais_perf_model.dataset_profiles[wrong] = source
-    with pytest.raises(ValueError, match="worker_type"):
+    (entry,) = config.ais_perf_model
+    entry["worker_type"] = wrong
+    with pytest.raises(ValueError, match='is for worker type "prefill", not "decode"'):
         _model(config, wrong)
-    config.ais_perf_model.dataset_profiles = {phase: source}
-    (root / "profile.json").write_text("{}")
+    entry["worker_type"] = phase
+    # A dataset is prepared once in a process, so the changed file is in a copy
+    # that was not read yet.
+    changed = root.with_name("changed")
+    shutil.copytree(root, changed)
+    (changed / "profile.json").write_text("{}")
+    entry["from"]["dataset"]["root"] = str(changed)
     with pytest.raises(ValueError, match="integrity"):
         _model(config, phase)
 
@@ -434,12 +438,15 @@ def test_dataset_preserves_builtin_planner_estimates(tmp_path, monkeypatch, role
             ),
         )
         for spec in [
-            {"roles": {role: config}},
-            {
-                "dataset_profiles": {
-                    role: {"root": str(root), "manifest": "manifest.json"}
+            config,
+            [
+                {
+                    "worker_type": role,
+                    "from": {
+                        "dataset": {"root": str(root), "manifest": "manifest.json"}
+                    },
                 }
-            },
+            ],
         ]
     ]
     assert all(model.has_sufficient_data() for model in models)

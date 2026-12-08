@@ -93,7 +93,7 @@ def test_parses_without_notices_or_local_files(
                 "--enforce-disagg",
                 "--model-path",
                 "/not/a/local/dir",
-                "--ais-perf-config",
+                "--ais-perf-model",
                 "/not/a/local/file.yaml",
             ]
         )
@@ -102,6 +102,6 @@ def test_parses_without_notices_or_local_files(
     assert namespace.model_path == "/not/a/local/dir"
     assert not hasattr(namespace, "admission_control")
     # The AISimulate perf-model flags name local files and are not registered.
-    assert unknown == ["--ais-perf-config", "/not/a/local/file.yaml"]
+    assert unknown == ["--ais-perf-model", "/not/a/local/file.yaml"]
     assert not caplog.records
     assert not recwarn

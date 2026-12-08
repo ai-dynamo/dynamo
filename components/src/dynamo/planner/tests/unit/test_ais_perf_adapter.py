@@ -14,7 +14,7 @@ try:
 except ImportError:
     pytest.skip("forward_pass_metrics not available", allow_module_level=True)
 
-from dynamo.planner.config.planner_config import AISPerfModelSpec, PlannerConfig
+from dynamo.planner.config.planner_config import PlannerConfig
 from dynamo.planner.core.perf_model import ais_adapter
 from dynamo.planner.core.perf_model.ais_adapter import PlannerEnginePerfModel
 from dynamo.planner.core.state_machine import PlannerScalingState
@@ -97,17 +97,12 @@ def _config(
     speculative_nextn: int = 0,
 ) -> PlannerConfig:
     return PlannerConfig.model_construct(
-        ais_perf_model=AISPerfModelSpec(
-            roles={
-                role: {
-                    "model": "Qwen/Qwen3-0.6B",
-                    "system": "h200_sxm",
-                    "backend": "vllm",
-                    "attention_dp": dp,
-                }
-                for role in ("prefill", "decode", "aggregated")
-            },
-        ),
+        ais_perf_model={
+            "model": "Qwen/Qwen3-0.6B",
+            "system": "h200_sxm",
+            "backend": "vllm",
+            "attention_dp": dp,
+        },
         max_num_fpm_samples=16,
         load_min_observations=min_observations,
         fpm_sample_bucket_size=16,

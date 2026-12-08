@@ -273,8 +273,8 @@ report = run_synthetic_trace_replay(
   reads. It requires `router_mode="kv_router"` and a `router_config` with
   `router_prefill_load_model="ais"`. It reads the `prefill` config of a disaggregated replay and
   the `aggregated` config otherwise. A KV router replay whose `router_config` sets
-  `router_prefill_load_model="ais"` needs this keyword. Without it, and without the deprecated
-  `ais_perf_config`, both functions raise a `ValueError`:
+  `router_prefill_load_model="ais"` needs this keyword. Without it both functions raise a
+  `ValueError`:
   `router_prefill_load_model='ais' requires router_ais_perf_model=`. With
   `router_mode="kv_router"`, the keyword without a `router_config`, or with one that does not
   set that load model, is a `ValueError` too:
@@ -300,18 +300,12 @@ prefixes, and the words depend on the value. An unknown `backend` name, for exam
 with `invalid AIS perf config` for `router_ais_perf_model`; `tp: 0` in a `router_ais_perf_model`
 value is a `RuntimeError` whose message starts with `AIS model construction failed`.
 
-<Warning>
-**Deprecated.** Use `router_ais_perf_model=`. Removed in v1.9. The `ais_perf_config` keyword of
-both functions still works and emits a `FutureWarning`:
-`ais_perf_config= is deprecated and will be removed in v1.9; use router_ais_perf_model=.`
-Passing both keywords is an error: `ais_perf_config= cannot be combined with router_ais_perf_model=`.
-A mistake made with the deprecated keyword is still reported by the replay itself, which names
-`ais_perf_config`, for example `ais_perf_config requires router_mode='kv_router'`.
-
-A `planner_config` that writes `ais_perf_model` with the `roles` or `dataset_profiles` keys still
-works too, and both functions emit one `FutureWarning` for it, for example
-`ais_perf_model.roles is deprecated and will be removed in v1.9; use ais_perf_model with one perf model config or a list of configs (one per worker_type).`
-</Warning>
+<Note>
+v1.9 removed the `ais_perf_config` keyword of both functions, which v1.8 deprecated. Passing it
+is a `TypeError`: `run_trace_replay() got an unexpected keyword argument 'ais_perf_config'`. Use
+`router_ais_perf_model=`. A `planner_config` that writes `ais_perf_model` with the `roles` or
+`dataset_profiles` keys is rejected when it is read: `ais_perf_model: unknown keys: roles`.
+</Note>
 
 ### Typed agentic replay through the Dynamo API
 
@@ -461,14 +455,16 @@ hardware offload recipe.
   perf model of the engine the router routes to, or write one perf model config or a list of
   configs with one `worker_type` each under the key. The router takes the `prefill` config in
   disaggregated mode and the `aggregated` config otherwise. A string is not accepted, and `null`
-  is the same as leaving the key out. `from`, the items of `systems_paths`, and the path fields
+  is the same as leaving the key out. Since v1.9 a section that leaves the key out reads the
+  perf model of the engine, as with `{use: engine}`. `from`, the items of `systems_paths`, and the path fields
   under `estimator_config` must be absolute paths. The key without
   `router.prefill_load_model.type: ais` is an error, and `retune.router` does not accept the key.
-- `router.ais_perf_model: {use: engine}` needs an engine with an AIS perf model. With `fixed` or
-  `polynomial` engine timing a prediction fails with
-  `router.ais_perf_model: {use: engine} needs an AIS perf model on the aggregated engine; it has none`;
+- `router.ais_perf_model: {use: engine}`, written or by default, needs an engine with an AIS
+  perf model. With `fixed` or `polynomial` engine timing a prediction fails with
+  `router.ais_perf_model: {use: engine}, the default, needs an AIS perf model on the aggregated engine; it has none`;
   write a perf model config under the key for such an engine. In a recommendation that writes
-  `{use: engine}` each such candidate fails with the same message.
+  `router.prefill_load_model.type: ais`, alone or among `choices`, each such candidate fails with
+  the same message.
 - A perf model config or list written under `router.ais_perf_model` is read before the replay of
   a prediction or the search of a recommendation starts. A prediction reads the config of its
   `engine.mode`, and a recommendation reads the config of every searched mode: the `prefill`
@@ -491,11 +487,6 @@ hardware offload recipe.
   config the perf model accepts and candidates with `router.prefill_load_model.type: none` still
   run. When no candidate is feasible, the run ends with `no feasible candidate found`; otherwise
   it writes a recommendation from the feasible candidates.
-- **Deprecated.** Use `router.ais_perf_model: {use: engine}` or a perf model config. Removed in
-  v1.9. A section that writes `router.prefill_load_model.type: ais`, alone or among `choices`,
-  without `router.ais_perf_model` still works and prints one warning:
-  `router.prefill_load_model.type: ais without router.ais_perf_model is deprecated and will be removed in v1.9; use router.ais_perf_model: {use: engine} (or a perf model config when the engine does not use an AIS perf model).`
-  A `recommend` section that does not write the type is not this form and prints no warning.
 - `router.use_kv_events: false` replays a router started with `--no-router-kv-events`: it indexes
   its own routing decisions, forgets them 120 s (the frontend's `--router-ttl-secs` default) after
   the last one, and reads no engine KV events. Offline replay only.

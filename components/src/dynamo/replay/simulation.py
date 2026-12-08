@@ -168,8 +168,8 @@ class DynamoReplayRunner:
             ais_perf_config = performance_config(self._engine_args(deployment, role))
             if ais_perf_config is None:
                 raise ValueError(
-                    "router.ais_perf_model: {use: engine} needs an AIS perf model "
-                    f"on the {role} engine; it has none"
+                    "router.ais_perf_model: {use: engine}, the default, needs an "
+                    f"AIS perf model on the {role} engine; it has none"
                 )
         planner_warmup = self._planner_warmup(spec.runtime_hooks)
         common: dict[str, Any] = {

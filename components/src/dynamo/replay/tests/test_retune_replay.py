@@ -16,7 +16,6 @@ point and the replay router picks it up mid-run.
 
 from __future__ import annotations
 
-import contextlib
 import inspect
 import json
 import multiprocessing
@@ -776,9 +775,8 @@ def test_only_a_throughput_planner_reads_the_warmup_trace_as_history(tmp_path):
 
 # Every run_trace_replay kwarg, classified for retune candidate replays, so a
 # new kwarg cannot silently replay candidates on another engine.
-# From the outer replay. A candidate takes the pinned router perf config
-# under the keyword that is not deprecated, unless only the deprecated one
-# takes it (see test_engine_spec_returns_old_keyword_config_of_another_worker_type).
+# From the outer replay. A candidate takes the pinned router perf config as
+# router_ais_perf_model.
 _PINNED = (set(RetuneEngineSpec.model_fields) - {"ais_perf_config"}) | {
     "router_ais_perf_model"
 }
@@ -821,7 +819,6 @@ _IGNORED = {  # no effect on a candidate's engine or score
 }
 # The outer replay resolves these into the pinned engine fields.
 _RESOLVED_BY_OUTER_REPLAY = {
-    "ais_perf_config",
     "ais_perf_model",
 }
 
@@ -927,19 +924,6 @@ def native_calls(monkeypatch) -> list[dict]:
     return calls
 
 
-@pytest.fixture
-def planner_adapter_calls(monkeypatch) -> list[dict]:
-    """The keyword arguments of each planner adapter call; no planner is built."""
-    calls: list[dict] = []
-
-    def adapter(**kwargs):
-        calls.append(kwargs)
-        return contextlib.nullcontext()
-
-    monkeypatch.setattr(api, "_planner_replay_adapter", lambda: adapter)
-    return calls
-
-
 @pytest.mark.unit
 def test_sweep_candidate_engine_perf_config_reaches_native_call(native_calls):
     pinned = _pinned_router_perf_config("aggregated")
@@ -976,72 +960,3 @@ def test_engine_spec_returns_pinned_perf_config_as_router_keyword(
     assert (
         RetuneEngineSpec(**engine_args).replay_kwargs()["router_ais_perf_model"] is None
     )
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    "engine_args,worker_type",
-    [
-        pytest.param({}, "prefill", id="aggregated-replay-prefill"),
-        pytest.param({}, "decode", id="aggregated-replay-decode"),
-        pytest.param(
-            _DISAGGREGATED, "aggregated", id="disaggregated-replay-aggregated"
-        ),
-        pytest.param(_DISAGGREGATED, "decode", id="disaggregated-replay-decode"),
-    ],
-)
-def test_engine_spec_returns_old_keyword_config_of_another_worker_type(
-    engine_args, worker_type
-):
-    # The deprecated ais_perf_config= of the outer replay takes any worker
-    # type; router_ais_perf_model= would refuse this one.
-    pinned = _pinned_router_perf_config(worker_type)
-
-    kwargs = RetuneEngineSpec(ais_perf_config=pinned, **engine_args).replay_kwargs()
-
-    assert isinstance(kwargs["ais_perf_config"], AisPerfConfig)
-    assert kwargs["ais_perf_config"].to_dict() == pinned
-    assert set(kwargs) == (_PINNED - {"router_ais_perf_model"}) | {"ais_perf_config"}
-
-
-@pytest.mark.unit
-def test_sweep_candidate_replays_old_keyword_config_of_another_worker_type(
-    native_calls,
-):
-    # The outer replay can pin such a config only through the deprecated
-    # ais_perf_config= keyword, which takes any worker type.
-    pinned = _pinned_router_perf_config("prefill")
-    engine = RetuneEngineSpec(
-        router_mode="kv_router",
-        router_config={"router_prefill_load_model": "ais"},
-        ais_perf_config=pinned,
-    )
-
-    # The outer replay warned about the keyword; its candidates do not.
-    with pytest.raises(RuntimeError, match="recorded"):
-        _evaluate_candidate(engine)
-
-    (call,) = native_calls
-    assert call["ais_perf_config"].to_dict() == pinned
-
-
-@pytest.mark.unit
-def test_sweep_candidate_does_not_warn_about_old_planner_config(
-    planner_adapter_calls, native_calls
-):
-    # What a running Planner written with the deprecated keys hands its sweep.
-    base_planner = {
-        "mode": "agg",
-        "ais_perf_model": {"roles": {"aggregated": IDENTITY}},
-    }
-
-    # The Planner warned when it read its config; its candidates do not.
-    with pytest.raises(RuntimeError, match="recorded"):
-        _evaluate_candidate(RetuneEngineSpec(), base_planner)
-
-    (adapter_call,) = planner_adapter_calls
-    assert set(adapter_call["planner_config_arg"].ais_perf_model.roles) == {
-        "aggregated"
-    }
-    # The replay went on past the point where it warns.
-    assert len(native_calls) == 1

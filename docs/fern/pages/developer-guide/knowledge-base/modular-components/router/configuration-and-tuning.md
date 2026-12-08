@@ -652,35 +652,17 @@ when the load model is not `ais`.
 The Python SDK accepts one config without `from` as
 `dynamo.llm.AisPerfConfig(config=payload)`.
 
-> [!WARNING]
-> **Deprecated.** Use `--ais-perf-model`. Removed in v1.9. This applies to
-> `--ais-perf-config`, the flat flags below, `--ais-nextn`, their `DYN_AIS_*` environment
-> variables, and the `--aic-*` spellings of the flat flags. They still work and print one
-> warning that names the inputs in use, for example
-> `--ais-backend, --ais-system and --ais-model-path are deprecated and will be removed in v1.9; use --ais-perf-model.`
-> A flat flag is named with the spelling that was typed, `--ais-` or `--aic-`, and a value
-> from the environment is named by its variable.
-> A deprecated input together with `--ais-perf-model` or `DYN_AIS_PERF_MODEL` is an error,
-> for example `--ais-perf-model cannot be combined with --ais-backend`.
+`--ais-nextn-accept-rates` and `--ais-mtp-seed` can be combined with `--ais-perf-model`. Write
+the speculative decoding depth as `nextn` in the config.
 
-`--ais-perf-config` takes one complete config as a JSON object or a JSON/YAML file. Do not
-combine it with the flat flags. Supplying both CLI spellings of the same flat flag is an
-error. In place of `--ais-nextn`, write `nextn` in the config. `--ais-nextn-accept-rates`
-and `--ais-mtp-seed` are not deprecated and can be combined with `--ais-perf-model`.
-
-Deprecated flat flags:
-
-- `--ais-backend`, `--ais-system`, `--ais-model-path`: backend family, hardware system, and model to look up; all three are required when the flat flags are used
-- `--ais-backend-version`: pinned AIS database version; if omitted, Dynamo uses a backend-specific default
-- `--ais-tp-size`: tensor-parallel size for the modeled backend; defaults to `1`
-- `--ais-moe-tp-size`: MoE tensor-parallel size for models that require AIS MoE parallelism
-- `--ais-moe-ep-size`: MoE expert-parallel size for models that require AIS MoE parallelism
-- `--ais-attention-dp-size`: attention data-parallel size for models that require AIS MoE parallelism
-
-For MoE models, the flat flag values must satisfy AIS's parallelism constraint:
-`ais_tp_size * ais_attention_dp_size == ais_moe_tp_size * ais_moe_ep_size`.
-For Kimi-style TP-only MoE runs, use `--ais-moe-tp-size` equal to `--ais-tp-size`,
-`--ais-moe-ep-size 1`, and `--ais-attention-dp-size 1`.
+> [!NOTE]
+> v1.9 removed the inputs that v1.8 deprecated: `--ais-perf-config`, `--ais-backend`,
+> `--ais-system`, `--ais-model-path`, `--ais-backend-version`, `--ais-tp-size`,
+> `--ais-moe-tp-size`, `--ais-moe-ep-size`, `--ais-attention-dp-size`, `--ais-nextn`, their
+> `--aic-*` spellings, and their `DYN_AIS_*` environment variables. A removed flag is an
+> argument error, for example `unrecognized arguments: --ais-backend vllm`, and a removed
+> environment variable is not read. For the config key that replaces each input, see
+> [Deprecations](../../../../reference/general/releases/deprecations.mdx#v190).
 
 ## KV Event Transport
 
