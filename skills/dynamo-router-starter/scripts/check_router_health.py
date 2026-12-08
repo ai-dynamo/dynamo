@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import http.client
+import ipaddress
 import json
 import sys
 import time
@@ -30,8 +31,6 @@ DEFAULT_RETRY_SLEEP_SEC = 2.0
 DEFAULT_HTTP_TIMEOUT_SEC = 20.0
 HTTP_OK = 200
 
-LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
-
 # Process exit codes: 0 = pass, 1 = smoke check failed, 2 = invalid URL / policy error.
 EXIT_OK = 0
 EXIT_CHECK_FAILED = 1
@@ -42,7 +41,13 @@ def is_loopback_url(url: str) -> tuple[bool, str | None]:
     parsed = urllib.parse.urlparse(url)
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
         return False, f"unsupported or incomplete URL: {url!r}"
-    return parsed.hostname.lower() in LOOPBACK_HOSTS, None
+    host = parsed.hostname.lower()
+    if host == "localhost":
+        return True, None
+    try:
+        return ipaddress.ip_address(host).is_loopback, None
+    except ValueError:
+        return False, None
 
 
 def request_json(
@@ -98,7 +103,7 @@ def choose_model(models_body: Any) -> str | None:
     return None
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--base-url",
@@ -127,7 +132,7 @@ def main() -> int:
     parser.add_argument("--retries", type=int, default=DEFAULT_RETRIES)
     parser.add_argument("--retry-sleep", type=float, default=DEFAULT_RETRY_SLEEP_SEC)
     parser.add_argument("--timeout", type=float, default=DEFAULT_HTTP_TIMEOUT_SEC)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     base_url = args.base_url.rstrip("/")
     is_loopback, url_error = is_loopback_url(base_url)

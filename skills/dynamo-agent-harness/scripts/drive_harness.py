@@ -33,11 +33,15 @@ MODES = {
     ("claude", "verify"): "plan",
     ("claude", "act"): "default",
     ("codex", "verify"): "read-only",
-    ("codex", "act"): "agent",
+    ("codex", "act"): "read-only",
     ("opencode", "verify"): "plan",
-    ("opencode", "act"): "build",
+    ("opencode", "act"): "plan",
 }
-CLAUDE_AUTO_APPROVE_MODE = "bypassPermissions"
+AUTO_APPROVE_ACT_MODES = {
+    "claude": "bypassPermissions",
+    "codex": "agent",
+    "opencode": "build",
+}
 
 PASSTHROUGH_ENV_VARS = (
     "PATH",
@@ -135,7 +139,7 @@ class HarnessClient:
         return "".join(self.parts).strip()
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--harness", choices=sorted(COMMANDS), required=True)
     parser.add_argument("--base-url", required=True)
@@ -153,7 +157,10 @@ def parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument("--api-key-env", default="DYNAMO_API_KEY")
-    return parser.parse_args()
+    args = parser.parse_args(argv)
+    if args.auto_approve and args.capability != "act":
+        parser.error("--auto-approve requires --capability act")
+    return args
 
 
 def normalize_base_url(value: str) -> tuple[str, str]:
@@ -241,8 +248,8 @@ def build_config(args: argparse.Namespace) -> HarnessConfig:
 
     auto_approve = bool(getattr(args, "auto_approve", False))
     mode = MODES[(args.harness, args.capability)]
-    if args.harness == "claude" and args.capability == "act" and auto_approve:
-        mode = CLAUDE_AUTO_APPROVE_MODE
+    if args.capability == "act" and auto_approve:
+        mode = AUTO_APPROVE_ACT_MODES[args.harness]
 
     return HarnessConfig(
         api_key=api_key,
@@ -435,22 +442,24 @@ def main() -> int:
     args = parse_args()
     try:
         asyncio.run(run(args))
+    except KeyboardInterrupt:
+        sys.stderr.write("[drive_harness] interrupted\n")
+        sys.stderr.flush()
+        return 130
     except (
         ValueError,
         FileNotFoundError,
         RuntimeError,
         OSError,
         json.JSONDecodeError,
-        KeyboardInterrupt,
     ) as error:
-        if isinstance(error, KeyboardInterrupt):
-            sys.stderr.write("[drive_harness] interrupted\n")
-        else:
-            sys.stderr.write(f"[drive_harness] error: {error}\n")
+        sys.stderr.write(f"[drive_harness] {type(error).__name__}: {error}\n")
         sys.stderr.flush()
         return 1
     except Exception as error:
-        sys.stderr.write(f"[drive_harness] unexpected error: {error}\n")
+        sys.stderr.write(
+            f"[drive_harness] unexpected {type(error).__name__}: {error}\n"
+        )
         sys.stderr.flush()
         return 2
     return 0

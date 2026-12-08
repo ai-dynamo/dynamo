@@ -101,6 +101,7 @@ class BuildConfigTest(unittest.TestCase):
             base_url="http://localhost:8000/v1/",
             model="test-model",
             capability="act",
+            auto_approve=True,
             api_key_env="CUSTOM_DYNAMO_KEY",
         )
         host_env = {"CUSTOM_DYNAMO_KEY": "test-key"}
@@ -235,29 +236,36 @@ class BuildConfigTest(unittest.TestCase):
         )
         self.assertNotIn("UNRELATED_SECRET", config.environment)
 
-    def test_claude_act_mode_defaults_fail_closed_without_auto_approve(self) -> None:
-        args = argparse.Namespace(
-            harness="claude",
-            base_url="http://localhost:8000",
-            model="test-model",
-            capability="act",
-            api_key_env="DYNAMO_API_KEY",
-        )
-        with patch.dict(drive_harness.os.environ, {}, clear=True):
-            config_default = drive_harness.build_config(args)
-        self.assertEqual(config_default.mode, "default")
+    def test_all_harnesses_act_mode_fail_closed_without_auto_approve(self) -> None:
+        expected = {
+            "claude": ("default", "bypassPermissions"),
+            "codex": ("read-only", "agent"),
+            "opencode": ("plan", "build"),
+        }
+        for harness, (fail_closed_mode, approved_mode) in expected.items():
+            with self.subTest(harness=harness):
+                args = argparse.Namespace(
+                    harness=harness,
+                    base_url="http://localhost:8000",
+                    model="test-model",
+                    capability="act",
+                    api_key_env="DYNAMO_API_KEY",
+                )
+                with patch.dict(drive_harness.os.environ, {}, clear=True):
+                    config_default = drive_harness.build_config(args)
+                self.assertEqual(config_default.mode, fail_closed_mode)
 
-        args_approved = argparse.Namespace(
-            harness="claude",
-            base_url="http://localhost:8000",
-            model="test-model",
-            capability="act",
-            auto_approve=True,
-            api_key_env="DYNAMO_API_KEY",
-        )
-        with patch.dict(drive_harness.os.environ, {}, clear=True):
-            config_approved = drive_harness.build_config(args_approved)
-        self.assertEqual(config_approved.mode, "bypassPermissions")
+                args_approved = argparse.Namespace(
+                    harness=harness,
+                    base_url="http://localhost:8000",
+                    model="test-model",
+                    capability="act",
+                    auto_approve=True,
+                    api_key_env="DYNAMO_API_KEY",
+                )
+                with patch.dict(drive_harness.os.environ, {}, clear=True):
+                    config_approved = drive_harness.build_config(args_approved)
+                self.assertEqual(config_approved.mode, approved_mode)
 
 
 class PermissionApprovalTest(unittest.IsolatedAsyncioTestCase):
@@ -284,6 +292,42 @@ class PermissionApprovalTest(unittest.IsolatedAsyncioTestCase):
             result,
             {"outcome": {"outcome": "selected", "optionId": "opt-1"}},
         )
+
+
+class CliAndExitCodeTest(unittest.TestCase):
+    def test_auto_approve_rejected_with_verify_capability(self) -> None:
+        argv = [
+            "--harness",
+            "codex",
+            "--base-url",
+            "http://127.0.0.1:8000",
+            "--model",
+            "test-model",
+            "--cwd",
+            ".",
+            "--capability",
+            "verify",
+            "--auto-approve",
+        ]
+        stderr = io.StringIO()
+        with patch.object(drive_harness.sys, "stderr", stderr):
+            with self.assertRaises(SystemExit) as ctx:
+                drive_harness.parse_args(argv)
+        self.assertEqual(ctx.exception.code, 2)
+        self.assertIn("--auto-approve requires --capability act", stderr.getvalue())
+
+    def test_keyboard_interrupt_returns_130(self) -> None:
+        dummy_args = argparse.Namespace()
+        stderr = io.StringIO()
+        with (
+            patch.object(drive_harness, "parse_args", return_value=dummy_args),
+            patch.object(drive_harness, "run", return_value=None),
+            patch.object(drive_harness.asyncio, "run", side_effect=KeyboardInterrupt),
+            patch.object(drive_harness.sys, "stderr", stderr),
+        ):
+            rc = drive_harness.main()
+        self.assertEqual(rc, 130)
+        self.assertIn("interrupted", stderr.getvalue())
 
 
 if __name__ == "__main__":

@@ -14,7 +14,7 @@
 #
 # Pre-req: topology already up (start.sh). This only drives load + captures.
 set -uo pipefail
-cd "$(dirname "$0")"; source ./env.sh
+cd "$(dirname "$0")"; source ./env.sh || exit 1
 
 CONC=2048; LOAD_SECS=200; SETTLE=45; CAP_SECS=45; MIN_US=1000; PID=""; TAG="proc"
 while [[ $# -gt 0 ]]; do case $1 in

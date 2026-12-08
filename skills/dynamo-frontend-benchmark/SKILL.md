@@ -1,6 +1,6 @@
 ---
 name: dynamo-frontend-benchmark
-description: Benchmark and profile the local Dynamo frontend (dynamo.frontend HTTP + tokenizer + KV router) against mock workers (dynamo.mocker) - launch and tear down local topologies (start.sh, stop.sh) with pre-flight local endpoint checks (smoke.sh), drive aiperf load (run_aiperf.sh), post-process saved aiperf JSONL and folded perf/BCC stack artifacts offline (extract_throughput.py, analyze_folded.py), and optionally run privileged (sudo) host CPU/IRQ isolation (isolate.sh, unisolate.sh) or on-CPU/off-CPU kernel profiling (profile_oncpu.sh, capture_offcpu.sh). Use for frontend throughput/latency A/B tests and bottleneck profiling; do not use for Kubernetes Nsight GPU profiling (dynamo-profile-with-nsight-operator), deploying production GPU recipes (dynamo-deploy-recipe), configuring or troubleshooting Kubernetes router modes (dynamo-router-starter), or diagnosing crashing cluster pods (dynamo-troubleshoot).
+description: Benchmark and profile the local Dynamo frontend (dynamo.frontend HTTP + tokenizer + KV router) against mock workers (dynamo.mocker) - launch and tear down local topologies (start.sh, stop.sh) with pre-flight local endpoint checks (smoke.sh), drive aiperf load (run_aiperf.sh), post-process saved aiperf JSONL and folded perf/BCC stack artifacts offline (extract_throughput.py, analyze_folded.py), and optionally run privileged (sudo) host CPU/IRQ isolation (isolate.sh, unisolate.sh) or on-CPU/off-CPU kernel profiling (profile_oncpu.sh, capture_offcpu.sh). Use for frontend throughput/latency A/B tests and bottleneck profiling; do not use for Kubernetes Nsight GPU profiling (dynamo-profile-with-nsight-operator), deploying production GPU recipes (dynamo-deploy-recipe), configuring or comparing router modes (dynamo-router-starter), or diagnosing crashing cluster pods (dynamo-troubleshoot).
 license: Apache-2.0
 metadata:
   author: NVIDIA Dynamo Team <dynamo@nvidia.com>
@@ -31,7 +31,7 @@ variable under test. Bundled scripts are in `scripts/`; they all
 | --- | --- | --- |
 | Profile GPU workloads on Kubernetes with Nsight Systems (`nsys`) | `dynamo-profile-with-nsight-operator` | Nsight operator targets live GPU pods, not CPU mock-worker frontend benches |
 | Deploy a `DynamoGraphDeployment` recipe on Kubernetes | `dynamo-deploy-recipe` | Production deployment is separate from local mock-worker benchmarking |
-| Configure or troubleshoot Kubernetes router modes (`round-robin`, `kv`, `least-loaded`) | `dynamo-router-starter` | Kubernetes router mode setup does not require CPU isolation, `aiperf`, or BPF profiling |
+| Configure or compare router modes (`round-robin`, `kv`, `least-loaded`) | `dynamo-router-starter` | Router mode setup does not require CPU isolation, `aiperf`, or BPF profiling |
 | Diagnose crashing pods, stuck PVCs, or failing cluster endpoints | `dynamo-troubleshoot` | Active cluster failure triage belongs to troubleshooting |
 
 When a request matches any row above, do not invoke `dynamo-frontend-benchmark`. Name

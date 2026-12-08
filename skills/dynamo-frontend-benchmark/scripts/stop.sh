@@ -7,7 +7,7 @@
 # drained from etcd, so a subsequent ./start.sh sees a clean slate.
 set -uo pipefail
 cd "$(dirname "$0")"
-source ./env.sh
+source ./env.sh || exit 1
 
 # If the frontend was started isolated (ISOLATE=1 → root-owned in bench.slice),
 # a plain kill can't reap it. Try a non-interactive stop of the slice; if that
@@ -33,20 +33,20 @@ for name in frontend workers; do
         rm -f "$pidfile"
     fi
 done
-# Scoped straggler cleanup: only target processes from this exact DYN_PY and topology.
+# Scoped straggler cleanup: fixed-string substring match on this worktree's DYN_PY.
 terminate_scoped_stragglers() {
     local label="$1"
     local pattern="$2"
     local pids
-    pids="$(pgrep -f "$pattern" 2>/dev/null || true)"
+    pids="$(PAT="$pattern" SELF="$$" ps -eo pid=,args= 2>/dev/null | awk 'index($0, ENVIRON["PAT"]) && $1 != ENVIRON["SELF"] { print $1 }' || true)"
     if [[ -n "$pids" ]]; then
         echo "[stop] terminating scoped $label straggler pid(s): $pids"
         # shellcheck disable=SC2086
         kill $pids 2>/dev/null || true
     fi
 }
-terminate_scoped_stragglers "mocker" "${DYN_PY} -m dynamo.mocker --model-path ${MODEL} --endpoint ${ENDPOINT}"
-terminate_scoped_stragglers "frontend" "${DYN_PY} -m dynamo.frontend --router-mode kv --kv-cache-block-size ${BLOCK_SIZE} --http-port ${HTTP_PORT}"
+terminate_scoped_stragglers "mocker" "${DYN_PY} -m dynamo.mocker"
+terminate_scoped_stragglers "frontend" "${DYN_PY} -m dynamo.frontend --router-mode kv"
 
 # Wait for :8000 to free.
 for i in $(seq 1 15); do ss -ltn 2>/dev/null | grep -q ":${HTTP_PORT}\b" || break; sleep 1; done

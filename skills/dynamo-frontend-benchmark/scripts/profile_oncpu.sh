@@ -10,7 +10,7 @@
 #   DYN_REPO=/path bash profile_oncpu.sh --mocker
 #   DYN_REPO=/path bash profile_oncpu.sh --pid <PID> --cores 0-3
 set -uo pipefail
-cd "$(dirname "$0")"; source ./env.sh
+cd "$(dirname "$0")"; source ./env.sh || exit 1
 
 CONC=2048; LOAD_SECS=150; SETTLE=40; CAP_SECS=40; PID=""; CORES=""; TAG="proc"
 while [[ $# -gt 0 ]]; do case $1 in
