@@ -1251,6 +1251,7 @@ class VllmProcessor:
                     uses_dynamo_json_tool_call_fallback=(
                         pre.uses_dynamo_json_tool_call_fallback
                     ),
+                    backend_defers_grammar=self.backend_defers_grammar,
                     tool_catalog_names=tool_catalog_names,
                     request_id=request_id,
                 )

@@ -2644,14 +2644,21 @@ async def test_generator_inner_follows_rendered_glm_reasoning_state(
 @pytest.mark.asyncio
 @pytest.mark.core
 @pytest.mark.parametrize(
-    ("parser_name", "guidance", "backend_defers_grammar"),
+    ("parser_name", "guidance", "backend_defers_grammar", "include_reasoning"),
     [
-        (parser, guidance, defers)
+        (parser, guidance, defers, False)
         for parser in ("glm45", "glm47")
         for guidance in ("named", "required", "json")
         for defers in (False, True)
     ]
-    + [("qwen3", guidance, False) for guidance in ("named", "required")],
+    + [("qwen3", guidance, False, False) for guidance in ("named", "required")]
+    # Non-GLM parsers rely on the worker grammar policy alone (DYN-5947).
+    + [
+        (parser, guidance, True, False)
+        for parser in ("deepseek_v41", "qwen3")
+        for guidance in ("named", "required")
+    ]
+    + [("deepseek_v41", "required", True, True)],
 )
 @pytest.mark.parametrize("combined_chunk", [False, True], ids=["split", "combined"])
 @pytest.mark.filterwarnings(
@@ -2664,14 +2671,16 @@ async def test_guided_json_follows_worker_grammar_scheduling(
     parser_name,
     guidance,
     backend_defers_grammar,
+    include_reasoning,
     combined_chunk,
 ):
     """Immediate and delayed worker grammars must both preserve hidden tool calls."""
+    thinking = not parser_name.startswith("glm")
     request = {
         "model": MODEL,
         "messages": [{"role": "user", "content": "Hi"}],
-        "chat_template_kwargs": {"enable_thinking": parser_name == "qwen3"},
-        "include_reasoning": False,
+        "chat_template_kwargs": {"enable_thinking": thinking, "thinking": thinking},
+        "include_reasoning": include_reasoning,
         "stream": True,
     }
     answer = '{"city":"Paris"}'
@@ -2695,7 +2704,7 @@ async def test_guided_json_follows_worker_grammar_scheduling(
         parser_name,
         backend_defers_grammar,
     )
-    if parser_name != "qwen3":
+    if parser_name.startswith("glm") or backend_defers_grammar:
         assert metadata["reasoning_ended"] is (not backend_defers_grammar)
         assert post.reasoning_is_done is (not backend_defers_grammar)
     pieces = ["plan", "</think>", answer] if backend_defers_grammar else [answer]
@@ -2714,7 +2723,8 @@ async def test_guided_json_follows_worker_grammar_scheduling(
         )
         if choice:
             deltas.append(choice["delta"])
-    assert not any(delta.get("reasoning_content") for delta in deltas)
+    reasoning = "".join(delta.get("reasoning_content") or "" for delta in deltas)
+    assert reasoning == ("plan" if include_reasoning else "")
     calls = [call for delta in deltas for call in delta.get("tool_calls", [])]
     if guidance == "json":
         assert "".join(delta.get("content", "") for delta in deltas) == answer
@@ -7257,6 +7267,84 @@ class TestBufferedToolPathReasoningSplit:
 
         assert content == '{"city":"Paris"}'
         assert reasoning == "Reasoning here."
+
+    @pytest.mark.parametrize("single_token_chunks", [0, 5])
+    def test_json_fallback_after_deferred_grammar_with_one_token_parser(
+        self, tokenizer, single_token_chunks
+    ):
+        """Forced-tool JSON after reasoning must not stream through hunyuan_a13b.
+
+        The worker starts the grammar after reasoning, so the reasoning parser
+        splits the output; a multi-token chunk must not reach its one-token
+        streaming split.
+        """
+        pieces = [
+            (14023, "<"),
+            (771, "think"),
+            (397, ">\n"),
+            (1000, "Reasoning"),
+            (1001, " here."),
+            (198, "\n"),
+            (524, "</"),
+            (27963, "think"),
+            (397, ">\n"),
+            (27, "<"),
+            (9399, "answer"),
+            (397, ">\n"),
+            (2000, '[{"name":"get_weather",'),
+            (2001, '"parameters":{"city":"Paris"}}]'),
+            (198, "\n"),
+            (524, "</"),
+            (9399, "answer"),
+            (29, ">"),
+        ]
+        request = SimpleNamespace(
+            include_reasoning=True,
+            tool_choice="required",
+            parallel_tool_calls=None,
+            tools=None,
+            model_fields=frozenset(),
+        )
+        post = StreamingPostProcessor(
+            tokenizer=tokenizer,
+            request_for_sampling=request,
+            sampling_params=SamplingParams(),
+            prompt_token_ids=tokenizer.encode(
+                "<|im_start|>assistant\n", add_special_tokens=False
+            ),
+            tool_parser=None,
+            reasoning_parser_class=ReasoningParserManager.get_reasoning_parser(
+                "hunyuan_a13b"
+            ),
+            chat_template_kwargs={},
+            response_reasoning_ended=False,
+            uses_dynamo_json_tool_call_fallback=True,
+            backend_defers_grammar=True,
+            tool_catalog_names=frozenset({"get_weather"}),
+        )
+        chunks = [[piece] for piece in pieces[:single_token_chunks]]
+        chunks.append(pieces[single_token_chunks:])
+        deltas = []
+        for n, chunk in enumerate(chunks):
+            choice = post.process_output(
+                SimpleNamespace(
+                    index=0,
+                    text="".join(text for _, text in chunk),
+                    token_ids=[token_id for token_id, _ in chunk],
+                    finish_reason="stop" if n == len(chunks) - 1 else None,
+                    logprobs=None,
+                )
+            )
+            if choice:
+                deltas.append(choice["delta"])
+
+        assert not any(delta.get("content") for delta in deltas)
+        assert "".join(d.get("reasoning_content") or "" for d in deltas) == (
+            "Reasoning here."
+        )
+        calls = [call for delta in deltas for call in delta.get("tool_calls", [])]
+        assert [call["function"]["name"] for call in calls] == ["get_weather"]
+        assert json.loads(calls[0]["function"]["arguments"]) == {"city": "Paris"}
 
 
 @pytest.mark.parametrize(
