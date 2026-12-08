@@ -4346,6 +4346,7 @@ dependencies = [
  "dashmap",
  "dynamo-backend-common",
  "dynamo-mocker",
+ "dynamo-runtime",
  "dynamo-trtllm",
  "futures",
  "prost-types 0.14.6",

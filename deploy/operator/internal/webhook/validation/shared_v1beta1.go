@@ -1030,6 +1030,9 @@ func (v *sharedValidation) validateExperimentalSpec(
 			options.componentType,
 		)...)
 	}
+	if experimental.Power != nil {
+		allErrs = append(allErrs, v.validatePowerSpec(experimental.Power, fldPath.Child("power"))...)
+	}
 
 	for _, err := range checkpoint.ValidateCheckpointCompatibility(experimental) {
 		allErrs = append(allErrs, field.Forbidden(
@@ -1038,6 +1041,14 @@ func (v *sharedValidation) validateExperimentalSpec(
 		))
 	}
 	return allErrs
+}
+
+// validatePowerSpec validates the requested wattage. power and fldPath must not be nil.
+func (v *sharedValidation) validatePowerSpec(power *nvidiacomv1beta1.PowerSpec, fldPath *field.Path) field.ErrorList {
+	if power.LimitWattsPerGPU < 1 {
+		return field.ErrorList{field.Invalid(fldPath.Child("limitWattsPerGPU"), power.LimitWattsPerGPU, "must be greater than zero")}
+	}
+	return nil
 }
 
 // validateGPUMemoryServiceSpec validates gpuMemoryService. gpuMemoryService and fldPath must not be nil.
