@@ -3,50 +3,48 @@
 
 use std::collections::{HashMap, HashSet};
 use std::env::var;
+use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
-use axum::body::Body;
-use axum::http::{Response, Version, header};
+use axum::http::{Version, header};
 use axum::response::IntoResponse;
 
 use super::RouteDoc;
 use super::frontend_extension::{
     FrontendExtensionContext, FrontendRouteExtension, FrontendRouteSet,
 };
-use super::metrics;
-use super::metrics::{register_frontend_metrics_start_time_metric, register_model_ready_metric};
-use super::worker_metrics::register_worker_metrics;
+use crate::frontend_input::{
+    FrontendCore, FrontendCoreConfig, FrontendHandle, SystemRoutes, admin_api_enabled_from_env,
+    default_admin_host, default_admin_port, default_rl_port, log_http_response, rl_routes,
+    spawn_admin_listener, spawn_rl_listener, system_trace_layer,
+};
 use anyhow::Result;
 use derive_builder::Builder;
 use dynamo_discovery::ModelManager;
-use dynamo_discovery::lora::register_lora_allocation_metrics;
 use dynamo_http_server::lifecycle::{
     InflightPermit, ServiceObserver, ServiceStage, echo_request_id_header, track_inflight_response,
 };
 use dynamo_http_server::server::{HttpServer, HttpServerConfig, listen_socket_addr};
+use dynamo_lora::runtime::RuntimeLoraConfig;
 use dynamo_metrics::request::Metrics;
 use dynamo_model_card::endpoint_type::EndpointType;
+use dynamo_model_card::model_type::ModelType;
 use dynamo_model_card::reasoning_field::ReasoningField;
 use dynamo_model_card::request_template::RequestTemplate;
-use dynamo_router_host::metrics::{RoutingOverheadMetrics, register_router_queue_metrics};
 use dynamo_runtime::DistributedRuntime;
 use dynamo_runtime::config::env_is_truthy;
 use dynamo_runtime::config::environment_names::llm as env_llm;
 use dynamo_runtime::discovery::Discovery;
-use dynamo_runtime::logging::{make_inference_request_span, make_system_request_span};
-use dynamo_runtime::metrics::{
-    frontend_perf::ensure_frontend_perf_metrics_registered_prometheus,
-    request_plane::ensure_request_plane_metrics_registered_prometheus,
-    tokio_perf::{ensure_tokio_perf_metrics_registered_prometheus, tokio_metrics_and_canary_loop},
-    transport_metrics::ensure_transport_metrics_registered_prometheus,
-};
+use dynamo_runtime::logging::make_inference_request_span;
+use dynamo_runtime::metrics::tokio_perf::tokio_metrics_and_canary_loop;
 use std::net::SocketAddr;
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
+use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 use tower_http::trace::TraceLayer;
 
@@ -190,8 +188,10 @@ pub struct State {
     flags: StateFlags,
     cancel_token: CancellationToken,
     // Frontend API behavior read by request handlers after the service is built.
+    runtime_lora_config: RuntimeLoraConfig,
     frontend_api_config: FrontendApiConfig,
     responses_api_enabled: bool,
+    anthropic_api_enabled: bool,
     generate_api_enabled: bool,
     nvext_enabled: bool,
     sse_keep_alive: Option<Duration>,
@@ -251,13 +251,11 @@ fn bounded_systemone_limit(env_name: &'static str, default: usize, maximum: usiz
 }
 
 /// Typed config needed only to construct HTTP shared state.
-///
-/// `MetricsConfig` initializes the per-service metrics object, while
-/// `FrontendApiConfig` is retained in `State` for route and handler decisions.
 struct StateConfig {
-    metrics_config: MetricsConfig,
+    runtime_lora_config: RuntimeLoraConfig,
     frontend_api_config: FrontendApiConfig,
     responses_api_enabled: bool,
+    anthropic_api_enabled: bool,
     generate_api_enabled: bool,
     nvext_enabled: bool,
     sse_keep_alive: Option<Duration>,
@@ -310,6 +308,17 @@ fn sse_keep_alive_from_env() -> Option<Duration> {
     parse_sse_keep_alive(std::env::var(env_llm::DYN_HTTP_SSE_KEEP_ALIVE_INTERVAL_MS))
 }
 
+fn warn_runtime_lora_inactivity_timeout(enabled: bool) {
+    if enabled && let Some(timeout) = super::disconnect::backend_stream_inactivity() {
+        tracing::warn!(
+            env = env_llm::DYN_HTTP_BACKEND_STREAM_TIMEOUT_SECS,
+            transport_inactivity_secs = timeout.as_secs(),
+            http_body_monitor_secs = timeout.as_secs().saturating_mul(2),
+            "Backend inactivity timeout also bounds silent runtime LoRA resolution/load gaps and quarantines the worker on expiry; size it for cold loads and configure separate resolver/load and client/ingress deadlines"
+        );
+    }
+}
+
 const DEFERRED_RESPONSE_KEEP_ALIVE: Duration = Duration::from_secs(15);
 
 fn effective_sse_keep_alive(
@@ -324,7 +333,8 @@ fn effective_sse_keep_alive(
 /// Non-streaming handlers always wait for the first event because they need it
 /// to build the response, as does audio speech. The streaming chat, completions,
 /// responses, and Anthropic messages handlers use the service-wide policy from
-/// [`State::streaming_backend_error_check`].
+/// [`State::streaming_backend_error_check`], except runtime LoRA requests always
+/// wait for the first event so resolver/load failures precede HTTP 200.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackendErrorCheck {
     /// Commit the status immediately and hand the stream to the client
@@ -392,6 +402,7 @@ struct StateFlags {
     audios_endpoints_enabled: AtomicBool,
     transcriptions_endpoints_enabled: AtomicBool,
     realtime_endpoints_enabled: AtomicBool,
+    actions_endpoints_enabled: AtomicBool,
     responses_endpoints_enabled: AtomicBool,
     anthropic_endpoints_enabled: AtomicBool,
     generate_endpoints_enabled: AtomicBool,
@@ -415,6 +426,7 @@ impl StateFlags {
                 .transcriptions_endpoints_enabled
                 .load(Ordering::Relaxed),
             EndpointType::Realtime => self.realtime_endpoints_enabled.load(Ordering::Relaxed),
+            EndpointType::Actions => self.actions_endpoints_enabled.load(Ordering::Relaxed),
             EndpointType::Responses => self.responses_endpoints_enabled.load(Ordering::Relaxed),
             EndpointType::AnthropicMessages => {
                 self.anthropic_endpoints_enabled.load(Ordering::Relaxed)
@@ -460,6 +472,9 @@ impl StateFlags {
             EndpointType::Realtime => self
                 .realtime_endpoints_enabled
                 .store(enabled, Ordering::Relaxed),
+            EndpointType::Actions => self
+                .actions_endpoints_enabled
+                .store(enabled, Ordering::Relaxed),
             EndpointType::Responses => self
                 .responses_endpoints_enabled
                 .store(enabled, Ordering::Relaxed),
@@ -480,22 +495,17 @@ impl StateFlags {
 }
 
 impl State {
-    fn new(
-        manager: Arc<ModelManager>,
-        discovery_client: Arc<dyn Discovery>,
-        cancel_token: CancellationToken,
-        config: StateConfig,
-    ) -> Self {
+    fn from_frontend(frontend: &FrontendHandle, config: StateConfig) -> Self {
         let systemone_max_inflight_branches = bounded_systemone_limit(
             env_llm::DYN_SYSTEMONE_MAX_INFLIGHT_BRANCHES,
             DEFAULT_SYSTEMONE_MAX_INFLIGHT_BRANCHES,
             MAX_SYSTEMONE_INFLIGHT_BRANCHES,
         );
         Self {
-            manager,
-            metrics: Arc::new(Metrics::new_with_prefix(config.metrics_config.prefix())),
-            discovery_client,
-            service_observer: Arc::new(ServiceObserver::default()),
+            manager: frontend.catalog().clone(),
+            metrics: frontend.request_metrics().clone(),
+            discovery_client: frontend.discovery().clone(),
+            service_observer: frontend.lifecycle().observer().clone(),
             nvext_enabled: config.nvext_enabled,
             flags: StateFlags {
                 chat_endpoints_enabled: AtomicBool::new(false),
@@ -509,15 +519,18 @@ impl State {
                 audios_endpoints_enabled: AtomicBool::new(false),
                 transcriptions_endpoints_enabled: AtomicBool::new(false),
                 realtime_endpoints_enabled: AtomicBool::new(false),
+                actions_endpoints_enabled: AtomicBool::new(false),
                 responses_endpoints_enabled: AtomicBool::new(false),
                 anthropic_endpoints_enabled: AtomicBool::new(false),
                 generate_endpoints_enabled: AtomicBool::new(false),
                 systemone_endpoints_enabled: AtomicBool::new(false),
                 batch_endpoints_enabled: AtomicBool::new(false),
             },
-            cancel_token,
+            cancel_token: frontend.cancel_token().clone(),
+            runtime_lora_config: config.runtime_lora_config,
             frontend_api_config: config.frontend_api_config,
             responses_api_enabled: config.responses_api_enabled,
+            anthropic_api_enabled: config.anthropic_api_enabled,
             generate_api_enabled: config.generate_api_enabled,
             sse_keep_alive: config.sse_keep_alive,
             streaming_backend_error_check: config.streaming_backend_error_check,
@@ -577,6 +590,10 @@ impl State {
         self.frontend_api_config.systemone_enabled()
     }
 
+    pub(crate) fn runtime_lora_config(&self) -> &RuntimeLoraConfig {
+        &self.runtime_lora_config
+    }
+
     pub fn discovery(&self) -> Arc<dyn Discovery> {
         self.discovery_client.clone()
     }
@@ -594,8 +611,9 @@ impl State {
     }
 
     /// Check the model's local HTTP routes independently of process readiness.
-    /// Tensor-only models have no HTTP inference route. Every HTTP engine
-    /// registered for this model must have its corresponding route enabled.
+    /// Tensor-only models have no HTTP inference route. Nor do action policies
+    /// yet: no route serves them, so their engine is not listed here. Every HTTP
+    /// engine registered for this model must have its corresponding route enabled.
     pub(crate) fn model_http_routes_ready(&self, model: &dynamo_discovery::Model) -> bool {
         let routes = [
             (model.has_chat_engine(), EndpointType::Chat),
@@ -604,7 +622,7 @@ impl State {
                 EndpointType::Responses,
             ),
             (
-                model.has_chat_engine() && self.anthropic_api_enabled(),
+                model.has_chat_engine() && self.anthropic_api_enabled,
                 EndpointType::AnthropicMessages,
             ),
             (model.has_completions_engine(), EndpointType::Completion),
@@ -703,11 +721,6 @@ impl State {
         self.frontend_api_config.anthropic().strip_preamble()
     }
 
-    /// Returns true if the Anthropic Messages API is enabled by service config.
-    pub fn anthropic_api_enabled(&self) -> bool {
-        self.frontend_api_config.anthropic().enabled()
-    }
-
     /// Returns true if streaming tool call dispatch is enabled.
     ///
     /// When enabled, the chat completions streaming path emits `event: tool_call_dispatch`
@@ -757,18 +770,55 @@ pub struct HttpService {
     tls_key_path: Option<PathBuf>,
     tls_client_ca_cert_path: Option<PathBuf>,
     route_docs: Vec<RouteDoc>,
-    /// Worker capabilities accepted by the mounted engine-native Generate routes.
-    generate_engine_capabilities: Vec<&'static str>,
     /// RL worker discovery router, served on a dedicated port when enabled.
     rl_router: Option<axum::Router>,
     rl_port: u16,
     /// Admin routes, served on their own listener when enabled.
     admin: Option<AdminListener>,
     frontend_load_target: Option<FrontendLoadTarget>,
-    /// The registry the HTTP service's own metrics are registered into.
-    prometheus_registry: prometheus::Registry,
-    /// Keeps `prometheus_registry` attached to the DRT's metrics tree while any clone of this service lives.
-    _drt_metrics_attachment: Option<Arc<dynamo_runtime::metrics::AttachedPrometheusRegistry>>,
+    /// Shared frontend state (metrics registry, DRT metrics attachment,
+    /// lifecycle, and catalog) created for standalone use.
+    frontend: Arc<FrontendHandle>,
+}
+
+/// Lean HTTP transport constructed by a frontend host.
+///
+/// The host owns TLS setup, metrics registration, the model catalog, load
+/// publishing, admin and RL listeners, and two-phase graceful drain.
+#[derive(Clone)]
+pub(crate) struct HostedHttpService {
+    state: Arc<State>,
+    router: axum::Router,
+    port: u16,
+    host: String,
+    tls: Option<TlsAcceptor>,
+    route_docs: Vec<RouteDoc>,
+}
+
+impl HostedHttpService {
+    pub(crate) fn route_docs(&self) -> &[RouteDoc] {
+        &self.route_docs
+    }
+
+    pub(crate) fn sync_model_endpoints(&self, served: &mut ModelType) -> Result<()> {
+        sync_model_endpoints_for_state(&self.state, served)
+    }
+
+    pub(crate) fn enable_in_process_model_endpoints(&self) -> Result<()> {
+        for endpoint_type in EndpointType::all() {
+            if !matches!(endpoint_type, EndpointType::Batch | EndpointType::SystemOne) {
+                enable_endpoint_for_state(&self.state, endpoint_type, true)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn run(self, shutdown: impl Future<Output = Duration>) -> Result<()> {
+        let server =
+            HttpServer::prepare_with_tls(self.router, &self.host, self.port, self.tls, None)
+                .await?;
+        server.serve_with_shutdown(shutdown).await
+    }
 }
 
 /// Admin routes and the address they are served on.
@@ -830,6 +880,9 @@ pub struct HttpServiceConfig {
 
     #[builder(default = "true")]
     enable_responses_endpoints: bool,
+
+    #[builder(default = "true")]
+    enable_anthropic_endpoints: bool,
 
     /// OpenAI-compatible Batch API placeholders. Disabled by default until
     /// batch storage and job lifecycle support are implemented; when enabled,
@@ -905,7 +958,7 @@ pub struct HttpServiceConfig {
     runtime: Option<DistributedRuntime>,
 
     /// Exact Dynamo namespace the frontend was configured with (`--namespace`).
-    /// See [`frontend_load_namespace`](crate::frontend_load::frontend_load_namespace).
+    /// See [`frontend_load_namespace`](crate::frontend_input::frontend_load::frontend_load_namespace).
     #[builder(default = "None")]
     namespace: Option<String>,
 
@@ -922,24 +975,6 @@ pub struct HttpServiceConfig {
     streaming_backend_error_check: BackendErrorCheck,
 }
 
-fn default_rl_port() -> u16 {
-    std::env::var("DYN_RL_PORT")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(8001)
-}
-
-fn default_admin_host() -> String {
-    std::env::var(env_llm::DYN_FRONTEND_ADMIN_HOST).unwrap_or_else(|_| "127.0.0.1".to_string())
-}
-
-fn default_admin_port() -> u16 {
-    std::env::var(env_llm::DYN_FRONTEND_ADMIN_PORT)
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(8002)
-}
-
 impl HttpService {
     pub fn builder() -> HttpServiceConfigBuilder {
         HttpServiceConfigBuilder::default()
@@ -950,7 +985,7 @@ impl HttpService {
     /// `tests/http_metrics.rs`.
     #[doc(hidden)]
     pub fn prometheus_registry(&self) -> &prometheus::Registry {
-        &self.prometheus_registry
+        self.frontend.registry()
     }
 
     pub fn state_clone(&self) -> Arc<State> {
@@ -965,12 +1000,9 @@ impl HttpService {
         self.state().manager()
     }
 
-    pub fn anthropic_api_enabled(&self) -> bool {
-        self.state().anthropic_api_enabled()
-    }
-
-    pub(crate) fn generate_engine_capabilities(&self) -> Vec<&'static str> {
-        self.generate_engine_capabilities.clone()
+    #[cfg(test)]
+    pub(crate) fn sync_model_endpoints(&self, served: &mut ModelType) -> Result<()> {
+        sync_model_endpoints_for_state(&self.state, served)
     }
 
     pub async fn spawn(&self, cancel_token: CancellationToken) -> JoinHandle<Result<()>> {
@@ -1058,7 +1090,7 @@ impl HttpService {
             return;
         };
         let observer = self.state.service_observer();
-        crate::frontend_load::start_frontend_load_publisher(
+        crate::frontend_input::frontend_load::start_frontend_load_publisher(
             target.runtime.clone(),
             target.namespace.clone(),
             self.state.manager_clone(),
@@ -1078,21 +1110,7 @@ impl HttpService {
         let Some(admin) = self.admin.clone() else {
             return Ok(());
         };
-        let listener = dynamo_http_server::server::bind_listener(admin.addr)
-            .map_err(|e| anyhow::anyhow!("Failed to bind admin listener on {}: {e}", admin.addr))?;
-        tracing::info!(address = %admin.addr, "Admin listener started");
-        let admin_cancel = cancel_token.child_token();
-        tokio::spawn(dynamo_http_server::server::serve(
-            listener,
-            tls,
-            admin.router,
-            dynamo_http_server::server::write_idle_timeout(),
-            async move {
-                admin_cancel.cancelled_owned().await;
-                Duration::ZERO
-            },
-        ));
-        Ok(())
+        spawn_admin_listener(admin.router, admin.addr, tls, cancel_token)
     }
 
     async fn spawn_rl_listener_if_configured(
@@ -1102,34 +1120,7 @@ impl HttpService {
         let Some(rl_router) = self.rl_router.clone() else {
             return Ok(());
         };
-        let rl_addr = listen_socket_addr(&self.host, self.rl_port)?;
-        // Bind eagerly and fail fast: when RL discovery is enabled, a bind failure
-        // should abort service startup rather than silently leave RL discovery
-        // unavailable while the main HTTP service keeps running.
-        let listener = tokio::net::TcpListener::bind(rl_addr).await.map_err(|e| {
-            tracing::error!(
-                address = %rl_addr,
-                error = %e,
-                "Failed to bind RL worker discovery listener"
-            );
-            anyhow::anyhow!("Failed to bind RL worker discovery listener on {rl_addr}: {e}")
-        })?;
-        tracing::info!(
-            address = %rl_addr,
-            "RL worker discovery listener started"
-        );
-        let rl_cancel = cancel_token.child_token();
-        tokio::spawn(async move {
-            if let Err(e) = axum::serve(listener, rl_router)
-                .with_graceful_shutdown(async move {
-                    rl_cancel.cancelled_owned().await;
-                })
-                .await
-            {
-                tracing::error!("RL worker discovery listener error: {e}");
-            }
-        });
-        Ok(())
+        spawn_rl_listener(rl_router, &self.host, self.rl_port, cancel_token).await
     }
 
     /// Documentation of exposed HTTP endpoints
@@ -1141,20 +1132,7 @@ impl HttpService {
     ///
     /// Batch API availability is configured when the service is built and cannot be changed here.
     pub fn enable_model_endpoint(&self, endpoint_type: EndpointType, enable: bool) -> Result<()> {
-        if matches!(endpoint_type, EndpointType::Batch | EndpointType::SystemOne) {
-            anyhow::bail!(
-                "{} endpoint availability is fixed when the HTTP service is built",
-                endpoint_type.as_str()
-            );
-        }
-
-        self.state.flags.set(&endpoint_type, enable);
-        tracing::info!(
-            "{} endpoints {}",
-            endpoint_type.as_str(),
-            if enable { "enabled" } else { "disabled" }
-        );
-        Ok(())
+        enable_endpoint_for_state(&self.state, endpoint_type, enable)
     }
 
     #[cfg(test)]
@@ -1163,14 +1141,8 @@ impl HttpService {
     }
 }
 
-/// Environment variable to set the metrics endpoint path (default: `/metrics`)
-static HTTP_SVC_METRICS_PATH_ENV: &str = "DYN_HTTP_SVC_METRICS_PATH";
 /// Environment variable to set the models endpoint path (default: `/v1/models`)
 static HTTP_SVC_MODELS_PATH_ENV: &str = "DYN_HTTP_SVC_MODELS_PATH";
-/// Environment variable to set the health endpoint path (default: `/health`)
-static HTTP_SVC_HEALTH_PATH_ENV: &str = "DYN_HTTP_SVC_HEALTH_PATH";
-/// Environment variable to set the live endpoint path (default: `/live`)
-static HTTP_SVC_LIVE_PATH_ENV: &str = "DYN_HTTP_SVC_LIVE_PATH";
 /// Environment variable to set the chat completions endpoint path (default: `/v1/chat/completions`)
 static HTTP_SVC_CHAT_PATH_ENV: &str = "DYN_HTTP_SVC_CHAT_PATH";
 /// Environment variable to set the completions endpoint path (default: `/v1/completions`)
@@ -1207,7 +1179,59 @@ pub(super) static SGLANG_ENABLE_GENERATE_ENV: &str = "DYN_SGLANG_ENABLE_GENERATE
 pub(super) static HTTP_SVC_SGLANG_GENERATE_PATH_ENV: &str = "DYN_HTTP_SVC_SGLANG_GENERATE_PATH";
 /// Environment variable to set the System One endpoint path (default: `/v1/systemone`).
 pub(super) static HTTP_SVC_SYSTEMONE_PATH_ENV: &str = "DYN_HTTP_SVC_SYSTEMONE_PATH";
-/// Resolve legacy backend switches once; readiness and routing use the same formats.
+/// The engine-native generate capabilities enabled by environment switches or
+/// `enable_engine_apis`.
+pub(crate) fn generate_engine_capabilities(enable_engine_apis: bool) -> Result<Vec<&'static str>> {
+    Ok(configured_generate_routes(enable_engine_apis)?
+        .iter()
+        .map(|(_, format)| format.capability())
+        .collect())
+}
+
+fn enable_endpoint_for_state(
+    state: &State,
+    endpoint_type: EndpointType,
+    enable: bool,
+) -> Result<()> {
+    if matches!(endpoint_type, EndpointType::Batch | EndpointType::SystemOne) {
+        anyhow::bail!(
+            "{} endpoint availability is fixed when the HTTP service is built",
+            endpoint_type.as_str()
+        );
+    }
+
+    state.flags.set(&endpoint_type, enable);
+    // No route serves action policies yet (see `model_http_routes_ready`), so
+    // nothing reads their flag and there is no endpoint to report.
+    if endpoint_type != EndpointType::Actions {
+        tracing::info!(
+            "{} endpoints {}",
+            endpoint_type.as_str(),
+            if enable { "enabled" } else { "disabled" }
+        );
+    }
+    Ok(())
+}
+
+fn sync_model_endpoints_for_state(state: &State, served: &mut ModelType) -> Result<()> {
+    // One pass over the catalog per model update: a per-type scan here costs a
+    // full catalog walk for each model type no model serves.
+    let present = state.manager().served_model_types();
+    let wanted = present.as_endpoint_types();
+    let current = served.as_endpoint_types();
+    for endpoint_type in current.iter().filter(|e| !wanted.contains(e)) {
+        enable_endpoint_for_state(state, *endpoint_type, false)?;
+    }
+    for endpoint_type in wanted.iter().filter(|e| !current.contains(e)) {
+        enable_endpoint_for_state(state, *endpoint_type, true)?;
+    }
+    *served = present;
+    Ok(())
+}
+
+/// Resolve the legacy backend switches. Readiness ([`generate_engine_capabilities`])
+/// and routing both call this with the same `enable_engine_apis`, so they use the
+/// same formats.
 fn configured_generate_routes(
     enable_engine_apis: bool,
 ) -> Result<Vec<(String, dynamo_generate_format::SharedFormat)>> {
@@ -1282,6 +1306,13 @@ fn append_route_docs(
     Ok(())
 }
 
+struct BuiltHttpTransport {
+    state: Arc<State>,
+    router: axum::Router,
+    all_docs: Vec<RouteDoc>,
+    seen_route_docs: HashSet<(axum::http::Method, String)>,
+}
+
 impl HttpServiceConfigBuilder {
     pub fn add_frontend_route_extension<F>(mut self, extension: F) -> Self
     where
@@ -1300,43 +1331,136 @@ impl HttpServiceConfigBuilder {
         self
     }
 
+    /// Build a lean HTTP transport backed by a frontend host.
+    ///
+    /// The host owns TLS, metrics registration, the model catalog, admin and RL
+    /// listeners, frontend load publishing, and two-phase graceful drain. The
+    /// builder's settings for those are not read here: the TLS paths, the metrics
+    /// config, route extensions, discovery, the cancel token, the runtime and its
+    /// metrics and discovery, the namespace, and the RL and admin settings. Set
+    /// them on the host.
+    pub(crate) fn build_hosted(
+        self,
+        frontend: Arc<FrontendHandle>,
+        tls: Option<TlsAcceptor>,
+        system_routes: SystemRoutes,
+    ) -> Result<HostedHttpService, anyhow::Error> {
+        let config: HttpServiceConfig = self.build_internal()?;
+        let built = Self::build_transport(&config, &frontend, system_routes)?;
+        Ok(HostedHttpService {
+            state: built.state,
+            router: built.router,
+            port: config.port,
+            host: config.host,
+            tls,
+            route_docs: built.all_docs,
+        })
+    }
+
     pub fn build(self) -> Result<HttpService, anyhow::Error> {
         let config: HttpServiceConfig = self.build_internal()?;
+        let core = FrontendCore::new(FrontendCoreConfig {
+            metrics_prefix: config.metrics_config.prefix(),
+            cancel_token: config.cancel_token.clone(),
+            discovery: config.discovery.clone(),
+            runtime_metrics: config.drt_metrics.clone(),
+            router_id: config
+                .drt_discovery
+                .as_ref()
+                .map(|discovery| discovery.instance_id()),
+        })?;
+        let frontend = core.handle().clone();
+        let system_routes = frontend.build_system_routes(&config.frontend_route_extensions)?;
+        let mut built = Self::build_transport(&config, &frontend, system_routes)?;
+
+        // Admin routes are served on their own listener, so they are documented after the
+        // inference port's `/openapi.json` is built: `route_docs()` lists them, that spec does not.
+        // TODO: Add authentication to the admin listener.
+        let admin_api_enabled = config.enable_admin_api || admin_api_enabled_from_env();
+        let admin = if admin_api_enabled {
+            let mut admin_router = axum::Router::new();
+            for (route_docs, route) in frontend.admin_routes() {
+                append_route_docs(&mut built.all_docs, &mut built.seen_route_docs, route_docs)?;
+                admin_router = admin_router.merge(route);
+            }
+            Some(AdminListener {
+                router: system_trace_layer(admin_router),
+                addr: listen_socket_addr(&config.admin_host, config.admin_port)?,
+            })
+        } else {
+            None
+        };
+
+        let enable_rl_router = config.enable_rl || env_is_truthy("DYN_ENABLE_RL");
+        let rl_router = if enable_rl_router {
+            let Some(drt) = config.runtime.as_ref() else {
+                return Err(anyhow::anyhow!(
+                    "RL worker discovery was requested (DYN_ENABLE_RL=true \
+                     or enable_rl) but HttpServiceConfig.runtime is not set."
+                ));
+            };
+            let router = rl_routes(drt)?;
+            tracing::info!(
+                rl_port = config.rl_port,
+                "RL worker discovery enabled at /v1/rl/workers"
+            );
+            Some(router)
+        } else {
+            None
+        };
+
+        // Attach only once nothing above can fail, so a failed build leaves no
+        // registry behind on the DRT.
+        frontend.attach_to_runtime_metrics();
+
+        Ok(HttpService {
+            state: built.state,
+            router: built.router,
+            port: config.port,
+            host: config.host,
+            enable_tls: config.enable_tls,
+            tls_cert_path: config.tls_cert_path,
+            tls_key_path: config.tls_key_path,
+            tls_client_ca_cert_path: config.tls_client_ca_cert_path,
+            route_docs: built.all_docs,
+            rl_router,
+            rl_port: config.rl_port,
+            admin,
+            frontend_load_target: config.runtime.map(|runtime| FrontendLoadTarget {
+                runtime,
+                namespace: crate::frontend_input::frontend_load::frontend_load_namespace(
+                    config.namespace,
+                ),
+            }),
+            frontend,
+        })
+    }
+
+    fn build_transport(
+        config: &HttpServiceConfig,
+        frontend: &FrontendHandle,
+        embedded_system: SystemRoutes,
+    ) -> Result<BuiltHttpTransport, anyhow::Error> {
         super::image_edits::validate_config()?;
         LazyLock::force(&DISABLE_OPENAI_STRICT_SCHEMA_VALIDATION);
-        let metrics_config = config.metrics_config.clone();
-        let model_ready_metrics_prefix = metrics_config.prefix();
+        let runtime_lora_config = RuntimeLoraConfig::from_env()
+            .map_err(|error| anyhow::anyhow!("Runtime LoRA configuration is invalid: {error}"))?;
+        warn_runtime_lora_inactivity_timeout(runtime_lora_config.enabled);
         let frontend_api_config = config.frontend_api_config.clone();
-        let anthropic_endpoints_enabled = frontend_api_config.anthropic().enabled();
+        let anthropic_endpoints_enabled = config.enable_anthropic_endpoints;
         let systemone_enabled = frontend_api_config.systemone_enabled();
         let generate_routes = configured_generate_routes(config.enable_engine_apis)?;
-        let generate_engine_capabilities = generate_routes
-            .iter()
-            .map(|(_, format)| format.capability())
-            .collect::<Vec<_>>();
-        let model_manager = Arc::new(ModelManager::new());
-        let cancel_token = config.cancel_token.unwrap_or_default().child_token();
-        // Use the provided discovery client, or fall back to a no-op memory-backed one
-        // (for in-process modes that don't need discovery)
-        let discovery_client = config.discovery.unwrap_or_else(|| {
-            use dynamo_runtime::discovery::KVStoreDiscovery;
-            Arc::new(KVStoreDiscovery::new(
-                dynamo_runtime::storage::kv::Manager::memory(),
-                cancel_token.child_token(),
-            )) as Arc<dyn Discovery>
-        });
         // nvext is on by default; an env-truthy DISABLE var turns it off. The
         // builder flag can also force it off (e.g. tests), and wins.
         let nvext_enabled =
             config.enable_nvext && !env_is_truthy(env_llm::DYN_DISABLE_FRONTEND_NVEXT);
-        let state = Arc::new(State::new(
-            model_manager,
-            discovery_client,
-            cancel_token,
+        let state = Arc::new(State::from_frontend(
+            frontend,
             StateConfig {
-                metrics_config,
+                runtime_lora_config,
                 frontend_api_config,
                 responses_api_enabled: config.enable_responses_endpoints,
+                anthropic_api_enabled: anthropic_endpoints_enabled,
                 generate_api_enabled: !generate_routes.is_empty(),
                 nvext_enabled,
                 sse_keep_alive: config.sse_keep_alive,
@@ -1369,70 +1493,12 @@ impl HttpServiceConfigBuilder {
             .set(&EndpointType::Generate, !generate_routes.is_empty());
         state.flags.set(&EndpointType::SystemOne, systemone_enabled);
 
-        // enable prometheus metrics
-        let registry = dynamo_metrics::request::Registry::new();
-        register_frontend_metrics_start_time_metric(&registry)?;
-        metrics::register_with_model_manager(
-            &state.metrics_clone(),
-            &registry,
-            state.manager_clone(),
-        )?;
-
-        // Readiness is evaluated from the live routing catalog at scrape time.
-        register_model_ready_metric(&registry, state.manager_clone(), model_ready_metrics_prefix)?;
-
-        register_worker_metrics(&registry, state.manager_clone())?;
-
-        // Register router queue metrics (pending requests per worker_type)
-        // These are updated by KvScheduler on enqueue/update/free
-        if let Err(e) = register_router_queue_metrics(&registry) {
-            tracing::warn!("Failed to register router queue metrics: {}", e);
-        }
-
-        if let Some(ref discovery) = config.drt_discovery {
-            let instance_id = discovery.instance_id();
-            if let Err(e) = RoutingOverheadMetrics::register(&registry, instance_id) {
-                tracing::warn!("Failed to register routing overhead metrics: {}", e);
-            }
-        }
-
-        if let Err(e) = ensure_request_plane_metrics_registered_prometheus(&registry) {
-            tracing::warn!("Failed to register request-plane metrics: {}", e);
-        }
-        if let Err(e) = ensure_frontend_perf_metrics_registered_prometheus(&registry) {
-            tracing::warn!("Failed to register frontend perf metrics: {}", e);
-        }
-        if let Err(e) = ensure_tokio_perf_metrics_registered_prometheus(&registry) {
-            tracing::warn!("Failed to register tokio perf metrics: {}", e);
-        }
-        if let Err(e) = ensure_transport_metrics_registered_prometheus(&registry) {
-            tracing::warn!("Failed to register transport metrics: {}", e);
-        }
-        if let Err(e) = register_lora_allocation_metrics(&registry) {
-            tracing::warn!("Failed to register LoRA allocation metrics: {}", e);
-        }
-
         let mut all_docs = Vec::new();
         let mut seen_route_docs = HashSet::new();
 
-        // Shared on_response callback for both system and inference routes
-        let on_response = |response: &Response<Body>, latency: Duration, _span: &tracing::Span| {
-            let status = response.status();
-            let latency_ms = latency.as_millis();
-            if status.is_server_error() || status.is_client_error() {
-                tracing::error!(status = %status.as_u16(), latency_ms = %latency_ms, "http response sent");
-            } else {
-                tracing::info!(status = %status.as_u16(), latency_ms = %latency_ms, "http response sent");
-            }
-        };
-
-        // System routes (health, metrics, models) — debug-level spans
+        // System routes (health, metrics, route extensions, models) — debug-level spans
         let mut system_routes = vec![
-            metrics::router(
-                registry.clone(),
-                var(HTTP_SVC_METRICS_PATH_ENV).ok(),
-                config.drt_metrics.clone(),
-            ),
+            (embedded_system.docs, embedded_system.router),
             if anthropic_endpoints_enabled {
                 super::anthropic::anthropic_models_router(
                     state.clone(),
@@ -1441,13 +1507,7 @@ impl HttpServiceConfigBuilder {
             } else {
                 super::openai::list_models_router(state.clone(), var(HTTP_SVC_MODELS_PATH_ENV).ok())
             },
-            super::health::health_check_router(state.clone(), var(HTTP_SVC_HEALTH_PATH_ENV).ok()),
-            super::health::live_check_router(state.clone(), var(HTTP_SVC_LIVE_PATH_ENV).ok()),
         ];
-        for extension in &config.frontend_route_extensions {
-            let route_set = extension(FrontendExtensionContext::new(state.clone()))?;
-            system_routes.push(route_set.into_parts());
-        }
         if let Some(gateway) = config.batch_gateway_url.as_deref() {
             system_routes.push(super::batch_proxy::router(
                 gateway,
@@ -1463,6 +1523,7 @@ impl HttpServiceConfigBuilder {
             append_route_docs(&mut all_docs, &mut seen_route_docs, route_docs)?;
             system_router = system_router.merge(route);
         }
+
         // Inference routes (completions, chat, embeddings, etc.) — info-level spans
         let endpoint_routes = HttpServiceConfigBuilder::get_endpoints_router(
             state.clone(),
@@ -1498,7 +1559,7 @@ impl HttpServiceConfigBuilder {
         inference_router = inference_router.layer(
             TraceLayer::new_for_http()
                 .make_span_with(make_inference_request_span)
-                .on_response(on_response),
+                .on_response(log_http_response),
         );
         inference_router = inference_router.layer(axum::middleware::from_fn_with_state(
             Arc::new(InferenceReadinessState {
@@ -1519,38 +1580,7 @@ impl HttpServiceConfigBuilder {
         );
         append_route_docs(&mut all_docs, &mut seen_route_docs, openapi_docs)?;
         system_router = system_router.merge(openapi_route);
-
-        // Admin routes are served on their own listener, so they are documented after the
-        // inference port's `/openapi.json` is built: `route_docs()` lists them, that spec does not.
-        // TODO: Add authentication to the admin listener.
-        let admin_api_enabled =
-            config.enable_admin_api || env_is_truthy(env_llm::DYN_ENABLE_FRONTEND_ADMIN_API);
-        let admin = if admin_api_enabled {
-            let mut admin_router = axum::Router::new();
-            for (route_docs, route) in [
-                super::router_policy::router_policy_router(state.manager_clone()),
-                super::busy_threshold::busy_threshold_router(state.clone(), None),
-            ] {
-                append_route_docs(&mut all_docs, &mut seen_route_docs, route_docs)?;
-                admin_router = admin_router.merge(route);
-            }
-            Some(AdminListener {
-                router: admin_router.layer(
-                    TraceLayer::new_for_http()
-                        .make_span_with(make_system_request_span)
-                        .on_response(on_response),
-                ),
-                addr: listen_socket_addr(&config.admin_host, config.admin_port)?,
-            })
-        } else {
-            None
-        };
-
-        system_router = system_router.layer(
-            TraceLayer::new_for_http()
-                .make_span_with(make_system_request_span)
-                .on_response(on_response),
-        );
+        system_router = system_trace_layer(system_router);
 
         let router = system_router.merge(inference_router);
 
@@ -1571,64 +1601,18 @@ impl HttpServiceConfigBuilder {
                 // at the default log level.
                 TraceLayer::new_for_http()
                     .make_span_with(make_inference_request_span)
-                    .on_response(on_response),
+                    .on_response(log_http_response),
             );
         let router = router.fallback_service(unmatched_router);
 
         // Echo x-request-id from request to response headers for client correlation
         let router = router.layer(axum::middleware::from_fn(echo_request_id_header));
 
-        let enable_rl_router = config.enable_rl || env_is_truthy("DYN_ENABLE_RL");
-        let rl_router = if enable_rl_router {
-            let Some(drt) = config.runtime.as_ref() else {
-                return Err(anyhow::anyhow!(
-                    "RL worker discovery was requested (DYN_ENABLE_RL=true \
-                     or enable_rl) but HttpServiceConfig.runtime is not set."
-                ));
-            };
-            let router = super::openai::rl_router(Arc::new(drt.clone()))?;
-            tracing::info!(
-                rl_port = config.rl_port,
-                "RL worker discovery enabled at /v1/rl/workers"
-            );
-            Some(
-                router.layer(
-                    TraceLayer::new_for_http()
-                        .make_span_with(make_system_request_span)
-                        .on_response(on_response),
-                ),
-            )
-        } else {
-            None
-        };
-
-        // Attach only once nothing above can fail, so a failed build leaves no
-        // registry behind on the DRT.
-        let drt_metrics_attachment = config
-            .drt_metrics
-            .as_ref()
-            .map(|drt_metrics| Arc::new(drt_metrics.add_prometheus_registry(registry.clone())));
-
-        Ok(HttpService {
+        Ok(BuiltHttpTransport {
             state,
             router,
-            port: config.port,
-            host: config.host,
-            enable_tls: config.enable_tls,
-            tls_cert_path: config.tls_cert_path,
-            tls_key_path: config.tls_key_path,
-            tls_client_ca_cert_path: config.tls_client_ca_cert_path,
-            route_docs: all_docs,
-            generate_engine_capabilities,
-            rl_router,
-            rl_port: config.rl_port,
-            admin,
-            frontend_load_target: config.runtime.map(|runtime| FrontendLoadTarget {
-                runtime,
-                namespace: crate::frontend_load::frontend_load_namespace(config.namespace),
-            }),
-            prometheus_registry: registry,
-            _drt_metrics_attachment: drt_metrics_attachment,
+            all_docs,
+            seen_route_docs,
         })
     }
 
@@ -1639,14 +1623,6 @@ impl HttpServiceConfigBuilder {
 
     pub fn metrics_prefix(mut self, prefix: Option<String>) -> Self {
         self.metrics_config = Some(MetricsConfig::new(prefix));
-        self
-    }
-
-    pub fn enable_anthropic_endpoints(mut self, enabled: bool) -> Self {
-        self.frontend_api_config
-            .get_or_insert_with(FrontendApiConfig::default)
-            .anthropic_mut()
-            .set_enabled(enabled);
         self
     }
 
@@ -1751,7 +1727,6 @@ impl HttpServiceConfigBuilder {
         }
 
         if enable_anthropic_endpoints {
-            tracing::warn!("Anthropic Messages API (/v1/messages) is experimental.");
             let (anthropic_docs, anthropic_route) = super::anthropic::anthropic_messages_router(
                 state.clone(),
                 request_template.clone(),
@@ -1821,6 +1796,7 @@ impl HttpServiceConfigBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::body::Body;
     use dynamo_model_card::local_model::runtime_config::{
         SGLANG_GENERATE_CAPABILITY, VLLM_INFERENCE_V1_GENERATE_CAPABILITY,
     };
@@ -2081,6 +2057,334 @@ mod tests {
             error.to_string(),
             "TLS must be enabled when a client CA certificate is configured"
         );
+    }
+
+    struct RuntimeLoraPreflightEngine {
+        started: Arc<tokio::sync::Semaphore>,
+        release: Arc<tokio::sync::Semaphore>,
+        fail: bool,
+    }
+
+    #[test]
+    fn runtime_lora_warns_only_for_an_enabled_backend_inactivity_timeout() {
+        let _interest_guard = crate::test_utils::tracing_interest_guard();
+        for (enabled, configured, warned) in [
+            (false, Some("30"), false),
+            (true, None, false),
+            (true, Some("0"), false),
+            (true, Some("invalid"), false),
+            (true, Some("30"), true),
+        ] {
+            let mut capture = tempfile::tempfile().unwrap();
+            let subscriber = tracing_subscriber::fmt()
+                .without_time()
+                .with_ansi(false)
+                .with_writer(capture.try_clone().unwrap())
+                .finish();
+            tracing::subscriber::with_default(subscriber, || {
+                temp_env::with_var(
+                    env_llm::DYN_HTTP_BACKEND_STREAM_TIMEOUT_SECS,
+                    configured,
+                    || {
+                        let before = super::super::disconnect::backend_stream_timeout();
+                        warn_runtime_lora_inactivity_timeout(enabled);
+                        assert_eq!(super::super::disconnect::backend_stream_timeout(), before);
+                    },
+                );
+            });
+            capture.seek(SeekFrom::Start(0)).unwrap();
+            let mut logs = String::new();
+            capture.read_to_string(&mut logs).unwrap();
+            assert_eq!(
+                logs.contains("silent runtime LoRA resolution/load gaps"),
+                warned,
+                "{logs}"
+            );
+            assert_eq!(
+                logs.contains("quarantines the worker on expiry"),
+                warned,
+                "{logs}"
+            );
+            if warned {
+                assert!(logs.contains("transport_inactivity_secs=30"), "{logs}");
+                assert!(logs.contains("http_body_monitor_secs=60"), "{logs}");
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl<Req, Resp>
+        dynamo_runtime::engine::AsyncEngine<
+            dynamo_runtime::pipeline::SingleIn<Req>,
+            dynamo_runtime::pipeline::ManyOut<
+                dynamo_runtime::protocols::annotated::Annotated<Resp>,
+            >,
+            dynamo_runtime::pipeline::Error,
+        > for RuntimeLoraPreflightEngine
+    where
+        Req: Send + Sync + serde::Serialize + 'static,
+        Resp: dynamo_runtime::engine::Data + serde::de::DeserializeOwned,
+    {
+        async fn generate(
+            &self,
+            request: dynamo_runtime::pipeline::SingleIn<Req>,
+        ) -> Result<
+            dynamo_runtime::pipeline::ManyOut<
+                dynamo_runtime::protocols::annotated::Annotated<Resp>,
+            >,
+            dynamo_runtime::pipeline::Error,
+        > {
+            use dynamo_runtime::pipeline::AsyncEngineContextProvider;
+            use dynamo_runtime::protocols::annotated::Annotated;
+
+            let context = request.context();
+            let release = self.release.clone();
+            let request = serde_json::to_value(request.content()).unwrap();
+            let (object, choice) = if request.get("messages").is_some() {
+                (
+                    "chat.completion.chunk",
+                    serde_json::json!({
+                        "index": 0, "delta": {"role":"assistant", "content":"ok"},
+                        "finish_reason":"stop", "logprobs":null,
+                    }),
+                )
+            } else {
+                (
+                    "text_completion",
+                    serde_json::json!({
+                        "index":0, "text":"ok", "finish_reason":"stop", "logprobs":null,
+                    }),
+                )
+            };
+            let data: Resp = serde_json::from_value(serde_json::json!({
+                "id":"test-completion", "created":0, "object":object,
+                "model":request["model"], "choices":[choice],
+            }))
+            .unwrap();
+            let fail = self.fail;
+            self.started.add_permits(1);
+            let stream = async_stream::stream! {
+                for _ in 0..17 {
+                    yield Annotated::from_annotation("event.dynamo.test.loading", &true).unwrap();
+                }
+                release.acquire().await.unwrap().forget();
+                if fail {
+                    yield Annotated {
+                        data: None, id: None, event: Some("error".into()), comment: None,
+                        error: Some(dynamo_runtime::error::DynamoError::builder()
+                            .class(dynamo_runtime::error::ErrorClass::InvalidRequest)
+                            .reason(dynamo_runtime::error::ErrorReason::new("request.invalid_argument").unwrap())
+                            .public_message("invalid_lora_adapter")
+                            .diagnostic("private resolver source")
+                            .build()),
+                    };
+                } else {
+                    yield Annotated::from_data(data);
+                }
+            };
+            Ok(dynamo_runtime::pipeline::ResponseStream::new(
+                Box::pin(stream),
+                context,
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn runtime_lora_preflight_handles_annotation_prefixes_for_chat_and_completion_batches() {
+        use dynamo_discovery::WorkerSet;
+        use dynamo_model_card::{
+            model_card::{LoraInfo, ModelDeploymentCard},
+            model_type::{ModelInput, ModelType},
+        };
+        use dynamo_router_protocol::worker_type::WorkerType;
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            for check in [
+                BackendErrorCheck::Skip,
+                BackendErrorCheck::Bounded(Duration::ZERO),
+            ] {
+                let cancel = CancellationToken::new();
+                let core = FrontendCore::new(FrontendCoreConfig {
+                    cancel_token: Some(cancel.clone()),
+                    ..Default::default()
+                })
+                .unwrap();
+                let state = Arc::new(State::from_frontend(
+                    core.handle(),
+                    StateConfig {
+                        runtime_lora_config: RuntimeLoraConfig { enabled: true },
+                        frontend_api_config: FrontendApiConfig::default(),
+                        anthropic_api_enabled: false,
+                        responses_api_enabled: false,
+                        generate_api_enabled: false,
+                        nvext_enabled: true,
+                        sse_keep_alive: None,
+                        streaming_backend_error_check: check,
+                        migration_limit: 0,
+                    },
+                ));
+                state.flags.set(&EndpointType::Chat, true);
+                state.flags.set(&EndpointType::Completion, true);
+                let mut card = ModelDeploymentCard::default();
+                card.model_input = ModelInput::Tokens;
+                card.model_type = ModelType::Chat | ModelType::Completions;
+                card.worker_type = Some(WorkerType::Aggregated);
+                card.runtime_config
+                    .taints
+                    .insert("dynamo.runtime-lora/v2".into());
+                for (key, value) in [
+                    ("supports_runtime_lora_resolution", serde_json::json!(true)),
+                    ("runtime_lora_protocol_versions", serde_json::json!([2])),
+                    ("runtime_lora_schemes", serde_json::json!(["custom"])),
+                ] {
+                    card.runtime_config.set_engine_specific(key, value).unwrap();
+                }
+                let router =
+                    super::super::openai::chat_completions_router(state.clone(), None, None)
+                        .1
+                        .merge(super::super::openai::completions_router(state.clone(), None).1);
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let address = listener.local_addr().unwrap();
+                let server_cancel = cancel.clone();
+                let server = tokio::spawn(async move {
+                    axum::serve(listener, router)
+                        .with_graceful_shutdown(server_cancel.cancelled_owned())
+                        .await
+                        .unwrap();
+                });
+                let client = reqwest::Client::builder()
+                    .no_proxy()
+                    .timeout(Duration::from_secs(5))
+                    .build()
+                    .unwrap();
+                for (model, fail) in [
+                    ("base", false),
+                    ("base", true),
+                    ("preloaded", false),
+                    ("preloaded", true),
+                    ("base|custom:///adapter", false),
+                    ("base|custom:///adapter", true),
+                ] {
+                    for (path, payload, prompts) in [
+                        (
+                            "/v1/chat/completions",
+                            serde_json::json!({"messages":[{"role":"user","content":"hello"}]}),
+                            1,
+                        ),
+                        ("/v1/completions", serde_json::json!({"prompt":"hello"}), 1),
+                        (
+                            "/v1/completions",
+                            serde_json::json!({"prompt":["hello","world"]}),
+                            2,
+                        ),
+                    ] {
+                        let engine = Arc::new(RuntimeLoraPreflightEngine {
+                            started: Arc::new(tokio::sync::Semaphore::new(0)),
+                            release: Arc::new(tokio::sync::Semaphore::new(0)),
+                            fail,
+                        });
+                        let mut worker_card = card.clone();
+                        let registered_model = if model == "preloaded" {
+                            worker_card.lora = Some(LoraInfo {
+                                name: "preloaded".into(),
+                                max_gpu_lora_count: None,
+                            });
+                            "preloaded"
+                        } else {
+                            "base"
+                        };
+                        let mut workers =
+                            WorkerSet::new("workers".into(), "checksum".into(), worker_card);
+                        workers.set_chat_engine(engine.clone());
+                        workers.set_completions_engine(engine.clone());
+                        let (_instances, instance_rx) = tokio::sync::watch::channel(vec![1]);
+                        let (_configs, config_rx) = tokio::sync::watch::channel(HashMap::from([(
+                            1,
+                            card.runtime_config.clone(),
+                        )]));
+                        workers.set_instance_watcher(instance_rx);
+                        workers.set_test_runtime_config_watcher(config_rx);
+                        assert!(state.manager().add_worker_set(
+                            registered_model,
+                            "workers",
+                            workers
+                        ));
+                        let mut body = payload;
+                        body["model"] = model.into();
+                        body["stream"] = true.into();
+                        body["nvext"] = serde_json::json!({"annotations":["request_id"]});
+                        if model == "base|custom:///adapter" {
+                            for empty_workers in [false, true] {
+                            _instances.send_replace(if empty_workers { vec![] } else { vec![1] });
+                            _configs.send_replace(HashMap::new());
+                            let unavailable = client
+                                .post(format!("http://{address}{path}"))
+                                .json(&body)
+                                .send()
+                                .await
+                                .unwrap();
+                            assert_eq!(
+                                unavailable.status(),
+                                reqwest::StatusCode::SERVICE_UNAVAILABLE
+                            );
+                            assert_eq!(
+                                unavailable.json::<serde_json::Value>().await.unwrap()["message"],
+                                "runtime_lora_capability_unavailable"
+                            );
+                            assert_eq!(engine.started.available_permits(), 0);
+                            }
+                            _instances.send_replace(vec![1]);
+                            _configs
+                                .send_replace(HashMap::from([(1, card.runtime_config.clone())]));
+                        }
+                        let send = client
+                            .post(format!("http://{address}{path}"))
+                            .json(&body)
+                            .send();
+                        let response = tokio::spawn(send);
+                        engine.started.acquire_many(prompts).await.unwrap().forget();
+                        let runtime = model == "base|custom:///adapter";
+                        let expected = if runtime && fail {
+                            reqwest::StatusCode::BAD_REQUEST
+                        } else {
+                            reqwest::StatusCode::OK
+                        };
+                        let response = if runtime {
+                            engine.release.add_permits(prompts as usize);
+                            response.await.unwrap().unwrap()
+                        } else {
+                            let response = response.await.unwrap().unwrap();
+                            engine.release.add_permits(prompts as usize);
+                            response
+                        };
+                        assert_eq!(response.status(), expected, "{check:?} {model} {path}");
+                        let body = response.text().await.unwrap();
+                        if fail {
+                            assert!(body.contains("invalid_lora_adapter"), "{body}");
+                            assert!(!body.contains("custom:///"), "{body}");
+                        } else {
+                            let chunks: Vec<serde_json::Value> = body
+                                .lines()
+                                .filter_map(|line| line.strip_prefix("data: "))
+                                .filter(|line| *line != "[DONE]")
+                                .map(|line| serde_json::from_str(line).unwrap())
+                                .collect();
+                            assert!(!chunks.is_empty(), "{body}");
+                            assert!(body.contains("[DONE]"), "{body}");
+                            for chunk in chunks {
+                                assert_eq!(chunk["model"], model, "{body}");
+                                assert!(chunk.get("error").is_none(), "{body}");
+                            }
+                        }
+                        assert!(!body.contains("private resolver source"), "{body}");
+                    }
+                }
+                cancel.cancel();
+                server.await.unwrap();
+            }
+        })
+        .await
+        .expect("runtime LoRA HTTP preflight timed out");
     }
 
     struct ReadinessOnlyEngine;
@@ -3374,8 +3678,7 @@ mod tests {
     // Serial because other tests set `DYN_HTTP_SVC_ANTHROPIC_PATH`.
     #[serial_test::serial]
     async fn test_unmatched_anthropic_route_returns_anthropic_envelope() {
-        let (port, _state, handle) =
-            spawn_service(|builder| builder.enable_anthropic_endpoints(true)).await;
+        let (port, _state, handle) = spawn_service(|builder| builder).await;
 
         let resp = reqwest::Client::new()
             .get(format!("http://localhost:{port}/v1/messages/missing"))
@@ -3461,7 +3764,7 @@ mod tests {
     }
 
     fn make_chat_engine()
-    -> dynamo_frontend_protocols::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine{
+    -> dynamo_discovery::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine {
         Arc::new(dynamo_discovery::engines::StreamingEngineAdapter::new(
             dynamo_discovery::engines::make_echo_engine(),
         ))
@@ -3854,15 +4157,9 @@ mod tests {
                 (SGLANG_ENABLE_GENERATE_ENV, None),
             ],
             || {
-                let disabled = HttpService::builder().build().unwrap();
-                assert!(disabled.generate_engine_capabilities().is_empty());
-
-                let enabled = HttpService::builder()
-                    .enable_engine_apis(true)
-                    .build()
-                    .unwrap();
+                assert!(generate_engine_capabilities(false).unwrap().is_empty());
                 assert_eq!(
-                    enabled.generate_engine_capabilities(),
+                    generate_engine_capabilities(true).unwrap(),
                     vec![
                         VLLM_INFERENCE_V1_GENERATE_CAPABILITY,
                         SGLANG_GENERATE_CAPABILITY
@@ -3877,8 +4174,10 @@ mod tests {
                     (SGLANG_ENABLE_GENERATE_ENV, SGLANG_GENERATE_CAPABILITY),
                 ] {
                     temp_env::with_var(variable, Some("1"), || {
-                        let enabled = HttpService::builder().build().unwrap();
-                        assert_eq!(enabled.generate_engine_capabilities(), vec![capability]);
+                        assert_eq!(
+                            generate_engine_capabilities(false).unwrap(),
+                            vec![capability]
+                        );
                     });
                 }
             },
@@ -3903,7 +4202,7 @@ mod tests {
                     .build()
                     .unwrap();
 
-                assert!(service.generate_engine_capabilities().is_empty());
+                assert!(generate_engine_capabilities(false).unwrap().is_empty());
                 assert!(service.model_endpoint_enabled(EndpointType::SystemOne));
                 assert!(!service.model_endpoint_enabled(EndpointType::Generate));
                 let routes = service
@@ -4048,10 +4347,7 @@ mod tests {
             temp_env::async_with_vars(
                 [(HTTP_SVC_ANTHROPIC_PATH_ENV, configured_path)],
                 async move {
-                    let service = HttpService::builder()
-                        .enable_anthropic_endpoints(true)
-                        .build()
-                        .unwrap();
+                    let service = HttpService::builder().build().unwrap();
                     service.state().start_draining();
                     let base = configured_path.unwrap_or("/v1/messages");
                     let count_tokens = format!("{base}/count_tokens");
@@ -4119,6 +4415,29 @@ mod tests {
             )
             .await;
         }
+    }
+
+    /// No route serves action policies yet, so a model that is only a policy has
+    /// no HTTP route to be ready on, whatever the Actions endpoint flag says.
+    #[test]
+    fn action_policy_without_a_route_is_not_http_ready() {
+        let service = HttpService::builder().build().unwrap();
+        let state = service.state_clone();
+        let mut card = dynamo_model_card::model_card::ModelDeploymentCard::with_name_only("policy");
+        card.model_type = dynamo_model_card::model_type::ModelType::Actions;
+        card.worker_type = Some(dynamo_router_protocol::worker_type::WorkerType::Aggregated);
+        let mut workers =
+            dynamo_discovery::WorkerSet::new("test-ns".to_string(), "worker".to_string(), card);
+        workers.set_action_engine(Arc::new(ReadinessOnlyEngine));
+        state.manager().add_worker_set("policy", "test-ns", workers);
+        // As the watcher does when the policy's card is added.
+        service
+            .enable_model_endpoint(EndpointType::Actions, true)
+            .unwrap();
+
+        let model = state.manager().get_model("policy").unwrap();
+        assert!(model.has_action_engine());
+        assert!(!state.model_http_routes_ready(&model));
     }
 
     #[test]

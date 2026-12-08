@@ -111,9 +111,9 @@ Dynamo 的 [AISimulate](https://pypi.org/project/aisim/) 可以离线预测聚�
 
 一旦通过 AISimulate 或 DGDR 找到离线配置，开发者就可以将所需模型部署到生产环境。然而，生产流量在线上可能变化很大，离线确定的静态配置将无法充分处理流量峰值。
 
-Dynamo 提供 [Planner](../../developer-guide/knowledge-base/modular-components/planner/planner-design.md) 来规避这个问题。开发者只需用 TTFT 和 Time Per Output Token (TPOT) 设置 SLA。Planner 会检查在线流量，并自动决定如何扩展 prefill 和 decode worker，从而在维持指定 SLA 的同时有效处理流量峰值。
+Dynamo 提供 [Planner](../../../../../pages/developer-guide/knowledge-base/modular-components/planner/planner-design.md) 来规避这个问题。开发者只需用 TTFT 和 Time Per Output Token (TPOT) 设置 SLA。Planner 会检查在线流量，并自动决定如何扩展 prefill 和 decode worker，从而在维持指定 SLA 的同时有效处理流量峰值。
 
-最近，Planner 已扩展到处理更复杂的场景，例如在相同 SLA 下 Input Sequence Length (ISL) 剧烈变化。请参阅 [Planner documentation](../../developer-guide/knowledge-base/modular-components/planner/planner-guide.md) 了解更多详细信息。
+最近，Planner 已扩展到处理更复杂的场景，例如在相同 SLA 下 Input Sequence Length (ISL) 剧烈变化。请参阅 [Planner documentation](../../../../../pages/developer-guide/knowledge-base/modular-components/planner/overview.md) 了解更多详细信息。
 
 ### 使用 Grove 应用拓扑感知的层级式 Gang Scheduling
 
@@ -151,7 +151,7 @@ Dynamo 提供内置指标、分布式追踪和日志，用于监控推理部署�
 - [Recipes](https://github.com/ai-dynamo/dynamo/tree/main/recipes) -- 组合分离式服务、路由和卸载
 - [KV Cache-Aware Routing](../../../../../pages/developer-guide/knowledge-base/modular-components/router/router-guide.md) -- 配置智能请求路由
 - [KV Cache Offloading](../../../../../pages/kubernetes/kv-cache-offloading/overview.mdx) -- 设置多层内存管理
-- [Planner](../../developer-guide/knowledge-base/modular-components/planner/planner-guide.md) -- 配置基于 SLA 的自动扩缩容
+- [Planner](../../../../../pages/developer-guide/knowledge-base/modular-components/planner/overview.md) -- 配置基于 SLA 的自动扩缩容
 - [Kubernetes Deployment](../../../../../pages/kubernetes/getting-started/quickstart.mdx) -- 使用 Grove 进行大规模部署
 - [Overall Architecture](../../developer-guide/knowledge-base/overview.md) -- 完整技术设计
 - [Support Matrix](../../../../../pages/reference/general/compatibility.mdx) -- 检查硬件和引擎兼容性
