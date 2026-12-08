@@ -564,6 +564,7 @@ requirements.txt                                                                
 /deploy/operator/internal/observability/                                                                @ai-dynamo/dynamo-observability-codeowners
 /components/src/dynamo/common/multimodal/                                                               @ai-dynamo/dynamo-multimodal-codeowners
 /components/src/dynamo/trtllm/multimodal/                                                               @ai-dynamo/dynamo-multimodal-codeowners
+/deploy/helm/charts/global-discovery-mcs/                                                               @ai-dynamo/dynamo-global-router-codeowners
 /deploy/operator/internal/controller/lpx/                                                               @ai-dynamo/dynamo-lpx-codeowners
 /lib/frontend/llm/src/entrypoint/input.rs                                                               @ai-dynamo/dynamo-frontend-codeowners
 /lib/frontend/preprocessor/src/backend.rs                                                               @ai-dynamo/dynamo-runtime-codeowners
