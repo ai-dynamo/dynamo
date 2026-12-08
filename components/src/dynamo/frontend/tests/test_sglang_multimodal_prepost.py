@@ -17,11 +17,13 @@ from dynamo.frontend.sglang_prompt_renderer import (
     _normalize_messages_for_template,
     build_prompt_renderer,
 )
+from dynamo.frontend.utils import PreprocessError
 
 # Needs sglang packages (gpu_1 container) but allocates no GPU VRAM.
 pytestmark = [
     pytest.mark.unit,
     pytest.mark.sglang,
+    pytest.mark.multimodal,
     pytest.mark.gpu_0,
     pytest.mark.pre_merge,
     pytest.mark.profiled_vram_gib(0),
@@ -113,27 +115,17 @@ _AUDIO_SPAN = "<|audio_bos|><|AUDIO|><|audio_eos|>"
 _TRANSCRIBE = "Transcribe the speech. Output only the spoken words."
 
 
-@pytest.mark.parametrize(
-    "clips, text",
-    [
-        (1, _TRANSCRIBE),
-        (2, _TRANSCRIBE),
-        # The text already holds the clip's span, so none is added.
-        (1, f"Audio 1: {_AUDIO_SPAN}\n{_TRANSCRIBE}"),
-    ],
-    ids=["one-clip", "two-clips", "span-in-text"],
-)
-def test_qwen2_audio_renders_one_placeholder_per_clip(tmp_path, clips, text):
+class _Qwen2AudioTokenizer:
+    chat_template = _QWEN2_AUDIO_TEMPLATE
+
+    def apply_chat_template(self, messages, **_):
+        self.seen = messages
+        return [1]
+
+
+def _render_qwen2_audio(tmp_path, clips, text):
     (tmp_path / "config.json").write_text(json.dumps({"model_type": "qwen2_audio"}))
-
-    class Tokenizer:
-        chat_template = _QWEN2_AUDIO_TEMPLATE
-
-        def apply_chat_template(self, messages, **_):
-            self.seen = messages
-            return [1]
-
-    tok = Tokenizer()
+    tok = _Qwen2AudioTokenizer()
     messages = [
         {
             "role": "user",
@@ -144,7 +136,48 @@ def test_qwen2_audio_renders_one_placeholder_per_clip(tmp_path, clips, text):
     renderer.render(
         {}, messages=messages, template_tools=None, resolved_responses_template=None
     )
+    return tok.seen
 
-    expected = "".join(f"Audio {n}: {_AUDIO_SPAN}\n" for n in range(1, clips + 1))
-    assert tok.seen == [{"role": "user", "content": expected + _TRANSCRIBE}]
-    assert tok.seen[0]["content"].count(_AUDIO_SPAN) == clips
+
+def _spans(*clips):
+    return "".join(f"Audio {n}: {_AUDIO_SPAN}\n" for n in clips)
+
+
+@pytest.mark.parametrize(
+    "clips, text",
+    [
+        (1, _TRANSCRIBE),
+        (2, _TRANSCRIBE),
+        # The text already holds the clip's span, so none is added.
+        (1, f"{_spans(1)}{_TRANSCRIBE}"),
+        # Missing spans go next to the present ones, in clip order.
+        (2, f"{_spans(1)}{_TRANSCRIBE}"),
+        (3, f"{_spans(2)}{_TRANSCRIBE}"),
+    ],
+    ids=[
+        "one-clip",
+        "two-clips",
+        "span-in-text",
+        "first-span-in-text",
+        "middle-span-in-text",
+    ],
+)
+def test_qwen2_audio_renders_one_placeholder_per_clip(tmp_path, clips, text):
+    seen = _render_qwen2_audio(tmp_path, clips, text)
+
+    expected = _spans(*range(1, clips + 1)) + _TRANSCRIBE
+    assert seen == [{"role": "user", "content": expected}]
+
+
+@pytest.mark.parametrize(
+    "clips, text",
+    [
+        (1, f"{_spans(2, 2)}{_TRANSCRIBE}"),
+        (1, f"{_spans(1, 1)}{_TRANSCRIBE}"),
+        (2, f"{_spans(2, 1)}{_TRANSCRIBE}"),
+    ],
+    ids=["unknown-clip", "repeated-span", "out-of-order"],
+)
+def test_qwen2_audio_rejects_mismatched_spans(tmp_path, clips, text):
+    with pytest.raises(PreprocessError):
+        _render_qwen2_audio(tmp_path, clips, text)

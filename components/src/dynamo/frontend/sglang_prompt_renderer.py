@@ -681,11 +681,14 @@ def _flatten_audio_messages(
     """Turn each message with ``audio_url`` parts into one string, as vLLM's
     ``string`` content format does: one numbered placeholder per clip, then
     the non-empty text parts, joined with ``\n``. A placeholder the text
-    already holds is not added again, and more placeholders in the text than
-    clips is an invalid request. SGLang's own ``string`` branch keeps only the
-    text, so the prompt would have no slot for the audio that
-    ``extract_mm_urls()`` forwards.
+    already holds is not added again; a missing one goes next to its
+    neighbours, so the spans stay in clip order. A span for a clip number the
+    message does not carry, a repeated span, or spans out of clip order is an
+    invalid request. SGLang's own ``string`` branch keeps only the text, so
+    the prompt would have no slot for the audio that ``extract_mm_urls()``
+    forwards.
     """
+    span_re = re.compile(re.escape(audio_placeholder).replace(r"\{n\}", r"(\d+)"))
     count = 0
     flattened = []
     for msg in messages:
@@ -696,33 +699,51 @@ def _flatten_audio_messages(
         ):
             flattened.append(msg)
             continue
-        placeholders: list[str] = []
+        clips: list[int] = []
         texts: list[str] = []
         for part in content:
             if not isinstance(part, dict):
                 continue
             if part.get("type") == "audio_url":
                 count += 1
-                placeholders.append(audio_placeholder.replace("{n}", str(count)))
+                clips.append(count)
             elif part.get("type") in ("text", "input_text") and part.get("text"):
                 texts.append(part["text"])
         text = "\n".join(texts)
-        wanted: dict[str, int] = {}
-        for placeholder in placeholders:
-            wanted[placeholder] = wanted.get(placeholder, 0) + 1
-        lines: list[str] = []
-        for placeholder, clips in wanted.items():
-            present = text.count(placeholder)
-            if present > clips:
-                raise PreprocessError(
-                    f"found more '{placeholder}' placeholders in the message "
-                    "text than media items"
-                )
-            lines.extend([placeholder] * (clips - present))
-        if text:
-            lines.append(text)
-        flattened.append({**msg, "content": "\n".join(lines)})
+        spans = list(span_re.finditer(text))
+        present = [int(span.group(1)) for span in spans]
+        if any(n not in clips for n in present) or present != sorted(set(present)):
+            raise PreprocessError(
+                f"audio placeholders {present} in the message text do not match "
+                f"its audio items {clips}: each item may appear at most once, "
+                "in order"
+            )
+        if not spans:
+            lines = [_audio_span(audio_placeholder, n) for n in clips]
+            if text:
+                lines.append(text)
+            flattened.append({**msg, "content": "\n".join(lines)})
+            continue
+        # Insert each missing span before the first span with a higher clip
+        # number, or after the last span when there is none.
+        inserts: dict[int, list[str]] = {}
+        for n in clips:
+            if n in present:
+                continue
+            span = _audio_span(audio_placeholder, n)
+            later = [m for m in spans if int(m.group(1)) > n]
+            if later:
+                inserts.setdefault(later[0].start(), []).append(f"{span}\n")
+            else:
+                inserts.setdefault(spans[-1].end(), []).append(f"\n{span}")
+        for at in sorted(inserts, reverse=True):
+            text = text[:at] + "".join(inserts[at]) + text[at:]
+        flattened.append({**msg, "content": text})
     return flattened
+
+
+def _audio_span(audio_placeholder: str, n: int) -> str:
+    return audio_placeholder.replace("{n}", str(n))
 
 
 # A content span is swapped for ``\ue100<index>\ue101`` while the template is
