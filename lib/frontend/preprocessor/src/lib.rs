@@ -177,11 +177,8 @@ pub(crate) fn invalid_argument_error(message: impl Into<String>) -> anyhow::Erro
         .into()
 }
 
-/// Unwrap a request-text encode run on the blocking pool. The tokenizer was
-/// loaded and checked with the model card, so an encode that fails or panics
-/// was caused by the request text: for example, a run of one character long
-/// enough to exhaust the tokenizer's regex backtrack stack. That is a client
-/// error. A cancelled task is not, and is returned unchanged.
+/// Map an encode failure or panic to `InvalidArgument`: the tokenizer was checked
+/// at load, so the request text caused it. A cancelled task passes through.
 fn request_encoding<T>(
     joined: Result<anyhow::Result<T>, tokio::task::JoinError>,
 ) -> anyhow::Result<T> {
@@ -9837,9 +9834,8 @@ mod token_data_tests {
             .unwrap()
     }
 
-    /// A single very long regex match overflows the `fancy-regex` backtrack
-    /// stack. tiktoken unwraps that error and panics; tekken returns it. Both
-    /// must reach the client as `InvalidArgument`, not an internal error.
+    /// A very long regex match overflows the `fancy-regex` backtrack stack:
+    /// tiktoken panics, tekken returns an error. Both must be `InvalidArgument`.
     #[tokio::test]
     async fn untokenizable_prompt_is_invalid_argument() {
         fn assert_invalid_argument(dir: &str, result: Result<impl Sized, anyhow::Error>) {
