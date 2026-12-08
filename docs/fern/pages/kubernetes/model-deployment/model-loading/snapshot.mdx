@@ -84,7 +84,8 @@ before capturing, especially if you retain multiple artifacts.
 
 For a test installation, enable the bundled Snapshot chart and the Dynamo
 integration together. The platform chart selects the matching Snapshot version;
-no separate Snapshot version is needed.
+no separate Snapshot version is needed. For an external Snapshot installation,
+upgrade Snapshot to 0.3.2 or later before upgrading Dynamo.
 
 ```bash
 helm upgrade --install dynamo-platform \
@@ -251,10 +252,10 @@ for reuse and retention rules.
 
 ## Upgrade from Snapshot 0.2.0
 
-Snapshot 0.3.0 refuses to restore into a container with an AppArmor or SELinux
-profile unless the snapshot recorded that profile, and node agents before 0.3.0
-did not record it. Most containerd nodes on Ubuntu apply an AppArmor profile, so
-the Dynamo operator retires every snapshot taken before this release:
+The 0.3 series requires checkpoints to record security labels before restoring
+into a container with an AppArmor or SELinux profile. Snapshot 0.2.0 did not
+record these labels. The Dynamo operator requires new snapshots after the
+upgrade to Snapshot 0.3.2.
 
 - Automatic captures are taken again after the operator upgrade. Until the new
   capture is ready, a component with `startupPolicy: WaitForCheckpoint` has zero
@@ -306,15 +307,12 @@ if __name__ == "__main__":
     main()
 ```
 
-In standby mode the function writes the destination Pod's restore context and
-replaces the process with `sleep infinity`, so nothing initializes before the
-checkpointed worker resumes. Otherwise it returns and the worker starts normally.
-
-On nodes where Snapshot runs its restore proxy (containerd 2.2 or newer with NRI
-enabled), the proxy replaces the container's command, so your module never
-starts in the restore Pod. The restored worker reads the destination Pod's
-environment from the proxy instead. Standby mode is what keeps restores working
-on nodes without the proxy, so keep the call.
+On nodes without the Snapshot restore proxy, the function replaces the restore
+container's command with `sleep infinity` so it stays idle during restore. On
+other nodes, the restore proxy replaces the command before the module starts.
+The node agent writes `refresh-environment` into the control directory in both
+cases. Dynamo reads it after `restore-complete` to pick up the restore Pod's
+identity and runtime settings.
 
 ### Configure the component
 
