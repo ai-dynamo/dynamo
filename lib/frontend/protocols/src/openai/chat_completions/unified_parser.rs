@@ -1533,7 +1533,6 @@ fn invalid_guided_payload_policy(guided_streaming: bool) -> InvalidGuidedPayload
     }
 }
 
-/// Native tool-call openers of a unified parser family.
 fn family_tool_call_start_tokens(family: &str) -> Vec<String> {
     let tool_parser = if uses_qwen_xml_grammar(family) {
         QWEN3_TOOL_CALL_PARSER
@@ -2498,15 +2497,20 @@ impl StructuredJsonAfter {
     }
 
     fn opens_tool_call(&self, end: usize) -> bool {
-        let text = format!("{}{}", self.tail, &self.held[..end]);
-        self.tool_markers
-            .iter()
-            .any(|marker| text.contains(marker.as_str()))
+        let held = &self.held[..end];
+        self.tool_markers.iter().any(|marker| {
+            held.contains(marker.as_str())
+                || (1..marker.len()).any(|split| {
+                    marker.is_char_boundary(split)
+                        && self.tail.ends_with(&marker[..split])
+                        && held.starts_with(&marker[split..])
+                })
+        })
     }
 
-    fn forward(&mut self, end: usize) -> String {
-        let forwarded: String = self.held.drain(..end).collect();
-        self.tail.push_str(&forwarded);
+    /// Drop the first `end` held bytes, which the parser has received, keeping
+    /// their end as the tail.
+    fn forwarded(&mut self, end: usize) {
         let keep = self
             .tool_markers
             .iter()
@@ -2514,12 +2518,21 @@ impl StructuredJsonAfter {
             .max()
             .unwrap_or(0)
             .saturating_sub(1);
+        let forwarded = &self.held[..end];
+        if forwarded.len() >= keep {
+            self.tail.clear();
+        }
+        let mut start = forwarded.len().saturating_sub(keep);
+        while !forwarded.is_char_boundary(start) {
+            start += 1;
+        }
+        self.tail.push_str(&forwarded[start..]);
         let mut cut = self.tail.len().saturating_sub(keep);
         while !self.tail.is_char_boundary(cut) {
-            cut -= 1;
+            cut += 1;
         }
         self.tail.drain(..cut);
-        forwarded
+        self.held.drain(..end);
     }
 }
 
@@ -2759,8 +2772,8 @@ impl ChoiceState {
                 .rev()
                 .find(|length| after.held.ends_with(&closer[..*length]))
                 .map_or(after.held.len(), |length| after.held.len() - length);
-            let forwarded = after.forward(start);
-            let events = self.push(&forwarded);
+            let events = self.push(&after.held[..start]);
+            after.forwarded(start);
             self.structured_json_after = Some(after);
             return events;
         }
