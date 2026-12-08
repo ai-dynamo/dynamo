@@ -16,9 +16,11 @@ Usage:
 """
 
 import asyncio
+import functools
 import logging
+import os
 from collections.abc import Callable
-from typing import Any
+from typing import Any, Final
 
 from PIL import Image
 
@@ -30,17 +32,24 @@ from dynamo.common.http.url_validator import (
     check_remote_url_allowed,
     validate_media_url,
 )
-from dynamo.common.multimodal.image_loader import ImageLoader
+from dynamo.common.multimodal.image_loader import (
+    INKLING2_MODEL_TYPES,
+    ImageLoader,
+    inkling2_rgb,
+)
 
 logger = logging.getLogger(__name__)
 
 # Download timeout when vLLM passes none, as ImageLoader and AudioLoader use.
 _DEFAULT_FETCH_TIMEOUT_S = 30.0
+DYNAMO_IMAGE_RGB_PROFILE_KEY: Final = "dynamo_rgb_profile"
+_INKLING2_RGB_PROFILE: Final = "inkling2"
 
-# Shared ImageLoader singleton — survives across connector instances.
+# Shared ImageLoader singletons — survive across connector instances.
 # The MEDIA_CONNECTOR_REGISTRY creates a new connector per request,
 # so the cache must live outside the connector.
 _shared_image_loader: ImageLoader | None = None
+_shared_inkling2_image_loader: ImageLoader | None = None
 
 
 def _get_shared_image_loader(
@@ -58,11 +67,44 @@ def _get_shared_image_loader(
     return _shared_image_loader
 
 
+def _get_shared_inkling2_image_loader() -> ImageLoader:
+    global _shared_inkling2_image_loader
+    if _shared_inkling2_image_loader is None:
+        _shared_inkling2_image_loader = ImageLoader(to_rgb=inkling2_rgb)
+        logger.info(
+            "DynamoMediaConnector: shared Inkling 2 ImageLoader initialized (cache_size=%d)",
+            _shared_inkling2_image_loader._cache_size,
+        )
+    return _shared_inkling2_image_loader
+
+
+def configure_vllm_media_connector(model_config: Any = None) -> None:
+    """Register ``DynamoMediaConnector`` and tag model-specific RGB decoding."""
+    if os.environ.get("VLLM_MEDIA_CONNECTOR") != "dynamo":
+        os.environ["VLLM_MEDIA_CONNECTOR"] = "dynamo"
+
+    hf_config = getattr(model_config, "hf_config", None)
+    if getattr(hf_config, "model_type", None) not in INKLING2_MODEL_TYPES:
+        return
+
+    mm_config = getattr(model_config, "multimodal_config", None)
+    if mm_config is None:
+        return
+
+    media_io_kwargs = dict(getattr(mm_config, "media_io_kwargs", None) or {})
+    image_kwargs = dict(media_io_kwargs.get("image") or {})
+    image_kwargs[DYNAMO_IMAGE_RGB_PROFILE_KEY] = _INKLING2_RGB_PROFILE
+    media_io_kwargs["image"] = image_kwargs
+    mm_config.media_io_kwargs = media_io_kwargs
+
+
 # Lazy registration — only register if vLLM is available.
 try:
     from urllib3.util import parse_url
-    from vllm.multimodal.image import convert_image_mode, normalize_image
     from vllm.multimodal.media import MEDIA_CONNECTOR_REGISTRY, MediaConnector
+    from vllm.multimodal.media.image import ImageMediaIO
+
+    from dynamo.common.multimodal.vllm_image import vllm_rgb
 
     @MEDIA_CONNECTOR_REGISTRY.register("dynamo")
     class DynamoMediaConnector(MediaConnector):
@@ -77,9 +119,11 @@ try:
 
         def __init__(self, **kwargs):
             super().__init__(**kwargs)
-            self._image_loader = _get_shared_image_loader(
-                lambda image: convert_image_mode(normalize_image(image), "RGB")
-            )
+            image_kwargs = self.media_io_kwargs.get("image") or {}
+            if image_kwargs.get(DYNAMO_IMAGE_RGB_PROFILE_KEY) == _INKLING2_RGB_PROFILE:
+                self._image_loader = _get_shared_inkling2_image_loader()
+            else:
+                self._image_loader = _get_shared_image_loader(vllm_rgb)
 
         async def fetch_image_async(
             self,
@@ -93,8 +137,17 @@ try:
             url_spec = parse_url(image_url)
             if url_spec.scheme and url_spec.scheme.lower().startswith("http"):
                 self._assert_url_in_allowed_media_domains(url_spec)
+            # vLLM merges these options from the server config, its renderer
+            # and the request. The loader returns RGB, so only the background
+            # colour applies here; image_mode keeps its old handling below.
+            background = ImageMediaIO(
+                **self.media_io_kwargs.get("image", {})
+            ).rgba_background_color
+            to_rgb: Callable[[Image.Image], Image.Image] | None = None
+            if background != (255, 255, 255):
+                to_rgb = functools.partial(vllm_rgb, background=background)
             try:
-                img = await self._image_loader.load_image(image_url)
+                img = await self._image_loader.load_image(image_url, to_rgb=to_rgb)
             except (UrlValidationError, HttpStatusError, HttpConfigurationError):
                 # These are deliberate client-error verdicts, not signals that
                 # another loader should retry the same rejected URL.

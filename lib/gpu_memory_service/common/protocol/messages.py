@@ -46,30 +46,6 @@ class CommitLayoutResponse(msgspec.Struct, tag="commit_layout_response"):
     granted_lock_type: Optional[GrantedLockType] = None
 
 
-class GetLockStateRequest(msgspec.Struct, tag="get_lock_state_request"):
-    pass
-
-
-class GetLockStateResponse(msgspec.Struct, tag="get_lock_state_response"):
-    state: str  # "EMPTY", "RW", "LAYOUT_COMMITTED", "COMMITTED", "RO"
-    has_rw_session: bool
-    ro_session_count: int
-    waiting_writers: int
-    committed: bool
-    is_ready: bool
-    # Implied by `committed`; reported separately so "held by a live writer" is
-    # distinguishable from "held for reattach".
-    layout_committed: bool = False
-
-
-class GetAllocationStateRequest(msgspec.Struct, tag="get_allocation_state_request"):
-    pass
-
-
-class GetAllocationStateResponse(msgspec.Struct, tag="get_allocation_state_response"):
-    allocation_count: int
-
-
 class AllocateRequest(msgspec.Struct, tag="allocate_request"):
     size: int
     tag: str = "default"
@@ -209,10 +185,6 @@ Message = Union[
     CommitResponse,
     CommitLayoutRequest,
     CommitLayoutResponse,
-    GetLockStateRequest,
-    GetLockStateResponse,
-    GetAllocationStateRequest,
-    GetAllocationStateResponse,
     AllocateRequest,
     AllocateResponse,
     ExportAllocationRequest,
