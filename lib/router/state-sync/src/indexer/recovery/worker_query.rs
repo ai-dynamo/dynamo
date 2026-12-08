@@ -29,9 +29,6 @@ use crate::membership::{
     PublisherId,
 };
 
-// Bound additional worker RPCs while initial snapshots are queued.
-const GAP_RECOVERY_CONCURRENCY_LIMIT: usize = 4;
-
 pub(super) struct WorkerRecoveryLimits {
     initial: Arc<Semaphore>,
     gap: Arc<Semaphore>,
@@ -41,7 +38,7 @@ impl Default for WorkerRecoveryLimits {
     fn default() -> Self {
         Self {
             initial: Arc::new(Semaphore::new(RECOVERY_CONCURRENCY_LIMIT)),
-            gap: Arc::new(Semaphore::new(GAP_RECOVERY_CONCURRENCY_LIMIT)),
+            gap: Arc::new(Semaphore::new(RECOVERY_CONCURRENCY_LIMIT)),
         }
     }
 }
