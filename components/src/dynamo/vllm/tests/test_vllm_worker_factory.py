@@ -2100,7 +2100,7 @@ async def test_embedding_worker_registration_and_cleanup(
     setup_vllm_engine = Mock(
         return_value=(
             engine_client,
-            SimpleNamespace(shutdown_timeout=5),
+            SimpleNamespace(shutdown_timeout=5, model_config=SimpleNamespace()),
             Mock(),
             engine_cleanup_resource,
             Mock(),
