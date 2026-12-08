@@ -213,17 +213,21 @@ impl ActionEngine for Policy {
                     request.predict(client).await
                 }
             }).buffer_unordered(MAX_PENDING_PER_SESSION);
-            futures::pin_mut!(replies);
+            // Built once per session. A new pair per reply would lock the pool's waiter list
+            // twice and box `stopped` again.
+            let cancelled = closed.cancelled();
+            let stopped = stop.stopped();
+            futures::pin_mut!(replies, cancelled, stopped);
             loop {
                 let frame = tokio::select! {
                     biased;
                     // 1012, so the client and the route span see a withdrawn pool, not a
                     // finished session.
-                    _ = closed.cancelled() => ActionFrame::close(
+                    _ = &mut cancelled => ActionFrame::close(
                         Some(POOL_STOPPED),
                         Some("policy pool stopped".into()),
                     ),
-                    _ = stop.stopped() => break,
+                    _ = &mut stopped => break,
                     frame = replies.next() => match frame { Some(f) => f, None => break },
                 };
                 let done = frame.kind == ActionFrameKind::Close;
