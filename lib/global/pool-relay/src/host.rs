@@ -3250,7 +3250,6 @@ mod tests {
                 "routing_pool requires global_discovery_url and WAN transport",
             ),
             (
-                // A region that is given is checked.
                 PoolRelayConfig {
                     routing_pool: Some(pool.clone()),
                     routing_pool_region: Some(" us-east-1".to_owned()),
