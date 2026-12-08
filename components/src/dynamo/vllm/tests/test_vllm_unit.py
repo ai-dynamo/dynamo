@@ -499,7 +499,6 @@ def test_pd_connector_records_offload_hits(monkeypatch, offload):
     nixl_child.get_num_new_matched_tokens.assert_not_called()
     assert connector._requests_to_connector == {"hit-async": 0, "hit-sync": 0}
 
-    # A pending lookup that becomes a hit on a later step is recorded then.
     matches["pending"] = (128, True)
     connector.get_num_new_matched_tokens(requests["pending"], 0)
     assert connector._requests_to_connector == {
@@ -508,7 +507,6 @@ def test_pd_connector_records_offload_hits(monkeypatch, offload):
         "pending": 0,
     }
 
-    # The inherited lookup reaches the offloading child for the right request.
     group_ids = {"hit-async": (0,), "hit-sync": (0, 1), "pending": (1,)}
     offload_child.get_loaded_kv_cache_group_ids.side_effect = lambda request: group_ids[
         request.request_id
@@ -539,7 +537,6 @@ def test_pd_connector_records_offload_hits(monkeypatch, offload):
         )
     nixl_child.get_external_cache_hit_sources.assert_not_called()
 
-    # Finishing one request frees only its entry.
     for child in connector._connectors:
         child.request_finished.return_value = (False, None)
     connector.request_finished(requests["hit-async"], [])
