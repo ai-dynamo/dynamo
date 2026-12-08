@@ -16,7 +16,8 @@ const INVALID_PAYLOAD: u16 = 1007;
 const INTERNAL_ERROR: u16 = 1011;
 
 // MessagePack structs deserialize from arrays in declaration order. Borrow the image bytes
-// from the WebSocket frame so forwarding a tagged observation does not copy its cameras.
+// from the WebSocket frame so decoding a tagged observation does not copy its cameras. The
+// gRPC encode then copies an observation once, tagged or stock.
 #[derive(Deserialize)]
 struct Envelope<'a> {
     version: &'a str,
@@ -133,8 +134,12 @@ impl PolicyRequest {
                 (status, Bytes::new())
             }
         };
-        match rmp_serde::to_vec(&("result/1", id, status, serde_bytes::Bytes::new(&data))) {
-            Ok(bytes) => ActionFrame::binary(bytes),
+        // Room for the whole reply, so the action is copied once into a buffer that never
+        // grows: the array, version, status and length headers take under 40 bytes.
+        let mut bytes = Vec::with_capacity(data.len() + id.len() + 40);
+        let reply = ("result/1", id, status, serde_bytes::Bytes::new(&data));
+        match rmp_serde::encode::write(&mut bytes, &reply) {
+            Ok(()) => ActionFrame::binary(bytes),
             Err(_) => close(INTERNAL_ERROR, "could not encode scheduler response"),
         }
     }
