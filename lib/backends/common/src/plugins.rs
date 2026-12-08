@@ -258,10 +258,6 @@ impl EnginePluginRegistry {
     pub fn hosts(&self, name: &str) -> Option<&[EngineHost]> {
         self.engines.get(name).map(|engine| engine.hosts.as_slice())
     }
-
-    fn provider(&self, name: &str) -> Option<&EngineProvider> {
-        self.engines.get(name).map(|engine| &engine.provider)
-    }
 }
 
 #[cfg(test)]

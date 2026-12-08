@@ -10,7 +10,7 @@ use futures::FutureExt;
 
 use super::{
     EngineFactory, EngineHost, EngineParameters, EnginePluginRegistry, EnginePluginRegistryError,
-    EngineTarget,
+    EngineTarget, Registered,
 };
 use crate::direct::{DirectEngineFactory, DirectEngineOptions, DirectEngineSpec};
 use crate::worker::WorkerConfig;
@@ -42,7 +42,7 @@ impl EnginePluginRegistryHostExt for EnginePluginRegistry {
         name: &str,
         parameters: &EngineParameters,
     ) -> Result<EngineFactory, EnginePluginRegistryError> {
-        let (Some(hosts), Some(provider)) = (self.hosts(name), self.provider(name)) else {
+        let Some(Registered { hosts, provider }) = self.engines.get(name) else {
             return Err(EnginePluginRegistryError::UnknownType {
                 name: name.to_string(),
                 available: self.engine_types().collect::<Vec<_>>().join(", "),
