@@ -900,6 +900,7 @@ fn py_engine_factory_to_callback(factory: PyEngineFactory) -> ChatEngineFactoryC
 async fn serve_direct_engines(
     drt: &dynamo_runtime::DistributedRuntime,
     direct: DirectEngines,
+    model_name: Option<String>,
     namespace: String,
     model_path: Option<String>,
 ) -> anyhow::Result<()> {
@@ -907,11 +908,16 @@ async fn serve_direct_engines(
         namespace,
         model_path,
     };
-    let factory = match direct.backend.as_str() {
-        "sglang" => dynamo_sglang::direct::direct_engine_factory(options),
-        other => anyhow::bail!("--direct-backend {other} is not supported; expected sglang"),
-    };
     let specs = direct_engine_specs(&direct.urls)?;
+    let (specs, factory) = match direct.backend.as_str() {
+        "policy-scheduler" => {
+            dynamo_robot_policy::direct_pool(specs, options.namespace, model_name)?
+        }
+        "sglang" => (specs, dynamo_sglang::direct::direct_engine_factory(options)),
+        other => anyhow::bail!(
+            "--direct-backend {other} is not supported; expected sglang or policy-scheduler"
+        ),
+    };
     dynamo_backend_common::direct::serve_direct_engines(drt, specs, factory).await?;
     Ok(())
 }
@@ -970,6 +976,7 @@ async fn select_engine(
                 serve_direct_engines(
                     &distributed_runtime.inner,
                     direct,
+                    args.model_name.clone(),
                     direct_namespace(args.namespace.as_deref(), args.namespace_prefix.as_deref()),
                     args.model_path
                         .as_ref()
