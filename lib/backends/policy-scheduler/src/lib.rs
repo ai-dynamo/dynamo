@@ -383,15 +383,10 @@ impl ActionEngine for Policy {
                 };
                 async move {
                     // Dropping `_done` with this reply starts the next turn.
-                    let _done = match turn {
-                        Some((before, done)) => {
-                            if let Some(before) = before {
-                                let _ = before.await;
-                            }
-                            Some(done)
-                        }
-                        None => None,
-                    };
+                    let (before, _done) = turn.unzip();
+                    if let Some(before) = before.flatten() {
+                        let _ = before.await;
+                    }
                     match request {
                         Ok(request) => request.predict(client, UNBUDGETED_PREDICT_TIMEOUT).await,
                         Err(close) => close,
