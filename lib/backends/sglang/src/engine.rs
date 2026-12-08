@@ -14,7 +14,7 @@ use dynamo_backend_common::transport::{GrpcEndpoint, GrpcTransportConfig};
 use dynamo_backend_common::{
     AsyncEngineContext, DisaggregationMode, DynamoError, EngineConfig, GenerateContext,
     KvEventSource, LLMEngine, LLMEngineOutput, LLMEngineOutputExt, LlmRegistration, ModelInput,
-    PreprocessedRequest, WorkerConfig, usage,
+    PreprocessedRequest, WorkerConfig, shutdown::KvTransferFallback, usage,
 };
 use dynamo_model_card::local_model::runtime_config::{
     TOKEN_BUDGET_RUNTIME_KEY, TOOL_CALL_STRUCTURAL_TAG_REASONING_GATE_RUNTIME_KEY, TokenBudget,
@@ -604,6 +604,16 @@ impl LLMEngine for SglangEngine {
             .listeners
             .abort(&ctx, self.transport.connect_attempt_timeout)
             .await;
+    }
+
+    /// This adapter cannot observe the engine's KV-transfer state, so a
+    /// prefill worker waits the full stage budget before releasing GPU memory
+    /// rather than risk freeing blocks a decode peer is still pulling.
+    /// Declared explicitly so the wait is a recorded decision, not an
+    /// inherited default. Replace with a real `is_quiescent` when the engine
+    /// exposes transfer status.
+    fn kv_transfer_fallback(&self) -> KvTransferFallback {
+        KvTransferFallback::WaitFullBudget
     }
 
     async fn cleanup(&self) -> Result<(), DynamoError> {

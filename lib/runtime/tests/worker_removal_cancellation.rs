@@ -1,10 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! TCP and Velo end-to-end coverage for discovery-driven cancellation while
-//! establishing a response stream and graceful draining after the stream is
-//! established. QUIC also cancels active streams on discovery removal and has no
-//! drain guarantee.
+//! A withdrawn worker can finish accepted handshakes and established streams.
+//! Losing its request endpoint must cancel any remaining handshakes.
 
 #[path = "common/selector.rs"]
 mod selector;
@@ -86,7 +84,7 @@ impl AsyncEngine<SingleIn<u64>, ManyOut<TestResponse>, Error> for StalledEngine 
     }
 }
 
-async fn assert_removal_cancels_request_waiting_for_response_stream(
+async fn assert_pending_handshakes_follow_worker_liveness(
     distributed: &DistributedRuntime,
     plane: ResponsePlaneMode,
 ) {
@@ -124,10 +122,14 @@ async fn assert_removal_cancels_request_waiting_for_response_stream(
     .await
     .unwrap();
 
-    let request = tokio::spawn(async move { router.generate(SingleIn::new(42)).await });
-    tokio::time::timeout(Duration::from_secs(5), request_received.notified())
-        .await
-        .expect("worker did not receive the request");
+    let mut requests = tokio::task::JoinSet::new();
+    for _ in 0..2 {
+        let router = router.clone();
+        requests.spawn(async move { router.generate(SingleIn::new(42)).await });
+        tokio::time::timeout(Duration::from_secs(5), request_received.notified())
+            .await
+            .expect("worker did not receive the request");
+    }
 
     endpoint.unregister_endpoint_instance().await.unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -138,11 +140,35 @@ async fn assert_removal_cancels_request_waiting_for_response_stream(
     .await
     .expect("client did not observe the worker leaving discovery");
 
-    let error = tokio::time::timeout(Duration::from_secs(5), request)
+    // The worker left discovery but still answers liveness probes.
+    release_request.notify_one();
+    let mut response = tokio::time::timeout(Duration::from_secs(5), requests.join_next())
         .await
-        .expect("request remained blocked after its worker left discovery")
+        .expect("live worker did not complete its pending handshake")
+        .unwrap()
         .expect("request task panicked")
-        .expect_err("request unexpectedly succeeded after its worker was removed");
+        .expect("withdrawal cancelled an accepted request on a live worker");
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), response.next())
+            .await
+            .expect("live worker did not finish its response")
+            .is_none()
+    );
+
+    // Remove the request handler without draining so the next probe observes loss.
+    distributed
+        .request_plane_server()
+        .await
+        .unwrap()
+        .unregister_endpoint_instance(&endpoint.id(), started.instance().id(), Duration::ZERO)
+        .await
+        .unwrap();
+    let error = tokio::time::timeout(Duration::from_secs(5), requests.join_next())
+        .await
+        .expect("lost worker left a pending handshake blocked")
+        .unwrap()
+        .expect("request task panicked")
+        .expect_err("request unexpectedly succeeded after its worker was lost");
     assert!(
         match_error_chain(error.as_ref(), &[ErrorType::Disconnected], &[]),
         "expected a disconnected error, got: {error:#}"
@@ -233,7 +259,7 @@ async fn assert_removal_drains_established_response_stream(
 }
 
 #[tokio::test]
-async fn worker_removal_cancels_pending_handshakes_but_drains_established_streams() {
+async fn worker_withdrawal_drains_live_requests_and_detects_worker_loss() {
     // The runtime's explicit response plane must also govern worker ingress,
     // even when the process environment selects a different transport.
     temp_env::async_with_vars(
@@ -244,7 +270,11 @@ async fn worker_removal_cancels_pending_handshakes_but_drains_established_stream
         async {
             // Every scenario shares the process-wide request-plane listener and its runtime.
             let runtime = Runtime::from_current().unwrap();
-            for plane in [ResponsePlaneMode::Tcp, ResponsePlaneMode::Velo] {
+            for plane in [
+                ResponsePlaneMode::Tcp,
+                ResponsePlaneMode::Quic,
+                ResponsePlaneMode::Velo,
+            ] {
                 let config = DistributedConfig {
                     response_plane: Some(plane),
                     ..DistributedConfig::process_local()
@@ -253,8 +283,7 @@ async fn worker_removal_cancels_pending_handshakes_but_drains_established_stream
                     .await
                     .unwrap();
 
-                assert_removal_cancels_request_waiting_for_response_stream(&distributed, plane)
-                    .await;
+                assert_pending_handshakes_follow_worker_liveness(&distributed, plane).await;
                 assert_removal_drains_established_response_stream(&distributed, plane).await;
             }
 

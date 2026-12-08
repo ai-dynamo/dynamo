@@ -40,10 +40,7 @@ struct EndpointTask {
     drain_timeout: Arc<std::sync::OnceLock<Duration>>,
 }
 
-/// Subject suffix within a NATS service group; the group supplies the namespace and component.
-fn instance_subject(endpoint_name: &str, instance_id: u64) -> String {
-    format!("{endpoint_name}-{instance_id:x}")
-}
+use crate::transports::nats::endpoint_subject_suffix as instance_subject;
 
 impl NatsMultiplexedServer {
     /// Create a new multiplexed NATS server
@@ -127,6 +124,14 @@ impl super::unified_server::RequestPlaneServer for NatsMultiplexedServer {
                 )
             })?;
 
+        let qualified_subject = format!(
+            "{endpoint_with_id}{}",
+            crate::pipeline::network::process_address_suffix()
+        );
+        let process_endpoint = service_group
+            .endpoint(qualified_subject)
+            .await
+            .map_err(anyhow::Error::from_boxed)?;
         tracing::info!(
             endpoint_name = %endpoint_name,
             endpoint_with_id = %endpoint_with_id,
@@ -160,13 +165,12 @@ impl super::unified_server::RequestPlaneServer for NatsMultiplexedServer {
         // Spawn task to handle this endpoint using PushEndpoint
         // Note: PushEndpoint::start() is a blocking loop that runs until cancelled
         let endpoint_name_clone = endpoint_name.clone();
+        let serving_endpoint = endpoint_id.clone();
         let join_handle = tokio::spawn(async move {
             if let Err(e) = push_endpoint
-                .start(
-                    service_endpoint,
-                    namespace,
-                    component_name,
-                    endpoint_name_clone.clone(),
+                .start_subscriptions(
+                    [service_endpoint, process_endpoint].into_iter().collect(),
+                    serving_endpoint,
                     instance_id,
                     system_health,
                 )

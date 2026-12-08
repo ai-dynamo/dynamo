@@ -29,10 +29,12 @@ pub mod error;
 pub mod experimental;
 pub mod first_token;
 pub mod kv_publisher;
+pub mod lifecycle;
 pub mod metrics;
 mod publisher;
 mod rl;
 pub mod run;
+pub mod shutdown;
 pub mod snapshot_publisher;
 pub mod structural_tag;
 pub mod telemetry;
@@ -63,6 +65,7 @@ pub use engine::{
     TopLogprobs, chunk, usage,
 };
 pub use error::{BackendError, DynamoError, ErrorType};
+pub use lifecycle::RequestTracker;
 pub use metrics::{ComponentGauges, EngineMetrics, LifecycleGauges};
 pub use rl::{RlAdminBaseUrl, RlWorkerMetadata};
 pub use run::{run, run_raw};
