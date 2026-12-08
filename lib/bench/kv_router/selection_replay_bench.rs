@@ -269,9 +269,21 @@ fn print_summary(result: &RunResult) {
     let (p50_ms, p99_ms) = result.admission_latency_ns.map_or((0.0, 0.0), |stats| {
         (stats.p50 as f64 / 1e6, stats.p99 as f64 / 1e6)
     });
+    // Saturation: what set the rate, with both of the router's shares beside it so a
+    // rate set partly by each is visible.
+    let percent = |share: Option<f64>| share.unwrap_or(0.0) * 100.0;
+    let bottleneck = result.bottleneck.map_or(String::new(), |bottleneck| {
+        format!(
+            "bottleneck {} (waited {:.0}% of the window on an admission slot, {:.0}% on event \
+             application), ",
+            bottleneck.label(),
+            percent(result.admission_wait_share),
+            percent(result.index_wait_share)
+        )
+    });
     println!(
-        "{mode}: {:.0} req/s admitted, admission p50 {p50_ms:.3} ms p99 {p99_ms:.3} ms, \
-         in-flight median {}, index backlog max {} end {}, kept_up={} {}",
+        "{mode}: {:.0} req/s admitted, {bottleneck}admission p50 {p50_ms:.3} ms p99 {p99_ms:.3} \
+         ms, in-flight median {}, index backlog max {} end {}, kept_up={} {}",
         result.achieved_rps,
         result.booked_in_flight.map_or(0, |stats| stats.p50),
         result.max_index_backlog,
