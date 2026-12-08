@@ -4,14 +4,12 @@
 use std::collections::{BTreeMap, HashMap};
 
 use dynamo_backend_common::state_agent::{
-    CacheOwnerId, InventorySource, KvStateIngressProtocol, RouterHintSourceMetadata,
+    CacheOwnerId, InventorySource, KV_HINT_TRANSFER_CAPABILITY_KEY,
+    KV_HINT_TRANSFER_SOURCE_CONTROL_ENDPOINTS_RUNTIME_KEY,
+    KV_HINT_TRANSFER_WORKER_TYPE_RUNTIME_KEY, KvStateIngressProtocol, RouterHintSourceMetadata,
     is_advertised_tcp_endpoint,
 };
 use dynamo_backend_common::{DisaggregationMode, DynamoError};
-use dynamo_kv_hints::{
-    KV_HINT_TRANSFER_CAPABILITY_KEY, KV_HINT_TRANSFER_SOURCE_CONTROL_ENDPOINTS_RUNTIME_KEY,
-    KV_HINT_TRANSFER_WORKER_TYPE_RUNTIME_KEY,
-};
 use serde::Deserialize;
 use serde_json::{Value, json};
 

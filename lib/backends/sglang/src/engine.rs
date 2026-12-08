@@ -1768,7 +1768,7 @@ mod tests {
 
     #[test]
     fn hicache_registers_only_complete_engine_reported_hint_sources() {
-        use dynamo_kv_hints::{
+        use dynamo_backend_common::state_agent::{
             KV_HINT_TRANSFER_CAPABILITY_KEY, KV_HINT_TRANSFER_SOURCE_CONTROL_ENDPOINTS_RUNTIME_KEY,
             KV_HINT_TRANSFER_WORKER_TYPE_RUNTIME_KEY,
         };

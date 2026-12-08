@@ -24,7 +24,6 @@ dynamo-metrics = { workspace = true }
 dynamo-model-card = { workspace = true }
 dynamo-kv-events = { workspace = true }
 dynamo-kv-hashing = { workspace = true }
-dynamo-kv-hints = { workspace = true }
 dynamo-lora = { workspace = true }
 dynamo-generate-format = { workspace = true }
 dynamo-protocols = { workspace = true }

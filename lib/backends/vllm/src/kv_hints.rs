@@ -4,14 +4,12 @@
 use std::ops::Range;
 
 use dynamo_backend_common::state_agent::{
-    CacheOwnerId, InventorySource, KvStateIngressProtocol, RouterHintSourceMetadata,
+    CacheOwnerId, InventorySource, KV_HINT_TRANSFER_CAPABILITY_KEY,
+    KV_HINT_TRANSFER_SOURCE_CONTROL_ENDPOINTS_RUNTIME_KEY,
+    KV_HINT_TRANSFER_WORKER_TYPE_RUNTIME_KEY, KvStateIngressProtocol, RouterHintSourceMetadata,
     is_advertised_tcp_endpoint, validate_advertise_host,
 };
 use dynamo_backend_common::{DisaggregationMode, DynamoError, EngineConfig, KvEventSource};
-use dynamo_kv_hints::{
-    KV_HINT_TRANSFER_CAPABILITY_KEY, KV_HINT_TRANSFER_SOURCE_CONTROL_ENDPOINTS_RUNTIME_KEY,
-    KV_HINT_TRANSFER_WORKER_TYPE_RUNTIME_KEY,
-};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 

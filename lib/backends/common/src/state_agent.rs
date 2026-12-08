@@ -11,6 +11,11 @@ use dynamo_router_protocol::worker::WorkerWithDpRank;
 use dynamo_runtime::protocols::EndpointId;
 use url::{Host, Url};
 
+pub use dynamo_kv_hints::{
+    KV_HINT_TRANSFER_CAPABILITY_KEY, KV_HINT_TRANSFER_SOURCE_CONTROL_ENDPOINTS_RUNTIME_KEY,
+    KV_HINT_TRANSFER_WORKER_TYPE_RUNTIME_KEY,
+};
+
 pub fn validate_advertise_host(host: &str, allow_loopback: bool) -> Option<String> {
     if host.is_empty()
         || host.chars().any(char::is_whitespace)
