@@ -9,8 +9,10 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from dynamo._core import WorkerDraining
 from dynamo.common.protocols.image_protocol import NvCreateImageRequest
 from dynamo.common.utils.output_modalities import RequestType
+from dynamo.common.utils.worker_shutdown import WorkerShutdown
 from dynamo.llm.exceptions import InvalidArgument
 
 try:
@@ -128,12 +130,14 @@ async def test_stage_router_advertises_no_image_edits(output_modalities):
         stage_configs_path="stages.yaml",
     )
     router = _make_router([_make_stage_cfg(0)], {})
-    generate_endpoint = SimpleNamespace(serve_endpoint=AsyncMock())
+    connector = MagicMock()
+    router.connectors = {("0", "1"): connector}
+    generate_endpoint = SimpleNamespace(serve_endpoint=AsyncMock(), metrics=MagicMock())
     stage_client = SimpleNamespace(wait_for_instances=AsyncMock())
     stage_endpoint = SimpleNamespace(client=AsyncMock(return_value=stage_client))
     runtime = MagicMock()
     runtime.endpoint.side_effect = [generate_endpoint, stage_endpoint]
-    shutdown_endpoints = []
+    shutdown = WorkerShutdown(runtime, [], asyncio.Event())
 
     with (
         patch.object(stage_router, "OmniStageRouter", return_value=router),
@@ -143,14 +147,19 @@ async def test_stage_router_advertises_no_image_edits(output_modalities):
         ) as register,
         patch.object(stage_router, "register_model_taint_route"),
     ):
-        await stage_router.init_omni_stage_router(runtime, config, shutdown_endpoints)
+        await stage_router.init_omni_stage_router(runtime, config, shutdown)
 
     register.assert_awaited_once()
     assert register.call_args.kwargs["user_data"] == {
         "image_edits": {"schema_version": 1, "max_input_images": 0}
     }
-    assert shutdown_endpoints == [generate_endpoint]
+    connector.close.assert_called_once_with()
+    assert shutdown.endpoints == [generate_endpoint]
     generate_endpoint.serve_endpoint.assert_awaited_once()
+    generate = generate_endpoint.serve_endpoint.await_args.args[0]
+    shutdown.stop_admission()
+    with pytest.raises(WorkerDraining):
+        await anext(generate({}, None))
 
 
 # ── issue-004: opaque router ──────────────────────────────

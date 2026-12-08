@@ -91,6 +91,7 @@ mod planner;
 mod prometheus_metrics;
 mod push_egress;
 mod python_payload;
+mod shutdown;
 
 type PythonServerStreamingIngress = Ingress<
     SingleIn<python_payload::PythonPayload>,
@@ -516,6 +517,7 @@ fn register_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     errors::register_exceptions(m)?;
     parsers::add_to_module(m)?;
     backend::add_to_module(m)?;
+    shutdown::add_to_module(m)?;
 
     m.add_class::<prometheus_metrics::RuntimeMetrics>()?;
 
@@ -1773,6 +1775,32 @@ impl DistributedRuntime {
             .map(|info| format!("http://{}", info.advertised_socket_addr()))
     }
 
+    /// Close control admission now. An already admitted callback must finish
+    /// before engine cleanup, but need not delay discovery withdrawal.
+    fn close_engine_routes(&self) -> bool {
+        self.inner.runtime().mark_shutting_down();
+        let routes = self.inner.engine_routes();
+        routes.close();
+        !routes.is_idle()
+    }
+
+    /// Fence endpoint registration, stop controls, and join admitted callbacks.
+    fn shutdown_engine_routes<'p>(&self, py: Python<'p>) -> PyResult<Bound<'p, PyAny>> {
+        let runtime = self.inner.runtime().clone();
+        runtime.mark_shutting_down();
+        let routes = self.inner.engine_routes().clone();
+        routes.close();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            runtime.close_endpoint_registration().await;
+            routes.wait_for_idle().await;
+            Ok(())
+        })
+    }
+
+    fn engine_routes_closed(&self) -> bool {
+        self.inner.engine_routes().is_closed()
+    }
+
     /// Register a status-aware handler at `/engine/{name}` on the system listener.
     /// Single-segment names also handle paths below that prefix.
     /// The callback receives `{method, path, body}` and returns `{status, body}`.
@@ -1924,7 +1952,8 @@ impl Endpoint {
         })
     }
 
-    #[pyo3(signature = (generator, graceful_shutdown = true, metrics_labels = None, health_check_payload = None, *, track_response_completion = false))]
+    #[pyo3(signature = (generator, graceful_shutdown = true, metrics_labels = None, health_check_payload = None, *, track_response_completion = false, _shutdown_tracker = None))]
+    #[allow(clippy::too_many_arguments)]
     fn serve_endpoint<'p>(
         &self,
         py: Python<'p>,
@@ -1933,7 +1962,9 @@ impl Endpoint {
         metrics_labels: Option<Vec<(String, String)>>,
         health_check_payload: Option<&Bound<'p, PyDict>>,
         track_response_completion: bool,
+        _shutdown_tracker: Option<PyRef<'_, shutdown::ShutdownRequestTracker>>,
     ) -> PyResult<Bound<'p, PyAny>> {
+        let requests = _shutdown_tracker.map(|tracker| tracker.inner.clone());
         // The network engines read the role per request, so one recorded later
         // by `register_model` takes effect from then on, through the gate of
         // the worker this endpoint serves for.
@@ -1987,6 +2018,7 @@ impl Endpoint {
                     self.event_loop.clone(),
                     backend_role,
                     admission,
+                    requests,
                 )),
                 python_payload::PythonIngressPayloadAdapter,
             )
@@ -1998,7 +2030,7 @@ impl Endpoint {
                 generator,
                 self.event_loop.clone(),
             )?);
-            let network_engine = Arc::new(engine.network_engine(backend_role, admission));
+            let network_engine = Arc::new(engine.network_engine(backend_role, admission, requests));
             let ingress = PythonServerStreamingIngress::for_engine_with_adapter(
                 network_engine,
                 python_payload::PythonIngressPayloadAdapter,

@@ -46,9 +46,6 @@ class BaseOmniHandler(BaseWorkerHandler[Dict[str, Any], Dict[str, Any]]):
             f"with model: {config.model}"
         )
 
-        omni_kwargs = self._build_omni_kwargs(config)
-        self.engine_client = AsyncOmni(**omni_kwargs)
-
         # Initialize attributes needed from BaseWorkerHandler
         # We don't call super().__init__() because VllmEngineMonitor expects AsyncLLM,
         # but AsyncOmni manages its own engines internally.
@@ -91,6 +88,7 @@ class BaseOmniHandler(BaseWorkerHandler[Dict[str, Any], Dict[str, Any]]):
         # and tracks which adapters are in the engine (vs. just in loaded_loras metadata).
         self._engine_loaded_loras: set[str] = set()
 
+        self.engine_client = AsyncOmni(**self._build_omni_kwargs(config))
         logger.info(f"{self.__class__.__name__} initialized successfully")
 
     def _resolve_lora_capacity(self, config) -> int | None:
@@ -244,9 +242,5 @@ class BaseOmniHandler(BaseWorkerHandler[Dict[str, Any], Dict[str, Any]]):
 
     def cleanup(self):
         """Cleanup AsyncOmni orchestrator resources."""
-        try:
-            if hasattr(self, "engine_client"):
-                self.engine_client.close()
-                logger.info("AsyncOmni orchestrator closed")
-        except Exception as e:
-            logger.error(f"Error closing AsyncOmni orchestrator: {e}")
+        self.engine_client.close()
+        logger.info("AsyncOmni orchestrator closed")

@@ -277,6 +277,23 @@ pub(crate) struct EncodedPythonResponse {
     output: ResponseOutput,
 }
 
+impl EncodedPythonResponse {
+    pub(crate) fn draining(
+        codec: RequestPlanePayloadCodec,
+        error: dynamo_runtime::error::DynamoError,
+    ) -> anyhow::Result<Self> {
+        let (bytes, is_error) = encode_annotated_response(codec, Annotated::<()>::from_err(error))?;
+        Ok(Self {
+            frame: Ok(EncodedResponseFrame {
+                bytes: bytes.into(),
+                is_error,
+                stop_stream: true,
+            }),
+            output: ResponseOutput::INTERIM,
+        })
+    }
+}
+
 impl std::fmt::Debug for EncodedPythonResponse {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut debug = f.debug_struct("EncodedPythonResponse");

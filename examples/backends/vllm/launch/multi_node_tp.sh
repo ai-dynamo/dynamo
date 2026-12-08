@@ -63,8 +63,26 @@ if [[ "${ROLE}" == "head" ]]; then
     --node-rank 0 \
     --master-addr "${HEAD_IP}" \
     --enforce-eager &
+  head_pid=$!
 
-  wait_any_exit
+  # Keep the frontend serving streams until the head worker has finished draining.
+  # wait_any_exit would forward TERM to both processes immediately.
+  drain_head() {
+    trap '' TERM INT
+    local rc=0
+    kill -TERM "$head_pid" 2>/dev/null || true
+    wait "$head_pid" || rc=$?
+    exit "$rc"
+  }
+  trap drain_head TERM
+  trap 'exit 0' INT
+  echo "To drain this deployment, run 'kill -TERM $$' on the head node. Keep the worker running until this launcher exits."
+
+  if [[ "${DYN_LAUNCH_WAIT_ALL:-}" == "1" ]]; then
+    wait
+  else
+    wait -n
+  fi
 else
   echo "Starting dynamo.vllm headless worker (TP=${TP}, nnodes=${NNODES}, node-rank=1)..."
   python3 -m dynamo.vllm \
@@ -75,6 +93,7 @@ else
     --master-addr "${HEAD_IP}" \
     --enforce-eager \
     --headless &
+  echo "After the head launcher exits, run 'kill -TERM $!' on this node if the headless worker is still running."
 
   wait_any_exit
 fi

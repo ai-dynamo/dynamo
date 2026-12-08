@@ -39,6 +39,7 @@ use tokio::sync::mpsc;
 use dynamo_backend_common::admission_gate::{
     AdmissionRequest, AdmissionResponse, ResponseOutput, WorkerAdmissionGate,
 };
+use dynamo_backend_common::lifecycle::RequestTracker;
 use dynamo_runtime::engine::AsyncEngineContext;
 use dynamo_runtime::error::DynamoError;
 use dynamo_runtime::logging::get_distributed_tracing_context;
@@ -55,6 +56,7 @@ use dynamo_runtime::protocols::maybe_error::MaybeError;
 use crate::context::{Context, callable_accepts_kwarg};
 use crate::engine::{self, map_python_exception};
 use crate::python_payload::{self, PythonPayload, WaitClassification};
+use crate::shutdown::ShutdownRequestGuard;
 
 /// Whether this Python callable can be driven in push mode. This is the ONLY
 /// switch between the two egress paths.
@@ -680,6 +682,7 @@ pub(crate) struct PythonPushEngine {
     backend_role: engine::BackendRole,
     /// The admission gate of the worker its endpoint serves for.
     admission: WorkerAdmissionGate,
+    requests: Option<Arc<RequestTracker>>,
 }
 
 impl PythonPushEngine {
@@ -688,12 +691,14 @@ impl PythonPushEngine {
         event_loop: Py<PyAny>,
         backend_role: engine::BackendRole,
         admission: WorkerAdmissionGate,
+        requests: Option<Arc<RequestTracker>>,
     ) -> Self {
         Self {
             handler: Arc::new(handler),
             event_loop: Arc::new(event_loop),
             backend_role,
             admission,
+            requests,
         }
     }
 }
@@ -707,15 +712,30 @@ impl AsyncEngine<SingleIn<PythonPayload>, ManyOut<PushFrame>, Error> for PythonP
         &self,
         request: SingleIn<PythonPayload>,
     ) -> Result<ManyOut<PushFrame>, Error> {
+        let context = request.context();
+        let guard = match self
+            .requests
+            .as_ref()
+            .map(RequestTracker::try_acquire)
+            .transpose()
+        {
+            Ok(guard) => guard.map(ShutdownRequestGuard::new),
+            Err(error) => {
+                let frame = PushFrame::error(Annotated::from_err(error));
+                return Ok(ResponseStream::new(
+                    Box::pin(tokio_stream::once(frame)),
+                    context,
+                ));
+            }
+        };
         if self.backend_role.uses_admission() {
-            let context = request.context();
             let dp_rank = request.dp_rank();
             self.admission
                 .get()?
-                .admit(&context, dp_rank, self.push(request, true))
+                .admit(&context, dp_rank, self.push(request, true, guard))
                 .await
         } else {
-            self.push(request, false).await
+            self.push(request, false, guard).await
         }
     }
 }
@@ -728,6 +748,7 @@ impl PythonPushEngine {
         &self,
         request: SingleIn<PythonPayload>,
         uses_admission: bool,
+        guard: Option<ShutdownRequestGuard>,
     ) -> Result<ManyOut<PushFrame>, Error> {
         let (request, context) = request.transfer(());
         let ctx = context.context();
@@ -758,10 +779,14 @@ impl PythonPushEngine {
                     py,
                     Context::new(handler_ctx, current_trace_context, None, metadata),
                 )?;
-                Ok(vec![
+                let mut kwargs = vec![
                     ("context", context.into_any()),
                     ("response_sender", Py::new(py, sender)?.into_any()),
-                ])
+                ];
+                if let Some(guard) = guard {
+                    kwargs.push(guard.into_kwarg(py)?);
+                }
+                Ok(kwargs)
             }),
             dynamo_runtime::nvtx::request_key(context.id()),
         )

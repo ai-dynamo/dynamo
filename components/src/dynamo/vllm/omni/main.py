@@ -15,9 +15,9 @@ from dynamo.common.config_dump import dump_config
 from dynamo.common.model_taints import register_model_taint_route
 from dynamo.common.rl import first_endpoint_response
 from dynamo.common.storage import get_fs
-from dynamo.common.utils.graceful_shutdown import install_signal_handlers
 from dynamo.common.utils.output_modalities import get_output_modalities
 from dynamo.common.utils.runtime import create_runtime
+from dynamo.common.utils.worker_shutdown import WorkerShutdown, serve_endpoint
 from dynamo.llm import ModelInput, ModelType, WorkerType, fetch_model, register_model
 from dynamo.runtime import DistributedRuntime
 from dynamo.runtime.logging import configure_dynamo_logging
@@ -33,7 +33,6 @@ from .args import OmniConfig, parse_omni_args
 
 configure_dynamo_logging()
 logger = logging.getLogger(__name__)
-shutdown_endpoints: list = []
 
 
 def _base_model_lora_capacity(config: OmniConfig, lora_enabled: bool) -> int | None:
@@ -69,7 +68,7 @@ def _register_lora_engine_routes(runtime, handler) -> None:
 
 
 async def init_omni(
-    runtime: DistributedRuntime, config: OmniConfig, shutdown_event: asyncio.Event
+    runtime: DistributedRuntime, config: OmniConfig, shutdown: WorkerShutdown
 ):
     """Initialize Omni worker for multi-stage pipeline generation."""
     # Intentional function-local import to avoid omni package import cycles.
@@ -82,7 +81,7 @@ async def init_omni(
         f"{config.namespace}.{config.component}.{config.endpoint}"
     )
 
-    shutdown_endpoints[:] = [generate_endpoint]
+    shutdown.endpoints.append(generate_endpoint)
 
     engine_lora_enabled = bool(getattr(config.engine_args, "enable_lora", False))
     lora_enabled = engine_lora_enabled and (get_lora_manager() is not None)
@@ -105,7 +104,7 @@ async def init_omni(
         list_loras_endpoint = runtime.endpoint(
             f"{config.namespace}.{config.component}.list_loras"
         )
-        shutdown_endpoints.extend(
+        shutdown.endpoints.extend(
             [load_lora_endpoint, unload_lora_endpoint, list_loras_endpoint]
         )
 
@@ -117,36 +116,36 @@ async def init_omni(
         runtime=runtime,
         config=config,
         default_sampling_params={},
-        shutdown_event=shutdown_event,
+        shutdown_event=shutdown.shutdown_event,
         media_output_fs=media_fs,
         media_output_http_url=config.media_output_http_url,
         generate_endpoint=generate_endpoint,
     )
 
-    logger.info("Omni worker initialized for model: %s", config.model)
-
-    if lora_enabled:
-        _register_lora_engine_routes(runtime, handler)
-
-    setup_metrics_collection(config, generate_endpoint, logger)
-
-    if config.engine_args.data_parallel_rank:
-        logger.info(
-            "Non-leader DP rank %d; skipping endpoint registration",
-            config.engine_args.data_parallel_rank,
-        )
-        await shutdown_event.wait()
-        return
-
-    register_model_taint_route(runtime, generate_endpoint)
-    model_type = get_output_modalities(config.output_modalities, config.model)
-    if model_type is None:
-        model_type = ModelType.Images
-    has_image_output = model_type == ModelType.Images or any(
-        modality.lower() == "image" for modality in config.output_modalities
-    )
-
     try:
+        logger.info("Omni worker initialized for model: %s", config.model)
+
+        if lora_enabled:
+            _register_lora_engine_routes(runtime, handler)
+
+        setup_metrics_collection(config, generate_endpoint, logger)
+
+        if config.engine_args.data_parallel_rank:
+            logger.info(
+                "Non-leader DP rank %d; skipping endpoint registration",
+                config.engine_args.data_parallel_rank,
+            )
+            await shutdown.shutdown_event.wait()
+            return
+
+        register_model_taint_route(runtime, generate_endpoint)
+        model_type = get_output_modalities(config.output_modalities, config.model)
+        if model_type is None:
+            model_type = ModelType.Images
+        has_image_output = model_type == ModelType.Images or any(
+            modality.lower() == "image" for modality in config.output_modalities
+        )
+
         await register_model(
             ModelInput.Text,
             model_type,
@@ -193,8 +192,10 @@ async def init_omni(
         ]
 
         serve_tasks = [
-            generate_endpoint.serve_endpoint(
+            serve_endpoint(
+                generate_endpoint,
                 handler.generate,
+                shutdown=shutdown,
                 graceful_shutdown=True,
                 metrics_labels=model_metrics_labels,
                 health_check_payload=health_check_payload,
@@ -206,16 +207,22 @@ async def init_omni(
             assert list_loras_endpoint is not None
             serve_tasks.extend(
                 [
-                    load_lora_endpoint.serve_endpoint(
+                    serve_endpoint(
+                        load_lora_endpoint,
                         handler.load_lora,
+                        shutdown=shutdown,
                         metrics_labels=model_metrics_labels,
                     ),
-                    unload_lora_endpoint.serve_endpoint(
+                    serve_endpoint(
+                        unload_lora_endpoint,
                         handler.unload_lora,
+                        shutdown=shutdown,
                         metrics_labels=model_metrics_labels,
                     ),
-                    list_loras_endpoint.serve_endpoint(
+                    serve_endpoint(
+                        list_loras_endpoint,
                         handler.list_loras,
+                        shutdown=shutdown,
                         metrics_labels=model_metrics_labels,
                     ),
                 ]
@@ -242,41 +249,31 @@ async def worker():
     if not config.served_model_name:
         config.served_model_name = config.engine_args.served_model_name = config.model
 
-    if not os.path.exists(config.model):
-        await fetch_model(config.model)
-
-    shutdown_event = asyncio.Event()
-    runtime, loop = create_runtime(
+    runtime, _ = create_runtime(
         discovery_backend=config.discovery_backend,
         request_plane=config.request_plane,
         event_plane=config.event_plane,
         response_plane=config.response_plane,
     )
 
-    wait_for_shutdown = install_signal_handlers(
-        loop, runtime, shutdown_endpoints, shutdown_event
-    )
+    shutdown = WorkerShutdown(runtime, [], asyncio.Event())
+    await shutdown.run(_serve(runtime, config, shutdown))
 
-    try:
-        if config.stage_id is not None:
-            await init_omni_stage(runtime, config, shutdown_endpoints, shutdown_event)
-            logger.debug("init_omni_stage completed (stage %d)", config.stage_id)
-        elif config.omni_router:
-            await init_omni_stage_router(runtime, config, shutdown_endpoints)
-            logger.debug("init_omni_stage_router completed")
-        elif config.realtime:
-            await init_omni_realtime(
-                runtime, config, shutdown_endpoints, shutdown_event
-            )
-            logger.debug("init_omni_realtime completed, exiting...")
-        else:
-            await init_omni(runtime, config, shutdown_event)
-            logger.debug("Omni worker completed, exiting...")
-    finally:
-        # The serve loop returns as soon as `shutdown_event` is set, which the
-        # shutdown sequence does *before* awaiting the runtime teardown. Without
-        # this join the loop closes here and the teardown is destroyed pending.
-        await wait_for_shutdown()
+
+async def _serve(runtime, config: OmniConfig, shutdown: WorkerShutdown) -> None:
+    if not os.path.exists(config.model):
+        await fetch_model(config.model)
+    if shutdown.started:
+        return
+
+    if config.stage_id is not None:
+        await init_omni_stage(runtime, config, shutdown)
+    elif config.omni_router:
+        await init_omni_stage_router(runtime, config, shutdown)
+    elif config.realtime:
+        await init_omni_realtime(runtime, config, shutdown)
+    else:
+        await init_omni(runtime, config, shutdown)
 
 
 def main():

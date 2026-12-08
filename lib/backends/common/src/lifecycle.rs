@@ -136,6 +136,21 @@ impl RequestTracker {
         self.state.load(Ordering::Acquire) & INFLIGHT_MASK
     }
 
+    pub fn is_accepting(&self) -> bool {
+        self.state.load(Ordering::Acquire) & ACCEPTING_BIT != 0
+    }
+
+    /// Wait for all admitted requests to release their guards.
+    pub async fn wait_for_idle(&self) {
+        loop {
+            let changed = self.changed.notified();
+            if self.inflight() == 0 {
+                return;
+            }
+            changed.await;
+        }
+    }
+
     fn release(&self) {
         let previous = self.state.fetch_sub(1, Ordering::AcqRel);
         let previous_inflight = previous & INFLIGHT_MASK;
@@ -288,21 +303,9 @@ pub async fn stage_await_inflight(
     let started = Instant::now();
     let allowance = budget.allowance(Stage::Inflight);
 
-    let wait = async {
-        loop {
-            // Register for the notification before re-reading the count, so a
-            // release between the two cannot be missed.
-            let changed = tracker.changed.notified();
-            if tracker.inflight() == 0 {
-                return;
-            }
-            changed.await;
-        }
-    };
-
     let reason = tokio::select! {
         _ = cancel.cancelled() => StageReason::Cancelled,
-        result = maybe_timeout(allowance, wait) => match result {
+        result = maybe_timeout(allowance, tracker.wait_for_idle()) => match result {
             Ok(()) => StageReason::Completed,
             Err(()) => StageReason::TimedOut,
         },

@@ -6,6 +6,7 @@
 import json
 import logging
 import uuid
+from contextlib import ExitStack
 from typing import Any, AsyncGenerator, Dict, List
 
 from vllm_omni.distributed.omni_connectors import initialize_orchestrator_connectors
@@ -19,6 +20,7 @@ from dynamo.common.utils.output_modalities import (
     get_output_modalities,
     parse_request_type,
 )
+from dynamo.common.utils.worker_shutdown import WorkerShutdown, serve_endpoint
 from dynamo.llm import ModelInput, WorkerType, register_model
 from dynamo.llm.exceptions import InvalidArgument
 from dynamo.runtime import DistributedRuntime
@@ -87,16 +89,6 @@ class OmniStageRouter:
                 logger.error("Router: failed to register NixlConnector: %s", e)
                 raise
 
-        try:
-            _, self.connectors = initialize_orchestrator_connectors(connector_configs_path)  # type: ignore[arg-type]
-        except FileNotFoundError:
-            logger.warning(
-                "Router: connector config %s not found; continuing without connectors",
-                connector_configs_path,
-            )
-            self.connectors = {}
-        logger.info("Router: initialized %d connector(s)", len(self.connectors))
-
         media_fs = (
             get_fs(config.media_output_fs_url) if config.media_output_fs_url else None
         )
@@ -107,6 +99,16 @@ class OmniStageRouter:
             default_fps=config.default_video_fps,
             image_png_compression_level=config.image_png_compression_level,
         )
+
+        try:
+            _, self.connectors = initialize_orchestrator_connectors(connector_configs_path)  # type: ignore[arg-type]
+        except FileNotFoundError:
+            logger.warning(
+                "Router: connector config %s not found; continuing without connectors",
+                connector_configs_path,
+            )
+            self.connectors = {}
+        logger.info("Router: initialized %d connector(s)", len(self.connectors))
 
     def set_stage_client(self, model_stage: str, client: Any) -> None:
         self.stage_clients[model_stage] = client
@@ -321,68 +323,75 @@ class OmniStageRouter:
 async def init_omni_stage_router(
     runtime: DistributedRuntime,
     config: OmniConfig,
-    shutdown_endpoints: list,
+    shutdown: WorkerShutdown,
 ) -> None:
     """Initialize OmniStageRouter as a Dynamo backend endpoint."""
     generate_endpoint = runtime.endpoint(
         f"{config.namespace}.{config.component}.{config.endpoint or 'generate'}"
     )
-    shutdown_endpoints[:] = [generate_endpoint]
+    shutdown.endpoints.append(generate_endpoint)
 
     router = OmniStageRouter(config, config.stage_configs_path)  # type: ignore[arg-type]
 
-    setup_metrics_collection(config, generate_endpoint, logger)
+    with ExitStack() as resources:
+        for connector in router.connectors.values():
+            if close := getattr(connector, "close", None):
+                resources.callback(close)
 
-    # Discover stage endpoints
-    for stage_cfg in router.stage_configs:
-        model_stage = getattr(
-            stage_cfg.engine_args, "model_stage", f"stage{stage_cfg.stage_id}"
+        setup_metrics_collection(config, generate_endpoint, logger)
+
+        # Discover stage endpoints
+        for stage_cfg in router.stage_configs:
+            model_stage = getattr(
+                stage_cfg.engine_args, "model_stage", f"stage{stage_cfg.stage_id}"
+            )
+            client = await runtime.endpoint(
+                f"{config.namespace}.{model_stage}.generate"
+            ).client()
+            await client.wait_for_instances()
+            router.set_stage_client(model_stage, client)
+
+        final_cfg = router.stage_configs[-1]
+        final_output_type = getattr(final_cfg, "final_output_type", "image")
+        model_type = get_output_modalities(config.output_modalities, config.model)
+        if model_type is None:
+            model_type = _resolve_model_type(final_output_type)
+
+        await register_model(
+            ModelInput.Text,
+            model_type,
+            generate_endpoint,
+            config.model,
+            config.served_model_name,
+            # OmniStageRouter is the user-visible front for an internal
+            # multi-stage pipeline; the per-stage workers are private. From
+            # the frontend's topology view, the router serves end-to-end as
+            # Aggregated with no peer dependencies.
+            worker_type=WorkerType.Aggregated,
+            needs=[],
+            # Stage 0 does not load input_reference into the image prompt.
+            user_data={"image_edits": {"schema_version": 1, "max_input_images": 0}},
         )
-        client = await runtime.endpoint(
-            f"{config.namespace}.{model_stage}.generate"
-        ).client()
-        await client.wait_for_instances()
-        router.set_stage_client(model_stage, client)
+        register_model_taint_route(runtime, generate_endpoint)
+        logger.info("OmniStageRouter registered at '%s'", generate_endpoint)
 
-    final_cfg = router.stage_configs[-1]
-    final_output_type = getattr(final_cfg, "final_output_type", "image")
-    model_type = get_output_modalities(config.output_modalities, config.model)
-    if model_type is None:
-        model_type = _resolve_model_type(final_output_type)
-
-    await register_model(
-        ModelInput.Text,
-        model_type,
-        generate_endpoint,
-        config.model,
-        config.served_model_name,
-        # OmniStageRouter is the user-visible front for an internal
-        # multi-stage pipeline; the per-stage workers are private. From
-        # the frontend's topology view, the router serves end-to-end as
-        # Aggregated with no peer dependencies.
-        worker_type=WorkerType.Aggregated,
-        needs=[],
-        # Stage 0 does not load input_reference into the image prompt.
-        user_data={"image_edits": {"schema_version": 1, "max_input_images": 0}},
-    )
-    register_model_taint_route(runtime, generate_endpoint)
-    logger.info("OmniStageRouter registered at '%s'", generate_endpoint)
-
-    try:
-        await generate_endpoint.serve_endpoint(
-            router.generate,
-            graceful_shutdown=True,
-            metrics_labels=[
-                (
-                    prometheus_names.labels.MODEL,
-                    config.served_model_name or config.model,
-                ),
-                (
-                    prometheus_names.labels.MODEL_NAME,
-                    config.served_model_name or config.model,
-                ),
-            ],
-        )
-    except Exception as e:
-        logger.error("OmniStageRouter endpoint failed: %s", e)
-        raise
+        try:
+            await serve_endpoint(
+                generate_endpoint,
+                router.generate,
+                shutdown=shutdown,
+                graceful_shutdown=True,
+                metrics_labels=[
+                    (
+                        prometheus_names.labels.MODEL,
+                        config.served_model_name or config.model,
+                    ),
+                    (
+                        prometheus_names.labels.MODEL_NAME,
+                        config.served_model_name or config.model,
+                    ),
+                ],
+            )
+        except Exception as e:
+            logger.error("OmniStageRouter endpoint failed: %s", e)
+            raise

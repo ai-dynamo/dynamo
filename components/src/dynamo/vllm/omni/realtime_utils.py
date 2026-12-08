@@ -9,11 +9,11 @@ typed realtime PushRouter; see ``realtime_handler.RealtimeOmniHandler`` for the
 event translation.
 """
 
-import asyncio
 import logging
 
 from dynamo import prometheus_names
 from dynamo.common.model_taints import register_model_taint_route
+from dynamo.common.utils.worker_shutdown import WorkerShutdown, serve_endpoint
 from dynamo.llm import ModelInput, ModelType, WorkerType, register_model
 from dynamo.runtime import DistributedRuntime
 from dynamo.vllm.main import setup_metrics_collection
@@ -30,14 +30,13 @@ logger = logging.getLogger(__name__)
 async def init_omni_realtime(
     runtime: DistributedRuntime,
     config: OmniConfig,
-    shutdown_endpoints: list,
-    shutdown_event: asyncio.Event,
+    shutdown: WorkerShutdown,
 ) -> None:
     """Initialize and serve the realtime bidirectional Omni worker."""
     generate_endpoint = runtime.endpoint(
         f"{config.namespace}.{config.component}.{config.endpoint}"
     )
-    shutdown_endpoints[:] = [generate_endpoint]
+    shutdown.endpoints.append(generate_endpoint)
 
     # BaseOmniHandler builds the AsyncOmni engine from the same kwargs the unary
     # Omni worker uses; we only need its engine_client for the realtime bridge.
@@ -45,35 +44,37 @@ async def init_omni_realtime(
         runtime=runtime,
         config=config,
         default_sampling_params={},
-        shutdown_event=shutdown_event,
+        shutdown_event=shutdown.shutdown_event,
     )
 
-    sampling_params_list = streaming_sampling_params(base.engine_client)
-    model_name = config.served_model_name or config.model
-    streaming_input_factory = build_streaming_input_factory(config, base.engine_client)
-
-    handler = RealtimeOmniHandler(
-        engine_client=base.engine_client,
-        model_name=model_name,
-        streaming_input_factory=streaming_input_factory,
-        default_sampling_params_list=sampling_params_list,
-    )
-
-    logger.info("Realtime Omni worker initialized for model: %s", config.model)
-
-    setup_metrics_collection(config, generate_endpoint, logger)
-
-    if config.engine_args.data_parallel_rank:
-        logger.info(
-            "Non-leader DP rank %d; skipping endpoint registration",
-            config.engine_args.data_parallel_rank,
-        )
-        await shutdown_event.wait()
-        return
-
-    register_model_taint_route(runtime, generate_endpoint)
-    model_label = config.served_model_name or config.model
     try:
+        sampling_params_list = streaming_sampling_params(base.engine_client)
+        model_name = config.served_model_name or config.model
+        streaming_input_factory = build_streaming_input_factory(
+            config, base.engine_client
+        )
+
+        handler = RealtimeOmniHandler(
+            engine_client=base.engine_client,
+            model_name=model_name,
+            streaming_input_factory=streaming_input_factory,
+            default_sampling_params_list=sampling_params_list,
+        )
+
+        logger.info("Realtime Omni worker initialized for model: %s", config.model)
+
+        setup_metrics_collection(config, generate_endpoint, logger)
+
+        if config.engine_args.data_parallel_rank:
+            logger.info(
+                "Non-leader DP rank %d; skipping endpoint registration",
+                config.engine_args.data_parallel_rank,
+            )
+            await shutdown.shutdown_event.wait()
+            return
+
+        register_model_taint_route(runtime, generate_endpoint)
+        model_label = config.served_model_name or config.model
         await register_model(
             ModelInput.Text,
             ModelType.Realtime,
@@ -92,8 +93,11 @@ async def init_omni_realtime(
         # No health_check_payload: serve_bidirectional_endpoint does not yet
         # support canary probes (the bidirectional engine is stateful and needs
         # a session.update-shaped payload); see the Rust binding's doc comment.
-        await generate_endpoint.serve_bidirectional_endpoint(
+        await serve_endpoint(
+            generate_endpoint,
             handler.generate,
+            shutdown=shutdown,
+            bidirectional=True,
             graceful_shutdown=True,
             metrics_labels=[
                 (prometheus_names.labels.MODEL, model_label),

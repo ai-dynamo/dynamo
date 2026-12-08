@@ -7,6 +7,8 @@ import asyncio
 import copy
 import json
 import logging
+import subprocess
+import sys
 from types import SimpleNamespace
 from unittest.mock import ANY, AsyncMock, Mock, patch
 
@@ -88,6 +90,31 @@ def _make_factory(**overrides) -> WorkerFactory:
     }
     defaults.update(overrides)
     return WorkerFactory(**defaults)
+
+
+@pytest.mark.asyncio
+async def test_encode_worker_cancellation_during_registration_cleans_handler():
+    entered = asyncio.Event()
+    handler = Mock(async_init=AsyncMock())
+
+    async def register(*args, **kwargs):
+        entered.set()
+        await asyncio.Event().wait()
+
+    with (
+        patch("dynamo.vllm.worker_factory.EncodeWorkerHandler", return_value=handler),
+        patch("dynamo.vllm.worker_factory.register_model", side_effect=register),
+    ):
+        task = asyncio.create_task(
+            _make_factory()._create_multimodal_encode_worker(
+                Mock(), _make_config(), asyncio.Event(), []
+            )
+        )
+        await entered.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    handler.cleanup.assert_called_once()
 
 
 def test_register_request_cache_metrics_includes_multimodal_image_loader():
@@ -214,6 +241,11 @@ def test_worker_lifecycle_gives_engine_core_a_cleanup_window(
     lifecycle.cleanup()
 
     engine_client.shutdown.assert_called_once_with(timeout=expected_timeout)
+
+    lifecycle.shutdown = Mock(started=True, cleanup_remaining=Mock(return_value=1.25))
+    engine_client.shutdown.reset_mock()
+    lifecycle.cleanup()
+    engine_client.shutdown.assert_called_once_with(timeout=1.25)
 
 
 @pytest.mark.asyncio
@@ -1050,7 +1082,7 @@ async def test_classify_worker_registers_classify_and_pooling(
     runtime.endpoint.return_value = endpoint
 
     engine_client = Mock()
-    vllm_config = Mock(model_config=Mock())
+    vllm_config = Mock(model_config=Mock(), shutdown_timeout=5.0)
     engine_tuple: EngineSetupResult = (
         engine_client,
         vllm_config,
@@ -2062,7 +2094,7 @@ async def test_embedding_worker_registration_and_cleanup(
     runtime.endpoint.return_value = endpoint
 
     engine_client = Mock()
-    engine_client.shutdown.side_effect = lambda: cleanup_order.append("client")
+    engine_client.shutdown.side_effect = lambda **kw: cleanup_order.append("client")
     engine_cleanup_resource = Mock()
     engine_cleanup_resource.cleanup.side_effect = lambda: cleanup_order.append(
         "resource"
@@ -2070,7 +2102,7 @@ async def test_embedding_worker_registration_and_cleanup(
     setup_vllm_engine = Mock(
         return_value=(
             engine_client,
-            Mock(),
+            SimpleNamespace(shutdown_timeout=5, model_config=SimpleNamespace()),
             Mock(),
             engine_cleanup_resource,
             Mock(),
@@ -5164,7 +5196,7 @@ async def test_transcription_worker_reuses_snapshot_engine(
     runtime.endpoint.return_value = endpoint
 
     engine_client = Mock()
-    vllm_config = Mock()
+    vllm_config = Mock(shutdown_timeout=5.0)
     engine_setup: EngineSetupResult = (
         engine_client,
         vllm_config,
@@ -5210,7 +5242,9 @@ async def test_transcription_worker_reuses_snapshot_engine(
 
     setup_vllm_engine.assert_not_called()
     stat_logger_factory.bind_endpoint.assert_called_once_with(endpoint)
-    sync_fpm_worker_id.assert_awaited_once_with(engine_client, vllm_config, "worker-1")
+    sync_fpm_worker_id.assert_awaited_once_with(
+        engine_client, vllm_config, "worker-1", factory.shutdown
+    )
     factory.setup_metrics_collection.assert_called_once_with(config, endpoint, ANY)
     assert register_vllm_model.await_args.args[4] is engine_client
     assert register_vllm_model.await_args.args[5] is vllm_config
@@ -5218,23 +5252,34 @@ async def test_transcription_worker_reuses_snapshot_engine(
     handler.cleanup.assert_called_once()
 
 
-@pytest.mark.asyncio
-async def test_transcription_worker_publishes_metrics_and_cleans_up(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A fresh transcription worker builds and publishes a stat logger factory,
-    as the realtime worker does, and removes its Prometheus temp dir on exit."""
+def test_transcription_worker_publishes_metrics_and_cleans_up() -> None:
+    """Transcription owns its engine until every admitted request has finished."""
+    # Run the native request tracker in a fresh interpreter, outside pytest's worker.
+    subprocess.run([sys.executable, __file__], check=True, timeout=60)
+
+
+async def _check_transcription_shutdown(monkeypatch: pytest.MonkeyPatch) -> None:
+    from dynamo.common.utils import worker_shutdown as ws
+
+    monkeypatch.setenv("DYN_GRACEFUL_SHUTDOWN_GRACE_PERIOD_SECS", "0")
+    monkeypatch.setenv("DYN_WORKER_SHUTDOWN_TOTAL_TIMEOUT_SECS", "2")
+    monkeypatch.setenv("DYN_WORKER_SHUTDOWN_CLEANUP_TIMEOUT_SECS", "0.5")
+    monkeypatch.setattr(ws, "ShutdownWatchdog", Mock())
     endpoint = Mock()
     endpoint.connection_id.return_value = "worker-1"
     endpoint.serve_endpoint = AsyncMock()
+    endpoint.unregister_endpoint_instance = AsyncMock()
     runtime = Mock()
     runtime.endpoint.return_value = endpoint
+    runtime.close_engine_routes.return_value = False
+    runtime.shutdown_and_wait = AsyncMock()
 
     prometheus_temp_dir = Mock()
-    vllm_config = Mock()
+    vllm_config = Mock(shutdown_timeout=5.0)
     vllm_config.cache_config.num_gpu_blocks = 128
+    engine_client = Mock()
     setup_vllm_engine = Mock(
-        return_value=(Mock(), vllm_config, Mock(), prometheus_temp_dir, Mock())
+        return_value=(engine_client, vllm_config, Mock(), prometheus_temp_dir, Mock())
     )
     stat_logger_factory = Mock()
     stat_logger_factory_cls = Mock(return_value=stat_logger_factory)
@@ -5262,8 +5307,50 @@ async def test_transcription_worker_publishes_metrics_and_cleans_up(
         model="openai/whisper-tiny",
     )
 
-    await factory._create_transcription_worker(runtime, config, asyncio.Event(), [])
+    started = asyncio.Event()
+    release = asyncio.Event()
+    completed = asyncio.Event()
 
+    async def generate(_request):
+        started.set()
+        await release.wait()
+        yield {"text": "completed transcription"}
+        completed.set()
+
+    async def serve(generate, **_kwargs):
+        async for _ in generate({}):
+            pass
+
+    handler.generate = generate
+    endpoint.serve_endpoint.side_effect = serve
+    shutdown = ws.WorkerShutdown(runtime, [], asyncio.Event())
+    factory.shutdown = shutdown
+    owner = asyncio.create_task(
+        shutdown.run(
+            factory._create_transcription_worker(
+                runtime, config, shutdown.shutdown_event, shutdown.endpoints
+            ),
+            install_signals=False,
+        )
+    )
+    try:
+        await asyncio.wait_for(started.wait(), timeout=2)
+        assert shutdown.inflight == 1
+        shutdown.request_shutdown()
+        await asyncio.sleep(0)
+        engine_client.shutdown.assert_not_called()
+        handler.cleanup.assert_not_called()
+        release.set()
+        await asyncio.wait_for(owner, timeout=2)
+        assert completed.is_set()
+    finally:
+        release.set()
+        if not shutdown.started:
+            shutdown.request_shutdown()
+        await owner
+
+    engine_client.shutdown.assert_called_once()
+    assert 0 < engine_client.shutdown.call_args.kwargs["timeout"] <= 0.5
     stat_logger_factory_cls.assert_called_once_with(endpoint=endpoint)
     assert setup_vllm_engine.call_args.args[1] is stat_logger_factory
     stat_logger_factory.set_num_gpu_blocks_all.assert_called_once_with(128)
@@ -5271,3 +5358,8 @@ async def test_transcription_worker_publishes_metrics_and_cleans_up(
     factory.setup_metrics_collection.assert_called_once_with(config, endpoint, ANY)
     handler.cleanup.assert_called_once()
     prometheus_temp_dir.cleanup.assert_called_once()
+
+
+if __name__ == "__main__":
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        asyncio.run(_check_transcription_shutdown(monkeypatch))

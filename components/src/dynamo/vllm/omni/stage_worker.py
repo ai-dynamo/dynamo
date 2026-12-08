@@ -30,6 +30,7 @@ from vllm_omni.entrypoints.stage_utils import serialize_obj, shm_write_bytes
 from vllm_omni.inputs.data import OmniTokensPrompt
 
 from dynamo import prometheus_names
+from dynamo.common.utils.worker_shutdown import WorkerShutdown, serve_endpoint
 from dynamo.llm import ModelType
 from dynamo.runtime import DistributedRuntime
 from dynamo.vllm.errors import vllm_client_error_to_public_error
@@ -490,8 +491,7 @@ class OmniStageWorker:
 async def init_omni_stage(
     runtime: DistributedRuntime,
     config: OmniConfig,
-    shutdown_endpoints: list,
-    shutdown_event: asyncio.Event | None = None,
+    shutdown: WorkerShutdown,
 ) -> None:
     """Initialize a single omni stage worker.
 
@@ -533,7 +533,7 @@ async def init_omni_stage(
     # Router registers at {ns}.backend.generate and discovers workers by model_stage.
     model_stage = getattr(my_config.engine_args, "model_stage", f"stage{stage_id}")
     generate_endpoint = runtime.endpoint(f"{config.namespace}.{model_stage}.generate")
-    shutdown_endpoints[:] = [generate_endpoint]
+    shutdown.endpoints.append(generate_endpoint)
 
     engine = _create_engine(
         config.model,
@@ -543,61 +543,68 @@ async def init_omni_stage(
         trust_remote_code,
         config.stage_configs_path,
     )
-    logger.info("Stage %d: engine created (type=%s)", stage_id, stage_type)
+    with contextlib.ExitStack() as resources:
+        resources.callback(engine.close)
+        logger.info("Stage %d: engine created (type=%s)", stage_id, stage_type)
 
-    # Connectors for inter-stage output transfer — type determined by YAML config
-    # (SharedMemoryConnector, MooncakeConnector, etc.)
-    _, connectors = initialize_orchestrator_connectors(connector_configs_path)  # type: ignore[arg-type]
+        # Connectors for inter-stage output transfer — type determined by YAML config
+        # (SharedMemoryConnector, MooncakeConnector, etc.)
+        _, connectors = initialize_orchestrator_connectors(connector_configs_path)  # type: ignore[arg-type]
 
-    worker = OmniStageWorker(
-        engine=engine,
-        stage_config=my_config,
-        connectors=connectors,
-        output_modalities=config.output_modalities,
-        default_video_fps=config.default_video_fps,
-        stage_id=stage_id,
-    )
+        for connector in connectors.values():
+            if close := getattr(connector, "close", None):
+                resources.callback(close)
 
-    setup_metrics_collection(config, generate_endpoint, logger)
+        worker = OmniStageWorker(
+            engine=engine,
+            stage_config=my_config,
+            connectors=connectors,
+            output_modalities=config.output_modalities,
+            default_video_fps=config.default_video_fps,
+            stage_id=stage_id,
+        )
 
-    if config.engine_args.data_parallel_rank:
+        setup_metrics_collection(config, generate_endpoint, logger)
+
+        if config.engine_args.data_parallel_rank:
+            logger.info(
+                "Stage %d: non-leader DP rank %d; waiting for shutdown",
+                stage_id,
+                config.engine_args.data_parallel_rank,
+            )
+            await shutdown.shutdown_event.wait()
+            return
+
         logger.info(
-            "Stage %d: non-leader DP rank %d; waiting for shutdown",
+            "Stage %d: serving internal stage endpoint '%s' (not registering model)",
             stage_id,
-            config.engine_args.data_parallel_rank,
+            generate_endpoint,
         )
-        if shutdown_event is not None:
-            await shutdown_event.wait()
-        return
+        health_check_payload = (
+            await VllmOmniHealthCheckPayload.create(engine)  # type: ignore[arg-type]
+        ).to_dict()
 
-    logger.info(
-        "Stage %d: serving internal stage endpoint '%s' (not registering model)",
-        stage_id,
-        generate_endpoint,
-    )
-    health_check_payload = (
-        await VllmOmniHealthCheckPayload.create(engine)  # type: ignore[arg-type]
-    ).to_dict()
-
-    try:
-        await generate_endpoint.serve_endpoint(
-            worker.generate,
-            graceful_shutdown=True,
-            metrics_labels=[
-                (
-                    prometheus_names.labels.MODEL,
-                    config.served_model_name or config.model,
-                ),
-                (
-                    prometheus_names.labels.MODEL_NAME,
-                    config.served_model_name or config.model,
-                ),
-            ],
-            health_check_payload=health_check_payload,
-        )
-    except Exception as e:
-        logger.error("Stage %d: endpoint failed: %s", stage_id, e)
-        raise
+        try:
+            await serve_endpoint(
+                generate_endpoint,
+                worker.generate,
+                shutdown=shutdown,
+                graceful_shutdown=True,
+                metrics_labels=[
+                    (
+                        prometheus_names.labels.MODEL,
+                        config.served_model_name or config.model,
+                    ),
+                    (
+                        prometheus_names.labels.MODEL_NAME,
+                        config.served_model_name or config.model,
+                    ),
+                ],
+                health_check_payload=health_check_payload,
+            )
+        except Exception as e:
+            logger.error("Stage %d: endpoint failed: %s", stage_id, e)
+            raise
 
 
 def _connector_key(from_stage: int | str, to_stage: int | str) -> tuple[str, str]:
@@ -940,7 +947,7 @@ def _create_engine(
     stage_id: int,
     trust_remote_code: bool,
     deploy_config_path: str | None,
-) -> StageEngine:
+) -> AsyncOmni:
     """Create AsyncOmni for a single stage of a disaggregated pipeline."""
     stage_arg = _stage_config_to_dict(stage_config, stage_type)
     _normalize_single_stage_runtime_devices(stage_arg)

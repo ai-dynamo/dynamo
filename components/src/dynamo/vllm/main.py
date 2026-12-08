@@ -31,6 +31,7 @@ from vllm.v1.metrics.prometheus import setup_multiprocess_prometheus
 
 from dynamo.common.config_dump import dump_config
 from dynamo.common.configuration.groups.router_args import build_router_config
+from dynamo.common.constants import DisaggregationMode
 from dynamo.common.model_fetch import fetch_model, needs_local_model_path
 from dynamo.common.snapshot.lifecycle import elect_and_wake
 from dynamo.common.snapshot.restore_context import (
@@ -38,7 +39,6 @@ from dynamo.common.snapshot.restore_context import (
     refresh_snapshot_restore_config,
 )
 from dynamo.common.utils.env import env_bool
-from dynamo.common.utils.graceful_shutdown import install_signal_handlers
 from dynamo.common.utils.prometheus import (
     EMBEDDING_CACHE_METRIC_PREFIX,
     LLMBackendMetrics,
@@ -58,6 +58,7 @@ from dynamo.common.utils.topology import (
     apply_topology_config,
     read_topology_config,
 )
+from dynamo.common.utils.worker_shutdown import WorkerShutdown
 from dynamo.llm import (
     KvEventPublisher,
     ModelInput,
@@ -104,7 +105,11 @@ from .engine_generate import (
     publish_json_multimodal_capability,
 )
 from .handlers import apply_data_parallel_runtime_config
-from .headless import run_dynamo_headless
+from .headless import (
+    notify_headless_followers,
+    run_dynamo_headless,
+    uses_headless_followers,
+)
 from .instrumented_scheduler import ENV_FPM_BENCHMARK_OUTPUT_PATH, ENV_FPM_WORKER_ID
 from .kv_connector_protocols import (
     disable_hybrid_kv_cache_manager_for_incompatible_pd_connector,
@@ -127,7 +132,6 @@ from .state_agent import (
 
 configure_dynamo_logging()
 logger = logging.getLogger(__name__)
-shutdown_endpoints: list = []
 SPEC_DECODE_RUNTIME_KEY = "spec_decode"
 LLGUIDANCE_LARK_GRAMMAR_RUNTIME_KEY = "llguidance_lark_grammar"
 
@@ -378,14 +382,19 @@ async def worker(argv: list[str] | None = None) -> None:
         run_dynamo_headless(config)
         return
 
-    if os.environ.get("DYNAMO_ARTIFACT_CONFIG"):
-        await initialize_configured_artifact_runtime()
-
     shutdown_event = asyncio.Event()
+    shutdown_endpoints: list = []
     state_agent_lifecycle = StateAgentLifecycle()
 
     async def close_worker_resources() -> None:
-        await _close_worker_resources(state_agent_lifecycle)
+        try:
+            if (
+                uses_headless_followers(config.engine_args)
+                and config.engine_args.node_rank == 0
+            ):
+                await asyncio.to_thread(notify_headless_followers, config.engine_args)
+        finally:
+            await _close_worker_resources(state_agent_lifecycle)
 
     runtime, loop = create_runtime(
         discovery_backend=config.discovery_backend,
@@ -399,45 +408,43 @@ async def worker(argv: list[str] | None = None) -> None:
         # kernel releases it when the process exits.
         await elect_and_wake(snapshot_controller.pause_controller, runtime)
 
-    # [gluo FIXME] should be after init() below? 'shutdown_endpoints' are populated
-    # there
-    wait_for_shutdown = install_signal_handlers(
-        loop,
+    shutdown = WorkerShutdown(
         runtime,
         shutdown_endpoints,
         shutdown_event,
-        pre_shutdown_callback=close_worker_resources,
+        prefill=config.disaggregation_mode == DisaggregationMode.PREFILL,
+        pre_shutdown=close_worker_resources,
     )
-
     # Use WorkerFactory to appropriate initialize worker based on config flags
-    try:
-        factory = WorkerFactory(
-            setup_vllm_engine_fn=setup_vllm_engine,
-            setup_kv_event_publisher_fn=setup_kv_event_publisher,
-            setup_kv_state_attachment_owner_fn=setup_kv_state_attachment_owner,
-            register_vllm_model_fn=register_vllm_model,
-            setup_fpm_relay_fn=setup_fpm_relay,
-            setup_metrics_collection_fn=setup_metrics_collection,
-            state_agent_lifecycle=state_agent_lifecycle,
-        )
-        await factory.create(
+    factory = WorkerFactory(
+        setup_vllm_engine_fn=setup_vllm_engine,
+        setup_kv_event_publisher_fn=setup_kv_event_publisher,
+        setup_kv_state_attachment_owner_fn=setup_kv_state_attachment_owner,
+        register_vllm_model_fn=register_vllm_model,
+        setup_fpm_relay_fn=setup_fpm_relay,
+        setup_metrics_collection_fn=setup_metrics_collection,
+        state_agent_lifecycle=state_agent_lifecycle,
+        shutdown=shutdown,
+    )
+    if os.environ.get("DYNAMO_ARTIFACT_CONFIG"):
+        await initialize_configured_artifact_runtime()
+
+        async def close_artifacts() -> None:
+            # A request can still be finalizing its upload after engine cleanup.
+            await shutdown.wait_for_idle()
+            await close_configured_artifact_runtime()
+
+        shutdown.finalize_worker = close_artifacts
+
+    await shutdown.run(
+        factory.create(
             runtime,
             config,
             shutdown_event,
             shutdown_endpoints,
             snapshot_engine=snapshot_engine,
         )
-    finally:
-        try:
-            # Join teardown before asyncio.run closes the loop.
-            await wait_for_shutdown()
-        finally:
-            try:
-                await close_worker_resources()
-            finally:
-                # Accepted generations can finalize after the pre-shutdown hook.
-                if os.environ.get("DYNAMO_ARTIFACT_CONFIG"):
-                    await close_configured_artifact_runtime()
+    )
 
     logger.debug("Worker function completed, exiting...")
 

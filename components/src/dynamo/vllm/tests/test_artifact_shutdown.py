@@ -4,6 +4,7 @@
 import asyncio
 import subprocess
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -15,6 +16,7 @@ pytestmark = [
     pytest.mark.core,
     pytest.mark.pre_merge,
     pytest.mark.gpu_0,
+    pytest.mark.timeout(30),
     pytest.mark.usefixtures("vllm_cpu_platform_when_no_accelerator"),
 ]
 
@@ -60,9 +62,10 @@ def _patch_worker_startup(vllm_main, monkeypatch, tmp_path, *, factory_create):
         model=str(model_path),
         artifact_router_profile=None,
         engine_args=SimpleNamespace(
-            model=str(model_path), served_model_name="test-model"
+            model=str(model_path), served_model_name="test-model", nnodes=1
         ),
         headless=False,
+        disaggregation_mode=None,
         discovery_backend=None,
         request_plane=None,
         event_plane=None,
@@ -70,7 +73,12 @@ def _patch_worker_startup(vllm_main, monkeypatch, tmp_path, *, factory_create):
     )
     lifecycle = SimpleNamespace(close=AsyncMock())
     factory = SimpleNamespace(create=AsyncMock(side_effect=factory_create))
-    signal_handlers = Mock(return_value=AsyncMock())
+    from dynamo.common.utils import worker_shutdown
+
+    monkeypatch.setattr(worker_shutdown, "ShutdownWatchdog", Mock())
+    monkeypatch.setenv("DYN_WORKER_SHUTDOWN_ROUTER_GRACE_SECS", "0")
+    monkeypatch.setenv("DYN_WORKER_SHUTDOWN_TOTAL_TIMEOUT_SECS", "5")
+    monkeypatch.setenv("DYN_WORKER_SHUTDOWN_CLEANUP_TIMEOUT_SECS", "1")
 
     monkeypatch.setattr(
         vllm_main, "parse_args_with_model_fetch", AsyncMock(return_value=config)
@@ -84,15 +92,24 @@ def _patch_worker_startup(vllm_main, monkeypatch, tmp_path, *, factory_create):
         vllm_main, "prepare_snapshot_engine", AsyncMock(return_value=None)
     )
     monkeypatch.setattr(
-        vllm_main, "create_runtime", Mock(return_value=(Mock(), Mock()))
+        vllm_main,
+        "create_runtime",
+        Mock(
+            return_value=(
+                Mock(
+                    shutdown_and_wait=AsyncMock(),
+                    close_engine_routes=Mock(return_value=False),
+                ),
+                Mock(),
+            )
+        ),
     )
-    monkeypatch.setattr(vllm_main, "install_signal_handlers", signal_handlers)
     monkeypatch.setattr(vllm_main, "StateAgentLifecycle", Mock(return_value=lifecycle))
     monkeypatch.setattr(vllm_main, "WorkerFactory", Mock(return_value=factory))
     monkeypatch.setattr(
         vllm_main, "initialize_configured_artifact_runtime", AsyncMock()
     )
-    return lifecycle, signal_handlers
+    return lifecycle, factory
 
 
 @pytest.mark.asyncio
@@ -137,10 +154,17 @@ async def test_shutdown_without_artifact_config_does_not_touch_runtime(
     close_artifact_runtime.assert_not_awaited()
 
 
-@pytest.mark.asyncio
-async def test_signal_hook_keeps_artifact_runtime_open_for_accepted_work(
-    monkeypatch, tmp_path, vllm_main
+@pytest.mark.timeout(60)
+def test_artifact_shutdown_waits_for_accepted_work_and_survives_transport_failure(
+    tmp_path,
 ) -> None:
+    # A fork can inherit the initialized Rust runtime without its worker threads.
+    subprocess.run([sys.executable, __file__, str(tmp_path)], check=True, timeout=50)
+
+
+async def _check_artifact_shutdown(monkeypatch, tmp_path) -> None:
+    from dynamo.vllm import main as vllm_main
+
     monkeypatch.setenv("DYNAMO_ARTIFACT_CONFIG", str(tmp_path / "artifact.json"))
     close_artifact_runtime = AsyncMock()
     monkeypatch.setattr(
@@ -150,24 +174,40 @@ async def test_signal_hook_keeps_artifact_runtime_open_for_accepted_work(
     finished = asyncio.Event()
 
     async def serve_accepted_request(*_args, **_kwargs):
-        accepted.set()
-        await finished.wait()
+        shutdown = vllm_main.WorkerFactory.call_args.kwargs["shutdown"]
 
-    lifecycle, signal_handlers = _patch_worker_startup(
+        async def request():
+            accepted.set()
+            await finished.wait()
+            yield None
+
+        async for _ in shutdown.wrap(request)():
+            pass
+
+    lifecycle, _ = _patch_worker_startup(
         vllm_main, monkeypatch, tmp_path, factory_create=serve_accepted_request
     )
+    teardown_error = RuntimeError("lease revocation failed")
+    runtime, _ = vllm_main.create_runtime.return_value
+    runtime.shutdown_and_wait.side_effect = teardown_error
     worker = asyncio.create_task(vllm_main.worker([]))
     try:
         await accepted.wait()
-        callback = signal_handlers.call_args.kwargs["pre_shutdown_callback"]
-        await callback()
-        lifecycle.close.assert_awaited_once_with()
+        shutdown = vllm_main.WorkerFactory.call_args.kwargs["shutdown"]
+        shutdown.request_shutdown()
+        while shutdown.accepting:
+            await asyncio.sleep(0)
+        lifecycle.close.assert_not_awaited()
         close_artifact_runtime.assert_not_awaited()
     finally:
         finished.set()
-        await worker
+        with pytest.raises(
+            RuntimeError, match="worker shutdown did not complete"
+        ) as exc:
+            await worker
 
-    assert lifecycle.close.await_count == 2
+    assert exc.value.__cause__ is teardown_error
+    lifecycle.close.assert_awaited_once_with()
     close_artifact_runtime.assert_awaited_once_with()
 
 
@@ -189,3 +229,8 @@ async def test_factory_failure_closes_state_agent_and_artifact_runtime(
 
     lifecycle.close.assert_awaited_once_with()
     close_artifact_runtime.assert_awaited_once_with()
+
+
+if __name__ == "__main__":
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        asyncio.run(_check_artifact_shutdown(monkeypatch, Path(sys.argv[1])))
