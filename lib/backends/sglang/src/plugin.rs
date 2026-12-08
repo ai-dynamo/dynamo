@@ -15,11 +15,14 @@ use crate::engine::{BootstrapHostFallback, SglangEngine, SglangEngineOptions};
 /// The engine type SGLang registers as.
 pub const ENGINE_TYPE: &str = "sglang";
 
-/// Register the `sglang` engine type. It takes no parameters.
+/// Register the `sglang` engine type for the direct host. It takes no parameters.
+///
+/// It does not list [`EngineHost::Sidecar`]: the SGLang sidecar's flags (transport, bootstrap
+/// host, structural tag) are not parameters yet, so a sidecar built here would drop them.
 pub fn register(registry: &mut EnginePluginRegistry) -> Result<(), EnginePluginRegistryError> {
     registry.register(
         ENGINE_TYPE,
-        &[EngineHost::Direct, EngineHost::Sidecar],
+        &[EngineHost::Direct],
         Arc::new(|parameters: &EngineParameters| {
             parameters.expect_none()?;
             Ok(engine_factory())

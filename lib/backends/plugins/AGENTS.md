@@ -34,7 +34,7 @@ serve_direct_engines (the default)          Worker: event-plane KV events and me
 5. Link it for direct mode: add its `register` to `builtin/src/lib.rs` for an engine Dynamo ships, or to a replacement catalog crate for a private image. The frontend then serves `--direct --direct-backend <name> --engine-url <url>`.
 6. Optionally, build its sidecar through the plugin: the sidecar crate under `lib/sidecar/<engine>` keeps its command line, maps its typed flags to the engine type's parameters with `EngineParameters::from_serialize`, and calls `dynamo_sidecar_common::run_target` with the engine's URL and its worker configuration.
 
-`lib/backends/sglang/src/plugin.rs` is the reference: SGLang supports both hosts.
+`lib/backends/sglang/src/plugin.rs` is the reference. SGLang lists `Direct` only: its sidecar builds the engine itself, and lists `Sidecar` once its flags map to parameters.
 
 The frontend installs the shipped engine types and the image's catalog when the Python extension is imported (`dynamo_engine_plugins::install_engine_plugin_registry`; `engine_plugin_registry()` falls back to the shipped engines when none is installed), beside its router plugins, and resolves `--direct-backend` from that registry. Hosts pass no engine parameters from the command line yet: `EngineParameters` is in the provider signature so a host can add them without breaking plugins.
 
