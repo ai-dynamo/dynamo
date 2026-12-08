@@ -26,8 +26,6 @@ class GMSV1SleepModeBackend(SleepModeBackend):
     def __init__(self) -> None:
         super().__init__()
         self._client = TorchMempoolMemoryClient()
-        # Set by a worker that reloads weights a resume leaves pending.
-        self.reload_without_peer = False
 
     @contextmanager
     def capture_weights(self, model: Callable[[], object]) -> Iterator[None]:
@@ -53,8 +51,12 @@ class GMSV1SleepModeBackend(SleepModeBackend):
     def resume(self, tags: list[str] | None = None) -> None:
         if tags is not None:
             raise ValueError("GMS V1 does not support partial-tag resume")
-        self._client.resume(reload_without_peer=self.reload_without_peer)
+        self._client.resume()
         self._state = "RUNNING"
+
+    def enable_reload_without_peer(self) -> None:
+        """Let a resume with no peer leave the weights for the worker to reload."""
+        self._client.reload_without_peer = True
 
     @property
     def weights_pending(self) -> bool:

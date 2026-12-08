@@ -85,7 +85,7 @@ def test_v1_worker_uses_upstream_sleep_backend_accessor(monkeypatch):
         is backend.capture_weights.return_value
     )
     backend.capture_weights.assert_called_once_with(worker.model_runner.get_model)
-    assert backend.reload_without_peer is True
+    backend.enable_reload_without_peer.assert_called_once_with()
     assert (
         worker._maybe_get_memory_pool_context("kv_cache")
         is backend.capture_kv_cache.return_value
@@ -108,6 +108,15 @@ def test_v1_worker_reloads_weights_no_peer_had(monkeypatch, pending):
 
     reload = ["reload_weights", "backend.commit_reloaded_weights"] if pending else []
     assert [name for name, _, _ in calls.mock_calls] == ["wake_up", *reload]
+
+
+def test_v1_backend_enables_reload_on_its_client():
+    backend = gms_v1_backend.GMSV1SleepModeBackend.__new__(
+        gms_v1_backend.GMSV1SleepModeBackend
+    )
+    backend._client = SimpleNamespace(reload_without_peer=False)
+    backend.enable_reload_without_peer()
+    assert backend._client.reload_without_peer is True
 
 
 def test_v1_backend_accepts_level_1_suspend():

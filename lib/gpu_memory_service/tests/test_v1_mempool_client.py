@@ -175,7 +175,8 @@ def test_weights_without_a_peer_wait_for_the_reload(monkeypatch):
     client.suspend()
     calls.reset_mock()
     calls.fill.side_effect = refill.NoPeerError("no peer")
-    client.resume(reload_without_peer=True)
+    client.reload_without_peer = True
+    client.resume()
     assert client._state == "RUNNING" and client.weights_pending
     calls.weights.commit.assert_not_called()
     calls.donor.start.assert_not_called()
@@ -188,7 +189,8 @@ def test_reloaded_weights_that_differ_never_commit(monkeypatch):
     client, calls = _refilling_client(monkeypatch)
     client.suspend()
     calls.fill.side_effect = refill.NoPeerError("no peer")
-    client.resume(reload_without_peer=True)
+    client.reload_without_peer = True
+    client.resume()
     monkeypatch.setattr(refill, "region_checksums", lambda regions, device: {0x1000: 8})
     monkeypatch.setattr(
         mempool_module.common_utils, "fail", Mock(side_effect=SystemExit(1))

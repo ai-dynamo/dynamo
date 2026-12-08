@@ -68,7 +68,15 @@ class TorchMempoolMemoryClient:
 
     Lifecycle operations are serialized by the inference engine. Only the
     allocator callbacks may execute concurrently.
+
+    Attributes:
+        reload_without_peer: When a resume finds no peer serving the weights,
+            leave them mapped and uncommitted for the engine to reload and
+            pass to ``commit_reloaded_weights``, instead of failing. Set by an
+            engine that reloads them.
     """
+
+    reload_without_peer = False
 
     def __init__(self) -> None:
         self._state = "RUNNING"
@@ -233,14 +241,8 @@ class TorchMempoolMemoryClient:
         """Whether a resume found no peer and left the weights to reload."""
         return self._weights_state == "PENDING"
 
-    def resume(self, *, reload_without_peer: bool = False) -> None:
-        """Reconnect and remap all client-owned GPU memory.
-
-        Args:
-            reload_without_peer: When no peer serves the weights, leave them
-                mapped and uncommitted for the caller to reload and pass to
-                ``commit_reloaded_weights``, instead of failing.
-        """
+    def resume(self) -> None:
+        """Reconnect and remap all client-owned GPU memory."""
         if self._state != "SUSPENDED":
             raise RuntimeError(f"cannot resume GMS V1 from {self._state}")
 
@@ -255,7 +257,7 @@ class TorchMempoolMemoryClient:
             if self._refill is None:
                 self._weights.connect(RequestedLockType.RO)
                 self._weights.remap_all_vas()
-            elif self._refill_weights(reload_without_peer):
+            elif self._refill_weights():
                 self._donor.start()
             else:
                 self._weights_state = "PENDING"
@@ -291,15 +293,11 @@ class TorchMempoolMemoryClient:
             )
         self._weights_state = "PUBLISHED"
 
-    def _refill_weights(self, reload_without_peer: bool) -> bool:
+    def _refill_weights(self) -> bool:
         """Map the weights, filling a fresh server's from a peer first.
 
         Commits only after every allocation is filled and every live region
         matches its pre-suspend checksum, so no reader maps a partial fill.
-
-        Args:
-            reload_without_peer: Leave the weights mapped and uncommitted when
-                no peer serves them, instead of raising.
 
         Returns:
             False when no peer served the weights and they await a reload.
@@ -313,7 +311,7 @@ class TorchMempoolMemoryClient:
         try:
             refill.fill_from_peer(self._weights.mappings, self._device, self._refill)
         except refill.NoPeerError:
-            if not reload_without_peer:
+            if not self.reload_without_peer:
                 raise
             logger.warning(
                 "GMS V1 found no peer for device=%d; the engine reloads its weights",

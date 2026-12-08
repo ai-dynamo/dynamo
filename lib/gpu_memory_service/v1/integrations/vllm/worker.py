@@ -30,7 +30,7 @@ class GMSV1Worker(Worker):
         model_config.sleep_mode_backend = BACKEND_NAME
 
         super().init_device()
-        self._get_sleep_mode_backend().reload_without_peer = True
+        self._get_sleep_mode_backend().enable_reload_without_peer()
 
     def wake_up(self, tags: list[str] | None = None) -> None:
         """Resume, reloading the weights from the model files if no peer had them."""
