@@ -116,23 +116,51 @@ def _iter_mp4_boxes(buf: memoryview):
         offset += size
 
 
+def _moov_indexes_a_sample(moov: memoryview) -> bool:
+    """True if any ``trak`` in ``moov`` has a non-zero ``stsz``/``stz2`` count."""
+    for box, trak in _iter_mp4_boxes(moov):
+        if box != b"trak":
+            continue
+        stbl = trak
+        for child in (b"mdia", b"minf", b"stbl"):
+            stbl = next((p for b, p in _iter_mp4_boxes(stbl) if b == child), None)
+            if stbl is None:
+                break
+        else:
+            for box, payload in _iter_mp4_boxes(stbl):
+                # The sample count sits at payload offset 8 in both boxes.
+                if box in (b"stsz", b"stz2") and len(payload) >= 12:
+                    if struct.unpack_from(">I", payload, 8)[0]:
+                        return True
+    return False
+
+
 def _mp4_index_incomplete(data: bytes) -> bool:
     """True for MP4 bytes whose index ends before any sample can be located.
 
     That is an MP4 with no complete ``moov`` box, or a fragmented MP4 (``moov``
-    holds ``mvex``) with no complete ``moof`` box. PyNvVideoCodec 2.2.4 does not
-    raise on these: ``SimpleDecoder`` kills the process while opening them
-    (SIGSEGV, or SIGABRT from an uncaught C++ exception). Bytes that do not start
-    with an ``ftyp`` box are not judged here and return False.
+    holds ``mvex``) whose ``moov`` indexes no sample and that has no complete
+    ``moof`` box. PyNvVideoCodec 2.2.4 does not raise on these: ``SimpleDecoder``
+    kills the process while opening them (SIGSEGV, or SIGABRT from an uncaught
+    C++ exception). A fragmented MP4 written without ``empty_moov`` keeps its
+    first fragment's samples in ``moov`` and may have no ``moof``; it decodes.
+    Bytes that do not start with an ``ftyp`` box are not judged here and return
+    False.
     """
     if data[4:8] != b"ftyp":
         return False
-    top = list(_iter_mp4_boxes(memoryview(data)))
-    moov = next((payload for box, payload in top if box == b"moov"), None)
-    if moov is None:
-        return True
-    fragmented = any(box == b"mvex" for box, _ in _iter_mp4_boxes(moov))
-    return fragmented and not any(box == b"moof" for box, _ in top)
+    moov_seen = moof_seen = False
+    for box, payload in _iter_mp4_boxes(memoryview(data)):
+        if box == b"moof":
+            moof_seen = True
+        elif box == b"moov" and not moov_seen:
+            moov_seen = True
+            fragmented = any(b == b"mvex" for b, _ in _iter_mp4_boxes(payload))
+            if not fragmented or _moov_indexes_a_sample(payload):
+                return False
+        if moov_seen and moof_seen:
+            return False
+    return True
 
 
 def should_use_nvdec(codec: str | None) -> bool:

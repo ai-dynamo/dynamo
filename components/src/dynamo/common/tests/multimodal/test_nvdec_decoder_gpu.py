@@ -44,12 +44,15 @@ _MEDIA_DIR = (
 
 # Committed fixtures, re-encoded from the VP9 240p_10.mp4 clip. The *_frag
 # clips are stream-copy remuxes of the first two into fragmented MP4
-# (`-movflags frag_keyframe+empty_moov+default_base_moof`).
+# (`-movflags frag_keyframe+empty_moov+default_base_moof`). h264_fk is a
+# stream-copy remux with `-movflags frag_keyframe` only: its single fragment's
+# samples stay in a `moov` that holds `mvex`, and the file has no `moof`.
 _FIXTURES = {
     "h264": "240p_10_h264.mp4",
     "hevc": "240p_10_h265.mp4",
     "h264_frag": "240p_10_h264_frag.mp4",
     "hevc_frag": "240p_10_h265_frag.mp4",
+    "h264_fk": "240p_10_h264_fk.mp4",
 }
 _WORKER_FLAG = "--nvdec-worker"
 _WORKER_SKIP = 77

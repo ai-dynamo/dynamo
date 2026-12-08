@@ -339,7 +339,16 @@ def _box(box_type: bytes, payload: bytes = b"") -> bytes:
 
 
 _FTYP = _box(b"ftyp", b"isom")
+# A fragmented moov that indexes no sample (written with empty_moov).
 _FRAGMENTED_MOOV = _box(b"moov", _box(b"mvhd") + _box(b"mvex", _box(b"trex")))
+# A fragmented moov that holds the first fragment's samples (no empty_moov).
+_STSZ_10 = _box(b"stsz", bytes(8) + (10).to_bytes(4, "big"))
+_FRAGMENTED_MOOV_WITH_SAMPLES = _box(
+    b"moov",
+    _box(b"mvhd")
+    + _box(b"trak", _box(b"mdia", _box(b"minf", _box(b"stbl", _STSZ_10))))
+    + _box(b"mvex", _box(b"trex")),
+)
 
 
 @pytest.mark.parametrize(
@@ -348,6 +357,8 @@ _FRAGMENTED_MOOV = _box(b"moov", _box(b"mvhd") + _box(b"mvex", _box(b"trex")))
         (_FTYP + _box(b"moov", _box(b"mvhd")) + _box(b"mdat", b"x"), False),
         (_FTYP + _box(b"mdat", b"x") + _box(b"moov", _box(b"mvhd")), False),
         (_FTYP + _FRAGMENTED_MOOV + _box(b"moof") + _box(b"mdat", b"x"), False),
+        # frag_keyframe without empty_moov, one keyframe: no moof, still whole.
+        (_FTYP + _FRAGMENTED_MOOV_WITH_SAMPLES + _box(b"mdat", b"x"), False),
         # Only the tail of the media data is missing; the index is whole.
         (_FTYP + _box(b"moov", _box(b"mvhd")) + _box(b"mdat", b"xxxx")[:-2], False),
         (_FTYP + _box(b"mdat", b"x"), True),  # no moov at all
