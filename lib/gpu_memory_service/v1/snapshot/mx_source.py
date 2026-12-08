@@ -115,6 +115,14 @@ def main(argv: list[str] | None = None) -> None:
         help="names these weights to restoring peers, e.g. their checkpoint",
     )
     parser.add_argument(
+        "--rank",
+        type=int,
+        help=(
+            "Engine rank whose shard these weights are; restoring peers request "
+            "it. Default: the device. Needs --device."
+        ),
+    )
+    parser.add_argument(
         "--mx-server-url",
         help=(
             "ModelExpress server host:port. Default: the ModelExpress client's "
@@ -125,6 +133,8 @@ def main(argv: list[str] | None = None) -> None:
     # the per-device processes, so substitute the real command line first.
     argv = argv if argv is not None else sys.argv[1:]
     args = parser.parse_args(argv)
+    if args.rank is not None and args.device is None:
+        parser.error("--rank needs --device")
     if args.device is None:
         # Count GMS devices from /proc, without starting CUDA here.
         devices = list(range(len(device_identity.node_gpus())))
@@ -144,7 +154,7 @@ def main(argv: list[str] | None = None) -> None:
     serve(
         device_identity.get_socket_path(gpu_uuid, "weights"),
         device_identity.cuda_ordinal(gpu_uuid),
-        args.device,
+        args.device if args.rank is None else args.rank,
         {"mx_source_key": args.source_key, "mx_server_url": args.mx_server_url},
         stop,
     )

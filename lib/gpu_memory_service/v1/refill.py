@@ -78,6 +78,19 @@ class RefillConfig:
         )
 
 
+def engine_rank() -> int:
+    """This process's rank in the engine, which names the weight shard it holds.
+
+    A donor serves its weights under this rank and a restore asks for its own,
+    so replicas pair shard for shard. A GPU's index on the node does not name
+    the shard: a Snapshot restore can back a CUDA ordinal with another GPU.
+    """
+    import torch.distributed as dist
+
+    # An engine of one process starts no process group and holds one shard.
+    return dist.get_rank() if dist.is_initialized() else 0
+
+
 def gms_device(cuda_device: int) -> int:
     """The GMS device index (PCI bus order) of a CUDA ordinal."""
     uuid = device_identity.get_device_uuid(cuda_device)
@@ -226,6 +239,8 @@ class Donor:
             str(gms_device(self._cuda_device)),
             "--source-key",
             self._source_key,
+            "--rank",
+            str(engine_rank()),
         ]
 
     def start(self) -> None:
@@ -322,7 +337,8 @@ def fill_from_peer(
 ) -> None:
     """Fill ``mappings``, mapped RW, from a peer serving ``config.source_key``.
 
-    Allocations pair with the peer's in order and must agree on size. A
+    The peer is the one serving this process's engine rank. Allocations pair
+    with the peer's in order and must agree on size. A
     ``NoSourceError`` is retried until ``config.wait_s``, including one that
     follows a partial write; the caller commits nothing until every region
     verifies.
@@ -334,6 +350,7 @@ def fill_from_peer(
     from gpu_memory_service.snapshot.backends.mx import MXTransferBackend, NoSourceError
 
     index = gms_device(cuda_device)
+    rank = engine_rank()
     sources = [
         FileTransferSource(m.allocation_id, "", 0, m.aligned_size) for m in mappings
     ]
@@ -347,7 +364,7 @@ def fill_from_peer(
         device=cuda_device,
         max_workers=1,
         backend_config={
-            "mx_rank": index,
+            "mx_rank": rank,
             "mx_source_key": config.source_key,
             "mx_listen_port": config.listen_port + index,
         },
@@ -368,7 +385,8 @@ def fill_from_peer(
             backend.close()
         time.sleep(_POLL_S)
     logger.info(
-        "GMS V1 refilled device=%d allocations=%d bytes=%d from %s in %.3fs",
+        "GMS V1 refilled rank=%d device=%d allocations=%d bytes=%d from %s in %.3fs",
+        rank,
         cuda_device,
         len(sources),
         sum(s.byte_count for s in sources),

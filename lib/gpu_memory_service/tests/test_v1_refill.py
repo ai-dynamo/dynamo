@@ -79,9 +79,11 @@ class _Backend:
 
     errors: list[Exception] = []
     restores: list[dict] = []
+    configs: list = []
 
     def __init__(self, *, config):
         self.config = config
+        self.configs.append(config)
 
     def start_restore(self, sources):
         session = Mock()
@@ -100,7 +102,7 @@ class _Backend:
 
 @pytest.fixture
 def backend(monkeypatch):
-    _Backend.errors, _Backend.restores = [], []
+    _Backend.errors, _Backend.restores, _Backend.configs = [], [], []
     monkeypatch.setattr(mx_module, "MXTransferBackend", _Backend)
     monkeypatch.setattr(refill, "gms_device", lambda cuda_device: 3)
     monkeypatch.setattr(refill, "_POLL_S", 0.0)
@@ -118,6 +120,24 @@ def test_fill_waits_for_a_peer(backend):
     refill.fill_from_peer(_MAPPINGS, 0, refill.RefillConfig("k", 5.0, 25555))
     [targets] = backend.restores
     assert targets["a"].va == 0x1000 and targets["a"].byte_count == 4096
+
+
+def test_fill_requests_its_engine_rank_not_its_gpu_index(backend, monkeypatch):
+    """A restore that backs rank 2 with the GPU at index 3 still asks for shard 2,
+    on that GPU's listen port."""
+    monkeypatch.setattr(refill, "engine_rank", lambda: 2)
+    refill.fill_from_peer(_MAPPINGS, 0, refill.RefillConfig("k", 5.0, 25555))
+    [config] = backend.configs
+    assert config.backend_config["mx_rank"] == 2
+    assert config.backend_config["mx_listen_port"] == 25555 + 3
+
+
+def test_engine_rank_is_the_process_group_rank(monkeypatch):
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
+    assert refill.engine_rank() == 0
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda: 5)
+    assert refill.engine_rank() == 5
 
 
 def test_fill_gives_up_without_a_peer(backend):
@@ -213,7 +233,10 @@ def test_server_start_fails_when_it_exits(monkeypatch, tmp_path):
 
 @pytest.mark.parametrize(
     ("child", "argv_tail"),
-    [("server", ["--gpu-uuid", "GPU-restore"]), ("donor", ["--source-key", "k"])],
+    [
+        ("server", ["--gpu-uuid", "GPU-restore"]),
+        ("donor", ["--source-key", "k", "--rank", "0"]),
+    ],
 )
 def test_children_start_on_the_gpu_a_restore_moved_the_rank_to(
     monkeypatch, tmp_path, child, argv_tail
@@ -286,6 +309,29 @@ def test_child_command_line_parses(monkeypatch, tmp_path, command):
     with pytest.raises(_Parsed) as parsed:
         importlib.import_module(module).main(argv)
     assert parsed.value.args[0].device == 3
+
+
+def test_donor_serves_its_engine_rank_not_its_gpu_index(monkeypatch, tmp_path):
+    """A donor on the GPU at index 3 that holds rank 6's shard serves rank 6."""
+    _fake_gpu(monkeypatch, tmp_path, "GPU-x", 3)
+    monkeypatch.setattr(refill, "engine_rank", lambda: 6)
+    parse_args = argparse.ArgumentParser.parse_args
+
+    def parse_then_stop(parser, *args, **kwargs):
+        raise _Parsed(parse_args(parser, *args, **kwargs))
+
+    monkeypatch.setattr(argparse.ArgumentParser, "parse_args", parse_then_stop)
+    module, *argv = refill.Donor(0, refill.RefillConfig("k", 0.0, 25555))._argv()
+    with pytest.raises(_Parsed) as parsed:
+        importlib.import_module(module).main(argv)
+    assert (parsed.value.args[0].device, parsed.value.args[0].rank) == (3, 6)
+
+
+def test_donor_refuses_a_rank_without_a_device():
+    from gpu_memory_service.v1.snapshot import mx_source
+
+    with pytest.raises(SystemExit):
+        mx_source.main(["--source-key", "k", "--rank", "1"])
 
 
 @pytest.fixture

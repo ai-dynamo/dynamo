@@ -278,8 +278,10 @@ child process, so the weights are freed with it:
 
 The key must change whenever the weights or their layout do, for example
 model revision, image, parallel layout and dtype. Ranks pair with peers by
-GMS device index and allocation order; data a transfer places at the wrong
-offset or on the wrong rank fails the checksum. The bytes of a slab outside
+engine rank (the `torch.distributed` rank, 0 without a process group) and
+allocation order, not by GMS device index, which a restore can change; data
+a transfer places at the wrong offset or on the wrong rank fails the
+checksum. The bytes of a slab outside
 live regions are not compared: a pruned pool leaves them stale, and they
 differ between replicas. A rank that owns its server cannot also use an
 operator-managed GMS sidecar.
