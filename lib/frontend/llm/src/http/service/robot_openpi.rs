@@ -80,15 +80,16 @@ async fn handle_socket(
         Ok(engine) => return relay(ws_rx, ws_tx, engine).await,
         Err(error) => error,
     };
-    tracing::warn!(model = ?model, %error, "robot OpenPI policy lookup failed");
     let mut reply = openpi::TextError::policy_unavailable();
-    // Tell a client that named no policy, or one that is not registered, what to correct.
-    // A policy that is down keeps the reference server's text.
-    if matches!(
-        error,
-        ModelManagerError::ModelNameRequired | ModelManagerError::ModelNotFound(_)
-    ) {
-        reply.error = error.to_string();
+    match error {
+        // The client named no policy, or one that is not registered. It is told what to
+        // correct, so this is not the operator's to act on.
+        ModelManagerError::ModelNameRequired | ModelManagerError::ModelNotFound(_) => {
+            tracing::debug!(model = ?model, %error, "robot OpenPI policy lookup failed");
+            reply.error = error.to_string();
+        }
+        // A policy that cannot serve keeps the reference server's text.
+        _ => tracing::warn!(model = ?model, %error, "robot OpenPI policy lookup failed"),
     }
     let Ok(text) = serde_json::to_string(&reply) else {
         return Some(close_message(close_code::ERROR, "policy lookup failed"));
