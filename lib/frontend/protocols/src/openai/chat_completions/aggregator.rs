@@ -166,6 +166,8 @@ pub struct DeltaAggregator {
     system_fingerprint: Option<String>,
     /// Map of incremental response choices, keyed by index.
     choices: HashMap<u32, DeltaChoice>,
+    /// Token-native parsers have already assigned every byte to its channel.
+    token_parsed_choices: HashSet<u32>,
     /// Optional service tier information for the response.
     service_tier: Option<dynamo_protocols::types::ServiceTierResponse>,
     /// Aggregated nvext field from stream responses
@@ -441,6 +443,7 @@ impl DeltaAggregator {
             usage: None,
             system_fingerprint: None,
             choices: HashMap::new(),
+            token_parsed_choices: HashSet::new(),
             service_tier: None,
             nvext: None,
             prompt_logprobs: None,
@@ -508,6 +511,7 @@ impl DeltaAggregator {
                     }
 
                     merge_response_nvext(&mut aggregator.nvext, delta.nvext);
+                    aggregator.token_parsed_choices.extend(delta.token_parsed_choices);
 
                     // A `Start` boundary opens the message before this chunk's events; an
                     // `End` boundary closes it after them, so scores carried on the
@@ -756,7 +760,13 @@ impl DeltaAggregator {
         } else {
             None
         };
-        if reparse_text && selected_unified_family.is_none() {
+        if reparse_text
+            && selected_unified_family.is_none()
+            && aggregator
+                .choices
+                .keys()
+                .any(|index| !aggregator.token_parsed_choices.contains(index))
+        {
             let version = super::tool_parser_v2::selected_version().map_err(|error| {
                 DynamoError::builder()
                     .class(dynamo_runtime::error::ErrorClass::InvalidRequest)
@@ -781,7 +791,8 @@ impl DeltaAggregator {
         }
         if let Some(family) = selected_unified_family {
             for choice in aggregator.choices.values_mut() {
-                if choice.text.is_empty()
+                if aggregator.token_parsed_choices.contains(&choice.index)
+                    || choice.text.is_empty()
                     || choice
                         .tool_calls
                         .as_ref()
@@ -875,10 +886,11 @@ impl DeltaAggregator {
             && parsing_options.tool_call_parser.is_some()
         {
             for choice in aggregator.choices.values_mut() {
-                if choice
-                    .tool_calls
-                    .as_ref()
-                    .is_some_and(|calls| !calls.is_empty())
+                if aggregator.token_parsed_choices.contains(&choice.index)
+                    || choice
+                        .tool_calls
+                        .as_ref()
+                        .is_some_and(|calls| !calls.is_empty())
                     || choice.text.is_empty()
                 {
                     continue;
@@ -1159,6 +1171,55 @@ mod tests {
     use super::*;
     use crate::openai::token_to_utf8_bytes;
     use futures::stream;
+
+    #[tokio::test]
+    async fn token_parsed_choice_with_no_calls_bypasses_unary_text_parsing() {
+        let literal = "<think>literal thought</think><tool_call>{\"name\":\"get_weather\",\"arguments\":{}}</tool_call>";
+        let mut parsed = create_test_delta(
+            0,
+            literal,
+            Some(dynamo_protocols::types::Role::Assistant),
+            Some(dynamo_protocols::types::FinishReason::Stop),
+            None,
+            None,
+        );
+        parsed.data.as_mut().unwrap().token_parsed_choices.push(0);
+        // A marker on choice 0 must not bypass parsing for another choice.
+        let raw = create_test_delta(
+            1,
+            "<think>real thought</think>answer",
+            Some(dynamo_protocols::types::Role::Assistant),
+            Some(dynamo_protocols::types::FinishReason::Stop),
+            None,
+            None,
+        );
+        let response = DeltaAggregator::apply(
+            stream::iter(vec![parsed, raw]),
+            ParsingOptions::new(Some("qwen3_coder".into()), Some("qwen3".into())),
+        )
+        .await
+        .unwrap();
+        let parsed = &response.inner.choices[0];
+        assert_eq!(
+            parsed.message.content,
+            Some(ChatCompletionMessageContent::Text(literal.into()))
+        );
+        assert!(parsed.message.reasoning_content.is_none());
+        assert!(parsed.message.tool_calls.is_none());
+        assert_eq!(
+            parsed.finish_reason,
+            Some(dynamo_protocols::types::FinishReason::Stop)
+        );
+        let raw = &response.inner.choices[1];
+        assert_eq!(
+            raw.message.content,
+            Some(ChatCompletionMessageContent::Text("answer".into()))
+        );
+        assert_eq!(
+            raw.message.reasoning_content.as_deref(),
+            Some("real thought")
+        );
+    }
 
     /// Score counts are recorded between the message boundaries in arrival order, so a
     /// Responses projection can give each message the scores generated while it was open.
@@ -1452,6 +1513,7 @@ mod tests {
             llm_metrics: None,
             tool_call_completion: Vec::new(),
             model_eos: Vec::new(),
+            token_parsed_choices: Vec::new(),
         };
 
         Annotated {
@@ -1504,6 +1566,7 @@ mod tests {
             llm_metrics: None,
             tool_call_completion: Vec::new(),
             model_eos: Vec::new(),
+            token_parsed_choices: Vec::new(),
         };
         Annotated {
             data: Some(data),
@@ -1629,6 +1692,7 @@ mod tests {
             llm_metrics: None,
             tool_call_completion: Vec::new(),
             model_eos: Vec::new(),
+            token_parsed_choices: Vec::new(),
         };
         let annotated = Annotated {
             data: Some(data),
@@ -1691,6 +1755,7 @@ mod tests {
             llm_metrics: None,
             tool_call_completion: Vec::new(),
             model_eos: Vec::new(),
+            token_parsed_choices: Vec::new(),
         };
         Annotated {
             data: Some(data),
@@ -2351,6 +2416,7 @@ mod tests {
             llm_metrics: None,
             tool_call_completion: Vec::new(),
             model_eos: Vec::new(),
+            token_parsed_choices: Vec::new(),
         };
 
         // Wrap it in Annotated and create a stream

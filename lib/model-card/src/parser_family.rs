@@ -6,6 +6,7 @@
 //! that pairs the two selectors into one family. The parsers themselves live in
 //! `dynamo-parsers-v2`; routing a request to one stays with the protocol layer.
 
+use anyhow::Context as _;
 use std::sync::LazyLock;
 
 /// The `dynamo-parsers-v2` unified family that serves Qwen3.
@@ -66,6 +67,7 @@ pub fn canonical_family(parser: &str) -> Option<&'static str> {
 
 pub static FAMILY_NAMES: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
     let mut names = dynamo_parsers_v2::REGISTERED_UNIFIED_FAMILIES.to_vec();
+    names.extend_from_slice(dynamo_parsers_v2::TOKEN_NATIVE_UNIFIED_FAMILIES);
     names.extend(DYNAMO_FAMILY_ALIASES.iter().map(|(alias, _)| *alias));
     names.sort_unstable();
     names.dedup();
@@ -94,6 +96,35 @@ pub fn configured_family(
 /// Every selectable unified family name, aliases included.
 pub fn unified_family_names() -> &'static [&'static str] {
     &FAMILY_NAMES
+}
+
+/// The tokenizer implementation validates piece types when it loads the model.
+/// Requiring special membership here also rejects ordinary spelling lookalikes.
+pub fn ergo_protocol(
+    tokenizer: &dyn dynamo_tokenizers::traits::Tokenizer,
+) -> anyhow::Result<dynamo_parsers_v2::unified::ergo::ErgoProtocol> {
+    let special = tokenizer.special_token_ids()?;
+    let id = |piece: &str| -> anyhow::Result<u32> {
+        let id = tokenizer
+            .token_to_id(piece)?
+            .with_context(|| format!("Ergo tokenizer is missing {piece}"))?;
+        anyhow::ensure!(
+            special.contains(&id),
+            "Ergo {piece} must be a CONTROL/EOS piece"
+        );
+        Ok(id)
+    };
+    let protocol = dynamo_parsers_v2::unified::ergo::ErgoProtocol {
+        interaction_open: id("<ctrl0>")?,
+        interaction_close: id("<ctrl100>")?,
+        reasoning_open: id("<ctrl1>")?,
+        reasoning_close: id("<ctrl2>")?,
+        tool_call_open: id("<ctrl3>")?,
+        tool_call_close: id("<ctrl4>")?,
+        eos: id("<eos>")?,
+    };
+    protocol.validate()?;
+    Ok(protocol)
 }
 
 #[cfg(test)]

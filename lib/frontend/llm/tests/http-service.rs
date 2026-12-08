@@ -4010,6 +4010,7 @@ mod zero_top_logprobs {
                         engine_data: None,
                         routing_data: None,
                         jailed_text: None,
+                        token_parser_output: None,
                     })
                     .expect("backend output conversion failed")
             })
@@ -4967,4 +4968,74 @@ async fn test_image_omission_leaves_count_tokens_unchanged() {
     }
     cancel.cancel();
     join.await.unwrap().unwrap();
+}
+
+/// Both Rust preprocessing and the SGLang chat processor receive this canonical
+/// request from the Anthropic handler. Ergo reads `thinking`, so retaining only
+/// the Anthropic adapter's `enable_thinking` alias silently enables its default.
+#[tokio::test]
+async fn test_anthropic_thinking_controls_reach_native_ergo() {
+    use http_harness::{HarnessService, MODEL};
+
+    let script = vec![Annotated::from_data(
+        serde_json::from_value(serde_json::json!({
+            "id": "thinking-controls", "object": "chat.completion.chunk",
+            "created": 0, "model": MODEL,
+            "choices": [{"index": 0, "delta": {"role": "assistant", "content": "ok"},
+                         "finish_reason": "stop"}]
+        }))
+        .unwrap(),
+    )];
+    let svc = HarnessService::start(std::iter::repeat_n(script, 6)).await;
+    for stream in [false, true] {
+        for (thinking, enabled) in [
+            (Some("disabled"), false),
+            (Some("enabled"), true),
+            (None, true),
+        ] {
+            let mut body = serde_json::json!({
+                "model": MODEL, "max_tokens": 16, "stream": stream,
+                "messages": [{"role": "user", "content": "hi"}]
+            });
+            if let Some(mode) = thinking {
+                body["thinking"] = serde_json::json!({"type": mode});
+                if mode == "enabled" {
+                    body["thinking"]["budget_tokens"] = serde_json::json!(1024);
+                    body["max_tokens"] = serde_json::json!(2048);
+                }
+            }
+            let response = svc
+                .client
+                .post(format!("{}/v1/messages", svc.base_url))
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            let status = response.status();
+            let response_body = response.text().await.unwrap();
+            assert_eq!(status, StatusCode::OK, "{body}: {response_body}");
+            let mut captured = svc.engine.take_requests().await;
+            assert_eq!(captured.len(), 1);
+            let request = captured.pop().unwrap();
+            if thinking.is_some() {
+                assert_eq!(
+                    request
+                        .chat_template_args
+                        .as_ref()
+                        .and_then(|args| args.get("thinking")),
+                    Some(&serde_json::json!(enabled)),
+                    "explicit Anthropic thinking control must reach the native field: {body}"
+                );
+            } else {
+                assert!(request.chat_template_args.is_none());
+            }
+            assert_eq!(
+                dynamo_renderer::ergo::thinking_enabled(request.chat_template_args.as_ref())
+                    .unwrap(),
+                enabled,
+                "Ergo prompt and worker thinking must honor the canonical control: {body}"
+            );
+        }
+    }
+    svc.shutdown().await;
 }

@@ -7,4 +7,5 @@
 //! `#[serde(skip)]` fields, so they never reach a client or a worker.
 
 pub mod migration;
+pub mod token_parser;
 pub mod tracker;

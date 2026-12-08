@@ -3,6 +3,7 @@
 
 //! Structural tag policy for chat tool-call guided decoding.
 
+pub(super) mod ergo;
 mod v1;
 mod v2;
 
@@ -940,6 +941,33 @@ pub(super) fn validate_runtime_config(
         .map_or(StructuralTagReasoningBoundary::default(), |config| {
             config.reasoning_boundary
         });
+    if dynamo_model_card::parser_family::configured_family(
+        runtime_config.tool_call_parser.as_deref(),
+        runtime_config.reasoning_parser.as_deref(),
+    ) == Some("ergo")
+    {
+        // Ergo is model-bound and deliberately has no generic V2 builder. Its
+        // native suffix always leaves reasoning to the worker's CONTROL gate.
+        anyhow::ensure!(
+            runtime_config.reasoning_parser.as_deref() == Some("ergo"),
+            "Ergo structural tags require the native ergo reasoning parser"
+        );
+        anyhow::ensure!(
+            configured_boundary != StructuralTagReasoningBoundary::StructuralTag,
+            "Ergo structural tags require backend-owned reasoning; use reasoning_boundary=auto or backend"
+        );
+        if let Some(config) = runtime_config.structural_tag.as_ref() {
+            anyhow::ensure!(
+                !config.allow_tool_calls_with_structured_output,
+                "Ergo does not support structural_tag.allow_tool_calls_with_structured_output"
+            );
+            anyhow::ensure!(
+                config.exclude_special_tokens != Some(false),
+                "Ergo requires structural_tag.exclude_special_tokens to be true or omitted"
+            );
+        }
+        return Ok(ResolvedReasoningBoundary::Backend);
+    }
     if is_muse_spark_parser(structural_tag_parser(
         runtime_config.tool_call_parser.as_deref(),
         runtime_config.reasoning_parser.as_deref(),
@@ -1168,6 +1196,117 @@ mod tests {
             resolve_reasoning_boundary(StructuralTagReasoningBoundary::StructuralTag, true)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn ergo_native_options_keep_the_suffix_backend_gated() {
+        let mut runtime = ModelRuntimeConfig {
+            tool_call_parser: Some("ergo".into()),
+            reasoning_parser: Some("ergo".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            validate_runtime_config(&runtime).unwrap(),
+            ResolvedReasoningBoundary::Backend
+        );
+        for boundary in [
+            StructuralTagReasoningBoundary::Auto,
+            StructuralTagReasoningBoundary::Backend,
+        ] {
+            for any_order in [false, true] {
+                for exclusions in [None, Some(true)] {
+                    runtime.structural_tag = Some(StructuralTagConfig {
+                        reasoning_boundary: boundary,
+                        tool_arguments_any_order: any_order,
+                        exclude_special_tokens: exclusions,
+                        ..Default::default()
+                    });
+                    assert_eq!(
+                        validate_runtime_config(&runtime).unwrap(),
+                        ResolvedReasoningBoundary::Backend
+                    );
+                }
+            }
+        }
+        // Native admission must not advertise a context-free grammar factory.
+        assert!(!v2::supports_family("ergo"));
+    }
+
+    #[test]
+    fn ergo_native_options_reject_unsupported_overrides() {
+        for (config, message) in [
+            (
+                StructuralTagConfig {
+                    reasoning_boundary: StructuralTagReasoningBoundary::StructuralTag,
+                    ..Default::default()
+                },
+                "backend-owned reasoning",
+            ),
+            (
+                StructuralTagConfig {
+                    allow_tool_calls_with_structured_output: true,
+                    ..Default::default()
+                },
+                "allow_tool_calls_with_structured_output",
+            ),
+            (
+                StructuralTagConfig {
+                    exclude_special_tokens: Some(false),
+                    ..Default::default()
+                },
+                "exclude_special_tokens",
+            ),
+        ] {
+            let runtime = ModelRuntimeConfig {
+                tool_call_parser: Some("ergo".into()),
+                reasoning_parser: Some("ergo".into()),
+                structural_tag: Some(config),
+                ..Default::default()
+            };
+            assert!(
+                validate_runtime_config(&runtime)
+                    .unwrap_err()
+                    .to_string()
+                    .contains(message),
+                "expected rejection for {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn ergo_native_backend_boundary_requires_its_reasoning_parser() {
+        let runtime = ModelRuntimeConfig {
+            tool_call_parser: Some("ergo".into()),
+            structural_tag: Some(StructuralTagConfig {
+                tool_arguments_any_order: true,
+                reasoning_boundary: StructuralTagReasoningBoundary::Backend,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(
+            validate_runtime_config(&runtime)
+                .unwrap_err()
+                .to_string()
+                .contains("native ergo reasoning parser")
+        );
+    }
+
+    #[test]
+    fn ergo_native_admission_still_validates_backend_metadata() {
+        let mut runtime = ModelRuntimeConfig {
+            tool_call_parser: Some("ergo".into()),
+            reasoning_parser: Some("ergo".into()),
+            structural_tag: Some(StructuralTagConfig::default()),
+            ..Default::default()
+        };
+        runtime
+            .set_engine_specific(
+                TOOL_CALL_STRUCTURAL_TAG_EXCLUDES_REASONING_RUNTIME_KEY,
+                "not a boolean",
+            )
+            .unwrap();
+        assert!(validate_runtime_config(&runtime).is_err());
     }
 
     #[test]

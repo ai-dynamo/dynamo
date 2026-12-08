@@ -499,6 +499,11 @@ impl NvCreateChatCompletionRequest {
             value["positional_tool_history"] = serde_json::to_value(history)?;
         }
         if let Some(context) = &self.responses_tools {
+            // Preserve canonical prompt aliases separately from the native view
+            // and the allowlist-restricted callable tools.
+            if let Some(catalog) = self.declared_template_tools() {
+                value["responses_declared_template_tools"] = catalog;
+            }
             if let Some(template_tools) = self.native_template_tools() {
                 // This catalog is renderer-only: Python chooses it after resolving
                 // the active template. Keep worker serialization unchanged and

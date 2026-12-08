@@ -1,7 +1,10 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 use super::super::*;
-use dynamo_renderer::{ChatTemplate, ContextMixins, OAIPromptFormatter, PromptFormatter};
+use dynamo_renderer::{
+    ChatTemplate, ContextMixins, OAIChatLikeRequest, OAIPromptFormatter, PromptFormatter,
+    ergo::ErgoFormatter, mistral::MistralFormatter,
+};
 use serde_json::{Value, json};
 
 const TEMPLATE: &str = include_str!("../../../../tests/data/muse_spark_open_deferred_tools.jinja");
@@ -544,5 +547,246 @@ fn unary_boundaries_preserve_aggregate_reasoning_and_refusal() {
                 .any(|c| c["refusal"] == "Unsafe request"),
             "refusal lost: {value}"
         );
+    }
+}
+
+fn prompt_tools(
+    formatter: &dyn OAIPromptFormatter,
+    chat: &NvCreateChatCompletionRequest,
+    start: &str,
+    end: &str,
+) -> Value {
+    let prompt = formatter.render(chat).unwrap();
+    let tools = prompt
+        .split_once(start)
+        .unwrap()
+        .1
+        .split_once(end)
+        .unwrap()
+        .0;
+    serde_json::from_str(tools).unwrap()
+}
+
+fn tool_names(tools: &Value) -> Vec<&str> {
+    tools
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["function"]["name"].as_str().unwrap())
+        .collect()
+}
+
+#[test]
+fn allowed_tools_keep_full_raw_catalog_for_native_formatters() {
+    use crate::openai::tools::get_json_schema_from_tools;
+
+    for mode in ["auto", "required"] {
+        let req: NvCreateResponse = serde_json::from_value(json!({
+            "model":"m", "input":"hi", "tools":[func("lookup"),
+                {"type":"namespace","name":"fs","description":"Files","tools":[func("read"),func("write")]},
+                {"type":"namespace","name":"db","description":"Database","tools":[func("read")]}
+            ],
+            "tool_choice":{"type":"allowed_tools","mode":mode,"tools":[
+                {"type":"function","namespace":"fs","name":"read"}
+            ]}
+        })).unwrap();
+        let mut chat: NvCreateChatCompletionRequest = req.try_into().unwrap();
+        chat.normalize_responses_tools(false).unwrap();
+        let raw = serde_json::to_value(chat.raw_tools().unwrap()).unwrap();
+        let expected = ["lookup", "fs__read", "write", "db__read"];
+        assert_eq!(tool_names(&raw), expected);
+        let callable = chat.inner.tools.as_ref().unwrap();
+        assert_eq!(callable.len(), 1);
+        assert_eq!(callable[0].function.name, "fs__read");
+        assert_eq!(serde_json::to_value(&chat.inner.tool_choice).unwrap(), mode);
+        let schema = get_json_schema_from_tools(
+            chat.inner.tool_choice.as_ref(),
+            chat.inner.tools.as_deref(),
+            None,
+        )
+        .unwrap();
+        if mode == "required" {
+            let schema = schema.unwrap();
+            let alternatives = schema["items"]["anyOf"].as_array().unwrap();
+            assert_eq!(alternatives.len(), 1);
+            assert_eq!(
+                alternatives[0]["properties"]["name"]["enum"],
+                json!(["fs__read"])
+            );
+        } else {
+            assert!(schema.is_none());
+        }
+
+        let formatters: [(Box<dyn OAIPromptFormatter>, &str, &str); 2] = [
+            (Box::new(ErgoFormatter), "```json\n", "\n```"),
+            (
+                Box::new(MistralFormatter::new(13, None).unwrap()),
+                "[AVAILABLE_TOOLS]",
+                "[/AVAILABLE_TOOLS]",
+            ),
+        ];
+        for (formatter, start, end) in formatters {
+            let rendered = prompt_tools(formatter.as_ref(), &chat, start, end);
+            assert_eq!(tool_names(&rendered), expected);
+        }
+    }
+}
+
+#[test]
+fn named_namespace_choice_matches_raw_alias_in_native_prompt() {
+    let req: NvCreateResponse = serde_json::from_value(json!({
+        "model":"m", "input":"hi", "tools":[
+            {"type":"namespace","name":"fs","description":"Files","tools":[func("read")]},
+            {"type":"namespace","name":"db","description":"Database","tools":[func("read")]}
+        ],
+        "tool_choice":{"type":"function","name":"fs.read"}
+    }))
+    .unwrap();
+    let mut chat: NvCreateChatCompletionRequest = req.try_into().unwrap();
+    chat.normalize_responses_tools(false).unwrap();
+    let raw = serde_json::to_value(chat.raw_tools().unwrap()).unwrap();
+    assert_eq!(tool_names(&raw), ["fs__read", "db__read"]);
+    let choice = serde_json::to_value(chat.tool_choice().unwrap()).unwrap();
+    assert_eq!(choice["function"]["name"], "fs__read");
+    let rendered = prompt_tools(&ErgoFormatter, &chat, "```json\n", "\n```");
+    assert_eq!(tool_names(&rendered), ["fs__read"]);
+}
+
+#[test]
+fn native_raw_tools_preserve_unrepaired_schema_for_responses_and_chat() {
+    let response: NvCreateResponse = serde_json::from_value(json!({
+        "model":"m", "input":"hi", "tools":[
+            {"type":"function","name":"lookup","parameters":{}}
+        ]
+    }))
+    .unwrap();
+    let chat: NvCreateChatCompletionRequest = serde_json::from_value(json!({
+        "model":"m", "messages":[{"role":"user","content":"hi"}], "tools":[
+            {"type":"function","function":{"name":"lookup","parameters":{}}}
+        ]
+    }))
+    .unwrap();
+    let formatter = MistralFormatter::new(13, None).unwrap();
+    for request in [
+        NvCreateChatCompletionRequest::try_from(response).unwrap(),
+        chat,
+    ] {
+        let raw = serde_json::to_value(request.raw_tools().unwrap()).unwrap();
+        assert_eq!(raw[0]["function"]["parameters"], json!({}));
+        let repaired = serde_json::to_value(request.tools().unwrap()).unwrap();
+        assert_ne!(
+            repaired[0]["function"]["parameters"],
+            raw[0]["function"]["parameters"]
+        );
+        let rendered = prompt_tools(
+            &formatter,
+            &request,
+            "[AVAILABLE_TOOLS]",
+            "[/AVAILABLE_TOOLS]",
+        );
+        assert_eq!(tool_names(&rendered), ["lookup"]);
+        assert_eq!(rendered[0]["function"]["parameters"], json!({}));
+    }
+}
+
+#[test]
+fn python_responses_catalog_preserves_aliases_and_allowed_subset() {
+    for namespaced in [false, true] {
+        for mode in ["auto", "required"] {
+            let (tools, selected) = if namespaced {
+                (
+                    json!([
+                        func("fs__read"),
+                        {"type":"namespace","name":"fs","description":"Files","defer_loading":true,
+                         "tools":[func("read"), func("write")]},
+                        {"type":"namespace","name":"db","description":"Database","tools":[func("read")]}
+                    ]),
+                    json!({"type":"function","namespace":"fs","name":"read"}),
+                )
+            } else {
+                (
+                    json!([func("read"), func("reference")]),
+                    json!({"type":"function","name":"read"}),
+                )
+            };
+            let req: NvCreateResponse = serde_json::from_value(json!({
+                "model":"m", "input":"hi", "tools":tools,
+                "tool_choice":{"type":"allowed_tools","mode":mode,"tools":[selected]}
+            }))
+            .unwrap();
+            let chat: NvCreateChatCompletionRequest = req.try_into().unwrap();
+            let before = serde_json::to_value(&chat).unwrap();
+            let full_catalog = chat.declared_template_tools().unwrap();
+            let payload = chat
+                .python_chat_processor_request_json(&Default::default())
+                .unwrap();
+            assert_eq!(payload["responses_declared_template_tools"], full_catalog);
+            assert_eq!(payload["tools"], before["tools"]);
+            assert_eq!(payload["tool_choice"], before["tool_choice"]);
+            assert_eq!(payload["messages"], before["messages"]);
+            assert!(payload.get("chat_template_tools").is_none());
+            let callable = payload["tools"].as_array().unwrap();
+            assert_eq!(callable.len(), 1);
+            let alias = callable[0]["function"]["name"].as_str().unwrap();
+            let names = tool_names(&full_catalog);
+            assert_eq!(names.len(), if namespaced { 4 } else { 2 });
+            assert_eq!(names.iter().filter(|name| **name == alias).count(), 1);
+            if namespaced {
+                assert_ne!(
+                    alias, "fs__read",
+                    "top-level collision must retain its own alias"
+                );
+                assert!(names.contains(&"fs__read"));
+                assert_eq!(
+                    payload["responses_native_tools"]["template_tools"][1]["type"],
+                    "namespace"
+                );
+            } else {
+                assert_eq!(names, ["read", "reference"]);
+                assert!(payload.get("responses_native_tools").is_none());
+            }
+        }
+    }
+}
+
+#[test]
+fn python_catalog_metadata_keeps_native_tool_views_separate() {
+    use dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig;
+
+    let req: NvCreateResponse = serde_json::from_value(json!({
+        "model":"m", "input":"hi", "tools":[
+            {"type":"namespace","name":"fs","description":"Files","tools":[func("read")]},
+            {"type":"namespace","name":"db","description":"Database","tools":[func("read")]}
+        ],
+        "tool_choice":{"type":"function","name":"fs.read"}
+    }))
+    .unwrap();
+    let chat: NvCreateChatCompletionRequest = req.try_into().unwrap();
+    let before = serde_json::to_value(&chat).unwrap();
+    let mut native = chat.clone();
+    native.normalize_responses_tools(true).unwrap();
+    let native = serde_json::to_value(native).unwrap();
+    for parser in [None, Some("mistral"), Some("muse_spark_open")] {
+        let config = ModelRuntimeConfig {
+            tool_call_parser: parser.map(str::to_owned),
+            ..Default::default()
+        };
+        let payload = chat.python_chat_processor_request_json(&config).unwrap();
+        assert_eq!(
+            payload["responses_declared_template_tools"],
+            chat.declared_template_tools().unwrap()
+        );
+        for field in ["tools", "tool_choice", "messages"] {
+            assert_eq!(payload[field], before[field], "outer {field}: {parser:?}");
+            assert_eq!(
+                payload["responses_native_tools"][field], native[field],
+                "native {field}: {parser:?}"
+            );
+        }
+        assert_eq!(
+            payload["responses_native_tools"]["render_named_tool_eagerly"],
+            parser == Some("muse_spark_open")
+        );
+        assert!(payload.get("chat_template_tools").is_none());
     }
 }

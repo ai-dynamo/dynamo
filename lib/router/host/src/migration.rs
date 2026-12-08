@@ -64,7 +64,7 @@ impl HasTokenIds for BackendOutput {
         self.worker_trace_link.as_deref()
     }
     fn decoder_checkpoint(&self) -> Option<&DecoderCheckpoint> {
-        self.jailed_text.as_ref()
+        self.jailed_text.as_deref()
     }
     fn completion_usage_mut(&mut self) -> Option<&mut CompletionUsage> {
         self.completion_usage.as_mut()
@@ -295,7 +295,11 @@ impl Migration {
 
     /// The retries `request` may make on this pipeline.
     fn retry_limit(&self, request: &PreprocessedRequest) -> u32 {
-        if self.requires_continuation && request.continuation.is_none() {
+        // Token-native parsers retain ordered CONTROL state outside this replay
+        // operator. A new worker attempt cannot restore that parser checkpoint.
+        if request.token_id_parsing
+            || (self.requires_continuation && request.continuation.is_none())
+        {
             0
         } else {
             self.migration_limit
@@ -1471,6 +1475,15 @@ mod tests {
     }
 
     #[test]
+    fn token_native_parser_state_disables_migration() {
+        let migration = Migration::new(3, None, TEST_MODEL.to_string(), Arc::new(Metrics::new()));
+        let mut request = create_mock_request(1);
+        assert_eq!(migration.retry_limit(&request), 3);
+        request.token_id_parsing = true;
+        assert_eq!(migration.retry_limit(&request), 0);
+    }
+
+    #[test]
     fn continuation_required_without_one_disables_migration() {
         let migration = Migration {
             migration_limit: 3,
@@ -1567,6 +1580,7 @@ mod tests {
             engine_data: None,
             routing_data: None,
             jailed_text: None,
+            token_parser_output: None,
         })
     }
 
@@ -3665,7 +3679,7 @@ mod tests {
                     );
                     let responses = stream::iter(vec![
                         Annotated::from_data(BackendOutput {
-                            jailed_text: Some("STOP".to_string().into()),
+                            jailed_text: Some(Box::new("STOP".to_string().into())),
                             ..create_mock_output(10).data.unwrap()
                         }),
                         Annotated::from_err(

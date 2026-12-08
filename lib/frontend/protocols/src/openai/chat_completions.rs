@@ -381,6 +381,11 @@ pub struct ToolCallCompletion {
 /// `CreateChatCompletionStreamResponse` with optional NVIDIA extension metadata.
 #[derive(ToSchema, Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct NvCreateChatCompletionStreamResponse {
+    /// Choices already parsed from model token IDs. Even a choice without calls
+    /// must bypass unary text parsing: literal marker text is ordinary content.
+    #[serde(skip)]
+    #[schema(ignore)]
+    pub token_parsed_choices: Vec<u32>,
     #[serde(skip)]
     pub message_boundary: Option<MessageBoundary>,
     #[serde(flatten)]
@@ -487,6 +492,57 @@ pub fn scrub_synthetic_chunk_metadata(
     data.nvext = None;
     data.prompt_logprobs = None;
     Some(())
+}
+
+/// Split a chunk with several choices into consecutive single-choice chunks for SSE.
+///
+/// Token-parsed projection keeps each parser event (reasoning, content, tool call) in its
+/// own choice so channel order survives, which can repeat a choice index within one chunk.
+/// OpenAI SDK clients expect at most one entry per index, so emit one chunk per choice in
+/// order, as SGLang's native server does. Per-chunk metadata is emitted once: the first part
+/// keeps metrics and annotations; the last keeps usage and nvext beside the finish reason.
+pub fn split_stream_choices(
+    mut response: Annotated<NvCreateChatCompletionStreamResponse>,
+) -> impl Iterator<Item = Annotated<NvCreateChatCompletionStreamResponse>> {
+    let splittable = response.error.is_none()
+        && response.event.is_none()
+        && response
+            .data
+            .as_ref()
+            .is_some_and(|data| data.inner.choices.len() > 1);
+    let (mut choices, mut usage, mut nvext) = if splittable {
+        let data = response.data.as_mut().expect("checked above");
+        (
+            std::mem::take(&mut data.inner.choices).into_iter(),
+            data.inner.usage.take(),
+            data.nvext.take(),
+        )
+    } else {
+        (Vec::new().into_iter(), None, None)
+    };
+    let mut response = Some(response);
+    std::iter::from_fn(move || {
+        if !splittable {
+            return response.take();
+        }
+        let choice = choices.next()?;
+        let last = choices.len() == 0;
+        let mut part = if last {
+            response.take().expect("final envelope is kept")
+        } else {
+            let part = response.as_ref().expect("envelope is kept").clone();
+            // Only the first part carries the original accounting and annotations.
+            scrub_synthetic_chunk_metadata(response.as_mut().expect("envelope is kept"));
+            part
+        };
+        let data = part.data.as_mut().expect("data is kept");
+        data.inner.choices = vec![choice];
+        if last {
+            data.inner.usage = usage.take();
+            data.nvext = nvext.take();
+        }
+        Some(part)
+    })
 }
 
 /// Synthetic terminal choices must not repeat accounting from the template's usage chunk.
@@ -910,6 +966,44 @@ mod tests {
     };
     use dynamo_protocols::types::{ChatCompletionTool, ChatCompletionToolType, FunctionObject};
     use serde_json::json;
+
+    #[test]
+    fn split_stream_choices_passthrough_preserves_envelope() {
+        for (count, event, error) in [
+            (0, None, false),
+            (1, None, false),
+            (2, Some("trace"), false),
+            (2, None, true),
+        ] {
+            let mut response = Annotated::from_data(
+                serde_json::from_value::<NvCreateChatCompletionStreamResponse>(json!({
+                    "id":"chatcmpl-test", "object":"chat.completion.chunk",
+                    "created":1, "model":"test-model",
+                    "choices":(0..count).map(|index| json!({
+                        "index":index, "delta":{"content":"text"}
+                    })).collect::<Vec<_>>(),
+                    "usage":{"prompt_tokens":1,"completion_tokens":2,"total_tokens":3},
+                    "nvext":{"marker":true}
+                }))
+                .unwrap(),
+            );
+            response.comment = Some(vec!["once".into()]);
+            response.event = event.map(str::to_owned);
+            response.error = error.then(|| dynamo_runtime::error::DynamoError::msg("test"));
+            response.data.as_mut().unwrap().llm_metrics = Some(Default::default());
+            let expected = response.clone();
+            let mut parts = split_stream_choices(response);
+            let part = parts.next().expect("passthrough frame");
+            assert_eq!(part.data, expected.data);
+            assert_eq!(part.comment, expected.comment);
+            assert_eq!(part.event, expected.event);
+            assert_eq!(
+                part.error.as_ref().map(ToString::to_string),
+                expected.error.as_ref().map(ToString::to_string)
+            );
+            assert!(parts.next().is_none());
+        }
+    }
 
     #[test]
     fn test_validate_custom_tools_respects_supported_locations() {

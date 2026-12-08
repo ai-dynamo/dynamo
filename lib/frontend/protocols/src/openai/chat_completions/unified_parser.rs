@@ -214,6 +214,10 @@ pub fn check_family_tokens(
     reasoning_parser: Option<&str>,
     tokenizer: &dyn Tokenizer,
 ) -> anyhow::Result<()> {
+    if configured_family(tool_call_parser, reasoning_parser) == Some("ergo") {
+        dynamo_model_card::parser_family::ergo_protocol(tokenizer)?;
+        return Ok(());
+    }
     let Some(required) =
         configured_family(tool_call_parser, reasoning_parser).and_then(required_token)
     else {
@@ -278,9 +282,10 @@ pub fn needs_tokenizer_check(
     tool_call_parser: Option<&str>,
     reasoning_parser: Option<&str>,
 ) -> bool {
-    configured_family(tool_call_parser, reasoning_parser)
-        .and_then(required_token)
-        .is_some()
+    configured_family(tool_call_parser, reasoning_parser).is_some_and(|family| {
+        dynamo_parsers_v2::is_token_native_unified_family(family)
+            || required_token(family).is_some()
+    })
 }
 
 /// Request facts for parser initialization and response interpretation.
@@ -4933,6 +4938,7 @@ pub(crate) mod tests {
             prompt_logprobs: None,
             tool_call_completion: Vec::new(),
             model_eos: Vec::new(),
+            token_parsed_choices: Vec::new(),
         };
         Annotated::from_data(response)
     }
@@ -5056,6 +5062,33 @@ pub(crate) mod tests {
     }
 
     // --- selected_family / configured_family -------------------------------------
+
+    #[test]
+    fn ergo_registration_is_contextual_and_checks_the_tokenizer() {
+        use dynamo_runtime::config::ParserVersion;
+
+        assert!(FAMILY_NAMES.contains(&"ergo"));
+        for (tool, reasoning) in [
+            (Some("ergo"), Some("ergo")),
+            (Some("ergo"), None),
+            (None, Some("ergo")),
+        ] {
+            assert_eq!(configured_family(tool, reasoning), Some("ergo"));
+            assert!(needs_tokenizer_check(tool, reasoning));
+            for version in [ParserVersion::Auto, ParserVersion::V2] {
+                assert_eq!(
+                    selected_family_for_selection(tool, reasoning, version),
+                    Some("ergo")
+                );
+            }
+            assert_eq!(
+                selected_family_for_selection(tool, reasoning, ParserVersion::V1),
+                None
+            );
+        }
+        assert_eq!(configured_family(Some("ergo"), Some("qwen3")), None);
+        assert!(create_unified_parser_for_family("ergo", &[]).is_err());
+    }
 
     #[test]
     fn deepseek_v41_uses_native_parsing_without_an_experimental_flag() {
@@ -9220,6 +9253,7 @@ pub(crate) mod tests {
                 prompt_logprobs: None,
                 tool_call_completion: Vec::new(),
                 model_eos: Vec::new(),
+                token_parsed_choices: Vec::new(),
             };
             Annotated::from_data(response)
         }
@@ -10817,6 +10851,7 @@ pub(crate) mod tests {
                 prompt_logprobs: None,
                 tool_call_completion: Vec::new(),
                 model_eos: Vec::new(),
+                token_parsed_choices: Vec::new(),
             };
             Annotated::from_data(response)
         }

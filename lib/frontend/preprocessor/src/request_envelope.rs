@@ -307,6 +307,7 @@ impl RequestScope {
             eos_token_ids: _,
             annotations: _,
             require_reasoning: _,
+            token_id_parsing: _,
             mm_processor_kwargs: _,
             media_io_kwargs: _,
             continuation: _,

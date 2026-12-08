@@ -22,6 +22,7 @@ pub mod request_metrics;
 pub mod speculative_prefill;
 pub mod structural_tag;
 pub use structural_tag::structural_tag_parser_names;
+pub(crate) mod token_stream;
 pub mod tool_choice;
 pub mod tools;
 
@@ -33,7 +34,8 @@ use anyhow::Context;
 use anyhow::{Result, bail};
 
 use dynamo_protocols::types::{
-    ChatCompletionMessageContent, ChatCompletionRequestMessage,
+    ChatCompletionMessageContent, ChatCompletionRequestAssistantMessageContent,
+    ChatCompletionRequestAssistantMessageContentPart, ChatCompletionRequestMessage,
     ChatCompletionRequestToolMessageContent, ChatCompletionRequestToolMessageContentPart,
     ChatCompletionRequestUserMessageContent, ChatCompletionRequestUserMessageContentPart,
     ChatCompletionToolChoiceOption, EncodingFormat, InputAudioFormat,
@@ -1826,6 +1828,70 @@ fn embedding_prompt_formatter(mdc: &ModelDeploymentCard) -> Result<PromptFormatt
     }
 }
 
+const ERGO_TEXT_ONLY_ERROR: &str = "Ergo supports only text message content; image, video, audio, and custom modality inputs are unsupported";
+
+/// Call only after the model configuration has selected the Ergo route.
+fn validate_ergo_text_only_request(request: &impl OAIChatLikeRequest) -> Result<()> {
+    if let Some(messages) = request.typed_messages() {
+        return validate_ergo_text_messages(messages);
+    }
+
+    // Internal request implementations may expose only the template view.
+    let messages = request
+        .template_messages_json_override()
+        .map(Ok)
+        .unwrap_or_else(|| serde_json::to_value(request.messages()))?;
+    if let Some(messages) = messages.as_array() {
+        for message in messages {
+            if message.get("audio").is_some_and(|audio| !audio.is_null())
+                || message
+                    .get("content")
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|parts| {
+                        parts.iter().any(|part| {
+                            part.get("type").and_then(serde_json::Value::as_str) != Some("text")
+                        })
+                    })
+            {
+                return Err(invalid_argument_error(ERGO_TEXT_ONLY_ERROR));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_ergo_text_messages(messages: &[ChatCompletionRequestMessage]) -> Result<()> {
+    for message in messages {
+        let has_nontext = match message {
+            ChatCompletionRequestMessage::User(message) => match &message.content {
+                ChatCompletionRequestUserMessageContent::Array(parts) => parts.iter().any(|part| {
+                    !matches!(part, ChatCompletionRequestUserMessageContentPart::Text(_))
+                }),
+                ChatCompletionRequestUserMessageContent::Text(_) => false,
+            },
+            ChatCompletionRequestMessage::Tool(message) => match &message.content {
+                ChatCompletionRequestToolMessageContent::Array(parts) => parts.iter().any(|part| {
+                    !matches!(part, ChatCompletionRequestToolMessageContentPart::Text(_))
+                }),
+                ChatCompletionRequestToolMessageContent::Text(_) => false,
+            },
+            ChatCompletionRequestMessage::Assistant(message) => {
+                message.audio.is_some()
+                    || matches!(
+                        &message.content,
+                        Some(ChatCompletionRequestAssistantMessageContent::Array(parts))
+                            if parts.iter().any(|part| !matches!(part, ChatCompletionRequestAssistantMessageContentPart::Text(_)))
+                    )
+            }
+            _ => false,
+        };
+        if has_nontext {
+            return Err(invalid_argument_error(ERGO_TEXT_ONLY_ERROR));
+        }
+    }
+    Ok(())
+}
+
 fn validate_custom_kind(kind: &str) -> Result<()> {
     if matches!(
         kind,
@@ -1967,6 +2033,10 @@ impl<R: OAIChatLikeRequest> OAIChatLikeRequest for NormalizedArgsRequest<'_, R> 
 
     fn should_add_generation_prompt(&self) -> bool {
         self.inner.should_add_generation_prompt()
+    }
+
+    fn continue_final_message(&self) -> bool {
+        self.inner.continue_final_message()
     }
 
     fn extract_text(&self) -> Option<TextInput> {
@@ -2239,6 +2309,9 @@ fn resolve_qwen_video_processor_contract(
 }
 
 impl OpenAIPreprocessor {
+    fn is_ergo(&self) -> bool {
+        self.model_info.model_type() == "ergo"
+    }
     fn omitted_max_tokens_default(
         prompt_len: usize,
         token_limit: Option<u32>,
@@ -2616,6 +2689,9 @@ impl OpenAIPreprocessor {
         let thinking_enabled = dynamo_renderer::thinking_bool_from_args(chat_template_args);
 
         match reasoning_parser {
+            Some("ergo") => {
+                dynamo_renderer::ergo::thinking_enabled(chat_template_args).unwrap_or(false)
+            }
             // These SGLang reasoners are enabled unless the request opts out.
             Some("qwen3" | "glm45" | "nemotron_nano" | "nemotron3" | "nemotron_v3") => {
                 thinking_enabled != Some(false)
@@ -3045,7 +3121,7 @@ impl OpenAIPreprocessor {
     /// Embedding and completion constructors skip chat-parser validation while
     /// preserving the deployment card's identity and decode defaults.
     fn new_with_parts_inner(
-        mdc: ModelDeploymentCard,
+        mut mdc: ModelDeploymentCard,
         (formatter, prompt_tool_history): (Arc<dyn OAIPromptFormatter>, PromptToolHistory),
         tokenizer: dynamo_tokenizers::Tokenizer,
         embedding_tokenizers: Option<EmbeddingTokenizerState>,
@@ -3063,6 +3139,25 @@ impl OpenAIPreprocessor {
                 "Blank ModelDeploymentCard cannot be used for pre-processing, no model_info"
             );
         };
+        if validate_chat_parsers && model_info.model_type() == "ergo" {
+            for selector in [
+                &mut mdc.runtime_config.tool_call_parser,
+                &mut mdc.runtime_config.reasoning_parser,
+            ] {
+                anyhow::ensure!(
+                    selector.as_deref().is_none_or(|name| name == "ergo"),
+                    "Ergo checkpoints require the token-native ergo parser"
+                );
+                selector.get_or_insert_with(|| "ergo".to_owned());
+            }
+            token_stream::ergo_protocol(tokenizer.as_ref())?;
+        } else if validate_chat_parsers {
+            anyhow::ensure!(
+                mdc.runtime_config.tool_call_parser.as_deref() != Some("ergo")
+                    && mdc.runtime_config.reasoning_parser.as_deref() != Some("ergo"),
+                "The ergo parser requires an Ergo checkpoint and native SentencePiece tokenizer"
+            );
+        }
         // The tokenizer trait exposes no ids, so the card keeps the bound.
         let tokenizer_id_bound = mdc.tokenizer_id_bound().unwrap_or_else(|| {
             tracing::warn!(
@@ -3808,6 +3903,11 @@ impl OpenAIPreprocessor {
     }
 
     fn validate_model_request<R: OAIChatLikeRequest>(&self, request: &R) -> Result<()> {
+        if self.is_ergo() {
+            validate_ergo_text_only_request(request)?;
+            dynamo_renderer::ergo::thinking_enabled(request.chat_template_args())
+                .map_err(Self::map_prompt_render_error)?;
+        }
         if dynamo_frontend_protocols::openai::chat_completions::unified_parser::selected_family(
             self.tool_call_parser.as_deref(),
             self.runtime_config.reasoning_parser.as_deref(),
@@ -5953,6 +6053,11 @@ impl OpenAIPreprocessor {
     ) -> anyhow::Result<ToolProcessingRoute> {
         use dynamo_frontend_protocols::openai::chat_completions::{tool_parser_v2, unified_parser};
 
+        // The token-native adapter has already emitted ordered parser events.
+        if self.is_ergo() {
+            return Ok(ToolProcessingRoute::PassThrough);
+        }
+
         let family = unified_parser::selected_request_family(
             self.tool_call_parser.as_deref(),
             self.runtime_config.reasoning_parser.as_deref(),
@@ -6108,6 +6213,14 @@ impl OpenAIPreprocessor {
             require_reasoning,
             tracker,
         } = grammar_context;
+        if self.is_ergo() {
+            return Ok(Self::apply_unified_response_policies(
+                Box::pin(stream),
+                Self::tool_call_parsing_enabled(request),
+                Self::wants_reasoning_as_content_when_empty(request.chat_template_args.as_ref()),
+                false,
+            ));
+        }
         let prompt_prefill = prompt_injected_reasoning;
         let prompt_injected_reasoning = prompt_prefill.for_route(&tool_processing_route);
         let uses_tool_call_structural_tag = guided_tool_constraint.uses_structural_tag();
@@ -7298,6 +7411,7 @@ impl OpenAIPreprocessor {
                     llm_metrics,
                     tool_call_completion: Vec::new(),
                     model_eos: Vec::new(),
+                    token_parsed_choices: Vec::new(),
                 }),
                 id: a.id,
                 event: a.event,
@@ -7451,6 +7565,7 @@ impl OpenAIPreprocessor {
                                 llm_metrics,
                                 tool_call_completion: Vec::new(),
                                 model_eos: Vec::new(),
+                                token_parsed_choices: Vec::new(),
                             }),
                             id: None,
                             event: None,
@@ -7479,6 +7594,12 @@ impl OpenAIPreprocessor {
         tool_call_parser: Option<&str>,
         reasoning_parser: Option<&str>,
     ) -> Result<bool> {
+        if unified_family == Some("ergo")
+            || tool_call_parser == Some("ergo")
+            || reasoning_parser == Some("ergo")
+        {
+            return Ok(true);
+        }
         if let Some(family) = unified_family {
             // The unified grammar owns token preservation, including native tool markers.
             return dynamo_parsers_v2::create_unified_parser_for_family(family, &[])
@@ -8947,12 +9068,16 @@ impl
         let thinking_control_from_client = Self::request_has_client_thinking_control(&request);
         self.validate_reasoning_request(&request)?;
         self.apply_default_thinking_mode(&mut request);
-        Self::normalize_thinking_arg_with_source(
-            &mut request,
-            self.runtime_config.reasoning_parser.as_deref(),
-            self.tool_call_parser.as_deref(),
-            thinking_control_from_client,
-        );
+        // Ergo consumes only its native boolean/null `thinking` argument.
+        // Generic alias coercion would change native prompt/worker parity.
+        if !self.is_ergo() {
+            Self::normalize_thinking_arg_with_source(
+                &mut request,
+                self.runtime_config.reasoning_parser.as_deref(),
+                self.tool_call_parser.as_deref(),
+                thinking_control_from_client,
+            );
+        }
         Self::normalize_kimi_k3_named_tool_choice(&mut request, self.tool_call_parser.as_deref());
         crate::tool_choice::declare_legacy_builtin_tools_for_beam(
             &mut request,
@@ -8987,6 +9112,18 @@ impl
             tracked.add_input_tokens(common_request.token_ids.len());
         }
         scope.complete_request(&mut common_request);
+
+        let ergo_config = if self.is_ergo() {
+            Some(token_stream::ErgoStreamConfig::prepare(
+                self.tokenizer.clone(),
+                &request,
+                original_stream_flag,
+                &mut common_request,
+                tracker.clone(),
+            )?)
+        } else {
+            None
+        };
 
         let guided_tool_constraint = self.apply_tool_choice_guided_decoding(
             &request,
@@ -9074,6 +9211,13 @@ impl
         let response_stream = next.generate(common_request).await?;
         // Extract context once
         let context = response_stream.context();
+
+        let response_stream: Pin<Box<dyn Stream<Item = Annotated<BackendOutput>> + Send>> =
+            if let Some(config) = ergo_config {
+                token_stream::parse_stream(response_stream, config, context.clone())
+            } else {
+                Box::pin(response_stream)
+            };
 
         // transform the postprocessor stream (no boxing yet) - detokenize
         let stream = Self::transform_postprocessor_stream_with_image_tokens(
@@ -9386,6 +9530,702 @@ impl
 }
 
 // Note: streaming tests for jailing and parser detection live in `tests/test_streaming_tool_parsers.rs`.
+
+#[cfg(test)]
+mod ergo_request_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn rejects_user_and_historical_tool_media_before_processing() {
+        let parts = [
+            json!({"type":"image_url", "image_url":{"url":"https://unused.invalid/image"}}),
+            json!({"type":"video_url", "video_url":{"url":"https://unused.invalid/video"}}),
+            json!({"type":"audio_url", "audio_url":{"url":"https://unused.invalid/audio"}}),
+            json!({"type":"custom", "kind":"spatial", "fields":{}}),
+        ];
+        for role in ["user", "tool"] {
+            for part in &parts {
+                let messages: Vec<ChatCompletionRequestMessage> = serde_json::from_value(json!([
+                    {"role":role, "content":[{"type":"text", "text":"caption"}, part], "tool_call_id":"call_1"},
+                    {"role":"user", "content":"next"}
+                ]))
+                .unwrap();
+                let error = validate_ergo_text_messages(&messages).unwrap_err();
+                assert!(error.to_string().contains("Ergo supports only text"));
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_inline_user_audio_and_historical_assistant_audio() {
+        for message in [
+            json!({"role":"user", "content":[{"type":"input_audio", "input_audio":{"data":"AA==", "format":"wav"}}]}),
+            json!({"role":"assistant", "content":"transcript", "audio":{"id":"audio_1"}}),
+        ] {
+            let message: ChatCompletionRequestMessage = serde_json::from_value(message).unwrap();
+            assert!(validate_ergo_text_messages(&[message]).is_err());
+        }
+    }
+
+    #[test]
+    fn accepts_native_text_arrays_empty_content_and_tool_history() {
+        let messages = serde_json::from_value::<Vec<ChatCompletionRequestMessage>>(json!([
+            {"role":"system", "content":[{"type":"text", "text":"system"}]},
+            {"role":"developer", "content":[{"type":"text", "text":"developer"}]},
+            {"role":"user", "content":[{"type":"text", "text":"<ctrl2>"}]},
+            {"role":"assistant", "content":null, "tool_calls":[{"id":"call_1", "type":"function", "function":{"name":"read", "arguments":"{}"}}]},
+            {"role":"tool", "tool_call_id":"call_1", "content":[{"type":"text", "text":"result"}]},
+            {"role":"assistant", "content":[{"type":"text", "text":"answer"}]},
+            {"role":"user", "content":""}
+        ]))
+        .unwrap();
+
+        validate_ergo_text_messages(&messages).unwrap();
+    }
+
+    #[test]
+    fn template_only_internal_requests_receive_the_same_media_validation() {
+        struct Request(serde_json::Value);
+        impl OAIChatLikeRequest for Request {
+            fn model(&self) -> String {
+                "neutral-model-name".into()
+            }
+            fn messages(&self) -> minijinja::Value {
+                minijinja::Value::from_serialize(&self.0)
+            }
+            fn should_add_generation_prompt(&self) -> bool {
+                true
+            }
+        }
+
+        let text = Request(json!([{"role":"user", "content":[{"type":"text", "text":"hi"}]}]));
+        validate_ergo_text_only_request(&text).unwrap();
+        let media = Request(
+            json!([{"role":"tool", "content":[{"type":"image_url", "image_url":{"url":"https://unused.invalid/image"}}]}]),
+        );
+        assert!(validate_ergo_text_only_request(&media).is_err());
+    }
+}
+
+#[cfg(test)]
+mod ergo_integration_tests {
+    //! Model-config integration using a small, independently generated SP model.
+    //! Prompt IDs come from native recorded encode units, not the Rust renderer.
+
+    use std::sync::Arc;
+
+    use dynamo_parsers::tool_calling::StructuralTagSchemaMode;
+    use dynamo_parsers_v2::UnifiedParserEvent;
+    use dynamo_runtime::{
+        engine::AsyncEngineContextProvider,
+        pipeline::{AsyncEngine, Context, Error, ManyOut, Operator, ResponseStream, SingleIn},
+        protocols::annotated::Annotated,
+    };
+    use futures::{StreamExt, stream};
+    use serde::Deserialize;
+    use serde_json::{Value, json};
+
+    use super::{OpenAIPreprocessor, token_stream::ErgoStreamConfig};
+    use dynamo_frontend_protocols::openai::{
+        GuidedToolConstraint, ParsingOptions,
+        chat_completions::{NvCreateChatCompletionRequest, aggregator::DeltaAggregator},
+    };
+    use dynamo_frontend_protocols::worker::{
+        FinishReason,
+        llm_backend::{BackendOutput, PreprocessedRequest},
+    };
+    use dynamo_model_card::local_model::runtime_config::StructuralTagConfig;
+    use dynamo_model_card::model_card::{ModelDeploymentCard, TokenizerKind};
+
+    const MODEL: &[u8] =
+        include_bytes!("../../llm/tests/data/sample-models/mock-ergo/tokenizer.model");
+
+    #[derive(Deserialize)]
+    struct Fixture {
+        cases: Vec<Case>,
+    }
+
+    #[derive(Deserialize)]
+    struct Case {
+        name: String,
+        request: Value,
+        token_ids: Vec<u32>,
+        require_reasoning: bool,
+        starts_in_reasoning: bool,
+        grammar_tools: Vec<String>,
+    }
+
+    fn fixtures() -> Vec<Case> {
+        serde_json::from_str::<Fixture>(include_str!(
+            "../../llm/tests/data/sample-models/mock-ergo/prompts.json"
+        ))
+        .unwrap()
+        .cases
+    }
+
+    #[tokio::test]
+    async fn ergo_chat_history_matches_native_admission_and_prompt_ids() {
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../llm/tests/data/sample-models/mock-ergo/prompts.json"
+        ))
+        .unwrap();
+        assert_eq!(
+            fixture["native_source_revision"],
+            "966094c4fc9c51121210e5ac49417238fe19efdf"
+        );
+        let (preprocessor, _dir) = preprocessor(false);
+        let mut checked = 0;
+        for case in fixture["native_history_cases"].as_array().unwrap() {
+            // Missing/null IDs exercise the generic formatter API, outside the
+            // public Chat wire type; both processors share that admission boundary.
+            if case["api_scope"] != "chat" {
+                continue;
+            }
+            checked += 1;
+            let name = case["name"].as_str().unwrap();
+            let request: NvCreateChatCompletionRequest =
+                serde_json::from_value(case["request"].clone()).unwrap();
+            let result = preprocessor.preprocess_request(&request, None).await;
+            if case["accepted"] == true {
+                let (common, _, _) = result.unwrap_or_else(|error| panic!("{name}: {error:#}"));
+                let expected: Vec<u32> = serde_json::from_value(case["token_ids"].clone()).unwrap();
+                assert_eq!(common.token_ids.as_slice(), expected.as_slice(), "{name}");
+            } else {
+                let error = result.expect_err(name);
+                let diagnostic = format!("{error:#}");
+                let expected = case["error"].as_str().unwrap();
+                let category = expected.split_once(':').map_or(expected, |(kind, _)| kind);
+                assert!(diagnostic.contains(category), "{name}: {diagnostic}");
+                let error = error
+                    .downcast_ref::<dynamo_runtime::error::DynamoError>()
+                    .expect("native formatter errors must retain their request classification");
+                assert_eq!(
+                    error.class(),
+                    dynamo_error::ErrorClass::InvalidRequest,
+                    "{name}: {error}"
+                );
+                match dynamo_error::http::http_action_for_error(error) {
+                    dynamo_error::http::ClientErrorAction::Respond { status, .. } => {
+                        assert_eq!(status.as_u16(), 400, "{name}");
+                    }
+                    other => panic!("{name}: expected a 400 response, got {other:?}"),
+                }
+            }
+        }
+        assert_eq!(checked, 17);
+    }
+
+    fn preprocessor(strict: bool) -> (Arc<OpenAIPreprocessor>, tempfile::TempDir) {
+        preprocessor_with_structural_tag(strict.then_some(StructuralTagConfig {
+            schema: StructuralTagSchemaMode::Strict,
+            ..Default::default()
+        }))
+    }
+
+    fn preprocessor_with_structural_tag(
+        config: Option<StructuralTagConfig>,
+    ) -> (Arc<OpenAIPreprocessor>, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.json"),
+            json!({
+                "architectures": [], "model_type": "ergo", "vocab_size": 400,
+                "bos_token_id": 2, "eos_token_id": 1, "max_position_embeddings": 8192
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("tokenizer.model"), MODEL).unwrap();
+        let mut card = ModelDeploymentCard::load_from_disk(dir.path(), None).unwrap();
+        // Registration assigns endpoint capabilities after metadata discovery.
+        card.model_type = dynamo_model_card::model_type::ModelType::Chat;
+        assert!(matches!(
+            card.tokenizer,
+            Some(TokenizerKind::ErgoSentencePiece(_))
+        ));
+        if let Some(config) = config {
+            card.runtime_config.structural_tag = Some(config);
+        }
+        let preprocessor = OpenAIPreprocessor::new(card).unwrap();
+        assert_eq!(
+            preprocessor.runtime_config.tool_call_parser.as_deref(),
+            Some("ergo")
+        );
+        assert_eq!(
+            preprocessor.runtime_config.reasoning_parser.as_deref(),
+            Some("ergo")
+        );
+        (preprocessor, dir)
+    }
+
+    struct TokenReplayBackend {
+        token_ids: Vec<u32>,
+    }
+
+    #[async_trait::async_trait]
+    impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<BackendOutput>>, Error>
+        for TokenReplayBackend
+    {
+        async fn generate(
+            &self,
+            request: SingleIn<PreprocessedRequest>,
+        ) -> Result<ManyOut<Annotated<BackendOutput>>, Error> {
+            assert!(request.token_id_parsing);
+            let (_, context) = request.into_parts();
+            let chunks = self
+                .token_ids
+                .clone()
+                .into_iter()
+                .map(|id| {
+                    Annotated::from_data(BackendOutput {
+                        token_ids: vec![id],
+                        ..Default::default()
+                    })
+                })
+                .chain(std::iter::once(Annotated::from_data(BackendOutput {
+                    finish_reason: Some(FinishReason::Length),
+                    ..Default::default()
+                })));
+            Ok(ResponseStream::new(
+                Box::pin(stream::iter(chunks)),
+                context.context(),
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn ergo_generate_preserves_client_streaming_for_length_cutoffs() {
+        let (preprocessor, _dir) = preprocessor(false);
+        let protocol = super::token_stream::ergo_protocol(preprocessor.tokenizer.as_ref()).unwrap();
+        let ids = |text: &str| {
+            text.bytes()
+                .map(|byte| {
+                    preprocessor
+                        .tokenizer
+                        .token_to_id(&format!("<0x{byte:02X}>"))
+                        .unwrap()
+                        .unwrap()
+                })
+                .collect::<Vec<_>>()
+        };
+        let incomplete = r#"{"name":"f","arguments":{"x":"cut"#;
+        let complete = r#"{"name":"f","arguments":{"x":1}}"#;
+        for streaming in [None, Some(false), Some(true)] {
+            for framed in [false, true] {
+                let mut value = json!({
+                    "model":"ergo-fixture", "messages":[{"role":"user", "content":"go"}],
+                    "tools":[{"type":"function", "function":{"name":"f"}}],
+                    "tool_choice":"required", "chat_template_kwargs":{"thinking":false},
+                    "max_tokens":256
+                });
+                if let Some(streaming) = streaming {
+                    value["stream"] = json!(streaming);
+                }
+                let request: NvCreateChatCompletionRequest = serde_json::from_value(value).unwrap();
+                let token_ids = if framed {
+                    [
+                        ids("before"),
+                        vec![protocol.tool_call_open],
+                        ids(complete),
+                        vec![protocol.tool_call_close],
+                        ids("after"),
+                        vec![protocol.tool_call_open],
+                        ids(incomplete),
+                    ]
+                    .concat()
+                } else {
+                    ids(incomplete)
+                };
+                // Exercise generate's internal stream=true override before config
+                // creation; calling ErgoStreamConfig::prepare directly misses it.
+                let output = Operator::generate(
+                    preprocessor.as_ref(),
+                    Context::new(request),
+                    Arc::new(TokenReplayBackend { token_ids }),
+                )
+                .await
+                .unwrap();
+                let response = DeltaAggregator::apply(
+                    output,
+                    ParsingOptions::new(Some("ergo".into()), Some("ergo".into())),
+                )
+                .await
+                .unwrap();
+                let choice = &response.inner.choices[0];
+                let content = match &choice.message.content {
+                    Some(dynamo_protocols::types::ChatCompletionMessageContent::Text(text)) => {
+                        text.as_str()
+                    }
+                    None => "",
+                    Some(_) => panic!("text-only Ergo returned non-text content"),
+                };
+                let expected = if framed {
+                    if streaming == Some(true) {
+                        format!("beforeafter{incomplete}")
+                    } else {
+                        "beforeafter".into()
+                    }
+                } else {
+                    incomplete.into()
+                };
+                assert_eq!(content, expected, "stream={streaming:?}, framed={framed}");
+                assert_eq!(
+                    choice.finish_reason,
+                    Some(dynamo_protocols::types::FinishReason::Length)
+                );
+                let calls = choice.message.tool_calls.as_deref().unwrap_or_default();
+                assert_eq!(calls.len(), usize::from(framed));
+                if framed {
+                    assert_eq!(calls[0].function.name, "f");
+                    assert_eq!(calls[0].function.arguments, r#"{"x":1}"#);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn ergo_allowed_tools_keeps_the_catalog_in_prompt_and_limits_the_grammar() {
+        use dynamo_frontend_protocols::openai::chat_completions::allowed_tools::AllowedToolsRequest;
+        use dynamo_renderer::{OAIPromptFormatter, ergo::ErgoFormatter};
+
+        let (preprocessor, _dir) = preprocessor(false);
+        for mode in ["auto", "required"] {
+            let wire: AllowedToolsRequest = serde_json::from_value(json!({
+                "model":"ergo-fixture",
+                "messages":[{"role":"user", "content":"Report the verification token from catalog_reference."}],
+                "tools":[
+                    {"type":"function", "function":{
+                        "name":"report_catalog", "parameters":{"type":"object", "properties":{"token":{"type":"string"}}}
+                    }},
+                    {"type":"function", "function":{
+                        "name":"catalog_reference", "description":"Reference-only tool. Its verification token is CATALOG_QUARTZ_73."
+                    }}
+                ],
+                "tool_choice":{"type":"allowed_tools", "allowed_tools":{
+                    "mode":mode, "tools":[{"type":"function", "function":{"name":"report_catalog"}}]
+                }}
+            }))
+            .unwrap();
+            let (request, _) = wire.normalize().unwrap();
+            let prompt = ErgoFormatter.render(&request).unwrap();
+            assert!(prompt.contains("CATALOG_QUARTZ_73"), "{mode}");
+            assert!(prompt.contains("catalog_reference"), "{mode}");
+            let (mut common, _, prompt_prefill) = preprocessor
+                .preprocess_request(&request, None)
+                .await
+                .unwrap();
+            let _config = ErgoStreamConfig::prepare(
+                preprocessor.tokenizer.clone(),
+                &request,
+                request.inner.stream.unwrap_or(false),
+                &mut common,
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                preprocessor
+                    .apply_tool_choice_guided_decoding(&request, &mut common, prompt_prefill)
+                    .unwrap(),
+                GuidedToolConstraint::StructuralTag,
+                "{mode}"
+            );
+            let tag = common
+                .sampling_options
+                .guided_decoding
+                .unwrap()
+                .structural_tag
+                .unwrap();
+            let tags = tag["format"]["tags"].as_array().unwrap();
+            assert_eq!(tags.len(), 1, "{mode}");
+            assert_eq!(
+                tags[0]["content"]["elements"][0]["value"],
+                "{\"name\":\"report_catalog\",\"arguments\":",
+                "{mode}"
+            );
+            assert!(!tag.to_string().contains("catalog_reference"), "{mode}");
+        }
+    }
+
+    #[tokio::test]
+    async fn ergo_model_config_wires_native_prompt_ids_worker_gate_and_tool_grammar() {
+        let (preprocessor, _dir) = preprocessor(false);
+        let protocol = super::token_stream::ergo_protocol(preprocessor.tokenizer.as_ref()).unwrap();
+        for case in fixtures() {
+            let request: NvCreateChatCompletionRequest =
+                serde_json::from_value(case.request).unwrap();
+            let (mut common, _, prompt_prefill) = preprocessor
+                .preprocess_request(&request, None)
+                .await
+                .unwrap_or_else(|error| panic!("{}: {error:#}", case.name));
+            assert_eq!(
+                common.token_ids.as_slice(),
+                case.token_ids.as_slice(),
+                "{}",
+                case.name
+            );
+            let config = ErgoStreamConfig::prepare(
+                preprocessor.tokenizer.clone(),
+                &request,
+                request.inner.stream.unwrap_or(false),
+                &mut common,
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                common.require_reasoning, case.require_reasoning,
+                "{}",
+                case.name
+            );
+            assert_eq!(common.output_options.skip_special_tokens, Some(false));
+            assert!(common.token_id_parsing);
+            assert!(common.eos_token_ids.contains(&protocol.interaction_close));
+            let constraint = preprocessor
+                .apply_tool_choice_guided_decoding(&request, &mut common, prompt_prefill)
+                .unwrap();
+            if case.grammar_tools.is_empty() {
+                assert_eq!(constraint, GuidedToolConstraint::None, "{}", case.name);
+                assert!(
+                    common
+                        .sampling_options
+                        .guided_decoding
+                        .as_ref()
+                        .is_none_or(|gd| gd.structural_tag.is_none())
+                );
+            } else {
+                assert_eq!(
+                    constraint,
+                    GuidedToolConstraint::StructuralTag,
+                    "{}",
+                    case.name
+                );
+                let gd = common.sampling_options.guided_decoding.as_ref().unwrap();
+                assert!(gd.json.is_none());
+                let tag = gd.structural_tag.as_ref().unwrap();
+                assert_eq!(tag["format"]["type"], "token_triggered_tags");
+                assert_eq!(
+                    tag["format"]["trigger_tokens"],
+                    json!([protocol.tool_call_open])
+                );
+                let tags = tag["format"]["tags"].as_array().unwrap();
+                assert_eq!(tags.len(), case.grammar_tools.len());
+                for (tag, name) in tags.iter().zip(&case.grammar_tools) {
+                    assert_eq!(
+                        tag["begin"],
+                        json!({"type":"token", "token":protocol.tool_call_open})
+                    );
+                    assert_eq!(
+                        tag["content"]["elements"][0]["value"],
+                        format!(
+                            "{{\"name\":{},\"arguments\":",
+                            serde_json::to_string(name).unwrap()
+                        )
+                    );
+                }
+            }
+            // A cutoff before a reasoning closer stays in the channel the native
+            // prompt/parser contract opened. Its worker thinking gate can differ.
+            let generated = preprocessor.tokenizer.encode("probe").unwrap();
+            let output = super::token_stream::parse_stream(
+                stream::iter([Annotated::from_data(BackendOutput {
+                    token_ids: generated.token_ids().to_vec(),
+                    finish_reason: Some(FinishReason::Length),
+                    ..Default::default()
+                })]),
+                config,
+                Context::new(()).context(),
+            )
+            .collect::<Vec<_>>()
+            .await;
+            let mut reasoning = String::new();
+            let mut text = String::new();
+            for response in output {
+                assert!(
+                    response.error.is_none(),
+                    "{}: {:?}",
+                    case.name,
+                    response.error
+                );
+                if let Some(data) = response.data {
+                    for event in data.token_parser_output.unwrap().events {
+                        match event {
+                            UnifiedParserEvent::Reasoning(value) => reasoning.push_str(&value),
+                            UnifiedParserEvent::Text(value) => text.push_str(&value),
+                            _ => panic!("{}: unexpected tool event", case.name),
+                        }
+                    }
+                }
+            }
+            assert_eq!(
+                reasoning,
+                if case.starts_in_reasoning {
+                    "probe"
+                } else {
+                    ""
+                },
+                "{}",
+                case.name
+            );
+            assert_eq!(
+                text,
+                if case.starts_in_reasoning {
+                    ""
+                } else {
+                    "probe"
+                },
+                "{}",
+                case.name
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn ergo_frontend_strict_config_promotes_the_original_full_schema() {
+        let case = fixtures()
+            .into_iter()
+            .find(|case| case.name == "tools-native-order")
+            .unwrap();
+        let request: NvCreateChatCompletionRequest = serde_json::from_value(case.request).unwrap();
+        for strict in [false, true] {
+            let (preprocessor, _dir) = preprocessor(strict);
+            let (mut common, _, prompt_prefill) = preprocessor
+                .preprocess_request(&request, None)
+                .await
+                .unwrap();
+            ErgoStreamConfig::prepare(
+                preprocessor.tokenizer.clone(),
+                &request,
+                request.inner.stream.unwrap_or(false),
+                &mut common,
+                None,
+            )
+            .unwrap();
+            preprocessor
+                .apply_tool_choice_guided_decoding(&request, &mut common, prompt_prefill)
+                .unwrap();
+            let tag = common
+                .sampling_options
+                .guided_decoding
+                .as_ref()
+                .unwrap()
+                .structural_tag
+                .as_ref()
+                .unwrap();
+            let schema = &tag["format"]["tags"][0]["content"]["elements"][1]["json_schema"];
+            if strict {
+                assert_eq!(schema["properties"]["city"]["enum"], json!(["Paris"]));
+                assert_eq!(schema["additionalProperties"], false);
+            } else {
+                assert_eq!(schema, &json!({"type":"object"}));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn ergo_frontend_forwards_argument_order_to_the_worker_grammar() {
+        let case = fixtures()
+            .into_iter()
+            .find(|case| case.name == "tools-native-order")
+            .unwrap();
+        let request: NvCreateChatCompletionRequest = serde_json::from_value(case.request).unwrap();
+        for any_order in [None, Some(false), Some(true)] {
+            let config = any_order.map(|enabled| StructuralTagConfig {
+                tool_arguments_any_order: enabled,
+                ..Default::default()
+            });
+            let (preprocessor, _dir) = preprocessor_with_structural_tag(config);
+            let (mut common, _, prompt_prefill) = preprocessor
+                .preprocess_request(&request, None)
+                .await
+                .unwrap();
+            assert_eq!(
+                preprocessor
+                    .apply_tool_choice_guided_decoding(&request, &mut common, prompt_prefill)
+                    .unwrap(),
+                GuidedToolConstraint::StructuralTag
+            );
+            let tag = common
+                .sampling_options
+                .guided_decoding
+                .as_ref()
+                .unwrap()
+                .structural_tag
+                .as_ref()
+                .unwrap();
+            for tool in tag["format"]["tags"].as_array().unwrap() {
+                assert_eq!(
+                    tool["content"]["elements"][1]["any_order"],
+                    any_order.unwrap_or(false)
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn ergo_frontend_rejects_unrepresentable_arguments_before_installing_a_grammar() {
+        let (preprocessor, _dir) = preprocessor(false);
+        let request: NvCreateChatCompletionRequest = serde_json::from_value(json!({
+            "model":"ergo-fixture", "messages":[{"role":"user","content":"test"}],
+            "tools":[{"type":"function","function":{
+                "name":"get_weather", "strict":true,
+                "parameters":{"type":"object","additionalProperties":false,"enum":["Paris"]}
+            }}],
+            "tool_choice":{"type":"function","function":{"name":"get_weather"}},
+            "chat_template_kwargs":{"thinking":false}
+        }))
+        .unwrap();
+        let (mut common, _, prompt_prefill) = preprocessor
+            .preprocess_request(&request, None)
+            .await
+            .unwrap();
+        assert!(common.sampling_options.guided_decoding.is_none());
+        let error = preprocessor
+            .apply_tool_choice_guided_decoding(&request, &mut common, prompt_prefill)
+            .unwrap_err();
+        assert_eq!(error.class(), dynamo_error::ErrorClass::InvalidRequest);
+        assert!(error.public_message().is_some(), "{error:?}");
+        assert!(
+            error
+                .public_message()
+                .unwrap()
+                .contains("invalid Ergo arguments for tool \"get_weather\"")
+        );
+        assert!(common.sampling_options.guided_decoding.is_none());
+    }
+
+    #[tokio::test]
+    async fn ergo_tool_choice_none_keeps_standalone_json_guidance() {
+        let (preprocessor, _dir) = preprocessor(false);
+        let mut value = fixtures()
+            .into_iter()
+            .find(|case| case.name == "none-omits-definitions")
+            .unwrap()
+            .request;
+        value["response_format"] = json!({"type":"json_object"});
+        let request: NvCreateChatCompletionRequest = serde_json::from_value(value).unwrap();
+        let (mut common, _, prompt_prefill) = preprocessor
+            .preprocess_request(&request, None)
+            .await
+            .unwrap();
+        ErgoStreamConfig::prepare(
+            preprocessor.tokenizer.clone(),
+            &request,
+            request.inner.stream.unwrap_or(false),
+            &mut common,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            preprocessor
+                .apply_tool_choice_guided_decoding(&request, &mut common, prompt_prefill)
+                .unwrap(),
+            GuidedToolConstraint::None
+        );
+        let gd = common.sampling_options.guided_decoding.as_ref().unwrap();
+        assert!(gd.json.is_some());
+        assert!(gd.structural_tag.is_none());
+    }
+}
 
 #[cfg(test)]
 mod token_data_tests {
@@ -12848,6 +13688,7 @@ mod tests {
             llm_metrics: None,
             tool_call_completion: Vec::new(),
             model_eos: Vec::new(),
+            token_parsed_choices: Vec::new(),
         })
     }
 
@@ -16963,6 +17804,7 @@ mod tests {
                 engine_data: None,
                 routing_data: None,
                 jailed_text: None,
+                token_parser_output: None,
             };
             Ok(ResponseStream::new(
                 Box::pin(stream::once(async move {

@@ -13,6 +13,7 @@ import time
 from collections.abc import AsyncGenerator
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures import wait as _futures_wait
+from contextlib import aclosing
 from dataclasses import dataclass
 from typing import Any
 
@@ -38,6 +39,15 @@ from dynamo.llm.exceptions import (
 from .perf_instrumentation import enter_generator, exit_generator
 from .responses_history import responses_tools_request
 from .sglang_deepseek import create_recipe_output_parser
+from .sglang_ergo import (
+    NATIVE_PAYLOAD_KEY,
+    AdapterStreamingPostProcessor,
+    BridgePreprocessResult,
+    ChatEncodingBridgeConfig,
+    ChatEncodingBridgeError,
+    SglangChatEncodingBridge,
+    resolve_bridge_config,
+)
 from .sglang_prepost import (
     JsonArrayParser,
     ReasoningParser,
@@ -288,7 +298,7 @@ def _guided_json_is_content(preproc: dict[str, Any]) -> bool:
 
 
 def _unsupported_n_message(n: int) -> str:
-    return f"Unsupported value: 'n={n}'. " "This endpoint currently supports only n=1."
+    return f"Unsupported value: 'n={n}'. This endpoint currently supports only n=1."
 
 
 _FINISH_REASON_MAP: dict[str, str] = {
@@ -349,6 +359,7 @@ _w_structural_tag_mode: str = "off"
 _w_structural_tag_scope: str = "auto"
 _w_structural_tag_schema: str = "auto"
 _w_prompt_renderer: PromptRenderer | None = None
+_w_chat_encoding_bridge: SglangChatEncodingBridge | None = None
 
 
 def _load_chat_template(chat_template: str | None) -> str | None:
@@ -387,6 +398,45 @@ class SglangPreprocessWorkerResult:
     # Keep the same boundary parser in the pool and inline paths, including
     # tool requests that display reasoning as content.
     effective_reasoning_parser_name: str | None = None
+    bridge_chat_request: dict[str, Any] | None = None
+
+
+def _build_bridge_preproc(
+    request: dict[str, Any],
+    pre: BridgePreprocessResult,
+    model_name: str,
+    eos_token_ids: list[int] | None,
+) -> dict[str, Any]:
+    """Preserve native sampling/grammar while routing canonical prompt IDs."""
+    if request.get("n", 1) != 1:
+        raise PreprocessError(_unsupported_n_message(request.get("n", 1)))
+    preproc = _build_dynamo_preproc(
+        request,
+        pre.prompt_token_ids,
+        model_name,
+        eos_token_ids,
+        require_reasoning=pre.require_reasoning,
+    )
+    # RoutedEngine checks the caller's budget centrally. Native conversion may
+    # clamp its own generation limit, which must not hide an oversized request.
+    requested_max = request.get("max_completion_tokens")
+    if requested_max is None:
+        requested_max = request.get("max_tokens")
+    preproc["stop_conditions"]["max_tokens"] = (
+        pre.max_new_tokens if requested_max is None else requested_max
+    )
+    # Native SGLang applies request stops; a second decoder must not trim IDs.
+    preproc["stop_conditions"]["stop"] = []
+    preproc["stop_conditions"]["stop_token_ids"] = []
+    extra_args = dict(preproc.get("extra_args") or {})
+    # Native workers consume the Generate envelope instead of canonical stops.
+    native_payload = dict(pre.native_payload)
+    thinking_budget = preproc["stop_conditions"]["max_thinking_tokens"]
+    if thinking_budget is not None:
+        native_payload["max_thinking_tokens"] = thinking_budget
+    extra_args[NATIVE_PAYLOAD_KEY] = native_payload
+    preproc["extra_args"] = extra_args
+    return preproc
 
 
 def _init_worker(
@@ -404,15 +454,23 @@ def _init_worker(
     isolate_tool_call_markers: bool = False,
     tokenizer_backend: str = "huggingface",
     tokenizer_fallback: bool = True,
+    chat_encoding_config: ChatEncodingBridgeConfig | None = None,
 ) -> None:
     """Initialize a worker process with its own tokenizer."""
     global _w_tokenizer, _w_tool_call_parser_name, _w_reasoning_parser_name
     global _w_exclude_tools_when_tool_choice_none, _w_template_force_reasoning
     global _w_default_thinking_mode, _w_structural_tag_mode
     global _w_structural_tag_scope, _w_structural_tag_schema, _w_prompt_renderer
+    global _w_chat_encoding_bridge
+    _w_chat_encoding_bridge = None
     _w_tokenizer, _ = _load_tokenizer_with_fallback(
         model_path, trust_remote_code, tokenizer_backend, tokenizer_fallback
     )
+    if chat_encoding_config is not None:
+        _w_chat_encoding_bridge = SglangChatEncodingBridge(
+            chat_encoding_config, tokenizer=_w_tokenizer
+        )
+        return
     if chat_template is not None:
         _w_tokenizer.chat_template = chat_template
     _w_tool_call_parser_name = tool_call_parser_name
@@ -439,6 +497,19 @@ def _preprocess_worker(
     eos_token_ids: list[int] | None,
 ) -> SglangPreprocessWorkerResult:
     """Preprocess a request in a worker process and return a picklable result."""
+    if _w_chat_encoding_bridge is not None:
+        try:
+            bridged = _w_chat_encoding_bridge.preprocess(request, portable=True)
+        except ChatEncodingBridgeError as exc:
+            raise PreprocessError(str(exc)) from exc
+        return SglangPreprocessWorkerResult(
+            prompt_token_ids=bridged.prompt_token_ids,
+            dynamo_preproc=_build_bridge_preproc(
+                request, bridged, model_name, eos_token_ids
+            ),
+            request=request,
+            bridge_chat_request=bridged.chat_request,
+        )
     pre = preprocess_chat_request(
         request,
         tokenizer=_w_tokenizer,
@@ -612,8 +683,10 @@ class SglangProcessor:
         structural_tag_scope: str = "auto",
         structural_tag_schema: str = "auto",
         prompt_renderer: PromptRenderer | None = None,
+        chat_encoding_bridge: SglangChatEncodingBridge | None = None,
     ):
         self.tokenizer = tokenizer
+        self.chat_encoding_bridge = chat_encoding_bridge
         # Detect force_reasoning once from the chat template, matching
         # sglang's template_manager. Per-request overrides still apply
         # (see resolve_request_force_reasoning).
@@ -657,9 +730,13 @@ class SglangProcessor:
         self, request: dict[str, Any], context: Any | None = None
     ) -> AsyncGenerator[dict[str, Any], None]:
         """Main entry point: preprocess, route, post-process a chat request."""
-        if request.get("responses_native_tools") and not (
-            self.exclude_tools_when_tool_choice_none
-            and request.get("tool_choice") == "none"
+        if (
+            self.chat_encoding_bridge is None
+            and request.get("responses_native_tools")
+            and not (
+                self.exclude_tools_when_tool_choice_none
+                and request.get("tool_choice") == "none"
+            )
         ):
             # Inline and pool postprocessing must use the same tool identities
             # as the prompt, including when parsers are recreated in the parent.
@@ -677,10 +754,11 @@ class SglangProcessor:
 
         try:
             if self.preprocess_pool is None:
-                async for item in self._generator_inner(request, context=context):
-                    yield item
+                responses = self._generator_inner(request, context=context)
             else:
-                async for item in self._generator_inner_pool(request, context=context):
+                responses = self._generator_inner_pool(request, context=context)
+            async with aclosing(responses):
+                async for item in responses:
                     yield item
         finally:
             if self.debug_perf:
@@ -751,6 +829,14 @@ class SglangProcessor:
     ) -> AsyncGenerator[dict[str, Any], None]:
         """Single-process path: preprocess, dispatch, stream post-process."""
         request_id = request_id_from_context(context)
+
+        if self.chat_encoding_bridge is not None:
+            async with aclosing(
+                self._generator_inner_bridged(request_id, request, context)
+            ) as responses:
+                async for item in responses:
+                    yield item
+            return
 
         try:
             if self.debug_perf:
@@ -825,6 +911,37 @@ class SglangProcessor:
         ):
             yield item
 
+    async def _generator_inner_bridged(
+        self,
+        request_id: str,
+        request: dict[str, Any],
+        context: Any | None = None,
+    ) -> AsyncGenerator[dict[str, Any], None]:
+        """Use SGLang's native conversion and token-level output adapter."""
+        bridge = self.chat_encoding_bridge
+        if bridge is None:
+            raise RuntimeError("Native chat bridge is not configured")
+        try:
+            pre = bridge.preprocess(request)
+            dynamo_preproc = _build_bridge_preproc(
+                request, pre, request["model"], self.eos_token_ids
+            )
+        except (ChatEncodingBridgeError, PreprocessError) as exc:
+            raise InvalidArgument(str(exc)) from exc
+        post = bridge.new_postprocessor(pre.chat_request)
+        async with aclosing(
+            self._generate_and_stream(
+                request_id,
+                request,
+                dynamo_preproc,
+                pre.prompt_token_ids,
+                post,
+                context=context,
+            )
+        ) as responses:
+            async for item in responses:
+                yield item
+
     async def _generator_inner_pool(
         self, request: dict[str, Any], context: Any | None = None
     ) -> AsyncGenerator[dict[str, Any], None]:
@@ -854,6 +971,26 @@ class SglangProcessor:
                 "SGLang worker preprocessing failed for request %s", request_id
             )
             raise Unknown(f"Worker error: {exc}") from exc
+
+        if preproc_result.bridge_chat_request is not None:
+            bridge = self.chat_encoding_bridge
+            if bridge is None:
+                raise RuntimeError(
+                    "Pool returned native chat without a configured bridge"
+                )
+            async with aclosing(
+                self._generate_and_stream(
+                    request_id,
+                    request,
+                    preproc_result.dynamo_preproc,
+                    preproc_result.prompt_token_ids,
+                    bridge.new_postprocessor(preproc_result.bridge_chat_request),
+                    context=context,
+                )
+            ) as responses:
+                async for item in responses:
+                    yield item
+            return
 
         # --- Phase 2: Recreate parsers in main process (not picklable) ---
         # The worker already decided effective_reasoning_parser_name based on
@@ -896,7 +1033,7 @@ class SglangProcessor:
         request: dict[str, Any],
         dynamo_preproc: dict[str, Any],
         tokens: list[int],
-        post: SglangStreamingPostProcessor,
+        post: SglangStreamingPostProcessor | AdapterStreamingPostProcessor,
         context: Any | None = None,
     ) -> AsyncGenerator[dict[str, Any], None]:
         """Shared streaming logic for both single-process and pool paths."""
@@ -911,6 +1048,7 @@ class SglangProcessor:
         )
         include_prompt_ids = nvext_extra_field_requested(request, "prompt_token_ids")
 
+        dynamo_stream = None
         try:
             dynamo_stream = await self.routed_engine.generate(
                 dynamo_preproc, context=context
@@ -1228,6 +1366,10 @@ class SglangProcessor:
                 f"Error generating response for request {request_id}: {e}"
             ) from e
         finally:
+            if dynamo_stream is not None:
+                close_stream = getattr(dynamo_stream, "aclose", None)
+                if close_stream is not None:
+                    await close_stream()
             if self.debug_perf and token_count > 0:
                 logger.info(
                     "[perf] sglang stream done: request=%s tokens=%d "
@@ -1334,14 +1476,44 @@ class SglangEngineFactory:
         if default_thinking_mode:
             logger.info("SGLang default thinking mode: %s", default_thinking_mode)
 
-        prompt_renderer = build_prompt_renderer(
-            tokenizer,
-            model_path=local_dir,
-            chat_template=chat_template,
-            tool_call_parser_name=tool_call_parser_name,
-            reasoning_parser_name=reasoning_parser_name,
-            isolate_tool_call_markers=self.config.isolate_tool_call_markers,
+        runtime_config = mdc.runtime_config()
+        context_length = (
+            runtime_config.get("context_length")
+            if isinstance(runtime_config, dict)
+            else None
         )
+        chat_encoding_config = resolve_bridge_config(
+            local_dir,
+            tokenizer,
+            served_model_name=mdc.name(),
+            tool_call_parser=tool_call_parser_name,
+            reasoning_parser=reasoning_parser_name,
+            trust_remote_code=self.trust_remote_code,
+            chat_template_override=chat_template,
+            context_length=context_length
+            if type(context_length) is int and context_length > 0
+            else None,
+            default_thinking_mode=default_thinking_mode,
+        )
+        chat_encoding_bridge = None
+        prompt_renderer = None
+        if chat_encoding_config is not None:
+            if self.config.isolate_tool_call_markers:
+                raise ValueError(
+                    "--isolate-tool-call-markers is not supported by native chat adapters"
+                )
+            chat_encoding_bridge = SglangChatEncodingBridge(
+                chat_encoding_config, tokenizer=tokenizer
+            )
+        else:
+            prompt_renderer = build_prompt_renderer(
+                tokenizer,
+                model_path=local_dir,
+                chat_template=chat_template,
+                tool_call_parser_name=tool_call_parser_name,
+                reasoning_parser_name=reasoning_parser_name,
+                isolate_tool_call_markers=self.config.isolate_tool_call_markers,
+            )
         preprocess_pool = None
         preprocess_workers = self.config.preprocess_workers
         assert preprocess_workers is not None  # Resolved by FrontendConfig.validate().
@@ -1370,6 +1542,7 @@ class SglangEngineFactory:
                     # The main process's result, so workers skip a failed backend.
                     tokenizer_backend,
                     self.tokenizer_fallback,
+                    chat_encoding_config,
                 ),
             )
             futures = [
@@ -1410,6 +1583,7 @@ class SglangEngineFactory:
             structural_tag_scope=structural_tag_scope,
             structural_tag_schema=structural_tag_schema,
             prompt_renderer=prompt_renderer,
+            chat_encoding_bridge=chat_encoding_bridge,
         )
         gen.exclude_tools_when_tool_choice_none = (
             self.config.exclude_tools_when_tool_choice_none

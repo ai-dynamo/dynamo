@@ -426,6 +426,12 @@ pub struct PreprocessedRequest {
     #[serde(skip)]
     pub staged_kv_cleanup: bool,
 
+    /// Frontend-local token parser owns decoding and stops for this request.
+    /// Never accepted from clients or sent to workers.
+    #[builder(default)]
+    #[serde(skip)]
+    pub token_id_parsing: bool,
+
     /// Prompt tokens shared by prefill and decode request clones.
     ///
     /// Disaggregated serving runs those requests concurrently. Keeping the
@@ -1209,6 +1215,21 @@ mod tests {
         })
         .unwrap();
         assert_eq!(json, r#"{"token_ids":[1,2]}"#);
+    }
+
+    #[test]
+    fn token_native_decode_state_never_crosses_the_worker_wire() {
+        let mut request = request_with_tokens(vec![1, 2]);
+        let legacy = serde_json::to_value(&request).unwrap();
+        request.token_id_parsing = true;
+        assert_eq!(serde_json::to_value(&request).unwrap(), legacy);
+        let mut populated = legacy;
+        populated
+            .as_object_mut()
+            .unwrap()
+            .insert("token_id_parsing".into(), serde_json::Value::Bool(true));
+        let decoded: PreprocessedRequest = serde_json::from_value(populated).unwrap();
+        assert!(!decoded.token_id_parsing);
     }
 
     fn request_with_tokens(token_ids: Vec<TokenIdType>) -> PreprocessedRequest {

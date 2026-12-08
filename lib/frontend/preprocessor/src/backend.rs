@@ -280,12 +280,21 @@ impl
         request: SingleIn<PreprocessedRequest>,
         next: ServerStreamingEngine<PreprocessedRequest, Annotated<LLMEngineOutput>>,
     ) -> Result<ManyOut<Annotated<BackendOutput>>> {
+        let token_id_parsing = request.token_id_parsing;
         let mut decoder_params = DecoderParams::from_request(&request);
         decoder_params.nvtx_key = dynamo_runtime::nvtx::request_key(request.id());
 
         let next_stream = next.generate(request).await?;
 
         let context = next_stream.context();
+        if token_id_parsing {
+            // The model-bound parser owns the single decode/stop pass, keeping
+            // CONTROL identities beside the exact admitted bytes.
+            return Ok(ResponseStream::new(
+                Box::pin(next_stream.map(backend_output)),
+                context,
+            ));
+        }
         let state = self.decoder(next_stream, decoder_params)?;
 
         Ok(ResponseStream::new(
@@ -753,7 +762,8 @@ fn backend_output(output: Annotated<LLMEngineOutput>) -> Annotated<BackendOutput
             worker_trace_link: data.worker_trace_link,
             engine_data: data.engine_data,
             routing_data: data.routing_data,
-            jailed_text: data.jailed_text,
+            jailed_text: data.jailed_text.map(Box::new),
+            token_parser_output: None,
         }),
         id,
         event,
@@ -868,7 +878,7 @@ pub enum StopTrigger {
 }
 
 impl StopTrigger {
-    fn reasons(&self) -> (FinishReason, Option<StopReason>) {
+    pub(crate) fn reasons(&self) -> (FinishReason, Option<StopReason>) {
         match self {
             Self::MaxTokensLimit => (FinishReason::Length, None),
             Self::HiddenStopTokenDetected(_) => (FinishReason::Stop, None),
@@ -1102,6 +1112,27 @@ impl Decoder {
         token_id: TokenIdType,
         needs_token_text: bool,
     ) -> Result<StepResult> {
+        self.step_with_trace(token_id, needs_token_text, None)
+    }
+
+    /// The exact pre-stop bytes and admitted bytes from the same decode step.
+    /// Token-aware callers queue CONTROL boundaries behind withheld text and
+    /// release only the admitted prefix; they never decode a retained ID again.
+    pub(crate) fn step_with_decoded_text(
+        &mut self,
+        token_id: TokenIdType,
+    ) -> Result<(StepResult, Option<String>)> {
+        let mut decoded_text = None;
+        let result = self.step_with_trace(token_id, false, Some(&mut decoded_text))?;
+        Ok((result, decoded_text))
+    }
+
+    fn step_with_trace(
+        &mut self,
+        token_id: TokenIdType,
+        needs_token_text: bool,
+        trace: Option<&mut Option<String>>,
+    ) -> Result<StepResult> {
         let below_min_tokens = self.generated_tokens < self.min_tokens;
         // increment the generated tokens
         self.generated_tokens += 1;
@@ -1117,7 +1148,7 @@ impl Decoder {
             && !self.no_stop_trim
             && !retains_model_stop_text
         {
-            let mut result = self.finish()?;
+            let mut result = self.finish_with_trace(trace)?;
             result.stop_trigger.get_or_insert_with(|| {
                 if self.user_stop_ids.contains(&token_id) {
                     StopTrigger::UserStopTokenDetected(token_id)
@@ -1159,6 +1190,9 @@ impl Decoder {
 
         // stop conditions to not apply until the minimum number of tokens have been generated
         if below_min_tokens {
+            if let Some(trace) = trace {
+                *trace = decoded_text.clone();
+            }
             return Ok(StepResult {
                 token: selected_token,
                 ..StepResult::ok(decoded_text)
@@ -1171,6 +1205,10 @@ impl Decoder {
             if let Some(tail) = tail {
                 decoded_text.get_or_insert_default().push_str(&tail);
             }
+        }
+
+        if let Some(trace) = trace {
+            *trace = decoded_text.clone();
         }
 
         // Stop strings are evaluated before stop-token IDs so a configured string ending
@@ -1275,7 +1313,20 @@ impl Decoder {
 
     /// Finalize tokenizer bytes through the same stop-string filter as ordinary tokens.
     fn finish(&mut self) -> Result<StepResult> {
+        self.finish_with_trace(None)
+    }
+
+    pub(crate) fn finish_with_decoded_text(&mut self) -> Result<(StepResult, Option<String>)> {
+        let mut decoded_text = None;
+        let result = self.finish_with_trace(Some(&mut decoded_text))?;
+        Ok((result, decoded_text))
+    }
+
+    fn finish_with_trace(&mut self, trace: Option<&mut Option<String>>) -> Result<StepResult> {
         let tail = self.decode_stream.finish()?;
+        if let Some(trace) = trace {
+            *trace = tail.clone();
+        }
         self.pending_token_ids.clear();
         let mut result = if self.generated_tokens <= self.min_tokens {
             StepResult::ok(tail)
@@ -3157,7 +3208,10 @@ mod tests {
             .collect();
 
         assert_eq!(
-            data[0].jailed_text.as_deref(),
+            data[0]
+                .jailed_text
+                .as_deref()
+                .map(|checkpoint| &**checkpoint),
             Some("o"),
             "the decoder-driven chunk must publish what it withheld"
         );
@@ -3166,7 +3220,10 @@ mod tests {
         // still reflect the still-withheld "o" -- not look resolved just because this
         // particular chunk skipped the decoder.
         assert_eq!(
-            data[1].jailed_text.as_deref(),
+            data[1]
+                .jailed_text
+                .as_deref()
+                .map(|checkpoint| &**checkpoint),
             Some("o"),
             "a non-terminal bypass chunk must not erase the withheld-text checkpoint"
         );

@@ -151,6 +151,7 @@ if you know the answer, fill it in.
 
 | Parser | PRE.1 needs special tokens | PRE.2 reasoning gate | PRE.6 disabled-Nemotron leading `<think>` strip | PRE.3 force-reasoning override on tool-continuation | Notes |
 |---|---|---|---|---|---|
+| `ergo` (tool + reasoning) | **YES**, preserve CONTROL IDs | native boolean/null `thinking`; omitted means enabled; `false` or `null` disables | N/A | `require_reasoning` follows thinking, including continuations; parser starts in response for an assistant continuation | Metadata-selected SentencePiece and token-native parser own one decode/stop pass. Native token-triggered tool grammar applies to active tools even without `strict`; `none` suppresses structured calls. No text-marker reparsing. |
 | `harmony` (tool) / `gpt_oss` (reasoning) | **YES** | — | — | — | Channels: `<\|channel\|>analysis<\|message\|>...<\|end\|>`. gpt-oss-20B/120B. |
 | `gemma4` (tool + reasoning) | **YES** | `enable_thinking=false` | — | — | Prompt trigger: `<\|think\|>` in the system turn. Parser-visible reasoning output: `<\|channel>thought\n...<channel\|>`. |
 | `kimi_k25` (reasoning) | **YES** | normalized `thinking=false` | — | ON when thinking is enabled or omitted; OFF when disabled | `thinking` and `enable_thinking` are normalized before rendering; omitted means enabled. Marker-free K2.5 post-tool answers are a known model deviation. |

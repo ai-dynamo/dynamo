@@ -54,6 +54,8 @@ from dynamo.sglang.args import (
     _diffusion_generator_kwargs,
     _forward_pass_metrics_source,
     _normalize_multimodal_disaggregation_args,
+    _validate_ergo_worker_parsers,
+    _validate_ergo_worker_tokenizer,
     parse_args,
     should_fetch_model,
     use_modelexpress_remote_instance,
@@ -736,6 +738,154 @@ def _dcp_server_args_stub(**overrides):
     for name, value in overrides.items():
         setattr(stub, name, value)
     return stub
+
+
+@pytest.mark.parametrize("mode", ["null", "prefill", "decode"])
+@pytest.mark.parametrize(
+    "hf_config",
+    [
+        SimpleNamespace(model_type="ergo", architectures=[]),
+        SimpleNamespace(architectures=["ErgoForCausalLM"]),
+    ],
+    ids=["model-type", "architecture"],
+)
+def test_ergo_requires_initialized_worker_tokenizer(mode, hf_config):
+    server_args = _dcp_server_args_stub(
+        disaggregation_mode=mode,
+        skip_tokenizer_init=True,
+        served_model_name="neutral-served-name",
+        get_model_config=lambda: SimpleNamespace(hf_config=hf_config),
+    )
+
+    with pytest.raises(ValueError, match="--skip-tokenizer-init.*Ergo"):
+        _validate_ergo_worker_tokenizer(server_args)
+
+
+@pytest.mark.parametrize("mode", ["null", "prefill", "decode"])
+def test_ergo_accepts_initialized_worker_tokenizer_without_loading_config(mode):
+    config_getter = Mock(side_effect=AssertionError("config should not be loaded"))
+    server_args = _dcp_server_args_stub(
+        disaggregation_mode=mode,
+        skip_tokenizer_init=False,
+        get_model_config=config_getter,
+    )
+
+    _validate_ergo_worker_tokenizer(server_args)
+
+    config_getter.assert_not_called()
+
+
+def test_ergo_worker_tokenizer_requirement_does_not_use_served_model_name():
+    server_args = _dcp_server_args_stub(
+        skip_tokenizer_init=True,
+        served_model_name="ergo",
+        get_model_config=lambda: SimpleNamespace(
+            hf_config=SimpleNamespace(
+                model_type="llama", architectures=["LlamaForCausalLM"]
+            )
+        ),
+    )
+
+    _validate_ergo_worker_tokenizer(server_args)
+
+
+@pytest.mark.parametrize("field", ["reasoning_parser", "tool_call_parser"])
+def test_ergo_rejects_incompatible_native_worker_parsers(monkeypatch, field):
+    server_args = _dcp_server_args_stub(
+        **{field: "qwen3"},
+        get_model_config=lambda: SimpleNamespace(
+            hf_config=SimpleNamespace(architectures=["ErgoForCausalLM"])
+        ),
+    )
+    monkeypatch.setattr(sglang_args, "resolved_server_args", lambda args: args)
+
+    with pytest.raises(ValueError, match="Ergo requires the native ergo"):
+        _validate_ergo_worker_parsers(server_args)
+
+
+@pytest.mark.parametrize("parser", [None, "ergo"])
+def test_ergo_accepts_native_worker_defaults_and_explicit_parsers(monkeypatch, parser):
+    config_getter = Mock(side_effect=AssertionError("config should not be loaded"))
+    server_args = _dcp_server_args_stub(
+        reasoning_parser=parser, tool_call_parser=parser, get_model_config=config_getter
+    )
+    monkeypatch.setattr(sglang_args, "resolved_server_args", lambda args: args)
+
+    _validate_ergo_worker_parsers(server_args)
+
+    config_getter.assert_not_called()
+
+
+def test_ergo_worker_parser_validation_uses_resolved_auto_selection(monkeypatch):
+    server_args = _dcp_server_args_stub(
+        reasoning_parser="auto", tool_call_parser="auto"
+    )
+    monkeypatch.setattr(
+        sglang_args,
+        "resolved_server_args",
+        lambda _: SimpleNamespace(reasoning_parser="ergo", tool_call_parser="ergo"),
+    )
+
+    _validate_ergo_worker_parsers(server_args)
+
+
+def test_ergo_worker_parser_validation_preserves_other_model_parsers(monkeypatch):
+    server_args = _dcp_server_args_stub(
+        reasoning_parser="qwen3",
+        tool_call_parser="qwen25",
+        served_model_name="ergo",
+        get_model_config=lambda: SimpleNamespace(
+            hf_config=SimpleNamespace(
+                model_type="qwen3", architectures=["Qwen3ForCausalLM"]
+            )
+        ),
+    )
+    monkeypatch.setattr(sglang_args, "resolved_server_args", lambda args: args)
+
+    _validate_ergo_worker_parsers(server_args)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["null", "prefill", "decode"])
+async def test_parse_args_rejects_ergo_skipped_worker_tokenizer(
+    monkeypatch, mock_sglang_cli, tmp_path, mode
+):
+    server_args = _dcp_server_args_stub(
+        disaggregation_mode=mode,
+        skip_tokenizer_init=True,
+        get_model_config=lambda: SimpleNamespace(
+            hf_config=SimpleNamespace(model_type="ergo")
+        ),
+    )
+    monkeypatch.setattr(
+        "dynamo.sglang.args.ServerArgs.from_cli_args", lambda _: server_args
+    )
+    mock_sglang_cli(
+        "--model-path",
+        str(tmp_path),
+        "--disaggregation-mode",
+        mode,
+        "--skip-tokenizer-init",
+    )
+
+    with pytest.raises(ValueError, match="--skip-tokenizer-init.*Ergo"):
+        await parse_args(sys.argv[1:])
+
+
+@pytest.mark.parametrize("mode", ["null", "prefill", "decode"])
+def test_resolved_engine_args_reject_ergo_skipped_worker_tokenizer(mode):
+    server_args = _dcp_server_args_stub(disaggregation_mode=mode)
+    config = sglang_args.Config(server_args, _make_sglang_config())
+    engine_args = _dcp_server_args_stub(
+        disaggregation_mode=mode,
+        skip_tokenizer_init=True,
+        get_model_config=lambda: SimpleNamespace(
+            hf_config=SimpleNamespace(architectures=["ErgoForCausalLM"])
+        ),
+    )
+
+    with pytest.raises(ValueError, match="--skip-tokenizer-init.*Ergo"):
+        config.validate_engine_server_args(engine_args)
 
 
 @pytest.mark.asyncio

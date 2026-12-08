@@ -48,6 +48,7 @@ fn drive_moved_jail(
                 llm_metrics: None,
                 tool_call_completion: Vec::new(),
                 model_eos: Vec::new(),
+                token_parsed_choices: Vec::new(),
             })
         })
 }
@@ -150,6 +151,7 @@ fn build_backend_output(text: &str) -> BackendOutput {
         engine_data: None,
         routing_data: None,
         jailed_text: None,
+        token_parser_output: None,
     }
 }
 
@@ -324,6 +326,7 @@ async fn test_streaming_named_tool_buffers_until_finish() {
             engine_data: None,
             routing_data: None,
             jailed_text: None,
+            token_parser_output: None,
         };
 
         let response = generator
@@ -396,6 +399,7 @@ async fn test_streaming_required_tool_parallel() {
             engine_data: None,
             routing_data: None,
             jailed_text: None,
+            token_parser_output: None,
         };
 
         let response = generator
@@ -470,6 +474,7 @@ fn test_no_tool_choice_outputs_normal_text() {
         engine_data: None,
         routing_data: None,
         jailed_text: None,
+        token_parser_output: None,
     };
 
     let response = generator
@@ -533,6 +538,7 @@ fn make_text_chunk(
         llm_metrics: None,
         tool_call_completion: Vec::new(),
         model_eos: Vec::new(),
+        token_parsed_choices: Vec::new(),
     }
 }
 
@@ -683,6 +689,7 @@ async fn apply_structural_tag_jail_with_parser_and_choice(
             llm_metrics: None,
             tool_call_completion: Vec::new(),
             model_eos: Vec::new(),
+            token_parsed_choices: Vec::new(),
         })
     })
     .collect()

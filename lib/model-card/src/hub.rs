@@ -88,7 +88,13 @@ fn has_required_model_files(dir: &Path, ignore_weights: bool) -> bool {
     // tokenizer and cannot be used on its own, so a snapshot with only
     // ``config.json`` + ``tokenizer_config.json`` would fall through to a
     // download even though the cache appears "populated".
-    let has_tokenizer = has("tokenizer.json") || has("tiktoken.model") || has_tiktoken_file(dir);
+    let has_tokenizer = if dynamo_tokenizers::ErgoTokenizer::declared_in(dir).unwrap_or(false) {
+        // An Ergo declaration selects the native artifact even if an HF
+        // conversion is also cached. Match TokenizerKind::from_disk.
+        has("tokenizer.model")
+    } else {
+        has("tokenizer.json") || has("tiktoken.model") || has_tiktoken_file(dir)
+    };
     if !has_tokenizer {
         return false;
     }
@@ -414,6 +420,26 @@ mod tests {
         fs::write(snapshot.join("model-00002-of-00002.safetensors"), "").unwrap();
         let complete = get_cached_model_path_in(model, false, temp.path().to_path_buf());
         assert_eq!(complete.as_deref(), Some(snapshot.as_path()));
+    }
+
+    #[test]
+    fn native_ergo_cache_requires_its_declared_tokenizer_artifact() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path();
+        fs::write(path.join("config.json"), r#"{"model_type":"ergo"}"#).unwrap();
+        fs::write(path.join("tokenizer.json"), "{}").unwrap();
+        assert!(!has_required_model_files(path, true));
+        fs::write(path.join("tokenizer.model"), b"metadata-only fixture").unwrap();
+        assert!(has_required_model_files(path, true));
+        assert!(!has_required_model_files(path, false));
+        fs::write(path.join("model.safetensors"), b"").unwrap();
+        assert!(has_required_model_files(path, false));
+        fs::write(path.join("config.json"), r#"{"model_type":"llama"}"#).unwrap();
+        fs::remove_file(path.join("tokenizer.json")).unwrap();
+        assert!(
+            !has_required_model_files(path, true),
+            "an unrelated .model must not select Ergo"
+        );
     }
 
     #[test]
