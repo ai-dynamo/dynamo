@@ -32,30 +32,28 @@ round-robin `PushRouter`. `prefill_router/conditional_bypass.rs` plans condition
 
 A `RoutingHost` serves one worker set. What it holds (composition, not call order):
 
-```text
-RoutingHost
- ├─ inner: PushRouter (lib/runtime)  discovery membership, fault detection, transport
- ├─ policy: RoutingPolicy
- │   ├─ Kv(KvRouter)                 KV candidate state; selects and books, never dispatches
- │   │   ├─ Indexer                  which blocks each worker holds
- │   │   ├─ RequestLeaseManager      booking leases, reaper
- │   │   └─ EmbeddedSelection → SelectionService / SelectionCore (lib/router/kv-router)
- │   │                               classify, queue, score, admit, account load
- │   ├─ Builtin                      round-robin, random, least-loaded
- │   ├─ Direct                       the worker the request names
- │   └─ DeviceAwareWeighted
- ├─ affinity: AffinityCoordinator    session affinity (optional; session_affinity)
- ├─ hosted_occupancy                 in-flight tracking for load-based builtin modes (optional)
- ├─ candidate_policy                 hosted worker selection hook (optional)
- └─ request_metrics
+```mermaid
+flowchart TB
+    host[RoutingHost] --> push["PushRouter<br/>discovery and transport"]
+    host --> policy[RoutingPolicy]
+    policy --> kv["KV: KvRouter<br/>selects and books; never dispatches"]
+    policy --> builtin["Hosted picker, Direct, or DeviceAwareWeighted"]
+    kv --> index[Indexer]
+    kv --> leases["RequestLeaseManager<br/>booking ownership and expiry"]
+    kv --> core["EmbeddedSelection<br/>SelectionService / SelectionCore"]
+    kv --> kvlora["Optional LoraKvPolicy"]
+    host --> hostedlora["Optional LoraHostedPolicy<br/>round-robin or random only"]
+    kvlora --> domain["LoraHost endpoint domain<br/>filter, controller, and shared demand"]
+    hostedlora --> domain
+    host --> affinity["Optional affinity and hosted occupancy"]
+    host --> metrics[Request metrics]
 ```
 
-The state a `RoutingHost` reads (the index, the slot-tracker replicas, worker load, KV
-event-source membership, per-worker runtime configs) is kept up to date by the crate
-`dynamo-state-sync` ([`lib/router/state-sync`](../../state-sync/AGENTS.md)), which is below this one and imports
-neither this crate nor `discovery`.
+The state a `RoutingHost` reads (the index, the slot-tracker replicas, worker load, KV event-source membership, per-worker runtime configs) is kept up to date by the crate `dynamo-state-sync` ([`lib/router/state-sync`](../../state-sync/AGENTS.md)), which is below this one and imports neither this crate nor `discovery`.
 
-An optional hosted candidate policy selects a worker before dispatch. The legacy LoRA policy intersects eligible workers with currently available capacity and keeps its attempt lease in the request guard; transport fallback stays within those candidates. Hosted requests without a policy selection continue through the usual affinity and occupancy paths. KV routing uses a separate admission policy in its availability callback; the KV routing host holds no hosted candidate policy.
+The optional concrete `LoraHostedPolicy` selects a worker before dispatch and returns a typed `LoraDemandLease` for registered adapters. It intersects eligible workers with free capacity, keeps the lease in the request guard, and bounds transport fallback to those candidates. Requests without a LoRA selection continue through the usual affinity and occupancy paths. The KV path instead holds a concrete `LoraKvPolicy` and supplies a request-scoped eligibility refresh alongside selection; the scheduler's global availability provider carries no adapter label. The refresh rechecks current registration and placement without widening the caller's allowed or live worker sets.
+
+Normal `ModelManager` construction shares endpoint-scoped `LoraDemand` between the concrete policies and starts the LoRA-only peer feed independently of scheduler replica sync. The public `RoutingHostBuilder::lora((filter, estimator))` compatibility constructor provides local demand only and does not start a peer feed. Runtime-v2 adapters retain single-home routing and bypass the dynamic allocator and demand estimator; their resolver metadata lives in `RoutingHints.runtime_lora`, flattened to the unchanged worker-wire keys.
 
 What a KV request does in `RoutingHost::generate` (call order):
 
@@ -85,11 +83,13 @@ sequenceDiagram
     participant H as RoutingHost
     participant K as KvRouter / SelectionCore
     participant L as RequestLeaseManager (owned by KvRouter)
+    participant D as LoRA demand (when applicable)
     participant G as RequestGuard
     participant W as PushRouter to worker
     H->>K: select and book (Lease admission)
-    K-->>H: worker + BookingHandle
-    H->>L: KvRequestCleanup commits the booking and registers its lease
+    K->>D: begin demand for an accepted registered-adapter booking
+    K-->>H: worker + booking + optional demand lease
+    H->>L: KvRequestCleanup commits the booking and registers both leases
     H->>G: move the cleanup into the guard
     H->>W: dispatch
     W-->>H: response stream
@@ -97,6 +97,7 @@ sequenceDiagram
     G->>K: first tokens mark prefill complete
     G->>L: output progress keeps the lease alive
     G->>L: stream end or error calls finish()
+    L->>D: release the booking's demand lease
     L->>K: release the scheduler booking
     K-->>L: release result (logged if it fails)
 ```
@@ -224,6 +225,8 @@ releasing it.
 
 `register_detached` is the other registration: the booking is tracked by request id and
 released by `KvRouter::free`, not by a handle. `KvRouter::add_request` uses it.
+
+For a registered adapter, each accepted decode or aggregated booking owns one `LoraDemandLease`, transferred with the booking into its request-lease record. Free, cancellation, expiry, and retry cleanup release that attempt's demand even if another handle still references the record. Retry or migration re-bookings count new arrivals: these are accepted bookings, not unique client requests. Queries, rejected or abandoned selections before booking, prefill bookings, base-model requests, and runtime-v2 adapters do not contribute demand.
 
 Booking descriptors carry the attempt id, so late cleanup from an old attempt cannot release a
 newer booking that reused the same request id and worker.

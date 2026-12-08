@@ -2156,7 +2156,7 @@ checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 
 [[package]]
 name = "dynamo-admission"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "async-trait",
  "dynamo-router-protocol",
@@ -2177,7 +2177,7 @@ dependencies = [
 
 [[package]]
 name = "dynamo-backend-common"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -2190,7 +2190,7 @@ dependencies = [
  "dynamo-kv-hints",
  "dynamo-kv-indexer",
  "dynamo-model-card",
- "dynamo-protocols",
+ "dynamo-protocols 11.1.0",
  "dynamo-rl",
  "dynamo-router-protocol",
  "dynamo-runtime",
@@ -2202,6 +2202,8 @@ dependencies = [
  "opentelemetry",
  "parking_lot",
  "prometheus",
+ "prost 0.13.5",
+ "prost 0.14.4",
  "prost-types 0.13.5",
  "prost-types 0.14.4",
  "rmp-serde",
@@ -2225,7 +2227,7 @@ version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ab35380d796b86efaff685d6a7622c81ec92dff683b651be13d113dff47f71d4"
 dependencies = [
- "dynamo-protocols",
+ "dynamo-protocols 10.3.0",
  "serde",
  "serde_json",
  "thiserror 2.0.18",
@@ -2233,7 +2235,7 @@ dependencies = [
 
 [[package]]
 name = "dynamo-discovery"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -2252,7 +2254,7 @@ dependencies = [
  "dynamo-metrics",
  "dynamo-model-card",
  "dynamo-preprocessor",
- "dynamo-protocols",
+ "dynamo-protocols 11.1.0",
  "dynamo-router-host",
  "dynamo-router-protocol",
  "dynamo-runtime",
@@ -2278,11 +2280,11 @@ dependencies = [
 
 [[package]]
 name = "dynamo-env-names"
-version = "1.8.0"
+version = "1.9.0"
 
 [[package]]
 name = "dynamo-error"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "http 1.4.2",
  "serde",
@@ -2292,7 +2294,7 @@ dependencies = [
 
 [[package]]
 name = "dynamo-fpm"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -2310,7 +2312,7 @@ dependencies = [
 
 [[package]]
 name = "dynamo-frontend-protocols"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -2320,18 +2322,20 @@ dependencies = [
  "chrono",
  "derive_builder",
  "dynamo-admission",
+ "dynamo-env-names",
+ "dynamo-error",
  "dynamo-kv-hashing",
  "dynamo-kv-hints",
  "dynamo-lora",
- "dynamo-model-card",
+ "dynamo-model-card-types",
  "dynamo-parsers",
  "dynamo-parsers-v2",
- "dynamo-protocols",
+ "dynamo-protocols 11.1.0",
  "dynamo-renderer",
  "dynamo-router-protocol",
- "dynamo-runtime",
  "dynamo-scheduler",
  "dynamo-tokenizers",
+ "dynamo-truthy",
  "futures",
  "half",
  "minijinja",
@@ -2354,14 +2358,13 @@ dependencies = [
 
 [[package]]
 name = "dynamo-generate-format"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "anyhow",
  "axum",
  "dynamo-error",
  "dynamo-frontend-protocols",
  "dynamo-metrics",
- "dynamo-runtime",
  "mime",
  "serde",
  "serde_json",
@@ -2369,7 +2372,7 @@ dependencies = [
 
 [[package]]
 name = "dynamo-generate-format-catalog"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "anyhow",
  "dynamo-generate-format",
@@ -2379,7 +2382,7 @@ dependencies = [
 
 [[package]]
 name = "dynamo-global-common"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "blake3",
  "prost 0.13.5",
@@ -2392,7 +2395,7 @@ dependencies = [
 
 [[package]]
 name = "dynamo-global-discovery-client"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "dynamo-global-common",
  "reqwest 0.12.28",
@@ -2407,7 +2410,7 @@ dependencies = [
 
 [[package]]
 name = "dynamo-global-view-broadcaster"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "parking_lot",
  "tokio",
@@ -2417,7 +2420,7 @@ dependencies = [
 
 [[package]]
 name = "dynamo-http-server"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -2437,7 +2440,7 @@ dependencies = [
 
 [[package]]
 name = "dynamo-kv-events"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "dynamo-kv-hashing",
  "dynamo-router-protocol",
@@ -2452,7 +2455,7 @@ dependencies = [
 
 [[package]]
 name = "dynamo-kv-hashing"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "derive_builder",
  "dynamo-tokens",
@@ -2464,7 +2467,7 @@ dependencies = [
 
 [[package]]
 name = "dynamo-kv-hints"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "dynamo-kv-hashing",
  "dynamo-kv-indexer",
@@ -2476,7 +2479,7 @@ dependencies = [
 
 [[package]]
 name = "dynamo-kv-indexer"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -2504,7 +2507,7 @@ dependencies = [
 
 [[package]]
 name = "dynamo-kv-router"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2546,7 +2549,7 @@ dependencies = [
 
 [[package]]
 name = "dynamo-kv-state-agent"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -2570,7 +2573,7 @@ dependencies = [
 
 [[package]]
 name = "dynamo-llm"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -2594,7 +2597,7 @@ dependencies = [
  "dynamo-metrics",
  "dynamo-model-card",
  "dynamo-preprocessor",
- "dynamo-protocols",
+ "dynamo-protocols 11.1.0",
  "dynamo-rl",
  "dynamo-router-host",
  "dynamo-router-protocol",
@@ -2635,7 +2638,7 @@ dependencies = [
 
 [[package]]
 name = "dynamo-lora"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -2645,11 +2648,11 @@ dependencies = [
  "aws-types",
  "blake3",
  "dashmap",
+ "dynamo-env-names",
+ "dynamo-error",
  "dynamo-router-protocol",
- "dynamo-runtime",
  "dynamo-scheduler",
- "dynamo-slot-tracker",
- "dynamo-worker-selection",
+ "dynamo-truthy",
  "futures",
  "hf-hub",
  "object_store 0.12.5",
@@ -2668,7 +2671,7 @@ dependencies = [
 
 [[package]]
 name = "dynamo-memory"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "anyhow",
  "dynamo-truthy",
@@ -2683,7 +2686,7 @@ dependencies = [
 
 [[package]]
 name = "dynamo-metrics"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "anyhow",
  "dynamo-env-names",
@@ -2699,7 +2702,7 @@ dependencies = [
 
 [[package]]
 name = "dynamo-mocker"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "aisim-core",
  "anyhow",
@@ -2743,7 +2746,7 @@ dependencies = [
 
 [[package]]
 name = "dynamo-mocker-engine"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2752,7 +2755,7 @@ dependencies = [
  "dynamo-frontend-protocols",
  "dynamo-kv-events",
  "dynamo-mocker",
- "dynamo-protocols",
+ "dynamo-protocols 11.1.0",
  "dynamo-runtime",
  "futures",
  "prometheus",
@@ -2768,7 +2771,7 @@ dependencies = [
 
 [[package]]
 name = "dynamo-model-card"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "anyhow",
  "bitflags 2.13.0",
@@ -2778,8 +2781,8 @@ dependencies = [
  "dynamo-kv-indexer",
  "dynamo-kv-router",
  "dynamo-lora",
+ "dynamo-model-card-types",
  "dynamo-parsers",
- "dynamo-parsers-v2",
  "dynamo-renderer",
  "dynamo-router-protocol",
  "dynamo-runtime",
@@ -2789,7 +2792,6 @@ dependencies = [
  "dynamo-tokenizers",
  "either",
  "futures",
- "half",
  "hf-hub",
  "json-five",
  "libc",
@@ -2811,14 +2813,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "dynamo-model-card-types"
+version = "1.9.0"
+dependencies = [
+ "anyhow",
+ "dynamo-parsers",
+ "dynamo-parsers-v2",
+ "half",
+ "serde",
+ "serde_json",
+ "validator",
+]
+
+[[package]]
 name = "dynamo-multimodal"
-version = "0.2.28"
+version = "0.2.36"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4359b2852dfeab3f718e8f2ec88df9f75df88eb3456fb332d6aca141a580c3ce"
+checksum = "5f72cf9b6be6fa286d3f58d5129fa86b88975d56275fe7bd608aea6374643787"
 dependencies = [
  "blake3",
  "gif",
  "image",
+ "libwebp-sys",
  "png",
  "serde",
  "serde_json",
@@ -2828,14 +2844,14 @@ dependencies = [
 
 [[package]]
 name = "dynamo-parsers"
-version = "11.0.16"
+version = "12.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "01a0fa6957ba756c85d50c84e7d4fcf2be80737c2447b1e049bfec0eb19b16c7"
+checksum = "292d98b4dd61e6ff637e22d3105ee6e64ce7065eaf31413e8e203ea2bb331622"
 dependencies = [
  "aho-corasick",
  "anyhow",
  "async-stream",
- "dynamo-protocols",
+ "dynamo-protocols 11.1.0",
  "dynamo-structural-tag",
  "futures",
  "num-traits",
@@ -2853,9 +2869,9 @@ dependencies = [
 
 [[package]]
 name = "dynamo-parsers-v2"
-version = "0.10.13"
+version = "0.10.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6db80bf048ec6d68d8bd35cd7e2d109c3f0609a876c2ca3afffb203dafa35f94"
+checksum = "3e149aeb14b21198ccc98ee33522ab607bc6b8065f89d65c3e00b0b7b01f9a49"
 dependencies = [
  "anyhow",
  "dynamo-structural-tag",
@@ -2872,7 +2888,7 @@ dependencies = [
 
 [[package]]
 name = "dynamo-pool-relay"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -2916,7 +2932,7 @@ dependencies = [
 
 [[package]]
 name = "dynamo-preprocessor"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -2925,13 +2941,14 @@ dependencies = [
  "dynamo-frontend-protocols",
  "dynamo-kv-events",
  "dynamo-kv-hashing",
+ "dynamo-lora",
  "dynamo-memory",
  "dynamo-metrics",
  "dynamo-model-card",
  "dynamo-multimodal",
  "dynamo-parsers",
  "dynamo-parsers-v2",
- "dynamo-protocols",
+ "dynamo-protocols 11.1.0",
  "dynamo-renderer",
  "dynamo-runtime",
  "dynamo-telemetry",
@@ -2967,9 +2984,28 @@ dependencies = [
 
 [[package]]
 name = "dynamo-protocols"
-version = "10.0.2"
+version = "10.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b5b09675775fb8bcc5a4dc03ae5cd44724693ec00121309351000eb72d66668a"
+checksum = "903ecbfc471696cd5fc56ff7f9844131b0fcc8667336182d68ab3f835292b6ce"
+dependencies = [
+ "async-openai",
+ "derive_builder",
+ "futures",
+ "indexmap 2.14.0",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
+ "tracing",
+ "url",
+ "utoipa 5.5.0",
+ "uuid",
+]
+
+[[package]]
+name = "dynamo-protocols"
+version = "11.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5ee96201f9bb54f5e27262c3ee39db01b719d64c9e7d7fe4fb8632e340ee48ca"
 dependencies = [
  "async-openai",
  "derive_builder",
@@ -2986,7 +3022,7 @@ dependencies = [
 
 [[package]]
 name = "dynamo-py3"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "aisim-core",
  "anyhow",
@@ -3057,14 +3093,14 @@ dependencies = [
 
 [[package]]
 name = "dynamo-renderer"
-version = "10.7.1"
+version = "11.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b2c8426227ac6b90de3236f6d8f610004ae457802575086fa9f87dec7f91d15d"
+checksum = "0f49b454f5ac690e0ab0450fc0d9808171694cbc2566697e8e3105ee063b05ae"
 dependencies = [
  "aho-corasick",
  "anyhow",
  "chrono",
- "dynamo-protocols",
+ "dynamo-protocols 11.1.0",
  "dynamo-tokenizers",
  "either",
  "memchr",
@@ -3073,11 +3109,12 @@ dependencies = [
  "serde",
  "serde_json",
  "tracing",
+ "unicode-properties",
 ]
 
 [[package]]
 name = "dynamo-rl"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -3092,12 +3129,13 @@ dependencies = [
 
 [[package]]
 name = "dynamo-router-host"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "anyhow",
  "arc-swap",
  "async-stream",
  "async-trait",
+ "dashmap",
  "dynamo-admission",
  "dynamo-error",
  "dynamo-frontend-protocols",
@@ -3109,7 +3147,7 @@ dependencies = [
  "dynamo-lora",
  "dynamo-metrics",
  "dynamo-model-card",
- "dynamo-protocols",
+ "dynamo-protocols 11.1.0",
  "dynamo-router-policies",
  "dynamo-router-protocol",
  "dynamo-runtime",
@@ -3120,6 +3158,7 @@ dependencies = [
  "dynamo-telemetry",
  "dynamo-worker-selection",
  "futures",
+ "lru",
  "parking_lot",
  "prometheus",
  "rand 0.9.4",
@@ -3134,7 +3173,7 @@ dependencies = [
 
 [[package]]
 name = "dynamo-router-policies"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "async-trait",
  "dynamo-kv-router",
@@ -3150,7 +3189,7 @@ dependencies = [
 
 [[package]]
 name = "dynamo-router-protocol"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -3159,7 +3198,7 @@ dependencies = [
 
 [[package]]
 name = "dynamo-runtime"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -3180,6 +3219,7 @@ dependencies = [
  "dynamo-env-names",
  "dynamo-error",
  "dynamo-metrics",
+ "dynamo-router-protocol",
  "dynamo-truthy",
  "educe",
  "either",
@@ -3244,7 +3284,7 @@ dependencies = [
 
 [[package]]
 name = "dynamo-scheduler"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -3280,7 +3320,7 @@ dependencies = [
 
 [[package]]
 name = "dynamo-session-affinity"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "blake3",
  "dashmap",
@@ -3294,7 +3334,7 @@ dependencies = [
 
 [[package]]
 name = "dynamo-sglang"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -3308,7 +3348,7 @@ dependencies = [
  "dynamo-metrics",
  "dynamo-model-card",
  "dynamo-preprocessor",
- "dynamo-protocols",
+ "dynamo-protocols 11.1.0",
  "dynamo-runtime",
  "futures",
  "rand 0.9.4",
@@ -3325,7 +3365,7 @@ dependencies = [
 
 [[package]]
 name = "dynamo-sglang-sidecar"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -3335,7 +3375,7 @@ dependencies = [
 
 [[package]]
 name = "dynamo-sidecar-common"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -3348,7 +3388,7 @@ dependencies = [
 
 [[package]]
 name = "dynamo-slot-tracker"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "anyhow",
  "crossbeam-utils",
@@ -3370,7 +3410,7 @@ dependencies = [
 
 [[package]]
 name = "dynamo-state-sync"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -3417,7 +3457,7 @@ dependencies = [
 
 [[package]]
 name = "dynamo-telemetry"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "anyhow",
  "async-nats",
@@ -3428,7 +3468,7 @@ dependencies = [
  "dynamo-frontend-protocols",
  "dynamo-kv-hashing",
  "dynamo-model-card",
- "dynamo-protocols",
+ "dynamo-protocols 11.1.0",
  "dynamo-runtime",
  "dynamo-tokens",
  "dynamo-worker-selection",
@@ -3474,7 +3514,7 @@ dependencies = [
 
 [[package]]
 name = "dynamo-tokens"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "bs58",
  "bytemuck",
@@ -3489,7 +3529,7 @@ dependencies = [
 
 [[package]]
 name = "dynamo-trtllm"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -3503,22 +3543,21 @@ dependencies = [
  "dynamo-state-sync",
  "futures",
  "hmac 0.12.1",
- "prost 0.13.5",
- "prost-types 0.13.5",
+ "openengine",
+ "prost-types 0.14.4",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "tokio",
  "tokio-util",
- "tonic 0.13.1",
- "tonic-build 0.13.1",
- "tonic-health 0.13.1",
+ "tonic 0.14.6",
+ "tonic-health 0.14.6",
  "tracing",
 ]
 
 [[package]]
 name = "dynamo-trtllm-sidecar"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -3530,14 +3569,14 @@ dependencies = [
 
 [[package]]
 name = "dynamo-truthy"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "anyhow",
 ]
 
 [[package]]
 name = "dynamo-vllm"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -3554,7 +3593,7 @@ dependencies = [
  "dynamo-metrics",
  "dynamo-model-card",
  "dynamo-preprocessor",
- "dynamo-protocols",
+ "dynamo-protocols 11.1.0",
  "dynamo-runtime",
  "futures",
  "pep440_rs",
@@ -3572,7 +3611,7 @@ dependencies = [
 
 [[package]]
 name = "dynamo-vllm-sidecar"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -3583,7 +3622,7 @@ dependencies = [
 
 [[package]]
 name = "dynamo-worker-selection"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "async-trait",
  "crossbeam-queue",
@@ -3601,7 +3640,7 @@ dependencies = [
 
 [[package]]
 name = "dynamo-worker-selection-policy-catalog"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "dynamo-kv-router",
 ]
@@ -5575,6 +5614,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "libwebp-sys"
+version = "0.14.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e9f5fb44f18054c7f3ceaab5c75ee33077edc79a25de3420eb8d7efda7b3de0e"
+dependencies = [
+ "cc",
+ "glob",
+ "pkg-config",
+]
+
+[[package]]
 name = "linux-raw-sys"
 version = "0.4.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5949,9 +5999,9 @@ dependencies = [
 
 [[package]]
 name = "modelexpress-client"
-version = "0.7.0"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2d5ea46d6a1be36ff6d52ab9ac1f08ed90c52342d697d2c349c5c5ca9881bfa8"
+checksum = "308b80a5b7794a4d79d46ecd5255450e63e250bcdd982156b5551ba4e2dec279"
 dependencies = [
  "anyhow",
  "clap",
@@ -5970,9 +6020,9 @@ dependencies = [
 
 [[package]]
 name = "modelexpress-common"
-version = "0.7.0"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e19ac9f6a3c3fb57a33c5478c9487d1eb274fd88fc6a6c955dd84db368f3ba0d"
+checksum = "a6789ce0386972f806b2e51ff821236b45ef5686df533a1dacdf870b345a24d7"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6178,9 +6228,9 @@ dependencies = [
 
 [[package]]
 name = "nixl-sys"
-version = "1.5.0"
+version = "1.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b50b94f1cc19206ca61eb956199a8313069570090e641290bd91bd1c021be17d"
+checksum = "467fa7d1a1a6b30c63928f2246a3e53dfe0a5dc6feebcc769000da1a630b1b00"
 dependencies = [
  "anyhow",
  "bincode",
@@ -6753,6 +6803,19 @@ dependencies = [
  "sha1",
  "sha2 0.10.9",
  "thiserror 2.0.18",
+]
+
+[[package]]
+name = "openengine"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9a31b0c0fcca20bde425054d970aa7aab56e220894ca144a434e64e4f95d3258"
+dependencies = [
+ "prost 0.14.4",
+ "prost-types 0.14.4",
+ "serde_json",
+ "tonic 0.14.6",
+ "tonic-prost",
 ]
 
 [[package]]
@@ -8308,9 +8371,9 @@ dependencies = [
 
 [[package]]
 name = "rustls"
-version = "0.23.45"
+version = "0.23.46"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0d41d731c7d2f962d1ccc364cec258de3c0e93b38c2fb3ba97ac74513048d634"
+checksum = "48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf"
 dependencies = [
  "aws-lc-rs",
  "log",
@@ -10098,6 +10161,12 @@ checksum = "43f613e4fa046e69818dd287fdc4bc78175ff20331479dab6e1b0f98d57062de"
 dependencies = [
  "smallvec",
 ]
+
+[[package]]
+name = "unicode-properties"
+version = "0.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "993ad287eb20e8ba755312801cfe1413e0f25d604075863acaddca10b04c1833"
 
 [[package]]
 name = "unicode-segmentation"
