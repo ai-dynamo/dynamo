@@ -5747,6 +5747,15 @@ async fn responses(
         parsing_options.responses_preserve_bare_tool_spelling();
 
     let mut request = context.map(|mut _req| chat_request);
+    if matches!(
+        response_params.truncation,
+        Some(dynamo_protocols::types::responses::Truncation::Auto)
+    ) {
+        request.insert(
+            dynamo_preprocessor::responses_truncation::RESPONSES_AUTO_TRUNCATION_CONTEXT_KEY,
+            true,
+        );
+    }
     if response_params.max_output_tokens.is_none() {
         request.insert(PRESERVE_OMITTED_MAX_TOKENS_CONTEXT_KEY, true);
     }

@@ -20,6 +20,7 @@ pub mod parsing_options;
 pub mod prompt;
 pub mod request_envelope;
 pub mod request_metrics;
+pub mod responses_truncation;
 pub mod speculative_prefill;
 pub mod structural_tag;
 pub use structural_tag::structural_tag_parser_names;
@@ -3821,6 +3822,8 @@ impl OpenAIPreprocessor {
             )?;
         }
 
+        Self::capture_prompt_token_ids(request, tracker, &preprocessed.token_ids);
+
         Ok((
             preprocessed,
             annotations,
@@ -5694,8 +5697,6 @@ impl OpenAIPreprocessor {
                 }
             }
         }
-
-        Self::capture_prompt_token_ids(request, tracker, &tokens_out);
 
         Ok((tokens_out, annotations))
     }
@@ -9038,18 +9039,48 @@ impl
             nvtx_key: dynamo_runtime::nvtx::request_key(context.id()),
         };
 
-        // convert the chat completion request to a common completion request
-        let (mut common_request, annotations, prompt_injected_reasoning, image_tokens) = self
-            .preprocess_request_with_options(
-                &request,
-                tracker.as_deref(),
-                preprocess_options,
-                scope.lora_name(),
-                Some(&tool_result_indices),
-                runtime_lora.as_deref(),
-            )
-            .instrument(preprocessing.clone())
-            .await?;
+        let auto_truncate = context
+            .get_optional::<bool>(responses_truncation::RESPONSES_AUTO_TRUNCATION_CONTEXT_KEY)
+            .ok()
+            .flatten()
+            .is_some_and(|enabled| *enabled)
+            && responses_truncation::input_limit(&request, self.envelope.token_budget).is_some();
+        let mut older_turns = None;
+        let (mut common_request, annotations, prompt_injected_reasoning, image_tokens) = loop {
+            let result = self
+                .preprocess_request_with_options(
+                    &request,
+                    tracker.as_deref(),
+                    preprocess_options,
+                    scope.lora_name(),
+                    Some(&tool_result_indices),
+                    runtime_lora.as_deref(),
+                )
+                .instrument(preprocessing.clone())
+                .await;
+            match result {
+                Err(error)
+                    if auto_truncate
+                        && error.chain().any(|source| {
+                            source.downcast_ref::<DynamoError>().is_some_and(|error| {
+                                matches!(
+                                    error.public_details(),
+                                    Some(PublicDetails::ContextLength { .. })
+                                )
+                            })
+                        }) =>
+                {
+                    let remaining = older_turns.get_or_insert_with(|| {
+                        responses_truncation::older_text_turns(&request).into_iter()
+                    });
+                    let Some(range) = remaining.next() else {
+                        return Err(error);
+                    };
+                    request.inner.messages.drain(range);
+                }
+                result => break result?,
+            }
+        };
         if let Some(tracked) = request_metrics::from_context(&context) {
             tracked.add_input_tokens(common_request.token_ids.len());
         }
@@ -9294,6 +9325,7 @@ impl
             let (token_ids, ann) = self
                 .gather_tokens(&request, None, tracker.as_deref())
                 .await?;
+            Self::capture_prompt_token_ids(&request, tracker.as_deref(), &token_ids);
             builder.token_ids(token_ids);
             ann
         };
@@ -17067,6 +17099,81 @@ mod tests {
                     "{message}"
                 );
                 assert!(message.contains("Remove"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn responses_auto_truncation_dispatches_only_the_retained_text_turn() {
+        use dynamo_frontend_protocols::openai::responses::NvCreateResponse;
+
+        let mut mdc = ModelDeploymentCard::load_from_disk(
+            "../llm/tests/data/sample-models/mock-llama-3.1-8b-instruct",
+            None,
+        )
+        .unwrap();
+        mdc.runtime_config
+            .set_engine_specific(TOKEN_BUDGET_RUNTIME_KEY, token_budget(64, true, true))
+            .unwrap();
+        let preprocessor = OpenAIPreprocessor::new(mdc).unwrap();
+        let response_request = |input| {
+            let request: NvCreateResponse = serde_json::from_value(serde_json::json!({
+                "model": "test-model",
+                "instructions": "Follow the latest request.",
+                "max_output_tokens": 8,
+                "input": input
+            }))
+            .unwrap();
+            NvCreateChatCompletionRequest::try_from(request).unwrap()
+        };
+        let retained = serde_json::json!({"role": "user", "content": "Latest question"});
+        let expected = preprocessor
+            .preprocess_request(
+                &response_request(serde_json::json!([retained.clone()])),
+                None,
+            )
+            .await
+            .unwrap()
+            .0;
+
+        // This fixture tokenizes only template markers, so use many turns
+        // rather than one long message to exceed the budget.
+        let mut history = Vec::new();
+        for _ in 0..30 {
+            history.push(serde_json::json!({"role": "user", "content": "Older question"}));
+            history.push(serde_json::json!({"role": "assistant", "content": "Older answer"}));
+        }
+        history.push(retained);
+        let request = response_request(serde_json::Value::Array(history));
+        for auto in [false, true] {
+            let mut context = PipelineContext::new(request.clone());
+            if auto {
+                context.insert(
+                    responses_truncation::RESPONSES_AUTO_TRUNCATION_CONTEXT_KEY,
+                    true,
+                );
+            }
+            let capture = Arc::new(PromptRecordingBackend::default());
+            let result = Operator::generate(preprocessor.as_ref(), context, capture.clone()).await;
+            let requests = capture.requests.lock().unwrap();
+            if auto {
+                let [dispatched] = requests.as_slice() else {
+                    panic!("expected one dispatched prompt, got {}", requests.len());
+                };
+                assert_eq!(dispatched.token_ids, expected.token_ids);
+                assert_eq!(dispatched.stop_conditions.max_tokens, Some(8));
+            } else {
+                let error = result.err().expect("over-budget input must fail");
+                assert!(
+                    matches!(
+                        error
+                            .downcast_ref::<DynamoError>()
+                            .and_then(DynamoError::public_details),
+                        Some(PublicDetails::ContextLength { .. })
+                    ),
+                    "{error:#}"
+                );
+                assert!(requests.is_empty());
             }
         }
     }

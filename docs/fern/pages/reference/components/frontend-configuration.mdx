@@ -1065,6 +1065,13 @@ The frontend exposes the following HTTP endpoints.
 with HTTP 400 before dispatching generation. Send each field once, including
 fields inside nested objects.
 
+For text-only conversations served by the Rust chat processor, set
+`truncation: "auto"` to allow Dynamo to drop older turns when the rendered
+prompt exceeds the model's token budget. Dynamo retains the leading
+instructions, the final user turn, and the requested output allowance.
+The model must publish a token budget. Tool history and multimodal input
+follow the model's existing overflow behavior.
+
 ### Log-probability limits
 
 `top_logprobs` on `/v1/chat/completions` and `/v1/responses`, and `logprobs` on
