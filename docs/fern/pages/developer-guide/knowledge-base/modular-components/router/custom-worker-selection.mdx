@@ -787,9 +787,9 @@ can differ during concurrent updates.
 
 The [example README](https://github.com/ai-dynamo/dynamo/blob/main/examples/router/custom-policy-example/README.md) contains the in-tree package names and build-check commands. For the built-in cost model, see [Routing Concepts](routing-concepts.md). For the standalone selection lifecycle, see [Standalone Selection Service](standalone-selection.md).
 
-## Additive Cost Policy Plugin
+## Default Policy Plugin
 
-To use the previous additive cost model for a worker role, select `dynamo-default-cost-fn`:
+To give a worker role its own default-policy settings, select `dynamo-default-cost-fn`:
 
 ```yaml
 worker_selection:
@@ -840,6 +840,6 @@ scorers, and picker are new instances, so state the previous instances held, suc
 does not carry over. A cancelled control request still waiting in the actor queue is skipped.
 
 The [simple-filter-score-pick example](https://github.com/ai-dynamo/dynamo/blob/main/examples/router/custom-policy-example/simple-filter-score-pick/src/lib.rs)
-opts in for its `min_device_overlap_blocks` parameter. The additive cost policy opts in for
+opts in for its `min_device_overlap_blocks` parameter. The built-in default policy opts in for
 its scoring weights and temperature. See [Runtime Policy Updates](configuration-and-tuning.md#runtime-policy-updates)
 for the frontend HTTP contract, scope, and persistence limits.

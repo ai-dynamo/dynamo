@@ -401,12 +401,7 @@ def test_mocker_kv_event_publisher_disabled_diagnostic(
     predownload_tokenizers,
     topology,
     request_plane,
-    tmp_path,
-    monkeypatch,
 ):
-    monkeypatch.delenv("DYN_ROUTER_WORKER_SELECTION_POLICY", raising=False)
-    monkeypatch.delenv("DYN_ROUTER_PREFILL_POLICY", raising=False)
-    monkeypatch.delenv("DYN_ROUTER_DECODE_POLICY", raising=False)
     dp_size = 1 if topology == "aggregated" else 2
     mocker_args = {
         "speedup_ratio": SPEEDUP_RATIO,
@@ -436,15 +431,12 @@ def test_mocker_kv_event_publisher_disabled_diagnostic(
         "dp_size": dp_size,
     }
 
-    policy_file = tmp_path / "policy.yaml"
-    policy_file.write_text("worker_selection:\n  decode: dynamo-default-cost-fn\n")
     run_disagg_kv_event_publisher_disabled_test(
         request=request,
         request_plane=request_plane,
         block_size=BLOCK_SIZE,
         model_name=MODEL_NAME,
         expected_prefill_rank_count=dp_size,
-        router_policy_config=str(policy_file),
         worker_context_factory=lambda namespace: launch_disagg_workers(
             request,
             namespace,
@@ -614,13 +606,8 @@ def test_mocker_session_affinity(
     predownload_tokenizers,
     file_storage_backend,
     store_backend,
-    tmp_path,
-    monkeypatch,
 ):
     """Replica affinity overrides conflicting per-frontend KV-prefix placement."""
-    monkeypatch.delenv("DYN_ROUTER_WORKER_SELECTION_POLICY", raising=False)
-    policy_file = tmp_path / "policy.yaml"
-    policy_file.write_text("worker_selection:\n  aggregated: dynamo-default-cost-fn\n")
     mocker_args = {
         "speedup_ratio": SPEEDUP_RATIO,
         "block_size": BLOCK_SIZE,
@@ -638,7 +625,6 @@ def test_mocker_session_affinity(
             request=request,
             router_ports=allocate_frontend_ports(request, 2),
             test_payload=TEST_PAYLOAD,
-            router_policy_config=str(policy_file),
             store_backend=store_backend,
         )
 

@@ -104,8 +104,8 @@ ordering applies within a tier.
 
 A worker-selection policy replaces the worker-ranking step of the routing pipeline: it decides which
 eligible worker receives a request. Dynamo still owns discovery, eligibility, queueing, reservations,
-accounting, and metrics. In the Dynamo frontend, `--router-mode kv` defaults to
-`dynamo-two-tier-cost-fn`.
+accounting, and metrics. With `--router-mode kv`, the Dynamo frontend uses
+`dynamo-two-tier-cost-fn` unless you select another policy.
 
 The Dynamo frontend ships a set of built-in worker-selection policies, so selecting one needs
 `--router-policy-config` only — no rebuild, no custom image. They come from the policy catalog the
@@ -114,7 +114,7 @@ link no catalog and reject a configured policy type at startup.
 
 | Policy type | Behavior |
 |---|---|
-| `default` | The host's built-in selector. In the Dynamo frontend, this is the two-tier policy with default thresholds. Reserved; always available. |
+| `default` | The host's built-in selector. In the Dynamo frontend, it uses two-tier scoring and enables exclusive session affinity, unlike an explicit `dynamo-two-tier-cost-fn` selection. Reserved; always available. |
 | `round-robin` | One shared rotation over the eligible workers. |
 | `random` | A uniform random eligible worker. |
 | `least-loaded` | The eligible worker with the fewest active requests, ties broken at random. |
@@ -124,8 +124,8 @@ link no catalog and reject a configured policy type at startup.
 | `dynamo-two-tier-cost-fn` | Ranks on two tiers instead of one additive cost: active-request load first, then device-KV prefix overlap. Prefers the worker holding the largest prefix overlap unless load is badly imbalanced. Thresholds and selection order ported from the experimental SGLang router's `cache_aware_zmq` policy. Thresholds are tunable; the defaults reproduce it exactly. |
 | `dynamo-sticky-min-load` | Session-sticky least-loaded placement. A session's first request goes to the eligible worker with the fewest active requests; later requests carrying the same `X-Dynamo-Session-ID` return to that worker until it leaves the candidate set. Ignores cache overlap and load once a session is bound. Requests without a session ID go to the least-loaded worker. Inspired by SMG's `manual` policy with `assignment_mode: min_load`. |
 
-To keep the previous additive cost model, select `dynamo-default-cost-fn` for each applicable role
-in the YAML file passed to `--router-policy-config`:
+To keep the previous additive cost model, select `dynamo-default-cost-fn` for the roles you use in
+the YAML file passed to `--router-policy-config`:
 
 ```yaml
 worker_selection:
@@ -135,10 +135,10 @@ worker_selection:
 ```
 
 `aggregated`, `prefill`, `decode`, and `encode` each select a policy, so prefill and decode pools
-can run different policies. An omitted role falls back to the two-tier policy; one role never
+can run different policies. An omitted role falls back to the built-in selector; one role never
 inherits another role's selection. A bare string is a policy type from the table above with its
 default parameters. To tune a policy, write a mapping with `type` and `parameters` instead (see
-[Tune a Policy](#tune-a-policy)).
+[Configure the Default Policy](#configure-the-default-policy)).
 
 > [!NOTE]
 > Before v1.7, the YAML listed `instances` (each with a `name`, a `type`, and `parameters`) and each
@@ -154,9 +154,9 @@ The file selects each role's policy, so the frontend takes no `--router-mode`. T
 rejects a policy file passed with any `--router-mode` other than `kv`; `--router-mode kv` may
 still accompany one.
 
-#### Configure the Additive Cost Policy
+#### Configure the Default Policy
 
-Set `dynamo-default-cost-fn` scoring parameters in the YAML passed to `--router-policy-config`:
+Set the additive policy's scoring parameters in the YAML passed to `--router-policy-config`:
 
 ```yaml
 worker_selection:
@@ -172,9 +172,9 @@ worker_selection:
 ```
 
 Give `prefill` and `decode` their own `type` and `parameters` the same way when those pools need
-tuning. A role without a selection keeps the two-tier policy.
+tuning; a role without a selection keeps the two-tier default.
 
-Explicit parameters take precedence over router flags and environment variables. Omitted parameters inherit their existing values or defaults. The additive cost policy uses `shared_cache_multiplier: 0.5` when shared cache is enabled; an explicit `0` disables shared-cache credit. The additive cost policy does not credit the blocks a worker could fetch from a peer through a [KV fetch hint](topology-aware-kv-transfer.md#kv-fetch-hints); select `kvcr`, which applies the same multiplier to them. Without shared cache the multiplier defaults to `0`, so set it to enable that credit.
+Explicit parameters take precedence over router flags and environment variables. Omitted parameters inherit their existing values or defaults. The additive policy uses `shared_cache_multiplier: 0.5` when shared cache is enabled; an explicit `0` disables shared-cache credit. The additive policy does not credit the blocks a worker could fetch from a peer through a [KV fetch hint](topology-aware-kv-transfer.md#kv-fetch-hints); select `kvcr`, which applies the same multiplier to them. Without shared cache the multiplier defaults to `0`, so set it to enable that credit.
 
 > [!WARNING]
 > The flags below and their environment variables are deprecated for removal in v1.7. They still work and emit a warning. Move their values into the policy’s `parameters` mapping.
@@ -188,7 +188,7 @@ Explicit parameters take precedence over router flags and environment variables.
 | `--shared-cache-multiplier` | `shared_cache_multiplier` |
 | `--router-temperature` | `router_temperature` |
 
-The host and disk cache-weight settings also affect cached-token estimates used for prefill load tracking and queue ordering, regardless of the selector. Configure these in the shared `router` section or with their existing flags. Set the same names in the additive cost policy's `parameters` to change only that policy's scoring weights.
+The host and disk cache-weight settings also affect cached-token estimates used for prefill load tracking and queue ordering, even with a custom selector. Configure these in the shared `router` section or with their existing flags. Set the same names in a default policy's `parameters` to change only that policy's scoring weights.
 
 #### Shared Router Settings
 
@@ -206,7 +206,7 @@ Values and defaults match the corresponding [frontend options](../../../../refer
 
 ##### Replace the Load-Aware Preset
 
-`--load-aware` and `DYN_ROUTER_LOAD_AWARE` are also deprecated for removal in v1.7. In the additive cost policy example above, set `overlap_score_credit: 0` and `shared_cache_multiplier: 0` under `parameters`. Both control only that policy's scoring. Add this section to the same file to preserve the old preset's tracking settings:
+`--load-aware` and `DYN_ROUTER_LOAD_AWARE` are also deprecated for removal in v1.7. In the default-policy example above, set `overlap_score_credit: 0` and `shared_cache_multiplier: 0` under `parameters`. Both control only that policy's scoring. Add this section to the same file to preserve the old preset's tracking settings:
 
 ```yaml
 router:
@@ -220,7 +220,7 @@ router:
   router_predicted_ttl_secs: null
 ```
 
-Start with `--router-mode kv --router-policy-config worker-selection.yaml`. The additive cost policy then routes by load without requesting cache inputs.
+Start with `--router-mode kv --router-policy-config worker-selection.yaml`. The additive policy then routes by load without requesting cache inputs.
 
 #### Tune a Policy
 
@@ -759,9 +759,7 @@ For details on per-request agent hints (`priority`, `osl`, `speculative_prefill`
 
 ## Tuning Guidelines
 
-For the default two-tier policy, tune the [load and cache thresholds](#tune-a-policy). The scoring parameters below apply when you select `dynamo-default-cost-fn`.
-
-The additive cost policy’s `overlap_score_credit` is the primary knob for cache reuse. It credits device-local prefix overlap against the prefill load and must be finite and nonnegative. Higher values steer requests toward workers with better cache overlap and reduce TTFT. Values above `1.0` can saturate the adjusted prefill contribution at zero, so use them deliberately: additional credit cannot make that contribution negative. Lower values distribute load more evenly and reduce ITL. The default of `1.0` is a reasonable starting point.
+The default policy’s `overlap_score_credit` is the primary knob for cache reuse. It credits device-local prefix overlap against the prefill load and must be finite and nonnegative. Higher values steer requests toward workers with better cache overlap and reduce TTFT. Values above `1.0` can saturate the adjusted prefill contribution at zero, so use them deliberately: additional credit cannot make that contribution negative. Lower values distribute load more evenly and reduce ITL. The default of `1.0` is a reasonable starting point.
 
 Use `overlap_score_credit_decay` to reduce that device-local credit when a worker has more active prefill work than the least-loaded eligible worker. This helps prevent busy, cache-rich workers from repeatedly winning while newly autoscaled or lightly loaded workers receive too little traffic. The router normalizes the excess active prefill blocks by the incoming request size and multiplies the configured overlap credit by `1 / (1 + decay * normalized_excess)`. For example, a decay of `1` halves device credit at one request-equivalent of excess prefill load. Host, disk, and shared-cache credits are unchanged. This setting requires prefill-token tracking to have an effect and defaults to `0`.
 
@@ -815,9 +813,9 @@ off unless `DYN_ENABLE_FRONTEND_ADMIN_API=1` is set.
 
 ### Worker Selection
 
-The frontend admin API can update the additive cost policy's scoring parameters without
+The frontend admin API can update the additive policy's scoring parameters without
 replacing the router's queue, KV index, or active request bookings.
-The default two-tier policy does not support runtime scoring updates.
+The two-tier default does not support runtime scoring updates.
 The update replaces the scorer and picker between routing decisions. Requests that already
 have a selected worker keep that worker; subsequent selections, including queued requests,
 use the new parameters.
@@ -826,7 +824,7 @@ use the new parameters.
 by the model name returned in the response. Each entry includes `router_id`, `model`,
 `namespace`, `component`, `endpoint`, `worker_type`, and `configuration`. Configuration contains
 a `revision` and the complete resolved `parameters`. A null configuration means that the
-selected policy does not support runtime updates. Non-KV routing paths are not listed.
+selected custom policy does not support runtime updates. Non-KV routing paths are not listed.
 Routers that have stopped or do not respond within five seconds are omitted; healthy routers
 remain available in the listing.
 
@@ -848,7 +846,7 @@ Use a returned `router_id` and revision in `PATCH /router_policy`:
 }
 ```
 
-The additive cost policy accepts the following finite, non-negative parameters:
+The default policy accepts the following finite, non-negative parameters:
 `overlap_score_credit`, `overlap_score_credit_decay`, `prefill_load_scale`,
 `decode_active_request_weight`, `host_cache_hit_weight`, `disk_cache_hit_weight`,
 `shared_cache_multiplier`, and `router_temperature`. These change policy scoring only;

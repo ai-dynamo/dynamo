@@ -279,7 +279,6 @@ def run_disagg_kv_event_publisher_disabled_test(
     model_name: str,
     expected_prefill_rank_count: int,
     worker_context_factory: Callable[[str], ContextManager[tuple[Any, Any]]],
-    router_policy_config: str,
     test_payload: dict[str, Any] | None = None,
 ):
     shared_namespace = f"test-namespace-{generate_random_suffix()}"
@@ -292,9 +291,12 @@ def run_disagg_kv_event_publisher_disabled_test(
         shared_namespace,
         request_plane=request_plane,
         router_mode="kv",
-        router_policy_config=router_policy_config,
         min_initial_workers=1,
-        extra_env={"DYN_LOGGING_JSONL": "1", "DYN_LOG": "info"},
+        extra_env={
+            "DYN_LOGGING_JSONL": "1",
+            "DYN_LOG": "info",
+            "DYN_ROUTER_DECODE_POLICY": "dynamo-default-cost-fn",
+        },
     ) as frontend:
         with worker_context_factory(shared_namespace) as (
             prefill_workers,

@@ -141,20 +141,12 @@ mod tests {
 
     #[test]
     fn host_defaults_to_two_tier_and_accepts_explicit_additive_policy() {
-        temp_env::with_var(
-            dynamo_kv_router::plugins::host::DYN_ROUTER_WORKER_SELECTION_POLICY,
-            None::<&str>,
-            assert_host_policy_resolution,
-        );
-    }
-
-    fn assert_host_policy_resolution() {
         let mut registry = router_plugin_registry();
         dynamo_router_policies::register(&mut registry).unwrap();
         let file = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(
             file.path(),
-            "worker_selection:\n  aggregated: dynamo-default-cost-fn\n  prefill: default\n  encode: dynamo-two-tier-cost-fn\n",
+            "worker_selection:\n  aggregated: dynamo-default-cost-fn\n  prefill: default\n",
         )
         .unwrap();
         let config = KvRouterConfig {
@@ -163,12 +155,10 @@ mod tests {
         };
 
         let unconfigured = KvRouterConfig::default();
-        for (config, role, two_tier, exclusive_affinity) in [
-            (&unconfigured, WorkerType::Aggregated, true, true),
-            (&config, WorkerType::Aggregated, false, true),
-            (&config, WorkerType::Prefill, true, true),
-            (&config, WorkerType::Decode, true, true),
-            (&config, WorkerType::Encode, true, false),
+        for (config, role, two_tier) in [
+            (&unconfigured, WorkerType::Aggregated, true),
+            (&config, WorkerType::Aggregated, false),
+            (&config, WorkerType::Prefill, true),
         ] {
             let factory = registry
                 .resolve_for_worker_type(config, role)
@@ -179,7 +169,7 @@ mod tests {
                 role,
                 RoutingPartitionRef::new("model", "default"),
             ));
-            assert_eq!(policy.uses_exclusive_affinity_target(), exclusive_affinity);
+            assert!(policy.uses_exclusive_affinity_target());
             if two_tier {
                 assert_eq!(
                     policy.required_worker_inputs(),

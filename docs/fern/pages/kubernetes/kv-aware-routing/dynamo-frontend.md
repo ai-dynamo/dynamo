@@ -70,9 +70,7 @@ The Frontend and worker snippets above are drawn from the [disagg-kv-router reci
 
 ## Tuning Knobs
 
-The Frontend defaults to `dynamo-two-tier-cost-fn`, which balances active-request load against device KV cache overlap. To tune its thresholds, see [Tune a Policy](../../developer-guide/knowledge-base/modular-components/router/configuration-and-tuning.md#tune-a-policy).
-
-The scoring knobs below apply to the previous additive policy, `dynamo-default-cost-fn`. To use that policy, [select it in the Frontend policy file](#swap-the-worker-selection-policy).
+The KV router scores each worker as `prefill_load_scale * adjusted_prefill_blocks + decode_blocks`, where cache-overlap credit subtracts from the prefill load. Two knobs shift that balance; set them as Frontend `args` (or the `DYN_*` env equivalents). Start with the defaults and adjust only if you have a measured TTFT or ITL problem.
 
 For the flag/env/default reference, see the [Frontend Configuration Reference](../../reference/components/frontend-configuration.mdx#router); for the full cost-model detail and every related flag, see [Configuration and Tuning](../../developer-guide/knowledge-base/modular-components/router/configuration-and-tuning.md#tuning-guidelines).
 
@@ -100,9 +98,10 @@ Most deployments should leave this at `1.0`. Lower it only when cache-rich worke
 
 ## Swap the Worker-Selection Policy
 
-To keep the previous additive cost model, select `dynamo-default-cost-fn` from the policy catalog
-that ships with the Dynamo Frontend. The standalone EPP in the [GAIE topology](gateway-api.mdx)
-does not link that catalog.
+The knobs above tune Dynamo's built-in cost model. To replace the worker-ranking step entirely, select
+one of the built-in worker-selection policies that ship with the Dynamo frontend. This needs
+configuration only — no custom image. It applies to this Frontend topology; the standalone EPP in
+the [GAIE topology](gateway-api.mdx) links no policy catalog.
 
 Put the policy in a `ConfigMap`:
 
@@ -114,7 +113,7 @@ metadata:
 data:
   worker-selection.yaml: |
     worker_selection:
-      aggregated: dynamo-default-cost-fn
+      aggregated: dynamo-two-tier-cost-fn
 ```
 
 Mount it on the Frontend and point `--router-policy-config` at the mounted file:
@@ -150,9 +149,8 @@ Because the file is startup-only, changing the `ConfigMap` requires a Frontend r
 that is not linked into the running image fails startup with the list of linked types rather than
 silently falling back, so a typo surfaces in the Frontend logs immediately.
 
-For disaggregated serving, set `prefill` and `decode` instead of `aggregated`. To switch back to
-two-tier selection, remove the policy selection or set `DYN_ROUTER_WORKER_SELECTION_POLICY=default`
-on the Frontend and restart.
+To A/B against the built-in selector, set `DYN_ROUTER_WORKER_SELECTION_POLICY=default` on the Frontend
+and restart — the `ConfigMap` stays as it is.
 
 For the available policy types and per-stage prefill/decode selection, see
 [Worker-Selection Policies](../../developer-guide/knowledge-base/modular-components/router/configuration-and-tuning.md#worker-selection-policies).

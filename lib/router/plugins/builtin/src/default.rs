@@ -112,7 +112,7 @@ fn policy_with_rng(
     WorkerSelectionPolicy::new(worker_label, vec![scorer], picker).with_exclusive_affinity(true)
 }
 
-/// Factory for the additive cost policy using the startup scoring settings.
+/// Factory installed by routing hosts, including hosts without a custom catalog.
 pub fn default_factory() -> WorkerSelectionPolicyFactory {
     Arc::new(|context| {
         policy_for_role(

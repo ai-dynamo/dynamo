@@ -557,10 +557,10 @@ def _test_session_affinity(
     request,
     router_ports: list[int],
     test_payload: dict[str, Any],
-    router_policy_config: str,
     store_backend: str = "etcd",
 ):
     """Verify replica affinity overrides conflicting per-frontend KV placement."""
+    policy_env = {"DYN_ROUTER_WORKER_SELECTION_POLICY": "dynamo-default-cost-fn"}
     with (
         FrontendRouterProcess(
             request,
@@ -572,7 +572,7 @@ def _test_session_affinity(
             min_initial_workers=engine_workers.num_workers,
             event_plane="nats",
             session_affinity_ttl_secs=300,
-            router_policy_config=router_policy_config,
+            extra_env=policy_env,
         ),
         FrontendRouterProcess(
             request,
@@ -584,7 +584,7 @@ def _test_session_affinity(
             min_initial_workers=engine_workers.num_workers,
             event_plane="nats",
             session_affinity_ttl_secs=300,
-            router_policy_config=router_policy_config,
+            extra_env=policy_env,
         ),
     ):
         urls = [f"http://localhost:{port}/v1/chat/completions" for port in router_ports]
