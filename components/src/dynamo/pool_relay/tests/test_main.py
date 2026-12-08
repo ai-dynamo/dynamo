@@ -93,7 +93,7 @@ async def test_sigterm_shuts_the_relay_down(monkeypatch: pytest.MonkeyPatch) -> 
             serving.set()
             await asyncio.Event().wait()
 
-    args = parse_args(["--cluster-id", "test", "--watch-all"])
+    args = parse_args(["--cluster-id", "test", "--watch-all"], environment={})
     monkeypatch.setattr(relay_main, "parse_args", lambda: args)
     monkeypatch.setattr(relay_main, "PoolRelay", FakeRelay)
 
