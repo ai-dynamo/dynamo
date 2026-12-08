@@ -27,8 +27,11 @@ from gpu_memory_service.client.torch.allocator import (
 )
 from gpu_memory_service.client.torch.module import (
     _iter_module_tensors,
+    find_meta_tensors,
+    materialize_empty_meta_tensors,
     materialize_module_from_gms,
     register_module_tensors,
+    relink_replaced_tensors,
 )
 from gpu_memory_service.common.locks import GrantedLockType
 from gpu_memory_service.common.utils import get_socket_path
@@ -284,8 +287,19 @@ def _load_read_mode(
 
     try:
         model = _create_meta_model(vllm_config, model_config)
-        materialize_module_from_gms(gms_client, model, device_index=device_index)
+        replaced = materialize_module_from_gms(
+            gms_client, model, device_index=device_index
+        )
+        relinked = relink_replaced_tensors(model, replaced)
         _rebuild_kv_cache_scales(model)
+        _raise_if_state_left_on_meta(
+            model, torch.device(get_vmm_device_type().value, device_index)
+        )
+        if relinked:
+            logger.info(
+                "[GMS] Read mode: pointed %d other references at attached tensors",
+                relinked,
+            )
 
         # MX: register materialized tensors (available for P2P transfer)
         mx_ctx = get_mx_load_context(vllm_config, model_config)
@@ -571,6 +585,27 @@ def _create_meta_model(vllm_config, model_config) -> torch.nn.Module:
             ) from e
 
     return model
+
+
+def _raise_if_state_left_on_meta(model: torch.nn.Module, device: torch.device) -> None:
+    """Refuse an attach that left model state on meta.
+
+    The writer's loading built every tensor this model holds. A read-only
+    engine gets the registered ones from GMS and must rebuild the rest with
+    its own post-processing on meta. A tensor still on meta was built by
+    neither, and an engine serving with it crashes when it reaches it, or
+    reads it through a raw pointer and computes wrong output.
+    """
+    materialize_empty_meta_tensors(model, device)
+    left = find_meta_tensors(model)
+    if left:
+        raise RuntimeError(
+            "[GMS] Read-only attach cannot rebuild this model: "
+            f"{len(left)} tensors that the writer's loading built are neither "
+            "published in GMS nor rebuilt by post-processing on meta, for "
+            f"example {left[:8]}. This model cannot run as a read-only GMS "
+            "engine"
+        )
 
 
 def _kv_cache_layers(model: torch.nn.Module) -> list[torch.nn.Module]:
