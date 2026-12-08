@@ -476,7 +476,7 @@ impl Model {
         self.worker_sets
             .load()
             .values()
-            .any(|worker_set| self.systemone_execution_inputs(worker_set).is_some())
+            .any(|worker_set| worker_set.has_decision_engine())
     }
 
     /// Check whether a chat worker also advertises `capability`.
@@ -914,49 +914,38 @@ impl Model {
         &self,
         supports: impl Fn(&dynamo_decisions::Capabilities) -> bool,
     ) -> Result<SystemOneExecutionSelection, SystemOneSelectionError> {
-        self.select_worker_set_with_worker_count(
+        let worker_sets = self.worker_sets.load();
+        let mut advertised = worker_sets
+            .values()
+            .filter_map(|ws| ws.decision_profile())
+            .peekable();
+        if advertised.peek().is_none() {
+            return Err(SystemOneSelectionError::Unsupported);
+        }
+        // If no advertised profile supports the request, return a serving profile
+        // so the caller can report a validation error. A compatible but unavailable
+        // profile must not cause dispatch to a different, incompatible set.
+        let require_compatible = advertised.any(|(_, capabilities)| supports(capabilities));
+        self.select_worker_set_from_snapshot(
+            &worker_sets,
             |ws| {
-                let selection = self.systemone_execution_inputs(ws)?;
-                supports(&selection.capabilities).then_some(selection)
+                let (_, capabilities) = ws.decision_profile()?;
+                (ws.has_decision_engine() && (!require_compatible || supports(capabilities)))
+                    .then_some(())
             },
             WorkerSet::decision_worker_count,
+            |(), ws| self.systemone_execution_inputs(ws),
         )
-        .or_else(|| {
-            let has_capable_profile = self.worker_sets.load().values().any(|ws| {
-                ws.card()
-                    .decision_profile()
-                    .is_some_and(|(_, capabilities)| supports(&capabilities))
-            });
-            if has_capable_profile {
-                return None;
-            }
-            // Preserve canonical validation errors when no advertised profile supports the request.
-            self.select_worker_set_with_worker_count(
-                |ws| self.systemone_execution_inputs(ws),
-                WorkerSet::decision_worker_count,
-            )
-        })
-        .ok_or_else(|| {
-            if self
-                .worker_sets
-                .load()
-                .values()
-                .any(|worker_set| worker_set.card().supports_decisions())
-            {
-                SystemOneSelectionError::Unavailable
-            } else {
-                SystemOneSelectionError::Unsupported
-            }
-        })
+        .flatten()
+        .ok_or(SystemOneSelectionError::Unavailable)
     }
 
     fn systemone_execution_inputs(
         &self,
         worker_set: &WorkerSet,
     ) -> Option<SystemOneExecutionSelection> {
-        let card = worker_set.card();
-        let (execution, capabilities) = card.decision_profile()?;
-        let engine = match execution {
+        let (execution, capabilities) = worker_set.decision_profile()?;
+        let engine = match *execution {
             DecisionExecution::WorkerCanonicalV1 => {
                 DecisionEngine::WorkerCanonicalV1(worker_set.canonical_decision_engine.clone()?)
             }
@@ -967,10 +956,10 @@ impl Model {
             },
         };
         Some(SystemOneExecutionSelection {
-            capabilities,
+            capabilities: capabilities.clone(),
             canonical_model: self.name.clone(),
             engine,
-            card: card.clone(),
+            card: worker_set.card().clone(),
             admitted_ids: worker_set.decision_admissions().cloned(),
             lifecycle_cancellation: worker_set.lifecycle_cancellation(),
         })
@@ -1182,6 +1171,28 @@ impl Model {
         // candidate eligibility, so a concurrent add/remove can't make us treat a
         // namespace as complete while routing to a set that lost a peer.
         let worker_sets = self.worker_sets.load();
+        self.select_worker_set_from_snapshot(&worker_sets, extract, count_workers, project)
+    }
+
+    fn select_worker_set_from_snapshot<T, U, F, C, M>(
+        &self,
+        worker_sets: &WorkerSetMap,
+        extract: F,
+        count_workers: C,
+        project: M,
+    ) -> Option<U>
+    where
+        F: Fn(&WorkerSet) -> Option<T>,
+        C: Fn(&WorkerSet) -> usize,
+        M: Fn(T, &WorkerSet) -> U,
+    {
+        if worker_sets.len() == 1 {
+            let ws = worker_sets.values().next()?.as_ref();
+            if !self.evaluate_namespace(&[ws]).ready || count_workers(ws) == 0 {
+                return None;
+            }
+            return extract(ws).map(|value| project(value, ws));
+        }
         let snapshot: Vec<&WorkerSet> = worker_sets.values().map(Arc::as_ref).collect();
 
         // Namespaces whose worker set is complete, evaluated against the snapshot.
@@ -1199,15 +1210,6 @@ impl Model {
                 self.evaluate_namespace(&in_ns).ready
             })
             .collect();
-
-        // Fast path: single set (same zero-worker filtering as the multi-set path below)
-        if snapshot.len() == 1 {
-            let ws = snapshot[0];
-            if count_workers(ws) == 0 || !ready_namespaces.contains(ws.namespace()) {
-                return None;
-            }
-            return extract(ws).map(|value| project(value, ws));
-        }
 
         // Collect eligible sets with their worker counts, skipping sets with no workers or sets in
         // a namespace whose worker set is incomplete.
@@ -1925,6 +1927,35 @@ mod tests {
     }
 
     #[test]
+    fn systemone_validation_fallback_uses_the_original_worker_set_snapshot() {
+        let model = Model::new("scoring-model".to_string());
+        let (original, _original_workers) = systemone_worker_set("ns", |card| {
+            card.kv_cache_block_size = 16;
+        });
+        let (replacement, _replacement_workers) = systemone_worker_set("ns", |card| {
+            card.kv_cache_block_size = 32;
+        });
+        model.add_worker_set("ns".to_string(), original);
+
+        let selection = model
+            .get_systemone_execution_selection(|_| {
+                model.add_worker_set("ns".to_string(), replacement.clone());
+                false
+            })
+            .unwrap();
+
+        assert_eq!(selection.card.kv_cache_block_size, 16);
+        assert_eq!(
+            model
+                .get_systemone_execution_selection(|_| true)
+                .unwrap()
+                .card
+                .kv_cache_block_size,
+            32
+        );
+    }
+
+    #[test]
     fn incomplete_vllm_flag_cannot_change_a_selected_sglang_backend() {
         let model = Model::new("scoring-model".into());
         let (workers, _tx) = systemone_worker_set("ns", |card| {
@@ -2136,6 +2167,9 @@ mod tests {
         assert_eq!(workers.decision_worker_count(), 0);
         admitted_tx.send(vec![1]).unwrap();
         assert_eq!(workers.decision_worker_count(), 1);
+        discovered.send(vec![1, 3, 6, 9]).unwrap();
+        admitted_tx.send(vec![1, 2, 6, 10]).unwrap();
+        assert_eq!(workers.decision_worker_count(), 2);
         drop(discovered);
         assert_eq!(workers.decision_worker_count(), 0);
         drop(admitted_tx);

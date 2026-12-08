@@ -33,7 +33,7 @@ use crate::types::{
     },
 };
 use crate::{allocator::AllocatorTrimOnDrop, chat_input::ChatInputPolicy};
-use dynamo_model_card::model_card::ModelDeploymentCard;
+use dynamo_model_card::{decision::DecisionExecution, model_card::ModelDeploymentCard};
 use dynamo_preprocessor::OpenAIPreprocessor;
 use dynamo_router_host::{
     EncoderRouter,
@@ -226,6 +226,9 @@ pub struct WorkerSet {
     pub(crate) generate_engine: Option<GenerateStreamingEngine>,
     pub(crate) canonical_decision_engine: Option<DecisionWorkerStreamingEngine>,
 
+    /// Validated capabilities of the deployment revision used to build this set.
+    decision_profile: Option<(DecisionExecution, dynamo_decisions::Capabilities)>,
+
     /// Cached tokenizer and prompt formatter for the System One API.
     pub(crate) systemone_preprocessor: Option<Arc<OpenAIPreprocessor>>,
 
@@ -271,6 +274,7 @@ impl WorkerSet {
     pub fn new(namespace: String, mdcsum: String, card: ModelDeploymentCard) -> Self {
         let excludes_images = card_excludes_images(&card);
         let max_logprobs = Arc::new(AtomicU8::new(published_max_logprobs(&card)));
+        let decision_profile = card.decision_profile();
         Self {
             namespace,
             endpoint_id: None,
@@ -295,6 +299,7 @@ impl WorkerSet {
             action_engine: None,
             generate_engine: None,
             canonical_decision_engine: None,
+            decision_profile,
             systemone_preprocessor: None,
             load_context: None,
             load_thresholds: None,
@@ -638,6 +643,22 @@ impl WorkerSet {
             .or(self.instance_count_rx.as_ref())
     }
 
+    pub(crate) fn decision_profile(
+        &self,
+    ) -> Option<&(DecisionExecution, dynamo_decisions::Capabilities)> {
+        self.decision_profile.as_ref()
+    }
+
+    pub(crate) fn has_decision_engine(&self) -> bool {
+        match self.decision_profile() {
+            Some((DecisionExecution::WorkerCanonicalV1, _)) => self.has_canonical_decision_engine(),
+            Some((DecisionExecution::DynamoFrontend(_), _)) => {
+                self.has_generate_engine() && self.systemone_preprocessor.is_some()
+            }
+            None => false,
+        }
+    }
+
     pub(crate) fn decision_worker_count(&self) -> usize {
         if self
             .lifecycle_cancellation
@@ -659,10 +680,15 @@ impl WorkerSet {
             return 0;
         }
         let admitted = target.admitted_ids.borrow();
+        if admitted.is_empty() {
+            return 0;
+        }
+        // The controller publishes sorted IDs. Check against that live list because
+        // the client's filtered availability watcher may still contain removed workers.
         available
             .borrow()
             .iter()
-            .filter(|id| admitted.contains(id))
+            .filter(|id| admitted.binary_search(id).is_ok())
             .count()
     }
 
@@ -724,6 +750,7 @@ impl WorkerSet {
                 lora_name: lora_name.clone(),
             }) as GenerateStreamingEngine
         });
+        let decision_profile = card.decision_profile();
         let mut view = Self {
             namespace: self.namespace.clone(),
             endpoint_id: self.endpoint_id.clone(),
@@ -752,6 +779,7 @@ impl WorkerSet {
             generate_engine,
             // Canonical decisions do not support adapter identity propagation.
             canonical_decision_engine: None,
+            decision_profile,
             systemone_preprocessor: None,
             load_context: self.load_context.clone(),
             load_thresholds: self.load_thresholds.clone(),
