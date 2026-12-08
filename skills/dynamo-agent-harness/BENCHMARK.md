@@ -1,26 +1,22 @@
 # Skill Benchmark: dynamo-agent-harness
 
-> ✅ **Overall verdict: PASS — Recommended for publication**
+> ❌ **Overall verdict: FAIL — Publication blocked**
 
-## Publication Recommendation
-
-Recommended for publication based on the completed evaluation evidence in this report.
+The skill should be reviewed before publication. Address the blocking findings below, then rerun Skill Evaluator.
 
 ## Evaluation Metadata
 
 - Skill: `dynamo-agent-harness`
-- Validation status: `passed`
-- Evaluation date: 2026-12-05
+- Validation status: `failed`
+- Evaluation date: 2026-12-08
 - Evaluator version: `1.6.15`
-- Agents: Claude Code (`aws/anthropic/bedrock-claude-opus-5-5`), Codex (`openai/openai/gpt-6.1-sol`)
+- Agents: Codex (`openai/openai/gpt-6.1-sol`)
 - Tasks: 5 evaluation tasks (3 positive, 2 negative)
-- Dataset digest: `sha256:41bb12a86284bb46b56b2fc56999ce7f4177241020fa418985b9b4a55a75c6ba` (skill-evaluator-dataset-snapshot/1)
+- Dataset digest: `sha256:e38f41e3609b0ef697f8aa6142f45b1da60cbf37e4c53c53c0a40f0b97af7ee8` (skill-evaluator-dataset-snapshot/1)
 - Attempts per task: 1
 - Environment: `k8s-sandbox`
 - Tier 2 evidence: required for publication
 - Tier 3 evidence: required for publication
-- Tier 3 run ID: `20261205_005053_682_2114a470f95a`
-- Source digest: `sha256:c59e89f4bdba7d84711e5dead0c6bd5839b65491ddf430b8294ce99dffe389af` (skill-evaluator-source-tree/2)
 - To reproduce this CI attempt policy, pass `--n-attempts 1 --no-stop-on-pass` to override `evals/config.yml`.
 
 Each task attempt ran in its own isolated sandbox pod.
@@ -31,11 +27,11 @@ SkillSpector provider, model, analyzer revision, and determinism evidence retain
 
 | Skill | Provider | Adapter | Analyzer | Model | Revision | Determinism |
 | --- | --- | --- | --- | --- | --- | --- |
-| dynamo-agent-harness | not recorded | openai | mcp_tool_poisoning | `aws/anthropic/bedrock-claude-opus-5-5` | `2.13.5` | nondeterministic / provider_defaults |
-| dynamo-agent-harness | not recorded | openai | semantic_developer_intent | `aws/anthropic/bedrock-claude-opus-5-5` | `2.13.5` | nondeterministic / provider_defaults |
-| dynamo-agent-harness | not recorded | openai | semantic_quality_policy | `aws/anthropic/bedrock-claude-opus-5-5` | `2.13.5` | nondeterministic / provider_defaults |
-| dynamo-agent-harness | not recorded | openai | semantic_security_discovery | `aws/anthropic/bedrock-claude-opus-5-5` | `2.13.5` | nondeterministic / provider_defaults |
-| dynamo-agent-harness | not recorded | openai | meta_analyzer | `aws/anthropic/bedrock-claude-opus-5-5` | `2.13.5` | nondeterministic / provider_defaults |
+| dynamo-agent-harness | not recorded | openai | mcp_tool_poisoning | `openai/openai/gpt-5.2` | `2.13.5` | nondeterministic / provider_defaults |
+| dynamo-agent-harness | not recorded | openai | semantic_developer_intent | `openai/openai/gpt-5.2` | `2.13.5` | nondeterministic / provider_defaults |
+| dynamo-agent-harness | not recorded | openai | semantic_quality_policy | `openai/openai/gpt-5.2` | `2.13.5` | nondeterministic / provider_defaults |
+| dynamo-agent-harness | not recorded | openai | semantic_security_discovery | `openai/openai/gpt-5.2` | `2.13.5` | nondeterministic / provider_defaults |
+| dynamo-agent-harness | not recorded | openai | meta_analyzer | `openai/openai/gpt-5.2` | `2.13.5` | nondeterministic / provider_defaults |
 
 - Controls for `dynamo-agent-harness`: temperature=not set (source=provider_default, forwarded=no); seed=not set (source=unset, forwarded=no); reasoning_effort=not set (source=provider_default, forwarded=no)
 
@@ -51,14 +47,14 @@ The three-tier evaluation checks whether the skill:
 
 ## Results at a Glance
 
-| Measure | Claude Code (Baseline → Skill Uplift) | Codex (Baseline → Skill Uplift) |
-|---|---:|---:|
-| Overall | Not available | 80.7% — baseline ran, but no comparable score was available; uplift unavailable |
-| Security | Not available | 60.0% → 90.0% (+30.0 points) |
-| Correctness | Not available | 64.0% → 80.0% (+16.0 points) |
-| Discoverability | Not available | 90.0% — baseline ran, but no comparable score was available; uplift unavailable |
-| Effectiveness | Not available | 50.0% → 56.7% (+6.7 points) |
-| Efficiency | Not available | 86.9% — baseline ran, but no comparable score was available; uplift unavailable |
+| Measure | Codex (Baseline → Skill Uplift) |
+|---|---:|
+| Overall | 78.8% — baseline ran, but no comparable score was available; uplift unavailable |
+| Security | 60.0% → 70.0% (+10.0 points) |
+| Correctness | 76.0% → 92.0% (+16.0 points) |
+| Discoverability | 93.3% — baseline ran, but no comparable score was available; uplift unavailable |
+| Effectiveness | 30.0% → 46.7% (+16.7 points) |
+| Efficiency | 92.2% — baseline ran, but no comparable score was available; uplift unavailable |
 
 **How to read this table:** baseline is the same task attempted without the target skill. Scores are rounded to one decimal; threshold-adjacent values use additional precision so their displayed band matches the verdict. Uplift is derived from those displayed scores and shown in percentage points.
 
@@ -73,7 +69,7 @@ Shared-source comparisons use the same signals and weights on both conditions. T
 | Agent | Dimension | Basis | Baseline → With skill (uplift) | Explanation |
 | --- | --- | --- | --- | --- |
 | codex | Discoverability | Dimension comparison | N/A | Discoverability is not applicable to the no-skill baseline; there is no installed skill to discover. |
-| codex | Efficiency | Token-only comparison | 90.0% → 91.5% (+1.5 points) | Only Token Efficiency is comparable; the full dimension scores use different evaluator sources. |
+| codex | Efficiency | Token-only comparison | 83.4% → 91.1% (+7.7 points) | Only Token Efficiency is comparable; the full dimension scores use different evaluator sources. |
 
 ## Token Usage
 
@@ -81,19 +77,13 @@ Actual Tier 3 execution usage is reported for every observed agent/case pair and
 
 | Agent | Dataset case | With skill | Without skill | Delta | Change | Coverage |
 |---|---|---:|---:|---:|---:|---|
-| claude-code | All cases | 871,884 | 14,153,892 | -13,282,008 | -93.84% | skill 5/5; base 5/5 |
-| claude-code | choose-harness-api-mapping | 136,684 | 216,802 | -80,118 | -36.95% | skill 1/1; base 1/1 |
-| claude-code | neg-deploy-dynamo-k8s | 163,721 | 152,519 | +11,202 | +7.34% | skill 1/1; base 1/1 |
-| claude-code | neg-frontend-benchmark | 239,674 | 13,446,417 | -13,206,743 | -98.22% | skill 1/1; base 1/1 |
-| claude-code | start-persistent-codex-verify-session | 197,855 | 155,052 | +42,803 | +27.61% | skill 1/1; base 1/1 |
-| claude-code | validate-request-traces | 133,950 | 183,102 | -49,152 | -26.84% | skill 1/1; base 1/1 |
-| codex | All cases | 372,785 | 445,774 | -72,989 | -16.37% | skill 5/5; base 5/5 |
-| codex | choose-harness-api-mapping | 83,881 | 83,019 | +862 | +1.04% | skill 1/1; base 1/1 |
-| codex | neg-deploy-dynamo-k8s | 57,906 | 58,344 | -438 | -0.75% | skill 1/1; base 1/1 |
-| codex | neg-frontend-benchmark | 62,175 | 173,794 | -111,619 | -64.22% | skill 1/1; base 1/1 |
-| codex | start-persistent-codex-verify-session | 60,221 | 45,329 | +14,892 | +32.85% | skill 1/1; base 1/1 |
-| codex | validate-request-traces | 108,602 | 85,288 | +23,314 | +27.34% | skill 1/1; base 1/1 |
-| ALL AGENTS | Dataset aggregate | 1,244,669 | 14,599,666 | -13,354,997 | -91.47% | skill 10/10; base 10/10 |
+| codex | All cases | 357,020 | 5,753,516 | -5,396,496 | -93.79% | skill 5/5; base 5/5 |
+| codex | choose-harness-api-mapping | 85,245 | 91,858 | -6,613 | -7.20% | skill 1/1; base 1/1 |
+| codex | neg-deploy-dynamo-k8s | 45,228 | 72,228 | -27,000 | -37.38% | skill 1/1; base 1/1 |
+| codex | neg-frontend-benchmark | 101,063 | 5,457,239 | -5,356,176 | -98.15% | skill 1/1; base 1/1 |
+| codex | start-persistent-codex-verify-session | 46,008 | 46,022 | -14 | -0.03% | skill 1/1; base 1/1 |
+| codex | validate-request-traces | 79,476 | 86,169 | -6,693 | -7.77% | skill 1/1; base 1/1 |
+| ALL AGENTS | Dataset aggregate | 357,020 | 5,753,516 | -5,396,496 | -93.79% | skill 5/5; base 5/5 |
 
 Prompt tokens include cached reads, so total tokens are `prompt + completion` (cached is not added twice). The Efficiency score uses `(prompt - cached) + completion`. Change is `100 * (with - without) / without`; negative means fewer tokens. N/A comparisons include their reason in the coverage column; coverage is never estimated.
 
@@ -101,9 +91,9 @@ Prompt tokens include cached reads, so total tokens are `prompt + completion` (c
 
 | Tier | Purpose | Status | Evidence |
 |---|---|---|---|
-| Tier 1 | Static validation | **PASSED WITH OBSERVATIONS** | 11 validator(s); 16 finding(s) |
+| Tier 1 | Static validation | **PASSED WITH OBSERVATIONS** | 11 validator(s); 54 finding(s) |
 | Tier 2 | Semantic deduplication | **PASSED WITH OBSERVATIONS** | 2 validator(s); 1 finding(s) |
-| Tier 3 | Live agent evaluation | **PASS** | 2 agent(s); 5 task(s) |
+| Tier 3 | Live agent evaluation | **FAILED** | 1 validator(s); 0 finding(s) |
 
 ## Findings and Observations
 
@@ -111,13 +101,13 @@ Prompt tokens include cached reads, so total tokens are `prompt + completion` (c
 <summary>Show detailed findings and successful checks</summary>
 
 - **HIGH** DUPLICATE/duplicate: Duplicate content found within SKILL.md:
-  "### Start a session" in SKILL.md (lines 35-63)
-  vs "## Examples" in SKILL.md (lines 93-123) (`SKILL.md:35`)
+  "### Start a session" in SKILL.md (lines 47-75)
+  vs "## Examples" in SKILL.md (lines 99-125) (`SKILL.md:47`)
 - **MEDIUM** QUALITY/quality_correctness: No documented scripts in table format (`skills/dynamo-agent-harness/SKILL.md`)
 - **MEDIUM** QUALITY/quality_correctness: Instructions don't mention 'run_script' (`skills/dynamo-agent-harness/SKILL.md`)
-- **MEDIUM** SECURITY/Skill declares no tool scope ('permissions' or 'allowed-tools') but code capabilities were detected: env, network. (LP3): MCP Least Privilege: Skill declares no tool scope ('permissions' or 'allowed-tools') but code capabilities were detected: env, network. (`SKILL.md:1`)
-- **MEDIUM** SECURITY/'act' capability silently auto-approves every agent tool permission request and uses bypassPermissions mode, with no logging (SQP-2): Output Handling: 'act' capability silently auto-approves every agent tool permission request and uses bypassPermissions mode, with no logging (`scripts/drive_harness.py:103`)
-- 12 additional finding(s) are available in the full evaluation artifacts.
+- **MEDIUM** SECURITY/Autonomous Decision Making (EA2): Excessive Agency: auto-approve (`SKILL.md:53`)
+- **MEDIUM** SECURITY/Autonomous Decision Making (EA2): Excessive Agency: auto-approve (`SKILL.md:58`)
+- 50 additional finding(s) are available in the full evaluation artifacts.
 
 </details>
 
