@@ -35,7 +35,7 @@ pub fn register(registry: &mut EnginePluginRegistry) -> Result<(), EnginePluginR
 ///
 /// A prefill engine's bootstrap host falls back to this process's address beside SGLang, and to
 /// the host the engine is dialed at from a frontend, whose own address is not SGLang's.
-pub fn engine_factory() -> EngineFactory {
+fn engine_factory() -> EngineFactory {
     Arc::new(|target: EngineTarget| {
         async move {
             let mut options =

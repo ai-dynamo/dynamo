@@ -32,6 +32,8 @@ dynamo-vllm = { workspace = true }
 dynamo-vllm-sidecar = { path = "../vllm" }
 dynamo-sglang = { workspace = true }
 dynamo-sglang-sidecar = { path = "../sglang" }
+# The direct-mode test resolves `sglang` from the registry a frontend resolves it from.
+dynamo-engine-plugins = { workspace = true }
 dynamo-trtllm = { workspace = true }
 dynamo-trtllm-sidecar = { path = "../trtllm" }
 # Also plays an LPX engine, which speaks the same OpenEngine contract.

@@ -4045,6 +4045,7 @@ dependencies = [
  "clap",
  "dynamo-backend-common",
  "dynamo-discovery",
+ "dynamo-engine-plugins",
  "dynamo-frontend-protocols",
  "dynamo-kv-events",
  "dynamo-kv-hashing",

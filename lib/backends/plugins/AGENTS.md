@@ -53,4 +53,5 @@ cargo test -p dynamo-engine-plugins --lib
 cargo test -p dynamo-backend-common --lib plugins
 cargo test -p dynamo-sidecar-common --lib plugin   # run_target
 cargo test -p dynamo-llm --test direct_engines    # the direct host, built through the registry
+cargo test -p dynamo-sidecar-testkit --test direct_sglang_mocker_integration   # the sglang plugin, resolved from the registry
 ```

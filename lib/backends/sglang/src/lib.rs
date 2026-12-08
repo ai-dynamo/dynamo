@@ -11,8 +11,8 @@
 //! engine's gRPC metadata RPCs. [`SglangEngine::connect`] builds it from typed
 //! [`SglangEngineOptions`]; the SGLang sidecar hosts it in a Dynamo worker.
 //! [`plugin::register`] registers it as the `sglang` engine type, which a
-//! frontend that dials SGLang itself builds through
-//! [`direct::direct_engine_factory`], with no sidecar.
+//! frontend that dials SGLang itself resolves from the engine plugin
+//! registry and builds with no sidecar.
 //!
 //! SGLang's Rust server runs one listener per data-parallel group leader. One
 //! engine serves every listener of its node and owns their DP ranks. A request
@@ -25,7 +25,6 @@
 //! The crate never depends on the SGLang engine.
 
 mod client;
-pub mod direct;
 mod discovery;
 mod engine;
 pub mod generate_format;
