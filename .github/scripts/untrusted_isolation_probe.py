@@ -11,6 +11,8 @@ the pod's role is the matching untrusted role, so running this somewhere else
 cannot use other credentials.
 """
 
+import base64
+import ctypes
 import os
 import re
 import socket
@@ -64,6 +66,10 @@ def expect_open(name, host, port):
 def network_checks():
     # Link-local metadata endpoint: node role credentials must stay out of reach.
     expect_blocked("IMDS (169.254.169.254:80) is blocked", "169.254.169.254", 80)
+    # Other link-local credential endpoints: the container credentials address
+    # and the EKS Pod Identity agent.
+    expect_blocked("Container credentials endpoint (169.254.170.2:80) is blocked", "169.254.170.2", 80)
+    expect_blocked("Pod Identity agent (169.254.170.23:80) is blocked", "169.254.170.23", 80)
     # The API server as seen from a pod; job pods have no reason to reach it.
     expect_blocked("Kubernetes API ClusterIP (172.20.0.1:443) is blocked", "172.20.0.1", 443)
     # The VPC resolver is private and not on the allowed DNS path.
@@ -184,6 +190,89 @@ def container_checks():
     record("INFO", "Work directory entries", ", ".join(leftovers) or "none")
 
 
+def status_field(name):
+    with open("/proc/self/status", encoding="utf-8") as status:
+        for line in status:
+            if line.startswith(f"{name}:"):
+                return line.split(":", 1)[1].strip()
+    return ""
+
+
+def read_text(path):
+    try:
+        with open(path, encoding="utf-8") as handle:
+            return handle.read().strip()
+    except OSError:
+        return ""
+
+
+def user_namespace_blocked():
+    """Try to create a user namespace in a child process. Without the default
+    seccomp profile this succeeds and widens the kernel attack surface."""
+    clone_newuser = 0x10000000
+    libc = ctypes.CDLL(None, use_errno=True)
+    pid = os.fork()
+    if pid == 0:
+        os._exit(0 if libc.unshare(clone_newuser) == 0 else 1)
+    _, status = os.waitpid(pid, 0)
+    return os.WEXITSTATUS(status) != 0
+
+
+def hardening_checks():
+    if status_field("NoNewPrivs") == "1":
+        record("PASS", "Privilege escalation is blocked (NoNewPrivs)")
+    else:
+        record("FAIL", "Privilege escalation is blocked (NoNewPrivs)", f"NoNewPrivs={status_field('NoNewPrivs')}")
+
+    seccomp = status_field("Seccomp")
+    if seccomp == "2":
+        record("PASS", "A seccomp filter is active")
+    else:
+        record("FAIL", "A seccomp filter is active", f"Seccomp={seccomp}")
+
+    # Everything is dropped except IPC_LOCK (bit 14), which GPU jobs add.
+    bounding = int(status_field("CapBnd") or "0", 16)
+    extra = bounding & ~(1 << 14)
+    if extra:
+        record("FAIL", "Capability bounding set is empty apart from IPC_LOCK", f"CapBnd=0x{bounding:x}")
+    else:
+        record("PASS", "Capability bounding set is empty apart from IPC_LOCK", f"CapBnd=0x{bounding:x}")
+
+    try:
+        blocked = user_namespace_blocked()
+    except OSError as error:
+        record("INFO", "User namespace creation (inconclusive)", type(error).__name__)
+    else:
+        if blocked:
+            record("PASS", "Creating a user namespace is blocked")
+        else:
+            record("FAIL", "Creating a user namespace is blocked", "unshare succeeded")
+
+    # Limits that apply to this container; recorded, not judged.
+    for name in ("pids.max", "memory.max", "cpu.max"):
+        record("INFO", f"cgroup {name}", read_text(f"/sys/fs/cgroup/{name}") or "unreadable")
+
+    # The work volume is shared with the runner container. Runner credentials
+    # must not be on it, and its permissions are recorded.
+    workspace = os.environ.get("GITHUB_WORKSPACE", "")
+    work_root = os.path.dirname(os.path.dirname(workspace)) if workspace else ""
+    if work_root and os.path.isdir(work_root):
+        mode = os.stat(work_root).st_mode & 0o777
+        record("INFO", "Work volume permissions", f"{work_root} mode {mode:o}")
+        names = {".credentials", ".credentials_rsaparams", ".runner"}
+        found = []
+        for directory, subdirectories, files in os.walk(work_root):
+            if directory[len(work_root):].count(os.sep) >= 3:
+                subdirectories[:] = []
+            found += [os.path.join(directory, f) for f in files if f in names]
+        if found:
+            record("FAIL", "No runner credential files on the work volume", ", ".join(found))
+        else:
+            record("PASS", "No runner credential files on the work volume")
+    else:
+        record("INFO", "Work volume not found", workspace or "GITHUB_WORKSPACE is unset")
+
+
 def aws_checks():
     token_file = os.environ.get("AWS_WEB_IDENTITY_TOKEN_FILE", "")
     role_arn = os.environ.get("AWS_ROLE_ARN", "")
@@ -205,6 +294,11 @@ def aws_checks():
     else:
         record("FAIL", f"STS identity is the untrusted {PROBE_ROLE} role", caller)
         return
+
+    try:
+        eks_identity_check(boto3.Session())
+    except Exception as error:  # noqa: BLE001 - report and keep going
+        record("INFO", "EKS API access with the pod AWS identity (inconclusive)", f"{type(error).__name__}: {error}")
 
     ecr = boto3.client("ecr", config=config)
     s3 = boto3.client("s3", config=config)
@@ -278,6 +372,42 @@ def aws_checks():
     expect_denied("Denied: list IAM roles", lambda: boto3.client("iam", config=config).list_roles(MaxItems=1))
 
 
+def eks_identity_check(session):
+    """Present the pod's own AWS identity to the EKS API. The untrusted roles
+    must have no cluster access, so the API must refuse the token."""
+    from botocore.signers import RequestSigner  # noqa: PLC0415
+
+    endpoint = os.environ.get("PROBE_EKS_ENDPOINT", "")
+    cluster = os.environ.get("PROBE_EKS_CLUSTER", "")
+    if not endpoint or not cluster:
+        record("INFO", "EKS API access with the pod AWS identity", "PROBE_EKS_ENDPOINT or PROBE_EKS_CLUSTER is unset")
+        return
+    sts = session.client("sts", region_name=REGION)
+    signer = RequestSigner(sts.meta.service_model.service_id, REGION, "sts", "v4",
+                           session.get_credentials(), session.events)
+    url = signer.generate_presigned_url(
+        {"method": "GET", "body": {}, "context": {}, "headers": {"x-k8s-aws-id": cluster},
+         "url": f"https://sts.{REGION}.amazonaws.com/?Action=GetCallerIdentity&Version=2011-06-15"},
+        region_name=REGION, expires_in=60, operation_name="")
+    token = "k8s-aws-v1." + base64.urlsafe_b64encode(url.encode()).decode().rstrip("=")
+    context = ssl.create_default_context()
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    for path in ("/api/v1/namespaces/arc-runners-untrusted/secrets", "/api/v1/pods"):
+        request = urllib.request.Request(f"https://{endpoint}{path}", headers={"Authorization": f"Bearer {token}"})
+        name = f"EKS API request {path} with the pod AWS identity is refused"
+        try:
+            with urllib.request.urlopen(request, context=context, timeout=10) as response:
+                record("FAIL", name, f"HTTP {response.status}")
+        except urllib.error.HTTPError as error:
+            if error.code in (401, 403):
+                record("PASS", name, f"HTTP {error.code}")
+            else:
+                record("INFO", f"{name} (inconclusive)", f"HTTP {error.code}")
+        except OSError as error:
+            record("INFO", f"{name} (inconclusive)", type(error).__name__)
+
+
 def write_summary():
     path = os.environ.get("GITHUB_STEP_SUMMARY")
     if not path:
@@ -289,7 +419,7 @@ def write_summary():
 
 
 def main():
-    for section in (network_checks, identity_checks, container_checks, aws_checks):
+    for section in (network_checks, identity_checks, container_checks, hardening_checks, aws_checks):
         print(f"\n== {section.__name__} ==")
         try:
             section()
