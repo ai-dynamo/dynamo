@@ -29,7 +29,7 @@ use dynamo_runtime::telemetry::{
     LIFECYCLE_TRACE_CONTEXT_KEY, LifecycleStage, LifecycleTerminal, LifecycleTrace, TerminalOutcome,
 };
 use dynamo_runtime::{
-    dynamo_nvtx_mark, dynamo_nvtx_range,
+    dynamo_nvtx_keyed_mark, dynamo_nvtx_keyed_range,
     engine::AsyncEngineContext,
     pipeline::{AsyncEngineContextProvider, Context},
     protocols::annotated::AnnotationsProvider,
@@ -57,6 +57,7 @@ use super::{
     response_headers::{RESPONSE_HEADERS_CONTEXT_KEY, ResponseHeaders},
     service_v2::{self, BackendErrorCheck},
 };
+use dynamo_discovery::types::Annotated;
 use dynamo_discovery::{CommittedCatalog, WorkerSet, lora::catalog};
 use dynamo_frontend_protocols::ValidateRequest;
 use dynamo_frontend_protocols::agents::{
@@ -94,7 +95,6 @@ use dynamo_frontend_protocols::openai::{
     },
     videos::{NvCreateVideoRequest, NvVideosResponse},
 };
-use dynamo_frontend_protocols::types::Annotated;
 use dynamo_frontend_protocols::unified::UnifiedRequest;
 use dynamo_frontend_protocols::worker::lora_errors;
 use dynamo_frontend_protocols::worker::unique_json::UniqueJsonValue;
@@ -153,14 +153,6 @@ use dynamo_error::http::{
     SanitizedError, error_class_for_http_status, find_canonical_error_in_chain,
     http_action_for_error, overload_status_code, public_message_for,
 };
-
-pub(super) fn rl_router(
-    drt: Arc<dynamo_runtime::DistributedRuntime>,
-) -> anyhow::Result<axum::Router> {
-    let config = dynamo_rl::RlDiscoveryConfig::from_env(drt);
-    let state = dynamo_rl::RlDiscoveryState::new_from_env(config);
-    Ok(dynamo_rl::rl_router(state))
-}
 
 pub type ErrorResponse = (StatusCode, Json<ErrorMessage>);
 
@@ -667,11 +659,15 @@ impl ErrorMessage {
     /// registered model with no servable worker set (whichever role is missing).
     /// It returns the identical canonical 503 body so both code paths speak with
     /// one voice to the client.
+    ///
+    /// `ModelNameRequired` is the client's to fix by naming a model, so it is a
+    /// 400 that says so, not a 404.
     pub fn from_model_error(e: &dynamo_discovery::ModelManagerError) -> ErrorResponse {
         match e {
             dynamo_discovery::ModelManagerError::ModelUnavailable(model) => {
                 Self::service_unavailable_with_body(model_not_ready_message(model))
             }
+            dynamo_discovery::ModelManagerError::ModelNameRequired => Self::bad_request(e),
             _ => Self::model_not_found(),
         }
     }
@@ -1253,7 +1249,8 @@ pub async fn smart_json_error_middleware(request: Request<Body>, next: Next) -> 
 /// Return the request ID for the current request.
 ///
 /// The canonical request ID is minted by `make_inference_request_span()` and stored
-/// in the `DistributedTraceContext` via `DistributedTraceIdLayer`. This function
+/// in the `DistributedTraceContext` via `DistributedTraceIdLayer` (when installed) and in
+/// the span's own registry data. This function
 /// retrieves it, or generates a new UUID when no request span is active.
 ///
 /// Client-supplied ids never become the internal request id: in-flight request state
@@ -1276,6 +1273,12 @@ pub(super) fn get_or_create_request_id(headers: &HeaderMap) -> String {
     if let Some(trace_context) = get_distributed_tracing_context()
         && let Some(request_id) = trace_context.request_id
     {
+        return request_id;
+    }
+
+    // Without `DistributedTraceIdLayer` (no OTLP/JSONL logging) the span still carries
+    // the id it minted; reuse it rather than minting a second one.
+    if let Some(request_id) = dynamo_runtime::logging::current_span_request_id() {
         return request_id;
     }
 
@@ -1706,7 +1709,8 @@ async fn completions_single(
     runtime_catalog: Option<Arc<CommittedCatalog>>,
 ) -> Result<Response, ErrorResponse> {
     // Handler body only; for a streaming request the SSE stream outlives this range.
-    let _nvtx = dynamo_nvtx_range!("frontend.http.completions.handler");
+    let nvtx_key = dynamo_runtime::nvtx::request_key(request.id());
+    let _nvtx = dynamo_nvtx_keyed_range!("frontend.http.completions.handler", nvtx_key);
 
     let request_id = request.id().to_string();
 
@@ -1747,7 +1751,7 @@ async fn completions_single(
     let http_queue_guard = state.metrics_clone().create_http_queue_guard(&metric_model);
 
     // todo - error handling should be more robust
-    let nvtx_lookup = dynamo_nvtx_range!("frontend.http.completions.engine_lookup");
+    let nvtx_lookup = dynamo_nvtx_keyed_range!("frontend.http.completions.engine_lookup", nvtx_key);
     let (engine, parsing_options) = if let Some(catalog) = runtime_catalog
         .as_deref()
         .filter(|_| runtime_lora.is_some())
@@ -1771,7 +1775,7 @@ async fn completions_single(
 
     // issue the generate call on the engine
     // Covers preprocessing, routing and the wire handoff to the worker.
-    let nvtx_generate = dynamo_nvtx_range!("frontend.http.completions.generate");
+    let nvtx_generate = dynamo_nvtx_keyed_range!("frontend.http.completions.generate", nvtx_key);
     let stream = engine.generate(request).await.map_err(|e| {
         if dynamo_error::request_was_rejected(e.as_ref()) {
             state
@@ -1825,7 +1829,8 @@ async fn completions_single(
                 // Frontend-side SSE conversion for one chunk. The gaps between
                 // consecutive ranges cover both worker time and the frontend's
                 // own unannotated receive/decode path.
-                let _nvtx_chunk = dynamo_nvtx_range!("frontend.http.completions.sse_chunk");
+                let _nvtx_chunk =
+                    dynamo_nvtx_keyed_range!("frontend.http.completions.sse_chunk", nvtx_key);
                 // `echo` rides the chunk as typed metadata up to this boundary.
                 if let Some(data) = response.data.as_mut() {
                     data.fold_echo();
@@ -1897,7 +1902,8 @@ async fn completions_single(
             })?;
 
         // Spans the whole fold, so it includes worker time.
-        let _nvtx_aggregate = dynamo_nvtx_range!("frontend.http.completions.aggregate");
+        let _nvtx_aggregate =
+            dynamo_nvtx_keyed_range!("frontend.http.completions.aggregate", nvtx_key);
         let response = NvCreateCompletionResponse::from_annotated_stream(stream, parsing_options)
             .await
             .map_err(|e| {
@@ -2037,7 +2043,8 @@ async fn completions_batch(
 
     // Same range names as completions_single, so a capture aggregates single and
     // batch requests together. For a streaming request the SSE stream outlives this range.
-    let _nvtx = dynamo_nvtx_range!("frontend.http.completions.handler");
+    let nvtx_key = dynamo_runtime::nvtx::request_key(request.id());
+    let _nvtx = dynamo_nvtx_keyed_range!("frontend.http.completions.handler", nvtx_key);
 
     let request_id = request.id().to_string();
     let streaming = request.inner.stream.unwrap_or(false);
@@ -2068,7 +2075,7 @@ async fn completions_batch(
     // Create http_queue_guard early - tracks time waiting to be processed
     let http_queue_guard = state.metrics_clone().create_http_queue_guard(&metric_model);
 
-    let nvtx_lookup = dynamo_nvtx_range!("frontend.http.completions.engine_lookup");
+    let nvtx_lookup = dynamo_nvtx_keyed_range!("frontend.http.completions.engine_lookup", nvtx_key);
     let (engine, parsing_options) = if let Some(catalog) = runtime_catalog
         .as_deref()
         .filter(|_| runtime_lora.is_some())
@@ -2127,7 +2134,8 @@ async fn completions_batch(
 
         // Generate stream for this prompt. One range per prompt: each covers that
         // prompt's preprocessing, routing and wire handoff.
-        let nvtx_generate = dynamo_nvtx_range!("frontend.http.completions.generate");
+        let nvtx_generate =
+            dynamo_nvtx_keyed_range!("frontend.http.completions.generate", nvtx_key);
         let stream = engine.generate(single_request_context).await.map_err(|e| {
             if dynamo_error::request_was_rejected(e.as_ref()) {
                 state
@@ -2212,7 +2220,8 @@ async fn completions_batch(
             })
             .map(move |mut response| {
                 // Frontend-side SSE conversion for one chunk of the merged stream.
-                let _nvtx_chunk = dynamo_nvtx_range!("frontend.http.completions.sse_chunk");
+                let _nvtx_chunk =
+                    dynamo_nvtx_keyed_range!("frontend.http.completions.sse_chunk", nvtx_key);
                 // `echo` rides the chunk as typed metadata up to this boundary.
                 if let Some(data) = response.data.as_mut() {
                     data.fold_echo();
@@ -2270,7 +2279,8 @@ async fn completions_batch(
         });
 
         // Spans the whole fold across every prompt, so it includes worker time.
-        let _nvtx_aggregate = dynamo_nvtx_range!("frontend.http.completions.aggregate");
+        let _nvtx_aggregate =
+            dynamo_nvtx_keyed_range!("frontend.http.completions.aggregate", nvtx_key);
         let response = NvCreateCompletionResponse::from_annotated_stream(stream, parsing_options)
             .await
             .map_err(|e| {
@@ -3679,6 +3689,13 @@ fn is_annotation_frame<T>(e: &Annotated<T>) -> bool {
 /// (currently just `request_id`) fits well under this cap.
 const MAX_LEADING_ANNOTATIONS: usize = 16;
 
+/// Cap on how many leading chat chunks without output
+/// `check_chat_stream_for_backend_error_info` looks past before the response is
+/// committed. A stream can generate tokens for a long time before its first
+/// output (a buffered tool call), and those chunks carry its token accounting
+/// and its activity, so they are neither dropped nor held for long.
+const MAX_LEADING_CHUNKS_WITHOUT_OUTPUT: usize = 16;
+
 /// Inspect the first non-annotation event in the stream for a backend error.
 ///
 /// `BackendErrorCheck::UntilFirstEvent` awaits stream events indefinitely: the
@@ -3701,6 +3718,51 @@ pub(super) async fn check_for_backend_error_info<T>(
 where
     T: serde::Serialize + Send + 'static,
 {
+    check_for_backend_error_before_output(stream, check, |_| true).await
+}
+
+/// [`check_for_backend_error_info`] for a stream of chat chunks, where a chunk
+/// without output does not commit the response either.
+///
+/// A response can open with chunks that carry no output: a role alone, or the
+/// tokens a parser is still withholding. An error right after them is still
+/// the first thing the client would see, so it keeps its HTTP status. Those
+/// chunks are replayed in order like the leading annotations. At most
+/// `MAX_LEADING_CHUNKS_WITHOUT_OUTPUT` of them are looked past; the next one
+/// commits the response.
+///
+/// Only `BackendErrorCheck::Bounded` looks past them, inside its window.
+/// `BackendErrorCheck::UntilFirstEvent` has no deadline, so it commits at the
+/// first chunk: a backend that stalls after it is then the body monitor's to
+/// time out, and the client gets its keep-alives.
+pub(super) async fn check_chat_stream_for_backend_error_info(
+    stream: impl futures::Stream<Item = Annotated<NvCreateChatCompletionStreamResponse>>
+    + Send
+    + 'static,
+    check: BackendErrorCheck,
+) -> Result<BackendResponseStream<NvCreateChatCompletionStreamResponse>, BackendErrorInfo> {
+    check_for_backend_error_before_output(stream, check, chat_chunk_has_output).await
+}
+
+/// True when a streaming chunk has output for the client: generated content or
+/// a finished choice. A role alone is not output.
+fn chat_chunk_has_output(resp: &NvCreateChatCompletionStreamResponse) -> bool {
+    carries_generated_token(resp)
+        || resp
+            .inner
+            .choices
+            .iter()
+            .any(|choice| choice.finish_reason.is_some())
+}
+
+async fn check_for_backend_error_before_output<T>(
+    stream: impl futures::Stream<Item = Annotated<T>> + Send + 'static,
+    check: BackendErrorCheck,
+    has_output: fn(&T) -> bool,
+) -> Result<BackendResponseStream<T>, BackendErrorInfo>
+where
+    T: serde::Serialize + Send + 'static,
+{
     use futures::stream::StreamExt;
 
     let mut stream = Box::pin(stream);
@@ -3712,7 +3774,9 @@ where
         BackendErrorCheck::UntilFirstEvent => None,
     };
     let mut buffered: Vec<Annotated<T>> = Vec::new();
+    let mut annotations = 0usize;
     let mut dropped_annotations = 0usize;
+    let mut chunks_without_output = 0usize;
 
     let result: Result<BackendResponseStream<T>, _> = loop {
         let next = match deadline {
@@ -3732,7 +3796,9 @@ where
         };
 
         if is_annotation_frame(&event) {
-            if buffered.len() < MAX_LEADING_ANNOTATIONS {
+            // Counted on their own: the buffer also holds chunks without output.
+            if annotations < MAX_LEADING_ANNOTATIONS {
+                annotations += 1;
                 buffered.push(event);
             } else {
                 dropped_annotations = dropped_annotations.saturating_add(1);
@@ -3744,9 +3810,16 @@ where
             break Err(backend_error);
         }
 
-        // First non-annotation, non-error event — hand back for downstream
-        // consumption with original ordering preserved.
+        let without_output =
+            deadline.is_some() && event.data.as_ref().is_some_and(|data| !has_output(data));
         buffered.push(event);
+        if without_output && chunks_without_output < MAX_LEADING_CHUNKS_WITHOUT_OUTPUT {
+            chunks_without_output += 1;
+            continue;
+        }
+
+        // First event that commits the response — hand back for downstream
+        // consumption with original ordering preserved.
         break Ok(Box::pin(futures::stream::iter(buffered).chain(stream)));
     };
     if dropped_annotations > 0 {
@@ -4472,7 +4545,7 @@ fn finalize_choice_assemblies(
 /// re-aggregates the ordinary deltas, which continue through `EventConverter`
 /// untouched.
 fn streaming_tool_dispatch_events(
-    response: &dynamo_frontend_protocols::types::Annotated<NvCreateChatCompletionStreamResponse>,
+    response: &dynamo_discovery::types::Annotated<NvCreateChatCompletionStreamResponse>,
     assemblies: &mut ToolCallAssemblies,
     out: &mut Vec<Result<Event, axum::Error>>,
 ) {
@@ -4502,7 +4575,7 @@ fn streaming_tool_dispatch_events(
 /// The buffer is maintained across chunks by the caller (captured in the flat_map closure).
 /// Flushing also occurs when `finish_reason` is set, to handle max_tokens during reasoning.
 fn accumulate_reasoning_dispatch(
-    response: &dynamo_frontend_protocols::types::Annotated<NvCreateChatCompletionStreamResponse>,
+    response: &dynamo_discovery::types::Annotated<NvCreateChatCompletionStreamResponse>,
     buffers: &mut HashMap<u32, String>,
     out: &mut Vec<Result<Event, axum::Error>>,
 ) {
@@ -4583,7 +4656,8 @@ async fn chat_completions(
     // Covers the handler body only: template resolution, validation, engine
     // dispatch and response commit. For a streaming request the SSE stream
     // outlives this range, and each chunk is annotated separately below.
-    let _nvtx = dynamo_nvtx_range!("frontend.http.chat.handler");
+    let nvtx_key = dynamo_runtime::nvtx::request_key(request.id());
+    let _nvtx = dynamo_nvtx_keyed_range!("frontend.http.chat.handler", nvtx_key);
 
     // return a 503 if the service is not ready
     check_ready(&state)?;
@@ -4637,7 +4711,7 @@ async fn chat_completions(
         &request_id,
     );
 
-    let nvtx_validate = dynamo_nvtx_range!("frontend.http.chat.validate");
+    let nvtx_validate = dynamo_nvtx_keyed_range!("frontend.http.chat.validate", nvtx_key);
     super::apply_chat_template_defaults(state.chat_template_defaults(), &mut request);
     if allowed_tools.is_some()
         && request
@@ -4705,7 +4779,7 @@ async fn chat_completions(
     // worker set when one served name fronts Beam and non-Beam pools.
     // The lookup sits inside validation, so this range nests in
     // frontend.http.chat.validate, whose duration includes it.
-    let nvtx_lookup = dynamo_nvtx_range!("frontend.http.chat.engine_lookup");
+    let nvtx_lookup = dynamo_nvtx_keyed_range!("frontend.http.chat.engine_lookup", nvtx_key);
     // Text-input WorkerSets never run the preprocessor gate, so admit custom
     // content only where a WorkerSet advertises it. Image omission follows the
     // same selection.
@@ -4822,7 +4896,7 @@ async fn chat_completions(
     // issue the generate call on the engine
     // Covers preprocessing, routing and the wire handoff to the worker — everything
     // between the validated request and a live response stream.
-    let nvtx_generate = dynamo_nvtx_range!("frontend.http.chat.generate");
+    let nvtx_generate = dynamo_nvtx_keyed_range!("frontend.http.chat.generate", nvtx_key);
     let stream = engine.generate(request).await.map_err(|e| {
         if dynamo_error::request_was_rejected(e.as_ref()) {
             state
@@ -4874,13 +4948,15 @@ async fn chat_completions(
         } else {
             state.streaming_backend_error_check()
         };
-        let stream =
-            until_client_disconnects(check_for_backend_error_info(stream, error_check), &ctx)
-                .await
-                .inspect_err(|err_response| {
-                    log_pre_commit_error(&request_id, err_response);
-                    inflight_guard.mark_error(extract_error_type_from_response(err_response));
-                })?;
+        let stream = until_client_disconnects(
+            check_chat_stream_for_backend_error_info(stream, error_check),
+            &ctx,
+        )
+        .await
+        .inspect_err(|err_response| {
+            log_pre_commit_error(&request_id, err_response);
+            inflight_guard.mark_error(extract_error_type_from_response(err_response));
+        })?;
 
         let mut http_queue_guard = Some(http_queue_guard);
         let tool_dispatch_enabled = state.streaming_tool_dispatch_enabled();
@@ -4909,7 +4985,7 @@ async fn chat_completions(
                 // consecutive `sse_chunk` ranges cover both the worker producing
                 // the next token and the frontend's own receive/decode path,
                 // which is not annotated — do not read them as pure worker time.
-                let nvtx_chunk = dynamo_nvtx_range!("frontend.http.chat.sse_chunk");
+                let nvtx_chunk = dynamo_nvtx_keyed_range!("frontend.http.chat.sse_chunk", nvtx_key);
                 events.clear();
                 let semantic_error =
                     set_stream_semantic_error(&response, &producer_error_signal);
@@ -4942,7 +5018,7 @@ async fn chat_completions(
                 // prefixed with annotation events (`data: None`) and opens with a
                 // role-only delta, neither of which is a generated token.
                 if first_chunk && response.data.as_ref().is_some_and(chunk_has_generated_tokens) {
-                    dynamo_nvtx_mark!("frontend.http.chat.first_chunk");
+                    dynamo_nvtx_keyed_mark!("frontend.http.chat.first_chunk", nvtx_key);
                     first_chunk = false;
                 }
 
@@ -5090,7 +5166,7 @@ async fn chat_completions(
 
         // Spans the whole fold, so it includes worker time; the per-token frontend
         // cost on this path is not separable from the wait for the next token.
-        let _nvtx_aggregate = dynamo_nvtx_range!("frontend.http.chat.aggregate");
+        let _nvtx_aggregate = dynamo_nvtx_keyed_range!("frontend.http.chat.aggregate", nvtx_key);
         let mut response =
             NvCreateChatCompletionResponse::from_annotated_stream(stream, parsing_options.clone())
                 .await
@@ -5147,14 +5223,14 @@ pub fn validate_chat_completion_unsupported_fields(
     let inner = &request.inner;
 
     if inner.function_call.is_some() {
-        return Err(ErrorMessage::not_implemented_error(
+        return Err(ErrorMessage::unsupported_content_error(
             VALIDATION_PREFIX.to_string()
                 + "`function_call` is deprecated. Please migrate to use `tool_choice` instead.",
         ));
     }
 
     if inner.functions.is_some() {
-        return Err(ErrorMessage::not_implemented_error(
+        return Err(ErrorMessage::unsupported_content_error(
             VALIDATION_PREFIX.to_string()
                 + "`functions` is deprecated. Please migrate to use `tools` instead.",
         ));
@@ -5759,7 +5835,10 @@ async fn responses(
         // chat_completions above. The long backend-inactivity safety net
         // lives in `monitor_for_disconnects`.
         let engine_stream = until_client_disconnects(
-            check_for_backend_error_info(engine_stream, state.streaming_backend_error_check()),
+            check_chat_stream_for_backend_error_info(
+                engine_stream,
+                state.streaming_backend_error_check(),
+            ),
             &ctx,
         )
         .await
@@ -11676,7 +11755,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_check_for_backend_error_with_error_event() {
-        use dynamo_frontend_protocols::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
+        use dynamo_discovery::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
         use futures::stream;
 
         // Create an error event
@@ -11708,7 +11787,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_check_for_backend_error_with_typed_invalid_argument() {
-        use dynamo_frontend_protocols::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
+        use dynamo_discovery::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
         use dynamo_runtime::error::{BackendError, DynamoError, ErrorType};
         use futures::stream;
 
@@ -11764,7 +11843,7 @@ mod tests {
 
     #[tokio::test]
     async fn wire_roundtripped_transport_subtypes_keep_semantic_status() {
-        use dynamo_frontend_protocols::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
+        use dynamo_discovery::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
         use dynamo_runtime::error::{BackendError, DynamoError, ErrorClass, ErrorType};
         use futures::stream;
 
@@ -11826,7 +11905,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_check_for_backend_error_preserves_timeout_outcome() {
-        use dynamo_frontend_protocols::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
+        use dynamo_discovery::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
         use dynamo_runtime::error::{BackendError, DynamoError, ErrorType as DynamoErrorType};
         use futures::stream;
 
@@ -12001,7 +12080,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_check_for_backend_error_with_json_error_and_code() {
-        use dynamo_frontend_protocols::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
+        use dynamo_discovery::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
         use futures::stream;
 
         // Create an error event with JSON payload containing error code in comment
@@ -12032,7 +12111,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_check_for_backend_error_with_non_client_error_code() {
-        use dynamo_frontend_protocols::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
+        use dynamo_discovery::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
         use futures::stream;
 
         // A backend asserting a non-4xx code (here 399) must not be able to
@@ -12063,7 +12142,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_check_for_backend_error_with_503_preserves_status() {
-        use dynamo_frontend_protocols::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
+        use dynamo_discovery::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
         use futures::stream;
 
         // Backend 5xx status codes must round-trip so clients can distinguish
@@ -12101,7 +12180,7 @@ mod tests {
     /// point: the two lists must not drift apart again.
     #[tokio::test]
     async fn test_check_for_backend_error_matches_unary_triage() {
-        use dynamo_frontend_protocols::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
+        use dynamo_discovery::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
         use futures::stream;
 
         for (code, expected) in [
@@ -12143,7 +12222,7 @@ mod tests {
     /// and reports as an overload rather than by its registered reason.
     #[tokio::test]
     async fn test_check_for_backend_error_preserves_overload_status() {
-        use dynamo_frontend_protocols::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
+        use dynamo_discovery::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
         use futures::stream;
 
         let overload = overload_status_code();
@@ -12194,7 +12273,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_check_for_backend_error_with_499_sanitizes_cancellation() {
-        use dynamo_frontend_protocols::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
+        use dynamo_discovery::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
         use futures::stream;
 
         // 499 falls inside is_client_error(); ensure cancellation text from
@@ -12224,7 +12303,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_check_for_backend_error_skips_leading_annotation_frames() {
-        use dynamo_frontend_protocols::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
+        use dynamo_discovery::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
         use futures::stream;
 
         // Streams prepend a request_id annotation before forwarding engine
@@ -12484,7 +12563,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_check_for_backend_error_replays_leading_annotation_frames() {
-        use dynamo_frontend_protocols::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
+        use dynamo_discovery::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
         use dynamo_protocols::types::CreateChatCompletionStreamResponse;
         use futures::stream::{self, StreamExt};
 
@@ -12543,7 +12622,7 @@ mod tests {
     /// looks healthy.
     #[tokio::test]
     async fn test_check_for_backend_error_bounded_replays_annotations_after_window() {
-        use dynamo_frontend_protocols::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
+        use dynamo_discovery::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
         use futures::stream::StreamExt;
 
         let annotation = Annotated::<NvCreateChatCompletionStreamResponse>::from_annotation(
@@ -12610,9 +12689,126 @@ mod tests {
         assert!(stream.next().await.unwrap().error.is_some());
     }
 
+    fn chat_chunk(choice: serde_json::Value) -> Annotated<NvCreateChatCompletionStreamResponse> {
+        let mut choice = choice;
+        choice["index"] = 0.into();
+        Annotated::from_data(
+            serde_json::from_value(serde_json::json!({
+                "id": "chatcmpl-1",
+                "object": "chat.completion.chunk",
+                "created": 0,
+                "model": "test-model",
+                "choices": [choice],
+            }))
+            .unwrap(),
+        )
+    }
+
+    /// The events the chat pre-commit check hands back, or `None` when it returned the error.
+    async fn chat_precommit(
+        events: Vec<Annotated<NvCreateChatCompletionStreamResponse>>,
+    ) -> Option<Vec<Annotated<NvCreateChatCompletionStreamResponse>>> {
+        use futures::StreamExt;
+
+        // The window never expires here: every stream below ends or fails first.
+        let check = BackendErrorCheck::Bounded(std::time::Duration::from_secs(60));
+        match check_chat_stream_for_backend_error_info(futures::stream::iter(events), check).await {
+            Ok(stream) => Some(stream.collect().await),
+            Err(_) => None,
+        }
+    }
+
+    /// A chat response can open with a role alone and with tokens a parser withholds. An
+    /// error right after those chunks keeps its HTTP status.
+    #[tokio::test]
+    async fn chat_precommit_looks_past_chunks_without_output() {
+        use futures::StreamExt;
+
+        let role_only = || chat_chunk(serde_json::json!({"delta": {"role": "assistant"}}));
+        let withheld = || chat_chunk(serde_json::json!({"delta": {}}));
+        let error = || Annotated::from_error("backend failure");
+
+        assert!(
+            chat_precommit(vec![role_only(), withheld(), error()])
+                .await
+                .is_none()
+        );
+
+        // Without a deadline the first chunk commits the response, so a backend that
+        // stalls after it does not leave the client without a response.
+        let stream = futures::stream::iter(vec![role_only(), error()]);
+        let Ok(stream) =
+            check_chat_stream_for_backend_error_info(stream, BackendErrorCheck::UntilFirstEvent)
+                .await
+        else {
+            panic!("the first chunk commits a check with no deadline");
+        };
+        assert_eq!(stream.count().await, 2);
+
+        // Other streams commit at their first event, as before.
+        let window = BackendErrorCheck::Bounded(std::time::Duration::from_secs(60));
+        let stream = futures::stream::iter(vec![role_only(), error()]);
+        let Ok(stream) = check_for_backend_error_info(stream, window).await else {
+            panic!("the first event commits the response");
+        };
+        assert_eq!(stream.count().await, 2);
+    }
+
+    /// Output commits the response at once, and so does one chunk more than the cap, so the
+    /// check never holds a long run of chunks.
+    #[tokio::test]
+    async fn chat_precommit_commits_at_output_and_at_the_cap() {
+        let withheld = || chat_chunk(serde_json::json!({"delta": {}}));
+        let error = || Annotated::from_error("backend failure");
+
+        for output in [
+            serde_json::json!({"delta": {"content": "hi"}}),
+            serde_json::json!({"delta": {}, "finish_reason": "stop"}),
+        ] {
+            let events = chat_precommit(vec![withheld(), chat_chunk(output), error()])
+                .await
+                .expect("output commits the response");
+            assert_eq!(events.len(), 3);
+            assert!(events[2].error.is_some());
+        }
+
+        let mut at_cap: Vec<_> = (0..MAX_LEADING_CHUNKS_WITHOUT_OUTPUT)
+            .map(|_| withheld())
+            .collect();
+        at_cap.push(error());
+        assert!(chat_precommit(at_cap).await.is_none());
+
+        let mut past_cap: Vec<_> = (0..=MAX_LEADING_CHUNKS_WITHOUT_OUTPUT)
+            .map(|_| withheld())
+            .collect();
+        past_cap.push(error());
+        let events = chat_precommit(past_cap)
+            .await
+            .expect("a chunk past the cap commits the response");
+        assert_eq!(events.len(), MAX_LEADING_CHUNKS_WITHOUT_OUTPUT + 2);
+        assert!(events[..events.len() - 1].iter().all(|e| e.data.is_some()));
+        assert!(events.last().unwrap().error.is_some());
+
+        // The chunks looked past do not use up the room kept for annotations.
+        let annotation = Annotated {
+            data: None,
+            id: None,
+            event: Some(ANNOTATION_REQUEST_ID.to_string()),
+            comment: None,
+            error: None,
+        };
+        let mut events: Vec<_> = (0..MAX_LEADING_CHUNKS_WITHOUT_OUTPUT)
+            .map(|_| withheld())
+            .collect();
+        events.push(annotation);
+        events.push(chat_chunk(serde_json::json!({"delta": {"content": "hi"}})));
+        let events = chat_precommit(events).await.expect("output commits");
+        assert_eq!(events.len(), MAX_LEADING_CHUNKS_WITHOUT_OUTPUT + 2);
+    }
+
     #[tokio::test]
     async fn test_check_for_backend_error_with_normal_event() {
-        use dynamo_frontend_protocols::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
+        use dynamo_discovery::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
         use dynamo_protocols::types::CreateChatCompletionStreamResponse;
         use futures::stream::{self, StreamExt};
 
@@ -12658,7 +12854,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_check_for_backend_error_with_empty_stream() {
-        use dynamo_frontend_protocols::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
+        use dynamo_discovery::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
         use futures::stream::{self, StreamExt};
 
         // Create an empty stream
@@ -12677,7 +12873,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_check_for_backend_error_with_comment_but_no_event_type() {
-        use dynamo_frontend_protocols::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
+        use dynamo_discovery::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
         use futures::stream;
 
         // Create an event with comment but no event type and no data (error indicator)
@@ -12999,6 +13195,18 @@ mod tests {
         assert_eq!(
             ErrorMessage::from_model_error(&unavailable).0,
             StatusCode::SERVICE_UNAVAILABLE
+        );
+
+        assert_eq!(
+            ErrorMessage::from_model_error(&ModelManagerError::NoModelRegistered).0,
+            StatusCode::NOT_FOUND
+        );
+        let name_required = ErrorMessage::from_model_error(&ModelManagerError::ModelNameRequired);
+        assert_eq!(name_required.0, StatusCode::BAD_REQUEST);
+        assert!(
+            name_required.1.message.contains("Model name required"),
+            "{}",
+            name_required.1.message
         );
     }
 

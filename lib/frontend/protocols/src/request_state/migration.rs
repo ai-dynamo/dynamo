@@ -6,8 +6,8 @@
 use std::sync::{Arc, Mutex, OnceLock};
 
 use dynamo_admission::host::AbortCause;
+use dynamo_error::{DynamoError, ErrorType, match_error_chain};
 use dynamo_router_protocol::worker::WorkerId;
-use dynamo_runtime::error::{DynamoError, ErrorType, match_error_chain};
 use dynamo_scheduler::host::RequestLifecycle;
 
 use crate::worker::preprocessor::PreprocessedRequest;
