@@ -1851,16 +1851,22 @@ class TestGenerateLocally:
 
     @pytest.mark.asyncio
     @pytest.mark.core
-    async def test_presubmit_request_error_after_engine_death_is_migratable(self):
+    @pytest.mark.parametrize("shutdown_started", [False, True])
+    async def test_presubmit_request_error_after_engine_death_is_migratable(
+        self, shutdown_started
+    ):
         """A submission refused because the engine already died migrates the
         request instead of returning 400, and starts the worker exit once."""
         handler = self._make_handler()
-        handler.engine.get_health_check_fatal_error.return_value = RuntimeError(
-            "CUDA error: unspecified launch failure"
-        )
+        fatal_error = RuntimeError("CUDA error: unspecified launch failure")
+        if not shutdown_started:
+            handler.engine.get_health_check_fatal_error.return_value = fatal_error
         error = RequestError("CUDA error: unspecified launch failure")
         handler.engine.llm.generate_async = MagicMock(side_effect=error)
         handler._initiate_shutdown = mock.AsyncMock()
+        if shutdown_started:
+            handler._end_request_on_engine_death("earlier-request", fatal_error)
+            await handler._engine_death_shutdown
 
         request = {
             "token_ids": [1, 2, 3],
@@ -1873,7 +1879,9 @@ class TestGenerateLocally:
 
         assert exc_info.value.__cause__ is error
         await handler._engine_death_shutdown
-        handler._initiate_shutdown.assert_awaited_once_with(error)
+        handler._initiate_shutdown.assert_awaited_once_with(
+            fatal_error if shutdown_started else error
+        )
 
     @pytest.mark.asyncio
     @pytest.mark.core
@@ -2019,7 +2027,10 @@ class TestGenerateLocally:
     @pytest.mark.asyncio
     @pytest.mark.core
     @pytest.mark.parametrize(
-        "error, engine_fatal_error",
+        "yield_token", [False, True], ids=["before-token", "after-token"]
+    )
+    @pytest.mark.parametrize(
+        "error, engine_fatal_error, shutdown_started",
         [
             (
                 RequestError(
@@ -2029,32 +2040,56 @@ class TestGenerateLocally:
                     "CUDA driver error: 719 (unspecified launch failure)"
                 ),
                 None,
+                False,
             ),
             (
                 RequestError("request failed"),
                 RuntimeError("CUDA error: unspecified launch failure"),
+                False,
             ),
-            (EngineDeadError(RuntimeError("MPI worker rank 0 exited")), None),
+            (EngineDeadError(RuntimeError("MPI worker rank 0 exited")), None, False),
+            (
+                RuntimeError("executor failed"),
+                RuntimeError("CUDA error: unspecified launch failure"),
+                False,
+            ),
+            (RequestError("request failed"), None, True),
+            (RuntimeError("executor failed"), None, True),
         ],
-        ids=["event-loop-error", "engine-fatal-state", "engine-dead-error"],
+        ids=[
+            "event-loop-error",
+            "engine-fatal-state",
+            "engine-dead-error",
+            "catch-all-fatal-state",
+            "request-error-after-shutdown",
+            "catch-all-after-shutdown",
+        ],
     )
     async def test_engine_death_during_iteration_is_migratable(
-        self, error, engine_fatal_error
+        self, error, engine_fatal_error, shutdown_started, yield_token
     ):
         """An engine-level failure ends the request with EngineShutdown, which
         the frontend migrates, and starts the worker exit once."""
         handler = self._make_handler()
         handler.engine.get_health_check_fatal_error.return_value = engine_fatal_error
+        token_result = self._make_mock_generation_result_sequence([[], []])
         generation_result = MagicMock()
         generation_result.abort = MagicMock()
 
         async def raise_during_iteration(self_mock):
+            if yield_token:
+                async for result in token_result:
+                    yield result
+                    break
             raise error
-            yield
 
         generation_result.__aiter__ = raise_during_iteration
         handler.engine.llm.generate_async = MagicMock(return_value=generation_result)
         handler._initiate_shutdown = mock.AsyncMock()
+        fatal_error = RuntimeError("earlier engine failure")
+        if shutdown_started:
+            handler._end_request_on_engine_death("earlier-request", fatal_error)
+            await handler._engine_death_shutdown
 
         request = {
             "token_ids": [1, 2, 3],
@@ -2066,10 +2101,15 @@ class TestGenerateLocally:
             async for chunk in handler.generate_locally(request, self._make_context()):
                 chunks.append(chunk)
 
-        assert chunks == []
+        assert [chunk["token_ids"] for chunk in chunks] == (
+            [[42]] if yield_token else []
+        )
+        assert all("finish_reason" not in chunk for chunk in chunks)
         assert exc_info.value.__cause__ is error
         await handler._engine_death_shutdown
-        handler._initiate_shutdown.assert_awaited_once_with(error)
+        handler._initiate_shutdown.assert_awaited_once_with(
+            fatal_error if shutdown_started else error
+        )
 
     @pytest.mark.asyncio
     @pytest.mark.core
