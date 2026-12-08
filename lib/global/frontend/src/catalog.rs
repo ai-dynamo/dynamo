@@ -12,11 +12,24 @@ use dynamo_global_router::Pool;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PoolSnapshot {
     pools: Vec<Pool>,
+    /// Models with a known pool that cannot take requests yet, for example
+    /// while no Relay has reported it ready. A request for one of them is
+    /// retried later rather than told that the model is not served.
+    unready: BTreeSet<String>,
 }
 
 impl PoolSnapshot {
     pub fn new(pools: Vec<Pool>) -> Self {
-        Self { pools }
+        Self {
+            pools,
+            unready: BTreeSet::new(),
+        }
+    }
+
+    /// `pools` can take requests; `unready` are models served by known pools
+    /// that cannot yet.
+    pub fn with_unready(pools: Vec<Pool>, unready: BTreeSet<String>) -> Self {
+        Self { pools, unready }
     }
 
     pub fn pools(&self) -> &[Pool] {
@@ -31,6 +44,11 @@ impl PoolSnapshot {
     /// Models served by at least one pool.
     pub fn models(&self) -> BTreeSet<&str> {
         self.pools.iter().map(|pool| pool.model.as_str()).collect()
+    }
+
+    /// Whether `model` has a known pool that cannot take requests yet.
+    pub fn is_unready(&self, model: &str) -> bool {
+        self.unready.contains(model)
     }
 }
 

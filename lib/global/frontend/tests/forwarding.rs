@@ -418,6 +418,41 @@ async fn models_follow_the_catalog() {
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
 }
 
+#[tokio::test]
+async fn unready_models_are_retried_not_unserved() {
+    let pool_frontend = echo_pool_frontend().await;
+    let global = global_frontend(Vec::new()).await;
+    let request = chat(MODEL, "hi", false);
+
+    // Its pool is known, but no Relay has reported it ready yet.
+    global
+        .pools
+        .send_replace(Arc::new(PoolSnapshot::with_unready(
+            Vec::new(),
+            [MODEL.to_owned()].into(),
+        )));
+    let response = post(&global.server.url, "v1/chat/completions", &request).await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(response.headers()["retry-after"], "1");
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["error"]["code"], 503);
+    // A model that no known pool serves is still not found.
+    let ghost = post(
+        &global.server.url,
+        "v1/chat/completions",
+        &chat("ghost", "hi", false),
+    )
+    .await;
+    assert_eq!(ghost.status(), StatusCode::NOT_FOUND);
+
+    let blue = pool("blue", MODEL, &pool_frontend.url);
+    global
+        .pools
+        .send_replace(Arc::new(PoolSnapshot::new(vec![blue])));
+    let response = post(&global.server.url, "v1/chat/completions", &request).await;
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
 async fn listed_models(global: &GlobalFrontend) -> Vec<String> {
     let response = client()
         .get(global.server.url.join("v1/models").unwrap())

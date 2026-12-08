@@ -130,18 +130,21 @@ impl Inner {
                 }
             }
         }
-        let pools = discovery
-            .pools()
+        let (pools, held): (Vec<_>, Vec<_>) = discovery.pools().iter().partition(|pool| {
+            !(self.requires_view)(pool)
+                || views
+                    .pool_views(&pool.id)
+                    .any(|(_, view)| view.ready_for(&pool.model))
+        });
+        // A model whose every known pool still waits for a ready Relay view
+        // is unready, not unserved.
+        let unready = held
             .iter()
-            .filter(|pool| {
-                !(self.requires_view)(pool)
-                    || views
-                        .pool_views(&pool.id)
-                        .any(|(_, view)| view.ready_for(&pool.model))
-            })
+            .map(|pool| &pool.model)
+            .filter(|model| !pools.iter().any(|pool| &pool.model == *model))
             .cloned()
             .collect();
-        let next = PoolSnapshot::new(pools);
+        let next = PoolSnapshot::with_unready(pools.into_iter().cloned().collect(), unready);
         self.snapshot.send_if_modified(|current| {
             if **current == next {
                 return false;
@@ -416,6 +419,41 @@ mod tests {
             )
             .unwrap(),
         )
+    }
+
+    #[tokio::test]
+    async fn a_model_waiting_for_a_ready_view_is_unready() {
+        let key = PoolKey::new("east", "dynamo", "blue").unwrap();
+        let blue = Pool::new(
+            &key,
+            "model",
+            "east",
+            vec!["http://blue:8000".parse().unwrap()],
+        );
+        let pool = blue.id.clone();
+        let (_sender, candidates) = watch::channel(Arc::new(PoolSnapshot::new(vec![blue])));
+        let cancel = CancellationToken::new();
+        let catalog = RelayGatedPoolCatalog::new(candidates, cancel.clone());
+        let current = catalog.subscribe();
+        assert!(current.borrow().pools().is_empty());
+        assert!(current.borrow().is_unready("model"));
+        assert!(!current.borrow().is_unready("other"));
+
+        let mut view = catalog.open(RelaySourceKey {
+            pool: pool.clone(),
+            service: pool.to_string(),
+            replica: "1".into(),
+        });
+        view.replace_state_snapshot(0, Some(state(1, false)))
+            .unwrap();
+        assert!(current.borrow().is_unready("model"));
+        view.upsert_state(1, state(1, true)).unwrap();
+        assert_eq!(current.borrow().pools().len(), 1);
+        assert!(!current.borrow().is_unready("model"));
+        drop(view);
+        assert!(current.borrow().pools().is_empty());
+        assert!(current.borrow().is_unready("model"));
+        cancel.cancel();
     }
 
     #[tokio::test]

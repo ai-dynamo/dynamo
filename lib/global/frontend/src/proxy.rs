@@ -14,7 +14,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, State};
-use axum::http::{HeaderMap, HeaderName, Method, StatusCode, Uri, header};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -214,6 +214,18 @@ async fn forward(
     let snapshot = proxy.pools.borrow().clone();
     let candidates = snapshot.pools_for(&model).collect::<Vec<_>>();
     if candidates.is_empty() {
+        if snapshot.is_unready(&model) {
+            // Its pools exist but cannot take requests yet, as while a new
+            // replica waits for their Relays: a client should retry, not
+            // conclude that the model is not served.
+            metrics.rejected(error_type::UNAVAILABLE);
+            let message = format!("model {model} has no pool ready to take requests yet");
+            let mut response = error(StatusCode::SERVICE_UNAVAILABLE, message);
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+            return response;
+        }
         metrics.rejected(error_type::NOT_FOUND);
         return error(
             StatusCode::NOT_FOUND,

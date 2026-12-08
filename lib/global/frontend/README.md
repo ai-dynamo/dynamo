@@ -30,9 +30,11 @@ selected pool's frontend, with the client's headers except hop-by-hop ones,
 including `x-dynamo-session-id`, `x-request-id`, and `authorization`. The pool's
 status, headers, and body come back unchanged, streamed or not, including its
 error responses and SSE keep-alives. A request whose model no pool serves gets
-404, and one whose pool cannot be reached gets 503. `/v1/models` lists the
-configured models, `/health` is healthy while some pool has a frontend, and
-`/live` always answers.
+404, and one whose pool cannot be reached gets 503. A model whose pools are
+known but none is ready to take requests, as while a replica that has just
+started waits for their Relays, gets 503 with `Retry-After: 1`. `/v1/models`
+lists the configured models, `/health` is healthy while some pool has a
+frontend, and `/live` always answers.
 
 ## Pool selection
 
