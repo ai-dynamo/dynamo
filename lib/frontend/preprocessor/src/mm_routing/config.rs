@@ -38,7 +38,7 @@ pub(super) fn read_model_config(
     Ok(config)
 }
 
-pub(super) fn read_json(model_dir: &Path, filename: &str) -> Result<Value> {
+fn read_json(model_dir: &Path, filename: &str) -> Result<Value> {
     let path = model_dir.join(filename);
     let raw = std::fs::read_to_string(&path)
         .with_context(|| format!("mm-routing: failed to read {}", path.display()))?;
