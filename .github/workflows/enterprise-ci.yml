@@ -84,7 +84,7 @@ jobs:
       archive_sources: false
       extra_build_args: |
         RUNTIME_IMAGE=${{ vars.ECR_REGISTRY }}/${{ vars.ECR_REPOSITORY }}
-        RUNTIME_IMAGE_TAG=nim-vllm-base-enterprise-20261126-dc8b3b1
+        RUNTIME_IMAGE_TAG=nim-vllm-base-enterprise-20261205-9e9a68c
     secrets: inherit
 
   sglang-build:
@@ -105,7 +105,7 @@ jobs:
       archive_sources: false
       extra_build_args: |
         RUNTIME_IMAGE=${{ vars.ECR_REGISTRY }}/${{ vars.ECR_REPOSITORY }}
-        RUNTIME_IMAGE_TAG=nim-sglang-base-enterprise-20261126-dc8b3b1
+        RUNTIME_IMAGE_TAG=nim-sglang-base-enterprise-20261205-9e9a68c
     secrets: inherit
 
   # ============================================================================
