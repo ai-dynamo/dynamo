@@ -2354,13 +2354,14 @@ impl ChoiceState {
         };
         let glm = std::mem::take(glm);
         let prefix = glm.prefix.as_deref().unwrap_or_default();
+        let prefix_len = prefix.len();
         let source = format!("{prefix}{}", glm.source);
         let result = unfinished_native_call(self.descriptor, &source, glm.starting_state).and_then(
             |start| {
                 let Some(start) = start else {
                     return Ok(None);
                 };
-                let start = start.saturating_sub(prefix.len());
+                let start = start.saturating_sub(prefix_len);
                 self.suppress_unfinished_call(glm.source.len() - start);
                 glm.replay(self.parser.as_mut(), start).map(Some)
             },
