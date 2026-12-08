@@ -104,8 +104,12 @@ pub type EngineBuild = Result<(EngineKind, WorkerConfig), DynamoError>;
 
 /// Builds the engine that talks to one target, usually by asking the engine what it is.
 ///
-/// A host calls it on every attempt to bring the engine up, so it must not cache a failed
-/// connection, and it must bound its own startup: no host cancels or times it out.
+/// The two hosts call it differently, and a factory must hold for both:
+/// - The direct host calls it on every probe until the engine serves, and never cancels it or
+///   times it out. So it must not cache a failed connection, and it must bound its own startup.
+/// - The sidecar host calls it once, and an error ends the process. A shutdown signal during
+///   startup drops the future at its current await. So it must be cancel-safe: dropping the
+///   future must release what it started.
 pub type EngineFactory = Arc<dyn Fn(EngineTarget) -> BoxFuture<'static, EngineBuild> + Send + Sync>;
 
 /// Parses one engine type's parameters and creates its factory. Called once per host, at startup.

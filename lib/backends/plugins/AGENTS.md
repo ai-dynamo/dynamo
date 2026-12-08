@@ -43,7 +43,7 @@ The frontend installs the shipped engine types and the image's catalog when the 
 - **List `EngineHost::Direct` only once direct mode is built and tested for the engine.** Registering an engine type for a host is the claim that it works there: `--direct-backend` serves every engine type that lists `Direct`.
 - **A sidecar with its own flags builds through the plugin with `run_target`.** It maps its typed flags to the engine type's parameters with `EngineParameters::from_serialize` and passes the engine's URL and its worker configuration.
 - **Names are unique.** A name that is already registered fails (`Duplicate`). The shipped engines register before the catalog, so a catalog cannot replace one.
-- **The factory bounds its own startup.** Hosts call it on every probe and never cancel it. Return a typed `DynamoError` (`error::cannot_connect`, `error::invalid_argument`); a direct host retries every error with backoff.
+- **The factory bounds its own startup and is cancel-safe.** The direct host calls it on every probe, never cancels it, and retries every error with backoff. The sidecar host calls it once: an error ends the process, and a shutdown signal during startup drops its future. Return a typed `DynamoError` (`error::cannot_connect`, `error::invalid_argument`).
 - **No `clap` in a plugin crate.** Settings come through `EngineParameters`; an engine's dedicated sidecar crate under `lib/sidecar/<engine>` keeps its own command line.
 
 ## Test
