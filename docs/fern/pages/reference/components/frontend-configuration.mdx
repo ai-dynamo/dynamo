@@ -218,7 +218,7 @@ router. See [Router Guide](../../developer-guide/knowledge-base/modular-componen
 
 ### KV scoring and cache locality
 
-KV mode defaults to `dynamo-two-tier-cost-fn`. Adjust its [load and cache thresholds](../../developer-guide/knowledge-base/modular-components/router/configuration-and-tuning.md#tune-a-policy) in `--router-policy-config`. The deprecated scoring flags below apply to the [additive cost policy](../../developer-guide/knowledge-base/modular-components/router/configuration-and-tuning.md#configure-the-additive-cost-policy), not the two-tier policy.
+KV mode defaults to `dynamo-two-tier-cost-fn`. Adjust its [load and cache thresholds](../../developer-guide/knowledge-base/modular-components/router/configuration-and-tuning.md#tune-a-policy) in `--router-policy-config`. The deprecated scoring flags below apply to the [additive cost policy](../../developer-guide/knowledge-base/modular-components/router/configuration-and-tuning.md#configure-the-additive-cost-policy), not the two-tier policy. Host and disk cache weights still affect cached-token estimates for prefill load tracking and queue ordering, regardless of which policy scores workers.
 
 <ParamField path="--load-aware / --no-load-aware" type="boolean" default="false">
   **Deprecated.** Use [policy parameters and explicit tracking settings](../../developer-guide/knowledge-base/modular-components/router/configuration-and-tuning.md#replace-the-load-aware-preset).
@@ -270,7 +270,7 @@ KV mode defaults to `dynamo-two-tier-cost-fn`. Adjust its [load and cache thresh
 </ParamField>
 
 <ParamField path="--shared-cache-multiplier" type="float">
-  **Deprecated.** Set `shared_cache_multiplier` in the additive cost policy parameters. The policy defaults to `0.5` when shared cache is enabled.
+  **Deprecated.** Set `shared_cache_multiplier` in the additive cost policy parameters. If you select that policy and enable shared cache, the multiplier defaults to `0.5`. The two-tier policy does not credit shared-cache hits.
 
   **Experimental.** Credit multiplier from `0.0` through `1.0` for external shared-cache hits.
 
