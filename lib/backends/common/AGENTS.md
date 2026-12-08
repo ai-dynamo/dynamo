@@ -235,8 +235,9 @@ aggregates it when present. `usage(prompt, completion)` computes
   `EngineKind` is public and `#[non_exhaustive]`: a `DirectEngineFactory`
   returns one, so it is how an engine of any kind reaches the direct-mode
   host. The two hosts share the enum and each serves a subset: `Worker`
-  serves `Llm` and `Raw` (it is built with `new` or `new_raw`, so it never
-  holds another kind), and the direct-mode host serves `Llm` and `Action`.
+  serves `Llm` and `Raw` (it is built with `new`, `new_raw` or `from_kind`,
+  and `run` rejects a kind it does not serve), and the direct-mode host
+  serves `Llm` and `Action`.
   A host rejects a kind it does not serve as a configuration error
   (`validate_model_input`, `validate_direct_engine`), and the forwarders
   carry an arm for every kind. That is deliberate: one enum is the one
