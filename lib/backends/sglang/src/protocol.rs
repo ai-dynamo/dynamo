@@ -11,6 +11,8 @@ use dynamo_backend_common::{
 };
 use serde_json::{Map, Value};
 
+use dynamo_backend_common::transport::v14::PromptField;
+
 use crate::client;
 use crate::proto as pb;
 use crate::proto::finish_reason::Kind as FinishKind;
@@ -111,6 +113,12 @@ pub(crate) fn build_generate_request(
         }),
         ignore_eos: request.stop_conditions.ignore_eos,
         n: sampling_options.n.map(i64::from),
+        logit_bias: sampling_options
+            .logit_bias
+            .iter()
+            .flatten()
+            .map(|(token_id, bias)| (token_id.to_string(), f64::from(*bias)))
+            .collect(),
         sampling_seed: sampling_options.seed,
         ..Default::default()
     };
@@ -550,16 +558,6 @@ fn validate_request(request: &PreprocessedRequest) -> Result<(), DynamoError> {
     if request.sampling_options.use_beam_search.unwrap_or(false) {
         return Err(client::invalid_request(
             "beam search is not represented by SGLang's native gRPC proto",
-        ));
-    }
-    if request
-        .sampling_options
-        .logit_bias
-        .as_ref()
-        .is_some_and(|bias| !bias.is_empty())
-    {
-        return Err(client::invalid_request(
-            "logit_bias is not supported by the SGLang sidecar",
         ));
     }
     if let Some(penalty) = request.sampling_options.length_penalty
@@ -1038,6 +1036,28 @@ pub(crate) fn extract_logprobs(
         positions.push(mapped);
     }
     Ok((Some(log_probs), Some(positions)))
+}
+
+/// Where `GenerateRequest` keeps the prompt's token ids: `input_ids` (field 3), its
+/// single-request arm (field 1), then `TokenIds.ids` (field 1).
+pub(crate) struct TokenIdsPrompt;
+
+impl PromptField for TokenIdsPrompt {
+    type Request = pb::GenerateRequest;
+    type Id = i64;
+    const PATH: &'static [u32] = &[3, 1, 1];
+
+    fn take_ids(request: &mut pb::GenerateRequest) -> Option<Vec<i64>> {
+        match request.input_ids.take() {
+            Some(pb::TokenIdsOrList {
+                value: Some(pb::token_ids_or_list::Value::One(token_ids)),
+            }) => Some(token_ids.ids),
+            other => {
+                request.input_ids = other;
+                None
+            }
+        }
+    }
 }
 
 #[cfg(test)]

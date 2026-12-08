@@ -15,6 +15,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from _routed_engine_fakes import FakeRoutedEngine as _FakeRoutedEngine
 from _routed_engine_fakes import FakeRoutedItem
+from _routed_engine_fakes import reported_tokens as _reported_tokens
 from _thinking_parity import THINKING_PARITY_CASES
 from _tool_guidance_parity import (
     TOOL_GUIDANCE_PARITY_CASES,
@@ -927,7 +928,10 @@ class TestReasoningParserMetadata:
         assert metadata.response_reasoning_ended is None
         assert metadata.parser_kwargs is None
 
-    def test_include_reasoning_false_only_marks_engine_reasoning_ended(self):
+    @pytest.mark.parametrize("backend_defers_grammar", [False, True])
+    def test_include_reasoning_false_preserves_configured_json_deferral(
+        self, backend_defers_grammar
+    ):
         from dynamo.frontend.vllm_processor import _build_reasoning_parser_metadata
 
         class FakeReasoningParser:
@@ -944,9 +948,11 @@ class TestReasoningParserMetadata:
             {"reasoning_effort": "low"},
             SimpleNamespace(include_reasoning=False),
             [1, 2, 3],
+            guided_decoding={"json": {"type": "object"}},
+            backend_defers_grammar=backend_defers_grammar,
         )
 
-        assert metadata.engine_reasoning_ended is True
+        assert metadata.engine_reasoning_ended is not backend_defers_grammar
         assert metadata.response_reasoning_ended is False
         assert metadata.parser_kwargs == {
             "chat_template_kwargs": {"reasoning_effort": "low"}
@@ -1685,6 +1691,47 @@ async def test_generator_vllm_validation_error_keeps_reason_for_client(
 
 
 @pytest.mark.asyncio
+@pytest.mark.core
+@pytest.mark.parametrize(
+    ("diagnostic", "expected_message"),
+    [
+        pytest.param(
+            "Unrecognized grammar diagnostic: "
+            "[18:15:10] /private/compiler.cc:123: private schema details",
+            "Invalid structured-output constraint",
+            id="unknown_compiler_diagnostic",
+        ),
+    ],
+)
+async def test_generator_vllm_unknown_validation_error_preserves_scoped_policy(
+    vllm_processor_module, diagnostic, expected_message
+):
+    from vllm.exceptions import VLLMValidationError
+
+    error = VLLMValidationError(diagnostic)
+
+    async def _inner(request, context=None):
+        raise error
+        yield  # pragma: no cover
+
+    processor = vllm_processor_module.VllmProcessor.__new__(
+        vllm_processor_module.VllmProcessor
+    )
+    processor._generator_inner = _inner
+    request = {
+        "model": "test",
+        "response_format": {"type": "json_object"},
+    }
+
+    with pytest.raises(InvalidArgument) as rejected:
+        await anext(processor.generator(request))
+
+    assert str(rejected.value) == expected_message
+    assert rejected.value.__cause__ is error
+    assert str(rejected.value.__cause__) == diagnostic
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("error_type", "expected_status"),
     [("VLLMNotFoundError", 404), ("VLLMUnprocessableEntityError", 422)],
@@ -2011,7 +2058,6 @@ async def test_include_reasoning_false_keeps_response_parser_active(
         request_id,
         request,
         dynamo_preproc,
-        tokens,
         vllm_preproc,
         post_processors,
         *,
@@ -2386,7 +2432,7 @@ async def _capture_rendered_reasoning_processors(
     captured = {}
 
     async def capture_generate_and_stream(
-        request_id, request, dynamo_preproc, tokens, vllm_preproc, post_processors, **_
+        request_id, request, dynamo_preproc, vllm_preproc, post_processors, **_
     ):
         captured["dynamo_preproc"] = dynamo_preproc
         captured["post"] = post_processors[0]
@@ -2872,7 +2918,6 @@ async def _run_generate(
             request_id,
             request if request is not None else {"model": MODEL},
             preproc,
-            preproc["token_ids"],
             vllm_preproc,
             post_processors,
             mm_routing_info=mm_routing_info,
@@ -2881,87 +2926,67 @@ async def _run_generate(
     ]
 
 
+def _parsed_steps(items):
+    """The parsed steps among what the processor yielded (the rest are events)."""
+    return [item for item in items if item.get("_dynamo_parsed")]
+
+
+def _step_text(steps, index=0):
+    return "".join(
+        (step.get("delta") or {}).get("content", "")
+        for step in steps
+        if step["index"] == index
+    )
+
+
 class TestRoutedEnginePath:
     @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        "stream,stream_options,intermediate_usage",
-        [
-            (True, None, False),
-            (True, {"include_usage": True}, False),
-            (True, {"include_usage": True, "continuous_usage_stats": False}, False),
-            (True, {"include_usage": False, "continuous_usage_stats": True}, False),
-            (True, {"include_usage": True, "continuous_usage_stats": True}, True),
-            (False, None, True),
-        ],
-    )
-    async def test_stream_usage_options_with_sparse_backend_metadata(
-        self, vllm_processor_module, stream, stream_options, intermediate_usage
+    async def test_steps_carry_tokens_and_the_engine_usage_reports(
+        self, vllm_processor_module
     ):
+        """Dynamo computes usage from each step's tokens and the engine's reports."""
+        reports = [
+            {
+                "prompt_tokens": 3,
+                "completion_tokens": 1,
+                "total_tokens": 4,
+                "prompt_tokens_details": {"cached_tokens": 0},
+            },
+            {
+                "prompt_tokens": 4,
+                "completion_tokens": 4,
+                "total_tokens": 8,
+                "prompt_tokens_details": {"cached_tokens": 2},
+            },
+        ]
         responses = [
-            {
-                "token_ids": [101],
-                "completion_usage": {
-                    "prompt_tokens": 3,
-                    "completion_tokens": 1,
-                    "total_tokens": 4,
-                    "prompt_tokens_details": {"cached_tokens": 0},
-                },
-            },
+            {"token_ids": [101], "completion_usage": reports[0]},
             {"token_ids": [102, 103]},
-            {
-                "token_ids": [104],
-                "completion_usage": {
-                    "prompt_tokens": 4,
-                    "completion_tokens": 4,
-                    "total_tokens": 8,
-                    "prompt_tokens_details": {"cached_tokens": 2},
-                },
-            },
+            {"token_ids": [104], "completion_usage": reports[1]},
             {"token_ids": [105]},
             {"token_ids": [], "finish_reason": "stop"},
         ]
         processor = _make_processor(vllm_processor_module, _FakeRoutedEngine(responses))
-        chunks = await _run_generate(
-            processor,
-            _base_preproc(),
-            request={
-                "model": MODEL,
-                "stream": stream,
-                "stream_options": stream_options,
-            },
-        )
+        steps = _parsed_steps(await _run_generate(processor, _base_preproc()))
 
-        assert len(chunks) == 5
-        assert ["usage" in chunk["data"] for chunk in chunks] == [
-            intermediate_usage,
-            intermediate_usage,
-            intermediate_usage,
-            intermediate_usage,
-            not stream or bool((stream_options or {}).get("include_usage")),
+        assert [step.get("token_ids", []) for step in steps] == [
+            [101],
+            [102, 103],
+            [104],
+            [105],
+            [],
         ]
-        expected_counts = [(3, 1, 0), (3, 3, 0), (4, 4, 2), (4, 5, 2), (4, 5, 2)]
-        for chunk, (prompt, completion, cached) in zip(chunks, expected_counts):
-            if "usage" in chunk["data"]:
-                usage = chunk["data"]["usage"]
-                assert usage["prompt_tokens"] == prompt
-                assert usage["completion_tokens"] == completion
-                assert usage["total_tokens"] == prompt + completion
-                assert usage["prompt_tokens_details"] == {"cached_tokens": cached}
-        assert responses[0]["completion_usage"]["completion_tokens"] == 1
+        assert [step.get("completion_usage") for step in steps] == [
+            reports[0],
+            None,
+            reports[1],
+            None,
+            None,
+        ]
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        "stream,stream_options,usage_while_held",
-        [
-            (True, None, False),
-            (True, {"include_usage": True}, False),
-            (True, {"include_usage": True, "continuous_usage_stats": True}, True),
-            # Unary responses are aggregated; usage arrives with the final chunk.
-            (False, None, False),
-        ],
-    )
     async def test_stream_usage_retains_metadata_from_suppressed_chunk(
-        self, vllm_processor_module, stream, stream_options, usage_while_held
+        self, vllm_processor_module
     ):
         class SuppressFirstDelta(_FakePostProcessor):
             def __init__(self):
@@ -2993,32 +3018,22 @@ class TestRoutedEnginePath:
         chunks = await _run_generate(
             processor,
             _base_preproc(),
-            request={
-                "model": MODEL,
-                "stream": stream,
-                "stream_options": stream_options,
-            },
             post_processors={0: SuppressFirstDelta()},
         )
-        assert len(chunks) == 2
-        if usage_while_held:
-            held = chunks[0]["data"]
-            assert held["choices"] == []
-            assert held["usage"]["completion_tokens"] == 2
-            assert held["usage"]["total_tokens"] == 5
-            assert held["usage"]["prompt_tokens_details"] == {"cached_tokens": 2}
-            assert held["llm_metrics"]["output_tokens"] == 2
-            assert "event" not in chunks[0]
-        else:
-            assert "data" not in chunks[0]
-            assert chunks[0]["event"] == "llm_metrics"
-        # The last chunk is unfinished, so only continuous or unary usage is due.
-        assert ("usage" in chunks[1]["data"]) == (usage_while_held or not stream)
-        if "usage" in chunks[1]["data"]:
-            usage = chunks[1]["data"]["usage"]
-            assert usage["completion_tokens"] == 3
-            assert usage["total_tokens"] == 6
-            assert usage["prompt_tokens_details"] == {"cached_tokens": 2}
+        # The suppressed delta's tokens and the engine's report still count.
+        assert chunks[0] == {
+            "_dynamo_parsed": True,
+            "index": 0,
+            "token_ids": [101, 102],
+            "completion_usage": {
+                "prompt_tokens": 3,
+                "completion_tokens": 2,
+                "total_tokens": 5,
+                "prompt_tokens_details": {"cached_tokens": 2},
+            },
+        }
+        assert chunks[1]["delta"] == {"content": "x"}
+        assert chunks[1]["token_ids"] == [103]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -3151,13 +3166,12 @@ class TestRoutedEnginePath:
             ),
         )
         preproc = _base_preproc()
-        chunks = [
-            item["data"]
+        steps = [
+            item
             async for item in processor._generate_and_stream(
                 "request-id",
                 {"model": MODEL, **request_options},
                 preproc,
-                preproc["token_ids"],
                 SimpleNamespace(
                     sampling_params=SimpleNamespace(n=1),
                     request_id="vllm-request",
@@ -3165,12 +3179,10 @@ class TestRoutedEnginePath:
                 ),
                 {0: _FakePostProcessor()},
             )
-            if "data" in item
         ]
 
-        assert len(chunks) == 1
-        assert chunks[0]["choices"][0]["logprobs"] is None
-        assert "prompt_logprobs" not in chunks[0]
+        assert len(steps) == 1
+        assert steps[0]["logprobs"] is None
         assert not processor.output_processor.request_states
 
     @pytest.mark.asyncio
@@ -3198,21 +3210,22 @@ class TestRoutedEnginePath:
             ),
             pytest.param(("hello STOP",), "close", id="single-close"),
             pytest.param(("hello STOP", "world"), "close", id="one-stop-close"),
+            pytest.param(
+                ("hello STOP", "world"),
+                "metadata-other-choice",
+                id="one-stop-metadata-other-choice",
+            ),
+            pytest.param(("hello STOP tail",), "empty", id="tokens-after-stop-empty"),
         ],
     )
-    @pytest.mark.parametrize("usage_mode", ["stream", "unary"])
     async def test_local_stop_preserves_late_backend_outcome(
-        self, tokenizer, texts, backend_end, usage_mode
+        self, tokenizer, texts, backend_end
     ):
         import dynamo.frontend.vllm_processor as module
 
         request = {
             "model": MODEL,
             "messages": [{"role": "user", "content": "Hello"}],
-            "stream": usage_mode == "stream",
-            "stream_options": (
-                {"include_usage": True} if usage_mode == "stream" else None
-            ),
             "prompt_logprobs": 0,
             "nvext": {"extra_fields": ["prompt_logprobs"]},
         }
@@ -3257,7 +3270,18 @@ class TestRoutedEnginePath:
             }
             for index, text in enumerate(texts)
         ]
-        output_tokens = sum(len(frame["token_ids"]) for frame in frames)
+        # vLLM drops the tokens after a stop string it matches inside a frame.
+        output_tokens = sum(
+            len(
+                tokenizer.encode(
+                    text[: text.index("STOP") + len("STOP")]
+                    if "STOP" in text
+                    else text,
+                    add_special_tokens=False,
+                )
+            )
+            for text in texts
+        )
         frames.append(
             {"token_ids": tokenizer.encode(" hidden", add_special_tokens=False)}
         )
@@ -3267,7 +3291,10 @@ class TestRoutedEnginePath:
             )
         elif backend_end != "eof":
             terminal = {"token_ids": [], "finish_reason": "length"}
-            if backend_end == "metadata":
+            if backend_end == "metadata-other-choice":
+                # The worker's report arrives on the other choice's last frame.
+                terminal["index"] = 1
+            if backend_end.startswith("metadata"):
                 terminal["engine_data"] = {"prompt_logprobs": payload}
                 terminal["completion_usage"] = {
                     "prompt_tokens": 7,
@@ -3281,20 +3308,23 @@ class TestRoutedEnginePath:
             elif backend_end == "abort":
                 terminal["finish_reason"] = "cancelled"
             frames.append(terminal)
-        if len(texts) == 2:
+        if len(texts) == 2 and backend_end != "metadata-other-choice":
             frames.append({"index": 1, "token_ids": [], "finish_reason": "length"})
         engine = _FakeRoutedEngine(frames)
         processor = _make_processor(module, engine)
         processor.output_processor = module.OutputProcessor(tokenizer, log_stats=False)
         response_stream = processor._generate_and_stream(
-            "external", request, _base_preproc(), tokens, vllm_preproc, posts
+            "external", request, _base_preproc(), vllm_preproc, posts
         )
 
+        # The stopped choice's last step waits for the worker's prompt logprobs;
+        # its tokens are reported at once.
         first = await anext(response_stream)
-        assert first["event"] == "llm_metrics"
-        assert json.loads(first["comment"][0])["output_tokens"] == len(
-            frames[0]["token_ids"]
-        )
+        assert first == {
+            "_dynamo_parsed": True,
+            "index": 0,
+            "token_ids": frames[0]["token_ids"],
+        }
         assert engine.yielded == 1
         assert len(processor.output_processor.request_states) == len(texts) - 1
         if backend_end == "close":
@@ -3305,13 +3335,12 @@ class TestRoutedEnginePath:
 
         envelopes = [first] + [item async for item in response_stream]
         assert not processor.output_processor.request_states
-        chunks = [item["data"] for item in envelopes if "data" in item]
-        choices = [choice for chunk in chunks for choice in chunk["choices"]]
+        steps = _parsed_steps(envelopes)
         if backend_end in {"error", "error-finish", "error-dict-finish", "abort"}:
             assert envelopes[-1]["event"] == "error"
             if backend_end == "error-dict-finish":
                 assert envelopes[-1]["comment"] == ["backend disconnected"]
-            assert not any(c["finish_reason"] for c in choices)
+            assert not any(step.get("finish_reason") for step in steps)
             return
         expected_frames = len(frames)
         if backend_end == "metadata" and all("STOP" in text for text in texts):
@@ -3320,61 +3349,36 @@ class TestRoutedEnginePath:
             expected_frames -= len(texts) - 1
         assert engine.yielded == expected_frames
         for index, text in enumerate(texts):
-            output = [choice for choice in choices if choice["index"] == index]
-            assert "".join(
-                c["delta"].get("content", "") for c in output
-            ) == text.replace("STOP", "")
-            assert [c["finish_reason"] for c in output if c["finish_reason"]] == [
-                "stop" if "STOP" in text else "length"
-            ]
-        if usage_mode == "stream":
-            assert all("prompt_logprobs" not in chunk for chunk in chunks)
-        else:
+            assert _step_text(steps, index) == text.partition("STOP")[0]
             assert [
-                chunk["prompt_logprobs"]
-                for chunk in chunks
-                if "prompt_logprobs" in chunk
-            ] == ([payload] if backend_end == "metadata" else [])
-        metadata = [
-            chunk["nvext"]["prompt_logprobs"] for chunk in chunks if "nvext" in chunk
-        ]
-        assert metadata == ([payload] if backend_end == "metadata" else [])
-        if backend_end == "metadata":
-            terminal_chunks = [
-                chunk
-                for chunk in chunks
-                if any(choice["finish_reason"] for choice in chunk["choices"])
-            ]
-            assert terminal_chunks
-            for chunk in terminal_chunks:
-                assert chunk["usage"] == {
-                    "prompt_tokens": 7,
-                    "completion_tokens": output_tokens,
-                    "total_tokens": 7 + output_tokens,
-                    "prompt_tokens_details": {"cached_tokens": 0},
-                    "completion_tokens_details": {"reasoning_tokens": 0},
-                }
-            assert terminal["completion_usage"]["completion_tokens"] == 999
-            assert "completion_tokens_details" not in terminal["completion_usage"]
-        metrics = [
-            item["data"]["llm_metrics"]
-            if "data" in item
-            else json.loads(item["comment"][0])
-            for item in envelopes
-            if "llm_metrics" in item.get("data", {})
-            or item.get("event") == "llm_metrics"
-        ]
-        assert sum(metric["chunk_tokens"] for metric in metrics) == output_tokens
-        assert [metric["output_tokens"] for metric in metrics] == sorted(
-            metric["output_tokens"] for metric in metrics
+                step["finish_reason"]
+                for step in steps
+                if step["index"] == index and step.get("finish_reason")
+            ] == ["stop" if "STOP" in text else "length"]
+        # The worker's late report reaches Dynamo once, as the worker sent it,
+        # on the choice whose frame carried it.
+        metadata = backend_end.startswith("metadata")
+        assert [
+            (step["index"], step["engine_data"])
+            for step in steps
+            if "engine_data" in step
+        ] == (
+            [(terminal.get("index", 0), {"prompt_logprobs": payload})]
+            if metadata
+            else []
         )
+        assert [
+            step["completion_usage"] for step in steps if "completion_usage" in step
+        ] == ([terminal["completion_usage"]] if metadata else [])
+        # A choice's reasoning tokens are counted once, on the step that ends it.
+        assert all(
+            ("reasoning_tokens" in step) == ("finish_reason" in step) for step in steps
+        )
+        # Tokens after a local stop are not reported.
+        assert _reported_tokens(steps) == output_tokens
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("count", [None, 0])
-    @pytest.mark.parametrize("include_nvext", [False, True])
-    async def test_prompt_logprobs_survive_buffered_output(
-        self, vllm_processor_module, count, include_nvext
-    ):
+    async def test_prompt_logprobs_survive_buffered_output(self, vllm_processor_module):
         payload = [None, {"17": {"logprob": -0.25, "rank": 1}}]
         processor = _make_processor(
             vllm_processor_module,
@@ -3411,42 +3415,92 @@ class TestRoutedEnginePath:
                 return choice
 
         processor.output_processor = OutputProcessor()
-        request = {"model": MODEL}
-        if count is not None:
-            request["prompt_logprobs"] = count
-        if include_nvext:
-            request["nvext"] = {"extra_fields": ["prompt_logprobs"]}
         preproc = _base_preproc()
-        chunks = [
-            item["data"]
+        steps = [
+            item
             async for item in processor._generate_and_stream(
                 "prompt-logprobs",
-                request,
+                {"model": MODEL, "prompt_logprobs": 0},
                 preproc,
-                preproc["token_ids"],
                 SimpleNamespace(
                     sampling_params=SimpleNamespace(n=1),
                     request_id="vllm-prompt-logprobs",
                 ),
                 {0: BufferedPostProcessor()},
             )
-            if "data" in item
         ]
 
-        assert len(chunks) == 1
-        assert chunks[0].get("prompt_logprobs") == (
-            payload if count is not None else None
-        )
-        assert chunks[0].get("nvext", {}).get("prompt_logprobs") == (
-            payload if include_nvext else None
-        )
-        assert "prompt_logprobs" not in chunks[0]["choices"][0]
+        # The engine data arrives before the parser releases anything; Dynamo
+        # keeps its prompt logprobs for the chunk that ends the choice.
+        assert steps[0] == {
+            "_dynamo_parsed": True,
+            "index": 0,
+            "token_ids": [101],
+            "engine_data": {"prompt_logprobs": payload},
+        }
+        assert steps[1]["delta"] == {"content": "x"}
+        assert steps[1]["finish_reason"] == "stop"
+        assert len(steps) == 2
 
     @pytest.mark.asyncio
+    async def test_local_stop_in_the_workers_last_frame_is_the_reported_stop(
+        self, tokenizer
+    ):
+        """A stop string matched in the frame that also ends the worker's stream
+        is the reported stop, and the tokens after it are not reported."""
+        import dynamo.frontend.vllm_processor as module
+
+        request = {"model": MODEL, "messages": [{"role": "user", "content": "Hello"}]}
+        sampling_params = SamplingParams(
+            max_tokens=16, stop=["STOP"], output_kind=module.RequestOutputKind.DELTA
+        )
+        tokens = tokenizer.encode("Hello", add_special_tokens=False)
+        vllm_preproc = module.EngineCoreRequest(
+            request_id="internal",
+            external_req_id="external",
+            prompt_token_ids=tokens,
+            mm_features=None,
+            sampling_params=sampling_params,
+            pooling_params=None,
+            arrival_time=0.0,
+            lora_request=None,
+            cache_salt=None,
+            data_parallel_rank=None,
+        )
+        posts = {
+            0: StreamingPostProcessor(
+                tokenizer=tokenizer,
+                request_for_sampling=prepost_module.ChatCompletionRequest.model_validate(
+                    request
+                ),
+                sampling_params=sampling_params,
+                prompt_token_ids=tokens,
+                tool_parser=None,
+                reasoning_parser_class=None,
+                chat_template_kwargs={},
+            )
+        }
+        frame_ids = tokenizer.encode("hello STOP tail", add_special_tokens=False)
+        kept_ids = tokenizer.encode("hello STOP", add_special_tokens=False)
+        engine = _FakeRoutedEngine(
+            [{"token_ids": frame_ids, "finish_reason": "eos", "stop_reason": 2}]
+        )
+        processor = _make_processor(module, engine)
+        processor.output_processor = module.OutputProcessor(tokenizer, log_stats=False)
+
+        steps = [
+            step
+            async for step in processor._generate_and_stream(
+                "external", request, _base_preproc(), vllm_preproc, posts
+            )
+        ]
+
+        assert sum((step.get("token_ids") or [] for step in steps), []) == kept_ids
+        last = steps[-1]
+        assert last["finish_reason"] == "stop"
+        assert last["stop_reason"] == "STOP"
+
     @pytest.mark.parametrize("late_prompt_logprobs", [None, "metadata", "eof"])
-    @pytest.mark.parametrize(
-        "usage_mode", ["unary", "stream", "continuous", "stream-default", "no-usage"]
-    )
     @pytest.mark.parametrize(
         "n,other_request,backend_usage,natural_finish_first",
         [
@@ -3472,10 +3526,9 @@ class TestRoutedEnginePath:
         backend_usage,
         natural_finish_first,
         late_prompt_logprobs,
-        usage_mode,
         real_vllm_processor_module,
     ):
-        """Stopped choices must not inflate usage, even when the worker sends it."""
+        """Stopped choices must not inflate the reported tokens."""
         module = real_vllm_processor_module
 
         sampling_params = SamplingParams(
@@ -3563,12 +3616,7 @@ class TestRoutedEnginePath:
             )
             for index in range(n)
         }
-        request_data = {"model": MODEL, "stream": usage_mode != "unary"}
-        if usage_mode in {"stream", "continuous", "no-usage"}:
-            request_data["stream_options"] = {
-                "include_usage": usage_mode != "no-usage",
-                "continuous_usage_stats": usage_mode != "stream",
-            }
+        request_data = {"model": MODEL}
         if late_prompt_logprobs:
             request_data.update(
                 prompt_logprobs=0,
@@ -3577,52 +3625,37 @@ class TestRoutedEnginePath:
         chunks = [
             chunk
             async for chunk in processor._generate_and_stream(
-                "local-stop", request_data, {}, [1], vllm_request, posts
+                "local-stop", request_data, {}, vllm_request, posts
             )
         ]
 
         assert routed_engine.yielded == expected_chunks
-        data = [chunk["data"] for chunk in chunks if "data" in chunk]
-        choices = [choice for frame in data for choice in frame["choices"]]
+        steps = _parsed_steps(chunks)
+        assert steps == chunks
+        assert {index: _step_text(steps, index) for index in range(n)} == (
+            {0: "hello ", 1: "other answer"} if n > 1 else {0: "hello "}
+        )
         assert {
-            index: "".join(
-                choice["delta"].get("content", "")
-                for choice in choices
-                if choice["index"] == index
-            )
-            for index in range(n)
-        } == ({0: "hello ", 1: "other answer"} if n > 1 else {0: "hello "})
-        assert {
-            choice["index"]: choice["finish_reason"]
-            for choice in choices
-            if choice["finish_reason"]
+            step["index"]: step["finish_reason"]
+            for step in steps
+            if step.get("finish_reason")
         } == ({0: "stop", 1: "length"} if n > 1 else {0: "stop"})
-        if usage_mode in {"stream-default", "no-usage"}:
-            assert all("usage" not in frame for frame in data)
-        else:
-            assert data[-1]["usage"]["completion_tokens"] == expected_tokens
-            assert data[-1]["usage"]["prompt_tokens"] == expected_prompt_tokens
-            assert (
-                data[-1]["usage"]["total_tokens"]
-                == expected_prompt_tokens + expected_tokens
-            )
-            if backend_usage:
-                assert data[-1]["usage"]["prompt_tokens_details"] == {
-                    "cached_tokens": 64
-                }
-        assert [
-            frame["nvext"]["prompt_logprobs"] for frame in data if "nvext" in frame
-        ] == ([prompt_payload] if late_prompt_logprobs == "metadata" else [])
-        metrics = [
-            chunk["data"]["llm_metrics"]
-            if "data" in chunk
-            else json.loads(chunk["comment"][0])
-            for chunk in chunks
-            if "llm_metrics" in chunk.get("data", {})
-            or chunk.get("event") == "llm_metrics"
+        assert _reported_tokens(steps) == expected_tokens
+        # The worker's reports reach Dynamo as sent: it takes the prompt count
+        # and details from them, and counts completion tokens from the steps.
+        reports = [
+            step["completion_usage"] for step in steps if "completion_usage" in step
         ]
-        assert metrics[-1]["output_tokens"] == expected_tokens
-        assert sum(metric["chunk_tokens"] for metric in metrics) == expected_tokens
+        if backend_usage:
+            assert reports[0]["prompt_tokens"] == expected_prompt_tokens
+            assert reports[0]["prompt_tokens_details"] == {"cached_tokens": 64}
+        else:
+            assert reports == []
+        assert [step["engine_data"] for step in steps if "engine_data" in step] == (
+            [{"prompt_logprobs": prompt_payload}]
+            if late_prompt_logprobs == "metadata"
+            else []
+        )
         assert set(processor.output_processor.request_states) == (
             {"unrelated"} if other_request else set()
         )
@@ -3722,7 +3755,6 @@ class TestRoutedEnginePath:
                 "request-id",
                 {"model": MODEL},
                 preproc,
-                preproc["token_ids"],
                 vllm_preproc,
                 {0: _FakePostProcessor()},
                 mm_routing_info=None,
@@ -3758,44 +3790,28 @@ class TestRoutedEnginePath:
         }
 
     @pytest.mark.asyncio
-    async def test_routed_stream_produces_openai_chunks(self, vllm_processor_module):
+    async def test_routed_stream_yields_parsed_steps(self, vllm_processor_module):
         routed_engine = _FakeRoutedEngine(
             [{"token_ids": [101], "index": 0, "finish_reason": None}]
         )
         processor = _make_processor(vllm_processor_module, routed_engine)
 
-        chunks = await _run_generate(processor, _base_preproc())
+        steps = await _run_generate(processor, _base_preproc())
 
-        assert len(chunks) == 1
-        envelope = chunks[0]
-
-        assert envelope["_dynamo_annotated"] is True
-        assert envelope["data"] == {
-            "id": "chatcmpl-request-id",
-            "choices": [
-                {
-                    "index": 0,
-                    "delta": {"content": "x"},
-                    "finish_reason": None,
-                    "logprobs": None,
-                }
-            ],
-            "created": envelope["data"]["created"],
-            "model": MODEL,
-            "object": "chat.completion.chunk",
-            "llm_metrics": {
-                "input_tokens": 3,
-                "output_tokens": 1,
-                "chunk_tokens": 1,
-            },
-        }
-
-        assert "event" not in envelope
-        assert "comment" not in envelope
+        # Dynamo builds the chunk: the step has no id, usage or metrics.
+        assert steps == [
+            {
+                "_dynamo_parsed": True,
+                "index": 0,
+                "delta": {"content": "x"},
+                "logprobs": None,
+                "token_ids": [101],
+            }
+        ]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("context_id", ["ctx-123", None])
-    async def test_routed_stream_keeps_caller_request_id(
+    async def test_routed_stream_passes_the_caller_context(
         self, vllm_processor_module, context_id
     ):
         routed_engine = _FakeRoutedEngine(
@@ -3806,66 +3822,15 @@ class TestRoutedEnginePath:
         )
         processor = _make_processor(vllm_processor_module, routed_engine)
 
-        chunks = await _run_generate(
+        steps = await _run_generate(
             processor,
             _base_preproc(),
             request_id="resolved-request",
             context=_FakeContext(context_id),
         )
 
-        assert [chunk["data"]["id"] for chunk in chunks] == [
-            "chatcmpl-resolved-request",
-            "chatcmpl-resolved-request",
-        ]
+        assert len(steps) == 2
         assert routed_engine.kwargs[0]["context"].id() == context_id
-
-    @pytest.mark.asyncio
-    async def test_routed_stream_emits_multimodal_counts(self, vllm_processor_module):
-        # The Rust postprocessor is bypassed on this path, so the processor must
-        # emit per-request multimodal content-part counts itself.
-        routed_engine = _FakeRoutedEngine(
-            [{"token_ids": [101], "index": 0, "finish_reason": None}]
-        )
-        processor = _make_processor(vllm_processor_module, routed_engine)
-
-        request = {
-            "model": MODEL,
-            "messages": [
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": "compare"},
-                        {"type": "image_url", "image_url": {"url": "http://x/a.png"}},
-                        {"type": "image_url", "image_url": {"url": "http://x/b.png"}},
-                        {"type": "video_url", "video_url": {"url": "http://x/c.mp4"}},
-                    ],
-                }
-            ],
-        }
-        preproc = _base_preproc()
-        chunks = [
-            item
-            async for item in processor._generate_and_stream(
-                "request-id",
-                request,
-                preproc,
-                preproc["token_ids"],
-                SimpleNamespace(
-                    sampling_params=SimpleNamespace(n=1),
-                    request_id="vllm-request",
-                    external_req_id=None,
-                ),
-                {0: _FakePostProcessor()},
-                mm_routing_info=None,
-                context=None,
-            )
-        ]
-
-        metrics = chunks[0]["data"]["llm_metrics"]
-        assert metrics["image_count"] == 2
-        assert metrics["video_count"] == 1
-        # audio has zero parts, so the key is omitted from the emitted metrics.
-        assert metrics.get("audio_count") is None
 
 
 OBJECT_TYPED_TOOL_REQUEST = {
@@ -4021,6 +3986,7 @@ class TestPreprocessRawRequestControls:
                 "messages": [{"role": "user", "content": "Hello"}],
                 "chat_template_args": {"enable_thinking": False},
             },
+            structural_tag_backend="auto",
             tokenizer=tokenizer,
             renderer=self._renderer(),
             tool_parser_class=None,
@@ -4037,6 +4003,7 @@ class TestPreprocessRawRequestControls:
                 "messages": [{"role": "user", "content": "Hello"}],
                 "thinking": True,
             },
+            structural_tag_backend="auto",
             tokenizer=tokenizer,
             renderer=self._renderer(),
             tool_parser_class=None,
@@ -4177,6 +4144,7 @@ class TestReasoningParserGuidanceForwarding:
         kwargs.setdefault("tool_parser_class", None)
         return await prepost_module.preprocess_chat_request(
             request if request is not None else self._request(),
+            structural_tag_backend="auto",
             tokenizer=tokenizer,
             renderer=self._renderer(),
             **kwargs,
@@ -4951,6 +4919,7 @@ class TestToolCallGuidedDecoding:
     ):
         result = await prepost_module.preprocess_chat_request(
             {**TOOL_REQUEST, "tool_choice": "required"},
+            structural_tag_backend="auto",
             tokenizer=tokenizer,
             renderer=SimpleNamespace(
                 render_messages_async=AsyncMock(
@@ -4977,6 +4946,7 @@ class TestToolCallGuidedDecoding:
     ):
         result = await prepost_module.preprocess_chat_request(
             {**TOOL_REQUEST, "tool_choice": "required"},
+            structural_tag_backend="auto",
             tokenizer=tokenizer,
             renderer=SimpleNamespace(
                 render_messages_async=AsyncMock(
@@ -5035,6 +5005,7 @@ class TestToolCallGuidedDecoding:
         }
         result = await prepost_module.preprocess_chat_request(
             request,
+            structural_tag_backend="auto",
             tokenizer=tokenizer,
             renderer=SimpleNamespace(
                 render_messages_async=AsyncMock(
@@ -5099,6 +5070,7 @@ class TestToolCallGuidedDecoding:
                 "tool_choice": "auto",
                 **assistant_constraint,
             },
+            structural_tag_backend="auto",
             tokenizer=tokenizer,
             renderer=SimpleNamespace(
                 render_messages_async=AsyncMock(
@@ -5191,6 +5163,7 @@ class TestToolCallGuidedDecoding:
                 "tool_choice": tool_choice,
                 "response_format": response_format,
             },
+            structural_tag_backend="auto",
             tokenizer=tokenizer,
             renderer=SimpleNamespace(
                 render_messages_async=AsyncMock(
@@ -5337,6 +5310,7 @@ class TestToolCallGuidedDecoding:
 
         result = await prepost_module.preprocess_chat_request(
             request,
+            structural_tag_backend="auto",
             tokenizer=tokenizer,
             renderer=SimpleNamespace(
                 render_messages_async=AsyncMock(
@@ -5823,12 +5797,6 @@ class TestReasoningTokenAccounting:
             logprobs=None,
         )
 
-    @staticmethod
-    def _annotator(*posts):
-        from dynamo.frontend.vllm_processor import _ReasoningUsageAnnotator
-
-        return _ReasoningUsageAnnotator({i: p for i, p in enumerate(posts)})
-
     # -- streaming classification ------------------------------------------
 
     def test_streaming_counts_reasoning_only_not_the_answer(self, tokenizer):
@@ -5862,8 +5830,6 @@ class TestReasoningTokenAccounting:
         assert choice is None or "reasoning_content" not in (choice.get("delta") or {})
         # ...but the tokens are accounted anyway.
         assert post.reasoning_token_total == 3
-        annotated = self._annotator(post).annotate({"completion_tokens": 10})
-        assert annotated["completion_tokens_details"]["reasoning_tokens"] == 3
 
     # -- P1 #2: survive non-streaming tool buffering ------------------------
 
@@ -5878,8 +5844,6 @@ class TestReasoningTokenAccounting:
         post.process_output(self._out("</think>answer", [3], finish_reason="stop"))
 
         assert post.reasoning_token_total > 0
-        annotated = self._annotator(post).annotate({"completion_tokens": 20})
-        assert annotated["completion_tokens_details"]["reasoning_tokens"] > 0
 
     def test_non_streaming_buffering_counts_even_when_suppressed(self, tokenizer):
         """Both projections at once: buffered AND include_reasoning=false."""
@@ -5983,49 +5947,6 @@ class TestReasoningTokenAccounting:
         for tid in ids:
             post.process_output(self._out(tokenizer.decode([tid]), [tid]))
         assert post.reasoning_token_total == native == 1
-
-    # -- annotation ---------------------------------------------------------
-
-    def test_total_sums_across_choices(self, tokenizer):
-        a, b = self._post(tokenizer), self._post(tokenizer)
-        a.process_output(self._out("x", [1, 2]))
-        b.process_output(self._out("y", [3, 4, 5]))
-        assert self._annotator(a, b).total == 5
-
-    def test_annotate_fills_when_absent_and_does_not_mutate_input(self, tokenizer):
-        post = self._post(tokenizer)
-        post.process_output(self._out("x", [1, 2]))
-        usage = {"completion_tokens": 100}
-        out = self._annotator(post).annotate(usage)
-        assert out["completion_tokens_details"]["reasoning_tokens"] == 2
-        assert "completion_tokens_details" not in usage
-
-    def test_annotate_preserves_a_positive_backend_value(self, tokenizer):
-        post = self._post(tokenizer)
-        post.process_output(self._out("x", [1, 2]))
-        usage = {"completion_tokens_details": {"reasoning_tokens": 7}}
-        annotated = self._annotator(post).annotate(usage)
-        assert annotated["completion_tokens_details"]["reasoning_tokens"] == 7
-
-    def test_annotate_replaces_a_zero_backend_value(self, tokenizer):
-        post = self._post(tokenizer)
-        post.process_output(self._out("x", [1, 2]))
-        usage = {"completion_tokens_details": {"reasoning_tokens": 0}}
-        annotated = self._annotator(post).annotate(usage)
-        assert annotated["completion_tokens_details"]["reasoning_tokens"] == 2
-
-    @pytest.mark.parametrize("backend", [-1, -100, None, "7"])
-    def test_annotate_replaces_a_non_positive_backend_value(self, tokenizer, backend):
-        """Only a POSITIVE backend count is authoritative.
-
-        -1 is truthy, so a plain falsiness check preserved it and reported a
-        negative reasoning_tokens to the client.
-        """
-        post = self._post(tokenizer)
-        post.process_output(self._out("x", [1, 2]))
-        usage = {"completion_tokens_details": {"reasoning_tokens": backend}}
-        annotated = self._annotator(post).annotate(usage)
-        assert annotated["completion_tokens_details"]["reasoning_tokens"] == 2
 
 
 def test_sampling_logprobs_count_accepts_chat_bool(vllm_processor_module):
@@ -6472,10 +6393,16 @@ def _prompt_reasoning_parser(start: str | None = "<think>"):
         reasoning_end_str = None
 
         def __init__(self, tokenizer, chat_template_kwargs=None, model_config=None):
-            del tokenizer, chat_template_kwargs, model_config
+            self.tokenizer = tokenizer
 
         def adjust_request(self, request):
             return request
+
+        def is_reasoning_end(self, prompt_token_ids):
+            if start is None:
+                return True
+            prompt = self.tokenizer.decode(prompt_token_ids, skip_special_tokens=False)
+            return prompt.rfind(start) <= prompt.rfind("</think>")
 
     return PromptReasoningParser
 
@@ -6516,6 +6443,7 @@ class TestToolCallGrammarReasoningStart:
             request["chat_template_kwargs"] = chat_template_kwargs
         result = await prepost_module.preprocess_chat_request(
             request,
+            structural_tag_backend="auto",
             tokenizer=tokenizer,
             renderer=SimpleNamespace(
                 render_messages_async=AsyncMock(
@@ -6627,6 +6555,7 @@ class TestToolCallGrammarReasoningStart:
         )
         result = await prepost_module.preprocess_chat_request(
             {**TOOL_REQUEST, "tool_choice": "auto"},
+            structural_tag_backend="auto",
             tokenizer=tokenizer,
             renderer=SimpleNamespace(
                 render_messages_async=AsyncMock(
@@ -6756,6 +6685,8 @@ class TestResponseFormatReasoningStart:
         response_format=None,
         extra=None,
         extra_kwargs=None,
+        structural_tag_backend="auto",
+        backend_defers_grammar=None,
     ):
         """Preprocess a JSON request whose rendered prompt is ``prompt_text``.
 
@@ -6769,6 +6700,7 @@ class TestResponseFormatReasoningStart:
         }
         result = await prepost_module.preprocess_chat_request(
             request,
+            structural_tag_backend=structural_tag_backend,
             tokenizer=tokenizer,
             renderer=SimpleNamespace(
                 render_messages_async=AsyncMock(
@@ -6785,6 +6717,11 @@ class TestResponseFormatReasoningStart:
             tool_parser_class=None,
             reasoning_parser_class=reasoning_parser_class,
             structural_tag_excludes_reasoning=structural_tag_excludes_reasoning,
+            backend_defers_grammar=(
+                structural_tag_excludes_reasoning
+                if backend_defers_grammar is None
+                else backend_defers_grammar
+            ),
             **(extra_kwargs or {}),
         )
         return result.guided_decoding
@@ -7144,3 +7081,252 @@ class TestBufferedToolPathReasoningSplit:
 
         assert content == '{"city":"Paris"}'
         assert reasoning == "Reasoning here."
+
+
+@pytest.mark.parametrize(
+    "backend",
+    ["auto", "xgrammar", "guidance", "outlines", "lm-format-enforcer", None, "future"],
+)
+@pytest.mark.parametrize("schema", [False, True])
+@pytest.mark.parametrize("defers", [False, True])
+@pytest.mark.asyncio
+async def test_response_format_backend_support(tokenizer, backend, schema, defers):
+    response_format = (
+        {
+            "type": "json_schema",
+            "json_schema": {"name": "answer", "schema": _JSON_SCHEMA},
+        }
+        if schema
+        else {"type": "json_object"}
+    )
+    kwargs = dict(
+        prompt_text="<think>",
+        reasoning_parser_class=_prompt_reasoning_parser_with_end(),
+        response_format=response_format,
+        structural_tag_backend=backend,
+        backend_defers_grammar=defers,
+    )
+    if not defers and backend in ("guidance", "outlines", "lm-format-enforcer"):
+        with pytest.raises(InvalidArgument, match="backend.*structural tag"):
+            await TestResponseFormatReasoningStart._guided(tokenizer, **kwargs)
+    else:
+        guidance = await TestResponseFormatReasoningStart._guided(tokenizer, **kwargs)
+        assert set(guidance) == ({"json"} if defers else {"structural_tag"})
+
+
+@pytest.mark.asyncio
+async def test_reasoning_boundary_override_is_not_engine_deferral(tokenizer):
+    with pytest.raises(InvalidArgument, match="backend.*structural tag"):
+        await TestResponseFormatReasoningStart._guided(
+            tokenizer,
+            prompt_text="<think>",
+            reasoning_parser_class=_prompt_reasoning_parser_with_end(),
+            structural_tag_backend="guidance",
+            structural_tag_excludes_reasoning=True,
+            backend_defers_grammar=False,
+        )
+
+
+@pytest.mark.parametrize(
+    "backend", ["guidance", "outlines", "lm-format-enforcer", None]
+)
+@pytest.mark.asyncio
+async def test_closed_reasoning_keeps_native_json_on_incompatible_backend(
+    tokenizer, backend
+):
+    guidance = await TestResponseFormatReasoningStart._guided(
+        tokenizer,
+        prompt_text="<think>done</think>\n",
+        reasoning_parser_class=_prompt_reasoning_parser_with_end(),
+        structural_tag_backend=backend,
+    )
+    assert guidance == {"json": {"type": "object"}}
+
+
+class _BackendTestToolParser(_ReasoningRecordingToolParser):
+    supports_required_and_named = True
+
+
+class _BackendNativeToolParser(_BackendTestToolParser):
+    supports_required_and_named = False
+
+
+class _BackendBareJsonToolParser(_BackendTestToolParser):
+    def adjust_request(self, request):
+        request.structured_outputs = StructuredOutputsParams(
+            json=prepost_module.get_json_schema_from_tools(
+                request.tool_choice, request.tools
+            )
+        )
+        return request
+
+
+class _BackendDifferentJsonToolParser(_BackendTestToolParser):
+    def adjust_request(self, request):
+        request.structured_outputs = StructuredOutputsParams(json={"type": "object"})
+        return request
+
+
+@pytest.mark.parametrize(
+    "choice", ["required", {"type": "function", "function": {"name": "get_weather"}}]
+)
+@pytest.mark.parametrize(
+    "backend,prompt,defers,parser,rejected",
+    [
+        ("guidance", "Answer:", False, _BackendTestToolParser, False),
+        ("guidance", "Answer:", False, _BackendBareJsonToolParser, False),
+        ("guidance", "Answer:", False, _BackendDifferentJsonToolParser, True),
+        ("guidance", "<think>", False, _BackendTestToolParser, True),
+        ("guidance", "<think>partial reasoning", False, _BackendTestToolParser, True),
+        ("guidance", "<think>", True, _BackendTestToolParser, True),
+        ("guidance", "Answer:", False, _BackendNativeToolParser, True),
+        ("outlines", "Answer:", False, _BackendTestToolParser, True),
+        ("lm-format-enforcer", "Answer:", False, _BackendTestToolParser, True),
+        (None, "Answer:", False, _BackendTestToolParser, False),
+    ],
+)
+@pytest.mark.asyncio
+async def test_forced_tool_backend_fallback_preserves_boundary(
+    tokenizer, monkeypatch, choice, backend, prompt, defers, parser, rejected
+):
+    monkeypatch.setattr(prepost_module, "get_model_structural_tag", None)
+    request = deepcopy({**TOOL_REQUEST, "tool_choice": choice})
+    request["tools"][0]["function"]["parameters"] = {
+        "type": "object",
+        "properties": {"n": {"type": "integer", "minimum": 5}},
+        "required": ["n"],
+        "additionalProperties": False,
+    }
+    kwargs = dict(
+        tokenizer=tokenizer,
+        renderer=SimpleNamespace(
+            render_messages_async=AsyncMock(
+                return_value=(
+                    None,
+                    {
+                        "prompt_token_ids": tokenizer.encode(
+                            prompt,
+                            add_special_tokens=False,
+                        )
+                    },
+                )
+            )
+        ),
+        tool_parser_class=parser,
+        reasoning_parser_class=_prompt_reasoning_parser_with_end(),
+        structural_tag_mode="on",
+        structural_tag_backend=backend,
+        backend_defers_grammar=defers,
+        structural_tag_excludes_reasoning=defers,
+    )
+    if rejected:
+        with pytest.raises(InvalidArgument, match="backend.*structural tag"):
+            await prepost_module.preprocess_chat_request(request, **kwargs)
+    else:
+        result = await prepost_module.preprocess_chat_request(request, **kwargs)
+        if backend is None:
+            assert set(result.guided_decoding) == {"structural_tag"}
+            assert not result.uses_dynamo_json_tool_call_fallback
+            known = await prepost_module.preprocess_chat_request(
+                request, **(kwargs | {"structural_tag_backend": "auto"})
+            )
+            assert result.guided_decoding == known.guided_decoding
+            return
+        assert set(result.guided_decoding) == {"json"}
+        assert result.uses_dynamo_json_tool_call_fallback is True
+        assert result.guided_decoding[
+            "json"
+        ] == prepost_module.get_json_schema_from_tools(
+            result.request_for_sampling.tool_choice, result.request_for_sampling.tools
+        )
+
+
+@pytest.mark.parametrize("schema_mode", ["auto", "strict"])
+@pytest.mark.asyncio
+async def test_tool_fallback_respects_explicitly_relaxed_arguments(
+    tokenizer, monkeypatch, schema_mode
+):
+    monkeypatch.setattr(prepost_module, "get_model_structural_tag", None)
+    request = deepcopy({**TOOL_REQUEST, "tool_choice": "required"})
+    request["tools"][0]["function"]["strict"] = False
+    kwargs = dict(
+        tokenizer=tokenizer,
+        renderer=TestPreprocessRawRequestControls._renderer(),
+        tool_parser_class=_BackendTestToolParser,
+        structural_tag_mode="on",
+        structural_tag_schema=schema_mode,
+        structural_tag_backend="guidance",
+    )
+    if schema_mode == "auto":
+        with pytest.raises(InvalidArgument, match="'guidance'.*structural tag"):
+            await prepost_module.preprocess_chat_request(request, **kwargs)
+    else:
+        result = await prepost_module.preprocess_chat_request(request, **kwargs)
+        assert set(result.guided_decoding) == {"json"}
+        assert result.uses_dynamo_json_tool_call_fallback
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+@pytest.mark.asyncio
+async def test_backend_check_after_tool_guidance_precedence(
+    tokenizer, monkeypatch, explicit
+):
+    monkeypatch.setattr(prepost_module, "get_model_structural_tag", None)
+    request = {**TOOL_REQUEST, "tool_choice": "auto"}
+    if explicit:
+        request["guided_json"] = _JSON_SCHEMA
+    kwargs = dict(
+        tokenizer=tokenizer,
+        renderer=TestPreprocessRawRequestControls._renderer(),
+        tool_parser_class=_BackendTestToolParser,
+        structural_tag_mode="on",
+        structural_tag_scope="always",
+        structural_tag_backend="guidance",
+    )
+    if explicit:
+        result = await prepost_module.preprocess_chat_request(request, **kwargs)
+        assert result.guided_decoding == {"json": _JSON_SCHEMA}
+    else:
+        with pytest.raises(InvalidArgument, match="backend.*structural tag"):
+            await prepost_module.preprocess_chat_request(request, **kwargs)
+
+
+@pytest.mark.parametrize("backend", ["guidance", None])
+@pytest.mark.parametrize("parser_generated", [False, True])
+@pytest.mark.asyncio
+async def test_backend_checks_surviving_caller_and_parser_tags(
+    tokenizer, parser_generated, backend
+):
+    request = TestReasoningParserGuidanceForwarding._request()
+    if not parser_generated:
+        request.pop("response_format")
+        request["structured_outputs"] = {
+            "structural_tag": json.dumps(
+                {
+                    "type": "structural_tag",
+                    "format": {
+                        "type": "json_schema",
+                        "json_schema": {"type": "object"},
+                    },
+                }
+            )
+        }
+    kwargs = dict(
+        tokenizer=tokenizer,
+        renderer=TestPreprocessRawRequestControls._renderer(),
+        tool_parser_class=None,
+        reasoning_parser_class=_FakeStructuralTagReasoningParser
+        if parser_generated
+        else None,
+        structural_tag_backend=backend,
+    )
+    if backend == "guidance":
+        with pytest.raises(InvalidArgument, match="backend.*structural tag"):
+            await prepost_module.preprocess_chat_request(request, **kwargs)
+    else:
+        result = await prepost_module.preprocess_chat_request(request, **kwargs)
+        assert set(result.guided_decoding) == {"structural_tag"}
+        known = await prepost_module.preprocess_chat_request(
+            request, **(kwargs | {"structural_tag_backend": "auto"})
+        )
+        assert result.guided_decoding == known.guided_decoding

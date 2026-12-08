@@ -61,9 +61,9 @@ pub use zmq_ingress::ZmqDirectIngress;
 #[allow(deprecated)]
 pub use crate::compat::services::selection::{
     AffinityBindingEvent, CatalogReconciler, DEFAULT_MODEL_NAME, DYN_ROUTER_DECODE_POLICY,
-    DYN_ROUTER_PREFILL_POLICY, DYN_ROUTER_WORKER_SELECTION_POLICY, HostCache, HostEligibility,
-    HostLoad, HostReplicaChannels, HostReplicaSyncFactory, HostReplication, HostTelemetry,
-    KvEventIngress, KvIndexSource, ModelLoadResponse, OutputBlockRequest, OverlapScoresRequest,
+    DYN_ROUTER_PREFILL_POLICY, DYN_ROUTER_WORKER_SELECTION_POLICY, HostCache, HostLoad,
+    HostReplicaChannels, HostReplicaSyncFactory, HostReplication, HostTelemetry, KvEventIngress,
+    KvIndexSource, ModelLoadResponse, OutputBlockRequest, OverlapScoresRequest,
     OverlapScoresResponse, PotentialLoadsRequest, PromptRequest, PromptView, ReadyResponse,
     ReplicaIngressObserver, ReservationRequest, ReservationResponse, RouterPluginRegistry,
     SchedulerLoadSink, SelectAndReserveRequest, SelectRequest, SelectResponse, Selected,

@@ -1,0 +1,76 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+//! Engines that serve robot action policies: one bidirectional stream of opaque frames per
+//! client session.
+
+use async_trait::async_trait;
+use dynamo_runtime::pipeline::{ManyIn, ManyOut};
+
+pub use dynamo_frontend_protocols::types::experimental::actions::{
+    ActionFrame, ActionFrameKind, ActionResponse,
+};
+
+use crate::engine::EngineConfig;
+use crate::error::DynamoError;
+
+/// An engine that serves action-policy sessions. The engine owns the session protocol:
+/// the host relays the client's frames to [`generate`](Self::generate) and the frames it
+/// yields back to the client, and never decodes them.
+///
+/// The lifecycle methods keep the contract of the [`LLMEngine`](crate::LLMEngine) methods
+/// of the same name. Today only the direct-mode host serves these engines; see
+/// [`crate::direct`].
+///
+/// A frontend routes sessions to action engines round-robin or at random only. Under any
+/// other router mode, discovery rejects the engine's model card and logs why: the policy
+/// is then not served, although the direct-mode host has started the engine and reports
+/// it as serving. The host does not override the frontend's router mode, so a frontend
+/// that hosts action engines must refuse the other modes when it starts.
+#[async_trait]
+pub trait ActionEngine: Send + Sync + 'static {
+    /// Start the engine, or check that it serves, and return what it serves. See
+    /// [`LLMEngine::start`](crate::LLMEngine::start).
+    async fn start(&self, worker_id: u64) -> Result<EngineConfig, DynamoError>;
+
+    /// Serve one client session. `frames` yields the client's frames until it closes;
+    /// the returned stream yields the engine's frames until the session ends.
+    ///
+    /// It must fail once [`cleanup`](Self::cleanup) has begun: a session the host was
+    /// already opening when it withdrew the engine can still arrive after that.
+    ///
+    /// Type the error it returns, because the router acts on that type. It stops sending
+    /// new sessions to the engine for a while for a `Backend` error of `CannotConnect`,
+    /// `Disconnected`, `ConnectionTimeout`, `ResponseTimeout`, `EngineShutdown` or
+    /// `StreamIncomplete`, and for an error with no classification: `Backend(Unknown)`,
+    /// one built with `DynamoError::msg`, or one converted from a plain
+    /// `std::error::Error`. For `Backend(WorkerOverloaded)` it passes the engine over for
+    /// about a second. `Backend(Cancelled)` is the session's own end and leaves the
+    /// engine in routing. Any other error is passed on as it is, `Internal` included,
+    /// which is also what a builder given no type builds.
+    ///
+    /// Only those `Backend` types are read this way, so build the error with this
+    /// crate's `error` constructors. The same failure typed with a canonical class, such
+    /// as `Unavailable` with the reason `backend.cannot_connect`, is passed on as it is
+    /// and leaves the engine in routing.
+    async fn generate(
+        &self,
+        frames: ManyIn<ActionFrame>,
+    ) -> Result<ManyOut<ActionResponse>, DynamoError>;
+
+    /// Resolves once the engine can no longer serve. Default: never resolves. See
+    /// [`LLMEngine::engine_lost`](crate::LLMEngine::engine_lost).
+    async fn engine_lost(&self) -> DynamoError {
+        std::future::pending().await
+    }
+
+    /// Release all engine resources. Called exactly once; must be null-safe against
+    /// partial state and idempotent. See [`LLMEngine::cleanup`](crate::LLMEngine::cleanup).
+    ///
+    /// It must also end every session that is still open. By now the host has stopped
+    /// routing new sessions to the engine, but it does not track the streams
+    /// [`generate`](Self::generate) returned, so only the engine can end them. One
+    /// session can still reach `generate` after this call starts, which no later
+    /// `cleanup` would end; `generate` must refuse it.
+    async fn cleanup(&self) -> Result<(), DynamoError>;
+}

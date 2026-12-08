@@ -280,7 +280,7 @@ capture SGLang's internal signal registrations and defer them. On SIGTERM/SIGINT
 ## Request Flow
 
 ```text
-Frontend (Rust, lib/llm/)
+Frontend (Rust, lib/frontend/llm/)
   -> Preprocessor (tokenizes, builds PreprocessedRequest with token_ids + sampling + stop + output_options)
   -> Dynamo RPC to endpoint (dyn://{namespace}.{component}.{endpoint})
   -> Python handler.generate(request_dict, context)
@@ -305,7 +305,7 @@ tokenization.
 
 `DecodeWorkerHandler` supports logprob passthrough, matching the vLLM and TRT-LLM backends.
 Controlled by `output_options` in the preprocessed request (from Rust `OutputOptions` struct
-in `lib/frontend-protocols/src/worker.rs`).
+in `lib/frontend/protocols/src/worker.rs`).
 
 **Mapping from OutputOptions to SGLang kwargs** (`_build_logprob_kwargs`):
 

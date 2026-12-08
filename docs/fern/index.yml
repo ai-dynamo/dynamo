@@ -138,15 +138,6 @@ navigation:
                 - page: GKE Setup
                   path: pages/kubernetes/installation/managed-kubernetes/gcp/gke-setup.mdx
 
-      - section: Agent Sandboxes
-        icon: cube
-        collapsed: true
-        contents:
-          - page: Install Substrate
-            path: pages/kubernetes/agent-sandboxes/install-substrate.mdx
-          - page: Monitor Substrate
-            path: pages/kubernetes/agent-sandboxes/monitor-substrate.mdx
-
       # ==================== Usage ====================
       - section: Model Deployment
         icon: microchip
@@ -241,7 +232,10 @@ navigation:
             path: pages/kubernetes/auto-deployment/aisimulate-dgd.mdx
           - page: Dynamo Profiler
             path: pages/kubernetes/auto-deployment/dynamo-profiler.md
-          - page: Dynamo Planner
+          - page: Get Started with Planner
+            path: pages/kubernetes/auto-deployment/planner-get-started.mdx
+          - page: Tune the Planner
+            slug: dynamo-planner
             path: pages/kubernetes/auto-deployment/dynamo-planner.mdx
           - page: Planner Live Retune
             path: pages/kubernetes/auto-deployment/planner-live-retune.md
@@ -260,6 +254,15 @@ navigation:
             path: pages/kubernetes/operations/performance-tuning.md
           - page: LoRA Adapters
             path: pages/kubernetes/operations/lora-adapters.md
+
+      - section: Agent Sandboxes
+        icon: cube
+        collapsed: true
+        contents:
+          - page: Install Substrate
+            path: pages/kubernetes/agent-sandboxes/install-substrate.mdx
+          - page: Monitor Substrate
+            path: pages/kubernetes/agent-sandboxes/monitor-substrate.mdx
 
   # ==================== Local Guide ====================
   - tab: cli-guide
@@ -540,8 +543,6 @@ navigation:
                         path: pages/developer-guide/knowledge-base/modular-components/router/custom-worker-selection.mdx
                       - page: Write an Admission Control Plugin
                         path: pages/developer-guide/knowledge-base/modular-components/router/custom-admission-control.md
-                      - page: Write a KV Hint Plugin
-                        path: pages/developer-guide/knowledge-base/modular-components/router/hint-policies.md
                       - page: Router Examples
                         path: pages/developer-guide/knowledge-base/modular-components/router/router-examples.md
                       - page: Router Testing
@@ -551,21 +552,52 @@ navigation:
               - section: Planner
                 collapsed: true
                 contents:
-                  - page: Overview
-                    path: pages/developer-guide/knowledge-base/modular-components/planner/overview.md
-                  - page: Choose a Planner Mode
-                    path: pages/developer-guide/knowledge-base/modular-components/planner/choose-planner-mode.md
-                  - page: Planner Guide
-                    path: pages/developer-guide/knowledge-base/modular-components/planner/planner-guide.md
-                  - page: Global Planner Guide
-                    path: pages/developer-guide/knowledge-base/modular-components/planner/global-planner-guide.md
-                  - page: Planner Examples
-                    path: pages/developer-guide/knowledge-base/modular-components/planner/planner-examples.md
-                  - page: Simulate Planner Decisions (AISimulate)
-                    slug: aisimulate-planner-replay
-                    path: pages/developer-guide/knowledge-base/modular-components/planner/aisimulate-planner-replay.mdx
-                  - page: Planner Design
-                    path: pages/developer-guide/knowledge-base/modular-components/planner/planner-design.md
+                  - section: Get Started
+                    skip-slug: true
+                    collapsed: open-by-default
+                    contents:
+                      - page: Overview
+                        path: pages/developer-guide/knowledge-base/modular-components/planner/overview.md
+                      - link: Get Started on Kubernetes
+                        href: /dynamo/dev/kubernetes/auto-deployment/get-started-with-planner
+                  - section: Understand Planner
+                    skip-slug: true
+                    collapsed: true
+                    contents:
+                      - page: Choose a Planner Mode
+                        path: pages/developer-guide/knowledge-base/modular-components/planner/choose-planner-mode.md
+                      - page: Global Planner Guide
+                        path: pages/developer-guide/knowledge-base/modular-components/planner/global-planner-guide.md
+                  - section: Configure and Operate
+                    skip-slug: true
+                    collapsed: true
+                    contents:
+                      - page: Configure Planner
+                        slug: planner-guide
+                        path: pages/developer-guide/knowledge-base/modular-components/planner/planner-guide.md
+                      - page: Planner Operations
+                        path: pages/developer-guide/knowledge-base/modular-components/planner/planner-operations.md
+                      - link: Tune on Kubernetes
+                        href: /dynamo/dev/kubernetes/auto-deployment/dynamo-planner
+                      - link: Live Retune (Experimental)
+                        href: /dynamo/dev/kubernetes/auto-deployment/planner-live-retune
+                  - section: Evaluate Planner
+                    skip-slug: true
+                    collapsed: true
+                    contents:
+                      - page: Simulate Planner Decisions (AISimulate)
+                        slug: aisimulate-planner-replay
+                        path: pages/developer-guide/knowledge-base/modular-components/planner/aisimulate-planner-replay.mdx
+                      - link: Compare Policies with Planner Gym
+                        href: /dynamo/dev/knowledge-base/modular-components/planner/planner-examples#compare-autoscaling-policies-with-planner-gym
+                  - section: Develop Planner
+                    skip-slug: true
+                    collapsed: true
+                    contents:
+                      - page: Planner Examples
+                        path: pages/developer-guide/knowledge-base/modular-components/planner/planner-examples.md
+                      - page: Planner Design
+                        path: pages/developer-guide/knowledge-base/modular-components/planner/planner-design.md
               - section: Profiler
                 collapsed: true
                 contents:
@@ -898,8 +930,25 @@ navigation:
         collapsed: true
         icon: layer-group
         slug: gpu-sharing
-        path: pages/use-cases/gpu-sharing/overview.mdx
-        contents: []
+        contents:
+          - page: Overview
+            path: pages/use-cases/gpu-sharing/overview.mdx
+          - page: When to Share a GPU
+            path: pages/use-cases/gpu-sharing/when-to-share-a-gpu.mdx
+          - section: Enable and Benchmark GPU Fractions
+            collapsed: open-by-default
+            skip-slug: true
+            contents:
+              - page: Size Model's Share of a GPU
+                slug: size-model-share
+                path: pages/use-cases/gpu-sharing/size-model-share.mdx
+              - page: Set Up GPU Sharing on Kubernetes
+                slug: set-up-gpu-sharing
+                path: pages/use-cases/gpu-sharing/set-up-gpu-sharing.mdx
+              - page: Benchmark GPU Fractions
+                path: pages/use-cases/gpu-sharing/benchmark-gpu-fractions.mdx
+              - page: Fault Isolation
+                path: pages/use-cases/gpu-sharing/fault-isolation.mdx
   - tab: recipes
     layout:
       # ==================== Model Recipes ====================
@@ -960,6 +1009,9 @@ navigation:
             skip-slug: true
             collapsed: true
             contents:
+              - page: Qwen4-35B-A3B
+                path: pages/recipes/model-recipes/qwen4-35b-a3b.mdx
+                slug: qwen4-35b-a3b
               - page: Qwen3.8-Flash-Next
                 path: pages/recipes/model-recipes/qwen-3-8-flash-next.mdx
                 slug: qwen-3-8-flash-next
@@ -1048,6 +1100,13 @@ navigation:
               - page: Solar Open2 250B
                 path: pages/recipes/model-recipes/solar-open2-250b.mdx
                 slug: solar-open2-250b
+          - section: Amazon
+            skip-slug: true
+            collapsed: true
+            contents:
+              - page: Ergo
+                path: pages/recipes/model-recipes/ergo.mdx
+                slug: ergo
           - section: Meta
             skip-slug: true
             collapsed: true
