@@ -145,28 +145,21 @@ impl KvCaches {
             cached = (cached + worker.nodes[entry as usize].len as usize).min(sequence.len());
         }
         let new_blocks = sequence.len() - cached;
-        let mut evicted = Vec::new();
-        // Room for the whole suffix at once, so `allocate` below evicts nothing. A
-        // cached prompt stores nothing and evicts nothing, even over capacity.
-        if new_blocks > 0 {
-            worker.evict(new_blocks, self.capacity, self.run_blocks, &mut evicted);
-        }
-        let mut start = cached;
-        while start < sequence.len() {
-            let end = ((start / self.run_blocks + 1) * self.run_blocks).min(sequence.len());
-            held.push(worker.allocate(
-                &sequence[start..end],
-                self.capacity,
-                self.run_blocks,
-                &mut evicted,
-            ));
-            start = end;
-        }
         let mut events = Vec::new();
-        if !evicted.is_empty() {
-            events.push(worker.removed(evicted));
-        }
+        // A cached prompt stores nothing, so it evicts nothing, even over capacity.
         if new_blocks > 0 {
+            // Room for the whole suffix at once, so no run below evicts.
+            let mut evicted = Vec::new();
+            worker.evict(new_blocks, self.capacity, self.run_blocks, &mut evicted);
+            let mut start = cached;
+            while start < sequence.len() {
+                let end = ((start / self.run_blocks + 1) * self.run_blocks).min(sequence.len());
+                held.push(worker.allocate(&sequence[start..end], self.capacity, self.run_blocks));
+                start = end;
+            }
+            if !evicted.is_empty() {
+                events.push(worker.removed(evicted));
+            }
             let blocks = sequence[cached..]
                 .iter()
                 .zip(&prompt.local[cached..])
@@ -196,7 +189,8 @@ impl KvCaches {
         let mut worker = self.workers[cache].lock().unwrap();
         let (sequence, local) = decode_block_hashes(parent.unwrap_or(0), request, k);
         let mut evicted = Vec::new();
-        held.push(worker.allocate(&[sequence], self.capacity, self.run_blocks, &mut evicted));
+        worker.evict(1, self.capacity, self.run_blocks, &mut evicted);
+        held.push(worker.allocate(&[sequence], self.capacity, self.run_blocks));
         let mut events = Vec::new();
         if !evicted.is_empty() {
             events.push(worker.removed(evicted));
@@ -279,16 +273,13 @@ impl WorkerCache {
         self.nodes[entry as usize].pins += 1;
     }
 
-    /// A pinned entry for `run`, none of whose blocks is resident, evicting from the
-    /// head of the free queue until the blocks fit.
-    fn allocate(
-        &mut self,
-        run: &[u64],
-        capacity: usize,
-        run_blocks: usize,
-        evicted: &mut Vec<u64>,
-    ) -> u32 {
-        self.evict(run.len(), capacity, run_blocks, evicted);
+    /// A pinned entry for `run`, none of whose blocks is resident. The caller evicts
+    /// first; blocks that still do not fit count as over capacity.
+    fn allocate(&mut self, run: &[u64], capacity: usize, run_blocks: usize) -> u32 {
+        debug_assert!(
+            self.blocks + run.len() <= capacity || self.head == NIL,
+            "allocate before evicting"
+        );
         if self.blocks + run.len() > capacity {
             self.stats.over_capacity += run.len() as u64;
         }
@@ -323,11 +314,11 @@ impl WorkerCache {
         entry
     }
 
-    /// Evict from the head of the free queue until `blocks` more fit, or nothing is
-    /// left to evict.
-    fn evict(&mut self, blocks: usize, capacity: usize, run_blocks: usize, evicted: &mut Vec<u64>) {
+    /// Evict from the head of the free queue until `needed` more blocks fit, or
+    /// nothing is left to evict.
+    fn evict(&mut self, needed: usize, capacity: usize, run_blocks: usize, evicted: &mut Vec<u64>) {
         let first = self.free.len();
-        while self.blocks + blocks > capacity && self.head != NIL {
+        while self.blocks + needed > capacity && self.head != NIL {
             let victim = self.head;
             self.unlink(victim);
             let start = victim as usize * run_blocks;
