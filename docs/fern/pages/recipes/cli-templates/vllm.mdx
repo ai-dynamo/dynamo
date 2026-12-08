@@ -497,7 +497,7 @@ Run the worker command on the second node:
 
 **Planned shutdown**
 
-Use this sequence when you control the two launchers separately. Signaling both nodes together can interrupt an active stream.
+Use this sequence when you control the two launchers separately.
 
 1. On the head node, run the `kill -TERM` command printed by the head launcher in a second terminal. The launcher forwards the signal to the rank-zero vLLM process and keeps the frontend available while active requests finish.
 2. Wait for the head launcher to exit. If the worker launcher is still running, run its printed `kill -TERM` command on the worker node.
