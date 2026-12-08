@@ -15,37 +15,6 @@ FROM ${EPP_IMAGE} AS epp
 # LICENSE texts for those crates. /epp ships in no wheel, so that SBOM is the
 # only thing that puts its crates into the frontend's NOTICES and OSRB bundle.
 
-# Build `crick` as a wheel in an isolated stage so the C toolchain never
-# reaches the final frontend image. aiperf depends on crick==0.0.8,
-# which publishes no manylinux aarch64 wheel — without this, arm64 builds
-# fall back to sdist and fail in the final stage where gcc is intentionally
-# absent. amd64 has a prebuilt manylinux_x86_64 wheel on PyPI, so the build
-# is gated on TARGETARCH=arm64; amd64 ships an empty /wheels and uv pulls
-# crick straight from PyPI in the final stage. /wheels is created either
-# way so the COPY --from=crick_builder in the final stage always succeeds.
-FROM ${FRONTEND_IMAGE} AS crick_builder
-ARG PYTHON_VERSION
-ARG TARGETARCH
-RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
-    mkdir -p /wheels \
-    && if [ "$TARGETARCH" = "arm64" ]; then \
-        apt-get update -y \
-        && apt-get install -y --no-install-recommends \
-            ca-certificates \
-            gcc \
-            libc6-dev \
-            python${PYTHON_VERSION}-dev \
-            python${PYTHON_VERSION}-venv \
-        && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' ca-certificates)" ge 20260816ubuntu0.24.04.1 \
-        && apt-get clean \
-        && rm -rf /var/lib/apt/lists/*; \
-    fi
-RUN if [ "$TARGETARCH" = "arm64" ]; then \
-        python${PYTHON_VERSION} -m venv /tmp/buildenv \
-        && /tmp/buildenv/bin/pip install --no-cache-dir --upgrade pip wheel \
-        && /tmp/buildenv/bin/pip wheel --no-cache-dir --no-deps crick==0.0.8 -w /wheels; \
-    fi
-
 FROM ${FRONTEND_IMAGE} AS pre_frontend
 
 ARG PYTHON_VERSION
@@ -67,16 +36,14 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
         git \
         # compliance audit bootstraps syft over HTTPS
         curl \
-        # lets Dynamo processes opt into jemalloc via
-        # LD_PRELOAD or DYN_FRONTEND_JEMALLOC; not preloaded by default
+        # lets CPython and C code opt into jemalloc via
+        # LD_PRELOAD; not preloaded by default
         libjemalloc2 \
         # Python runtime - required for virtual environment to work
         python${PYTHON_VERSION}-dev \
-    && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' ca-certificates)" ge 20260816ubuntu0.24.04.1 \
     && apt-get clean \
-    && rm -rf /var/lib/apt/lists/*
-
-{% include "templates/verify_ca_certificates.Dockerfile" %}
+    && rm -rf /var/lib/apt/lists/* \
+    && {% include "templates/verify_ca_certificates.Dockerfile" %}
 
 ENV GRPC_DEFAULT_SSL_ROOTS_FILE_PATH=/etc/ssl/certs/ca-certificates.crt
 
@@ -87,6 +54,8 @@ ENV GRPC_DEFAULT_SSL_ROOTS_FILE_PATH=/etc/ssl/certs/ca-certificates.crt
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     apt-get update -y \
     && apt-get install -y --no-install-recommends --only-upgrade \
+        apt \
+        apt-utils \
         dirmngr \
         gnupg \
         gnupg-utils \
@@ -97,10 +66,21 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
         gpgsm \
         gpgv \
         keyboxd \
+        libapt-pkg6.0t64 \
         libbrotli1 \
+        libglib2.0-0t64 \
         libgnutls30t64 \
+        libperl5.38t64 \
         libssl3t64 \
+        openssh-client \
+        openssh-server \
+        openssh-sftp-server \
         openssl \
+        perl \
+        perl-base \
+        perl-modules-5.38 \
+        zlib1g \
+        zlib1g-dev \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
 
@@ -141,8 +121,6 @@ ENV PATH="/opt/dynamo/venv/bin:$PATH"
 COPY --chown=dynamo: --from=dynamo_base /opt/uv/bin/uv /opt/uv/bin/uvx /opt/uv/bin/
 ENV PATH=/opt/uv/bin:${PATH}
 COPY --chown=dynamo: --from=wheel_builder /opt/dynamo/dist/*.whl /opt/dynamo/wheelhouse/
-# crick wheel pre-built in the crick_builder stage; see comment near the top.
-COPY --chown=dynamo: --from=crick_builder /wheels/ /opt/dynamo/wheelhouse/extra/
 
 # Create virtual environment
 RUN --mount=type=cache,id=uv-dynamo-{{ context.dynamo.uv_version }},target=/home/dynamo/.cache/uv,uid=1000,gid=0,mode=0775,sharing=shared \
@@ -154,27 +132,24 @@ RUN --mount=type=cache,id=uv-dynamo-{{ context.dynamo.uv_version }},target=/home
 # Frontend needs tritonclient and its grpcio/protobuf constraints for gRPC serving,
 # plus AIC core for the experimental router-side prefill-load model.
 # Test and dev dependencies are NOT installed here — they go in the test and dev images.
+# --only-binary python-rapidjson (from tritonclient): this stage has no C++ compiler on
+# purpose, so take the newest release that has a wheel rather than building an sdist.
 RUN --mount=type=bind,source=./container/deps/requirements.common.txt,target=/tmp/requirements.common.txt \
     --mount=type=bind,source=./container/deps/requirements.frontend.txt,target=/tmp/requirements.frontend.txt \
-    --mount=type=bind,source=./container/deps/overrides.frontend.txt,target=/tmp/overrides.frontend.txt \
     --mount=type=cache,id=uv-dynamo-{{ context.dynamo.uv_version }},target=/home/dynamo/.cache/uv,uid=1000,gid=0,mode=0775,sharing=shared \
     export UV_CACHE_DIR=/home/dynamo/.cache/uv UV_HTTP_TIMEOUT=300 UV_HTTP_RETRIES=5 && \
     uv pip install \
-        --overrides /tmp/overrides.frontend.txt \
+        --only-binary python-rapidjson \
         --requirement /tmp/requirements.common.txt \
         --requirement /tmp/requirements.frontend.txt
 
 ARG ENABLE_GPU_MEMORY_SERVICE
 ARG NIXL_REF
 # In an ideal world, we'd use a mirror of PyPI for much more reliable downloads.
-# UV_FIND_LINKS points at the crick wheel pre-built in the crick_builder stage;
-# uv prefers it over the sdist on arm64 where no manylinux aarch64 wheel exists.
-RUN --mount=type=bind,source=./container/deps/overrides.frontend.txt,target=/tmp/overrides.frontend.txt \
-    --mount=type=cache,id=uv-dynamo-{{ context.dynamo.uv_version }},target=/home/dynamo/.cache/uv,uid=1000,gid=0,mode=0775,sharing=shared \
+RUN --mount=type=cache,id=uv-dynamo-{{ context.dynamo.uv_version }},target=/home/dynamo/.cache/uv,uid=1000,gid=0,mode=0775,sharing=shared \
     echo "${NIXL_REF}" | grep -qE '^v[0-9]+\.[0-9]+\.[0-9]+$' || { echo "NIXL_REF must be a vX.Y.Z release tag; got '${NIXL_REF}'" >&2; exit 1; } && \
-    export UV_CACHE_DIR=/home/dynamo/.cache/uv UV_FIND_LINKS=/opt/dynamo/wheelhouse/extra && \
+    export UV_CACHE_DIR=/home/dynamo/.cache/uv && \
     uv pip install \
-    --overrides /tmp/overrides.frontend.txt \
     /opt/dynamo/wheelhouse/ai_dynamo_runtime*.whl \
     /opt/dynamo/wheelhouse/ai_dynamo*any.whl && \
     # The meta package requires both backends unconditionally (its cu12/cu13
@@ -193,21 +168,15 @@ RUN --mount=type=bind,source=./container/deps/overrides.frontend.txt,target=/tmp
     fi && \
     cd /workspace/benchmarks && \
     export UV_HTTP_TIMEOUT=300 UV_HTTP_RETRIES=5 && \
-    uv pip install --overrides /tmp/overrides.frontend.txt .
+    uv pip install .
 
 # Setup environment for all users
 USER root
-# nixl-sys resolves the C API with a bare dlopen("libnixl_capi.so"), and
-# dynamo/_core.abi3.so carries no RPATH, so without this the Rust bindings
-# silently fall back to stub mode while the Python ones work. The wheel keeps
-# its libraries in a private directory; put that on the loader path. NIXL finds
-# the backend plugins beside them on its own (nixl_plugin_manager.cpp's
-# getPluginDir dladdr fallback), so NIXL_PLUGIN_DIR is deliberately left unset.
-RUN NIXL_LIB_DIR="$(/opt/dynamo/venv/bin/python -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')/.nixl_cu13.mesonpy.libs" && \
-    [ -f "${NIXL_LIB_DIR}/libnixl_capi.so" ] || { echo "missing ${NIXL_LIB_DIR}/libnixl_capi.so; NIXL wheel layout changed" >&2; exit 1; } && \
-    [ -d "${NIXL_LIB_DIR}/plugins" ] || { echo "missing ${NIXL_LIB_DIR}/plugins; NIXL wheel layout changed" >&2; exit 1; } && \
-    echo "${NIXL_LIB_DIR}" > /etc/ld.so.conf.d/nixl.conf && \
-    ldconfig && \
+# Register the NIXL wheel's libraries with the loader so the Rust bindings'
+# dlopen("libnixl_capi.so") resolves. NIXL finds the backend plugins beside
+# them on its own, so NIXL_PLUGIN_DIR is deliberately left unset.
+RUN --mount=type=bind,source=./container/deps/register_nixl_libs.py,target=/tmp/register_nixl_libs.py,readonly \
+    /opt/dynamo/venv/bin/python /tmp/register_nixl_libs.py && \
     chmod 755 /opt/dynamo/.launch_screen && \
     echo 'source /opt/dynamo/venv/bin/activate' >> /etc/bash.bashrc && \
     echo 'cat /opt/dynamo/.launch_screen' >> /etc/bash.bashrc

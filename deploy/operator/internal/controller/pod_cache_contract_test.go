@@ -9,6 +9,7 @@ import (
 	"context"
 	"testing"
 
+	grovev1alpha1 "github.com/ai-dynamo/grove/operator/api/core/v1alpha1"
 	podcontract "github.com/ai-dynamo/snapshot/api/podcontract"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -102,6 +103,27 @@ func TestProjectedPodSupportsControllerContract(t *testing.T) {
 
 	t.Run("failover", func(t *testing.T) {
 		assert.True(t, failoverCascadePredicate().Create(event.CreateEvent{Object: pod}))
+	})
+
+	t.Run("Grove multinode restart cascade", func(t *testing.T) {
+		newPod := pod.DeepCopy()
+		newPod.UID = "pod-uid-1"
+		newPod.OwnerReferences = []metav1.OwnerReference{{
+			APIVersion: grovev1alpha1.SchemeGroupVersion.String(),
+			Kind:       "PodClique",
+			Name:       "graph-0-worker-ldr",
+			UID:        "pclq-uid-1",
+			Controller: new(true),
+		}}
+		newPod.Labels[groveLabelPCSG] = "graph-0-worker"
+		newPod.Labels[groveLabelPCSGReplicaIndex] = "0"
+		newPod = podcache.Project(newPod)
+		oldPod := newPod.DeepCopy()
+		oldPod.Status.InitContainerStatuses[0].RestartCount = 0
+		assert.Equal(t, newPod.UID, types.UID("pod-uid-1"))
+		assert.NotNil(t, metav1.GetControllerOf(newPod))
+		assert.False(t, groveMultinodeRestartPredicate().Create(event.CreateEvent{Object: newPod}))
+		assert.True(t, groveMultinodeRestartPredicate().Update(event.UpdateEvent{ObjectOld: oldPod, ObjectNew: newPod}))
 	})
 
 	t.Run("GMS Pod replacement", func(t *testing.T) {

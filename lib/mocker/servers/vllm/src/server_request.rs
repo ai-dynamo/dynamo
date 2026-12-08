@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 
 use dynamo_mocker::common::protocols::DirectRequest;
 use dynamo_mocker::live::{DeterministicTokenGenerator, stable_request_uuid};
-use dynamo_vllm_sidecar::proto as pb;
+use dynamo_vllm::proto as pb;
 use prost_types::{ListValue, Struct, Value, value::Kind};
 use tonic::Status;
 use uuid::Uuid;
@@ -349,11 +349,10 @@ impl PreparedRequest {
                     pb::finish_info::FinishReason::Length
                 } as i32,
                 stop_reason: stop_token.map(pb::finish_info::StopReason::StopTokenId),
-                kv_transfer_params: (self.mode == ServerMode::Prefill).then(|| self.handoff()),
+                kv_transfer_params: (self.mode == ServerMode::Prefill)
+                    .then(|| self.handoff(cached_tokens)),
                 ec_transfer_params: None,
-                // `None` means unknown (e.g. aborted before the first output);
-                // keep it distinct from a measured zero.
-                num_cached_tokens: cached_tokens.map(|tokens| tokens as u32),
+                num_cached_tokens: cached_tokens.map(|count| count as u32),
             }),
             ..Default::default()
         }
@@ -368,13 +367,13 @@ impl PreparedRequest {
         output.finish_info = Some(pb::FinishInfo {
             num_output_tokens: token_ids.len() as u32,
             finish_reason: pb::finish_info::FinishReason::Aborted as i32,
-            num_cached_tokens: cached_tokens.map(|tokens| tokens as u32),
+            num_cached_tokens: cached_tokens.map(|count| count as u32),
             ..Default::default()
         });
         output
     }
 
-    pub(super) fn handoff(&self) -> Struct {
+    pub(super) fn handoff(&self, cached_tokens: Option<usize>) -> Struct {
         let remote_block_ids = self
             .prompt_tokens
             .chunks(self.block_size)
@@ -383,7 +382,7 @@ impl PreparedRequest {
                 kind: Some(Kind::NumberValue(index as f64)),
             })
             .collect();
-        Struct {
+        let mut handoff = Struct {
             fields: BTreeMap::from([
                 ("do_remote_decode".to_string(), bool_value(false)),
                 ("do_remote_prefill".to_string(), bool_value(true)),
@@ -397,6 +396,18 @@ impl PreparedRequest {
                 ),
                 ("remote_host".to_string(), string_value("127.0.0.1")),
                 ("remote_port".to_string(), number_value(0.0)),
+                ("tp_size".to_string(), number_value(1.0)),
+                ("dcp_size".to_string(), number_value(1.0)),
+                ("pp_size".to_string(), number_value(1.0)),
+                (
+                    "remote_num_tokens".to_string(),
+                    number_value(self.prompt_tokens.len() as f64),
+                ),
+                (
+                    "remote_registration_generation".to_string(),
+                    number_value(0.0),
+                ),
+                ("transfer_mode".to_string(), string_value("pull")),
                 (
                     "remote_block_ids".to_string(),
                     Value {
@@ -414,7 +425,14 @@ impl PreparedRequest {
                     string_value(self.request_id.clone()),
                 ),
             ]),
+        };
+        if let Some(cached_tokens) = cached_tokens {
+            handoff.fields.insert(
+                "remote_prefill_cached_tokens".to_string(),
+                number_value(cached_tokens as f64),
+            );
         }
+        handoff
     }
 }
 
@@ -517,14 +535,14 @@ fn selected_logprob(token_id: u32) -> f32 {
 fn candidate_info(selected: u32, request: Option<&pb::CandidateTokens>) -> pb::CandidateTokenInfo {
     let ids: Vec<u32> = match request.and_then(|request| request.select.as_ref()) {
         None => Vec::new(),
-        Some(pb::candidate_tokens::Select::TopN(count)) => (1..=(*count as usize)
+        Some(pb::candidate_tokens::Select::TopN(count)) => (0..(*count as usize)
             .min(MAX_CANDIDATES))
             .map(|offset| selected.wrapping_add(offset as u32))
             .collect(),
         Some(pb::candidate_tokens::Select::TokenIds(ids)) => {
             ids.ids.iter().copied().take(MAX_CANDIDATES).collect()
         }
-        Some(pb::candidate_tokens::Select::All(true)) => (1..=MAX_CANDIDATES)
+        Some(pb::candidate_tokens::Select::All(true)) => (0..MAX_CANDIDATES)
             .map(|offset| selected.wrapping_add(offset as u32))
             .collect(),
         Some(pb::candidate_tokens::Select::All(false)) => Vec::new(),
@@ -535,8 +553,8 @@ fn candidate_info(selected: u32, request: Option<&pb::CandidateTokens>) -> pb::C
             .enumerate()
             .map(|(index, id)| pb::candidate_token_info::TokenInfo {
                 id,
-                logprob: selected_logprob(selected) - 0.1 * (index + 1) as f32,
-                rank: index as u32 + 2,
+                logprob: selected_logprob(selected) - 0.1 * index as f32,
+                rank: index as u32 + 1,
             })
             .collect(),
     }

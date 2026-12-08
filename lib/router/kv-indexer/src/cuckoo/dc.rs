@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use dynamo_kv_events::event::{KvCacheEventData, KvCacheEventError, KvCacheStoreData, RouterEvent};
 use dynamo_kv_hashing::ExternalSequenceBlockHash;
-use dynamo_router_protocol::worker::{WorkerId, WorkerWithDpRank};
+use dynamo_router_protocol::worker::WorkerWithDpRank;
 
 use super::addressing::CkfAddressing;
 use super::bucket::{CuckooBucketStore, OwnedPackedCkfLane, PackedBucket};
@@ -466,8 +466,6 @@ impl DcCkfRankReplacement {
 /// Exact and physical CKF state for one DC-local indexer pool.
 #[derive(Debug)]
 pub struct DcCkfState {
-    delegate:
-        Option<std::sync::Arc<dyn crate::delegate::KvIndexerDelegate<CanonicalSequenceBlockHash>>>,
     /// Per-source engine vocabulary. Lineage and ownership commit even when physical admission
     /// is capacity-omitted, so CKF capacity does not bound this memory; the operative bound is
     /// the source engine's own KV-cache block count, because the engine emits `Removed` when it
@@ -497,23 +495,9 @@ pub struct DcCkfState {
 }
 
 impl DcCkfState {
-    /// Construct exact ownership state with a fixed canonical-hash delegate.
-    /// Notifications include owned hashes omitted from the physical filter for capacity.
-    pub fn new_with_delegate(
-        config: CkfConfig,
-        delegate: std::sync::Arc<
-            dyn crate::delegate::KvIndexerDelegate<CanonicalSequenceBlockHash>,
-        >,
-    ) -> Result<Self, CkfBuildError> {
-        let mut state = Self::new(config)?;
-        state.delegate = Some(delegate);
-        Ok(state)
-    }
-
     pub fn new(config: CkfConfig) -> Result<Self, CkfBuildError> {
         let bucket_count = config.bucket_count()?;
         Ok(Self {
-            delegate: None,
             source_lineage: FxHashMap::default(),
             canonical_owners: FxHashMap::default(),
             resident_count: 0,
@@ -625,34 +609,6 @@ impl DcCkfState {
         Ok(self.drain_publication())
     }
 
-    pub fn remove_worker(
-        &mut self,
-        worker_id: WorkerId,
-    ) -> Result<Option<DcCkfPublicationBatch>, KvCacheEventError> {
-        let mut members = Vec::new();
-        members
-            .try_reserve(self.source_lineage.len())
-            .map_err(|_| KvCacheEventError::AllocationFailed)?;
-        members.extend(
-            self.source_lineage
-                .keys()
-                .copied()
-                .filter(|member| member.worker_id == worker_id),
-        );
-        let mapping_count = members.iter().try_fold(0usize, |count, member| {
-            count.checked_add(self.source_lineage.get(member).map_or(0, FxHashMap::len))
-        });
-        let mapping_count = mapping_count.ok_or(KvCacheEventError::AllocationFailed)?;
-        self.remove_scratch
-            .try_reserve(mapping_count)
-            .map_err(|_| KvCacheEventError::AllocationFailed)?;
-        self.reserve_publication_scratch(mapping_count.min(self.format.bucket_count))?;
-        for member in members {
-            self.remove_member(member)?;
-        }
-        Ok(self.drain_publication())
-    }
-
     pub fn replace_rank(
         &mut self,
         worker: WorkerWithDpRank,
@@ -738,20 +694,7 @@ impl DcCkfState {
         replacement.telemetry.distinct_touched_buckets = self.telemetry.distinct_touched_buckets;
         replacement.telemetry.emitted_images = self.telemetry.emitted_images;
         replacement.telemetry.net_reverted_buckets = self.telemetry.net_reverted_buckets;
-        replacement.delegate = self.delegate.take();
-        let previous = std::mem::replace(self, replacement);
-        if let Some(delegate) = &self.delegate {
-            for &hash in previous.canonical_owners.keys() {
-                if !self.canonical_owners.contains_key(&hash) {
-                    delegate.on_remove(hash);
-                }
-            }
-            for &hash in self.canonical_owners.keys() {
-                if !previous.canonical_owners.contains_key(&hash) {
-                    delegate.on_create(hash);
-                }
-            }
-        }
+        *self = replacement;
         Ok(self.drain_publication())
     }
 
@@ -774,14 +717,15 @@ impl DcCkfState {
     pub fn barrier_snapshot(
         &mut self,
     ) -> Result<(Option<DcCkfPublicationBatch>, Box<[u64]>), CkfBuildError> {
-        #[cfg(test)]
-        if std::mem::take(&mut self.fail_next_snapshot_allocation) {
-            return Err(CkfBuildError::AllocationFailed);
-        }
         let mut buckets = Vec::new();
         buckets
             .try_reserve_exact(self.format.bucket_count)
             .map_err(|_| CkfBuildError::AllocationFailed)?;
+        // Stands in for the reservation above failing.
+        #[cfg(test)]
+        if std::mem::take(&mut self.fail_next_snapshot_allocation) {
+            return Err(CkfBuildError::AllocationFailed);
+        }
         buckets
             .extend((0..self.format.bucket_count).map(|bucket| self.filter.load_bucket(bucket).0));
         // Keep the dirty tail owned by the producer until every fallible snapshot allocation is
@@ -894,12 +838,6 @@ impl DcCkfState {
         {
             return Ok(0);
         }
-        #[cfg(test)]
-        if self.fail_next_store_reserve {
-            self.fail_next_store_reserve = false;
-            return Err(KvCacheEventError::AllocationFailed);
-        }
-
         scratch
             .owner_increments
             .try_reserve(scratch.new_mappings.len())
@@ -955,6 +893,12 @@ impl DcCkfState {
             .ok_or(KvCacheEventError::AllocationFailed)?
             .min(self.format.bucket_count);
         self.reserve_publication_scratch(maximum_new_touches)?;
+        // Stands in for the last reservation above failing; nothing is committed before it.
+        #[cfg(test)]
+        if self.fail_next_store_reserve {
+            self.fail_next_store_reserve = false;
+            return Err(KvCacheEventError::AllocationFailed);
+        }
 
         if !scratch.new_mappings.is_empty() {
             if let Some(lineage) = self.source_lineage.get_mut(&worker) {
@@ -975,12 +919,7 @@ impl DcCkfState {
                 self.source_lineage.insert(worker, lineage);
             }
             for (&canonical, &increment) in &scratch.owner_increments {
-                let ownership = self.canonical_owners.entry(canonical).or_default();
-                let is_first_owner = ownership.owners == 0;
-                ownership.owners += increment;
-                if is_first_owner && let Some(delegate) = &self.delegate {
-                    delegate.on_create(canonical);
-                }
+                self.canonical_owners.entry(canonical).or_default().owners += increment;
             }
         }
 
@@ -1213,11 +1152,6 @@ impl DcCkfState {
                 .expect("source mapping references missing ownership");
             ownership.owners = current - 1;
         }
-        if current == 1
-            && let Some(delegate) = &self.delegate
-        {
-            delegate.on_remove(canonical);
-        }
         let removed = lineage.remove(&external);
         assert_eq!(removed, Some(canonical));
         if !lineage.is_empty() {
@@ -1440,26 +1374,6 @@ fn retain_first_error(slot: &mut Option<KvCacheEventError>, error: KvCacheEventE
 #[cfg(test)]
 mod tests {
 
-    use crate::cuckoo::CanonicalSequenceBlockHash;
-    use crate::delegate::KvIndexerDelegate;
-
-    #[derive(Default)]
-    struct CanonicalRecorder(std::sync::Mutex<Vec<(bool, CanonicalSequenceBlockHash)>>);
-
-    impl CanonicalRecorder {
-        fn take(&self) -> Vec<(bool, CanonicalSequenceBlockHash)> {
-            std::mem::take(&mut *self.0.lock().unwrap())
-        }
-    }
-
-    impl KvIndexerDelegate<CanonicalSequenceBlockHash> for CanonicalRecorder {
-        fn on_create(&self, hash: CanonicalSequenceBlockHash) {
-            self.0.lock().unwrap().push((true, hash));
-        }
-        fn on_remove(&self, hash: CanonicalSequenceBlockHash) {
-            self.0.lock().unwrap().push((false, hash));
-        }
-    }
     use std::collections::HashMap;
 
     use dynamo_kv_events::event::{
@@ -1468,6 +1382,7 @@ mod tests {
     use dynamo_kv_events::residency::{ResidencyDomain, StorageTier, WireResidencyDomain};
     use dynamo_kv_hashing::LocalBlockHash;
     use dynamo_kv_hashing::routing::{BlockHashOptions, compute_block_hash_for_seq};
+    use dynamo_router_protocol::worker::WorkerId;
 
     use super::*;
 
@@ -1655,6 +1570,30 @@ mod tests {
         assert_eq!(state.member_block_count(other_worker), 1);
         assert_eq!(state.stats().aggregation().unique_block_count(), 2);
         assert!(state.contains(shared));
+    }
+
+    #[test]
+    fn recurrent_group_events_never_touch_attention_membership() {
+        use crate::prelude::{KvCacheGroupKind, KvCacheGroupTag};
+
+        let worker = WorkerWithDpRank::new(1, 0);
+        let resident = canonical_root(7);
+        let mut state = DcCkfState::new(CkfConfig::new(32)).unwrap();
+        state.apply_event(stored(worker, 1, &[7]));
+        let tag = KvCacheGroupTag {
+            kind: KvCacheGroupKind::RecurrentCheckpoint,
+        };
+
+        // A recurrent checkpoint is published at the attention block's positional hash.
+        let removal = state.apply_event(removed(worker, 2, &[7]).with_kv_cache_group(tag));
+        assert!(removal.first_error().is_none());
+        assert_eq!(removal.unknown_removals(), 0);
+        assert!(state.contains(resident));
+
+        let store = state.apply_event(stored(worker, 3, &[8]).with_kv_cache_group(tag));
+        assert!(store.first_error().is_none());
+        assert!(!state.contains(canonical_root(8)));
+        assert_eq!(state.stats().aggregation().contribution_count(), 1);
     }
 
     #[test]
@@ -2393,16 +2332,14 @@ mod tests {
     #[test]
     fn replacement_failure_after_valid_prefix_leaves_state_untouched() {
         let existing = WorkerWithDpRank::new(1, 0);
-        let recorder = std::sync::Arc::new(CanonicalRecorder::default());
-        let mut state =
-            DcCkfState::new_with_delegate(CkfConfig::new(64), recorder.clone()).unwrap();
+        let mut state = DcCkfState::new(CkfConfig::new(64)).unwrap();
         assert!(
             state
                 .apply_event(stored(existing, 1, &[7]))
                 .first_error()
                 .is_none()
         );
-        assert_eq!(recorder.take(), vec![(true, canonical_root(7))]);
+        assert!(state.is_resident(&canonical_root(7)));
         state.barrier_snapshot().unwrap();
         let lineage_before = state.source_lineage.clone();
         let owners_before = state.canonical_owners.clone();
@@ -2420,14 +2357,11 @@ mod tests {
         assert!(!state.is_resident(&canonical_root(11)));
         assert!(!state.is_resident(&canonical_root(13)));
         assert!(state.drain_publication().is_none());
-        assert!(recorder.take().is_empty());
 
         state.fail_replacement_install_after = None;
         state.replace_rank(existing, replacement(&[11])).unwrap();
-        assert_eq!(
-            recorder.take(),
-            vec![(false, canonical_root(7)), (true, canonical_root(11))]
-        );
+        assert!(!state.is_resident(&canonical_root(7)));
+        assert!(state.is_resident(&canonical_root(11)));
     }
 
     #[test]

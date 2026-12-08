@@ -17,14 +17,15 @@
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
+use crate::checkpoint_lanes::CheckpointLanes;
 use crate::kv_hints::{KvTransferCandidateSource, KvTransferCandidates};
 use crate::prelude::{
     LocalBlockHash, ResidencyProjection, ResidencyRoutingSnapshot, RouterEvent, StorageTier,
 };
 use crate::{
-    KvIndexerMetrics, KvRouterError, LowerTierContinuation, LowerTierIndexer,
-    LowerTierMatchDetails, MatchDetails, ThreadPoolIndexer, WireTieredMatchDetails,
-    record_unsupported_residency_event,
+    CacheOwnerBlockCounts, KvCacheGroupResidency, KvIndexerMetrics, KvRouterError,
+    LowerTierContinuation, LowerTierIndexer, LowerTierMatchDetails, MatchDetails,
+    ThreadPoolIndexer, WireTieredMatchDetails, record_unsupported_residency_event,
 };
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
@@ -39,9 +40,28 @@ pub struct LowerTierIndexers {
     block_size: u32,
     routing_snapshot: Arc<ArcSwap<ResidencyRoutingSnapshot>>,
     indexers: Arc<RwLock<HashMap<StorageTier, Arc<ThreadPoolIndexer<LowerTierIndexer>>>>>,
+    /// Recurrent checkpoint presence by owner and storage tier, with the
+    /// lanes that apply its changes.
+    checkpoint_lanes: Arc<CheckpointLanes>,
+}
+
+impl std::fmt::Debug for LowerTierIndexers {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LowerTierIndexers").finish_non_exhaustive()
+    }
 }
 
 impl LowerTierIndexers {
+    /// The checkpoint table, for dumps. An event, a clear or a removal
+    /// changes it through the checkpoint lanes, not through this handle.
+    pub fn group_residency(&self) -> &KvCacheGroupResidency {
+        self.checkpoint_lanes.table()
+    }
+
+    pub(crate) fn checkpoint_lanes(&self) -> &CheckpointLanes {
+        &self.checkpoint_lanes
+    }
+
     /// Metrics-less constructor for call sites without a `KvIndexerMetrics` handle.
     /// Router production assembly should use [`new_with_metrics`](Self::new_with_metrics)
     /// so lower-tier traffic is included in `kv_cache_events_applied`.
@@ -67,6 +87,10 @@ impl LowerTierIndexers {
             metrics,
             routing_snapshot: Arc::new(ArcSwap::from_pointee(ResidencyRoutingSnapshot::default())),
             indexers: Arc::new(RwLock::new(HashMap::new())),
+            checkpoint_lanes: Arc::new(CheckpointLanes::new(
+                Arc::new(KvCacheGroupResidency::new()),
+                num_threads,
+            )),
         }
     }
 
@@ -137,6 +161,21 @@ impl LowerTierIndexers {
 
     pub fn record_unsupported_residency_event(&self, event: &RouterEvent) {
         record_unsupported_residency_event(self.metrics.as_deref(), event);
+    }
+
+    /// Host-pinned cache-owner block counts under the current owner projection.
+    /// None until a cache owner is projected to a worker and the host-pinned tier
+    /// receives its first event. Without a projected owner this costs one `ArcSwap` load.
+    pub fn cache_owner_block_counts(&self) -> Option<CacheOwnerBlockCounts> {
+        let routing = self.routing_snapshot.load();
+        if routing.projection().is_empty() {
+            return None;
+        }
+        let host = self.get(StorageTier::HostPinned)?;
+        Some(
+            host.backend()
+                .cache_owner_block_counts(Arc::clone(&routing)),
+        )
     }
 }
 

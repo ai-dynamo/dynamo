@@ -634,7 +634,7 @@ fn decode_rejects_incomplete_or_flat_handoffs() {
         "remote_request_id",
         "remote_block_ids",
     ] {
-        let mut handoff = prepared.handoff();
+        let mut handoff = prepared.handoff(None);
         if field == "remote_block_ids" {
             handoff.fields.insert(
                 field.to_string(),
@@ -689,6 +689,7 @@ async fn unary_generate_accumulates_output_and_terminal_metadata() {
         pb::finish_info::FinishReason::Length as i32
     );
     assert_eq!(finish.num_output_tokens, 2);
+    assert_eq!(finish.num_cached_tokens, Some(0));
     assert_eq!(service.active_request_count(), 0);
 
     let mut wrong_rank_request = Request::new(request("wrong-rank"));
