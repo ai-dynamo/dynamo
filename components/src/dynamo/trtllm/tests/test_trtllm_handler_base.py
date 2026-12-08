@@ -759,8 +759,9 @@ class TestMultimodalGuard:
         ],
     )
     async def test_checks_prompt_only_when_engine_tokenizes_it(
-        self, mm_result, engine_expands_token_ids, checked
+        self, mm_result, engine_expands_token_ids, checked, monkeypatch
     ):
+        monkeypatch.delenv("DYN_REQUEST_CONTROL_TOKENS_AS_TEXT", raising=False)
         processor = MagicMock()
         processor.process_openai_request = mock.AsyncMock(return_value=mm_result)
         handler = self._make_handler(multimodal_processor=processor)
@@ -782,7 +783,8 @@ class TestMultimodalGuard:
             check.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_gained_control_token_refuses_request(self):
+    async def test_gained_control_token_refuses_request(self, monkeypatch):
+        monkeypatch.delenv("DYN_REQUEST_CONTROL_TOKENS_AS_TEXT", raising=False)
         processor = MagicMock()
         processor.process_openai_request = mock.AsyncMock(
             return_value={"prompt": "hi", "multi_modal_data": {"audio": [0]}}

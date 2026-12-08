@@ -142,18 +142,37 @@ def test_engine_that_kept_caller_ids_gains_nothing(tokenizer):
     assert control_tokens_gained_by_engine(tokenizer, caller_ids, engine_ids) == []
 
 
-def test_spelled_media_placeholder_is_reported_even_when_ids_are_kept(tokenizer):
-    """The placeholder's expansion and a placeholder made from text look the
-    same in the counts, so text that spells the placeholder is refused."""
+def test_spelled_media_placeholder_stays_text_when_ids_are_kept(tokenizer):
+    """An engine that kept the caller's ids and only expanded the image: text
+    that spells the placeholder itself is still text."""
     caller_ids = _frontend_ids(tokenizer, f"hi{_IMAGE}")
     image = tokenizer.convert_tokens_to_ids(_IMAGE)
     engine_ids = []
     for token_id in caller_ids:
         engine_ids += [image, image] if token_id == image else [token_id]
 
-    assert control_tokens_gained_by_engine(tokenizer, caller_ids, engine_ids) == [
-        _IMAGE
-    ]
+    assert control_tokens_gained_by_engine(tokenizer, caller_ids, engine_ids) == []
+
+
+def test_spelled_media_placeholder_is_reported_when_other_tokens_changed(tokenizer):
+    """An engine that tokenized the prompt again makes the spelled placeholder
+    a placeholder. So does, as far as the ids show, one that kept them but
+    added ordinary tokens around the image: a known limit."""
+    user_text = f"hi{_IMAGE}"
+    caller_ids = _frontend_ids(tokenizer, user_text)
+    tokenized_again = tokenizer.encode(
+        f"{_IM_START}user\n{_IMAGE}{_IMAGE}{user_text}{_IM_END}",
+        add_special_tokens=False,
+    )
+    image, ordinary = tokenizer.convert_tokens_to_ids([_IMAGE, "h"])
+    kept_with_text = []
+    for token_id in caller_ids:
+        kept_with_text += [ordinary, image, image] if token_id == image else [token_id]
+
+    for engine_ids in (tokenized_again, kept_with_text):
+        assert control_tokens_gained_by_engine(tokenizer, caller_ids, engine_ids) == [
+            _IMAGE
+        ]
 
 
 @pytest.mark.parametrize(

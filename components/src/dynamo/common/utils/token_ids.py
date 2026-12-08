@@ -114,7 +114,7 @@ def control_tokens_gained_by_retokenizing(
 
 
 def control_tokens_gained_by_engine(
-    tokenizer: Any, caller_ids: Sequence[int], engine_ids: Iterable[int]
+    tokenizer: Any, caller_ids: Sequence[int], engine_ids: Sequence[int]
 ) -> list[str]:
     """Control tokens an engine made from text that ``caller_ids`` held as text.
 
@@ -123,15 +123,24 @@ def control_tokens_gained_by_engine(
     processor also adds tokens of its own around each media item, so a gained
     token counts only if tokenizing the caller's prompt again produces it too.
 
-    Text that spells the media placeholder itself is reported even when the
-    engine kept the ids: the placeholder's expansion and a placeholder made
-    from text cannot be told apart by counting.
+    An engine that kept the caller's ids only adds control tokens for its
+    media, so every other token is still there, in order, and nothing came
+    from text. A processor that also adds ordinary tokens (a video's
+    timestamps) hides that: text that spells the media placeholder is then
+    reported even when the engine kept the ids, because the placeholder's
+    expansion and a placeholder made from text cannot be told apart by
+    counting.
     """
     added_tokens = tokenizer.added_tokens_decoder
     gained = _added_token_counts(engine_ids, added_tokens) - _added_token_counts(
         caller_ids, added_tokens
     )
     if not gained:
+        return []
+    # Tokenizing again takes the pieces of a spelled control token away.
+    if [t for t in engine_ids if t not in added_tokens] == [
+        t for t in caller_ids if t not in added_tokens
+    ]:
         return []
     from_text = control_tokens_gained_by_retokenizing(tokenizer, caller_ids)
     return sorted({str(added_tokens[t]) for t in gained}.intersection(from_text))

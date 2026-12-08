@@ -1259,8 +1259,10 @@ or `on`, case-insensitive.
   tokenizes again for a media request with the frontend's token IDs, and answers HTTP 400 when
   the engine's prompt has control tokens the frontend's does not; see each backend's multimodal
   page. A streaming request gets the error as an event after HTTP 200 unless
-  `DYN_HTTP_PRE_COMMIT_ERROR_PEEK_MS` is set; see [Streaming errors](#streaming-errors). Set it to `0`, `false`, `off`, or `no` on a worker to skip that comparison. Setting it on
-  the frontend does not set it on the workers.
+  `DYN_HTTP_PRE_COMMIT_ERROR_PEEK_MS` is set to a positive value and the worker answers within
+  that window; see [Streaming errors](#streaming-errors). Set
+  `DYN_REQUEST_CONTROL_TOKENS_AS_TEXT` to `0`, `false`, `off`, or `no` on a worker to skip that
+  comparison. Setting it on the frontend does not set it on the workers.
 </ParamField>
 
 ### Media refusal for text-only models

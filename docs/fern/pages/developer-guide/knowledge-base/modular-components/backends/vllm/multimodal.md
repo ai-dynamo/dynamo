@@ -82,16 +82,19 @@ This page describes multimodal inference with the Dynamo vLLM backend.
 > vLLM expands media placeholders in the frontend's token IDs. For a model whose placeholder
 > does not match as tokens, it decodes the prompt and tokenizes it again. When that turns such
 > text into one of the model's control tokens, the worker answers the request with HTTP 400.
-> A streaming request gets HTTP 200 followed by an error event, unless the frontend waits before
-> it commits the status; see
+> A streaming request gets HTTP 200 followed by an error event, unless the frontend's pre-commit
+> wait is enabled and the worker answers within it; see
 > [Streaming errors](../../../../../reference/components/frontend-configuration.mdx#streaming-errors).
-> Text that spells the model's media placeholder, or another token the processor adds around
-> media, gets the same answer even when vLLM kept the token IDs.
+> When vLLM kept the token IDs but the model's processor added ordinary text around the media,
+> text that spells the model's media placeholder, or another token the processor adds around
+> media, still gets this answer.
 > The comparison is on by default. The worker reads `DYN_REQUEST_CONTROL_TOKENS_AS_TEXT` from its
 > own environment, by the same rule as the frontend: set it to `0`, `false`, `off`, or `no` on the
-> worker to skip the comparison. Set only on the frontend, the worker still compares each media
-> request and never answers 400 for it. Send the request without media, or remove the
-> control-token text.
+> worker to skip the comparison. If you set it to `0` only on the frontend, the frontend stops
+> encoding control-token spellings as text, so the worker still runs the comparison but never
+> answers 400. Harmony templates are the exception: the frontend always encodes their
+> control-token spellings as text. To avoid the error, send the request without media or remove
+> the control-token text.
 
 ## Deployment Patterns
 
