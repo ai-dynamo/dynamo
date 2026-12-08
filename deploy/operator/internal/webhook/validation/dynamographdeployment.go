@@ -255,6 +255,9 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeployment(
 	graphBackendFramework, frameworkErr := dynamo.BackendFrameworkForGeneratedDCDs(dgd)
 	if frameworkErr != nil {
 		graphBackendFramework = dgd.Spec.BackendFramework
+
+		// DCD normalization stops on this prerequisite; spec.backendFramework owns its error.
+		renderErr = nil
 	}
 
 	// Resolve each component against the framework its serving rendering path uses.
