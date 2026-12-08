@@ -685,6 +685,8 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
         # (in flight, queue, ready) and the decode queue.
         self._pool_bias = [1.0, 1.0]
         self._prev_prefill: tuple[float, int, int, int] | None = None
+        # The frame each decode rank reported at the previous decision.
+        self._counted_passes: dict = {}
         self._traffic_observed = False
 
         # The planning horizon includes the startup lag.
@@ -885,8 +887,11 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
         saturated = queue_depth > 0 or observed_rps >= mu
         ttft = queue_depth / max(1e-6, mu) * 1000.0 + self._prefill_ms()
         itl = self._step_itl_ms(observed_rps, ready, saturated)
+        # Labelled with the workers the latencies were modelled for. While a
+        # worker is starting that is not the expected fleet, and the
+        # calibration does not learn from the prediction.
         self._latency_prediction = (
-            (0, self._book_d.expected),
+            (0, ready),
             ttft,
             itl,
             self._book_d.t_s,
@@ -1163,7 +1168,12 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
 
         isl, osl = max(1.0, self._isl_now), max(1.0, self._osl_ema)
         measured_ms = modelled_ms = 0.0
-        for m in ((fpm.decode if fpm is not None else None) or {}).values():
+        decode = (fpm.decode if fpm is not None else None) or {}
+        for rank, m in decode.items():
+            # The replay keeps a rank's latest frame until the rank reports
+            # again, so a frame counts at the first decision that sees it.
+            if self._counted_passes.get(rank) is m:
+                continue
             batch = m.scheduled_requests
             # An idle rank reports no pass, and a pass that also prefills is
             # not a decode step.
@@ -1176,6 +1186,7 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
                 modelled_ms += self._capacity.decode_step_ms(
                     batch.num_decode_requests, isl, osl
                 )
+        self._counted_passes = dict(decode)
         if measured_ms > 0:
             # Capacity is the reciprocal of the step time.
             self._pool_bias[1] = _corrected(
@@ -1338,8 +1349,10 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
             if saturated_d
             else self._decode_itl_ms(served / dt / max(1, self._book_d.ready))
         )
+        # Labelled with the ready workers the latencies were modelled for,
+        # as in aggregated mode.
         self._latency_prediction = (
-            (self._book_p.expected, self._book_d.expected),
+            (self._book_p.ready, self._book_d.ready),
             ttft,
             itl,
             self._book_d.t_s,

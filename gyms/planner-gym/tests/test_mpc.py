@@ -832,11 +832,11 @@ def test_disagg_prefill_correction_needs_a_steady_saturated_pool(fault):
     assert mpc._pool_bias == [1.0, 1.0]
 
 
-def _decode_pass_tick(**decode_rank):
+def _decode_pass_tick(at_s=0.0, **decode_rank):
     """One decision with no queue anywhere; the decode rank reports ``decode_rank``."""
     shape = {"rps": 1.0, "isl": 4500, "osl": 1680, "q_prefill": 0, "q_decode": 0}
     shape.update(ready_p=2, exp_p=2, ready_d=2, exp_d=2)
-    return _disagg_tick(0.0, **shape, **decode_rank)
+    return _disagg_tick(at_s, **shape, **decode_rank)
 
 
 def test_disagg_decode_learns_its_step_time_from_a_forward_pass():
@@ -872,6 +872,87 @@ def test_disagg_decode_correction_needs_a_decode_only_pass(decode_rank):
     )
     asyncio.run(mpc.tick(*_decode_pass_tick(**decode_rank)))
     assert mpc._pool_bias == [1.0, 1.0]
+
+
+def test_disagg_decode_correction_counts_a_forward_pass_once():
+    """The replay keeps a rank's latest frame until the rank reports again."""
+    mpc = _mpc(
+        _LinearCapacityModel(max_kv_tokens=MAX_KV_TOKENS), mode="disagg", cold_start_s=0
+    )
+    mpc._isl_now, mpc._osl_ema = 4500.0, 1680.0
+    rank = {"running_d": 8, "pass_ms_d": 1.25 * (5.0 + 0.1 * 8)}
+    _, first = _decode_pass_tick(**rank)
+    asyncio.run(mpc.tick(*_decode_pass_tick(**rank)[:1], first))
+    once = 0.9 + 0.1 / 1.25
+    assert mpc._pool_bias == [1.0, pytest.approx(once)]
+    # The rank reports nothing new: the next decision sees the same frame.
+    tick, later = _decode_pass_tick(5.0, **rank)
+    later.fpm_observations = first.fpm_observations
+    asyncio.run(mpc.tick(tick, later))
+    assert mpc._pool_bias == [1.0, pytest.approx(once)]
+    # A new frame counts, also when it measures what the last one did.
+    asyncio.run(mpc.tick(*_decode_pass_tick(10.0, **rank)))
+    assert mpc._pool_bias == [1.0, pytest.approx(0.9 * once + 0.1 / 1.25)]
+
+
+@pytest.mark.parametrize("mode", ["agg", "disagg"])
+def test_latency_calibration_skips_a_prediction_made_while_a_worker_starts(mode):
+    """Latencies are modelled for the ready workers.
+
+    A sample taken once a starting worker is ready is served by a larger
+    fleet than the prediction before it was modelled for.
+    """
+    mpc = _mpc(
+        _LinearCapacityModel(max_kv_tokens=MAX_KV_TOKENS), mode=mode, cold_start_s=5.0
+    )
+    slo = {"ttft_ms": 2000.0, "itl_ms": 50.0, "e2e_ms": None}
+    prefill = 0 if mode == "agg" else 1
+
+    def decide(at, *, ready, expected):
+        pairs = [(100.0, 10.0)] * 8 if at else ()
+        mpc.on_telemetry(
+            sample(
+                at,
+                p=prefill,
+                d=ready,
+                starting_d=expected - ready,
+                slo=slo,
+                pairs=pairs,
+            )
+        )
+        if mode == "agg":
+            step = _tick(
+                float(at),
+                rps=1.0,
+                isl=500,
+                osl=40,
+                queue=0,
+                ready=ready,
+                expected=expected,
+            )
+        else:
+            step = _disagg_tick(
+                float(at),
+                rps=1.0,
+                isl=500,
+                osl=40,
+                q_prefill=0,
+                q_decode=0,
+                ready_p=1,
+                exp_p=1,
+                ready_d=ready,
+                exp_d=expected,
+            )
+        asyncio.run(mpc.tick(*step))
+        return len(mpc._latency_calibration.residuals)
+
+    assert decide(0, ready=1, expected=1) == 0
+    # A second worker is starting: this prediction is modelled for one worker.
+    assert decide(5, ready=1, expected=2) == 0
+    # It is ready now, and the sample has two active workers and none starting.
+    assert decide(10, ready=2, expected=2) == 0
+    # The prediction of that decision is modelled for both.
+    assert decide(15, ready=2, expected=2) == 8
 
 
 def test_disagg_sizes_pools_independently_on_a_prefill_backlog():

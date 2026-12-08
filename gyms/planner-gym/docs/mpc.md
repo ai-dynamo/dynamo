@@ -51,7 +51,8 @@ over is not running at its capacity. The decode correction is learned from
 step time, because a decode rank reaches the ITL target long before it fills
 up and a queue forms: every rank reports the duration of its latest forward
 pass and the requests in it, and at every decision the controller compares
-that duration with the modelled step for the same batch. This correction
+that duration with the modelled step for the same batch. A pass counts once,
+at the first decision that sees it. This correction
 enters the decode pool's capacity and its predicted ITL. Each sample moves a
 correction by at most a tenth of the way toward a measured ratio that is
 itself held between 0.25 and 4. Arrival-rate forecasts use coarse
@@ -82,8 +83,10 @@ completion delays can cross decision intervals.
 A deterministic reservoir retains at most 64 paired TTFT/mean-ITL observations
 per telemetry interval. MPC keeps at most 256 latency residual pairs from the
 last 60 seconds, comparing outcomes with the previous decision's prediction.
-It learns only when the predicted and observed fleet agree and the sample has
-no starting or draining workers. Each decision reads every telemetry sample
+It learns only when the observed fleet is the one the prediction was modelled
+for, which is the workers ready at that decision, and the sample has no
+starting or draining workers. A prediction made while a worker is starting is
+therefore not learned from. Each decision reads every telemetry sample
 delivered since the previous one, so a `poll_interval_s` above the telemetry
 interval uses the pairs of all its samples. Candidate joint success uses these
 paired residuals, blending with the model's smooth prior until 32 samples
@@ -139,7 +142,7 @@ plan/SLO bounds.
 | `min_replicas`, `max_replicas` | Candidate bounds; applied to each pool in disaggregated mode |
 | `cold_start_s` | Replica startup delay, filled from the decode or aggregate engine's `cold_start_delay_s` if omitted; a set value must equal the engine's delay |
 | `scale_up_penalty`, `scale_down_penalty` | Optional switching costs |
-| `rho_min`, `rho_window_s` | Efficiency weight floor (default `1e-6`) and measured trailing window; also the startup model's smoothing window |
+| `rho_min`, `rho_window_s` | Efficiency weight floor (default `1e-6`) and measured trailing window; also the startup model's smoothing window. The window holds whole telemetry intervals: every interval that ends inside it counts in full, so it can reach back up to one interval further than the configured value. A value below `poll_interval_s` is raised to it |
 | `reactive_queue_threshold` | Threshold for the queue-spike floor |
 | `gpus_per_worker` | Aggregate/decode worker cost, filled from the engine if omitted; a set value must equal the engine's GPU count |
 | `prefill_gpus_per_worker`, `kv_transfer_gbps`, `kv_bytes_per_token` | Disaggregated prefill cost and transfer parameters, filled from the engine where available; a set prefill cost must equal the engine's GPU count |
