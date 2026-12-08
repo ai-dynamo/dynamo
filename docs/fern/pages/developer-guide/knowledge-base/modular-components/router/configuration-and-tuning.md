@@ -118,11 +118,15 @@ link no catalog and reject a configured policy type at startup.
 | `round-robin` | One shared rotation over the eligible workers. |
 | `random` | A uniform random eligible worker. |
 | `least-loaded` | The eligible worker with the fewest active requests, ties broken at random. |
-| `dynamo-linear-cost-fn` | The previous additive cost model with configurable scoring and sampling parameters. `dynamo-default-cost-fn` is a deprecated alias. |
+| `dynamo-linear-cost-fn` | The previous additive cost model with configurable scoring and sampling parameters. |
 | `kvcr` | The additive cost model plus credit for the blocks a worker could copy from a peer through a [KV fetch hint](topology-aware-kv-transfer.md#kv-fetch-hints), weighted by `shared_cache_multiplier`. Takes the same parameters as `dynamo-linear-cost-fn`. |
 | `thunderagent` | Honors the paired ThunderAgent classifier's worker/rank preference, then falls back to the least-loaded eligible worker. Enable both roles for program-aware admission and repacking; see [Schedule Agents with ThunderAgent](../../../../use-cases/agents/thunderagent-program-scheduler.md#native-frontend-plugin). |
 | `dynamo-two-tier-cost-fn` | Ranks on active-request load first, then weighted prefix overlap: device KV blocks plus host-pinned KV blocks multiplied by the router-wide `host_cache_hit_weight` (default `0.75`). Prefers the worker with the largest weighted overlap unless load is badly imbalanced. |
 | `dynamo-sticky-min-load` | Session-sticky least-loaded placement. A session's first request goes to the eligible worker with the fewest active requests; later requests carrying the same `X-Dynamo-Session-ID` return to that worker until it leaves the candidate set. Ignores cache overlap and load once a session is bound. Requests without a session ID go to the least-loaded worker. Inspired by SMG's `manual` policy with `assignment_mode: min_load`. |
+
+> [!WARNING]
+> **Deprecated.** Replace `dynamo-default-cost-fn` with `dynamo-linear-cost-fn` in your policy
+> configuration. The old name still selects the same policy.
 
 To keep the previous additive cost model, select `dynamo-linear-cost-fn` for the roles you use in
 the YAML file passed to `--router-policy-config`:

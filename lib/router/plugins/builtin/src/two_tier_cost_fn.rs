@@ -265,9 +265,9 @@ mod tests {
     }
 
     /// Select with `(worker_id, device_blocks, host_blocks, active_requests)` fixtures.
-    fn select_tiers(
+    fn select_tiers<const N: usize>(
         parameters: Parameters,
-        workers: [(u64, usize, usize, usize); 2],
+        workers: [(u64, usize, usize, usize); N],
         config: SelectionConfig,
     ) -> WorkerWithDpRank {
         let mut case = SelectionCase::new(TEN_BLOCKS, BLOCK_SIZE);
@@ -304,9 +304,15 @@ mod tests {
             assert_eq!(observed, [worker(A), worker(B)].into());
         }
         let chosen = (0..32)
-            .map(|_| least_loaded(&[0, 40, 0], 0..3).unwrap())
+            .map(|_| {
+                select_tiers(
+                    Parameters::default(),
+                    [(A, 0, 0, 0), (B, 0, 0, 0), (42, 10, 0, 40)],
+                    SelectionConfig::default(),
+                )
+            })
             .collect::<std::collections::HashSet<_>>();
-        assert_eq!(chosen, [0, 2].into());
+        assert_eq!(chosen, [worker(A), worker(B)].into());
     }
 
     #[test]
