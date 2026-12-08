@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -20,6 +21,7 @@ import (
 	configv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/config/v1alpha1"
 	nvidiacomv1beta1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	nvidiacomv1beta2 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta2"
+	"github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
 	commoncontroller "github.com/ai-dynamo/dynamo/deploy/operator/internal/controller_common"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/features"
@@ -51,7 +53,13 @@ import (
 	"sigs.k8s.io/yaml"
 )
 
-var clusterTestEnv *clusterenv.Env
+var (
+	clusterTestEnv             *clusterenv.Env
+	clusterTestOperatorVersion string
+	clusterTestDynamoVersion   string
+	clusterTestVersionsOnce    sync.Once
+	clusterTestVersionsErr     error
+)
 
 type clusterTestHardwareDiscoverer struct{}
 
@@ -72,9 +80,19 @@ func runClusterTests(m *testing.M, prepare func(context.Context, client.Client) 
 	} else {
 		logf.SetLogger(logr.Discard())
 	}
-	operatorVersion, err := clusterTestOperatorVersion()
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "derive cluster-test operator version: %v\n", err)
+	// Resolve the checked-in version once before starting admission or controllers.
+	clusterTestVersionsOnce.Do(func() {
+		clusterTestOperatorVersion, clusterTestVersionsErr = operatorchart.AppVersion()
+		if clusterTestVersionsErr != nil {
+			return
+		}
+
+		// AppVersion has already validated the SemVer used for the runtime version.
+		version := semver.MustParse(clusterTestOperatorVersion)
+		clusterTestDynamoVersion = fmt.Sprintf("%d.%d.%d", version.Major(), version.Minor(), version.Patch())
+	})
+	if clusterTestVersionsErr != nil {
+		fmt.Fprintf(os.Stderr, "derive cluster-test operator version: %v\n", clusterTestVersionsErr)
 		return 1
 	}
 	operatorConfig := &configv1alpha1.OperatorConfiguration{}
@@ -105,7 +123,7 @@ func runClusterTests(m *testing.M, prepare func(context.Context, client.Client) 
 			if err := webhooksetup.Setup(mgr, webhooksetup.Options{
 				Config:            operatorConfig,
 				RuntimeConfig:     runtimeConfig,
-				OperatorVersion:   operatorVersion,
+				OperatorVersion:   clusterTestOperatorVersion,
 				OperatorPrincipal: "system:serviceaccount:dynamo-system:dynamo-operator",
 				DGDRV1beta2: webhookdefaulting.DGDRV1beta2Options{
 					Hardware: clusterTestHardwareDiscoverer{},
@@ -194,7 +212,7 @@ func TestClusterDynamoGraphDeploymentManifests(t *testing.T) {
 				env.Client(),
 				env.Namespace(),
 				filepath.Join(scenarioDir, "output.yaml"),
-				workerHashGoldenVariables(t, liveDGD),
+				clusterTestGoldenVariables(t, liveDGD),
 			)
 		})
 	}
@@ -337,7 +355,7 @@ func TestClusterDynamoGraphDeploymentRequestProfilesAndCreatesWorkloadManifests(
 				env.Client(),
 				env.Namespace(),
 				filepath.Join(scenarioDir, "output.yaml"),
-				workerHashGoldenVariables(t, &liveDGD),
+				clusterTestGoldenVariables(t, &liveDGD),
 			)
 		})
 	}
@@ -353,11 +371,6 @@ func TestClusterDynamoGraphDeploymentRequestV1beta2ProducesCandidates(t *testing
 	}
 	plannerImage := clusterenv.RequireEnv(t, "DYNAMO_CLUSTERTEST_PROFILER_IMAGE")
 	operatorImage := clusterenv.RequireEnv(t, "DYNAMO_CLUSTERTEST_OPERATOR_IMAGE")
-	operatorVersion, err := clusterTestOperatorVersion()
-	require.NoError(t, err)
-	parsedOperatorVersion, err := semver.NewVersion(operatorVersion)
-	require.NoError(t, err)
-	dynamoVersion := fmt.Sprintf("%d.%d.%d", parsedOperatorVersion.Major(), parsedOperatorVersion.Minor(), parsedOperatorVersion.Patch())
 	for _, input := range inputs {
 		scenarioDir := filepath.Dir(input)
 		t.Run(filepath.Base(scenarioDir), func(t *testing.T) {
@@ -405,6 +418,7 @@ func TestClusterDynamoGraphDeploymentRequestV1beta2ProducesCandidates(t *testing
 				"admission must use the selected 8-GPU node shape, not the 12-GPU inventory")
 			require.Equal(t, int32(8), ptr.Deref(request.Spec.Hardware.NumGPUsPerNode, 0),
 				"admission must persist the selected node width")
+			pareto := request.Spec.Objective != nil && request.Spec.Objective.Mode == nvidiacomv1beta2.ObjectiveModePareto
 
 			t.Log("Watch every Run transition before starting the production controllers")
 			watchClient, err := client.NewWithWatch(env.RESTConfig(), client.Options{Scheme: newClusterTestScheme()})
@@ -412,6 +426,20 @@ func TestClusterDynamoGraphDeploymentRequestV1beta2ProducesCandidates(t *testing
 			runWatch, err := watchClient.Watch(ctx, &nvidiacomv1beta2.DynamoGraphDeploymentRunList{}, client.InNamespace(env.Namespace()))
 			require.NoError(t, err)
 			defer runWatch.Stop()
+
+			// Observe the unchanged Job's files only for the Pareto scenario.
+			var podEvents <-chan watch.Event
+			var observationScript string
+			if pareto {
+				t.Log("Watch the real sweeper Pod so its live output can be checked against the SDK ledger")
+				podWatch, err := watchClient.Watch(ctx, &corev1.PodList{}, client.InNamespace(env.Namespace()))
+				require.NoError(t, err)
+				defer podWatch.Stop()
+				podEvents = podWatch.ResultChan()
+				script, err := os.ReadFile(filepath.Join(scenarioDir, "observe.py"))
+				require.NoError(t, err)
+				observationScript = string(script)
+			}
 
 			t.Log("Start the production Request, Run, AISimulate Job, and publisher chain")
 			operatorConfig := clusterTestRestrictedConfig(env.Namespace())
@@ -424,7 +452,7 @@ func TestClusterDynamoGraphDeploymentRequestV1beta2ProducesCandidates(t *testing
 				return SetupDynamoGraphDeploymentRunV1beta2(mgr, DynamoGraphDeploymentRunSetupOptions{
 					SetupOptions:            setupOptions,
 					PlannerImage:            plannerImage,
-					DynamoVersion:           dynamoVersion,
+					DynamoVersion:           clusterTestDynamoVersion,
 					OperatorImage:           operatorImage,
 					OperatorImagePullPolicy: corev1.PullIfNotPresent,
 				})
@@ -432,6 +460,8 @@ func TestClusterDynamoGraphDeploymentRequestV1beta2ProducesCandidates(t *testing
 
 			t.Log("Observe the Run until the real AISimulate and publisher containers finish")
 			var completedRun nvidiacomv1beta2.DynamoGraphDeploymentRun
+			var liveRuns []nvidiacomv1beta2.DynamoGraphDeploymentRun
+			var observations <-chan clusterParetoObservationResult
 			deadline := time.NewTimer(10 * time.Minute)
 			defer deadline.Stop()
 			for completedRun.Status.Phase != nvidiacomv1beta2.DGDRRunPhaseSucceeded {
@@ -448,7 +478,22 @@ func TestClusterDynamoGraphDeploymentRequestV1beta2ProducesCandidates(t *testing
 					}
 					require.NotEqual(t, nvidiacomv1beta2.DGDRRunPhaseFailed, run.Status.Phase,
 						"Run failed: %v", run.Status.Conditions)
+					if pareto && run.Status.Phase == nvidiacomv1beta2.DGDRRunPhaseRunning && run.Status.Progress != nil && run.Status.Progress.Candidates != nil && run.Status.Progress.Candidates.Published > 0 {
+						liveRuns = append(liveRuns, *run.DeepCopy())
+					}
 					completedRun = *run.DeepCopy()
+				case event, ok := <-podEvents:
+					require.True(t, ok, "Pod watch closed before the Pareto execution completed")
+					if event.Type == watch.Error {
+						t.Fatalf("Pod watch failed: %v", apierrors.FromObject(event.Object))
+					}
+					pod, ok := event.Object.(*corev1.Pod)
+					require.Truef(t, ok, "Pod watch returned %T", event.Object)
+					for _, status := range pod.Status.ContainerStatuses {
+						if observations == nil && status.Name == dgdrRunSweeperContainer && status.State.Running != nil {
+							observations = observeClusterPareto(ctx, env.RESTConfig(), env.Namespace(), pod.Name, observationScript)
+						}
+					}
 				case <-deadline.C:
 					t.Fatal("v1beta2 DGDR did not complete with a candidate")
 				}
@@ -457,6 +502,16 @@ func TestClusterDynamoGraphDeploymentRequestV1beta2ProducesCandidates(t *testing
 			require.NotNil(t, completedRun.Status.Progress.Candidates, "completed Run has no candidate progress")
 			require.Equal(t, int32(1), completedRun.Status.Progress.Candidates.Published)
 			require.Len(t, completedRun.Status.CandidateRefs, 1)
+			if pareto {
+				require.NotNil(t, observations, "real sweeper container was never observed Running")
+				select {
+				case result := <-observations:
+					require.NoError(t, result.Err)
+					assertClusterParetoPublication(t, result.Observation, liveRuns, &completedRun)
+				case <-deadline.C:
+					t.Fatal("did not capture the real AISimulate ledger and live snapshots")
+				}
+			}
 			require.NotNil(t, completedRun.Spec.Hardware)
 			require.NotNil(t, completedRun.Spec.Hardware.GPU)
 			require.Equal(t, int32(8), ptr.Deref(completedRun.Spec.Hardware.GPU.Budget, 0),
@@ -560,10 +615,14 @@ func getOnlyClusterDGD(t *testing.T, ctx context.Context, c client.Client, names
 	return &dgds.Items[0]
 }
 
-func workerHashGoldenVariables(t *testing.T, dgd *nvidiacomv1beta1.DynamoGraphDeployment) golden.Variables {
+func clusterTestGoldenVariables(t *testing.T, dgd *nvidiacomv1beta1.DynamoGraphDeployment) golden.Variables {
 	t.Helper()
 
+	t.Log("Verify admission stamped the chart's operator version before deriving golden bindings")
+	require.Equal(t, clusterTestOperatorVersion, dgd.Annotations[consts.KubeAnnotationDynamoOperatorOriginVersion])
+
+	// Bind version-dependent values only after checking the independently selected origin.
 	workerHash, err := dynamo.ComputeDGDWorkersSpecHash(dgd)
 	require.NoError(t, err)
-	return golden.Variables{"worker-hash": workerHash}
+	return golden.Variables{"worker-hash": workerHash, "operator-version": clusterTestOperatorVersion}
 }

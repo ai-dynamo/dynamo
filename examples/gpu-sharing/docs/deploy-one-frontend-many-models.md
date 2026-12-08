@@ -7,7 +7,7 @@ SPDX-License-Identifier: Apache-2.0
 
 _Run many models as GPU fractions in a single DynamoGraphDeployment, with one frontend that lists them all and routes each request to the right worker_
 
-The other experiments in [GPU Sharing](../../../docs/fern/pages/use-cases/gpu-sharing/overview.mdx) give every model its own `DynamoGraphDeployment` (DGD) and its own frontend, so every model has its own endpoint. This guide deploys the same kind of workers in one DGD behind a single frontend. Clients use one endpoint and select a model by name.
+The other experiments in [Benchmark GPU Fractions](../../../docs/fern/pages/use-cases/gpu-sharing/benchmark-gpu-fractions.mdx) give every model its own `DynamoGraphDeployment` (DGD) and its own frontend, so every model has its own endpoint. This guide deploys the same kind of workers in one DGD behind a single frontend. Clients use one endpoint and select a model by name.
 
 | | One DGD per model (the other guides) | One DGD, one frontend (this page) |
 |---|---|---|
@@ -187,6 +187,6 @@ To remove the Dynamo platform, run `helm uninstall dynamo-platform -n dynamo-sys
 
 ## Next Steps
 
-- [GPU Sharing](../../../docs/fern/pages/use-cases/gpu-sharing/overview.mdx) compares dedicated GPUs, HAMi and GPU fractions for many-model serving.
+- [Benchmark GPU Fractions](../../../docs/fern/pages/use-cases/gpu-sharing/benchmark-gpu-fractions.mdx) compares dedicated GPUs, HAMi and GPU fractions for many-model serving.
 - [Deploy the KAI + GPU Fractions Experiment](deploy-kai-gpu-fractions.md) runs the one-DGD-per-model layout with the same workers.
 - [Per-GPU Compute and Memory Limits with MPS](mps-per-gpu-limits.md) explains the mechanism behind the per-worker caps.

@@ -48,6 +48,33 @@ from dynamo.planner.retune.live.contracts import (
     PodInfo,
 )
 
+
+def retune_planner_status() -> dict[str, Any]:
+    return {"retune": {"configHash": "retune-test-config"}}
+
+
+def retune_launch_contract(*, mount_path: str = "/trace") -> dict[str, Any]:
+    """Independent launch binding, not inferred from a deployment's templates."""
+
+    return {
+        "version": 1,
+        "configHash": "retune-test-config",
+        "frontendComponentName": "Frontend",
+        "traceStorage": {
+            "claimName": "request-traces",
+            "mountPath": mount_path,
+            "segmentsDir": "segments",
+            "windowsDir": "windows",
+        },
+        "adminPort": 8002,
+        "router": {
+            "overlapScoreCredit": 1.0,
+            "prefillLoadScale": 1.0,
+            "temperature": 0.0,
+        },
+    }
+
+
 # Operator constants (deploy/operator/internal/controller at #17483).
 REQUEST_GENERATION_ANNOTATION = "nvidia.com/dgdr-request-generation"
 CANDIDATE_ID_LABEL = "nvidia.com/dgdr-candidate-id"
@@ -257,6 +284,7 @@ def lower_request_input(
         _nested_set(underlay, ("optimization", "strict_sla"), True)
     overrides = nested_get(spec, "aisim", "inputOverrides", default={}) or {}
     effective = merge_patch(underlay, overrides)
+    is_pareto = objective.get("mode") == "Pareto"
     reserved = {
         "name": run_name,
         "max_candidates": max_candidates,
@@ -266,6 +294,7 @@ def lower_request_input(
         "runtime_version_override": dynamo_version,
         "derive_runtime_images": True,
         "num_gpus_per_node": gpus_per_node,
+        "is_pareto": is_pareto,
     }
     for key, value in reserved.items():
         _nested_set(effective, ("dgdr_run", key), value)
@@ -291,7 +320,7 @@ def router_points(effective_input: Mapping[str, Any]) -> list[dict[str, float]]:
 
 
 def planner_points(
-    effective_input: Mapping[str, Any]
+    effective_input: Mapping[str, Any],
 ) -> list[Optional[dict[str, Any]]]:
     """The planner points of an input's ``planner.retune_sweep`` section;
     ``[None]`` without one (fixed replicas)."""
@@ -562,9 +591,9 @@ class FakeRetuneKube:
         ready: bool = True,
         terminating: bool = False,
         ip: str | None = None,
-        admin_port: int | None = 8002,
         labels: Mapping[str, str] | None = None,
         restarts: int | None = 0,
+        pvc_mounts: Mapping[str, str] | None = None,
     ) -> PodInfo:
         all_labels = dict(labels or {})
         if dgd is not None:
@@ -578,8 +607,8 @@ class FakeRetuneKube:
             ready=ready,
             terminating=terminating,
             labels=all_labels,
-            admin_port=admin_port,
             restarts=restarts,
+            pvc_mounts=dict(pvc_mounts or {}),
         )
         with self._lock:
             self.pods[name] = pod
