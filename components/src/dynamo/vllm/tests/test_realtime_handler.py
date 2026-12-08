@@ -10,6 +10,9 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from vllm import SamplingParams
+from vllm.entrypoints.openai.chat_completion.serving import OpenAIServingChat
+from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder
 
 from dynamo.vllm.realtime import (
     RealtimeHandler,
@@ -20,6 +23,7 @@ from dynamo.vllm.realtime.factories import (
     _HELD_REQUEST,
     HeldTextRequest,
     _HeldRequestEngine,
+    build_realtime_text_factories,
 )
 from dynamo.vllm.realtime.handlers.qwen3_asr import Qwen3ASRTranscriber
 from dynamo.vllm.realtime.handlers.text import _TextPrefill, _TextTurn
@@ -2289,17 +2293,10 @@ def test_text_serving_preserves_error_message(monkeypatch, caplog, operation):
 def test_text_prefill_resolves_skip_special_tokens_for_engine_core(
     monkeypatch, requested, defaults, expected
 ):
-    from vllm import SamplingParams
-    from vllm.entrypoints.openai.chat_completion.serving import OpenAIServingChat
-    from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder
-
-    from dynamo.vllm.realtime.factories import build_realtime_text_factories
-
     def serving_init(self, **kwargs):
         self.default_sampling_params = defaults
 
     async def render_chat_request(self, request):
-        request.skip_special_tokens = requested
         return None, [{"prompt_token_ids": [1, 2, 3]}]
 
     monkeypatch.setattr(OpenAIServingChat, "__init__", serving_init)
@@ -2333,7 +2330,8 @@ def test_text_prefill_resolves_skip_special_tokens_for_engine_core(
         yield "Hello there"
 
     async def prefill():
-        held = await prefill_text([], updates(), {})
+        options = {} if requested is None else {"skip_special_tokens": requested}
+        held = await prefill_text([], updates(), options)
         assert held is not None
         await held.close()
         return held.prefill_params
