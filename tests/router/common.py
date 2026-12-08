@@ -2468,7 +2468,7 @@ def _test_router_decisions_disagg(
 
     This test:
     1. Starts the KV router frontend with disagg support
-    2. Sends 4 progressive requests where each extends the previous tokens by block_size
+    2. Sends 4 progressive requests with more than half of each follow-up cached
     3. Extracts prefill_worker_id and decode_worker_id from response nvext
     4. Verifies all prefill_worker_ids are the same (due to prefix reuse routing)
     5. Verifies prefill_worker_id is NOT in the set of decode_worker_ids (true disagg)
@@ -2537,9 +2537,8 @@ def _test_router_decisions_disagg(
 
             async with aiohttp.ClientSession() as session:
                 for i in range(4):
-                    # Build progressive content by repeating base content
-                    # Each iteration adds more content to extend the prefix
-                    progressive_content = " ".join([base_content] * (i + 1))
+                    # Two base copies keep the first extension above the cache-tier threshold.
+                    progressive_content = " ".join([base_content] * (i + 2))
 
                     # Create payload with worker_id and timing in extra_fields
                     payload = {
@@ -4082,7 +4081,7 @@ def _test_disagg_per_role_router_modes(
                         "messages": [
                             {
                                 "role": "user",
-                                "content": " ".join([base_content] * (i + 1)),
+                                "content": " ".join([base_content] * (i + 2)),
                             }
                         ],
                         "nvext": {"extra_fields": ["worker_id"]},
