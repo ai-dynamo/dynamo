@@ -861,6 +861,11 @@ def test_turn_responses_forwarded_in_order():
 
 
 @pytest.mark.parametrize(
+    "modalities, text_as_transcript",
+    [(["audio"], False), (["text"], False), (["text"], True)],
+    ids=["audio", "text_delta", "qwen_transcript_delta"],
+)
+@pytest.mark.parametrize(
     "session_kwargs, code, message",
     [
         # The engine reports an error and ends the response as failed.
@@ -871,11 +876,18 @@ def test_turn_responses_forwarded_in_order():
     ids=["failed_response", "session_closed_mid_response"],
 )
 def test_engine_failure_emits_error_and_failed_response_done(
-    session_kwargs, code, message
+    session_kwargs, code, message, modalities, text_as_transcript
 ):
     # A failure sends a top-level `error` (no response_id) and a terminal
     # response.done(status=failed) that closes the response by its id.
-    handler = _make_handler(_FakeEngine(**session_kwargs))
+    handler = _make_handler(
+        _FakeEngine(
+            **session_kwargs,
+            text_chunks=("par", "tial"),
+            text_as_transcript=text_as_transcript,
+        ),
+        default_output_modalities=modalities,
+    )
     events = [
         {"type": "session.update", "session": {"model": MODEL_NAME}},
         {"type": "input_audio_buffer.append", "audio": _audio_b64()},
@@ -903,6 +915,28 @@ def test_engine_failure_emits_error_and_failed_response_done(
         done["response"]["status_details"]["error"]["code"] == "omni_generation_error"
     )
     assert types.index("error") < types.index("response.done")
+    assert done["response"]["output_modalities"] == modalities
+    if modalities == ["text"]:
+        deltas = [e for e in out if e["type"] == "response.output_text.delta"]
+        text_done = [e for e in out if e["type"] == "response.output_text.done"]
+        assert [e["delta"] for e in deltas] == ["par", "tial"]
+        assert len(text_done) == 1
+        assert text_done[0]["text"] == "partial"
+        assert all(e["response_id"] == response_id for e in [*deltas, *text_done])
+        item_id = deltas[0]["item_id"]
+        assert all(e["item_id"] == item_id for e in [*deltas, *text_done])
+        assert done["response"]["output"] == [
+            {
+                "id": item_id,
+                "object": "realtime.item",
+                "type": "message",
+                "status": "incomplete",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "partial"}],
+            }
+        ]
+        assert types.index("response.output_text.done") < types.index("response.done")
+        assert not any("audio" in event_type for event_type in types)
 
 
 @pytest.mark.parametrize(
