@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any, Literal, TypedDict, overload
 from typing_extensions import Unpack
 
 from dynamo._core import AisPerfConfig, KvRouterConfig
+from dynamo._core import run_mocker_offline_replay as _run_mocker_offline_replay
 from dynamo._core import (
     run_mocker_synthetic_trace_replay as _run_mocker_synthetic_trace_replay,
 )
@@ -408,7 +409,8 @@ def _warn_old_planner_config(config: "PlannerConfig") -> None:
     """Warn about a planner config with deprecated ``ais_perf_model`` keys.
 
     Call it once the planner adapter is built, so no config error follows the
-    warning. The warning names the line that called the caller.
+    warning. The warning names the line that called the public replay function,
+    two frames above ``_run_with_planner``.
     """
     if _OLD_INPUTS_WARNED.get():
         return
@@ -422,7 +424,7 @@ def _warn_old_planner_config(config: "PlannerConfig") -> None:
     old = ais_perf_model_old_form_names(config.ais_perf_model)
     if old:
         Deprecated(AIS_PERF_MODEL_NEW_FORM, remove_in=AIS_OLD_INPUTS_REMOVE_IN).warn(
-            old, stacklevel=3
+            old, stacklevel=4
         )
 
 
@@ -460,6 +462,46 @@ def _materialize_offline_report(
         planner=planner,
         telemetry=telemetry,
     )
+
+
+def _run_with_planner(
+    run: Callable[[Any], Any],
+    *,
+    planner_config,
+    extra_engine_args,
+    prefill_engine_args,
+    decode_engine_args,
+    performance_model_metadata,
+    benchmark_granularity,
+    capture_planner_details,
+    retune_inputs_factory=None,
+    warmup_observations=None,
+    execution_model=None,
+):
+    """Run an offline replay that a Planner scales and return its report.
+
+    ``run`` takes the scaling policy and returns the native report.
+    """
+    parsed_planner_config = _read_planner_config(planner_config)
+    adapter_scope = _planner_replay_adapter()(
+        extra_engine_args=extra_engine_args,
+        prefill_engine_args=prefill_engine_args,
+        decode_engine_args=decode_engine_args,
+        planner_config_arg=parsed_planner_config,
+        performance_model_metadata=performance_model_metadata,
+        benchmark_granularity=benchmark_granularity,
+        capture_details=capture_planner_details,
+        retune_inputs_factory=retune_inputs_factory,
+        warmup_observations=warmup_observations,
+    )
+    with adapter_scope as adapter:
+        _warn_old_planner_config(parsed_planner_config)
+        native = run(adapter)
+        return _materialize_offline_report(
+            native,
+            planner=adapter.finalize(native.lifecycle_operations),
+            execution_model=execution_model,
+        )
 
 
 def _normalize_execution_model(
@@ -519,6 +561,122 @@ def _telemetry_kwargs(options: TelemetryOptions | None) -> dict[str, Any]:
         "telemetry_callback": options.callback,
         "telemetry_jsonl_path": options.jsonl_path,
     }
+
+
+def run_traffic_replay(
+    traffic: Mapping[str, Any],
+    *,
+    extra_engine_args=None,
+    prefill_engine_args=None,
+    decode_engine_args=None,
+    router_config: KvRouterConfig | None = None,
+    ais_perf_config: AisPerfConfig | None = None,
+    num_workers: int = 1,
+    num_prefill_workers: int = 1,
+    num_decode_workers: int = 1,
+    router_mode: Literal["round_robin", "kv_router"] = "round_robin",
+    conversation_affinity: dict[str, Any] | None = None,
+    report_jsonl_path: str | os.PathLike[str] | None = None,
+    model_name: str | None = None,
+    sla_ttft_ms: float | None = None,
+    sla_itl_ms: float | None = None,
+    sla_e2e_ms: float | None = None,
+    planner_config=None,
+    performance_model_metadata: dict[str, Any] | None = None,
+    benchmark_granularity: int = 8,
+    capture_per_request: bool = False,
+    capture_planner_details: bool = True,
+    telemetry_options: TelemetryOptions | None = None,
+    kv_event_lag_ms: float | None = None,
+    planner_warmup_observations: "Sequence[TrafficObservation] | None" = None,
+    deterministic: bool = False,
+) -> ReplayReport:
+    """Replay offline the workload AISim's traffic builder makes from ``traffic``.
+
+    ``traffic`` is the payload AISim's engine stack sends to that builder
+    (``aisim.runner.materialize_runtime_traffic``), so both stacks replay the
+    same requests. The traffic carries its cap on the requests in flight and
+    its ``max_sim_time_ms``; a ``kv_capacity_fraction`` load is sized from the
+    workers' KV capacity.
+
+    ``ais_perf_config`` is the router's resolved perf config, and the engine
+    args already carry their timing model: :func:`run_trace_replay` documents
+    the keywords that resolve to them, and the remaining arguments.
+    """
+    native_kwargs = {
+        "extra_engine_args": extra_engine_args,
+        "prefill_engine_args": prefill_engine_args,
+        "decode_engine_args": decode_engine_args,
+        "router_config": router_config,
+        "ais_perf_config": ais_perf_config,
+        "num_workers": num_workers,
+        "num_prefill_workers": num_prefill_workers,
+        "num_decode_workers": num_decode_workers,
+        "router_mode": router_mode,
+        "conversation_affinity": conversation_affinity,
+        "report_jsonl_path": report_jsonl_path,
+        "model_name": model_name,
+        "sla_ttft_ms": sla_ttft_ms,
+        "sla_itl_ms": sla_itl_ms,
+        "sla_e2e_ms": sla_e2e_ms,
+        "capture_per_request": capture_per_request,
+        "capture_planner_details": capture_planner_details,
+        "kv_event_lag_ms": kv_event_lag_ms,
+        "deterministic": deterministic,
+        **_telemetry_kwargs(telemetry_options),
+    }
+    execution_model = traffic.get("execution_model")
+    if planner_config is None:
+        if planner_warmup_observations:
+            raise ValueError("planner_warmup_observations requires a planner_config")
+        native = _run_mocker_offline_replay(traffic, **native_kwargs)
+        return _materialize_offline_report(
+            native, planner=None, execution_model=execution_model
+        )
+    if conversation_affinity is not None:
+        raise ValueError(
+            "conversation_affinity requires fixed workers, without a Planner"
+        )
+    retune_inputs_factory = None
+    if traffic.get("source_type") == "trace":
+        retune_inputs_factory = functools.partial(
+            _retune_inputs,
+            trace_files=traffic.get("trace_paths")
+            or ([traffic["trace_path"]] if "trace_path" in traffic else []),
+            trace_format=traffic.get("trace_format", "mooncake"),
+            replay_concurrency=traffic.get("replay_concurrency"),
+            agentic_lanes=traffic.get("agentic_lanes"),
+            agentic_snapshot=traffic.get("agentic_snapshot"),
+            agentic_warmup=traffic.get("agentic_warmup", False),
+            agentic_profile=traffic.get("agentic_profile"),
+            max_sim_time_ms=traffic.get("max_sim_time_ms"),
+            extra_engine_args=extra_engine_args,
+            prefill_engine_args=prefill_engine_args,
+            decode_engine_args=decode_engine_args,
+            router_mode=router_mode,
+            router_config=router_config,
+            ais_perf_config=ais_perf_config,
+            performance_model_metadata=performance_model_metadata,
+            model_name=model_name,
+            kv_event_lag_ms=kv_event_lag_ms,
+            benchmark_granularity=benchmark_granularity,
+            arrival_speedup_ratio=traffic.get("arrival_speedup_ratio", 1.0),
+        )
+    return _run_with_planner(
+        lambda adapter: _run_mocker_offline_replay(
+            traffic, **native_kwargs, scaling_policy=adapter
+        ),
+        planner_config=planner_config,
+        extra_engine_args=extra_engine_args,
+        prefill_engine_args=prefill_engine_args,
+        decode_engine_args=decode_engine_args,
+        performance_model_metadata=performance_model_metadata,
+        benchmark_granularity=benchmark_granularity,
+        capture_planner_details=capture_planner_details,
+        retune_inputs_factory=retune_inputs_factory,
+        warmup_observations=planner_warmup_observations,
+        execution_model=execution_model,
+    )
 
 
 @overload
@@ -757,7 +915,6 @@ def run_trace_replay(
                 "planner_config replay with trace_format='dynamo' "
                 "requires at least one trace file"
             )
-        parsed_planner_config = _read_planner_config(planner_config)
         retune_inputs_factory = functools.partial(
             _retune_inputs,
             trace_files=trace_files,
@@ -780,29 +937,21 @@ def run_trace_replay(
             benchmark_granularity=benchmark_granularity,
             arrival_speedup_ratio=arrival_speedup_ratio,
         )
-        adapter_scope = _planner_replay_adapter()(
+        return _run_with_planner(
+            lambda adapter: _run_mocker_trace_replay(
+                trace_files, **replay_kwargs, scaling_policy=adapter
+            ),
+            planner_config=planner_config,
             extra_engine_args=extra_engine_args,
             prefill_engine_args=prefill_engine_args,
             decode_engine_args=decode_engine_args,
-            planner_config_arg=parsed_planner_config,
             performance_model_metadata=performance_model_metadata,
             benchmark_granularity=benchmark_granularity,
-            capture_details=capture_planner_details,
+            capture_planner_details=capture_planner_details,
             retune_inputs_factory=retune_inputs_factory,
             warmup_observations=_planner_warmup_observations,
+            execution_model=execution_model,
         )
-        with adapter_scope as adapter:
-            _warn_old_planner_config(parsed_planner_config)
-            native = _run_mocker_trace_replay(
-                trace_files,
-                **replay_kwargs,
-                scaling_policy=adapter,
-            )
-            return _materialize_offline_report(
-                native,
-                planner=adapter.finalize(native.lifecycle_operations),
-                execution_model=execution_model,
-            )
     result = _run_mocker_trace_replay(
         trace_files,
         **replay_kwargs,
@@ -963,29 +1112,22 @@ def run_synthetic_trace_replay(
             raise ValueError(
                 "planner_config replay only supports replay_mode='offline'"
             )
-        parsed_planner_config = _read_planner_config(planner_config)
-        adapter_scope = _planner_replay_adapter()(
-            extra_engine_args=extra_engine_args,
-            prefill_engine_args=prefill_engine_args,
-            decode_engine_args=decode_engine_args,
-            planner_config_arg=parsed_planner_config,
-            performance_model_metadata=performance_model_metadata,
-            benchmark_granularity=benchmark_granularity,
-            capture_details=capture_planner_details,
-        )
-        with adapter_scope as adapter:
-            _warn_old_planner_config(parsed_planner_config)
-            native = _run_mocker_synthetic_trace_replay(
+        return _run_with_planner(
+            lambda adapter: _run_mocker_synthetic_trace_replay(
                 input_tokens,
                 output_tokens,
                 request_count,
                 **replay_kwargs,
                 scaling_policy=adapter,
-            )
-            return _materialize_offline_report(
-                native,
-                planner=adapter.finalize(native.lifecycle_operations),
-            )
+            ),
+            planner_config=planner_config,
+            extra_engine_args=extra_engine_args,
+            prefill_engine_args=prefill_engine_args,
+            decode_engine_args=decode_engine_args,
+            performance_model_metadata=performance_model_metadata,
+            benchmark_granularity=benchmark_granularity,
+            capture_planner_details=capture_planner_details,
+        )
     result = _run_mocker_synthetic_trace_replay(
         input_tokens,
         output_tokens,
