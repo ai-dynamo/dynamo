@@ -1779,7 +1779,7 @@ class HandlerBase(BaseGenerativeHandler):
                 reports_engine_death(e)
                 or self.engine.get_health_check_fatal_error() is not None
             ):
-                raise self._end_request_on_engine_death(request_id, e) from e
+                raise self._end_request_on_engine_death(context.id(), e) from e
             error_msg = str(e)
             logging.warning("Request %s error: %s", request_id, error_msg)
             if not output_tokens_per_choice:
@@ -1798,7 +1798,7 @@ class HandlerBase(BaseGenerativeHandler):
         # 4. ALL OTHER ERRORS - graceful shutdown
         except Exception as e:
             if reports_engine_death(e):
-                raise self._end_request_on_engine_death(request_id, e) from e
+                raise self._end_request_on_engine_death(context.id(), e) from e
             error_type = type(e).__name__
             error_msg = str(e)
             logging.error(
