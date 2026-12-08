@@ -19,8 +19,8 @@ use anyhow::{Context, Result};
 use dynamo_runtime::config::{environment_names::llm as env_llm, parse_bool_opt};
 
 use dynamo_renderer::{
-    ChatTemplate, ChatTemplateValue, ContextMixins, PromptFormatter, RenderedPrompt,
-    RenderedSegment, kimi_k3_formatter_for, native_formatter_for,
+    ChatTemplate, ChatTemplateContentFormat, ChatTemplateValue, ContextMixins, MediaPlaceholders,
+    PromptFormatter, RenderedPrompt, RenderedSegment, kimi_k3_formatter_for, native_formatter_for,
 };
 
 use dynamo_frontend_protocols::openai::{
@@ -266,6 +266,18 @@ static REQUEST_CONTROL_TOKENS_AS_TEXT: LazyLock<bool> = LazyLock::new(|| {
         .unwrap_or(true)
 });
 
+/// Audio placeholder for models whose stock chat template renders `content`
+/// only as a string, keyed by `config.json` `model_type`. The value is what
+/// vLLM's `get_placeholder_str` returns for the model; `{n}` is the clip's
+/// 1-based index in the conversation. Without it, the template's `+` fails on
+/// an audio-plus-text content list.
+fn audio_placeholder_for(model_type: &str) -> Option<&'static str> {
+    match model_type {
+        "qwen2_audio" => Some("Audio {n}: <|audio_bos|><|AUDIO|><|audio_eos|>"),
+        _ => None,
+    }
+}
+
 /// Build a [`PromptFormatter`] from a [`ModelDeploymentCard`].
 ///
 /// Mistral checkpoints with a `tekken.json` tokenizer, and model families whose
@@ -433,12 +445,25 @@ fn prompt_formatter_with_history_from_mdc_with(
                 }
                 _ => {}
             }
-            PromptFormatter::from_parts(
+            // A separate or custom template may iterate content lists itself,
+            // so only the checkpoint's own template gets the `string` format.
+            let content_format = match (
+                mdc.chat_template_file.as_ref(),
+                model_type_lower.as_deref().and_then(audio_placeholder_for),
+            ) {
+                (None, Some(audio)) => ChatTemplateContentFormat::String(MediaPlaceholders {
+                    audio: audio.to_string(),
+                    ..Default::default()
+                }),
+                _ => ChatTemplateContentFormat::Auto,
+            };
+            PromptFormatter::from_parts_with_content_format(
                 config,
                 mdc.prompt_context
                     .clone()
                     .map_or(ContextMixins::default(), |x| ContextMixins::new(&x)),
                 mdc.runtime_config.exclude_tools_when_tool_choice_none,
+                content_format,
             )
         }
         PromptFormatterArtifact::HfChatTemplateJinja { .. }
