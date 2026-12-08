@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Keep Dynamo on one published AISimulate release."""
+"""Keep the Python, Rust and publication pins on one AISim candidate."""
 
 from __future__ import annotations
 
@@ -16,8 +16,6 @@ from packaging.markers import default_environment
 from packaging.requirements import Requirement
 from packaging.utils import canonicalize_name
 from packaging.version import Version
-
-from tests.wheels.smoke_install import AISIMULATE_FIND_LINKS
 
 pytestmark = [
     pytest.mark.core,
@@ -76,23 +74,19 @@ def _exact_version(requirement: Requirement) -> Version:
     return Version(specifiers[0].version)
 
 
-def _locked_cargo_version(path: Path) -> Version:
+def _locked_cargo_version(path: Path, patch: dict) -> Version:
     with path.open("rb") as handle:
         packages = tomllib.load(handle)["package"]
     matches = [package for package in packages if package["name"] == "aisim-core"]
     assert len(matches) == 1, f"expected one aisim-core package in {path}"
 
     package = matches[0]
-    assert package.get("source") == (
-        "registry+https://github.com/rust-lang/crates.io-index"
-    ), f"aisim-core must resolve from crates.io in {path}"
-    assert re.fullmatch(
-        r"[0-9a-f]{64}", str(package.get("checksum", ""))
-    ), f"aisim-core must have a registry checksum in {path}"
+    assert package["source"] == f"git+{patch['git']}?rev={patch['rev']}#{patch['rev']}"
+    assert "checksum" not in package
     return Version(str(package["version"]))
 
 
-def test_dynamo_pins_matching_published_aisimulate_releases() -> None:
+def test_dynamo_pins_matching_aisimulate_release_source() -> None:
     pyproject, cargo = _root_configs()
     python_requirement = _python_requirement(pyproject)
     python_version = _exact_version(python_requirement)
@@ -124,7 +118,7 @@ def test_dynamo_pins_matching_published_aisimulate_releases() -> None:
     cargo_requirement = str(cargo_dependency["version"])
     assert cargo_requirement.startswith(
         "="
-    ), "aisim-core must use one exact crates.io version"
+    ), "aisim-core must use one exact source version"
     cargo_version = Version(cargo_requirement.removeprefix("="))
 
     with (ROOT / "lib/bindings/python/Cargo.toml").open("rb") as handle:
@@ -134,10 +128,25 @@ def test_dynamo_pins_matching_published_aisimulate_releases() -> None:
     assert bindings_dependency["version"] == cargo_requirement
 
     assert cargo_version == python_version
-    assert all(_locked_cargo_version(path) == cargo_version for path in LOCKFILES)
+    patch = cargo["patch"]["crates-io"]["aisim-core"]
+    assert patch["git"] == "https://github.com/ai-dynamo/aisim.git"
+    assert re.fullmatch(r"[0-9a-f]{40}", patch["rev"])
+    assert bindings["patch"]["crates-io"]["aisim-core"] == patch
+    assert all(
+        _locked_cargo_version(path, patch) == cargo_version for path in LOCKFILES
+    )
+
+    publication = cargo["workspace"]["metadata"]["artifactory"]["dependencies"][
+        "aisim-core"
+    ]
+    assert publication["registry"] == "aisim"
+    assert publication["git-rev"] == patch["rev"]
+    assert re.fullmatch(
+        rf"={re.escape(str(cargo_version))}-rc\.\d+", publication["version"]
+    )
 
 
-def test_container_stages_the_published_aisimulate_wheel() -> None:
+def test_container_builds_the_pinned_aisimulate_wheel() -> None:
     pyproject, _ = _root_configs()
     python_version = _exact_version(_python_requirement(pyproject))
     container_version = _exact_version(
@@ -148,16 +157,9 @@ def test_container_stages_the_published_aisimulate_wheel() -> None:
     )
 
     assert container_version == python_version
-    assert "requirements.aisimulate.txt" in wheel_builder
-    assert (
-        "--requirement /opt/dynamo/container/deps/requirements.aisimulate.txt"
-        in wheel_builder
-    )
-    assert "--only-binary=:all:" in wheel_builder
-    assert "--no-deps" in wheel_builder
-    assert "--no-index" in wheel_builder
-    assert AISIMULATE_FIND_LINKS == "https://pypi.nvidia.com/aisim/"
-    assert f"--find-links {AISIMULATE_FIND_LINKS}" in wheel_builder
+    assert "COPY container/deps/build_aisimulate.py" in wheel_builder
+    assert "python /opt/dynamo/container/deps/build_aisimulate.py" in wheel_builder
+    assert "--source /opt/aisim-source --output /opt/dynamo/dist" in wheel_builder
     assert "COPY aisimulate" not in wheel_builder
     assert "/opt/dynamo/aisimulate" not in wheel_builder
     assert not (ROOT / "aisimulate").exists()

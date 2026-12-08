@@ -97,7 +97,7 @@ dynamo-router-policies = { path = "lib/router/plugins/builtin", version = "1.8.0
 dynamo-generate-format = { path = "lib/frontend/generate-format", version = "1.8.0" }
 dynamo-generate-format-catalog = { path = "lib/frontend/generate-format-catalog", version = "1.8.0" }
 # Published separately by https://github.com/ai-dynamo/aisimulate.
-aisim-core = { version = "=0.15.0-dev.202611230000000114" }
+aisim-core = { version = "=0.15.0" }
 
 # Local crates
 dynamo-runtime = { path = "lib/runtime", version = "1.8.0" }
@@ -307,3 +307,13 @@ lto = "thin"
 inherits = "release"
 debug = true
 strip = false
+
+# Release-only AISim source pin for Dynamo 1.8.0.
+[patch.crates-io]
+aisim-core = { git = "https://github.com/ai-dynamo/aisim.git", rev = "18032c9d6db660dc540beb43a735e150362d45bf" }
+
+# Private crate staging uses the Artifactory RC built from the same source.
+[workspace.metadata.artifactory.dependencies.aisim-core]
+version = "=0.15.0-rc.1"
+registry = "aisim"
+git-rev = "18032c9d6db660dc540beb43a735e150362d45bf"
