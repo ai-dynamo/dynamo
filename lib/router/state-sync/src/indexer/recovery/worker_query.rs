@@ -29,6 +29,33 @@ use crate::membership::{
     PublisherId,
 };
 
+// Bound additional worker RPCs while initial snapshots are queued.
+const GAP_RECOVERY_CONCURRENCY_LIMIT: usize = 4;
+
+pub(super) struct WorkerRecoveryLimits {
+    initial: Arc<Semaphore>,
+    gap: Arc<Semaphore>,
+}
+
+impl Default for WorkerRecoveryLimits {
+    fn default() -> Self {
+        Self {
+            initial: Arc::new(Semaphore::new(RECOVERY_CONCURRENCY_LIMIT)),
+            gap: Arc::new(Semaphore::new(GAP_RECOVERY_CONCURRENCY_LIMIT)),
+        }
+    }
+}
+
+impl WorkerRecoveryLimits {
+    // Pool relay supplies one process-wide budget shared across subscribed pools.
+    pub(super) fn shared(limit: Arc<Semaphore>) -> Self {
+        Self {
+            initial: limit.clone(),
+            gap: limit,
+        }
+    }
+}
+
 const RECOVERY_MAX_RETRIES: u32 = 8;
 const RECOVERY_INITIAL_BACKOFF_MS: u64 = 200;
 pub const DEFAULT_RECOVERY_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -132,6 +159,7 @@ pub struct WorkerQueryClient<T> {
     /// Immutable publisher binding and rank slot lookup performed once per event envelope.
     publisher_bindings: DashMap<PublisherId, ActivePublisherBinding>,
     recovery_lane: RecoveryLane<RecoveryKey>,
+    gap_semaphore: Arc<Semaphore>,
     recovery_attempt_timeout: Duration,
     cancellation_token: CancellationToken,
     /// Batches dropped per publisher with no active binding; throttles that publisher's warning.
@@ -145,22 +173,22 @@ impl<T: RecoveryTarget> WorkerQueryClient<T> {
         membership_watch: KvSourceMembershipWatch,
         cancellation_token: CancellationToken,
     ) -> Result<Arc<Self>> {
-        Self::spawn_with_recovery_limit(
+        Self::spawn_with_recovery_limits(
             component,
             target,
             membership_watch,
-            Arc::new(Semaphore::new(RECOVERY_CONCURRENCY_LIMIT)),
+            WorkerRecoveryLimits::default(),
             DEFAULT_RECOVERY_ATTEMPT_TIMEOUT,
             cancellation_token,
         )
         .await
     }
 
-    pub(crate) async fn spawn_with_recovery_limit(
+    pub(super) async fn spawn_with_recovery_limits(
         component: Component,
         target: T,
         membership_watch: KvSourceMembershipWatch,
-        recovery_semaphore: Arc<Semaphore>,
+        limits: WorkerRecoveryLimits,
         recovery_attempt_timeout: Duration,
         cancellation_token: CancellationToken,
     ) -> Result<Arc<Self>> {
@@ -174,7 +202,8 @@ impl<T: RecoveryTarget> WorkerQueryClient<T> {
             membership_sync: Mutex::new(()),
             slots: DashMap::new(),
             publisher_bindings: DashMap::new(),
-            recovery_lane: RecoveryLane::with_semaphore(recovery_semaphore),
+            recovery_lane: RecoveryLane::with_semaphore(limits.initial),
+            gap_semaphore: limits.gap,
             recovery_attempt_timeout,
             cancellation_token,
             unbound_batches_dropped: DashMap::new(),
@@ -193,7 +222,7 @@ impl<T: RecoveryTarget> WorkerQueryClient<T> {
             target,
             membership_rx,
             transport,
-            Arc::new(Semaphore::new(RECOVERY_CONCURRENCY_LIMIT)),
+            WorkerRecoveryLimits::default(),
             DEFAULT_RECOVERY_ATTEMPT_TIMEOUT,
         )
     }
@@ -203,7 +232,7 @@ impl<T: RecoveryTarget> WorkerQueryClient<T> {
         target: T,
         membership_rx: watch::Receiver<KvSourceMembershipView>,
         transport: Arc<dyn WorkerQueryTransport>,
-        recovery_semaphore: Arc<Semaphore>,
+        limits: WorkerRecoveryLimits,
         recovery_attempt_timeout: Duration,
     ) -> Arc<Self> {
         Arc::new(Self {
@@ -214,7 +243,8 @@ impl<T: RecoveryTarget> WorkerQueryClient<T> {
             membership_sync: Mutex::new(()),
             slots: DashMap::new(),
             publisher_bindings: DashMap::new(),
-            recovery_lane: RecoveryLane::with_semaphore(recovery_semaphore),
+            recovery_lane: RecoveryLane::with_semaphore(limits.initial),
+            gap_semaphore: limits.gap,
             recovery_attempt_timeout,
             cancellation_token: CancellationToken::new(),
             unbound_batches_dropped: DashMap::new(),
@@ -1148,14 +1178,17 @@ impl<T: RecoveryTarget> WorkerQueryClient<T> {
         let started = Instant::now();
         let mut last_error = None;
         let mut saw_non_authoritative_failure = false;
+        let permits = if start_event_id.is_some() {
+            self.gap_semaphore.clone()
+        } else {
+            self.recovery_lane.semaphore()
+        };
         for attempt in 0..max_attempts {
             let result = {
                 // Limit only the in-flight RPC. The shared permit is deliberately released
                 // before retry backoff so unresponsive targets cannot starve unrelated pools.
-                let _permit = self
-                    .recovery_lane
-                    .semaphore()
-                    .acquire_owned()
+                let _permit = permits
+                    .acquire()
                     .await
                     .context("recovery semaphore closed")?;
                 tokio::time::timeout(
@@ -2168,6 +2201,35 @@ mod tests {
         assert_eq!(retained[0].state_source, Some(cache_owner_id()));
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn gap_query_can_run_while_initial_snapshots_are_queued() {
+        let serving = EndpointId::from("test.router.generate");
+        let kv_endpoint = EndpointId::from("test.router.kv");
+        let (_tx, rx) = watch::channel(membership_view(&serving, &kv_endpoint, std::iter::empty()));
+        let client = WorkerQueryClient::new_target_for_test(
+            RecordingTarget::default(),
+            rx,
+            Arc::new(SelectiveTimeoutTransport::default()),
+        );
+        let initial = client.recovery_lane.semaphore();
+        let _busy = initial
+            .acquire_many(RECOVERY_CONCURRENCY_LIMIT as u32)
+            .await
+            .unwrap();
+        let target = source(&kv_endpoint, 2).recovery_target.unwrap();
+        let snapshot = client.fetch_recovery_response((2, 0), target, None, None, 1);
+        tokio::pin!(snapshot);
+        assert!(futures::poll!(&mut snapshot).is_pending());
+
+        let gap_target = source(&kv_endpoint, 3).recovery_target.unwrap();
+        let gap = client.fetch_recovery_response((3, 0), gap_target, Some(7), None, 1);
+        tokio::time::timeout(Duration::from_secs(1), gap)
+            .await
+            .expect("gap queued behind initial snapshots")
+            .unwrap();
+        assert!(futures::poll!(&mut snapshot).is_pending());
+    }
+
     #[tokio::test]
     async fn timed_out_recovery_releases_shared_permit_before_backoff() {
         let serving = EndpointId::from("test.router.generate");
@@ -2178,7 +2240,7 @@ mod tests {
             RecordingTarget::default(),
             rx,
             transport.clone(),
-            Arc::new(Semaphore::new(1)),
+            WorkerRecoveryLimits::shared(Arc::new(Semaphore::new(1))),
             Duration::from_millis(20),
         );
         let slow_target = source(&kv_endpoint, 1).recovery_target.unwrap();
