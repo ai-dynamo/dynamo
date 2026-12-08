@@ -28,6 +28,8 @@ Multimodal disaggregated serving is untested. Media-aware KV routing on wide-tok
 
 SGLang's Rust server downloads HTTP and HTTPS media URLs from any host. This includes `127.0.0.1` and SGLang's own HTTP API. The Rust server does not support `--allowed-media-domains` (v0.5.23 ignores it; later builds refuse to start with it), so limit the engine's network access instead, for example with a Kubernetes NetworkPolicy.
 
+In SGLang 1.0.0, the Rust server falls back to SGLang's Python multimodal processor when the Rust pipeline cannot apply an image setting. Any `--mm-process-config` image key other than `min_pixels` and `max_pixels` causes this, for example `{"image":{"do_resize":false}}`. With `--mm-feature-transport cuda_ipc`, the fallback fails every image request with `AttributeError: 'NoneType' object has no attribute 'wrap_tensor'`, and Dynamo returns HTTP 500. SGLang uses `cuda_ipc` by default for Qwen3-VL on a single node of Hopper GPUs with at least 60 GiB of memory. Pass `--mm-feature-transport cpu` together with such settings. This also applies to `python -m dynamo.frontend --direct`, which uses the same engine. The fix is pending in SGLang.
+
 SGLang's Rust server does not support LoRA adapters.
 
 Configure HiCache and speculative decoding in the native engine. The sidecar reports HiCache capacity for configurations that it recognizes. It also handles EAGLE-family routing metadata and draft-token reserves; the reserves need [sgl-project/sglang#45859](https://github.com/sgl-project/sglang/pull/45859), and without it an EAGLE engine gets no token budget. Test each model, algorithm, routing, disaggregation, and telemetry combination separately.
