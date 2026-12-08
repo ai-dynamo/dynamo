@@ -15,7 +15,7 @@ does not react to where a request lands.
 ## What runs
 
 The selection service is built as the frontend builds its embedded selection
-(`lib/llm/src/kv_router/embedded.rs`): the worker-selection policy the router
+(`lib/router/host/src/embedded.rs`): the worker-selection policy the router
 config names (the builtin default unless it names another policy Dynamo ships),
 host-managed request lifecycle, lazy replica registration, and the concurrent
 indexer. Each
@@ -94,25 +94,62 @@ over the window, every request is booked or rejected, requests issue within 50 Â
 and engine actions within 10 ms (p99), admission p99 stays within 20 ms, and the
 last answer lands within 1.1x of the window.
 
-**Saturation** (`--mode saturation`): trace time advances only as fast as the
-router admits, with at most `--admission-window` admissions in flight, so the
-in-flight load stays the trace's. Engine actions may trail a request's arrival by
-up to 10 ms of trace time, as a real router hears of them late. If a queueing
-router holds every admission slot waiting on an engine action, trace time moves
-on to the next one (`stall_advances`). The result is booked requests per second,
+**Saturation** (`--mode saturation`): trace time is the arrival of the next
+request, and a request is issued once fewer than `--admission-window` admissions
+are with the router: issued, not yet answered, and not in its queue. Trace
+time therefore advances only as fast as the router takes requests in. A request
+the router has parked waits on capacity, which only trace time frees, so it holds
+no slot and the requests behind it keep arriving, as in fixed mode. The window
+gates what the bench issues, not what the router has in hand: requests it takes
+back out of its queue count again until answered, so the count can pass the
+window while a burst of them is answered.
+
+A request is also held while the index is more than 10,000 events behind, half
+the limit below. A router that routes on a stale index picks workers that no
+longer hold the prefix, so their caches churn, each KV event carries more
+blocks, and the index falls further behind: a state no deployment runs in. The
+booked rate is therefore the lower of two ceilings, the selection path's and
+event application's, and `bottleneck` names the one that set it.
+`index_wait_share` is the share of the window the request issuer waited for the
+index with an admission slot free, and `admission_wait_share` the share it
+waited for a slot. `bottleneck` reads:
+
+- `bench` when the bench's own threads held requests for more than 5% of the
+  window (`harness_wait_share`, below) and the index for less than twice as
+  long. Neither ceiling was reached, and the run is invalid.
+- `event_application` otherwise, when the index held requests for more than 5%
+  of the window.
+- `admission_slots` otherwise: the selection path's ceiling.
+
+The wait for a slot does not decide it: each time the index lets requests
+through again the window refills faster than the router empties it, so a run
+the index paces still waits on slots for much of the window. That refill counts
+as the bench's wait, and the index has work queued through it, which is why the
+bench is named only when the index held for less than twice as long. In a run
+the index paces, the booked rate reads a few percent under event application's
+ceiling, because its threads idle briefly around each hold. To measure the
+selection path alone, give the index more `router_event_threads`.
+
+`admissions_queued` is the queue's depth as each window request was issued; in
+saturation a busy router with nothing parked reads up to 1, the arrival whose
+entry into the queue freed the slot.
+Bookings in flight trail the trace's by the admissions not yet booked. Engine
+actions may trail a request's arrival by up to 10 ms of trace time, as a real
+router hears of them late. The result is booked requests per second,
 from the first window request issued to the last one answered, booked or
 rejected. `harness_wait_share` is the share of the window the bench's own
 threads, not the router, held back: the request issuer's waits on prompt
-preparation and engine actions, each weighted by the share of admission slots
-free as it ended. Above 5% the run is invalid. With a queueing router the
-bench's engine timing can still set the rate while both signals read clean: a
-wait with every slot taken counts nothing, and `stall_advances` counts only full
-windows that went 10 ms without an admission finishing.
+preparation and engine actions, each weighted by the larger share of admission
+slots free at its start or its end. Above 5% the run is invalid, unless the
+index held requests for at least twice as long (`bottleneck`, above). The three
+shares count waits from the first window request's issue.
 
 In both modes, an index more than 20,000 events behind during the window means
-the router routed on a stale index because it could not take the load: the run
-reports `kept_up=false` ("the index fell N events behind"), and
-`mean_cached_blocks_error` shows how far its predictions drifted. So does a
+the router routed on a stale index: the run reports `kept_up=false` ("the index
+fell N events behind"), and `mean_cached_blocks_error` shows how far its
+predictions drifted. In fixed mode that is a router that could not take the
+offered rate. Saturation holds requests at half that backlog, so it gets there
+only if the events already on their way carry it past the limit. So does a
 replica channel so full that it drops workers' prefill-complete marks
 (`dropped_worker_marks`), which the frontend's ingress drops and counts too.
 
@@ -138,9 +175,6 @@ cargo bench -p dynamo-bench --no-default-features --features selection-replay \
   which cover that same interval; its prompt hit rate is
   `window.cache.prompt_hits / prompt_blocks`. `cache`, `index_events_applied` and
   `prompt_hit_rate` cover the whole run, including the warmup that fills the caches.
-  In saturation the window follows trace time: after a stall moves trace time across
-  a window boundary (`stall_advances`), `admitted` and the `window` counters cover
-  slightly different requests.
 
 ## A/B protocol
 
@@ -152,6 +186,7 @@ reference numbers.
 2. Build base and branch with separate `CARGO_TARGET_DIR`s.
 3. Alternate base and branch processes for at least three rounds on the same CPUs,
    and compare medians.
-4. Report saturation booked requests per second, admission p50/p99 at a common
-   fixed rate, and, for CPU changes, actor and caller cycles per admission from a
-   window-bracketed profile.
+4. Report saturation booked requests per second with each arm's `bottleneck`,
+   admission p50/p99 at a common fixed rate, and, for CPU changes, actor and
+   caller cycles per admission from a window-bracketed profile. A selection
+   change shows in saturation only while the bottleneck is `admission_slots`.

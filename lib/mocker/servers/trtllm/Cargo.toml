@@ -18,22 +18,23 @@ path = "src/main.rs"
 
 [dependencies]
 dynamo-mocker = { workspace = true }
-dynamo-trtllm-sidecar = { path = "../../../sidecar/trtllm" }
+dynamo-trtllm = { workspace = true }
 
 anyhow = { workspace = true }
 async-stream = { workspace = true }
 clap = { version = "4", features = ["derive", "env"] }
 dashmap = { workspace = true }
 futures = { workspace = true }
-prost-types = { workspace = true }
+prost-types-v14 = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }
-tonic = { workspace = true }
-tonic-health = { workspace = true }
+tonic-v14 = { workspace = true }
+tonic-health-v14 = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
 dynamo-backend-common = { workspace = true, features = ["testing"] }
+dynamo-runtime = { workspace = true }
 tokio-stream = { workspace = true, features = ["net"] }

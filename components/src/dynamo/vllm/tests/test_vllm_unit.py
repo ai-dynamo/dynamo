@@ -16,10 +16,14 @@ from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
+import torch
+from vllm.v1.engine.exceptions import EngineGenerateError
 
 import dynamo.llm as dynamo_llm
+from dynamo.llm.exceptions import HttpError, InvalidArgument
 from dynamo.vllm import decision_execution as decisions
-from dynamo.vllm import envs
+from dynamo.vllm import envs, errors
+from dynamo.vllm import handlers as vllm_handlers
 from dynamo.vllm.args import (
     _connector_to_kv_transfer_json,
     _is_routable,
@@ -32,6 +36,7 @@ from dynamo.vllm.args import (
     update_engine_config_with_dynamo,
 )
 from dynamo.vllm.constants import DisaggregationMode
+from dynamo.vllm.handlers import _translate_vllm_client_errors
 from dynamo.vllm.headless import build_headless_namespace
 from dynamo.vllm.tests.conftest import make_cli_args_fixture
 
@@ -134,6 +139,38 @@ def test_kv_event_block_size_falls_back_to_cache_config():
         cache_config=SimpleNamespace(block_size=16),
     )
     assert get_configured_kv_event_block_size(vllm_config) == 16
+
+
+@pytest.mark.parametrize(
+    ("scheduling_options", "expected_budget"),
+    [
+        ({}, 256),
+        ({"max_num_scheduled_tokens": None}, 256),
+        ({"max_num_scheduled_tokens": 64}, 64),
+        ({"max_num_scheduled_tokens": 256}, 256),
+        ({"max_num_scheduled_tokens": 512}, 256),
+    ],
+    ids=["missing", "none", "smaller", "equal", "larger"],
+)
+def test_get_engine_cache_info_publishes_effective_token_budget(
+    scheduling_options, expected_budget
+):
+    engine = SimpleNamespace(
+        vllm_config=SimpleNamespace(
+            additional_config=None,
+            cache_config=SimpleNamespace(num_gpu_blocks=16, block_size=16),
+            scheduler_config=SimpleNamespace(
+                max_num_seqs=128,
+                max_num_batched_tokens=256,
+                **scheduling_options,
+            ),
+        )
+    )
+
+    info = _load_vllm_main().get_engine_cache_info(engine)
+
+    assert info["max_num_batched_tokens"] == expected_budget
+    assert info["max_num_seqs"] == 128
 
 
 def test_custom_jinja_template_invalid_path(mock_vllm_cli):
@@ -663,7 +700,7 @@ def test_vllm_publishes_llguidance_lark_grammar(backend: str, expected: bool) ->
 
 _MOCK_TEKKEN_DIR = (
     Path(__file__).resolve().parents[5]
-    / "lib/llm/tests/data/sample-models/mock-mistral-tekken"
+    / "lib/frontend/llm/tests/data/sample-models/mock-mistral-tekken"
 )
 
 
@@ -743,6 +780,39 @@ def test_pinned_tekken_backend_serves_mixed_structured_outputs() -> None:
 
 
 @pytest.mark.parametrize(
+    "engine_parser,structural_tag,expected",
+    [
+        # Unset engine parser: the validated frontend parser is applied.
+        ("", None, "deepseek_v41"),
+        # An explicit engine-side parser always wins.
+        ("deepseek_r1", None, "deepseek_r1"),
+        # The frontend tag owns the boundary: the engine parser stays unset.
+        ("", {"scope": "always", "reasoning_boundary": "structural_tag"}, ""),
+    ],
+)
+def test_engine_reasoning_parser_defaults_from_dyn_reasoning_parser(
+    monkeypatch, engine_parser, structural_tag, expected
+):
+    vllm_main = _load_vllm_main()
+
+    monkeypatch.setattr(vllm_main, "cached_tokenizer_from_config", lambda _: object())
+    monkeypatch.setattr(
+        vllm_main.ReasoningParserManager,
+        "get_reasoning_parser",
+        classmethod(lambda cls, name: lambda tokenizer: None),
+    )
+    config = SimpleNamespace(
+        dyn_reasoning_parser="deepseek_v41", structural_tag=structural_tag
+    )
+    outputs = SimpleNamespace(reasoning_parser=engine_parser, enable_in_reasoning=False)
+    vllm_main.configure_engine_reasoning_parser_for_structured_outputs(
+        config,
+        SimpleNamespace(structured_outputs_config=outputs, model_config=object()),
+    )
+    assert outputs.reasoning_parser == expected
+
+
+@pytest.mark.parametrize(
     ("hf_config", "expected"),
     [
         (SimpleNamespace(video_token_id=101, video_token_index=202), 101),
@@ -790,6 +860,117 @@ def test_kv_event_publisher_receives_video_token_id(monkeypatch):
     assert publisher.call_args.kwargs["video_token_id"] == 200
 
 
+def _hybrid_vllm_config() -> SimpleNamespace:
+    """A hybrid model in the geometry ``recurrent_kv_layout`` supports."""
+    unit = 576
+    return SimpleNamespace(
+        cache_config=SimpleNamespace(
+            block_size=unit,
+            prefix_match_unit=None,
+            enable_prefix_caching=True,
+            mamba_cache_mode="align",
+        ),
+        parallel_config=SimpleNamespace(
+            decode_context_parallel_size=1,
+            prefill_context_parallel_size=1,
+        ),
+        speculative_config=None,
+        kv_transfer_config=None,
+        additional_config={
+            "dynamo_kv_event_block_size": unit,
+            "dynamo_kv_cache_groups": [
+                {"group_idx": 0, "kind": "mamba", "block_size": unit},
+                {"group_idx": 1, "kind": "mamba", "block_size": unit},
+                {"group_idx": 2, "kind": "full_attention", "block_size": unit},
+            ],
+        },
+    )
+
+
+@pytest.mark.parametrize(
+    "kv_events_config", [None, SimpleNamespace(enable_kv_cache_events=False)]
+)
+def test_recurrent_kv_events_without_kv_events_fail_startup(
+    monkeypatch, kv_events_config
+):
+    """A hybrid worker that publishes no KV events must not start with the
+    option on: a router would wait for checkpoints that never arrive."""
+    vllm_main = _load_vllm_main()
+    config = SimpleNamespace(
+        engine_args=SimpleNamespace(
+            enable_prefix_caching=True, kv_events_config=kv_events_config
+        )
+    )
+    vllm_config = _hybrid_vllm_config()
+    runtime_config = SimpleNamespace(set_engine_specific=Mock())
+
+    monkeypatch.setenv("DYN_VLLM_RECURRENT_KV_EVENTS", "1")
+    with pytest.raises(ValueError, match="requires KV cache events"):
+        vllm_main.setup_kv_event_publisher(config, SimpleNamespace(), vllm_config)
+    vllm_main.publish_recurrent_kv_layout(runtime_config, vllm_config)
+    runtime_config.set_engine_specific.assert_not_called()
+
+    # Without the option the same worker starts and publishes nothing.
+    monkeypatch.delenv("DYN_VLLM_RECURRENT_KV_EVENTS")
+    assert (
+        vllm_main.setup_kv_event_publisher(config, SimpleNamespace(), vllm_config)
+        is None
+    )
+
+
+def test_recurrent_layout_is_advertised_only_after_publisher_setup(monkeypatch):
+    vllm_main = _load_vllm_main()
+    publisher = Mock()
+    monkeypatch.setattr(vllm_main, "KvEventPublisher", publisher)
+    monkeypatch.setattr(vllm_main, "get_dp_range_for_worker", lambda _: (0, 1))
+    monkeypatch.setattr(vllm_main, "_resolve_image_token_id", lambda *_: None)
+    monkeypatch.setattr(vllm_main, "_resolve_video_token_id", lambda _: None)
+    monkeypatch.setattr(
+        vllm_main.ZmqEventPublisher,
+        "offset_endpoint_port",
+        lambda endpoint, data_parallel_rank: endpoint,
+    )
+    monkeypatch.setenv("DYN_VLLM_RECURRENT_KV_EVENTS", "1")
+    config = SimpleNamespace(
+        engine_args=SimpleNamespace(
+            enable_prefix_caching=True,
+            kv_events_config=SimpleNamespace(
+                enable_kv_cache_events=True,
+                endpoint="tcp://*:5557",
+            ),
+        ),
+        enable_local_indexer=True,
+        kv_state_endpoint=None,
+    )
+    vllm_config = _hybrid_vllm_config()
+    runtime_config = SimpleNamespace(set_engine_specific=Mock())
+
+    # A worker type that sets up no publisher (realtime, embedding) advertises
+    # nothing, even with the option on.
+    vllm_main.publish_recurrent_kv_layout(runtime_config, vllm_config)
+    runtime_config.set_engine_specific.assert_not_called()
+
+    # Neither does a worker whose publisher could not be constructed.
+    publisher.side_effect = RuntimeError("publisher setup failed")
+    with pytest.raises(RuntimeError, match="publisher setup failed"):
+        vllm_main.setup_kv_event_publisher(config, SimpleNamespace(), vllm_config)
+    vllm_main.publish_recurrent_kv_layout(runtime_config, vllm_config)
+    runtime_config.set_engine_specific.assert_not_called()
+    publisher.side_effect = None
+
+    publishers = vllm_main.setup_kv_event_publisher(
+        config, SimpleNamespace(), vllm_config
+    )
+    assert publishers is not None and len(publishers) == 1
+    assert publisher.call_args.kwargs["recurrent_groups"] == [0, 1]
+
+    vllm_main.publish_recurrent_kv_layout(runtime_config, vllm_config)
+    runtime_config.set_engine_specific.assert_called_once_with(
+        "kv_cache_group_layout_v1",
+        json.dumps({"recurrent_groups": [0, 1]}),
+    )
+
+
 @pytest.mark.parametrize("load_format", ["modelexpress", "mx"])
 def test_should_not_prefetch_model_for_modelexpress_load_formats(load_format):
     from dynamo.vllm.main import (
@@ -830,17 +1011,42 @@ def test_should_register_model_fetch_weights_for_default_load_format():
     assert should_register_model_ignore_weights(config) is False
 
 
-@pytest.mark.parametrize("shared_embedding", [False, True])
 @pytest.mark.parametrize(
-    "qualification",
-    ["disabled", "qualified", "architecture", "scheduler"],
+    "shared_embedding, qualification, benchmark_enabled, dp_size, is_moe, rejects_benchmark",
+    [
+        (False, "disabled", False, 1, False, False),
+        (True, "disabled", False, 1, False, False),
+        (False, "qualified", False, 1, False, False),
+        (True, "qualified", False, 1, False, False),
+        (False, "architecture", False, 1, False, False),
+        (True, "architecture", False, 1, False, False),
+        (False, "scheduler", False, 1, False, False),
+        (True, "scheduler", False, 1, False, False),
+        pytest.param(
+            False, "disabled", True, 2, False, True, id="dense-dp-benchmark-rejected"
+        ),
+        pytest.param(False, "disabled", True, 2, True, False, id="moe-dp-benchmark"),
+        pytest.param(
+            False, "disabled", True, 1, False, False, id="dense-single-rank-benchmark"
+        ),
+        pytest.param(False, "disabled", False, 2, False, False, id="dense-dp-serving"),
+    ],
 )
-def test_setup_vllm_engine_qualifies_resolved_config_before_factory(
-    monkeypatch, tmp_path, shared_embedding, qualification
+def test_setup_vllm_engine_validates_resolved_config_before_factory(
+    monkeypatch,
+    tmp_path,
+    shared_embedding,
+    qualification,
+    benchmark_enabled,
+    dp_size,
+    is_moe,
+    rejects_benchmark,
 ):
     from dynamo.vllm import main as vllm_main
 
     monkeypatch.setenv("PROMETHEUS_MULTIPROC_DIR", str(tmp_path))
+    monkeypatch.setenv("VLLM_NO_USAGE_STATS", "1")
+    monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
     order = []
 
     # Isolate NIXL env so allow_nixl_telemetry_capture() cannot leak into later tests.
@@ -874,12 +1080,13 @@ def test_setup_vllm_engine_qualifies_resolved_config_before_factory(
         scheduler_config=SimpleNamespace(
             max_num_seqs=1, scheduler_cls=None, async_scheduling=False
         ),
-        parallel_config=SimpleNamespace(data_parallel_size=1),
+        parallel_config=SimpleNamespace(data_parallel_size=dp_size),
         lora_config=None,
         speculative_config=None,
         kv_transfer_config=None,
         ec_transfer_config=None,
     )
+    vllm_config.model_config.is_moe = is_moe
 
     class FakeEngineArgs:
         enable_log_requests = False
@@ -953,6 +1160,16 @@ def test_setup_vllm_engine_qualifies_resolved_config_before_factory(
         route_to_encoder=False,
         served_model_name="Qwen/Qwen3-0.6B",
     )
+    if benchmark_enabled:
+        config._benchmark_additional_config = {"mode": "agg"}
+
+    if rejects_benchmark:
+        with pytest.raises(ValueError) as exc_info:
+            vllm_main.setup_vllm_engine(config)
+        assert "--benchmark-mode" in str(exc_info.value)
+        assert "--data-parallel-size" in str(exc_info.value)
+        assert order == ["create_engine_config"]
+        return
 
     errors = {
         "architecture": "unsupported model architecture",
@@ -967,6 +1184,7 @@ def test_setup_vllm_engine_qualifies_resolved_config_before_factory(
     else:
         _, _, default_sampling_params, _, _ = vllm_main.setup_vllm_engine(config)
 
+        assert ("benchmark" in vllm_config.additional_config) is benchmark_enabled
         assert default_sampling_params == {"temperature": 0.7}
         factory_name = "shared_engine_factory" if shared_embedding else "engine_factory"
         assert order == (
@@ -1862,7 +2080,6 @@ def test_build_sampling_params_maps_guided_decoding(constraint_name, constraint_
     ],
 )
 def test_build_sampling_params_rejects_guided_json_reference_cycles(schema):
-    from dynamo.llm import HttpError
     from dynamo.vllm.handlers import build_sampling_params
 
     request = {
@@ -1881,6 +2098,7 @@ def test_build_sampling_params_rejects_guided_json_reference_cycles(schema):
 @pytest.mark.parametrize(
     ("error_type", "expected_status"),
     [
+        ("VLLMClientError", 400),
         ("VLLMValidationError", 400),
         ("VLLMNotFoundError", 404),
         ("VLLMUnprocessableEntityError", 422),
@@ -1891,9 +2109,15 @@ def test_vllm_client_error_preserves_http_status(error_type, expected_status):
 
     from dynamo.vllm.errors import vllm_client_error_to_http_error
 
-    error = getattr(vllm_exceptions, error_type)("invalid request")
+    diagnostic = "/private/worker.py: enum array must not be empty"
+    if error_type != "VLLMValidationError":
+        diagnostic = f"Grammar error: {diagnostic}"
+    error = getattr(vllm_exceptions, error_type)(diagnostic)
+    translated = vllm_client_error_to_http_error(error)
 
-    assert vllm_client_error_to_http_error(error).code == expected_status
+    assert isinstance(translated, HttpError)
+    assert translated.code == expected_status
+    assert translated.message == diagnostic
 
 
 @pytest.mark.parametrize(
@@ -1908,7 +2132,6 @@ def test_vllm_client_error_public_error_keeps_status_for_non_400(
 ):
     from vllm import exceptions as vllm_exceptions
 
-    from dynamo.llm.exceptions import HttpError
     from dynamo.vllm.errors import vllm_client_error_to_public_error
 
     error = getattr(vllm_exceptions, error_type)("invalid request")
@@ -1943,6 +2166,88 @@ def test_vllm_validation_error_public_message_is_truncated():
     assert isinstance(public_error, InvalidArgument)
     assert len(str(public_error)) == _MAX_MESSAGE_LENGTH
     assert str(public_error).startswith("bad_words entry rejected: ")
+
+
+@pytest.mark.parametrize(
+    ("processor_error", "expect_client_error"),
+    [
+        (
+            ValueError(
+                "absolute aspect ratio must be smaller than 200, got 400.0; "
+                "secret processor prompt"
+            ),
+            True,
+        ),
+        (TypeError("'NoneType' object is not subscriptable"), False),
+        (None, False),
+        ("memory_error", False),
+        ("cpu_allocation_error", False),
+    ],
+    ids=[
+        "processor_rejects_input",
+        "processor_bug",
+        "engine_fault",
+        "processor_out_of_memory",
+        "processor_cpu_allocation_failure",
+    ],
+)
+@pytest.mark.asyncio
+async def test_translate_vllm_client_errors_processor_rejection(
+    processor_error, expect_client_error
+):
+    # vLLM's chain: EngineGenerateError wraps ValueError("Failed to apply ..."),
+    # which wraps the processor error and embeds the request data in its text.
+    if processor_error in ("memory_error", "cpu_allocation_error"):
+        # Transformers' BatchFeature.convert_to_tensors re-raises any
+        # tensor-creation failure as ValueError.
+        if processor_error == "memory_error":
+            allocation_error: BaseException = MemoryError()
+        else:
+            # PyTorch's CPU allocator raises a plain RuntimeError.
+            with pytest.raises(
+                RuntimeError,
+                match="DefaultCPUAllocator: (can't allocate memory|not enough memory)",
+            ) as alloc:
+                torch.empty(2**62, dtype=torch.uint8)
+            allocation_error = alloc.value
+        processor_error = ValueError("Unable to convert output 'pixel_values'")
+        processor_error.__cause__ = allocation_error
+    if processor_error is None:
+        cause: Exception = RuntimeError("engine step failed")
+    else:
+        cause = ValueError(
+            "Failed to apply Qwen2VLProcessor on data={'text': 'secret prompt', "
+            "'images': [<PIL.Image.Image size=1x400>]} with kwargs={}"
+        )
+        cause.__cause__ = processor_error
+    error = EngineGenerateError()
+    error.__cause__ = cause
+
+    async def failing_generator():
+        yield "first"
+        raise error
+
+    chunks = []
+    with (
+        patch.object(errors.logger, "warning") as warning,
+        pytest.raises((InvalidArgument, EngineGenerateError)) as raised,
+    ):
+        async for chunk in _translate_vllm_client_errors(
+            failing_generator(), {}, "req-123"
+        ):
+            chunks.append(chunk)
+
+    assert chunks == ["first"]
+    if expect_client_error:
+        assert isinstance(raised.value, InvalidArgument)
+        assert raised.value.__cause__ is error
+        assert str(raised.value) == errors.PROCESSOR_REJECTED_INPUT_MESSAGE
+        assert "data=" not in str(raised.value)
+        assert "secret prompt" not in str(raised.value)
+        assert "secret processor prompt" not in str(raised.value)
+        assert warning.call_args.args[1] == "req-123"
+    else:
+        assert raised.value is error
 
 
 def test_build_sampling_params_accepts_productive_recursive_guided_json():
@@ -2039,6 +2344,84 @@ def test_build_sampling_params_rl_token_in_keeps_existing_limit(extra_args):
         ).max_tokens
         == 64
     )
+
+
+def _ceiling_request(max_tokens, *, request_type=None, min_tokens=None):
+    return {
+        "token_ids": [1, 2, 3, 4],
+        "sampling_options": {},
+        "stop_conditions": {
+            "max_tokens": max_tokens,
+            "min_tokens": min_tokens,
+            "ignore_eos": True,
+        },
+        "output_options": {},
+        "extra_args": {"request_type": request_type} if request_type else {},
+    }
+
+
+@pytest.mark.parametrize(
+    ("requested", "expected"),
+    [(None, 32), (8, 8), (32, 32), (64, 32), (1_000_000, 32)],
+)
+def test_token_builder_resolves_ceiling_before_context_validation(requested, expected):
+    from dynamo.vllm.handlers import build_sampling_params
+
+    params = build_sampling_params(
+        _ceiling_request(requested), {}, model_max_len=262_144, max_output_tokens=32
+    )
+    assert params.max_tokens == expected
+    assert params.ignore_eos is True
+
+
+def test_token_builder_keeps_remaining_context_below_ceiling():
+    from dynamo.vllm.handlers import build_sampling_params
+
+    params = build_sampling_params(
+        _ceiling_request(None), {}, model_max_len=20, max_output_tokens=32
+    )
+    assert params.max_tokens == 16
+
+
+@pytest.mark.parametrize(("requested", "expected"), [(None, 16), (64, 32)])
+def test_token_builder_keeps_completions_default_below_ceiling(requested, expected):
+    from dynamo.vllm.handlers import build_sampling_params
+
+    params = build_sampling_params(
+        _ceiling_request(requested, request_type="completions"),
+        {},
+        model_max_len=4096,
+        max_output_tokens=32,
+    )
+    assert params.max_tokens == expected
+
+
+@pytest.mark.parametrize("requested", [None, 512, 131072, 131073, 1000000])
+def test_text_mode_ceiling_after_client_sampling_overrides(requested):
+    from dynamo.vllm.handlers import DecodeWorkerHandler, build_sampling_params_openai
+
+    handler = DecodeWorkerHandler.__new__(DecodeWorkerHandler)
+    handler.max_output_tokens = 131072
+    params = build_sampling_params_openai(
+        {"max_tokens": requested, "ignore_eos": True}, {"max_tokens": 131072}
+    )
+    handler._cap_sampling_params(params)
+    assert params.max_tokens == (
+        131072 if requested is None else min(requested, 131072)
+    )
+    assert params.ignore_eos is True
+
+
+def test_worker_ceiling_rejects_incompatible_minimum():
+    from dynamo.vllm.handlers import build_sampling_params
+
+    with pytest.raises(InvalidArgument):
+        build_sampling_params(
+            _ceiling_request(1_000_000, min_tokens=131073),
+            {},
+            model_max_len=2_000_000,
+            max_output_tokens=131072,
+        )
 
 
 def _make_dynamo_config(**overrides):
@@ -2743,7 +3126,8 @@ async def test_generate_text_mode_applies_nvext_cache_salt():
     async def abort_monitor(*args, **kwargs):
         yield
 
-    handler = SimpleNamespace(
+    handler = DecodeWorkerHandler.__new__(DecodeWorkerHandler)
+    handler.__dict__.update(
         input_param_manager=InputParams(),
         default_sampling_params={},
         config=SimpleNamespace(disaggregation_mode=DisaggregationMode.AGGREGATED),
@@ -2822,7 +3206,8 @@ async def test_generate_text_mode_notifies_for_empty_decoded_token():
     async def abort_monitor(*args, **kwargs):
         yield
 
-    handler = SimpleNamespace(
+    handler = DecodeWorkerHandler.__new__(DecodeWorkerHandler)
+    handler.__dict__.update(
         input_param_manager=InputParams(),
         default_sampling_params={},
         config=SimpleNamespace(disaggregation_mode=DisaggregationMode.AGGREGATED),
@@ -2844,6 +3229,62 @@ async def test_generate_text_mode_notifies_for_empty_decoded_token():
     assert context.notifications == 1
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("request_model", "with_outputs", "expected_model"),
+    [
+        pytest.param("requested-model", True, "requested-model", id="request"),
+        pytest.param("requested-model", False, "requested-model", id="no-outputs"),
+        pytest.param(None, True, "served-model", id="served-name-fallback"),
+    ],
+)
+async def test_generate_text_mode_chunks_carry_the_model_name(
+    request_model, with_outputs, expected_model
+):
+    class InputParams:
+        def get_input_param(self, request, use_tokenizer):
+            return [1, 2, 3]
+
+    class EngineClient:
+        def generate(self, prompt, *args, **kwargs):
+            async def gen():
+                output = SimpleNamespace(
+                    index=0, text="hi", token_ids=[11], finish_reason=None
+                )
+                yield SimpleNamespace(outputs=[output] if with_outputs else [])
+
+            return gen()
+
+    @asynccontextmanager
+    async def abort_monitor(*args, **kwargs):
+        yield
+
+    handler = vllm_handlers.DecodeWorkerHandler.__new__(
+        vllm_handlers.DecodeWorkerHandler
+    )
+    handler.__dict__.update(
+        input_param_manager=InputParams(),
+        default_sampling_params={},
+        engine_client=EngineClient(),
+        _abort_monitor=abort_monitor,
+        _to_local_dp_rank=lambda rank: None,
+        _served_model_name="served-model",
+    )
+    context = SimpleNamespace(trace_headers=lambda: {}, notify_first_token=lambda: None)
+    request = {"prompt": "hi"}
+    if request_model is not None:
+        request["model"] = request_model
+
+    chunks = [
+        chunk
+        async for chunk in vllm_handlers.DecodeWorkerHandler._generate_text_mode(
+            handler, request, context, "req-1"
+        )
+    ]
+
+    assert [chunk["model"] for chunk in chunks] == [expected_model]
+
+
 @pytest.mark.parametrize("enabled", [True, False])
 def test_maybe_freeze_gc_after_init_runs_once(monkeypatch, enabled):
     vllm_main = _load_vllm_main()
@@ -2858,7 +3299,24 @@ def test_maybe_freeze_gc_after_init_runs_once(monkeypatch, enabled):
 
 
 @pytest.mark.asyncio
-async def test_register_vllm_model_freezes_gc_before_register_model(monkeypatch):
+@pytest.mark.parametrize("enable_lora", [True, False])
+@pytest.mark.parametrize(
+    "model_type,worker_type,lora_capable",
+    [
+        (dynamo_llm.ModelType.Chat, dynamo_llm.WorkerType.Aggregated, True),
+        (dynamo_llm.ModelType.Chat, dynamo_llm.WorkerType.Decode, True),
+        (dynamo_llm.ModelType.Prefill, dynamo_llm.WorkerType.Prefill, True),
+        (dynamo_llm.ModelType.Embedding, dynamo_llm.WorkerType.Aggregated, False),
+        (
+            dynamo_llm.ModelType.Classify | dynamo_llm.ModelType.Pooling,
+            dynamo_llm.WorkerType.Aggregated,
+            False,
+        ),
+    ],
+)
+async def test_register_vllm_model_publishes_lora_registration_contract(
+    monkeypatch, enable_lora, model_type, worker_type, lora_capable
+):
     vllm_main = _load_vllm_main()
     order: list[str] = []
     monkeypatch.setattr(
@@ -2866,17 +3324,27 @@ async def test_register_vllm_model_freezes_gc_before_register_model(monkeypatch)
     )
     monkeypatch.setattr(vllm_main, "_gc_frozen_after_init", False)
 
-    async def fake_register_model(*_args, **_kwargs):
+    async def fake_register_model(*_args, **kwargs):
         order.append("register_model")
+        runtime_data = kwargs["runtime_config"].runtime_data
+        if enable_lora and lora_capable:
+            assert json.loads(runtime_data["lora_requires_registration"]) is True
+            assert kwargs["max_gpu_lora_count"] == 3
+        else:
+            assert "lora_requires_registration" not in runtime_data
+            assert kwargs["max_gpu_lora_count"] is None
 
     monkeypatch.setattr(vllm_main, "register_model", fake_register_model)
-    # Stub everything register_vllm_model calls before register_model; this
-    # test covers only the freeze ordering.
+    # Keep the real runtime config and LoRA capacity calculation; stub unrelated
+    # capability publishers so this checks the card passed to registration.
     for name in (
-        "ModelRuntimeConfig",
+        "publish_json_multimodal_capability",
         "publish_vllm_structural_tag_reasoning_policy",
+        "publish_vllm_structural_tag_backend",
+        "publish_vllm_llguidance_lark_grammar",
         "publish_vllm_qwen_video_processor_contract",
         "publish_vllm_nemotron_video_processor_contract",
+        "publish_vllm_decision_capability",
         "apply_data_parallel_runtime_config",
         "publish_kv_hint_capabilities",
         "publish_vllm_token_budget",
@@ -2885,7 +3353,6 @@ async def test_register_vllm_model_freezes_gc_before_register_model(monkeypatch)
         "_register_model_source_path",
         "build_router_config",
         "should_register_model_ignore_weights",
-        "_base_model_lora_capacity",
     ):
         monkeypatch.setattr(vllm_main, name, Mock())
     monkeypatch.setattr(vllm_main, "get_dp_range_for_worker", lambda _: (0, 1))
@@ -2910,17 +3377,57 @@ async def test_register_vllm_model_freezes_gc_before_register_model(monkeypatch)
         },
     )
 
-    config = Mock(freeze_gc_after_init=True, dyn_default_thinking_mode=None)
-    vllm_config = Mock(lora_config=None)
+    config = Mock(
+        freeze_gc_after_init=True,
+        dyn_default_thinking_mode=None,
+        dyn_tool_call_parser=None,
+        dyn_reasoning_parser=None,
+        enable_local_indexer=False,
+        use_kv_events=False,
+        kv_state_endpoint=None,
+        exclude_tools_when_tool_choice_none=False,
+        structural_tag=None,
+        engine_args=SimpleNamespace(
+            enable_lora=enable_lora,
+            max_loras=3,
+            stream_interval=None,
+            kv_transfer_config=None,
+        ),
+    )
+    vllm_config = Mock(lora_config=None, model_config=Mock(max_model_len=2048))
 
     await vllm_main.register_vllm_model(
         dynamo_llm.ModelInput.Tokens,
-        dynamo_llm.ModelType.Chat,
+        model_type,
         Mock(),
         config,
         Mock(),
         vllm_config,
-        worker_type=dynamo_llm.WorkerType.Aggregated,
+        worker_type=worker_type,
     )
 
     assert order == ["freeze_gc_heap", "register_model"]
+
+
+@pytest.mark.parametrize(
+    "backend,expected",
+    [
+        ("auto", True),
+        ("xgrammar", True),
+        ("guidance", False),
+        ("outlines", False),
+        ("lm-format-enforcer", False),
+        ("future", None),
+    ],
+)
+def test_publish_structural_tag_backend(backend, expected):
+    main = _load_vllm_main()
+    runtime = SimpleNamespace(set_engine_specific=Mock())
+    main.publish_vllm_structural_tag_backend(
+        runtime,
+        SimpleNamespace(structured_outputs_config=SimpleNamespace(backend=backend)),
+    )
+    assert runtime.set_engine_specific.call_args_list == [
+        (("vllm_structured_output_backend", json.dumps(backend)),),
+        (("vllm_structural_tag_format_supported", json.dumps(expected)),),
+    ]

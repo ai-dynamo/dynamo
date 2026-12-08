@@ -20,7 +20,7 @@ use std::sync::Arc;
 use corpus::{Corpus, TraceFormat, WorkloadParams};
 use dynamo_kv_events::event::{KvCacheEvent, KvCacheEventData};
 use dynamo_kv_router::config::KvRouterConfig;
-use engine::{Action, Lifecycle, Limits, Mode, RunConfig};
+use engine::{Action, Bottleneck, Lifecycle, Limits, Mode, RunConfig};
 use host::{BenchHost, check_modeled, router_config};
 use kv_cache::{KvCaches, decode_block_hashes};
 
@@ -52,13 +52,23 @@ fn params(trace_block_size: usize, lanes: usize) -> WorkloadParams {
 }
 
 fn replay(corpus: &Arc<Corpus>, mode: Mode, queue_threshold: Option<f64>) -> engine::RunResult {
+    // Also the slack saturation gives engine actions; keep it small.
+    let limits = Limits {
+        engine_lag_us: 1_000,
+        ..Limits::default()
+    };
+    replay_within(corpus, mode, queue_threshold, limits)
+}
+
+fn replay_within(
+    corpus: &Arc<Corpus>,
+    mode: Mode,
+    queue_threshold: Option<f64>,
+    limits: Limits,
+) -> engine::RunResult {
     let config = RunConfig {
         mode,
-        // Also the slack saturation gives engine actions; keep it small.
-        limits: Limits {
-            engine_lag_us: 1_000,
-            ..Limits::default()
-        },
+        limits,
         router: KvRouterConfig {
             router_replica_sync: true,
             router_queue_threshold: queue_threshold,
@@ -92,6 +102,11 @@ fn replays_every_request_through_the_frontend_lifecycle() {
         assert_eq!(result.failed, 0, "{:?}", result.failure_samples);
         assert!(result.window_requests > 0);
         assert_eq!(result.admitted, result.window_requests);
+        // Only saturation waits on the router, and at the default limit this small
+        // index never holds a request.
+        let index_wait = matches!(mode, Mode::Saturation { .. }).then_some(0.0);
+        assert_eq!(result.index_wait_share, index_wait, "{mode:?}");
+        assert_eq!(result.bottleneck.is_some(), index_wait.is_some());
         // Requests release as they complete: at the end each closed-loop lane holds
         // at most its one running request.
         assert!(
@@ -136,21 +151,96 @@ fn replays_every_request_through_the_frontend_lifecycle() {
 
 #[test]
 fn saturation_runs_on_while_the_router_queues() {
-    // Queue whenever every rank has prefill in flight, with few admission slots, so
-    // queued requests hold every slot while they wait on engine actions.
-    let corpus =
-        Arc::new(corpus::generate(Path::new(MOONCAKE_TRACE), &params(512, 32), 4).unwrap());
-    let result = replay(
-        &corpus,
-        Mode::Saturation {
-            admission_window: 4,
-        },
-        Some(0.0),
-    );
+    // Queue whenever every rank has prefill in flight, with fewer admission slots
+    // than the router parks requests. No warmup, so the lanes' first requests, four
+    // to a rank, are window requests.
+    let admission_window = 2;
+    let params = WorkloadParams {
+        warmup_ms: 0,
+        ..params(512, 32)
+    };
+    let corpus = Arc::new(corpus::generate(Path::new(MOONCAKE_TRACE), &params, 4).unwrap());
+    let result = replay(&corpus, Mode::Saturation { admission_window }, Some(0.0));
     assert_eq!(result.failed, 0, "{:?}", result.failure_samples);
     assert_eq!(result.admitted + result.rejected, result.window_requests);
-    // Queued admissions held every slot at least once, and trace time ran on.
-    assert!(result.stall_advances > 0, "the router never queued");
+    // A parked request waits on an engine action, which only trace time brings, and
+    // trace time moves only as requests are issued. So parked requests hold no
+    // admission slot: requests were issued with a window's worth already parked. The
+    // scheduler has at most one arrival in hand, so more than a window's worth in its
+    // queue means at least that many parked.
+    let queued = result
+        .admissions_queued
+        .expect("window requests were issued");
+    assert!(
+        queued.max > admission_window as u64,
+        "at most {} requests were queued as one was issued",
+        queued.max
+    );
+}
+
+#[test]
+fn saturation_finishes_when_the_index_holds_every_request() {
+    // A backlog limit of zero holds a request whenever the sampler last read any
+    // event as not yet applied: the tightest the wait on the index can be. The run
+    // must still issue and book every request, and account for where it waited. No
+    // warmup, so every hold after the first request is the window's.
+    let params = WorkloadParams {
+        warmup_ms: 0,
+        ..params(512, 32)
+    };
+    let corpus = Arc::new(corpus::generate(Path::new(MOONCAKE_TRACE), &params, 4).unwrap());
+    let limits = Limits {
+        engine_lag_us: 1_000,
+        index_backlog: 0,
+        ..Limits::default()
+    };
+    let mode = Mode::Saturation {
+        admission_window: 32,
+    };
+    // A hold needs the sampler to read an event the index has not applied yet, which
+    // a run on a busy machine can miss: repeat until a run was held.
+    for _ in 0..10 {
+        let result = replay_within(&corpus, mode, None, limits);
+        assert_eq!(result.failed, 0, "{:?}", result.failure_samples);
+        assert!(result.window_requests > 0);
+        assert_eq!(result.admitted, result.window_requests);
+        let waits = [
+            result.harness_wait_share,
+            result.admission_wait_share,
+            result.index_wait_share,
+        ]
+        .map(|share| share.expect("a saturation run reports its waits"));
+        // The waits are separate parts of the window.
+        assert!(waits.iter().sum::<f64>() <= 1.0, "{waits:?}");
+        // The run is invalid for the bench's wait exactly when the bench is named.
+        let bench_held = result
+            .failure_reasons
+            .iter()
+            .any(|reason| reason.starts_with("the bench's own threads held back"));
+        assert_eq!(result.bottleneck == Some(Bottleneck::Bench), bench_held);
+        if waits[2] > 0.0 {
+            return;
+        }
+    }
+    panic!("the index held no request in ten runs");
+}
+
+#[test]
+fn a_saturation_run_names_what_set_its_rate() {
+    // (the bench's own threads, the index): shares of the window they held requests back.
+    // Neither past the 5% limit: only the admission window paced the run.
+    assert_eq!(Bottleneck::of(0.04, 0.05), Bottleneck::AdmissionSlots);
+    // The index past the limit and the bench under it.
+    assert_eq!(Bottleneck::of(0.04, 0.06), Bottleneck::EventApplication);
+    // Both past the limit, the index for at least twice as long: the bench's share is
+    // then the refill after each hold.
+    assert_eq!(Bottleneck::of(0.14, 0.36), Bottleneck::EventApplication);
+    assert_eq!(Bottleneck::of(0.125, 0.25), Bottleneck::EventApplication);
+    // The bench past the limit and the index short of twice that: the bench held the
+    // router back and neither ceiling was reached.
+    assert_eq!(Bottleneck::of(0.06, 0.0), Bottleneck::Bench);
+    assert_eq!(Bottleneck::of(0.34, 0.12), Bottleneck::Bench);
+    assert_eq!(Bottleneck::of(0.45, 0.46), Bottleneck::Bench);
 }
 
 /// Three three-turn sessions, each turn extending the last, in a temporary Mooncake

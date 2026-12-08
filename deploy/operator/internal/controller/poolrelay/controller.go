@@ -23,7 +23,8 @@ import (
 	commonconsts "github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
 	commoncontroller "github.com/ai-dynamo/dynamo/deploy/operator/internal/controller_common"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo"
-	"github.com/ai-dynamo/dynamo/deploy/operator/internal/features/compatibility"
+	"github.com/ai-dynamo/dynamo/deploy/operator/internal/features"
+	"github.com/ai-dynamo/dynamo/deploy/operator/internal/multicluster"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
@@ -56,16 +57,19 @@ var errOwnershipConflict = errors.New("Relay resource ownership conflict")
 
 type reconciler struct {
 	client.Client
-	scheme         *runtime.Scheme
-	defaultBackend configv1alpha1.DiscoveryBackend
+	scheme *runtime.Scheme
+	// exports configures the pool's ServiceExports, which the controller maintains
+	// when the multiClusterExport gate is on, and is nil otherwise.
+	exports *exportSettings
 }
 
-// Setup registers the one-DGD Relay controller and its DGD dependency watch.
+// Setup registers the one-DGD Relay controller and its DGD dependency watch, and,
+// when the multiClusterExport gate is on, the watches of the pool's exports.
 func Setup(mgr ctrl.Manager, config *configv1alpha1.OperatorConfiguration, runtimeConfig *commoncontroller.RuntimeConfig) error {
-	r := &reconciler{Client: mgr.GetClient(), scheme: mgr.GetScheme(), defaultBackend: config.Discovery.Backend}
-	return ctrl.NewControllerManagedBy(mgr).
+	r := &reconciler{Client: mgr.GetClient(), scheme: mgr.GetScheme()}
+	controllerBuilder := ctrl.NewControllerManagedBy(mgr).
 		For(&v1alpha1.DynamoPoolRelay{}).
-		WithEventFilter(commoncontroller.EphemeralDeploymentEventFilter(config, runtimeConfig)).
+		WithEventFilter(eventFilter(config, runtimeConfig)).
 		Watches(&v1beta1.DynamoGraphDeployment{}, handler.EnqueueRequestsFromMapFunc(func(_ context.Context, object client.Object) []ctrl.Request {
 			key := types.NamespacedName{Namespace: object.GetNamespace(), Name: object.GetName()}
 			return []ctrl.Request{{NamespacedName: key}}
@@ -75,8 +79,14 @@ func Setup(mgr ctrl.Manager, config *configv1alpha1.OperatorConfiguration, runti
 		Owns(&corev1.ConfigMap{}).
 		Owns(&corev1.ServiceAccount{}).
 		Owns(&rbacv1.Role{}).
-		Owns(&rbacv1.RoleBinding{}).
-		Complete(r)
+		Owns(&rbacv1.RoleBinding{})
+	if runtimeConfig.Gate.Enabled(features.MultiClusterExport) {
+		var err error
+		if controllerBuilder, err = r.watchExports(mgr, controllerBuilder, config, runtimeConfig); err != nil {
+			return err
+		}
+	}
+	return controllerBuilder.Complete(r)
 }
 
 // +kubebuilder:rbac:groups=nvidia.com,resources=dynamopoolrelays,verbs=get;list;watch
@@ -89,7 +99,8 @@ func Setup(mgr ctrl.Manager, config *configv1alpha1.OperatorConfiguration, runti
 // +kubebuilder:rbac:groups=core,resources=configmaps;serviceaccounts,verbs=get;list;watch;create;update
 // +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=roles;rolebindings,verbs=get;list;watch;create;update
 
-// Reconcile keeps one Relay Deployment and Service in step with its named DGD.
+// Reconcile keeps one Relay Deployment and Service in step with its named DGD, and
+// the pool's exports with them.
 func (r *reconciler) Reconcile(ctx context.Context, request ctrl.Request) (ctrl.Result, error) {
 	var relay v1alpha1.DynamoPoolRelay
 	if err := r.Get(ctx, request.NamespacedName, &relay); err != nil {
@@ -110,13 +121,6 @@ func (r *reconciler) Reconcile(ctx context.Context, request ctrl.Request) (ctrl.
 	if !dgd.DeletionTimestamp.IsZero() {
 		return r.withdraw(ctx, &relay, "DGDTerminating", "The named DGD is terminating")
 	}
-	supported, err := supportsPodDiscovery(&dgd, r.defaultBackend)
-	if err != nil {
-		return ctrl.Result{}, fmt.Errorf("resolve DGD discovery settings: %w", err)
-	}
-	if !supported {
-		return r.withdraw(ctx, &relay, "UnsupportedDiscovery", "The named DGD must use Kubernetes pod-mode discovery")
-	}
 	for _, component := range dgd.Spec.Components {
 		if !component.GlobalDynamoNamespace {
 			continue
@@ -128,34 +132,73 @@ func (r *reconciler) Reconcile(ctx context.Context, request ctrl.Request) (ctrl.
 			return r.withdraw(ctx, &relay, "UnsupportedSourceScope", "The Relay cannot isolate frontend load in the shared global Dynamo namespace")
 		}
 	}
-	namespaces := sourceNamespaces(&dgd)
-	if len(namespaces) == 0 {
+	namespaces, complete := sourceNamespaces(&dgd)
+	if complete && len(namespaces) == 0 {
 		return r.withdraw(ctx, &relay, "NoWorkers", "The named DGD has no worker components")
 	}
-	if slices.Contains(namespaces, v1beta1.ComputeDynamoNamespace(true, dgd.Namespace, dgd.Name)) {
+	if slices.Contains(namespaces, commonconsts.GlobalDynamoNamespace) {
 		return r.withdraw(ctx, &relay, "UnsupportedSourceScope", "The Relay source file cannot isolate a DGD in the shared global Dynamo namespace")
+	}
+
+	// Preserve the last published resources until every worker binding exists.
+	if !complete {
+		before := relay.DeepCopy()
+		meta.SetStatusCondition(&relay.Status.Conditions, metav1.Condition{
+			Type: "Ready", Status: metav1.ConditionUnknown, Reason: "RuntimeNamespacePending",
+			Message: "Waiting for published worker runtime namespaces", ObservedGeneration: relay.Generation,
+		})
+		var statusErr error
+		if !equality.Semantic.DeepEqual(before.Status, relay.Status) {
+			statusErr = r.Status().Update(ctx, &relay)
+		}
+
+		// Existing pool Services remain exportable while new worker bindings are pending.
+		return ctrl.Result{}, errors.Join(statusErr, r.reconcileExports(ctx, &relay, &dgd))
 	}
 
 	resources, desiredDeployment, err := render(&relay, namespaces)
 	if err != nil {
 		return r.withdraw(ctx, &relay, "InvalidConfiguration", err.Error())
 	}
+	result, err := r.publish(ctx, &relay, resources, desiredDeployment)
+	if errors.Is(err, errOwnershipConflict) {
+		// publish withdrew the Relay, and with it the pool's exports.
+		return result, err
+	}
+	// The pool's exports follow the DGD whether or not the Relay's own resources
+	// applied: a failure of one does not hold back the other.
+	if err := errors.Join(err, r.reconcileExports(ctx, &relay, &dgd)); err != nil {
+		// An error requeues the Relay with backoff, which replaces the result.
+		return ctrl.Result{}, err
+	}
+	return result, nil
+}
+
+// publish applies the Relay's resources and Deployment, and reports the
+// Deployment's progress in the Relay's status. A resource that another owner
+// controls withdraws the Relay, with an error that wraps errOwnershipConflict.
+func (r *reconciler) publish(
+	ctx context.Context,
+	relay *v1alpha1.DynamoPoolRelay,
+	resources []client.Object,
+	desiredDeployment *appsv1.Deployment,
+) (ctrl.Result, error) {
 	for _, resource := range resources {
-		if err := r.apply(ctx, &relay, resource); err != nil {
+		if err := r.apply(ctx, relay, resource); err != nil {
 			if errors.Is(err, errOwnershipConflict) {
-				_, withdrawErr := r.withdraw(ctx, &relay, "ResourceOwnershipConflict", err.Error())
+				_, withdrawErr := r.withdraw(ctx, relay, "ResourceOwnershipConflict", err.Error())
 				return ctrl.Result{}, errors.Join(err, withdrawErr)
 			}
-			return ctrl.Result{}, errors.Join(err, r.reportApplyFailure(ctx, &relay, err))
+			return ctrl.Result{}, errors.Join(err, r.reportApplyFailure(ctx, relay, err))
 		}
 	}
-	deployment, err := r.applyDeployment(ctx, &relay, desiredDeployment)
+	deployment, err := r.applyDeployment(ctx, relay, desiredDeployment)
 	if err != nil {
 		if errors.Is(err, errOwnershipConflict) {
-			_, withdrawErr := r.withdraw(ctx, &relay, "ResourceOwnershipConflict", err.Error())
+			_, withdrawErr := r.withdraw(ctx, relay, "ResourceOwnershipConflict", err.Error())
 			return ctrl.Result{}, errors.Join(err, withdrawErr)
 		}
-		return ctrl.Result{}, errors.Join(err, r.reportApplyFailure(ctx, &relay, err))
+		return ctrl.Result{}, errors.Join(err, r.reportApplyFailure(ctx, relay, err))
 	}
 
 	// Deployment status is listener availability, never model or KV readiness.
@@ -168,7 +211,7 @@ func (r *reconciler) Reconcile(ctx context.Context, request ctrl.Request) (ctrl.
 	if ready {
 		reason, message = "ListenerAvailable", "All requested Relay listeners are available"
 	}
-	if err := r.setStatus(ctx, &relay, ready, reason, message, serviceName(relay.Name), available, true); err != nil {
+	if err := r.setStatus(ctx, relay, ready, reason, message, multicluster.PoolRelayServiceName(relay.Name), available, true); err != nil {
 		return ctrl.Result{}, err
 	}
 	if !ready {
@@ -177,90 +220,9 @@ func (r *reconciler) Reconcile(ctx context.Context, request ctrl.Request) (ctrl.
 	return ctrl.Result{}, nil
 }
 
-func supportsPodDiscovery(dgd *v1beta1.DynamoGraphDeployment, defaultBackend configv1alpha1.DiscoveryBackend) (bool, error) {
-	// Grove uses the DGD's own backend. Component PodTemplates can override
-	// graph defaults, so inspect the templates after normal DGD propagation.
-	if commoncontroller.GetDiscoveryBackend(defaultBackend, dgd.Annotations) != configv1alpha1.DiscoveryBackendKubernetes {
-		return false, nil
-	}
-	for i := range dgd.Spec.Components {
-		component := &dgd.Spec.Components[i]
-		if !dynamo.IsWorkerComponent(string(component.ComponentType)) && component.ComponentType != v1beta1.ComponentTypeFrontend {
-			continue
-		}
-		templates, err := dynamo.EffectiveDGDComponentTemplates(dgd, component)
-		if err != nil {
-			return false, err
-		}
-		for _, template := range templates {
-			discovery := dynamo.NewDiscoveryContext(defaultBackend, template.Annotations)
-			var runtime *corev1.Container
-			for i := range template.Spec.Containers {
-				if template.Spec.Containers[i].Name == commonconsts.MainContainerName {
-					runtime = &template.Spec.Containers[i]
-				}
-			}
-			for i := range template.Spec.InitContainers {
-				if template.Spec.InitContainers[i].Name == commonconsts.RuntimeContainerName {
-					runtime = &template.Spec.InitContainers[i]
-				}
-			}
-			if runtime != nil {
-				hasBackend, hasMode := false, false
-
-				// Resolve known semantic aliases; runtime inputs remain unsupported.
-				if compatibility.OrderedEnvironmentVariables.Enabled(dgd.Annotations) {
-					backend, exists := dynamo.ResolveEnvironmentValue(dgd.Spec.Env, runtime.Env, commonconsts.DynamoDiscoveryBackendEnvVar)
-					hasBackend = exists
-					if exists {
-						if !backend.Known {
-							return false, nil
-						}
-						discovery.Backend = configv1alpha1.DiscoveryBackend(backend.Value)
-					}
-					mode, exists := dynamo.ResolveEnvironmentValue(dgd.Spec.Env, runtime.Env, "DYN_KUBE_DISCOVERY_MODE")
-					hasMode = exists
-					if exists {
-						if !mode.Known {
-							return false, nil
-						}
-						discovery.Mode = configv1alpha1.KubeDiscoveryMode(mode.Value)
-					}
-				} else {
-					// Preserve the legacy raw reader and its duplicate handling.
-					for _, item := range runtime.Env {
-						switch item.Name {
-						case commonconsts.DynamoDiscoveryBackendEnvVar:
-							hasBackend = true
-							if item.ValueFrom != nil {
-								return false, nil
-							}
-							discovery.Backend = configv1alpha1.DiscoveryBackend(item.Value)
-						case "DYN_KUBE_DISCOVERY_MODE":
-							hasMode = true
-							if item.ValueFrom != nil {
-								return false, nil
-							}
-							discovery.Mode = configv1alpha1.KubeDiscoveryMode(item.Value)
-						}
-					}
-				}
-				// Explicit env values override envFrom; missing keys could still come from it.
-				if len(runtime.EnvFrom) != 0 && (!hasBackend || !hasMode) {
-					return false, nil
-				}
-			}
-			if discovery.Backend != configv1alpha1.DiscoveryBackendKubernetes || discovery.Mode != configv1alpha1.KubeDiscoveryModePod {
-				return false, nil
-			}
-		}
-	}
-	return true, nil
-}
-
 // withdraw removes the publication endpoint before reporting an unresolved source.
 func (r *reconciler) withdraw(ctx context.Context, relay *v1alpha1.DynamoPoolRelay, reason, message string) (ctrl.Result, error) {
-	name := serviceName(relay.Name)
+	name := multicluster.PoolRelayServiceName(relay.Name)
 	metadata := metav1.ObjectMeta{Name: name, Namespace: relay.Namespace}
 	var cleanupErrors []error
 	for _, object := range []client.Object{
@@ -282,6 +244,10 @@ func (r *reconciler) withdraw(ctx context.Context, relay *v1alpha1.DynamoPoolRel
 		if err := r.Delete(ctx, object, client.Preconditions{UID: &uid}); err != nil && !apierrors.IsNotFound(err) {
 			cleanupErrors = append(cleanupErrors, err)
 		}
+	}
+	// The pool's exports go with the Relay's Service, whatever the reason.
+	if err := r.withdrawExports(ctx, relay); err != nil {
+		cleanupErrors = append(cleanupErrors, err)
 	}
 	if err := r.setStatus(ctx, relay, false, reason, message, "", 0, len(cleanupErrors) == 0); err != nil {
 		cleanupErrors = append(cleanupErrors, err)
@@ -433,8 +399,11 @@ func (r *reconciler) setStatus(ctx context.Context, relay *v1alpha1.DynamoPoolRe
 	return nil
 }
 
-func sourceNamespaces(dgd *v1beta1.DynamoGraphDeployment) []string {
+// sourceNamespaces reads published worker bindings; dgd must not be nil.
+// The boolean reports whether every declared worker has a binding.
+func sourceNamespaces(dgd *v1beta1.DynamoGraphDeployment) ([]string, bool) {
 	unique := map[string]struct{}{}
+	complete := true
 	for i := range dgd.Spec.Components {
 		component := &dgd.Spec.Components[i]
 		if !dynamo.IsWorkerComponent(string(component.ComponentType)) {
@@ -442,7 +411,8 @@ func sourceNamespaces(dgd *v1beta1.DynamoGraphDeployment) []string {
 		}
 		namespace := dgd.Status.Components[component.ComponentName].RuntimeNamespace
 		if namespace == "" {
-			namespace = dgd.GetDynamoNamespaceForComponent(component)
+			complete = false
+			continue
 		}
 		unique[namespace] = struct{}{}
 	}
@@ -451,7 +421,7 @@ func sourceNamespaces(dgd *v1beta1.DynamoGraphDeployment) []string {
 		namespaces = append(namespaces, namespace)
 	}
 	slices.Sort(namespaces)
-	return namespaces
+	return namespaces, complete
 }
 
 type sourcesDocument struct {
@@ -473,10 +443,8 @@ func sourceJSON(namespaces []string, connectionRevision string) string {
 	return string(encoded)
 }
 
-func serviceName(dgdName string) string { return dgdName + "-pool-relay" }
-
 func render(relay *v1alpha1.DynamoPoolRelay, namespaces []string) ([]client.Object, *appsv1.Deployment, error) {
-	name := serviceName(relay.Name)
+	name := multicluster.PoolRelayServiceName(relay.Name)
 	if problems := validation.IsDNS1035Label(name); len(problems) != 0 {
 		return nil, nil, fmt.Errorf("DGD name %q cannot produce a valid <dgd>-pool-relay Service name %q: %s", relay.Name, name, strings.Join(problems, "; "))
 	}
@@ -497,7 +465,7 @@ func render(relay *v1alpha1.DynamoPoolRelay, namespaces []string) ([]client.Obje
 	labels := map[string]string{"app.kubernetes.io/name": "pool-relay", "nvidia.com/relay-uid": string(relay.UID)}
 	metadata := metav1.ObjectMeta{Name: name, Namespace: relay.Namespace, Labels: labels}
 
-	// Listen for frontend load in the DGD's base runtime namespace even when Grove workers use suffixed namespaces.
+	// Preserve the Relay's base namespace for identity and frontend load, without a worker hash.
 	runtimeNamespace := v1beta1.ComputeDynamoNamespace(false, relay.Namespace, relay.Name)
 
 	// Runtime-managed values cannot be replaced by transport configuration.

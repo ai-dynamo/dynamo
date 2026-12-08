@@ -57,6 +57,9 @@ type ModelProjection struct {
 	agentReplicas   int
 	// localPartitionIDs lists the runtime partitions that run on the Cyborg GPU, in build order.
 	localPartitionIDs []int
+	// cyborgPartitions has, for each Cyborg partition of the build in pipeline order,
+	// the number of entries that partitions has for it: zero for a local partition.
+	cyborgPartitions []int
 	// checkpoint is the build checkpoint projected into the Cyborg conductor, or nil.
 	// Projecting or dropping it leaves the digest unchanged. The build's
 	// contentID still hashes the whole deployment contract, so a rebuild whose
@@ -66,6 +69,13 @@ type ModelProjection struct {
 
 func (p *ModelProjection) Checkpoint() *Checkpoint {
 	return p.checkpoint
+}
+
+// CyborgPartitions returns, for each Cyborg partition of the build in pipeline
+// order, the number of scheduler partitions that the request has for it. A
+// partition that runs on the Cyborg GPU has none. The caller must not change it.
+func (p *ModelProjection) CyborgPartitions() []int {
+	return p.cyborgPartitions
 }
 
 // AgentReplicas returns the number of LPU Agent Pods that the projection requires.
@@ -91,51 +101,6 @@ func (p *ModelProjection) Model() string {
 // ComponentName returns the DGD component that supplies this model.
 func (p *ModelProjection) ComponentName() string {
 	return p.stage
-}
-
-// RequestSpec returns a fresh node-local request for one Grove scaling-group
-// replica. The receiver and plan must be non-nil; neither input is mutated.
-func (p *ModelProjection) RequestSpec(plan *MaterializationPlan, agentPodCliqueName string) lpxv1alpha1.LPUPipelineRequestSpec {
-	connectors := make([]lpxv1alpha1.PropSyncConnectorRequest, len(p.connectors))
-	for i := range p.connectors {
-		p.connectors[i].DeepCopyInto(&connectors[i])
-	}
-
-	partitions := make([]lpxv1alpha1.PartitionRequest, len(p.partitions))
-	mappings := make([]lpxv1alpha1.NodeLocalPartitionMapping, len(p.partitions))
-	for index := range p.partitions {
-		p.partitions[index].DeepCopyInto(&partitions[index])
-		mappings[index] = lpxv1alpha1.NodeLocalPartitionMapping{
-			ModelPartitionID: int64(index),
-			PartitionID:      partitions[index].ID,
-		}
-	}
-
-	spec := lpxv1alpha1.LPUPipelineRequestSpec{
-		MaterializationTarget: lpxv1alpha1.MaterializationTarget{
-			PodCliqueSetReplicaIndex: 0,
-			PodCliqueScalingGroupRef: &lpxv1alpha1.PodCliqueScalingGroupReference{
-				Name: plan.LPXScalingGroup, ReplicaIndex: int64(plan.ReplicaIndex),
-			},
-		},
-		RepairPolicy:       &lpxv1alpha1.RepairPolicy{Mode: lpxv1alpha1.RepairPolicyModeSamePlacement},
-		PropSyncConnectors: connectors,
-		TargetFamily:       p.targetFamily(),
-		WorkloadMode:       p.schedulerWorkloadMode(),
-		ExecutionBackend:   lpxv1alpha1.ExecutionBackendNodeLocal,
-		NodeLocal: &lpxv1alpha1.NodeLocalRequest{
-			AgentPodCliqueRef: lpxv1alpha1.PodCliqueReference{Name: agentPodCliqueName},
-			Model:             p.model,
-			PartitionMappings: mappings,
-		},
-		Partitions: partitions,
-	}
-
-	if plan.CyborgClique != "" {
-		spec.CyborgPodCliqueRef = &lpxv1alpha1.PodCliqueReference{Name: plan.CyborgClique}
-	}
-
-	return spec
 }
 
 // targetFamily translates the normalized build architecture at the LPX wire boundary.
