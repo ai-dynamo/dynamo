@@ -4323,6 +4323,74 @@ async fn bind_affinity_target(
 }
 
 #[tokio::test]
+#[serial_test::serial]
+async fn default_kv_policy_keeps_an_eligible_soft_affinity_target() {
+    let (mut router, runtime) = router_with_workers(None, &[7, 8]).await;
+    router.session_affinity_mode = SessionAffinityMode::Soft;
+    router.affinity = Some(
+        router
+            .kv_router()
+            .affinity_coordinator(Duration::from_secs(10), SessionAffinityMode::Soft)
+            .unwrap(),
+    );
+
+    let tokens: Vec<_> = (0..32).collect();
+    router
+        .kv_router()
+        .record_routing_decision(
+            TokensWithHashes::new(tokens.clone(), 16),
+            WorkerWithDpRank::new(8, 0),
+        )
+        .await
+        .unwrap();
+    let mut input = request();
+    input.token_ids = tokens.into();
+    let mut input = Context::new(input);
+    let preview = async |input: &SingleIn<PreprocessedRequest>| {
+        router
+            .select_with_affinity(
+                input,
+                RequestPhase::Aggregated,
+                true,
+                &CleanupBudget::default(),
+            )
+            .await
+            .unwrap()
+            .0
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let selection = preview(&input).await;
+            if selection.cached_tokens == 32 {
+                assert_eq!(selection.worker.worker_id, 8);
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("recorded prefix becomes visible");
+
+    let session = SessionAffinityId::new("two-tier-soft-affinity");
+    bind_affinity_target(&router, &session, AffinityTarget::worker(7)).await;
+    input.insert(SESSION_AFFINITY_CONTEXT_KEY, session);
+    let (selection, _) = router
+        .select_with_affinity(
+            &input,
+            RequestPhase::Aggregated,
+            false,
+            &CleanupBudget::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(selection.worker.worker_id, 7);
+
+    drop(selection);
+    drop(router);
+    runtime.shutdown();
+}
+
+#[tokio::test]
 async fn request_constraints_preserve_worker_only_affinity() {
     let mut request_worker = ModelRuntimeConfig::default();
     request_worker.taints.insert("request-pool".to_string());

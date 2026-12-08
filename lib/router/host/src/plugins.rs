@@ -20,7 +20,8 @@ static INSTALLED_PLUGINS: OnceLock<RouterPluginRegistry> = OnceLock::new();
 /// `default` selection. Every host install path reads it from here, so changing the default
 /// policy is a change to this function alone.
 fn host_default_factory() -> WorkerSelectionPolicyFactory {
-    dynamo_router_policies::two_tier_cost_fn_factory()
+    let factory = dynamo_router_policies::two_tier_cost_fn_factory();
+    Arc::new(move |context| factory(context).with_exclusive_affinity(true))
 }
 
 /// Install the linked catalog once for frontend and embedded router construction, adding
@@ -140,12 +141,20 @@ mod tests {
 
     #[test]
     fn host_defaults_to_two_tier_and_accepts_explicit_additive_policy() {
+        temp_env::with_var(
+            dynamo_kv_router::plugins::host::DYN_ROUTER_WORKER_SELECTION_POLICY,
+            None::<&str>,
+            assert_host_policy_resolution,
+        );
+    }
+
+    fn assert_host_policy_resolution() {
         let mut registry = router_plugin_registry();
         dynamo_router_policies::register(&mut registry).unwrap();
         let file = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(
             file.path(),
-            "worker_selection:\n  aggregated: dynamo-default-cost-fn\n  prefill: default\n",
+            "worker_selection:\n  aggregated: dynamo-default-cost-fn\n  prefill: default\n  encode: dynamo-two-tier-cost-fn\n",
         )
         .unwrap();
         let config = KvRouterConfig {
@@ -154,11 +163,12 @@ mod tests {
         };
 
         let unconfigured = KvRouterConfig::default();
-        for (config, role, two_tier) in [
-            (&unconfigured, WorkerType::Aggregated, true),
-            (&config, WorkerType::Aggregated, false),
-            (&config, WorkerType::Prefill, true),
-            (&config, WorkerType::Decode, true),
+        for (config, role, two_tier, exclusive_affinity) in [
+            (&unconfigured, WorkerType::Aggregated, true, true),
+            (&config, WorkerType::Aggregated, false, true),
+            (&config, WorkerType::Prefill, true, true),
+            (&config, WorkerType::Decode, true, true),
+            (&config, WorkerType::Encode, true, false),
         ] {
             let factory = registry
                 .resolve_for_worker_type(config, role)
@@ -169,6 +179,7 @@ mod tests {
                 role,
                 RoutingPartitionRef::new("model", "default"),
             ));
+            assert_eq!(policy.uses_exclusive_affinity_target(), exclusive_affinity);
             if two_tier {
                 assert_eq!(
                     policy.required_worker_inputs(),
