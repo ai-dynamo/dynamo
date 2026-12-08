@@ -61,7 +61,7 @@ def _patch_worker_startup(vllm_main, monkeypatch, tmp_path, *, factory_create):
         model=str(model_path),
         artifact_router_profile=None,
         engine_args=SimpleNamespace(
-            model=str(model_path), served_model_name="test-model"
+            model=str(model_path), served_model_name="test-model", nnodes=1
         ),
         headless=False,
         disaggregation_mode=None,

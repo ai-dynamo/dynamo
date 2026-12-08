@@ -105,7 +105,11 @@ from .engine_generate import (
     publish_json_multimodal_capability,
 )
 from .handlers import apply_data_parallel_runtime_config
-from .headless import run_dynamo_headless
+from .headless import (
+    notify_headless_followers,
+    run_dynamo_headless,
+    uses_headless_followers,
+)
 from .instrumented_scheduler import ENV_FPM_BENCHMARK_OUTPUT_PATH, ENV_FPM_WORKER_ID
 from .kv_connector_protocols import (
     disable_hybrid_kv_cache_manager_for_incompatible_pd_connector,
@@ -383,7 +387,14 @@ async def worker(argv: list[str] | None = None) -> None:
     state_agent_lifecycle = StateAgentLifecycle()
 
     async def close_worker_resources() -> None:
-        await _close_worker_resources(state_agent_lifecycle)
+        try:
+            if (
+                uses_headless_followers(config.engine_args)
+                and config.engine_args.node_rank == 0
+            ):
+                await asyncio.to_thread(notify_headless_followers, config.engine_args)
+        finally:
+            await _close_worker_resources(state_agent_lifecycle)
 
     runtime, loop = create_runtime(
         discovery_backend=config.discovery_backend,

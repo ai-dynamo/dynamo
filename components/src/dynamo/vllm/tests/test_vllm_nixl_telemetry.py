@@ -106,7 +106,7 @@ def test_headless_clears_false_enable_before_workers(monkeypatch):
         from dynamo.vllm.headless import run_dynamo_headless
 
         run_dynamo_headless(
-            SimpleNamespace(engine_args=SimpleNamespace(load_format="auto"))
+            SimpleNamespace(engine_args=SimpleNamespace(load_format="auto", nnodes=1))
         )
     finally:
         if not loaded_headless:

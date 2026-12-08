@@ -83,14 +83,18 @@ def check_child_exit(child: subprocess.Popen) -> None:
     error.add_note(message)
 
 
-def child_shutdown_environment() -> dict[str, str]:
-    """Leave the engine-owning parent its cleanup reserve after children exit."""
-    total = _total_timeout()
-    cleanup = _seconds(
+def worker_shutdown_timeouts() -> tuple[float, float]:
+    """Return the total shutdown budget and its cleanup reserve in seconds."""
+    return _total_timeout(), _seconds(
         "DYN_WORKER_SHUTDOWN_CLEANUP_TIMEOUT_SECS",
         _DEFAULT_CLEANUP_SECONDS,
         positive=True,
     )
+
+
+def child_shutdown_environment() -> dict[str, str]:
+    """Leave the engine-owning parent its cleanup reserve after children exit."""
+    total, cleanup = worker_shutdown_timeouts()
     env = {**os.environ, _CHILD_TOTAL_ENV: str(max(0.0, total - cleanup))}
     parent_fd = _child_deadline_fd.get()
     env.pop(_PARENT_DEADLINE_FD_ENV, None)
@@ -191,7 +195,7 @@ class WorkerShutdown:
             5.0,
             alias="DYN_GRACEFUL_SHUTDOWN_GRACE_PERIOD_SECS",
         )
-        total = _total_timeout()
+        total, cleanup = worker_shutdown_timeouts()
         parent_fd = _parent_deadline_fd()
         if parent_fd is not None:
             try:
@@ -208,11 +212,7 @@ class WorkerShutdown:
                 30.0,
                 alias="DYN_PREFILL_DRAIN_TIMEOUT_S",
             ),
-            "cleanup": _seconds(
-                "DYN_WORKER_SHUTDOWN_CLEANUP_TIMEOUT_SECS",
-                _DEFAULT_CLEANUP_SECONDS,
-                positive=True,
-            ),
+            "cleanup": cleanup,
         }
         self._deadline = origin + total
         self._hard_deadline = self._deadline
