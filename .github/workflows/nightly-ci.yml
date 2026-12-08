@@ -1242,7 +1242,9 @@ jobs:
   vllm-h100-test:
     name: vllm-runtime # This name overlaps with other vllm jobs to group them in the UI
     needs: [vllm-build, resolve-source-sha, compute-release-mode]
-    if: ${{ needs.compute-release-mode.outputs.run_tests == 'true' }}
+    # Set the repository variable NIGHTLY_H100_TESTS to 'true' to run this job. Its runner
+    # pool has no runners, and a job without a runner is cancelled after 24 hours.
+    if: ${{ needs.compute-release-mode.outputs.run_tests == 'true' && vars.NIGHTLY_H100_TESTS == 'true' }}
     uses: $/.github/workflows/shared-test.yml
     with:
       dd_env: nightly
@@ -1346,7 +1348,9 @@ jobs:
   sglang-h100-test:
     name: sglang-runtime # This name overlaps with other sglang jobs to group them in the UI
     needs: [sglang-build, resolve-source-sha, compute-release-mode]
-    if: ${{ needs.compute-release-mode.outputs.run_tests == 'true' }}
+    # Set the repository variable NIGHTLY_H100_TESTS to 'true' to run this job. Its runner
+    # pool has no runners, and a job without a runner is cancelled after 24 hours.
+    if: ${{ needs.compute-release-mode.outputs.run_tests == 'true' && vars.NIGHTLY_H100_TESTS == 'true' }}
     uses: $/.github/workflows/shared-test.yml
     with:
       dd_env: nightly
@@ -1426,7 +1430,9 @@ jobs:
   trtllm-h100-test:
     name: trtllm-runtime # This name overlaps with other trtllm jobs to group them in the UI
     needs: [trtllm-build, resolve-source-sha, compute-release-mode]
-    if: ${{ needs.compute-release-mode.outputs.run_tests == 'true' }}
+    # Set the repository variable NIGHTLY_H100_TESTS to 'true' to run this job. Its runner
+    # pool has no runners, and a job without a runner is cancelled after 24 hours.
+    if: ${{ needs.compute-release-mode.outputs.run_tests == 'true' && vars.NIGHTLY_H100_TESTS == 'true' }}
     uses: $/.github/workflows/shared-test.yml
     with:
       dd_env: nightly
