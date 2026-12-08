@@ -359,12 +359,34 @@ def prepare_planner_replay(
         )
         return adapter
 
+    target_decode_dp = d_args["dp_size"]
+    symmetric_decode = (
+        planner_config.mode == "disagg"
+        and planner_config.ais_perf_model is None
+        and target_decode_dp > 1
+    )
+    source_decode_dp = (
+        decode_session.config.get("attention_dp", 1) if symmetric_decode else None
+    )
+    decode_topology_mismatch = symmetric_decode and source_decode_dp != target_decode_dp
+    if decode_topology_mismatch:
+        logger.warning(
+            "Skipping decode bootstrap: AIS timing source attention-DP=%s, "
+            "replay decode attention-DP=%s",
+            source_decode_dp,
+            target_decode_dp,
+        )
+
     try:
         prefill_fpms = _generate_ais_prefill_fpms(
             prefill_session, p_args, benchmark_granularity
         )
-        decode_fpms = _generate_ais_decode_fpms(
-            decode_session, d_args, benchmark_granularity
+        decode_fpms = (
+            []
+            if decode_topology_mismatch
+            else _generate_ais_decode_fpms(
+                decode_session, d_args, benchmark_granularity
+            )
         )
     except (RuntimeError, ValueError, KeyError, ArithmeticError) as exc:
         logger.warning(
@@ -388,13 +410,19 @@ def prepare_planner_replay(
         else:
             bootstrap_metadata["status"] = "empty"
             logger.warning("AIS produced no agg benchmark FPMs")
+    elif decode_topology_mismatch:
+        if prefill_fpms:
+            adapter.install_benchmark_fpms(prefill_fpms=prefill_fpms)
+        bootstrap_metadata.update(
+            status="decode_timing_topology_mismatch",
+            decode_source_attention_dp=source_decode_dp,
+            decode_target_attention_dp=target_decode_dp,
+        )
     elif prefill_fpms and decode_fpms:
         adapter.install_benchmark_fpms(
             prefill_fpms=prefill_fpms,
             decode_fpms=decode_fpms,
-            predicted_symmetric_decode=(
-                planner_config.ais_perf_model is None and d_args["dp_size"] > 1
-            ),
+            predicted_symmetric_decode=symmetric_decode,
         )
     else:
         bootstrap_metadata["status"] = "empty"
