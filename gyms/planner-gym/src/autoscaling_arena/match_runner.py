@@ -34,8 +34,10 @@ from autoscaling_arena.match_config import (
     SimAutoscalerConfig,
     SimBackendConfig,
     SLAProfileConfig,
+    feasible_worker_targets,
 )
 from autoscaling_arena.measurement import AllocationConfig, MeasurementWindow
+from autoscaling_arena.policy_contracts import POLICY_CONTRACTS
 from autoscaling_arena.scorecard import SLOProfile
 from autoscaling_arena.trace_preparation import TracePreparationConfig, prepare_trace
 from autoscaling_arena.workloads import Workload, get_workload
@@ -182,7 +184,9 @@ def execute_match_config(
     session_id = session_root.name
     with (
         RunJournal(
-            session_root, execution_signature(config), resume=resume_dir is not None
+            session_root,
+            execution_signature(config, {item.autoscaler for item in matrix}),
+            resume=resume_dir is not None,
         ) as journal,
         tempfile.TemporaryDirectory(
             prefix="autoscaling-arena-external-traces-"
@@ -328,6 +332,7 @@ def _execute_match_matrix(
                 "config_path": _safe_replay_config_path(config),
             },
             "arena_version": __version__,
+            "packages": _package_versions(),
             "git_commit": _git_commit(),
             "python_version": platform.python_version(),
             "started_at": started_wall.isoformat(),
@@ -379,8 +384,16 @@ def _run_one_item(
     return result
 
 
-def execution_signature(config: MatchConfig) -> dict[str, Any]:
-    """Pin replay semantics, input contents, and software for result reuse."""
+def execution_signature(
+    config: MatchConfig, autoscalers: set[str] | None = None
+) -> dict[str, Any]:
+    """Pin replay semantics, input contents, and software for result reuse.
+
+    ``autoscalers`` names the autoscalers whose runs are selected; ``None``
+    selects all. The signature is the same for every selection. Only the
+    recovery logs of the selected autoscalers are read: a run that replays no
+    decision does not depend on another autoscaler's log.
+    """
     payload = config.to_dict()
     # Budgets may be raised when retrying; completed simulation semantics stay pinned.
     for key in (
@@ -411,16 +424,44 @@ def execution_signature(config: MatchConfig) -> dict[str, Any]:
                 source_paths.update(
                     path.rglob("*.jsonl*") if path.is_dir() else (path,)
                 )
-    inputs = []
-    for path in sorted(source_paths):
-        digest = hashlib.sha256()
-        try:
-            with path.open("rb") as source:
-                for chunk in iter(lambda: source.read(1024 * 1024), b""):
-                    digest.update(chunk)
-        except OSError as exc:
-            raise ValueError(_redact_exception_message(config, str(exc))) from exc
-        inputs.append({"sha256": digest.hexdigest()})
+        # The configured checksum is part of the config digest. A checkpoint is
+        # reused without building the autoscaler, so the log is checked here.
+        for autoscaler in config.backend.autoscalers:
+            if autoscalers is not None and autoscaler.name not in autoscalers:
+                continue
+            log = autoscaler.config.get("replay_decisions")
+            if log is not None and (
+                _file_sha256(config, Path(log))
+                != autoscaler.config["replay_decisions_sha256"]
+            ):
+                raise ValueError(
+                    f"backend.autoscalers.{autoscaler.name}.config.replay_decisions: "
+                    "the decision log does not match replay_decisions_sha256"
+                )
+    inputs = [{"sha256": _file_sha256(config, path)} for path in sorted(source_paths)]
+    versions = _package_versions()
+    return {
+        "config_sha256": hashlib.sha256(
+            json.dumps(payload, sort_keys=True, allow_nan=False).encode()
+        ).hexdigest(),
+        "inputs": inputs,
+        "versions": versions,
+        "git_commit": _git_commit(),
+    }
+
+
+def _file_sha256(config: MatchConfig, path: Path) -> str:
+    digest = hashlib.sha256()
+    try:
+        with path.open("rb") as source:
+            for chunk in iter(lambda: source.read(1024 * 1024), b""):
+                digest.update(chunk)
+    except OSError as exc:
+        raise ValueError(_redact_exception_message(config, str(exc))) from exc
+    return digest.hexdigest()
+
+
+def _package_versions() -> dict:
     versions = {}
     for package in ("autoscaling-arena", "ai-dynamo", "ai-dynamo-runtime"):
         try:
@@ -438,14 +479,7 @@ def execution_signature(config: MatchConfig) -> dict[str, Any]:
         ais_name = package
         break
     versions[ais_name] = ais_version
-    return {
-        "config_sha256": hashlib.sha256(
-            json.dumps(payload, sort_keys=True, allow_nan=False).encode()
-        ).hexdigest(),
-        "inputs": inputs,
-        "versions": versions,
-        "git_commit": _git_commit(),
-    }
+    return versions
 
 
 def publish_match_results(
@@ -631,6 +665,13 @@ def preflight_publish_destinations(
     if isinstance(config.backend, RealBackendConfig):
         if config.backend.endpoint_catalog is not None:
             protected.add(config.backend.endpoint_catalog.resolve(strict=False))
+    else:
+        # A recovery verifies its decision log by checksum; never replace it.
+        protected.update(
+            Path(autoscaler.config["replay_decisions"]).resolve(strict=False)
+            for autoscaler in config.backend.autoscalers
+            if "replay_decisions" in autoscaler.config
+        )
     artifact_root = config.publish.artifact_root
     if artifact_root.exists() and not artifact_root.is_dir():
         raise MatchPublishError(
@@ -795,11 +836,24 @@ def _run_sim_item(
         planner_config["load_predictor_warmup_trace"] = str(warmup_path)
     factory_options = {}
     if autoscaler.type == "jev":
+        # The joint-fleet agent scores its own feedback with the scorer's rule.
+        feedback_rule = (
+            {"short_output_itl": config.metrics.short_output_itl}
+            if autoscaler.config.get("provider") == "self_hosted"
+            else {}
+        )
+        limits = (
+            {"worker_limits": asdict(backend.worker_limits)}
+            if backend.worker_limits is not None
+            else {}
+        )
         factory_options = {
             "decision_log": run_dir / "jev-decisions.jsonl",
             "jev_context": {
                 "slo": asdict(profile),
+                **feedback_rule,
                 "gpu_budget": backend.gpu_budget,
+                **limits,
                 "engines": {
                     role: {
                         "gpus_per_worker": engine.num_gpus,
@@ -810,9 +864,18 @@ def _run_sim_item(
                 },
             },
         }
+    if autoscaler.type == "mpc":
+        factory_options = {
+            "feasible_targets": feasible_worker_targets(backend, autoscaler),
+            "short_output_itl": config.metrics.short_output_itl,
+        }
     factory = _build_sim_factory(
         autoscaler, topology=backend.topology, **factory_options
     )
+    if backend.worker_limits is not None:
+        factory = _limit_sim_factory(
+            factory, backend, autoscaler, run_dir / "worker-limit-decisions.jsonl"
+        )
     performance_model_metadata = _sim_performance_model_metadata(backend)
     replay_args: dict[str, Any] = {
         **replay_trace_args,
@@ -827,6 +890,14 @@ def _run_sim_item(
         "sla_itl_ms": profile.itl_ms,
         "sla_e2e_ms": profile.e2e_ms,
         "capture_per_request": backend.replay.request_capture == "memory",
+        "capture_planner_details": backend.replay.planner_details,
+        # Worker limits come with the budget held while workers start and drain.
+        "hold_gpu_budget": backend.worker_limits is not None,
+        "feasible_targets": (
+            feasible_worker_targets(backend, autoscaler)
+            if backend.worker_limits is not None
+            else None
+        ),
         "telemetry_sample_interval_s": (backend.replay.telemetry_sample_interval_s),
         "telemetry_jsonl_path": (
             str(run_dir / "telemetry.jsonl")
@@ -928,6 +999,7 @@ def _run_sim_item(
             "engines": _sim_engines_metadata(backend),
             "topology": backend.topology,
             "router_mode": backend.router.mode,
+            "gpu_budget": backend.gpu_budget,
             "replay": {
                 "request_capture": backend.replay.request_capture,
                 "telemetry_sample_interval_s": (
@@ -943,7 +1015,15 @@ def _run_sim_item(
             },
             "planner_config": _redact_mapping_secrets(planner_config),
             "initial_replicas": asdict(autoscaler.start),
+            "worker_limits": (
+                asdict(backend.worker_limits) if backend.worker_limits else None
+            ),
             "autoscaler_config": _redact_mapping_secrets(dict(autoscaler.config)),
+            "policy_contract": POLICY_CONTRACTS.get(
+                "knowline"
+                if autoscaler.config.get("provider") == "self_hosted"
+                else autoscaler.type
+            ),
         },
         "artifacts": {
             "directory": str(run_dir),
@@ -970,6 +1050,10 @@ def _run_sim_item(
         },
     }
     result["execution"] = {"setup_wall_s": setup_wall_s, "replay_wall_s": replay_wall_s}
+    if backend.worker_limits is not None:
+        result["artifacts"]["worker_limit_decisions"] = str(
+            run_dir / "worker-limit-decisions.jsonl"
+        )
     if preparation is not None:
         result["evaluation"]["preparation"] = dict(preparation.manifest)
         result["artifacts"]["preparation_manifest"] = str(preparation.manifest_path)
@@ -1483,12 +1567,32 @@ def _sim_performance_model_metadata(
     return metadata
 
 
+def _limit_sim_factory(factory, backend, autoscaler, log_path):
+    # Optional Dynamo types stay on the native simulation path.
+    from autoscaling_arena.adapters.limited import LimitedEngine
+
+    targets = feasible_worker_targets(backend, autoscaler)
+    log_path.touch(exist_ok=False)
+
+    def limited_factory(config, capabilities):
+        return LimitedEngine(
+            factory(config, capabilities),
+            targets=targets,
+            start=(autoscaler.start.prefill, autoscaler.start.decode),
+            log_path=log_path,
+        )
+
+    return limited_factory
+
+
 def _build_sim_factory(
     autoscaler: SimAutoscalerConfig,
     *,
     topology: str,
     decision_log: Path | None = None,
     jev_context: dict[str, Any] | None = None,
+    feasible_targets: tuple[tuple[int, int], ...] | None = None,
+    short_output_itl: str = "skip",
 ) -> Callable[[Any, Any], Any]:
     # Imports stay inside the sim path so a real-only install needs no Dynamo.
     if autoscaler.type == "planner":
@@ -1536,6 +1640,42 @@ def _build_sim_factory(
             del config
             return ReactiveAutoscaler(
                 mode=topology, capabilities=capabilities, **parameters
+            )
+
+        return factory
+    if autoscaler.type == "mpc":
+        from autoscaling_arena.adapters import mpc as mpc_module
+
+        capacity_spec = dict(parameters.pop("forward_model"))
+        capacity_type = capacity_spec.pop("type")
+
+        def factory(config, capabilities):
+            del config
+            decode_caps = capabilities.decode if capabilities is not None else None
+            caps_kwargs = {
+                "max_kv_tokens": (
+                    decode_caps.max_kv_tokens if decode_caps is not None else None
+                ),
+                "max_num_seqs": (
+                    decode_caps.max_num_seqs if decode_caps is not None else None
+                ),
+            }
+            if capacity_type == "ais":
+                capacity_model = mpc_module.AISCapacityModel(
+                    config=capacity_spec["config"],
+                    decode_config=capacity_spec["decode_config"],
+                    **caps_kwargs,
+                )
+            else:
+                capacity_model = mpc_module.RooflineCapacityModel(
+                    **caps_kwargs, **capacity_spec
+                )
+            return mpc_module.MPCAutoscaler(
+                capacity_model=capacity_model,
+                mode=topology,
+                feasible_targets=feasible_targets,
+                short_output_itl=short_output_itl,
+                **parameters,
             )
 
         return factory
@@ -1762,7 +1902,8 @@ def match_replay_sha256(config: MatchConfig) -> str:
 
     Source trace locations are guarded independently by replay trace digests.
     Parsed planner and endpoint-catalog contents are already represented in the
-    resolved backend, so their source filenames are omitted as well.
+    resolved backend, so their source filenames are omitted as well. A decision
+    log is identified by its checksum, so its location is omitted too.
     """
 
     payload = config.to_dict()
@@ -1775,6 +1916,10 @@ def match_replay_sha256(config: MatchConfig) -> str:
         planner = backend.get("planner_config", {})
         if planner.get("load_predictor_warmup_trace") is not None:
             planner["load_predictor_warmup_trace"] = "<predictor-warmup>"
+        for autoscaler in backend.get("autoscalers") or []:
+            adapter = autoscaler.get("config") or {}
+            if adapter.get("replay_decisions") is not None:
+                adapter["replay_decisions"] = "<decision-log>"
     evaluations = payload.get("evaluations", [])
     if isinstance(evaluations, list):
         for evaluation in evaluations:
@@ -1881,6 +2026,10 @@ def _redact_report_paths(
         warmup = config.backend.planner_config.get("load_predictor_warmup_trace")
         if warmup is not None:
             protect(Path(warmup), "<predictor-warmup>")
+        for autoscaler in config.backend.autoscalers:
+            log = autoscaler.config.get("replay_decisions")
+            if log is not None:
+                protect(Path(log), "<decision-log>")
 
     ordered = sorted(replacements.items(), key=lambda item: len(item[0]), reverse=True)
 
