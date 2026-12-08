@@ -2277,6 +2277,75 @@ def test_text_serving_preserves_error_message(monkeypatch, caplog, operation):
         ]
 
 
+@pytest.mark.parametrize(
+    ("requested", "defaults", "expected"),
+    [
+        (None, {}, True),
+        (None, {"skip_special_tokens": False}, False),
+        (True, {"skip_special_tokens": False}, True),
+        (False, {}, False),
+    ],
+)
+def test_text_prefill_resolves_skip_special_tokens_for_engine_core(
+    monkeypatch, requested, defaults, expected
+):
+    from vllm import SamplingParams
+    from vllm.entrypoints.openai.chat_completion.serving import OpenAIServingChat
+    from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder
+
+    from dynamo.vllm.realtime.factories import build_realtime_text_factories
+
+    def serving_init(self, **kwargs):
+        self.default_sampling_params = defaults
+
+    async def render_chat_request(self, request):
+        request.skip_special_tokens = requested
+        return None, [{"prompt_token_ids": [1, 2, 3]}]
+
+    monkeypatch.setattr(OpenAIServingChat, "__init__", serving_init)
+    monkeypatch.setattr(OpenAIServingChat, "render_chat_request", render_chat_request)
+    monkeypatch.setattr(
+        "vllm.renderers.online_renderer.OnlineRenderer", lambda **kwargs: None
+    )
+    monkeypatch.setattr(
+        "dynamo.vllm.realtime.factories._build_models", lambda **kwargs: None
+    )
+
+    async def generate(prompt, **kwargs):
+        async for _ in prompt:
+            pass
+        yield
+
+    async def abort(request_id):
+        pass
+
+    engine = SimpleNamespace(
+        model_config=None, renderer=None, generate=generate, abort=abort
+    )
+    _, prefill_text = build_realtime_text_factories(
+        engine_client=engine,
+        model_name=TEXT_MODEL,
+        model_path=TEXT_MODEL,
+        chat_template_path=None,
+    )
+
+    async def updates():
+        yield "Hello there"
+
+    async def prefill():
+        held = await prefill_text([], updates(), {})
+        assert held is not None
+        await held.close()
+        return held.prefill_params
+
+    params = asyncio.run(prefill())
+
+    decoded = MsgpackDecoder(SamplingParams).decode(MsgpackEncoder().encode(params))
+    assert params.skip_special_tokens is expected
+    assert decoded.skip_special_tokens is expected
+    assert decoded.spaces_between_special_tokens is params.spaces_between_special_tokens
+
+
 def test_text_factories_configure_tool_and_reasoning_parsers(monkeypatch):
     from vllm.entrypoints.openai.chat_completion.serving import OpenAIServingChat
 
