@@ -12177,6 +12177,129 @@ mod tests {
 
     impl Tokenizer for SystemOneCountingTokenizer {}
 
+    const TOKENIZER_PANIC: &str =
+        "called `Result::unwrap()` on an `Err` value: RuntimeError(StackOverflow)";
+
+    /// Fails every encode, by panicking (as `tiktoken-rs` does when its split
+    /// regex fails) or by returning `Err` (as the Tekken tokenizer does).
+    struct FailingTokenizer {
+        panics: bool,
+    }
+
+    impl FailingTokenizer {
+        fn fail(&self) -> anyhow::Result<Encoding> {
+            if self.panics {
+                panic!("{TOKENIZER_PANIC}");
+            }
+            anyhow::bail!("Max limit for backtracking count exceeded")
+        }
+    }
+
+    impl dynamo_tokenizers::traits::Encoder for FailingTokenizer {
+        fn encode(&self, _input: &str) -> anyhow::Result<Encoding> {
+            self.fail()
+        }
+
+        fn encode_batch(&self, _inputs: &[&str]) -> anyhow::Result<Vec<Encoding>> {
+            self.fail().map(|encoding| vec![encoding])
+        }
+
+        fn encode_segments(
+            &self,
+            _segments: &[dynamo_tokenizers::EncodeSegment<'_>],
+        ) -> anyhow::Result<Encoding> {
+            self.fail()
+        }
+    }
+
+    impl dynamo_tokenizers::traits::Decoder for FailingTokenizer {
+        fn decode(
+            &self,
+            _token_ids: &[TokenIdType],
+            _skip_special_tokens: bool,
+        ) -> anyhow::Result<dynamo_tokenizers::traits::DecodeResult> {
+            Ok(dynamo_tokenizers::traits::DecodeResult::Complete(
+                String::new(),
+            ))
+        }
+    }
+
+    impl Tokenizer for FailingTokenizer {}
+
+    #[tokio::test]
+    async fn tokenizer_failure_is_invalid_argument_with_public_message() {
+        for panics in [true, false] {
+            let mdc = ModelDeploymentCard::load_from_disk(
+                "../llm/tests/data/sample-models/mock-llama-3.1-8b-instruct",
+                None,
+            )
+            .unwrap();
+            let mut embedding_mdc = mdc.clone();
+            let mut preprocessor = match Arc::try_unwrap(OpenAIPreprocessor::new(mdc).unwrap()) {
+                Ok(preprocessor) => preprocessor,
+                Err(_) => panic!("test preprocessor unexpectedly shared"),
+            };
+            preprocessor.tokenizer = Arc::new(FailingTokenizer { panics });
+
+            let chat: NvCreateChatCompletionRequest = serde_json::from_value(serde_json::json!({
+                "model": "test-model",
+                "messages": [{"role": "user", "content": "hello"}]
+            }))
+            .unwrap();
+            let completion: NvCreateCompletionRequest = serde_json::from_value(
+                serde_json::json!({"model": "test-model", "prompt": "hello"}),
+            )
+            .unwrap();
+            embedding_mdc.model_type = dynamo_model_card::model_type::ModelType::Embedding;
+            let embedder = match Arc::try_unwrap(
+                OpenAIPreprocessor::new_for_embeddings(embedding_mdc).unwrap(),
+            ) {
+                Ok(preprocessor) => preprocessor,
+                Err(_) => panic!("test preprocessor unexpectedly shared"),
+            };
+            let embedding_tokenizers = embedder.embedding_tokenizers.as_ref().unwrap();
+            for tokenizer in [
+                &embedding_tokenizers.with_special_tokens,
+                &embedding_tokenizers.without_special_tokens,
+            ] {
+                assert!(tokenizer.set(Arc::new(FailingTokenizer { panics })).is_ok());
+            }
+            let embed = |input: serde_json::Value| -> NvCreateEmbeddingRequest {
+                serde_json::from_value(serde_json::json!({"model": "test-model", "input": input}))
+                    .unwrap()
+            };
+
+            let errors = [
+                preprocessor
+                    .preprocess_request(&chat, None)
+                    .await
+                    .unwrap_err(),
+                preprocessor
+                    .gather_tokens(&completion, None, None)
+                    .await
+                    .unwrap_err(),
+                embedder
+                    .preprocess_embedding_request(&embed(serde_json::json!("hello")))
+                    .await
+                    .unwrap_err(),
+                embedder
+                    .preprocess_embedding_request(&embed(serde_json::json!(["hello", "world"])))
+                    .await
+                    .unwrap_err(),
+            ];
+            for error in errors {
+                let dynamo_error = error
+                    .downcast_ref::<DynamoError>()
+                    .unwrap_or_else(|| panic!("panics={panics}: {error:#}"));
+                assert_eq!(dynamo_error.error_type(), ErrorType::InvalidArgument);
+                assert_eq!(
+                    dynamo_error.public_message(),
+                    Some(UNTOKENIZABLE_PROMPT_MESSAGE)
+                );
+            }
+        }
+    }
+
     #[test]
     fn systemone_prompt_budget_rejects_before_candidate_tokenization() {
         let mdc = ModelDeploymentCard::load_from_disk(
