@@ -83,16 +83,14 @@ Once a routed deployment is running, try adding another worker — the frontend 
 
 ## Change the Worker-Selection Policy
 
-By default the frontend ranks workers with Dynamo's built-in cost model. Dynamo also ships
-built-in worker-selection policies with the frontend, so you can swap that ranking step without
-rebuilding.
-
-Write the policy into a YAML file:
+With `--router-mode kv`, the frontend defaults to `dynamo-two-tier-cost-fn`. It prefers device KV
+cache reuse unless active-request load is heavily imbalanced. To keep the previous additive cost
+model, select `dynamo-default-cost-fn` in a YAML file:
 
 ```yaml
 # worker-selection.yaml
 worker_selection:
-  aggregated: dynamo-two-tier-cost-fn
+  aggregated: dynamo-default-cost-fn
 ```
 
 Then point the frontend at it:
@@ -103,8 +101,8 @@ python3 -m dynamo.frontend \
   --router-policy-config worker-selection.yaml
 ```
 
-To compare against the built-in selector, restart with
-`DYN_ROUTER_WORKER_SELECTION_POLICY=default` — no config change needed.
+For disaggregated serving, set `prefill` and `decode` instead of `aggregated`. To switch back to
+two-tier selection, remove the policy selection or set `DYN_ROUTER_WORKER_SELECTION_POLICY=default`.
 
 For the available policy types and per-stage prefill/decode selection, see
 [Worker-Selection Policies](../../developer-guide/knowledge-base/modular-components/router/configuration-and-tuning.md#worker-selection-policies).

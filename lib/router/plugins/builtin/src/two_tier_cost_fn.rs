@@ -3,7 +3,7 @@
 
 //! Two-tier worker-selection cost function.
 //!
-//! Dynamo's built-in selector folds cache overlap and load into one additive cost. This policy
+//! The `dynamo-default-cost-fn` selector folds cache overlap and load into one additive cost. This policy
 //! instead ranks on two tiers, taking the first that applies. For each eligible worker it reads
 //! device-KV overlap and active-request count, then:
 //!
@@ -170,13 +170,21 @@ fn provider(
     let parameters: Parameters = parameters.deserialize()?;
     parameters.validate()?;
 
-    Ok(Arc::new(move |context| {
+    Ok(factory(parameters))
+}
+
+pub fn default_factory() -> WorkerSelectionPolicyFactory {
+    factory(Parameters::default())
+}
+
+fn factory(parameters: Parameters) -> WorkerSelectionPolicyFactory {
+    Arc::new(move |context| {
         WorkerSelectionPolicy::new(
             context.worker_type().as_str(),
             Vec::new(),
             Box::new(TwoTierCostFnPicker { parameters }),
         )
-    }))
+    })
 }
 
 pub fn register(

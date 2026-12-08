@@ -20,7 +20,7 @@ static INSTALLED_PLUGINS: OnceLock<RouterPluginRegistry> = OnceLock::new();
 /// `default` selection. Every host install path reads it from here, so changing the default
 /// policy is a change to this function alone.
 fn host_default_factory() -> WorkerSelectionPolicyFactory {
-    dynamo_router_policies::default_factory()
+    dynamo_router_policies::two_tier_cost_fn_factory()
 }
 
 /// Install the linked catalog once for frontend and embedded router construction, adding
@@ -127,5 +127,56 @@ impl RouterPluginBuilder {
             router.install_request_classifier(factory(router.request_classifier_context()))?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dynamo_kv_router::config::KvRouterConfig;
+    use dynamo_kv_router::plugins::worker_selection::{
+        RoutingPartitionRef, SelectionConfig, WorkerSelectionPolicyContext, WorkerType,
+    };
+
+    #[test]
+    fn host_defaults_to_two_tier_and_accepts_explicit_additive_policy() {
+        let mut registry = router_plugin_registry();
+        dynamo_router_policies::register(&mut registry).unwrap();
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            file.path(),
+            "worker_selection:\n  aggregated: dynamo-default-cost-fn\n  prefill: default\n",
+        )
+        .unwrap();
+        let config = KvRouterConfig {
+            router_policy_config: Some(file.path().display().to_string()),
+            ..Default::default()
+        };
+
+        let unconfigured = KvRouterConfig::default();
+        for (config, role, two_tier) in [
+            (&unconfigured, WorkerType::Aggregated, true),
+            (&config, WorkerType::Aggregated, false),
+            (&config, WorkerType::Prefill, true),
+            (&config, WorkerType::Decode, true),
+        ] {
+            let factory = registry
+                .resolve_for_worker_type(config, role)
+                .unwrap()
+                .unwrap();
+            let policy = factory(WorkerSelectionPolicyContext::new(
+                &SelectionConfig::from(config),
+                role,
+                RoutingPartitionRef::new("model", "default"),
+            ));
+            if two_tier {
+                assert_eq!(
+                    policy.required_worker_inputs(),
+                    WorkerInputs::CACHE | WorkerInputs::ACTIVE_REQUESTS
+                );
+            } else {
+                assert!(policy.runtime_config().is_ok());
+            }
+        }
     }
 }

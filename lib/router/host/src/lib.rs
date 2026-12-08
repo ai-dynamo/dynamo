@@ -2491,13 +2491,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn builtin_load_only_modes_skip_indexing_and_subscriptions() {
+    async fn additive_load_only_modes_skip_indexing_and_subscriptions() {
         for role in [WorkerType::Aggregated, WorkerType::Decode] {
             let router = make_router(
                 "builtin-load-only",
                 HashMap::from([(7, ModelRuntimeConfig::default())]),
                 2,
-                SelectionPolicySource::Registry,
+                SelectionPolicySource::Factory(dynamo_router_policies::default_factory()),
                 None,
                 Some(role),
                 role.default_selector_label(),
@@ -2741,6 +2741,10 @@ mod tests {
     /// Three default-config workers under the registry policy, with
     /// `router_track_active_blocks` on so bookings send tracking hashes.
     pub(super) async fn tracked_router(name: &str) -> KvRouter {
+        tracked_router_with_policy(name, SelectionPolicySource::Registry).await
+    }
+
+    async fn tracked_router_with_policy(name: &str, policy: SelectionPolicySource) -> KvRouter {
         // Prefill load decays with wall time and would let near-ties flip
         // between two runs microseconds apart.
         let config = KvRouterConfig {
@@ -2752,18 +2756,9 @@ mod tests {
         let workers = (0..3)
             .map(|worker_id| (worker_id, ModelRuntimeConfig::default()))
             .collect();
-        make_router(
-            name,
-            workers,
-            2,
-            SelectionPolicySource::Registry,
-            None,
-            None,
-            "decode",
-            config,
-        )
-        .await
-        .unwrap()
+        make_router(name, workers, 2, policy, None, None, "decode", config)
+            .await
+            .unwrap()
     }
 
     #[tokio::test]
@@ -3326,12 +3321,16 @@ mod tests {
         "/tests/data/selection_golden/aggregated_tracked.json"
     );
 
-    /// The selection procedure, run over the corpus with tracked bookings, must
+    /// The additive policy, run over the corpus with tracked bookings, must
     /// match the frozen trace. Regenerate it with `SELECTION_GOLDEN_UPDATE=1`
     /// only for an intended behavior change.
     #[tokio::test]
-    async fn selection_matches_frozen_frontend_trace() {
-        let router = tracked_router("golden").await;
+    async fn additive_selection_matches_frozen_frontend_trace() {
+        let router = tracked_router_with_policy(
+            "golden",
+            SelectionPolicySource::Factory(dynamo_router_policies::default_factory()),
+        )
+        .await;
         seed_golden_prefixes(&router).await;
         let mut trace = Vec::new();
         for (index, tokens) in golden_corpus().iter().enumerate() {

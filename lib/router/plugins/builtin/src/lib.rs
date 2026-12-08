@@ -19,6 +19,7 @@ pub use default::{
     KVCR_POLICY_TYPE, default_factory, default_policy, default_policy_with_rng, kvcr_policy,
     startup_policy_parameters,
 };
+pub use two_tier_cost_fn::default_factory as two_tier_cost_fn_factory;
 
 /// Registry every host links: the required default plus the routing modes
 /// ([`router_modes`]), without an optional policy catalog.

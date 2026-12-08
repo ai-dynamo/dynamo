@@ -17,9 +17,18 @@ KV cache reuse introduces complexity to LLM serving load balancing. While it can
 
 ## Cost Calculation
 
-![Request tokens are hashed and evaluated using KV indexer prefix hits and slot tracker active load before the router selects the lowest-cost worker. Worker KV events update the indexer through the event plane.](../../../../../assets/img/router-kv-routing-overview.jpg)
+With `--router-mode kv`, the Dynamo frontend defaults to `dynamo-two-tier-cost-fn`. If both its
+absolute and relative active-request imbalance thresholds are exceeded, it picks the least-loaded
+worker. Otherwise, it prefers the largest device KV prefix match that exceeds the cache threshold,
+breaking overlap ties by load. If no match clears the threshold, it picks the least-loaded worker.
+See [Worker-Selection Policies](configuration-and-tuning.md#worker-selection-policies) for the policy
+thresholds and how to opt back into the additive cost model.
 
-The cost function combines three worker-specific cost terms:
+### Additive Cost Model
+
+![Request tokens are hashed and evaluated using KV indexer prefix hits and slot tracker active load before the additive policy selects the lowest-cost worker. Worker KV events update the indexer through the event plane.](../../../../../assets/img/router-kv-routing-overview.jpg)
+
+`dynamo-default-cost-fn` combines three worker-specific cost terms:
 
 - **Prefill cost**: Active prompt work already assigned to the worker plus the incoming request's uncached prompt work. Device, host, disk, and shared-cache hits reduce this cost according to their configured credits.
 - **Decode cost**: Active KV blocks already assigned to the worker plus the blocks projected for the incoming request.
@@ -63,7 +72,7 @@ For the flags that enable these models, see [Configuration and Tuning](configura
 
 ## Worker Selection
 
-The router selects the worker with the lowest cost. When `router_temperature` is set to a non-zero value, the router uses softmax sampling on the normalized cost logits to introduce randomness in the selection, which can help with load distribution.
+The additive cost policy selects the worker with the lowest cost. When `router_temperature` is set to a non-zero value, that policy uses softmax sampling on the normalized cost logits to introduce randomness in the selection, which can help with load distribution.
 
 Before scoring, the router filters candidates by request allow-lists, exact pins, DP-rank bounds, required taints, and busy-threshold overload state. For those hard eligibility rules, see [Router Filtering](worker-filtering.md).
 

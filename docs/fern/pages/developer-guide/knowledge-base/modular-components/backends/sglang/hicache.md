@@ -189,7 +189,7 @@ python -m dynamo.frontend \
 | `--shared-cache-multiplier` | `DYN_SHARED_CACHE_MULTIPLIER` | `0.5`   | Discount factor for shared-pool hits. `0.0` ignores them; `0.5` treats a shared hit as half a device hit; `1.0` treats shared and device hits equally.             |
 | —                           | `DYN_MOONCAKE_KV_EVENTS_ENDPOINT` | unset | Mooncake PUB endpoint consumed by the frontend. When unset, Dynamo uses one consistently advertised worker endpoint. |
 
-Set `shared_cache_multiplier` in the [default policy parameters](../../router/configuration-and-tuning.md#configure-the-default-policy). The default is `0.5` when shared cache is enabled. The legacy flag and environment variable are deprecated; per-request score overrides do not apply to the default policy.
+The default two-tier policy scores only device KV overlap and active requests. To credit shared-cache hits in the worker score, select `dynamo-default-cost-fn` and set `shared_cache_multiplier` in its [policy parameters](../../router/configuration-and-tuning.md#configure-the-additive-cost-policy). The multiplier defaults to `0.5` when shared cache is enabled. The legacy flag and environment variable are deprecated.
 
 > [!WARNING]
 > During a mixed-version rollout, set `--shared-cache-multiplier 0.5` explicitly on workers that advertise HiCache routing configuration until all frontends support policy-owned defaults. Older frontends interpret an omitted multiplier as zero and give shared-cache hits no scoring credit. Use your existing value if you have tuned this multiplier.
