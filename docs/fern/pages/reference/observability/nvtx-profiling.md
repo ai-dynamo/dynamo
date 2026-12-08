@@ -132,12 +132,15 @@ dynamo.request rid=<rid>[ trace=<trace-id>][ xrid=<x-request-id>][ engine_rid=<e
   mirror emits one for `http-request` on the frontend and one for `handle_payload` on each worker.
   A handler range that carries attributes, such as `engine_rid`, emits another.
 
-Which attributes appear depends on OpenTelemetry export:
+Which attributes appear depends on whether a process has trace context. A process has trace context
+when OpenTelemetry export is on, or when it logs JSONL (`DYN_LOGGING_CONSOLE_FORMAT=jsonl`, or the
+legacy `DYN_LOGGING_JSONL=1`) with export off. With trace context and no export, Dynamo still
+generates trace ids locally but does not send them to a collector.
 
 | | Frontend identity mark | Worker identity mark |
 |---|---|---|
-| OpenTelemetry export on | `trace` from the client's `traceparent`, else the trace id the frontend generated; `xrid` when the client sent one | `trace` and `xrid`, propagated from the frontend |
-| OpenTelemetry export off | `trace` only when the client sent a `traceparent`; `xrid` when the client sent one | Neither |
+| Trace context on | `trace` from the client's `traceparent`, else the trace id the frontend generated; `xrid` when the client sent one | `trace` and `xrid`, propagated from the frontend, when the frontend also has trace context |
+| Trace context off | `trace` only when the client sent a `traceparent`; `xrid` when the client sent one | Neither |
 
 When the span already has a trace id (an inbound `traceparent`), its identity mark comes just
 before its range. Otherwise the mark waits until the span is first exited, so that it can carry the
