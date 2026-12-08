@@ -22,11 +22,15 @@
 //!          in-process dispatch                               admission gate, drain, engine routes
 //! ```
 //!
-//! A plugin crate depends on `dynamo-backend-common` alone and imports this module:
+//! A plugin crate depends on `dynamo-backend-common` alone, and its registration and factory code
+//! imports this module:
 //!
 //! ```
 //! use dynamo_backend_common::plugins::*;
 //! ```
+//!
+//! Its engine implementation imports what the engine trait names from the crate root, and the
+//! error constructors from [`crate::error`]. This module re-exports neither.
 //!
 //! # Stability
 //!
