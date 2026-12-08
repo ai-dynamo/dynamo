@@ -930,8 +930,9 @@ async fn serve_direct_engines(
 }
 
 /// The factory of the engine type `--direct-backend` names, from the engine plugins linked into
-/// this build. An unknown type, or one that does not list the direct host, is refused with the
-/// linked types. [`EntrypointArgs`] resolves it when it is built, before `make_engine` runs.
+/// this build. An unknown type is refused with the linked types, and one that does not list the
+/// direct host with the hosts it supports. [`EntrypointArgs`] resolves it when it is built,
+/// before `make_engine` runs.
 fn direct_engine(backend: &str) -> Result<plugins::EngineFactory, String> {
     dynamo_engine_plugins::engine_plugin_registry()
         .resolve(
