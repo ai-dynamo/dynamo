@@ -284,7 +284,7 @@ fn audio_placeholder_for(model_type: &str) -> Option<&'static str> {
 /// HF repos ship no Jinja `chat_template`, get a native Rust formatter;
 /// everything else loads the
 /// HF `tokenizer_config.json` template (and any separate chat-template file)
-/// and builds via [`PromptFormatter::from_parts`].
+/// and builds via [`PromptFormatter::from_parts_with_content_format`].
 pub fn prompt_formatter_from_mdc(mdc: &ModelDeploymentCard) -> Result<PromptFormatter> {
     prompt_formatter_from_mdc_with(mdc, *REQUEST_CONTROL_TOKENS_AS_TEXT)
 }

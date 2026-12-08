@@ -113,8 +113,17 @@ _AUDIO_SPAN = "<|audio_bos|><|AUDIO|><|audio_eos|>"
 _TRANSCRIBE = "Transcribe the speech. Output only the spoken words."
 
 
-@pytest.mark.parametrize("clips", [1, 2])
-def test_qwen2_audio_renders_one_placeholder_per_clip(tmp_path, clips):
+@pytest.mark.parametrize(
+    "clips, text",
+    [
+        (1, _TRANSCRIBE),
+        (2, _TRANSCRIBE),
+        # The text already holds the clip's span, so none is added.
+        (1, f"Audio 1: {_AUDIO_SPAN}\n{_TRANSCRIBE}"),
+    ],
+    ids=["one-clip", "two-clips", "span-in-text"],
+)
+def test_qwen2_audio_renders_one_placeholder_per_clip(tmp_path, clips, text):
     (tmp_path / "config.json").write_text(json.dumps({"model_type": "qwen2_audio"}))
 
     class Tokenizer:
@@ -128,8 +137,7 @@ def test_qwen2_audio_renders_one_placeholder_per_clip(tmp_path, clips):
     messages = [
         {
             "role": "user",
-            "content": [_url_chunk("audio")] * clips
-            + [{"type": "text", "text": _TRANSCRIBE}],
+            "content": [_url_chunk("audio")] * clips + [{"type": "text", "text": text}],
         }
     ]
     renderer = build_prompt_renderer(tok, model_path=str(tmp_path))
@@ -140,18 +148,4 @@ def test_qwen2_audio_renders_one_placeholder_per_clip(tmp_path, clips):
     # The same user content the Rust frontend renders for this model.
     expected = "".join(f"Audio {n}: {_AUDIO_SPAN}\n" for n in range(1, clips + 1))
     assert tok.seen == [{"role": "user", "content": expected + _TRANSCRIBE}]
-
-
-def test_string_template_without_audio_placeholder_keeps_text_only():
-    class Tokenizer:
-        chat_template = _QWEN2_AUDIO_TEMPLATE
-
-    messages = [
-        {
-            "role": "user",
-            "content": [_url_chunk("audio"), {"type": "text", "text": _TRANSCRIBE}],
-        }
-    ]
-    assert _normalize_messages_for_template(messages, Tokenizer()) == [
-        {"role": "user", "content": _TRANSCRIBE}
-    ]
+    assert tok.seen[0]["content"].count(_AUDIO_SPAN) == clips

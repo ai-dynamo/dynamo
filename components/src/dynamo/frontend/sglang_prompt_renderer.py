@@ -683,9 +683,11 @@ def _flatten_audio_messages(
 ) -> list[dict[str, Any]]:
     """Turn each message with ``audio_url`` parts into one string, as vLLM's
     ``string`` content format does: one numbered placeholder per clip, then
-    the non-empty text parts, joined with ``\n``. SGLang's own ``string``
-    branch keeps only the text, so the prompt would have no slot for the
-    audio that ``extract_mm_urls()`` forwards.
+    the non-empty text parts, joined with ``\n``. A placeholder the text
+    already holds is not added again, and more placeholders in the text than
+    clips is an invalid request. SGLang's own ``string`` branch keeps only the
+    text, so the prompt would have no slot for the audio that
+    ``extract_mm_urls()`` forwards.
     """
     count = 0
     flattened = []
@@ -707,7 +709,24 @@ def _flatten_audio_messages(
                 placeholders.append(audio_placeholder.replace("{n}", str(count)))
             elif part.get("type") in ("text", "input_text") and part.get("text"):
                 texts.append(part["text"])
-        flattened.append({**msg, "content": "\n".join(placeholders + texts)})
+        text = "\n".join(texts)
+        # Same counting as vLLM and the Rust renderer: per distinct
+        # placeholder string, add only the copies the text does not hold.
+        wanted: dict[str, int] = {}
+        for placeholder in placeholders:
+            wanted[placeholder] = wanted.get(placeholder, 0) + 1
+        lines: list[str] = []
+        for placeholder, clips in wanted.items():
+            present = text.count(placeholder)
+            if present > clips:
+                raise PreprocessError(
+                    f"found more '{placeholder}' placeholders in the message "
+                    "text than media items"
+                )
+            lines.extend([placeholder] * (clips - present))
+        if text:
+            lines.append(text)
+        flattened.append({**msg, "content": "\n".join(lines)})
     return flattened
 
 
