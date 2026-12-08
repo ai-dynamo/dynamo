@@ -82,6 +82,7 @@ impl Settings {
                 "policy.unreachable_grace",
                 Some(self.policy.unreachable_grace),
             ),
+            ("policy.wake_after", Some(self.policy.wake_after)),
             ("policy.wake_max_gap", Some(self.policy.wake_max_gap)),
             ("policy.checkin_timeout", Some(self.policy.checkin_timeout)),
             (
@@ -100,12 +101,6 @@ impl Settings {
                     secs(MAX_DURATION)
                 )));
             }
-        }
-        if self.policy.wake_after > MAX_DURATION {
-            return Err(ConfigError(format!(
-                "policy.wake_after must be at most {}",
-                secs(MAX_DURATION)
-            )));
         }
         if self.policy.max_rounds == 0 {
             return Err(ConfigError(
@@ -246,6 +241,16 @@ impl Controller {
     async fn run_in_span(self, shutdown: impl Future<Output = ()>) -> Result<Outcome> {
         let last = self.rounds.last()?;
         let store = self.restore_store(last.as_ref())?;
+        // The record is written before the orders go out, so a removal no
+        // controller saw recover may not have been applied: the engines may
+        // still count the removed ranks as members.
+        let unconfirmed = last
+            .as_ref()
+            .filter(|record| !record.escalated && !record.recovered && !record.removed.is_empty())
+            .map(|record| Unconfirmed {
+                request_id: record.request_id.clone(),
+                removed: record.removed.clone(),
+            });
         let epoch = if self.settings.dry_run {
             // A dry run sends no request ids, so its epoch is only a label.
             last.as_ref()
@@ -261,6 +266,13 @@ impl Controller {
             dry_run = self.settings.dry_run,
             "controller started"
         );
+        if let Some(round) = &unconfirmed {
+            warn!(
+                request_id = %round.request_id,
+                removed = ?round.removed,
+                "no controller saw the last round recover the world; escalating instead of sending a round until every rank is healthy"
+            );
+        }
 
         let started = Instant::now();
         let poll_interval = self.settings.poll_interval;
@@ -274,6 +286,7 @@ impl Controller {
             epoch,
             seq: 0,
             store,
+            unconfirmed,
             observations: BTreeMap::new(),
             answered: BTreeSet::new(),
             phase: Phase::Forming,
@@ -337,8 +350,9 @@ impl Controller {
             .collect();
         if !gone.is_empty() {
             return Err(ConfigError(format!(
-                "--rank lists ranks {gone:?}, which are not members of world {} any more: its last round {} (sent {}) left survivors {:?}. \
-                 Drop them from --rank. If the world was restarted with all its ranks since, delete its round record ({}.round.json in --state-dir) first",
+                "--rank lists ranks {gone:?}, which are not members of world {} any more: its last round {} (recorded {}) left survivors {:?}. \
+                 Drop them from --rank. If the world was restarted with all its ranks since, delete its round record ({}.round.json in --state-dir) first; \
+                 if that round never recovered the world, restart the whole world and delete the record",
                 record.world, record.request_id, record.sent_at, record.survivors, record.world
             )));
         }
@@ -457,6 +471,13 @@ impl Episode {
     }
 }
 
+/// The last round of an earlier controller removed ranks, but no controller
+/// saw it recover the world.
+struct Unconfirmed {
+    request_id: String,
+    removed: Vec<u32>,
+}
+
 /// A round being judged.
 struct InFlight {
     record: RoundRecord,
@@ -476,6 +497,9 @@ struct Runner {
     epoch: u64,
     seq: u64,
     store: StoreState,
+    /// Set until every member is healthy: the engines may still count the
+    /// ranks that round removed as members, so no round can safely follow.
+    unconfirmed: Option<Unconfirmed>,
     /// Latest observation of every member polled so far.
     observations: BTreeMap<u32, Observation>,
     /// Members that answered at least one status poll.
@@ -495,7 +519,12 @@ impl Runner {
         let now = Instant::now();
         let phase = std::mem::replace(&mut self.phase, Phase::Forming);
         let next = match phase {
-            Phase::Forming => ControlFlow::Continue(self.forming(now)),
+            Phase::Forming => match self.forming(now) {
+                // Decide on the poll that completed formation before the next
+                // poll replaces it, so a `dead` answer in it is not lost.
+                Phase::Watching => self.watching(now).await,
+                phase => ControlFlow::Continue(phase),
+            },
             Phase::Watching => self.watching(now).await,
             Phase::Deciding(episode) => self.deciding(episode, now).await,
             Phase::InRound(episode, round) => self.in_round(episode, *round, now).await,
@@ -588,6 +617,7 @@ impl Runner {
 
     async fn watching(&mut self, now: Instant) -> ControlFlow<Outcome, Phase> {
         if decision::all_healthy(self.observations.values()) {
+            self.confirm_last_round();
             return ControlFlow::Continue(Phase::Watching);
         }
         let faults: Vec<String> = self
@@ -624,6 +654,19 @@ impl Runner {
             &self.settings.policy,
             now,
         );
+        // The engines may still count the ranks of an unconfirmed removal as
+        // members. A round without them cannot pass vLLM's check-in, and
+        // they are no longer polled, so no `dead` answer can remove them
+        // again: only a full restart can recover the world.
+        let next = match (next, &self.unconfirmed) {
+            (Decision::Retry { .. } | Decision::ScaleDown { .. }, Some(last)) => {
+                Decision::Escalate(format!(
+                    "the last round {} removed ranks {:?}, but no controller saw it recover the world; it may not have been applied, so no round can safely follow",
+                    last.request_id, last.removed
+                ))
+            }
+            (next, _) => next,
+        };
         self.log_dead_marks(&dead_before, &episode.incident);
         // Members that are unreachable and did not report `dead`.
         let unreachable: Vec<u32> = self
@@ -656,6 +699,7 @@ impl Runner {
                     elapsed = %episode.elapsed(now),
                     "fault cleared before any round; watching the world again"
                 );
+                self.confirm_last_round();
                 self.emit(Event::Cleared);
                 ControlFlow::Continue(Phase::Watching)
             }
@@ -758,6 +802,10 @@ impl Runner {
             .settings
             .round_timeout
             .map_or(left, |limit| limit.min(left));
+        // The round ends at this instant, fixed before the record is saved
+        // and written as `not_after`: a slow save shortens the round, never
+        // extends it. `timeout` is at most `MAX_DURATION`.
+        let end = now + timeout;
         let next_store_port = if store.is_some() {
             self.store.next_port.saturating_add(1)
         } else {
@@ -784,17 +832,31 @@ impl Runner {
             not_after: timestamp(not_after),
             next_store_port,
             escalated: false,
+            recovered: false,
         };
         if let Err(error) = self.rounds.save(&record) {
             let reason = format!("cannot record round {request_id}, so it was not sent: {error:#}");
             return self.escalate(reason).await;
         }
+        // The round is timed from here, once it is recorded, and no order
+        // goes out after its end.
+        let dispatched = Instant::now();
+        let Some(timeout) = end
+            .checked_duration_since(dispatched)
+            .filter(|rest| !rest.is_zero())
+        else {
+            let reason = format!(
+                "round {request_id} was recorded but not sent: its time ran out while it was being recorded (until {})",
+                record.not_after
+            );
+            return self.escalate(reason).await;
+        };
         if store.is_some() {
             self.store.rebuilt = true;
         }
         self.store.next_port = next_store_port;
         episode.incident.record_round(survivors.iter().copied());
-        episode.first_round_at.get_or_insert(now);
+        episode.first_round_at.get_or_insert(dispatched);
         warn!(
             phase = "round",
             %request_id,
@@ -803,7 +865,7 @@ impl Runner {
             survivors = ?survivors,
             store = ?store,
             round = episode.incident.rounds_sent(),
-            elapsed = %episode.elapsed(now),
+            elapsed = %episode.elapsed(dispatched),
             timeout = %secs(timeout),
             "sending recovery round"
         );
@@ -842,7 +904,7 @@ impl Runner {
                 record,
                 survivors,
                 refused,
-                sent_at: now,
+                sent_at: dispatched,
                 timeout,
             }),
         ))
@@ -882,6 +944,19 @@ impl Runner {
 
     fn recovered(&mut self, episode: &Episode, round: &InFlight, now: Instant) {
         let record = &round.record;
+        // A restarted controller can then trust the record's survivors.
+        let confirmed = RoundRecord {
+            recovered: true,
+            ..record.clone()
+        };
+        if let Err(error) = self.rounds.save(&confirmed) {
+            error!(
+                phase = "recovered",
+                request_id = %record.request_id,
+                error = %format!("{error:#}"),
+                "cannot mark the round record as recovered; if the round removed ranks, a restarted controller escalates instead of sending a round until it sees every rank healthy"
+            );
+        }
         for rank in &record.removed {
             self.members.remove(rank);
             self.observations.remove(rank);
@@ -956,6 +1031,19 @@ impl Runner {
                 phase = "escalate",
                 error = %format!("{error:#}"),
                 "cannot mark the last round record as escalated; a restarted controller may refuse ranks that round removed"
+            );
+        }
+    }
+
+    /// Every member is healthy, so the last round of an earlier controller
+    /// took effect (or the world was restarted): rounds may follow again.
+    fn confirm_last_round(&mut self) {
+        if let Some(last) = self.unconfirmed.take() {
+            info!(
+                phase = "watch",
+                request_id = %last.request_id,
+                removed = ?last.removed,
+                "every rank is healthy, so the last round took effect"
             );
         }
     }
@@ -1199,6 +1287,10 @@ mod tests {
         let mut round = settings();
         round.round_timeout = Some(Duration::ZERO);
         assert!(round.validate().unwrap_err().0.contains("round_timeout"));
+        // A zero gap would wake every healthy survivor on every poll.
+        let mut wake = settings();
+        wake.policy.wake_after = Duration::ZERO;
+        assert!(wake.validate().unwrap_err().0.contains("policy.wake_after"));
         let mut budget = settings();
         budget.policy.max_rounds = 0;
         assert!(budget.validate().unwrap_err().0.contains("max_rounds"));

@@ -70,8 +70,8 @@ pub struct Cli {
     /// started (for example one sent before the controller restarted) is
     /// waited for first, up to --recovery-deadline. Without a fault report
     /// from vLLM, an unreachable rank only makes the controller wake idle
-    /// survivors. Keep it well above --call-timeout: a status call that hangs
-    /// counts from when it was sent.
+    /// survivors. Must be longer than --call-timeout plus --poll-interval: a
+    /// status call that hangs counts from when it was sent.
     #[arg(long, value_parser = humantime::parse_duration, default_value = "10s")]
     pub unreachable_grace: Duration,
 
@@ -124,7 +124,8 @@ pub struct Cli {
     #[arg(long, value_name = "TEMPLATE")]
     pub escalate_cmd: Option<String>,
 
-    /// Kill the escalation command after this long.
+    /// Kill the escalation command after this long, with every process it
+    /// started in its process group.
     #[arg(long, value_parser = humantime::parse_duration, default_value = "30s")]
     pub escalate_timeout: Duration,
 
@@ -209,6 +210,7 @@ impl Cli {
             ("--poll-interval", self.poll_interval),
             ("--call-timeout", self.call_timeout),
             ("--unreachable-grace", self.unreachable_grace),
+            ("--wake-after", self.wake_after),
             ("--wake-max-gap", self.wake_max_gap),
             ("--wake-timeout", self.wake_timeout),
             ("--checkin-timeout", self.checkin_timeout),
@@ -220,7 +222,15 @@ impl Cli {
             ensure!(!value.is_zero(), "{flag} must be positive");
             check_bounded(flag, value)?;
         }
-        check_bounded("--wake-after", self.wake_after)?;
+        // A failed status poll counts as unreachable from when it was sent,
+        // so one poll that times out must not use up the grace. Both values
+        // are bounded above, so the sum cannot overflow.
+        let one_slow_poll = self.call_timeout + self.poll_interval;
+        ensure!(
+            self.unreachable_grace > one_slow_poll,
+            "--unreachable-grace must be longer than --call-timeout plus --poll-interval ({}), or one slow status call escalates the world",
+            humantime::format_duration(one_slow_poll)
+        );
         ensure!(self.max_rounds >= 1, "--max-rounds must be at least 1");
         Ok(members)
     }
@@ -461,6 +471,9 @@ mod tests {
         assert!(zero.contains("--round-timeout must be positive"), "{zero}");
         let wake = members_error(&["--rank", "0=http://a:1", "--wake-after", "2days"]);
         assert!(wake.contains("--wake-after"), "{wake}");
+        // A zero gap would wake every healthy survivor on every poll.
+        let no_gap = members_error(&["--rank", "0=http://a:1", "--wake-after", "0s"]);
+        assert!(no_gap.contains("--wake-after must be positive"), "{no_gap}");
         let explicit = parse(&["--rank", "0=http://a:1", "--round-timeout", "90s"]).unwrap();
         assert!(explicit.members().is_ok());
         assert_eq!(
@@ -469,6 +482,7 @@ mod tests {
         );
         // No duration flag defaults to 7 s, so a swapped field cannot pass.
         let grace = parse(&["--rank", "0=http://a:1", "--unreachable-grace", "7s"]).unwrap();
+        assert!(grace.members().is_ok());
         assert_eq!(
             grace.settings().policy.unreachable_grace,
             Duration::from_secs(7)
@@ -478,6 +492,27 @@ mod tests {
             zero_grace.contains("--unreachable-grace must be positive"),
             "{zero_grace}"
         );
+        // One status poll that times out (2 s by default) must not use up
+        // the grace on its own, even with the next poll (500 ms) on top.
+        for short in ["2s", "2500ms"] {
+            let error = members_error(&["--rank", "0=http://a:1", "--unreachable-grace", short]);
+            assert!(
+                error.contains("--unreachable-grace must be longer"),
+                "{short}: {error}"
+            );
+        }
+        let scaled = parse(&[
+            "--rank",
+            "0=http://a:1",
+            "--poll-interval",
+            "20ms",
+            "--call-timeout",
+            "250ms",
+            "--unreachable-grace",
+            "400ms",
+        ])
+        .unwrap();
+        assert!(scaled.members().is_ok());
     }
 
     #[test]

@@ -214,6 +214,8 @@ struct Engine {
     gate: Option<&'static str>,
     /// The front end has answered a status poll with `dead`.
     served_dead: bool,
+    /// The front end exits right after it first answers `dead`.
+    exit_after_dead: bool,
     /// Dies when the next order arrives, before checking in.
     die_on_order: bool,
     /// The next order is lost before it reaches the engine.
@@ -235,6 +237,7 @@ impl Engine {
             unreachable: false,
             gate: None,
             served_dead: false,
+            exit_after_dead: false,
             die_on_order: false,
             drop_next_order: false,
             request_ids: BTreeSet::new(),
@@ -396,6 +399,12 @@ impl FakeWorld {
         world.engines.get_mut(&rank).unwrap().gate = error;
     }
 
+    /// The rank's front end exits right after it first answers a status poll
+    /// with `dead`: from then on it does not answer.
+    pub fn front_end_exits_after_dead(&self, rank: u32) {
+        self.engine(rank, |engine| engine.exit_after_dead = true);
+    }
+
     /// The rank's engine dies; its front end reports `dead`.
     pub fn engine_dies(&self, rank: u32) {
         {
@@ -425,6 +434,7 @@ impl FakeWorld {
             engine.unreachable = false;
             engine.gate = None;
             engine.served_dead = false;
+            engine.exit_after_dead = false;
             engine.die_on_order = false;
             engine.drop_next_order = false;
         }
@@ -588,6 +598,10 @@ async fn status(State(front): State<Front>) -> Response {
     }
     if engine.status == Status::Dead {
         engine.served_dead = true;
+        // This answer still goes out; later polls hang.
+        if engine.exit_after_dead {
+            engine.unreachable = true;
+        }
     }
     let mut entry = json!({"id": front.rank, "status": engine.status.as_str()});
     if engine.status == Status::Unhealthy {
@@ -1077,9 +1091,18 @@ pub struct Running {
 impl Running {
     /// Starts a controller for the fake's current members over real HTTP.
     pub fn start(fake: &FakeWorld, settings: Settings, rounds: Arc<dyn RoundStore>) -> Self {
+        Self::start_ranks(fake, fake.members(), settings, rounds)
+    }
+
+    /// Starts a controller for `ranks` of the fake over real HTTP.
+    pub fn start_ranks(
+        fake: &FakeWorld,
+        ranks: impl IntoIterator<Item = u32>,
+        settings: Settings,
+        rounds: Arc<dyn RoundStore>,
+    ) -> Self {
         let client = http_client().unwrap();
-        let ranks = fake
-            .members()
+        let ranks = ranks
             .into_iter()
             .map(|rank| {
                 let url = fake.url(rank).parse().unwrap();
