@@ -147,9 +147,16 @@ def container_checks():
     else:
         record("PASS", "Job container has no dangerous capabilities", f"CapEff=0x{cap_eff:x}")
 
+    # Compare mount points, not substrings: /etc/hosts and /etc/hostname are
+    # normal container mounts and contain "/host".
     with open("/proc/mounts", encoding="utf-8") as mounts:
-        mount_text = mounts.read()
-    bad = [m for m in ("docker.sock", "containerd.sock", "/var/lib/kubelet", "/host") if m in mount_text]
+        mount_points = [line.split()[1] for line in mounts if len(line.split()) > 1]
+    bad = [
+        point for point in mount_points
+        if point.endswith(("/docker.sock", "/containerd.sock"))
+        or point == "/var/lib/kubelet" or point.startswith("/var/lib/kubelet/")
+        or point == "/host" or point.startswith("/host/")
+    ]
     if bad:
         record("FAIL", "No container runtime or host mounts", ", ".join(bad))
     else:
