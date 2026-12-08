@@ -161,8 +161,7 @@ impl EngineParameters {
     /// Deserialize into a plugin-owned type. Give it `#[serde(deny_unknown_fields)]` so a
     /// mistyped key fails at startup.
     pub fn deserialize<T: DeserializeOwned>(&self) -> Result<T, EngineProviderError> {
-        serde_json::from_value(self.0.clone())
-            .map_err(|error| EngineProviderError::new(error.to_string()))
+        T::deserialize(&self.0).map_err(|error| EngineProviderError::new(error.to_string()))
     }
 
     /// Reject any parameter, for an engine type that takes none.
