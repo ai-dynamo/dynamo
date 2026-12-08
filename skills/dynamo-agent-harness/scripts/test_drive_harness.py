@@ -4,10 +4,11 @@
 import argparse
 import importlib
 import importlib.util
+import io
 import json
 import sys
 import unittest
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
 
 if importlib.util.find_spec("acp") is None:
@@ -233,6 +234,56 @@ class BuildConfigTest(unittest.TestCase):
             config.environment["NPM_CONFIG_REGISTRY"], "https://registry.test/"
         )
         self.assertNotIn("UNRELATED_SECRET", config.environment)
+
+    def test_claude_act_mode_defaults_fail_closed_without_auto_approve(self) -> None:
+        args = argparse.Namespace(
+            harness="claude",
+            base_url="http://localhost:8000",
+            model="test-model",
+            capability="act",
+            api_key_env="DYNAMO_API_KEY",
+        )
+        with patch.dict(drive_harness.os.environ, {}, clear=True):
+            config_default = drive_harness.build_config(args)
+        self.assertEqual(config_default.mode, "default")
+
+        args_approved = argparse.Namespace(
+            harness="claude",
+            base_url="http://localhost:8000",
+            model="test-model",
+            capability="act",
+            auto_approve=True,
+            api_key_env="DYNAMO_API_KEY",
+        )
+        with patch.dict(drive_harness.os.environ, {}, clear=True):
+            config_approved = drive_harness.build_config(args_approved)
+        self.assertEqual(config_approved.mode, "bypassPermissions")
+
+
+class PermissionApprovalTest(unittest.IsolatedAsyncioTestCase):
+    async def test_verify_mode_cancels_permission_request(self) -> None:
+        client = drive_harness.HarnessClient("verify")
+        options = [SimpleNamespace(kind="allow_once", option_id="opt-1")]
+        result = await client.request_permission("session-1", None, options)
+        self.assertEqual(result, {"outcome": {"outcome": "cancelled"}})
+
+    async def test_act_mode_fails_closed_without_auto_approve(self) -> None:
+        client = drive_harness.HarnessClient("act")
+        options = [SimpleNamespace(kind="allow_once", option_id="opt-1")]
+        stderr = io.StringIO()
+        with patch.object(drive_harness.sys, "stderr", stderr):
+            result = await client.request_permission("session-1", None, options)
+        self.assertEqual(result, {"outcome": {"outcome": "cancelled"}})
+        self.assertIn("--auto-approve", stderr.getvalue())
+
+    async def test_act_mode_approves_allow_once_with_auto_approve(self) -> None:
+        client = drive_harness.HarnessClient("act", auto_approve=True)
+        options = [SimpleNamespace(kind="allow_once", option_id="opt-1")]
+        result = await client.request_permission("session-1", None, options)
+        self.assertEqual(
+            result,
+            {"outcome": {"outcome": "selected", "optionId": "opt-1"}},
+        )
 
 
 if __name__ == "__main__":

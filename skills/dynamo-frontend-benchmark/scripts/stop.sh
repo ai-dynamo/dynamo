@@ -33,9 +33,20 @@ for name in frontend workers; do
         rm -f "$pidfile"
     fi
 done
-# Belt-and-suspenders: kill any stragglers from this worktree.
-pkill -f "dynamo.mocker --model-path $MODEL" 2>/dev/null || true
-pkill -f "dynamo.frontend --router-mode kv" 2>/dev/null || true
+# Scoped straggler cleanup: only target processes from this exact DYN_PY and topology.
+terminate_scoped_stragglers() {
+    local label="$1"
+    local pattern="$2"
+    local pids
+    pids="$(pgrep -f "$pattern" 2>/dev/null || true)"
+    if [[ -n "$pids" ]]; then
+        echo "[stop] terminating scoped $label straggler pid(s): $pids"
+        # shellcheck disable=SC2086
+        kill $pids 2>/dev/null || true
+    fi
+}
+terminate_scoped_stragglers "mocker" "${DYN_PY} -m dynamo.mocker --model-path ${MODEL} --endpoint ${ENDPOINT}"
+terminate_scoped_stragglers "frontend" "${DYN_PY} -m dynamo.frontend --router-mode kv --kv-cache-block-size ${BLOCK_SIZE} --http-port ${HTTP_PORT}"
 
 # Wait for :8000 to free.
 for i in $(seq 1 15); do ss -ltn 2>/dev/null | grep -q ":${HTTP_PORT}\b" || break; sleep 1; done

@@ -94,6 +94,21 @@ fi
 if [[ -n "${FRONTEND_MALLOC_CONF:-}" ]]; then
     echo "[frontend] MALLOC_CONF=$FRONTEND_MALLOC_CONF"
 fi
+frontend_env=(
+    "LD_PRELOAD=${FRONTEND_LD_PRELOAD:-}"
+    "MALLOC_CONF=${FRONTEND_MALLOC_CONF:-}"
+    "FASTOKENS_SEQUENTIAL=${FASTOKENS_SEQUENTIAL:-}"
+    "DYN_TOKENIZER=${DYN_TOKENIZER}"
+    "DYN_TOKENIZER_CACHE=${DYN_TOKENIZER_CACHE}"
+    "DYN_TOKENIZER_CACHE_BYTES=${DYN_TOKENIZER_CACHE_BYTES}"
+)
+frontend_cmd=(
+    "$DYN_PY" -m dynamo.frontend
+    --router-mode kv
+    --kv-cache-block-size "$BLOCK_SIZE"
+    --http-port "$HTTP_PORT"
+)
+
 if [[ "${ISOLATE:-0}" == "1" ]]; then
     # Reserved-core mode (see bench/isolate.sh): cores ${FRONTEND_CORES} are kept
     # clear of all other userspace via slice confinement. Launch the frontend in a
@@ -101,38 +116,20 @@ if [[ "${ISOLATE:-0}" == "1" ]]; then
     # user.slice could NOT claim them — cgroup cpuset is hierarchical). Needs root
     # for systemd-run; `env ...` carries the vars through sudo's env scrub.
     echo "[frontend] ISOLATE=1: launching in bench.slice on cores ${FRONTEND_CORES} (systemd-run, needs root) ..."
-    sudo systemd-run --scope --slice=bench -p AllowedCPUs="${FRONTEND_CORES}" \
-        env LD_PRELOAD="${FRONTEND_LD_PRELOAD:-}" \
-            MALLOC_CONF="${FRONTEND_MALLOC_CONF:-}" \
-            FASTOKENS_SEQUENTIAL="${FASTOKENS_SEQUENTIAL:-}" \
-            DYN_TOKENIZER="$DYN_TOKENIZER" \
-            DYN_TOKENIZER_CACHE="$DYN_TOKENIZER_CACHE" \
-            DYN_TOKENIZER_CACHE_BYTES="$DYN_TOKENIZER_CACHE_BYTES" \
-            "$DYN_PY" -m dynamo.frontend \
-                --router-mode kv \
-                --kv-cache-block-size "$BLOCK_SIZE" \
-                --http-port "$HTTP_PORT" \
+    sudo systemd-run --scope --slice=bench -p "AllowedCPUs=${FRONTEND_CORES}" \
+        env "${frontend_env[@]}" "${frontend_cmd[@]}" \
         > "$LOG_DIR/frontend.log" 2>&1 &
     # PID is a descendant of systemd-run/sudo; resolve the python process.
     FRONTEND_PID=""
     for _ in $(seq 1 20); do
-        FRONTEND_PID="$(pgrep -f 'dynamo.frontend --router-mode kv' | head -1)"
+        FRONTEND_PID="$(pgrep -f "${DYN_PY} -m dynamo.frontend --router-mode kv" | head -1 || true)"
         [[ -n "$FRONTEND_PID" ]] && break
         sleep 0.5
     done
     [[ -n "$FRONTEND_PID" ]] || { echo "ERROR: frontend (isolated) did not start; check $LOG_DIR/frontend.log"; tail -20 "$LOG_DIR/frontend.log"; exit 1; }
 else
     echo "[frontend] launching on cores ${FRONTEND_CORES} (fastokens + 1GiB cache, kv routing) ..."
-    LD_PRELOAD="${FRONTEND_LD_PRELOAD:-}" \
-    MALLOC_CONF="${FRONTEND_MALLOC_CONF:-}" \
-    FASTOKENS_SEQUENTIAL="${FASTOKENS_SEQUENTIAL:-}" \
-    DYN_TOKENIZER="$DYN_TOKENIZER" \
-    DYN_TOKENIZER_CACHE="$DYN_TOKENIZER_CACHE" \
-    DYN_TOKENIZER_CACHE_BYTES="$DYN_TOKENIZER_CACHE_BYTES" \
-    taskset -c "$FRONTEND_CORES" "$DYN_PY" -m dynamo.frontend \
-        --router-mode kv \
-        --kv-cache-block-size "$BLOCK_SIZE" \
-        --http-port "$HTTP_PORT" \
+    env "${frontend_env[@]}" taskset -c "$FRONTEND_CORES" "${frontend_cmd[@]}" \
         > "$LOG_DIR/frontend.log" 2>&1 &
     FRONTEND_PID=$!
 fi

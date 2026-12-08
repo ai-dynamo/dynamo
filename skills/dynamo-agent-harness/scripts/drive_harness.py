@@ -31,12 +31,13 @@ COMMANDS = {
 
 MODES = {
     ("claude", "verify"): "plan",
-    ("claude", "act"): "bypassPermissions",
+    ("claude", "act"): "default",
     ("codex", "verify"): "read-only",
     ("codex", "act"): "agent",
     ("opencode", "verify"): "plan",
     ("opencode", "act"): "build",
 }
+CLAUDE_AUTO_APPROVE_MODE = "bypassPermissions"
 
 PASSTHROUGH_ENV_VARS = (
     "PATH",
@@ -88,8 +89,9 @@ class HarnessConfig:
 class HarnessClient:
     """Collect text responses and enforce the requested capability boundary."""
 
-    def __init__(self, capability: str):
+    def __init__(self, capability: str, auto_approve: bool = False):
         self.capability = capability
+        self.auto_approve = auto_approve
         self.parts: list[str] = []
 
     async def request_permission(
@@ -101,6 +103,14 @@ class HarnessClient:
     ) -> dict[str, Any]:
         del session_id, tool_call, kwargs
         if self.capability == "act":
+            if not self.auto_approve:
+                sys.stderr.write(
+                    "[drive_harness] permission request rejected (fail-closed): "
+                    "pass --auto-approve with --capability act to allow autonomous "
+                    "one-time tool approvals.\n"
+                )
+                sys.stderr.flush()
+                return {"outcome": {"outcome": "cancelled"}}
             for option in options:
                 if option.kind == "allow_once":
                     return {
@@ -133,6 +143,15 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--cwd", type=Path, required=True)
     parser.add_argument("--add-dir", action="append", default=[], type=Path)
     parser.add_argument("--capability", choices=("verify", "act"), default="verify")
+    parser.add_argument(
+        "--auto-approve",
+        action="store_true",
+        default=False,
+        help=(
+            "Explicitly opt in to auto-approving allow_once tool permission requests "
+            "when --capability act is set (fail-closed by default)."
+        ),
+    )
     parser.add_argument("--api-key-env", default="DYNAMO_API_KEY")
     return parser.parse_args()
 
@@ -220,12 +239,17 @@ def build_config(args: argparse.Namespace) -> HarnessConfig:
             }
         )
 
+    auto_approve = bool(getattr(args, "auto_approve", False))
+    mode = MODES[(args.harness, args.capability)]
+    if args.harness == "claude" and args.capability == "act" and auto_approve:
+        mode = CLAUDE_AUTO_APPROVE_MODE
+
     return HarnessConfig(
         api_key=api_key,
         command=COMMANDS[args.harness],
         environment=environment,
         gateway_url=gateway_url,
-        mode=MODES[(args.harness, args.capability)],
+        mode=mode,
         model=args.model,
         session_model=session_model,
     )
@@ -313,11 +337,20 @@ def emit(value: Any) -> None:
 
 async def run(args: argparse.Namespace) -> None:
     cwd, additional = validate_paths(args.cwd, args.add_dir)
+    root_url, _ = normalize_base_url(args.base_url)
+    auto_approve = bool(getattr(args, "auto_approve", False))
     config = build_config(args)
     if shutil.which(config.command[0]) is None:
         raise FileNotFoundError(f"executable not found: {config.command[0]}")
 
-    client = HarnessClient(args.capability)
+    sys.stderr.write(
+        f"[drive_harness] starting harness={args.harness} base_url={root_url} "
+        f"api_key_env={args.api_key_env} cwd={cwd} "
+        f"capability={args.capability} auto_approve={auto_approve}\n"
+    )
+    sys.stderr.flush()
+
+    client = HarnessClient(args.capability, auto_approve=auto_approve)
     async with spawn_agent_process(
         client,
         *config.command,
@@ -402,8 +435,24 @@ def main() -> int:
     args = parse_args()
     try:
         asyncio.run(run(args))
-    except KeyboardInterrupt:
-        return 130
+    except (
+        ValueError,
+        FileNotFoundError,
+        RuntimeError,
+        OSError,
+        json.JSONDecodeError,
+        KeyboardInterrupt,
+    ) as error:
+        if isinstance(error, KeyboardInterrupt):
+            sys.stderr.write("[drive_harness] interrupted\n")
+        else:
+            sys.stderr.write(f"[drive_harness] error: {error}\n")
+        sys.stderr.flush()
+        return 1
+    except Exception as error:
+        sys.stderr.write(f"[drive_harness] unexpected error: {error}\n")
+        sys.stderr.flush()
+        return 2
     return 0
 
 
