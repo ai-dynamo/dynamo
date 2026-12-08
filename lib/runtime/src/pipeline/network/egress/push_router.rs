@@ -476,9 +476,9 @@ async fn monitor_withdrawal<T, U>(
     }
 }
 
-/// Watch discovery for instance removals and cancel pending response-stream
-/// registrations on the removed instance, unblocking queued requests with
-/// a migratable `Disconnected` error. Uses raw `list_and_watch` events
+/// Watch discovery withdrawals and probe known request-plane routes. Pending
+/// response registrations on a lost worker receive a migratable `Disconnected`
+/// error; a live worker can finish its handshakes. Uses raw `list_and_watch` events
 /// (not a coalesced snapshot diff) so a rapid remove→re-add of the same
 /// identity is not silently swallowed. Keyed by full `EndpointInstanceId`.
 fn spawn_instance_removal_watcher<T, U>(
