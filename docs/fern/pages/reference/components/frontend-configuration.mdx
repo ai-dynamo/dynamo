@@ -1005,9 +1005,9 @@ allocator. `DYN_FRONTEND_JEMALLOC` is no longer read.
 
 jemalloc cannot be turned off at runtime. To use the system allocator, for example to heap-profile
 Rust allocations with a preloaded jemalloc, build without the default `jemalloc` feature and
-re-enable the other defaults (currently `custom-policy`):
-`maturin build --no-default-features --features custom-policy`. musl and Windows (MSVC) builds
-always use the system allocator.
+re-enable the other defaults (currently `custom-policy` and `custom-engine`):
+`maturin build --no-default-features --features custom-policy,custom-engine`. musl and Windows
+(MSVC) builds always use the system allocator.
 
 | Option | Value | Effect |
 |---|---|---|
