@@ -173,7 +173,7 @@ class TorchMempoolMemoryClient:
         ):
             yield
 
-    def publish_weights(self, models: Iterable[object]) -> None:
+    def publish_weights(self, models: Iterable[torch.nn.Module]) -> None:
         """Commit all model Parameters captured by preceding weight regions."""
         if self._weights_state == "PUBLISHED":
             return

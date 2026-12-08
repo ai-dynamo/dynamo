@@ -190,7 +190,7 @@ def _containing_mapping(
 
 
 def parameter_spans(
-    models: Iterable[object],
+    models: Iterable[torch.nn.Module],
     mappings: tuple[LocalMapping, ...],
 ) -> dict[int, tuple[int, str]]:
     """Return the GMS bytes live Parameters view, merged where they overlap.
@@ -224,13 +224,13 @@ def parameter_spans(
             (storage_start + start, storage_start + end, names.get(int(tensor._cdata)))
         )
     merged: list[list] = []
-    for start, end, name in sorted(spans, key=lambda span: span[:2]):
+    for start, end, label in sorted(spans, key=lambda span: span[:2]):
         if merged and start < merged[-1][1]:
             merged[-1][1] = max(merged[-1][1], end)
-            merged[-1][2] = merged[-1][2] or name
+            merged[-1][2] = merged[-1][2] or label
         else:
-            merged.append([start, end, name])
-    return {start: (end - start, name or hex(start)) for start, end, name in merged}
+            merged.append([start, end, label])
+    return {start: (end - start, label or hex(start)) for start, end, label in merged}
 
 
 def copy_non_parameter_tensors_to_default_allocator(
