@@ -225,7 +225,6 @@ pub struct EnginePluginRegistry {
     engines: BTreeMap<String, Registered>,
 }
 
-/// One registered engine type: the hosts it supports and its provider.
 #[derive(Clone)]
 struct Registered {
     hosts: Vec<EngineHost>,
