@@ -129,7 +129,10 @@ and errors in `jev-decisions.jsonl`, with a `runtime.jev` summary. A resumed
 run can replay a saved decision prefix (`replay_decisions` with its SHA-256 and
 `prior_calls`); it rejects changed observations, and replayed decisions do not
 call the model. `prior_calls` is the number of model calls the prefix used; a
-decision forced by a single feasible fleet uses none. A cancelled or otherwise
+decision forced by a single feasible fleet uses none. A call is also named in
+`jev-decisions.jsonl.dispatched` before it is sent, so a run that is ended
+while the model answers has spent that call on record; the GPU campaign counts
+it in the `prior_calls` of the next attempt. A cancelled or otherwise
 interrupted attempt is logged with status `interrupted` and is never replayed.
 A decision log belongs to one run, so Match Config rejects a config that
 replays one while planning more than one run for the autoscaler.

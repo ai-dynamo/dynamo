@@ -30,7 +30,7 @@ from autoscaling_arena.adapters.aggregation import (
 )
 from autoscaling_arena.adapters.knowline_policy import KnowLinePolicy
 from autoscaling_arena.decision_endpoint import decision_base_url, decision_http_client
-from autoscaling_arena.decision_replay import recorded_calls
+from autoscaling_arena.decision_replay import dispatch_ledger, recorded_calls
 from autoscaling_arena.policy_contracts import (
     FEEDBACK_TELEMETRY_INTERVAL_S,
     POLICY_CONTRACTS,
@@ -156,7 +156,13 @@ class JevAutoscaler(_NoopRegressionBootstrap):
             content = Path(replay_decisions).read_bytes()
             if hashlib.sha256(content).hexdigest() != replay_decisions_sha256:
                 raise ValueError("Jev replay decision log checksum mismatch")
-            rows = [json.loads(line) for line in content.splitlines()]
+            # A row that an interrupted write left without its newline is not
+            # a row. A malformed complete row stops the run.
+            rows = [
+                json.loads(line)
+                for line in content.splitlines(keepends=True)
+                if line.endswith(b"\n")
+            ]
             for row in rows:
                 if row["status"] != "ok":
                     break
@@ -203,6 +209,14 @@ class JevAutoscaler(_NoopRegressionBootstrap):
             else None
         )
         self._log = decision_log.open("x", encoding="utf-8") if decision_log else None
+        # Every call is named here before it is sent. A decision row is written
+        # when the call returns, which a process ended during inference never
+        # reaches: recovery then finds the spent call here.
+        self._dispatched = (
+            dispatch_ledger(decision_log).open("x", encoding="utf-8")
+            if decision_log
+            else None
+        )
 
     def on_telemetry(self, sample) -> None:
         if self._knowline is not None:
@@ -380,6 +394,14 @@ class JevAutoscaler(_NoopRegressionBootstrap):
             if cached is None:
                 if inference_questions:
                     self._calls += 1
+                    if self._dispatched:
+                        dispatch = {
+                            "tick_s": scheduled_tick.at_s,
+                            "request_sha256": record["request_sha256"],
+                            "api_calls_used": self._calls,
+                        }
+                        self._dispatched.write(json.dumps(dispatch) + "\n")
+                        self._dispatched.flush()
                     result = await asyncio.wait_for(evaluate(), timeout=self._timeout)
                 else:
                     result = {
@@ -477,5 +499,6 @@ class JevAutoscaler(_NoopRegressionBootstrap):
         try:
             await self._client.aclose()
         finally:
-            if self._log:
-                self._log.close()
+            for stream in (self._log, self._dispatched):
+                if stream:
+                    stream.close()

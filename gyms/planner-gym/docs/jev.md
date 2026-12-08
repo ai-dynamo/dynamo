@@ -70,6 +70,10 @@ digest, validated answers/probabilities/confidence, returned model, available to
 usage, wall latency, selected targets, and error categories. Match results include
 the artifact path and a `runtime.jev` overhead summary. Exception text and error
 response bodies are excluded; no credentials enter these artifacts.
+`jev-decisions.jsonl.dispatched` beside it names every model call before the
+call is sent: its tick, request digest and the count of calls so far. A run
+that is ended while the model answers writes no decision row, and the call it
+spent is on record there.
 
 **API wall time does not advance replay time.** The first experiment evaluates
 decision quality with ideal actuation timing. Controller latency is reported

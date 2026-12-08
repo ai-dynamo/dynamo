@@ -36,6 +36,32 @@ def complete_rows(path):
         return [json.loads(line) for line in stream if line.endswith("\n")]
 
 
+def dispatch_ledger(log):
+    """The file beside a decision log that names every call before it is sent."""
+    return log.with_name(log.name + ".dispatched")
+
+
+def dispatched_calls(log):
+    """API calls that left for the model, by the ledger beside a decision log.
+
+    A call is written there before it is sent. A process that is ended while
+    the model answers writes no row of that decision, and the call is spent
+    all the same.
+    """
+    ledger = dispatch_ledger(log)
+    if not ledger.exists():
+        return 0
+    with ledger.open() as stream:
+        return max(
+            (
+                json.loads(line)["api_calls_used"]
+                for line in stream
+                if line.endswith("\n")
+            ),
+            default=0,
+        )
+
+
 def recorded_calls(rows):
     """API attempts that the rows of a decision log have spent, replayable or not.
 

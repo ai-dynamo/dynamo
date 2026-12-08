@@ -9,6 +9,7 @@ import importlib
 import json
 
 import pytest
+from autoscaling_arena.decision_replay import dispatched_calls
 from autoscaling_arena.jev_report import summarize_decisions
 from feedback_fixtures import knowline_context, sample
 
@@ -583,6 +584,68 @@ def test_recovery_counts_a_failed_call_that_it_does_not_replay(tmp_path):
         assert len(resumed._replay) == 1
     finally:
         asyncio.run(resumed.shutdown())
+    # A later write that was cut off left a row without its end. It is not a
+    # row: the successful prefix is replayed and the failed call stays charged.
+    with source.open("a") as stream:
+        stream.write('{"status": "ok", "api_calls_used": 3, "requ')
+    log["replay_decisions_sha256"] = hashlib.sha256(source.read_bytes()).hexdigest()
+    with pytest.raises(ValueError, match="recorded API calls"):
+        JevAutoscaler(prior_calls=1, **log)
+    interrupted = tmp_path / "interrupted"
+    interrupted.mkdir()
+    resumed = make_engine(interrupted, handler, prior_calls=2, **log)
+    try:
+        assert len(resumed._replay) == 1
+    finally:
+        asyncio.run(resumed.shutdown())
+    # A complete row that is not JSON is a damaged log.
+    with source.open("a") as stream:
+        stream.write("\n")
+    log["replay_decisions_sha256"] = hashlib.sha256(source.read_bytes()).hexdigest()
+    with pytest.raises(ValueError):
+        JevAutoscaler(prior_calls=2, **log)
+
+
+def test_a_call_is_named_in_the_ledger_before_it_is_sent(tmp_path):
+    ledger = tmp_path / "decisions.jsonl.dispatched"
+    seen = []
+
+    def handler(request):
+        # The process could be ended here, while the model answers: no row of
+        # this decision is written yet, and the call is on record.
+        seen.append([json.loads(line) for line in ledger.read_text().splitlines()])
+        assert (tmp_path / "decisions.jsonl").read_text().count("\n") == len(seen) - 1
+        return httpx.Response(200, json=response_for(json.loads(request.content)))
+
+    engine = make_engine(tmp_path, handler)
+
+    async def run():
+        try:
+            for at in (15, 30):
+                await engine.tick(engine.initial_tick(at), snapshot(at))
+        finally:
+            await engine.shutdown()
+
+    asyncio.run(run())
+    assert [[row["api_calls_used"] for row in rows] for rows in seen] == [[1], [1, 2]]
+    rows = [
+        json.loads(line)
+        for line in (tmp_path / "decisions.jsonl").read_text().splitlines()
+    ]
+    assert [row["request_sha256"] for row in seen[-1]] == [
+        row["request_sha256"] for row in rows
+    ]
+    assert dispatched_calls(tmp_path / "decisions.jsonl") == 2
+    # A cut-off last line names no call; a log without a ledger names none.
+    with ledger.open("a") as stream:
+        stream.write('{"api_calls_used": 3')
+    assert dispatched_calls(tmp_path / "decisions.jsonl") == 2
+    assert dispatched_calls(tmp_path / "other.jsonl") == 0
+
+
+def test_a_forced_decision_names_no_call_in_the_ledger(tmp_path):
+    _tick_once(_fixed_fleet_engine(tmp_path))
+    assert (tmp_path / "decisions.jsonl.dispatched").read_text() == ""
 
 
 def test_forced_fleet_proceeds_after_the_call_budget_is_spent(tmp_path):
