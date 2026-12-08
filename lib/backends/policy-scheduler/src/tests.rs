@@ -454,6 +454,8 @@ async fn a_pool_needs_distinct_schedulers_and_a_model_name() {
     let (pools, _) = build(&["http://b:1", "http://a:1"], "test").ok().unwrap();
     assert_eq!(pools[0].url, "policy-scheduler:http://a:1,http://b:1");
     assert!(build(&["http://a:1", "http://a:1"], "test").is_err());
+    // Two spellings of one address.
+    assert!(build(&["http://a:1", "grpc://a:1"], "test").is_err());
     assert!(build(&[], "test").is_err());
     assert!(build(&["http://a:1"], "").is_err());
 }

@@ -263,21 +263,25 @@ pub fn direct_pool(
     model: Option<String>,
 ) -> Result<(Vec<DirectEngineSpec>, DirectEngineFactory), DynamoError> {
     let model = model.unwrap_or_else(|| "robot-policy".into());
-    let mut urls: Vec<_> = specs.into_iter().map(|spec| spec.url).collect();
-    urls.sort_unstable();
-    if urls.windows(2).any(|pair| pair[0] == pair[1]) {
+    // Parsed before they are compared, so that two spellings of one address are one endpoint.
+    let mut endpoints = specs
+        .iter()
+        .map(|spec| GrpcEndpoint::parse(&spec.url, "--engine-url"))
+        .collect::<Result<Vec<_>, _>>()?;
+    endpoints.sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
+    if endpoints.windows(2).any(|pair| pair[0] == pair[1]) {
         return Err(invalid_argument("duplicate scheduler endpoint"));
     }
+    let urls: Vec<_> = endpoints.iter().map(GrpcEndpoint::as_str).collect();
     let pool = DirectEngineSpec {
         url: format!("policy-scheduler:{}", urls.join(",")),
     };
-    let clients: Vec<_> = urls
-        .into_iter()
-        .map(|url| {
-            let endpoint = GrpcEndpoint::parse(&url, "--engine-url")?;
+    let clients: Vec<_> = endpoints
+        .iter()
+        .map(|endpoint| {
             // The host probes a scheduler that is down every 1 to 30 s, so dial through
             // the shared transport, which rejects a loopback socket connected to itself.
-            let channel = lazy_channel(&endpoint, |endpoint| {
+            let channel = lazy_channel(endpoint, |endpoint| {
                 endpoint
                     .connect_timeout(PROBE_TIMEOUT)
                     // A host that vanishes sends no FIN or RST. Fail its calls in flight and
@@ -289,7 +293,7 @@ pub fn direct_pool(
             let client = Client::new(channel)
                 .max_encoding_message_size(MAX_RPC_BYTES)
                 .max_decoding_message_size(MAX_RPC_BYTES);
-            Ok((url, client))
+            Ok((endpoint.as_str().to_string(), client))
         })
         .collect::<Result<_, DynamoError>>()?;
     if clients.is_empty() || model.is_empty() {
