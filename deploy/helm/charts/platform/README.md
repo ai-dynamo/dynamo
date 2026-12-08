@@ -452,11 +452,13 @@ with `experimental.checkpoint` enabled, or a worker with `experimental.failover`
 
 ##### Grove and KAI Scheduler
 
-Dynamo 1.8.0 bundles Grove `v0.2.1-beta1` and KAI Scheduler `v0.18.9`.
+Dynamo 1.8.0 bundles Grove `v0.2.1-beta1` and KAI Scheduler `v0.19.1`.
 The external Grove upgrade preflight requires `v0.2.1-beta1` or later. Upgrade
 externally managed Grove and its CRDs before upgrading Dynamo. For separately
 managed KAI Scheduler, use the bundled version as the reference and retain the
 [KAI staleness setting](#v150) when using Grove's KAI backend.
+If the KAI CRD upgrade hook reports stale stored versions, finish migrating the
+affected resources to the current storage version before retrying the Helm upgrade.
 
 ### v1.7.0
 
@@ -1067,7 +1069,7 @@ Kubernetes: `>=1.30.0-0`
 | https://nats-io.github.io/k8s/helm/charts/ | nats | 1.3.2 |
 | oci://ghcr.io/ai-dynamo/grove | grove(grove-charts) | v0.2.1-beta1 |
 | oci://ghcr.io/ai-dynamo/snapshot | snapshot | 0.2.0 |
-| oci://ghcr.io/kai-scheduler/kai-scheduler | kai-scheduler | v0.18.9 |
+| oci://ghcr.io/kai-scheduler/kai-scheduler | kai-scheduler | 0.19.1 |
 
 ## Values
 
@@ -1281,8 +1283,8 @@ For **production environments**, Kai Scheduler and Grove should be installed sep
 | 1.5.x           | >= v0.17.0    | >= v0.1.0-alpha.13 |
 | 1.6.x           | >= v0.17.0    | >= v0.1.0-alpha.14 |
 | 1.7.x           | >= v0.17.0    | >= v0.2.0-beta1 |
-| 1.8.x           | v0.18.9       | >= v0.2.1-beta1 |
-| 1.9.x           | v0.18.9       | >= v0.2.1-beta1 |
+| 1.8.x           | v0.19.1       | >= v0.2.1-beta1 |
+| 1.9.x           | v0.19.1       | >= v0.2.1-beta1 |
 
 Upgrade Grove in lockstep with Dynamo while Grove APIs are not stable. See the
 [v1.4.0 upgrade notes](#v140) for the topology API transition and the
