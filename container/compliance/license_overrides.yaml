@@ -1057,3 +1057,8 @@ overrides:
   - { ecosystem: python, name: instanttensor, license: "Apache-2.0", source: "https://github.com/scitix/InstantTensor/blob/v0.1.9/LICENSE" }
   - { ecosystem: python, name: sigstore-models, license: "MIT", source: "https://github.com/astral-sh/sigstore-models/blob/v0.0.6/LICENSE" }
   - { ecosystem: rust, name: tsp-asn1, license: "Apache-2.0", source: "https://github.com/trailofbits/rfc3161-client/blob/v1.0.8/LICENSE" }
+
+  # --- NIM SDK workspace crates (nim-sdk wheel SBOM; no license metadata) ---
+  - { ecosystem: rust, name: modelscope-hub, license: "LicenseRef-NVIDIA-Software-License-Agreement", source: "nim-sdk wheel dist-info/licenses/LICENSE — NVIDIA Software License Agreement" }
+  - { ecosystem: rust, name: nim-retry, license: "LicenseRef-NVIDIA-Software-License-Agreement", source: "nim-sdk wheel dist-info/licenses/LICENSE — NVIDIA Software License Agreement" }
+  - { ecosystem: rust, name: nim-sdk-runtime, license: "LicenseRef-NVIDIA-Software-License-Agreement", source: "nim-sdk wheel dist-info/licenses/LICENSE — NVIDIA Software License Agreement" }

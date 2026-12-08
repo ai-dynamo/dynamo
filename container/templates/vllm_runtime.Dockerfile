@@ -22,6 +22,8 @@ USER root
 RUN dpkg -l | awk '/^rc/ {print $2}' | xargs -r dpkg --purge
 # Dynamo resets the NIM entrypoint and never starts the NIM nginx proxy.
 RUN rm -rf /opt/nim/.local/nginx
+# Dynamo installs into the system Python, which the base marks externally managed.
+RUN rm -f /usr/lib/python3*/EXTERNALLY-MANAGED
 {% endif %}
 
 {% set has_transformers_pin = context.vllm[device_key].transformers_version is defined -%}
@@ -520,6 +522,10 @@ RUN --mount=type=bind,source=./container/deps/requirements.vllm.txt,target=/tmp/
     rm -f /tmp/requirements.vllm.enterprise.txt && \
     rm -rf /opt/uv/cache && \
     python3 -c "import importlib.util,sys; sys.exit(0 if importlib.util.find_spec('PyNvVideoCodec') else 'ERROR: the base image no longer ships PyNvVideoCodec')"
+
+# The install above pins LMCache 0.5.6 over the base's copy, which fails on vLLM 0.34.
+RUN --mount=type=bind,source=./container/deps/vllm/patch_lmcache.py,target=/tmp/patch_lmcache.py \
+    python3 /tmp/patch_lmcache.py
 {%- elif device == "cuda" %}
 RUN --mount=type=bind,source=./container/deps/requirements.vllm.txt,target=/tmp/requirements.vllm.txt \
     --mount=type=cache,id=uv-root-{{ context.dynamo.uv_version }},target=/root/.cache/uv,sharing=locked \
@@ -690,6 +696,10 @@ PY
 {% if device == "cuda" %}
 # Omni's soxr dependency is only needed for unsupported Breeze voice cloning.
 RUN python3 -m pip uninstall --yes soxr
+{%- if variant == "enterprise" %}
+# The NIM venv's pip leaves the copy uv installed into the system site-packages.
+RUN uv pip uninstall --system soxr
+{%- endif %}
 
 RUN vllm-rs --help >/dev/null
 {% else %}
