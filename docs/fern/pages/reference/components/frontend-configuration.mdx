@@ -935,9 +935,10 @@ the [sidecar support notes](https://github.com/ai-dynamo/dynamo/blob/main/lib/si
   scheduler as the client sent them, and it does not authenticate clients. One client can
   therefore use another robot's IDs, so serve this route only to clients you trust.
 
-  The frontend checks the replicas every second. When none answers three checks in a row,
-  it stops serving the policy and closes every open session with WebSocket code 1012. It
-  serves the policy again once a replica answers.
+  The frontend checks the replicas about once a second; a check waits up to 2 seconds for a
+  replica that does not answer. When none answers three checks in a row (3 to 9 seconds), it
+  stops serving the policy and closes every open session with WebSocket code 1012. It then
+  probes again after a delay of 1 to 30 seconds and serves the policy once a replica answers.
 
   Environment variable: `DYN_DIRECT_BACKEND`
 </ParamField>
