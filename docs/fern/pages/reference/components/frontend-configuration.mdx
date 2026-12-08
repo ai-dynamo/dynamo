@@ -919,7 +919,9 @@ the [sidecar support notes](https://github.com/ai-dynamo/dynamo/blob/main/lib/si
   array containing `["predict/1", request_id, robot, episode, tick, remaining_ms, observation]`.
   Use strings for the IDs, an increasing unsigned integer for the tick, a remaining handoff
   budget in milliseconds (or nil for the scheduler default), and a binary MessagePack
-  observation. The reply is `["result/1", request_id, status, action]`. Status is `ok`,
+  observation. A request with no budget, which includes every stock request, fails with
+  `deadline_exceeded` when the scheduler has not replied within 30 seconds.
+  The reply is `["result/1", request_id, status, action]`. Status is `ok`,
   `busy`, `deadline_exceeded`, `superseded`, `invalid_argument`, or `unavailable`, and an
   error reply has an empty action. A stock client instead receives a text frame naming the
   status, which the OpenPI client raises as a server error. The connection stays open after

@@ -29,12 +29,25 @@ impl PolicyScheduler for Replica {
     }
     async fn predict(&self, request: Request<Observation>) -> Result<Response<Prediction>, Status> {
         let request = request.into_inner();
+        // A test scripts the scheduler with the last word of its observation.
+        if request.observation.ends_with(b"hang") {
+            std::future::pending::<()>().await;
+        }
         Ok(Response::new(Prediction {
             request_id: request.request_id,
             action: Bytes::from_static(self.name),
         }))
     }
 }
+
+/// A stock observation map whose one value scripts the test scheduler.
+fn stock(script: &str) -> ActionFrame {
+    ActionFrame::binary(
+        rmp_serde::to_vec(&std::collections::BTreeMap::from([("script", script)])).unwrap(),
+    )
+}
+
+const BUDGET: Duration = Duration::from_secs(5);
 
 async fn replica(name: &'static [u8], delay: u64) -> (Client, Arc<AtomicU64>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -139,7 +152,7 @@ async fn tagged_predict_preserves_request_id_and_packed_action() {
     );
     let frame = ActionFrame::binary(rmp_serde::to_vec(&envelope).unwrap());
     let request = PolicyRequest::decode(frame, "stock-session", 0).unwrap();
-    let reply = request.predict(client).await;
+    let reply = request.predict(client, BUDGET).await;
     let (version, id, status, action): (&str, &str, &str, &serde_bytes::Bytes) =
         rmp_serde::from_slice(&reply.data).unwrap();
     assert_eq!((version, id, status), ("result/1", "request-9", "ok"));
@@ -151,9 +164,20 @@ async fn stock_scheduler_errors_are_text_frames() {
     // Nothing listens on port 1, so the predict call fails as unavailable.
     let client = Client::new(Endpoint::from_static("http://127.0.0.1:1").connect_lazy());
     let request = PolicyRequest::decode(ActionFrame::binary(vec![0x80]), "session", 0).unwrap();
-    let reply = request.predict(client).await;
+    let reply = request.predict(client, BUDGET).await;
     assert_eq!(reply.kind, ActionFrameKind::Text);
     assert_eq!(reply.data.as_ref(), b"policy scheduler: unavailable");
+}
+
+#[tokio::test]
+async fn an_unbudgeted_predict_gives_up_on_a_silent_scheduler() {
+    let (client, _) = replica(b"silent", 0).await;
+    let request = PolicyRequest::decode(stock("hang"), "session", 0).unwrap();
+    let reply = tokio::time::timeout(BUDGET, request.predict(client, Duration::from_millis(100)))
+        .await
+        .expect("a Predict call with no budget must still end");
+    assert_eq!(reply.kind, ActionFrameKind::Text);
+    assert_eq!(reply.data.as_ref(), b"policy scheduler: deadline_exceeded");
 }
 
 #[test]

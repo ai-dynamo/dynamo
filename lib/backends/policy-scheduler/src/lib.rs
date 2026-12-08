@@ -36,6 +36,12 @@ use wire::{DescribeRequest, PolicyInfo, policy_scheduler_client::PolicyScheduler
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const SELECT_GRACE: Duration = Duration::from_millis(50);
 const HEALTH_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+/// How long a Predict call that carries no `remaining_ms` waits for its reply.
+const UNBUDGETED_PREDICT_TIMEOUT: Duration = Duration::from_secs(30);
+/// HTTP/2 keepalive: ping a scheduler that has sent nothing for the interval, and drop the
+/// connection when the ping is not answered within the timeout.
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
+const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_PENDING_PER_SESSION: usize = 4;
 /// WebSocket close code 1012, Service Restart.
 const POOL_STOPPED: u16 = 1012;
@@ -123,7 +129,12 @@ pub fn direct_pool(
         .map(|url| {
             let endpoint = Endpoint::from_shared(url)
                 .map_err(|e| invalid_argument(e.to_string()))?
-                .connect_timeout(PROBE_TIMEOUT);
+                .connect_timeout(PROBE_TIMEOUT)
+                // A host that vanishes sends no FIN or RST. Fail its calls in flight and
+                // reconnect, instead of waiting for TCP to give up on the connection.
+                .http2_keep_alive_interval(KEEPALIVE_INTERVAL)
+                .keep_alive_timeout(KEEPALIVE_TIMEOUT)
+                .keep_alive_while_idle(true);
             // The host probes a scheduler that is down every 1 to 30 s, so dial through
             // the shared connector, which rejects a loopback socket connected to itself.
             Ok(Client::new(lazy_channel(&endpoint))
@@ -212,7 +223,7 @@ impl ActionEngine for Policy {
                         Err(close) => return close,
                     };
                     let _order = if request.tagged { None } else { Some(stock_order.lock().await) };
-                    request.predict(client).await
+                    request.predict(client, UNBUDGETED_PREDICT_TIMEOUT).await
                 }
             }).buffer_unordered(MAX_PENDING_PER_SESSION);
             // Built once per session. A new pair per reply would lock the pool's waiter list

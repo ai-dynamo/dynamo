@@ -82,7 +82,10 @@ impl PolicyRequest {
         })
     }
 
-    pub async fn predict(self, mut client: Client) -> ActionFrame {
+    /// `unbudgeted` bounds a request that carries no `remaining_ms`, which includes every
+    /// stock request. Without it, a scheduler that stops answering would hold the session,
+    /// and every stock observation queued behind this one, for as long as it stays connected.
+    pub async fn predict(self, mut client: Client, unbudgeted: Duration) -> ActionFrame {
         let id = self.observation.request_id.clone();
         let mut request = tonic::Request::new(self.observation);
         let deadline = request.get_ref().remaining_ms.map(|ms| {
@@ -90,7 +93,16 @@ impl PolicyRequest {
             request.set_timeout(budget);
             Instant::now() + budget
         });
-        let (status, data) = match client.predict(request).await {
+        let reply = match deadline {
+            Some(_) => client.predict(request).await,
+            // Bounded here, not with a gRPC deadline: the scheduler reads no budget from a
+            // request that sent none.
+            None => match tokio::time::timeout(unbudgeted, client.predict(request)).await {
+                Ok(reply) => reply,
+                Err(_) => Err(tonic::Status::deadline_exceeded("no reply")),
+            },
+        };
+        let (status, data) = match reply {
             Ok(reply) => {
                 let reply = reply.into_inner();
                 if reply.request_id != id {
