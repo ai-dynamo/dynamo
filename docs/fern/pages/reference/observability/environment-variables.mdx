@@ -213,7 +213,7 @@ Every Dynamo process reads its own environment at startup, so set these on each 
 </ParamField>
 
 <ParamField path="DYN_LOG" type="string" default="info">
-  Log level, optionally per target: `<default_level>,<module_path>=<level>,...`. Example: `info,dynamo_runtime::system_status_server:trace`.
+  Log level, optionally per target: `<default_level>,<module_path>=<level>,...`. Example: `info,dynamo_runtime::system_status_server=trace`.
 
   Request events in console output follow this setting. For example, `DYN_LOG=warn,request_span=info` shows request completion events and keeps the default level at `warn`. Request spans remain available to provide context for console logs.
 </ParamField>
