@@ -4,7 +4,6 @@
 use std::ops::Range;
 
 use dynamo_frontend_protocols::openai::chat_completions::NvCreateChatCompletionRequest;
-use dynamo_model_card::local_model::runtime_config::TokenBudget;
 use dynamo_protocols::types::{
     ChatCompletionRequestAssistantMessageContent as AssistantContent,
     ChatCompletionRequestMessage as Message,
@@ -15,28 +14,12 @@ use dynamo_protocols::types::{
 /// Internal request context for Responses `truncation: "auto"`.
 pub const RESPONSES_AUTO_TRUNCATION_CONTEXT_KEY: &str = "dynamo.llm.responses_auto_truncation";
 
-/// The prompt space available when the frontend owns model-budget enforcement.
-pub fn input_limit(
-    request: &NvCreateChatCompletionRequest,
-    budget: Option<TokenBudget>,
-) -> Option<usize> {
-    let budget = budget.filter(|budget| budget.reject_prompt_overflow)?;
-    let output_tokens = if budget.reject_total_overflow {
-        request.inner.max_completion_tokens.unwrap_or(1).max(1)
-    } else {
-        1
-    };
-    budget
-        .combined_limit
-        .checked_sub(output_tokens)
-        .filter(|&limit| limit > 0)
-        .map(|limit| limit as usize)
-}
-
-/// Retain leading instructions and the final user turn. Try at most three
-/// shorter histories so a long request cannot repeatedly invoke the renderer.
+/// Return up to three cutoffs for eligible text history. An empty list means
+/// the history is eligible but has no earlier turns to drop.
 #[allow(deprecated)] // Legacy function calls also make the history ineligible.
-pub fn older_text_turns(request: &NvCreateChatCompletionRequest) -> Vec<Range<usize>> {
+pub(super) fn older_text_turns(
+    request: &NvCreateChatCompletionRequest,
+) -> Option<Vec<Range<usize>>> {
     if request
         .inner
         .tools
@@ -51,12 +34,12 @@ pub fn older_text_turns(request: &NvCreateChatCompletionRequest) -> Vec<Range<us
             .as_ref()
             .is_some_and(|ext| ext.token_data.is_some() || ext.use_raw_prompt == Some(true))
     {
-        return Vec::new();
+        return None;
     }
 
     let messages = &request.inner.messages;
     if !matches!(messages.last(), Some(Message::User(_))) {
-        return Vec::new();
+        return None;
     }
     let prefix = messages
         .iter()
@@ -84,23 +67,25 @@ pub fn older_text_turns(request: &NvCreateChatCompletionRequest) -> Vec<Range<us
                     && assistant.audio.is_none()
                     && assistant.refusal.is_none()
                     && assistant.partial != Some(true) => {}
-            _ => return Vec::new(),
+            _ => return None,
         }
     }
 
     let Some((&first, remaining)) = starts.split_first() else {
-        return Vec::new();
+        return Some(Vec::new());
     };
     let Some(&last) = remaining.last() else {
-        return Vec::new();
+        return Some(Vec::new());
     };
     let mut cutoffs = [remaining[0], remaining[remaining.len() / 2], last].into_iter();
     let mut previous = first;
-    std::iter::from_fn(move || {
-        let next = cutoffs.find(|&index| index > previous)?;
-        let range = first..first + (next - previous);
-        previous = next;
-        Some(range)
-    })
-    .collect()
+    Some(
+        std::iter::from_fn(move || {
+            let next = cutoffs.find(|&index| index > previous)?;
+            let range = first..first + (next - previous);
+            previous = next;
+            Some(range)
+        })
+        .collect(),
+    )
 }

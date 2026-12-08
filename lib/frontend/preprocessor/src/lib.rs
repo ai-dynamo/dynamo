@@ -3679,7 +3679,7 @@ impl OpenAIPreprocessor {
         PromptReasoningPrefill,
     )> {
         let _stage_guard = StageGuard::new(STAGE_PREPROCESS, "");
-        let (request, annotations, prompt_injected_reasoning, _image_tokens) = self
+        let (preprocessed, annotations, prompt_injected_reasoning, _image_tokens) = self
             .preprocess_request_with_options(
                 request,
                 tracker,
@@ -3689,7 +3689,8 @@ impl OpenAIPreprocessor {
                 None,
             )
             .await?;
-        Ok((request, annotations, prompt_injected_reasoning))
+        Self::capture_prompt_token_ids(request, tracker, &preprocessed.token_ids);
+        Ok((preprocessed, annotations, prompt_injected_reasoning))
     }
 
     async fn preprocess_request_with_options<
@@ -3844,8 +3845,6 @@ impl OpenAIPreprocessor {
                 self.envelope.token_budget.as_ref(),
             )?;
         }
-
-        Self::capture_prompt_token_ids(request, tracker, &preprocessed.token_ids);
 
         Ok((
             preprocessed,
@@ -9068,8 +9067,22 @@ impl
             .get_optional::<bool>(responses_truncation::RESPONSES_AUTO_TRUNCATION_CONTEXT_KEY)
             .ok()
             .flatten()
-            .is_some_and(|enabled| *enabled)
-            && responses_truncation::input_limit(&request, self.envelope.token_budget).is_some();
+            .is_some_and(|enabled| *enabled);
+        let auto_budget = self
+            .envelope
+            .token_budget
+            .filter(|budget| auto_truncate && budget.reject_prompt_overflow);
+        let requested_output = request.inner.max_completion_tokens;
+        let can_retry = auto_budget
+            .is_some_and(|budget| budget.combined_limit > requested_output.unwrap_or(1).max(1));
+        // Responses auto truncation reserves the explicit output allowance even
+        // when the engine normally owns combined overflow.
+        let output_reservation = auto_budget
+            .filter(|budget| requested_output.is_some() && !budget.reject_total_overflow)
+            .map(|budget| TokenBudget {
+                reject_total_overflow: true,
+                ..budget
+            });
         let mut older_turns = None;
         let (mut common_request, annotations, prompt_injected_reasoning, image_tokens) = loop {
             let result = self
@@ -9083,9 +9096,20 @@ impl
                 )
                 .instrument(preprocessing.clone())
                 .await;
+            let cutoffs = || responses_truncation::older_text_turns(&request).map(Vec::into_iter);
+            let result = result.and_then(|render| {
+                if let Some(budget) = output_reservation.as_ref()
+                    && let Err(error) =
+                        Self::validate_preprocessed_token_budget(&render.0, Some(budget))
+                    && older_turns.get_or_insert_with(cutoffs).is_some()
+                {
+                    return Err(error);
+                }
+                Ok(render)
+            });
             match result {
                 Err(error)
-                    if auto_truncate
+                    if can_retry
                         && error.chain().any(|source| {
                             source.downcast_ref::<DynamoError>().is_some_and(|error| {
                                 matches!(
@@ -9095,10 +9119,8 @@ impl
                             })
                         }) =>
                 {
-                    let remaining = older_turns.get_or_insert_with(|| {
-                        responses_truncation::older_text_turns(&request).into_iter()
-                    });
-                    let Some(range) = remaining.next() else {
+                    let remaining = older_turns.get_or_insert_with(cutoffs);
+                    let Some(range) = remaining.as_mut().and_then(Iterator::next) else {
                         return Err(error);
                     };
                     request.inner.messages.drain(range);
@@ -9106,6 +9128,7 @@ impl
                 result => break result?,
             }
         };
+        Self::capture_prompt_token_ids(&request, tracker.as_deref(), &common_request.token_ids);
         drop(preprocess_options);
         drop(preprocess_stage);
         if let Some(tracked) = request_metrics::from_context(&context) {
@@ -17145,16 +17168,12 @@ mod tests {
             return;
         }
 
-        let (mut mdc, _model_dir) = token_data_tests::tinyllama_card_with_template(
+        let (mdc, _model_dir) = token_data_tests::tinyllama_card_with_template(
             r#"{"version":"1.0","pre_tokenizer":{"type":"WhitespaceSplit"},
                 "model":{"type":"WordLevel","unk_token":"[UNK]",
                          "vocab":{"[UNK]":0,"instructions":1,"latest":2,"old":3,"answer":4}}}"#,
             "{% for m in messages %}{{ m.content }} {% endfor %}",
         );
-        mdc.runtime_config
-            .set_engine_specific(TOKEN_BUDGET_RUNTIME_KEY, token_budget(10, true, true))
-            .unwrap();
-        let preprocessor = OpenAIPreprocessor::new(mdc).unwrap();
         let response_request = |input| {
             let request: NvCreateResponse = serde_json::from_value(serde_json::json!({
                 "model": "test-model",
@@ -17172,8 +17191,27 @@ mod tests {
             {"role": "assistant", "content": "answer"},
             {"role": "user", "content": "latest"}
         ]));
-        for auto in [false, true] {
-            let mut context = PipelineContext::new(request.clone());
+        let full_prompt: &[u32] = &[1, 3, 4, 3, 4, 2];
+        let retained_prompt: &[u32] = &[1, 2];
+        for (prompt_overflow, total_overflow, auto, max_output, expected_prompt) in [
+            (true, true, false, 8, None),
+            (true, true, true, 8, Some(retained_prompt)),
+            (true, false, false, 8, Some(full_prompt)),
+            (true, false, true, 8, Some(retained_prompt)),
+            (true, false, true, 9, None),
+            (false, false, true, 8, Some(full_prompt)),
+        ] {
+            let mut mdc = mdc.clone();
+            mdc.runtime_config
+                .set_engine_specific(
+                    TOKEN_BUDGET_RUNTIME_KEY,
+                    token_budget(10, prompt_overflow, total_overflow),
+                )
+                .unwrap();
+            let preprocessor = OpenAIPreprocessor::new(mdc).unwrap();
+            let mut request = request.clone();
+            request.inner.max_completion_tokens = Some(max_output);
+            let mut context = PipelineContext::new(request);
             if auto {
                 context.insert(
                     responses_truncation::RESPONSES_AUTO_TRUNCATION_CONTEXT_KEY,
@@ -17191,17 +17229,25 @@ mod tests {
             };
             let before = counts();
             let result = Operator::generate(preprocessor.as_ref(), context, capture.clone()).await;
-            assert_eq!(counts(), before.map(|count| count + 1), "auto={auto}");
+            let case = (prompt_overflow, total_overflow, auto, max_output);
+            assert_eq!(counts(), before.map(|count| count + 1), "{case:?}");
             let requests = capture.requests.lock().unwrap();
-            if auto {
+            if let Some(expected_prompt) = expected_prompt {
                 let [dispatched] = requests.as_slice() else {
-                    panic!("expected one dispatched prompt, got {}", requests.len());
+                    panic!(
+                        "{case:?}: expected one dispatched prompt, got {}",
+                        requests.len()
+                    );
                 };
-                assert_eq!(dispatched.token_ids.as_slice(), &[1, 2]);
-                assert_eq!(dispatched.stop_conditions.max_tokens, Some(8));
+                assert_eq!(dispatched.token_ids.as_slice(), expected_prompt, "{case:?}");
+                assert_eq!(
+                    dispatched.stop_conditions.max_tokens,
+                    Some(max_output),
+                    "{case:?}"
+                );
             } else {
                 let Err(error) = result else {
-                    panic!("over-budget input must fail");
+                    panic!("{case:?}: over-budget input must fail");
                 };
                 assert!(
                     matches!(
