@@ -10,9 +10,6 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
-from vllm import SamplingParams
-from vllm.entrypoints.openai.chat_completion.serving import OpenAIServingChat
-from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder
 
 from dynamo.vllm.realtime import (
     RealtimeHandler,
@@ -29,6 +26,15 @@ from dynamo.vllm.realtime.handlers.qwen3_asr import Qwen3ASRTranscriber
 from dynamo.vllm.realtime.handlers.text import _TextPrefill, _TextTurn
 from dynamo.vllm.realtime.handlers.text_utils import _text_prompt
 from dynamo.vllm.realtime.handlers.transcription import _Turn
+
+try:
+    from vllm import SamplingParams
+    from vllm.entrypoints.openai.chat_completion.serving import OpenAIServingChat
+    from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder
+except ImportError as exc:
+    pytest.skip(
+        f"vLLM text serving dependencies not available: {exc}", allow_module_level=True
+    )
 
 pytestmark = [
     pytest.mark.unit,
