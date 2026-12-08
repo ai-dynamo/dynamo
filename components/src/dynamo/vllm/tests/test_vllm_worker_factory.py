@@ -7,6 +7,8 @@ import asyncio
 import copy
 import json
 import logging
+import subprocess
+import sys
 from types import SimpleNamespace
 from unittest.mock import ANY, AsyncMock, Mock, patch
 
@@ -5250,12 +5252,13 @@ async def test_transcription_worker_reuses_snapshot_engine(
     handler.cleanup.assert_called_once()
 
 
-@pytest.mark.forked
-@pytest.mark.asyncio
-async def test_transcription_worker_publishes_metrics_and_cleans_up(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_transcription_worker_publishes_metrics_and_cleans_up() -> None:
     """Transcription owns its engine until every admitted request has finished."""
+    # Run the native request tracker in a fresh interpreter, outside pytest's worker.
+    subprocess.run([sys.executable, __file__], check=True, timeout=60)
+
+
+async def _check_transcription_shutdown(monkeypatch: pytest.MonkeyPatch) -> None:
     from dynamo.common.utils import worker_shutdown as ws
 
     monkeypatch.setenv("DYN_GRACEFUL_SHUTDOWN_GRACE_PERIOD_SECS", "0")
@@ -5355,3 +5358,8 @@ async def test_transcription_worker_publishes_metrics_and_cleans_up(
     factory.setup_metrics_collection.assert_called_once_with(config, endpoint, ANY)
     handler.cleanup.assert_called_once()
     prometheus_temp_dir.cleanup.assert_called_once()
+
+
+if __name__ == "__main__":
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        asyncio.run(_check_transcription_shutdown(monkeypatch))
