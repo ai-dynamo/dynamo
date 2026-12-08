@@ -43,6 +43,7 @@ from dynamo.llm import (
 )
 from dynamo.sglang._compat import (
     filter_supported_async_generate_kwargs,
+    sglang_request_token_limit,
     sglang_uses_mla_backend,
     supports_disagg_prefill_cancel_anytime,
 )
@@ -137,7 +138,7 @@ def _supports_systemone_serial(
     output_type: ModelType,
     worker_type: WorkerType,
 ) -> bool:
-    """Gate the serialized SGLang 0.5.19/0.5.22/0.5.23 execution profile.
+    """Gate the serialized SGLang 0.5.19/0.5.22/0.5.23/1.0.0 execution profile.
 
     CUDA is the qualified deployment; device support is not validated here,
     and XPU remains unqualified.
@@ -164,10 +165,13 @@ def _supports_systemone_serial(
     if not eligible:
         return False
     installed = version("sglang")
-    if re.fullmatch(r"0\.5\.(?:19|22|23)(?:\+cu[0-9]+)?", installed) is None:
+    if (
+        re.fullmatch(r"(?:0\.5\.(?:19|22|23)|1\.0\.0)(?:\+cu[0-9]+)?", installed)
+        is None
+    ):
         logging.warning(
             "Decision scoring is disabled: the serial worker uses SGLang %s; "
-            "the qualified CUDA profiles require SGLang 0.5.19, 0.5.22, or 0.5.23",
+            "the qualified CUDA profiles require SGLang 0.5.19, 0.5.22, 0.5.23, or 1.0.0",
             installed,
         )
         return False
@@ -607,9 +611,11 @@ def _get_token_budget(engine: sgl.Engine, server_args: ServerArgs) -> TokenBudge
     tokenizer_manager = engine.tokenizer_manager
 
     return TokenBudget(
-        # Speculative decoding reserves draft-token space inside context_len.
+        # Speculative decoding reserves draft-token space inside the request limit.
         combined_limit=max(
-            0, tokenizer_manager.context_len - tokenizer_manager.num_reserved_tokens
+            0,
+            sglang_request_token_limit(tokenizer_manager)
+            - tokenizer_manager.num_reserved_tokens,
         ),
         reject_prompt_overflow=not server_args.allow_auto_truncate,
         reject_total_overflow=(

@@ -698,6 +698,46 @@ func TestDynamoComponentDeploymentValidator_Validate(t *testing.T) {
 			}),
 			wantWebhookErrs: []string{"spec.volumeMounts[0].mountPoint: Required value: is required when useAsCompilationCache is false"},
 		},
+
+		// Compilation cache admission matches the engine's rendering defaults.
+		{
+			name: "vLLM compilation cache without mountPath is admitted",
+			deployment: betaDCDForAdmission(func(dcd *nvidiacomv1beta1.DynamoComponentDeployment) {
+				dcd.Spec.CompilationCache = &nvidiacomv1beta1.CompilationCacheConfig{PVCName: "compile-cache"}
+			}),
+		},
+		{
+			name: "SGLang compilation cache without mountPath is rejected",
+			deployment: betaDCDForAdmission(func(dcd *nvidiacomv1beta1.DynamoComponentDeployment) {
+				dcd.Spec.BackendFramework = admissionSGLangBackend
+				dcd.Spec.CompilationCache = &nvidiacomv1beta1.CompilationCacheConfig{PVCName: "compile-cache"}
+			}),
+			wantWebhookErrs: []string{"spec.compilationCache.mountPath: Required value: is required for backend framework sglang (no default available)"},
+		},
+		{
+			name: "TRT-LLM compilation cache without mountPath is rejected",
+			deployment: betaDCDForAdmission(func(dcd *nvidiacomv1beta1.DynamoComponentDeployment) {
+				dcd.Spec.BackendFramework = admissionTRTLLMBackend
+				dcd.Spec.CompilationCache = &nvidiacomv1beta1.CompilationCacheConfig{PVCName: "compile-cache"}
+			}),
+			wantWebhookErrs: []string{"spec.compilationCache.mountPath: Required value: is required for backend framework trtllm (no default available)"},
+		},
+		{
+			name: "SGLang compilation cache with an explicit mountPath warns about the missing cache environment",
+			deployment: betaDCDForAdmission(func(dcd *nvidiacomv1beta1.DynamoComponentDeployment) {
+				dcd.Spec.BackendFramework = admissionSGLangBackend
+				dcd.Spec.CompilationCache = &nvidiacomv1beta1.CompilationCacheConfig{PVCName: "compile-cache", MountPath: "/cache"}
+			}),
+			wantWarnings: []string{"spec.compilationCache: the operator mounts the PVC but sets no compilation cache environment for backend framework sglang"},
+		},
+		{
+			name: "v1alpha1 converted SGLang compilation cache without mountPoint is rejected",
+			deployment: alphaDCDForAdmission(func(dcd *nvidiacomv1alpha1.DynamoComponentDeployment) {
+				dcd.Spec.BackendFramework = admissionSGLangBackend
+				dcd.Spec.VolumeMounts = []nvidiacomv1alpha1.VolumeMount{{Name: "cache", UseAsCompilationCache: true}}
+			}),
+			wantWebhookErrs: []string{"spec.compilationCache.mountPath: Required value: is required for backend framework sglang (no default available)"},
+		},
 		{
 			name: "invalid shared memory",
 			deployment: alphaDCDForAdmission(func(dcd *nvidiacomv1alpha1.DynamoComponentDeployment) {
@@ -836,7 +876,7 @@ func TestDynamoComponentDeploymentValidator_Validate(t *testing.T) {
 				},
 				VolumeMounts: []nvidiacomv1alpha1.VolumeMount{
 					{Name: "cache", MountPoint: "/cache"},
-					{Name: "compilation", UseAsCompilationCache: true},
+					{Name: "compilation", MountPoint: "/compilation-cache", UseAsCompilationCache: true},
 				},
 				SharedMemory: &nvidiacomv1alpha1.SharedMemorySpec{
 					Size: resource.MustParse("1Gi"),
@@ -1235,7 +1275,7 @@ func TestDynamoComponentDeploymentValidator_Validate(t *testing.T) {
 					NumShadows: 1,
 				},
 			}),
-			wantWebhookErrs: []string{`spec.experimental.failover: Forbidden: gpuMemoryService is required when failover mode is "InterPod"`},
+			wantWebhookErrs: []string{`spec.failover: Forbidden: gpuMemoryService is required when failover mode is "InterPod"`},
 		},
 		{
 			name: "inter-pod failover requires matching GMS mode",
@@ -1252,10 +1292,10 @@ func TestDynamoComponentDeploymentValidator_Validate(t *testing.T) {
 					NumShadows: 1,
 				},
 			}),
-			wantWebhookErrs: []string{`spec.experimental.failover.mode: Invalid value: "InterPod": must match gpuMemoryService.mode "IntraPod"`},
+			wantWebhookErrs: []string{`spec.failover.mode: Invalid value: "InterPod": must match gpuMemoryService.mode "IntraPod"`},
 		},
 		{
-			name: "matching inter-pod GMS failover is accepted",
+			name: "matching inter-pod GMS failover permits configurable shadow counts",
 			deployment: alphaDCDWithSharedSpec(nvidiacomv1alpha1.DynamoComponentDeploymentSharedSpec{
 				ComponentType: consts.ComponentTypeWorker,
 				Resources:     workerGPU,
@@ -1266,7 +1306,7 @@ func TestDynamoComponentDeploymentValidator_Validate(t *testing.T) {
 				Failover: &nvidiacomv1alpha1.FailoverSpec{
 					Enabled:    true,
 					Mode:       nvidiacomv1alpha1.GMSModeInterPod,
-					NumShadows: 1,
+					NumShadows: 2,
 				},
 			}),
 		},
@@ -1669,6 +1709,53 @@ func TestDynamoComponentDeploymentValidator_Validate(t *testing.T) {
 			name:          "v1beta1 update without changes reaches the v1beta1 webhook",
 			oldDeployment: betaDCDForAdmission(nil),
 			deployment:    betaDCDForAdmission(nil),
+		},
+		// Backend framework resolution. Admission runs the resolution that
+		// rendering runs, so a component rendering cannot resolve is never admitted.
+		{
+			name: "backend framework that disagrees with the worker command is rejected",
+			deployment: betaDCDForAdmission(func(dcd *nvidiacomv1beta1.DynamoComponentDeployment) {
+				dcd.Spec.BackendFramework = admissionVLLMBackend
+				dcd.Spec.PodTemplate.Spec.Containers[0].Command = []string{"python3", "-m", "dynamo.sglang"}
+			}),
+			wantWebhookErrs: []string{`spec.backendFramework: Invalid value: "vllm": backend framework mismatch: detected "sglang" from command but explicitly configured as "vllm"`},
+		},
+		{
+			name: "worker command that launches two backend frameworks is rejected",
+			deployment: betaDCDForAdmission(func(dcd *nvidiacomv1beta1.DynamoComponentDeployment) {
+				dcd.Spec.BackendFramework = ""
+				dcd.Spec.PodTemplate.Spec.Containers[0].Command = []string{"sh", "-c", "python3 -m dynamo.vllm; python3 -m dynamo.sglang"}
+			}),
+			wantWebhookErrs: []string{`spec.backendFramework: Invalid value: "": could not determine backend framework: multiple backend frameworks detected from command: [sglang vllm]`},
+		},
+		{
+			name:               "unchanged stored backend framework mismatch is rejected on update",
+			seedWithoutWebhook: true,
+			oldDeployment: betaDCDForAdmission(func(dcd *nvidiacomv1beta1.DynamoComponentDeployment) {
+				dcd.Spec.BackendFramework = admissionVLLMBackend
+				dcd.Spec.PodTemplate.Spec.Containers[0].Command = []string{"python3", "-m", "dynamo.sglang"}
+			}),
+			deployment: betaDCDForAdmission(func(dcd *nvidiacomv1beta1.DynamoComponentDeployment) {
+				dcd.Spec.BackendFramework = admissionVLLMBackend
+				dcd.Spec.PodTemplate.Spec.Containers[0].Command = []string{"python3", "-m", "dynamo.sglang"}
+				dcd.Labels = map[string]string{"updated": "true"}
+			}),
+			wantWebhookErrs: []string{`spec.backendFramework: Invalid value: "vllm": backend framework mismatch: detected "sglang" from command but explicitly configured as "vllm"`},
+		},
+		{
+			name: "backend framework that matches the worker command is admitted",
+			deployment: betaDCDForAdmission(func(dcd *nvidiacomv1beta1.DynamoComponentDeployment) {
+				dcd.Spec.BackendFramework = admissionVLLMBackend
+				dcd.Spec.PodTemplate.Spec.Containers[0].Command = []string{"python3", "-m", "dynamo.vllm"}
+			}),
+		},
+		{
+			name: "v1alpha1 converted backend framework that disagrees with the worker command is rejected",
+			deployment: alphaDCDForAdmission(func(dcd *nvidiacomv1alpha1.DynamoComponentDeployment) {
+				dcd.Spec.BackendFramework = admissionVLLMBackend
+				dcd.Spec.ExtraPodSpec.MainContainer.Command = []string{"python3", "-m", "dynamo.sglang"}
+			}),
+			wantWebhookErrs: []string{`spec.backendFramework: Invalid value: "vllm": backend framework mismatch: detected "sglang" from command but explicitly configured as "vllm"`},
 		},
 		{
 			name: "v1alpha1 backend framework update reaches and is rejected by the webhook",
@@ -2178,6 +2265,9 @@ func TestDynamoComponentDeploymentValidator_Validate(t *testing.T) {
 
 	t.Log("Add root environment uniqueness, origin selection and ratcheting cases in both APIs")
 	tests = append(tests, environmentDCDAdmissionCases(t)...)
+
+	t.Log("Accept Retune wiring only for graph-controlled Planner components")
+	tests = append(tests, retuneDCDAdmissionCases(t)...)
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

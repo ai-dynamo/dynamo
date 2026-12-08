@@ -153,7 +153,6 @@ fn make_request(
 ) {
     let (tx, rx) = tokio::sync::oneshot::channel();
     let req = SchedulingRequest {
-        accounting_attribution: Default::default(),
         mode: ScheduleMode::Tracked {
             request_id: request_id.to_string(),
         },
@@ -165,12 +164,9 @@ fn make_request(
         worker_loads: FxHashMap::default(),
         track_prefill_tokens: true,
         router_config_override: None,
-        lora_name: None,
-        priority_jump: 0.0,
-        strict_priority: 0,
+        caller_hints: Default::default(),
         policy_class: None,
         session_context: None,
-        expected_output_tokens: None,
         affinity_target: None,
         pinned_worker: None,
         allowed_worker_ids: None,

@@ -14,7 +14,7 @@ on:
   workflow_dispatch:
   # Release-branch pushes build <sha>-vllm-runtime-enterprise in ECR, so Stage
   # Release RC can publish vllm-runtime-enterprise:<version>-rc.N from the same
-  # commit as the other rc images. The nightly NGC publish stays schedule/dispatch.
+  # commit as the other rc images, and publish vllm-runtime-enterprise-nightly.
   push:
     branches:
       - 'release/*.*.*'
@@ -29,11 +29,11 @@ permissions:
   # compliance-extract downloads the previous run's compliance artifact.
   actions: read
 
-# Release-branch pushes key on the SHA so each commit builds its own image in
-# parallel, as post-merge does; queued pushes would otherwise cancel each other.
+# A newer push to a release branch cancels the in-progress push run there.
+# Scheduled and dispatched runs use a separate group and are never cancelled.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'push' && github.sha || github.ref }}
-  cancel-in-progress: false
+  group: ${{ github.workflow }}-${{ github.event_name == 'push' && 'push' || 'manual' }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'push' }}
 
 jobs:
   # ============================================================================
@@ -166,7 +166,8 @@ jobs:
     needs: [vllm-build, vllm-test, vllm-multi-gpu-test, vllm-4-gpu-test, deploy-test-vllm]
     if: >-
       (github.event_name == 'schedule' && github.ref == 'refs/heads/main')
-      || (github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/release/'))
+      || ((github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+          && startsWith(github.ref, 'refs/heads/release/'))
     runs-on: prod-builder-amd-v1
     environment: automated-release
     timeout-minutes: 30

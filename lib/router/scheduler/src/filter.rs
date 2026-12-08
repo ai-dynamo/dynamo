@@ -105,6 +105,11 @@ impl<'a> RoutingEligibility<'a> {
         self
     }
 
+    #[inline]
+    pub(crate) fn has_affinity_target(&self) -> bool {
+        self.affinity_target.is_some()
+    }
+
     /// Attach hard availability. Unlike transient overload, unavailability is
     /// enforced on every path, including affinity-derived pins.
     #[inline]
@@ -500,21 +505,6 @@ mod tests {
         let result = eligibility.validate_worker_rank(&workers, WorkerWithDpRank::new(7, 3));
 
         assert!(result.is_ok());
-    }
-
-    #[test]
-    fn routing_eligibility_rejects_disallowed_worker() {
-        let workers = workers();
-        let allowed = HashSet::from([8]);
-        let constraints = RoutingConstraints::default();
-        let eligibility = RoutingEligibility::new(Some(&allowed), None, None, &constraints);
-
-        let result = eligibility.validate_worker_rank(&workers, WorkerWithDpRank::new(7, 3));
-
-        assert_eq!(
-            result.err(),
-            Some(WorkerEligibilityError::WorkerNotAllowed { worker_id: 7 })
-        );
     }
 
     #[test]

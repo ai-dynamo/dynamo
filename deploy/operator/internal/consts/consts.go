@@ -44,6 +44,9 @@ const (
 	KubeAnnotationEnableGrove            = "nvidia.com/enable-grove"
 	KubeAnnotationEnableDisaggregatedSet = "nvidia.com/enable-disaggregatedset"
 
+	// KubeAnnotationEnableBackendFrameworkChange opts a DGD in to changing spec.backendFramework after creation.
+	KubeAnnotationEnableBackendFrameworkChange = "nvidia.com/enable-backend-framework-change"
+
 	// KubeAnnotationWorkloadProvider records the controller-owned immutable graph-level workload provider.
 	KubeAnnotationWorkloadProvider   = "nvidia.com/workload-provider"
 	WorkloadProviderComponent        = "component"

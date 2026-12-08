@@ -27,8 +27,11 @@ the endpoint. The frontend exposes metrics on its HTTP port. Workers and standal
 them through the system-status server when `DYN_SYSTEM_PORT` is enabled.
 
 Traces and logs use a push model. Each participating process exports OTLP records to a collector.
-`OTEL_EXPORT_ENABLED` intentionally controls both signals so their trace context stays aligned. The
-collector can route the records to different backends, such as Tempo and Loki.
+`OTEL_EXPORT_ENABLED` turns on both signals, and `OTEL_TRACES_EXPORTER` and `OTEL_LOGS_EXPORTER` can
+export or suppress each one separately. Logs carry trace context either way: in logs-only mode the
+`trace_id` still groups a request's logs, but no trace with that ID is exported, so it does not open
+in Tempo. The collector can route the records to different backends, such as Tempo and Loki. See
+[Environment Variables](../../../reference/observability/environment-variables.mdx#opentelemetry-traces-and-logs).
 
 ## Trace and Log Correlation
 
@@ -115,7 +118,9 @@ different default; see
 [vLLM-Omni Health Checks](../../../reference/observability/health-checks.mdx#vllm-omni-health-checks).
 
 1. **Observe successful activity.** A response chunk without an error, or a clean end of stream,
-   marks the endpoint ready and resets its idle timer.
+   marks the endpoint ready and resets its idle timer. Neither counts once the request is cancelled,
+   because the backend replies to a cancel even when its engine is stuck, so that reply doesn't show
+   engine progress.
 2. **Wait for the endpoint to become idle.** If no successful activity arrives for
    `DYN_CANARY_WAIT_TIME`, the endpoint's timer expires.
 3. **Send the backend canary payload.** Dynamo sends the backend's minimal health-check payload

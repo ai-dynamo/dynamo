@@ -156,6 +156,7 @@ async function stream() {
   let append = null;
   let segments = 0;
   let failed = false;
+  let done = false;
 
   for await (const [kind, payload] of frames(response.body.getReader())) {
     switch (kind) {
@@ -187,6 +188,7 @@ async function stream() {
         break;
       case KIND.DONE:
         log(`done`);
+        done = true;
         break;
       default:
         log(`unknown kind 0x${kind.toString(16)}, dropping`);
@@ -197,8 +199,15 @@ async function stream() {
   if (mediaSource.readyState === "open") {
     mediaSource.endOfStream();
   }
-  log(failed ? `stopped after ${segments} segment(s)` : `${segments} segment(s) played`,
-      failed);
+  if (failed) {
+    log(`stopped after ${segments} segment(s)`, true);
+  } else if (!done) {
+    // Only the terminal `done` frame says the clip is complete: a body that
+    // ends without it was cut short, however many segments arrived.
+    log(`incomplete stream: ended after ${segments} segment(s) with no done frame`, true);
+  } else {
+    log(`${segments} segment(s) played`);
+  }
 }
 
 document.getElementById("go").addEventListener("click", () => {

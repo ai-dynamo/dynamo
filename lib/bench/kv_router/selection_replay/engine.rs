@@ -12,8 +12,13 @@
 //! the index through `try_apply_event`, the frontend's ingestion call.
 //!
 //! Fixed mode maps trace time to wall time with a scale. Saturation mode instead
-//! advances trace time only as fast as the router admits, with at most
-//! `admission_window` admissions in flight. Engine actions may trail a request's
+//! advances trace time only as fast as the router takes requests in: a request is
+//! issued only while fewer than `admission_window` admissions are with the router,
+//! which are those issued, not yet answered, and not in its queue. A queued
+//! admission waits on capacity that only trace time frees, so it holds no slot and
+//! the requests behind it keep arriving, as in fixed mode. The window gates what
+//! the bench issues, not what the router has in hand: admissions it takes back out
+//! of its queue count again until answered. Engine actions may trail a request's
 //! arrival by `Limits::engine_lag_us`, as a real router hears of them late, so a
 //! turn's release can race the next turn's arrival as it does in a frontend.
 
@@ -33,8 +38,8 @@ use dynamo_kv_events::event::{KvCacheEvent, RouterEvent};
 use dynamo_kv_events::residency::StorageTier;
 use dynamo_kv_router::config::KvRouterConfig;
 use dynamo_scheduler::host::{
-    AccountingAttribution, KvSchedulerError, PromptRequest, SelectionAdmission, SelectionError,
-    SelectionOperation, SelectionOutcome, SessionBinding,
+    KvSchedulerError, PromptRequest, SelectionAdmission, SelectionError, SelectionOperation,
+    SelectionOutcome, SessionBinding,
 };
 use dynamo_slot_tracker::host::{
     ActiveSequenceEvent, ActiveSequenceEventData, ActiveSequenceEventOrigin, BusyThresholds,
@@ -52,7 +57,9 @@ use super::kv_cache::{CacheStats, KvCaches, PromptBlocks};
 pub enum Mode {
     /// Wall time = trace time / scale.
     Fixed { scale: f64 },
-    /// Trace time advances as fast as the router admits.
+    /// Trace time advances as fast as the router takes requests in: a request is
+    /// issued only while fewer than `admission_window` are unanswered and not in the
+    /// router's queue.
     Saturation { admission_window: usize },
 }
 
@@ -140,11 +147,9 @@ pub struct RunResult {
     pub request_issue_lag_ns: Option<PercentileStats<u64>>,
     pub engine_issue_lag_ns: Option<PercentileStats<u64>>,
     /// Saturation: the request issuer's waits on prompt preparation and engine actions,
-    /// each weighted by the share of admission slots free as it ended, over the window.
+    /// each weighted by the larger share of admission slots free at its start or its
+    /// end, over the window.
     pub harness_wait_share: Option<f64>,
-    /// Saturation: how often every admission in the window waited on an engine
-    /// action, as a queueing router's do, so trace time ran on until one finished.
-    pub stall_advances: u64,
     /// Worker-origin prefill marks dropped because the router's replica channel was
     /// full, as the frontend's ingress drops them: the router did not keep up.
     pub dropped_worker_marks: u64,
@@ -153,6 +158,11 @@ pub struct RunResult {
     /// Admissions waiting in the router through the window: queued, or not yet
     /// selected.
     pub admissions_waiting: Option<PercentileStats<u64>>,
+    /// Admissions in the router's queue as each window request was issued. In
+    /// saturation they hold no admission slot, and a busy router with nothing parked
+    /// reads up to 1: an arrival entering the queue frees the slot the next request
+    /// was waiting for.
+    pub admissions_queued: Option<PercentileStats<u64>>,
     pub booked_at_end: u64,
     /// The index's applied events by `type/outcome` at the end of the run.
     pub index_events_applied: BTreeMap<String, u64>,
@@ -225,9 +235,9 @@ const PREP_AHEAD: usize = 256;
 const SPIN_NS: u64 = 75_000;
 /// How often an idle engine issuer takes in finished admissions (fixed mode).
 const ADMISSION_POLL_NS: u64 = 100_000;
-/// Saturation: with the admission window full and no admission finishing for this
-/// long, trace time moves to the next engine action.
-const STALL_NS: u64 = 10_000_000;
+/// Saturation: a full admission window that the router takes nothing from for this
+/// long fails the run.
+const ADMISSION_TIMEOUT_NS: u64 = 30_000_000_000;
 /// How long the end of a run waits for admissions and lifecycle tasks.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -291,14 +301,12 @@ struct Shared {
     requests_stopped: AtomicBool,
     /// The run is over, or failed: every wait gives up.
     stop: AtomicBool,
-    /// Admissions finished, booked or not.
-    finished: AtomicU64,
+    /// Admissions issued and not yet answered.
     outstanding: AtomicUsize,
     booked_in_flight: AtomicU64,
     pending_tasks: AtomicUsize,
     failed: AtomicUsize,
     events_issued: AtomicU64,
-    stall_advances: AtomicU64,
     dropped_worker_marks: AtomicU64,
     caches: KvCaches,
     failure_samples: Mutex<Vec<String>>,
@@ -326,6 +334,12 @@ impl Shared {
     fn settled(&self) -> bool {
         self.requests_stopped.load(Ordering::Acquire)
             && self.outstanding.load(Ordering::Acquire) == 0
+    }
+
+    /// Saturation: admissions issued, not yet answered, and not in the scheduler's queue.
+    fn admissions_with_router(&self) -> usize {
+        let outstanding = self.outstanding.load(Ordering::Acquire);
+        outstanding.saturating_sub(self.host.partition.scheduler().pending_count())
     }
 
     fn fail(&self, message: String) {
@@ -422,13 +436,11 @@ fn replay(
         engine_slack_us: config.limits.engine_lag_us,
         requests_stopped: AtomicBool::new(false),
         stop: AtomicBool::new(false),
-        finished: AtomicU64::new(0),
         outstanding: AtomicUsize::new(0),
         booked_in_flight: AtomicU64::new(0),
         pending_tasks: AtomicUsize::new(0),
         failed: AtomicUsize::new(0),
         events_issued: AtomicU64::new(0),
-        stall_advances: AtomicU64::new(0),
         dropped_worker_marks: AtomicU64::new(0),
         caches: KvCaches::new(
             params.workers,
@@ -451,8 +463,7 @@ fn replay(
         .unzip();
 
     let mut engine_lags = Vec::new();
-    let mut request_lags = Vec::new();
-    let mut harness_wait_ns = 0;
+    let mut issued = Issued::default();
     let mut samples = Vec::new();
     let mut window = None;
     std::thread::scope(|scope| -> Result<()> {
@@ -516,7 +527,7 @@ fn replay(
             issue_requests(shared, prep_receivers)
         })?;
 
-        (request_lags, harness_wait_ns) = requests.join().expect("request issuer panicked")?;
+        issued = requests.join().expect("request issuer panicked")?;
         for issuer in engines {
             engine_lags.extend(issuer.join().expect("engine issuer panicked")?);
         }
@@ -538,9 +549,8 @@ fn replay(
     Ok(analyze(
         &shared,
         config,
-        request_lags,
+        issued,
         engine_lags,
-        harness_wait_ns,
         samples,
         window,
     ))
@@ -549,16 +559,26 @@ fn replay(
 /// A request's prompt tokens and their block hashes, prepared off the router's CPUs.
 type PreparedPrompt = Result<(Vec<u32>, PromptBlocks)>;
 
-/// Issues each request at its arrival. Returns the window requests' issue lags
-/// (fixed mode) and their weighted waits on the bench's own threads (saturation).
-fn issue_requests(
-    shared: &Arc<Shared>,
-    prep: Vec<Receiver<PreparedPrompt>>,
-) -> Result<(Vec<u64>, u64)> {
-    let mut lags = Vec::new();
-    let mut harness_wait_ns = 0;
+/// What the request issuer measured over the window's requests.
+#[derive(Default)]
+struct Issued {
+    /// Fixed mode: how late each was issued, in ns.
+    lags: Vec<u64>,
+    /// Saturation: the waits on the bench's own threads, each weighted by the larger
+    /// share of admission slots free at its start or its end.
+    harness_wait_ns: u64,
+    /// Admissions in the router's queue as each was issued.
+    queued: Vec<u64>,
+}
+
+/// Issues each request at its arrival.
+fn issue_requests(shared: &Arc<Shared>, prep: Vec<Receiver<PreparedPrompt>>) -> Result<Issued> {
+    let mut issued = Issued::default();
+    let saturation = matches!(shared.mode, Mode::Saturation { .. });
     for (index, request) in shared.corpus.requests.iter().enumerate() {
         let waited_from = shared.clock.now_ns();
+        let taken_at_start = (saturation && shared.in_window(request.arrival_us))
+            .then(|| shared.admissions_with_router());
         let (tokens, prompt) = prep[index % prep.len()]
             .recv()
             .context("prompt preparation stopped")??;
@@ -568,7 +588,9 @@ fn issue_requests(
                 let deadline = shared.deadline_ns(request.arrival_us) + TIE_NS;
                 shared.clock.wait_until(deadline);
                 if shared.in_window(request.arrival_us) {
-                    lags.push(shared.clock.now_ns().saturating_sub(deadline));
+                    issued
+                        .lags
+                        .push(shared.clock.now_ns().saturating_sub(deadline));
                 }
             }
             Mode::Saturation { admission_window } => {
@@ -576,19 +598,23 @@ fn issue_requests(
                     .virtual_us
                     .fetch_max(request.arrival_us, Ordering::AcqRel);
                 wait_for_engines(shared, request.arrival_us)?;
-                if shared.in_window(request.arrival_us) {
-                    // Only this thread issues, so the slots free now are the most that were
-                    // free during the wait.
+                if let Some(taken_at_start) = taken_at_start {
+                    // The count falls as the router answers and rises as it takes queued
+                    // admissions back in, so weight the wait by the fewer taken at either end.
                     let waited_ns = u128::from(shared.clock.now_ns() - waited_from);
-                    let outstanding = shared.outstanding.load(Ordering::Acquire);
-                    let free = admission_window.saturating_sub(outstanding) as u128;
-                    harness_wait_ns += (waited_ns * free / admission_window as u128) as u64;
+                    let taken = taken_at_start.min(shared.admissions_with_router());
+                    let free = admission_window.saturating_sub(taken) as u128;
+                    issued.harness_wait_ns += (waited_ns * free / admission_window as u128) as u64;
                 }
                 wait_for_admission_slot(shared, admission_window)?;
             }
         }
         if shared.stopped() {
             bail!("the run stopped");
+        }
+        if shared.in_window(request.arrival_us) {
+            let queued = shared.host.partition.scheduler().pending_count();
+            issued.queued.push(queued as u64);
         }
         shared.slots[index]
             .issued_ns
@@ -598,7 +624,7 @@ fn issue_requests(
             .handle
             .spawn(admit(Arc::clone(shared), index, tokens, prompt));
     }
-    Ok((lags, harness_wait_ns))
+    Ok(issued)
 }
 
 /// Saturation: wait until the engine issuers have applied everything due more than
@@ -619,39 +645,23 @@ fn wait_for_engines(shared: &Shared, arrival_us: u64) -> Result<()> {
     Ok(())
 }
 
-/// Saturation: wait for room in the admission window. A router that queues
-/// requests until prefills complete can hold every slot waiting on an engine
-/// action; trace time then moves to the next one, as it would in a deployment.
+/// Saturation: wait for room in the admission window. Only admissions with the
+/// router take room, so the wait ends on the router's own work and never needs
+/// trace time to move.
 fn wait_for_admission_slot(shared: &Shared, admission_window: usize) -> Result<()> {
     let mut spins = 0u32;
-    let mut finished = shared.finished.load(Ordering::Acquire);
-    let mut idle_since = shared.clock.now_ns();
-    let mut stalled = false;
-    while shared.outstanding.load(Ordering::Acquire) >= admission_window {
+    let since = shared.clock.now_ns();
+    while shared.admissions_with_router() >= admission_window {
         if shared.stopped() {
             bail!("the run stopped");
         }
-        let now = shared.clock.now_ns();
-        let latest = shared.finished.load(Ordering::Acquire);
-        if latest != finished {
-            finished = latest;
-            idle_since = now;
-            stalled = false;
-        } else if stalled || now - idle_since > STALL_NS {
-            // Run trace time through engine actions until an admission finishes.
-            if !stalled {
-                stalled = true;
-                shared.stall_advances.fetch_add(1, Ordering::Relaxed);
-            }
-            let next = shared
-                .issuer_next_us
-                .iter()
-                .map(|next| next.load(Ordering::Acquire))
-                .min()
-                .unwrap_or(UNSET);
-            if next != UNSET {
-                shared.virtual_us.fetch_max(next, Ordering::AcqRel);
-            }
+        if shared.clock.now_ns() - since > ADMISSION_TIMEOUT_NS {
+            bail!(
+                "the router took in no admission for {} s: {} unanswered, {} of them queued",
+                ADMISSION_TIMEOUT_NS / 1_000_000_000,
+                shared.outstanding.load(Ordering::Acquire),
+                shared.host.partition.scheduler().pending_count()
+            );
         }
         backoff(&mut spins);
     }
@@ -1052,7 +1062,6 @@ async fn admit(shared: Arc<Shared>, index: usize, tokens: Vec<u32>, prompt: Prom
             .core()
             .run_selection(SelectionOperation {
                 key: shared.host.partition.key().clone(),
-                accounting_attribution: AccountingAttribution::default(),
                 prompt: request.view(),
                 router_config_override: None,
                 expected_output_tokens: None,
@@ -1109,7 +1118,6 @@ async fn admit(shared: Arc<Shared>, index: usize, tokens: Vec<u32>, prompt: Prom
     // The request's engine issuer does its cache work and lifecycle actions.
     let engines = &shared.admissions;
     let _ = engines[index % engines.len()].send((index, booked));
-    shared.finished.fetch_add(1, Ordering::Release);
     shared.outstanding.fetch_sub(1, Ordering::AcqRel);
 }
 
@@ -1122,7 +1130,6 @@ async fn mark_prefill_complete(shared: &Shared, index: usize) {
         worker: booking.worker,
         data: ActiveSequenceEventData::MarkPrefillCompleted,
         router_id: booking.worker.worker_id,
-        lora_name: None,
         origin: ActiveSequenceEventOrigin::Worker,
     };
     // A full channel drops the mark, as the frontend's ingress does; it counts them too.
@@ -1168,9 +1175,8 @@ fn percentiles(values: Vec<u64>) -> Option<PercentileStats<u64>> {
 fn analyze(
     shared: &Shared,
     config: &RunConfig,
-    request_lags: Vec<u64>,
+    issued: Issued,
     engine_lags: Vec<u64>,
-    harness_wait_ns: u64,
     samples: Vec<Sample>,
     window: Option<Counters>,
 ) -> RunResult {
@@ -1224,11 +1230,11 @@ fn analyze(
     let achieved_rps = admitted as f64 * 1e9 / window_wall_ns.max(1) as f64;
 
     let failed = shared.failed.load(Ordering::Relaxed);
-    let request_issue_lag_ns = percentiles(request_lags);
+    let request_issue_lag_ns = percentiles(issued.lags);
     let engine_issue_lag_ns = percentiles(engine_lags);
     let admission_latency_ns = percentiles(admission);
     let harness_wait_share = matches!(shared.mode, Mode::Saturation { .. })
-        .then(|| harness_wait_ns as f64 / window_wall_ns.max(1) as f64);
+        .then(|| issued.harness_wait_ns as f64 / window_wall_ns.max(1) as f64);
     let p99 = |stats: Option<PercentileStats<u64>>| stats.map_or(0, |stats| stats.p99);
 
     let mut failure_reasons = Vec::new();
@@ -1302,10 +1308,10 @@ fn analyze(
         request_issue_lag_ns,
         engine_issue_lag_ns,
         harness_wait_share,
-        stall_advances: shared.stall_advances.load(Ordering::Relaxed),
         dropped_worker_marks,
         booked_in_flight: over_window(|sample| sample.booked_in_flight),
         admissions_waiting: over_window(|sample| sample.outstanding),
+        admissions_queued: percentiles(issued.queued),
         booked_at_end: shared.booked_in_flight.load(Ordering::Acquire),
         index_events_applied: shared.host.index_events_applied(),
         max_index_backlog,

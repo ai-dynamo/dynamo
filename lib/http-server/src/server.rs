@@ -12,7 +12,7 @@ use crate::lifecycle::ServiceObserver;
 use anyhow::{Context, Result};
 use dynamo_runtime::config::environment_names::llm as env_llm;
 use std::net::{IpAddr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use std::{future::Future, pin::pin, time::Duration};
@@ -160,6 +160,19 @@ pub struct HttpServer {
     protocol: &'static str,
 }
 
+/// Build a rustls [`TlsAcceptor`] supporting HTTP/2 and HTTP/1.1 from PEM files.
+pub fn build_tls_acceptor(
+    cert_path: &Path,
+    key_path: &Path,
+    client_ca_cert_path: Option<&Path>,
+) -> Result<TlsAcceptor> {
+    let mut server_config =
+        dynamo_runtime::tls_utils::server_tls_config(cert_path, key_path, client_ca_cert_path)
+            .context("Failed to create TLS config")?;
+    server_config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    Ok(TlsAcceptor::from(Arc::new(server_config)))
+}
+
 impl HttpServer {
     /// Bind and prepare TLS before the caller starts background tasks.
     pub async fn prepare(
@@ -167,10 +180,6 @@ impl HttpServer {
         config: HttpServerConfig,
         listener: Option<TcpListener>,
     ) -> Result<Self> {
-        let address = format!("{}:{}", config.host, config.port);
-        let protocol = if config.enable_tls { "HTTPS" } else { "HTTP" };
-        tracing::info!(protocol, address, "Starting HTTP(S) service");
-
         let tls = if config.enable_tls {
             let cert_path = config
                 .tls_cert_path
@@ -180,22 +189,33 @@ impl HttpServer {
                 .tls_key_path
                 .as_ref()
                 .ok_or_else(|| anyhow::anyhow!("TLS private key path not provided"))?;
-            let mut server_config = dynamo_runtime::tls_utils::server_tls_config(
+            Some(build_tls_acceptor(
                 cert_path,
                 key_path,
                 config.tls_client_ca_cert_path.as_deref(),
-            )
-            .context("Failed to create TLS config")?;
-            server_config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-            Some(tokio_rustls::TlsAcceptor::from(Arc::new(server_config)))
+            )?)
         } else {
             None
         };
+        Self::prepare_with_tls(router, &config.host, config.port, tls, listener).await
+    }
+
+    /// Bind using an already-constructed [`TlsAcceptor`] (or plaintext when `None`).
+    pub async fn prepare_with_tls(
+        router: Router,
+        host: &str,
+        port: u16,
+        tls: Option<TlsAcceptor>,
+        listener: Option<TcpListener>,
+    ) -> Result<Self> {
+        let address = format!("{host}:{port}");
+        let protocol = if tls.is_some() { "HTTPS" } else { "HTTP" };
+        tracing::info!(protocol, address, "Starting HTTP(S) service");
 
         let listener = match listener {
             Some(l) => l,
             None => {
-                let addr = listen_socket_addr(&config.host, config.port)?;
+                let addr = listen_socket_addr(host, port)?;
                 bind_listener(addr).map_err(|e| {
                     tracing::error!(
                         protocol = %protocol,
@@ -207,7 +227,7 @@ impl HttpServer {
                         std::io::ErrorKind::AddrInUse => anyhow::anyhow!(
                             "Failed to start {} server: port {} already in use. Use --http-port to specify a different port.",
                             protocol,
-                            config.port
+                            port
                         ),
                         _ => anyhow::anyhow!(
                             "Failed to start {} server on {}: {}",
@@ -235,6 +255,21 @@ impl HttpServer {
         self.tls.clone()
     }
 
+    /// Serve until `shutdown` resolves with the remaining connection-close grace period.
+    ///
+    /// Use this when an outer host owns the [`ServiceObserver`] drain state machine.
+    pub async fn serve_with_shutdown(self, shutdown: impl Future<Output = Duration>) -> Result<()> {
+        serve(
+            self.listener,
+            self.tls,
+            self.router,
+            write_idle_timeout(),
+            shutdown,
+        )
+        .await;
+        Ok(())
+    }
+
     /// Serve while admitted response bodies drain before cancelling service state.
     pub async fn serve(
         self,
@@ -260,14 +295,7 @@ impl HttpServer {
             }
             shutdown_timeout.saturating_sub(drain_started.elapsed())
         };
-        serve(
-            self.listener,
-            self.tls,
-            self.router,
-            write_idle_timeout(),
-            shutdown,
-        )
-        .await;
+        self.serve_with_shutdown(shutdown).await?;
         state.start_stopping();
         state_cancel.cancel();
         Ok(())

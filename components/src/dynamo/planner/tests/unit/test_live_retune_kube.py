@@ -331,11 +331,69 @@ def test_list_pods_builds_pod_info(kube):
         ready=True,
         terminating=False,
         labels={"nvidia.com/dynamo-component-type": "frontend"},
-        admin_port=9100,  # the main container's env, not the sidecar's
         restarts=2,  # the main container's
     )
     assert (pods[1].ready, pods[1].terminating, pods[1].ip) == (False, True, None)
-    assert pods[2].admin_port is None  # no admin API
+    assert not hasattr(pods[2], "admin_port")  # no raw Pod-env interpretation
+
+
+@pytest.mark.parametrize(
+    ("mount", "claim", "obscuring_mounts", "expected"),
+    [
+        ({}, {}, [], {"/trace": "traces"}),
+        ({"readOnly": True}, {}, [], {}),
+        ({}, {"readOnly": True}, [], {}),
+        ({"subPath": "somewhere"}, {}, [], {}),
+        ({"subPathExpr": "$(POD_NAME)"}, {}, [], {}),
+        ({}, {}, [{"name": "nested", "mountPath": "/trace/segments"}], {}),
+        ({}, {}, [{"name": "nested", "mountPath": "/trace"}], {}),
+        (
+            {},
+            {},
+            [{"name": "nested", "mountPath": "/trace-other"}],
+            {"/trace": "traces"},
+        ),
+    ],
+    ids=[
+        "writable",
+        "mount-readonly",
+        "claim-readonly",
+        "subpath",
+        "subpath-expr",
+        "shadowed-child",
+        "shadowed-root",
+        "neighbor",
+    ],
+)
+def test_list_pods_projects_actual_main_pvc_mounts(
+    kube, mount, claim, obscuring_mounts, expected
+):
+    retune_kube, transport = kube
+    target = _pod(
+        "p",
+        containers=[
+            {
+                "name": "sidecar",
+                "volumeMounts": [{"name": "nested", "mountPath": "/trace"}],
+            },
+            {
+                "name": "main",
+                "volumeMounts": [
+                    {"name": "capture", "mountPath": "/trace", **mount},
+                    *obscuring_mounts,
+                ],
+            },
+        ],
+    )
+    target["spec"]["volumes"] = [
+        {"name": "capture", "persistentVolumeClaim": {"claimName": "traces", **claim}},
+        {"name": "nested", "emptyDir": {}},
+    ]
+    transport.reply({"kind": "PodList", "apiVersion": "v1", "items": [target]})
+
+    (actual,) = retune_kube.list_pods("x=y")
+
+    assert actual.pvc_mounts == expected
 
 
 def _admin_pod(*env: dict) -> dict:
@@ -355,7 +413,7 @@ ENABLED = {"name": "DYN_ENABLE_FRONTEND_ADMIN_API", "value": "true"}
         ((ENABLED, {"name": "DYN_FRONTEND_ADMIN_PORT", "value": "$(PORT)"}), None),
     ],
 )
-def test_list_pods_reads_the_admin_port_from_the_main_env(kube, env, port):
+def test_list_pods_does_not_interpret_admin_environment(kube, env, port):
     retune_kube, transport = kube
     transport.reply(
         {
@@ -365,7 +423,7 @@ def test_list_pods_reads_the_admin_port_from_the_main_env(kube, env, port):
             "items": [_admin_pod(*env)],
         }
     )
-    assert retune_kube.list_pods("x=y").pop().admin_port == port
+    assert not hasattr(retune_kube.list_pods("x=y").pop(), "admin_port")
 
 
 def test_leases_round_trip_raw_json(kube):

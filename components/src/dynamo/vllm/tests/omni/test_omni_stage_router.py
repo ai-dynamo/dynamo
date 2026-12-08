@@ -4,6 +4,7 @@
 """Unit tests for OmniStageRouter."""
 
 import asyncio
+import logging
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -333,6 +334,143 @@ async def test_generate_delegates_formatting_to_output_formatter(nvext, expected
         output_format="jpeg",
         **expected_steps,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("enum_values", [("ok",), ()], ids=["valid", "invalid"])
+async def test_json_schema_without_stage_metadata_rejected_before_stage_dispatch(
+    streaming, enum_values
+):
+    client = SimpleNamespace(round_robin=AsyncMock())
+    router = _make_router(
+        [_make_stage_cfg(0)], {"stage0": client}, output_modalities=["text"]
+    )
+    request = {
+        "messages": [{"role": "user", "content": "Respond with JSON"}],
+        "stream": streaming,
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "answer",
+                "schema": {"type": "string", "enum": list(enum_values)},
+            },
+        },
+    }
+
+    with pytest.raises(InvalidArgument) as caught:
+        _ = [chunk async for chunk in router.generate(request, context=None)]
+
+    assert str(caught.value) == (
+        "response_format.type=json_schema is not supported by this "
+        "Dynamo vLLM-Omni configuration"
+    )
+    client.round_robin.assert_not_awaited()
+    router._formatter.format.assert_not_awaited()
+
+
+def _text_stage_cfg(stage_id=0, **overrides):
+    config = _make_stage_cfg(stage_id)
+    config.stage_type = "llm"
+    config.is_comprehension = True
+    config.final_output = True
+    config.final_output_type = "text"
+    for key, value in overrides.items():
+        setattr(config, key, value)
+    return config
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize(
+    "output_modalities",
+    [
+        ("text", "audio"),
+        ("audio", "text"),
+        ("text", "image"),
+        ("image", "text"),
+        ("text", "video"),
+        ("video", "text"),
+    ],
+    ids=lambda modes: "-".join(modes),
+)
+async def test_json_schema_forwarded_raw_to_supported_single_text_stage(
+    streaming, output_modalities
+):
+    received = []
+
+    async def stage0_handler(request):
+        received.append(request)
+        return {"shm_meta": {"name": "result"}, "finished": True}
+
+    modalities = list(output_modalities)
+    router = _make_router(
+        [_text_stage_cfg()],
+        {"stage0": _StageClient(stage0_handler)},
+        output_modalities=modalities,
+    )
+
+    async def format_output(_output, _request_id, request_type, _context, **_kwargs):
+        assert request_type == RequestType.CHAT_COMPLETION
+        yield {"choices": [{"delta": {"content": "ok"}}]}
+
+    router._format_output = format_output
+    request = {
+        "messages": [{"role": "user", "content": "Respond with JSON"}],
+        "stream": streaming,
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "answer",
+                "schema": {"type": "string", "enum": ["ok"]},
+            },
+        },
+    }
+
+    chunks = [chunk async for chunk in router.generate(request, context=None)]
+
+    assert chunks == [{"choices": [{"delta": {"content": "ok"}}]}]
+    assert len(received) == 1
+    assert received[0]["response_format"] == request["response_format"]
+    assert "sampling_params_list" not in received[0]
+    assert router.config.output_modalities is modalities
+    assert modalities == list(output_modalities)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize(
+    "topology", ["text-then-audio", "later-text", "ambiguous-text"]
+)
+async def test_json_schema_rejects_unsupported_staged_topology(topology, streaming):
+    text = _text_stage_cfg()
+    other = _text_stage_cfg(1, is_comprehension=False, final_output_type="audio")
+    if topology == "later-text":
+        text, other = (
+            _text_stage_cfg(0, is_comprehension=False, final_output=False),
+            _text_stage_cfg(1),
+        )
+    elif topology == "ambiguous-text":
+        other = _text_stage_cfg(1)
+    clients = {
+        "stage0": SimpleNamespace(round_robin=AsyncMock()),
+        "stage1": SimpleNamespace(round_robin=AsyncMock()),
+    }
+    router = _make_router([text, other], clients, output_modalities=["text"])
+    request = {
+        "messages": [{"role": "user", "content": "Respond with JSON"}],
+        "stream": streaming,
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {"name": "answer", "schema": {"type": "string"}},
+        },
+    }
+
+    with pytest.raises(InvalidArgument, match="not supported"):
+        _ = [chunk async for chunk in router.generate(request, context=None)]
+
+    for client in clients.values():
+        client.round_robin.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -774,17 +912,25 @@ async def test_nothing_a_client_sends_selects_cmaf_in_the_router():
 
 @pytest.mark.asyncio
 async def test_cmaf_failure_becomes_a_failed_response_not_a_bare_end(
-    fake_cmaf_encoder,
+    fake_cmaf_encoder, caplog
 ):
-    """A failure after frames went out still ends the stream with an error."""
+    """A failure after frames went out still ends the stream with an error.
+
+    The error the client gets names the request and nothing else: the
+    encoder's own text, which can quote ffmpeg's stderr, stays in the log.
+    """
     import numpy as np
 
     from dynamo.vllm.omni.output_formatter import OutputFormatter
 
+    private = "PRIVATE-SENTINEL /srv/models/secret.bin: Permission denied"
+
     class _Failing(fake_cmaf_encoder.cls):
         async def finish(self):
             """Fail like an ffmpeg exit after frames went out."""
-            raise RuntimeError("ffmpeg libvpx-vp9 CMAF encode failed (exit 1)")
+            raise RuntimeError(
+                f"ffmpeg libvpx-vp9 CMAF encode failed (exit 1): {private}"
+            )
             yield  # unreachable; keeps finish an async generator
 
     fake_cmaf_encoder.cls = _Failing
@@ -793,27 +939,34 @@ async def test_cmaf_failure_becomes_a_failed_response_not_a_bare_end(
     )
     router = _cmaf_router(OutputFormatter(model_name="test-model"))
 
-    chunks = await _router_chunks(
-        router, {"prompt": "x", "extra_args": {"cmaf_stream": True}}, result
-    )
+    with caplog.at_level(logging.ERROR, logger=stage_router.logger.name):
+        chunks = await _router_chunks(
+            router, {"prompt": "x", "extra_args": {"cmaf_stream": True}}, result
+        )
 
     assert [chunk["cmaf"] for chunk in chunks[:-1]] == ["cmaf:metadata", "cmaf:init"]
     assert chunks[-1]["status"] == "failed"
-    assert "CMAF encode failed (exit 1)" in chunks[-1]["error"]
+    assert chunks[-1]["error"] == "CMAF video stream failed (request r)"
     assert chunks[-1]["cmaf"] is None
+    assert "PRIVATE-SENTINEL" not in repr(chunks)
+    # The operator still gets the detail, under the same request id.
+    assert "CMAF stream failed for r: ffmpeg libvpx-vp9" in caplog.text
+    assert private in caplog.text
     assert fake_cmaf_encoder.enc.closed
 
 
 @pytest.mark.asyncio
-async def test_cmaf_fetch_failure_becomes_a_failed_response():
+async def test_cmaf_fetch_failure_becomes_a_failed_response(caplog):
     """A final stage that delivers nothing is reported, not streamed as empty."""
     from dynamo.vllm.omni.output_formatter import OutputFormatter
 
     router = _cmaf_router(OutputFormatter(model_name="test-model"))
     stage_output = SimpleNamespace(stage_connector_refs=None, shm_meta=None)
 
-    chunks = [c async for c in router._stream_cmaf(stage_output, "r", {})]
+    with caplog.at_level(logging.ERROR, logger=stage_router.logger.name):
+        chunks = [c async for c in router._stream_cmaf(stage_output, "r", {})]
 
     assert len(chunks) == 1
     assert chunks[0]["status"] == "failed"
-    assert "Final stage produced no output" in chunks[0]["error"]
+    assert chunks[0]["error"] == "CMAF video stream failed (request r)"
+    assert "Final stage produced no output" in caplog.text
