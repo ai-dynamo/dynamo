@@ -4,11 +4,8 @@
 //! Project runtime LoRA errors before they reach frontend diagnostics or clients.
 
 use super::{FinishReason, llm_backend::BackendOutput};
+use dynamo_error::{DynamoError, ErrorClass, PublicDetails, annotated::Annotated};
 use dynamo_lora::runtime::public_error_code;
-use dynamo_runtime::{
-    error::{DynamoError, ErrorClass, PublicDetails},
-    protocols::annotated::Annotated,
-};
 
 pub const FAILURE_MESSAGE: &str = "runtime_lora_request_failed";
 const RESOLVE_TIMEOUT: &str = "runtime_lora_resolve_timeout";
@@ -37,7 +34,7 @@ struct LegacyError {
 }
 
 fn legacy_error(message: &str) -> Option<LegacyError> {
-    (message.len() <= dynamo_runtime::error::Diagnostic::MAX_BYTES)
+    (message.len() <= dynamo_error::Diagnostic::MAX_BYTES)
         .then(|| serde_json::from_str::<LegacyError>(message).ok())
         .flatten()
         .filter(|error| (400..=599).contains(&error.code))
@@ -51,7 +48,7 @@ fn legacy_comment(comments: &[String]) -> Option<LegacyError> {
             let separators = comments.len().checked_sub(1)?.checked_mul(2)?;
             comments.iter().try_fold(separators, |size, comment| {
                 size.checked_add(comment.len())
-                    .filter(|size| *size <= dynamo_runtime::error::Diagnostic::MAX_BYTES)
+                    .filter(|size| *size <= dynamo_error::Diagnostic::MAX_BYTES)
             })?;
             legacy_error(&comments.join(", "))
         }
@@ -168,7 +165,7 @@ pub fn project_backend_output(response: &mut Annotated<BackendOutput>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dynamo_runtime::error::{ErrorClass, ErrorReason, PublicDetails, RetryHint};
+    use dynamo_error::{ErrorClass, ErrorReason, PublicDetails, RetryHint};
 
     const SECRET: &str = "wandb-artifact:///team/private?token=secret";
 
@@ -300,9 +297,7 @@ mod tests {
             let envelope = serde_json::json!({"code": status, "message": message}).to_string();
             let typed = DynamoError::builder()
                 .error_type(match status {
-                    422 => {
-                        ErrorClass::Backend(dynamo_runtime::error::BackendError::InvalidArgument)
-                    }
+                    422 => ErrorClass::Backend(dynamo_error::BackendError::InvalidArgument),
                     _ => ErrorClass::Unavailable,
                 })
                 .diagnostic(envelope.clone())
@@ -335,7 +330,7 @@ mod tests {
     #[test]
     fn runtime_legacy_status_does_not_promote_incompatible_semantic_identity() {
         for class in [
-            ErrorClass::Backend(dynamo_runtime::error::BackendError::Unknown),
+            ErrorClass::Backend(dynamo_error::BackendError::Unknown),
             ErrorClass::Unavailable,
             ErrorClass::InvalidRequest,
         ] {
@@ -379,7 +374,7 @@ mod tests {
             503,
             504,
             529,
-            dynamo_runtime::error::http::overload_status_code().as_u16(),
+            dynamo_error::http::overload_status_code().as_u16(),
         ] {
             for message in [SECRET, "invalid_lora_adapter"] {
                 let mut response = Annotated {

@@ -4,9 +4,9 @@
 use anyhow::Error;
 use async_stream::stream;
 use base64::Engine as _;
+use dynamo_discovery::types::openai::audios::OpenAIAudiosStreamingEngine;
+use dynamo_discovery::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine;
 use dynamo_error::http::HttpError;
-use dynamo_frontend_protocols::types::openai::audios::OpenAIAudiosStreamingEngine;
-use dynamo_frontend_protocols::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine;
 use dynamo_frontend_protocols::{
     Annotated,
     codec::SseLineCodec,
@@ -2631,6 +2631,44 @@ async fn test_anthropic_pre_commit_disconnect_is_metered_as_cancelled() {
     task.await.unwrap();
 }
 
+/// A non-streaming response assembled after the client hung up is never
+/// delivered, so it is metered as a cancellation, as chat and Responses do.
+#[tokio::test]
+async fn test_anthropic_unary_disconnect_is_metered_as_cancelled() {
+    let engine = Arc::new(SilentEngine::new(OnKill::EndStream));
+    let (port, metrics, cancel_token, task) =
+        start_anthropic_first_event_service(engine.clone()).await;
+
+    let mut body = anthropic_stream_body();
+    body["stream"] = serde_json::json!(false);
+    let request_task = tokio::spawn(async move {
+        reqwest::Client::new()
+            .post(format!("http://localhost:{port}/v1/messages"))
+            .json(&body)
+            .send()
+            .await
+    });
+
+    engine.wait_for_started().await;
+    request_task.abort();
+    assert!(request_task.await.unwrap_err().is_cancelled());
+    engine.wait_for_cancellation().await;
+
+    wait_for_counter(
+        &metrics,
+        DELAYED_ERROR_MODEL,
+        &Endpoint::AnthropicMessages,
+        &RequestType::Unary,
+        &Status::Error,
+        &ErrorType::Cancelled,
+        1,
+    )
+    .await;
+
+    cancel_token.cancel();
+    task.await.unwrap();
+}
+
 /// A disconnect during the pre-commit wait is one disconnect, metered as a
 /// cancellation, whatever the backend does with the kill.
 ///
@@ -3695,9 +3733,9 @@ async fn test_pooling_family_validation_errors_are_metered() {
 // (back to a hardcoded generic 500) fails the 400 test below.
 // =============================================================================
 
+use dynamo_discovery::types::openai::images::OpenAIImagesStreamingEngine;
 use dynamo_frontend_protocols::openai::images::{NvCreateImageRequest, NvImagesResponse};
 use dynamo_frontend_protocols::openai::videos::{NvCreateVideoRequest, NvVideosResponse};
-use dynamo_frontend_protocols::types::openai::images::OpenAIImagesStreamingEngine;
 
 /// Images engine whose stream carries a single error annotation, emulating a
 /// worker that raised during generation (Annotated::from_err on the wire).

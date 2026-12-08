@@ -22,43 +22,43 @@ use dynamo_model_card::readiness::{ReadinessUnit, evaluate_readiness};
 use dynamo_router_protocol::worker_type::WorkerType;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TopologyReadinessState {
+pub(crate) enum TopologyReadinessState {
     Ready,
     Unavailable,
     Unknown,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TopologyMember {
-    pub endpoint: EndpointId,
-    pub roles: Vec<WorkerRole>,
-    pub pool_id: Option<PoolId>,
+pub(crate) struct TopologyMember {
+    pub(crate) endpoint: EndpointId,
+    pub(crate) roles: Vec<WorkerRole>,
+    pub(crate) pool_id: Option<PoolId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AdapterReadiness {
-    pub model: CanonicalModelId,
-    pub state: TopologyReadinessState,
-    pub missing_roles: Vec<WorkerRole>,
+pub(crate) struct AdapterReadiness {
+    pub(crate) model: CanonicalModelId,
+    pub(crate) state: TopologyReadinessState,
+    pub(crate) missing_roles: Vec<WorkerRole>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TopologyEntry {
-    pub namespace: String,
-    pub model: CanonicalModelId,
-    pub state: TopologyReadinessState,
-    pub present_roles: Vec<WorkerRole>,
-    pub missing_roles: Vec<WorkerRole>,
-    pub members: Vec<TopologyMember>,
-    pub duplicate_role_endpoints: Vec<WorkerRole>,
-    pub legacy_fallback_active: bool,
-    pub adapters: Vec<AdapterReadiness>,
+pub(crate) struct TopologyEntry {
+    pub(crate) namespace: String,
+    pub(crate) model: CanonicalModelId,
+    pub(crate) state: TopologyReadinessState,
+    pub(crate) present_roles: Vec<WorkerRole>,
+    pub(crate) missing_roles: Vec<WorkerRole>,
+    pub(crate) members: Vec<TopologyMember>,
+    pub(crate) duplicate_role_endpoints: Vec<WorkerRole>,
+    pub(crate) legacy_fallback_active: bool,
+    pub(crate) adapters: Vec<AdapterReadiness>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct TopologySnapshot {
-    pub revision: u64,
-    pub entries: Vec<TopologyEntry>,
+pub(crate) struct TopologySnapshot {
+    pub(crate) revision: u64,
+    pub(crate) entries: Vec<TopologyEntry>,
 }
 
 #[derive(Default)]
@@ -530,8 +530,11 @@ mod tests {
             generation: 1,
             domain: Some(domain),
             namespace: endpoint.namespace,
-            registrations: vec![CanonicalModelRegistration::new(
-                model(canonical_model),
+            registrations: vec![CanonicalModelRegistration::with_target(
+                model(canonical_model).clone(),
+                ModelTarget::Base {
+                    base_model: model(canonical_model),
+                },
                 Vec::new(),
             )],
             models: vec![canonical_model.to_string()],
@@ -937,7 +940,7 @@ mod tests {
         ]);
         let complete_catalog = catalog(&view, 1);
         let catalog_without_encode = PoolCatalogSnapshot::new(
-            complete_catalog.identity(),
+            PoolRelayIdentity::new(7, 11),
             complete_catalog.revision(),
             complete_catalog
                 .pools()

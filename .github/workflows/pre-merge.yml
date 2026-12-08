@@ -463,6 +463,12 @@ jobs:
       # reused. They only take runner disk, which this job has run out of.
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      # Datadog Test Optimization. Job-level so every cargo test step below
+      # reports under the same service/env/team as the Python lanes.
+      DD_ENV: ci
+      DD_TAGS: team:dynamo
+      DD_CIVISIBILITY_ITR_ENABLED: 'false'
+      DD_CIVISIBILITY_FLAKY_RETRY_ENABLED: 'false'
     steps:
     - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
       with:
@@ -479,6 +485,18 @@ jobs:
       run: |
         cargo-deny --version || cargo install cargo-deny@0.19.0
         cargo-deny -L error --all-features check licenses bans --config ${{ github.workspace }}/deny.toml
+    # Placed after fmt and cargo-deny so only the test steps are wrapped: the
+    # action exports RUSTC_WORKSPACE_WRAPPER, which applies to later steps only.
+    # Skipped on fork pull requests, where secrets.DD_API_KEY is unavailable.
+    - name: Configure Datadog Test Optimization
+      if: ${{ github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository }}
+      uses: DataDog/test-visibility-github-action@84bb43cbbe2f35bfbb4e696d0c77344ea8623793  # v3.6.0
+      with:
+        languages: rust
+        service: ai-dynamo
+        api_key: ${{ secrets.DD_API_KEY }}
+        rust-tracer-version: v0.2.1
+        site: datadoghq.com
     # Have an explicit step to build tests first to separate time spent on build vs execution.
     - name: Compile Tests
       working-directory: ${{ matrix.dir }}
@@ -527,6 +545,12 @@ jobs:
       contents: read
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      # Datadog Test Optimization. Job-level so every cargo test step below
+      # reports under the same service/env/team as the Python lanes.
+      DD_ENV: ci
+      DD_TAGS: team:dynamo
+      DD_CIVISIBILITY_ITR_ENABLED: 'false'
+      DD_CIVISIBILITY_FLAKY_RETRY_ENABLED: 'false'
     steps:
     - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
       with:
@@ -538,6 +562,18 @@ jobs:
       run: |
         cargo-hack --version || cargo install cargo-hack@0.6.45 --locked
         cargo hack check --locked -p dynamo-kv-router --each-feature --all-targets
+    # Placed after cargo hack check so only the test and bench steps are wrapped:
+    # the action exports RUSTC_WORKSPACE_WRAPPER, which applies to later steps only.
+    # Skipped on fork pull requests, where secrets.DD_API_KEY is unavailable.
+    - name: Configure Datadog Test Optimization
+      if: ${{ github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository }}
+      uses: DataDog/test-visibility-github-action@84bb43cbbe2f35bfbb4e696d0c77344ea8623793  # v3.6.0
+      with:
+        languages: rust
+        service: ai-dynamo
+        api_key: ${{ secrets.DD_API_KEY }}
+        rust-tracer-version: v0.2.1
+        site: datadoghq.com
     - name: Run kv-router adapter feature tests
       # No workspace member enables the http adapter, so these tests run only here.
       run: cargo test --locked -p dynamo-kv-router --features http,ingest-zmq,replica-sync-zmq,peer-recovery,metrics --lib --tests

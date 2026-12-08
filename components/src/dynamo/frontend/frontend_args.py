@@ -765,7 +765,8 @@ class FrontendArgGroup(ArgGroup):
             env_var="DYN_GRPC_METRICS_PORT",
             default=8788,
             help=(
-                "HTTP metrics port for gRPC service (u16). Only used with --kserve-grpc-server. "
+                "HTTP port for the gRPC service's system routes (/health, /live, "
+                "/metrics) (u16). Only used with --kserve-grpc-server. "
                 "Defaults to 8788."
             ),
             arg_type=int,

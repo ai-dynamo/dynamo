@@ -23,12 +23,10 @@ pub use dynamo_protocols::validation::vllm::{
     validate_completion_logprobs as validate_logprobs, validate_min_p, validate_top_p,
 };
 
-use dynamo_runtime::config::{
-    env_is_truthy,
-    environment_names::llm::{
-        DYN_DISABLE_OPENAI_STRICT_SCHEMA_VALIDATION, DYN_IGNORE_OPENAI_FE_UNSUPPORTED_FIELDS,
-    },
+use dynamo_env_names::llm::{
+    DYN_DISABLE_OPENAI_STRICT_SCHEMA_VALIDATION, DYN_IGNORE_OPENAI_FE_UNSUPPORTED_FIELDS,
 };
+use dynamo_truthy::env_is_truthy;
 use serde_json::Value;
 
 /// Process-wide strict-schema policy, initialized before the HTTP service accepts requests.
@@ -1641,11 +1639,7 @@ mod tests {
         let error = result.expect_err("value must be rejected").into();
         assert_eq!(error.to_string(), expected);
         assert_eq!(error.chain().count(), 1);
-        assert!(
-            error
-                .downcast_ref::<dynamo_runtime::error::DynamoError>()
-                .is_none()
-        );
+        assert!(error.downcast_ref::<dynamo_error::DynamoError>().is_none());
     }
 
     #[test]

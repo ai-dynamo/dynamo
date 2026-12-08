@@ -38,9 +38,45 @@ MODES = {
     ("opencode", "act"): "build",
 }
 
+PASSTHROUGH_ENV_VARS = (
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TERM",
+    "TMPDIR",
+    "XDG_CONFIG_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_DATA_HOME",
+    "XDG_STATE_HOME",
+    "CLAUDE_CONFIG_DIR",
+    "CODEX_HOME",
+    "OPENCODE_CONFIG_DIR",
+    "NODE_EXTRA_CA_CERTS",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "REQUESTS_CA_BUNDLE",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "ALL_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
+    "all_proxy",
+    "NPM_CONFIG_CACHE",
+    "NPM_CONFIG_REGISTRY",
+    "NPM_CONFIG_USERCONFIG",
+)
+
 
 @dataclass(frozen=True)
 class HarnessConfig:
+    api_key: str
     command: tuple[str, ...]
     environment: dict[str, str]
     gateway_url: str | None
@@ -126,16 +162,30 @@ def build_config(args: argparse.Namespace) -> HarnessConfig:
     if not args.model.strip():
         raise ValueError("--model must not be empty")
     root_url, openai_url = normalize_base_url(args.base_url)
-    environment = dict(os.environ)
-    api_key = environment.get(args.api_key_env) or "dummy"
+    environment = {}
+    for name in PASSTHROUGH_ENV_VARS:
+        value = os.environ.get(name)
+        if value is not None:
+            environment[name] = value
+    api_key = os.environ.get(args.api_key_env) or "dummy"
     gateway_url = None
     session_model = args.model
 
     if args.harness == "claude":
         gateway_url = root_url
+        environment["ANTHROPIC_SMALL_FAST_MODEL"] = (
+            os.environ.get("ANTHROPIC_SMALL_FAST_MODEL") or args.model
+        )
+        # Disabling the attribution header preserves KV cache hits on Dynamo.
+        environment["CLAUDE_CODE_ATTRIBUTION_HEADER"] = (
+            os.environ.get("CLAUDE_CODE_ATTRIBUTION_HEADER") or "0"
+        )
+        gateway_hint_headers = os.environ.get("CLAUDE_CODE_GATEWAY_HINT_HEADERS")
+        if gateway_hint_headers:
+            environment["CLAUDE_CODE_GATEWAY_HINT_HEADERS"] = gateway_hint_headers
     elif args.harness == "codex":
         gateway_url = openai_url
-        codex_config_raw = environment.get("CODEX_CONFIG", "{}")
+        codex_config_raw = os.environ.get("CODEX_CONFIG", "{}")
         codex_config = json.loads(codex_config_raw)
         if not isinstance(codex_config, dict):
             raise ValueError("CODEX_CONFIG must contain a JSON object")
@@ -171,6 +221,7 @@ def build_config(args: argparse.Namespace) -> HarnessConfig:
         )
 
     return HarnessConfig(
+        api_key=api_key,
         command=COMMANDS[args.harness],
         environment=environment,
         gateway_url=gateway_url,
@@ -283,11 +334,10 @@ async def run(args: argparse.Namespace) -> None:
                 client_capabilities=capabilities,
             )
             if config.gateway_url:
-                api_key = config.environment.get(args.api_key_env) or "dummy"
                 headers = (
-                    {"x-api-key": api_key}
+                    {"x-api-key": config.api_key}
                     if args.harness == "claude"
-                    else {"Authorization": f"Bearer {api_key}"}
+                    else {"Authorization": f"Bearer {config.api_key}"}
                 )
                 gateway = {
                     "baseUrl": config.gateway_url,

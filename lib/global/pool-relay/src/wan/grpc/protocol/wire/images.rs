@@ -2,4 +2,4 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! CBI1 wire primitives shared with the universal publication source.
-pub use crate::publication::cbi1::*;
+pub(crate) use crate::publication::cbi1::*;
