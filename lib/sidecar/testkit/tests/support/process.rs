@@ -239,15 +239,19 @@ impl Frontend {
     }
 
     pub async fn start_with_migration(env: &Environment, migration_limit: u32) -> Self {
-        Self::start_with(env, migration_limit, RouterMode::RoundRobin).await
+        Self::start_with(env, migration_limit, RouterConfig::default()).await
     }
 
     #[allow(dead_code)] // the direct suite only
-    pub async fn start_with_router_mode(env: &Environment, router_mode: RouterMode) -> Self {
-        Self::start_with(env, 0, router_mode).await
+    pub async fn start_with_router_config(env: &Environment, router_config: RouterConfig) -> Self {
+        Self::start_with(env, 0, router_config).await
     }
 
-    async fn start_with(env: &Environment, migration_limit: u32, router_mode: RouterMode) -> Self {
+    async fn start_with(
+        env: &Environment,
+        migration_limit: u32,
+        router_config: RouterConfig,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let service = HttpService::builder()
@@ -259,10 +263,7 @@ impl Frontend {
         let watcher = Arc::new(ModelWatcher::new(
             env.runtime.clone(),
             service.state().manager_clone(),
-            RouterConfig {
-                router_mode,
-                ..Default::default()
-            },
+            router_config,
             migration_limit,
             None,
             None,

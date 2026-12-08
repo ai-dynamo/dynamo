@@ -4040,6 +4040,7 @@ dependencies = [
  "dynamo-model-card",
  "dynamo-preprocessor",
  "dynamo-router-host",
+ "dynamo-router-policies",
  "dynamo-router-protocol",
  "dynamo-runtime",
  "dynamo-sglang",

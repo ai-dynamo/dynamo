@@ -46,6 +46,7 @@ dynamo-runtime = { workspace = true }
 dynamo-llm = { workspace = true }
 dynamo-discovery = { workspace = true }
 dynamo-router-host = { workspace = true }
+dynamo-router-policies = { workspace = true }
 dynamo-preprocessor = { workspace = true }
 dynamo-state-sync = { workspace = true }
 dynamo-frontend-protocols = { workspace = true }
