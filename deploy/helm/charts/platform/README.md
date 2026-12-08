@@ -272,6 +272,12 @@ v1beta2 Runs, and v1beta1 Requests created without `spec.image`, use
 `dynamo-operator.controllerManager.manager.dgdrDefaultImage`, or `dynamo-planner:<chart appVersion>`
 when that value is empty. v1beta1 Requests that set `spec.image` keep that image.
 
+##### Grove prerequisite for upgrades from 1.8.x
+
+The external Grove upgrade preflight requires Grove `v0.2.1-beta1` or later. If
+your 1.8.x installation uses an older external Grove version, upgrade Grove and
+its CRDs before upgrading Dynamo. See the [Grove and KAI Scheduler upgrade notes](#grove-and-kai-scheduler).
+
 ### v1.8.0
 
 #### CRD and admission breaking changes
@@ -1239,6 +1245,7 @@ For **production environments**, Kai Scheduler and Grove should be installed sep
 | 1.6.x           | >= v0.17.0    | >= v0.1.0-alpha.14 |
 | 1.7.x           | >= v0.17.0    | >= v0.2.0-beta1 |
 | 1.8.x           | v0.18.9       | >= v0.2.1-beta1 |
+| 1.9.x           | v0.18.9       | >= v0.2.1-beta1 |
 
 Upgrade Grove in lockstep with Dynamo while Grove APIs are not stable. See the
 [v1.4.0 upgrade notes](#v140) for the topology API transition and the
