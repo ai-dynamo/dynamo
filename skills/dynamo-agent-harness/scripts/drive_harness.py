@@ -16,6 +16,7 @@ import json
 import os
 import shutil
 import sys
+import traceback
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -31,7 +32,7 @@ COMMANDS = {
 
 MODES = {
     ("claude", "verify"): "plan",
-    ("claude", "act"): "default",
+    ("claude", "act"): "plan",
     ("codex", "verify"): "read-only",
     ("codex", "act"): "read-only",
     ("opencode", "verify"): "plan",
@@ -255,9 +256,8 @@ def build_config(args: argparse.Namespace) -> HarnessConfig:
             }
         )
 
-    auto_approve = bool(getattr(args, "auto_approve", False))
     mode = MODES[(args.harness, args.capability)]
-    if args.capability == "act" and auto_approve:
+    if args.capability == "act" and args.auto_approve:
         mode = AUTO_APPROVE_ACT_MODES[args.harness]
 
     return HarnessConfig(
@@ -354,19 +354,22 @@ def emit(value: Any) -> None:
 async def run(args: argparse.Namespace) -> None:
     cwd, additional = validate_paths(args.cwd, args.add_dir)
     root_url, _ = normalize_base_url(args.base_url)
-    auto_approve = bool(getattr(args, "auto_approve", False))
     config = build_config(args)
     if shutil.which(config.command[0]) is None:
         raise FileNotFoundError(f"executable not found: {config.command[0]}")
 
+    if args.capability == "act" and not args.auto_approve:
+        sys.stderr.write(
+            "[drive_harness] act without --auto-approve stays read-only.\n"
+        )
     sys.stderr.write(
         f"[drive_harness] starting harness={args.harness} "
         f"base_url={_redact_url_for_log(root_url)} "
-        f"cwd={cwd} capability={args.capability} auto_approve={auto_approve}\n"
+        f"cwd={cwd} capability={args.capability} auto_approve={args.auto_approve}\n"
     )
     sys.stderr.flush()
 
-    client = HarnessClient(args.capability, auto_approve=auto_approve)
+    client = HarnessClient(args.capability, auto_approve=args.auto_approve)
     async with spawn_agent_process(
         client,
         *config.command,
@@ -465,10 +468,8 @@ def main() -> int:
         sys.stderr.write(f"[drive_harness] {type(error).__name__}: {error}\n")
         sys.stderr.flush()
         return 1
-    except Exception as error:
-        sys.stderr.write(
-            f"[drive_harness] unexpected {type(error).__name__}: {error}\n"
-        )
+    except Exception:
+        sys.stderr.write(traceback.format_exc())
         sys.stderr.flush()
         return 2
     return 0

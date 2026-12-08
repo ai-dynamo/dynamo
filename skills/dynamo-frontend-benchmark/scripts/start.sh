@@ -137,9 +137,11 @@ echo "$FRONTEND_PID" > "$LOG_DIR/frontend.pid"
 echo "[frontend] pid $FRONTEND_PID, logging to $LOG_DIR/frontend.log"
 
 # --- Wait for readiness: PID must stay alive AND model must be served ------
+pid_alive() { [[ -d "/proc/$1" ]] || kill -0 "$1" 2>/dev/null; }
+
 echo "[wait] polling http://localhost:${HTTP_PORT}/v1/models for ${MODEL} ..."
 for i in $(seq 1 60); do
-    if ! kill -0 "$FRONTEND_PID" 2>/dev/null; then
+    if ! pid_alive "$FRONTEND_PID"; then
         echo "ERROR: frontend process died during startup (likely bind failure). Tail:"
         tail -25 "$LOG_DIR/frontend.log"
         exit 1

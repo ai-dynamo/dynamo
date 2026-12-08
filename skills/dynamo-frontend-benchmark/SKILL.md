@@ -39,10 +39,10 @@ the correct sibling skill, explain why `dynamo-frontend-benchmark` does not appl
 
 ## Permissions And Privileged Operations
 
-- **Default non-root scope:** Offline artifact analysis (`scripts/extract_throughput.py`, `scripts/analyze_folded.py`), local unisolated mock topologies (`ISOLATE=0` in `scripts/start.sh`, `scripts/stop.sh`), local pre-flight endpoint checks (`scripts/smoke.sh`), and `aiperf` load runs (`scripts/run_aiperf.sh`) run without `sudo` and touch only `localhost` and `$DYN_REPO/bench/`.
+- **Default non-root scope:** Offline artifact analysis (`scripts/extract_throughput.py`, `scripts/analyze_folded.py`), local unisolated mock topologies (`ISOLATE=0` in `scripts/start.sh`, `scripts/stop.sh`), local pre-flight endpoint checks (`scripts/smoke.sh`), and `aiperf` load runs (`scripts/run_aiperf.sh`) run without `sudo`. The frontend binds to `0.0.0.0` by default; pass `--host 127.0.0.1` to `dynamo.frontend` to restrict access to loopback.
 - **Opt-in privileged (`sudo`) host management:** `scripts/isolate.sh` and `scripts/unisolate.sh` modify host cgroup slices (`bench.slice`, `system.slice`, `user.slice`), `irqbalance`, and `/proc/irq/*/smp_affinity_list`, and `ISOLATE=1` in `scripts/start.sh` uses `sudo systemd-run`. Require explicit user confirmation before any `sudo` invocation.
 - **Opt-in kernel tracing:** `scripts/profile_oncpu.sh` (non-root when `perf_event_paranoid<=1`) and `scripts/capture_offcpu.sh` (requires `sudo` for `offcputime-bpfcc` / `sched:sched_switch`) capture process stack traces that may include local paths or command arguments; require explicit user confirmation before running `sudo` or sharing traces externally.
-- **Rollback:** Always revert host CPU/IRQ isolation with `sudo bash scripts/unisolate.sh` and tear down launched processes cleanly with `bash scripts/stop.sh`.
+- **Rollback:** Stop launched processes with `bash scripts/stop.sh`. Run `sudo bash scripts/unisolate.sh` only after an isolated run (`scripts/isolate.sh` or `ISOLATE=1`).
 
 ## Instructions
 

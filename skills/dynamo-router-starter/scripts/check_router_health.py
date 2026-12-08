@@ -31,7 +31,6 @@ DEFAULT_RETRY_SLEEP_SEC = 2.0
 DEFAULT_HTTP_TIMEOUT_SEC = 20.0
 HTTP_OK = 200
 
-# Process exit codes: 0 = pass, 1 = smoke check failed, 2 = invalid URL / policy error.
 EXIT_OK = 0
 EXIT_CHECK_FAILED = 1
 EXIT_POLICY_ERROR = 2

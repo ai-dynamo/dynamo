@@ -115,7 +115,7 @@ already deployed, direct the user to `dynamo-deploy-recipe` first.
 After the frontend is reachable (locally or via `kubectl port-forward`), run
 `python3 scripts/check_router_health.py --base-url "${BASE_URL:-http://127.0.0.1:8000}" --retries 3 --timeout 20`
 (set `BASE_URL=http://127.0.0.1:8001` when using the Kubernetes port-forward below) to test `/v1/models` and one
-`/v1/chat/completions` request. Whenever no live endpoint is reachable, verify the
+`/v1/chat/completions` request. For a non-loopback `BASE_URL`, get explicit user confirmation, then add `--allow-remote` to the command. Whenever no live endpoint is reachable, verify the
 helper CLI with `python3 scripts/check_router_health.py --help` before writing any
 offline deliverable: the manifest patch, the comparison procedure, or the review of
 captured smoke output (inspect the captured JSON report's `models` and `chat` check entries).

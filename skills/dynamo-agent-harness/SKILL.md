@@ -49,7 +49,7 @@ When a request matches any row above, do not invoke `dynamo-agent-harness`. Name
 
 - **Network configuration:** `scripts/drive_harness.py` configures the child harness to send model requests to the explicitly provided `--base-url` Dynamo endpoint (plus `npx` package resolution if the pinned Claude/Codex ACP adapters are not cached locally). Note that when `--capability act --auto-approve` is enabled, tool execution runs under the child harness's own process privileges rather than a hard OS network sandbox.
 - **Filesystem scope:** `scripts/drive_harness.py` configures the child harness with `--cwd` and any explicitly passed `--add-dir` directories; point `--cwd` at a dedicated worktree or container because `--capability act --auto-approve` does not enforce an OS-level filesystem sandbox.
-- **Environment and secrets:** `scripts/drive_harness.py` forwards only an explicit allowlist of runtime, proxy, and TLS environment variables to the child process; unrelated parent environment variables and secrets are not inherited, and the credential value from `--api-key-env` is never printed to logs or stdout/stderr.
+- **Environment and secrets:** `scripts/drive_harness.py` forwards only an explicit allowlist of runtime, proxy, and TLS environment variables to the child process; unrelated parent environment variables and secrets are not inherited, and the driver itself never prints the credential value from `--api-key-env`. It strips URL userinfo from its startup log but includes the URL path. Do not put secrets in URL paths. Child stderr is relayed verbatim.
 - **Capability boundary:** Defaults to read-only `--capability verify` (all ACP permission requests are rejected). `--capability act` remains fail-closed on permission requests unless `--auto-approve` is explicitly supplied after user confirmation.
 - **Offline trace analysis:** Inspecting local `request-trace.jsonl` files with `jq` requires no network access and performs read-only local file reads.
 
@@ -61,7 +61,7 @@ When a request matches any row above, do not invoke `dynamo-agent-harness`. Name
 
 ### Start a session
 
-Default to `verify`. Use `act` only when the user explicitly authorizes tool execution or edits.
+Default to `verify`. Use `--capability act --auto-approve` only when the user explicitly authorizes tool execution or edits. Without `--auto-approve`, the session stays read-only.
 
 Safety guardrails:
 

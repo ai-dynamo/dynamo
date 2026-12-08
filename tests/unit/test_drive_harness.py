@@ -80,6 +80,7 @@ class BuildConfigTest(unittest.TestCase):
             base_url="http://localhost:8000",
             model="test-model",
             capability="verify",
+            auto_approve=False,
             api_key_env="CUSTOM_DYNAMO_KEY",
         )
         host_env = {
@@ -150,6 +151,7 @@ class BuildConfigTest(unittest.TestCase):
             base_url="http://localhost:8000/v1",
             model="test-model",
             capability="verify",
+            auto_approve=False,
             api_key_env="CUSTOM_DYNAMO_KEY",
         )
         host_env = {
@@ -176,6 +178,7 @@ class BuildConfigTest(unittest.TestCase):
             base_url="http://localhost:8000",
             model="test-model",
             capability="verify",
+            auto_approve=False,
             api_key_env="DYNAMO_API_KEY",
         )
         host_env = {
@@ -198,6 +201,7 @@ class BuildConfigTest(unittest.TestCase):
             base_url="http://localhost:8000",
             model="test-model",
             capability="act",
+            auto_approve=False,
             api_key_env="DYNAMO_API_KEY",
         )
         host_env = {
@@ -218,6 +222,7 @@ class BuildConfigTest(unittest.TestCase):
             base_url="http://localhost:8000",
             model="test-model",
             capability="verify",
+            auto_approve=False,
             api_key_env="CUSTOM_DYNAMO_KEY",
         )
         for host_env in ({}, {"CUSTOM_DYNAMO_KEY": ""}):
@@ -234,6 +239,7 @@ class BuildConfigTest(unittest.TestCase):
             base_url="http://localhost:8000",
             model="test-model",
             capability="verify",
+            auto_approve=False,
             api_key_env="DYNAMO_API_KEY",
         )
         host_env = {
@@ -260,7 +266,7 @@ class BuildConfigTest(unittest.TestCase):
 
     def test_all_harnesses_act_mode_fail_closed_without_auto_approve(self) -> None:
         expected = {
-            "claude": ("default", "bypassPermissions"),
+            "claude": ("plan", "bypassPermissions"),
             "codex": ("read-only", "agent"),
             "opencode": ("plan", "build"),
         }
@@ -271,6 +277,7 @@ class BuildConfigTest(unittest.TestCase):
                     base_url="http://localhost:8000",
                     model="test-model",
                     capability="act",
+                    auto_approve=False,
                     api_key_env="DYNAMO_API_KEY",
                 )
                 with patch.dict(drive_harness.os.environ, {}, clear=True):
