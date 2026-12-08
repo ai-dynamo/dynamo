@@ -3,6 +3,7 @@
 
 import asyncio
 import base64
+import threading
 from io import BytesIO
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -92,13 +93,96 @@ async def _prepare_prompt(processor, request, request_id, context, mode):
         prepared.multi_modal_data,
         prepared.mm_processor_kwargs,
         custom_data=prepared.custom_data,
+        mm_uuids=prepared.mm_uuids,
     )
     return SimpleNamespace(
         prompt=prompt,
         request=prepared.request,
         multi_modal_data=prepared.multi_modal_data,
         mm_processor_kwargs=prepared.mm_processor_kwargs,
+        mm_uuids=prepared.mm_uuids,
     )
+
+
+async def _build_prompt(processor, request, multi_modal_data, mm_processor_kwargs):
+    """Resolve the multimodal UUIDs and build the prompt, as prepare_input does."""
+    mm_uuids = await processor.resolve_mm_uuids(
+        request, multi_modal_data, mm_processor_kwargs
+    )
+    return processor.build_tokens_prompt(
+        request, multi_modal_data, mm_processor_kwargs, mm_uuids=mm_uuids
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mode",
+    [
+        DisaggregationMode.PREFILL,
+        DisaggregationMode.DECODE,
+        DisaggregationMode.AGGREGATED,
+    ],
+)
+async def test_image_uuids_are_computed_once_off_the_event_loop(monkeypatch, mode):
+    processor = _processor(model="llava-hf/llava-1.5-7b-hf")
+    processor.try_receive_mm_kwargs = AsyncMock(return_value=None)
+    image = Image.new("RGB", (2, 2), color=(1, 2, 3))
+    processor.image_loader.load_image_batch.return_value = [image]
+    compute_mm_uuids = mod.compute_mm_uuids
+    compute_threads = []
+
+    def record_thread(multi_modal_data):
+        compute_threads.append(threading.get_ident())
+        return compute_mm_uuids(multi_modal_data)
+
+    monkeypatch.setattr(mod, "compute_mm_uuids", record_thread)
+
+    prepared = await _prepare_prompt(
+        processor,
+        {
+            "token_ids": [1, 2],
+            "multi_modal_data": {"image_url": [{"Url": "https://image"}]},
+        },
+        "request-uuids",
+        None,
+        mode,
+    )
+
+    expected = {"image": mod.compute_mm_uuids_from_images([image])}
+    assert prepared.mm_uuids == expected
+    assert prepared.prompt["multi_modal_uuids"] == expected
+    assert len(compute_threads) == 1
+    assert compute_threads[0] != threading.get_ident()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "supplied",
+    [
+        {"extra_args": {"mm_hashes": ["a1b2c3d4e5f60718"]}},
+        {"multi_modal_uuids": {"image_url": ["sku-image-a"]}},
+    ],
+)
+async def test_supplied_image_uuids_skip_hashing(monkeypatch, supplied):
+    processor = _processor(model="llava-hf/llava-1.5-7b-hf")
+    processor.image_loader.load_image_batch.return_value = [Image.new("RGB", (2, 2))]
+    compute_mm_uuids = MagicMock()
+    monkeypatch.setattr(mod, "compute_mm_uuids", compute_mm_uuids)
+
+    prepared = await _prepare_prompt(
+        processor,
+        {
+            "token_ids": [1, 2],
+            "multi_modal_data": {"image_url": [{"Url": "https://image"}]},
+            **supplied,
+        },
+        "request-supplied-uuids",
+        None,
+        DisaggregationMode.PREFILL,
+    )
+
+    assert prepared.prompt["multi_modal_uuids"] == prepared.mm_uuids
+    compute_mm_uuids.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -417,11 +501,12 @@ async def test_worker_rejects_malformed_image_media_io_kwargs(image_kwargs):
         await processor.extract_multimodal_data(request, "request-1", None)
 
 
-def test_worker_prompt_keys_vllm_cache_on_background():
+@pytest.mark.asyncio
+async def test_worker_prompt_keys_vllm_cache_on_background():
     """With frontend hashes, vLLM's cache key must still change with the background."""
     processor = _processor()
 
-    def vllm_hash(media_io_kwargs: dict | None) -> list[str]:
+    async def vllm_hash(media_io_kwargs: dict | None) -> list[str]:
         request = {
             **_image_request(_rgba_ink_png()),
             "token_ids": [1, 2, 3],
@@ -429,8 +514,8 @@ def test_worker_prompt_keys_vllm_cache_on_background():
         }
         if media_io_kwargs is not None:
             request["media_io_kwargs"] = media_io_kwargs
-        prompt = processor.build_tokens_prompt(
-            request, {"image": Image.new("RGB", (4, 2))}, None
+        prompt = await _build_prompt(
+            processor, request, {"image": Image.new("RGB", (4, 2))}, None
         )
         inputs = ProcessorInputs(
             prompt=prompt["prompt_token_ids"],
@@ -442,9 +527,11 @@ def test_worker_prompt_keys_vllm_cache_on_background():
         )
         return inputs.get_mm_hashes("test-model", "blake3")["image"]
 
-    white = vllm_hash(None)
-    assert vllm_hash({"image": {"rgba_background_color": [255, 255, 255]}}) == white
-    assert vllm_hash({"image": _red_background()}) != white
+    white = await vllm_hash(None)
+    assert (
+        await vllm_hash({"image": {"rgba_background_color": [255, 255, 255]}}) == white
+    )
+    assert await vllm_hash({"image": _red_background()}) != white
 
 
 @pytest.mark.asyncio
@@ -1010,12 +1097,14 @@ async def test_audio_in_video_rejects_unusable_audio(video_item, audio_error, me
         )
 
 
-def test_build_tokens_prompt_forwards_hashes_kwargs_and_vision_chunk():
+@pytest.mark.asyncio
+async def test_build_tokens_prompt_forwards_hashes_kwargs_and_vision_chunk():
     processor = _processor(unified_vision_chunk=True)
     mm_data = {"vision_chunk": {"type": "image", "image": object(), "uuid": None}}
     routing_hash = "0123456789abcdef"
 
-    prompt = processor.build_tokens_prompt(
+    prompt = await _build_prompt(
+        processor,
         {
             "token_ids": [1, 2, 3],
             "extra_args": {"mm_hashes": [routing_hash]},
@@ -1030,11 +1119,13 @@ def test_build_tokens_prompt_forwards_hashes_kwargs_and_vision_chunk():
     assert prompt["mm_processor_kwargs"] == {"num_crops": 4}
 
 
-def test_build_tokens_prompt_prefers_opaque_user_uuids_without_padding():
+@pytest.mark.asyncio
+async def test_build_tokens_prompt_prefers_opaque_user_uuids_without_padding():
     processor = _processor()
     mm_data = {"image": [object(), None]}
 
-    prompt = processor.build_tokens_prompt(
+    prompt = await _build_prompt(
+        processor,
         {
             "token_ids": [1, 2, 3],
             "multi_modal_uuids": {"image_url": ["sku-image-a", "sku-image-b"]},
@@ -1048,11 +1139,13 @@ def test_build_tokens_prompt_prefers_opaque_user_uuids_without_padding():
     assert prompt["multi_modal_uuids"] == {"image": ["sku-image-a", "sku-image-b"]}
 
 
-def test_build_tokens_prompt_forwards_opaque_uuid_for_unified_vision_chunk():
+@pytest.mark.asyncio
+async def test_build_tokens_prompt_forwards_opaque_uuid_for_unified_vision_chunk():
     processor = _processor(unified_vision_chunk=True)
     mm_data = {"vision_chunk": [None]}
 
-    prompt = processor.build_tokens_prompt(
+    prompt = await _build_prompt(
+        processor,
         {
             "token_ids": [1, 2, 3],
             "multi_modal_uuids": {"image_url": ["catalog/image:v2"]},
@@ -1109,8 +1202,8 @@ async def test_worker_uuid_cache_miss_has_actionable_recovery_advice():
         "multi_modal_data": {"image_url": [{"UuidOnly": uuid}]},
         "multi_modal_uuids": {"image_url": [uuid]},
     }
-    prompt = _processor(unified_vision_chunk=True).build_tokens_prompt(
-        request, {"vision_chunk": [None]}, None
+    prompt = await _build_prompt(
+        _processor(unified_vision_chunk=True), request, {"vision_chunk": [None]}, None
     )
     data_items = MultiModalDataItems(
         {
@@ -1157,7 +1250,8 @@ async def test_worker_uuid_cache_miss_has_actionable_recovery_advice():
     assert uuid not in str(raised.value)
 
 
-def test_build_tokens_prompt_forwards_user_uuids_for_each_modality() -> None:
+@pytest.mark.asyncio
+async def test_build_tokens_prompt_forwards_user_uuids_for_each_modality() -> None:
     processor = _processor(unified_vision_chunk=True)
     mm_data = {
         "vision_chunk": [object(), object()],
@@ -1165,7 +1259,8 @@ def test_build_tokens_prompt_forwards_user_uuids_for_each_modality() -> None:
         "audio": [object(), object(), object()],
     }
 
-    prompt = processor.build_tokens_prompt(
+    prompt = await _build_prompt(
+        processor,
         {
             "token_ids": [1, 2, 3],
             "multi_modal_uuids": {
@@ -1188,6 +1283,7 @@ def test_build_user_mm_uuids_returns_none_for_all_null() -> None:
     assert mod._build_user_mm_uuids({"image_url": [None, None]}, False) is None
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "multi_modal_uuids, message",
     [
@@ -1197,14 +1293,15 @@ def test_build_user_mm_uuids_returns_none_for_all_null() -> None:
         ({"image_url": [123]}, "non-empty strings or null"),
     ],
 )
-def test_build_tokens_prompt_rejects_malformed_user_uuids(
+async def test_build_tokens_prompt_rejects_malformed_user_uuids(
     multi_modal_uuids: object,
     message: str,
 ) -> None:
     processor = _processor()
 
     with pytest.raises(mod.InvalidArgument, match=message):
-        processor.build_tokens_prompt(
+        await _build_prompt(
+            processor,
             {
                 "token_ids": [1, 2, 3],
                 "multi_modal_uuids": multi_modal_uuids,
@@ -1214,6 +1311,7 @@ def test_build_tokens_prompt_rejects_malformed_user_uuids(
         )
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "multi_modal_data",
     [
@@ -1221,25 +1319,45 @@ def test_build_tokens_prompt_rejects_malformed_user_uuids(
         {"vision_chunk": [None]},
     ],
 )
-def test_build_tokens_prompt_reports_uuid_only_cache_miss(
+async def test_build_tokens_prompt_reports_uuid_only_cache_miss(
     multi_modal_data: dict[str, object],
 ) -> None:
     processor = _processor(unified_vision_chunk="vision_chunk" in multi_modal_data)
 
     with pytest.raises(mod.InvalidArgument, match="require aligned multi_modal_uuids"):
-        processor.build_tokens_prompt(
+        await _build_prompt(
+            processor,
             {"token_ids": [1, 2, 3]},
             multi_modal_data,
             None,
         )
 
 
-def test_build_tokens_prompt_marks_grouped_forwarded_hashes():
+@pytest.mark.asyncio
+async def test_prepare_input_reports_uuid_only_slot_without_uuid() -> None:
+    processor = _processor(model="llava-hf/llava-1.5-7b-hf")
+    processor.image_loader.load_image_batch.return_value = [None]
+
+    with pytest.raises(mod.InvalidArgument, match="require aligned multi_modal_uuids"):
+        await processor.prepare_input(
+            {
+                "token_ids": [1, 2],
+                "multi_modal_data": {"image_url": [{"UuidOnly": "cached-image"}]},
+            },
+            "request-uuid-only",
+            None,
+            DisaggregationMode.PREFILL,
+        )
+
+
+@pytest.mark.asyncio
+async def test_build_tokens_prompt_marks_grouped_forwarded_hashes():
     processor = _processor()
     image_hash = "0123456789abcdef"
     audio_hash = "fedcba9876543210"
 
-    prompt = processor.build_tokens_prompt(
+    prompt = await _build_prompt(
+        processor,
         {
             "token_ids": [1, 2, 3],
             "extra_args": {
@@ -1260,11 +1378,13 @@ def test_build_tokens_prompt_marks_grouped_forwarded_hashes():
     }
 
 
-def test_build_tokens_prompt_remaps_grouped_image_hashes_to_vision_chunk():
+@pytest.mark.asyncio
+async def test_build_tokens_prompt_remaps_grouped_image_hashes_to_vision_chunk():
     processor = _processor(unified_vision_chunk=True)
     image_hash = "0123456789abcdef"
 
-    prompt = processor.build_tokens_prompt(
+    prompt = await _build_prompt(
+        processor,
         {
             "token_ids": [1, 2, 3],
             "extra_args": {
@@ -1278,11 +1398,13 @@ def test_build_tokens_prompt_remaps_grouped_image_hashes_to_vision_chunk():
     assert prompt["multi_modal_uuids"] == {"vision_chunk": [image_hash + "0" * 48]}
 
 
-def test_build_tokens_prompt_computes_vision_chunk_uuid_without_forwarded_hash():
+@pytest.mark.asyncio
+async def test_build_tokens_prompt_computes_vision_chunk_uuid_without_forwarded_hash():
     processor = _processor(unified_vision_chunk=True)
     image = Image.new("RGB", (1, 1))
 
-    prompt = processor.build_tokens_prompt(
+    prompt = await _build_prompt(
+        processor,
         {"token_ids": [1, 2, 3]},
         {
             "vision_chunk": {
@@ -1344,6 +1466,10 @@ def test_forwarded_placeholder_preserves_is_embed_mask():
             ["0123456789abcdef" + "fedcba9876543210" * 3],
             ["0123456789abcdef" + "0" * 48],
         ),
+        (
+            ["content:0123456789abcdef" + "fedcba9876543210" * 3],
+            ["0123456789abcdef" + "0" * 48],
+        ),
         (["fedcba9876543210", None], ["fedcba9876543210" + "0" * 48, None]),
     ],
 )
@@ -1351,9 +1477,13 @@ def test_mark_forwarded_mm_hashes_for_routing(hashes, expected):
     assert mod.mark_forwarded_mm_hashes_for_routing(hashes) == expected
 
 
-def test_mark_forwarded_mm_hashes_rejects_noncanonical_hash():
+@pytest.mark.parametrize(
+    "bad_hash",
+    ["opaque-key", "uuid:0123456789abcdef" + "0" * 48],
+)
+def test_mark_forwarded_mm_hashes_rejects_noncanonical_hash(bad_hash):
     with pytest.raises(ValueError, match="must start with 16 hex characters"):
-        mod.mark_forwarded_mm_hashes_for_routing(["opaque-key"])
+        mod.mark_forwarded_mm_hashes_for_routing([bad_hash])
 
 
 def test_build_tokens_prompt_omits_absent_processor_kwargs():
@@ -1361,6 +1491,7 @@ def test_build_tokens_prompt_omits_absent_processor_kwargs():
         {"token_ids": [1, 2, 3]},
         None,
         None,
+        mm_uuids=None,
     )
 
     assert "mm_processor_kwargs" not in prompt
@@ -2669,6 +2800,7 @@ def test_mistral_build_tokens_prompt_expands_placeholders():
         {"token_ids": [1, _IMG, 2], "multi_modal_uuids": {"image_url": ["a"]}},
         {"image": Image.new("RGB", (56, 28))},
         None,
+        mm_uuids=None,
     )
 
     # A 56x28 image is a 2x1 grid.
@@ -2972,3 +3104,132 @@ async def test_custom_json_cannot_merge_with_processed_media():
         await processor.prepare_input(
             request, "request-1", None, DisaggregationMode.AGGREGATED
         )
+
+
+# --- Inkling 2 Jinja seed-pad stripping & RGBA checkerboard ------------------
+
+_INKLING2_MARKER_ID = 200005
+_INKLING2_PAD_ID = 200054
+_INKLING2_END_MSG_ID = 200010
+
+
+def _inkling2_processor(
+    *,
+    model_type: str = "inkling2_loop",
+    real_image_loader: bool = False,
+) -> tuple[mod.VllmMultimodalRequestProcessor, MagicMock]:
+    def _encode(text: str, add_special_tokens: bool = False) -> list[int]:
+        mapping = {
+            "<|content_image|>": [_INKLING2_MARKER_ID],
+            "<|unused_200054|>": [_INKLING2_PAD_ID],
+        }
+        return mapping.get(text, [999])
+
+    tokenizer = SimpleNamespace(encode=MagicMock(side_effect=_encode))
+    engine_client = SimpleNamespace(
+        vllm_config=SimpleNamespace(
+            model_config=SimpleNamespace(
+                hf_config=SimpleNamespace(model_type=model_type)
+            )
+        ),
+        get_tokenizer=MagicMock(return_value=tokenizer),
+    )
+    processor = mod.VllmMultimodalRequestProcessor(
+        model="thinkingmachines/Inkling-2-Mini",
+        engine_client=engine_client,
+        enable_multimodal=True,
+        image_loader=None
+        if real_image_loader
+        else SimpleNamespace(load_image_batch=AsyncMock(return_value=[])),
+        use_unified_vision_chunk=False,
+    )
+    return processor, engine_client
+
+
+@pytest.mark.parametrize("model_type", ["inkling2", "inkling2_loop"])
+def test_inkling2_strips_jinja_seed_pads_before_vllm_expansion(model_type: str):
+    processor, engine_client = _inkling2_processor(model_type=model_type)
+    tokens = [
+        200000,
+        _INKLING2_MARKER_ID,
+        _INKLING2_PAD_ID,
+        _INKLING2_END_MSG_ID,
+        200000,
+        _INKLING2_MARKER_ID,
+        _INKLING2_PAD_ID,
+        _INKLING2_END_MSG_ID,
+    ]
+
+    adapted = processor._adapt_image_placeholders(
+        tokens, {"image": [object(), object()]}
+    )
+
+    assert adapted == [
+        200000,
+        _INKLING2_MARKER_ID,
+        _INKLING2_END_MSG_ID,
+        200000,
+        _INKLING2_MARKER_ID,
+        _INKLING2_END_MSG_ID,
+    ]
+    engine_client.get_tokenizer.assert_called_once_with()
+
+
+def test_inkling2_leaves_bare_vllm_renderer_markers_unchanged():
+    processor, _ = _inkling2_processor()
+    tokens = [200000, _INKLING2_MARKER_ID, _INKLING2_END_MSG_ID]
+
+    assert processor._adapt_image_placeholders(tokens, {"image": [object()]}) is tokens
+
+
+def test_inkling2_rejects_image_count_mismatch_and_mixed_framing():
+    processor, _ = _inkling2_processor()
+
+    with pytest.raises(mod.InvalidArgument, match=r"carries 1 <\|content_image\|>"):
+        processor._adapt_image_placeholders(
+            [200000, _INKLING2_MARKER_ID, _INKLING2_PAD_ID, _INKLING2_END_MSG_ID],
+            {"image": [object(), object()]},
+        )
+
+    mixed = [
+        200000,
+        _INKLING2_MARKER_ID,
+        _INKLING2_PAD_ID,
+        _INKLING2_END_MSG_ID,
+        200000,
+        _INKLING2_MARKER_ID,
+        _INKLING2_END_MSG_ID,
+    ]
+    with pytest.raises(mod.InvalidArgument, match="mixes bare"):
+        processor._adapt_image_placeholders(mixed, {"image": [object(), object()]})
+
+
+@pytest.mark.asyncio
+async def test_inkling2_image_loader_composites_transparency_on_checkerboard():
+    processor, _ = _inkling2_processor(real_image_loader=True)
+    image = Image.new("RGBA", (16, 16), color=(0, 0, 0, 0))
+    # Semi-transparent pixel (alpha=128) over both checkerboard shades (204 and 153)
+    image.putpixel((1, 0), (10, 120, 230, 128))
+    image.putpixel((9, 0), (10, 120, 230, 128))
+    buf = BytesIO()
+    image.save(buf, format="PNG")
+    data_url = f"data:image/png;base64,{base64.b64encode(buf.getvalue()).decode()}"
+
+    loaded = await processor.image_loader.load_image(data_url)
+
+    assert loaded.mode == "RGB"
+    pixels = np.asarray(loaded)
+    assert int(pixels[0, 0, 0]) == 204
+    assert int(pixels[0, 8, 0]) == 153
+    assert int(pixels[8, 0, 0]) == 153
+    assert int(pixels[8, 8, 0]) == 204
+    assert tuple(int(c) for c in pixels[0, 1]) == (
+        (10 * 128 + 204 * 127 + 127) // 255,
+        (120 * 128 + 204 * 127 + 127) // 255,
+        (230 * 128 + 204 * 127 + 127) // 255,
+    )
+    assert tuple(int(c) for c in pixels[0, 9]) == (
+        (10 * 128 + 153 * 127 + 127) // 255,
+        (120 * 128 + 153 * 127 + 127) // 255,
+        (230 * 128 + 153 * 127 + 127) // 255,
+    )
