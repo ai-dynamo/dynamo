@@ -99,9 +99,8 @@ _decode_token_cap_warned = False
 
 BYPASS_REMOTE_PREFILL_ANNOTATION = "x-bypass-remote-prefill"
 
-# TRT-LLM sends a RequestError with this prefix to every pending request after
-# its executor event loop dies (BaseWorker._broadcast_event_loop_error). Match it
-# until TRT-LLM preserves a typed error for this across the executor boundary.
+# TRT-LLM sends this RequestError prefix to every pending request when its executor
+# event loop dies; match it until TRT-LLM keeps a typed error across that boundary.
 _EVENT_LOOP_TERMINATED_PREFIX = "Event loop terminated with error:"
 
 
