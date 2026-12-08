@@ -67,12 +67,13 @@ def test_position_checksum_sees_misplaced_and_swapped_data(monkeypatch):
     )
 
 
-def test_verify_regions():
-    refill.verify_regions({1: 10, 2: 20}, {1: 10, 2: 20})
-    with pytest.raises(RuntimeError, match="1 of 2 refilled"):
-        refill.verify_regions({1: 10, 2: 20}, {1: 10, 2: 21})
+def test_verify_regions_names_the_spans_that_differ():
+    spans = {1: (4, "model.a"), 2: (4, "model.b")}
+    refill.verify_regions(spans, {1: 10, 2: 20}, {1: 10, 2: 20})
+    with pytest.raises(RuntimeError, match="1 of 2 refilled .*: model.b at 0x2$"):
+        refill.verify_regions(spans, {1: 10, 2: 20}, {1: 10, 2: 21})
     with pytest.raises(RuntimeError, match="regions changed"):
-        refill.verify_regions({1: 10, 2: 20}, {1: 10})
+        refill.verify_regions(spans, {1: 10, 2: 20}, {1: 10})
 
 
 class _Backend:

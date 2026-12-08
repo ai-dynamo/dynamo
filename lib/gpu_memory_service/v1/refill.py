@@ -7,8 +7,8 @@ With ``DYN_GMS_MX_SOURCE_KEY`` set, a rank runs its GPU's GMS V1 server as a
 child process and serves its committed weights to peers under that key.
 Suspending stops both, so a process checkpoint holds no weight memory.
 Resuming starts a fresh server, fills the rank's saved weight allocations
-from a peer serving the same key, and checks every live weight region
-against the checksum taken before the suspend. With no peer, the engine may
+from a peer serving the same key, and checks the bytes every live
+Parameter views against the checksum taken before the suspend. With no peer, the engine may
 reload the weights from the model files instead, under the same check.
 """
 
@@ -274,16 +274,23 @@ class Donor:
             self._watcher.join()
 
 
-def region_checksums(regions: Mapping[int, int], device: int) -> dict[int, int]:
-    """A position-weighted checksum of each live weight region, keyed by VA.
+def region_checksums(
+    spans: Mapping[int, tuple[int, str]], device: int
+) -> dict[int, int]:
+    """A position-weighted checksum of each Parameter span, keyed by VA.
 
-    Regions hold whole Parameter storage. The gaps a pruned weight pool leaves
-    between them hold stale bytes, which differ between replicas.
+    Only the bytes Parameters view are summed. The rest of a weight
+    allocation holds bytes of tensors copied out or freed during loading,
+    which differ between replicas.
+
+    Args:
+        spans: {VA: (length in bytes, label)}, as ``parameter_spans`` gives.
+        device: The CUDA device the spans are mapped on.
     """
     from gpu_memory_service.snapshot.backends.mx import byte_tensors
 
-    vas = sorted(regions)
-    tensors = byte_tensors([(va, regions[va]) for va in vas], device)
+    vas = sorted(spans)
+    tensors = byte_tensors([(va, spans[va][0]) for va in vas], device)
     sums = [position_checksum(tensor) for tensor in tensors.values()]
     return dict(zip(vas, (int(s) for s in sums), strict=True))
 
@@ -318,17 +325,28 @@ def position_checksum(data):
     return total + (tail * ((index + words) * _KNUTH + 3)).sum()
 
 
-def verify_regions(before: Mapping[int, int], after: Mapping[int, int]) -> None:
-    """Raise unless every region captured before is unchanged after."""
+def verify_regions(
+    spans: Mapping[int, tuple[int, str]],
+    before: Mapping[int, int],
+    after: Mapping[int, int],
+) -> None:
+    """Raise unless every span's checksum before is unchanged after.
+
+    Args:
+        spans: The checksummed spans, whose labels name those that differ.
+        before: Checksums taken at suspend.
+        after: Checksums of the refilled spans.
+    """
     if set(before) != set(after):
         raise RuntimeError(
             f"GMS weight regions changed: {len(before)} before, {len(after)} after"
         )
-    bad = [va for va in before if before[va] != after[va]]
+    bad = sorted(va for va in before if before[va] != after[va])
     if bad:
         raise RuntimeError(
-            f"{len(bad)} of {len(before)} refilled GMS weight regions differ "
-            f"from the capture, first at VA {bad[0]:#x}"
+            f"{len(bad)} of {len(before)} refilled GMS weight spans differ "
+            f"from the capture: "
+            + ", ".join(f"{spans[va][1]} at {va:#x}" for va in bad[:8])
         )
 
 

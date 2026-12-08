@@ -189,6 +189,50 @@ def _containing_mapping(
     return None
 
 
+def parameter_spans(
+    models: Iterable[object],
+    mappings: tuple[LocalMapping, ...],
+) -> dict[int, tuple[int, str]]:
+    """Return the GMS bytes live Parameters view, merged where they overlap.
+
+    The rest of a weight allocation holds bytes no Parameter reads, such as
+    those of tensors copied out or freed during loading.
+
+    Args:
+        models: The loaded models; their Parameter names label the spans.
+        mappings: The GMS weight mappings.
+
+    Returns:
+        {start VA: (length in bytes, label)}, where the label is the name of
+        a Parameter of ``models`` in the span, or the VA when none is named.
+    """
+    mappings = tuple(sorted(mappings, key=lambda mapping: mapping.base))
+    mapping_bases = tuple(mapping.base for mapping in mappings)
+    names: dict[int, str] = {}
+    for model in models:
+        for name, parameter in model.named_parameters(remove_duplicate=False):
+            names.setdefault(int(parameter._cdata), name)
+    spans = []
+    for tensor, is_parameter in _discover_live_tensors(models):
+        if not is_parameter or not tensor.numel():
+            continue
+        if _containing_mapping(tensor, mappings, mapping_bases) is None:
+            continue
+        storage_start = int(tensor.untyped_storage().data_ptr())
+        start, end = tensor_storage_byte_bounds(tensor)
+        spans.append(
+            (storage_start + start, storage_start + end, names.get(int(tensor._cdata)))
+        )
+    merged: list[list] = []
+    for start, end, name in sorted(spans, key=lambda span: span[:2]):
+        if merged and start < merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], end)
+            merged[-1][2] = merged[-1][2] or name
+        else:
+            merged.append([start, end, name])
+    return {start: (end - start, name or hex(start)) for start, end, name in merged}
+
+
 def copy_non_parameter_tensors_to_default_allocator(
     models: Iterable[object],
     mappings: tuple[LocalMapping, ...],

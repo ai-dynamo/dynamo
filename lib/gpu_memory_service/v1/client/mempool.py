@@ -22,6 +22,7 @@ from gpu_memory_service.v1 import refill
 from gpu_memory_service.v1.client.memory_manager import GMSClientMemoryManager
 from gpu_memory_service.v1.client.parameter_storage import (
     copy_non_parameter_tensors_to_default_allocator,
+    parameter_spans,
 )
 
 if TYPE_CHECKING:
@@ -91,6 +92,7 @@ class TorchMempoolMemoryClient:
             # suspend can stop it.
             self._refill = refill.RefillConfig.from_environment()
             self._donor: refill.Donor | None = None
+            self._weight_spans: dict[int, tuple[int, str]] = {}
             self._weight_sums: dict[int, int] = {}
             if self._refill is not None:
                 self._server = refill.OwnedServer(self._device)
@@ -190,6 +192,8 @@ class TorchMempoolMemoryClient:
             torch.cuda.synchronize(self._device)
             self._destroy_weights_pool()
             self._raise_if_allocator_failed()
+            if self._refill is not None:
+                self._weight_spans = parameter_spans(models, self._weights.mappings)
             self._weights.commit()
         except BaseException:
             self._fail()
@@ -221,7 +225,7 @@ class TorchMempoolMemoryClient:
             if self._refill is not None:
                 self._donor.stop()
                 self._weight_sums = refill.region_checksums(
-                    self._weights.regions, self._device
+                    self._weight_spans, self._device
                 )
                 # Keep the checksum's temporaries out of the checkpoint.
                 torch.cuda.empty_cache()
@@ -326,8 +330,9 @@ class TorchMempoolMemoryClient:
 
     def _commit_refilled_weights(self) -> None:
         refill.verify_regions(
+            self._weight_spans,
             self._weight_sums,
-            refill.region_checksums(self._weights.regions, self._device),
+            refill.region_checksums(self._weight_spans, self._device),
         )
         self._weights.commit()
 

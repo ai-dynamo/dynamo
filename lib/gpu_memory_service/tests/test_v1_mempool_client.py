@@ -97,8 +97,8 @@ def _refilling_client(monkeypatch, *, granted=GrantedLockType.RW):
     client._server, client._donor = calls.server, calls.donor
     client._weights, client._kv_cache = calls.weights, calls.kv_cache
     client._weights.mappings = ("mapping",)
-    client._weights.regions = {0x1000: 64}
     client._weights.lock_type = granted
+    client._weight_spans = {0x1000: (64, "model.weight")}
     client._weight_sums = {}
     monkeypatch.setattr(client, "_raise_if_allocator_failed", Mock())
     monkeypatch.setattr(torch.cuda, "empty_cache", calls.empty_cache)
@@ -131,6 +131,7 @@ def test_weight_free_suspend_and_refill(monkeypatch):
         "server.stop",
     ]
     assert client._weight_sums == {0x1000: 7}
+    calls.region_checksums.assert_called_once_with(client._weight_spans, 0)
     calls.reset_mock()
     client.resume()
     assert _names(calls) == [

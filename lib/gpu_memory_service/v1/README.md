@@ -248,8 +248,8 @@ child process, so the weights are freed with it:
   (`v1.snapshot.mx_source`). A donor that exits without being stopped is
   logged at error level; peers restoring from the rank then find no source
   there.
-- Suspend stops serving, takes a position-weighted checksum of every live
-  weight region (whole Parameter storage; each 32-bit word times a hash of
+- Suspend stops serving, takes a position-weighted checksum of every span
+  of weight memory a live Parameter views (each 32-bit word times a hash of
   its index), empties Torch's cache of the checksum's temporaries, and stops
   the server. A process checkpoint then holds no weight memory. The server
   and donor are children that die with the rank.
@@ -257,7 +257,7 @@ child process, so the weights are freed with it:
   rank has now: a restore can place it on another GPU, so each start reads
   the GPU's UUID and GMS index again. When the weights socket grants RW, the rank
   recreates its saved allocation IDs and sizes, fills them from a peer
-  serving the same key with the `mx` backend, compares every region with its
+  serving the same key with the `mx` backend, compares every span with its
   pre-suspend checksum, and only then commits. An RO grant means the weights
   are already committed, and they are remapped as usual.
 - While ModelExpress finds no peer (none READY, or a metadata miss), the
@@ -268,12 +268,13 @@ child process, so the weights are freed with it:
   resume fails at once, without waiting or reloading.
 - With no peer by then, `GMSV1Worker` leaves the weights mapped and
   uncommitted, reloads them from the model files with vLLM's
-  `reload_weights()`, compares every region with its pre-suspend checksum,
+  `reload_weights()`, compares every span with its pre-suspend checksum,
   and only then commits and starts serving them. Without `GMSV1Worker`, or
   with a speculative draft, whose weights `reload_weights()` does not restore,
   the resume fails.
 - A failed transfer or a checksum mismatch fails the resume, and the worker
-  exits before it maps a partial or wrong weights domain. A failed reload
+  exits before it maps a partial or wrong weights domain. The error names
+  up to eight Parameters whose spans differ. A failed reload
   fails the wake-up and leaves the weights uncommitted.
 
 The key must change whenever the weights or their layout do, for example
@@ -282,9 +283,9 @@ engine rank (the `torch.distributed` rank, 0 without a process group) and
 allocation order, not by GMS device index, which a restore can change; data
 a transfer places at the wrong offset or on the wrong rank fails the
 checksum. A donor answers peers on `MX_WORKER_GRPC_PORT` plus its rank, so a
-pod runs one engine per port range. The bytes of a slab outside
-live regions are not compared: a pruned pool leaves them stale, and they
-differ between replicas. A rank that owns its server cannot also use an
+pod runs one engine per port range. The bytes of an allocation that
+no Parameter views are not compared: tensors copied out at publish or
+freed during loading leave them stale, and they differ between replicas. A rank that owns its server cannot also use an
 operator-managed GMS sidecar.
 
 ## Running V1

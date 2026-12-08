@@ -19,6 +19,7 @@ import torch
 from gpu_memory_service.v1.client.mapping import LocalMapping
 from gpu_memory_service.v1.client.parameter_storage import (
     copy_non_parameter_tensors_to_default_allocator,
+    parameter_spans,
 )
 
 pytestmark = [
@@ -198,3 +199,22 @@ def test_storage_across_an_unmapped_gap_is_not_gms_owned() -> None:
 
     assert int(model.buffer.untyped_storage()._cdata) == original_storage
     assert accounting == (0, 0)
+
+
+def test_parameter_spans_cover_only_parameter_bytes_and_name_them() -> None:
+    """Overlapping Parameters merge into one span; a buffer's bytes and a
+    Parameter outside GMS are not covered."""
+    model = torch.nn.Module()
+    source = torch.arange(64, dtype=torch.float32)
+    storage = source.untyped_storage()
+    model.weight = torch.nn.Parameter(source[:32])
+    model.overlapping_weight = torch.nn.Parameter(source[16:40])
+    model.tail = torch.nn.Parameter(source[56:64])
+    model.register_buffer("scratch", source[40:56])
+    model.outside = torch.nn.Parameter(torch.ones(4))
+    base = storage.data_ptr()
+
+    assert parameter_spans([model], (_mapping("w", base, storage.nbytes()),)) == {
+        base: (40 * 4, "weight"),
+        base + 56 * 4: (8 * 4, "tail"),
+    }
