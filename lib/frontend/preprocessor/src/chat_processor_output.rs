@@ -36,7 +36,8 @@ type Chunk = NvCreateChatCompletionStreamResponse;
 pub struct ParsedOutput {
     /// The choice this step belongs to.
     index: Option<u32>,
-    /// The content, reasoning, refusal and tool calls parsed in this step. The role is set here.
+    /// The content, reasoning, refusal and tool calls parsed in this step. Its `role` is
+    /// ignored: Dynamo sets the role on the choice's first chunk.
     delta: Option<ChatCompletionStreamResponseDelta>,
     /// Log probabilities of the tokens behind `delta`, with the processor's token text.
     logprobs: Option<ChatChoiceLogprobs>,

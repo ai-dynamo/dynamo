@@ -3769,6 +3769,7 @@ where
         BackendErrorCheck::UntilFirstEvent => None,
     };
     let mut buffered: Vec<Annotated<T>> = Vec::new();
+    let mut annotations = 0usize;
     let mut dropped_annotations = 0usize;
     let mut chunks_without_output = 0usize;
 
@@ -3790,7 +3791,9 @@ where
         };
 
         if is_annotation_frame(&event) {
-            if buffered.len() < MAX_LEADING_ANNOTATIONS {
+            // Counted on their own: the buffer also holds chunks without output.
+            if annotations < MAX_LEADING_ANNOTATIONS {
+                annotations += 1;
                 buffered.push(event);
             } else {
                 dropped_annotations = dropped_annotations.saturating_add(1);
@@ -12751,6 +12754,22 @@ mod tests {
         assert_eq!(events.len(), MAX_LEADING_CHUNKS_WITHOUT_OUTPUT + 2);
         assert!(events[..events.len() - 1].iter().all(|e| e.data.is_some()));
         assert!(events.last().unwrap().error.is_some());
+
+        // The chunks looked past do not use up the room kept for annotations.
+        let annotation = Annotated {
+            data: None,
+            id: None,
+            event: Some(ANNOTATION_REQUEST_ID.to_string()),
+            comment: None,
+            error: None,
+        };
+        let mut events: Vec<_> = (0..MAX_LEADING_CHUNKS_WITHOUT_OUTPUT)
+            .map(|_| withheld())
+            .collect();
+        events.push(annotation);
+        events.push(chat_chunk(serde_json::json!({"delta": {"content": "hi"}})));
+        let events = chat_precommit(events).await.expect("output commits");
+        assert_eq!(events.len(), MAX_LEADING_CHUNKS_WITHOUT_OUTPUT + 2);
     }
 
     #[tokio::test]
