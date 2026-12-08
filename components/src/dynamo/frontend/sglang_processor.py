@@ -750,6 +750,8 @@ class SglangProcessor:
             named_zero_arg_tool=named_zero_arg_tool,
             named_tool=named_tool,
             guided_json_is_content=_guided_json_is_content(dynamo_preproc),
+            structured_json="json"
+            in (dynamo_preproc["sampling_options"]["guided_decoding"] or {}),
             separate_reasoning=_client_wants_separate_reasoning(request),
             eos_token_ids=self.eos_token_ids,
             prompt_token_ids=prompt_token_ids,

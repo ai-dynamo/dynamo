@@ -1123,6 +1123,7 @@ class SglangStreamingPostProcessor:
         stop_token_ids: set[int] | None = None,
         skip_special_tokens: bool | None = None,
         guided_json_is_content: bool = False,
+        structured_json: bool = False,
         recipe_parser: DeepSeekRecipeOutputParser | None = None,
         separate_reasoning: bool = True,
     ) -> None:
@@ -1236,6 +1237,21 @@ class SglangStreamingPostProcessor:
                 tool_call_parser_name, tokenizer
             )
         self._in_tool_call = False
+        self._structured_json = (
+            structured_json
+            and recipe_parser is None
+            and not isinstance(tool_call_parser, JsonArrayParser)
+            and (
+                reasoning_parser is None
+                or not isinstance(reasoning_parser.detector, GptOssDetector)
+            )
+            and (tool_call_parser is None or bool(self._marker_by_id))
+        )
+        self._json_depth = 0
+        self._json_in_string = False
+        self._json_escape = False
+        self._json_reasoning_tail = ""
+        self._json_watch_reasoning = True
         # Text since the genuine opening id, as ``(text, delimiters whose id
         # it carries)``. Released to the parser at the genuine closing id (or
         # finish) only if no delimiter inside was spelled from sub-words;
@@ -2033,6 +2049,105 @@ class SglangStreamingPostProcessor:
         finish_reason: str | None,
         markers: list[str],
     ) -> dict[str, Any] | None:
+        if not self._structured_json or self._in_tool_call:
+            return self._parse_text(delta_text, finish_reason, markers)
+
+        if self._json_depth:
+            end = len(delta_text)
+            for index, character in enumerate(delta_text):
+                if self._json_in_string:
+                    if self._json_escape:
+                        self._json_escape = False
+                    elif character == "\\":
+                        self._json_escape = True
+                    elif character == '"':
+                        self._json_in_string = False
+                elif character == '"':
+                    self._json_in_string = True
+                elif character in "[{":
+                    self._json_depth += 1
+                elif character in "]}":
+                    self._json_depth -= 1
+                    if not self._json_depth:
+                        end = index + 1
+                        self._structured_json = False
+                        break
+            choice = self._parse_text(
+                delta_text[:end],
+                finish_reason if end == len(delta_text) else None,
+                [],
+                json_content=True,
+            )
+            if end < len(delta_text):
+                choice = self._merge_choices(
+                    choice, self._process_text(delta_text[end:], finish_reason, markers)
+                )
+            return choice
+
+        if markers:
+            text = self._json_reasoning_tail + delta_text
+            self._json_reasoning_tail = ""
+            return self._parse_text(text, finish_reason, markers)
+
+        reasoner = self.reasoning_parser
+        if reasoner is None or not reasoner.detector.in_reasoning:
+            stripped = delta_text.lstrip(" \r\n\t")
+            if stripped and stripped[0] in "[{":
+                start = len(delta_text) - len(stripped)
+                prefix = delta_text[: start + 1]
+                # Ask the active parsers to classify the root before shielding
+                # its body. A JSON root inside a tool argument is not content.
+                choice = self._parse_text(prefix, None, [])
+                if choice and choice["delta"].get("content", "").endswith(stripped[0]):
+                    self._json_depth = 1
+                remaining = delta_text[start + 1 :]
+                return self._merge_choices(
+                    choice,
+                    self._process_text(remaining, finish_reason, markers)
+                    if self._json_depth
+                    else self._parse_text(remaining, finish_reason, markers),
+                )
+
+        if reasoner is not None and self._json_watch_reasoning:
+            closer = reasoner.detector.think_end_token
+            text = self._json_reasoning_tail + delta_text
+            self._json_reasoning_tail = ""
+            at = text.find(closer) if closer else -1
+            if at >= 0:
+                end = at + len(closer)
+                choice = self._parse_text(
+                    text[:end], finish_reason if end == len(text) else None, markers
+                )
+                if not reasoner.detector.in_reasoning:
+                    self._json_watch_reasoning = False
+                if end < len(text):
+                    choice = self._merge_choices(
+                        choice, self._process_text(text[end:], finish_reason, [])
+                    )
+                return choice
+            if not finish_reason:
+                held = next(
+                    (
+                        length
+                        for length in range(len(closer) - 1, 0, -1)
+                        if text.endswith(closer[:length])
+                    ),
+                    0,
+                )
+                if held:
+                    self._json_reasoning_tail = text[-held:]
+                    text = text[:-held]
+            delta_text = text
+        return self._parse_text(delta_text, finish_reason, markers)
+
+    def _parse_text(
+        self,
+        delta_text: str,
+        finish_reason: str | None,
+        markers: list[str],
+        *,
+        json_content: bool = False,
+    ) -> dict[str, Any] | None:
         """Run already stop-filtered text through reasoning and tool parsing.
 
         *markers* are the delimiters whose token id *delta_text* carries.
@@ -2058,7 +2173,7 @@ class SglangStreamingPostProcessor:
         reasoning_text = None
         normal_text = delta_text
 
-        if self.reasoning_parser and (delta_text or finish_reason):
+        if not json_content and self.reasoning_parser and (delta_text or finish_reason):
             reasoning_text, normal_text = self._parse_reasoning_delta(
                 delta_text, finish_reason
             )
@@ -2066,12 +2181,12 @@ class SglangStreamingPostProcessor:
         # -- Tool call parsing (accumulate deltas) --
         content_text = normal_text
         parser_text = normal_text
-        if self.tool_call_parser and self._marker_by_id:
+        if not json_content and self.tool_call_parser and self._marker_by_id:
             parser_text, content_text = self._gate_tool_parser_text(
                 normal_text, markers, finish_reason
             )
 
-        if self.tool_call_parser and parser_text:
+        if not json_content and self.tool_call_parser and parser_text:
             # Accumulate raw text for finish-time re-parse.
             self._tool_text_parts.append(parser_text)
 

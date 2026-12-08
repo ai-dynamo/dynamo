@@ -1774,7 +1774,7 @@ def test_structured_response_content_and_reasoning_gate(
     if legacy_regex:
         request["guided_regex"] = ".*"
     answer = '{"answer":42}'
-    if not thinking:
+    if not legacy_regex:
         # Parser markers inside JSON strings are data, including special tokens.
         answer = json.dumps(
             {
@@ -7116,6 +7116,64 @@ class TestFastPlainTextPath:  # FRONTEND.6 — fast path that skips parser when 
 
 class TestReasoningParsing:  # FRONTEND.9 — reasoning ↔ tool-call orchestration
     """Test reasoning content extraction via post-processor."""
+
+    @pytest.mark.core
+    @pytest.mark.parametrize(
+        ("parser_name", "raw", "reasoning", "answer"),
+        [
+            (
+                "minimax-m3",
+                'Plan.</mm:think>{"note":"<mm:think>x","city":"Zürich 🙂"}',
+                "Plan.",
+                '{"note":"<mm:think>x","city":"Zürich 🙂"}',
+            ),
+            (
+                "minimax-m3",
+                '<mm:think>Plan.</mm:think>{"note":"</mm:think>"}',
+                "Plan.",
+                '{"note":"</mm:think>"}',
+            ),
+            (
+                "qwen3",
+                r'Plan.</think> {"note":"a\"<think>x</think>\\","nested":[{}]}',
+                "Plan.",
+                r' {"note":"a\"<think>x</think>\\","nested":[{}]}',
+            ),
+        ],
+    )
+    def test_structured_json_after_reasoning_preserves_literal_markers(
+        self, parser_name, raw, reasoning, answer
+    ):
+        wire = raw.encode()
+        chunkings = [[wire[:split], wire[split:]] for split in range(len(wire) + 1)]
+        chunkings.append([wire[index : index + 1] for index in range(len(wire))])
+        for chunks in chunkings:
+            _, reasoner = create_parsers(
+                {},
+                tool_call_parser_name=None,
+                reasoning_parser_name=parser_name,
+                force_reasoning=True,
+            )
+            post = SglangStreamingPostProcessor(
+                tokenizer=TestIncrementalDetokenization.ByteTokenizer(),
+                tool_call_parser=None,
+                reasoning_parser=reasoner,
+                structured_json=True,
+            )
+            choices = []
+            for chunk in chunks:
+                choice = post.process_output({"token_ids": list(chunk)})
+                if choice is not None:
+                    choices.append(choice)
+            choices.append(
+                post.process_output({"token_ids": [], "finish_reason": "stop"})
+            )
+            assert "".join(c["delta"].get("content", "") for c in choices) == answer
+            assert (
+                "".join(c["delta"].get("reasoning_content", "") for c in choices)
+                == reasoning
+            )
+            assert choices[-1]["finish_reason"] == "stop"
 
     def test_reasoning_separated(self, tokenizer):
         """<think>...</think> content goes to reasoning_content field."""
