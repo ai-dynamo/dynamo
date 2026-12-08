@@ -31,7 +31,9 @@ use crate::SidecarStartupError;
 /// [`EngineHost::Sidecar`] target at `url`, with `parameters` and the base worker configuration
 /// `worker`. An unknown engine type, one that does not support the sidecar host, and rejected
 /// parameters fail before the runtime starts. The factory is called on the runtime, as the
-/// direct host calls it.
+/// direct host calls it, so what it rejects in the target, its `url` or `worker`, fails only
+/// after the runtime has connected: a caller that must refuse such a setting first checks it
+/// before calling this.
 pub fn run_target(
     registry: &EnginePluginRegistry,
     engine_type: &str,
