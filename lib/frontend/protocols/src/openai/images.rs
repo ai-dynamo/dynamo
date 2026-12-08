@@ -22,7 +22,7 @@
 //! field or an enum value that a later `async-openai` adds fails to compile
 //! there until the owned type has it.
 
-use dynamo_runtime::protocols::annotated::AnnotationsProvider;
+use dynamo_error::annotated::AnnotationsProvider;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use validator::Validate;

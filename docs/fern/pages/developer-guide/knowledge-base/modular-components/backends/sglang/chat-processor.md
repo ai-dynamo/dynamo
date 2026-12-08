@@ -47,7 +47,7 @@ Recipe encoding rejects `continue_final_message=true` combined with thinking bec
 
 Dynamo manages sampling settings and constrained decoding. For eligible DeepSeek V4 and V4.1 requests, Dynamo uses SGLang's native recipe output parser. See [Frontend Configuration](../../../../../reference/components/frontend-configuration.mdx) for the parser flags and fallback behavior.
 
-For recipe-encoded requests, image URLs reach the worker in the rendered placeholder order, including when parallel tool results arrive out of call order. Repeated URLs retain separate image slots. Requests with missing or additional images, changed image multiplicities, or UUID-only images are rejected before inference.
+The DeepSeek V4 recipe rejects image inputs. For DeepSeek V4.1 recipe requests, image URLs reach the worker in the rendered placeholder order, including when parallel tool results arrive out of call order. Repeated URLs retain separate image slots. Requests with missing or additional images, changed image multiplicities, or UUID-only images are rejected before inference.
 
 ## Frontend Arguments
 
@@ -62,8 +62,13 @@ These arguments are passed to the **frontend** (not the worker) when using `--dy
 
 ### Environment Variables
 
+For each parser, an explicit CLI argument takes precedence over its environment variable.
+When neither is set, Dynamo reads the parser name from the worker's model card.
+
 | Variable | Default | Description |
 |----------|---------|-------------|
+| `DYN_TOOL_CALL_PARSER` | `None` | Same as `--tool-call-parser`. |
+| `DYN_REASONING_PARSER` | `None` | Same as `--reasoning-parser`. |
 | `DYN_ISOLATE_TOOL_CALL_MARKERS` | `false` | Same as `--isolate-tool-call-markers`. |
 | `DYN_SGLANG_STREAM_INTERVAL` | `20` | Number of tokens to accumulate before detokenizing. Higher values improve throughput. The first chunk always emits immediately (interval=1) to minimize time-to-first-token. |
 

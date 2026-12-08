@@ -8,7 +8,7 @@ subtitle: The evidence-driven loop that benchmarks a confirmed baseline and chal
 These skills form the optimization workflow: capture a workload contract, benchmark a confirmed
 baseline, then challenge it with one candidate at a time until the Service Level Objectives (SLOs)
 are met or the budget runs out. The loop also uses
-[`deploy-dynamo-recipe`](https://github.com/ai-dynamo/dynamo/tree/main/skills/deploy-dynamo-recipe),
+[`dynamo-deploy-recipe`](https://github.com/ai-dynamo/dynamo/tree/main/skills/dynamo-deploy-recipe),
 listed on the [Deployment and Operations](deployment.mdx) page, to deploy the confirmed baseline and
 each approved candidate.
 
