@@ -16,19 +16,22 @@
 //! dynamo_sidecar_common::run_target(&registry, "myengine", &parameters, url, worker)
 //! ```
 
-use dynamo_backend_common::WorkerConfig;
+use std::future::Future;
+
 use dynamo_backend_common::error::invalid_argument;
 use dynamo_backend_common::plugins::host::EnginePluginRegistryHostExt;
 use dynamo_backend_common::plugins::{
-    EngineHost, EngineParameters, EnginePluginRegistry, EngineTarget,
+    EngineBuild, EngineHost, EngineParameters, EnginePluginRegistry, EngineTarget,
 };
+use dynamo_backend_common::{RuntimeConfig, WorkerConfig};
 
 use crate::SidecarStartupError;
 
 /// Host the engine type `engine_type` in a worker until shutdown: build it as an
 /// [`EngineHost::Sidecar`] target at `url`, with `parameters` and the base worker configuration
 /// `worker`. An unknown engine type, one that does not support the sidecar host, and rejected
-/// parameters fail before the runtime starts.
+/// parameters fail before the runtime starts. The factory is called on the runtime, as the
+/// direct host calls it.
 pub fn run_target(
     registry: &EnginePluginRegistry,
     engine_type: &str,
@@ -36,17 +39,30 @@ pub fn run_target(
     url: String,
     worker: WorkerConfig,
 ) -> anyhow::Result<()> {
+    crate::run_engine(bootstrap(registry, engine_type, parameters, url, worker)?)
+}
+
+/// What [`run_engine`](crate::run_engine) takes for `engine_type`: the runtime settings and the
+/// engine's build. The build calls the factory when the runtime first polls it, not here, so a
+/// factory can use the runtime and the log before its first await.
+fn bootstrap(
+    registry: &EnginePluginRegistry,
+    engine_type: &str,
+    parameters: &EngineParameters,
+    url: String,
+    worker: WorkerConfig,
+) -> Result<(RuntimeConfig, impl Future<Output = EngineBuild> + use<>), SidecarStartupError> {
     let factory = registry
         .resolve(EngineHost::Sidecar, engine_type, parameters)
         .map_err(|error| SidecarStartupError::from(invalid_argument(error.to_string())))?;
     let runtime = worker.runtime.clone();
     let target = EngineTarget::new(url, EngineHost::Sidecar, worker);
-    crate::run_engine((runtime, factory(target)))
+    Ok((runtime, async move { factory(target).await }))
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
     use dynamo_backend_common::plugins::{EngineFactory, EngineProvider};
     use futures::FutureExt;
@@ -91,5 +107,53 @@ mod tests {
     fn a_direct_only_engine_type_fails_before_the_runtime_starts() {
         let error = startup_error(&[EngineHost::Direct], "a");
         assert!(error.contains("not supported in sidecar mode"), "{error}");
+    }
+
+    #[test]
+    fn the_factory_is_called_on_the_runtime_with_the_sidecar_target() {
+        let seen = Arc::new(Mutex::new(None));
+        let record = seen.clone();
+        let mut registry = EnginePluginRegistry::default();
+        registry
+            .register(
+                "a",
+                &[EngineHost::Sidecar],
+                Arc::new(move |_: &EngineParameters| {
+                    let record = record.clone();
+                    let factory: EngineFactory = Arc::new(move |target: EngineTarget| {
+                        // As in direct mode, a factory can use the runtime before its first
+                        // await. This panics when no runtime is running.
+                        let _runtime = tokio::runtime::Handle::current();
+                        *record.lock().unwrap() = Some(target);
+                        async { Err(invalid_argument("not built in this test")) }.boxed()
+                    });
+                    Ok(factory)
+                }),
+            )
+            .unwrap();
+        let worker = WorkerConfig {
+            namespace: "serving".to_string(),
+            ..WorkerConfig::default()
+        };
+        let (runtime, build) = bootstrap(
+            &registry,
+            "a",
+            &EngineParameters::empty(),
+            "http://127.0.0.1:1".to_string(),
+            worker.clone(),
+        )
+        .unwrap();
+        assert_eq!(runtime, worker.runtime);
+        assert!(seen.lock().unwrap().is_none(), "called before the runtime");
+
+        let built = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(build);
+        assert!(built.is_err());
+        let target = seen.lock().unwrap().take().unwrap();
+        assert_eq!(target.url, "http://127.0.0.1:1");
+        assert_eq!(target.host, EngineHost::Sidecar);
+        assert_eq!(target.worker.namespace, "serving");
     }
 }
