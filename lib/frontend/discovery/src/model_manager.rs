@@ -2972,6 +2972,7 @@ mod tests {
     };
     use dynamo_model_card::model_card::ModelDeploymentCard;
     use dynamo_state_sync::membership::{KvEventSource, KvSourceStatus};
+    use dynamo_worker_selection::host::RuntimePolicyError;
 
     fn make_worker_set(namespace: &str, mdcsum: &str) -> WorkerSet {
         WorkerSet::new(
@@ -3328,7 +3329,10 @@ mod tests {
         let registered = manager.router_policies.list(Some("test-model"));
         assert_eq!(registered.len(), 1);
         assert!(Arc::ptr_eq(&registered[0].1, router.policy_control()));
-        assert_eq!(registered[0].1.get().await.unwrap().revision(), 0);
+        assert!(matches!(
+            registered[0].1.get().await,
+            Err(RuntimePolicyError::Unsupported)
+        ));
         drop(router);
         distributed.shutdown();
     }
