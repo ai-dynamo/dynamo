@@ -290,9 +290,8 @@ def test_build_gateway_engine_prefers_attach_api(monkeypatch):
 
 def test_build_gateway_engine_falls_back_to_facade(monkeypatch):
     import sglang.srt.managers.multi_tokenizer_mixin as mixin
+    import sglang.srt.managers.tokenizer_manager as tokenizer_manager
     import sglang.srt.runtime_context as runtime_context
-
-    from dynamo.sglang import _compat as sglang_compat
 
     _child_env(monkeypatch)
     monkeypatch.setattr(
@@ -316,7 +315,7 @@ def test_build_gateway_engine_falls_back_to_facade(monkeypatch):
         mixin, "read_from_shared_memory", lambda name: (port_args, server_args, info)
     )
     monkeypatch.setattr(
-        sglang_compat, "get_tokenizer_worker_class", lambda sa: FakeWorker
+        tokenizer_manager, "get_tokenizer_worker_class", lambda sa: FakeWorker
     )
     monkeypatch.setattr(
         runtime_context, "publish", lambda sa, role: created.setdefault("role", role)

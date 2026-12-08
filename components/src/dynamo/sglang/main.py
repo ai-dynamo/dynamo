@@ -16,8 +16,12 @@ from dynamo.common.snapshot.restore_context import (
     refresh_snapshot_restore_config,
 )
 from dynamo.common.utils.runtime import create_runtime
-from dynamo.runtime.logging import configure_dynamo_logging
-from dynamo.sglang._compat import keep_dynamo_root_logging, override_server_args
+from dynamo.runtime.logging import (
+    configure_dynamo_logging,
+    get_bool_env_var,
+    sglang_logging_config_is_broken,
+)
+from dynamo.sglang._compat import override_server_args
 from dynamo.sglang.args import parse_args
 from dynamo.sglang.gateway import (
     build_gateway_engine,
@@ -48,6 +52,43 @@ configure_dynamo_logging()
 logger = logging.getLogger(__name__)
 
 
+def keep_dynamo_root_logging() -> None:
+    """Workaround for an SGLang 1.0.0 bug: keep Dynamo's root logging.
+
+    SGLang 1.0.0 calls ``logging.config.dictConfig`` without importing
+    ``logging.config``, so Dynamo cannot hand it a logging config file (see
+    ``dynamo.runtime.logging.sglang_logging_config_is_broken``). The engine's
+    main-process ``configure_logger`` then falls back to
+    ``logging.basicConfig(force=True)``, which replaces the worker's Dynamo
+    root handler and level. Restore them after that call. Engine subprocesses
+    import their own ``configure_logger`` and keep SGLang's default format.
+
+    Fixed upstream by sgl-project/sglang#50803. Delete this, together with
+    ``sglang_logging_config_is_broken``, when Dynamo pins a release with it.
+    """
+    # DYN_SKIP_SGLANG_LOG_FORMATTING leaves logging to SGLang's --log-level.
+    if (
+        get_bool_env_var("DYN_SKIP_SGLANG_LOG_FORMATTING")
+        or not sglang_logging_config_is_broken()
+    ):
+        return
+    from sglang.srt.entrypoints import engine
+
+    sglang_configure_logger = engine.configure_logger
+
+    def configure_logger(server_args, prefix: str = "") -> None:
+        root = logging.getLogger()
+        handlers, level = list(root.handlers), root.level
+        sglang_configure_logger(server_args, prefix)
+        for handler in list(root.handlers):
+            root.removeHandler(handler)
+        for handler in handlers:
+            root.addHandler(handler)
+        root.setLevel(level)
+
+    engine.configure_logger = configure_logger
+
+
 async def worker(argv: list[str] | None = None):
     if argv is None:
         argv = sys.argv[1:]
@@ -58,9 +99,7 @@ async def worker(argv: list[str] | None = None):
     # launches its scheduler processes, each of which needs its own exporter port
     # and, under pure data parallelism, the publisher's KV metrics address.
     install_scheduler_process_wrapper()
-    # SGLang 1.0.0 logging workaround: keeps Dynamo's root logger after SGLang
-    # resets it. Remove once Dynamo pins an SGLang release that includes
-    # sgl-project/sglang#50803 (see keep_dynamo_root_logging).
+    # SGLang 1.0.0 bug workaround, fixed upstream by sgl-project/sglang#50803.
     keep_dynamo_root_logging()
 
     if (

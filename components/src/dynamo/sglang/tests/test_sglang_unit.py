@@ -37,7 +37,6 @@ from dynamo.llm.exceptions import InvalidArgument
 from dynamo.sglang._compat import (
     add_sglang_cli_compat,
     cache_salt_kwargs,
-    diffusers_text_encoder_precision_kwargs,
     filter_supported_async_generate_kwargs,
     get_sglang_model_config,
     override_server_args,
@@ -66,6 +65,7 @@ from dynamo.sglang.health_check import (
     SglangDisaggHealthCheckPayload,
     SglangPrefillHealthCheckPayload,
 )
+from dynamo.sglang.init_diffusion import diffusers_text_encoder_precision_kwargs
 from dynamo.sglang.publisher import finish_worker_teardown
 from dynamo.sglang.request_handlers.handler_base import BaseWorkerHandler
 from dynamo.sglang.request_handlers.llm.decode_handler import DecodeWorkerHandler

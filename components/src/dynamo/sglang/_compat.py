@@ -25,7 +25,6 @@ import importlib
 import inspect
 import json
 import logging
-import re
 import uuid
 from collections.abc import Mapping
 from functools import lru_cache
@@ -246,43 +245,6 @@ async def mm_encode(
     )
 
 
-def import_qwen_vl_media_module() -> ModuleType | None:
-    """Return SGLang's Qwen VL media-processing module, or None if absent."""
-    try:
-        from sglang.srt.multimodal import qwen_vl_media_processing
-
-        return qwen_vl_media_processing
-    except ImportError:
-        pass
-    try:
-        # XPU only: the XPU image is still on SGLang 0.5.23, before sglang#46413
-        # moved the Qwen VL media constants. Remove when XPU bumps to 1.0.0.
-        from sglang.srt.multimodal.processors import qwen_vl
-
-        return qwen_vl
-    except ImportError:
-        return None
-
-
-def get_tokenizer_worker_class(server_args: Any) -> type[Any]:
-    """Return the tokenizer class a gateway child registers with the router.
-
-    Deferred: the tokenizer manager imports SGLang's runtime stack.
-    """
-    try:
-        from sglang.srt.managers.tokenizer_manager import (
-            get_tokenizer_worker_class as _get_class,
-        )
-    except ImportError:
-        # XPU only: the XPU image is still on SGLang 0.5.23, before sglang#48119
-        # folded TokenizerWorker into TokenizerManager. Remove when XPU bumps
-        # to 1.0.0.
-        from sglang.srt.managers.multi_tokenizer_mixin import (
-            get_tokenizer_worker_class as _get_class,
-        )
-    return _get_class(server_args)
-
-
 @lru_cache(maxsize=1)
 def _warn_require_reasoning_unsupported() -> None:
     logger.warning(
@@ -423,8 +385,9 @@ def supports_external_mm_hashes(engine: Any) -> bool:
     try:
         from sglang.srt.managers.req_types import MultimodalProcessorOutput
     except ImportError:
-        # XPU only: the XPU image is still on SGLang 0.5.23, before sglang#48087
-        # moved this class to req_types. Remove when XPU bumps to 1.0.0.
+        # XPU only: keep until the XPU SGLang version is bumped to 1.0.0.
+        # SGLang 0.5.23 keeps this class in schedule_batch (moved by
+        # sgl-project/sglang#48087).
         from sglang.srt.managers.schedule_batch import MultimodalProcessorOutput
 
     async def tokenize_with_consistent_mm_padding(obj):
@@ -562,64 +525,14 @@ def supports_require_reasoning(engine: Any) -> bool:
     )
 
 
-_TEXT_ENCODER_COMPONENT = re.compile(r"text_encoder(?:_(\d+))?")
-
-
-def diffusers_text_encoder_precision_kwargs(kwargs: dict[str, Any]) -> dict[str, Any]:
-    """Supply missing encoder precisions for SGLang's Diffusers memory check.
-
-    SGLang 0.5.23's auto-tuner sizes every weighted encoder, but its generic
-    fallback configures only one (sgl-project/sglang#45978). Use the pipeline
-    load dtype for the remaining encoders. Remove when the regression test no
-    longer reproduces the error in the unpatched auto-tuner.
-    Dynamo's diffusion callers do not pass component precision overrides.
-    """
-    # Keep multimodal imports out of LLM workers, which also use this module.
-    from sglang.multimodal_gen.configs.pipeline_configs.base import PipelineConfig
-    from sglang.multimodal_gen.configs.pipeline_configs.diffusers_generic import (
-        DiffusersGenericPipelineConfig,
-    )
-    from sglang.multimodal_gen.runtime.loader.utils import checkpoint_component_sizes
-
-    # Config resolution can fetch model_index.json for already cached weights.
-    pipeline_config = PipelineConfig.from_kwargs(dict(kwargs))
-    if not isinstance(pipeline_config, DiffusersGenericPipelineConfig):
-        return kwargs
-
-    sizes = checkpoint_component_sizes(
-        kwargs["model_path"], subfolder=None, revision=None
-    )
-    configured = len(pipeline_config.text_encoder_precisions or ())
-    filled = sorted(
-        name
-        for name in sizes or ()
-        if (match := _TEXT_ENCODER_COMPONENT.fullmatch(name))
-        and int(match.group(1) or 1) - 1 >= configured
-    )
-    if not filled:
-        return kwargs
-    component_precisions = {name: pipeline_config.dit_precision for name in filled}
-    logger.info(
-        "Setting %s precision to %s, the Diffusers pipeline load dtype: SGLang's "
-        "Diffusers fallback configures %d text encoder precision(s)",
-        ", ".join(filled),
-        pipeline_config.dit_precision,
-        configured,
-    )
-    return {**kwargs, "component_precisions": component_precisions}
-
-
 __all__ = [
     "ConfigArgumentMerger",
     "add_sglang_cli_compat",
     "cache_salt_kwargs",
-    "diffusers_text_encoder_precision_kwargs",
     "filter_supported_async_generate_kwargs",
     "get_encoder_preprocessor_modules",
     "get_mm_encoder_class",
     "get_sglang_model_config",
-    "get_tokenizer_worker_class",
-    "import_qwen_vl_media_module",
     "mm_encode",
     "override_server_args",
     "publish_server_args",
@@ -632,40 +545,3 @@ __all__ = [
     "sglang_uses_engine_owned_mm_identity",
     "sglang_has_wide_mm_pad_values",
 ]
-
-
-def keep_dynamo_root_logging() -> None:
-    """Keep Dynamo's root logging when SGLang 1.0.0 configures the engine.
-
-    SGLang 1.0.0 runs without SGLANG_LOGGING_CONFIG_PATH (see
-    ``dynamo.runtime.logging.sglang_logging_config_is_broken``), so the
-    engine's main-process ``configure_logger`` falls back to
-    ``logging.basicConfig(force=True)``, which replaces the worker's Dynamo
-    root handler and level. Restore them after that call. Engine subprocesses
-    import their own ``configure_logger`` and keep SGLang's default format.
-    Remove together with that check once Dynamo pins an SGLang release that
-    includes sgl-project/sglang#50803.
-    """
-    from dynamo.runtime.logging import get_bool_env_var, sglang_logging_config_is_broken
-
-    # DYN_SKIP_SGLANG_LOG_FORMATTING leaves logging to SGLang's --log-level.
-    if (
-        get_bool_env_var("DYN_SKIP_SGLANG_LOG_FORMATTING")
-        or not sglang_logging_config_is_broken()
-    ):
-        return
-    from sglang.srt.entrypoints import engine
-
-    sglang_configure_logger = engine.configure_logger
-
-    def configure_logger(server_args, prefix: str = "") -> None:
-        root = logging.getLogger()
-        handlers, level = list(root.handlers), root.level
-        sglang_configure_logger(server_args, prefix)
-        for handler in list(root.handlers):
-            root.removeHandler(handler)
-        for handler in handlers:
-            root.addHandler(handler)
-        root.setLevel(level)
-
-    engine.configure_logger = configure_logger
