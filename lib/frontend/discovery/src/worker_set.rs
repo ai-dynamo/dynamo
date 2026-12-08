@@ -17,8 +17,8 @@ use dynamo_runtime::protocols::EndpointId;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
-use crate::{allocator::AllocatorTrimOnDrop, chat_input::ChatInputPolicy};
-use dynamo_frontend_protocols::types::{
+use crate::types::experimental::actions::ActionBidirectionalEngine;
+use crate::types::{
     RealtimeBidirectionalEngine,
     decision::DecisionWorkerStreamingEngine,
     generic::tensor::TensorStreamingEngine,
@@ -32,6 +32,7 @@ use dynamo_frontend_protocols::types::{
         videos::OpenAIVideosStreamingEngine,
     },
 };
+use crate::{allocator::AllocatorTrimOnDrop, chat_input::ChatInputPolicy};
 use dynamo_model_card::model_card::ModelDeploymentCard;
 use dynamo_preprocessor::OpenAIPreprocessor;
 use dynamo_router_host::{
@@ -39,7 +40,10 @@ use dynamo_router_host::{
     prefill_router::PrefillRouterLifecycle,
     worker_set_target::{CommittedWorkerSetTarget, RouterTargetState, WorkerSetTarget},
 };
-use dynamo_state_sync::load::{LoadThresholdHandle, RoutingLoadContext};
+use dynamo_state_sync::{
+    load::{LoadThresholdHandle, RoutingLoadContext},
+    runtime_configs::RuntimeConfigWatch,
+};
 
 type StreamingEngine<Req, Resp> = Arc<dyn AsyncEngine<SingleIn<Req>, ManyOut<Resp>, Error>>;
 
@@ -135,7 +139,7 @@ impl
     AsyncEngine<
         SingleIn<dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest>,
         ManyOut<
-            dynamo_frontend_protocols::types::Annotated<
+            crate::types::Annotated<
                 dynamo_frontend_protocols::worker::llm_backend::LLMEngineOutput,
             >,
         >,
@@ -147,7 +151,7 @@ impl
         mut request: SingleIn<dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest>,
     ) -> Result<
         ManyOut<
-            dynamo_frontend_protocols::types::Annotated<
+            crate::types::Annotated<
                 dynamo_frontend_protocols::worker::llm_backend::LLMEngineOutput,
             >,
         >,
@@ -199,6 +203,7 @@ pub struct WorkerSet {
 
     /// The model deployment card used to build this set's pipeline
     card: ModelDeploymentCard,
+    pub(crate) native_parser_overrides: dynamo_model_card::local_model::NativeParserOverrides,
 
     /// Image support belongs to the serving pool, including for adapter views.
     excludes_images: bool,
@@ -217,6 +222,7 @@ pub struct WorkerSet {
     pub(crate) transcriptions_engine: Option<OpenAITranscriptionsStreamingEngine>,
     pub(crate) tensor_engine: Option<TensorStreamingEngine>,
     pub(crate) realtime_engine: Option<RealtimeBidirectionalEngine>,
+    pub(crate) action_engine: Option<ActionBidirectionalEngine>,
     pub(crate) generate_engine: Option<GenerateStreamingEngine>,
     pub(crate) canonical_decision_engine: Option<DecisionWorkerStreamingEngine>,
 
@@ -240,6 +246,8 @@ pub struct WorkerSet {
     /// Watcher for available instance IDs (from the Client's discovery watch).
     /// None for in-process models (http/grpc) which don't have a discovery client.
     instance_count_rx: Option<watch::Receiver<Vec<u64>>>,
+
+    runtime_configs: Option<RuntimeConfigWatch>,
 
     /// Cancels background work created while materializing this WorkerSet.
     lifecycle_cancellation: Option<CancellationToken>,
@@ -269,6 +277,7 @@ impl WorkerSet {
             topology_target: None,
             mdcsum,
             card,
+            native_parser_overrides: Default::default(),
             excludes_images,
             chat_engine: None,
             completions_engine: None,
@@ -283,6 +292,7 @@ impl WorkerSet {
             transcriptions_engine: None,
             tensor_engine: None,
             realtime_engine: None,
+            action_engine: None,
             generate_engine: None,
             canonical_decision_engine: None,
             systemone_preprocessor: None,
@@ -291,6 +301,7 @@ impl WorkerSet {
             prefill_router: None,
             encoder_router: None,
             instance_count_rx: None,
+            runtime_configs: None,
             lifecycle_cancellation: None,
             allocator_trim: None,
             allocator_trim_wrapped: false,
@@ -332,7 +343,7 @@ impl WorkerSet {
         self.topology_target.as_ref()
     }
 
-    pub(super) fn allows_image_omission(&self) -> bool {
+    pub(crate) fn allows_image_omission(&self) -> bool {
         self.excludes_images
             && self
                 .prefill_router
@@ -400,6 +411,10 @@ impl WorkerSet {
         self.realtime_engine.is_some()
     }
 
+    pub fn has_action_engine(&self) -> bool {
+        self.action_engine.is_some()
+    }
+
     pub fn has_generate_engine(&self) -> bool {
         self.generate_engine.is_some()
     }
@@ -453,6 +468,7 @@ impl WorkerSet {
             || self.has_audios_engine()
             || self.has_transcriptions_engine()
             || self.has_realtime_engine()
+            || self.has_action_engine()
             || self.has_generate_engine()
             || self.has_canonical_decision_engine()
     }
@@ -557,6 +573,16 @@ impl WorkerSet {
         self.chat_engine = Some(engine);
     }
 
+    #[cfg(any(test, feature = "testing"))]
+    pub fn set_completions_engine(&mut self, engine: OpenAICompletionsStreamingEngine) {
+        self.completions_engine = Some(engine);
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    pub fn set_chat_engine_parses_output(&mut self, parses_output: bool) {
+        self.chat_engine_parses_output = parses_output;
+    }
+
     /// Install the System One generate pipeline directly, for frontend tests that skip discovery.
     #[cfg(any(test, feature = "testing"))]
     pub fn set_generate_engine(&mut self, engine: GenerateStreamingEngine) {
@@ -566,6 +592,12 @@ impl WorkerSet {
     #[cfg(any(test, feature = "testing"))]
     pub fn set_canonical_decision_engine(&mut self, engine: DecisionWorkerStreamingEngine) {
         self.canonical_decision_engine = Some(engine);
+    }
+
+    /// Install an action-policy engine directly, for frontend tests that skip discovery.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn set_action_engine(&mut self, engine: ActionBidirectionalEngine) {
+        self.action_engine = Some(engine);
     }
 
     /// Install the System One preprocessor directly, for frontend tests that skip discovery.
@@ -584,6 +616,19 @@ impl WorkerSet {
     /// Must be called before the WorkerSet is wrapped in Arc.
     pub fn set_instance_watcher(&mut self, rx: watch::Receiver<Vec<u64>>) {
         self.instance_count_rx = Some(rx);
+    }
+
+    pub(crate) fn set_runtime_config_watcher(&mut self, rx: RuntimeConfigWatch) {
+        self.runtime_configs = Some(rx);
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    pub fn set_test_runtime_config_watcher(&mut self, rx: RuntimeConfigWatch) {
+        self.set_runtime_config_watcher(rx);
+    }
+
+    pub(crate) fn runtime_configs(&self) -> Option<&RuntimeConfigWatch> {
+        self.runtime_configs.as_ref()
     }
 
     pub(crate) fn decision_admissions(&self) -> Option<&watch::Receiver<Vec<u64>>> {
@@ -657,13 +702,16 @@ impl WorkerSet {
         retain_for_requests!(transcriptions_engine);
         retain_for_requests!(tensor_engine);
         retain_for_requests!(realtime_engine);
+        retain_for_requests!(action_engine);
         retain_for_requests!(generate_engine);
         retain_for_requests!(canonical_decision_engine);
         self.allocator_trim_wrapped = true;
     }
 
     /// Share base-set engines, admission, and lifecycle under a LoRA model card.
-    pub(crate) fn adapter_view(&self, card: ModelDeploymentCard) -> Self {
+    pub(crate) fn adapter_view(&self, mut card: ModelDeploymentCard) -> Self {
+        self.native_parser_overrides
+            .apply_parser_names(&mut card.runtime_config);
         let lora_name = card
             .lora
             .as_ref()
@@ -682,6 +730,7 @@ impl WorkerSet {
             topology_target: self.topology_target.clone(),
             mdcsum: self.mdcsum.clone(),
             card,
+            native_parser_overrides: Default::default(),
             excludes_images: self.excludes_images,
             chat_engine: lora_context_engine(&self.chat_engine, &lora_name),
             completions_engine: lora_context_engine(&self.completions_engine, &lora_name),
@@ -698,6 +747,8 @@ impl WorkerSet {
             // Realtime is bidirectional, so the server-streaming LoRA context wrapper cannot
             // inject the adapter identity. Fail closed instead of serving the base weights.
             realtime_engine: None,
+            // Bidirectional like Realtime: no LoRA context wrapper, so fail closed.
+            action_engine: None,
             generate_engine,
             // Canonical decisions do not support adapter identity propagation.
             canonical_decision_engine: None,
@@ -707,6 +758,7 @@ impl WorkerSet {
             prefill_router: self.prefill_router.clone(),
             encoder_router: self.encoder_router.clone(),
             instance_count_rx: self.instance_count_rx.clone(),
+            runtime_configs: self.runtime_configs.clone(),
             lifecycle_cancellation: self
                 .lifecycle_cancellation
                 .as_ref()
@@ -737,41 +789,26 @@ impl Drop for WorkerSet {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use async_trait::async_trait;
-    use dynamo_frontend_protocols::types::Annotated;
-    use dynamo_frontend_protocols::types::generic::tensor::{
-        NvCreateTensorRequest, NvCreateTensorResponse,
-    };
-    use dynamo_frontend_protocols::types::openai::audios::{
-        NvAudioSpeechResponse, NvCreateAudioSpeechRequest,
-    };
-    use dynamo_frontend_protocols::types::openai::chat_completions::{
+    use crate::types::Annotated;
+    use crate::types::experimental::actions::{ActionFrame, ActionResponse};
+    use crate::types::generic::tensor::{NvCreateTensorRequest, NvCreateTensorResponse};
+    use crate::types::openai::audios::{NvAudioSpeechResponse, NvCreateAudioSpeechRequest};
+    use crate::types::openai::chat_completions::{
         NvCreateChatCompletionRequest, NvCreateChatCompletionStreamResponse,
     };
-    use dynamo_frontend_protocols::types::openai::classify::{
-        NvCreateClassifyRequest, NvCreateClassifyResponse,
-    };
-    use dynamo_frontend_protocols::types::openai::completions::{
+    use crate::types::openai::classify::{NvCreateClassifyRequest, NvCreateClassifyResponse};
+    use crate::types::openai::completions::{
         NvCreateCompletionRequest, NvCreateCompletionResponse,
     };
-    use dynamo_frontend_protocols::types::openai::embeddings::{
-        NvCreateEmbeddingRequest, NvCreateEmbeddingResponse,
-    };
-    use dynamo_frontend_protocols::types::openai::images::{
-        NvCreateImageRequest, NvImagesResponse,
-    };
-    use dynamo_frontend_protocols::types::openai::pooling::{
-        NvCreatePoolingRequest, NvCreatePoolingResponse,
-    };
-    use dynamo_frontend_protocols::types::openai::rerank::{
-        NvCreateRerankRequest, NvCreateRerankResponse,
-    };
-    use dynamo_frontend_protocols::types::openai::transcriptions::{
+    use crate::types::openai::embeddings::{NvCreateEmbeddingRequest, NvCreateEmbeddingResponse};
+    use crate::types::openai::images::{NvCreateImageRequest, NvImagesResponse};
+    use crate::types::openai::pooling::{NvCreatePoolingRequest, NvCreatePoolingResponse};
+    use crate::types::openai::rerank::{NvCreateRerankRequest, NvCreateRerankResponse};
+    use crate::types::openai::transcriptions::{
         NvAudioTranscriptionResponse, NvCreateAudioTranscriptionRequest,
     };
-    use dynamo_frontend_protocols::types::openai::videos::{
-        NvCreateVideoRequest, NvVideosResponse,
-    };
+    use crate::types::openai::videos::{NvCreateVideoRequest, NvVideosResponse};
+    use async_trait::async_trait;
     use dynamo_frontend_protocols::worker::decision::{
         DecisionWorkerRequest, DecisionWorkerResponse,
     };
@@ -779,7 +816,7 @@ mod tests {
     use dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest;
     use dynamo_model_card::model_card::ModelDeploymentCard;
     use dynamo_runtime::engine::AsyncEngine;
-    use dynamo_runtime::pipeline::{Error, ManyOut, SingleIn};
+    use dynamo_runtime::pipeline::{Error, ManyIn, ManyOut, SingleIn};
     use std::{marker::PhantomData, sync::Mutex};
 
     fn make_worker_set(namespace: &str, mdcsum: &str) -> WorkerSet {
@@ -832,6 +869,19 @@ mod tests {
         Resp: dynamo_runtime::engine::Data,
     {
         async fn generate(&self, _req: SingleIn<Req>) -> Result<ManyOut<Annotated<Resp>>, Error> {
+            unimplemented!("stub for is_prefill_set classification tests only")
+        }
+    }
+
+    /// [`StubEngine`] for the action slot, whose response is not an `Annotated`.
+    struct StubActionEngine;
+
+    #[async_trait]
+    impl AsyncEngine<ManyIn<ActionFrame>, ManyOut<ActionResponse>, Error> for StubActionEngine {
+        async fn generate(
+            &self,
+            _frames: ManyIn<ActionFrame>,
+        ) -> Result<ManyOut<ActionResponse>, Error> {
             unimplemented!("stub for is_prefill_set classification tests only")
         }
     }
@@ -908,6 +958,29 @@ mod tests {
             assert_eq!(base.allows_image_omission(), expected);
             assert_eq!(adapter.allows_image_omission(), expected);
         }
+    }
+
+    #[test]
+    fn adapter_view_applies_base_parser_overrides_and_falls_back_to_adapter_card() {
+        let mut base = make_worker_set("ns1", "abc123");
+        base.native_parser_overrides = dynamo_model_card::local_model::NativeParserOverrides {
+            tool_call_parser: Some("glm47".to_string()),
+            reasoning_parser: None,
+        };
+
+        let mut adapter_card = ModelDeploymentCard::with_name_only("adapter-model");
+        adapter_card.runtime_config.tool_call_parser = Some("hermes".to_string());
+        adapter_card.runtime_config.reasoning_parser = Some("glm45".to_string());
+        adapter_card.lora = Some(dynamo_model_card::model_card::LoraInfo {
+            name: "adapter-model".to_string(),
+            max_gpu_lora_count: Some(4),
+        });
+
+        let adapter = base.adapter_view(adapter_card);
+        let options = adapter.parsing_options();
+
+        assert_eq!(options.tool_call_parser.as_deref(), Some("glm47"));
+        assert_eq!(options.reasoning_parser.as_deref(), Some("glm45"));
     }
 
     #[tokio::test]
@@ -992,9 +1065,10 @@ mod tests {
     }
 
     #[test]
-    fn adapter_view_does_not_advertise_unwrapped_realtime_engine() {
+    fn adapter_view_does_not_advertise_unwrapped_bidirectional_engines() {
         let mut base = make_worker_set("ns1", "abc123");
         base.realtime_engine = Some(Arc::new(crate::engines::EchoBidirectionalEngine));
+        base.action_engine = Some(Arc::new(StubActionEngine));
         let mut adapter_card = ModelDeploymentCard::with_name_only("adapter-model");
         adapter_card.lora = Some(dynamo_model_card::model_card::LoraInfo {
             name: "adapter-model".to_string(),
@@ -1005,6 +1079,8 @@ mod tests {
 
         assert!(base.has_realtime_engine());
         assert!(!adapter.has_realtime_engine());
+        assert!(base.has_action_engine());
+        assert!(!adapter.has_action_engine());
     }
 
     /// `is_prefill_set` must exclude every serving-engine field on `WorkerSet`. If a new
@@ -1098,6 +1174,12 @@ mod tests {
             has_realtime_engine,
             Arc::new(crate::engines::EchoBidirectionalEngine),
             "realtime"
+        );
+        check!(
+            action_engine,
+            has_action_engine,
+            Arc::new(StubActionEngine),
+            "action"
         );
         check!(
             generate_engine,

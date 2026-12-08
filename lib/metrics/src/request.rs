@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::environment_names as env_metrics;
+use crate::format_instance_id_label;
 use crate::load::{
     FrontendLoadFrame, FrontendModelLoad, ModelLoadView, RequestGauges, RequestTotals,
 };
@@ -855,6 +856,18 @@ pub enum ErrorType {
     UnsupportedModality,
 }
 
+/// Called with the request id when a request's first output token is observed.
+pub type FirstTokenHook = fn(&str);
+
+static FIRST_TOKEN_HOOK: OnceLock<FirstTokenHook> = OnceLock::new();
+
+/// Install a process-wide hook that [`ResponseMetricCollector`] calls at each request's
+/// first output token (the TTFT point). The first installed hook wins; later calls
+/// are ignored.
+pub fn set_first_token_hook(hook: FirstTokenHook) {
+    let _ = FIRST_TOKEN_HOOK.set(hook);
+}
+
 /// Track response-specific metrics
 pub struct ResponseMetricCollector {
     metrics: Arc<Metrics>,
@@ -883,6 +896,9 @@ pub struct ResponseMetricCollector {
     // we use is_first_token to distinguish TTFT from ITL. It is true by default and
     // flipped to false when the first token is returned and TTFT is published.
     is_first_token: bool,
+    // Request id passed to the first-token hook; captured only while a hook is installed
+    // so the common path never clones it.
+    first_token_request_id: Option<Arc<str>>,
     // we track the last response time so that ITL for the newly returned tokens can
     // be computed.
     last_response_time: Option<Duration>,
@@ -911,7 +927,7 @@ pub struct ResponseMetricCollector {
     // Cached per-worker ITL gauge handle. The decode-worker labels are latched once at
     // routing time (`set_worker_info` only sets when unset), so this GaugeVec handle is
     // resolved a single time and reused — the per-token observe path then does no label
-    // formatting (`worker_id.to_string()`) or label hashing, only `set`.
+    // formatting or label hashing, only `set`.
     decode_itl_gauge: Option<prometheus::Gauge>,
 }
 
@@ -2041,11 +2057,15 @@ impl InflightGuard {
 
     /// Create the [`ResponseMetricCollector`] for this request's responses.
     pub fn response_collector(&self) -> ResponseMetricCollector {
-        ResponseMetricCollector::new(
+        let mut collector = ResponseMetricCollector::new(
             self.metrics.clone(),
             self.model.clone(),
             self.request.clone(),
-        )
+        );
+        if FIRST_TOKEN_HOOK.get().is_some() {
+            collector.first_token_request_id = Some(Arc::from(self.request_id.as_str()));
+        }
+        collector
     }
 
     pub fn mark_ok(&mut self) {
@@ -2270,6 +2290,7 @@ impl ResponseMetricCollector {
             audio_count_val: 0,
             multimodal_counts_observed: false,
             is_first_token: true,
+            first_token_request_id: None,
             last_response_time: None,
             start_time: Instant::now(),
             osl: 0,
@@ -2473,6 +2494,12 @@ impl ResponseMetricCollector {
             // we use the full response time as TTFT and ignore the ITL
             self.is_first_token = false;
 
+            if let Some(request_id) = &self.first_token_request_id
+                && let Some(hook) = FIRST_TOKEN_HOOK.get()
+            {
+                hook(request_id);
+            }
+
             // Publish TTFT and store for span recording
             let ttft = self.start_time.elapsed().as_secs_f64();
             self.ttft_ms = Some(ttft * 1000.0);
@@ -2483,7 +2510,7 @@ impl ResponseMetricCollector {
             // Use stored worker_type (from routing time) to avoid MDC lookup.
             // Falls back to WORKER_TYPE_PREFILL if not available.
             if let Some(worker_id) = self.prefill_worker_id {
-                let worker_id_str = worker_id.to_string();
+                let worker_id_str = format_instance_id_label(worker_id);
                 let dp_rank_str = self.prefill_dp_rank.map(|r| r.to_string());
                 let dp_rank = dp_rank_str.as_deref().unwrap_or(UNSET_DP_RANK_LABEL);
                 let worker_type = self
@@ -2532,7 +2559,7 @@ impl ResponseMetricCollector {
             if self.decode_itl_gauge.is_none()
                 && let Some(worker_id) = self.decode_worker_id
             {
-                let worker_id_str = worker_id.to_string();
+                let worker_id_str = format_instance_id_label(worker_id);
                 let dp_rank_str = self.decode_dp_rank.map(|r| r.to_string());
                 let dp_rank = dp_rank_str.as_deref().unwrap_or(UNSET_DP_RANK_LABEL);
                 let worker_type = self
@@ -2632,6 +2659,31 @@ mod tests {
             model.to_string(),
             Arc::new(RequestMetrics::new(metrics, model)),
         )
+    }
+
+    #[test]
+    fn first_token_hook_fires_once_with_the_request_id() {
+        static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        // The hook is process-wide, so other tests' requests may reach it too; count
+        // only this test's id.
+        set_first_token_hook(|request_id| SEEN.lock().unwrap().push(request_id.to_owned()));
+
+        let rid = "first-token-hook-test-rid";
+        let metrics = Arc::new(Metrics::new());
+        let inflight =
+            metrics.create_inflight_guard("hook-model", Endpoint::Completions, true, rid);
+        let mut collector = inflight.response_collector();
+        collector.observe_response(10, 1);
+        collector.observe_response(10, 3);
+        collector.observe_response(10, 2);
+
+        let hits = SEEN
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|seen| *seen == rid)
+            .count();
+        assert_eq!(hits, 1);
     }
 
     #[test]
@@ -3558,12 +3610,12 @@ mod tests {
 
         // Distinctive worker id so this never collides with other tests on the
         // process-global WORKER_LAST_INTER_TOKEN_LATENCY_GAUGE.
-        let worker_id: u64 = 9_876_543_210;
+        let worker_id: u64 = 0x2_4cb0_16ea;
         let mut collector = response_collector(&metrics, model);
         collector.set_worker_info(
-            None,
-            None,
-            None,
+            Some(0x2_4cb0_16ec),
+            Some(0),
+            Some(WORKER_TYPE_PREFILL.to_string()),
             Some(worker_id),
             Some(0),
             Some("decode".to_string()),
@@ -3571,17 +3623,20 @@ mod tests {
 
         // First chunk: TTFT only, no ITL yet (no prior response time) -> gauge unset.
         collector.observe_response(10, 1);
+        let prefill_labels = &["24cb016ec", "0", WORKER_TYPE_PREFILL];
+        assert_eq!(
+            WORKER_LAST_INPUT_SEQUENCE_TOKENS_GAUGE
+                .with_label_values(prefill_labels)
+                .get(),
+            10
+        );
         // Elapse measurable time so ITL > 0, then a second chunk drives the cached
         // per-worker ITL gauge.
         sleep(Duration::from_millis(2));
         collector.observe_response(10, 1);
 
-        let worker_id_str = worker_id.to_string();
-        let gauge = WORKER_LAST_INTER_TOKEN_LATENCY_GAUGE.with_label_values(&[
-            worker_id_str.as_str(),
-            "0",
-            "decode",
-        ]);
+        let gauge =
+            WORKER_LAST_INTER_TOKEN_LATENCY_GAUGE.with_label_values(&["24cb016ea", "0", "decode"]);
         assert!(
             gauge.get() > 0.0,
             "cached per-worker ITL gauge must record a positive ITL through the vec, got {}",
@@ -3593,7 +3648,7 @@ mod tests {
     fn test_worker_last_gauges_use_unset_label_without_dp_rank() {
         let metrics = Arc::new(Metrics::new());
         // Distinctive worker id, as above: the per-worker gauges are process-global.
-        let worker_id: u64 = 9_876_543_211;
+        let worker_id: u64 = 0x2_4cb0_16eb;
         let mut collector = response_collector(&metrics, "unset-rank-model");
         collector.set_worker_info(
             Some(worker_id),
@@ -3611,13 +3666,13 @@ mod tests {
         collector.observe_response(10, 1);
 
         // The scrape filter and the worker cleanup match an unset rank by this value.
-        let worker_id = worker_id.to_string();
+        let worker_label = "24cb016eb";
         let isl = WORKER_LAST_INPUT_SEQUENCE_TOKENS_GAUGE
-            .with_label_values(&[worker_id.as_str(), "none", WORKER_TYPE_PREFILL])
+            .with_label_values(&[worker_label, "none", WORKER_TYPE_PREFILL])
             .get();
         assert_eq!(isl, 10);
         let itl = WORKER_LAST_INTER_TOKEN_LATENCY_GAUGE
-            .with_label_values(&[worker_id.as_str(), "none", WORKER_TYPE_DECODE])
+            .with_label_values(&[worker_label, "none", WORKER_TYPE_DECODE])
             .get();
         assert!(itl > 0.0, "ITL gauge should be positive, got {itl}");
     }

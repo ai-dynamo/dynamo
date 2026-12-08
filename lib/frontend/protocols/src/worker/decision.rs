@@ -38,7 +38,6 @@ pub struct DecisionWorkerResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dynamo_model_card::decision::DECISION_WORKER_V1;
     use serde_json::json;
 
     #[test]
@@ -57,10 +56,10 @@ mod tests {
             max_input_tokens: 100,
         };
         let request = serde_json::to_value(request).unwrap();
-        assert_eq!(request["type"], DECISION_WORKER_V1);
+        assert_eq!(request["type"], "worker_canonical_decision_v1");
         assert_eq!(request["request"]["input"], "evidence");
         assert_eq!(request.as_object().unwrap().len(), 3);
-        let response = json!({"type":DECISION_WORKER_V1,"outcomes":[],"usage":{
+        let response = json!({"type":"worker_canonical_decision_v1","outcomes":[],"usage":{
             "input_tokens":1,"output_tokens":0,"cached_tokens":0,"reasoning_tokens":0
         }});
         assert!(serde_json::from_value::<DecisionWorkerRequest>(request.clone()).is_ok());
