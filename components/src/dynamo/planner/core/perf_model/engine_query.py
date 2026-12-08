@@ -12,10 +12,11 @@ TTFT/ITL derivation, engine-limit checks, and bounded capacity searches.
 from __future__ import annotations
 
 import math
-from collections import deque
+from collections import Counter, deque
 from dataclasses import dataclass
 from enum import Enum
 from itertools import pairwise
+from random import Random
 from typing import Any, Callable, Literal, Optional
 
 import msgspec
@@ -30,6 +31,7 @@ from dynamo.common.forward_pass_metrics import (
 
 MAX_CAPACITY_SEARCH_CANDIDATES = 128
 MAX_KV_HIT_RATE_DISCOUNT = 0.95
+_MAX_HETEROGENEOUS_STEP_SAMPLES = 128
 _U32_MAX = (1 << 32) - 1
 _DURATION_EXCLUSIVE_MAX_SECONDS = float(1 << 64)
 
@@ -282,6 +284,29 @@ class _PrefillChunkPlan:
         return 0
 
 
+@dataclass(frozen=True)
+class _StandalonePrefillPlan:
+    chunks: _PrefillChunkPlan
+    budget: int
+    prompt_charge: int
+    padding: int
+    num_requests: int
+
+    def shape_at(self, step: int) -> tuple[int, int]:
+        chunk = self.chunks.chunk_at(step, self.budget)
+        if self.prompt_charge:
+            return _packed_prefill_step_shape(
+                self.prompt_charge, self.padding, step * self.budget, chunk
+            )
+        return _estimate_prefill_request_count(self.num_requests, chunk), chunk
+
+    @property
+    def period(self) -> int:
+        if not self.prompt_charge:
+            return 1
+        return self.prompt_charge // math.gcd(self.prompt_charge, self.budget)
+
+
 class AISCoreEnginePerfModel:
     """Dynamo engine-query layer backed by the AISimulate SDK shipped in AISimulate."""
 
@@ -369,25 +394,21 @@ class AISCoreEnginePerfModel:
         if self._limits.prefill_chunk_size is not None and (
             self._worker_type == "prefill" or shares_budget is False
         ):
-            prompt_tokens = _uniform_queued_prompt_size(metrics_by_rank)
-            if prompt_tokens is not None:
-                return self._standalone_prefill_time(
-                    prompt_tokens,
-                    [
-                        row.queued_requests.num_prefill_requests
-                        for row in metrics_by_rank
-                    ],
-                    metrics_by_rank,
-                )
+            plans = [
+                self._standalone_prefill_plan(row.queued_requests)
+                for row in metrics_by_rank
+            ]
+            if any(plan is None for plan in plans):
+                return EngineLoadStatus.SATURATED
+            return self._standalone_prefill_time(
+                [plan for plan in plans if plan is not None], metrics_by_rank
+            )
 
         mixed = self._worker_type == "aggregated" and shares_budget is not False
         chunk_limits = [
-            self._prefill_step_budget()
-            - (
-                metrics.scheduled_requests.num_decode_requests
-                if mixed and shares_budget is True
-                else 0
-            )
+            self._mixed_prefill_headroom(metrics.scheduled_requests.num_decode_requests)
+            if mixed and shares_budget is True
+            else self._prefill_step_budget()
             for metrics in metrics_by_rank
         ]
         if any(
@@ -648,7 +669,12 @@ class AISCoreEnginePerfModel:
         context_length = _decode_context_length(request)
         hard_cap = self._decode_max_batch(context_length)
         if shares_budget:
-            hard_cap = min(hard_cap, self._prefill_step_budget() - 1)
+            page = (
+                self._limits.prefill_page_size
+                if self._limits.prefill_shares_decode_budget is True
+                else 1
+            )
+            hard_cap = min(hard_cap, max(0, self._prefill_step_budget() - page))
         if hard_cap == 0:
             return None
 
@@ -659,7 +685,7 @@ class AISCoreEnginePerfModel:
                     prefill_isl,
                     request.osl,
                     batch_size,
-                    self._prefill_step_budget() - batch_size,
+                    self._mixed_prefill_headroom(batch_size),
                     accept_length,
                 ):
                     continue
@@ -760,7 +786,7 @@ class AISCoreEnginePerfModel:
                 ),
             )
 
-        max_chunk = self._prefill_step_budget() - current_decode_requests
+        max_chunk = self._mixed_prefill_headroom(current_decode_requests)
         return self._prefill_chunk_time(
             queued_prefill_tokens,
             lambda chunk: self._mixed_time(
@@ -774,76 +800,72 @@ class AISCoreEnginePerfModel:
         chunk_size = self._limits.prefill_chunk_size
         return min(budget, chunk_size) if chunk_size else budget
 
+    def _mixed_prefill_headroom(self, decode_requests: int) -> int:
+        headroom = self._prefill_step_budget() - decode_requests
+        if self._limits.prefill_shares_decode_budget is True:
+            headroom -= headroom % self._limits.prefill_page_size
+        return headroom
+
     def _standalone_agg_prefill_time(
         self, prompt_tokens: int, batch_size: int = 1
     ) -> Optional[float]:
         if prompt_tokens == 0:
             return 0.0
+        queued = QueuedRequestMetrics(
+            num_prefill_requests=batch_size,
+            sum_prefill_tokens=batch_size * prompt_tokens,
+        )
+        plan = self._standalone_prefill_plan(queued)
+        if plan is None:
+            return None
         return self._standalone_prefill_time(
-            prompt_tokens,
-            [batch_size] * self._attention_dp_size,
+            [plan] * self._attention_dp_size,
             [_empty_fpm(rank) for rank in range(self._attention_dp_size)],
         )
 
-    def _standalone_prefill_time(
-        self,
-        prompt_tokens: int,
-        requests_by_rank: list[int],
-        metrics_by_rank: list[ForwardPassMetrics],
-    ) -> Optional[float]:
+    def _standalone_prefill_plan(
+        self, queued: QueuedRequestMetrics
+    ) -> Optional[_StandalonePrefillPlan]:
         budget = self._prefill_step_budget()
         page_size = self._limits.prefill_page_size
+        prompt_tokens = _uniform_queued_prompt_size(queued)
         charged_prompt = -(-prompt_tokens // page_size) * page_size
         if self._limits.prefill_chunk_size == 0:
-            # An oversized first prompt is allowed. Subsequent prompts must
-            # fit strictly below the remaining scheduler input budget.
-            budget = max(1, (budget - 1) // charged_prompt) * charged_prompt
+            if charged_prompt:
+                # An oversized first prompt is allowed. Subsequent prompts
+                # must fit strictly below the remaining input budget.
+                budget = max(1, (budget - 1) // charged_prompt) * charged_prompt
         else:
             budget -= budget % page_size
             if budget == 0:
                 return None
 
-        plans = [
-            _PrefillChunkPlan.build(count * charged_prompt, budget)
-            for count in requests_by_rank
-        ]
+        charged_tokens = (
+            queued.num_prefill_requests * charged_prompt
+            if charged_prompt
+            else queued.sum_prefill_tokens
+        )
+        return _StandalonePrefillPlan(
+            chunks=_PrefillChunkPlan.build(charged_tokens, budget),
+            budget=budget,
+            prompt_charge=charged_prompt,
+            padding=charged_prompt - prompt_tokens,
+            num_requests=queued.num_prefill_requests,
+        )
+
+    def _standalone_prefill_time(
+        self,
+        plans: list[_StandalonePrefillPlan],
+        metrics_by_rank: list[ForwardPassMetrics],
+    ) -> Optional[float]:
         boundaries = {0}
         for plan in plans:
-            boundaries.add(plan.full_chunks)
-            if plan.tail_tokens:
-                boundaries.add(plan.full_chunks + 1)
-        padding = charged_prompt - prompt_tokens
+            boundaries.add(plan.chunks.full_chunks)
+            if plan.chunks.tail_tokens:
+                boundaries.add(plan.chunks.full_chunks + 1)
         total = 0.0
         for start, end in pairwise(sorted(boundaries)):
-            if any(plan.tail_tokens and plan.full_chunks == start for plan in plans):
-                # Only this step can contain a rank's final partial chunk.
-                shapes = [
-                    (
-                        [
-                            _packed_prefill_step_shape(
-                                charged_prompt,
-                                padding,
-                                start * budget,
-                                plan.chunk_at(start, budget),
-                            )
-                            for plan in plans
-                        ],
-                        1,
-                    )
-                ]
-            else:
-                shapes = [
-                    (
-                        [
-                            (requests, tokens) if start < plan.full_chunks else (0, 0)
-                            for plan in plans
-                        ],
-                        frequency,
-                    )
-                    for requests, tokens, frequency in _full_prefill_step_shapes(
-                        charged_prompt, padding, budget, start, end
-                    )
-                ]
+            shapes = _standalone_prefill_step_shapes(plans, start, end)
             for rank_shapes, frequency in shapes:
                 if frequency == 0:
                     continue
@@ -852,7 +874,13 @@ class AISCoreEnginePerfModel:
                         _replace_scheduled(
                             snapshot,
                             ScheduledRequestMetrics(
-                                num_prefill_requests=requests, sum_prefill_tokens=tokens
+                                num_prefill_requests=requests,
+                                sum_prefill_tokens=tokens,
+                                var_prefill_length=(
+                                    snapshot.queued_requests.var_prefill_length
+                                    if tokens
+                                    else 0.0
+                                ),
                             ),
                         )
                         for snapshot, (requests, tokens) in zip(
@@ -1044,24 +1072,65 @@ def _synthetic_mixed_by_rank(
     )
 
 
-def _uniform_queued_prompt_size(
-    metrics_by_rank: list[ForwardPassMetrics],
-) -> Optional[int]:
-    """Recover the raw prompt size only when every nonempty rank agrees."""
-    size = None
-    for snapshot in metrics_by_rank:
-        queued = snapshot.queued_requests
-        if queued.num_prefill_requests == 0 and queued.sum_prefill_tokens == 0:
-            continue
-        if queued.num_prefill_requests == 0 or queued.var_prefill_length != 0:
-            return None
-        tokens, remainder = divmod(
-            queued.sum_prefill_tokens, queued.num_prefill_requests
-        )
-        if tokens == 0 or remainder or (size is not None and size != tokens):
-            return None
-        size = tokens
-    return size
+def _uniform_queued_prompt_size(queued: QueuedRequestMetrics) -> int:
+    """Recover a rank's prompt length when its waiting requests have one size."""
+    if queued.num_prefill_requests == 0 or queued.var_prefill_length != 0:
+        return 0
+    tokens, remainder = divmod(queued.sum_prefill_tokens, queued.num_prefill_requests)
+    return tokens if remainder == 0 else 0
+
+
+def _standalone_prefill_step_shapes(
+    plans: list[_StandalonePrefillPlan], start: int, end: int
+) -> list[tuple[tuple[tuple[int, int], ...], int]]:
+    steps = end - start
+    if steps == 1:
+        return [(tuple(plan.shape_at(start) for plan in plans), 1)]
+
+    # Only full chunks can span multiple steps between rank boundaries.
+    active = [plan for plan in plans if plan.chunks.full_chunks > start]
+    common = active[0]
+    if common.prompt_charge and all(
+        (plan.prompt_charge, plan.padding, plan.budget)
+        == (common.prompt_charge, common.padding, common.budget)
+        for plan in active
+    ):
+        return [
+            (
+                tuple(
+                    (requests, tokens) if plan.chunks.full_chunks > start else (0, 0)
+                    for plan in plans
+                ),
+                count,
+            )
+            for requests, tokens, count in _full_prefill_step_shapes(
+                common.prompt_charge, common.padding, common.budget, start, end
+            )
+        ]
+
+    period = 1
+    for plan in active:
+        period = math.lcm(period, plan.period)
+        if min(steps, period) > _MAX_HETEROGENEOUS_STEP_SAMPLES:
+            break
+
+    frequencies: Counter[tuple[tuple[int, int], ...]] = Counter()
+    if min(steps, period) <= _MAX_HETEROGENEOUS_STEP_SAMPLES:
+        for step in range(start, min(end, start + period)):
+            shape = tuple(plan.shape_at(step) for plan in plans)
+            frequencies[shape] += 1 + (end - step - 1) // period
+    else:
+        # Preserve span length and rank boundaries. Vary the phase within
+        # each stratum so a regular sampling stride cannot lock onto one
+        # phase of the joint schedule.
+        sampler = Random(start)
+        for i in range(_MAX_HETEROGENEOUS_STEP_SAMPLES):
+            lo = start + steps * i // _MAX_HETEROGENEOUS_STEP_SAMPLES
+            hi = start + steps * (i + 1) // _MAX_HETEROGENEOUS_STEP_SAMPLES
+            step = sampler.randrange(lo, hi)
+            shape = tuple(plan.shape_at(step) for plan in plans)
+            frequencies[shape] += hi - lo
+    return list(frequencies.items())
 
 
 def _packed_prefill_step_shape(
