@@ -254,8 +254,8 @@ a process that cannot reach `huggingface.co`, or that runs with `HF_HUB_OFFLINE=
 - Mocker workers whose `--ais-perf-model` sets a version that the new release no longer accepts.
 - Planner, DGDR profiler, and mocker Pods that use an AISimulate performance model, and frontend
   and standalone router Pods that run with `--router-prefill-load-model ais`, when they cannot
-  reach `huggingface.co` or set `HF_HUB_OFFLINE=1`. Every manifest under `recipes/templates/` sets
-  `HF_HUB_OFFLINE=1` on every component.
+  reach `huggingface.co` or set `HF_HUB_OFFLINE=1`. Every `deploy-v1beta1*.template.yaml` under
+  `recipes/templates/` sets `HF_HUB_OFFLINE=1` on every component.
 
 **Action:**
 
@@ -280,7 +280,7 @@ a process that cannot reach `huggingface.co`, or that runs with `HF_HUB_OFFLINE=
 3. Where those Pods cannot reach `huggingface.co` or set `HF_HUB_OFFLINE=1`, download the dataset
    revision that the release pins on a host that can, mount it into the Pods, and set
    `AISIM_OP_LATENCY_LOCAL` to that directory. `aisim data fetch --category op-latency` downloads
-   that revision into `AISIM_DATA_CACHE`, under `<repository>/<commit>`, and
+   that revision into `AISIM_DATA_CACHE`, under `ai-dynamo__aisim-data/<commit>`, and
    `aisim_core.data.default_systems.op_latency_pin()` returns the repository and the commit.
    `AISIM_DATA_CACHE` must still be writable. To keep the download across Pod restarts elsewhere,
    point `AISIM_DATA_CACHE` at a persistent volume.
