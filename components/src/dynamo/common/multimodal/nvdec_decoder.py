@@ -180,7 +180,12 @@ def _frame_to_rgb_hwc(frame) -> np.ndarray:
 
     try:
         tensor = torch.from_dlpack(frame)
-    except Exception:  # noqa: BLE001 - fall back to the CUDA-array-interface path
+    except Exception as exc:  # noqa: BLE001 - CUDA-array-interface fallback
+        if isinstance(exc, MemoryError) or (
+            isinstance(exc, OSError)
+            and exc.errno in (errno.EMFILE, errno.ENFILE, errno.ENOMEM)
+        ):
+            raise
         tensor = torch.as_tensor(frame, device="cuda")
     arr = tensor.cpu().numpy()
     if arr.dtype != np.uint8:
@@ -215,7 +220,12 @@ def _source_fps(decoder) -> float:
             duration = float(getattr(info, "duration", 0) or 0)
             if frames > 0 and duration > 0:
                 return frames / duration
-        except Exception:  # noqa: BLE001 - metadata only, never fatal
+        except Exception as exc:  # noqa: BLE001 - metadata API fallback
+            if isinstance(exc, MemoryError) or (
+                isinstance(exc, OSError)
+                and exc.errno in (errno.EMFILE, errno.ENFILE, errno.ENOMEM)
+            ):
+                raise
             pass
 
     for attr in ("get_fps", "fps", "GetFPS"):
@@ -224,7 +234,12 @@ def _source_fps(decoder) -> float:
             val = val() if callable(val) else val
             if val and float(val) > 0:
                 return float(val)
-        except Exception:  # noqa: BLE001 - metadata only, never fatal
+        except Exception as exc:  # noqa: BLE001 - metadata API fallback
+            if isinstance(exc, MemoryError) or (
+                isinstance(exc, OSError)
+                and exc.errno in (errno.EMFILE, errno.ENFILE, errno.ENOMEM)
+            ):
+                raise
             continue
 
     logger.warning(
