@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import argparse
+import importlib
 import os
 import pathlib
 import subprocess
@@ -140,6 +142,36 @@ def test_server_start_fails_when_it_exits(monkeypatch, tmp_path):
     server._child = refill._Child(["this_module_does_not_exist"])
     with pytest.raises(RuntimeError, match="exited with 1 at start"):
         server.start(timeout_s=30.0)
+
+
+class _Parsed(Exception):
+    """Stops a child's main once its command line has parsed."""
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        lambda: refill.OwnedServer(0),
+        lambda: refill.Donor(0, refill.RefillConfig("k", 0.0, 25555)),
+    ],
+    ids=["server", "donor"],
+)
+def test_child_command_line_parses(monkeypatch, build):
+    """Each child's argv is one the module it runs accepts."""
+    monkeypatch.setattr(refill, "gms_device", lambda cuda_device: 3)
+    monkeypatch.setattr(
+        refill.device_identity, "get_device_uuid", lambda cuda_device: "GPU-x"
+    )
+    parse_args = argparse.ArgumentParser.parse_args
+
+    def parse_then_stop(parser, *args, **kwargs):
+        raise _Parsed(parse_args(parser, *args, **kwargs))
+
+    monkeypatch.setattr(argparse.ArgumentParser, "parse_args", parse_then_stop)
+    module, *argv = build()._child._module_argv
+    with pytest.raises(_Parsed) as parsed:
+        importlib.import_module(module).main(argv)
+    assert parsed.value.args[0].device == 3
 
 
 @pytest.fixture

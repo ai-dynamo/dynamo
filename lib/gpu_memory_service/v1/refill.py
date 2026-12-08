@@ -155,7 +155,9 @@ class OwnedServer:
         index = gms_device(cuda_device)
         uuid = device_identity.get_device_uuid(cuda_device)
         self._sockets = [device_identity.get_socket_path(uuid, d) for d in _DOMAINS]
-        self._child = _Child(["gpu_memory_service.cli.server", "--device", str(index)])
+        self._child = _Child(
+            ["gpu_memory_service.v1.cli", "--device", str(index), "--gpu-uuid", uuid]
+        )
 
     def start(self, timeout_s: float) -> None:
         """Start the server and wait for both of its sockets."""
