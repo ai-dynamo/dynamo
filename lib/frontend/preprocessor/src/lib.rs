@@ -177,6 +177,33 @@ pub(crate) fn invalid_argument_error(message: impl Into<String>) -> anyhow::Erro
         .into()
 }
 
+/// Unwrap a request-text encode run on the blocking pool. The tokenizer was
+/// loaded and checked with the model card, so an encode that fails or panics
+/// was caused by the request text: for example, a run of one character long
+/// enough to exhaust the tokenizer's regex backtrack stack. That is a client
+/// error. A cancelled task is not, and is returned unchanged.
+fn request_encoding<T>(
+    joined: Result<anyhow::Result<T>, tokio::task::JoinError>,
+) -> anyhow::Result<T> {
+    let failure = match joined {
+        Ok(Ok(value)) => return Ok(value),
+        Ok(Err(error)) => format!("{error:#}"),
+        Err(error) if error.is_panic() => {
+            let payload = error.into_panic();
+            payload
+                .downcast_ref::<&str>()
+                .map(|message| message.to_string())
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "tokenizer panicked".to_string())
+        }
+        Err(error) => return Err(error.into()),
+    };
+    tracing::warn!(%failure, "Prompt could not be tokenized");
+    Err(invalid_argument_error(format!(
+        "The prompt could not be tokenized: {failure}"
+    )))
+}
+
 // Preserves terminal versus recoverable failures when moka shares a
 // dimension fetch among concurrent callers.
 #[cfg(feature = "mm-routing")]
@@ -5755,7 +5782,8 @@ impl OpenAIPreprocessor {
             prompt.to_string()
         };
         let tokenizer = self.tokenizer.clone();
-        let encoding = tokio::task::spawn_blocking(move || tokenizer.encode(&owned)).await??;
+        let encoding =
+            request_encoding(tokio::task::spawn_blocking(move || tokenizer.encode(&owned)).await)?;
         if let Some(t) = tracker {
             t.record_tokenize_latency(encode_start.elapsed());
         }
@@ -5784,13 +5812,15 @@ impl OpenAIPreprocessor {
 
         let encode_start = Instant::now();
         let tokenizer = self.tokenizer.clone();
-        let encoding = tokio::task::spawn_blocking(move || {
-            let segments = prompt
-                .encode_segments()
-                .expect("prompt was checked for rendered segments");
-            tokenizer.encode_segments(&segments)
-        })
-        .await??;
+        let encoding = request_encoding(
+            tokio::task::spawn_blocking(move || {
+                let segments = prompt
+                    .encode_segments()
+                    .expect("prompt was checked for rendered segments");
+                tokenizer.encode_segments(&segments)
+            })
+            .await,
+        )?;
         if let Some(t) = tracker {
             t.record_tokenize_latency(encode_start.elapsed());
         }
@@ -5846,14 +5876,17 @@ impl OpenAIPreprocessor {
             dynamo_protocols::types::EmbeddingInput::StringArray(arr) => {
                 let tokenizer = embedding_tokenizers.tokenizer(effective_add_special_tokens)?;
                 let input_strs: Vec<String> = arr.to_vec();
-                let encodings = tokio::task::spawn_blocking({
-                    let tokenizer = tokenizer.clone();
-                    let strs = input_strs.clone();
-                    move || {
-                        tokenizer.encode_batch(&strs.iter().map(|s| s.as_str()).collect::<Vec<_>>())
-                    }
-                })
-                .await??;
+                let encodings = request_encoding(
+                    tokio::task::spawn_blocking({
+                        let tokenizer = tokenizer.clone();
+                        let strs = input_strs.clone();
+                        move || {
+                            tokenizer
+                                .encode_batch(&strs.iter().map(|s| s.as_str()).collect::<Vec<_>>())
+                        }
+                    })
+                    .await,
+                )?;
                 encodings
                     .into_iter()
                     .map(|encoding| encoding.token_ids().to_vec())
@@ -9799,6 +9832,48 @@ mod token_data_tests {
     fn completion(prompt: serde_json::Value) -> NvCreateCompletionRequest {
         serde_json::from_value(serde_json::json!({"model": "test-model", "prompt": prompt}))
             .unwrap()
+    }
+
+    /// A single very long regex match overflows the `fancy-regex` backtrack
+    /// stack. tiktoken unwraps that error and panics; tekken returns it. Both
+    /// must reach the client as `InvalidArgument`, not an internal error.
+    #[tokio::test]
+    async fn untokenizable_prompt_is_invalid_argument() {
+        fn assert_invalid_argument(dir: &str, result: Result<impl Sized, anyhow::Error>) {
+            let Err(error) = result else {
+                panic!("{dir}: expected a tokenizer failure");
+            };
+            assert_eq!(
+                error
+                    .downcast_ref::<DynamoError>()
+                    .map(DynamoError::error_type),
+                Some(ErrorType::InvalidArgument),
+                "{dir}: {error:#}"
+            );
+        }
+
+        const TIKTOKEN_DIR: &str = "../llm/tests/data/sample-models/mock-tiktoken";
+        const TEKKEN_DIR: &str = "../llm/tests/data/sample-models/mock-mistral-tekken";
+        for (dir, prompt) in [
+            (TIKTOKEN_DIR, format!("{}hi", " ".repeat(1_000_000))),
+            (TEKKEN_DIR, "A".repeat(1_000_000)),
+        ] {
+            let mdc = ModelDeploymentCard::load_from_disk(dir, None).unwrap();
+            let tokenizer = mdc.tokenizer().unwrap();
+            let completions = OpenAIPreprocessor::new_for_completions(mdc, tokenizer).unwrap();
+            let result = completions
+                .preprocess_request(&completion(prompt.into()), None)
+                .await;
+            assert_invalid_argument(dir, result);
+        }
+
+        // The tiktoken fixture has no chat template; tekken covers chat.
+        let mdc = ModelDeploymentCard::load_from_disk(TEKKEN_DIR, None).unwrap();
+        let chat = OpenAIPreprocessor::new(mdc).unwrap();
+        let result = chat
+            .preprocess_request(&user_request(&"A".repeat(1_000_000)), None)
+            .await;
+        assert_invalid_argument(TEKKEN_DIR, result);
     }
 
     #[tokio::test]
