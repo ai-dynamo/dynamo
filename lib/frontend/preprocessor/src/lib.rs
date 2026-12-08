@@ -7,6 +7,7 @@
 //! parsers and the detokenizer (`backend`).
 
 pub mod backend;
+pub mod chat_processor_output;
 mod edit;
 pub mod media;
 pub(crate) mod mistral_grammar;
@@ -174,6 +175,60 @@ pub(crate) fn invalid_argument_error(message: impl Into<String>) -> anyhow::Erro
         .message(message.into())
         .build()
         .into()
+}
+
+/// fancy-regex's backtracking limits, as its `Display` text (a returned error)
+/// and its `Debug` text (tiktoken-rs unwraps the error, so it reaches us in a
+/// panic message). Inputs such as a very long run of one character hit them.
+const SPLIT_REGEX_LIMIT_MARKERS: [&str; 4] = [
+    "Max stack size exceeded for backtracking",
+    "Max limit for backtracking count exceeded",
+    "RuntimeError(StackOverflow)",
+    "RuntimeError(BacktrackLimitExceeded)",
+];
+
+const UNTOKENIZABLE_PROMPT_MESSAGE: &str = "prompt could not be tokenized: it may contain an \
+     extremely long run of repeated characters or whitespace";
+
+/// Run a tokenizer call on request input of `input_len` bytes. A failure of the
+/// tokenizer's split regex depends on the input, so it is returned as an
+/// invalid-argument error. Other errors are returned and other panics resume.
+fn encode_request_input<T>(
+    input_len: usize,
+    encode: impl FnOnce() -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    let is_split_regex_limit = |text: &str| {
+        SPLIT_REGEX_LIMIT_MARKERS
+            .iter()
+            .any(|marker| text.contains(marker))
+    };
+    let failure = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(encode)) {
+        Ok(Ok(value)) => return Ok(value),
+        Ok(Err(error)) => {
+            let failure = format!("{error:#}");
+            if !is_split_regex_limit(&failure) {
+                return Err(error);
+            }
+            failure
+        }
+        Err(panic) => {
+            let failure = panic
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| panic.downcast_ref::<&str>().copied());
+            match failure {
+                Some(failure) if is_split_regex_limit(failure) => failure.to_owned(),
+                _ => std::panic::resume_unwind(panic),
+            }
+        }
+    };
+    tracing::warn!(input_len, %failure, "Tokenizer failed on request input");
+    Err(DynamoError::builder()
+        .error_type(ErrorType::InvalidArgument)
+        .message(UNTOKENIZABLE_PROMPT_MESSAGE)
+        .public_message(UNTOKENIZABLE_PROMPT_MESSAGE)
+        .build()
+        .into())
 }
 
 // Preserves terminal versus recoverable failures when moka shares a
@@ -870,7 +925,10 @@ impl ReasoningUsageEstimator {
 fn record_reply_end(
     tracker: &RequestTracker,
     response: &Annotated<NvCreateChatCompletionStreamResponse>,
+    is_single_choice: bool,
 ) {
+    use dynamo_protocols::types::FinishReason;
+
     let finished = response
         .data
         .iter()
@@ -878,10 +936,18 @@ fn record_reply_end(
         .filter_map(|choice| choice.finish_reason);
     for finish_reason in finished {
         if let Some(progress) = tracker.classifier_progress() {
-            progress.record_reply_end(
-                finish_reason == dynamo_protocols::types::FinishReason::ToolCalls,
-            );
+            if is_single_choice && finish_reason == FinishReason::Stop {
+                progress.record_single_choice_stop();
+            } else {
+                progress.record_reply_end(finish_reason == FinishReason::ToolCalls);
+            }
         }
+    }
+    // A terminal stream error can follow a stop without carrying a choice.
+    if response.is_error()
+        && let Some(progress) = tracker.classifier_progress()
+    {
+        progress.invalidate_single_choice_stop();
     }
 }
 
@@ -1604,6 +1670,25 @@ pub struct MultimodalCounts {
 }
 
 impl MultimodalCounts {
+    /// Count the `image_url` / `video_url` / `audio_url` parts of a chat request's messages.
+    /// An `input_audio` part is audio, as it is once Dynamo has preprocessed the request.
+    pub(crate) fn from_messages(messages: &[ChatCompletionRequestMessage]) -> Self {
+        let mut counts = Self::default();
+        for part in messages
+            .iter()
+            .filter_map(multimodal_content_parts)
+            .flatten()
+        {
+            match part.media_content_type() {
+                Some("image_url") => counts.image += 1,
+                Some("video_url") => counts.video += 1,
+                Some("audio_url" | "input_audio") => counts.audio += 1,
+                _ => {}
+            }
+        }
+        counts
+    }
+
     /// Count `image_url` / `video_url` / `audio_url` parts (vec length per modality).
     fn from_preprocessed(request: &PreprocessedRequest) -> Self {
         let count = |key: &str| {
@@ -3646,14 +3731,16 @@ impl OpenAIPreprocessor {
 
     /// Encode a string to it's tokens
     pub fn tokenize(&self, s: &str) -> anyhow::Result<Encoding> {
-        self.tokenizer.encode(s)
+        encode_request_input(s.len(), || self.tokenizer.encode(s))
     }
 
     /// Encode a rendered prompt while preserving model-specific special-token
     /// boundaries.
     pub fn tokenize_rendered_prompt(&self, prompt: &RenderedPrompt) -> anyhow::Result<Encoding> {
         match prompt.encode_segments() {
-            Some(segments) => self.tokenizer.encode_segments(&segments),
+            Some(segments) => encode_request_input(prompt.as_str().len(), || {
+                self.tokenizer.encode_segments(&segments)
+            }),
             None => self.tokenize(prompt.as_str()),
         }
     }
@@ -5971,7 +6058,10 @@ impl OpenAIPreprocessor {
             prompt.to_string()
         };
         let tokenizer = tokenizer.unwrap_or(&self.tokenizer).clone();
-        let encoding = tokio::task::spawn_blocking(move || tokenizer.encode(&owned)).await??;
+        let encoding = tokio::task::spawn_blocking(move || {
+            encode_request_input(owned.len(), || tokenizer.encode(&owned))
+        })
+        .await??;
         if let Some(t) = tracker {
             t.record_tokenize_latency(encode_start.elapsed());
         }
@@ -6008,7 +6098,9 @@ impl OpenAIPreprocessor {
             let segments = prompt
                 .encode_segments()
                 .expect("prompt was checked for rendered segments");
-            tokenizer.encode_segments(&segments)
+            encode_request_input(prompt.as_str().len(), || {
+                tokenizer.encode_segments(&segments)
+            })
         })
         .await??;
         if let Some(t) = tracker {
@@ -6060,17 +6152,25 @@ impl OpenAIPreprocessor {
         let mut all_token_ids = match &request.inner.input {
             dynamo_protocols::types::EmbeddingInput::String(s) => {
                 let tokenizer = embedding_tokenizers.tokenizer(effective_add_special_tokens)?;
-                let encoding = tokenizer.encode(s)?;
+                let owned = s.clone();
+                let encoding = tokio::task::spawn_blocking(move || {
+                    encode_request_input(owned.len(), || tokenizer.encode(&owned))
+                })
+                .await??;
                 vec![encoding.token_ids().to_vec()]
             }
             dynamo_protocols::types::EmbeddingInput::StringArray(arr) => {
                 let tokenizer = embedding_tokenizers.tokenizer(effective_add_special_tokens)?;
                 let input_strs: Vec<String> = arr.to_vec();
+                let input_len = input_strs.iter().map(String::len).sum();
                 let encodings = tokio::task::spawn_blocking({
                     let tokenizer = tokenizer.clone();
                     let strs = input_strs.clone();
                     move || {
-                        tokenizer.encode_batch(&strs.iter().map(|s| s.as_str()).collect::<Vec<_>>())
+                        encode_request_input(input_len, || {
+                            tokenizer
+                                .encode_batch(&strs.iter().map(|s| s.as_str()).collect::<Vec<_>>())
+                        })
                     }
                 })
                 .await??;
@@ -9306,8 +9406,9 @@ impl
                         )
                 })
         });
+        let choice_count = request.inner.n.unwrap_or(1);
         validate_legacy_jail_nvext_choice_count(
-            request.inner.n.unwrap_or(1),
+            choice_count,
             request
                 .nvext
                 .as_ref()
@@ -9392,7 +9493,7 @@ impl
         let reply_tracker = reply_tracker.filter(|tracker| tracker.classifier_progress().is_some());
         let transformed_stream = edit::edit_items(transformed_stream, move |response| {
             if let Some(tracker) = &reply_tracker {
-                record_reply_end(tracker, response);
+                record_reply_end(tracker, response, choice_count == 1);
             }
         });
         let transformed_stream = Self::normalize_chat_stream_roles(transformed_stream);
@@ -9890,6 +9991,80 @@ mod token_data_tests {
         let preprocessor = OpenAIPreprocessor::new(mdc).unwrap();
         assert_forwarded(&preprocessor, &[0, 2]).await;
         assert_rejected(&preprocessor, &[0, 3]).await;
+    }
+
+    #[tokio::test]
+    async fn untokenizable_prompt_is_rejected_as_invalid_argument() {
+        // A long run of one character exceeds fancy-regex's backtrack limit in
+        // the split pattern: the TikToken backend panics on it, Tekken returns Err.
+        let content = " ".repeat(1_000_000);
+        for dir in [
+            "../llm/tests/data/sample-models/mock-tiktoken",
+            "../llm/tests/data/sample-models/mock-mistral-tekken",
+        ] {
+            let mdc = ModelDeploymentCard::load_from_disk(dir, None).unwrap();
+            let tokenizer = mdc.tokenizer().unwrap();
+            let preprocessor = OpenAIPreprocessor::new_for_completions(mdc, tokenizer).unwrap();
+            let error = preprocessor
+                .preprocess_request(&user_request(&content), None)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                error
+                    .downcast_ref::<DynamoError>()
+                    .map(DynamoError::error_type),
+                Some(ErrorType::InvalidArgument),
+                "{dir}: {error:#}"
+            );
+            let public_message = error
+                .downcast_ref::<DynamoError>()
+                .and_then(DynamoError::public_message);
+            assert!(
+                public_message.is_some_and(|m| m.starts_with("prompt could not be tokenized")),
+                "{dir}: {public_message:?}"
+            );
+            let message = format!("{error:#}");
+            assert!(
+                !message.contains("panicked") && !message.contains("unwrap"),
+                "{dir}: {message}"
+            );
+            // System One and the gateway tokenize synchronously through these.
+            let error = preprocessor
+                .render_systemone_question(
+                    "test-model",
+                    &content,
+                    None,
+                    &["A".to_string(), "B".to_string()],
+                    (usize::MAX, usize::MAX),
+                )
+                .unwrap_err();
+            assert_eq!(
+                error
+                    .downcast_ref::<DynamoError>()
+                    .and_then(DynamoError::public_message),
+                Some(UNTOKENIZABLE_PROMPT_MESSAGE),
+                "{dir}: {error:#}"
+            );
+            preprocessor
+                .preprocess_request(&user_request("hello"), None)
+                .await
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn unrelated_tokenizer_failures_are_not_invalid_argument() {
+        let error =
+            encode_request_input::<()>(1, || anyhow::bail!("tokenizer file missing")).unwrap_err();
+        assert!(error.downcast_ref::<DynamoError>().is_none(), "{error:#}");
+        let panic = std::panic::catch_unwind(|| {
+            encode_request_input::<()>(1, || panic!("failed to spawn rayon thread"))
+        })
+        .unwrap_err();
+        assert_eq!(
+            panic.downcast_ref::<&str>(),
+            Some(&"failed to spawn rayon thread")
+        );
     }
 
     #[test]
@@ -14017,24 +14192,53 @@ mod tests {
             );
             chunk
         }
-        fn recorded(chunks: &[Annotated<NvCreateChatCompletionStreamResponse>]) -> Option<bool> {
+        fn recorded(
+            chunks: &[Annotated<NvCreateChatCompletionStreamResponse>],
+            is_single_choice: bool,
+        ) -> (Option<bool>, Option<bool>) {
             let (progress, updater) = dynamo_admission::host::request_progress(0);
             let tracker = RequestTracker::new();
             tracker.set_classifier_progress(updater);
             for chunk in chunks {
-                record_reply_end(&tracker, chunk);
+                record_reply_end(&tracker, chunk, is_single_choice);
             }
-            progress.reply_tool_call()
+            (
+                progress.reply_tool_call(),
+                progress.reply_single_choice_stop(),
+            )
         }
-        use FinishReason::{Stop, ToolCalls};
+        use FinishReason::{Length, Stop, ToolCalls};
 
         let both = chunk(&[Some(Stop), Some(ToolCalls)]);
-        assert_eq!(recorded(&[both]), Some(true));
+        assert_eq!(recorded(&[both], false), (Some(true), Some(false)));
         // A choice that stops later does not clear it.
         let then_stop = [chunk(&[Some(ToolCalls)]), chunk(&[Some(Stop)])];
-        assert_eq!(recorded(&then_stop), Some(true));
-        assert_eq!(recorded(&[chunk(&[Some(Stop)])]), Some(false));
-        assert_eq!(recorded(&[chunk(&[None])]), None);
+        assert_eq!(recorded(&then_stop, false), (Some(true), Some(false)));
+        assert_eq!(
+            recorded(&[chunk(&[Some(Stop)])], false),
+            (Some(false), Some(false))
+        );
+        assert_eq!(
+            recorded(&[chunk(&[Some(Stop)])], true),
+            (Some(false), Some(true))
+        );
+        assert_eq!(
+            recorded(&[chunk(&[Some(Length)])], true),
+            (Some(false), Some(false))
+        );
+        assert_eq!(recorded(&[chunk(&[None])], true), (None, None));
+
+        for finishes in [[Stop, Length], [Length, Stop]] {
+            let chunks = finishes.map(|finish| chunk(&[Some(finish)]));
+            assert_eq!(recorded(&chunks, true), (Some(false), Some(false)));
+        }
+
+        let error = Annotated::from_error("invalid choice index 1");
+        assert_eq!(recorded(std::slice::from_ref(&error), true), (None, None));
+        assert_eq!(
+            recorded(&[chunk(&[Some(Stop)]), error], true),
+            (Some(false), Some(false))
+        );
     }
 
     fn glm47_stream_chunk(
@@ -17850,7 +18054,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn chat_operator_tells_the_classifier_a_reply_ended_in_a_tool_call() {
+    async fn chat_operator_reports_reply_end_after_tool_parsing() {
         let mut mdc = ModelDeploymentCard::load_from_disk(
             "../llm/tests/data/sample-models/mock-llama-3.1-8b-instruct",
             None,
@@ -17872,22 +18076,38 @@ mod tests {
             "tool_choice": "auto",
         }))
         .unwrap();
-        let (progress, classifier_progress) = dynamo_admission::host::request_progress(0);
-        let next: Arc<
-            dyn AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<BackendOutput>>, Error>,
-        > = Arc::new(RepliesWith {
-            text: r#"<tool_call>{"name": "get_weather", "arguments": {}}</tool_call>"#,
-            classifier_progress,
-        });
+        for (text, tool_call) in [
+            (
+                r#"<tool_call>{"name": "get_weather", "arguments": {}}</tool_call>"#,
+                true,
+            ),
+            ("The weather is clear.", false),
+        ] {
+            let (progress, classifier_progress) = dynamo_admission::host::request_progress(0);
+            let next: Arc<
+                dyn AsyncEngine<
+                        SingleIn<PreprocessedRequest>,
+                        ManyOut<Annotated<BackendOutput>>,
+                        Error,
+                    >,
+            > = Arc::new(RepliesWith {
+                text,
+                classifier_progress,
+            });
 
-        let mut stream =
-            Operator::generate(preprocessor.as_ref(), PipelineContext::new(request), next)
-                .await
-                .unwrap();
-        while stream.next().await.is_some() {}
+            let mut stream = Operator::generate(
+                preprocessor.as_ref(),
+                PipelineContext::new(request.clone()),
+                next,
+            )
+            .await
+            .unwrap();
+            while stream.next().await.is_some() {}
 
-        // The worker finished with `stop`; only the tool-call parser makes that `tool_calls`.
-        assert_eq!(progress.reply_tool_call(), Some(true));
+            // The worker reports stop in both cases. The parser turns the tool reply into ToolCalls.
+            assert_eq!(progress.reply_tool_call(), Some(tool_call));
+            assert_eq!(progress.reply_single_choice_stop(), Some(!tool_call));
+        }
     }
 
     /// Records dispatched requests, then fails before any output.

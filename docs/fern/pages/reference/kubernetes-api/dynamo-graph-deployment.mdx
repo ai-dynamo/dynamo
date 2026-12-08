@@ -79,7 +79,7 @@ Dynamo includes a shared worker-generation hash in rendered worker templates. A 
 | `minAvailable` | Size of this component's minimum viable unit (MVU): the number of pods or complete scaling-group replicas replaced together in the coordinated unit. It also retains its gang scheduling and availability role. |
 | `rollingUpdate.maxUnavailable` | Per-component ceiling on unavailable pods or scaling-group replicas during the rollout. It must be at least `minAvailable` and defaults to that value. Unavailable replacements limit further disruption; already-unavailable old replicas can be replaced by a corrective update. |
 
-Grove has no surge support: it removes old capacity before replacements become available. A larger `minAvailable` therefore requires a larger disruption budget; it is not a promise that this many replicas will remain serving throughout the update. Increasing `maxUnavailable` permits more unavailable capacity without reducing the MVU size. The budget gates further rollout deletions; unrelated failures can independently reduce availability.
+Grove has no surge support for preserving available replicas during a rollout. Terminating pods can still overlap with their replacements; see [GPU capacity during worker replacement](#gpu-capacity-during-worker-replacement). A larger `minAvailable` therefore requires a larger disruption budget; it is not a promise that this many replicas will remain serving throughout the update. Increasing `maxUnavailable` permits more unavailable capacity without reducing the MVU size. The budget gates further rollout deletions; unrelated failures can independently reduce availability.
 
 For a component with eight replicas:
 
@@ -112,6 +112,32 @@ Set `maxUnavailable` through a component-level provider override; see [Grove rol
 <Note>
   Adding, removing, or migrating a minimum availability field does not select Coherent. Removing the Coherent annotation returns to RollingRecreate after any active Grove update finishes.
 </Note>
+
+### GPU capacity during worker replacement
+
+With Grove and KAI, a worker pod can remain running during graceful termination while Grove
+creates its replacement. Two desired workers that each request one GPU can therefore temporarily
+appear as three GPU-requesting pods: one surviving worker, one terminating worker, and one
+replacement. This overlap does not require increasing the desired replica count or enabling
+rollout surge.
+
+If permitted spare GPU capacity is available, the replacement can start before the terminating
+worker exits. Without spare capacity, the replacement waits for schedulable resources, which can
+reduce serving capacity during replacement. Pod counts and declared GPU requests alone do not
+establish how many GPUs are allocated or actively computing; check pod scheduling, container state,
+and GPU telemetry separately.
+
+The desired replica count and `rollingUpdate.maxUnavailable` do not cap GPU requests across all
+pods, including terminating pods. To cap the namespace's requested whole GPUs, set a
+[ResourceQuota](https://kubernetes.io/docs/concepts/policy/resource-quotas/#quota-for-extended-resources)
+on `requests.nvidia.com/gpu`. While a terminating worker is still charged to quota, a replacement
+that exceeds the quota is rejected with `403 Forbidden`, even if the cluster has an idle GPU.
+Look for a failed pod creation; the replacement cannot be created until quota is available.
+
+To cap allocations, use a scheduler policy that enforces the allocation limit. An admitted
+replacement pod can exist and remain Pending until the scheduler can allocate resources, while
+all three pods still declare GPU requests. In either case, validate that the remaining workers
+meet your serving SLOs while replacement is delayed.
 
 ### Configure native minimum availability
 
