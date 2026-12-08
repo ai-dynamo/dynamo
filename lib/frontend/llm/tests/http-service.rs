@@ -3166,11 +3166,12 @@ impl
     }
 }
 
-async fn assert_audio_unary_disconnect_cancelled(
+async fn assert_audio_disconnect_cancelled(
     engine: OpenAIAudiosStreamingEngine,
     started: Arc<tokio::sync::Notify>,
     cancelled: Arc<tokio::sync::Notify>,
     body: serde_json::Value,
+    request_type: RequestType,
 ) {
     const MODEL: &str = "audio-model";
 
@@ -3211,7 +3212,7 @@ async fn assert_audio_unary_disconnect_cancelled(
         &metrics,
         MODEL,
         &Endpoint::Audios,
-        &RequestType::Unary,
+        &request_type,
         &Status::Error,
         &ErrorType::Cancelled,
         1,
@@ -3221,7 +3222,7 @@ async fn assert_audio_unary_disconnect_cancelled(
         metrics.get_request_counter(
             MODEL,
             &Endpoint::Audios,
-            &RequestType::Unary,
+            &request_type,
             &Status::Success,
             &ErrorType::None,
         ),
@@ -3231,7 +3232,7 @@ async fn assert_audio_unary_disconnect_cancelled(
         metrics.get_request_counter(
             MODEL,
             &Endpoint::Audios,
-            &RequestType::Unary,
+            &request_type,
             &Status::Error,
             &ErrorType::Internal,
         ),
@@ -3260,17 +3261,18 @@ async fn test_audio_speech_unary_disconnect_is_metered_as_cancelled() {
         }),
     ] {
         let engine = Arc::new(FirstAudioGateEngine::default());
-        assert_audio_unary_disconnect_cancelled(
+        assert_audio_disconnect_cancelled(
             engine.clone(),
             engine.started.clone(),
             engine.cancelled.clone(),
             body,
+            RequestType::Unary,
         )
         .await;
     }
 
     let engine = Arc::new(AudioYieldThenWaitForKillEngine::default());
-    assert_audio_unary_disconnect_cancelled(
+    assert_audio_disconnect_cancelled(
         engine.clone(),
         engine.started.clone(),
         engine.cancelled.clone(),
@@ -3279,6 +3281,26 @@ async fn test_audio_speech_unary_disconnect_is_metered_as_cancelled() {
             "input": "hello",
             "response_format": "mp3"
         }),
+        RequestType::Unary,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn test_audio_speech_streaming_disconnect_before_first_chunk_is_metered_as_cancelled() {
+    const MODEL: &str = "audio-model";
+
+    let engine = Arc::new(FirstAudioGateEngine::default());
+    assert_audio_disconnect_cancelled(
+        engine.clone(),
+        engine.started.clone(),
+        engine.cancelled.clone(),
+        serde_json::json!({
+            "model": MODEL,
+            "input": "hello",
+            "response_format": "pcm"
+        }),
+        RequestType::Stream,
     )
     .await;
 }
