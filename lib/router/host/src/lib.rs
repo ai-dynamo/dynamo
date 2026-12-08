@@ -633,6 +633,10 @@ impl DirectKvIngress {
 
 #[async_trait::async_trait]
 impl dynamo_scheduler::host::KvEventIngress for DirectKvIngress {
+    fn signal_ready(&self) {
+        dynamo_scheduler::host::KvEventIngress::signal_ready(&self.listeners);
+    }
+
     fn attach(
         &self,
         index: &Arc<dynamo_scheduler::host::IndexRegistry>,
