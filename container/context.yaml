@@ -65,7 +65,7 @@ dynamo:
 
   # PyPI NIXL version for the frontend, runtime and dev images.
   # Keep nixl-sys in lib/memory/Cargo.toml at the same version.
-  nixl_ref: v1.5.0
+  nixl_ref: v1.5.2
   # UCX for the XPU and CPU NIXL source builds.
   nixl_ucx_ref: v1.22.0
   enable_media_ffmpeg: "false"
@@ -132,7 +132,7 @@ vllm:
     runtime_image_tag: v0.34.0
     # No baseline_sbom: cpu images are unshipped and skip the compliance stages.
     # NIXL for the CPU source build.
-    nixl_ref: v1.5.0
+    nixl_ref: v1.5.2
     nixl_ucx_ref: v1.23.0-rc1
   vllm_omni_ref: "v0.34.0"
   enable_media_ffmpeg: "true"
@@ -157,6 +157,17 @@ sglang:
     # ffmpeg is copied in. The CUDA and XPU Dynamo Rust wheels link against that
     # same codec-limited build for frontend video decoding.
     baseline_sbom: cuda@0230b7f2
+  # Opt-in runtime variants (render.py --variant <name>); see vllm.variants.
+  variants:
+    # NIM SGLang enterprise base: lmsysorg/sglang plus the NIM server stack.
+    # Not shipped from this repo; built by enterprise-ci.yml. The
+    # self-baseline subtracts the whole base so compliance only attributes what
+    # the Dynamo build adds.
+    enterprise:
+      cuda13.0:
+        runtime_image: nvcr.io/nvidia/sglang-base-enterprise-nightly
+        runtime_image_tag: 20261207-c9de9fc
+        baseline_sbom: sglang-base-enterprise-nightly@05cefb68
   xpu:
     base_image: lmsysorg/sglang
     base_image_tag: v0.5.23-xpu
@@ -164,7 +175,7 @@ sglang:
     runtime_image_tag: v0.5.23-xpu
     baseline_sbom: sglang@f5627c5e
     # NIXL for the SGLang XPU source build. CUDA uses upstream's NIXL.
-    nixl_ref: v1.5.0
+    nixl_ref: v1.5.2
     nixl_ucx_ref: v1.23.0-rc1
   enable_media_ffmpeg: "true"
   enable_gpu_memory_service: "true"

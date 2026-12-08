@@ -69,6 +69,7 @@ type dynamoGraphDeploymentValidation struct {
 }
 
 type dynamoGraphDeploymentSpecValidationOptions struct {
+	alphaServices           map[string]*nvidiacomv1alpha1.DynamoComponentDeploymentSharedSpec
 	pcsName                 string
 	generation              int64
 	workloadProvider        string
@@ -101,13 +102,13 @@ func (v *DynamoGraphDeploymentValidator) Validate(
 		runtimeVersionSource: runtimeVersionSource,
 	}
 
-	allErrs := validation.validateDynamoGraphDeployment(deployment, nil)
-	if err := restoreReadInfrastructureError(validation.restoreReader); err != nil {
-		return validation.warnings, err
-	}
 	alpha, err := alphaDynamoGraphDeploymentForValidation(deployment)
 	if err != nil {
 		return nil, fmt.Errorf("cannot validate preserved v1alpha1 DynamoGraphDeployment fields: %w", err)
+	}
+	allErrs := validation.validateDynamoGraphDeployment(deployment, nil, alpha.Spec.Services)
+	if err := restoreReadInfrastructureError(validation.restoreReader); err != nil {
+		return validation.warnings, err
 	}
 	allErrs = append(allErrs, validation.validateDynamoGraphDeploymentV1alpha1(alpha, nil)...)
 
@@ -137,13 +138,13 @@ func (v *DynamoGraphDeploymentValidator) ValidateUpdate(
 		operatorPrincipal:     operatorPrincipal,
 	}
 
-	allErrs := validation.validateDynamoGraphDeployment(newDGD, oldDGD)
-	if err := restoreReadInfrastructureError(validation.restoreReader); err != nil {
-		return validation.warnings, err
-	}
 	newAlpha, err := alphaDynamoGraphDeploymentForValidation(newDGD)
 	if err != nil {
 		return nil, fmt.Errorf("cannot validate preserved v1alpha1 DynamoGraphDeployment fields: %w", err)
+	}
+	allErrs := validation.validateDynamoGraphDeployment(newDGD, oldDGD, newAlpha.Spec.Services)
+	if err := restoreReadInfrastructureError(validation.restoreReader); err != nil {
+		return validation.warnings, err
 	}
 
 	// Alpha source lists retain their complete ordered old values for ratcheting.
@@ -211,6 +212,7 @@ func (v *DynamoGraphDeploymentValidator) ValidateTerminatingUpdate(
 func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeployment(
 	dgd *nvidiacomv1beta1.DynamoGraphDeployment,
 	oldDGD *nvidiacomv1beta1.DynamoGraphDeployment,
+	alphaServices map[string]*nvidiacomv1alpha1.DynamoComponentDeploymentSharedSpec,
 ) field.ErrorList {
 	allErrs := field.ErrorList{}
 	allErrs = append(allErrs, v.validateObjectMeta(
@@ -263,6 +265,7 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeployment(
 		)
 	}
 	specOpts := dynamoGraphDeploymentSpecValidationOptions{
+		alphaServices:           alphaServices,
 		generation:              dgd.Generation,
 		workloadProvider:        workloadProvider,
 		componentFrameworks:     componentFrameworks,
@@ -292,6 +295,7 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeployment(
 	if dgd.HasLPXComponent() && !grovePathway {
 		allErrs = append(allErrs, field.Forbidden(field.NewPath("spec", "components"), grovePathwayRequirement))
 	}
+	allErrs = append(allErrs, validateGroveMultinodeRestartAnnotation(dgd, grovePathway, grovePathwayRequirement)...)
 
 	return allErrs
 }
@@ -512,6 +516,35 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeploymentSpec(
 
 		// Phase-1 power accounting reads scalar GPU resources and cannot account for DRA devices.
 		allErrs = append(allErrs, v.validateDGDComponentPowerAnnotation(component, componentPath)...)
+
+		// Runtime power is compatible only with its own annotation writer and serving pathways.
+		if component.Experimental != nil && component.Experimental.Power != nil {
+			powerPath := componentPath.Child("experimental", "power")
+			if !dynamo.IsWorkerComponent(string(component.ComponentType)) {
+				allErrs = append(allErrs, field.Forbidden(powerPath, "runtime power limits require a worker, prefill, or decode component; LPX is outside this scope"))
+			}
+			if plannerCount > 0 {
+				allErrs = append(allErrs, field.Forbidden(powerPath, "runtime power limits are unsupported with Planner, which reads power limits at startup"))
+			}
+			if opts.workloadProvider == consts.WorkloadProviderDisaggregatedSet ||
+				(opts.workloadProvider == consts.WorkloadProviderComponent && component.IsMultinode()) {
+				allErrs = append(allErrs, field.Forbidden(powerPath, "runtime power limits are outside the validated scope for the selected workload provider and component topology"))
+			}
+			if _, exists := dgdPowerLimit(component); exists {
+				source := componentPath.Child("podTemplate", "metadata", "annotations").Key(consts.KubeAnnotationGPUPowerLimit)
+				allErrs = append(allErrs, field.Forbidden(powerPath, "conflicts with "+source.String()))
+			}
+			if _, exists := spec.Annotations[consts.KubeAnnotationGPUPowerLimit]; exists {
+				source := fldPath.Child("annotations").Key(consts.KubeAnnotationGPUPowerLimit)
+				allErrs = append(allErrs, field.Forbidden(powerPath, "conflicts with "+source.String()))
+			}
+			if service := opts.alphaServices[component.ComponentName]; service != nil {
+				if _, exists := service.Annotations[consts.KubeAnnotationGPUPowerLimit]; exists {
+					source := fldPath.Child("services").Key(component.ComponentName).Child("annotations").Key(consts.KubeAnnotationGPUPowerLimit)
+					allErrs = append(allErrs, field.Forbidden(powerPath, "conflicts with preserved v1alpha1 "+source.String()))
+				}
+			}
+		}
 
 		componentFramework := opts.componentFrameworks[component.ComponentName]
 		allErrs = append(allErrs, validateElasticEPRequiresCommand(componentFramework, component, componentPath)...)
@@ -1216,6 +1249,49 @@ func (v *dynamoGraphDeploymentValidation) validateDGDComponentPowerAnnotation(
 				consts.KubeAnnotationGPUPowerLimit,
 			),
 		))
+	}
+	return allErrs
+}
+
+func validateGroveMultinodeRestartAnnotation(
+	dgd *nvidiacomv1beta1.DynamoGraphDeployment,
+	grovePathway bool,
+	grovePathwayRequirement string,
+) field.ErrorList {
+	value, exists := dgd.Annotations[consts.KubeAnnotationGroveRecreateGroupOnPodRestart]
+	if !exists || value == consts.KubeLabelValueFalse {
+		return nil
+	}
+	annotationPath := field.NewPath("metadata", "annotations").Key(consts.KubeAnnotationGroveRecreateGroupOnPodRestart)
+	if value != consts.KubeLabelValueTrue {
+		return field.ErrorList{field.NotSupported(
+			annotationPath,
+			value,
+			[]string{consts.KubeLabelValueTrue, consts.KubeLabelValueFalse},
+		)}
+	}
+	var allErrs field.ErrorList
+	if !grovePathway {
+		allErrs = append(allErrs, field.Invalid(annotationPath, value, grovePathwayRequirement))
+	}
+	hasMultinode := false
+	for i := range dgd.Spec.Components {
+		comp := &dgd.Spec.Components[i]
+		if comp.GetNumberOfNodes() <= 1 {
+			continue
+		}
+		hasMultinode = true
+		if reason := dynamo.GroveMultinodeRestartUnsupportedReason(comp); reason != "" {
+			allErrs = append(allErrs, field.Invalid(
+				field.NewPath("spec", "components").Index(i),
+				comp.ComponentName,
+				fmt.Sprintf("component %q uses %s, which is not supported with annotation %q",
+					comp.ComponentName, reason, consts.KubeAnnotationGroveRecreateGroupOnPodRestart),
+			))
+		}
+	}
+	if !hasMultinode {
+		allErrs = append(allErrs, field.Invalid(annotationPath, value, "requires at least one multinode component"))
 	}
 	return allErrs
 }
