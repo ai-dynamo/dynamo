@@ -5157,14 +5157,14 @@ pub fn validate_chat_completion_unsupported_fields(
     let inner = &request.inner;
 
     if inner.function_call.is_some() {
-        return Err(ErrorMessage::not_implemented_error(
+        return Err(ErrorMessage::unsupported_content_error(
             VALIDATION_PREFIX.to_string()
                 + "`function_call` is deprecated. Please migrate to use `tool_choice` instead.",
         ));
     }
 
     if inner.functions.is_some() {
-        return Err(ErrorMessage::not_implemented_error(
+        return Err(ErrorMessage::unsupported_content_error(
             VALIDATION_PREFIX.to_string()
                 + "`functions` is deprecated. Please migrate to use `tools` instead.",
         ));
