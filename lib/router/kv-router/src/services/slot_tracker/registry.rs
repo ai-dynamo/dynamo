@@ -43,6 +43,16 @@ pub struct ActiveLoadInfo {
     pub dp_rank: u32,
     pub active_prefill_tokens: usize,
     pub active_decode_blocks: usize,
+    /// Seconds since the oldest request still counted on this worker rank was admitted.
+    /// Absent when the rank has no active request. It is read after the load, so a request
+    /// that finishes in between can leave a busy-looking row with no age.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oldest_request_age_secs: Option<u64>,
+    /// Requests the absolute-age expiry guard removed since this row's (model, routing
+    /// group) tracker started. It is a per-partition counter repeated on every row of that
+    /// partition, so do not sum it across rows. It restarts at `0` when the partition's last
+    /// worker unregisters.
+    pub expired_requests: u64,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -299,7 +309,6 @@ impl SlotTrackerRegistry {
                 expected_output_tokens: None,
                 prefill_load_hint,
                 worker,
-                lora_name: None,
             },
             Instant::now(),
         )?;
@@ -342,21 +351,26 @@ impl SlotTrackerRegistry {
         Ok(())
     }
 
+    /// Load rows for the `/loads` inspection endpoint, with each rank's oldest request age and
+    /// its partition's expired-request count.
+    ///
+    /// The age scans the active requests of every rank that has one, under that rank's lock.
+    /// Do not call this on an async worker thread: the handler runs it with `spawn_blocking`.
     pub fn list_loads(
         &self,
         model_name: Option<&str>,
         routing_group: Option<&str>,
     ) -> Vec<ActiveLoadInfo> {
+        let now = Instant::now();
         let mut loads = Vec::new();
         for entry in &self.trackers {
             let key = entry.key();
             if !matches_filters(key, model_name, routing_group) {
                 continue;
             }
-            let projections = entry
-                .value()
-                .tracker
-                .project_worker_loads(None, Instant::now());
+            let tracker = &entry.value().tracker;
+            let expired_requests = tracker.expired_requests();
+            let projections = tracker.project_worker_loads(None, now);
             for (worker, projection) in projections {
                 loads.push(ActiveLoadInfo {
                     model_name: key.model_name.clone(),
@@ -365,6 +379,12 @@ impl SlotTrackerRegistry {
                     dp_rank: worker.dp_rank,
                     active_prefill_tokens: projection.active_prefill_tokens,
                     active_decode_blocks: projection.active_decode_blocks,
+                    // A rank with no request has no age: skip its lock.
+                    oldest_request_age_secs: (projection.active_requests > 0)
+                        .then(|| tracker.oldest_request_age(worker, now))
+                        .flatten()
+                        .map(|age| age.as_secs()),
+                    expired_requests,
                 });
             }
         }
@@ -524,7 +544,6 @@ mod tests {
                     prefill_load_hint: None,
                 },
                 router_id,
-                lora_name: None,
                 origin: Default::default(),
             },
         }
@@ -573,6 +592,8 @@ mod tests {
                     dp_rank: 2,
                     active_prefill_tokens: 0,
                     active_decode_blocks: 0,
+                    oldest_request_age_secs: None,
+                    expired_requests: 0,
                 },
                 ActiveLoadInfo {
                     model_name: "model".to_string(),
@@ -581,6 +602,8 @@ mod tests {
                     dp_rank: 3,
                     active_prefill_tokens: 0,
                     active_decode_blocks: 0,
+                    oldest_request_age_secs: None,
+                    expired_requests: 0,
                 },
             ]
         );
@@ -622,6 +645,8 @@ mod tests {
                 dp_rank: 0,
                 active_prefill_tokens: 0,
                 active_decode_blocks: 0,
+                oldest_request_age_secs: None,
+                expired_requests: 0,
             }]
         );
     }
@@ -897,8 +922,43 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn periodic_expiry_clears_requests_older_than_300_seconds() {
+    async fn list_loads_reports_age_while_active_and_filters_partitions() {
         let registry = registry();
+        registry.register(key("a"), 1, 16, 0, 1).unwrap();
+        registry.register(key("b"), 1, 16, 0, 1).unwrap();
+        registry
+            .add_request(
+                &key("a"),
+                "req-1".to_string(),
+                WorkerWithDpRank::new(1, 0),
+                vec![1, 2, 3],
+                8,
+            )
+            .unwrap();
+
+        tokio::time::advance(std::time::Duration::from_secs(30)).await;
+
+        let loads = registry.list_loads(Some("model"), Some("a"));
+        assert_eq!(loads.len(), 1);
+        assert_eq!(loads[0].routing_group, "a");
+        assert_eq!(loads[0].oldest_request_age_secs, Some(30));
+        assert_eq!(loads[0].expired_requests, 0);
+
+        let loads = registry.list_loads(None, Some("b"));
+        assert_eq!(loads.len(), 1);
+        assert_eq!(loads[0].routing_group, "b");
+        assert_eq!(loads[0].oldest_request_age_secs, None);
+
+        registry.free(&key("a"), "req-1").unwrap();
+        let loads = registry.list_loads(None, Some("a"));
+        assert_eq!(loads[0].oldest_request_age_secs, None);
+        assert_eq!(loads[0].expired_requests, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn periodic_expiry_clears_old_requests_and_counts_them_per_partition() {
+        let registry = registry();
+        registry.register(key("other"), 1, 16, 0, 1).unwrap();
         let key = key("default");
         registry.register(key.clone(), 1, 16, 0, 1).unwrap();
         registry
@@ -910,10 +970,27 @@ mod tests {
                 8,
             )
             .unwrap();
+        assert!(
+            registry.list_loads(None, Some("default"))[0]
+                .oldest_request_age_secs
+                .is_some()
+        );
 
-        tokio::time::advance(std::time::Duration::from_secs(331)).await;
+        // The sweep runs every 60 s, so one runs within 61 s after the request expires.
+        tokio::time::advance(
+            dynamo_slot_tracker::active_request_expiry_duration()
+                + std::time::Duration::from_secs(61),
+        )
+        .await;
         tokio::task::yield_now().await;
 
-        assert_eq!(registry.list_loads(None, None)[0].active_decode_blocks, 0);
+        let loads = registry.list_loads(None, Some("default"));
+        assert_eq!(loads[0].active_decode_blocks, 0);
+        assert_eq!(loads[0].oldest_request_age_secs, None);
+        assert_eq!(loads[0].expired_requests, 1);
+        assert_eq!(
+            registry.list_loads(None, Some("other"))[0].expired_requests,
+            0
+        );
     }
 }

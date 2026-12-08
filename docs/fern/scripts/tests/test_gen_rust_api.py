@@ -182,10 +182,7 @@ def test_core_and_external_crates_are_classified(
 def test_bindings_link_to_repository_source(
     reference: rust_api_discovery.RustReference,
 ) -> None:
-    assert {binding.name for binding in reference.bindings} == {
-        "dynamo-codegen",
-        "libdynamo_llm",
-    }
+    assert {binding.name for binding in reference.bindings} == {"dynamo-codegen"}
     assert all(
         binding.source_href.startswith(rust_api_discovery.SOURCE_BASE)
         for binding in reference.bindings

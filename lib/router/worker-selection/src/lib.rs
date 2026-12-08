@@ -22,7 +22,6 @@ pub mod experimental;
 pub mod host;
 mod hosted;
 mod inputs;
-mod lora_filter;
 mod policy;
 #[cfg(any(test, feature = "testing", feature = "bench"))]
 mod reference_picker;
@@ -49,7 +48,6 @@ pub use inputs::{
     WorkerCacheInput, WorkerCacheInputs, WorkerCandidate, WorkerCandidates, WorkerCapacity,
     WorkerCopyInput, WorkerInfo, WorkerInputRows, WorkerInputView, WorkerInputs, WorkerLoadInput,
 };
-pub use lora_filter::{LoraWorkerFilter, narrow_allowed_worker_ids_by_lora};
 pub use policy::{
     CandidatePreparer, CandidateRank, CandidateRowSource, PreparedRows, RankVisitor, RowPick,
     SelectionFailure, WorkerSelectionPolicy, WorkerSelectionPolicyContext,

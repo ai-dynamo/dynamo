@@ -18,18 +18,27 @@ use dynamo_kv_hints::{
 use dynamo_runtime::{config::is_truthy, protocols::EndpointId};
 use dynamo_slot_tracker::host::MAX_DATA_PARALLEL_RANKS_PER_WORKER;
 
-use crate::parser_family::unified_family_names;
+use crate::parser_family::{ConfiguredParsers, unified_family_names};
 use dynamo_parsers::tool_calling::parsers::get_available_tool_parsers;
 
-/// Re-export from parsers crate so that `ModelRuntimeConfig` can use it
-/// directly without type duplication.
-pub use dynamo_parsers::tool_calling::StructuralTagSchemaMode;
+/// The structural-tag types live in `dynamo-model-card-types`, so the frontend
+/// protocols name them without the runtime; they keep their path here.
+pub use dynamo_model_card_types::structural_tag::{
+    StructuralTagConfig, StructuralTagMode, StructuralTagReasoningBoundary,
+    StructuralTagSchemaMode, StructuralTagScope, default_exclude_tools_when_tool_choice_none,
+};
 
 // Reserve a topology namespace so generated taints can be rebuilt without touching caller taints.
 pub const TOPOLOGY_TAINT_PREFIX: &str = "dynamo.topology/";
 
 /// Runtime-data key for an engine-published token-overflow contract.
 pub const TOKEN_BUDGET_RUNTIME_KEY: &str = "token_budget";
+
+/// Whether Responses exposes raw reasoning without a request opt-in.
+pub const RESPONSES_EMIT_RAW_REASONING_RUNTIME_KEY: &str = "responses_emit_raw_reasoning";
+
+/// Complete input-modality list advertised by a worker; absence means unknown.
+pub const SUPPORTED_INPUT_MODALITIES: &str = "supported_input_modalities";
 
 /// Runtime-data key for the largest number of per-token log-probability
 /// alternatives the engine returns, as a non-negative integer (vLLM's
@@ -103,74 +112,6 @@ pub struct TokenBudget {
 /// `dynamo.topology/zone=us-east-1a`.
 pub fn topology_taint(domain: &str, value: &str) -> String {
     format!("{TOPOLOGY_TAINT_PREFIX}{domain}={value}")
-}
-
-/// Controls when structural tags are activated based on `tool_choice`.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum StructuralTagScope {
-    #[default]
-    Auto,
-    Always,
-}
-
-/// Legacy structural-tag enablement field used by older frontends.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum StructuralTagMode {
-    #[default]
-    Off,
-    On,
-}
-
-/// Controls which layer owns a reasoning boundary before structural-tag output.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum StructuralTagReasoningBoundary {
-    /// Follow the reasoning-boundary policy advertised by the inference backend.
-    #[default]
-    Auto,
-    /// Include reasoning and its closing marker in the structural tag.
-    StructuralTag,
-    /// Let the inference backend activate a suffix-only structural tag after reasoning.
-    Backend,
-}
-
-/// Structural-tag guided-decoding policy for tool-calling requests.
-///
-/// Presence enables structural tags; absence disables operator-controlled tags.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
-#[serde(default)]
-pub struct StructuralTagConfig {
-    pub scope: StructuralTagScope,
-    pub schema: StructuralTagSchemaMode,
-    pub allow_tool_calls_with_structured_output: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub exclude_special_tokens: Option<bool>,
-    pub reasoning_boundary: StructuralTagReasoningBoundary,
-    pub tool_arguments_any_order: bool,
-}
-
-impl StructuralTagConfig {
-    pub fn from_value_strict(value: serde_json::Value) -> serde_json::Result<Self> {
-        const FIELDS: &[&str] = &[
-            "scope",
-            "schema",
-            "allow_tool_calls_with_structured_output",
-            "exclude_special_tokens",
-            "reasoning_boundary",
-            "tool_arguments_any_order",
-        ];
-
-        if let Some(object) = value.as_object() {
-            for field in object.keys() {
-                if !FIELDS.contains(&field.as_str()) {
-                    return Err(serde::de::Error::unknown_field(field, FIELDS));
-                }
-            }
-        }
-        serde_json::from_value(value)
-    }
 }
 
 pub const ENV_TOKENIZER_BACKEND: &str = "DYN_TOKENIZER";
@@ -490,10 +431,6 @@ const fn default_local_indexer() -> bool {
     true
 }
 
-pub const fn default_exclude_tools_when_tool_choice_none() -> bool {
-    true
-}
-
 const fn default_eagle() -> bool {
     false
 }
@@ -539,12 +476,44 @@ impl Default for ModelRuntimeConfig {
 }
 
 impl ModelRuntimeConfig {
+    pub(crate) fn responses_raw_reasoning_override(&self) -> Option<bool> {
+        self.runtime_data
+            .contains_key(RESPONSES_EMIT_RAW_REASONING_RUNTIME_KEY)
+            .then(|| self.runtime_flag_enabled(RESPONSES_EMIT_RAW_REASONING_RUNTIME_KEY))
+    }
+
+    pub fn responses_emit_raw_reasoning(&self) -> bool {
+        use crate::parser_family::{
+            GLM47_UNIFIED_FAMILY, KIMI_K3_UNIFIED_FAMILY, canonical_family,
+        };
+
+        if let Some(enabled) = self.responses_raw_reasoning_override() {
+            return enabled;
+        }
+
+        // Legacy deployment profiles without an explicit policy use the reasoning
+        // parser when configured. A tool parser cannot override that channel.
+        matches!(
+            self.reasoning_parser
+                .as_deref()
+                .or(self.tool_call_parser.as_deref())
+                .and_then(canonical_family),
+            Some(KIMI_K3_UNIFIED_FAMILY | GLM47_UNIFIED_FAMILY)
+        )
+    }
+
+    /// The tool-call and reasoning parsers this worker is configured with.
+    pub fn configured_parsers(&self) -> ConfiguredParsers<'_> {
+        ConfiguredParsers {
+            tool_call_parser: self.tool_call_parser.as_deref(),
+            reasoning_parser: self.reasoning_parser.as_deref(),
+        }
+    }
+
     /// Whether the configured grammar can replay distinct Responses phases.
     pub fn preserves_response_message_phases(&self) -> bool {
-        crate::parser_family::configured_family(
-            self.tool_call_parser.as_deref(),
-            self.reasoning_parser.as_deref(),
-        ) == Some("muse_spark")
+        self.configured_parsers()
+            .preserves_response_message_phases()
     }
 
     /// Normalize older wire fields into the current policy and project it back for older readers
@@ -947,6 +916,30 @@ mod tests {
 
     /// Dynamo tool-parser names served by the `dynamo-parsers-v2` tool-call registry.
     const V2_FAMILIES: &[&str] = &["qwen3_coder", "deepseek_v4", "deepseek-v4", "deepseekv4"];
+
+    #[test]
+    fn responses_reasoning_default_follows_deployment_policy() {
+        let mut config = ModelRuntimeConfig {
+            tool_call_parser: Some("glm47".into()),
+            reasoning_parser: Some("qwen3".into()),
+            ..Default::default()
+        };
+        assert!(!config.responses_emit_raw_reasoning());
+        config.runtime_data.insert(
+            RESPONSES_EMIT_RAW_REASONING_RUNTIME_KEY.into(),
+            serde_json::Value::Bool(true),
+        );
+        assert!(config.responses_emit_raw_reasoning());
+
+        config.reasoning_parser = Some("glm45".into());
+        config.runtime_data.insert(
+            RESPONSES_EMIT_RAW_REASONING_RUNTIME_KEY.into(),
+            serde_json::Value::Bool(false),
+        );
+        assert!(!config.responses_emit_raw_reasoning());
+        config.runtime_data.clear();
+        assert!(config.responses_emit_raw_reasoning());
+    }
 
     #[test]
     fn structural_tag_config_accepts_future_wire_fields_and_rejects_unknown_input_fields() {
