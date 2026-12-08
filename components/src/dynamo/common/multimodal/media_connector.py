@@ -17,8 +17,9 @@ Usage:
 
 import asyncio
 import logging
+import os
 from collections.abc import Callable
-from typing import Any
+from typing import Any, Final
 
 from PIL import Image
 
@@ -30,17 +31,24 @@ from dynamo.common.http.url_validator import (
     check_remote_url_allowed,
     validate_media_url,
 )
-from dynamo.common.multimodal.image_loader import ImageLoader
+from dynamo.common.multimodal.image_loader import (
+    INKLING2_MODEL_TYPES,
+    ImageLoader,
+    inkling2_rgb,
+)
 
 logger = logging.getLogger(__name__)
 
 # Download timeout when vLLM passes none, as ImageLoader and AudioLoader use.
 _DEFAULT_FETCH_TIMEOUT_S = 30.0
+DYNAMO_IMAGE_RGB_PROFILE_KEY: Final = "dynamo_rgb_profile"
+_INKLING2_RGB_PROFILE: Final = "inkling2"
 
-# Shared ImageLoader singleton — survives across connector instances.
+# Shared ImageLoader singletons — survive across connector instances.
 # The MEDIA_CONNECTOR_REGISTRY creates a new connector per request,
 # so the cache must live outside the connector.
 _shared_image_loader: ImageLoader | None = None
+_shared_inkling2_image_loader: ImageLoader | None = None
 
 
 def _get_shared_image_loader(
@@ -56,6 +64,37 @@ def _get_shared_image_loader(
             _shared_image_loader._cache_size,
         )
     return _shared_image_loader
+
+
+def _get_shared_inkling2_image_loader() -> ImageLoader:
+    global _shared_inkling2_image_loader
+    if _shared_inkling2_image_loader is None:
+        _shared_inkling2_image_loader = ImageLoader(to_rgb=inkling2_rgb)
+        logger.info(
+            "DynamoMediaConnector: shared Inkling 2 ImageLoader initialized (cache_size=%d)",
+            _shared_inkling2_image_loader._cache_size,
+        )
+    return _shared_inkling2_image_loader
+
+
+def configure_vllm_media_connector(model_config: Any = None) -> None:
+    """Register ``DynamoMediaConnector`` and tag model-specific RGB decoding."""
+    if os.environ.get("VLLM_MEDIA_CONNECTOR") != "dynamo":
+        os.environ["VLLM_MEDIA_CONNECTOR"] = "dynamo"
+
+    hf_config = getattr(model_config, "hf_config", None)
+    if getattr(hf_config, "model_type", None) not in INKLING2_MODEL_TYPES:
+        return
+
+    mm_config = getattr(model_config, "multimodal_config", None)
+    if mm_config is None:
+        return
+
+    media_io_kwargs = dict(getattr(mm_config, "media_io_kwargs", None) or {})
+    image_kwargs = dict(media_io_kwargs.get("image") or {})
+    image_kwargs[DYNAMO_IMAGE_RGB_PROFILE_KEY] = _INKLING2_RGB_PROFILE
+    media_io_kwargs["image"] = image_kwargs
+    mm_config.media_io_kwargs = media_io_kwargs
 
 
 # Lazy registration — only register if vLLM is available.
@@ -77,9 +116,13 @@ try:
 
         def __init__(self, **kwargs):
             super().__init__(**kwargs)
-            self._image_loader = _get_shared_image_loader(
-                lambda image: convert_image_mode(normalize_image(image), "RGB")
-            )
+            image_kwargs = self.media_io_kwargs.get("image") or {}
+            if image_kwargs.get(DYNAMO_IMAGE_RGB_PROFILE_KEY) == _INKLING2_RGB_PROFILE:
+                self._image_loader = _get_shared_inkling2_image_loader()
+            else:
+                self._image_loader = _get_shared_image_loader(
+                    lambda image: convert_image_mode(normalize_image(image), "RGB")
+                )
 
         async def fetch_image_async(
             self,

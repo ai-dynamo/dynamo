@@ -67,6 +67,11 @@ bitflags! {
         /// Batch speech-to-text through the OpenAI `/v1/audio/transcriptions`
         /// endpoint.
         const Transcriptions = 1 << 12;
+        /// Experimental: robot action policies, served on one bidirectional
+        /// stream of opaque frames per client session. The name `Actions`,
+        /// which is what a card carries, and the bit are stable once
+        /// published; what an Actions worker serves may change in any release.
+        const Actions = 1 << 13;
     }
 }
 
@@ -105,6 +110,9 @@ impl ModelType {
     }
     pub fn supports_realtime(&self) -> bool {
         self.contains(ModelType::Realtime)
+    }
+    pub fn supports_actions(&self) -> bool {
+        self.contains(ModelType::Actions)
     }
     pub fn supports_transcriptions(&self) -> bool {
         self.contains(ModelType::Transcriptions)
@@ -160,6 +168,9 @@ impl ModelType {
         if self.supports_rerank() {
             result.push("rerank");
         }
+        if self.supports_actions() {
+            result.push("actions");
+        }
         result
     }
 
@@ -206,6 +217,9 @@ impl ModelType {
         if self.supports_rerank() {
             result.push(ModelType::Rerank);
         }
+        if self.supports_actions() {
+            result.push(ModelType::Actions);
+        }
         result
     }
 
@@ -248,6 +262,9 @@ impl ModelType {
         }
         if self.contains(Self::Rerank) {
             endpoint_types.push(crate::endpoint_type::EndpointType::Rerank);
+        }
+        if self.contains(Self::Actions) {
+            endpoint_types.push(crate::endpoint_type::EndpointType::Actions);
         }
         // [gluo NOTE] ModelType::Tensor doesn't map to any endpoint type,
         // current use of endpoint type is LLM specific and so does the HTTP
@@ -391,6 +408,56 @@ mod tests {
             ModelType::Realtime.as_endpoint_types(),
             vec![EndpointType::Realtime]
         );
+    }
+
+    #[test]
+    fn actions_capability_and_endpoint_mapping() {
+        assert_eq!(ModelType::Actions.bits(), 1 << 13);
+        assert!(ModelType::Actions.supports_actions());
+        assert!(!ModelType::Realtime.supports_actions());
+        assert_eq!(ModelType::Actions.as_vec(), vec!["actions"]);
+        assert_eq!(ModelType::Actions.units(), vec![ModelType::Actions]);
+        assert_eq!(
+            ModelType::Actions.as_endpoint_types(),
+            vec![EndpointType::Actions]
+        );
+    }
+
+    /// A card carries the flag's name. A frontend from before the flag rejects the
+    /// name and with it the whole card, so a worker that adds Actions to another
+    /// surface hides that surface from such a frontend too.
+    #[test]
+    fn actions_cards_carry_the_name_and_are_hidden_from_older_readers() {
+        bitflags! {
+            #[derive(Debug, Deserialize, PartialEq)]
+            struct LegacyModelType: u16 {
+                const Chat = 1 << 0;
+            }
+        }
+        #[derive(Debug, Deserialize)]
+        struct LegacyCard {
+            model_type: LegacyModelType,
+        }
+
+        let mut card = crate::model_card::ModelDeploymentCard::with_name_only("policy");
+        card.model_type = ModelType::Actions;
+        let wire = serde_json::to_value(&card).unwrap();
+        assert_eq!(wire["model_type"], "Actions");
+        assert_eq!(
+            serde_json::from_value::<ModelType>(wire["model_type"].clone()).unwrap(),
+            ModelType::Actions
+        );
+        assert!(serde_json::from_value::<LegacyCard>(wire).is_err());
+
+        card.model_type = ModelType::Chat | ModelType::Actions;
+        let combined = serde_json::to_value(&card).unwrap();
+        assert_eq!(combined["model_type"], "Chat | Actions");
+        assert!(serde_json::from_value::<LegacyCard>(combined).is_err());
+
+        card.model_type = ModelType::Chat;
+        let legacy: LegacyCard =
+            serde_json::from_value(serde_json::to_value(card).unwrap()).unwrap();
+        assert_eq!(legacy.model_type, LegacyModelType::Chat);
     }
 
     #[test]
