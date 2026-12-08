@@ -29,7 +29,6 @@ use crate::plugins::host::RouterPluginRegistryHostExt;
 use dynamo_router_protocol::WorkerType;
 #[cfg(feature = "ingest-zmq")]
 use dynamo_scheduler::host::HostCache;
-#[cfg(feature = "ingest-zmq")]
 use dynamo_scheduler::host::KvIndexSource;
 use dynamo_scheduler::host::SelectionCacheConfig;
 use dynamo_scheduler::host::SelectionError;
