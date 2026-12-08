@@ -46,7 +46,21 @@ RUNNER_PLANNER_CONFIG = {"report_interval_hours": None, "live_dashboard_port": 0
 # The resource policy, the same for all planners, sets min_endpoint. The two
 # per-pool keys would replace it, so they are reserved with it.
 RESOURCE_PLANNER_KEYS = {"min_endpoint", "prefill_min_endpoint", "decode_min_endpoint"}
+# The resource policy also sets the pool bounds of the KEDA and Reactive adapters.
+RESOURCE_AUTOSCALER_KEYS = {"min_prefill", "max_prefill", "min_decode", "max_decode"}
 PLANNER_CONFIGS_SCHEMA_VERSION = 1
+# Planners that can have a per-case file: the policy key that names the file,
+# and the field of a job that holds the case's mapping.
+PER_CASE = {
+    "planner": ("dynamo_planner_config", "planner_config"),
+    "keda": ("keda_config", "autoscaler_config"),
+    "reactive": ("reactive_config", "autoscaler_config"),
+}
+# Where make_config puts the mapping of each job field.
+PER_CASE_TARGET = {
+    "planner_config": "backend.planner_config",
+    "autoscaler_config": "backend.autoscalers[0].config",
+}
 
 
 def load_references(path: Path = REFERENCE) -> list[dict]:
@@ -67,36 +81,31 @@ def load_references(path: Path = REFERENCE) -> list[dict]:
     return references
 
 
-def planner_config_path(policy: dict, policy_dir: Path) -> Path | None:
-    """Path of the per-case file that the policy names, or None.
+def per_case_path(policy: dict, policy_dir: Path, key: str) -> Path | None:
+    """Path of the per-case file that the policy names under ``key``, or None.
 
     The name is relative to the policy's directory and stays inside it, also
     after symbolic links are followed.
     """
-    name = policy.get("dynamo_planner_config")
+    name = policy.get(key)
     if name is None:
         return None
     relative = Path(name) if isinstance(name, str) and name else None
     if relative is None or relative.is_absolute() or ".." in relative.parts:
         raise ValueError(
-            "dynamo_planner_config must be a file path relative to the policy, "
+            f"{key} must be a file path relative to the policy, "
             f"without '..': {name!r}"
         )
     path = policy_dir / relative
     if not path.resolve().is_relative_to(policy_dir.resolve()):
-        raise ValueError(
-            f"dynamo_planner_config: {path} resolves outside the policy's directory"
-        )
+        raise ValueError(f"{key}: {path} resolves outside the policy's directory")
     if not path.is_file():
-        raise ValueError(f"dynamo_planner_config: not a file: {path}")
+        raise ValueError(f"{key}: not a file: {path}")
     return path
 
 
-def load_planner_configs(policy: dict, policy_dir: Path) -> dict | None:
-    """Read the optional per-case Dynamo planner_config file named by the policy."""
-    path = planner_config_path(policy, policy_dir)
-    if path is None:
-        return None
+def _load_per_case(path: Path, what: str, reserved: set[str], owner: str) -> dict:
+    """Read the cases of a per-case file; reject the keys that ``owner`` sets."""
     try:
         document = json.loads(path.read_text(encoding="utf-8"))
     except UnicodeDecodeError as error:
@@ -112,17 +121,42 @@ def load_planner_configs(policy: dict, policy_dir: Path) -> dict | None:
         raise ValueError(
             f"{path}: schema_version must be {PLANNER_CONFIGS_SCHEMA_VERSION}"
         )
-    reserved = RESOURCE_PLANNER_KEYS | set(RUNNER_PLANNER_CONFIG)
-    for case_id, planner_config in cases.items():
-        if not isinstance(planner_config, dict):
-            raise ValueError(f"{path}: {case_id}: planner_config must be a mapping")
-        owned = sorted(reserved.intersection(planner_config))
+    for case_id, config in cases.items():
+        if not isinstance(config, dict):
+            raise ValueError(f"{path}: {case_id}: {what} must be a mapping")
+        owned = sorted(reserved.intersection(config))
         if owned:
-            raise ValueError(
-                f"{path}: {case_id}: keys set by the runner or the resource "
-                f"policy: {owned}"
-            )
+            raise ValueError(f"{path}: {case_id}: keys set by {owner}: {owned}")
     return cases
+
+
+def load_planner_configs(policy: dict, policy_dir: Path) -> dict | None:
+    """Read the optional per-case Dynamo planner_config file named by the policy."""
+    path = per_case_path(policy, policy_dir, "dynamo_planner_config")
+    if path is None:
+        return None
+    return _load_per_case(
+        path,
+        "planner_config",
+        RESOURCE_PLANNER_KEYS | set(RUNNER_PLANNER_CONFIG),
+        "the runner or the resource policy",
+    )
+
+
+def load_autoscaler_configs(policy: dict, policy_dir: Path) -> dict[str, dict]:
+    """Read the optional per-case KEDA and Reactive files named by the policy.
+
+    The result maps a planner to the cases of its file. A planner without a
+    file is absent.
+    """
+    configs = {}
+    for planner in ("keda", "reactive"):
+        path = per_case_path(policy, policy_dir, PER_CASE[planner][0])
+        if path is not None:
+            configs[planner] = _load_per_case(
+                path, "config", RESOURCE_AUTOSCALER_KEYS, "the resource policy"
+            )
+    return configs
 
 
 def build_jobs(
@@ -130,28 +164,34 @@ def build_jobs(
     references: list[dict],
     policy: dict,
     planner_configs: dict | None = None,
+    autoscaler_configs: dict[str, dict] | None = None,
 ) -> list[dict]:
     """Select cases and reserve memory from measured static reference peaks.
 
-    ``planner_configs`` is the result of ``load_planner_configs``. It must
-    name exactly the cases of the catalog, and it is required when the policy
-    names a per-case file.
+    ``planner_configs`` is the result of ``load_planner_configs`` and
+    ``autoscaler_configs`` that of ``load_autoscaler_configs``. The cases of a
+    per-case file must be exactly the cases of the catalog, and they are
+    required when the policy names the file.
     """
     rows = {row["benchmark_id"]: row for row in references}
     parallel = policy["parallel"]
-    if planner_configs is None:
-        if policy.get("dynamo_planner_config") is not None:
-            raise ValueError(
-                "the policy names dynamo_planner_config: pass the result of "
-                "load_planner_configs as planner_configs"
-            )
-    else:
-        unknown = sorted(
-            set(planner_configs) - {case["case_id"] for case in catalog["cases"]}
-        )
+    other = sorted(set(autoscaler_configs or {}) - {"keda", "reactive"})
+    if other:
+        raise ValueError(f"autoscaler_configs: not keda or reactive: {other}")
+    per_case = {"planner": planner_configs, **(autoscaler_configs or {})}
+    case_ids = {case["case_id"] for case in catalog["cases"]}
+    for planner, (key, field) in PER_CASE.items():
+        if per_case.get(planner) is None:
+            if policy.get(key) is not None:
+                raise ValueError(
+                    f"the policy names {key}: pass the result of "
+                    f"load_{field}s as {field}s"
+                )
+            continue
+        unknown = sorted(set(per_case[planner]) - case_ids)
         if unknown:
             raise ValueError(
-                f"{policy.get('dynamo_planner_config', 'planner_configs')}: "
+                f"{policy.get(key, f'{field}s')}: "
                 f"case ids not in the catalog: {unknown}"
             )
     jobs = []
@@ -197,13 +237,13 @@ def build_jobs(
                     ),
                 }
             )
-            if planner == "planner" and planner_configs is not None:
-                if case_id not in planner_configs:
+            if per_case.get(planner) is not None:
+                key, field = PER_CASE[planner]
+                if case_id not in per_case[planner]:
                     raise ValueError(
-                        f"{policy.get('dynamo_planner_config', 'planner_configs')}: "
-                        f"no planner_config for {case_id}"
+                        f"{policy.get(key, f'{field}s')}: no {field} for {case_id}"
                     )
-                jobs[-1]["planner_config"] = planner_configs[case_id]
+                jobs[-1][field] = per_case[planner][case_id]
     return jobs
 
 
@@ -297,7 +337,11 @@ def make_config(
     }
     if disagg:
         bounds.update(min_prefill=1, max_prefill=resources["max_workers"]["prefill"])
-    parameters = bounds if planner in {"keda", "reactive", "jev"} else {}
+    parameters = {}
+    if planner in {"keda", "reactive", "jev"}:
+        # A new mapping: the case's settings follow the bounds, which the
+        # per-case file cannot set.
+        parameters = {**bounds, **job.get("autoscaler_config", {})}
     if identity == "knowline31b":
         parameters.update(policy["knowline"])
         parameters.pop("revision")
@@ -367,19 +411,18 @@ def make_config(
 def check_config(text: str, path: Path, job: dict, source: Path | None) -> None:
     """Parse a generated config before it is written; name the job on failure.
 
-    An error about ``backend.planner_config`` of a Dynamo job also names the
-    per-case file, which is where that mapping comes from.
+    ``source`` is the per-case file of the job's planner, or None. An error
+    about the mapping that comes from that file (``backend.planner_config``
+    of a Dynamo job, ``backend.autoscalers[0].config`` of a KEDA or Reactive
+    job) also names the file.
     """
     label = job["id"]
     try:
         resolved = parse_match_config(yaml.safe_load(text), source_path=path)
     except MatchConfigError as error:
-        if (
-            source is not None
-            and "planner_config" in job
-            and str(error).startswith("backend.planner_config")
-        ):
-            label += f" (planner_config of {job['case_id']} in {source})"
+        for field, target in PER_CASE_TARGET.items():
+            if source is not None and field in job and str(error).startswith(target):
+                label += f" ({field} of {job['case_id']} in {source})"
         raise MatchConfigError(f"{label}: {error}") from error
     if resolved.expected_runs != 1:
         raise ValueError(f"{label}: expected exactly one isolated run")
@@ -416,10 +459,14 @@ def main() -> None:
     catalog = json.loads((SOURCE / "catalog.json").read_text())
     references = load_references()
     planner_configs = load_planner_configs(policy, args.policy.parent)
-    jobs = build_jobs(catalog, references, policy, planner_configs)
+    autoscaler_configs = load_autoscaler_configs(policy, args.policy.parent)
+    jobs = build_jobs(catalog, references, policy, planner_configs, autoscaler_configs)
     if args.selection is not None:
         jobs = select_jobs(jobs, json.loads(args.selection.read_text()))
-    source = planner_config_path(policy, args.policy.parent)
+    sources = {
+        planner: per_case_path(policy, args.policy.parent, key)
+        for planner, (key, _) in PER_CASE.items()
+    }
     # Every config is checked before the first file is written.
     texts = {}
     for job in jobs:
@@ -427,7 +474,7 @@ def main() -> None:
         base = yaml.safe_load((SOURCE / f"{job['case_id']}.yaml").read_text())
         config = make_config(base, job, policy, path, output)
         texts[path] = HEADER + yaml.safe_dump(config, sort_keys=False)
-        check_config(texts[path], path, job, source)
+        check_config(texts[path], path, job, sources.get(job["planner"]))
     for job in jobs:
         path = output / "configs" / job["case_id"] / f"{job['planner']}.yaml"
         path.parent.mkdir(parents=True, exist_ok=True)

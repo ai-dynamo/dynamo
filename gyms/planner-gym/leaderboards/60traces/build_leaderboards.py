@@ -39,15 +39,13 @@ PLANNERS = {
 CORE = ("mpc", "planner", "keda", "reactive", "static", "knowline31b")
 # A footnote per planner: what it is, and what a reader must know about its
 # results. Every page shows the text, and a mark next to the planner's name
-# points to it. The marks follow this order: †, ‡, §.
-# How Dynamo-planner's footnote ends: which of the other planners run one configuration.
-ONE_CONFIGURATION = " Every other planner runs one configuration for all traces."
-PER_TRACE_MPC = " Dynamo-MPC's settings were selected the same way. The other planners run one configuration for all traces."
+# points to it. The marks follow this order: †, ‡, §, ¶, ‖.
 PLANNER_NOTES = {
-    "planner": "Dynamo-planner is the Planner built into Dynamo, with its load-based and throughput-based scaling policies. It runs a planner configuration selected per trace by its goodput per GPU on that same trace (in-sample)."
-    + ONE_CONFIGURATION,
-    "mpc": "Dynamo-MPC is a model predictive controller. At every step it forecasts the arrival rate, predicts TTFT and ITL of the candidate fleets with a performance model of the engines over a horizon that covers the cold-start delay, and takes the fleet with the most requests within the latency objectives per GPU-second.",
+    "planner": "Dynamo-planner is the Planner built into Dynamo, with its load-based and throughput-based scaling policies. It runs a planner configuration selected per trace by its goodput per GPU on that same trace (in-sample). KEDA, Reactive and Dynamo-MPC run settings selected the same way. Dynamo-Agent runs one configuration for all traces, and Static keeps the original fleet.",
+    "mpc": "Dynamo-MPC is a model predictive controller. At every step it forecasts the arrival rate, predicts TTFT and ITL of the candidate fleets with a performance model of the engines over a horizon that covers the cold-start delay, and takes the fleet with the most requests within the latency objectives per GPU-second. It runs settings selected per trace by its goodput per GPU on that same trace (in-sample).",
     "knowline31b": "Dynamo-Agent uses the open decision model KnowLine-31B (PelaAI/KnowLine-31B-Gen1) to make every scaling decision directly: from the measured serving outcomes, the model chooses the next fleet among the feasible options.",
+    "keda": "KEDA is a port of the KEDA/HPA scaling policy. It runs settings selected per trace by its goodput per GPU on that same trace (in-sample).",
+    "reactive": "Reactive is a threshold scaling policy: it adds or removes workers when the queue depth or the KV-cache utilization crosses a threshold. It runs settings selected per trace by its goodput per GPU on that same trace (in-sample).",
 }
 # The label recorded in saved runs. The leaderboard shows PLANNERS instead.
 KNOWLINE_RUN_LABEL = "KnowLine-31B"
@@ -77,7 +75,7 @@ SUPERSEDED_SIMULATOR = "0.13.0.dev202610240000000082"
 SUMMARY_PLANNERS = ("mpc",)
 # Added to a planner's footnote while its results are summaries.
 SUMMARY_NOTES = {
-    "mpc": " It runs settings selected per trace by its goodput per GPU on that same trace (in-sample), recorded in configs/60traces/dynamo-mpc-config.json. Its results are saved as summary metrics only: the result files and the telemetry of these runs were not kept, so they have no time series, no P95 values and no audit of the GPUs in use.",
+    "mpc": " Its results are saved as summary metrics only: the result files and the telemetry of these runs were not kept, so they have no time series, no P95 values and no audit of the GPUs in use.",
 }
 SUMMARY_METRICS = (
     "goodput_per_gpu",
@@ -95,17 +93,13 @@ SUMMARY_METRICS = (
 def planner_notes(summaries):
     """The footnotes of the pages; `summaries` counts the summary results per planner.
 
-    Dynamo-MPC's summary results are its runs with settings selected per trace,
-    which Dynamo-planner's footnote must not count among the single
-    configurations.
+    A planner whose results are summaries says so in its footnote.
     """
-    notes = {p: PLANNER_NOTES[p] for p in PLANNER_NOTES if p in CORE}
-    if summaries.get("mpc"):
-        notes["planner"] = (
-            notes["planner"].removesuffix(ONE_CONFIGURATION) + PER_TRACE_MPC
-        )
-        notes["mpc"] += SUMMARY_NOTES["mpc"]
-    return notes
+    return {
+        p: PLANNER_NOTES[p] + (SUMMARY_NOTES[p] if summaries.get(p) else "")
+        for p in PLANNER_NOTES
+        if p in CORE
+    }
 
 
 def finite(value):
@@ -1237,12 +1231,7 @@ def make_report(inputs, *, include_diagnostics=True):
             "Only traces completed and validated for every compared controller enter a ranking. A failed or invalid result stops the report build; a metric that was not measured stays empty, never zero.",
             f"Every case allows up to {resource_policy_description(plan['policy']['resources'])}. All planners start with that original fleet; Static holds it fixed. The per-case setup lists the exact worker bounds. Active, starting and draining workers share the GPU ceiling.",
             "The main comparison covers Dynamo-planner, Dynamo-MPC, Dynamo-Agent, Static, KEDA and Reactive on 60 traces. Pending results have no score and do not enter ranks.",
-            "Dynamo-planner runs each trace with its own planner configuration, recorded in configs/60traces/dynamo-planner-config.json. Each configuration was selected on the trace it is scored on, by this score, so its ranks are in-sample. "
-            + (
-                "Dynamo-MPC runs each trace with its own settings, selected the same way and recorded in configs/60traces/dynamo-mpc-config.json, so its ranks are in-sample too. The other planners run one configuration on all 60 traces."
-                if summaries["mpc"]
-                else "The other planners run one configuration on all 60 traces."
-            ),
+            "Dynamo-planner, KEDA, Reactive and Dynamo-MPC run each trace with their own configuration, recorded in configs/60traces/dynamo-planner-config.json, keda-config.json, reactive-config.json and dynamo-mpc-config.json. Each configuration was selected on the trace it is scored on, by this score, so their ranks are in-sample. Dynamo-Agent runs one configuration on all 60 traces, and Static holds the original fleet.",
             *(
                 [
                     f"{summaries['mpc']} results of Dynamo-MPC are saved as summary metrics: goodput per GPU, goodput, good rate, GPU hours, mean and P99 TTFT, mean ITL, oscillations and scale events. The result files and the telemetry of these runs were not kept. Their goodput is checked against the trace's full request count and window, and their mean fleet against the GPU ceiling; the trace fingerprint and the GPUs in use at every moment are not verified, and they have no time series and no P95 values."

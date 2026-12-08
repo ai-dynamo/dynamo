@@ -23,6 +23,9 @@ const endpoint=process.env.CHROME_ENDPOINT || 'http://127.0.0.1:9247';
 // The trace the README follows through the tabs, the search that leaves it and its dataset's other S03 traces on
 // the Datasets tab, and the period its charts show.
 const trace='A-HT-S03',search='S03',period=[8*3600,14*3600],hover={panel:'ready_decode',share:.62};
+// The red result that the Latency & SLO figures show: Static on the trace's counterpart on disaggregated serving.
+// Static is one of the last rows of its table, so the table is scrolled to its end.
+const red={trace:'D-HT-S03',planner:'static',table:'#latency-disagg'},redCell=`${red.table} td[data-case="${red.trace}"][data-planner="${red.planner}"]`;
 
 // page: the saved page. prepare: script run first. from, to: the region runs from the top of one
 // element to the bottom of the other. frame: the element giving the width (the page content by
@@ -44,13 +47,15 @@ const figures=[
  {name:'topology-cases',page:'aggregated.html',from:'section:has(#case-rows)',to:'#case-rows tr:nth-child(3)',marks:[
   {on:'#search',x:1,dx:20,box:true},{on:'#case-rows tr:nth-child(1) .experiment-case',x:1,dx:16},
   {on:`#case-rows [data-case="${trace}"]`,x:1,dx:16},{on:'#case-rows tr:nth-child(3) .best',x:1,dx:16}]},
- {name:'latency',page:'latency.html',from:'#latency-agg',to:'#latency-agg tbody tr:nth-child(3)',marks:[
-  {on:`#latency-agg th[data-trace="${trace}"] .case-button`,x:1,dx:16},
-  {on:`#latency-agg td[data-case="${trace}"][data-planner="mpc"] .latency-health`,x:0,dx:-22},
-  {on:`#latency-agg td[data-case="${trace}"][data-planner="mpc"] [data-metric="itl"] .latency-label`,x:1,dx:15},
-  {on:`#latency-agg td[data-case="${trace}"][data-planner="keda"] .diagnose-button`,x:1,dx:16}]},
+ {name:'latency',page:'latency.html',
+  prepare:`(()=>{const table=document.querySelector('${red.table} .latency-scroll');table.scrollTop=table.scrollHeight;})()`,
+  from:red.table,to:`${red.table} tbody tr[data-planner="${red.planner}"]`,marks:[
+  {on:`${red.table} th[data-trace="${red.trace}"] .case-button`,x:1,dx:16},
+  {on:`${redCell} .latency-health`,x:0,dx:-22},
+  {on:`${redCell} [data-metric="ttft"] .latency-label`,x:1,dx:15},
+  {on:`${redCell} .diagnose-button`,x:1,dx:16}]},
  {name:'diagnosis',page:'latency.html',
-  prepare:`(()=>{const control=document.querySelector('[data-diagnose-case="${trace}"][data-diagnose-planner="keda"]');if(!control)throw new Error('No diagnosis control for KEDA on ${trace}: the diagnosis figure needs a red result with a saved diagnosis');control.click();})()`,
+  prepare:`(()=>{const control=document.querySelector('[data-diagnose-case="${red.trace}"][data-diagnose-planner="${red.planner}"]');if(!control)throw new Error('No diagnosis control for ${red.planner} on ${red.trace}: the diagnosis figure needs a red result with a saved diagnosis');control.click();})()`,
   from:'#case-dialog',to:'#case-dialog',frame:'#case-dialog',marks:[]},
  {name:'datasets',page:'datasets.html',
   prepare:`(()=>{const box=document.getElementById('dataset-search');box.value='${search}';box.dispatchEvent(new Event('input',{bubbles:true}));})()`,

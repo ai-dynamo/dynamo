@@ -1,0 +1,287 @@
+{
+  "schema_version": 1,
+  "description": "KEDA settings for each case, merged into backend.autoscalers[0].config by scripts/prepare_comparison.py after the pool bounds of the resource policy. An empty mapping keeps the adapter's defaults. Each mapping was selected for its case by goodput per GPU on that case (in-sample) on AISimulate 0.15.0.dev202611230000000114.",
+  "cases": {
+    "A-HT-L01": {
+      "poll_interval_s": 5.0,
+      "queue_threshold": 0.5,
+      "scale_down_stabilization_s": 30.0
+    },
+    "A-HT-L02": {
+      "queue_threshold": 0.5,
+      "scale_down_stabilization_s": 1800.0,
+      "scale_up_stabilization_s": 60.0
+    },
+    "A-HT-L03": {
+      "queue_threshold": 0.5,
+      "scale_down_stabilization_s": 300.0,
+      "tolerance": 0.25
+    },
+    "A-HT-L04": {
+      "queue_threshold": 0.1,
+      "scale_down_stabilization_s": 300.0,
+      "tolerance": 0.5
+    },
+    "A-HT-L05": {
+      "queue_threshold": 0.5,
+      "scale_down_stabilization_s": 7200.0,
+      "scale_up_stabilization_s": 60.0
+    },
+    "A-HT-S01": {
+      "poll_interval_s": 5.0,
+      "queue_threshold": 1.0,
+      "scale_down_stabilization_s": 30.0
+    },
+    "A-HT-S02": {
+      "queue_threshold": 1.0,
+      "scale_down_stabilization_s": 1800.0,
+      "scale_up_stabilization_s": 30.0
+    },
+    "A-HT-S03": {
+      "queue_threshold": 3.0,
+      "scale_down_stabilization_s": 7200.0
+    },
+    "A-HT-S04": {
+      "queue_threshold": 2.0,
+      "scale_down_stabilization_s": 300.0,
+      "scale_up_stabilization_s": 60.0
+    },
+    "A-HT-S05": {
+      "poll_interval_s": 30.0,
+      "queue_threshold": 2.0,
+      "scale_down_stabilization_s": 1800.0
+    },
+    "A-HT-S06": {
+      "poll_interval_s": 5.0,
+      "queue_threshold": 2.0,
+      "scale_down_stabilization_s": 7200.0
+    },
+    "A-HT-S07": {
+      "poll_interval_s": 5.0,
+      "queue_threshold": 5.0,
+      "scale_down_stabilization_s": 1800.0
+    },
+    "A-HT-S08": {
+      "queue_threshold": 5.0,
+      "scale_down_stabilization_s": 1800.0
+    },
+    "A-HT-S09": {
+      "queue_threshold": 0.35,
+      "scale_down_stabilization_s": 7200.0
+    },
+    "A-HT-S10": {
+      "queue_threshold": 5.0,
+      "scale_down_stabilization_s": 0.0
+    },
+    "A-LC-L01": {
+      "poll_interval_s": 5.0,
+      "queue_threshold": 0.25,
+      "scale_down_stabilization_s": 300.0
+    },
+    "A-LC-L02": {
+      "queue_threshold": 0.5,
+      "scale_down_stabilization_s": 300.0,
+      "scale_up_stabilization_s": 60.0
+    },
+    "A-LC-L03": {
+      "queue_threshold": 0.1,
+      "tolerance": 1.0
+    },
+    "A-LC-L04": {
+      "queue_threshold": 1000000000.0,
+      "tolerance": 1.0
+    },
+    "A-LC-L05": {
+      "queue_threshold": 2.0,
+      "scale_down_stabilization_s": 7200.0,
+      "scale_up_stabilization_s": 300.0
+    },
+    "A-LC-S01": {
+      "poll_interval_s": 5.0,
+      "queue_threshold": 0.5,
+      "scale_down_stabilization_s": 30.0
+    },
+    "A-LC-S02": {
+      "queue_threshold": 0.5,
+      "scale_down_stabilization_s": 300.0,
+      "scale_up_stabilization_s": 60.0
+    },
+    "A-LC-S03": {
+      "queue_threshold": 1.5,
+      "scale_down_stabilization_s": 7200.0
+    },
+    "A-LC-S04": {
+      "queue_threshold": 10.0,
+      "scale_down_stabilization_s": 1800.0
+    },
+    "A-LC-S05": {
+      "queue_threshold": 1.0,
+      "scale_down_stabilization_s": 300.0,
+      "tolerance": 0.5
+    },
+    "A-LC-S06": {
+      "queue_threshold": 0.75,
+      "scale_down_stabilization_s": 7200.0
+    },
+    "A-LC-S07": {
+      "queue_threshold": 1000000000.0,
+      "tolerance": 1.0
+    },
+    "A-LC-S08": {
+      "queue_threshold": 1000000000.0,
+      "tolerance": 1.0
+    },
+    "A-LC-S09": {
+      "queue_threshold": 1000000000.0,
+      "tolerance": 1.0
+    },
+    "A-LC-S10": {
+      "queue_threshold": 1000000000.0,
+      "scale_down_stabilization_s": 0.0,
+      "tolerance": 0.0
+    },
+    "D-HT-L01": {
+      "kv_threshold": 0.01,
+      "queue_threshold": 5.0,
+      "scale_down_stabilization_s": 1800.0
+    },
+    "D-HT-L02": {},
+    "D-HT-L03": {
+      "kv_threshold": 1.0,
+      "queue_threshold": 1000000000.0,
+      "tolerance": 1.0
+    },
+    "D-HT-L04": {
+      "kv_threshold": 0.9,
+      "poll_interval_s": 5.0,
+      "queue_threshold": 5.0,
+      "scale_down_stabilization_s": 60.0
+    },
+    "D-HT-L05": {
+      "kv_threshold": 0.1,
+      "queue_threshold": 20.0,
+      "scale_down_stabilization_s": 1800.0
+    },
+    "D-HT-S01": {
+      "kv_threshold": 0.9,
+      "poll_interval_s": 5.0,
+      "queue_threshold": 20.0,
+      "scale_down_stabilization_s": 60.0
+    },
+    "D-HT-S02": {
+      "kv_threshold": 0.01,
+      "queue_threshold": 5.0,
+      "scale_up_stabilization_s": 60.0
+    },
+    "D-HT-S03": {
+      "kv_threshold": 0.01,
+      "queue_threshold": 20.0,
+      "scale_up_stabilization_s": 60.0
+    },
+    "D-HT-S04": {
+      "kv_threshold": 0.9,
+      "poll_interval_s": 5.0,
+      "queue_threshold": 80.0
+    },
+    "D-HT-S05": {
+      "kv_threshold": 0.9,
+      "queue_threshold": 5.0,
+      "scale_up_stabilization_s": 60.0
+    },
+    "D-HT-S06": {
+      "kv_threshold": 0.3,
+      "queue_threshold": 8.0,
+      "tolerance": 1.0
+    },
+    "D-HT-S07": {
+      "kv_threshold": 0.9,
+      "poll_interval_s": 5.0,
+      "queue_threshold": 40.0
+    },
+    "D-HT-S08": {
+      "kv_threshold": 0.9,
+      "queue_threshold": 80.0,
+      "scale_down_stabilization_s": 0.0
+    },
+    "D-HT-S09": {
+      "kv_threshold": 0.01,
+      "queue_threshold": 40.0
+    },
+    "D-HT-S10": {
+      "kv_threshold": 0.9,
+      "queue_threshold": 80.0,
+      "scale_down_stabilization_s": 0.0
+    },
+    "D-LC-L01": {
+      "kv_threshold": 0.001,
+      "queue_threshold": 5.0,
+      "scale_down_stabilization_s": 60.0
+    },
+    "D-LC-L02": {
+      "kv_threshold": 0.001,
+      "queue_threshold": 20.0,
+      "scale_down_stabilization_s": 1800.0
+    },
+    "D-LC-L03": {
+      "kv_threshold": 0.003,
+      "queue_threshold": 2.0
+    },
+    "D-LC-L04": {
+      "kv_threshold": 1.0,
+      "queue_threshold": 1000000000.0,
+      "tolerance": 1.0
+    },
+    "D-LC-L05": {
+      "kv_threshold": 0.015,
+      "queue_threshold": 5.0,
+      "scale_down_stabilization_s": 7200.0
+    },
+    "D-LC-S01": {
+      "kv_threshold": 0.001,
+      "queue_threshold": 5.0,
+      "scale_down_stabilization_s": 60.0
+    },
+    "D-LC-S02": {
+      "kv_threshold": 0.9,
+      "poll_interval_s": 2.0,
+      "queue_threshold": 5.0
+    },
+    "D-LC-S03": {
+      "kv_threshold": 0.001,
+      "queue_threshold": 5.0,
+      "scale_up_stabilization_s": 60.0
+    },
+    "D-LC-S04": {
+      "kv_threshold": 0.001,
+      "queue_threshold": 1000000000.0
+    },
+    "D-LC-S05": {
+      "kv_threshold": 0.003,
+      "queue_threshold": 20.0,
+      "scale_down_stabilization_s": 1800.0
+    },
+    "D-LC-S06": {},
+    "D-LC-S07": {
+      "kv_threshold": 0.008,
+      "queue_threshold": 20.0
+    },
+    "D-LC-S08": {
+      "kv_threshold": 0.9,
+      "poll_interval_s": 5.0,
+      "queue_threshold": 5.0,
+      "scale_down_stabilization_s": 0.0
+    },
+    "D-LC-S09": {
+      "kv_threshold": 0.9,
+      "poll_interval_s": 5.0,
+      "queue_threshold": 5.0,
+      "scale_down_stabilization_s": 0.0
+    },
+    "D-LC-S10": {
+      "kv_threshold": 0.9,
+      "poll_interval_s": 5.0,
+      "queue_threshold": 5.0,
+      "scale_down_stabilization_s": 0.0
+    }
+  }
+}

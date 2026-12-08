@@ -511,3 +511,80 @@ def test_cpu_policy_error_names_the_per_case_file_the_user_wrote(
     assert message in str(caught.value)
     invoke.assert_not_called()
     assert list(workspace.iterdir()) == []
+
+
+def test_cpu_policy_copies_the_keda_and_reactive_files(monkeypatch, tmp_path):
+    names = {"keda_config": "keda.json", "reactive_config": "tuned/reactive.json"}
+    policy_path = tmp_path / "policy/policy.yaml"
+    (policy_path.parent / "tuned").mkdir(parents=True)
+    texts = {
+        key: json.dumps({"schema_version": 1, "description": key, "cases": {}})
+        for key in names
+    }
+    for key, name in names.items():
+        (policy_path.parent / name).write_text(texts[key])
+    policy_path.write_text(yaml.safe_dump(names))
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    fake_prepare(monkeypatch)
+
+    campaign.run_cpu(workspace, policy_path)
+
+    policy = yaml.safe_load((workspace / "cpu-policy.yaml").read_text())
+    assert "dynamo_planner_config" not in policy
+    for key in names:
+        assert policy[key] == campaign.PER_CASE_COPIES[key]
+        assert (workspace / policy[key]).read_text() == texts[key]
+
+
+@pytest.mark.parametrize(
+    ("reactive", "message"),
+    [
+        (
+            '{"schema_version": 1, "cases": {"A-HT-S01": {"max_decode": 2}}}',
+            r"keda-config\.json: A-HT-S01: keys set by the resource policy",
+        ),
+        (PER_CASE, "reactive_config: .*keda-config.json is where the copy of keda_"),
+    ],
+    ids=["reserved_key", "place_of_another_copy"],
+)
+def test_cpu_policy_checks_the_keda_and_reactive_files_first(
+    monkeypatch, tmp_path, reactive, message
+):
+    # The policy is in the workspace, and the Reactive file has the name of
+    # the KEDA copy: copying the KEDA file would replace it.
+    files = {
+        "keda.json": PER_CASE,
+        "keda-config.json": reactive,
+        "policy.yaml": yaml.safe_dump(
+            {"keda_config": "keda.json", "reactive_config": "keda-config.json"}
+        ),
+    }
+    for name, text in files.items():
+        (tmp_path / name).write_text(text)
+    invoke = Mock()
+    monkeypatch.setattr(campaign, "invoke", invoke)
+
+    with pytest.raises(ValueError, match=message):
+        campaign.run_cpu(tmp_path, tmp_path / "policy.yaml")
+
+    invoke.assert_not_called()
+    assert {p.name: p.read_text() for p in tmp_path.iterdir()} == files
+
+
+def test_cpu_policy_file_may_have_the_copy_name_of_an_unset_key(monkeypatch, tmp_path):
+    # Without keda_config nothing is copied to keda-config.json, so the
+    # Reactive file may have that name.
+    (tmp_path / "keda-config.json").write_text(PER_CASE)
+    (tmp_path / "policy.yaml").write_text(
+        yaml.safe_dump({"reactive_config": "keda-config.json"})
+    )
+    fake_prepare(monkeypatch)
+
+    campaign.run_cpu(tmp_path, tmp_path / "policy.yaml")
+
+    policy = yaml.safe_load((tmp_path / "cpu-policy.yaml").read_text())
+    assert policy["reactive_config"] == "reactive-config.json"
+    assert "keda_config" not in policy
+    for name in ("keda-config.json", "reactive-config.json"):
+        assert (tmp_path / name).read_text() == PER_CASE

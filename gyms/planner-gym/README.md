@@ -54,11 +54,12 @@ Below the two cards the Overview plots
 [goodput per GPU against goodput](#goodput-per-gpu-against-goodput) for each
 topology.
 
-The marks †, ‡ and § by a planner's name point to its footnote below the
-tables of a page: what the planner is, as in the table below. † also says that
-Dynamo-planner's configuration was selected per trace, on that trace
-(in-sample). ‡ says the same of Dynamo-MPC's settings, and that its results
-are saved as summary metrics; see [Current standings](#current-standings).
+The marks †, ‡, §, ¶ and ‖ by a planner's name point to its footnote below the
+tables of a page: what the planner is, as in the table below. †, ‡, ¶ and ‖
+also say that the settings of Dynamo-planner, Dynamo-MPC, KEDA and Reactive
+were selected per trace, on that trace (in-sample). ‡ says as well that
+Dynamo-MPC's results are saved as summary metrics; see
+[Current standings](#current-standings).
 
 | Planner | What it is |
 | --- | --- |
@@ -66,8 +67,8 @@ are saved as summary metrics; see [Current standings](#current-standings).
 | Dynamo-MPC ‡ | A model predictive controller. At every step it forecasts the arrival rate, predicts TTFT and ITL of the candidate fleets with a performance model of the engines over a horizon that covers the cold-start delay, and takes the fleet with the most requests within the latency objectives per GPU-second. It runs its own settings for each trace ([details](docs/mpc.md)) |
 | Dynamo-Agent § | Uses the open decision model KnowLine-31B to make every scaling decision directly: from the measured serving outcomes, the model chooses the next fleet among the feasible options ([details](docs/dynamo-agent.md)) |
 | Static | Keeps the original fleet for the whole trace; the baseline |
-| KEDA | Port of the KEDA/HPA scaling policy |
-| Reactive | Reactive scaling policy |
+| KEDA ¶ | Port of the KEDA/HPA scaling policy. It runs settings selected for each trace ([details](leaderboards/60traces/per-case-planner-config/README.md)) |
+| Reactive ‖ | Reactive scaling policy. It runs settings selected for each trace ([details](leaderboards/60traces/per-case-planner-config/README.md)) |
 
 These are the names on the leaderboard. Saved runs keep the labels they were
 recorded with: `Dynamo`, `cloudAI-MPC` and `KnowLine-31B`.
@@ -124,7 +125,9 @@ limits.
 
 ### Reading each tab
 
-The figures below follow one trace, `A-HT-S03`, through the tabs.
+The figures below follow one trace, `A-HT-S03`, through the tabs. The two
+figures of the Latency & SLO tab show `D-HT-S03`, a trace of the same dataset
+on disaggregated serving.
 
 #### Aggregated and Disaggregated
 
@@ -139,8 +142,8 @@ prefill and decode; disaggregated serving has a prefill pool and a decode pool.
 3. **Mean rank** orders the table. The marker shows it between 1 (best) and 6.
 4. **Wins.** Traces on which the planner had the best score; a tie splits the win.
 5. **SLO success.** Mean good rate on the same traces. Read it with the rank:
-   here Static meets the objectives third most often and is fourth, as it
-   uses the most GPU hours.
+   here Static meets the objectives more often than Dynamo-MPC and is sixth,
+   as it uses the most GPU hours.
 
 Below the core leaderboard the tab plots
 [goodput per GPU against goodput](#goodput-per-gpu-against-goodput). The table
@@ -190,24 +193,27 @@ means cover the traces that all six planners completed, as the ranks do, so a
 planner's mean on the horizontal axis is its SLO success in the core
 leaderboard.
 
-On both topologies only Dynamo-planner's mean is on the front: 66.5% of the
-requests at 98.9% of the best goodput per GPU on aggregated serving, and 77.9%
-at 99.4% on disaggregated serving.
+On aggregated serving only Dynamo-planner's mean is on the front: 67.7% of the
+requests at 97.3% of the best goodput per GPU. On disaggregated serving two
+means are on it: Dynamo-planner's with 75.5% of the requests at 99.7% of the
+best goodput per GPU, and Dynamo-MPC's with 77.4% at 89.2%.
 
 #### Latency & SLO
 
 A planner can score well and still miss its objectives. This tab shows, for all
 360 results, how many requests met the objectives and how far the mean latency
 is from them. It opens with the counts per color, the objectives and the color
-rules, followed by one matrix per topology.
+rules, followed by one matrix per topology. The figure shows three rows of
+the disaggregated matrix.
 
-![Latency & SLO tab: one cell per planner and trace with good rate, mean TTFT and mean ITL](docs/images/leaderboard/latency.png)
+![Latency & SLO tab, disaggregated serving: one cell per planner and trace with good rate, mean TTFT and mean ITL, for KEDA, Reactive and Static on four traces](docs/images/leaderboard/latency.png)
 
 1. **Column: one trace**, with its fleet, ceiling and objectives. The trace ID
    opens the trace's details.
 2. **Flag.** The worst of the three checks in the cell, by the rules below.
 3. **Cell.** Good rate, mean TTFT and mean ITL. The badge is the mean divided by
-   the objective: `1.45×` is 45% over.
+   the objective: `24.68×` is a mean TTFT of 49,350.4 ms against an objective
+   of 2,000 ms.
 4. **Diagnose.** Every red cell explains itself from the saved queue and fleet
    history of that run. A red cell of Dynamo-MPC, whose results are summary
    metrics, explains itself from those metrics.
@@ -220,7 +226,7 @@ rules, followed by one matrix per topology.
 
 "No alert" does not mean that every request met its objectives.
 
-<img src="docs/images/leaderboard/diagnosis.png" width="620" alt="Diagnosis of KEDA on A-HT-S03: good rate, queue peak and the fleet it kept">
+<img src="docs/images/leaderboard/diagnosis.png" width="620" alt="Diagnosis of Static on D-HT-S03: good rate, queue peaks and the fleet it kept">
 
 #### Datasets
 
@@ -272,9 +278,11 @@ address names the trace (`traces.html#A-HT-S03`), so a view can be shared.
    oscillations are reversals, a pool scaled one way and then back.
 6. **SLO status.** The flag of the Latency & SLO tab.
 
-On this trace Dynamo-Agent serves 87.2% of the requests within the objectives
-with 23.6 GPUs on average and is first. Dynamo-planner serves 86.0% with 23.7
-GPUs and is second. KEDA and Reactive stay at 8 GPUs and are red.
+On this trace KEDA serves 77.4% of the requests within the objectives with
+20.6 GPUs on average and is first. Dynamo-Agent serves 87.2% with 23.6 GPUs
+and is second, and Reactive 84.8% with 23.5 GPUs and is third. Dynamo-planner
+and Dynamo-MPC keep the starting fleet of 16 GPUs, as Static does, and all
+three serve 50.0%.
 
 ![Traces tab: arrivals, queue, latency, cache use, workers and GPUs of every planner over the time of the trace](docs/images/leaderboard/trace-behavior.png)
 
@@ -298,23 +306,23 @@ disaggregated serving) and provisioned GPUs. A chart of prefix cache reuse
 appears only for a run that recorded it; no run of the current results did.
 Each point is a mean over a time bucket, and a trace has at most 600 points:
 5 seconds to 20 minutes each, by trace length. The six hours shown explain the
-table above: Dynamo-planner holds 3 workers, Dynamo-Agent moves between about 2
-and 4.5, and KEDA and Reactive stay at 1 while their ITL runs far above the
-50 ms objective.
+table above: Reactive holds 3 workers and KEDA holds 3 for most of the time,
+Dynamo-Agent moves between about 2 and 4.5, and Dynamo-planner and Static stay
+at 2 while their ITL is above the 50 ms objective in most buckets.
 
 ### Current standings
 
-The runs of Static, KEDA and Reactive were replayed on 2026-11-23 and
-2026-11-24 on the plan of the `efficiency-plus3-20261106` campaign.
-Dynamo-planner's 60 runs were replayed on 2026-12-01 and 2026-12-02 (UTC) on
-the same plan, each trace with its own planner configuration
-([how they reproduce](docs/reproducibility.md)). Dynamo-MPC's 60 runs were
-replayed on 2026-12-04 (UTC) on this tree, each trace with its own settings
+The runs of Dynamo-planner, KEDA, Reactive and Static, 60 each, were replayed
+on 2026-12-07 (UTC) on this tree. Dynamo-planner, KEDA and Reactive ran each
+trace with its own settings ([how they reproduce](docs/reproducibility.md)).
+Dynamo-MPC's 60 runs were replayed on 2026-12-04 (UTC) on this tree, each
+trace with its own settings
 ([per-trace settings](docs/mpc.md#per-trace-settings-for-the-60-traces)).
 Dynamo-Agent's 60 runs were replayed on 2026-12-05 and 2026-12-06 (UTC) on
 this tree, with its one configuration
 ([Dynamo-Agent's row](docs/reproducibility.md#dynamo-agents-row)).
-Every planner completed all 30 traces of each topology.
+All 360 runs used the simulator build that Dynamo pins, and every planner
+completed all 30 traces of each topology.
 
 These tables are those of the report pages and of
 [leaderboard-summary.csv](leaderboards/60traces/leaderboard-summary.csv). The
@@ -328,52 +336,45 @@ metrics, but has no time series, no P95 values and no audit of the GPUs in
 use for Dynamo-MPC
 ([summary results](leaderboards/60traces/README.md#summary-results)).
 
-The rows are not like for like yet. Dynamo-MPC and Dynamo-Agent ran on the
-simulator build Dynamo pins now. Dynamo-planner, Static, KEDA and Reactive ran
-on an earlier build, and the current one scores the same replays differently
-([what the saved results were run on](docs/reproducibility.md#what-the-saved-results-were-run-on)).
-On the 15 disaggregated HT traces, goodput per GPU on the current build is
-0.77 times that of Dynamo-MPC's earlier runs and 0.81 times that of
-Dynamo-Agent's. All results are to be replaced by a campaign on this tree.
-
-The configuration of Dynamo-planner and of Dynamo-MPC for a trace was selected
-on that trace, by the score that ranks it, so their ranks are in-sample. The
-other four planners run one configuration on all 60 traces. The
+The configuration of Dynamo-planner, KEDA, Reactive and Dynamo-MPC for a trace
+was selected on that trace, by the score that ranks it, so their ranks are
+in-sample. Dynamo-Agent runs one configuration on all 60 traces. The
 [per-case record](leaderboards/60traces/per-case-planner-config/README.md)
-lists every configuration of Dynamo-planner, how it was selected, and
-Dynamo-planner's ranks with one configuration per topology and with no knob
-set. [Dynamo-MPC's guide](docs/mpc.md#per-trace-settings-for-the-60-traces)
+lists every configuration of Dynamo-planner, KEDA and Reactive, how it was
+selected, and the ranks of the three planners with their default settings.
+[Dynamo-MPC's guide](docs/mpc.md#per-trace-settings-for-the-60-traces)
 describes how its settings were selected.
 
-**To do: optimize every planner per trace.** Dynamo-planner and Dynamo-MPC run
-a configuration optimized for each trace:
-[dynamo-planner-config.json](configs/60traces/dynamo-planner-config.json) and
+**To do: optimize every planner per trace.** Dynamo-planner, KEDA, Reactive
+and Dynamo-MPC run a configuration optimized for each trace:
+[dynamo-planner-config.json](configs/60traces/dynamo-planner-config.json),
+[keda-config.json](configs/60traces/keda-config.json),
+[reactive-config.json](configs/60traces/reactive-config.json) and
 [dynamo-mpc-config.json](configs/60traces/dynamo-mpc-config.json).
-Dynamo-Agent, KEDA and Reactive need the same per-trace optimization before
-the comparison is like for like. Static keeps the original fleet and has
-nothing to tune.
+Dynamo-Agent needs the same per-trace optimization before the comparison is
+like for like. Static keeps the original fleet and has nothing to tune.
 
 #### Aggregated serving, 30 traces
 
 | Position | Planner | Mean rank ↓ | Wins ↑ | Mean good rate ↑ | Simulated GPU-hours |
 | ---: | --- | ---: | ---: | ---: | ---: |
-| 1 | Dynamo-planner | 1.450 | 19.00 | 66.49% | 18,487.6 |
-| 2 | Dynamo-MPC | 2.967 | 4.00 | 61.78% | 20,737.7 |
-| 3 | Dynamo-Agent | 3.100 | 2.00 | 66.25% | 22,034.2 |
-| 4 | Static | 3.450 | 3.00 | 63.93% | 27,718.9 |
-| 5 | KEDA | 4.900 | 0.00 | 28.46% | 13,084.4 |
-| 6 | Reactive | 5.133 | 2.00 | 21.26% | 10,952.0 |
+| 1 | Dynamo-planner | 2.133 | 12.45 | 67.71% | 18,969.5 |
+| 2 | KEDA | 2.467 | 6.95 | 66.07% | 19,743.1 |
+| 3 | Reactive | 2.783 | 7.95 | 64.08% | 17,814.9 |
+| 4 | Dynamo-MPC | 4.067 | 1.20 | 61.78% | 20,737.7 |
+| 5 | Dynamo-Agent | 4.500 | 1.00 | 66.25% | 22,034.2 |
+| 6 | Static | 5.050 | 0.45 | 62.34% | 27,718.9 |
 
 #### Disaggregated serving, 30 traces
 
 | Position | Planner | Mean rank ↓ | Wins ↑ | Mean good rate ↑ | Simulated GPU-hours |
 | ---: | --- | ---: | ---: | ---: | ---: |
-| 1 | Dynamo-planner | 1.133 | 26.00 | 77.86% | 18,141.6 |
-| 2 | Dynamo-MPC | 3.367 | 0.00 | 77.37% | 22,051.7 |
-| 3 | Static | 3.633 | 3.00 | 65.53% | 23,897.4 |
-| 4 | Reactive | 4.033 | 0.00 | 61.60% | 19,162.5 |
-| 5 | Dynamo-Agent | 4.133 | 1.00 | 77.28% | 25,084.3 |
-| 6 | KEDA | 4.700 | 0.00 | 64.09% | 21,337.6 |
+| 1 | Dynamo-planner | 1.467 | 20.00 | 75.46% | 18,819.2 |
+| 2 | Reactive | 2.583 | 2.00 | 72.58% | 20,011.4 |
+| 3 | KEDA | 2.983 | 5.50 | 72.55% | 22,065.4 |
+| 4 | Dynamo-MPC | 4.000 | 1.50 | 77.37% | 22,051.7 |
+| 5 | Dynamo-Agent | 4.733 | 1.00 | 77.28% | 25,084.3 |
+| 6 | Static | 5.233 | 0.00 | 57.12% | 23,897.4 |
 
 The same data without a browser:
 
@@ -440,13 +441,13 @@ Then update the sentences of this page that state results:
   of the first figure (Static's place and GPU hours);
 - the last paragraph of
   [Goodput per GPU against goodput](#goodput-per-gpu-against-goodput): the
-  planners on each front and their percentages, and in item 5 the two means
-  drawn one on top of the other;
-- under [Latency & SLO](#latency--slo), item 3 of the figure (the `1.45×`
-  example);
+  planners on each front and their percentages;
+- under [Latency & SLO](#latency--slo), the rows and traces the figure shows,
+  item 3 of the figure (the `24.68×` example) and the alternative text of the
+  diagnosis figure;
 - under [Traces](#traces), the paragraph after the first figure (the good
-  rates, GPUs and places on `A-HT-S03`) and the last sentence of the section
-  (the workers each planner holds in the six hours shown).
+  rates, GPUs and places on `A-HT-S03`) and the last two sentences of the
+  section (the workers each planner holds in the six hours shown).
 
 ### Resources
 

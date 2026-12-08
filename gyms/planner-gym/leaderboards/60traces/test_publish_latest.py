@@ -123,7 +123,8 @@ def test_dynamo_planner_is_replaced_only_by_a_run_with_its_per_case_configuratio
     before = snapshot(inputs)
     untuned = copy.deepcopy(tuned)
     ran = untuned["report"]["results"][0]["runtime"]["planner_config"]
-    assert ran.pop("load_scale_cooldown_seconds") == 300
+    cooldown = ran.pop("load_scale_cooldown_seconds")
+    assert cooldown == 900
     with pytest.raises(ValueError, match=TUNED + ".*load_scale_cooldown_seconds"):
         refresh(inputs, [exported(tmp_path / "untuned", untuned)])
     with pytest.raises(ValueError, match="No per-case planner configuration"):

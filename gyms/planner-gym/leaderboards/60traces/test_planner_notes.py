@@ -1,7 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Every page carries the planners' footnotes: what each Dynamo entry is, and that
-Dynamo-planner's configuration was selected per trace, in-sample."""
+"""Every page carries the planners' footnotes: what each noted planner is, and that
+the configurations of Dynamo-planner, KEDA, Reactive and Dynamo-MPC were selected
+per trace, in-sample."""
 
 import json
 import shutil
@@ -11,9 +12,7 @@ from pathlib import Path
 import pytest
 from build_leaderboards import (
     DATASET_PAGE,
-    ONE_CONFIGURATION,
     PAGES,
-    PER_TRACE_MPC,
     PLANNER_NOTES,
     PLANNERS,
     SUMMARY_NOTES,
@@ -25,31 +24,35 @@ pytestmark = [pytest.mark.pre_merge, pytest.mark.unit, pytest.mark.gpu_0]
 
 ROOT = Path(__file__).parent
 NOTE = PLANNER_NOTES["planner"]
+SELECTED = "selected per trace by its goodput per GPU on that same trace (in-sample)"
 
 
-def test_the_dynamo_note_states_per_trace_selection_and_one_configuration_for_the_others():
+def test_the_notes_state_per_trace_selection_and_one_configuration_for_the_others():
+    assert f"It runs a planner configuration {SELECTED}." in NOTE
+    for planner in ("mpc", "keda", "reactive"):
+        assert f"It runs settings {SELECTED}." in PLANNER_NOTES[planner]
+    assert "KEDA, Reactive and Dynamo-MPC run settings selected the same way." in NOTE
     assert (
-        "selected per trace by its goodput per GPU on that same trace (in-sample)"
-        in NOTE
+        "Dynamo-Agent runs one configuration for all traces, "
+        "and Static keeps the original fleet." in NOTE
     )
-    assert "Every other planner runs one configuration" in NOTE
+    assert "selected per trace" not in PLANNER_NOTES["knowline31b"]
+    # The order gives the marks: †, ‡, §, ¶, ‖.
+    assert list(PLANNER_NOTES) == ["planner", "mpc", "knowline31b", "keda", "reactive"]
 
 
-def test_the_notes_follow_dynamo_mpc_summary_results():
+def test_a_planner_with_summary_results_says_so_in_its_note():
     assert planner_notes({}) == PLANNER_NOTES
     notes = planner_notes({"mpc": 60})
     assert list(notes) == list(PLANNER_NOTES)
-    # Dynamo-planner's note no longer counts Dynamo-MPC among the single configurations.
-    assert ONE_CONFIGURATION not in notes["planner"]
-    assert notes["planner"].endswith(PER_TRACE_MPC)
     assert notes["mpc"] == PLANNER_NOTES["mpc"] + SUMMARY_NOTES["mpc"]
     for said in (
-        "selected per trace by its goodput per GPU on that same trace (in-sample)",
         "saved as summary metrics only",
         "no time series, no P95 values and no audit of the GPUs in use",
     ):
         assert said in notes["mpc"]
-    assert notes["knowline31b"] == PLANNER_NOTES["knowline31b"]
+    for planner in ("planner", "knowline31b", "keda", "reactive"):
+        assert notes[planner] == PLANNER_NOTES[planner]
 
 
 def test_saved_report_and_pages_carry_the_notes():
@@ -60,6 +63,9 @@ def test_saved_report_and_pages_carry_the_notes():
     assert report["planner_notes"] == expected
     assert list(report["planner_notes"]) == list(PLANNER_NOTES)
     assert report["planners"] == PLANNERS
+    # The template has a mark for every note.
+    assert "['†','‡','§','¶','‖'][i]" in (ROOT / "leaderboard.html").read_text()
+    assert len(PLANNER_NOTES) == 5
     for filename, _ in [*PAGES, DATASET_PAGE, TRACE_PAGE]:
         page = (ROOT / filename).read_text()
         data = page.split('<script id="report-data" type="application/json">', 1)[1]

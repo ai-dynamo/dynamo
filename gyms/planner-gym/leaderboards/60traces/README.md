@@ -193,7 +193,8 @@ the expected case/controller pairs and the resource policy.
 of the saved replays, and it has no planner configuration. A record's
 `configuration` holds the hash of the configuration it ran with, and a
 Dynamo-planner record holds its planner configuration in `runtime.planner_config` of its
-result.
+result. A KEDA or Reactive record holds its settings in
+`runtime.autoscaler_config` of its result.
 The 60 Static records are in `static-latency.json`. During a rerun, unfinished
 Static records remain pending without previous metrics. Every tab uses only
 completed, validated runs for rankings, good rates and latency measurements.
@@ -202,9 +203,9 @@ in `static-latency.json` for execution resource estimates.
 There are 360 main outcomes. Paid JEV is excluded.
 
 The leaderboard names three entries after Dynamo. `PLANNERS` in
-`build_leaderboards.py` holds the names and `PLANNER_NOTES` a footnote for each,
-which every page shows below its tables, with a mark (†, ‡, §) by the
-planner's name:
+`build_leaderboards.py` holds the names and `PLANNER_NOTES` a footnote for each
+and for KEDA and Reactive, which every page shows below its tables, with a mark
+(†, ‡, §, ¶, ‖) by the planner's name:
 
 | Leaderboard name | What it is | Planner key | Label in saved runs |
 | --- | --- | --- | --- |
@@ -272,10 +273,12 @@ audit and preserves the full-trace metrics and hashes. A saved export is kept
 only for the run that is on disk: a result that is newer than its export, or
 differs from it in size, configuration or receipt, is exported again.
 
-The saved results were published with `publish_latest.py`. Dynamo-planner's 60
-results are runs with a planner configuration per case
-([Dynamo-planner's row](../../docs/reproducibility.md#dynamo-planners-row)),
-published the same way. `scripts/run_campaign.py publish --collection <exports>`
+The saved results were published with `publish_latest.py`. The 240 results of
+Dynamo-planner, KEDA, Reactive and Static are replays of 2026-12-07 (UTC);
+those of Dynamo-planner, KEDA and Reactive are runs with settings per case
+([Dynamo-planner's row](../../docs/reproducibility.md#dynamo-planners-row),
+[the rows of KEDA, Reactive and Static](../../docs/reproducibility.md#the-rows-of-keda-reactive-and-static)).
+`scripts/run_campaign.py publish --collection <exports>`
 publishes a whole new campaign: it requires all 360 exports, replaces every
 saved result, and like a build removes from its output the pages it does not
 write. `inputs/` is self-contained for HTML regeneration.
@@ -390,7 +393,8 @@ checked against the traces and planners it holds. The check covers:
   (wheel, drag, touch, keys and buttons).
 
 A run takes about 15 seconds. Both scripts hide the scrollbars through
-DevTools, so the content is as wide as the window in any Chrome.
+DevTools, so the content is as wide as the window in any Chrome. Both need
+Node 22 or newer, for its global `WebSocket`.
 
 `CHROME_ENDPOINT=http://127.0.0.1:9222 node capture_figures.mjs` captures the
 figures of the Planner Gym README from the saved pages, into

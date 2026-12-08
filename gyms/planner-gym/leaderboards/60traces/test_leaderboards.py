@@ -381,17 +381,21 @@ def run(planner, status="completed", **packages):
 
 def test_the_simulator_sentence_follows_the_selected_results():
     old, new = SUPERSEDED_SIMULATOR, "0.15.0.dev202611230000000114"
-    # Saved: Dynamo-MPC and Dynamo-Agent on the pinned release, the other four
-    # planners on the build before it.
+    # Saved: all 360 results on the release that Dynamo pins.
     saved = make_report(ROOT / "inputs")["methodology"][-1]
-    assert saved == simulator_note(
-        [run("keda", aisimulate=old)] * 240 + [run("mpc", aisim=new)] * 120
+    assert saved == simulator_note([run("mpc", aisim=new)] * 360)
+    assert saved == f"The saved results were run on AISimulate {new}."
+    superseded = simulator_note([run("mpc", aisimulate=old)])
+    assert superseded.startswith(f"The saved results were run on AISimulate {old}. ")
+    assert "does not repeat a saved score" in superseded
+    partly = simulator_note(
+        [run("mpc", aisimulate=old)] * 120 + [run("planner", aisim=new)] * 240
     )
-    assert f"240 on AISimulate {old}, 120 on AISimulate {new}" in saved
-    assert "not directly comparable" in saved
-    single = simulator_note([run("mpc", aisimulate=old)])
-    assert single.startswith(f"The saved results were run on AISimulate {old}. ")
-    assert "does not repeat a saved score" in single
+    assert partly.startswith(
+        "The saved results were run on more than one simulator version "
+        f"(120 on AISimulate {old}, 240 on AISimulate {new}); "
+    )
+    assert "does not repeat a score saved on that version" in partly
     replaced = simulator_note([run("mpc", aisim=new), run("keda", aisim=new)])
     assert replaced == f"The saved results were run on AISimulate {new}."
     mixed = simulator_note(
