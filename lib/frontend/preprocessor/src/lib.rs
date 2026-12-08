@@ -180,30 +180,42 @@ pub(crate) fn invalid_argument_error(message: impl Into<String>) -> anyhow::Erro
 const PROMPT_TOKENIZATION_FAILED: &str = "The prompt could not be tokenized by this model's tokenizer. \
      Very long runs of unbroken or repeated characters can cause this; shorten or split them and retry.";
 
-/// Unwrap a prompt tokenizer task run with `spawn_blocking`. The tokenizer is
-/// validated at startup and `encode` depends only on its input, so a panic or
-/// an `Err` from it is a problem with this prompt, reported as `InvalidArgument`.
-/// Some tokenizers panic instead of returning `Err` when their split regex hits
-/// a runtime limit. A cancelled task is a shutdown, not a client error.
-fn tokenizer_task_output<T>(
-    task: std::result::Result<anyhow::Result<T>, tokio::task::JoinError>,
-) -> anyhow::Result<T> {
-    let diagnostic = match task {
+/// Panic text from tokenizer work that failed for lack of host resources, not
+/// because of the prompt: Hugging Face `encode_batch` starts rayon's global pool
+/// on first use, and rayon panics with `ThreadPoolBuildError` when it cannot
+/// spawn the pool's threads.
+const TOKENIZER_RESOURCE_PANICS: &[&str] = &["ThreadPoolBuildError", "failed to spawn thread"];
+
+/// Classify the outcome of tokenizing a prompt. The tokenizer is validated at
+/// startup and `encode` depends only on its input, so a panic or an `Err` from
+/// it is a problem with this prompt, reported as `InvalidArgument`. Some
+/// tokenizers panic instead of returning `Err` when their split regex hits a
+/// runtime limit. I/O errors and thread spawn failures stay server errors.
+fn tokenizer_output<T>(output: std::thread::Result<anyhow::Result<T>>) -> anyhow::Result<T> {
+    let diagnostic = match output {
         Ok(Ok(output)) => return Ok(output),
-        Ok(Err(error)) if error.chain().any(|cause| cause.is::<DynamoError>()) => {
+        Ok(Err(error))
+            if error
+                .chain()
+                .any(|cause| cause.is::<DynamoError>() || cause.is::<std::io::Error>()) =>
+        {
             return Err(error);
         }
         Ok(Err(error)) => format!("{error:#}"),
-        Err(error) if error.is_panic() => {
-            let payload = error.into_panic();
+        Err(payload) => {
             let message = payload
                 .downcast_ref::<&str>()
                 .map(|message| message.to_string())
                 .or_else(|| payload.downcast_ref::<String>().cloned())
                 .unwrap_or_else(|| "non-string panic payload".to_string());
+            if TOKENIZER_RESOURCE_PANICS
+                .iter()
+                .any(|resource| message.contains(resource))
+            {
+                return Err(anyhow::anyhow!("tokenizer panicked: {message}"));
+            }
             format!("tokenizer panicked: {message}")
         }
-        Err(error) => return Err(error.into()),
     };
     tracing::warn!(error = %diagnostic, "Prompt tokenization failed");
     Err(DynamoError::builder()
@@ -212,6 +224,18 @@ fn tokenizer_task_output<T>(
         .public_message(PROMPT_TOKENIZATION_FAILED)
         .build()
         .into())
+}
+
+/// Unwrap a prompt tokenizer task run with `spawn_blocking`. A cancelled task
+/// is a shutdown, not a client error.
+fn tokenizer_task_output<T>(
+    task: std::result::Result<anyhow::Result<T>, tokio::task::JoinError>,
+) -> anyhow::Result<T> {
+    match task {
+        Ok(output) => tokenizer_output(Ok(output)),
+        Err(error) if error.is_panic() => tokenizer_output(Err(error.into_panic())),
+        Err(error) => Err(error.into()),
+    }
 }
 
 // Preserves terminal versus recoverable failures when moka shares a
@@ -5881,7 +5905,10 @@ impl OpenAIPreprocessor {
         let mut all_token_ids = match &request.inner.input {
             dynamo_protocols::types::EmbeddingInput::String(s) => {
                 let tokenizer = embedding_tokenizers.tokenizer(effective_add_special_tokens)?;
-                let encoding = tokenizer.encode(s)?;
+                let input = s.clone();
+                let encoding = tokenizer_task_output(
+                    tokio::task::spawn_blocking(move || tokenizer.encode(&input)).await,
+                )?;
                 vec![encoding.token_ids().to_vec()]
             }
             dynamo_protocols::types::EmbeddingInput::StringArray(arr) => {
@@ -12135,6 +12162,7 @@ mod tests {
                 None,
             )
             .unwrap();
+            let mut embedding_mdc = mdc.clone();
             let mut preprocessor = match Arc::try_unwrap(OpenAIPreprocessor::new(mdc).unwrap()) {
                 Ok(preprocessor) => preprocessor,
                 Err(_) => panic!("test preprocessor unexpectedly shared"),
@@ -12150,6 +12178,25 @@ mod tests {
                 serde_json::json!({"model": "test-model", "prompt": "hello"}),
             )
             .unwrap();
+            embedding_mdc.model_type = dynamo_model_card::model_type::ModelType::Embedding;
+            let embedder = match Arc::try_unwrap(
+                OpenAIPreprocessor::new_for_embeddings(embedding_mdc).unwrap(),
+            ) {
+                Ok(preprocessor) => preprocessor,
+                Err(_) => panic!("test preprocessor unexpectedly shared"),
+            };
+            let embedding_tokenizers = embedder.embedding_tokenizers.as_ref().unwrap();
+            for tokenizer in [
+                &embedding_tokenizers.with_special_tokens,
+                &embedding_tokenizers.without_special_tokens,
+            ] {
+                assert!(tokenizer.set(Arc::new(FailingTokenizer { panics })).is_ok());
+            }
+            let embed = |input: serde_json::Value| -> NvCreateEmbeddingRequest {
+                serde_json::from_value(serde_json::json!({"model": "test-model", "input": input}))
+                    .unwrap()
+            };
+
             let errors = [
                 preprocessor
                     .preprocess_request(&chat, None)
@@ -12157,6 +12204,14 @@ mod tests {
                     .unwrap_err(),
                 preprocessor
                     .gather_tokens(&completion, None, None)
+                    .await
+                    .unwrap_err(),
+                embedder
+                    .preprocess_embedding_request(&embed(serde_json::json!("hello")))
+                    .await
+                    .unwrap_err(),
+                embedder
+                    .preprocess_embedding_request(&embed(serde_json::json!(["hello", "world"])))
                     .await
                     .unwrap_err(),
             ];
@@ -12170,6 +12225,22 @@ mod tests {
                     Some(PROMPT_TOKENIZATION_FAILED)
                 );
             }
+        }
+    }
+
+    #[test]
+    fn tokenizer_resource_failure_stays_a_server_error() {
+        let rayon_panic = "The global thread pool has not been initialized.: \
+             ThreadPoolBuildError { kind: IOError(Os { code: 11, kind: WouldBlock }) }";
+        let failures: [std::thread::Result<anyhow::Result<()>>; 2] = [
+            Err(Box::new(rayon_panic.to_string())),
+            Ok(Err(
+                std::io::Error::from(std::io::ErrorKind::OutOfMemory).into()
+            )),
+        ];
+        for failure in failures {
+            let error = tokenizer_output(failure).unwrap_err();
+            assert!(error.downcast_ref::<DynamoError>().is_none(), "{error:#}");
         }
     }
 
