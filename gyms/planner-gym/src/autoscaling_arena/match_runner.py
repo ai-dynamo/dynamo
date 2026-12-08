@@ -184,7 +184,9 @@ def execute_match_config(
     session_id = session_root.name
     with (
         RunJournal(
-            session_root, execution_signature(config), resume=resume_dir is not None
+            session_root,
+            execution_signature(config, {item.autoscaler for item in matrix}),
+            resume=resume_dir is not None,
         ) as journal,
         tempfile.TemporaryDirectory(
             prefix="autoscaling-arena-external-traces-"
@@ -382,8 +384,16 @@ def _run_one_item(
     return result
 
 
-def execution_signature(config: MatchConfig) -> dict[str, Any]:
-    """Pin replay semantics, input contents, and software for result reuse."""
+def execution_signature(
+    config: MatchConfig, autoscalers: set[str] | None = None
+) -> dict[str, Any]:
+    """Pin replay semantics, input contents, and software for result reuse.
+
+    ``autoscalers`` names the autoscalers whose runs are selected; ``None``
+    selects all. The signature is the same for every selection. Only the
+    recovery logs of the selected autoscalers are read: a run that replays no
+    decision does not depend on another autoscaler's log.
+    """
     payload = config.to_dict()
     # Budgets may be raised when retrying; completed simulation semantics stay pinned.
     for key in (
@@ -417,6 +427,8 @@ def execution_signature(config: MatchConfig) -> dict[str, Any]:
         # The configured checksum is part of the config digest. A checkpoint is
         # reused without building the autoscaler, so the log is checked here.
         for autoscaler in config.backend.autoscalers:
+            if autoscalers is not None and autoscaler.name not in autoscalers:
+                continue
             log = autoscaler.config.get("replay_decisions")
             if log is not None and (
                 _file_sha256(config, Path(log))

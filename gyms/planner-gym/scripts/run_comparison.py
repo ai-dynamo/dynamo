@@ -176,6 +176,20 @@ def validate_plan(plan: dict, directory: Path) -> None:
             raise ValueError(f"{job['id']}: config changed; regenerate the plan")
 
 
+def process_memory_bytes(member: psutil.Process) -> int:
+    """Resident memory of one process of a replay.
+
+    Its proportional set size where the system reports one (Linux): a page
+    that the match runner and its worker both map is then counted once over
+    the two, not once in each. Elsewhere, and for a process whose mappings
+    cannot be read, its resident set size.
+    """
+    try:
+        return member.memory_full_info().pss
+    except (AttributeError, psutil.AccessDenied):
+        return member.memory_info().rss
+
+
 def replay_memory_gib(process: subprocess.Popen) -> float:
     """Resident memory of a replay: its match runner and all its descendants."""
     try:
@@ -186,7 +200,7 @@ def replay_memory_gib(process: subprocess.Popen) -> float:
     total = 0
     for member in members:
         try:
-            total += member.memory_info().rss
+            total += process_memory_bytes(member)
         except psutil.NoSuchProcess:
             continue
     return total / 1024**3
@@ -202,6 +216,19 @@ def unclaimed_memory_gib(active: list[tuple[dict, subprocess.Popen]]) -> float:
         max(0.0, job["memory_gib"] - replay_memory_gib(process))
         for job, process in active
     )
+
+
+def uncommitted_memory_gib(active: list[tuple[dict, subprocess.Popen]]) -> float:
+    """Host memory that no active replay will still take.
+
+    The replays' resident memory is read before and after the host's available
+    memory, and the larger of the two outstanding reservations counts. A
+    replay that grows or shrinks between the readings then cannot make memory
+    that it holds, or will still take, look free.
+    """
+    before = unclaimed_memory_gib(active)
+    available = memory_capacity()[1]
+    return available - max(before, unclaimed_memory_gib(active))
 
 
 def choose_rolling_job(
@@ -336,8 +363,7 @@ def execute_rolling(
                             pending,
                             [item[0] for item in active.values()],
                             policy,
-                            memory_capacity()[1]
-                            - unclaimed_memory_gib(
+                            uncommitted_memory_gib(
                                 [item[:2] for item in active.values()]
                             ),
                         )

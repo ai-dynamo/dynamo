@@ -28,6 +28,8 @@ RUN_SPEC = importlib.util.spec_from_file_location(
 )
 run = importlib.util.module_from_spec(RUN_SPEC)
 RUN_SPEC.loader.exec_module(run)
+# The launcher's own measurement, which the fixture below replaces.
+measured_replay_memory_gib = run.replay_memory_gib
 
 pytestmark = [pytest.mark.pre_merge, pytest.mark.unit, pytest.mark.gpu_0]
 
@@ -510,6 +512,7 @@ def test_resume_leaves_a_replay_that_is_still_alive(campaign, tmp_path, monkeypa
     run.subprocess.Popen.assert_not_called()
 
 
+@pytest.mark.timeout(30)
 @pytest.mark.parametrize("rolling", [False, True])
 def test_a_stopped_launcher_stops_its_replays_and_records_them(
     campaign, tmp_path, monkeypatch, rolling
@@ -540,6 +543,7 @@ def test_a_stopped_launcher_stops_its_replays_and_records_them(
     assert all(item is process for item in stopped)
 
 
+@pytest.mark.timeout(30)
 @pytest.mark.parametrize("rolling", [False, True])
 def test_a_launch_that_fails_part_way_is_returned_to_the_queue(
     campaign, tmp_path, monkeypatch, rolling
@@ -606,6 +610,7 @@ def _stop_while_one_replay_runs(campaign, tmp_path, monkeypatch, rolling, exits)
     return [after[job["id"]] for job in selected]
 
 
+@pytest.mark.timeout(30)
 @pytest.mark.parametrize("rolling", [False, True])
 def test_a_stopped_launcher_keeps_the_outcome_of_a_replay_that_exited(
     campaign, tmp_path, monkeypatch, rolling
@@ -618,6 +623,7 @@ def test_a_stopped_launcher_keeps_the_outcome_of_a_replay_that_exited(
     ) == ["completed", "interrupted"]
 
 
+@pytest.mark.timeout(30)
 def test_a_stopped_launcher_looks_once_more_for_replays_that_exited(
     campaign, tmp_path, monkeypatch
 ):
@@ -821,6 +827,55 @@ def test_rolling_admission_counts_memory_that_active_replays_will_still_take(
     assert run.execute(plan, tmp_path, rolling=True) == 0
     # Both reservations with the reserve need 50 GiB: b waits for a to finish.
     assert launches == [("a", 0), ("b", 2)]
+
+
+@pytest.mark.parametrize(
+    "resident_before,available,resident_after,uncommitted",
+    [
+        # Stable: 49 GiB free, of which the replay will still take 20.
+        (0, 49, 0, 29),
+        # Grown by 20 GiB between the readings: that memory is no longer free
+        # and must not be credited against the reservation as well.
+        (0, 29, 20, 9),
+        (0, 49, 20, 29),
+        # Shrunk between the readings: it will take its reservation again.
+        (20, 49, 0, 29),
+    ],
+)
+def test_memory_a_replay_takes_between_two_readings_is_not_free_twice(
+    monkeypatch, resident_before, available, resident_after, uncommitted
+):
+    readings = iter([resident_before, resident_after])
+    monkeypatch.setattr(run, "replay_memory_gib", lambda process: next(readings))
+    monkeypatch.setattr(run, "memory_capacity", lambda: (100, available))
+    active = [({"memory_gib": 20}, SimpleNamespace())]
+    assert run.uncommitted_memory_gib(active) == uncommitted
+
+
+def test_a_page_shared_by_runner_and_worker_is_counted_once(monkeypatch):
+    gib = 1024**3
+
+    def member(rss, pss=None, error=None):
+        def full():
+            if error is not None:
+                raise error
+            # Without a proportional size the system's record has no `pss`.
+            return SimpleNamespace(**({} if pss is None else {"pss": pss}))
+
+        return SimpleNamespace(
+            memory_full_info=full, memory_info=lambda: SimpleNamespace(rss=rss)
+        )
+
+    # Runner and worker both map 2 GiB: each has it in its resident set.
+    worker = member(rss=10 * gib, pss=9 * gib)
+    runner = member(rss=3 * gib, pss=2 * gib)
+    runner.children = lambda recursive: [worker]
+    monkeypatch.setattr(run.psutil, "Process", lambda pid: runner)
+    assert measured_replay_memory_gib(SimpleNamespace(pid=1)) == 11
+    # Where no proportional size is reported or readable, the resident set.
+    assert run.process_memory_bytes(member(rss=3 * gib)) == 3 * gib
+    denied = member(rss=3 * gib, error=run.psutil.AccessDenied())
+    assert run.process_memory_bytes(denied) == 3 * gib
 
 
 def test_native_smoke_prepares_every_cpu_planner_on_every_layout(tmp_path, monkeypatch):

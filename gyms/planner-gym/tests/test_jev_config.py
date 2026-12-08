@@ -283,6 +283,16 @@ def test_checkpoint_reuse_requires_the_configured_recovery_log(tmp_path):
     source.write_text('{"decision_index": 0}\n')
     with pytest.raises(ValueError, match="does not match replay_decisions_sha256"):
         execution_signature(config)
+    # A selection without the agent, such as the Static run alone, replays
+    # none of its decisions and does not read its log. One with it still does.
+    names = {a.name for a in config.backend.autoscalers}
+    agents = {
+        a.name for a in config.backend.autoscalers if "replay_decisions" in a.config
+    }
+    assert agents and names - agents
+    assert execution_signature(config, names - agents) == signature
+    with pytest.raises(ValueError, match="does not match replay_decisions_sha256"):
+        execution_signature(config, agents)
 
 
 def test_recovery_log_location_stays_out_of_the_portable_digest(tmp_path):

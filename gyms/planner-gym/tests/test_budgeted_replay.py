@@ -105,6 +105,36 @@ def test_rebalance_waits_for_drain(
     )
 
 
+@pytest.mark.parametrize(
+    "desired,admitted",
+    [
+        # Below the smallest feasible fleet, although it fits the budget: the
+        # adapter answers with the closest feasible fleet.
+        ((0, 1), (None, 2)),
+        # A feasible fleet passes as it was requested.
+        ((0, 3), (0, 3)),
+        ((0, 2), (0, 2)),
+    ],
+)
+def test_a_request_within_the_budget_is_held_to_the_feasible_fleets(
+    monkeypatch, desired, admitted
+):
+    request = dict(budget=24, costs=(0, 8), current=(0, 2), desired=desired, mode="agg")
+    assert admit(monkeypatch, targets=((0, 2), (0, 3)), **request) == admitted
+    # Without feasible fleets the request is applied as before.
+    assert admit(monkeypatch, **request) == desired
+
+
+def test_a_disaggregated_request_between_feasible_fleets_keeps_what_they_allow(
+    monkeypatch,
+):
+    # Two workers at least in total: one pool may not be emptied for the other.
+    targets = {(p, d) for p in range(1, 4) for d in range(1, 4) if p + d <= 4}
+    request = dict(budget=40, costs=(8, 8), current=(2, 2), targets=targets)
+    assert admit(monkeypatch, desired=(0, 2), **request) == (1, 2)
+    assert admit(monkeypatch, desired=(1, 3), **request) == (1, 3)
+
+
 def test_starting_workers_consume_budget(monkeypatch):
     assert admit(
         monkeypatch,

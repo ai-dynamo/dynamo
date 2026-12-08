@@ -69,16 +69,22 @@ class BudgetedReplayPlannerAdapter(ReplayPlannerAdapter):
             additions = sum(
                 max(0, desired[role] - current[role]) * costs[role] for role in roles
             )
-            if allocated + additions > budget:
+            allowed = self._feasible_targets
+            p_current = current.get("prefill", 0)
+            p_desired = desired.get("prefill", 0)
+            d_current, d_desired = current["decode"], desired["decode"]
+            if allocated + additions > budget or (
+                # A request that fits the budget is still held to the run's
+                # feasible fleets. Match Config runs project every request
+                # onto them first; a direct replay call does not.
+                allowed is not None
+                and (p_desired, d_desired) not in allowed
+            ):
                 # Growing either pool can use only current headroom, never
                 # capacity promised by a reduction. The closest admissible
                 # fleet keeps a requested reduction wherever the run's
                 # feasible fleets allow it.
                 headroom = budget - allocated
-                p_current = current.get("prefill", 0)
-                p_desired = desired.get("prefill", 0)
-                d_current, d_desired = current["decode"], desired["decode"]
-                allowed = self._feasible_targets
                 candidates = (
                     (p, d)
                     for p in range(
@@ -102,7 +108,7 @@ class BudgetedReplayPlannerAdapter(ReplayPlannerAdapter):
                     default=(p_current, d_current),
                 )
                 logger.info(
-                    "GPU budget deferred scale-up at t=%s: requested=%s admitted=%s allocated=%s budget=%s",
+                    "GPU budget or feasible fleets changed the request at t=%s: requested=%s admitted=%s allocated=%s budget=%s",
                     now_s,
                     desired,
                     (p, d),
