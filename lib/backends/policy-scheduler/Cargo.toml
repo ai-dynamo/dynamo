@@ -33,4 +33,6 @@ uuid.workspace = true
 tonic-build.workspace = true
 
 [dev-dependencies]
+hyper-util = { workspace = true, features = ["tokio"] }
 tokio-stream = { workspace = true, features = ["net"] }
+tower.workspace = true

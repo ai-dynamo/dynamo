@@ -310,7 +310,7 @@ async fn tagged_replies_carry_the_scheduler_status() {
         ("invalid", None, "invalid_argument"),
         ("late", None, "deadline_exceeded"),
         ("broken", None, "unavailable"),
-        // The request's own budget runs out, which tonic reports as Cancelled.
+        // The request's own budget runs out, which tonic can report as Cancelled.
         ("hang", Some(50), "deadline_exceeded"),
     ] {
         let frame = tagged("request-1", remaining_ms, script);
@@ -325,6 +325,24 @@ async fn tagged_replies_carry_the_scheduler_status() {
         );
         assert!(action.is_empty(), "{script}");
     }
+}
+
+#[tokio::test]
+async fn a_tagged_budget_covers_a_connection_that_is_not_ready() {
+    // A connector that never connects, as while a replica that restarted is dialed again.
+    // Tonic starts the gRPC deadline only once the connection is ready.
+    let never = tower::service_fn(|_: tonic::transport::Uri| {
+        std::future::pending::<std::io::Result<hyper_util::rt::TokioIo<tokio::net::TcpStream>>>()
+    });
+    let channel = Endpoint::from_static("http://replica").connect_with_connector_lazy(never);
+    let frame = tagged("request-1", Some(50), "observation");
+    let request = PolicyRequest::decode(frame, "session", 0).unwrap();
+    let reply = tokio::time::timeout(BUDGET, request.predict(Client::new(channel), BUDGET))
+        .await
+        .expect("the request's budget must bound the whole call");
+    let (_, _, status, _): (&str, &str, &str, &serde_bytes::Bytes) =
+        rmp_serde::from_slice(&reply.data).unwrap();
+    assert_eq!(status, "deadline_exceeded");
 }
 
 #[tokio::test]
