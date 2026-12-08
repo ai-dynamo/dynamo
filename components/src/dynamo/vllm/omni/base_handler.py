@@ -42,7 +42,7 @@ class BaseOmniHandler(BaseWorkerHandler[Dict[str, Any], Dict[str, Any]]):
             default_sampling_params: Default sampling parameters dict.
             shutdown_event: Optional asyncio event for graceful shutdown.
             engine_class: Engine to build instead of ``AsyncOmni``; the realtime
-                worker passes a ``DuplexOmni`` subclass.
+                worker passes ``DuplexOmni``.
         """
         logger.info(
             f"Initializing {self.__class__.__name__} for multi-stage pipelines "

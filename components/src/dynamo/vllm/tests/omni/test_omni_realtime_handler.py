@@ -14,35 +14,40 @@ from __future__ import annotations
 import asyncio
 import base64
 import itertools
+import warnings
 
 import numpy as np
 import pytest
 
-try:
-    # Importing the omni package pulls omni_handler -> vllm_omni.
-    from vllm_omni.engine.duplex.config import DuplexSessionConfig
-    from vllm_omni.engine.duplex.events import (
-        AudioDelta,
-        AudioDone,
-        ErrorEvent,
-        ResponseCreated,
-        ResponseDone,
-        SessionClosed,
-        SessionHeartbeatAck,
-        SessionUpdated,
-        TranscriptDelta,
+with warnings.catch_warnings():
+    warnings.filterwarnings(
+        "ignore", message="'audioop' is deprecated", category=DeprecationWarning
     )
-    from vllm_omni.engine.duplex.messages import DuplexSessionError
+    try:
+        # Importing the omni package pulls omni_handler -> vllm_omni.
+        from vllm_omni.engine.duplex.config import DuplexSessionConfig
+        from vllm_omni.engine.duplex.events import (
+            AudioDelta,
+            AudioDone,
+            ErrorEvent,
+            ResponseCreated,
+            ResponseDone,
+            SessionClosed,
+            SessionHeartbeatAck,
+            SessionUpdated,
+            TranscriptDelta,
+        )
+        from vllm_omni.engine.duplex.messages import DuplexSessionError
+        from vllm_omni.protocol.duplex import RealtimeInputDefaults
 
-    from dynamo.vllm.omni.realtime_handler import (
-        INPUT_SAMPLE_RATE_HZ,
-        MAX_AUDIO_CHUNK_BYTES,
-        RealtimeOmniHandler,
-        decode_pcm16,
-        encode_model_audio,
-    )
-except (ImportError, ModuleNotFoundError):
-    pytest.skip("vLLM omni dependencies not available", allow_module_level=True)
+        from dynamo.vllm.omni.realtime_handler import (
+            INPUT_SAMPLE_RATE_HZ,
+            MAX_AUDIO_CHUNK_BYTES,
+            RealtimeOmniHandler,
+            decode_pcm16,
+        )
+    except (ImportError, ModuleNotFoundError):
+        pytest.skip("vLLM omni dependencies not available", allow_module_level=True)
 
 pytestmark = [
     pytest.mark.unit,
@@ -51,6 +56,7 @@ pytestmark = [
     pytest.mark.gpu_0,
     pytest.mark.pre_merge,
     pytest.mark.timeout(30),
+    pytest.mark.filterwarnings("ignore:'audioop' is deprecated:DeprecationWarning"),
 ]
 
 MODEL_NAME = "omni-realtime-unit"
@@ -256,10 +262,10 @@ class _FakeEngine:
         self.open_error = open_error
         self.duplex_session_config = _SessionLimits(max_sessions)
         self.session_kwargs = session_kwargs
-        self.opened: list[dict] = []
+        self.opened: list[DuplexSessionConfig] = []
         self.sessions: list[_FakeSession] = []
 
-    async def open_session(self, config):
+    async def open_session(self, config: DuplexSessionConfig):
         self.opened.append(config)
         if self.open_error is not None:
             raise self.open_error
@@ -375,7 +381,7 @@ def test_stopped_context_emits_no_turn():
         ({"model": MODEL_NAME, "output_modalities": ["text"]}, ["audio"], ["text"]),
         ({"model": MODEL_NAME, "modalities": ["text"]}, ["audio"], ["text"]),
         ({"model": MODEL_NAME}, ["AUDIO"], ["audio"]),  # worker default applies
-        ({"model": MODEL_NAME}, None, None),  # unset -> engine's session default
+        ({"model": MODEL_NAME}, None, ["text", "audio"]),  # engine default
     ],
 )
 def test_session_output_modalities_forwarded_to_engine(session, default, expected):
@@ -401,62 +407,42 @@ def test_session_output_modalities_forwarded_to_engine(session, default, expecte
     ]
     asyncio.run(_drive(handler, events, _FakeContext()))
     assert len(engine.opened) == 1
-    assert engine.opened[0].get("output_modalities") == expected
-    # Only one spelling is forwarded, so vLLM-Omni cannot pick a stale one.
-    assert "modalities" not in engine.opened[0]
-    assert "turn_detection" not in engine.opened[0]
-    assert engine.opened[0]["audio"] == {"input": {"format": "pcm16"}}
+    assert engine.opened[0].modalities == expected
+    assert "realtime_turn_detection" not in engine.opened[0].extra_body
+    assert (
+        engine.opened[0].extra_body["realtime_session_payload"]["input_audio_format"]
+        == "pcm16"
+    )
     assert ("update", {"output_modalities": ["audio"]}) in engine.sessions[0].commands
 
 
-def test_modality_spellings_replace_each_other():
-    engine = _FakeEngine()
-    handler = _make_handler(engine)
-    events = [
-        {"type": "session.update", "session": {"modalities": ["audio"]}},
-        {"type": "session.update", "session": {"output_modalities": ["text"]}},
-        {"type": "input_audio_buffer.append", "audio": _audio_b64()},
-        {"type": "input_audio_buffer.commit"},
-        {"type": "input_audio_buffer.append", "audio": _audio_b64()},
-        {"type": "input_audio_buffer.commit"},
-    ]
-    asyncio.run(asyncio.wait_for(_drive(handler, events, _FakeContext()), timeout=5))
-    assert engine.opened[0]["output_modalities"] == ["audio"]
-    assert ("update", {"output_modalities": ["text"]}) in engine.sessions[0].commands
-    assert engine.opened[1]["output_modalities"] == ["text"]
-    assert "modalities" not in engine.opened[1]
-
-
-@pytest.mark.parametrize(
-    "open_session", [False, True], ids=["before_open", "while_open"]
-)
-@pytest.mark.parametrize(
-    "update_input", [False, True], ids=["output_only", "input_also"]
-)
-def test_partial_audio_updates_preserve_settings_between_turns(
-    open_session, update_input
-):
+@pytest.mark.parametrize("while_open", [False, True])
+def test_acknowledged_settings_carry_over_to_the_next_turn(while_open):
     engine = _FakeEngine()
     handler = _make_handler(engine)
     initial = {
+        "instructions": "Keep this.",
+        "voice": "Ethan",
+        "max_output_tokens": 16,
+        "modalities": ["audio"],
         "audio": {
-            "input": {"format": "pcm16", "noise_reduction": {"type": "near_field"}},
-            "output": {"format": "g711_ulaw"},
+            "input": {"format": {"type": "audio/pcm", "rate": 24_000}},
+            "output": {"format": "g711_ulaw", "sample_rate_hz": 8_000},
         },
         "extra_body": {"first_setting": True},
     }
     patch = {
+        "output_modalities": ["text"],
+        "max_response_output_tokens": 128,
         "audio": {"output": {"speed": 1.25}},
         "extra_body": {"second_setting": True},
     }
-    if update_input:
-        patch["audio"]["input"] = {"format": "pcm16"}
     append = {"type": "input_audio_buffer.append", "audio": _audio_b64()}
     events = [
         {"type": "session.update", "session": initial},
-        *([append] if open_session else []),
+        *([append] if while_open else []),
         {"type": "session.update", "session": patch},
-        *([] if open_session else [append]),
+        *([] if while_open else [append]),
         {"type": "input_audio_buffer.commit"},
         append,
         {"type": "input_audio_buffer.commit"},
@@ -464,94 +450,36 @@ def test_partial_audio_updates_preserve_settings_between_turns(
     out = asyncio.run(
         asyncio.wait_for(_drive(handler, events, _FakeContext()), timeout=5)
     )
-    assert not [e for e in out if e["type"] == "error"], out
-    assert [e["type"] for e in out].count("response.done") == 2
-    expected_input = {"format": "pcm16"}
-    if not update_input:
-        expected_input["noise_reduction"] = {"type": "near_field"}
-    assert engine.opened[1]["audio"] == {
-        "input": expected_input,
-        "output": {"format": "g711_ulaw", "speed": 1.25},
-    }
-    assert engine.opened[1]["extra_body"] == {
-        "first_setting": True,
-        "second_setting": True,
-    }
-    assert initial["audio"]["output"] == {"format": "g711_ulaw"}
-    if open_session:
-        assert engine.opened[0]["audio"]["output"] == {"format": "g711_ulaw"}
-        assert ("update", patch) in engine.sessions[0].commands
-
-
-@pytest.mark.parametrize(
-    "open_session", [False, True], ids=["before_open", "while_open"]
-)
-@pytest.mark.parametrize(
-    "field, first_key, second_key, first_value, second_value",
-    [
-        (field, first_key, second_key, first_value, second_value)
-        for field, keys, first_value, second_value in (
-            (
-                "response_format",
-                ("output_audio_format", "response_format", "nested"),
-                "pcm16",
-                "g711_ulaw",
-            ),
-            (
-                "max_tokens",
-                ("max_response_output_tokens", "max_output_tokens", "max_tokens"),
-                16,
-                128,
-            ),
-            ("voice", ("voice", "nested"), "Ethan", "Chelsie"),
-            ("speed", ("speed", "nested"), 1.0, 1.25),
-        )
-        for first_key, second_key in itertools.permutations(keys, 2)
-    ],
-)
-def test_session_setting_spellings_replace_each_other(
-    open_session, field, first_key, second_key, first_value, second_value
-):
-    nested_key = "format" if field == "response_format" else field
-
-    def settings(key, value):
-        return (
-            {"audio": {"output": {nested_key: value}}}
-            if key == "nested"
-            else {key: value}
-        )
-
-    engine = _FakeEngine()
-    handler = _make_handler(engine)
-    initial = settings(first_key, first_value)
-    patch = settings(second_key, second_value)
-    append = {"type": "input_audio_buffer.append", "audio": _audio_b64()}
-    events = [
-        {"type": "session.update", "session": initial},
-        *([append] if open_session else []),
-        {"type": "session.update", "session": patch},
-        *([] if open_session else [append]),
-        {"type": "input_audio_buffer.commit"},
-        append,
-        {"type": "input_audio_buffer.commit"},
-    ]
-    out = asyncio.run(
-        asyncio.wait_for(_drive(handler, events, _FakeContext()), timeout=5)
+    assert not [event for event in out if event["type"] == "error"], out
+    assert [event["type"] for event in out].count("response.done") == 2
+    first, second = engine.opened
+    assert first.instructions == second.instructions == "Keep this."
+    assert first.voice == second.voice == "Ethan"
+    assert first.max_tokens == 16
+    assert first.modalities == ["audio"]
+    assert first.speed is None
+    assert second.max_tokens == 128
+    assert second.modalities == ["text"]
+    assert second.speed == 1.25
+    assert second.response_format == "g711_ulaw"
+    assert second.extra_body["first_setting"] is True
+    assert second.extra_body["second_setting"] is True
+    wire = second.extra_body["realtime_session_payload"]
+    assert wire["input_audio_format"] == "pcm16"
+    assert wire["sample_rate_hz"] == 24_000
+    defaults = RealtimeInputDefaults().with_session_payload(wire)
+    assert defaults.input_audio_format == "pcm16"
+    assert defaults.input_sample_rate_hz == 24_000
+    assert defaults.output_audio_format == "g711_ulaw"
+    assert defaults.output_sample_rate_hz == 8_000
+    assert all(
+        ("append", "pcm16", 24_000) in session.commands for session in engine.sessions
     )
-    assert not [e for e in out if e["type"] == "error"], out
-    assert [e["type"] for e in out].count("session.updated") == 2
-    assert [e["type"] for e in out].count("response.done") == 2
-    expected = DuplexSessionConfig.from_realtime(initial)
-    expected.apply_realtime_update(patch)
-    assert getattr(
-        DuplexSessionConfig.from_realtime(engine.opened[1]), field
-    ) == getattr(expected, field)
-    if first_key == "nested":
-        assert nested_key not in engine.opened[1]["audio"]["output"]
-    else:
-        assert first_key not in engine.opened[1]
-    assert initial == settings(first_key, first_value)
-    if open_session:
+    assert initial["audio"]["output"] == {
+        "format": "g711_ulaw",
+        "sample_rate_hz": 8_000,
+    }
+    if while_open:
         assert ("update", patch) in engine.sessions[0].commands
 
 
@@ -575,7 +503,7 @@ def test_refused_session_settings_are_not_stored():
     assert out[0]["error"]["event_id"] == "evt_bad"
     assert "session.updated" not in [e["type"] for e in out]
     assert out[-1]["type"] == "response.done"
-    assert "tool_result_timeout_s" not in engine.opened[0]
+    assert "tool_result_timeout_s" not in engine.opened[0].extra_body
 
 
 def test_update_refused_by_the_open_session_is_not_stored():
@@ -600,7 +528,7 @@ def test_update_refused_by_the_open_session_is_not_stored():
     assert out[0]["error"]["code"] == "voice_update_after_audio_unsupported"
     assert types.count("response.done") == 2
     assert ("update", {"voice": "Ethan"}) in engine.sessions[0].commands
-    assert "voice" not in engine.opened[1]
+    assert engine.opened[1].voice is None
 
 
 def test_each_update_waits_for_its_own_answer():
@@ -622,8 +550,8 @@ def test_each_update_waits_for_its_own_answer():
     types = [e["type"] for e in out]
     assert types[:2] == ["session.updated", "error"], types
     assert types.count("session.updated") == 1
-    assert engine.opened[1]["instructions"] == "Be brief."
-    assert "voice" not in engine.opened[1]
+    assert engine.opened[1].instructions == "Be brief."
+    assert engine.opened[1].voice is None
 
 
 def test_stopped_context_ends_an_update_the_engine_never_answers():
@@ -810,7 +738,7 @@ def test_previous_append_error_does_not_reject_a_live_update(
     )
     assert out[0]["error"]["code"] == "previous_append_error"
     assert out[1]["type"] == "session.updated"
-    assert engine.opened[1]["instructions"] == "Be brief."
+    assert engine.opened[1].instructions == "Be brief."
     assert [command[0] for command in engine.sessions[0].commands][:3] == [
         "append",
         "heartbeat",
@@ -872,8 +800,8 @@ def test_unconfirmed_live_update_is_not_adopted_at_eof(
             for event in out
         )
     assert len(engine.opened) >= 2
-    assert all("voice" not in config for config in engine.opened)
-    assert all(config["instructions"] == "Keep this." for config in engine.opened)
+    assert all(config.voice is None for config in engine.opened)
+    assert all(config.instructions == "Keep this." for config in engine.opened)
 
 
 @pytest.mark.parametrize("error_type", [ValueError, DuplexSessionError])
@@ -886,7 +814,7 @@ def test_initial_model_rejection_is_not_acknowledged_and_can_be_corrected(
         code = "unsupported_tool_choice"
 
     async def open_with_model_validation(engine, config):
-        if config.get("tool_choice") == "none":
+        if config.extra_body.get("realtime_tool_choice") == "none":
             engine.opened.append(config)
             message = "this model does not support tool_choice none"
             if error_type is DuplexSessionError:
@@ -915,8 +843,8 @@ def test_initial_model_rejection_is_not_acknowledged_and_can_be_corrected(
     assert out[0]["error"]["event_id"] == "bad_settings"
     assert out[1]["type"] == "session.updated"
     assert [event["type"] for event in out].count("session.updated") == 1
-    assert "tool_choice" not in engine.opened[1]
-    assert engine.opened[1]["instructions"] == "Use defaults."
+    assert "realtime_tool_choice" not in engine.opened[1].extra_body
+    assert engine.opened[1].instructions == "Use defaults."
     assert out[-1]["response"]["status"] == "completed"
 
 
@@ -946,11 +874,7 @@ def test_tool_declarations_are_rejected_without_storing_them(after_append, tool_
     assert out[0]["error"]["event_id"] == "tools"
     assert "tool" in out[0]["error"]["message"].lower()
     assert [event["type"] for event in out].count("session.updated") == 1
-    assert all(not config.get("tools") for config in engine.opened)
-    assert all(
-        not config.get("extra_body", {}).get("realtime_tools")
-        for config in engine.opened
-    )
+    assert all(not config.extra_body.get("realtime_tools") for config in engine.opened)
     assert not any(
         command[0] == "update" and command[1].get("tools")
         for session in engine.sessions
@@ -1261,14 +1185,6 @@ def test_clear_discards_uncommitted_input():
         "heartbeat",
         "close",
     ]
-
-
-def test_encode_model_audio_is_pcm16():
-    samples = np.array([0.0, 0.5, -0.5, 1.5], dtype=np.float32)
-    encoded = encode_model_audio(samples, 24000, "pcm", None)
-    pcm16 = np.frombuffer(base64.b64decode(encoded), dtype=np.int16)
-    assert pcm16.tolist() == [0, 16383, -16383, 32767]  # clipped to [-1, 1]
-    assert encode_model_audio(samples, 24000, "wav", None) is None
 
 
 class TestDecodePcm16:

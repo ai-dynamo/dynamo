@@ -27,10 +27,13 @@ The launcher serves `Qwen/Qwen3-Omni-30B-A3B-Instruct` with
 runs each committed utterance as a vLLM-Omni duplex session, so it needs a deploy
 profile with `session_mode: duplex`. For Qwen3-Omni it uses vLLM-Omni's
 `qwen3_omni_duplex_mrv2.yaml`, which places the thinker on one GPU and the
-talker and Code2Wav on a second GPU. To use another profile, or to serve a
-different duplex-capable Omni model, pass `--stage-configs-path` (or set
-`DYN_OMNI_STAGE_CONFIGS_PATH`) with the launcher's `--model` option. The worker
-stops at startup if the profile is not a duplex profile.
+talker and Code2Wav on a second GPU. To serve a different duplex-capable Omni
+model, pass the launcher's `--model` option. Other models use their upstream
+default profile, so no explicit path is needed when that profile is already
+duplex. To use another profile, or when the model's default profile uses turn
+mode, pass `--stage-configs-path` (or set `DYN_OMNI_STAGE_CONFIGS_PATH`).
+vLLM-Omni validates the selected profile and stops at startup if it does not
+support duplex sessions.
 
 Set `DYN_ENDPOINT_TYPES=realtime` as an environment alternative to
 `--endpoint-types realtime`. The worker rejects mixed chat and realtime

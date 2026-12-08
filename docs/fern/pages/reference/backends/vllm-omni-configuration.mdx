@@ -34,9 +34,11 @@ These are the vLLM-Omni orchestration flags. The omni worker also accepts the sa
 </ParamField>
 <ParamField path="--stage-configs-path" type="path">
   Path to stage config YAML (optional; vLLM-Omni uses model defaults if omitted).
-  With `--endpoint-types realtime`, the path must name a profile with `session_mode: duplex`.
-  Only Qwen3-Omni has a default duplex profile (`qwen3_omni_duplex_mrv2.yaml`).
-  For any other duplex-capable model, realtime startup fails unless you set this path.
+  With `--endpoint-types realtime`, the selected profile must set `session_mode: duplex`.
+  If this path is omitted, Dynamo selects `qwen3_omni_duplex_mrv2.yaml` for Qwen3-Omni.
+  Other models use their upstream default profile. Models whose default profile is already
+  duplex do not need this path; set it when a duplex-capable model's default uses turn mode.
+  vLLM-Omni validates the selected profile at startup.
   Models without vLLM-Omni duplex support can't serve realtime requests.
 </ParamField>
 <ParamField path="--boundary-ratio" type="float">

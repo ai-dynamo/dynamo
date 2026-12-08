@@ -105,8 +105,9 @@ class OmniArgGroup(ArgGroup):
                 "If omitted, vLLM-Omni uses the model's default profile; with "
                 "--endpoint-types realtime, the worker uses "
                 "qwen3_omni_duplex_mrv2.yaml for "
-                "Qwen3-Omni. Other duplex-capable models have no default duplex "
-                "profile, so --endpoint-types realtime needs this path for them. "
+                "Qwen3-Omni. Other models use their upstream default profile. "
+                "Realtime serving requires a profile with session_mode: duplex; "
+                "set this path if the model's default profile uses turn mode. "
                 "Models without "
                 "vLLM-Omni duplex support cannot use --endpoint-types realtime."
             ),

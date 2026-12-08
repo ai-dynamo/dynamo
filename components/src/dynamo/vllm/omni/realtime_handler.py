@@ -40,10 +40,10 @@ from __future__ import annotations
 import asyncio
 import base64
 import logging
+from copy import deepcopy
 from typing import Any, AsyncGenerator, Awaitable, Sequence
 
-import numpy as np
-from vllm_omni.engine.duplex.config import DuplexSessionConfig
+from vllm_omni.engine.duplex.config import DuplexConfigError, DuplexSessionConfig
 from vllm_omni.engine.duplex.events import (
     AudioDelta,
     AudioDone,
@@ -56,7 +56,13 @@ from vllm_omni.engine.duplex.events import (
     TranscriptDelta,
 )
 from vllm_omni.engine.duplex.messages import DuplexSessionError
-from vllm_omni.protocol.duplex import RealtimeInputDefaults, realtime_error_type
+from vllm_omni.engine.duplex.realtime_commands import DUPLEX_REALTIME_CAPABILITIES
+from vllm_omni.protocol.duplex import (
+    RealtimeInputDefaults,
+    realtime_audio_format_object,
+    realtime_error_type,
+    validate_session_payload,
+)
 
 from dynamo._core import Context
 
@@ -145,25 +151,14 @@ class RealtimeOmniHandler:
             # Shielded so a second cancellation cannot leak the engine session.
             await asyncio.shield(connection.close())
 
-    def session_config(self, session: dict) -> dict:
-        """The client's ``session`` object, with the worker's default output
-        modalities when the client chose none."""
-        config = dict(session)
-        if (
-            self._default_output_modalities is not None
-            and parse_output_modalities(config) is None
+    def session_config(self, session: dict) -> DuplexSessionConfig:
+        """Resolve creation settings with the worker's default output modalities."""
+        config = DuplexSessionConfig.from_realtime(session, model=self.model_name)
+        if self._default_output_modalities is not None and not (
+            session.get("modalities") or session.get("output_modalities")
         ):
-            config["output_modalities"] = list(self._default_output_modalities)
+            config.modalities = list(self._default_output_modalities)
         return config
-
-    def validate_session(self, session: dict) -> None:
-        """Raise ``DuplexConfigError`` (a ``ValueError``) if vLLM-Omni would
-        refuse to open a session with these settings."""
-        config = DuplexSessionConfig.from_realtime(
-            self.session_config(session), model=self.model_name
-        )
-        if config.extra_body.get("realtime_tools"):
-            raise ValueError("tools are not supported by the realtime Omni bridge")
 
 
 class SessionConnection:
@@ -177,8 +172,7 @@ class SessionConnection:
             maxsize=MAX_PENDING_SERVER_EVENTS
         )
         self._has_slot = False
-        # The client's session settings, merged across ``session.update``.
-        self._config: dict = {}
+        self._config: DuplexSessionConfig | None = None
         # The current turn's session and the task forwarding its events.
         self._session: Any = None
         self._reader: asyncio.Task[None] | None = None
@@ -225,10 +219,25 @@ class SessionConnection:
             await self.reserve_slot()
         if event_type == "session.update":
             session = client_event.get("session")
-            patch = with_one_output_modalities_key(without_turn_detection(session))
-            config = merge_session_settings(self._config, patch)
+            patch = without_turn_detection(session)
             try:
-                self._handler.validate_session(config)
+                rejection = validate_session_payload(
+                    patch, capabilities=DUPLEX_REALTIME_CAPABILITIES
+                )
+                if rejection is not None:
+                    raise DuplexConfigError(
+                        rejection.message, code=rejection.code, param=rejection.param
+                    )
+                if self._config is None:
+                    config = self._handler.session_config(patch)
+                else:
+                    config = deepcopy(self._config)
+                    config.apply_realtime_update(patch)
+                if config.extra_body.get("realtime_tools"):
+                    raise ValueError(
+                        "tools are not supported by the realtime Omni bridge"
+                    )
+                input_defaults = self._input_defaults.with_session_payload(patch)
             except (TypeError, ValueError) as exc:
                 # Keep the last accepted settings; the next session opens with them.
                 await self.out.put(
@@ -244,14 +253,16 @@ class SessionConnection:
                     await self._reader
                 await self.close_session()
             if self._session is None:
-                if not await self.open(config, client_event.get("event_id")):
+                if not await self.open(
+                    config, input_defaults, client_event.get("event_id")
+                ):
                     return
             elif patch:
                 if not await self.update_session(self._session, patch):
                     # The session's own ``error`` has been forwarded.
                     return
             self._config = config
-            self._input_defaults = self._input_defaults.with_session_payload(patch)
+            self._input_defaults = input_defaults
             await self.out.put(realtime_events.session_updated_event(session))
         elif event_type == "input_audio_buffer.append":
             audio_b64 = client_event.get("audio", "")
@@ -364,12 +375,28 @@ class SessionConnection:
             await self.report_expired_input(client_event_id)
             return None
         if self._session is None:
-            if not await self.open(self._config, client_event_id):
+            config = self._config or self._handler.session_config({})
+            if not await self.open(config, self._input_defaults, client_event_id):
                 return None
+            self._config = config
         return self._session
 
-    async def open(self, config: dict, client_event_id: str | None = None) -> bool:
-        config = self._handler.session_config(config)
+    async def open(
+        self,
+        config: DuplexSessionConfig,
+        input_defaults: RealtimeInputDefaults,
+        client_event_id: str | None = None,
+    ) -> bool:
+        config = deepcopy(config)
+        # The new turn inherits resolved wire defaults, rather than the last patch.
+        config.extra_body["realtime_session_payload"] = {
+            "input_audio_format": input_defaults.input_audio_format,
+            "sample_rate_hz": input_defaults.input_sample_rate_hz,
+            "output_audio_format": realtime_audio_format_object(
+                input_defaults.output_audio_format,
+                sample_rate_hz=input_defaults.output_sample_rate_hz,
+            ),
+        }
         try:
             self._session = await self._handler.engine_client.open_session(config)
         except Exception as exc:  # noqa: BLE001 - reported on the wire
@@ -688,77 +715,6 @@ class SessionConnection:
             self._handler.release_slot()
 
 
-def merge_session_settings(session: dict, patch: dict) -> dict:
-    """Apply a patch without dropping sibling audio settings."""
-    config = {**session, **patch}
-    previous_audio, audio_patch = session.get("audio"), patch.get("audio")
-    if isinstance(previous_audio, dict) and isinstance(audio_patch, dict):
-        audio = {**previous_audio, **audio_patch}
-        for direction in ("input", "output"):
-            previous, updated = previous_audio.get(direction), audio_patch.get(
-                direction
-            )
-            if isinstance(previous, dict) and isinstance(updated, dict):
-                audio[direction] = {**previous, **updated}
-                if direction == "input" and "noise_reduction" not in updated:
-                    audio[direction].pop("noise_reduction", None)
-        config["audio"] = audio
-    previous_extra, extra_patch = session.get("extra_body"), patch.get("extra_body")
-    if isinstance(previous_extra, dict) and isinstance(extra_patch, dict):
-        config["extra_body"] = {**previous_extra, **extra_patch}
-    output_patch = audio_patch.get("output") if isinstance(audio_patch, dict) else None
-    nested_format = (
-        output_patch.get("format") if isinstance(output_patch, dict) else None
-    )
-    flat_format = patch.get("output_audio_format") or patch.get("response_format")
-    output_fields = (
-        (
-            ("output_audio_format", "response_format"),
-            "format",
-            flat_format is not None or nested_format is not None,
-        ),
-        (
-            ("voice",),
-            "voice",
-            "voice" in patch
-            or isinstance(output_patch, dict)
-            and "voice" in output_patch,
-        ),
-        (
-            ("speed",),
-            "speed",
-            isinstance(patch.get("speed"), (int, float))
-            or isinstance(output_patch, dict)
-            and isinstance(output_patch.get("speed"), (int, float)),
-        ),
-    )
-    for flat_keys, nested_key, requested in output_fields:
-        if not requested:
-            continue
-        for key in flat_keys:
-            if key not in patch:
-                config.pop(key, None)
-        if not isinstance(output_patch, dict) or nested_key not in output_patch:
-            stored_audio = config.get("audio")
-            output = (
-                stored_audio.get("output") if isinstance(stored_audio, dict) else None
-            )
-            if (
-                isinstance(stored_audio, dict)
-                and isinstance(output, dict)
-                and nested_key in output
-            ):
-                output = dict(output)
-                output.pop(nested_key)
-                config["audio"] = {**stored_audio, "output": output}
-    token_keys = ("max_response_output_tokens", "max_output_tokens", "max_tokens")
-    if any(key in patch for key in token_keys):
-        for key in token_keys:
-            if key not in patch:
-                config.pop(key, None)
-    return config
-
-
 def without_turn_detection(session: Any) -> dict:
     """The client's ``session`` object without its turn detection settings.
 
@@ -779,42 +735,6 @@ def without_turn_detection(session: Any) -> dict:
         }
         config["audio"] = {**audio, "input": audio_input}
     return config
-
-
-def with_one_output_modalities_key(session: dict) -> dict:
-    """``session`` with its output modality selection under
-    ``output_modalities`` only.
-
-    vLLM-Omni reads ``modalities`` before ``output_modalities``, so storing
-    both spellings across updates would let an older selection win.
-    """
-    if "modalities" not in session and "output_modalities" not in session:
-        return session
-    modalities = parse_output_modalities(session)
-    config = {
-        key: value
-        for key, value in session.items()
-        if key not in ("modalities", "output_modalities")
-    }
-    if modalities is not None:
-        config["output_modalities"] = modalities
-    return config
-
-
-def parse_output_modalities(session: Any) -> list[str] | None:
-    """Extract requested output modalities from a session.update `session` block.
-
-    Reads OpenAI Realtime ``output_modalities`` (falling back to the older
-    ``modalities``); returns a list of strings, or None when unset/malformed.
-    """
-    if not isinstance(session, dict):
-        return None
-    modalities = session.get("output_modalities")
-    if modalities is None:
-        modalities = session.get("modalities")
-    if isinstance(modalities, list) and all(isinstance(m, str) for m in modalities):
-        return modalities
-    return None
 
 
 def decode_pcm16(audio_b64: str) -> bytes | None:
@@ -854,36 +774,3 @@ def decode_pcm16(audio_b64: str) -> bytes | None:
         )
         return None
     return raw or None
-
-
-def encode_model_audio(
-    audio_data: Any,
-    sample_rate_hz: int,
-    response_format: str,
-    speed: float | None,
-) -> str | None:
-    """``duplex_audio_encoder`` for ``DuplexOmniEngine``: model audio to base64.
-
-    Same signature as vLLM-Omni's ``encode_audio``. A Realtime ``pcm16`` (or
-    G.711) session asks the model for ``pcm``; the session converts G.711
-    itself. Audio stays at the model's rate and ``speed`` is not applied, as
-    before duplex sessions. Other formats return ``None`` (no audio), as
-    upstream does when encoding fails.
-    """
-    if audio_data is None:
-        return None
-    if response_format not in ("pcm", "pcm16"):
-        logger.warning(
-            "realtime omni: unsupported output audio format %r", response_format
-        )
-        return None
-    if hasattr(audio_data, "detach"):
-        audio_data = audio_data.detach().float().cpu().numpy()
-    audio = np.asarray(audio_data, dtype=np.float32).reshape(-1)
-    return pcm16_b64(audio) if audio.size else None
-
-
-def pcm16_b64(audio_f32: np.ndarray) -> str:
-    clipped = np.clip(audio_f32, -1.0, 1.0)
-    pcm16 = (clipped * 32767.0).astype(np.int16)
-    return base64.b64encode(pcm16.tobytes()).decode("utf-8")

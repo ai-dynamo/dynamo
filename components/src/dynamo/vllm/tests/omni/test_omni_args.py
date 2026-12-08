@@ -8,33 +8,40 @@ import contextlib
 import dataclasses
 import logging
 import sys
+import warnings
 from types import SimpleNamespace
 
 import pytest
 
 from dynamo.common.configuration.groups.runtime_args import DynamoRuntimeArgGroup
 
-try:
-    import vllm.platforms as vllm_platforms
-    from vllm.engine.arg_utils import _compute_kwargs
-    from vllm.platforms.interface import UnspecifiedPlatform
-
-    from dynamo.vllm import main as vllm_main
-    from dynamo.vllm.omni.args import (
-        FlexibleArgumentParser,
-        OmniArgGroup,
-        OmniConfig,
-        OmniDiffusionKwargs,
-        OmniEngineArgs,
-        OmniParallelKwargs,
-        parse_omni_args,
+with warnings.catch_warnings():
+    warnings.filterwarnings(
+        "ignore", message="'audioop' is deprecated", category=DeprecationWarning
     )
-    from dynamo.vllm.omni.utils import resolve_realtime_deploy_config
-except ImportError:
-    pytest.skip("vLLM omni dependencies not available", allow_module_level=True)
+    try:
+        import vllm.platforms as vllm_platforms
+        from vllm.engine.arg_utils import _compute_kwargs
+        from vllm.platforms.interface import UnspecifiedPlatform
+        from vllm_omni.config.config_factory import StageConfigFactory
+
+        from dynamo.vllm import main as vllm_main
+        from dynamo.vllm.omni.args import (
+            FlexibleArgumentParser,
+            OmniArgGroup,
+            OmniConfig,
+            OmniDiffusionKwargs,
+            OmniEngineArgs,
+            OmniParallelKwargs,
+            parse_omni_args,
+        )
+        from dynamo.vllm.omni.utils import resolve_realtime_deploy_config
+    except ImportError:
+        pytest.skip("vLLM omni dependencies not available", allow_module_level=True)
 
 pytestmark = [
     pytest.mark.unit,
+    pytest.mark.filterwarnings("ignore:'audioop' is deprecated:DeprecationWarning"),
     pytest.mark.vllm,
     pytest.mark.multimodal,
     pytest.mark.gpu_0,
@@ -471,8 +478,6 @@ def test_realtime_rejects_mixed_endpoint_types(
 @pytest.fixture
 def qwen3_omni_pipeline(monkeypatch):
     """Resolve any model to the Qwen3-Omni pipeline, without a model download."""
-    from vllm_omni.config.config_factory import StageConfigFactory
-
     pipeline = SimpleNamespace(
         duplex_plugin="qwen3_omni_plugin",
         default_deploy_config_name="qwen3_omni_moe.yaml",
@@ -502,15 +507,38 @@ def test_realtime_keeps_an_explicit_duplex_profile(qwen3_omni_pipeline, tmp_path
     assert path == str(profile)
 
 
-def test_realtime_rejects_a_turn_mode_profile(qwen3_omni_pipeline, tmp_path):
+def test_realtime_keeps_an_explicit_turn_profile(qwen3_omni_pipeline, tmp_path):
     profile = tmp_path / "turn.yaml"
     profile.write_text("session_mode: turn\n")
-    with pytest.raises(ValueError, match="session_mode: duplex.*--stage-configs-path"):
+    assert resolve_realtime_deploy_config(
+        "Qwen/Qwen3-Omni-30B-A3B-Instruct",
+        trust_remote_code=True,
+        deploy_config_path=str(profile),
+    ) == str(profile)
+
+
+@pytest.mark.parametrize(
+    "default_profile", ["minicpmo_4_5.yaml", "aura_omni.yaml", "haru.yaml"]
+)
+def test_realtime_keeps_upstream_default_profile(qwen3_omni_pipeline, default_profile):
+    qwen3_omni_pipeline.default_deploy_config_name = default_profile
+    qwen3_omni_pipeline.default_session_mode = "duplex"
+    assert (
         resolve_realtime_deploy_config(
-            "Qwen/Qwen3-Omni-30B-A3B-Instruct",
-            trust_remote_code=True,
-            deploy_config_path=str(profile),
+            "upstream-duplex-model", trust_remote_code=True, deploy_config_path=None
         )
+        is None
+    )
+
+
+def test_realtime_leaves_missing_pipeline_to_engine(monkeypatch):
+    monkeypatch.setattr(StageConfigFactory, "get_pipeline_config", lambda **_: None)
+    assert (
+        resolve_realtime_deploy_config(
+            "unknown-model", trust_remote_code=True, deploy_config_path=None
+        )
+        is None
+    )
 
 
 # --- parse_omni_args() on a host with no accelerator ---

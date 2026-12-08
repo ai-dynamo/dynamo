@@ -12,7 +12,6 @@ and installs a typed realtime PushRouter; see
 import asyncio
 import logging
 
-from vllm_omni.engine.duplex_omni_engine import DuplexOmniEngine
 from vllm_omni.entrypoints.duplex_omni import DuplexOmni
 
 from dynamo import prometheus_names
@@ -21,27 +20,12 @@ from dynamo.llm import ModelInput, ModelType, WorkerType, register_model
 from dynamo.runtime import DistributedRuntime
 from dynamo.vllm.main import setup_metrics_collection
 from dynamo.vllm.omni.base_handler import BaseOmniHandler
-from dynamo.vllm.omni.realtime_handler import RealtimeOmniHandler, encode_model_audio
+from dynamo.vllm.omni.realtime_handler import RealtimeOmniHandler
 
 from .args import OmniConfig
 from .utils import resolve_realtime_deploy_config
 
 logger = logging.getLogger(__name__)
-
-
-class RealtimeDuplexOmni(DuplexOmni):
-    """``DuplexOmni`` that encodes model audio with Dynamo's PCM16 encoder.
-
-    vLLM-Omni's default encoder imports its OpenAI API-server package, which
-    also loads video components the audio-only worker does not need.
-    ``_create_engine`` is where ``DuplexOmni`` injects the encoder (vLLM-Omni
-    0.33 and 0.34).
-    """
-
-    def _create_engine(self, **engine_kwargs) -> DuplexOmniEngine:
-        return DuplexOmniEngine(
-            duplex_audio_encoder=encode_model_audio, **engine_kwargs
-        )
 
 
 async def init_omni_realtime(
@@ -72,7 +56,7 @@ async def init_omni_realtime(
         config=config,
         default_sampling_params={},
         shutdown_event=shutdown_event,
-        engine_class=RealtimeDuplexOmni,
+        engine_class=DuplexOmni,
     )
 
     handler = RealtimeOmniHandler(
