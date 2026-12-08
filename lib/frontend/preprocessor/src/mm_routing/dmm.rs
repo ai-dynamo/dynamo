@@ -286,18 +286,15 @@ pub(super) struct DmmQwenVideo {
 }
 
 impl DmmQwenVideo {
-    /// `pre_resized` takes each frame size as the final resize, for a host
-    /// that sizes frames with a rule `dynamo-multimodal` does not implement.
-    pub(super) fn try_new(model_dir: &Path, pre_resized: bool) -> Result<Self> {
-        let ProcessorSpec::QwenVl(mut spec) = spec_from_model_dir(model_dir)
+    pub(super) fn try_new(model_dir: &Path) -> Result<Self> {
+        let ProcessorSpec::QwenVl(spec) = spec_from_model_dir(model_dir)
             .context("mm-routing: failed to resolve the Qwen video processor configuration")?
         else {
             bail!("mm-routing: config.json does not resolve to a Qwen-VL processor");
         };
-        let video = spec.video.as_mut().context(
+        let video = spec.video.as_ref().context(
             "mm-routing: dynamo-multimodal resolves no Qwen video processor for this checkpoint",
         )?;
-        video.pre_resized = pre_resized;
         let token_id = |id: i32| {
             TokenIdType::try_from(id).context("mm-routing: Qwen video token id is negative")
         };
