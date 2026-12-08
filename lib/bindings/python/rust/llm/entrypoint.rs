@@ -550,9 +550,8 @@ pub(crate) struct EntrypointArgs {
 /// Engines the frontend dials directly over their native gRPC API (`--direct`).
 #[derive(Clone)]
 struct DirectEngines {
-    backend: String,
-    /// The factory `backend` resolved to when the arguments were built, so an engine type that
-    /// is not linked fails before any model is fetched.
+    /// The factory `--direct-backend` resolved to when the arguments were built, so an engine
+    /// type that is not linked fails before any model is fetched.
     engine: plugins::EngineFactory,
     urls: Vec<String>,
 }
@@ -560,7 +559,6 @@ struct DirectEngines {
 impl std::fmt::Debug for DirectEngines {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DirectEngines")
-            .field("backend", &self.backend)
             .field("urls", &self.urls)
             .finish_non_exhaustive()
     }
@@ -762,7 +760,6 @@ impl EntrypointArgs {
                 .map(|backend| {
                     let engine = direct_engine(&backend).map_err(PyValueError::new_err)?;
                     Ok::<_, PyErr>(DirectEngines {
-                        backend,
                         engine,
                         urls: engine_urls.unwrap_or_default(),
                     })
