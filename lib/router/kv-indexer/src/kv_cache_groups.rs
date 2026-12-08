@@ -3314,6 +3314,14 @@ mod tests {
     /// rebuilt under them. No update is lost between two tables.
     #[test]
     fn device_filter_rebuilds_lose_no_concurrent_update() {
+        // One publisher fewer, also when its assertion fails: the rebuild
+        // thread then ends and the scope reports the failure.
+        struct Publishing<'a>(&'a AtomicUsize);
+        impl Drop for Publishing<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
         let directory = directory_with_filter(64);
         let publishing = AtomicUsize::new(4);
         let rebuilds = AtomicUsize::new(0);
@@ -3321,6 +3329,7 @@ mod tests {
             for id in 0..4u64 {
                 let (directory, publishing) = (&directory, &publishing);
                 scope.spawn(move || {
+                    let _publishing = Publishing(publishing);
                     let worker = WorkerWithDpRank::new(id, 0);
                     let owner = ResidencyOwner::worker(worker);
                     let count = AtomicUsize::new(0);
@@ -3343,11 +3352,16 @@ mod tests {
                                 directory.publish_device(owner, vec![(hash, 0)], &count, 1 << id);
                         }
                     }
-                    publishing.fetch_sub(1, Ordering::Relaxed);
                 });
             }
             scope.spawn(|| {
-                while publishing.load(Ordering::Relaxed) > 0 {
+                // The count is read before each rebuild, so one rebuild
+                // follows the last publisher however the threads are
+                // scheduled. The table is crowded by then if none ran
+                // earlier, so that rebuild replaces it.
+                let mut publishers_done = false;
+                while !publishers_done {
+                    publishers_done = publishing.load(Ordering::Relaxed) == 0;
                     let before = filter_slots(&directory);
                     directory.grow_filter();
                     if filter_slots(&directory) != before {
