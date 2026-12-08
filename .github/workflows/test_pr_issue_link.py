@@ -992,7 +992,7 @@ def test_fetch_linear_token_returns_empty_on_error(
     assert pr_issue_link.fetch_linear_token("cid", "csec") == ""
 
 
-def test_resolve_linear_auth_prefers_oauth_and_fails_open_without_fallback(
+def test_resolve_linear_auth_prefers_oauth_and_falls_back_to_api_key(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(pr_issue_link, "fetch_linear_token", lambda *_: "oauth-tok")
@@ -1001,9 +1001,12 @@ def test_resolve_linear_auth_prefers_oauth_and_fails_open_without_fallback(
         == "Bearer oauth-tok"
     )
 
-    # Configured OAuth failure must fail open rather than falling back to a personal key.
+    # Failed OAuth exchange falls back to api_key when set, or "" when unset.
     monkeypatch.setattr(pr_issue_link, "fetch_linear_token", lambda *_: "")
-    assert pr_issue_link.resolve_linear_auth("cid", "csec", "lin_api_key") == ""
+    assert (
+        pr_issue_link.resolve_linear_auth("cid", "csec", "lin_api_key") == "lin_api_key"
+    )
+    assert pr_issue_link.resolve_linear_auth("cid", "csec", "") == ""
 
     # Unset OAuth credentials fall back to the raw personal API key.
     assert pr_issue_link.resolve_linear_auth("", "", "lin_api_key") == "lin_api_key"

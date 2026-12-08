@@ -231,7 +231,8 @@ def resolve_linear_auth(client_id: str, client_secret: str, api_key: str) -> str
     """Return the Linear Authorization header value, or empty on failure."""
     if client_id and client_secret:
         token = fetch_linear_token(client_id, client_secret)
-        return f"Bearer {token}" if token else ""
+        if token:
+            return f"Bearer {token}"
     if api_key:
         return api_key
     return ""
