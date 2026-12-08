@@ -112,6 +112,7 @@ def _make_config(
     config.enable_multimodal = enable_multimodal
     config.enable_rl = False
     config.artifact_router_profile = None
+    config.media_render_url = None
     config.multimodal_embedding_cache_capacity_gb = (
         multimodal_embedding_cache_capacity_gb
     )
@@ -1773,6 +1774,43 @@ class TestDecodeWorkerMultimodalBranching:
                 pass
 
         handler._multimodal_request_processor.extract_multimodal_data.assert_awaited_once()
+
+    async def test_aggregated_mode_renders_media_through_the_render_server(
+        self, monkeypatch
+    ):
+        """With a render server, media go there and the engine gets its input."""
+        handler = _make_decode_handler(disaggregation_mode="AGGREGATED")
+        handler._multimodal_request_processor.extract_multimodal_data = AsyncMock()
+        rendered = {"type": "multimodal", "prompt_token_ids": [1, 9, 9, 3]}
+        handler.media_renderer = SimpleNamespace(
+            render=AsyncMock(return_value=rendered)
+        )
+        prompts = []
+
+        def stop(request, *args, **kwargs):
+            raise RuntimeError("test stop")
+
+        monkeypatch.setattr(
+            mod,
+            "_apply_nvext_cache_salt",
+            lambda request, prompt: prompts.append(prompt),
+        )
+        monkeypatch.setattr(mod, "build_sampling_params", stop)
+        request = {
+            "token_ids": [1, 2, 3],
+            "multi_modal_data": {"image_url": [{"Url": "http://img.png"}]},
+            "sampling_options": {},
+            "stop_conditions": {},
+            "output_options": {},
+        }
+
+        with pytest.raises(RuntimeError, match="test stop"):
+            async for _ in handler._generate_token_mode(request, MagicMock(), "r"):
+                pass
+
+        handler.media_renderer.render.assert_awaited_once_with(request, None)
+        handler._multimodal_request_processor.extract_multimodal_data.assert_not_awaited()
+        assert prompts == [rendered]
 
     async def test_decode_only_bypass_annotation_runs_as_agg(self):
         """Decode worker with conditional-disagg bypass annotation runs as AGG."""
