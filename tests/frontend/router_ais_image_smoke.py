@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import os
 import sys
 import warnings
@@ -20,8 +21,17 @@ PERF_MODEL = {
 
 
 def main() -> None:
-    # Keep this smoke offline: the selected model config and perf database are
-    # shipped in the AISimulate wheel's aisim_core package.
+    # Stage the pinned operation tables before exercising the router offline.
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from aisim_core.data.default_systems import default_systems_path; default_systems_path()",
+        ],
+        check=True,
+        timeout=600,
+    )
+    os.environ["AISIM_DATA_OFFLINE"] = "1"
     os.environ["HF_HUB_OFFLINE"] = "1"
     os.environ["TRANSFORMERS_OFFLINE"] = "1"
     # An old AIS input only warns; here it fails, so the smoke stays on the

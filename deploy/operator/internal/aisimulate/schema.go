@@ -9,6 +9,7 @@ import (
 	"bytes"
 	_ "embed"
 	"fmt"
+	"regexp"
 	"sync"
 
 	"github.com/santhosh-tekuri/jsonschema/v6"
@@ -18,6 +19,21 @@ import (
 //
 //go:embed schemas/latest.json
 var inputSchemaJSON []byte
+
+// JSON Schema patterns may spell BMP code points as Unicode escapes. Go accepts
+// the same code points as \x{XXXX}. Match escaped characters together so that a
+// literal backslash followed by uXXXX keeps its meaning.
+var schemaEscape = regexp.MustCompile(`\\(?:u[0-9A-Fa-f]{4}|.)`)
+
+func compileSchemaPattern(pattern string) (jsonschema.Regexp, error) {
+	goPattern := schemaEscape.ReplaceAllStringFunc(pattern, func(escape string) string {
+		if len(escape) == 6 && escape[1] == 'u' {
+			return `\x{` + escape[2:] + "}"
+		}
+		return escape
+	})
+	return regexp.Compile(goPattern)
+}
 
 // LoadInputSchema compiles the bundled schema once and caches the schema or error.
 // Webhook setup loads it before registration; admission reuses the same compiled schema.
@@ -30,6 +46,7 @@ var LoadInputSchema = sync.OnceValues(func() (*jsonschema.Schema, error) {
 	// Resolve local definitions against an in-memory resource; no Python runs in admission.
 	compiler := jsonschema.NewCompiler()
 	compiler.DefaultDraft(jsonschema.Draft2020)
+	compiler.UseRegexpEngine(compileSchemaPattern)
 	const location = "https://aisimulate.invalid/recommendation.json"
 	if err := compiler.AddResource(location, document); err != nil {
 		return nil, fmt.Errorf("register AISimulate %s schema: %w", SchemaVersion, err)

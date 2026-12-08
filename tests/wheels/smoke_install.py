@@ -256,23 +256,13 @@ def create_venv(python_spec: str) -> Path:
     return venv_dir / "bin" / "python"
 
 
-# Stage the pinned AISimulate wheel directly from NVIDIA's package index.
-AISIMULATE_FIND_LINKS = "https://pypi.nvidia.com/aisim/"
-
-
 def pip_install(venv_python: Path, wheelhouse: Path, requirements: list[str]) -> None:
-    # --find-links only registers search paths; nixl is pulled from nixl/ only when a
-    # requirement resolves to it, not installed on its own.
+    # Bind AISim to the wheel built with this release candidate.
+    aisim = require_one_wheel(wheelhouse, "aisim")
     find_links = []
     for path in (wheelhouse, wheelhouse / "nixl"):
         if path.exists():
             find_links.extend(["--find-links", str(path)])
-    # Planner and framework runtime wheelhouses stage their own aisim wheel. Offer
-    # NVIDIA's index only when that staged wheel is absent: pip ranks equal candidates
-    # without regard to where they came from, so registering both risks installing the
-    # remote copy in place of the artifact the image actually ships.
-    if not find_wheels(wheelhouse, "aisim"):
-        find_links.extend(["--find-links", AISIMULATE_FIND_LINKS])
     run(
         [
             str(venv_python),
@@ -282,6 +272,7 @@ def pip_install(venv_python: Path, wheelhouse: Path, requirements: list[str]) ->
             "--only-binary",
             "aisim",
             *find_links,
+            str(aisim),
             *requirements,
         ]
     )
@@ -394,57 +385,53 @@ import os
 from importlib.resources import files
 
 os.environ["HF_HUB_OFFLINE"] = "1"
+os.environ["AISIM_DATA_OFFLINE"] = "1"
 os.environ["TRANSFORMERS_OFFLINE"] = "1"
 
-import msgspec
 import aisim_core
+from aisim_core.data.default_systems import op_latency_pin
 from aisim_core.sdk import RustForwardPassPerfModel
 from aisim_core.sdk.engine import compile_engine
 from aisim_core.sdk.memory import estimate_num_gpu_blocks
-from dynamo.common.forward_pass_metrics import (
-    ForwardPassMetrics,
-    ScheduledRequestMetrics,
-)
-
 assert aisim_core and compile_engine and estimate_num_gpu_blocks
 
 package_root = files("aisim_core")
 assert (package_root / "model_configs/Qwen--Qwen3-32B_config.json").is_file()
 assert (package_root / "systems/h200_sxm.yaml").is_file()
-parquet_files = list(
-    (package_root / "systems/data/h200_sxm").glob("*/vllm/0.24.0/*.parquet")
-)
-assert parquet_files
-for path in parquet_files:
-    with path.open("rb") as handle:
-        assert handle.read(4) == b"PAR1"
+repo, revision = op_latency_pin()
+assert repo and len(revision) == 40
 
 model = RustForwardPassPerfModel.best_available(
     {
         "model": "Qwen/Qwen3-32B",
         "system": "h200_sxm",
         "backend": "vllm",
-        "worker_type": "aggregated",
+        "worker_type": "decode",
         "backend_version": "current",
-        "estimation_mode": "auto",
+        "estimation_mode": "fpm_regression",
         "fallback_policy": "deny",
     }
 )
-estimate_ms = model.estimate_forward_pass_time_ms(
-    [
-        msgspec.to_builtins(
-            ForwardPassMetrics(
-                scheduled_requests=ScheduledRequestMetrics(
-                    num_prefill_requests=1,
-                    sum_prefill_tokens=1024,
-                )
-            )
-        )
-    ]
-)
-assert estimate_ms is not None and estimate_ms > 0.0
+
+# Fit 6 ms of fixed decode cost plus 30 ns per KV token without fetching data.
+model.tune_with_fpms([
+    [{
+        "wall_time": 0.006 + 3e-8 * requests * context,
+        "scheduled_requests": {
+            "num_decode_requests": requests,
+            "sum_decode_kv_tokens": requests * context,
+        },
+    }]
+    for requests, context in ((1, 300), (8, 900), (16, 2000), (32, 5000), (64, 700))
+])
+estimate_ms = model.estimate_forward_pass_time_ms([{
+    "scheduled_requests": {
+        "num_decode_requests": 10,
+        "sum_decode_kv_tokens": 100_000,
+    },
+}])
+assert estimate_ms is not None and abs(estimate_ms - 9.0) < 0.01
 diagnostics = model.diagnostics()
-assert diagnostics["source"] == "aic"
 assert diagnostics["readiness"] == "ready"
 assert diagnostics["last_warning"] is None
 """
