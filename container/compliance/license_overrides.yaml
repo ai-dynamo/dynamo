@@ -487,6 +487,14 @@ overrides:
   # workspace is Apache-2.0.
   - { ecosystem: rust, name: sgl-model-gateway,                 license: "Apache-2.0",   source: "sgl-project/sglang root LICENSE — Apache-2.0" }
 
+  # --- NIM SDK Rust crates (vLLM and SGLang enterprise bases, nim_sdk wheel SBOM) ---
+  # First-party NIM workspace crates with no Cargo.toml license field; the
+  # nim_sdk wheel's LICENSE places them under the NVIDIA Software License Agreement.
+  - { ecosystem: rust, name: modelscope-hub,  license: LicenseRef-NVIDIA-Proprietary, source: "nim_sdk wheel LICENSE — https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-software-license-agreement/" }
+  - { ecosystem: rust, name: nim-retry,       license: LicenseRef-NVIDIA-Proprietary, source: "nim_sdk wheel LICENSE — https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-software-license-agreement/" }
+  - { ecosystem: rust, name: nim-sdk,         license: LicenseRef-NVIDIA-Proprietary, source: "nim_sdk wheel LICENSE — https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-software-license-agreement/" }
+  - { ecosystem: rust, name: nim-sdk-runtime, license: LicenseRef-NVIDIA-Proprietary, source: "nim_sdk wheel LICENSE — https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-software-license-agreement/" }
+
   # --- sglang dpkg additions: X11/font/tk stack ---
   # The upstream sglang image installs the X11/font stack to support
   # matplotlib/tk-based visualization tools. Debian/Ubuntu DEP-5 declarations
