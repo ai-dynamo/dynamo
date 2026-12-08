@@ -54,6 +54,12 @@ BENCHMARK_WORKER_EXTENSION = (
     "dynamo.vllm.benchmark_worker_extension.FpmBenchmarkWorkerExtension"
 )
 GC_WORKER_EXTENSION = "dynamo.vllm.gc_policy.FpmGcWorkerExtension"
+# The worker extension with the methods the launcher calls in every model
+# worker; both benchmark classes above subclass it.
+DYNAMO_WORKER_EXTENSION = "dynamo.vllm.worker_extension.DynamoWorkerExtension"
+# Seconds a worker may hold its registration for every rank's KV offloading
+# tier to finish its deferred setup; unset or 0 registers at once.
+KV_CONNECTOR_READY_ENV = "DYN_VLLM_KV_CONNECTOR_READY_TIMEOUT_SECS"
 
 
 class Config(DynamoRuntimeConfig, DynamoVllmConfig):
@@ -657,6 +663,25 @@ def update_engine_config_with_dynamo(
             dynamo_config.benchmark_mode,
             dynamo_config.benchmark_output_path,
         )
+
+    if float(os.environ.get(KV_CONNECTOR_READY_ENV) or 0) > 0:
+        # The registration wait asks every model worker by method name.
+        configured_extension = defaults.get("worker_extension_cls") or getattr(
+            engine_config, "worker_extension_cls", None
+        )
+        if not configured_extension:
+            defaults["worker_extension_cls"] = DYNAMO_WORKER_EXTENSION
+        elif configured_extension not in (
+            DYNAMO_WORKER_EXTENSION,
+            BENCHMARK_WORKER_EXTENSION,
+            GC_WORKER_EXTENSION,
+        ):
+            raise ValueError(
+                f"{KV_CONNECTOR_READY_ENV} requires worker_extension_cls="
+                f"'{DYNAMO_WORKER_EXTENSION}' or a subclass Dynamo installs, but "
+                f"--worker-extension-cls is set to '{configured_extension}'. "
+                f"Remove it or unset {KV_CONNECTOR_READY_ENV}."
+            )
 
     logger.debug("Setting Dynamo defaults for vLLM")
     for key, value in defaults.items():

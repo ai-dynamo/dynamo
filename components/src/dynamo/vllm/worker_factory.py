@@ -34,7 +34,7 @@ from dynamo.frontend.thinking import apply_default_thinking_mode_to_template_kwa
 from dynamo.llm import ModelInput, ModelType, WorkerType, register_model
 from dynamo.runtime import DistributedRuntime, Endpoint
 
-from .args import Config
+from .args import KV_CONNECTOR_READY_ENV, Config
 from .cache_info import configure_kv_event_block_size
 from .capacity import per_rank_kv_blocks
 from .constants import DisaggregationMode
@@ -154,9 +154,6 @@ def _snapshot_uses_instrumented_scheduler(vllm_config: VllmConfig) -> bool:
 # Must outlast the executor's TP-worker shutdown (5 s, then SIGTERM and 4 s more)
 # plus EngineCore's own teardown. vLLM uses the same value on ROCm.
 _ENGINE_CLEANUP_WINDOW_S = 15.0
-# Seconds a worker may hold its registration for every rank's KV offloading
-# tier to finish its deferred setup; unset or 0 registers at once.
-_KV_CONNECTOR_READY_ENV = "DYN_VLLM_KV_CONNECTOR_READY_TIMEOUT_SECS"
 
 
 def _engine_shutdown_timeout(vllm_config: VllmConfig) -> float:
@@ -1724,30 +1721,6 @@ SetupFpmRelayFn = Callable[..., Optional[list]]
 SetupMetricsCollectionFn = Callable[..., None]
 
 
-def _kv_connector_ready(_worker: Any) -> bool:
-    """Whether this rank's KV offloading tiers finished their deferred setup.
-
-    Runs on each vLLM worker through collective_rpc. A connector without a
-    deferred host tier counts as ready, and so does a tier with no
-    ``is_ready()``: vLLM releases before ``async_init`` set tiers up before
-    the engine starts.
-    """
-    from vllm.distributed.kv_transfer import (
-        get_kv_transfer_group,
-        has_kv_transfer_group,
-    )
-
-    if not has_kv_transfer_group():
-        return True
-    connector = get_kv_transfer_group()
-    for child in getattr(connector, "_connectors", (connector,)):
-        tier = getattr(getattr(child, "connector_worker", None), "worker", None)
-        is_ready = getattr(tier, "is_ready", None)
-        if is_ready is not None and not is_ready():
-            return False
-    return True
-
-
 async def wait_for_kv_connector_ready(engine_client: AsyncLLM) -> None:
     """Hold registration until every rank's KV offloading tier is set up.
 
@@ -1763,13 +1736,15 @@ async def wait_for_kv_connector_ready(engine_client: AsyncLLM) -> None:
         RuntimeError: Some rank's tier was not set up within the timeout, so
             the worker exits instead of serving.
     """
-    timeout_s = float(os.environ.get(_KV_CONNECTOR_READY_ENV) or 0)
+    timeout_s = float(os.environ.get(KV_CONNECTOR_READY_ENV) or 0)
     if timeout_s <= 0:
         return
     started = _time.monotonic()
     try:
         async with asyncio.timeout(timeout_s):
-            while not all(await engine_client.collective_rpc(_kv_connector_ready)):
+            while not all(
+                await engine_client.collective_rpc("dynamo_kv_connector_ready")
+            ):
                 await asyncio.sleep(1)
     except TimeoutError as e:
         raise RuntimeError(

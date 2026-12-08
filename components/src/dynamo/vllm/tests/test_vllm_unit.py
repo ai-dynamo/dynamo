@@ -2867,6 +2867,59 @@ def test_benchmark_cudagraph_metrics_worker_extension_installed_is_recorded(
     assert bench.get("user_worker_extension_cls") == user_class
 
 
+@pytest.mark.parametrize(
+    "benchmark_mode, configured, expected",
+    [
+        (None, "", "dynamo.vllm.worker_extension.DynamoWorkerExtension"),
+        (
+            "agg",
+            "",
+            "dynamo.vllm.benchmark_worker_extension.FpmBenchmarkWorkerExtension",
+        ),
+        (
+            None,
+            "dynamo.vllm.worker_extension.DynamoWorkerExtension",
+            "dynamo.vllm.worker_extension.DynamoWorkerExtension",
+        ),
+    ],
+)
+def test_kv_connector_ready_wait_loads_a_dynamo_worker_extension(
+    monkeypatch, benchmark_mode, configured, expected
+):
+    """The registration wait calls the model workers by name, so they load
+    Dynamo's extension or a benchmark class built on it."""
+    monkeypatch.delenv("DYN_FPM_GC_POLICY", raising=False)
+    monkeypatch.setenv("DYN_VLLM_KV_CONNECTOR_READY_TIMEOUT_SECS", "600")
+    dynamo_cfg = _make_dynamo_config(benchmark_mode=benchmark_mode)
+    engine_cfg = _make_engine_config_with_runner(
+        scheduler_cls=None, cudagraph_metrics=False, worker_extension_cls=configured
+    )
+
+    update_engine_config_with_dynamo(dynamo_cfg, engine_cfg)
+
+    assert engine_cfg.worker_extension_cls == expected
+
+
+def test_kv_connector_ready_wait_refuses_another_worker_extension(monkeypatch):
+    """A user's worker extension has no readiness method to call by name."""
+    monkeypatch.setenv("DYN_VLLM_KV_CONNECTOR_READY_TIMEOUT_SECS", "600")
+    engine_cfg = _make_engine_config_with_runner(worker_extension_cls="user.Extension")
+
+    with pytest.raises(ValueError, match="DYN_VLLM_KV_CONNECTOR_READY_TIMEOUT_SECS"):
+        update_engine_config_with_dynamo(_make_dynamo_config(), engine_cfg)
+
+
+def test_worker_extension_is_left_alone_without_the_kv_connector_ready_wait(
+    monkeypatch,
+):
+    monkeypatch.delenv("DYN_VLLM_KV_CONNECTOR_READY_TIMEOUT_SECS", raising=False)
+    engine_cfg = _make_engine_config_with_runner(worker_extension_cls="")
+
+    update_engine_config_with_dynamo(_make_dynamo_config(), engine_cfg)
+
+    assert engine_cfg.worker_extension_cls == ""
+
+
 def test_benchmark_cudagraph_metrics_user_enabled_still_gets_the_worker_extension(
     monkeypatch,
 ):

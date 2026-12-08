@@ -5293,6 +5293,24 @@ def test_registration_waits_for_every_rank_kv_connector(
     assert engine.collective_rpc.await_count == polls
 
 
+def test_registration_wait_rpc_encodes_without_insecure_serialization(monkeypatch):
+    """vLLM's engine-core client sends the readiness RPC with msgpack, which
+    refuses a Python callable unless VLLM_ALLOW_INSECURE_SERIALIZATION is set."""
+    serial_utils = pytest.importorskip("vllm.v1.serial_utils")
+    from dynamo.vllm import worker_factory as worker_factory_module
+
+    monkeypatch.delenv("VLLM_ALLOW_INSECURE_SERIALIZATION", raising=False)
+    monkeypatch.setenv("DYN_VLLM_KV_CONNECTOR_READY_TIMEOUT_SECS", "60")
+    engine = Mock(collective_rpc=AsyncMock(return_value=[True]))
+    asyncio.run(worker_factory_module.wait_for_kv_connector_ready(engine))
+    (method,) = engine.collective_rpc.await_args.args
+    # AsyncMPClient.collective_rpc_async's utility request: (client index,
+    # call id, utility name, (method, timeout, args, kwargs)).
+    serial_utils.MsgpackEncoder().encode(
+        (0, 0, "collective_rpc", (method, None, (), None))
+    )
+
+
 def _connector_with(*tiers):
     """A MultiConnector whose children hold the given offloading tiers."""
     children = [
@@ -5305,11 +5323,11 @@ def _rank_ready(monkeypatch, group) -> bool:
     """Runs the rank-side readiness probe against a stand-in transfer group."""
     from vllm.distributed import kv_transfer
 
-    from dynamo.vllm import worker_factory as worker_factory_module
+    from dynamo.vllm.worker_extension import DynamoWorkerExtension
 
     monkeypatch.setattr(kv_transfer, "has_kv_transfer_group", lambda: group is not None)
     monkeypatch.setattr(kv_transfer, "get_kv_transfer_group", lambda: group)
-    return worker_factory_module._kv_connector_ready(None)
+    return DynamoWorkerExtension().dynamo_kv_connector_ready()
 
 
 @pytest.mark.parametrize(
