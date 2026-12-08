@@ -23,7 +23,13 @@ pub enum CanonicalDecisionProtocol {
 pub struct DecisionWorkerRequest {
     #[serde(rename = "type")]
     pub protocol: CanonicalDecisionProtocol,
+    /// The model name is resolved by the frontend. Caller metadata is opaque.
     pub request: Arc<CanonicalRequest>,
+    /// Enforce this aggregate rendered input-token budget and the model context limit
+    /// before submitting inference. Bound rendering and tokenization work independently.
+    ///
+    /// Use request-local cache isolation (or disable caching), and cancel and settle
+    /// engine work on request-context cancellation before releasing worker capacity.
     pub max_input_tokens: usize,
 }
 
@@ -39,6 +45,19 @@ pub struct DecisionWorkerResponse {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn canonical_worker_v1_fixture_preserves_typed_candidates_and_usage() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/data/canonical-decision-v1.json"))
+                .unwrap();
+        let request: DecisionWorkerRequest =
+            serde_json::from_value(fixture["request"].clone()).unwrap();
+        let response: DecisionWorkerResponse =
+            serde_json::from_value(fixture["response"].clone()).unwrap();
+        assert_eq!(serde_json::to_value(request).unwrap(), fixture["request"]);
+        assert_eq!(serde_json::to_value(response).unwrap(), fixture["response"]);
+    }
 
     #[test]
     fn canonical_worker_transport_requires_a_supported_protocol() {

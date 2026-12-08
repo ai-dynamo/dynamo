@@ -11,8 +11,8 @@ use axum::{
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use dynamo_decisions::{
-    CanonicalRequest, DecisionError, Dialect, QuestionOutcome, Usage, project_response,
-    reduce_vocab_logprobs, render_question_prompt,
+    CanonicalRequest, DecisionError, Dialect, QuestionKind, QuestionOutcome, Usage,
+    project_response, reduce_vocab_logprobs, render_question_prompt,
 };
 use dynamo_runtime::{
     engine::{AsyncEngineContext, AsyncEngineContextProvider},
@@ -235,7 +235,7 @@ fn pin_to_placement(preprocessed: &mut PreprocessedRequest, placement: Placement
 async fn handle_request(
     state: Arc<service_v2::State>,
     request_id: String,
-    request: CanonicalRequest,
+    mut request: CanonicalRequest,
 ) -> Response {
     let dialect = request.dialect;
     if request.questions.is_empty() {
@@ -253,11 +253,29 @@ async fn handle_request(
         );
     }
 
+    let mut max_candidates = 0;
+    let (mut predicate, mut choice, mut score) = (false, false, false);
+    for question in &request.questions {
+        max_candidates = max_candidates.max(question.candidates.len());
+        match question.kind {
+            QuestionKind::Predicate => predicate = true,
+            QuestionKind::Choice => choice = true,
+            QuestionKind::Score => score = true,
+        }
+    }
+    let supports = |caps: &dynamo_decisions::Capabilities| {
+        request.questions.len() <= caps.max_questions
+            && max_candidates <= caps.max_candidates
+            && request.prompt_format_version == caps.prompt_format_version
+            && (dialect != Dialect::OpenAi || caps.measured_cache_reads)
+            && (!predicate || caps.supports_predicate)
+            && (!choice || caps.supports_choice)
+            && (!score || caps.supports_score)
+    };
     let selection = match state
         .manager()
-        .get_systemone_execution_selection(&request.model, |caps| {
-            request.validate_capabilities(caps).is_ok()
-        }) {
+        .get_systemone_execution_selection(&request.model, supports)
+    {
         Ok(selection) => selection,
         Err(SystemOneSelectionError::NotFound) => {
             return error(dialect, StatusCode::NOT_FOUND, "model is not registered");
@@ -277,7 +295,9 @@ async fn handle_request(
             );
         }
     };
-    if let Err(cause) = request.validate_capabilities(&selection.decision_capabilities()) {
+    if !supports(&selection.capabilities)
+        && let Err(cause) = request.validate_capabilities(&selection.capabilities)
+    {
         return decision_error(cause);
     }
 
@@ -293,6 +313,10 @@ async fn handle_request(
     };
 
     let max_input_tokens = state.systemone_max_input_tokens();
+    // The HTTP alias has already been resolved against the catalog.
+    if matches!(&selection.engine, DecisionEngine::WorkerCanonicalV1(_)) {
+        request.model.clone_from(&selection.canonical_model);
+    }
     let request = Arc::new(request);
     let preflight_started = Instant::now();
     let (branches, admission_permit) = match &selection.engine {
@@ -542,9 +566,9 @@ async fn dispatch(
     let result = match prepared {
         PreparedDecision::DynamoFrontend(branches) => {
             dispatch_frontend(
-                selection.clone(),
+                &selection,
                 branches,
-                request_id.clone(),
+                &request_id,
                 parent_context.clone(),
                 metrics,
             )
@@ -577,9 +601,9 @@ async fn dispatch(
 }
 
 async fn dispatch_frontend(
-    selection: SystemOneExecutionSelection,
+    selection: &SystemOneExecutionSelection,
     mut branches: Vec<PreparedBranch>,
-    request_id: String,
+    request_id: &str,
     parent_context: Arc<dyn AsyncEngineContext>,
     metrics: Arc<Metrics>,
 ) -> Result<(Vec<QuestionOutcome>, Usage), DispatchError> {
@@ -594,20 +618,16 @@ async fn dispatch_frontend(
     let cache_salt = URL_SAFE_NO_PAD.encode(salt_bytes);
     let first = branches.remove(0);
     let first_started = Instant::now();
-    let first_result = match run_branch(
-        selection.clone(),
+    let first_result = run_branch(
+        selection,
         first,
-        request_id.clone(),
+        request_id,
         cache_salt.clone(),
         None,
         parent_context.clone(),
         metrics.clone(),
     )
-    .await
-    {
-        Ok(result) => result,
-        Err(cause) => return Err(cause),
-    };
+    .await?;
     metrics.observe_systemone_phase(
         &selection.canonical_model,
         SystemOnePhase::FirstBranch,
@@ -620,9 +640,9 @@ async fn dispatch_frontend(
     let fanout_started = Instant::now();
     let mut siblings = stream::iter(branches.into_iter().map(|branch| {
         run_branch(
-            selection.clone(),
+            selection,
             branch,
-            request_id.clone(),
+            request_id,
             cache_salt.clone(),
             Some(placement),
             parent_context.clone(),
@@ -705,9 +725,9 @@ fn dispatch_error(
 }
 
 async fn run_branch(
-    selection: SystemOneExecutionSelection,
+    selection: &SystemOneExecutionSelection,
     mut prepared: PreparedBranch,
-    request_id: String,
+    request_id: &str,
     cache_salt: String,
     pinned: Option<Placement>,
     parent_context: Arc<dyn AsyncEngineContext>,

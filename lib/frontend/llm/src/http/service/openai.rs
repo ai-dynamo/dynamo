@@ -12688,6 +12688,30 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn chat_precommit_returns_bad_gateway_for_malformed_worker_payload() {
+        let mut event = Annotated::<NvCreateChatCompletionStreamResponse>::from_error(
+            "invalid worker response payload",
+        );
+        event.error = Some(
+            DynamoError::builder()
+                .class(ErrorClass::BackendProtocol)
+                .message("invalid worker response payload")
+                .build(),
+        );
+        let Err(error) = check_chat_stream_for_backend_error_info(
+            futures::stream::iter([event]),
+            BackendErrorCheck::UntilFirstEvent,
+        )
+        .await
+        else {
+            panic!("a malformed worker frame must fail before HTTP headers are sent");
+        };
+        let (status, body) = backend_error_response(error, false);
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert_eq!(body.message, "Bad gateway");
+    }
+
     /// A chat response can open with a role alone and with tokens a parser withholds. An
     /// error right after those chunks keeps its HTTP status.
     #[tokio::test]

@@ -44,10 +44,12 @@ pub(super) async fn execute(
         .await
         .ok_or_else(DispatchError::cancelled)?
         .map_err(|cause| backend_error::classify(cause.as_ref()))?;
-    let child = stream.context();
-    parent.link_child(child.clone());
+    let stream_context = stream.context();
+    if !Arc::ptr_eq(&child, &stream_context) {
+        parent.link_child(stream_context.clone());
+    }
     if parent.is_killed() {
-        child.kill();
+        stream_context.kill();
         return Err(DispatchError::cancelled());
     }
     let mut result = None;
@@ -157,6 +159,7 @@ mod tests {
         parent: Option<Arc<dyn AsyncEngineContext>>,
         stream_context: Mutex<Option<Arc<dyn AsyncEngineContext>>>,
         stream_polls: Arc<AtomicUsize>,
+        requested_model: Mutex<Option<String>>,
     }
 
     impl CanonicalWorker {
@@ -166,6 +169,7 @@ mod tests {
                 parent,
                 stream_context: Mutex::new(None),
                 stream_polls: Arc::new(AtomicUsize::new(0)),
+                requested_model: Mutex::new(None),
             })
         }
     }
@@ -183,6 +187,7 @@ mod tests {
             request: SingleIn<DecisionWorkerRequest>,
         ) -> Result<ManyOut<Annotated<DecisionWorkerResponse>>, Error> {
             assert!(request.max_input_tokens > 0);
+            *self.requested_model.lock().unwrap() = Some(request.request.model.clone());
             if let Some(parent) = &self.parent {
                 let child = Context::new(()).context();
                 *self.stream_context.lock().unwrap() = Some(child.clone());
@@ -365,7 +370,8 @@ mod tests {
         let state = service.state_clone();
         let registry = prometheus::Registry::new();
         state.metrics_clone().register(&registry).unwrap();
-        let members = register(&state, CanonicalWorker::new(Reply::Good, None));
+        let engine = CanonicalWorker::new(Reply::Good, None);
+        let members = register(&state, engine.clone());
         let (_, app) = super::super::router(state.clone(), None);
         let available = state.systemone_admission().available_permits();
         for (path, body) in [
@@ -402,6 +408,10 @@ mod tests {
             .unwrap()
             .unwrap();
             assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                engine.requested_model.lock().unwrap().as_deref(),
+                Some("test-model"),
+            );
             assert!(
                 uuid::Uuid::parse_str(response.headers()["x-request-id"].to_str().unwrap()).is_ok()
             );
