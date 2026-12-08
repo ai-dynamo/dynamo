@@ -586,9 +586,13 @@ class ThroughputScalingMixin:
         return capacity.rps
 
     def _replicas_for(self, demand_rps: float, engine_rps: float) -> int:
-        return math.ceil(
-            demand_rps / (engine_rps * self._config.throughput_target_utilization)
-        )
+        return math.ceil(demand_rps / (engine_rps * self._target_utilization()))
+
+    def _target_utilization(self) -> float:
+        """Share of a replica's capacity the sizing counts on.
+        ``BurstScalingMixin`` overrides it for
+        ``burst_scaling.throughput.sla_feedback``."""
+        return self._config.throughput_target_utilization
 
     # ------------------------------------------------------------------
     # Lower bound, and the feedforward mode's state (both loops enabled)

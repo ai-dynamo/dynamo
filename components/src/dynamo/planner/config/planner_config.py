@@ -1655,6 +1655,430 @@ class RetuneConfig(BaseModel):
         )
 
 
+class BurstSignalsConfig(BaseModel):
+    """How the burst-scaling options read the frontend's Prometheus series.
+
+    The options under ``burst_scaling`` use the request counters and the TTFT,
+    ITL, input-length and output-length histograms of the frontend, sampled
+    once per scrape. Every window they use is a whole number of scrapes.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    scrape_interval_seconds: float = Field(
+        default=5.0,
+        gt=0.0,
+        description=(
+            "Scrape interval of the frontend metrics in Prometheus. Every "
+            "burst-scaling window must be a multiple of it."
+        ),
+    )
+    lag_scrapes: int = Field(
+        default=1,
+        ge=1,
+        description=(
+            "The newest sample used is this many scrape intervals old, so "
+            "that a sample is read only once Prometheus has ingested it. "
+            "Replay delays the emulated series by the same amount."
+        ),
+    )
+    max_staleness_seconds: float = Field(
+        default=30.0,
+        gt=0.0,
+        description=(
+            "Live only. When Prometheus has returned nothing newer than "
+            "this, the burst-scaling options stand down (the planner "
+            "decides as it does without them) until samples arrive again."
+        ),
+    )
+    backfill_seconds: float = Field(
+        default=600.0,
+        ge=0.0,
+        description=(
+            "Live only. History read from Prometheus when the planner "
+            "starts, so that the rolling windows are filled from the "
+            "first tick."
+        ),
+    )
+    replay_telemetry_interval_ms: float = Field(
+        default=100.0,
+        gt=0.0,
+        description=(
+            "Replay only. Sampling interval of the replay telemetry that "
+            "emulates the frontend histograms. Requests completed in one "
+            "interval enter the input-length histogram at their mean "
+            "length, so use a small value for traces with mixed lengths."
+        ),
+    )
+
+
+class BurstThroughputConfig(BaseModel):
+    """Burst-scaling options of the throughput loop. All off by default."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    peak_demand: bool = Field(
+        default=False,
+        description=(
+            "Size the throughput loop for the peak of the recent arrival "
+            "rate instead of the predicted mean alone: demand = "
+            "max(predicted demand, the peak_demand_quantile of the rolling "
+            "peak_demand_window_seconds arrival rate over the last "
+            "peak_demand_history_seconds)."
+        ),
+    )
+    peak_demand_window_seconds: float = Field(
+        default=10.0,
+        gt=0.0,
+        description=(
+            "Window of the rolling arrival rate of peak_demand. Shorter "
+            "windows follow bursts more closely and provision more."
+        ),
+    )
+    peak_demand_history_seconds: float = Field(
+        default=180.0,
+        gt=0.0,
+        description="How far back peak_demand looks for the peak.",
+    )
+    peak_demand_quantile: float = Field(
+        default=1.0,
+        ge=0.0,
+        le=1.0,
+        description="Quantile of the rolling rate peak_demand uses (1.0 = max).",
+    )
+
+    sla_feedback: bool = Field(
+        default=False,
+        description=(
+            "Calibrate the throughput loop's target utilization from the "
+            "SLA misses the frontend observed. Each throughput interval: "
+            "lower the utilization by sla_feedback_decrease when the TTFT "
+            "miss share is above sla_feedback_miss_high or the mean ITL is "
+            "above the SLA; raise it by sla_feedback_increase after "
+            "sla_feedback_good_intervals intervals below "
+            "sla_feedback_miss_low. Starts from "
+            "throughput_target_utilization."
+        ),
+    )
+    sla_feedback_min_utilization: float = Field(default=0.5, gt=0.0, le=1.0)
+    sla_feedback_max_utilization: Optional[float] = Field(
+        default=None,
+        gt=0.0,
+        le=1.5,
+        description=(
+            "Upper bound of the calibrated utilization. None = "
+            "throughput_target_utilization, so the feedback only ever adds "
+            "capacity to the configured sizing."
+        ),
+    )
+    sla_feedback_miss_high: float = Field(default=0.05, ge=0.0, le=1.0)
+    sla_feedback_miss_low: float = Field(default=0.01, ge=0.0, le=1.0)
+    sla_feedback_decrease: float = Field(
+        default=0.07,
+        ge=0.0,
+        lt=1.0,
+        description="Relative decrease of the utilization on an SLA miss.",
+    )
+    sla_feedback_increase: float = Field(
+        default=0.02,
+        ge=0.0,
+        le=1.0,
+        description="Absolute increase of the utilization once the SLA holds.",
+    )
+    sla_feedback_good_intervals: int = Field(default=2, ge=1)
+    sla_feedback_min_requests: int = Field(
+        default=50,
+        ge=1,
+        description="Requests the window must hold for its miss share to count.",
+    )
+    sla_feedback_itl: bool = Field(
+        default=True,
+        description=(
+            "Also treat a window mean ITL above "
+            "sla_feedback_itl_threshold * itl_ms as a miss."
+        ),
+    )
+    sla_feedback_itl_threshold: float = Field(default=1.0, gt=0.0)
+    sla_feedback_itl_margin: float = Field(
+        default=0.9,
+        gt=0.0,
+        le=1.0,
+        description=(
+            "The utilization is raised only while the mean ITL is below "
+            "this fraction of the ITL threshold."
+        ),
+    )
+    sla_feedback_guard_scale_up: bool = Field(
+        default=True,
+        description=(
+            "Do not lower the utilization for misses of an interval in "
+            "which replicas were still starting."
+        ),
+    )
+    sla_feedback_window_seconds: Optional[float] = Field(
+        default=None,
+        gt=0.0,
+        description="Window of the miss share. None = the throughput interval.",
+    )
+    sla_feedback_hold_seconds: float = Field(
+        default=1800.0,
+        ge=0.0,
+        description="After a decrease the utilization is not raised for this long.",
+    )
+    sla_feedback_feasibility: bool = Field(
+        default=True,
+        description=(
+            "Do not count TTFT misses that no fleet size can fix: see "
+            "burst_scaling.load.observed_latency_feasibility."
+        ),
+    )
+    sla_feedback_feasibility_threshold: float = Field(default=1.0, gt=0.0)
+
+    @property
+    def enabled(self) -> bool:
+        return self.peak_demand or self.sla_feedback
+
+    @model_validator(mode="after")
+    def _validate(self) -> "BurstThroughputConfig":
+        if self.sla_feedback_miss_low > self.sla_feedback_miss_high:
+            raise ValueError("sla_feedback_miss_low must be <= sla_feedback_miss_high")
+        if (
+            self.sla_feedback_max_utilization is not None
+            and self.sla_feedback_max_utilization < self.sla_feedback_min_utilization
+        ):
+            raise ValueError(
+                "sla_feedback_max_utilization must be >= sla_feedback_min_utilization"
+            )
+        return self
+
+
+class BurstLoadConfig(BaseModel):
+    """Burst-scaling options of the load loop (``optimization_target: sla``).
+    All off by default."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    scale_up_engine_share: float = Field(
+        default=1.0,
+        ge=0.0,
+        le=1.0,
+        description=(
+            "Scale up when at least this share of the engines estimate a "
+            "latency above the SLA. 1.0 = every engine (the default "
+            "behaviour); 0 = any engine."
+        ),
+    )
+
+    demand_step: bool = Field(
+        default=False,
+        description=(
+            "Size a triggered scale-up for the demand instead of adding one "
+            "replica: target = ceil((arrival rate over "
+            "demand_step_window_seconds + queued requests / "
+            "demand_step_clear_seconds) / per-replica capacity), at least "
+            "one and at most demand_step_max replicas more."
+        ),
+    )
+    demand_step_window_seconds: float = Field(default=15.0, gt=0.0)
+    demand_step_clear_seconds: float = Field(
+        default=30.0,
+        gt=0.0,
+        description="Time in which the step should clear the queued requests.",
+    )
+    demand_step_max: int = Field(default=4, ge=1)
+
+    scale_down_floor: bool = Field(
+        default=False,
+        description=(
+            "Refuse a scale-down from n to n-1 replicas unless n-1 replicas "
+            "still serve the peak of the recent arrival rate: the "
+            "scale_down_floor_quantile of the rolling "
+            "scale_down_floor_window_seconds rate over the last "
+            "scale_down_floor_history_seconds."
+        ),
+    )
+    scale_down_floor_window_seconds: float = Field(default=10.0, gt=0.0)
+    scale_down_floor_history_seconds: float = Field(default=300.0, gt=0.0)
+    scale_down_floor_quantile: float = Field(default=1.0, ge=0.0, le=1.0)
+
+    sizing_utilization: Optional[float] = Field(
+        default=None,
+        gt=0.0,
+        le=1.5,
+        description=(
+            "Share of the perf model's per-replica capacity that "
+            "demand_step and scale_down_floor count on. None = "
+            "throughput_target_utilization (or the value sla_feedback "
+            "calibrated)."
+        ),
+    )
+    request_shape_window_seconds: float = Field(
+        default=60.0,
+        gt=0.0,
+        description=(
+            "Window of the mean input and output length (and of the "
+            "input-length histogram) used for the perf-model queries of "
+            "the load-loop options."
+        ),
+    )
+
+    observed_latency: bool = Field(
+        default=False,
+        description=(
+            "Also scale up when the latency the frontend observed breaks "
+            "the SLA, whatever the engines' own estimates say: the share "
+            "of requests with a TTFT above the SLA over "
+            "observed_latency_window_seconds exceeds "
+            "observed_latency_ttft_miss_share, or the mean ITL exceeds "
+            "observed_latency_itl_threshold * itl_ms."
+        ),
+    )
+    observed_latency_window_seconds: float = Field(default=20.0, gt=0.0)
+    observed_latency_min_requests: int = Field(default=20, ge=1)
+    observed_latency_ttft_miss_share: float = Field(default=0.10, ge=0.0, le=1.0)
+    observed_latency_itl_threshold: float = Field(default=1.1, gt=0.0)
+    observed_latency_settle: bool = Field(
+        default=True,
+        description=(
+            "Ignore the observed latency until one window after the "
+            "pool's ready replica count last changed."
+        ),
+    )
+    observed_latency_feasibility: bool = Field(
+        default=True,
+        description=(
+            "Do not scale for TTFT misses that no fleet size can fix. The "
+            "perf model gives the prefill time of a request on an idle "
+            "engine, the lowest TTFT it can get. Requests long enough for "
+            "that to reach observed_latency_feasibility_threshold * "
+            "ttft_ms are not counted as misses; when the mean input length "
+            "is that long, misses are counted against idle prefill time + "
+            "ttft_ms instead, so a growing queue still scales the pool."
+        ),
+    )
+    observed_latency_feasibility_threshold: float = Field(default=1.0, gt=0.0)
+    observed_latency_min_utilization: Optional[float] = Field(
+        default=0.5,
+        gt=0.0,
+        le=1.5,
+        description=(
+            "Upper bound of an observed-latency scale-up: the pool is not "
+            "taken above ceil(peak arrival rate / (per-replica capacity * "
+            "this)). None = no bound."
+        ),
+    )
+
+    learned_capacity: bool = Field(
+        default=True,
+        description=(
+            "With observed_latency. When the observed latency triggers a "
+            "scale-up at n ready replicas, remember learned_capacity_margin "
+            "* (peak arrival rate of the last "
+            "learned_capacity_window_seconds) / n as a per-replica rate "
+            "the pool could not serve within the SLA. For "
+            "learned_capacity_hold_seconds, demand_step and "
+            "scale_down_floor count on no more than that per replica, so "
+            "the pool is not shrunk back to the size that broke the SLA."
+        ),
+    )
+    learned_capacity_margin: float = Field(default=0.95, gt=0.0, le=1.0)
+    learned_capacity_window_seconds: float = Field(default=60.0, gt=0.0)
+    learned_capacity_hold_seconds: float = Field(default=1800.0, ge=0.0)
+
+    effect_check: bool = Field(
+        default=True,
+        description=(
+            "With observed_latency. Once the replicas of an "
+            "observed-latency scale-up serve, the excess over the trigger "
+            "threshold must have dropped by effect_check_gain (relative), "
+            "unless the arrival rate rose by more than "
+            "effect_check_rate_tolerance. After effect_check_strikes "
+            "scale-ups in a row without effect the trigger is disabled "
+            "for effect_check_hold_seconds and a warning is logged."
+        ),
+    )
+    effect_check_gain: float = Field(default=0.25, ge=0.0, le=1.0)
+    effect_check_rate_tolerance: float = Field(default=0.10, ge=0.0)
+    effect_check_strikes: int = Field(default=2, ge=1)
+    effect_check_hold_seconds: float = Field(default=1800.0, ge=0.0)
+
+    @property
+    def enabled(self) -> bool:
+        return (
+            self.scale_up_engine_share < 1.0
+            or self.demand_step
+            or self.scale_down_floor
+            or self.observed_latency
+        )
+
+    @property
+    def needs_signals(self) -> bool:
+        return self.demand_step or self.scale_down_floor or self.observed_latency
+
+
+class BurstScalingConfig(BaseModel):
+    """Opt-in scaling options for bursty arrivals. Everything is off by
+    default, and with everything off the planner decides exactly as before.
+
+    The throughput loop sizes for the mean arrival rate of its interval and
+    the load loop reacts to the latest engine snapshot; neither sees a burst
+    shorter than its interval. These options add the request counters and
+    latency histograms of the frontend (as scraped by Prometheus) as a
+    second source of evidence for both loops.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    signals: BurstSignalsConfig = Field(default_factory=BurstSignalsConfig)
+    throughput: BurstThroughputConfig = Field(default_factory=BurstThroughputConfig)
+    load: BurstLoadConfig = Field(default_factory=BurstLoadConfig)
+
+    @property
+    def enabled(self) -> bool:
+        """False when the planner must decide exactly as without this block."""
+        return self.throughput.enabled or self.load.enabled
+
+    @property
+    def needs_signals(self) -> bool:
+        return self.throughput.enabled or self.load.needs_signals
+
+    @model_validator(mode="after")
+    def _validate_windows(self) -> "BurstScalingConfig":
+        """A window is evaluated over whole scrapes: a rate needs two
+        samples, a histogram share three."""
+        if not self.needs_signals:
+            return self
+        step = self.signals.scrape_interval_seconds
+        thpt, load = self.throughput, self.load
+
+        def need(section: str, name: str, min_scrapes: int) -> None:
+            value = getattr(getattr(self, section), name)
+            ratio = value / step
+            if abs(ratio - round(ratio)) > 1e-9 or ratio < min_scrapes - 1e-9:
+                raise ValueError(
+                    f"burst_scaling.{section}.{name}={value!r} must be a "
+                    f"multiple of the {step:g} s scrape interval and at least "
+                    f"{min_scrapes} scrape(s)"
+                )
+
+        if thpt.peak_demand:
+            need("throughput", "peak_demand_window_seconds", 2)
+            need("throughput", "peak_demand_history_seconds", 1)
+        if thpt.sla_feedback and thpt.sla_feedback_window_seconds is not None:
+            need("throughput", "sla_feedback_window_seconds", 3)
+        if load.demand_step:
+            need("load", "demand_step_window_seconds", 2)
+        if load.scale_down_floor or load.observed_latency:
+            need("load", "scale_down_floor_window_seconds", 2)
+            need("load", "scale_down_floor_history_seconds", 1)
+        if load.observed_latency:
+            need("load", "observed_latency_window_seconds", 3)
+            need("load", "learned_capacity_window_seconds", 1)
+        if load.needs_signals or thpt.sla_feedback:
+            need("load", "request_shape_window_seconds", 3)
+        return self
+
+
 @lru_cache(maxsize=None)
 def _strict_field_adapter(name: str) -> TypeAdapter[Any]:
     """Validate one value exactly as strict runtime reconfiguration would."""
@@ -2295,6 +2719,15 @@ class PlannerConfig(BaseModel):
         ),
     )
 
+    burst_scaling: BurstScalingConfig = Field(
+        default_factory=BurstScalingConfig,
+        description=(
+            "Opt-in scaling options for bursty arrivals, driven by the "
+            "frontend's request counters and latency histograms in "
+            "Prometheus. All off by default — see ``BurstScalingConfig``."
+        ),
+    )
+
     retune: RetuneConfig | None = Field(
         default=None,
         description=(
@@ -2316,6 +2749,9 @@ class PlannerConfig(BaseModel):
         data = handler(self)
         if self.retune is None:
             data.pop("retune", None)
+        # Same for burst_scaling while it is left at its all-off default.
+        if not self.burst_scaling.model_fields_set:
+            data.pop("burst_scaling", None)
         return data
 
     @model_validator(mode="before")
@@ -2392,6 +2828,22 @@ class PlannerConfig(BaseModel):
                 "prefill_min_endpoint and decode_min_endpoint are not supported "
                 "when mode='agg'; use min_endpoint"
             )
+
+        if (
+            self.burst_scaling.needs_signals
+            and self.throughput_metrics_source != "frontend"
+        ):
+            raise ValueError(
+                "burst_scaling reads the frontend's request counters and "
+                "latency histograms; it requires "
+                "throughput_metrics_source='frontend'"
+            )
+
+        if self.burst_scaling.enabled and self.retune is not None:
+            # A retune sweep scores its candidates on replays of the planner;
+            # the options have not been validated inside those replays, and
+            # a live sweep's Runs do not receive them.
+            raise ValueError("burst_scaling is not supported together with retune")
 
         if self.batch_scheduling.enabled:
             if self.environment != "kubernetes":

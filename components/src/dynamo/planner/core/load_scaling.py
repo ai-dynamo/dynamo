@@ -123,6 +123,25 @@ class LoadScalingMixin:
     _throughput_down_pools: set[str]
     _load_fpm_observations: FpmObservations
 
+    # ------------------------------------------------------------------
+    # Decision hooks. ``BurstScalingMixin`` overrides them for the
+    # ``burst_scaling.load`` options; these are the decisions without them.
+    # ------------------------------------------------------------------
+
+    def _scale_up_triggered(
+        self, estimates: list[float], sla: float, label: str
+    ) -> bool:
+        """Every engine estimates a latency above the SLA."""
+        return bool(estimates) and all(t > sla for t in estimates)
+
+    def _scale_up_target(self, num_workers: int, label: str) -> int:
+        """Replica count of a triggered scale-up."""
+        return num_workers + 1
+
+    def _scale_down_allowed(self, num_workers: int, pool: str) -> bool:
+        """A scale-down the latency checks allow may go ahead."""
+        return True
+
     def _idle_sla_target(
         self,
         fpm_stats: dict[tuple[str, int], ForwardPassMetrics],
@@ -132,6 +151,10 @@ class LoadScalingMixin:
         if self._config.optimization_target != "sla" or not fpm_stats:
             return None
         if not all(fpm.is_idle() for fpm in fpm_stats.values()):
+            return None
+        # Idle now is not idle enough when the recent arrival peak needs
+        # the replica (burst_scaling.load.scale_down_floor).
+        if not self._scale_down_allowed(num_workers, component):
             return None
         # This FPM-driven path cannot wake a pool after its last publisher exits.
         return max(1, resolve_min_endpoint(self._config, component), num_workers - 1)
@@ -968,6 +991,11 @@ class LoadScalingMixin:
         max_tokens: int,
     ) -> Optional[int]:
         if not self._agg_regression.has_live_prefill:
+            # Without an FPM-based estimate the TTFT the frontend observed
+            # is the only TTFT evidence there is
+            # (burst_scaling.load.observed_latency).
+            if self._scale_up_triggered([], self._config.ttft_ms, "agg TTFT"):
+                return self._scale_up_target(num_workers, "agg TTFT")
             # Hold the pool while TTFT is unknown; a missing sub-decision
             # would allow decode alone to authorize shrinking the shared pool.
             self._diag_load_reason = "scale_down_refused_consolidation"
@@ -1466,13 +1494,17 @@ class LoadScalingMixin:
             f"estimates={[f'{t:.1f}' for t in estimates]}"
         )
 
-        if all(t > sla for t in estimates):
+        if self._scale_up_triggered(estimates, sla, label):
+            target = self._scale_up_target(num_workers, label)
+            scope = "ALL" if all(t > sla for t in estimates) else "trigger"
             logger.info(
-                f"Load-based {label}: ALL above SLA, scaling up to {num_workers + 1}"
+                f"Load-based {label}: {scope} above SLA, scaling up to {target}"
             )
-            return num_workers + 1
+            return target
 
-        if can_scale_down:
+        if can_scale_down and self._scale_down_allowed(
+            num_workers, "prefill" if label.startswith("prefill") else "decode"
+        ):
             desired = max(num_workers - 1, min_endpoint)
             logger.info(
                 f"Load-based {label}: post-consolidation prediction within "

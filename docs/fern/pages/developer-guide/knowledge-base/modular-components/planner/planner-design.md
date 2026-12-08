@@ -460,6 +460,95 @@ In aggregated mode (`mode: agg`), engines handle both prefill and decode via chu
 
 <a id="retune-experimental-simulation-only"></a>
 
+## Burst Scaling (Experimental)
+
+`burst_scaling` adds opt-in rules to both scaling loops. They read the frontend's Prometheus
+series through one signal layer, `LiveSignals`, which a live Planner and replay fill from different
+sources. With every option off, the rules below are not evaluated and no series is read.
+
+### Signals
+
+The rules use only what a deployment's Prometheus holds for the frontend, per model:
+
+| Series | Used as |
+|---|---|
+| `dynamo_frontend_requests_started_total`, `dynamo_frontend_requests_total` | Request rate over a window; rolling peak of that rate |
+| `dynamo_frontend_time_to_first_token_seconds` (buckets) | Share of requests with a TTFT above a bucket edge |
+| `dynamo_frontend_inter_token_latency_seconds` (`_sum`, `_count`) | Mean ITL |
+| `dynamo_frontend_input_sequence_tokens` (buckets, `_sum`, `_count`), `dynamo_frontend_output_sequence_tokens` (`_sum`, `_count`) | Mean request shape; share of requests above an input length |
+
+Time is cut into scrape intervals. A window is a whole number of scrapes that ends at the newest
+scrape that is `signals.lag_scrapes` old, and a rule sees per-scrape increments: nothing finer, no
+per-request timestamps or latencies. A request rate needs two scrapes and a histogram share three,
+which the config validation enforces for every enabled option.
+
+- **Live.** Each tick, the Planner sends one range query for the raw cumulative series at the
+  scrape grid, computes the increments per series with counter resets taken into account, and sums
+  them over the frontend pods. The first read backfills `signals.backfill_seconds`. Bucket edges come
+  from the `le` labels; pods whose edges differ from the majority are ignored with a warning. When
+  a query fails, the clock still advances, and once the newest data is older than
+  `signals.max_staleness_seconds` every rule that reads the series stands down.
+- **Replay.** The replay adapter emulates the same series from the simulator: request counts and
+  lengths from each tick's traffic, and TTFT, ITL, and input-length histograms from the completion
+  feedback of the replay telemetry, binned at the frontend's default bucket edges and delayed by
+  the same lag. A TTFT observation is dated at the request's first token, not its completion.
+
+### Throughput Loop
+
+- **`peak_demand`** replaces the demand in [Step 4](#step-4-proposal-and-lower-bound) by
+  max(predicted demand, peak of the rolling short-window request rate). The prediction is
+  unchanged.
+- **`sla_feedback`** replaces `throughput_target_utilization` in the replica formula by a
+  calibrated value. Each throughput tick lowers it by a factor when the observed TTFT miss share
+  or mean ITL is above its threshold, and raises it by a step after consecutive good ticks. A tick
+  during which replicas were still starting does not lower it, and by default it never rises above
+  the configured utilization.
+
+### Load Loop
+
+The load loop's [scaling decision](#scaling-decisions) has three points that the options replace:
+
+| Decision | Without options | With options |
+|---|---|---|
+| Scale up? | Every engine's estimate is above the target | `scale_up_engine_share` of the engines are, or `observed_latency` fires |
+| To how many replicas? | Current + 1 | `demand_step`: `ceil((rate + queued / clear time) / per-replica capacity)`, between +1 and `+demand_step_max` |
+| Scale down allowed? | Yes, subject to the [gates](#scale-down-gates-and-cooldown) | `scale_down_floor`: only if one replica fewer still serves the recent peak rate |
+
+The per-replica capacity is the modeled capacity times `sizing_utilization`, and no more than a
+learned capacity that is in force. The modeled capacity is the rate the last throughput tick sized
+the pool with; when the throughput loop has not sized the pool, it is the performance model's rate
+for the mean request shape of the last `request_shape_window_seconds`.
+
+`observed_latency` evaluates the pool that serves the latency: TTFT for the prefill pool (or the
+aggregated pool), ITL for the decode pool (or the aggregated pool). It does not fire until one
+window after the pool's ready count last changed. Its guards:
+
+- **Feasibility.** `estimate_idle_prefill_time` asks the performance model for the prefill time of
+  one request on an idle engine. The rule evaluates it at the bucket edges of the input-length
+  histogram: above the first edge at which that time reaches the TTFT bound, no pool size meets
+  the target, and the share of requests above that edge is subtracted from the miss share. When
+  the mean input length is itself that long, misses are counted above the first TTFT bucket edge
+  at or above idle prefill time + `ttft_ms`. The verdict is reused for 30 seconds.
+- **Learned capacity.** A trigger at `n` ready replicas records `margin × peak rate / n` per pool
+  for `learned_capacity_hold_seconds`. `demand_step` and `scale_down_floor` use the smaller of it
+  and the modeled capacity.
+- **Effect check.** A trigger records its excess over the threshold. When the added replicas
+  serve, an excess that dropped by less than `effect_check_gain` at an unchanged request rate is a
+  strike; `effect_check_strikes` strikes disable the trigger for that pool and latency.
+- **Upper bound.** The trigger stops at `ceil(peak rate / (modeled capacity ×
+  observed_latency_min_utilization))` replicas.
+
+Replay records what the rules computed on a tick under `burst_scaling` in that tick's record:
+the peak demand, the calibrated utilization, the trigger's observed values, the sized step, and a
+refused scale-down.
+
+### Not Included
+
+Two rules that helped in replay need inputs a live Planner does not have yet, and are not part of
+`burst_scaling`: aggregating the engines' queue over the forward passes of an interval, and
+counting requests that are admitted but not yet scheduled. Both need the interval's FPM frames
+instead of the latest snapshot.
+
 ## Retune (Experimental)
 
 > [!WARNING]
@@ -745,7 +834,8 @@ request trace, and its error names the AISimulate setting.
 1. **Adjustment interval vs scaling latency**: If a plugin interval is shorter than the time to scale, later ticks may observe an in-progress transition and hold rather than stacking new replica changes.
 2. **Average-based prediction**: Throughput-based scaling uses average ISL/OSL, which may not represent bimodal or heavy-tailed distributions well.
 3. **Local Planner scope**: Each local Planner instance directly manages one DGD. Use GlobalPlanner for shared GPU budgets and coordination across multiple DGDs.
-4. **Retune is experimental**: executor `local` runs only in simulation; see the retune [limitations](aisimulate-planner-replay.mdx#limitations). Executor `dgdr` runs on a live Planner with the limitations in [Planner Live Retune](../../../../kubernetes/auto-deployment/planner-live-retune.md#limitations).
+4. **Burst scaling is experimental**: the options are validated in replay; on a live Planner only unit tests cover the Prometheus reader. They cannot be combined with retune or changed at runtime. See [Burst Scaling](#burst-scaling-experimental).
+5. **Retune is experimental**: executor `local` runs only in simulation; see the retune [limitations](aisimulate-planner-replay.mdx#limitations). Executor `dgdr` runs on a live Planner with the limitations in [Planner Live Retune](../../../../kubernetes/auto-deployment/planner-live-retune.md#limitations).
 
 ## Future Work
 
@@ -769,6 +859,10 @@ request trace, and its error names the AISimulate setting.
 | `components/src/dynamo/planner/monitoring/` | Prometheus, diagnostics reports, live dashboard, and worker metadata. |
 | `components/src/dynamo/planner/connectors/` | K8s, virtual, global-planner, and remote connector implementations. |
 | `components/src/dynamo/planner/config/` | PlannerConfig schema, defaults, backend component names, and profiling bootstrap specs. |
+| `components/src/dynamo/planner/core/burst_scaling.py` | `burst_scaling` rules: the decision hooks of both loops and the guards of the observed-latency trigger. |
+| `components/src/dynamo/planner/core/live_signals.py` | Scrape-binned request counters and histograms, and the window queries the rules use. |
+| `components/src/dynamo/planner/monitoring/burst_signals.py` | Live feeder of the signal layer: one Prometheus range query per tick. |
+| `components/src/dynamo/planner/offline/replay_signals.py` | Replay feeder of the signal layer: the same series emulated from the simulator. |
 | `components/src/dynamo/planner/retune/controller.py` | `RetuneController`: window schedule, candidate checks, sweep launch and harvest, and scoring decisions. |
 | `components/src/dynamo/planner/retune/sweep.py` | Sweep worker processes, candidate replays, scoring, and the load-predictor pre-sweep. |
 | `components/src/dynamo/planner/retune/window.py` | Request-trace window and history reader for sweeps. |
