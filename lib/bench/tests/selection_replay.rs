@@ -559,6 +559,22 @@ fn output_blocks_chain_after_the_prompt() {
 }
 
 #[test]
+fn an_output_block_on_a_full_cache_evicts_before_it_is_stored() {
+    let caches = KvCaches::new(1, 1, 2, 1);
+    let (_, _, held) = prefill(&caches, 0, &[1, 2]);
+    caches.release(0, &held);
+    let (_, _, mut held) = prefill(&caches, 0, &[1]);
+    let mut events = Vec::new();
+    caches.decode_block(0, Some(1), (42, 0), &mut held, |published| {
+        events = published
+    });
+    assert_eq!(removed(&events[0]), vec![2]);
+    let (sequence, _) = decode_block_hashes(1, 42, 0);
+    assert_eq!(stored(&events[1]), (Some(1), vec![sequence]));
+    assert_eq!(caches.stats().over_capacity, 0);
+}
+
+#[test]
 fn runs_within_a_trace_block_are_cached_and_evicted_together() {
     // Two blocks per trace block. A prompt ending mid trace block caches a short
     // run; a longer prompt reuses it and stores the rest of that trace block, then
