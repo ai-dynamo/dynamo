@@ -24,10 +24,20 @@ APIs, or construct a private native engine to bypass this interface.
   first use so that Dynamo imports without AISimulate.
 - The loader's error texts belong to AISimulate. Tests check the exception
   type and the prefix Dynamo adds, not the text.
-- Old inputs keep working, with one deprecation warning, until the release
-  that removes them. Emit the warning last in the check that finds the old
-  inputs, so that no error follows it. An old input together with the new one
-  is an error.
+- v1.9 removed the inputs that v1.8 deprecated: the per-field `--ais-*` flags
+  with their `--aic-*` spellings and `DYN_AIS_*` variables, `--ais-perf-config`,
+  the mocker's
+  `--ais-perf-model` without a value, the Planner's `roles` and
+  `dataset_profiles` keys, and `ais_perf_config=` of the replay API. Do not add
+  them back, and do not add code that translates them. A removed flag is an
+  ordinary argument error; `dynamo.frontend` logs it as an unknown argument
+  and exits. The one exception is the `--ais-nextn` entry of the
+  router argument group: without it argparse reads the flag as an abbreviation
+  of `--ais-nextn-accept-rates`.
+- In a simulation config, `router.ais_perf_model` defaults to `{use: engine}`.
+- Dynamo code and tests do not read or write AISimulate's older estimator
+  fields under `engine.*` or in a search space. Write `engine.ais_perf_model`,
+  `router.ais_perf_model` or `search_space.ais_perf_model`.
 - AISimulate owns schema, defaults, validation, selection, tuning and prediction.
   Pass complete configurations, including ordered roots and nested estimator
   controls. Reject unknown fields.

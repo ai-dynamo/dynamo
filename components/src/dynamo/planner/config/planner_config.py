@@ -128,22 +128,6 @@ class PlannerPreDeploymentSweepMode(str, Enum):
     Thorough = "thorough"
 
 
-class AISDatasetProfileSpec(BaseModel):
-    """One execution-profile manifest in an already downloaded local dataset."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    root: str = Field(min_length=1)
-    manifest: str = Field(min_length=1)
-
-    @field_validator("root")
-    @classmethod
-    def absolute_root(cls, value: str) -> str:
-        if not Path(value).is_absolute():
-            raise ValueError("dataset root must be an absolute local path")
-        return value
-
-
 def ais_perf_model_role_config(
     worker_type: str, config: Mapping[str, Any]
 ) -> dict[str, Any]:
@@ -180,65 +164,9 @@ def ais_perf_model_role_config(
         raise ValueError(f"invalid AIS config for {worker_type}: {error}") from error
 
 
-class AISPerfModelSpec(BaseModel):
-    """Role-indexed AISimulate canonical configurations.
-
-    The SDK owns the estimator schema. Dynamo binds each configuration to
-    its deployment role.
-    """
-
-    model_config = ConfigDict(extra="forbid")
-
-    roles: dict[Literal["prefill", "decode", "aggregated"], dict[str, Any]] = Field(
-        default_factory=dict
-    )
-    dataset_profiles: dict[
-        Literal["prefill", "decode", "aggregated"], AISDatasetProfileSpec
-    ] = Field(default_factory=dict)
-
-    @model_validator(mode="after")
-    def distinct_sources(self):
-        if self.roles.keys() & self.dataset_profiles.keys():
-            raise ValueError("each AIS role must have exactly one configuration source")
-        return self
-
-    @field_validator("roles")
-    @classmethod
-    def validate_role_identity(
-        cls, roles: dict[str, dict[str, Any]]
-    ) -> dict[str, dict[str, Any]]:
-        return {
-            role: ais_perf_model_role_config(role, config)
-            for role, config in roles.items()
-        }
-
-
-# What PlannerConfig.ais_perf_model holds: the deprecated mapping with roles
-# and dataset_profiles, one perf model config, or a list of configs.
-AISPerfModelValue = Union[AISPerfModelSpec, dict[str, Any], list[dict[str, Any]]]
-
-# How messages name the form of ais_perf_model that replaces roles and
-# dataset_profiles.
-AIS_PERF_MODEL_NEW_FORM = (
-    "ais_perf_model with one perf model config or a list of configs "
-    "(one per worker_type)"
-)
-_AIS_PERF_MODEL_OLD_KEYS = frozenset({"roles", "dataset_profiles"})
-
-
-def ais_perf_model_old_form_names(value: Any) -> list[str]:
-    """Return the deprecated keys an ``ais_perf_model`` value is written with.
-
-    The list is empty for ``None`` and for one config or a list of configs.
-    """
-    if not isinstance(value, AISPerfModelSpec):
-        return []
-    names = []
-    if value.roles:
-        names.append("ais_perf_model.roles")
-    if value.dataset_profiles:
-        names.append("ais_perf_model.dataset_profiles")
-    return names or ["ais_perf_model.roles"]
+# What PlannerConfig.ais_perf_model holds: one perf model config, or a list of
+# configs with one worker_type each.
+AISPerfModelValue = Union[dict[str, Any], list[dict[str, Any]]]
 
 
 def _ais_perf_model_config_keys() -> set[str]:
@@ -883,34 +811,18 @@ class RetuneEngineSpec(BaseModel):
 
         ``router_config`` is ``KvRouterConfig.from_json`` of the startup
         snapshot merged with ``router_overrides``; ``ais_perf_config`` is
-        returned as ``router_ais_perf_model``, or as the deprecated
-        ``ais_perf_config`` (the native object) when its worker type is not the
-        one the replay's router reads. Called inside sweep worker processes,
-        because the native objects cannot be pickled.
+        returned as ``router_ais_perf_model``. Called inside sweep worker
+        processes, because the native objects cannot be pickled.
         """
 
         # Planner config validation and schema generation must not load the
         # native extension; only replay workers construct these objects.
-        from dynamo.llm import AisPerfConfig, KvRouterConfig
+        from dynamo.llm import KvRouterConfig
 
         # Every field but the pinned perf config is a run_trace_replay kwarg
         # under its own name; model_dump deep-copies.
         kwargs = self.model_dump()
-        perf_config = kwargs.pop("ais_perf_config")
-        disaggregated = (
-            self.prefill_engine_args is not None or self.decode_engine_args is not None
-        )
-        router_worker_type = "prefill" if disaggregated else "aggregated"
-        if (
-            perf_config is not None
-            and perf_config.get("worker_type") != router_worker_type
-        ):
-            # Only the deprecated ais_perf_config= of the outer replay pins such
-            # a config: it takes any worker type, and router_ais_perf_model=
-            # would refuse this one.
-            kwargs["ais_perf_config"] = AisPerfConfig(config=perf_config)
-        else:
-            kwargs["router_ais_perf_model"] = perf_config
+        kwargs["router_ais_perf_model"] = kwargs.pop("ais_perf_config")
         overrides = dict(router_overrides or {})
         if self.router_config is not None or overrides:
             kwargs["router_config"] = KvRouterConfig.from_json(
@@ -1852,47 +1764,26 @@ class PlannerConfig(BaseModel):
             "when the Planner config is loaded; a config with `from` is read "
             "and checked when the Planner first needs the model. The SDK owns "
             "estimator selection, tuning, and validation; new configs default "
-            "to auto selection with fallback denied. The older mapping with "
-            "`roles` and `dataset_profiles` is deprecated."
+            "to auto selection with fallback denied."
         ),
     )
 
     @field_validator("ais_perf_model", mode="before")
     @classmethod
-    def read_ais_perf_model_form(cls, value: Any) -> Any:
-        if value is None or isinstance(value, AISPerfModelSpec):
-            return value
+    def read_ais_perf_model(cls, value: Any) -> Any:
         if isinstance(value, str):
             raise ValueError(
                 "ais_perf_model must be a perf model config (a mapping) or a list "
                 "of configs, not a string; a file path is not read here"
             )
-        if isinstance(value, Mapping):
-            other_keys = value.keys() - _AIS_PERF_MODEL_OLD_KEYS
-            if not other_keys:
-                return AISPerfModelSpec.model_validate(value)
-            config_keys = _ais_perf_model_config_keys()
-            if _AIS_PERF_MODEL_OLD_KEYS & value.keys():
-                if other_keys & config_keys:
-                    raise ValueError(
-                        "ais_perf_model mixes the old form (roles, dataset_profiles) "
-                        f"with other keys ({', '.join(sorted(map(str, other_keys)))}); "
-                        "write one form"
-                    )
-                # A misspelled key of the old form keeps that form's error.
-                return AISPerfModelSpec.model_validate(value)
-            if config_keys and not other_keys & config_keys:
-                # No key of either form: the old form's error names each key.
-                return AISPerfModelSpec.model_validate(value)
-        elif isinstance(value, list):
-            config_keys = _ais_perf_model_config_keys()
-        else:
-            return AISPerfModelSpec.model_validate(value)
+        if not isinstance(value, (Mapping, list)):
+            # None, or a value whose type the field itself rejects.
+            return value
         # Only the syntax and the names of the keys are checked here: no file
         # the value names is opened. The values of the configs the mode uses
         # are checked with the mode, in _validate_config.
         load_document(value)
-        _reject_unknown_config_keys(value, config_keys)
+        _reject_unknown_config_keys(value, _ais_perf_model_config_keys())
         return deepcopy(value)
 
     @model_validator(mode="before")
@@ -1900,7 +1791,8 @@ class PlannerConfig(BaseModel):
     def reject_retired_perf_model_config(cls, values):
         if isinstance(values, dict) and "aic_perf_model" in values:
             raise ValueError(
-                f"aic_perf_model is no longer supported; use {AIS_PERF_MODEL_NEW_FORM}"
+                "aic_perf_model is no longer supported; use ais_perf_model with "
+                "one perf model config or a list of configs (one per worker_type)"
             )
         return values
 
@@ -2630,42 +2522,31 @@ class PlannerConfig(BaseModel):
                 "decode": ("decode",),
                 "agg": ("aggregated",),
             }[self.mode]
-            if isinstance(self.ais_perf_model, AISPerfModelSpec):
-                for role in required_roles:
-                    if (
-                        role not in self.ais_perf_model.roles
-                        and role not in self.ais_perf_model.dataset_profiles
-                    ):
-                        raise ValueError(
-                            f"ais_perf_model.roles.{role} or dataset_profiles.{role} "
-                            f"is required for mode={self.mode!r}"
-                        )
-            else:
-                document = load_document(self.ais_perf_model)
-                entries = {}
-                for role in required_roles:
-                    try:
-                        entries[role] = document.select(role)
-                    except ValueError as error:
-                        written = ", ".join(document.worker_types)
-                        raise ValueError(
-                            f"ais_perf_model: mode={self.mode!r} needs an entry for "
-                            f"worker type {role!r}; it has: "
-                            f"{written or 'one config without worker_type'}"
-                        ) from error
-                for role, entry in entries.items():
-                    if "from" in entry:
-                        # Its source is read when the Planner first needs the
-                        # model: the file need not exist where this runs.
-                        continue
-                    try:
-                        ais_perf_model_role_config(role, entry)
-                    # AISimulate reports perf data it cannot find as a
-                    # RuntimeError.
-                    except (ValueError, OSError, RuntimeError) as error:
-                        raise ValueError(
-                            f"ais_perf_model entry for {role}: {error}"
-                        ) from error
+            document = load_document(self.ais_perf_model)
+            entries = {}
+            for role in required_roles:
+                try:
+                    entries[role] = document.select(role)
+                except ValueError as error:
+                    written = ", ".join(document.worker_types)
+                    raise ValueError(
+                        f"ais_perf_model: mode={self.mode!r} needs an entry for "
+                        f"worker type {role!r}; it has: "
+                        f"{written or 'one config without worker_type'}"
+                    ) from error
+            for role, entry in entries.items():
+                if "from" in entry:
+                    # Its source is read when the Planner first needs the
+                    # model: the file need not exist where this runs.
+                    continue
+                try:
+                    ais_perf_model_role_config(role, entry)
+                # AISimulate reports perf data it cannot find as a
+                # RuntimeError.
+                except (ValueError, OSError, RuntimeError) as error:
+                    raise ValueError(
+                        f"ais_perf_model entry for {role}: {error}"
+                    ) from error
 
         intervals = [float(self.load_adjustment_interval_seconds)]
         if self.enable_throughput_scaling:

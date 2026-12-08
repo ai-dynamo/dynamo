@@ -314,30 +314,36 @@ def test_agg_mode_supports_throughput_scaling():
     assert config.scaling_enabled() is True
 
 
-def test_ais_perf_model_requires_prefill_role_for_prefill_mode():
-    with pytest.raises(ValidationError, match="roles.prefill"):
+_AIS_DECODE_ENTRY = {
+    "worker_type": "decode",
+    "model": "model",
+    "system": "h200_sxm",
+    "backend": "vllm",
+}
+
+
+def test_ais_perf_model_requires_prefill_entry_for_prefill_mode():
+    with pytest.raises(
+        ValidationError,
+        match="mode='prefill' needs an entry for worker type 'prefill'; it has: decode",
+    ):
         PlannerConfig(
             namespace="test-ns",
             mode="prefill",
             optimization_target="sla",
-            ais_perf_model={"roles": {}},
+            ais_perf_model=[_AIS_DECODE_ENTRY],
         )
 
 
-def test_ais_perf_model_accepts_mode_required_roles():
+def test_ais_perf_model_accepts_mode_required_entries():
     config = PlannerConfig(
         namespace="test-ns",
         mode="decode",
         optimization_target="sla",
-        ais_perf_model={
-            "roles": {
-                "decode": {"model": "model", "system": "h200_sxm", "backend": "vllm"}
-            }
-        },
+        ais_perf_model=[_AIS_DECODE_ENTRY],
     )
 
-    assert config.ais_perf_model is not None
-    assert config.ais_perf_model.roles["decode"]["tp"] == 1
+    assert config.ais_perf_model == [_AIS_DECODE_ENTRY]
 
 
 @pytest.mark.parametrize(

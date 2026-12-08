@@ -126,21 +126,29 @@ def test_predict_written_value_selects_by_engine_mode(written, mode, entry):
     assert result.config["ais_perf_model"] == written
 
 
-def test_predict_use_engine_sets_marker():
-    result = create_provider().compile_prediction(
-        {**_AIS, "ais_perf_model": _USE_ENGINE}, _prediction_context()
-    )
+# {use: engine} is also what a section without the key means.
+@pytest.mark.parametrize(
+    "section",
+    [
+        pytest.param({**_AIS, "ais_perf_model": _USE_ENGINE}, id="use engine"),
+        pytest.param(_AIS, id="no key"),
+    ],
+)
+def test_predict_use_engine_sets_marker(section):
+    result = create_provider().compile_prediction(section, _prediction_context())
 
     hook_config = _hook_config(result)
     assert hook_config["ais_perf_config"] is None
     assert hook_config["ais_perf_config_from_engine"] is True
-    assert result.config["ais_perf_model"] == _USE_ENGINE
+    assert result.config.get("ais_perf_model") == section.get("ais_perf_model")
 
 
 @pytest.mark.parametrize(
     "section",
     [
         pytest.param({**_AIS, "ais_perf_model": _USE_ENGINE}, id="use engine"),
+        pytest.param(_AIS, id="no key"),
+        pytest.param(_AIS_AMONG_CHOICES, id="no key, ais among choices"),
         *_DEFAULT_LOAD_MODELS,
     ],
 )
@@ -329,11 +337,20 @@ def test_key_requires_ais_load_model():
 @pytest.mark.parametrize(
     ("mode", "worker_type"), [("agg", "aggregated"), ("disagg", "prefill")]
 )
-def test_recommend_use_engine_without_engine_perf_model_error(mode, worker_type):
+@pytest.mark.parametrize(
+    "section",
+    [
+        pytest.param({**_AIS, "ais_perf_model": _USE_ENGINE}, id="use engine"),
+        pytest.param(_AIS, id="no key"),
+        pytest.param(_AIS_AMONG_CHOICES, id="no key, ais among choices"),
+    ],
+)
+def test_recommend_use_engine_without_engine_perf_model_error(
+    section, mode, worker_type
+):
     provider = create_provider()
     plan = provider.compile_recommendation(
-        {**_AIS, **_KNOB_CHOICES, "ais_perf_model": _USE_ENGINE},
-        _recommendation_context(),
+        {**section, **_KNOB_CHOICES}, _recommendation_context()
     )
     role = "prefill" if mode == "disagg" else "agg"
     candidate = _candidate(mode, **{f"{role}_timing_model": {"type": "polynomial"}})
@@ -341,12 +358,12 @@ def test_recommend_use_engine_without_engine_perf_model_error(mode, worker_type)
     with pytest.raises(ValueError) as raised:
         provider.materialize_replay(plan, _selection(), candidate)
 
-    # The section asked for the engine's perf model, so this is not a
-    # candidate the search may skip.
+    # The section asked for the ais load model, so this is not a candidate
+    # the search may skip.
     assert type(raised.value) is ValueError
     assert str(raised.value) == (
-        "router.ais_perf_model: {use: engine} needs an AIS perf model on the "
-        f"{worker_type} engine; it has none"
+        "router.ais_perf_model: {use: engine}, the default, needs an AIS perf "
+        f"model on the {worker_type} engine; it has none"
     )
 
 
@@ -379,7 +396,7 @@ def test_recommend_default_load_models_skip_ais_without_engine_perf_model(
         assert _hook_config(without_load_model)["ais_perf_config"] is None
 
 
-def test_search_space_plan_with_ais_candidate_keeps_old_sources():
+def test_search_space_plan_with_ais_candidate_reads_engine_perf_model():
     provider = create_provider()
     estimator = {**AGGREGATED_ENTRY, "systems_paths": ["/first"]}
 
@@ -400,59 +417,30 @@ def test_search_space_plan_with_ais_candidate_keeps_old_sources():
 
     assert "ais_perf_model" not in plan.state
     assert _hook_config(result)["ais_perf_config"] == estimator
-    # The candidate keeps the old sources and does not write the key.
-    assert result.config == {**_AIS, **_KNOBS}
+    assert result.config == {**_AIS, **_KNOBS, "ais_perf_model": _USE_ENGINE}
 
 
-def test_predict_without_key_warns_with_exact_text():
-    with pytest.warns(FutureWarning) as records:
-        create_provider().compile_prediction(_AIS, _prediction_context())
-
-    (record,) = records
-    assert str(record.message) == (
-        "router.prefill_load_model.type: ais without router.ais_perf_model is "
-        "deprecated and will be removed in v1.9; use router.ais_perf_model: "
-        "{use: engine} (or a perf model config when the engine does not use an AIS "
-        "perf model)."
-    )
-    assert record.filename == __file__
-
-
-def test_recommend_without_key_warns_once_per_provider():
+@pytest.mark.parametrize(
+    ("load_model", "error"),
+    [
+        pytest.param(
+            {"prefill_load_model": {"type": "ais"}}, ValueError, id="type written"
+        ),
+        pytest.param({}, InfeasibleCandidate, id="type by default"),
+    ],
+)
+def test_search_space_plan_without_engine_perf_model(load_model, error):
     provider = create_provider()
-    context = _recommendation_context()
-    old_form = "without router.ais_perf_model is deprecated"
+    plan = provider.generate_search_space(
+        {"policy": {"choices": ["kv_router"]}, **load_model, **_KNOB_CHOICES},
+        _recommendation_context().sweep,
+    )
 
-    with pytest.warns(FutureWarning, match=old_form) as records:
-        plan = provider.compile_recommendation({**_AIS, **_KNOB_CHOICES}, context)
-        # What a recommendation run does next with the same object.
-        provider.compile_recommendation({**_AIS, **_KNOB_CHOICES}, context)
-        provider.materialize_candidate(
-            plan,
-            _selection(),
-            _candidate(forward_pass_estimators={"agg": {"config": AGGREGATED_ENTRY}}),
+    # As in a recommendation: only a section that wrote the ais load model
+    # stops the search; a default choice is a candidate to leave out.
+    with pytest.raises(ValueError) as raised:
+        provider.materialize_replay(
+            plan, _selection(), _candidate(agg_timing_model={"type": "polynomial"})
         )
-        provider.compile_prediction(_AIS, _prediction_context())
-    (record,) = records
-    assert record.filename == __file__
 
-    # ais written as one of the choices is the old form too.
-    with pytest.warns(FutureWarning, match=old_form):
-        create_provider().compile_recommendation(_AIS_AMONG_CHOICES, context)
-    # A written load model type other than ais is not.
-    create_provider().compile_recommendation(
-        {"policy": "kv_router", "prefill_load_model": {"type": "none"}}, context
-    )
-
-
-@pytest.mark.filterwarnings("error::FutureWarning")
-def test_old_form_warning_turned_into_error_is_raised_again():
-    provider = create_provider()
-
-    # A warning that a filter turns into an error was not shown: the next
-    # compile of the same object raises it again.
-    for _ in range(2):
-        with pytest.raises(FutureWarning):
-            provider.compile_prediction(_AIS, _prediction_context())
-        with pytest.raises(FutureWarning):
-            provider.compile_recommendation(_AIS, _recommendation_context())
+    assert type(raised.value) is error

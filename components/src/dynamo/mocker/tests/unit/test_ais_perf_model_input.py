@@ -26,26 +26,16 @@ pytestmark = [
 MODEL = "Qwen/Qwen3-32B"
 # (--disaggregation-mode value, worker type of the built config)
 WORKER_TYPES = [("agg", "aggregated"), ("prefill", "prefill"), ("decode", "decode")]
-# Every flat identity flag with a value the installed timing data accepts, and
-# the config key it sets.
-FLAT_FLAGS = [
-    ("--ais-backend", "sglang", "backend", "sglang"),
-    ("--ais-system", "h100_sxm", "system", "h100_sxm"),
-    ("--ais-backend-version", "current", "backend_version", "current"),
-    ("--ais-tp-size", "2", "tp", 2),
-    ("--ais-moe-tp-size", "2", "moe_tp_size", 2),
-    ("--ais-moe-ep-size", "1", "moe_ep_size", 1),
-    ("--ais-attention-dp-size", "1", "attention_dp", 1),
-]
-FLAT_ARGV = [token for flag, text, _, _ in FLAT_FLAGS for token in (flag, text)]
-FLAT_CONFIG = {key: value for _, _, key, value in FLAT_FLAGS}
-OLD_CONFIG = {"model": MODEL, "system": "h100_sxm", "backend": "vllm", "tp": 2}
-# What the option without a value builds from --model-path and --engine-type.
-SWITCH_CONFIG = {"model": MODEL, "backend": "vllm", "system": "h200_sxm"}
-
-# How the warning for old inputs ends, after the names of the inputs.
-REMOVAL = " deprecated and will be removed in v1.9; use --ais-perf-model VALUE."
-OLD_INPUT_WARNING = r"; use --ais-perf-model VALUE\.$"
+# Every identity key with a value the installed timing data accepts.
+IDENTITY_KEYS = {
+    "backend": "sglang",
+    "system": "h100_sxm",
+    "backend_version": "current",
+    "tp": 2,
+    "moe_tp_size": 2,
+    "moe_ep_size": 1,
+    "attention_dp": 1,
+}
 # One perf model config for each worker type, as a value writes it. They
 # differ, so a test sees which one the mocker took.
 ENTRIES = {
@@ -62,16 +52,6 @@ EVERY_ENTRY = json.dumps(
 
 def build(argv):
     return CONFIG.build_mocker_engine_args(parse_args(argv))
-
-
-def parse_old(argv):
-    """Parse a command line that holds old inputs, which warns."""
-    with pytest.warns(FutureWarning, match=OLD_INPUT_WARNING):
-        return parse_args(argv)
-
-
-def build_old(argv):
-    return CONFIG.build_mocker_engine_args(parse_old(argv))
 
 
 def assert_perf_config(result, expected):
@@ -118,11 +98,9 @@ def value_argv(source, monkeypatch):
 @pytest.mark.parametrize("mode, worker_type", WORKER_TYPES)
 def test_value_as_inline_json(mode, worker_type):
     args = parse_args(["--ais-perf-model", EVERY_ENTRY, "--disaggregation-mode", mode])
-    assert args.ais_perf_model_without_value is False
     assert args.ais_perf_model_value == EVERY_ENTRY
     assert args.ais_perf_model_source == "--ais-perf-model"
     assert not hasattr(args, "ais_perf_model")
-    assert not hasattr(args, "ais_perf_model_occurrences")
 
     result = CONFIG.build_mocker_engine_args(args)
 
@@ -133,7 +111,6 @@ def test_value_as_inline_json(mode, worker_type):
 def test_value_from_env(monkeypatch):
     monkeypatch.setenv(AIS_PERF_MODEL_ENV, json.dumps(ENTRY))
     args = parse_args([])
-    assert args.ais_perf_model_without_value is False
     assert args.ais_perf_model_value == json.dumps(ENTRY)
     assert args.ais_perf_model_source == AIS_PERF_MODEL_ENV
     assert_perf_config(
@@ -250,38 +227,67 @@ def test_extra_engine_args_with_timing_model_is_rejected(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("mode, worker_type", WORKER_TYPES)
-def test_new_equals_old_for_same_identity(mode, worker_type):
+def test_value_keeps_every_identity_key(mode, worker_type):
+    value = json.dumps({"model": MODEL, **IDENTITY_KEYS})
     base = ["--model-path", MODEL, "--ais-nextn", "3", "--disaggregation-mode", mode]
-    old = build_old(["--ais-perf-model", *FLAT_ARGV, *base])
-    new = build(
-        ["--ais-perf-model", json.dumps({"model": MODEL, **FLAT_CONFIG}), *base]
-    )
+
+    result = build(["--ais-perf-model", value, *base])
+
     assert_perf_config(
-        old, {"model": MODEL, **FLAT_CONFIG, "nextn": 3, "worker_type": worker_type}
+        result,
+        {"model": MODEL, **IDENTITY_KEYS, "nextn": 3, "worker_type": worker_type},
     )
-    assert new == old
 
 
 @pytest.mark.parametrize(
-    "source, old_inputs, names",
+    "argv, message",
     [
-        # The two sentences the documentation gives as examples.
-        ("--ais-perf-model", ["--ais-system", "h100_sxm"], "--ais-system"),
-        ("--ais-perf-model", ["--ais-tp-size", "2"], "--ais-tp-size"),
-        (AIS_PERF_MODEL_ENV, ["--ais-backend", "vllm"], "--ais-backend"),
+        (["--ais-perf-model"], "argument --ais-perf-model: expected one argument"),
         (
-            "--ais-perf-model",
-            ["--ais-tp-size", "2", "--ais-system", "h100_sxm", "--ais-backend", "vllm"],
-            "--ais-backend, --ais-system and --ais-tp-size",
+            ["--ais-perf-model", "--ais-nextn", "3"],
+            "argument --ais-perf-model: expected one argument",
+        ),
+        (["--aic-perf-model"], "unrecognized arguments: --aic-perf-model"),
+        (
+            ["--ais-perf-config", "cfg.yaml"],
+            "unrecognized arguments: --ais-perf-config cfg.yaml",
+        ),
+        (
+            ["--ais-system", "h100_sxm", "--ais-tp-size", "2"],
+            "unrecognized arguments: --ais-system h100_sxm --ais-tp-size 2",
         ),
     ],
-    ids=["system", "tp-size", "value-from-env", "several-in-one-order"],
+    ids=["no-value", "no-value-before-a-flag", "aic-spelling", "perf-config", "flat"],
 )
-def test_value_with_old_input_is_rejected(
-    source, old_inputs, names, monkeypatch, capsys
-):
-    argv = [*value_argv(source, monkeypatch), *old_inputs]
-    assert parser_error(argv, capsys) == f"{source} cannot be combined with {names}"
+def test_removed_input_is_a_parser_error(argv, message, capsys):
+    assert parser_error(argv, capsys) == message
+
+
+# Two spellings of one flag are refused only for a flag the parser still has.
+@pytest.mark.parametrize(
+    "argv, message",
+    [
+        (
+            ["--ais-nextn", "2", "--aic-nextn", "3"],
+            "--ais-nextn and its legacy --aic spelling cannot be combined",
+        ),
+        (
+            ["--ais-m", "1", "--aic-m", "2"],
+            "--ais-m and its legacy --aic spelling cannot be combined",
+        ),
+        (
+            ["--ais-system", "a", "--aic-system", "b"],
+            "unrecognized arguments: --ais-system a --aic-system b",
+        ),
+        (
+            ["--ais-perf-model", "x", "--aic-perf-model", "y"],
+            "unrecognized arguments: --aic-perf-model y",
+        ),
+    ],
+    ids=["kept", "kept-abbreviated", "removed", "removed-aic-next-to-kept-ais"],
+)
+def test_two_spellings_of_a_flag(argv, message, capsys):
+    assert parser_error(argv, capsys) == message
 
 
 def test_hand_built_namespace_with_value_builds_config():
@@ -302,87 +308,17 @@ def test_hand_built_namespace_with_value_builds_config():
 def test_value_forms(value):
     args = parse_args([f"--ais-perf-model={value}"])
     assert args.ais_perf_model_value == value
-    assert args.ais_perf_model_without_value is False
-
-
-def test_aic_spelling_takes_no_value(capsys):
-    assert (
-        parser_error(["--aic-perf-model", "cfg.yaml"], capsys)
-        == "--aic-perf-model takes no value; write --ais-perf-model VALUE"
-    )
-
-    args = parse_old(["--aic-perf-model"])
-    assert args.ais_perf_model_without_value is True
-    assert args.ais_perf_model_value is None
-
-
-@pytest.mark.parametrize(
-    "argv",
-    [
-        ["--ais-perf-model", "--ais-perf-model", "cfg.yaml"],
-        # An abbreviation gets past the check for mixed spellings.
-        ["--ais-perf-m", "cfg.yaml", "--aic-perf-model"],
-    ],
-)
-def test_bare_and_valued_is_rejected(argv, capsys):
-    assert parser_error(argv, capsys).startswith(
-        "--ais-perf-model is given with and without a value"
-    )
-
-
-def test_bare_with_env_is_rejected(monkeypatch, capsys):
-    monkeypatch.setenv(AIS_PERF_MODEL_ENV, json.dumps(ENTRY))
-    assert (
-        parser_error(["--ais-perf-model"], capsys)
-        == f"--ais-perf-model without a value cannot be combined with {AIS_PERF_MODEL_ENV}"
-    )
 
 
 def test_last_value_wins():
     args = parse_args(["--ais-perf-model", "a.yaml", "--ais-perf-model", "b.yaml"])
     assert args.ais_perf_model_value == "b.yaml"
-    assert args.ais_perf_model_without_value is False
 
 
-def test_abbreviation_reaches_the_same_option(capsys):
+def test_abbreviation_reaches_the_same_option():
     args = parse_args(["--ais-perf-m", "cfg.yaml"])
     assert args.ais_perf_model_value == "cfg.yaml"
     assert args.ais_perf_model_source == "--ais-perf-model"
-
-    assert parser_error(["--aic-perf", "cfg.yaml"], capsys).startswith(
-        "--aic-perf-model takes no value"
-    )
-
-
-@pytest.mark.parametrize(
-    "argv, names",
-    [
-        (
-            ["--ais-perf-model", "--ais-backend", "vllm", "--ais-system", "h100_sxm"],
-            "--ais-perf-model without a value, --ais-backend and --ais-system are",
-        ),
-        (
-            # Typed with the --aic spellings and in another order: the names
-            # are the --ais ones, in one order.
-            [
-                *(token.replace("--ais-", "--aic-") for token in FLAT_ARGV),
-                "--ais-perf-config",
-                json.dumps(OLD_CONFIG),
-                "--aic-perf-model",
-            ],
-            "--ais-perf-model without a value, --ais-perf-config, --ais-backend, "
-            "--ais-system, --ais-backend-version, --ais-tp-size, --ais-moe-tp-size, "
-            "--ais-moe-ep-size and --ais-attention-dp-size are",
-        ),
-    ],
-    ids=["switch-and-two-flat-flags", "every-old-input"],
-)
-def test_old_inputs_warn_once_with_exact_text(argv, names):
-    with pytest.warns(FutureWarning) as records:
-        parse_args(argv)
-    assert [str(record.message) for record in records] == [names + REMOVAL]
-    # The warning points at the line that called parse_args.
-    assert records[0].filename == __file__
 
 
 async def run_worker(monkeypatch, argv, fetched=None):
@@ -411,17 +347,6 @@ async def run_worker(monkeypatch, argv, fetched=None):
     monkeypatch.setattr(mocker_main, "launch_workers", launch_workers)
     await mocker_main.worker()
     return launched
-
-
-@pytest.mark.asyncio
-async def test_worker_entry_warns_once_for_old_inputs(monkeypatch):
-    argv = ["--ais-perf-model", "--ais-backend", "vllm", "--num-workers", "2"]
-    with pytest.warns(FutureWarning, match=OLD_INPUT_WARNING) as records:
-        launched = await run_worker(monkeypatch, [*argv, "--model-path", MODEL])
-
-    assert len(records) == 1
-    assert len(launched) == 1
-    assert_perf_config(launched[0], SWITCH_CONFIG)
 
 
 @pytest.mark.asyncio

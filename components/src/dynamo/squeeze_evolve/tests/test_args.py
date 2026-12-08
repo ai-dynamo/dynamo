@@ -10,7 +10,6 @@ import json
 
 import pytest
 
-import dynamo.squeeze_evolve.args as squeeze_evolve_args
 from dynamo.squeeze_evolve.args import (
     SqueezeEvolveArgGroup,
     SqueezeEvolveRunConfig,
@@ -22,7 +21,6 @@ from tests.utils.ais_perf_model import (
     IDENTITY,
     MODEL,
     NOT_AIS,
-    OLD_FLAT,
     exactly,
     expected,
 )
@@ -37,10 +35,6 @@ pytestmark = [
 MODEL_NAME = ["--model-name", "squeeze/test"]
 PREFILL = {**IDENTITY, "worker_type": "prefill"}
 
-OLD_FLAT_WARNING = (
-    "--ais-backend, --ais-system and --ais-model-path are deprecated and will be "
-    "removed in v1.9; use ais_perf_model in each --tiers entry."
-)
 TYPED_FLAG_ERROR = (
     "--ais-perf-model is not read by squeeze_evolve; write ais_perf_model in "
     "each --tiers entry"
@@ -67,17 +61,6 @@ def _config(args):
     return SqueezeEvolveRunConfig.from_cli_args(parser.parse_args(args))
 
 
-# Old inputs only: results and errors stay as they are.
-
-
-def test_old_input_errors_come_before_the_tiers_error():
-    config = _config([*AIS, "--ais-backend", "vllm"])
-
-    with pytest.raises(ValueError, match="^AIS perf config requires "):
-        with pytest.warns(FutureWarning, match="^--ais-backend is "):
-            config.validate()
-
-
 @pytest.mark.parametrize(
     "tiers",
     [
@@ -86,21 +69,11 @@ def test_old_input_errors_come_before_the_tiers_error():
     ],
 )
 def test_renamed_environment_variable_is_reported_before_the_tiers(tiers, monkeypatch):
-    monkeypatch.setenv("DYN_AIC_BACKEND", "vllm")
+    monkeypatch.setenv("DYN_AIC_MTP_SEED", "7")
     config = _config(["--tiers", tiers, *MODEL_NAME, *AIS])
 
-    with pytest.raises(ValueError, match="DYN_AIC_BACKEND"):
+    with pytest.raises(ValueError, match="DYN_AIC_MTP_SEED"):
         config.validate()
-
-
-def test_start_warns_once_for_old_inputs():
-    with pytest.warns(FutureWarning) as records:
-        config = parse_args(["--tiers", _tiers(count=2), *MODEL_NAME, *AIS, *OLD_FLAT])
-        by_tier = config.ais_perf_kwargs_by_tier()
-
-    assert [str(record.message) for record in records] == [OLD_FLAT_WARNING]
-    assert records[0].filename == squeeze_evolve_args.__file__
-    assert by_tier == [expected(), expected()]
 
 
 # The key in a tier.
@@ -119,7 +92,7 @@ def test_each_tier_reads_its_own_key():
 
 def test_no_tier_config_without_ais_load_model(monkeypatch):
     # A renamed variable is not read either.
-    monkeypatch.setenv("DYN_AIC_BACKEND", "vllm")
+    monkeypatch.setenv("DYN_AIC_MTP_SEED", "7")
 
     config = parse_args(["--tiers", _tiers(count=2), *MODEL_NAME, *NOT_AIS])
 
@@ -149,7 +122,6 @@ def test_every_tier_needs_a_key(tiers, missing):
     [
         pytest.param([_tiers(PREFILL, PREFILL), *AIS], id="a-key-in-each-tier"),
         pytest.param([_tiers(count=2), *AIS], id="several-tiers-without-keys"),
-        pytest.param([_tiers(count=2), *AIS, *OLD_FLAT], id="old-inputs"),
         pytest.param([_tiers(count=2), *NOT_AIS], id="no-ais-load-model"),
     ],
 )
@@ -184,28 +156,6 @@ def test_global_environment_variable_is_not_read(monkeypatch):
 
     with pytest.raises(ValueError, match=r"^--tiers\[0\] has no ais_perf_model"):
         _config(["--tiers", _tiers(count=1), *inputs]).validate()
-
-    with pytest.warns(FutureWarning, match="^--ais-backend, "):
-        old = parse_args(["--tiers", _tiers(count=2), *inputs, *OLD_FLAT])
-    assert old.ais_perf_kwargs_by_tier() == [expected(), expected()]
-
-
-def test_old_global_input_with_tier_key_is_rejected():
-    config = _config(["--tiers", _tiers(None, PREFILL), *MODEL_NAME, *AIS, *OLD_FLAT])
-
-    with pytest.raises(
-        ValueError,
-        match=r"^ais_perf_model in --tiers\[1\] cannot be combined with --ais-backend",
-    ):
-        config.validate()
-
-
-def test_worker_type_flag_with_old_inputs_names_the_tier_key():
-    inputs = [*AIS, *OLD_FLAT, "--router-prefill-load-worker-type", "prefill"]
-    config = _config(["--tiers", _tiers(count=2), *MODEL_NAME, *inputs])
-
-    with pytest.raises(ValueError, match="requires ais_perf_model in each --tiers"):
-        config.validate()
 
 
 def test_tier_key_without_ais_load_model_is_rejected():

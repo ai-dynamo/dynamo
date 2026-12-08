@@ -4,10 +4,7 @@
 """AIS perf model inputs of the frontend, the routers and squeeze_evolve.
 
 They share one argument group, so each rule is checked once, through the
-frontend parser. Two tests run in every component: a new value builds the
-config, and old inputs warn once. The suite turns a warning into an error
-(``filterwarnings`` in pyproject.toml), so a call outside ``pytest.warns``
-also checks that nothing warns.
+frontend parser. One test runs in every component: a value builds the config.
 """
 
 import argparse
@@ -16,7 +13,6 @@ import json
 import pytest
 
 import dynamo.router.args as router_args
-import dynamo.thunderagent_router.args as thunderagent_router_args
 from dynamo.frontend.frontend_args import FrontendArgGroup, FrontendConfig
 from dynamo.router.args import DynamoRouterArgGroup, DynamoRouterConfig
 from dynamo.router.args import parse_args as parse_router_args
@@ -25,15 +21,7 @@ from dynamo.thunderagent_router.args import (
     ThunderAgentArgGroup,
     ThunderAgentRouterConfig,
 )
-from tests.utils.ais_perf_model import (
-    AIS,
-    IDENTITY,
-    MODEL,
-    NOT_AIS,
-    OLD_FLAT,
-    exactly,
-    expected,
-)
+from tests.utils.ais_perf_model import AIS, IDENTITY, MODEL, NOT_AIS, exactly, expected
 
 pytestmark = [
     pytest.mark.pre_merge,
@@ -42,11 +30,7 @@ pytestmark = [
     pytest.mark.usefixtures("no_ais_environment"),
 ]
 
-OLD_PERF_CONFIG = json.dumps({**IDENTITY, "worker_type": "prefill"})
 ENDPOINT = ["--endpoint", "dynamo.prefill.generate"]
-
-# The names a warning lists for OLD_FLAT, with their verb.
-OLD_FLAT_ARE = "--ais-backend, --ais-system and --ais-model-path are"
 
 
 def _frontend(args):
@@ -84,8 +68,8 @@ def _squeeze_evolve(args, ais_perf_model=None):
 
 
 # Each entry parses the arguments with the component's own parser and returns
-# the config before validate() ran. Only the two tests that check how a
-# component is wired to the shared group run in every component.
+# the config before validate() ran. Only the test that checks how a component
+# is wired to the shared group runs in every component.
 COMPONENTS = {
     "frontend": _frontend,
     "router": _router,
@@ -93,23 +77,6 @@ COMPONENTS = {
     "squeeze_evolve": _squeeze_evolve,
 }
 every_component = pytest.mark.parametrize("component", sorted(COMPONENTS))
-
-# What each component's warning tells the user to write.
-REPLACEMENT = {
-    "frontend": "--ais-perf-model",
-    "router": "--ais-perf-model",
-    "thunderagent_router": "--ais-perf-model",
-    "squeeze_evolve": "ais_perf_model in each --tiers entry",
-}
-
-
-def _warning_text(names, replacement="--ais-perf-model"):
-    """Return the warning; ``names`` ends with ``is`` or ``are``."""
-    return f"{names} deprecated and will be removed in v1.9; use {replacement}."
-
-
-def _warns(names):
-    return pytest.warns(FutureWarning, match=exactly(_warning_text(names)))
 
 
 def _one(**keys):
@@ -120,72 +87,8 @@ def _one(**keys):
 NEW = ["--ais-perf-model", _one(worker_type="aggregated")]
 
 
-# Old inputs only: results and errors stay as they are.
-
-
-@pytest.mark.parametrize(
-    ("flag", "names", "keys"),
-    [
-        pytest.param(
-            ["--ais-tp-size", "2"],
-            "--ais-backend, --ais-system, --ais-tp-size and --ais-model-path are",
-            {"tp": 2},
-            id="tp-size",
-        ),
-        # Here --ais-nextn writes nextn into the config, so it is an old input.
-        pytest.param(
-            ["--ais-nextn", "2"],
-            "--ais-backend, --ais-system, --ais-model-path and --ais-nextn are",
-            {"nextn": 2},
-            id="nextn",
-        ),
-    ],
-)
-def test_old_flat_flags_build_same_config(flag, names, keys):
-    config = _frontend([*AIS, *OLD_FLAT, *flag])
-
-    with _warns(names):
-        config.validate()
-
-    assert config.ais_perf_kwargs() == expected(**keys)
-
-
-def test_old_flat_flags_without_ais_load_model_are_ignored():
-    config = _frontend([*NOT_AIS, *OLD_FLAT])
-
-    with _warns(OLD_FLAT_ARE):
-        config.validate()
-
-    assert config.router_prefill_load_model == "none"
-
-
-@pytest.mark.parametrize(
-    ("args", "names", "missing"),
-    [
-        (["--ais-backend", "vllm"], "--ais-backend is", "system, model"),
-        (
-            ["--ais-perf-config", _one(model="", worker_type="prefill")],
-            "--ais-perf-config is",
-            "model",
-        ),
-    ],
-    ids=["flat-flag", "perf-config"],
-)
-def test_old_inputs_without_a_model_keep_their_message(args, names, missing):
-    config = _frontend([*AIS, *args])
-
-    with pytest.raises(
-        ValueError, match=exactly(f"AIS perf config requires {missing}")
-    ):
-        with _warns(names):
-            config.validate()
-
-
-# The new input.
-
-
 @every_component
-def test_new_value_builds_config_in_every_component(component):
+def test_value_builds_config_in_every_component(component):
     if component == "squeeze_evolve":
         # squeeze_evolve reads the value from the tier, not from the flag.
         config = _squeeze_evolve(AIS, ais_perf_model=NEW[1])
@@ -242,7 +145,7 @@ def test_worker_type_env_is_used_and_checked(monkeypatch):
         _frontend(args).validate()
 
 
-def test_env_only_new_value_is_ignored_without_ais_load_model(monkeypatch):
+def test_env_only_value_is_ignored_without_ais_load_model(monkeypatch):
     monkeypatch.setenv("DYN_AIS_PERF_MODEL", "/not/a/local/file.yaml")
     monkeypatch.setenv("DYN_ROUTER_PREFILL_LOAD_WORKER_TYPE", "decode")
     config = _frontend(NOT_AIS)
@@ -252,26 +155,13 @@ def test_env_only_new_value_is_ignored_without_ais_load_model(monkeypatch):
     assert config.router_prefill_load_model == "none"
 
 
-def test_old_perf_config_env_without_ais_load_model_is_rejected(monkeypatch):
-    # Unlike DYN_AIS_PERF_MODEL, the old variable alone is still an error.
-    monkeypatch.setenv("DYN_AIS_PERF_CONFIG", OLD_PERF_CONFIG)
-    config = _frontend(NOT_AIS)
-
-    with pytest.raises(
-        ValueError,
-        match=exactly("--ais-perf-config requires --router-prefill-load-model=ais"),
-    ):
-        config.validate()
-
-
 @pytest.mark.parametrize(
     ("flag", "value"),
     [
-        ("--ais-perf-config", OLD_PERF_CONFIG),
         ("--ais-perf-model", NEW[1]),
         ("--router-prefill-load-worker-type", "prefill"),
     ],
-    ids=["perf-config", "perf-model", "worker-type"],
+    ids=["perf-model", "worker-type"],
 )
 def test_flag_without_ais_load_model_is_rejected(flag, value):
     config = _frontend([*NOT_AIS, flag, value])
@@ -282,7 +172,25 @@ def test_flag_without_ais_load_model_is_rejected(flag, value):
         config.validate()
 
 
-def test_accept_rates_checked_with_new_input():
+def test_removed_variables_are_not_read(monkeypatch):
+    # A process that sets only variables of the removed inputs has no AIS perf
+    # model.
+    monkeypatch.setenv("DYN_AIS_PERF_CONFIG", NEW[1])
+    monkeypatch.setenv("DYN_AIS_BACKEND", "vllm")
+    monkeypatch.setenv("DYN_AIS_SYSTEM", "h200_sxm")
+    monkeypatch.setenv("DYN_AIS_MODEL_PATH", MODEL)
+
+    with pytest.raises(
+        ValueError,
+        match=exactly(
+            "--router-prefill-load-model=ais requires an AIS perf model: "
+            "set --ais-perf-model or DYN_AIS_PERF_MODEL"
+        ),
+    ):
+        _frontend(AIS).validate()
+
+
+def test_accept_rates_are_checked():
     value = _one(worker_type="aggregated", nextn=2)
     config = _frontend(
         [*AIS, "--ais-perf-model", value, "--ais-nextn-accept-rates", "abc"]
@@ -292,123 +200,7 @@ def test_accept_rates_checked_with_new_input():
         config.validate()
 
 
-# Old and new inputs together: an error, raised before any warning.
-
-
-@pytest.mark.parametrize(
-    ("args", "env", "error"),
-    [
-        pytest.param(
-            [*NEW, "--ais-backend", "vllm"],
-            {},
-            "--ais-perf-model cannot be combined with --ais-backend",
-            id="flag-with-flag",
-        ),
-        pytest.param(
-            ["--ais-backend", "vllm", "--ais-tp-size", "2"],
-            {"DYN_AIS_PERF_MODEL": NEW[1]},
-            "DYN_AIS_PERF_MODEL cannot be combined with --ais-backend and "
-            "--ais-tp-size",
-            id="env-with-flags",
-        ),
-        pytest.param(
-            [*NEW, "--ais-perf-config", OLD_PERF_CONFIG],
-            {},
-            "--ais-perf-model cannot be combined with --ais-perf-config",
-            id="flag-with-perf-config",
-        ),
-        # The worker type flag belongs to the new input.
-        pytest.param(
-            [*OLD_FLAT, "--router-prefill-load-worker-type", "prefill"],
-            {},
-            "--router-prefill-load-worker-type requires --ais-perf-model",
-            id="worker-type-flag-with-old",
-        ),
-    ],
-)
-def test_new_with_old_is_rejected_and_names_both(args, env, error, monkeypatch):
-    for name, value in env.items():
-        monkeypatch.setenv(name, value)
-    config = _frontend([*AIS, *args])
-
-    with pytest.raises(ValueError, match=exactly(error)):
-        config.validate()
-
-
-# The warning for old inputs.
-
-
-@pytest.mark.parametrize(
-    ("args", "env", "names", "keys"),
-    [
-        # Each input is named as it was given. The worker type variable is not
-        # read with old inputs: its value here is not a router worker type.
-        pytest.param(
-            ["--aic-backend", "vllm", "--ais-model-path", MODEL],
-            {
-                "DYN_AIS_SYSTEM": "h200_sxm",
-                "DYN_ROUTER_PREFILL_LOAD_WORKER_TYPE": "decode",
-            },
-            "--aic-backend, DYN_AIS_SYSTEM and --ais-model-path are",
-            {},
-            id="flags-and-env",
-        ),
-        # The acceptance rates and the seed are not old inputs.
-        pytest.param(
-            [],
-            {
-                "DYN_AIS_PERF_CONFIG": OLD_PERF_CONFIG,
-                "DYN_AIS_NEXTN_ACCEPT_RATES": "0.5",
-                "DYN_AIS_MTP_SEED": "7",
-            },
-            "DYN_AIS_PERF_CONFIG is",
-            {"worker_type": "prefill"},
-            id="perf-config-env",
-        ),
-        pytest.param(
-            ["--ais-perf-config", OLD_PERF_CONFIG],
-            {},
-            "--ais-perf-config is",
-            {"worker_type": "prefill"},
-            id="perf-config-flag",
-        ),
-    ],
-)
-def test_old_inputs_warn_once_with_exact_text(args, env, names, keys, monkeypatch):
-    for name, value in env.items():
-        monkeypatch.setenv(name, value)
-    config = _frontend([*AIS, *args])
-
-    with pytest.warns(FutureWarning) as records:
-        config.validate()
-
-    assert [str(record.message) for record in records] == [_warning_text(names)]
-    assert config.ais_perf_kwargs() == expected(**keys)
-
-
-@every_component
-def test_old_inputs_warn_once_at_the_caller_in_every_component(component):
-    config = COMPONENTS[component]([*AIS, *OLD_FLAT])
-
-    with pytest.warns(FutureWarning) as records:
-        config.validate()
-        built = config.ais_perf_kwargs()
-
-    assert [str(record.message) for record in records] == [
-        _warning_text(OLD_FLAT_ARE, REPLACEMENT[component])
-    ]
-    # The warning points at the code that called the validate() with the check;
-    # for thunderagent_router that is its own validate().
-    caller = (
-        thunderagent_router_args.__file__
-        if component == "thunderagent_router"
-        else __file__
-    )
-    assert records[0].filename == caller
-    assert built == expected()
-
-
-def test_router_start_passes_new_config(monkeypatch):
+def test_router_start_passes_config(monkeypatch):
     # The native class is replaced: only its arguments matter here.
     monkeypatch.setattr(router_args, "AisPerfConfig", dict)
 

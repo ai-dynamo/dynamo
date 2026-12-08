@@ -8,19 +8,14 @@ import tempfile
 from collections.abc import Mapping
 from pathlib import Path
 
-from dynamo.common.ais_perf_model import (
-    AIS_OLD_INPUTS_REMOVE_IN,
-    AIS_PERF_MODEL_ENV,
-    env_value,
-)
-from dynamo.common.configuration.groups.ais_perf_args import parse_ais_perf_config
+from dynamo.common.ais_perf_model import AIS_PERF_MODEL_ENV, env_value
 from dynamo.common.configuration.groups.router_args import (
     WorkerRouterConfig,
     add_worker_router_arguments,
 )
-from dynamo.common.configuration.utils import ArgEnv, Deprecated, join_names
+from dynamo.common.configuration.utils import ArgEnv, Deprecated
 from dynamo.common.utils.namespace import get_worker_namespace
-from dynamo.mocker.config import normalize_mocker_config, old_ais_perf_inputs
+from dynamo.mocker.config import normalize_mocker_config
 
 from . import __version__
 
@@ -136,9 +131,8 @@ def use_planner_profile_data(args: argparse.Namespace) -> ProfileDataResult:
 
     A lookup-table file stays in ``args.planner_profile_data``. A profiler
     results directory becomes the AIS perf model value of ``args``, tuned for
-    ``--model-path``, ``--engine-type`` and ``--ais-nextn``; together with an
-    old AIS input it is a ``ValueError``. With ``--extra-engine-args`` the
-    profile data is not used for timing, as before.
+    ``--model-path``, ``--engine-type`` and ``--ais-nextn``. With
+    ``--extra-engine-args`` the profile data is not used for timing.
 
     The result owns the temporary directory of that AIS perf model: keep it
     until the workers have stopped.
@@ -151,8 +145,6 @@ def use_planner_profile_data(args: argparse.Namespace) -> ProfileDataResult:
     )
     args.planner_profile_data = result.npz_path
     if result.ais_perf_model is not None and args.extra_engine_args is None:
-        if old_ais_perf_inputs(args):
-            raise ValueError("choose one timing provider: AIS or planner_profile_data")
         args.ais_perf_model_value = str(result.ais_perf_model)
         args.ais_perf_model_source = "--planner-profile-data"
     return result
@@ -211,60 +203,18 @@ def parse_bootstrap_ports(ports_str: str | None) -> list[int]:
     return [int(p.strip()) for p in ports_str.split(",")]
 
 
-class _AisPerfModelOccurrence(argparse.Action):
-    """Record every use of ``--ais-perf-model`` as ``(option string, value)``.
-
-    The value is ``None`` when none was given.
-    """
-
-    def __call__(self, parser, namespace, values, option_string=None):
-        occurrences = getattr(namespace, self.dest, None) or []
-        setattr(namespace, self.dest, [*occurrences, (option_string, values)])
-
-
-def set_ais_perf_model_attributes(
-    parser: argparse.ArgumentParser, args: argparse.Namespace, env: str | None
-) -> None:
-    """Replace the recorded uses of ``--ais-perf-model`` by three attributes.
+def set_ais_perf_model_source(args: argparse.Namespace, env: str | None) -> None:
+    """Set where the AIS perf model value of parsed mocker ``args`` comes from.
 
     ``env`` is ``DYN_AIS_PERF_MODEL`` of the mocker ``args`` was parsed for;
-    ``None`` or empty is unset. Sets ``ais_perf_model_without_value``,
-    ``ais_perf_model_value`` (the value typed last, else ``env``) and
-    ``ais_perf_model_source`` (the name of what gave the value). A
-    combination with no single meaning is an error of ``parser``.
+    ``None`` or empty is unset. ``ais_perf_model_value`` keeps a typed value
+    and is ``env`` otherwise; ``ais_perf_model_source`` names what gave it.
     """
-    env = env or None
-    occurrences = args.ais_perf_model_occurrences or []
-    del args.ais_perf_model_occurrences
-    bare = [flag for flag, value in occurrences if value is None]
-    valued = [(flag, value) for flag, value in occurrences if value is not None]
-    if any(flag == "--aic-perf-model" for flag, _ in valued):
-        parser.error("--aic-perf-model takes no value; write --ais-perf-model VALUE")
-    if bare and valued:
-        parser.error(
-            "--ais-perf-model is given with and without a value; write it once, "
-            "with the value"
-        )
-    if bare and env is not None:
-        parser.error(
-            f"--ais-perf-model without a value cannot be combined with {AIS_PERF_MODEL_ENV}"
-        )
-    args.ais_perf_model_without_value = bool(bare)
-    if valued:
-        # As for every other option with a value, the last one typed is used.
-        args.ais_perf_model_value = valued[-1][1]
+    if args.ais_perf_model_value is not None:
         args.ais_perf_model_source = "--ais-perf-model"
     else:
-        args.ais_perf_model_value = env
-        args.ais_perf_model_source = None if env is None else AIS_PERF_MODEL_ENV
-
-
-def _old_ais_help(flag: str, text: str) -> str:
-    """Return the help of an old AIS input: the deprecation sentence, then ``text``."""
-    deprecated = Deprecated(
-        "--ais-perf-model VALUE", remove_in=AIS_OLD_INPUTS_REMOVE_IN
-    )
-    return deprecated.message(flag) + " " + text
+        args.ais_perf_model_value = env or None
+        args.ais_perf_model_source = AIS_PERF_MODEL_ENV if env else None
 
 
 def _add_mocker_arguments(parser: argparse.ArgumentParser, env: ArgEnv | None) -> None:
@@ -404,18 +354,13 @@ def _add_mocker_arguments(parser: argparse.ArgumentParser, env: ArgEnv | None) -
     )
     parser.add_argument(
         "--ais-perf-model",
-        "--aic-perf-model",
-        dest="ais_perf_model_occurrences",
-        action=_AisPerfModelOccurrence,
-        nargs="?",
+        dest="ais_perf_model_value",
         default=None,
         metavar="VALUE",
         help="Use AISimulate's perf model for latency prediction. VALUE is a "
         "JSON/YAML file or inline JSON: one perf model config, or a list of "
         f"configs with one worker_type each (env: {AIS_PERF_MODEL_ENV}). The config of "
-        "this worker's type is used. Requires aisim installed. Without "
-        "VALUE (deprecated) the perf model is built from --model-path, "
-        "--engine-type and the flat --ais-* flags.",
+        "this worker's type is used. Requires aisim installed.",
     )
     parser.add_argument(
         "--gpu-memory-utilization",
@@ -437,92 +382,6 @@ def _add_mocker_arguments(parser: argparse.ArgumentParser, env: ArgEnv | None) -
         default=None,
         help="Fraction of free GPU memory (after model load) for the KV cache, "
         "for AIS KV capacity estimation with TRT-LLM (default: 0.9).",
-    )
-    parser.add_argument(
-        "--ais-system",
-        "--aic-system",
-        dest="ais_system",
-        type=str,
-        default=None,
-        help=_old_ais_help(
-            "--ais-system",
-            "AIS system name (e.g., 'h200_sxm'). Used with --ais-perf-model without a value.",
-        ),
-    )
-    parser.add_argument(
-        "--ais-backend",
-        "--aic-backend",
-        dest="ais_backend",
-        type=str,
-        default=None,
-        help=_old_ais_help(
-            "--ais-backend",
-            "AIS backend name used for perf database lookups. When unset, "
-            "falls back to --engine-type. Set this to decouple the AIS perf model "
-            "from the simulated engine type (e.g. simulate with vllm while using "
-            "trtllm AIS data).",
-        ),
-    )
-    parser.add_argument(
-        "--ais-backend-version",
-        "--aic-backend-version",
-        dest="ais_backend_version",
-        type=str,
-        default=None,
-        help=_old_ais_help(
-            "--ais-backend-version",
-            "AIS performance-database version: 'current', 'previous', or 'next' "
-            "when available, or a version assigned to one of those slots. "
-            "Defaults to the release database's 'current' slot.",
-        ),
-    )
-    parser.add_argument(
-        "--ais-tp-size",
-        "--aic-tp-size",
-        dest="ais_tp_size",
-        type=int,
-        default=None,
-        help=_old_ais_help(
-            "--ais-tp-size",
-            "Tensor parallel size for AIS latency prediction (default: 1). "
-            "Only affects AIS performance model lookups, not mocker scheduling.",
-        ),
-    )
-    parser.add_argument(
-        "--ais-moe-tp-size",
-        "--aic-moe-tp-size",
-        dest="ais_moe_tp_size",
-        type=int,
-        default=None,
-        help=_old_ais_help(
-            "--ais-moe-tp-size",
-            "MoE tensor-parallel size for AIS latency prediction. "
-            "Required for MoE models. Constraint: ais_tp_size * ais_attention_dp_size == ais_moe_tp_size * ais_moe_ep_size.",
-        ),
-    )
-    parser.add_argument(
-        "--ais-moe-ep-size",
-        "--aic-moe-ep-size",
-        dest="ais_moe_ep_size",
-        type=int,
-        default=None,
-        help=_old_ais_help(
-            "--ais-moe-ep-size",
-            "MoE expert-parallel size for AIS latency prediction. "
-            "Required for MoE models. Constraint: ais_tp_size * ais_attention_dp_size == ais_moe_tp_size * ais_moe_ep_size.",
-        ),
-    )
-    parser.add_argument(
-        "--ais-attention-dp-size",
-        "--aic-attention-dp-size",
-        dest="ais_attention_dp_size",
-        type=int,
-        default=None,
-        help=_old_ais_help(
-            "--ais-attention-dp-size",
-            "Attention data-parallel size for AIS latency prediction (default: 1). "
-            "Corresponds to the 'dp' dimension in AIS CLI output.",
-        ),
     )
     parser.add_argument(
         "--ais-nextn",
@@ -557,15 +416,6 @@ def _add_mocker_arguments(parser: argparse.ArgumentParser, env: ArgEnv | None) -
         default=1,
         help="Number of mocker workers to launch in the same process (default: 1). "
         "All workers share the same tokio runtime and thread pool.",
-    )
-    parser.add_argument(
-        "--ais-perf-config",
-        type=parse_ais_perf_config,
-        default=None,
-        help=_old_ais_help(
-            "--ais-perf-config",
-            "Complete ForwardPassPerfModelConfig as JSON or a JSON/YAML file.",
-        ),
     )
 
     # Reasoning token output
@@ -821,11 +671,9 @@ def build_mocker_parser(
     """The argument parser of a mocker that runs with ``env``.
 
     Env defaults come from ``env`` only, never ``os.environ``. Registers what
-    ``parse_args`` registers, without ``--help`` and ``--version``. Parsing
-    ``--ais-perf-config`` reads its file; to read no local file, give a
-    ``parser`` that keeps values as typed. Nothing ``parse_args`` does after
-    parsing is done here: call ``set_ais_perf_model_attributes`` on the parsed
-    namespace before ``old_ais_perf_inputs`` reads it.
+    ``parse_args`` registers, without ``--help`` and ``--version``. Nothing
+    ``parse_args`` does after parsing is done here: ``ais_perf_model_value``
+    of a parsed namespace is the value typed for ``--ais-perf-model``.
     """
     if parser is None:
         parser = argparse.ArgumentParser(add_help=False)
@@ -854,7 +702,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     spellings: dict[str, str] = {}
     for token in argv:
         flag = token.split("=", 1)[0]
-        if flag.startswith(("--ais-", "--aic-")):
+        # A flag the parser does not have is left for it to report.
+        if flag.startswith(("--ais-", "--aic-")) and any(
+            option.startswith(flag) for option in parser._option_string_actions
+        ):
             canonical = flag.replace("--aic-", "--ais-", 1)
             if canonical in spellings and spellings[canonical] != flag:
                 parser.error(
@@ -862,13 +713,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                 )
             spellings[canonical] = flag
     args = parser.parse_args(argv)
-    set_ais_perf_model_attributes(parser, args, env_value(AIS_PERF_MODEL_ENV))
-    old_ais_perf = old_ais_perf_inputs(args)
-    if args.ais_perf_model_value is not None and old_ais_perf:
-        parser.error(
-            f"{args.ais_perf_model_source} cannot be combined with "
-            f"{join_names(old_ais_perf)}"
-        )
+    set_ais_perf_model_source(args, env_value(AIS_PERF_MODEL_ENV))
     if (
         args.ais_perf_model_value is not None
         and args.planner_profile_data is not None
@@ -948,9 +793,4 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         else:
             args.endpoint = DEFAULT_ENDPOINT
             logger.debug(f"Using default endpoint: {args.endpoint}")
-    # Last, so that an error above is reported without a warning before it.
-    if old_ais_perf:
-        Deprecated("--ais-perf-model VALUE", remove_in=AIS_OLD_INPUTS_REMOVE_IN).warn(
-            old_ais_perf, stacklevel=2
-        )
     return args

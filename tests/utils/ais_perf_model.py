@@ -19,14 +19,6 @@ AGGREGATED_ENTRY = {**IDENTITY, "worker_type": "aggregated"}
 
 AIS = ["--router-prefill-load-model", "ais"]
 NOT_AIS = ["--router-prefill-load-model", "none"]
-OLD_FLAT = [
-    "--ais-backend",
-    "vllm",
-    "--ais-system",
-    "h200_sxm",
-    "--ais-model-path",
-    MODEL,
-]
 
 
 def normalized(config: dict[str, Any]) -> dict[str, Any]:

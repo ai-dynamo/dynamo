@@ -28,8 +28,6 @@ if TYPE_CHECKING:
 
 AIS_PERF_MODEL_ENV = "DYN_AIS_PERF_MODEL"
 ROUTER_WORKER_TYPE_ENV = "DYN_ROUTER_PREFILL_LOAD_WORKER_TYPE"
-# The release that removes the old inputs. Every warning names it.
-AIS_OLD_INPUTS_REMOVE_IN = "v1.9"
 # The worker types a router can estimate prefill load for.
 ROUTER_WORKER_TYPES = ("prefill", "aggregated")
 # The keys every resolved config must set to a non-empty value.

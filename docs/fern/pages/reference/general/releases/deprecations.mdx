@@ -17,6 +17,33 @@ Upgrading? Pick the version you run today to see the dependency migration and th
 
 <UpgradeSelector />
 
+<a id="v190"></a>
+
+## v1.9.0 - Upcoming
+
+<span className="dynref-badge dynref-badge--red">Removed</span> **Removed the separate AIS perf model inputs**, deprecated in v1.8.0. Each component reads one input: `--ais-perf-model VALUE` or `DYN_AIS_PERF_MODEL` on a command line, and `ais_perf_model` in a configuration. `dynamo.squeeze_evolve` reads `ais_perf_model` in each `--tiers` entry and not the flag. The [v1.8.0 entry](#v180) lists the config key that replaces each removed input and the values that the removed inputs filled in.
+
+| Removed | With the removed input, v1.9 reports |
+| :---- | :---- |
+| Frontend and routers (`dynamo.frontend`, `dynamo.router`, `dynamo.thunderagent_router`, `dynamo.squeeze_evolve`): `--ais-perf-config`, `--ais-backend`, `--ais-system`, `--ais-model-path`, `--ais-backend-version`, `--ais-tp-size`, `--ais-moe-tp-size`, `--ais-moe-ep-size`, `--ais-attention-dp-size`, and their `--aic-*` spellings | On the routers and `dynamo.squeeze_evolve`, an argument error, for example `unrecognized arguments: --ais-backend vllm`. `dynamo.frontend` logs `Unknown arguments specified: ['--ais-backend', 'vllm']` and exits. A frontend with `--router-prefill-load-model ais` and no `--ais-perf-model` stops before that, with the error of the environment variable row |
+| Frontend and routers: `--ais-nextn` and `--aic-nextn` | The argument error `argument --ais-nextn/--aic-nextn: no longer a flag; set nextn in the AIS perf model config` |
+| Frontend and routers: `DYN_AIS_PERF_CONFIG`, `DYN_AIS_BACKEND`, `DYN_AIS_SYSTEM`, `DYN_AIS_MODEL_PATH`, `DYN_AIS_BACKEND_VERSION`, `DYN_AIS_TP_SIZE`, `DYN_AIS_MOE_TP_SIZE`, `DYN_AIS_MOE_EP_SIZE`, `DYN_AIS_ATTENTION_DP_SIZE`, and `DYN_AIS_NEXTN` | Nothing: the variables are not read. A frontend or router that took its perf model only from them stops with `--router-prefill-load-model=ais requires an AIS perf model: set --ais-perf-model or DYN_AIS_PERF_MODEL`. `dynamo.squeeze_evolve` stops with `--tiers[0] has no ais_perf_model; with --router-prefill-load-model=ais every tier needs one` |
+| Mocker: `--ais-perf-model` without a value | The argument error `argument --ais-perf-model: expected one argument` |
+| Mocker: `--aic-perf-model`, `--ais-perf-config`, `--ais-backend`, `--ais-system`, `--ais-backend-version`, `--ais-tp-size`, `--ais-moe-tp-size`, `--ais-moe-ep-size`, `--ais-attention-dp-size`, and their `--aic-*` spellings | An argument error, for example `unrecognized arguments: --ais-system h200_sxm` |
+| Planner, and `planner_config=` of the Python replay API: the `roles` and `dataset_profiles` keys of `ais_perf_model` | A configuration error: `ais_perf_model: unknown keys: roles` |
+| Python replay API: `ais_perf_config=` | `TypeError: run_trace_replay() got an unexpected keyword argument 'ais_perf_config'` |
+| Profiler: the fallback that kept the removed mocker arguments on every generated worker when `overrides.dgd` gave a mocker worker one of them, `--extra-engine-args` or `--model-path` | Nothing from the profiler: each generated worker gets one `--ais-perf-model` value. A worker that gets a removed flag from an override does not start, for example with `unrecognized arguments: --ais-tp-size 2`. With `--extra-engine-args` in an override, the generated value sets `engine.timing_model`, which v1.8 took from the file alone; a worker whose file sets `engine.timing_model` itself stops with `--extra-engine-args already sets engine.timing_model; it cannot be combined with --ais-perf-model`. An override of `--model-path` no longer changes the timing, which stays that of the model of the request; see the [Profiler guide](../../../developer-guide/knowledge-base/modular-components/profiler/profiler-guide.md#mocker) |
+
+`--ais-nextn-accept-rates` and `--ais-mtp-seed` stay on the frontend and the routers, and `--ais-nextn`, `--ais-nextn-accept-rates`, and `--ais-mtp-seed` stay on the mocker.
+
+  > **Migrate:** Write the values of the removed inputs into one perf model config per worker type and pass it through `--ais-perf-model VALUE`, `DYN_AIS_PERF_MODEL`, or `ais_perf_model`, as the [v1.8.0 entry](#v180) describes. For `dynamo.squeeze_evolve`, write it as `ais_perf_model` in each `--tiers` entry: the flag is an error there, and the variable is not read. In the Planner config, each item of `roles` becomes a config of the `ais_perf_model` list with its `worker_type`, and each item of `dataset_profiles` becomes a config with `from: {dataset: {root, manifest}}`. In the Python replay API, pass the router perf model as `router_ais_perf_model=`: a file path, inline JSON, one config or a list of configs. It does not take the `AisPerfConfig` object that `ais_perf_config=` took, so write the fields of that object as a config.
+
+  > **Generated deployments:** A DGD that a profiler before v1.8 generated holds removed inputs that nobody typed: its mocker workers have `--ais-perf-model` without a value (`--aic-perf-model` from the v1.5 profiler) next to the per-field flags, and from v1.6 its Planner config has `ais_perf_model` with the `roles` key. On v1.9 images that Planner and those workers stop with the errors of the table. Generate the DGD again with the v1.8 or v1.9 profiler, or rewrite these inputs as above, before moving it to v1.9.
+
+<span className="dynref-badge dynref-badge--blue">Behavioral</span> **A simulated router with the `ais` prefill load model reads the perf model of its engine by default.** In a simulation config, `router.prefill_load_model.type: ais` without `router.ais_perf_model` now behaves as `router.ais_perf_model: {use: engine}`. In v1.8.0 such a section printed a deprecation warning and built a separate router model from the engine settings. The router now predicts prefill durations with the same perf model as the engine, including its `kv_block_size`. An engine with `fixed` or `polynomial` timing has no AIS perf model, and a prediction for it fails with `router.ais_perf_model: {use: engine}, the default, needs an AIS perf model on the aggregated engine; it has none`.
+
+  > **Migrate:** For an engine with `fixed` or `polynomial` timing, write one perf model config or a list of configs under `router.ais_perf_model`. See [Engine and Adapter Rules](../../components/dynosim-replay-cli-reference.mdx#engine-and-adapter-rules).
+
 <a id="v180"></a>
 
 ## v1.8.0 - Upcoming

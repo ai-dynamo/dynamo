@@ -679,11 +679,8 @@ service.
   interpolation sweep. The retired `aic_perf_model` and `hf_id` / pick shape
   are rejected.
 
-  The `roles` and `dataset_profiles` keys are the deprecated form of the value. They
-  still work and print one warning, for example
-  `ais_perf_model.roles is deprecated and will be removed in v1.9; use ais_perf_model with one perf model config or a list of configs (one per worker_type).`
-  `roles` and `dataset_profiles` can be written together when they name different worker
-  types. Either of them next to any other key is an error.
+  v1.9 removed the `roles` and `dataset_profiles` keys, the form of the value that v1.8
+  deprecated. They are unknown keys now: `ais_perf_model: unknown keys: roles`.
 </ParamField>
 
 <Indent>
@@ -714,20 +711,6 @@ service.
     Explicit settings override Planner sampling defaults. A legacy total bucket
     count of 16 maps to `bins_per_axis: [4, 4]`. Unknown fields are rejected by
     AISimulate. See the [AISimulate core API](https://github.com/ai-dynamo/aisimulate/blob/main/docs/core-api.md).
-  </ParamField>
-  <ParamField path="roles" type="object" deprecated={true}>
-    **Deprecated.** Use a list of configs. Removed in v1.9.
-
-    Maps deployment roles to complete upstream `ForwardPassPerfModelConfig` objects.
-    Supply `prefill` and `decode` for `disagg`, the matching single role for `prefill`
-    or `decode`, and `aggregated` for `agg`. Each key must match `worker_type`.
-    A role takes the config keys above.
-  </ParamField>
-  <ParamField path="dataset_profiles" type="object" deprecated={true}>
-    **Deprecated.** Use `from: {dataset: {root, manifest}}` in a config. Removed in v1.9.
-
-    Maps a role to an execution-profile manifest in a local AISimulate dataset. See
-    [Planner configuration](../components/planner-configuration.mdx#local-execution-profile-datasets).
   </ParamField>
 </Indent>
 

@@ -1,16 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""The two forms of the Planner's ``ais_perf_model`` value.
+"""The Planner's ``ais_perf_model`` value.
 
-The old form is a mapping with ``roles`` and ``dataset_profiles``. The new
-form is one perf model config or a list of configs with one ``worker_type``
+It is one perf model config or a list of configs with one ``worker_type``
 each.
 """
 
-import json
-import re
-import sys
 from dataclasses import fields
 
 import pytest
@@ -18,13 +14,8 @@ import yaml
 from aisim_core.sdk import ForwardPassPerfModelConfig
 from pydantic import ValidationError
 
-from dynamo.planner import __main__ as planner_main
 from dynamo.planner.config import planner_config
-from dynamo.planner.config.planner_config import (
-    AISPerfModelSpec,
-    PlannerConfig,
-    ais_perf_model_old_form_names,
-)
+from dynamo.planner.config.planner_config import PlannerConfig
 from dynamo.planner.core.perf_model.ais_adapter import PlannerEnginePerfModel
 from dynamo.planner.tests.unit.test_ais_perf_adapter import (
     _caps,
@@ -40,13 +31,8 @@ pytestmark = [
 ]
 
 _CONTENT = {"model": "test-model", "system": "test-system", "backend": "vllm"}
-_DATASET_PROFILE = {"root": "/not-mounted-yet/dataset", "manifest": "profile.json"}
 # The Planner mode that scales only workers of one type.
 _MODE_OF = {"prefill": "prefill", "decode": "decode", "aggregated": "agg"}
-_NEW_FORM = (
-    "ais_perf_model with one perf model config or a list of configs "
-    "(one per worker_type)"
-)
 
 
 def _planner(ais_perf_model, mode="decode"):
@@ -78,13 +64,11 @@ def _mode_check_error(ais_perf_model, mode="decode"):
     return error["ctx"]["error"]
 
 
-def _roles_form_error(content):
-    """Return the exception the old ``roles`` form raises at load for this config."""
-    with pytest.raises(ValidationError) as caught:
-        _planner({"roles": {"decode": content}})
-    (error,) = caught.value.errors()
-    assert error["loc"] == ("ais_perf_model", "roles")
-    return error["ctx"]["error"]
+def _role_config_error(content):
+    """Return the exception the check of one decode config raises for this config."""
+    with pytest.raises(ValueError) as caught:
+        planner_config.ais_perf_model_role_config("decode", content)
+    return caught.value
 
 
 @pytest.fixture
@@ -124,14 +108,14 @@ def test_list_is_stored_as_written():
     assert config.ais_perf_model == written
     assert config.ais_perf_model is not written
     # pydantic builds the list and its entries anew; only the copy in
-    # read_ais_perf_model_form reaches the values inside an entry.
+    # read_ais_perf_model reaches the values inside an entry.
     assert (
         config.ais_perf_model[0]["estimator_config"]
         is not written[0]["estimator_config"]
     )
 
 
-def test_new_form_mode_check():
+def test_mode_check():
     # The written entry is wrong too: the missing entry is reported first.
     error = _mode_check_error(
         [{**_CONTENT, "worker_type": "prefill", "tp": 0}], mode="disagg"
@@ -148,7 +132,7 @@ def test_validation_opens_no_file():
 
 
 @pytest.mark.parametrize("worker_type", ["prefill", "decode", "aggregated"])
-def test_adapter_config_equals_old_form(adapter, worker_type):
+def test_adapter_config_is_the_same_for_one_config_and_a_list(adapter, worker_type):
     content = {
         "model": "Qwen/Qwen3-0.6B",
         "system": "h200_sxm",
@@ -164,11 +148,11 @@ def test_adapter_config_equals_old_form(adapter, worker_type):
         config = _planner(ais_perf_model, mode=mode)
         return adapter(config, worker_type)._build_ais_config()
 
-    old_form = built({"roles": {worker_type: content}})
+    one_config = built(dict(content))
 
-    assert old_form["estimator_config"]["correction"]["enabled"] is False
-    assert built([{"worker_type": worker_type, **content}]) == old_form
-    assert built(dict(content)) == old_form
+    assert one_config["worker_type"] == worker_type
+    assert one_config["estimator_config"]["correction"]["enabled"] is False
+    assert built([{"worker_type": worker_type, **content}]) == one_config
 
 
 def test_adapter_resolves_once(adapter, tmp_path):
@@ -204,9 +188,9 @@ def test_adapter_resolves_once(adapter, tmp_path):
     ],
 )
 @pytest.mark.parametrize("as_list", [False, True], ids=["one-config", "list-entry"])
-def test_config_without_from_is_checked_when_loaded_like_roles(wrong, as_list):
+def test_config_without_from_is_checked_when_loaded(wrong, as_list):
     content = {**_CONTENT, **wrong}
-    expected = _roles_form_error(content)
+    expected = _role_config_error(content)
     value = [{**content, "worker_type": "decode"}] if as_list else content
 
     error = _mode_check_error(value)
@@ -308,9 +292,9 @@ def test_first_wrong_config_of_the_mode_is_reported():
         pytest.param({"tp_size": 2}, id="unknown-key"),
     ],
 )
-def test_template_is_checked_at_first_use_like_roles(adapter, tmp_path, wrong):
+def test_template_is_checked_at_first_use(adapter, tmp_path, wrong):
     content = {**_CONTENT, **wrong}
-    expected = _roles_form_error(content)
+    expected = _role_config_error(content)
     template = tmp_path / "template.yaml"
     template.write_text(yaml.safe_dump(content))
     # Loading the config does not open the template.
@@ -324,39 +308,23 @@ def test_template_is_checked_at_first_use_like_roles(adapter, tmp_path, wrong):
         assert str(when_first_used.value) == str(expected)
 
 
-def test_mixed_forms_are_rejected():
-    error = _load_error({"roles": {"decode": _CONTENT}, "model": "m"})
-
-    assert str(error) == (
-        "ais_perf_model mixes the old form (roles, dataset_profiles) with other "
-        "keys (model); write one form"
-    )
-
-    # Every other key is named, in sorted order.
-    mixed = {"roles": {"decode": _CONTENT}, "zzz": 1, "model": "m", "from": "x.yaml"}
-    assert "other keys (from, model, zzz); write one form" in str(_load_error(mixed))
-
-
 @pytest.mark.parametrize(
     "value,error",
     [
         pytest.param(
-            {"rolez": {"decode": _CONTENT}},
-            (("ais_perf_model", "rolez"), "extra_forbidden"),
-            id="misspelled-old-key",
+            3,
+            [
+                (("ais_perf_model", "dict[str,any]"), "dict_type"),
+                (("ais_perf_model", "list[dict[str,any]]"), "list_type"),
+            ],
+            id="number",
         ),
-        pytest.param(
-            {"roles": {"decode": _CONTENT}, "dataset_profile": {}},
-            (("ais_perf_model", "dataset_profile"), "extra_forbidden"),
-            id="misspelled-old-key-next-to-old-key",
-        ),
-        pytest.param(3, (("ais_perf_model",), "model_type"), id="number"),
     ],
 )
-def test_values_outside_both_forms_keep_old_errors(value, error):
+def test_value_of_another_type_is_rejected_by_the_field(value, error):
     errors = _load_failure(value)
 
-    assert [(found["loc"], found["type"]) for found in errors] == [error]
+    assert [(found["loc"], found["type"]) for found in errors] == error
 
 
 @pytest.mark.parametrize(
@@ -438,67 +406,3 @@ def test_keys_are_not_checked_without_the_key_set(monkeypatch):
     value = {"from": "/missing/template.yaml", "tp_size": 2}
 
     assert _planner(value).ais_perf_model == value
-
-
-def test_instance_value_is_old_form():
-    spec = AISPerfModelSpec(roles={"decode": _CONTENT})
-
-    assert _planner(spec).ais_perf_model == spec
-
-
-def test_old_form_names():
-    roles = {"prefill": _CONTENT}
-    dataset_profiles = {"decode": _DATASET_PROFILE}
-
-    assert ais_perf_model_old_form_names(AISPerfModelSpec(roles=roles)) == [
-        "ais_perf_model.roles"
-    ]
-    assert ais_perf_model_old_form_names(
-        AISPerfModelSpec(dataset_profiles=dataset_profiles)
-    ) == ["ais_perf_model.dataset_profiles"]
-    assert ais_perf_model_old_form_names(
-        AISPerfModelSpec(roles=roles, dataset_profiles=dataset_profiles)
-    ) == ["ais_perf_model.roles", "ais_perf_model.dataset_profiles"]
-    assert ais_perf_model_old_form_names(AISPerfModelSpec()) == ["ais_perf_model.roles"]
-    assert ais_perf_model_old_form_names(dict(_CONTENT)) == []
-    assert ais_perf_model_old_form_names([{**_CONTENT, "worker_type": "decode"}]) == []
-    assert ais_perf_model_old_form_names(None) == []
-
-
-def _set_config_argument(monkeypatch, ais_perf_model):
-    config = {
-        "mode": "disagg",
-        "optimization_target": "sla",
-        "ais_perf_model": ais_perf_model,
-    }
-    monkeypatch.setattr(sys, "argv", ["planner", "--config", json.dumps(config)])
-
-
-@pytest.mark.parametrize(
-    "value,text",
-    [
-        pytest.param(
-            {"roles": {"prefill": _CONTENT, "decode": _CONTENT}},
-            f"ais_perf_model.roles is deprecated and will be removed in v1.9; "
-            f"use {_NEW_FORM}.",
-            id="roles",
-        ),
-        pytest.param(
-            {
-                "roles": {"prefill": _CONTENT},
-                "dataset_profiles": {"decode": _DATASET_PROFILE},
-            },
-            f"ais_perf_model.roles and ais_perf_model.dataset_profiles are "
-            f"deprecated and will be removed in v1.9; use {_NEW_FORM}.",
-            id="roles-and-dataset-profiles",
-        ),
-    ],
-)
-def test_planner_entry_point_warns_for_old_form(monkeypatch, value, text):
-    _set_config_argument(monkeypatch, value)
-
-    with pytest.warns(FutureWarning, match=re.escape(text)) as caught:
-        config = planner_main._parse_config()
-
-    assert [str(warning.message) for warning in caught] == [text]
-    assert isinstance(config.ais_perf_model, AISPerfModelSpec)
