@@ -7,7 +7,7 @@ subtitle: Kubernetes-only controller and Dynamo metrics, plus the annotations an
 
 The Dynamo Operator exposes controller-runtime reconciliation metrics and Dynamo-specific Prometheus metrics for webhook validation and resource inventory. These are **Kubernetes-scoped** — they exist only where the operator runs, and are separate from the application metrics emitted by frontends and workers (see [Metrics Catalog](metrics-catalog.mdx)). For enablement and dashboards (including the operator dashboard), see the [Kubernetes observability guide](../../kubernetes/operations/observability.mdx).
 
-Reconciliation metrics use the controller-runtime `controller_runtime` prefix. Webhook and resource inventory metrics use the `dynamo_operator` prefix. Kubernetes API client metrics use the `rest_client` prefix. Unlike application metrics (which use a PodMonitor), the operator is scraped via a ServiceMonitor created by the Helm chart.
+Reconciliation metrics use the controller-runtime `controller_runtime` prefix. Webhook, resource inventory, and build information metrics use the `dynamo_operator` prefix. Kubernetes API client metrics use the `rest_client` prefix. Unlike application metrics (which use a PodMonitor), the operator is scraped via a ServiceMonitor created by the Helm chart.
 
 ## Reconciliation metrics
 
@@ -45,6 +45,12 @@ Track performance and outcomes of admission webhook requests.
 
 <ParamField path="dynamo_operator_resources_total" type="gauge">
   Current count of managed resources by state. Labeled by `resource_type`, `namespace`, and `status`.
+</ParamField>
+
+## Build information metrics
+
+<ParamField path="dynamo_operator_build_info" type="gauge">
+  Build metadata of the running operator. The value is always `1`. Labeled by `version`, `git_commit`, `git_commit_date`, `go_version`, and `platform`.
 </ParamField>
 
 ## Kubernetes API client metrics
@@ -119,6 +125,26 @@ These labels are specific to operator metrics and are distinct from the applicat
 
 <ParamField path="status" type="string">
   On `dynamo_operator_resources_total` — resource state derived from each CRD's status. Common values: `ready`, `not_ready`, `unknown` (DCD, DM, DGDSA). DGD uses `pending`, `successful`, `failed` from `.status.state`. DGDR uses `Pending`, `Profiling`, `Ready`, `Deploying`, `Deployed`, `Failed` from `.status.phase`.
+</ParamField>
+
+<ParamField path="version" type="string">
+  On `dynamo_operator_build_info` — the operator version from the `--operator-version` flag, which the Helm chart sets to the chart `appVersion`.
+</ParamField>
+
+<ParamField path="git_commit" type="string">
+  On `dynamo_operator_build_info` — the source revision the operator binary was built from, or `unknown` when the build had no version control metadata.
+</ParamField>
+
+<ParamField path="git_commit_date" type="string">
+  On `dynamo_operator_build_info` — the commit timestamp of that revision in RFC 3339 format, not the time the binary was built. `unknown` when the build had no version control metadata.
+</ParamField>
+
+<ParamField path="go_version" type="string">
+  On `dynamo_operator_build_info` — the Go toolchain version used to build the operator, e.g. `go1.27.3`.
+</ParamField>
+
+<ParamField path="platform" type="string">
+  On `dynamo_operator_build_info` — the operating system and architecture of the operator binary as `GOOS/GOARCH`, e.g. `linux/amd64`.
 </ParamField>
 
 ## Kubernetes enablement knobs
