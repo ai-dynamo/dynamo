@@ -489,7 +489,7 @@ fn apply_guided_decoding(guided: &GuidedDecodingOptions, sampling: &mut pb::Samp
 }
 
 /// The action payload is JSON object text; each action type owns its schema.
-fn kv_hint_to_proto(hint: &KvHint) -> pb::KvHintsEnvelope {
+pub(crate) fn kv_hint_to_proto(hint: &KvHint) -> pb::KvHintsEnvelope {
     pb::KvHintsEnvelope {
         protocol_version: hint.protocol_version.clone(),
         message_id: hint.message_id.clone(),
