@@ -100,6 +100,7 @@ async def _collect_handler_chunks(responses):
 @pytest.mark.asyncio
 @pytest.mark.core
 async def test_generate_tokens_reports_repetition_finish_as_stop():
+    # The frontend's FinishReason has no "repetition"; it would fail the response.
     responses = [
         _request_output(
             [
