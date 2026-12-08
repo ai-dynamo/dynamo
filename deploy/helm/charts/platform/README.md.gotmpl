@@ -216,6 +216,26 @@ admission and fails reconciliation with a message that contains
 **Existing deployments:** An LPX workload that the old operator created does not continue across
 this upgrade. Step 2 removes it before the upgrade, and step 5 creates it again.
 
+#### New behavior
+
+##### Restore start-up probe keeps a longer workload budget
+
+**Change:** The restore webhook gives a restored container's start-up probe the longer of 30
+minutes and the budget of the container's own `startupProbe` (initial delay plus period times
+failure threshold). It used to force 30 minutes. Everything the restored container does before it
+is Ready runs under this probe, so a container whose own budget allows a longer start-up is no
+longer restarted after 30 minutes.
+
+**Affected:** Restore Pods admitted after the upgrade whose container has a `startupProbe` longer
+than 30 minutes, including the generated worker start-up probe (720 failures at 10 seconds, two
+hours). A restore that never completes is now restarted when that budget runs out, not after 30
+minutes.
+
+**Action:** None. To keep 30 minutes, give the worker a `startupProbe` of at most 30 minutes.
+
+**Existing deployments:** Pods admitted before the upgrade keep their probe. Workload templates do
+not change, so nothing rolls.
+
 #### Dependency compatibility
 
 ##### AISimulate 0.15.0.dev202612010000000115

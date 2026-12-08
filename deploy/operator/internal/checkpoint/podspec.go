@@ -7,6 +7,7 @@ package checkpoint
 
 import (
 	"fmt"
+	"math"
 	"path"
 	"strings"
 
@@ -19,6 +20,12 @@ import (
 )
 
 const restoreStartupFailureThreshold = 1800 // 30 minutes at 1s cadence.
+
+// Kubernetes' defaults for a probe's unset period and failure threshold.
+const (
+	defaultProbePeriodSeconds    = 10
+	defaultProbeFailureThreshold = 3
+)
 
 // ApplyRestoreCandidateMetadata writes Dynamo's private admission handoff.
 // Automatic capture pins the immutable SnapshotJob before its PodSnapshot is
@@ -149,8 +156,17 @@ func RestoreCandidateTargetContainers(annotations map[string]string) ([]string, 
 // EnsureRestoreStartupProbe installs a StartupProbe that gates Ready until
 // CRIU restore completes. It prefers the workload's existing Startup/Liveness/
 // Readiness probe (deep-copied with tightened cadence and infinite retries),
-// and falls back to a sentinel-file exec probe when none is defined.
+// and falls back to a sentinel-file exec probe when none is defined. It allows
+// 30 minutes, or the workload's own StartupProbe budget when that is longer,
+// since everything the restored container does before it is Ready runs under
+// this probe.
 func EnsureRestoreStartupProbe(container *corev1.Container) {
+	// A workload StartupProbe longer than the restore's 30 minutes keeps its budget.
+	threshold := int32(restoreStartupFailureThreshold)
+	if container.StartupProbe != nil {
+		threshold = max(threshold, startupBudgetSeconds(container.StartupProbe))
+	}
+
 	startup := container.StartupProbe
 	if startup == nil {
 		startup = container.LivenessProbe
@@ -165,7 +181,7 @@ func EnsureRestoreStartupProbe(container *corev1.Container) {
 			},
 			TimeoutSeconds:   1,
 			PeriodSeconds:    1,
-			FailureThreshold: restoreStartupFailureThreshold,
+			FailureThreshold: threshold,
 			SuccessThreshold: 1,
 		}
 		return
@@ -174,9 +190,26 @@ func EnsureRestoreStartupProbe(container *corev1.Container) {
 	startup = startup.DeepCopy()
 	startup.InitialDelaySeconds = 0
 	startup.PeriodSeconds = 1
-	startup.FailureThreshold = restoreStartupFailureThreshold
+	startup.FailureThreshold = threshold
 	startup.SuccessThreshold = 1
 	container.StartupProbe = startup
+}
+
+// startupBudgetSeconds returns the seconds probe allows before it fails the
+// container: its initial delay plus period times failure threshold, with
+// Kubernetes' defaults for an unset period or threshold, capped at the largest
+// int32. probe must be non-nil.
+func startupBudgetSeconds(probe *corev1.Probe) int32 {
+	period := int64(probe.PeriodSeconds)
+	if period <= 0 {
+		period = defaultProbePeriodSeconds
+	}
+	failures := int64(probe.FailureThreshold)
+	if failures <= 0 {
+		failures = defaultProbeFailureThreshold
+	}
+	budget := int64(max(probe.InitialDelaySeconds, 0)) + period*failures
+	return int32(min(budget, math.MaxInt32))
 }
 
 // EnsureIntraPodGPUMemoryService wires the in-pod GMS server sidecar and
