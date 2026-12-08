@@ -281,7 +281,8 @@ model revision, image, parallel layout and dtype. Ranks pair with peers by
 engine rank (the `torch.distributed` rank, 0 without a process group) and
 allocation order, not by GMS device index, which a restore can change; data
 a transfer places at the wrong offset or on the wrong rank fails the
-checksum. The bytes of a slab outside
+checksum. A donor answers peers on `MX_WORKER_GRPC_PORT` plus its rank, so a
+pod runs one engine per port range. The bytes of a slab outside
 live regions are not compared: a pruned pool leaves them stale, and they
 differ between replicas. A rank that owns its server cannot also use an
 operator-managed GMS sidecar.

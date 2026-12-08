@@ -11,6 +11,7 @@ import subprocess
 import sys
 import threading
 import time
+import types
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -330,20 +331,38 @@ def test_donor_serves_its_engine_rank_not_its_gpu_index(monkeypatch, tmp_path):
 def test_donor_answers_on_its_rank_port_not_its_device_port(monkeypatch):
     """A donor on device 3 holding rank 6 serves rank 6 where peers dial it:
     MX_WORKER_GRPC_PORT + 6, while its tensors stay on device 3."""
-    pytest.importorskip("modelexpress")
     from gpu_memory_service.v1.snapshot import mx_source
-    from modelexpress import envs as mx_envs
-    from modelexpress.load_strategy import base as mx_base
-    from modelexpress.metadata import publish as mx_publish
 
     published = {}
 
     def publish(mx_client, manager, tensors, worker_rank, device_id, *args, **kw):
+        # As ModelExpress's publish_metadata_and_ready binds its server.
         published.update(
             rank=worker_rank,
             device=device_id,
-            port=mx_envs.MX_WORKER_GRPC_PORT + device_id,
+            port=int(os.environ["MX_WORKER_GRPC_PORT"]) + device_id,
         )
+
+    # ModelExpress's modules as serve imports them; envs reads the environment
+    # at each access, as ModelExpress's own does.
+    envs = types.ModuleType("modelexpress.envs")
+    envs.__getattr__ = lambda name: int(os.environ[name])
+    stubs = {
+        "modelexpress": types.ModuleType("modelexpress"),
+        "modelexpress.envs": envs,
+        "modelexpress.load_strategy": types.ModuleType("modelexpress.load_strategy"),
+        "modelexpress.load_strategy.base": SimpleNamespace(
+            register_tensors=lambda *args, **kw: None,
+            unpublish_metadata=lambda ctx: None,
+        ),
+        "modelexpress.metadata": types.ModuleType("modelexpress.metadata"),
+        "modelexpress.metadata.publish": SimpleNamespace(
+            publish_metadata_and_ready=publish
+        ),
+    }
+    stubs["modelexpress"].envs = envs
+    for name, module in stubs.items():
+        monkeypatch.setitem(sys.modules, name, module)
 
     vmm = SimpleNamespace(
         ensure_initialized=lambda: None,
@@ -376,9 +395,6 @@ def test_donor_answers_on_its_rank_port_not_its_device_port(monkeypatch):
             accelerator_backend=SimpleNamespace(name="cuda"),
         ),
     )
-    monkeypatch.setattr(mx_base, "register_tensors", lambda *args, **kw: None)
-    monkeypatch.setattr(mx_base, "unpublish_metadata", lambda ctx: None)
-    monkeypatch.setattr(mx_publish, "publish_metadata_and_ready", publish)
     stop = threading.Event()
     stop.set()
 

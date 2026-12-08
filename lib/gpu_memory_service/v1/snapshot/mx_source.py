@@ -77,7 +77,8 @@ def serve(
         # Stop advertising the source before its agent and mappings go away.
         resources.callback(unpublish_metadata, ctx)
         # ModelExpress listens on MX_WORKER_GRPC_PORT + device_id while peers
-        # dial MX_WORKER_GRPC_PORT + rank, so move this process's base.
+        # dial MX_WORKER_GRPC_PORT + rank, so move this process's base. A
+        # donor process serves one device, so this runs once per process.
         os.environ["MX_WORKER_GRPC_PORT"] = str(
             mx_envs.MX_WORKER_GRPC_PORT + rank - ctx.device_id
         )
