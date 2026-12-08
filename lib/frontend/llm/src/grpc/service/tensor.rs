@@ -95,7 +95,7 @@ pub(super) async fn tensor_unary_response(
             response,
             set_raw_output_contents,
         })
-        .map_err(|e| Status::invalid_argument(format!("Failed to parse response: {}", e))),
+        .map_err(|e| Status::internal(format!("Failed to parse response: {}", e))),
         Err(status) => Err(status),
     };
     if let Err(status) = &response {
@@ -638,6 +638,14 @@ impl TryFrom<ExtendedNvCreateTensorResponse> for inference::ModelInferResponse {
         if let Err(e) = response.validate() {
             return Err(anyhow::anyhow!("Invalid NvCreateTensorResponse: {}", e));
         }
+        // KServe has no typed half-precision field, and raw encoding applies to all outputs.
+        let set_raw_output_contents = extended_response.set_raw_output_contents
+            || response.tensors.iter().any(|tensor| {
+                matches!(
+                    tensor.data,
+                    tensor::FlattenTensor::Float16(_) | tensor::FlattenTensor::BFloat16(_)
+                )
+            });
 
         // Convert response-level parameters
         let parameters = convert_dynamo_to_kserve_params(&response.parameters);
@@ -663,7 +671,7 @@ impl TryFrom<ExtendedNvCreateTensorResponse> for inference::ModelInferResponse {
                     parameters: tensor_parameters,
                     ..Default::default()
                 });
-            if extended_response.set_raw_output_contents {
+            if set_raw_output_contents {
                 infer_response.add_raw_output_contents(tensor)?;
             } else {
                 infer_response.fill_last_tensor_contents(tensor)?;
@@ -1116,6 +1124,54 @@ mod tests {
             "error must point users at `raw_output_contents`, got: {}",
             err
         );
+    }
+
+    #[test]
+    fn half_precision_output_selects_raw_encoding_for_every_tensor() {
+        for half_output in [
+            tensor::FlattenTensor::Float16(vec![f16::from_f32(1.0)]),
+            tensor::FlattenTensor::BFloat16(vec![bf16::from_f32(1.0)]),
+        ] {
+            let expected_half_bytes = match &half_output {
+                tensor::FlattenTensor::Float16(values) => values[0].to_le_bytes(),
+                tensor::FlattenTensor::BFloat16(values) => values[0].to_le_bytes(),
+                _ => unreachable!(),
+            };
+            let tensors = [tensor::FlattenTensor::Float32(vec![1.0]), half_output]
+                .into_iter()
+                .enumerate()
+                .map(|(index, data)| tensor::Tensor {
+                    metadata: tensor_model::TensorMetadata {
+                        name: format!("output_{index}"),
+                        data_type: data.data_type(),
+                        shape: vec![1],
+                        parameters: Default::default(),
+                    },
+                    data,
+                })
+                .collect();
+            let response =
+                inference::ModelInferResponse::try_from(ExtendedNvCreateTensorResponse {
+                    response: NvCreateTensorResponse {
+                        id: None,
+                        model: "mixed-output".to_string(),
+                        tensors,
+                        parameters: Default::default(),
+                    },
+                    set_raw_output_contents: false,
+                })
+                .expect("mixed half-precision output");
+            assert!(
+                response
+                    .outputs
+                    .iter()
+                    .all(|output| output.contents.is_none())
+            );
+            assert_eq!(
+                response.raw_output_contents,
+                vec![1.0_f32.to_le_bytes().to_vec(), expected_half_bytes.to_vec()]
+            );
+        }
     }
 
     #[test]

@@ -1366,7 +1366,7 @@ mod unary_tensor_metrics_tests {
     use inference::grpc_inference_service_server::GrpcInferenceService;
     use std::{sync::Arc, time::Duration};
 
-    struct TensorEngine(FlattenTensor);
+    struct TensorEngine(FlattenTensor, Vec<i64>);
 
     #[async_trait::async_trait]
     impl
@@ -1388,7 +1388,7 @@ mod unary_tensor_metrics_tests {
                     metadata: TensorMetadata {
                         name: "output".to_string(),
                         data_type: self.0.data_type(),
-                        shape: vec![1],
+                        shape: self.1.clone(),
                         parameters: Default::default(),
                     },
                     data: self.0.clone(),
@@ -1405,28 +1405,36 @@ mod unary_tensor_metrics_tests {
     #[tokio::test]
     async fn unary_tensor_metrics_include_response_conversion() {
         const MODEL: &str = "unary-tensor-metrics";
-        for (output, datatype, bytes) in [
+        for (output, datatype, bytes, shape) in [
             (
                 FlattenTensor::Float16(vec![half::f16::from_f32(1.0)]),
                 "FP16",
                 vec![0, 0x3c],
+                vec![1],
             ),
             (
                 FlattenTensor::BFloat16(vec![half::bf16::from_f32(1.0)]),
                 "BF16",
                 vec![0x80, 0x3f],
+                vec![1],
             ),
             (
                 FlattenTensor::Float32(vec![1.0]),
                 "FP32",
                 1.0_f32.to_le_bytes().to_vec(),
+                vec![1],
             ),
+            (FlattenTensor::Float32(vec![1.0]), "FP32", vec![], vec![2]),
         ] {
             for is_raw in [false, true] {
                 let svc = KserveService::builder().build().expect("build service");
                 svc.state()
                     .manager()
-                    .add_tensor_model(MODEL, "test", Arc::new(TensorEngine(output.clone())))
+                    .add_tensor_model(
+                        MODEL,
+                        "test",
+                        Arc::new(TensorEngine(output.clone(), shape.clone())),
+                    )
                     .expect("register tensor engine");
                 let request = inference::ModelInferRequest {
                     model_name: MODEL.to_string(),
@@ -1457,11 +1465,12 @@ mod unary_tensor_metrics_tests {
                 )
                 .await
                 .expect("unary request timed out");
-                let is_success = is_raw || datatype == "FP32";
+                let is_success = shape == [1];
                 if is_success {
                     let response = result.expect("valid output").into_inner();
                     assert_eq!(response.outputs[0].datatype, datatype);
-                    if is_raw {
+                    if is_raw || datatype != "FP32" {
+                        assert!(response.outputs[0].contents.is_none());
                         assert_eq!(response.raw_output_contents, vec![bytes.clone()]);
                     } else {
                         assert_eq!(
@@ -1474,9 +1483,9 @@ mod unary_tensor_metrics_tests {
                         );
                     }
                 } else {
-                    let error = result.expect_err("typed half output must be rejected");
-                    assert_eq!(error.code(), tonic::Code::InvalidArgument);
-                    assert!(error.message().contains("raw_output_contents"));
+                    let error = result.expect_err("malformed worker output must be rejected");
+                    assert_eq!(error.code(), tonic::Code::Internal);
+                    assert!(error.message().contains("Invalid NvCreateTensorResponse"));
                 }
                 let metrics = svc.state().metrics_clone();
                 assert_eq!(metrics.get_inflight_count(MODEL), 0);
@@ -1496,9 +1505,19 @@ mod unary_tensor_metrics_tests {
                         &Endpoint::Tensor,
                         &RequestType::Unary,
                         &RequestStatus::Error,
-                        &ErrorType::Validation
+                        &ErrorType::Internal
                     ),
                     u64::from(!is_success)
+                );
+                assert_eq!(
+                    metrics.get_request_counter(
+                        MODEL,
+                        &Endpoint::Tensor,
+                        &RequestType::Unary,
+                        &RequestStatus::Error,
+                        &ErrorType::Validation
+                    ),
+                    0
                 );
             }
         }
