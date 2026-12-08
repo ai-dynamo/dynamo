@@ -512,6 +512,85 @@ def test_standalone_queue_drain_prices_uniform_prefill_admission(
     ] == expected[:2]
 
 
+@pytest.mark.parametrize(
+    "other_count, other_tokens, other_variance",
+    [(0, 0, 0.0), (1, 64, 0.0), (2, 128, 16.0)],
+    ids=["idle", "shorter-prompt", "unknown-layout"],
+)
+def test_standalone_queue_preserves_rank_local_prompt_sizes(
+    other_count, other_tokens, other_variance
+):
+    model, forward = _model(
+        worker_type="aggregated",
+        estimate=lambda _: 10.0,
+        attention_dp_size=2,
+        max_num_batched_tokens=256,
+        prefill_shares_decode_budget=False,
+        prefill_chunk_size=0,
+    )
+    snapshots = [
+        ForwardPassMetrics(
+            dp_rank=0,
+            queued_requests=QueuedRequestMetrics(
+                num_prefill_requests=3, sum_prefill_tokens=480
+            ),
+        ),
+        ForwardPassMetrics(
+            dp_rank=1,
+            queued_requests=QueuedRequestMetrics(
+                num_prefill_requests=other_count,
+                sum_prefill_tokens=other_tokens,
+                var_prefill_length=other_variance,
+            ),
+        ),
+    ]
+
+    assert model.get_queued_prefill_time(snapshots) == pytest.approx(0.03)
+    assert [
+        call[0]["scheduled_requests"]["sum_prefill_tokens"]
+        for call in forward.estimate_calls
+    ] == [160] * len(forward.estimate_calls)
+    assert (
+        forward.estimate_calls[0][1]["scheduled_requests"]["sum_prefill_tokens"]
+        == other_tokens
+    )
+
+
+def test_chunked_queue_prices_rank_local_padding_and_tail_steps():
+    model, forward = _model(
+        worker_type="aggregated",
+        estimate=lambda _: 10.0,
+        attention_dp_size=2,
+        max_num_batched_tokens=16,
+        prefill_shares_decode_budget=False,
+        prefill_chunk_size=16,
+        prefill_page_size=4,
+    )
+    snapshots = [
+        ForwardPassMetrics(
+            dp_rank=rank,
+            queued_requests=QueuedRequestMetrics(
+                num_prefill_requests=count, sum_prefill_tokens=count * isl
+            ),
+        )
+        for rank, (count, isl) in enumerate(((5, 9), (3, 17)))
+    ]
+
+    assert model.get_queued_prefill_time(snapshots) == pytest.approx(0.04)
+    assert [
+        [
+            (row["num_prefill_requests"], row["sum_prefill_tokens"])
+            for row in (rank["scheduled_requests"] for rank in call)
+        ]
+        for call in forward.estimate_calls
+    ] == [
+        [(2, 13), (1, 16)],
+        [(2, 13), (2, 13)],
+        [(2, 10), (2, 13)],
+        [(1, 9), (1, 9)],
+    ]
+
+
 def test_standalone_prefill_carries_partial_prompts_into_next_step():
     model, forward = _model(
         worker_type="aggregated",
@@ -532,20 +611,27 @@ def test_standalone_prefill_carries_partial_prompts_into_next_step():
     ] == [(2, 256), (2, 224)]
 
 
-@pytest.mark.parametrize("max_num_seqs", [31, 4096])
-def test_mixed_capacity_search_keeps_legal_batches_under_chunk_budget(max_num_seqs):
+@pytest.mark.parametrize(
+    "max_num_seqs, chunk, page, expected_batch",
+    [(31, 32, 1, 30), (4096, 32, 1, 30), (4096, 128, 64, 64)],
+    ids=["small-search", "large-search", "whole-page-headroom"],
+)
+def test_mixed_capacity_search_keeps_legal_batches_under_chunk_budget(
+    max_num_seqs, chunk, page, expected_batch
+):
     model, _ = _model(
         worker_type="aggregated",
         estimate=lambda _: 10.0,
         max_num_batched_tokens=16384,
         max_num_seqs=max_num_seqs,
-        prefill_chunk_size=32,
+        prefill_chunk_size=chunk,
+        prefill_page_size=page,
     )
 
     capacity = model.find_engine_capacity_rps(EngineCapacityRequest(isl=16, osl=256))
 
     assert capacity is not None
-    assert capacity.rps == pytest.approx(30 / (256 * 0.01))
+    assert capacity.rps == pytest.approx(expected_batch / (256 * 0.01))
 
 
 def test_separate_prefill_mode_prices_aggregate_capacity_as_separate_steps():
@@ -632,6 +718,129 @@ def test_agg_load_scaling_keeps_budget_saturated_prefill_vote(
     else:
         assert result is not None
         assert result.num_decode == expected
+
+
+def _sglang_agg_state(monkeypatch, *, ranks, ttft_ms, mixed, budget, chunk, page):
+    monkeypatch.setattr(
+        engine_query.AISForwardPassPerfModel,
+        "best_available",
+        lambda _: _FakeForwardPassModel(lambda _metrics: 10.0),
+    )
+    config = PlannerConfig.model_construct(
+        mode="agg",
+        backend="sglang",
+        optimization_target="sla",
+        ttft_ms=ttft_ms,
+        itl_ms=50.0,
+        enable_throughput_scaling=False,
+        min_endpoint=1,
+        ais_perf_model=AISPerfModelSpec(
+            roles={
+                "aggregated": {
+                    "model": "Qwen/Qwen3-0.6B",
+                    "system": "h200_sxm",
+                    "backend": "sglang",
+                    "attention_dp": ranks,
+                    "estimation_mode": "fpm_regression",
+                }
+            },
+        ),
+    )
+    state = PlannerScalingState(
+        config,
+        WorkerCapabilities(
+            decode=EngineCapabilities(
+                max_num_batched_tokens=budget,
+                max_num_seqs=128,
+                max_kv_tokens=100_000,
+                sglang_mixed_chunk=mixed,
+                sglang_prefill_chunk_size=chunk,
+                sglang_prefill_page_size=page,
+            )
+        ),
+    )
+    state._num_d_workers = 2
+    return state
+
+
+def _observe_sglang_prefill(state, ranks, isl):
+    state._agg_regression.add_observations(
+        {
+            ("0", rank): ForwardPassMetrics(
+                worker_id="0",
+                dp_rank=rank,
+                scheduled_requests=ScheduledRequestMetrics(
+                    num_prefill_requests=1,
+                    sum_prefill_tokens=isl,
+                ),
+            )
+            for rank in range(ranks)
+        }
+    )
+
+
+@pytest.mark.parametrize("short_tokens", [0, 64])
+def test_uneven_rank_prefill_still_votes_to_scale_up(monkeypatch, short_tokens):
+    state = _sglang_agg_state(
+        monkeypatch, ranks=2, ttft_ms=35.0, mixed=False, budget=256, chunk=0, page=1
+    )
+    _observe_sglang_prefill(state, ranks=2, isl=160)
+    snapshots = {
+        (worker, rank): ForwardPassMetrics(
+            worker_id=worker,
+            dp_rank=rank,
+            scheduled_requests=ScheduledRequestMetrics(
+                num_decode_requests=5,
+                sum_decode_kv_tokens=50,
+            ),
+            queued_requests=QueuedRequestMetrics(
+                num_prefill_requests=count,
+                sum_prefill_tokens=tokens,
+            ),
+        )
+        for worker in ("0", "1")
+        for rank, (count, tokens) in enumerate(
+            ((3, 480), (int(short_tokens > 0), short_tokens))
+        )
+    }
+
+    result = state._advance_load_agg(FpmObservations(decode=snapshots))
+
+    assert state._diag_estimated_ttft_ms == pytest.approx(40.0)
+    assert result is not None
+    assert result.num_decode == 3
+
+
+@pytest.mark.parametrize("decodes, desired", [(40, None), (32, 1)])
+def test_mixed_prefill_consolidation_requires_a_whole_page(
+    monkeypatch, decodes, desired
+):
+    state = _sglang_agg_state(
+        monkeypatch, ranks=1, ttft_ms=100.0, mixed=True, budget=1024, chunk=128, page=64
+    )
+    _observe_sglang_prefill(state, ranks=1, isl=65)
+    snapshots = {
+        (worker, 0): ForwardPassMetrics(
+            worker_id=worker,
+            scheduled_requests=ScheduledRequestMetrics(
+                num_decode_requests=decodes,
+                sum_decode_kv_tokens=decodes * 10,
+            ),
+            queued_requests=QueuedRequestMetrics(
+                num_prefill_requests=1, sum_prefill_tokens=65
+            ),
+        )
+        for worker in ("0", "1")
+    }
+
+    result = state._advance_load_agg(FpmObservations(decode=snapshots))
+
+    if desired is None:
+        assert result is None
+        assert state._diag_load_reason == "scale_down_refused_consolidation"
+    else:
+        assert result is not None
+        assert result.num_decode == desired
 
 
 @pytest.mark.parametrize(
