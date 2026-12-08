@@ -386,7 +386,7 @@ func TestDynamoGraphDeploymentGroveMultinodeRestartAnnotation(t *testing.T) {
 		newDGD := oldDGD.DeepCopy()
 		newDGD.Annotations[consts.KubeAnnotationDynamoKubeDiscoveryMode] = "container"
 		newDGD.Spec.Components[1].Experimental = &nvidiacomv1beta1.ExperimentalSpec{Failover: &nvidiacomv1beta1.FailoverSpec{Mode: nvidiacomv1beta1.GMSModeIntraPod}}
-		handler := NewDynamoGraphDeploymentHandler(newGroveTopologyTestManager(t), "system:serviceaccount:dynamo:dynamo-operator")
+		handler := NewDynamoGraphDeploymentHandler(newGroveTopologyTestManager(t), &configv1alpha1.OperatorConfiguration{}, "system:serviceaccount:dynamo:dynamo-operator")
 		_, err := handler.ValidateUpdate(dgdAdmissionContext(admissionv1.Update, nvidiacomv1beta1.DynamoGraphDeploymentGVK), oldDGD, newDGD)
 		if err == nil || !strings.Contains(err.Error(), `component "worker" uses failover`) {
 			t.Fatalf("ValidateUpdate() error = %v, want failover rejection naming worker", err)
