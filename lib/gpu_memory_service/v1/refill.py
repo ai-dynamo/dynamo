@@ -274,10 +274,7 @@ def fill_from_peer(
         NoPeerError: No peer served the key within ``config.wait_s``. Any
             other failure raises at once.
     """
-    from gpu_memory_service.snapshot.backends.mx import (
-        MXTransferBackend,
-        NoSourceError,
-    )
+    from gpu_memory_service.snapshot.backends.mx import MXTransferBackend, NoSourceError
 
     index = gms_device(cuda_device)
     sources = [
