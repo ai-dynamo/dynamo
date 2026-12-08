@@ -268,8 +268,9 @@ child process, so the weights are freed with it:
 - With no peer by then, `GMSV1Worker` leaves the weights mapped and
   uncommitted, reloads them from the model files with vLLM's
   `reload_weights()`, compares every region with its pre-suspend checksum,
-  and only then commits and starts serving them. Without `GMSV1Worker` the
-  resume fails.
+  and only then commits and starts serving them. Without `GMSV1Worker`, or
+  with a speculative draft, whose weights `reload_weights()` does not restore,
+  the resume fails.
 - A failed transfer or a checksum mismatch fails the resume, and the worker
   exits before it maps a partial or wrong weights domain. A failed reload
   fails the wake-up and leaves the weights uncommitted.

@@ -71,7 +71,8 @@ def test_v1_worker_uses_upstream_sleep_backend_accessor(monkeypatch):
     worker = gms_v1_worker.GMSV1Worker.__new__(gms_v1_worker.GMSV1Worker)
     worker._sleep_mode_backend = backend
     worker.vllm_config = SimpleNamespace(
-        model_config=SimpleNamespace(enable_sleep_mode=True)
+        model_config=SimpleNamespace(enable_sleep_mode=True),
+        speculative_config=None,
     )
     worker.model_runner = SimpleNamespace(get_model=Mock())
 
@@ -90,6 +91,23 @@ def test_v1_worker_uses_upstream_sleep_backend_accessor(monkeypatch):
         worker._maybe_get_memory_pool_context("kv_cache")
         is backend.capture_kv_cache.return_value
     )
+
+
+def test_v1_worker_with_a_draft_does_not_reload_without_a_peer(monkeypatch):
+    """reload_weights restores only the target, so a draft's weights could never
+    match their checksums: such a worker's resume with no peer fails instead."""
+    monkeypatch.setattr(gms_v1_worker.Worker, "init_device", lambda _: None)
+    backend = Mock()
+    worker = gms_v1_worker.GMSV1Worker.__new__(gms_v1_worker.GMSV1Worker)
+    worker._sleep_mode_backend = backend
+    worker.vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(enable_sleep_mode=True),
+        speculative_config=SimpleNamespace(method="dspark"),
+    )
+
+    worker.init_device()
+
+    backend.enable_reload_without_peer.assert_not_called()
 
 
 @pytest.mark.parametrize("pending", [True, False])
