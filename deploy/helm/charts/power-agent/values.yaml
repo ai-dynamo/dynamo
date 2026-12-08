@@ -201,6 +201,16 @@ rbac:
   # overrides this to true automatically — see dev.namespaceRestrictedOverride.
   namespaceRestricted: false
 
+# Admission policy that ties every DynamoGPUSettings write to the power controller it
+# names (DEP #17919, section 3 "Who may write as a controller"). The writer must hold
+# the verb `use` on `dynamopowercontrollers` (group nvidia.com) with the object's
+# controller as the resource name; a controller's install grants this for its own name.
+# It is cluster-scoped, so it renders only with cluster-wide RBAC
+# (rbac.namespaceRestricted=false, not dev mode). Needs Kubernetes 1.30 or later,
+# Dynamo's minimum. See files/gpu-settings-admission-policy.yaml.
+gpuSettingsPolicy:
+  enabled: true
+
 # Production DaemonSet mode. Mutually exclusive with dev.enabled.
 daemonset:
   enabled: true

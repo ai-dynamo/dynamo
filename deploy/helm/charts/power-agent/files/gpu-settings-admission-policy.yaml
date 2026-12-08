@@ -1,0 +1,62 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Ties every DynamoGPUSettings write to the controller it names. RBAC decides who may
+# write these objects, but it cannot look inside one, so without this policy any writer
+# could put another controller's name in spec.controller: edit that controller's object
+# in place, or create an overlapping one, which drops its caps through the conflict rule.
+#
+# The writer must hold the verb "use" on dynamopowercontrollers (group nvidia.com) with
+# the object's controller as the resource name, in the object's namespace, the pattern
+# Kubernetes uses for certificate signers. A controller's install grants that for its own
+# name only. Holders of wildcard permissions (cluster admins, the garbage collector, the
+# namespace controller) may still update and delete, and any delete passes while the
+# namespace is being deleted.
+#
+# templates/gpu-settings-admission-policy.yaml renders this file, and the operator's
+# envtests load it directly, so keep it plain YAML with no template directives.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: dynamo-gpu-settings-controller-name
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["nvidia.com"]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
+        resources: ["dynamogpusettings"]
+  variables:
+    # On a delete only the old object exists.
+    - name: settings
+      expression: "request.operation == 'DELETE' ? oldObject : object"
+    - name: mayUseName
+      expression: >-
+        authorizer.group('nvidia.com').resource('dynamopowercontrollers')
+        .namespace(variables.settings.metadata.namespace)
+        .name(variables.settings.spec.controller).check('use').allowed()
+    # A request for group "*" and resource "*" matches only wildcard RBAC rules.
+    - name: wildcardWriter
+      expression: >-
+        request.operation != 'CREATE' &&
+        authorizer.group('*').resource('*')
+        .check(request.operation == 'DELETE' ? 'delete' : 'update').allowed()
+    - name: namespaceDeleting
+      expression: >-
+        request.operation == 'DELETE' && has(namespaceObject.metadata.deletionTimestamp)
+  validations:
+    - expression: "variables.mayUseName || variables.wildcardWriter || variables.namespaceDeleting"
+      messageExpression: >-
+        "only a writer that may use the power controller name '" + variables.settings.spec.controller +
+        "' (verb use on dynamopowercontrollers in namespace " + variables.settings.metadata.namespace +
+        ") may " + request.operation.lowerAscii() + " this DynamoGPUSettings"
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: dynamo-gpu-settings-controller-name
+spec:
+  policyName: dynamo-gpu-settings-controller-name
+  validationActions: [Deny]

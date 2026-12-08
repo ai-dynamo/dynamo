@@ -1,0 +1,17 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+{{ if and .Values.gpuSettingsPolicy.enabled (ne (include "power-agent.effectiveNamespaceRestricted" .) "true") }}
+{{- /*
+The policy lives in files/ as plain YAML so that the operator's envtests can load the same
+text. Each document gets this chart's labels; the names stay fixed because both objects are
+cluster-scoped and one policy serves the whole cluster.
+*/ -}}
+{{- range $doc := regexSplit "(?m)^---\\s*$" ($.Files.Get "files/gpu-settings-admission-policy.yaml") -1 }}
+{{- $obj := fromYaml $doc }}
+{{- if $obj }}
+---
+{{- $_ := set $obj.metadata "labels" (include "power-agent.labels" $ | fromYaml) }}
+{{ toYaml $obj }}
+{{- end }}
+{{- end }}
+{{- end }}

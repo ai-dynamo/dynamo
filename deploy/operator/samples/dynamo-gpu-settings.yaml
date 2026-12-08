@@ -18,6 +18,12 @@ rules:
   - apiGroups: ["nvidia.com"]
     resources: ["dynamogpusettings"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  # Lets this ServiceAccount write objects that name power.example.com. The
+  # admission policy in power-agent's chart refuses any other name.
+  - apiGroups: ["nvidia.com"]
+    resources: ["dynamopowercontrollers"]
+    resourceNames: ["power.example.com"]
+    verbs: ["use"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

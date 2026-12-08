@@ -1,0 +1,74 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Rendering of the DynamoGPUSettings admission policy. Its behaviour (who may write which
+# controller name) is tested against a real API server in the operator's envtests
+# (deploy/operator/internal/webhook/validation/dynamogpusettings_policy_envtest_test.go).
+
+suite: DynamoGPUSettings admission policy
+templates:
+  - templates/gpu-settings-admission-policy.yaml
+release:
+  name: power-agent
+  namespace: dynamo-system
+set:
+  image.tag: v1.0.0
+
+tests:
+  - it: renders the policy and its binding by default
+    asserts:
+      - hasDocuments:
+          count: 2
+      - isKind:
+          of: ValidatingAdmissionPolicy
+        documentIndex: 0
+      - equal:
+          path: metadata.name
+          value: dynamo-gpu-settings-controller-name
+        documentIndex: 0
+      - equal:
+          path: spec.matchConstraints.resourceRules[0].resources[0]
+          value: dynamogpusettings
+        documentIndex: 0
+      - equal:
+          path: spec.failurePolicy
+          value: Fail
+        documentIndex: 0
+      - equal:
+          path: metadata.labels["app.kubernetes.io/name"]
+          value: power-agent
+        documentIndex: 0
+      - isKind:
+          of: ValidatingAdmissionPolicyBinding
+        documentIndex: 1
+      - equal:
+          path: spec.policyName
+          value: dynamo-gpu-settings-controller-name
+        documentIndex: 1
+      - equal:
+          path: spec.validationActions[0]
+          value: Deny
+        documentIndex: 1
+
+  - it: renders nothing when the policy is turned off
+    set:
+      gpuSettingsPolicy.enabled: false
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: renders nothing with namespace-restricted RBAC, which serves only the annotation path
+    set:
+      rbac.namespaceRestricted: true
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: renders nothing in dev mode, which is namespace-restricted by default
+    set:
+      daemonset.enabled: false
+      dev.enabled: true
+      dev.nodeName: ci-node
+    asserts:
+      - hasDocuments:
+          count: 0
