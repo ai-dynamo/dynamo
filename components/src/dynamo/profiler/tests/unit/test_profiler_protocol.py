@@ -950,6 +950,71 @@ def test_build_dgd_config_sglang_translates_removed_dp_attention_args(
     assert container["resources"]["limits"]["nvidia.com/gpu"] == "4"
 
 
+@pytest.mark.parametrize("dp_args", [["--dp-size="], ["--dp-size"]])
+def test_build_dgd_config_sglang_rejects_empty_dp_size_with_dp_attention(
+    dp_args: list[str],
+) -> None:
+    """An empty legacy DP size must fail instead of becoming attention DP 1."""
+    modifier = CONFIG_MODIFIERS["sglang"]
+    with pytest.raises(ValueError, match="must have an integer value"):
+        modifier.build_dgd_config(
+            mode="disagg",
+            model_name="Qwen/Qwen3-30B-A3B",
+            image="example/sglang:test",
+            prefill_cli_args=["--enable-dp-attention", *dp_args],
+            decode_cli_args=["--max-running-requests", "512"],
+        )
+
+
+@pytest.mark.parametrize(
+    "mode, role", [("agg", "worker"), ("disagg", "decode"), ("disagg", "prefill")]
+)
+def test_build_dgd_config_sglang_splits_removed_disable_cuda_graph(
+    mode: str, role: str
+) -> None:
+    """SGLang 1.0.0 removed --disable-cuda-graph; emit both per-phase flags."""
+    modifier = CONFIG_MODIFIERS["sglang"]
+    worker_args = ["--max-running-requests", "1", "--disable-cuda-graph"]
+    dgd_config = modifier.build_dgd_config(
+        mode=mode,
+        model_name="Qwen/Qwen3-0.6B",
+        image="example/sglang:test",
+        agg_cli_args=list(worker_args),
+        prefill_cli_args=list(worker_args),
+        decode_cli_args=list(worker_args),
+    )
+
+    args = _main_container(_component_by_type(dgd_config, role))["args"]
+
+    assert "--disable-cuda-graph" not in args
+    assert args.count("--disable-decode-cuda-graph") == 1
+    assert args.count("--disable-prefill-cuda-graph") == 1
+    # With CUDA graphs off, prefill needs no safe capture batch size.
+    assert "--cuda-graph-bs-decode" not in args
+
+
+def test_sglang_tp_setter_clears_attention_dp() -> None:
+    """Pure TP must not keep attention DP from a translated config."""
+    modifier = CONFIG_MODIFIERS["sglang"]
+    config = modifier.load_default_config(mode="disagg")
+    component = _component_by_type(config, "decode")
+    _main_container(component)["args"] = [
+        "--tp",
+        "4",
+        "--attn-dp-size",
+        "4",
+        "--attention-data-parallel-size",
+        "4",
+    ]
+
+    result = modifier.set_config_tp_size(config, tp_size=2, num_gpus_per_node=8)
+    args = _main_container(_component_by_type(result, "decode"))["args"]
+
+    assert args[args.index("--tp") + 1] == "2"
+    assert "--attn-dp-size" not in args
+    assert "--attention-data-parallel-size" not in args
+
+
 def test_sglang_prefill_dp_limits_use_attn_dp_size() -> None:
     normalized = _normalize_prefill_dp_limits(
         ["--attn-dp-size", "2", "--max-running-requests", "1"]

@@ -79,9 +79,28 @@ _LEGACY_CUDA_GRAPH_ARGS = {
 }
 
 
+# SGLang 1.0.0 removed --disable-cuda-graph in favor of per-phase flags.
+_SPLIT_DISABLE_CUDA_GRAPH_ARGS = (
+    "--disable-decode-cuda-graph",
+    "--disable-prefill-cuda-graph",
+)
+
+
 def _rename_legacy_cuda_graph_args(args: list[str]) -> list[str]:
+    parsed_args = break_arguments(args)
     renamed: list[str] = []
-    for arg in break_arguments(args):
+    for arg in parsed_args:
+        if arg == "--disable-cuda-graph":
+            logger.info(
+                "Replacing removed SGLang arg --disable-cuda-graph with %s",
+                " ".join(_SPLIT_DISABLE_CUDA_GRAPH_ARGS),
+            )
+            renamed.extend(
+                flag
+                for flag in _SPLIT_DISABLE_CUDA_GRAPH_ARGS
+                if flag not in parsed_args and flag not in renamed
+            )
+            continue
         name, sep, value = arg.partition("=")
         new_name = _LEGACY_CUDA_GRAPH_ARGS.get(name)
         if new_name is not None:
@@ -96,7 +115,10 @@ def _rename_legacy_cuda_graph_args(args: list[str]) -> list[str]:
 def _translate_legacy_dp_attention_args(args: list[str]) -> list[str]:
     if "--enable-dp-attention" not in args:
         return args
-    dp_size = _arg_value_any(args, _LEGACY_DP_ARGS) or "1"
+    dp_size = _arg_value_any(args, _LEGACY_DP_ARGS)
+    if not dp_size and any(_has_arg(args, key) for key in _LEGACY_DP_ARGS):
+        raise ValueError("SGLang data parallel size must have an integer value")
+    dp_size = dp_size or "1"
     translated = [arg for arg in args if arg != "--enable-dp-attention"]
     for key in _LEGACY_DP_ARGS:
         translated = remove_all_argument_occurrences(translated, key)
@@ -113,8 +135,9 @@ def _translate_legacy_dp_attention_args(args: list[str]) -> list[str]:
 def _ensure_safe_prefill_cuda_graph_bs(args: list[str]) -> list[str]:
     args = list(args)
     parsed_args = break_arguments(args)
-    if _has_arg(parsed_args, "--cuda-graph-bs-decode") or _has_arg(
-        parsed_args, "--disable-cuda-graph"
+    if _has_arg(parsed_args, "--cuda-graph-bs-decode") or any(
+        _has_arg(parsed_args, key)
+        for key in ("--disable-cuda-graph", "--disable-decode-cuda-graph")
     ):
         return args
 
@@ -414,6 +437,12 @@ class SGLangConfigModifier(BaseConfigModifier):
         args = remove_valued_arguments(args, "--dp")
         args = remove_valued_arguments(args, "--dp-size")
         args = remove_valued_arguments(args, "--data-parallel-size")
+
+        # Pure TP has no attention DP.
+        for flag in _ATTN_DP_ARGS:
+            args = remove_valued_arguments(args, flag)
+        if "--enable-dp-attention" in args:
+            args.remove("--enable-dp-attention")
 
         get_main_container(worker_service).args = args
         setup_worker_component_resources(worker_service, tp_size, num_gpus_per_node)
