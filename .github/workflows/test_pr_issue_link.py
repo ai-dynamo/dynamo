@@ -99,6 +99,7 @@ class FakeApi:
         self.permission_calls: list[str] = []
         self.projects = projects or {}
         self.project_calls: list[str] = []
+        self.project_auth_headers: list[str] = []
 
     def verify_github_issue(
         self, repo: str, number: str, token: str
@@ -120,9 +121,10 @@ class FakeApi:
         return self.linear.get(identifier, self.default_linear)
 
     def linear_issue_has_project(
-        self, identifier: str, api_key: str
+        self, identifier: str, auth_header: str
     ) -> tuple[bool, bool]:
         self.project_calls.append(identifier)
+        self.project_auth_headers.append(auth_header)
         return self.projects.get(identifier, (True, True))
 
     def has_repo_write_permission(self, repo: str, username: str, token: str) -> bool:
@@ -1059,4 +1061,69 @@ def test_main_fetches_oauth_token_lazily(monkeypatch: pytest.MonkeyPatch) -> Non
     )
     assert code == 0
     assert token_calls == [("cid", "csec")]
-    assert api.linear_auth_headers == ["Bearer oauth-tok", "Bearer oauth-tok"]
+    assert api.linear_auth_headers == [
+        "Bearer oauth-tok",
+        "linear-key",
+        "Bearer oauth-tok",
+    ]
+
+
+def test_main_falls_back_to_api_key_on_oauth_failure_and_private_team(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # (a) OAuth token exchange fails -> warns and falls back to LINEAR_API_KEY.
+    monkeypatch.setattr(pr_issue_link, "fetch_linear_token", lambda *_: "")
+    api = FakeApi(linear={"DYN-42": (True, True)})
+    code, api = run(
+        monkeypatch,
+        api,
+        PR_BODY="Closes DYN-42",
+        LINEAR_CLIENT_ID="cid",
+        LINEAR_CLIENT_SECRET="csec",
+        LINEAR_API_KEY="lin_api_key",
+    )
+    assert code == 0
+    assert "::warning::Linear OAuth2 token exchange failed;" in capsys.readouterr().out
+    assert api.linear_auth_headers == ["lin_api_key"]
+    assert api.project_auth_headers == ["lin_api_key"]
+
+    # (b) OAuth succeeds, but private-team issue is not visible to OAuth app ->
+    # retries with LINEAR_API_KEY and passes LINEAR_API_KEY to project_warning.
+    monkeypatch.setattr(pr_issue_link, "fetch_linear_token", lambda *_: "oauth-tok")
+    verify_calls: list[tuple[str, str]] = []
+    project_calls: list[tuple[str, str]] = []
+
+    def fake_verify(identifier: str, auth_header: str) -> tuple[bool, bool]:
+        verify_calls.append((identifier, auth_header))
+        if auth_header == "Bearer oauth-tok":
+            return False, True
+        return auth_header == "lin_api_key", True
+
+    def fake_has_project(identifier: str, auth_header: str) -> tuple[bool, bool]:
+        project_calls.append((identifier, auth_header))
+        return True, True
+
+    api = FakeApi()
+    monkeypatch.setattr(pr_issue_link, "verify_github_issue", api.verify_github_issue)
+    monkeypatch.setattr(pr_issue_link, "repo_visible", api.repo_visible)
+    monkeypatch.setattr(pr_issue_link, "verify_linear_issue", fake_verify)
+    monkeypatch.setattr(pr_issue_link, "linear_issue_has_project", fake_has_project)
+    monkeypatch.setattr(
+        pr_issue_link, "has_repo_write_permission", api.has_repo_write_permission
+    )
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+    for key, value in {
+        **ENV_DEFAULTS,
+        "PR_BODY": "Closes PRIV-9",
+        "LINEAR_CLIENT_ID": "cid",
+        "LINEAR_CLIENT_SECRET": "csec",
+        "LINEAR_API_KEY": "lin_api_key",
+    }.items():
+        monkeypatch.setenv(key, value)
+
+    assert pr_issue_link.main() == 0
+    assert verify_calls == [
+        ("PRIV-9", "Bearer oauth-tok"),
+        ("PRIV-9", "lin_api_key"),
+    ]
+    assert project_calls == [("PRIV-9", "lin_api_key")]

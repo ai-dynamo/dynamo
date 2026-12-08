@@ -233,6 +233,10 @@ def resolve_linear_auth(client_id: str, client_secret: str, api_key: str) -> str
         token = fetch_linear_token(client_id, client_secret)
         if token:
             return f"Bearer {token}"
+        print(
+            "::warning::Linear OAuth2 token exchange failed; "
+            "falling back to LINEAR_API_KEY if set."
+        )
     if api_key:
         return api_key
     return ""
@@ -461,6 +465,7 @@ def main() -> int:
     )
     fork_linear_ids: list[str] = []
     verified_linear = ""
+    verified_linear_auth = ""
     decided_linear = False
     for identifier in all_linear_ids[:MAX_CANDIDATES]:
         if verified:
@@ -476,10 +481,17 @@ def main() -> int:
             # pass, having made no API call at all.
             decided_linear = True
             continue
+        used_auth = linear_auth
         exists, api_ok = verify_linear_issue(identifier, linear_auth)
+        if not exists and api_ok and linear_auth.startswith("Bearer ") and linear_key:
+            fallback_exists, fallback_ok = verify_linear_issue(identifier, linear_key)
+            if fallback_exists or not fallback_ok:
+                exists, api_ok = fallback_exists, fallback_ok
+                used_auth = linear_key
         if exists:
             verified.append(f"Linear issue {identifier}")
             verified_linear = identifier
+            verified_linear_auth = used_auth
         elif not api_ok:
             unverified.append(f"Linear reference {identifier} (not verified)")
         else:
@@ -502,7 +514,9 @@ def main() -> int:
 
     if verified:
         warning = (
-            project_warning(verified_linear, linear_auth) if verified_linear else []
+            project_warning(verified_linear, verified_linear_auth)
+            if verified_linear
+            else []
         )
         summarize(
             ["### PR issue link: found", ""] + [f"- {v}" for v in verified] + warning
