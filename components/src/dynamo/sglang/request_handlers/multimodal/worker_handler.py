@@ -98,7 +98,6 @@ class SglangUtils:
         sampling_params = sampling_option_params(sampling_options)
         if sampling_options["n"] is not None:
             sampling_params["n"] = sampling_options["n"]
-        # The multimodal path omits empty bias maps.
         if sampling_params.get("logit_bias") == {}:
             del sampling_params["logit_bias"]
         if stop_conditions.max_tokens:
