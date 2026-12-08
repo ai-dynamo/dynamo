@@ -1728,7 +1728,9 @@ def _kv_connector_ready(_worker: Any) -> bool:
     """Whether this rank's KV offloading tiers finished their deferred setup.
 
     Runs on each vLLM worker through collective_rpc. A connector without a
-    deferred host tier counts as ready.
+    deferred host tier counts as ready, and so does a tier with no
+    ``is_ready()``: vLLM releases before ``async_init`` set tiers up before
+    the engine starts.
     """
     from vllm.distributed.kv_transfer import (
         get_kv_transfer_group,
@@ -1740,7 +1742,8 @@ def _kv_connector_ready(_worker: Any) -> bool:
     connector = get_kv_transfer_group()
     for child in getattr(connector, "_connectors", (connector,)):
         tier = getattr(getattr(child, "connector_worker", None), "worker", None)
-        if tier is not None and not tier.is_ready():
+        is_ready = getattr(tier, "is_ready", None)
+        if is_ready is not None and not is_ready():
             return False
     return True
 

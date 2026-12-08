@@ -5293,6 +5293,54 @@ def test_registration_waits_for_every_rank_kv_connector(
     assert engine.collective_rpc.await_count == polls
 
 
+def _connector_with(*tiers):
+    """A MultiConnector whose children hold the given offloading tiers."""
+    children = [
+        SimpleNamespace(connector_worker=SimpleNamespace(worker=t)) for t in tiers
+    ]
+    return SimpleNamespace(_connectors=children)
+
+
+def _rank_ready(monkeypatch, group) -> bool:
+    """Runs the rank-side readiness probe against a stand-in transfer group."""
+    from vllm.distributed import kv_transfer
+
+    from dynamo.vllm import worker_factory as worker_factory_module
+
+    monkeypatch.setattr(kv_transfer, "has_kv_transfer_group", lambda: group is not None)
+    monkeypatch.setattr(kv_transfer, "get_kv_transfer_group", lambda: group)
+    return worker_factory_module._kv_connector_ready(None)
+
+
+@pytest.mark.parametrize(
+    "group, ready",
+    [
+        (None, True),
+        (SimpleNamespace(), True),
+        (_connector_with(Mock(is_ready=Mock(return_value=True))), True),
+        (_connector_with(Mock(is_ready=Mock(return_value=False))), False),
+        (
+            _connector_with(
+                Mock(is_ready=Mock(return_value=True)),
+                Mock(is_ready=Mock(return_value=False)),
+            ),
+            False,
+        ),
+    ],
+    ids=["no-group", "no-tier", "tier-ready", "tier-not-ready", "multi-one-not-ready"],
+)
+def test_rank_kv_connector_ready(monkeypatch, group, ready):
+    """A rank is ready once every deferred tier is; other connectors count ready."""
+    assert _rank_ready(monkeypatch, group) is ready
+
+
+def test_rank_kv_connector_ready_on_installed_vllm_tier(monkeypatch):
+    """The installed vLLM's offloading tier counts ready whether or not it has is_ready()."""
+    from vllm.v1.kv_offload.base import OffloadingWorker
+
+    assert _rank_ready(monkeypatch, _connector_with(Mock(spec=OffloadingWorker)))
+
+
 async def _never_answer(*_args):
     await asyncio.sleep(3600)
 
