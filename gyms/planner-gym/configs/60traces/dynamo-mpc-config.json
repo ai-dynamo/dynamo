@@ -1,0 +1,143 @@
+{
+  "schema_version": 1,
+  "description": "Dynamo-MPC settings for each case: the keys the case adds to `config` of its `type: mpc` autoscaler, beside those that scripts/prepare_comparison.py sets. An empty mapping adds none and leaves the Match Config defaults. Each mapping was selected on its own case by goodput per GPU; docs/mpc.md describes the selection. The policy key dynamo_mpc_config of comparison.yaml names this file, and scripts/prepare_comparison.py merges a case's mapping into its Dynamo-MPC job.",
+  "cases": {
+    "A-HT-S01": {},
+    "A-HT-S02": {},
+    "A-HT-S03": {
+      "scale_down_penalty": 100
+    },
+    "A-HT-S04": {},
+    "A-HT-S05": {
+      "scale_down_penalty": 100
+    },
+    "A-HT-S06": {
+      "scale_down_penalty": 100
+    },
+    "A-HT-S07": {
+      "scale_down_penalty": 100
+    },
+    "A-HT-S08": {
+      "scale_down_penalty": 100
+    },
+    "A-HT-S09": {
+      "rho_window_s": 1800
+    },
+    "A-HT-S10": {},
+    "A-HT-L01": {
+      "scale_down_penalty": 100
+    },
+    "A-HT-L02": {},
+    "A-HT-L03": {
+      "scale_down_penalty": 100
+    },
+    "A-HT-L04": {
+      "rho_window_s": 180
+    },
+    "A-HT-L05": {},
+    "A-LC-S01": {},
+    "A-LC-S02": {},
+    "A-LC-S03": {
+      "horizon": 2
+    },
+    "A-LC-S04": {
+      "scale_up_penalty": 15
+    },
+    "A-LC-S05": {},
+    "A-LC-S06": {
+      "rho_window_s": 1800
+    },
+    "A-LC-S07": {
+      "scale_up_penalty": 150
+    },
+    "A-LC-S08": {
+      "scale_up_penalty": 150
+    },
+    "A-LC-S09": {
+      "poll_interval_s": 30
+    },
+    "A-LC-S10": {
+      "poll_interval_s": 30
+    },
+    "A-LC-L01": {},
+    "A-LC-L02": {},
+    "A-LC-L03": {
+      "horizon": 2
+    },
+    "A-LC-L04": {
+      "scale_down_penalty": 100
+    },
+    "A-LC-L05": {},
+    "D-HT-S01": {
+      "horizon": 2
+    },
+    "D-HT-S02": {},
+    "D-HT-S03": {},
+    "D-HT-S04": {},
+    "D-HT-S05": {},
+    "D-HT-S06": {
+      "scale_down_penalty": 100
+    },
+    "D-HT-S07": {
+      "scale_down_penalty": 100
+    },
+    "D-HT-S08": {},
+    "D-HT-S09": {
+      "poll_interval_s": 30
+    },
+    "D-HT-S10": {
+      "poll_interval_s": 30
+    },
+    "D-HT-L01": {},
+    "D-HT-L02": {},
+    "D-HT-L03": {
+      "scale_down_penalty": 100
+    },
+    "D-HT-L04": {},
+    "D-HT-L05": {},
+    "D-LC-S01": {
+      "scale_down_penalty": 0,
+      "scale_up_penalty": 15
+    },
+    "D-LC-S02": {},
+    "D-LC-S03": {},
+    "D-LC-S04": {
+      "rho_min": 0.0904694,
+      "rho_window_s": 600
+    },
+    "D-LC-S05": {},
+    "D-LC-S06": {
+      "scale_up_penalty": 150
+    },
+    "D-LC-S07": {
+      "poll_interval_s": 30,
+      "reactive_queue_threshold": 1000000000.0,
+      "scale_down_penalty": 0
+    },
+    "D-LC-S08": {
+      "poll_interval_s": 30
+    },
+    "D-LC-S09": {},
+    "D-LC-S10": {
+      "poll_interval_s": 30,
+      "reactive_queue_threshold": 1000000000.0,
+      "scale_down_penalty": 0
+    },
+    "D-LC-L01": {
+      "scale_down_penalty": 0,
+      "scale_up_penalty": 15
+    },
+    "D-LC-L02": {},
+    "D-LC-L03": {
+      "poll_interval_s": 30
+    },
+    "D-LC-L04": {
+      "rho_min": 0.0900828,
+      "rho_window_s": 600
+    },
+    "D-LC-L05": {
+      "rho_min": 0.109258,
+      "rho_window_s": 600
+    }
+  }
+}

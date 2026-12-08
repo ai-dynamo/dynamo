@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import weakref
@@ -39,15 +40,27 @@ from vllm.tool_parsers.structural_tag_registry import (
 )
 from vllm.tool_parsers.utils import get_json_schema_from_tools
 from vllm.utils.async_utils import make_async
+from vllm.v1.structured_output.backend_xgrammar import (
+    has_xgrammar_unsupported_json_features,
+)
 from xgrammar import StructuralTag
 
-from dynamo.common.utils.guided_json import admits_only_empty_object
+from dynamo.common.utils.guided_json import (
+    admits_only_empty_object,
+    reject_nonprogressing_guided_json_ref_cycles,
+)
+from dynamo.common.utils.structural_tag import (
+    structural_tag_backend_compatible,
+    structural_tag_backend_error,
+    supports_structural_tag_format,
+)
 from dynamo.llm.exceptions import InvalidArgument
 
 from .responses_history import responses_history_template, responses_tools_request
 from .structural_tag_policy import (
     ToolChoiceKind,
     effective_tool_strict,
+    guidance_tool_schema,
     should_attempt_structural_tag,
 )
 from .thinking import (
@@ -58,6 +71,8 @@ from .utils import legacy_guided_decoding
 
 if TYPE_CHECKING:
     from vllm.config import ModelConfig
+
+logger = logging.getLogger(__name__)
 
 
 class _Renderer(Protocol):
@@ -139,6 +154,27 @@ def _is_named_tool_choice(tool_choice: Any) -> bool:
             and bool(function.get("name"))
         )
     return False
+
+
+def _named_tool_choice_name(tool_choice: Any) -> str | None:
+    """The function a named tool choice selects, or None for any other choice."""
+    if not _is_named_tool_choice(tool_choice):
+        return None
+    if isinstance(tool_choice, ChatCompletionNamedToolChoiceParam):
+        return tool_choice.function.name
+    return tool_choice["function"]["name"]
+
+
+# Parsers that write their own markup do not bound the tool name, so cap what
+# a drop warning copies from model output.
+_MAX_LOGGED_TOOL_NAME_CHARS = 64
+_MAX_LOGGED_TOOL_NAMES = 4
+
+
+def _tool_name_for_log(name: str) -> str:
+    if len(name) <= _MAX_LOGGED_TOOL_NAME_CHARS:
+        return repr(name)
+    return f"{name[:_MAX_LOGGED_TOOL_NAME_CHARS]!r}... ({len(name)} chars)"
 
 
 def _is_forced_tool_choice(tool_choice: Any) -> bool:
@@ -258,21 +294,40 @@ def _request_for_vllm_structural_tag(
     *,
     structural_tag_schema: str,
 ) -> ChatCompletionRequest:
-    tools = [
-        tool.model_copy(
-            update={
-                "function": tool.function.model_copy(
-                    update={
-                        "strict": effective_tool_strict(
-                            tool.function.strict, structural_tag_schema
-                        ),
-                    }
-                )
-            }
+    tools = []
+    for tool in request.tools or []:
+        parameters, strict = guidance_tool_schema(
+            tool.function.strict,
+            structural_tag_schema,
+            tool.function.parameters,
+            tool_name=tool.function.name,
         )
-        for tool in request.tools or []
-    ]
+        tools.append(
+            tool.model_copy(
+                update={
+                    "function": tool.function.model_copy(
+                        update={"strict": strict, "parameters": parameters}
+                    )
+                }
+            )
+        )
     return request.model_copy(update={"tools": tools})
+
+
+def _tool_fallback_preserves_schema_policy(
+    request: ChatCompletionRequest, schema_mode: str
+) -> bool:
+    choice = request.tool_choice
+    named_tool = (
+        choice.function.name
+        if isinstance(choice, ChatCompletionNamedToolChoiceParam)
+        else None
+    )
+    return all(
+        effective_tool_strict(tool.function.strict, schema_mode)
+        for tool in request.tools or []
+        if named_tool is None or tool.function.name == named_tool
+    )
 
 
 def _limit_structural_tag_to_single_call(tag: dict[str, Any]) -> None:
@@ -511,12 +566,27 @@ def _materialize_assistant_tool_calls(
     return normalized
 
 
+def _integer_stop_as_stop_token_ids(request: dict[str, Any]) -> dict[str, Any]:
+    """Clients may send token IDs in ``stop``; vLLM takes only strings there."""
+    stop = request.get("stop")
+    if not (
+        isinstance(stop, list)
+        and stop
+        and all(isinstance(item, int) and not isinstance(item, bool) for item in stop)
+    ):
+        return request
+    request = {key: value for key, value in request.items() if key != "stop"}
+    request["stop_token_ids"] = [*(request.get("stop_token_ids") or []), *stop]
+    return request
+
+
 # Fully validate nested fields only when the fast path leaves raw dictionaries.
 def _validate_chat_completion_request(
     request: dict[str, Any] | ChatCompletionRequest,
 ) -> ChatCompletionRequest:
     if isinstance(request, ChatCompletionRequest):
         return request
+    request = _integer_stop_as_stop_token_ids(request)
     if not SKIP_REQUEST_VALIDATION:
         return ChatCompletionRequest.model_validate(request)
 
@@ -637,6 +707,133 @@ def _prompt_leaves_reasoning_open(
         skip_special_tokens=False,
     )
     return tail.rstrip().endswith(start)
+
+
+def _can_start_bare_tool_guidance(
+    prompt_token_ids: list[int],
+    *,
+    tokenizer: TokenizerLike,
+    reasoning_parser_class: type[ReasoningParser] | None,
+    chat_template_kwargs: dict[str, Any],
+    model_config: ModelConfig | None,
+    request_for_sampling: ChatCompletionRequest,
+) -> bool:
+    # A prompt can continue an open reasoning block without ending in its opener.
+    glm_open = _glm_prompt_reasoning_open(
+        prompt_token_ids,
+        tokenizer=tokenizer,
+        reasoning_parser_class=reasoning_parser_class,
+        request_for_sampling=request_for_sampling,
+    )
+    if glm_open is not None:
+        return not glm_open
+    if not _reasoning_parser_enabled(reasoning_parser_class, chat_template_kwargs):
+        return True
+    parser = reasoning_parser_class(
+        tokenizer,
+        chat_template_kwargs=chat_template_kwargs,
+        model_config=model_config,
+    )
+    return parser.is_reasoning_end(prompt_token_ids)
+
+
+def _reasoning_block_until(
+    end: str, tokenizer: TokenizerLike, parser: ReasoningParser
+) -> dict[str, Any]:
+    """Structural-tag element for free reasoning up to and including ``end``.
+
+    When ``end`` is one vocabulary token, match that token rather than its text.
+    The grammar would otherwise also accept ``end`` spelled with ordinary tokens,
+    which the streaming reasoning parsers do not treat as the end of reasoning,
+    so the JSON would stream as reasoning. For the same reason, no other token
+    the parser reads as the end of reasoning (a tool-call opener, for example)
+    may appear inside the block.
+    """
+    end_ids = tokenizer.encode(end, add_special_tokens=False)
+    if len(end_ids) != 1:
+        return {"type": "tag", "begin": "", "content": {"type": "any_text"}, "end": end}
+    excluded = set(end_ids) | set(getattr(parser, "reasoning_end_token_ids", ()))
+    return {
+        "type": "tag",
+        "begin": "",
+        "content": {"type": "any_tokens", "exclude_tokens": sorted(excluded)},
+        "end": {"type": "token", "token": end_ids[0]},
+    }
+
+
+def _response_format_after_reasoning(
+    guided_decoding: dict[str, Any],
+    prompt_token_ids: Sequence[int],
+    *,
+    tokenizer: TokenizerLike,
+    reasoning_parser_class: type[ReasoningParser] | None,
+    chat_template_kwargs: dict[str, Any],
+    model_config: ModelConfig | None,
+    request_id: str | None = None,
+) -> dict[str, Any] | None:
+    """A ``response_format`` JSON constraint that starts after the reasoning block.
+
+    vLLM holds a grammar back until reasoning ends only when its engine has a
+    reasoning parser. With the parser configured on the frontend only (the
+    vLLM chat processor), a prompt that opens reasoning gets the JSON grammar
+    from the first token: the model writes the JSON inside the reasoning block
+    and ``content`` comes back empty. Accept free text up to the parser's end
+    marker, then the JSON, as vLLM's own tool-call structural tags do with
+    ``reasoning=True``. Returns None when the constraint should stay as is.
+    """
+    schema = guided_decoding.get("json")
+    if schema is None or set(guided_decoding) != {"json"}:
+        return None
+    # vLLM checks these features only in a plain JSON constraint, and falls back
+    # to another backend or rejects the request. In a structural tag, xgrammar
+    # would drop them silently.
+    if has_xgrammar_unsupported_json_features(schema):
+        return None
+    # Same gate as the parser that will read the output: without it, the
+    # reasoning block would be returned as content.
+    if not prompt_token_ids or not _reasoning_parser_enabled(
+        reasoning_parser_class, chat_template_kwargs
+    ):
+        return None
+    parser = reasoning_parser_class(
+        tokenizer,
+        chat_template_kwargs=chat_template_kwargs,
+        model_config=model_config,
+    )
+    start = parser.reasoning_start_str
+    if not isinstance(start, str) or not start:
+        return None
+    tail = tokenizer.decode(
+        list(prompt_token_ids[-_REASONING_START_TAIL_TOKENS:]),
+        skip_special_tokens=False,
+    )
+    if not tail.rstrip().endswith(start):
+        return None
+    end = parser.reasoning_end_str
+    if not isinstance(end, str) or not end:
+        logger.warning(
+            "request %s: reasoning parser %s has no reasoning end marker: "
+            "response_format is constrained from the first token, inside the "
+            "reasoning block. Give the worker's engine the same reasoning parser "
+            "(--reasoning-parser).",
+            request_id,
+            reasoning_parser_class.__name__,
+        )
+        return None
+    # The worker rejects these schemas only in ``guided_decoding.json``.
+    reject_nonprogressing_guided_json_ref_cycles(schema)
+    return {
+        "structural_tag": {
+            "type": "structural_tag",
+            "format": {
+                "type": "sequence",
+                "elements": [
+                    _reasoning_block_until(end, tokenizer, parser),
+                    {"type": "json_schema", "json_schema": schema},
+                ],
+            },
+        }
+    }
 
 
 def _prepare_request(
@@ -856,6 +1053,9 @@ async def preprocess_chat_request(
     structural_tag_scope: str = "auto",
     structural_tag_schema: str = "auto",
     structural_tag_excludes_reasoning: bool = False,
+    backend_defers_grammar: bool = False,
+    structural_tag_backend: str | None = None,
+    request_id: str | None = None,
 ) -> PreprocessResult:
     """Render a validated chat request and select its engine guidance and parsers."""
     validated_request = _validate_chat_completion_request(request)
@@ -1000,8 +1200,74 @@ async def preprocess_chat_request(
         guided_decoding = adjusted_structured_guidance
     elif assistant_guided_decoding is not None and not is_forced_tool_choice:
         guided_decoding = assistant_guided_decoding
+        # A JSON response_format applies to the answer. When the engine will not
+        # hold it back until reasoning ends, start it after the reasoning block.
+        response_format = validated_request.response_format
+        response_format_type = response_format.type if response_format else None
+        if (
+            not backend_defers_grammar
+            and not has_explicit_output_constraint
+            and response_format_type in ("json_object", "json_schema")
+        ):
+            guided_decoding = (
+                _response_format_after_reasoning(
+                    guided_decoding,
+                    tokens,
+                    tokenizer=tokenizer,
+                    reasoning_parser_class=reasoning_parser_class,
+                    chat_template_kwargs=chat_template_kwargs,
+                    model_config=model_config,
+                    request_id=request_id,
+                )
+                or guided_decoding
+            )
     else:
         guided_decoding = tool_guided_decoding
+    # Discovery may omit backend metadata during a rolling upgrade. In that
+    # case, leave the constraint unchanged for the selected worker to validate.
+    if (
+        guided_decoding is not None
+        and "structural_tag" in guided_decoding
+        and supports_structural_tag_format(structural_tag_backend) is False
+        and not structural_tag_backend_compatible(
+            guided_decoding["structural_tag"], structural_tag_backend
+        )
+    ):
+        # Only replace a generated tool constraint. Caller/reasoning-parser
+        # constraints have already won precedence and must never be discarded.
+        if (
+            guided_decoding is tool_guided_decoding
+            and is_forced_tool_choice
+            and not reasoning_rewrote_guidance
+            # Outlines and LM Format Enforcer can silently drop argument
+            # constraints such as numeric bounds when given a JSON schema.
+            and structural_tag_backend == "guidance"
+            and _tool_fallback_preserves_schema_policy(
+                request_for_sampling, structural_tag_schema
+            )
+            # The generic bare-JSON decoder expects tool arguments from the
+            # first output token, even when the engine can defer enforcement.
+            and _can_start_bare_tool_guidance(
+                tokens,
+                tokenizer=tokenizer,
+                reasoning_parser_class=reasoning_parser_class,
+                chat_template_kwargs=chat_template_kwargs,
+                model_config=model_config,
+                request_for_sampling=request_for_sampling,
+            )
+            and (tool_parser is None or tool_parser.supports_required_and_named)
+        ):
+            fallback = build_tool_call_guided_decoding(
+                request_for_sampling, tool_parser
+            )
+            if fallback is not None and (
+                parser_guided_decoding is None or parser_guided_decoding == fallback
+            ):
+                guided_decoding = tool_guided_decoding = fallback
+                # The alternate matches the generic decoder's wire format.
+                parser_guided_decoding = None
+        if guided_decoding is not None and "structural_tag" in guided_decoding:
+            raise InvalidArgument(structural_tag_backend_error(structural_tag_backend))
     # build_tool_call_guided_decoding falls back to Dynamo's generic JSON schema
     # when a forced tool choice has no parser-provided grammar.  That can happen
     # both without a parser and with parsers (for example Hermes) whose
@@ -1058,15 +1324,19 @@ class StreamingPostProcessor:
         response_reasoning_ended: bool | None = None,
         stream_response: bool = True,
         uses_dynamo_json_tool_call_fallback: bool = False,
+        backend_defers_grammar: bool = False,
         tool_catalog_names: frozenset[str] | None = None,
+        request_id: str | None = None,
     ) -> None:
         self.tokenizer = tokenizer
+        self.request_id = request_id
         self.request_for_sampling = request_for_sampling
         self.sampling_params = sampling_params
         self.tool_parser = tool_parser
         self.stream_response = stream_response
         self.reasoning_is_done = bool(response_reasoning_ended)
         self._uses_dynamo_json_tool_call_fallback = uses_dynamo_json_tool_call_fallback
+        self._backend_defers_grammar = backend_defers_grammar
         self._tool_catalog_names = tool_catalog_names
         # See https://github.com/ai-dynamo/dynamo/issues/8636 —
         # when the chat template runs with enable_thinking=False,
@@ -1150,6 +1420,16 @@ class StreamingPostProcessor:
         self.previous_text = ""
         self.previous_token_ids: list[int] = []
         self.in_progress_tool_calls: dict[int, DeltaToolCall] = {}
+        # The parser may not constrain the tool name, so enforce a named tool_choice
+        # per parser index; only a call's first streaming delta carries its name.
+        self._selected_tool_name = (
+            _named_tool_choice_name(request_for_sampling.tool_choice)
+            if tool_parser is not None or uses_dynamo_json_tool_call_fallback
+            else None
+        )
+        self._accepted_tool_call_indices: dict[int, int] = {}
+        self._rejected_tool_call_indices: set[int] = set()
+        self._unnamed_tool_call_deltas: dict[int, DeltaToolCall] = {}
         # Per-choice tracking (https://github.com/ai-dynamo/dynamo/issues/8636) of whether a tool_call delta was
         # emitted on that choice, keyed by `output.index`. Required because
         # `n > 1` requests stream multiple choices interleaved; a remap on
@@ -1162,6 +1442,13 @@ class StreamingPostProcessor:
         self._tool_text_buffer: str | None = None
         self._pending_tool_opener = ""
         self._dynamo_json_fallback_chunks: dict[int, list[str]] = {}
+        # Whole output of a fallback request whose reasoning is split at the end.
+        self._dynamo_json_fallback_raw_chunks: dict[int, list[str]] = {}
+        # Reasoning and answer text of the buffered non-streaming tool path.
+        self._buffered_reasoning = ""
+        self._buffered_content = ""
+        # Set when that path falls back to the text split of the whole output.
+        self._buffered_text_split = False
 
     @property
     def reasoning_token_total(self) -> int:
@@ -1188,13 +1475,8 @@ class StreamingPostProcessor:
             known_tool_names = frozenset(
                 tool.function.name for tool in self.request_for_sampling.tools or []
             )
-        tool_choice = self.request_for_sampling.tool_choice
-        required_tool_name = None
-        if _is_named_tool_choice(tool_choice):
-            if isinstance(tool_choice, ChatCompletionNamedToolChoiceParam):
-                required_tool_name = tool_choice.function.name
-            else:
-                required_tool_name = tool_choice["function"]["name"]
+        required_tool_name = self._selected_tool_name
+        if required_tool_name is not None:
             tool_calls = [
                 {
                     "name": required_tool_name,
@@ -1271,6 +1553,22 @@ class StreamingPostProcessor:
 
         delta.update(role="assistant", tool_calls=tool_calls)
         return self._build_choice(output, delta)
+
+    def _process_dynamo_json_fallback_after_text_split(
+        self, output: Any
+    ) -> dict[str, Any] | None:
+        chunks = self._dynamo_json_fallback_raw_chunks.setdefault(output.index, [])
+        chunks.append(output.text or "")
+        if not output.finish_reason:
+            return None
+        assert self.reasoning_parser is not None
+        reasoning, content = self.reasoning_parser.extract_reasoning(
+            "".join(self._dynamo_json_fallback_raw_chunks.pop(output.index)),
+            request=self.request_for_sampling,
+        )
+        return self._process_dynamo_json_fallback_tool_calls(
+            output, content=content, reasoning=reasoning
+        )
 
     def _should_buffer_for_non_streaming_tool_parse(self) -> bool:
         return (
@@ -1435,7 +1733,32 @@ class StreamingPostProcessor:
         self._tool_parser_streaming_started = False
         extracted = self.tool_parser.extract_tool_calls(text, self.request_for_sampling)
         if extracted.tools_called:
-            for i, tool_call in enumerate(extracted.tool_calls):
+            tool_calls = extracted.tool_calls
+            if self._selected_tool_name is not None:
+                tool_calls = [
+                    call
+                    for call in tool_calls
+                    if call.function.name == self._selected_tool_name
+                ]
+                dropped_names = [
+                    call.function.name
+                    for call in extracted.tool_calls
+                    if call.function.name != self._selected_tool_name
+                ]
+                if dropped_names:
+                    logger.warning(
+                        "request %s: dropping %d tool call(s) that do not match "
+                        "the named tool_choice %r: %s%s",
+                        self.request_id,
+                        len(dropped_names),
+                        self._selected_tool_name,
+                        ", ".join(
+                            _tool_name_for_log(name)
+                            for name in dropped_names[:_MAX_LOGGED_TOOL_NAMES]
+                        ),
+                        ", ..." if len(dropped_names) > _MAX_LOGGED_TOOL_NAMES else "",
+                    )
+            for i, tool_call in enumerate(tool_calls):
                 self._add_tool_call_from_extracted(i, tool_call)
             return self._compose_delta_message(
                 saved_reasoning, extracted.content or None
@@ -1463,6 +1786,42 @@ class StreamingPostProcessor:
             delta_token_ids=delta_token_ids,
             request=self.request_for_sampling,
         )
+
+    def _admit_streaming_tool_calls(
+        self, tool_calls: list[DeltaToolCall]
+    ) -> list[DeltaToolCall]:
+        """Keep only deltas of calls to the selected tool, with client indices."""
+        admitted: list[DeltaToolCall] = []
+        for tool_delta in tool_calls:
+            index = tool_delta.index
+            if index in self._rejected_tool_call_indices:
+                continue
+            client_index = self._accepted_tool_call_indices.get(index)
+            if client_index is None:
+                held = self._unnamed_tool_call_deltas.pop(index, None)
+                if held is not None:
+                    tool_delta = self._merge_tool_call(held, tool_delta)
+                name = tool_delta.function.name if tool_delta.function else None
+                if not name:
+                    self._unnamed_tool_call_deltas[index] = tool_delta
+                    continue
+                if name != self._selected_tool_name:
+                    self._rejected_tool_call_indices.add(index)
+                    logger.warning(
+                        "request %s: dropping tool call that does not match the "
+                        "named tool_choice %r: %s",
+                        self.request_id,
+                        self._selected_tool_name,
+                        _tool_name_for_log(name),
+                    )
+                    continue
+                client_index = len(self._accepted_tool_call_indices)
+                self._accepted_tool_call_indices[index] = client_index
+            if client_index != index:
+                # Copy: the parser may still hold this delta by its own index.
+                tool_delta = tool_delta.model_copy(update={"index": client_index})
+            admitted.append(tool_delta)
+        return admitted
 
     def _merge_streaming_tool_calls(self, tool_calls: list[DeltaToolCall]) -> None:
         for tool_delta in tool_calls:
@@ -1533,23 +1892,71 @@ class StreamingPostProcessor:
         current_text = self.previous_text + delta_text
         current_token_ids = self.previous_token_ids + delta_token_ids
 
+        # Split reasoning chunk by chunk, as the streaming path does. The
+        # streaming parser ends reasoning on the end token's id; the text-only
+        # extract_reasoning() would also end it at the same marker spelled with
+        # ordinary tokens, and return the rest of the reasoning as content.
+        # A parser that is not engine-based may read one token per streaming
+        # call (hunyuan_a13b asserts it). On a multi-token chunk (e.g. MTP),
+        # split the whole output with extract_reasoning() at the end instead.
+        if (
+            not self.reasoning_is_done
+            and self.reasoning_parser
+            and not self.reasoning_parser.engine_based_streaming
+            and len(delta_token_ids) > 1
+        ):
+            self._buffered_text_split = True
+        split: DeltaMessage | None = DeltaMessage(content=delta_text)
+        if (
+            not self.reasoning_is_done
+            and self.reasoning_parser
+            and not self._buffered_text_split
+        ):
+            split = self.reasoning_parser.extract_reasoning_streaming(
+                self.previous_text,
+                current_text,
+                delta_text,
+                self.previous_token_ids,
+                current_token_ids,
+                delta_token_ids,
+            )
+            if self.reasoning_parser.engine_based_streaming:
+                reasoning_ended = (
+                    self.reasoning_parser.has_engine_confirmed_reasoning_end()
+                )
+            else:
+                reasoning_ended = self.reasoning_parser.is_reasoning_end_streaming(
+                    current_token_ids, delta_token_ids
+                )
+            if reasoning_ended or output.finish_reason:
+                split = self._merge_delta_messages(
+                    split, self._finish_engine_parser(self.reasoning_parser)
+                )
+            if reasoning_ended:
+                self.reasoning_is_done = True
+        if split is not None:
+            self._buffered_reasoning += split.reasoning or ""
+            self._buffered_content += split.content or ""
+
         self.previous_text = current_text
         self.previous_token_ids = current_token_ids
         if not output.finish_reason:
             return None
 
-        saved_reasoning = None
-        content = current_text
-        if self.reasoning_parser:
-            saved_reasoning, content = self.reasoning_parser.extract_reasoning(
+        if self._buffered_text_split and self.reasoning_parser:
+            reasoning, content = self.reasoning_parser.extract_reasoning(
                 current_text,
                 request=self.request_for_sampling,
             )
-            if not self.request_for_sampling.include_reasoning:
-                saved_reasoning = None
+            self._buffered_reasoning = reasoning or ""
+            self._buffered_content = content or ""
+
+        saved_reasoning = self._buffered_reasoning or None
+        if not self.request_for_sampling.include_reasoning:
+            saved_reasoning = None
 
         delta_message = self._extract_tool_calls_from_text(
-            content or "",
+            self._buffered_content,
             saved_reasoning=saved_reasoning,
         )
         if delta_message is None:
@@ -1575,13 +1982,28 @@ class StreamingPostProcessor:
         """Parse one engine chunk into a response choice, or wait for buffered output."""
         if self.reasoning_parser is not None:
             self._reasoning_token_ids.extend(output.token_ids or [])
+        # Fallback JSON skips the reasoning parser unless output may still open
+        # with reasoning (GLM prompt state, or a worker that defers the grammar).
         if self._uses_dynamo_json_tool_call_fallback and (
-            not isinstance(self.reasoning_parser, Glm47MoeParserReasoningAdapter)
+            self.reasoning_parser is None
             or self.reasoning_is_done
+            or not (
+                isinstance(self.reasoning_parser, Glm47MoeParserReasoningAdapter)
+                or self._backend_defers_grammar
+            )
         ):
             return self._process_dynamo_json_fallback_tool_calls(
                 output, content=output.text
             )
+        # A parser that is not engine-based may read one token per streaming
+        # call (hunyuan_a13b asserts it), and the tool call waits for the last
+        # chunk anyway, so split the whole output with extract_reasoning().
+        if (
+            self._uses_dynamo_json_tool_call_fallback
+            and self.reasoning_parser is not None
+            and not self.reasoning_parser.engine_based_streaming
+        ):
+            return self._process_dynamo_json_fallback_after_text_split(output)
         if (
             not self._uses_dynamo_json_tool_call_fallback
             and self._should_buffer_for_non_streaming_tool_parse()
@@ -1821,6 +2243,12 @@ class StreamingPostProcessor:
             elif output.finish_reason:
                 choice = self._build_choice(output, {})
         else:
+            if delta_message.tool_calls and self._selected_tool_name is not None:
+                # Filter before the branches below: a chunk whose calls are all
+                # dropped must still reach the finish_reason branch.
+                delta_message.tool_calls = self._admit_streaming_tool_calls(
+                    delta_message.tool_calls
+                )
             if delta_message.tool_calls:
                 self._merge_streaming_tool_calls(delta_message.tool_calls)
 

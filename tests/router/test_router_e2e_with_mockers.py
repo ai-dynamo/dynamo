@@ -85,10 +85,10 @@ NUM_REQUESTS = 100
 BLOCK_SIZE = 16
 ROUTER_OVERLOAD_DEBUG_DYN_LOG = (
     "info,"
-    "dynamo_llm::discovery::worker_monitor=debug,"
-    "dynamo_llm::kv_router=debug,"
+    "dynamo_state_sync=debug,"
+    "dynamo_router_host=debug,dynamo_discovery::shared_cache=debug,dynamo_backend_common::kv_publisher=debug,dynamo_kv_state_agent=debug,"
     "dynamo_runtime::pipeline::network::egress::push_router=debug,"
-    "dynamo_llm::mocker=debug"
+    "dynamo_mocker_engine=debug"
 )
 PLANNER_PROFILE_DATA_DIR = (
     Path(__file__).resolve().parents[2]
@@ -1128,7 +1128,11 @@ def test_mocker_disagg_startup_lifecycle(
     enable_disagg_bootstrap,
 ):
     """A unique P/D topology activates for every meaningful discovery order."""
-    monkeypatch.setenv("DYN_LOG", "info,dynamo_llm::discovery=debug")
+    monkeypatch.setenv(
+        "DYN_LOG",
+        "info,dynamo_discovery=debug,dynamo_state_sync::load::worker_monitor=debug,"
+        "dynamo_state_sync::membership=debug,dynamo_state_sync::runtime_configs=debug",
+    )
     namespace = f"test-namespace-{generate_random_suffix()}"
     frontend_port = allocate_frontend_ports(request, 1)[0]
     mocker_args = {
@@ -1851,7 +1855,7 @@ def test_update_model_taints_replaces_worker_routing_constraints(
             before_removed_a = read_count(workers.cpu_count_file)
             before_removed_b = read_count(workers.gpu_count_file)
             status, body = await post_chat(session, fast_payload)
-            assert status == 500, (
+            assert status == 503, (
                 "capacity/fast should have been replaced, not retained; "
                 f"status={status} body={body}"
             )

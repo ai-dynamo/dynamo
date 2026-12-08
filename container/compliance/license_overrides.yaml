@@ -410,6 +410,13 @@ overrides:
   - { ecosystem: python, name: sgl-deep-ep,                license: "MIT",          source: "SGLang DeepEP — https://github.com/sgl-project/DeepEP/blob/main/LICENSE" }
   - { ecosystem: python, name: webencodings,               license: "BSD-3-Clause", source: "webencodings upstream — https://github.com/gsnedders/python-webencodings/blob/master/LICENSE" }
 
+  # --- Sglang v1.0.0 runtime — Python packages with missing license metadata ---
+  # The v1.0.0-cu130-runtime image resolves azure-identity to 1.4.1, which pulls
+  # in msal-extensions 0.2.2 and portalocker 1.7.1; neither declares an SPDX
+  # license. Each wheel's bundled LICENSE file confirms the license below.
+  - { ecosystem: python, name: msal-extensions,            license: "MIT",          source: "msal-extensions upstream — https://github.com/AzureAD/microsoft-authentication-extensions-for-python/blob/0.2.2/LICENSE" }
+  - { ecosystem: python, name: portalocker,                license: "PSF-2.0",      source: "portalocker upstream — https://github.com/wolph/portalocker/blob/v1.7.1/LICENSE" }
+
   # --- Sglang cuda12.9 — Go module additions (UNKNOWN from syft) ---
   # All well-known projects; syft can't run go-license-detector against
   # compiled binaries so license comes back UNKNOWN.
@@ -479,6 +486,14 @@ overrides:
   # It carries no License field in Cargo.toml; per the sglang root LICENSE the
   # workspace is Apache-2.0.
   - { ecosystem: rust, name: sgl-model-gateway,                 license: "Apache-2.0",   source: "sgl-project/sglang root LICENSE — Apache-2.0" }
+
+  # --- NIM SDK Rust crates (vLLM and SGLang enterprise bases, nim_sdk wheel SBOM) ---
+  # First-party NIM workspace crates with no Cargo.toml license field; the
+  # nim_sdk wheel's LICENSE places them under the NVIDIA Software License Agreement.
+  - { ecosystem: rust, name: modelscope-hub,  license: LicenseRef-NVIDIA-Proprietary, source: "nim_sdk wheel LICENSE — https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-software-license-agreement/" }
+  - { ecosystem: rust, name: nim-retry,       license: LicenseRef-NVIDIA-Proprietary, source: "nim_sdk wheel LICENSE — https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-software-license-agreement/" }
+  - { ecosystem: rust, name: nim-sdk,         license: LicenseRef-NVIDIA-Proprietary, source: "nim_sdk wheel LICENSE — https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-software-license-agreement/" }
+  - { ecosystem: rust, name: nim-sdk-runtime, license: LicenseRef-NVIDIA-Proprietary, source: "nim_sdk wheel LICENSE — https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-software-license-agreement/" }
 
   # --- sglang dpkg additions: X11/font/tk stack ---
   # The upstream sglang image installs the X11/font stack to support
