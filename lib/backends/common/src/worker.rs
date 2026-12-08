@@ -10,7 +10,7 @@
 
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use dynamo_model_card::local_model::runtime_config::{
@@ -28,6 +28,7 @@ use dynamo_runtime::system_health::ReadinessHold;
 use dynamo_runtime::telemetry::LifecycleOperationRole;
 use dynamo_runtime::traits::DistributedRuntimeProvider;
 use dynamo_runtime::{DistributedRuntime, Runtime};
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::adapter::{EngineAdapter, RawEngineAdapter};
@@ -481,6 +482,7 @@ pub struct Worker {
     /// KV-aware-routing publisher handles. Drained in `cleanup_once` while NATS is alive.
     publishers: Option<PublisherHandles>,
     inventory: Option<Arc<crate::state_agent::KvStateAttachmentOwner>>,
+    shutdown_by: Arc<OnceLock<Instant>>,
     /// Framework-owned lifecycle gauges. Set in `setup_publishing` after
     /// `engine.start()` succeeds; observed in `cleanup_once` and the drain
     /// step. Always present once `start()` returns Ok, independent of
@@ -517,6 +519,7 @@ impl Worker {
             engine_cleanup: CancellationToken::new(),
             publishers: None,
             inventory: None,
+            shutdown_by: Arc::new(OnceLock::new()),
             lifecycle: None,
             admission_gate: WorkerAdmissionGate::default(),
         }
@@ -635,6 +638,7 @@ impl Worker {
         // never hit this — the timer only starts after `shutdown_token`
         // is cancelled. A lost engine starts the same shutdown.
         let engine = self.engine.clone();
+        let shutdown_by = self.shutdown_by.clone();
         let outcome = {
             let inner_fut = self.run_inner(runtime.clone(), drt, &shutdown_token);
             tokio::pin!(inner_fut);
@@ -656,13 +660,14 @@ impl Worker {
                     let timeout = graceful_shutdown_timeout();
                     let grace = grace_period_secs();
                     let deadline = shutdown_deadline(timeout, grace);
+                    let shutdown_by = *shutdown_by.get_or_init(|| Instant::now() + deadline);
                     tracing::debug!(
                         "graceful shutdown started; deadline {}s ({}s timeout + {:.2}s grace)",
                         deadline.as_secs(),
                         timeout.as_secs(),
                         grace,
                     );
-                    let result = match tokio::time::timeout(deadline, &mut inner_fut).await {
+                    let result = match tokio::time::timeout_at(shutdown_by, &mut inner_fut).await {
                         Ok(result) => result,
                         Err(_) => {
                             tracing::error!(
@@ -1010,6 +1015,9 @@ impl Worker {
     /// grace period → engine drain → cleanup. Shared by every shutdown path —
     /// pre-serve (mid-start signal) and the serve loop's signal arm.
     async fn orchestrator_steps(&mut self, endpoint: &dynamo_runtime::component::Endpoint) {
+        self.shutdown_by.get_or_init(|| {
+            Instant::now() + shutdown_deadline(graceful_shutdown_timeout(), grace_period_secs())
+        });
         endpoint.drt().runtime().mark_shutting_down();
         if let Err(e) = endpoint.unregister_endpoint_instance().await {
             tracing::warn!(error = %e, "discovery unregister failed");
@@ -1062,10 +1070,13 @@ impl Worker {
         let cleanup_start = std::time::Instant::now();
         self.engine_cleanup.cancel();
         if let Some(owner) = self.inventory.take() {
-            let budget = graceful_shutdown_timeout()
-                .saturating_sub(Duration::from_secs_f64(CLEANUP_RESERVE_S))
-                .max(Duration::from_millis(100))
-                .min(Duration::from_secs(30));
+            let now = Instant::now();
+            let shutdown_by = self
+                .shutdown_by
+                .get()
+                .copied()
+                .unwrap_or_else(|| now + graceful_shutdown_timeout());
+            let budget = inventory_cleanup_budget(now, shutdown_by);
             match tokio::time::timeout(budget, owner.close()).await {
                 Ok(Ok(())) => {}
                 Ok(Err(error)) => tracing::warn!(%error, "KV state-agent inventory cleanup failed"),
@@ -1682,6 +1693,13 @@ fn shutdown_deadline(timeout: Duration, grace_secs: f64) -> Duration {
         Duration::ZERO
     };
     timeout.saturating_add(grace)
+}
+
+fn inventory_cleanup_budget(now: Instant, shutdown_by: Instant) -> Duration {
+    shutdown_by
+        .saturating_duration_since(now)
+        .saturating_sub(Duration::from_secs_f64(CLEANUP_RESERVE_S))
+        .min(Duration::from_secs(30))
 }
 
 /// Validate that `value` is a JSON object and stamp the canary marker on
@@ -3733,6 +3751,25 @@ mod tests {
     // sleep. Regression coverage for the bug where deadline == timeout
     // and grace == timeout (the debug default) starves drain + cleanup.
     // -------------------------------------------------------------------
+
+    #[test]
+    fn inventory_cleanup_uses_remaining_shutdown_time() {
+        let now = Instant::now();
+        let shutdown_by = now + Duration::from_secs(60);
+        assert_eq!(
+            inventory_cleanup_budget(now, shutdown_by),
+            Duration::from_secs(30)
+        );
+        let remaining = inventory_cleanup_budget(now + Duration::from_secs(52), shutdown_by);
+        assert_eq!(
+            remaining,
+            Duration::from_secs(8) - Duration::from_secs_f64(CLEANUP_RESERVE_S)
+        );
+        assert_eq!(
+            inventory_cleanup_budget(shutdown_by, shutdown_by),
+            Duration::ZERO
+        );
+    }
 
     #[test]
     fn shutdown_deadline_adds_grace_to_timeout() {
