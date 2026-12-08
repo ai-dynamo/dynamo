@@ -119,6 +119,9 @@ pub(crate) struct ForwardDeviceEvaluator<'a> {
     /// Matched `(position, hash)` pairs in ascending one-based positions.
     chain: Vec<(usize, ExternalSequenceBlockHash)>,
     needs_checkpoints: bool,
+    /// Whether the table had held a Device checkpoint when the query first
+    /// asked: see [`Self::held_checkpoints`].
+    held_checkpoints: Option<bool>,
     emitted: bool,
 }
 
@@ -129,6 +132,7 @@ impl<'a> ForwardDeviceEvaluator<'a> {
             max_blocks: max_blocks.unwrap_or(usize::MAX),
             chain: Vec::new(),
             needs_checkpoints: true,
+            held_checkpoints: None,
             emitted: false,
         }
     }
@@ -137,8 +141,25 @@ impl<'a> ForwardDeviceEvaluator<'a> {
     /// any tree guard. The walk records no block on a table that has never
     /// held a Device checkpoint, so nothing is reserved there.
     pub(crate) fn reserve_blocks(&mut self, blocks: usize) {
-        if self.residency.has_held_device_checkpoints() {
+        if self.held_checkpoints() {
             self.chain.reserve(blocks.min(self.max_blocks));
+        }
+    }
+
+    /// Whether the table has ever held a Device checkpoint, as the query
+    /// first read it: when it reserved the chain, or at the walk's first
+    /// node if it reserved nothing. The walk records its blocks only then,
+    /// so it never grows a chain that was not reserved while it holds a
+    /// tree guard. The first checkpoint of a table that arrives after the
+    /// query decided is not found, as by a query that ended before it.
+    fn held_checkpoints(&mut self) -> bool {
+        match self.held_checkpoints {
+            Some(held) => held,
+            None => {
+                let held = self.residency.has_held_device_checkpoints();
+                self.held_checkpoints = Some(held);
+                held
+            }
         }
     }
 
@@ -457,10 +478,10 @@ impl MatchObserver for ForwardDeviceEvaluator<'_> {
         if edge.first_node {
             self.chain.clear();
             // Nothing to record on a table that never held a Device
-            // checkpoint. One load answers that, so the candidates are not
-            // looked up one by one under the node's read guard.
-            self.needs_checkpoints =
-                self.max_blocks > 0 && self.residency.has_held_device_checkpoints();
+            // checkpoint. One load answers that for the whole query, so the
+            // candidates are not looked up one by one under the node's read
+            // guard.
+            self.needs_checkpoints = self.max_blocks > 0 && self.held_checkpoints();
         }
         if !self.needs_checkpoints {
             return;
@@ -516,6 +537,29 @@ mod tests {
         store_device_checkpoint(&table, worker, 1);
         let restored = forward_details(&table, &raw, None, 1);
         assert_eq!(restored.overlap_scores.scores.get(&worker), Some(&1));
+    }
+
+    /// The query decides once whether its walk records blocks. A table's
+    /// first Device checkpoint that arrives after the query reserved is left
+    /// to the next lookup: the walk grows no chain under a tree guard.
+    #[test]
+    fn a_first_checkpoint_after_the_reservation_is_left_to_the_next_lookup() {
+        let table = KvCacheGroupResidency::new();
+        let worker = WorkerWithDpRank::new(1, 0);
+        table.declare_layout(ResidencyOwner::worker(worker));
+        let raw = raw_device([(worker, 1)].into_iter());
+        let mut observer = ForwardDeviceEvaluator::new(&table, None);
+        observer.reserve_blocks(1);
+        store_device_checkpoint(&table, worker, 1);
+        begin_forward(&mut observer, &raw, 1);
+        observer.observe_block(1, ExternalSequenceBlockHash(1));
+        assert_eq!(observer.chain.capacity(), 0);
+        let mut late = raw.clone();
+        observer.finish(&mut late);
+        assert!(!late.overlap_scores.scores.contains_key(&worker));
+
+        let next = forward_details(&table, &raw, None, 1);
+        assert_eq!(next.overlap_scores.scores.get(&worker), Some(&1));
     }
 
     /// The registry is read at emission, like the checkpoints. A worker
