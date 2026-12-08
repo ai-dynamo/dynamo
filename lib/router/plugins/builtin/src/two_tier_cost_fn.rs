@@ -8,7 +8,8 @@
 //! device and host-pinned KV overlap and active-request count, then:
 //!
 //! 1. Load tier: if active-request spread exceeds `balance_abs_threshold` and the largest count
-//!    exceeds `balance_rel_threshold` times the smallest, select the least-loaded worker.
+//!    exceeds `balance_rel_threshold` times the smallest, select the worker with the fewest active
+//!    requests.
 //! 2. Cache tier: otherwise, if the largest *effective* KV overlap is strictly greater than
 //!    `cache_threshold` of the request's block count, select the least-loaded worker holding that
 //!    maximum overlap. Effective overlap is `device_blocks + host_cache_hit_weight * host_blocks`.
@@ -16,6 +17,15 @@
 //!
 //! Both load gates must hold to take step 1, so load displaces cache affinity only when the
 //! imbalance is both large in absolute terms and disproportionate.
+//!
+//! In steps 2 and 3, "least loaded" means fewest active requests. With `load: prefill_tokens` it
+//! means fewest whole prefill batches once the request is booked, then fewest active requests: the
+//! worker's booked prefill tokens plus the request's tokens not cached on it, divided by its
+//! prefill budget and rounded down. Less than one batch is one engine step of prefill, so it does
+//! not outweigh request counts. The budget is the worker's `max_num_batched_tokens`; a worker that
+//! reports none or 0 gets the router's default, as the busy thresholds do, which in practice ranks
+//! it by request counts. Step 1 picks by active requests in both modes, since that is what its
+//! gates compare.
 //!
 //! The thresholds and selection order are the exact implementation ported from
 //! `experimental/sgl-router`'s `cache_aware_zmq` policy, using Dynamo's authoritative device-KV
@@ -58,6 +68,23 @@ struct Parameters {
     balance_abs_threshold: usize,
     /// Minimum ratio of largest to smallest active-request count before the load tier applies.
     balance_rel_threshold: f64,
+    /// What the cache tier's ties and the fallback rank workers by. The load tier compares and
+    /// picks by active requests whichever is set.
+    load: Load,
+}
+
+/// What the cache tier's ties and the fallback rank workers by.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Load {
+    /// Fewest active requests, as `sgl-router` ranks them.
+    #[default]
+    ActiveRequests,
+    /// Fewest whole prefill batches once the request is booked, then fewest active requests. A
+    /// worker's batches are its booked prefill tokens plus the request's tokens the host's cache
+    /// estimate does not cover, divided by its `max_num_batched_tokens` and rounded down. A worker
+    /// that reports none or 0 gets the router's default budget, so in practice ranks by requests.
+    PrefillTokens,
 }
 
 /// Startup values consumed by the picker: the tunables plus the router's host-cache weight.
@@ -65,6 +92,7 @@ struct PolicyParameters {
     cache_threshold: f64,
     balance_abs_threshold: usize,
     balance_rel_threshold: f64,
+    load: Load,
     host_cache_weight: f64,
 }
 
@@ -75,6 +103,7 @@ impl Default for Parameters {
             cache_threshold: DEFAULT_CACHE_THRESHOLD,
             balance_abs_threshold: DEFAULT_BALANCE_ABS_THRESHOLD,
             balance_rel_threshold: DEFAULT_BALANCE_REL_THRESHOLD,
+            load: Load::default(),
         }
     }
 }
@@ -86,6 +115,7 @@ impl Parameters {
             cache_threshold: self.cache_threshold,
             balance_abs_threshold: self.balance_abs_threshold,
             balance_rel_threshold: self.balance_rel_threshold,
+            load: self.load,
             host_cache_weight: config.host_cache_hit_weight(),
         }
     }
@@ -106,12 +136,21 @@ impl Parameters {
     }
 }
 
-thread_local! {
-    /// Each row's active request count, read once per pick.
-    static ACTIVE_REQUEST_COUNTS: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+/// One row's load. The cache tier's ties and the fallback rank rows by these fields in order,
+/// then by row order.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct RowLoad {
+    /// Whole prefill batches once the request is booked; zero under [`Load::ActiveRequests`].
+    prefill_batches: u64,
+    active_requests: u64,
 }
 
-fn least_loaded(load: &[u64], rows: impl Iterator<Item = usize>) -> Option<usize> {
+thread_local! {
+    /// Each row's load, read once per pick.
+    static ROW_LOADS: RefCell<Vec<RowLoad>> = const { RefCell::new(Vec::new()) };
+}
+
+fn least_loaded(load: &[RowLoad], rows: impl Iterator<Item = usize>) -> Option<usize> {
     rows.min_by_key(|&row| load[row])
 }
 
@@ -122,25 +161,24 @@ fn effective_overlap(cache: WorkerCacheInput<'_>, host_cache_weight: f64) -> f64
 
 /// Apply the load gates, then weighted cache affinity, with least load as the fallback.
 ///
-/// `load` holds each row's active request count. Cache and load rows must describe the same
-/// candidates in the same order. Empty or mismatched inputs return `None`; a zero-block
-/// request falls back to least load.
+/// Cache and load rows must describe the same candidates in the same order. Empty or
+/// mismatched inputs return `None`; a zero-block request falls back to least load.
 fn select_row(
     parameters: &PolicyParameters,
     cache: WorkerCacheInputs<'_>,
-    load: &[u64],
+    load: &[RowLoad],
     request_blocks: u64,
 ) -> Option<usize> {
     if cache.is_empty() || cache.len() != load.len() {
         return None;
     }
 
-    let min_load = load.iter().copied().min()?;
-    let max_load = load.iter().copied().max()?;
+    let min_load = load.iter().map(|row| row.active_requests).min()?;
+    let max_load = load.iter().map(|row| row.active_requests).max()?;
     if max_load.saturating_sub(min_load) > parameters.balance_abs_threshold as u64
         && (max_load as f64) > parameters.balance_rel_threshold * (min_load as f64)
     {
-        return least_loaded(load, 0..load.len());
+        return (0..load.len()).min_by_key(|&row| load[row].active_requests);
     }
 
     let max_overlap = cache
@@ -172,9 +210,12 @@ struct TwoTierCostFnPicker {
 
 impl WorkerPicker for TwoTierCostFnPicker {
     fn required_worker_inputs(&self) -> WorkerInputs {
-        // Active request counts, not `LOAD` rows: the host projects `LOAD` rows' decode cost
-        // from every rank's overlap with active prompts, which this policy never reads.
-        WorkerInputs::CACHE | WorkerInputs::ACTIVE_REQUESTS
+        // Only `LOAD` rows carry booked prefill tokens, but the host also projects their decode
+        // cost from every rank's overlap with active prompts, which this policy never reads.
+        match self.parameters.load {
+            Load::ActiveRequests => WorkerInputs::CACHE | WorkerInputs::ACTIVE_REQUESTS,
+            Load::PrefillTokens => WorkerInputs::CACHE | WorkerInputs::LOAD,
+        }
     }
 
     /// Select a candidate row, reporting unavailable cache or load inputs as policy errors.
@@ -186,14 +227,40 @@ impl WorkerPicker for TwoTierCostFnPicker {
         let cache = input
             .cache()
             .ok_or_else(|| WorkerSelectionPolicyError::failed("cache input unavailable"))?;
-        ACTIVE_REQUEST_COUNTS.with_borrow_mut(|load| {
-            load.clear();
-            for row in 0..input.len() {
-                load.push(input.active_requests(row).ok_or_else(|| {
-                    WorkerSelectionPolicyError::failed("active request counts unavailable")
-                })?);
+        ROW_LOADS.with_borrow_mut(|loads| {
+            loads.clear();
+            match self.parameters.load {
+                Load::ActiveRequests => {
+                    for row in 0..input.len() {
+                        let active_requests = input.active_requests(row).ok_or_else(|| {
+                            WorkerSelectionPolicyError::failed("active request counts unavailable")
+                        })?;
+                        loads.push(RowLoad {
+                            prefill_batches: 0,
+                            active_requests,
+                        });
+                    }
+                }
+                Load::PrefillTokens => {
+                    let load = input.load().ok_or_else(|| {
+                        WorkerSelectionPolicyError::failed("load input unavailable")
+                    })?;
+                    let isl_tokens = request.info().isl_tokens();
+                    for (row, (load, cache)) in load.iter().zip(cache.iter()).enumerate() {
+                        let info = input.info(row).ok_or_else(|| {
+                            WorkerSelectionPolicyError::failed("worker info unavailable")
+                        })?;
+                        let (_, cached_tokens) = cache.accounting_cache_estimate();
+                        let tokens =
+                            load.active_prefill_tokens() + isl_tokens.saturating_sub(cached_tokens);
+                        loads.push(RowLoad {
+                            prefill_batches: tokens as u64 / info.capacity().prefill_budget(),
+                            active_requests: load.active_requests() as u64,
+                        });
+                    }
+                }
             }
-            select_row(&self.parameters, cache, load, request.request_blocks())
+            select_row(&self.parameters, cache, loads, request.request_blocks())
                 .ok_or_else(|| WorkerSelectionPolicyError::failed("no eligible worker"))
         })
     }
@@ -225,7 +292,7 @@ pub fn register(
 
 #[cfg(test)]
 mod tests {
-    use dynamo_kv_router::plugins::testing::{CaseWorker, SelectionCase};
+    use dynamo_kv_router::plugins::testing::{CaseWorker, SelectionCase, registered_policy};
     use dynamo_worker_selection::host::SelectionConfigHostExt;
 
     use super::*;
@@ -235,6 +302,9 @@ mod tests {
     const TEN_BLOCKS: usize = 160;
     const A: u64 = 29;
     const B: u64 = 41;
+    const C: u64 = 53;
+    /// Prefill budget of every worker in the `select_booked` fixtures.
+    const BATCH: u64 = 8192;
 
     fn worker(id: u64) -> WorkerWithDpRank {
         WorkerWithDpRank::from_worker_id(id)
@@ -260,16 +330,40 @@ mod tests {
         workers: [(u64, usize, usize, usize); 2],
         config: SelectionConfig,
     ) -> WorkerWithDpRank {
+        let workers = workers.map(|(id, device_blocks, host_blocks, active_requests)| {
+            let worker = CaseWorker::new()
+                .device_overlap_blocks(device_blocks)
+                .host_overlap_blocks(host_blocks)
+                .active_requests(active_requests);
+            (id, worker)
+        });
+        select_workers(parameters, workers, config)
+    }
+
+    /// Select with `(worker_id, device_blocks, active_requests, active_prefill_tokens)` fixtures.
+    fn select_booked<const N: usize>(
+        parameters: Parameters,
+        workers: [(u64, usize, usize, usize); N],
+    ) -> WorkerWithDpRank {
+        let workers = workers.map(|(id, device_blocks, active_requests, prefill_tokens)| {
+            let worker = CaseWorker::new()
+                .device_overlap_blocks(device_blocks)
+                .active_requests(active_requests)
+                .active_prefill_tokens(prefill_tokens)
+                .max_num_batched_tokens(BATCH);
+            (id, worker)
+        });
+        select_workers(parameters, workers, SelectionConfig::default())
+    }
+
+    fn select_workers<const N: usize>(
+        parameters: Parameters,
+        workers: [(u64, CaseWorker); N],
+        config: SelectionConfig,
+    ) -> WorkerWithDpRank {
         let mut case = SelectionCase::new(TEN_BLOCKS, BLOCK_SIZE);
-        for (id, device_blocks, host_blocks, active_requests) in workers {
-            case.set_worker(
-                id,
-                CaseWorker::new()
-                    .device_overlap_blocks(device_blocks)
-                    .host_overlap_blocks(host_blocks)
-                    .active_requests(active_requests)
-                    .total_kv_blocks(1024),
-            );
+        for (id, worker) in workers {
+            case.set_worker(id, worker.total_kv_blocks(1024));
         }
         let parameters = parameters.resolve(&config);
         let policy = WorkerSelectionPolicy::new(
@@ -337,6 +431,102 @@ mod tests {
                 worker(expected)
             );
         }
+    }
+
+    fn by_prefill() -> Parameters {
+        Parameters {
+            load: Load::PrefillTokens,
+            ..Parameters::default()
+        }
+    }
+
+    #[test]
+    fn load_parses_and_selects_its_inputs() {
+        let mut registry = RouterPluginRegistry::default();
+        register(&mut registry).unwrap();
+        let inputs = |parameters| {
+            registered_policy(&registry, POLICY_TYPE, parameters, WorkerType::Aggregated)
+                .map(|policy| policy.required_worker_inputs())
+                .ok()
+        };
+        let by_requests = WorkerInputs::CACHE | WorkerInputs::ACTIVE_REQUESTS;
+        let by_prefill = WorkerInputs::CACHE | WorkerInputs::LOAD;
+
+        assert_eq!(inputs(""), Some(by_requests));
+        assert_eq!(inputs("load: active_requests"), Some(by_requests));
+        assert_eq!(inputs("load: prefill_tokens"), Some(by_prefill));
+        assert_eq!(inputs("load: queued_tokens"), None);
+    }
+
+    #[test]
+    fn prefill_tokens_ignores_bookings_under_one_batch() {
+        // B and C have a few thousand tokens booked, under one batch, so the cold prompt goes to
+        // the fewest requests rather than to A's empty prefill queue.
+        let workers = [(A, 0, 70, 0), (B, 0, 60, 3000), (C, 0, 62, 3000)];
+        assert_eq!(select_booked(by_prefill(), workers), worker(B));
+    }
+
+    #[test]
+    fn prefill_tokens_moves_a_prompt_off_a_worker_a_batch_behind() {
+        // A's 8,032 booked plus the 160-token prompt fill a batch, so B wins despite more
+        // requests; one token less and A's fewer requests decide.
+        assert_eq!(
+            select_booked(by_prefill(), [(A, 0, 1, 8032), (B, 0, 3, 0)]),
+            worker(B)
+        );
+        assert_eq!(
+            select_booked(by_prefill(), [(A, 0, 1, 8031), (B, 0, 3, 0)]),
+            worker(A)
+        );
+    }
+
+    #[test]
+    fn prefill_tokens_counts_only_the_uncached_prompt() {
+        // Four of ten blocks is below the cache threshold, so step 3 decides: A's 8,050 booked
+        // plus 160 uncached tokens fill a batch, B's 8,050 plus 96 do not.
+        let workers = [(A, 0, 1, 8050), (B, 4, 2, 8050)];
+        assert_eq!(select_booked(by_prefill(), workers), worker(B));
+    }
+
+    #[test]
+    fn prefill_tokens_breaks_cache_tier_ties() {
+        // B and C share the maximum overlap and C is a batch less booked; A holds no overlap, so
+        // the cache tier passes over it.
+        let workers = [(A, 0, 0, 0), (B, 6, 4, 9000), (C, 6, 5, 100)];
+        assert_eq!(select_booked(Parameters::default(), workers), worker(B));
+        assert_eq!(select_booked(by_prefill(), workers), worker(C));
+    }
+
+    #[test]
+    fn load_tier_gates_and_picks_on_active_requests() {
+        for parameters in [Parameters::default(), by_prefill()] {
+            // A request spread of 10 keeps the load tier shut however far apart booked prefill
+            // is, so B's full overlap decides.
+            let workers = [(A, 0, 0, 0), (B, 10, 10, 50_000)];
+            assert_eq!(select_booked(parameters, workers), worker(B));
+            // A spread of 40 opens it, and it picks the fewest requests over A's full overlap and
+            // B's six batches of booked prefill.
+            let workers = [(A, 10, 40, 0), (B, 0, 0, 50_000)];
+            assert_eq!(select_booked(parameters, workers), worker(B));
+        }
+    }
+
+    #[test]
+    fn prefill_tokens_takes_a_zero_budget_as_unreported() {
+        // A reports a budget of 0 and gets the default, so its 9,000 booked tokens stay under one
+        // batch and its fewer requests win over B's empty queue.
+        let a = CaseWorker::new()
+            .active_requests(1)
+            .active_prefill_tokens(9000)
+            .max_num_batched_tokens(0);
+        let b = CaseWorker::new()
+            .active_requests(3)
+            .max_num_batched_tokens(BATCH);
+        let workers = [(A, a), (B, b)];
+        assert_eq!(
+            select_workers(by_prefill(), workers, SelectionConfig::default()),
+            worker(A)
+        );
     }
 
     #[test]
