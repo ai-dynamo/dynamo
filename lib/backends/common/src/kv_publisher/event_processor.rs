@@ -7,7 +7,8 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use dynamo_kv_events::event::{KvCacheEvent, KvCacheEventData, RouterEvent};
+use dynamo_kv_events::event::{KvCacheEventData, RouterEvent};
+use dynamo_kv_events::placement::PlacementEvent;
 use dynamo_kv_events::zmq_wire::{EventDedupFilter, EventDedupPolicy};
 use dynamo_kv_indexer::host::LocalKvIndexer;
 
@@ -106,7 +107,6 @@ pub(super) async fn run_event_processor_loop<P: RouterEventBatchSink + 'static>(
                     }
                     last_raw_input_id = Some(raw_event_id);
 
-                    let storage_tier = placement_event.placement.tier;
                     let residency_domain = placement_event.placement.residency_domain;
                     tracing::trace!(
                         "Event processor for worker_id {} processing event: {:?}",
@@ -128,24 +128,20 @@ pub(super) async fn run_event_processor_loop<P: RouterEventBatchSink + 'static>(
                         }
                         KvCacheEventData::Cleared => {
                             batching_state.flush(&local_indexer, worker_id, &mut dedup, &mut output).await;
-                            let event = placement_event.event;
+                            let mut event = placement_event.event;
+                            let dp_rank = event.dp_rank;
+                            event.event_id = batching_state.next_publish_id;
                             dedup.clear_rank_domain(
-                                event.dp_rank,
+                                dp_rank,
                                 residency_domain,
                                 batching_state.dedup_policy(residency_domain),
                             );
                             let applied = emit(
                                 &local_indexer,
-                                RouterEvent::with_residency_domain(
-                                    worker_id,
-                                    KvCacheEvent {
-                                        event_id: batching_state.next_publish_id,
-                                        data: KvCacheEventData::Cleared,
-                                        dp_rank: event.dp_rank,
-                                    },
-                                    storage_tier,
-                                    residency_domain,
-                                ),
+                                PlacementEvent::new(
+                                    placement_event.placement,
+                                    event,
+                                ).into_router_event_for_worker(worker_id),
                                 &mut output,
                             )
                             .await;
@@ -153,7 +149,7 @@ pub(super) async fn run_event_processor_loop<P: RouterEventBatchSink + 'static>(
                                 output.pop();
                                 tracing::error!(
                                     worker_id,
-                                    dp_rank = event.dp_rank,
+                                    dp_rank,
                                     ?residency_domain,
                                     "Fencing KV event publisher after local reset failure"
                                 );

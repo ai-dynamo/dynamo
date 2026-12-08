@@ -5,7 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::residency::{ResidencyDomain, StorageTier};
+use crate::residency::{KvCacheGroupTag, ResidencyDomain, StorageTier};
 use dynamo_router_protocol::worker::{DpRank, WorkerId, WorkerWithDpRank};
 
 use crate::event::{BlockIdMappingUpdate, KvCacheEvent, RouterEvent};
@@ -22,6 +22,10 @@ pub struct Placement {
     pub tier: StorageTier,
     #[serde(default)]
     pub residency_domain: ResidencyDomain,
+    /// Set for events of a non-main-attention KV cache group; `None` is the
+    /// attention group (and every legacy publisher).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kv_cache_group: Option<KvCacheGroupTag>,
 }
 
 impl Placement {
@@ -30,6 +34,7 @@ impl Placement {
             owner: PlacementOwner::LocalWorker(WorkerWithDpRank::new(worker_id, dp_rank)),
             tier,
             residency_domain: ResidencyDomain::Worker,
+            kv_cache_group: None,
         }
     }
 
@@ -77,14 +82,22 @@ impl PlacementEvent {
         let PlacementOwner::LocalWorker(worker) = self.placement.owner else {
             return None;
         };
+        Some(self.into_router_event_for_worker(worker.worker_id))
+    }
+
+    /// Use the worker identity assigned by a publisher or attachment.
+    pub fn into_router_event_for_worker(self, worker_id: WorkerId) -> RouterEvent {
         let mut event = RouterEvent::with_residency_domain(
-            worker.worker_id,
+            worker_id,
             self.event,
             self.placement.tier,
             self.placement.residency_domain,
         );
         event.session_id = self.session_id;
         event.block_id_mapping = self.block_id_mapping;
-        Some(event)
+        if let Some(kv_cache_group) = self.placement.kv_cache_group {
+            event = event.with_kv_cache_group(kv_cache_group);
+        }
+        event
     }
 }

@@ -80,6 +80,33 @@ mod tests {
     }
 
     #[test]
+    fn snapshots_without_recurrent_fields_restore_native_and_translated_sources() {
+        for translate in [false, true] {
+            let mut normalizer = ZmqEventNormalizer::new(4);
+            if translate {
+                normalizer.translate_native_block_ids();
+            }
+            let snapshot = normalizer.snapshot().unwrap();
+            let state: serde_json::Value = rmp_serde::from_slice(&snapshot.state).unwrap();
+            for field in [
+                "recurrent_groups",
+                "recurrent_presence",
+                "recurrent_copies",
+                "idempotent_stores",
+            ] {
+                assert!(!state.as_object().unwrap().contains_key(field), "{field}");
+            }
+            let restored =
+                ZmqEventNormalizer::restore_snapshot(&snapshot, 4, false, false).unwrap();
+            assert_eq!(restored.uses_routing_block_ids(), translate);
+            assert!(restored.recurrent_groups.is_none());
+            assert!(restored.recurrent_presence.is_empty());
+            assert!(restored.recurrent_copies.is_empty());
+            assert!(!restored.idempotent_stores);
+        }
+    }
+
+    #[test]
     fn snapshot_rejects_unknown_versions_and_source_changes() {
         let mut snapshot = ZmqEventNormalizer::new(4)
             .with_engine_owned_mm_identity(true)

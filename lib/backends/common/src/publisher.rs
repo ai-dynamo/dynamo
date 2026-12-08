@@ -87,6 +87,7 @@ fn setup_kv_publishers(
                     engine_owned_mm_identity: false,
                     mm_request_cache_scope: false,
                     idempotent_stores,
+                    recurrent_groups: None,
                     recovery: None,
                 }),
                 None,

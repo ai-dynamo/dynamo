@@ -7,6 +7,7 @@
 //! parsers and the detokenizer (`backend`).
 
 pub mod backend;
+pub mod chat_processor_output;
 mod edit;
 pub mod media;
 pub(crate) mod mistral_grammar;
@@ -1617,6 +1618,25 @@ pub struct MultimodalCounts {
 }
 
 impl MultimodalCounts {
+    /// Count the `image_url` / `video_url` / `audio_url` parts of a chat request's messages.
+    /// An `input_audio` part is audio, as it is once Dynamo has preprocessed the request.
+    pub(crate) fn from_messages(messages: &[ChatCompletionRequestMessage]) -> Self {
+        let mut counts = Self::default();
+        for part in messages
+            .iter()
+            .filter_map(multimodal_content_parts)
+            .flatten()
+        {
+            match part.media_content_type() {
+                Some("image_url") => counts.image += 1,
+                Some("video_url") => counts.video += 1,
+                Some("audio_url" | "input_audio") => counts.audio += 1,
+                _ => {}
+            }
+        }
+        counts
+    }
+
     /// Count `image_url` / `video_url` / `audio_url` parts (vec length per modality).
     fn from_preprocessed(request: &PreprocessedRequest) -> Self {
         let count = |key: &str| {

@@ -2143,6 +2143,7 @@ mod tests {
                 state_source: None,
                 session_id: None,
                 block_id_mapping: None,
+                kv_cache_group: None,
                 storage_tier: StorageTier::Device,
                 residency_domain: WireResidencyDomain::default(),
                 event: crate::prelude::KvCacheEvent {

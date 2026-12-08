@@ -1538,10 +1538,16 @@ impl KvEventPublisher {
     ///         so every event token at or above 1,000,000 is excluded from the
     ///         index. Otherwise only values that do not fit in 32 bits are.
     ///     idempotent_stores: Do not refcount repeated stores. Set for SGLang.
+    ///     recurrent_groups: KV cache group indexes of the model's recurrent
+    ///         state. When set, the publisher joins the events of these groups
+    ///         into one tagged event per complete checkpoint. When None, events
+    ///         of recurrent groups are filtered.
     ///     mm_request_cache_scope: Enable canonical IDs for sources echoing
     ///         the request cache salt and per-item multimodal routing labels.
+    ///         A ZMQ source rejects this option together with recurrent groups
+    ///         because recurrent checkpoints require native block IDs.
     #[new]
-    #[pyo3(signature = (endpoint, worker_id=None, kv_block_size=0, dp_rank=0, enable_local_indexer=false, zmq_endpoint=None, zmq_topic=None, batching_timeout_ms=dynamo_backend_common::kv_publisher::DEFAULT_BATCHING_TIMEOUT_MS, image_token_id=None, kv_state_endpoint=None, video_token_id=None, engine_owned_mm_identity=false, idempotent_stores=false, mm_request_cache_scope=false))]
+    #[pyo3(signature = (endpoint, worker_id=None, kv_block_size=0, dp_rank=0, enable_local_indexer=false, zmq_endpoint=None, zmq_topic=None, batching_timeout_ms=dynamo_backend_common::kv_publisher::DEFAULT_BATCHING_TIMEOUT_MS, image_token_id=None, kv_state_endpoint=None, video_token_id=None, engine_owned_mm_identity=false, idempotent_stores=false, recurrent_groups=None, mm_request_cache_scope=false))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         endpoint: Endpoint,
@@ -1557,6 +1563,7 @@ impl KvEventPublisher {
         video_token_id: Option<u32>,
         engine_owned_mm_identity: bool,
         idempotent_stores: bool,
+        recurrent_groups: Option<Vec<u32>>,
         mm_request_cache_scope: bool,
     ) -> PyResult<Self> {
         let source_config = zmq_endpoint.map(|ep| KvEventSourceConfig::Zmq {
@@ -1568,6 +1575,7 @@ impl KvEventPublisher {
             video_token_id,
             engine_owned_mm_identity,
             idempotent_stores,
+            recurrent_groups,
             mm_request_cache_scope,
             recovery: None,
         });

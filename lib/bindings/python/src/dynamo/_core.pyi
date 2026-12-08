@@ -1374,6 +1374,7 @@ class KvEventPublisher:
         video_token_id: Optional[int] = None,
         engine_owned_mm_identity: bool = False,
         idempotent_stores: bool = False,
+        recurrent_groups: Optional[List[int]] = None,
         mm_request_cache_scope: bool = False,
     ) -> None:
         """
@@ -1403,8 +1404,14 @@ class KvEventPublisher:
                 so every event token at or above 1,000,000 is excluded from the index.
                 Otherwise only values that do not fit in 32 bits are.
             idempotent_stores: Do not refcount repeated stores. Set for SGLang.
+            recurrent_groups: KV cache group indexes of the model's recurrent state.
+                When set, the publisher joins the events of these groups into one
+                tagged event per complete checkpoint. When None, events of recurrent
+                groups are filtered.
             mm_request_cache_scope: Enable canonical IDs for sources echoing
                 the request cache salt and per-item multimodal routing labels.
+                A ZMQ source rejects this option together with recurrent groups
+                because recurrent checkpoints require native block IDs.
         """
 
     def publish_stored(
