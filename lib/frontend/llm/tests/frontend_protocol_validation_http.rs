@@ -251,6 +251,49 @@ async fn chat_custom_unsupported_grammar_and_wrong_choice_do_not_reach_engine() 
 
 #[tokio::test]
 #[serial]
+async fn chat_deprecated_function_fields_are_client_errors() {
+    temp_env::async_with_vars(BASE_ENV, async {
+        let svc = HarnessService::start([]).await;
+        for streaming in [false, true] {
+            for (field, value, message) in [
+                (
+                    "functions",
+                    json!([{"name":"lookup","parameters":{"type":"object"}}]),
+                    "`functions` is deprecated",
+                ),
+                (
+                    "function_call",
+                    json!("auto"),
+                    "`function_call` is deprecated",
+                ),
+            ] {
+                let mut request = json!({"model":MODEL,"stream":streaming,
+                    "messages":[{"role":"user","content":"hi"}]});
+                request[field] = value;
+                assert_openai_error(
+                    post_json(&svc, "/v1/chat/completions", request).await,
+                    ExpectedError::UnsupportedContent,
+                    message,
+                )
+                .await;
+            }
+        }
+        for request_type in [RequestType::Unary, RequestType::Stream] {
+            assert_error_metrics(
+                &svc,
+                &Endpoint::ChatCompletions,
+                &request_type,
+                &[(ErrorType::NotImplemented, 2), (ErrorType::Internal, 0)],
+            );
+        }
+        assert!(svc.engine.take_requests().await.is_empty());
+        svc.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial]
 async fn conflicting_tool_schemas_are_checked_for_callable_tools() {
     temp_env::async_with_vars(BASE_ENV, async {
         let script = load_agent_fixture("text.sse").await.unwrap();

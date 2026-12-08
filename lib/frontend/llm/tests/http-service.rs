@@ -2631,6 +2631,44 @@ async fn test_anthropic_pre_commit_disconnect_is_metered_as_cancelled() {
     task.await.unwrap();
 }
 
+/// A non-streaming response assembled after the client hung up is never
+/// delivered, so it is metered as a cancellation, as chat and Responses do.
+#[tokio::test]
+async fn test_anthropic_unary_disconnect_is_metered_as_cancelled() {
+    let engine = Arc::new(SilentEngine::new(OnKill::EndStream));
+    let (port, metrics, cancel_token, task) =
+        start_anthropic_first_event_service(engine.clone()).await;
+
+    let mut body = anthropic_stream_body();
+    body["stream"] = serde_json::json!(false);
+    let request_task = tokio::spawn(async move {
+        reqwest::Client::new()
+            .post(format!("http://localhost:{port}/v1/messages"))
+            .json(&body)
+            .send()
+            .await
+    });
+
+    engine.wait_for_started().await;
+    request_task.abort();
+    assert!(request_task.await.unwrap_err().is_cancelled());
+    engine.wait_for_cancellation().await;
+
+    wait_for_counter(
+        &metrics,
+        DELAYED_ERROR_MODEL,
+        &Endpoint::AnthropicMessages,
+        &RequestType::Unary,
+        &Status::Error,
+        &ErrorType::Cancelled,
+        1,
+    )
+    .await;
+
+    cancel_token.cancel();
+    task.await.unwrap();
+}
+
 /// A disconnect during the pre-commit wait is one disconnect, metered as a
 /// cancellation, whatever the backend does with the kill.
 ///

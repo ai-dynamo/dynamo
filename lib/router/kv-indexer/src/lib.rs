@@ -57,6 +57,7 @@ mod api;
 mod approximate_lru;
 mod backend;
 mod branch_sharded;
+mod checkpoint_lanes;
 mod compressed_radix;
 mod concurrent_radix_tree_compressed;
 mod config;
@@ -64,6 +65,7 @@ pub mod cuckoo;
 mod edge_index;
 pub mod host;
 mod identity;
+mod kv_cache_groups;
 mod kv_hints;
 mod kv_indexer;
 mod local;
@@ -149,6 +151,7 @@ pub use identity::{
     MAX_EXPLICIT_IDENTITY_ENTRIES, MAX_EXPLICIT_IDENTITY_KEY_BYTES,
     MAX_EXPLICIT_IDENTITY_VALUE_BYTES,
 };
+pub use kv_cache_groups::KvCacheGroupResidency;
 pub use kv_hints::{
     CacheOwnerKvTransferKeys, KvTransferCandidateSource, KvTransferCandidates,
     KvTransferSourceInterval, label_key, topology_keys,

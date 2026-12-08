@@ -106,3 +106,20 @@ class TestBuildMmRoutingInfoFromFeatures:
         assert result is not None
         pad = pad_value_for_mm_hash(int("ff" * 8, 16))
         assert result["routing_token_ids"] == [pad, pad, pad, pad]
+
+    def test_content_tagged_hash_strips_domain_prefix(self):
+        mm_hash = int("abcdef0123456789", 16)
+        features = [
+            self._make_feature("content:abcdef0123456789" + "0" * 48, 1, 3),
+        ]
+        result = build_mm_routing_info_from_features(features, list(range(6)))
+        assert result is not None
+        pad = pad_value_for_mm_hash(mm_hash)
+        assert result["routing_token_ids"] == [0, pad, pad, pad, 4, 5]
+
+    def test_uuid_tagged_or_non_hex_hash_skipped(self):
+        features = [
+            self._make_feature("uuid:abcdef0123456789" + "0" * 48, 0, 2),
+            self._make_feature("opaque-key", 2, 2),
+        ]
+        assert build_mm_routing_info_from_features(features, list(range(4))) is None
