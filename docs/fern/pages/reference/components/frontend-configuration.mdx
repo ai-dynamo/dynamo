@@ -904,8 +904,8 @@ the [sidecar support notes](https://github.com/ai-dynamo/dynamo/blob/main/lib/si
 
   The experimental `policy-scheduler` backend serves OpenPI clients at
   `/v1/realtime/robot/openpi?model=<name>`. Each replica implements
-  `robotics.scheduler.v1.PolicyScheduler` over plaintext gRPC. Supply the model name
-  returned by its `Describe` RPC (default `robot-policy`). New WebSocket sessions
+  `robotics.scheduler.v1.PolicyScheduler` over plaintext gRPC. Set `--model-name` to the model
+  name each replica returns from its `Describe` RPC (default `robot-policy`). New WebSocket sessions
   select the matching replica with the shortest estimated finish time among those that
   answer `Describe` within 50 ms of the first.
   Keep a stateful episode on one connection. Each connection allows four outstanding
