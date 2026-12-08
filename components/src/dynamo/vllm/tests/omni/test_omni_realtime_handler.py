@@ -27,15 +27,10 @@ with warnings.catch_warnings():
         # Importing the omni package pulls omni_handler -> vllm_omni.
         from vllm_omni.engine.duplex.config import DuplexSessionConfig
         from vllm_omni.engine.duplex.events import (
-            AudioDelta,
-            AudioDone,
             ErrorEvent,
-            ResponseCreated,
-            ResponseDone,
+            InputCommitted,
+            Listen,
             SessionClosed,
-            SessionHeartbeatAck,
-            SessionUpdated,
-            TranscriptDelta,
         )
         from vllm_omni.engine.duplex.messages import DuplexSessionError
         from vllm_omni.protocol.duplex import RealtimeInputDefaults
@@ -46,6 +41,7 @@ with warnings.catch_warnings():
             RealtimeOmniHandler,
             decode_pcm16,
         )
+        from tests.utils.realtime_omni import FakeDuplexSession as _FakeSession
     except (ImportError, ModuleNotFoundError):
         pytest.skip("vLLM omni dependencies not available", allow_module_level=True)
 
@@ -60,8 +56,6 @@ pytestmark = [
 ]
 
 MODEL_NAME = "omni-realtime-unit"
-# Response numbers, unique across the fake sessions of a test run.
-_RESPONSE_NUMBERS = itertools.count(1)
 
 
 class _FakeContext:
@@ -86,165 +80,6 @@ class _FakeContext:
         return "ctx-unit"
 
 
-class _FakeSession:
-    """Records commands; answers each commit like a vLLM-Omni 0.34 session.
-
-    The response echoes the PCM16 appended since the last commit, split into
-    two audio deltas and preceded by a transcript delta. ``response.created``
-    is emitted while the commit is handled and the rest of the response a
-    moment later, so client events can arrive while it runs. ``fail`` makes the
-    response end with ``status: failed`` after an engine error; ``drop`` makes
-    the engine close the session mid-response, as on engine death;
-    ``drop_before_response`` closes it before ``response.created``; ``hang``
-    leaves it in progress. ``refuse_updates`` answers an ``update`` that sets
-    ``voice`` with an error and any other with ``session.updated``.
-    ``reply_delay`` delivers those answers and heartbeat acknowledgements late,
-    in command order, and ``close_gate`` holds ``close`` until it is set.
-
-    Like the engine, the session counts audio it sent as still playing until
-    ``ack_playback`` covers it, and drops input while it plays. A commit then
-    finds an empty buffer and gets ``input_audio_buffer_empty``.
-    """
-
-    def __init__(
-        self,
-        text: str = "hello",
-        fail: bool = False,
-        drop: bool = False,
-        drop_before_response: bool = False,
-        hang: bool = False,
-        refuse_updates: bool = False,
-        reply_delay: float = 0.0,
-        close_gate: asyncio.Event | None = None,
-    ) -> None:
-        self.text = text
-        self.refuse_updates = refuse_updates
-        self.reply_delay = reply_delay
-        self.close_gate = close_gate
-        self._replies: asyncio.Queue = asyncio.Queue()
-        self._delivery: asyncio.Task | None = None
-        self.fail = fail
-        self.drop = drop
-        self.drop_before_response = drop_before_response
-        self.hang = hang
-        self.commands: list[tuple] = []
-        self.closed = False
-        self.close_reason: str | None = None
-        self._pending = b""
-        self._unacked_ms = 0
-        self._events: asyncio.Queue = asyncio.Queue()
-
-    def _reply(self, event):
-        if not self.reply_delay:
-            self._events.put_nowait(event)
-            return
-        if self._delivery is None:
-            self._delivery = asyncio.create_task(self._deliver_replies())
-        self._replies.put_nowait(event)
-
-    async def _deliver_replies(self):
-        while True:
-            event = await self._replies.get()
-            await asyncio.sleep(self.reply_delay)
-            self._events.put_nowait(event)
-
-    async def update(self, session):
-        self.commands.append(("update", session))
-        if self.refuse_updates and "voice" in session:
-            self._reply(
-                ErrorEvent(
-                    code="voice_update_after_audio_unsupported",
-                    message="session.update cannot change voice",
-                )
-            )
-        else:
-            self._reply(SessionUpdated(session=dict(session)))
-
-    async def append_audio(self, audio, *, format, sample_rate_hz):
-        self.commands.append(("append", format, sample_rate_hz))
-        if not self._unacked_ms:
-            self._pending += audio
-
-    async def commit(self, *, create_response=None):
-        self.commands.append(("commit", create_response))
-        audio, self._pending = self._pending, b""
-        put = self._events.put_nowait
-        if not audio:
-            put(
-                ErrorEvent(
-                    code="input_audio_buffer_empty",
-                    message="input_audio_buffer.commit requires a non-empty "
-                    "input audio buffer.",
-                )
-            )
-            return
-        if self.drop_before_response:
-            self.closed, self.close_reason = True, "engine_dead"
-            put(SessionClosed(reason="engine_dead"))
-            return
-        number = next(_RESPONSE_NUMBERS)
-        rid, item = f"resp_{number}", f"item_{number}"
-        put(ResponseCreated(response_id=rid, response={"id": rid}))
-        if not self.hang:
-            asyncio.get_running_loop().call_later(0.01, self._respond, rid, item, audio)
-
-    def _respond(self, rid, item, audio):
-        put = self._events.put_nowait
-        put(TranscriptDelta(response_id=rid, item_id=item, delta=self.text))
-        if self.fail:
-            put(ErrorEvent(code="internal_error", message="boom"))
-            put(ResponseDone(response_id=rid, response={"id": rid, "status": "failed"}))
-            return
-        if self.drop:
-            self.closed, self.close_reason = True, "engine_dead"
-            put(SessionClosed(reason="engine_dead"))
-            return
-        half = len(audio) // 4 * 2
-        for chunk in (audio[:half], audio[half:]):
-            put(
-                AudioDelta(
-                    response_id=rid,
-                    item_id=item,
-                    delta=base64.b64encode(chunk).decode(),
-                )
-            )
-        # PCM16 at the model's 24 kHz output rate.
-        self._unacked_ms += len(audio) * 1000 // (2 * 24_000) or 1
-        put(AudioDone(response_id=rid, item_id=item))
-        put(ResponseDone(response_id=rid, response={"id": rid, "status": "completed"}))
-
-    async def ack_playback(self, played_ms, *, response_id=None, item_id=None):
-        self.commands.append(("ack_playback", played_ms))
-        self._unacked_ms = max(0, self._unacked_ms - played_ms)
-
-    async def heartbeat(self):
-        self.commands.append(("heartbeat",))
-        self._reply(SessionHeartbeatAck())
-
-    async def clear_input(self):
-        self.commands.append(("clear",))
-        self._pending = b""
-
-    async def cancel_response(self):
-        self.commands.append(("cancel_response",))
-
-    async def close(self, *, reason="client_close"):
-        self.commands.append(("close", reason))
-        if self.close_gate is not None:
-            await self.close_gate.wait()
-        if self._delivery is not None:
-            self._delivery.cancel()
-        self.closed = True
-        self._events.put_nowait(SessionClosed(reason=reason))
-
-    async def events(self):
-        while True:
-            event = await self._events.get()
-            yield event
-            if event.is_terminal:
-                return
-
-
 class _SessionLimits:
     def __init__(self, max_sessions: int) -> None:
         self.max_sessions = max_sessions
@@ -262,6 +97,7 @@ class _FakeEngine:
         self.open_error = open_error
         self.duplex_session_config = _SessionLimits(max_sessions)
         self.session_kwargs = session_kwargs
+        self._response_numbers = itertools.count(1)
         self.opened: list[DuplexSessionConfig] = []
         self.sessions: list[_FakeSession] = []
 
@@ -269,7 +105,11 @@ class _FakeEngine:
         self.opened.append(config)
         if self.open_error is not None:
             raise self.open_error
-        session = _FakeSession(**self.session_kwargs)
+        session = _FakeSession(
+            response_numbers=self._response_numbers,
+            text_only="audio" not in config.modalities,
+            **self.session_kwargs,
+        )
         self.sessions.append(session)
         return session
 
@@ -345,6 +185,89 @@ def test_full_turn_event_sequence():
         if e["type"] == "response.output_audio.delta"
     )
     assert deltas == pcm16
+
+
+@pytest.mark.parametrize("rejected", [False, True])
+def test_commit_waits_for_a_response_created_after_heartbeat(rejected):
+    engine = _FakeEngine(defer_response_created=True, reject_before_response=rejected)
+    handler = _make_handler(engine)
+    events = [
+        {"type": "input_audio_buffer.append", "audio": _audio_b64()},
+        {"type": "input_audio_buffer.commit"},
+    ]
+    out = asyncio.run(
+        asyncio.wait_for(_drive(handler, events, _FakeContext()), timeout=5)
+    )
+    assert engine.sessions[0].heartbeat_before_response
+    if rejected:
+        assert [event["type"] for event in out] == ["error"]
+        assert out[0]["error"]["code"] == "internal_error"
+        assert engine.sessions[0].closed
+        return
+    assert out[0]["type"] == "response.created"
+    assert out[-1]["type"] == "response.done"
+    assert out[-1]["response"]["status"] == "completed"
+    assert not [event for event in out if event["type"] == "error"]
+
+
+@pytest.mark.parametrize("outcome", ["no_response", "listen"])
+def test_commit_with_explicit_no_response_closes_the_turn(monkeypatch, outcome):
+    async def commit_without_response(session, *, create_response=None):
+        session.commands.append(("commit", create_response))
+        event = (
+            InputCommitted(details={"no_response": True})
+            if outcome == "no_response"
+            else Listen()
+        )
+        session._events.put_nowait(event)
+
+    monkeypatch.setattr(_FakeSession, "commit", commit_without_response)
+    engine = _FakeEngine(max_sessions=1)
+    handler = _make_handler(engine)
+    events = [
+        {"type": "input_audio_buffer.append", "audio": _audio_b64()},
+        {"type": "input_audio_buffer.commit"},
+    ]
+    out = asyncio.run(
+        asyncio.wait_for(_drive(handler, events, _FakeContext()), timeout=5)
+    )
+    assert out == []
+    assert engine.sessions[0].closed
+    assert handler.reserve_slot()
+
+
+@pytest.mark.parametrize("client_selects_text", [False, True])
+def test_text_only_response_uses_text_events(client_selects_text):
+    engine = _FakeEngine()
+    handler = _make_handler(
+        engine,
+        default_output_modalities=["audio"] if client_selects_text else ["text"],
+        emit_transcript=False,
+    )
+    events = (
+        [{"type": "session.update", "session": {"output_modalities": ["text"]}}]
+        if client_selects_text
+        else []
+    )
+    events.extend(
+        [
+            {"type": "input_audio_buffer.append", "audio": _audio_b64()},
+            {"type": "input_audio_buffer.commit"},
+        ]
+    )
+    out = asyncio.run(
+        asyncio.wait_for(_drive(handler, events, _FakeContext()), timeout=5)
+    )
+    response_events = [event for event in out if event["type"] != "session.updated"]
+    assert [event["type"] for event in response_events] == [
+        "response.created",
+        "response.output_text.delta",
+        "response.done",
+    ]
+    assert response_events[0]["response"]["output_modalities"] == ["text"]
+    assert response_events[1]["delta"] == "hello"
+    assert response_events[-1]["response"]["output_modalities"] == ["text"]
+    assert response_events[-1]["response"]["status"] == "completed"
 
 
 def test_unknown_client_events_are_ignored():
@@ -515,7 +438,11 @@ def test_update_refused_by_the_open_session_is_not_stored():
     ]
     events = [
         {"type": "input_audio_buffer.append", "audio": _audio_b64()},
-        {"type": "session.update", "session": {"voice": "Ethan"}},
+        {
+            "type": "session.update",
+            "event_id": "evt_voice",
+            "session": {"voice": "Ethan"},
+        },
         {"type": "input_audio_buffer.commit"},
         *turn,
     ]
@@ -526,6 +453,7 @@ def test_update_refused_by_the_open_session_is_not_stored():
     assert "session.updated" not in types, types
     assert types[0] == "error"
     assert out[0]["error"]["code"] == "voice_update_after_audio_unsupported"
+    assert out[0]["error"]["event_id"] == "evt_voice"
     assert types.count("response.done") == 2
     assert ("update", {"voice": "Ethan"}) in engine.sessions[0].commands
     assert engine.opened[1].voice is None
@@ -967,8 +895,18 @@ def test_engine_failure_emits_error_and_failed_response_done(
 
 @pytest.mark.parametrize(
     "command, response_started",
-    [("commit", False), ("heartbeat", False), ("heartbeat", True)],
-    ids=["commit_rejected", "heartbeat_rejected", "heartbeat_rejected_after_response"],
+    [
+        ("commit", False),
+        ("heartbeat", False),
+        ("heartbeat", True),
+        ("precommit_heartbeat", False),
+    ],
+    ids=[
+        "commit_rejected",
+        "heartbeat_rejected",
+        "heartbeat_rejected_after_response",
+        "precommit_fence_rejected",
+    ],
 )
 def test_command_submission_failure_ends_the_response(
     monkeypatch, command, response_started
@@ -977,12 +915,23 @@ def test_command_submission_failure_ends_the_response(
     handler = _make_handler(engine)
     response_seen = asyncio.Event()
 
+    heartbeat = _FakeSession.heartbeat
+
     async def reject_command(session, **kwargs):
+        if command == "heartbeat" and not any(
+            c[0] == "commit" for c in session.commands
+        ):
+            await heartbeat(session)
+            return
         if response_started:
             await response_seen.wait()
         raise DuplexSessionError("command queue is full", code="engine_backpressure")
 
-    monkeypatch.setattr(_FakeSession, command, reject_command)
+    monkeypatch.setattr(
+        _FakeSession,
+        "heartbeat" if command == "precommit_heartbeat" else command,
+        reject_command,
+    )
     events = [
         {"type": "input_audio_buffer.append", "audio": _audio_b64()},
         {"type": "input_audio_buffer.commit"},
@@ -1181,6 +1130,7 @@ def test_clear_discards_uncommitted_input():
     assert [c[0] for c in engine.sessions[0].commands] == [
         "append",
         "clear",
+        "heartbeat",
         "commit",
         "heartbeat",
         "close",

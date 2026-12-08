@@ -60,6 +60,12 @@ Omit `--input-audio` to send a short sample clip. The client sends 16 kHz PCM16
 audio, prints `response.output_audio_transcript.delta` text as it arrives, and
 writes each `response.output_audio.delta` chunk as a WAV file in `--output-dir`.
 
+To receive text without spoken audio, set `modalities: ["text"]` in
+`session.update`. Accepted text-only settings advertise `output_modalities: ["text"]`
+on the response, and model text arrives as `response.output_text.delta`.
+For audio responses, transcript text arrives as
+`response.output_audio_transcript.delta`.
+
 For another PCM16 input rate, set it in `session.update` before sending audio.
 The worker passes the accepted input rate to the model for each audio chunk;
 the default is 16 kHz. Send PCM16 samples at the rate your session uses.

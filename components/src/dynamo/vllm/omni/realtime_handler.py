@@ -29,7 +29,8 @@ Turns run one at a time in commit order: client events that arrive during a
 response wait until the turn ends, so responses never interleave. Each response
 emits ``response.created`` -> ``response.output_audio.delta``* (+
 ``response.output_audio_transcript.delta`` for the model's text) ->
-``response.output_audio.done`` -> ``response.done``. A failed response emits
+``response.output_audio.done`` -> ``response.done``. Text-only responses emit
+``response.output_text.delta`` instead. A failed response emits
 ``error`` and ``response.done(status=failed)``; a commit the session refuses
 emits ``error`` alone. ``conversation.item.*``, ``response.create`` and
 ``response.cancel`` are accepted and ignored.
@@ -43,11 +44,14 @@ import logging
 from copy import deepcopy
 from typing import Any, AsyncGenerator, Awaitable, Sequence
 
+from vllm_omni.engine.duplex.commands import UpdateSession
 from vllm_omni.engine.duplex.config import DuplexConfigError, DuplexSessionConfig
 from vllm_omni.engine.duplex.events import (
     AudioDelta,
     AudioDone,
     ErrorEvent,
+    InputCommitted,
+    Listen,
     ResponseCreated,
     ResponseDone,
     SessionHeartbeatAck,
@@ -79,8 +83,6 @@ INPUT_SAMPLE_RATE_HZ = 16_000
 MAX_PENDING_SERVER_EVENTS = 256
 GENERATION_ERROR_CODE = "omni_generation_error"
 CAPACITY_ERROR_CODE = "resource_exhausted"
-# Responses always report audio output, as they did before duplex sessions.
-RESPONSE_OUTPUT_MODALITIES = ["audio"]
 
 
 class SessionUnavailable(Exception):
@@ -258,7 +260,9 @@ class SessionConnection:
                 ):
                     return
             elif patch:
-                if not await self.update_session(self._session, patch):
+                if not await self.update_session(
+                    self._session, patch, client_event.get("event_id")
+                ):
                     # The session's own ``error`` has been forwarded.
                     return
             self._config = config
@@ -309,7 +313,9 @@ class SessionConnection:
             # Events not used by this bridge remain non-fatal.
             logger.debug("realtime omni: ignoring client event %s", event_type)
 
-    async def update_session(self, session: Any, patch: dict) -> bool:
+    async def update_session(
+        self, session: Any, patch: dict, client_event_id: str | None = None
+    ) -> bool:
         """Apply ``patch`` to the open session; ``False`` if it refused it.
 
         Fence earlier acknowledgements before submitting the update. Only its
@@ -321,12 +327,12 @@ class SessionConnection:
             if not await self.wait_unless_stopped(ack):
                 raise SessionUnavailable
             if not ack.result():
-                await self.out.put(
-                    realtime_events.server_error_event(
-                        "omni_session_error",
-                        "The engine session ended before applying session.update.",
-                    )
+                error = realtime_events.server_error_event(
+                    "omni_session_error",
+                    "The engine session ended before applying session.update.",
                 )
+                error["error"]["event_id"] = client_event_id
+                await self.out.put(error)
                 return False
         finally:
             self._heartbeat_ack = None
@@ -334,18 +340,17 @@ class SessionConnection:
         self._update_accepted = False
         adopted = self._update_adopted = asyncio.get_running_loop().create_future()
         try:
-            await session.update(patch)
+            await session.submit(UpdateSession(patch=patch, event_id=client_event_id))
             await session.heartbeat()
             if not await self.wait_unless_stopped(adopted):
                 raise SessionUnavailable
             accepted = adopted.result()
             if not accepted and not self._update_refused:
-                await self.out.put(
-                    realtime_events.server_error_event(
-                        "omni_session_error",
-                        "The engine did not confirm session.update.",
-                    )
+                error = realtime_events.server_error_event(
+                    "omni_session_error", "The engine did not confirm session.update."
                 )
+                error["error"]["event_id"] = client_event_id
+                await self.out.put(error)
             return accepted
         finally:
             self._update_adopted = None
@@ -429,17 +434,32 @@ class SessionConnection:
 
     async def run_turn(self, session: Any) -> None:
         """Commit the turn, forward its answer, then close its session."""
-        self._commit_sent = True
-        self._has_audio = False
         try:
-            # Without server VAD the session answers a commit only when asked.
+            # Drain earlier command replies before attributing a refusal to this commit.
+            ack = self._heartbeat_ack = asyncio.get_running_loop().create_future()
+            try:
+                await session.heartbeat()
+                if not await self.wait_unless_stopped(ack):
+                    raise SessionUnavailable
+                if not ack.result():
+                    raise DuplexSessionError(
+                        "The engine session ended before committing the turn.",
+                        code="session_closed",
+                    )
+            finally:
+                self._heartbeat_ack = None
+            self._commit_sent = True
+            self._has_audio = False
             await session.commit(create_response=True)
-            # Commands run in order and a responding commit emits ``response.created``,
-            # so once this is acknowledged a commit without a response has been answered.
             await session.heartbeat()
             await self.wait_turn_done()
         except DuplexSessionError as exc:
-            await self.fail_response(str(exc))
+            if self._commit_sent:
+                await self.fail_response(str(exc))
+            else:
+                await self.out.put(
+                    realtime_events.server_error_event(GENERATION_ERROR_CODE, str(exc))
+                )
             raise SessionUnavailable from exc
         finally:
             await self.close_session()
@@ -566,13 +586,13 @@ class SessionConnection:
         await self.out.put(self.response_failed_event(self._response_id))
 
     def answers_commit(self, event: Any) -> bool:
-        if isinstance(event, ResponseDone):
+        if not self._commit_sent:
+            return False
+        if isinstance(event, (ResponseDone, Listen)):
             return True
-        return (
-            isinstance(event, SessionHeartbeatAck)
-            and self._commit_sent
-            and not self._response_created
-        )
+        if isinstance(event, InputCommitted) and event.details.get("no_response"):
+            return True
+        return isinstance(event, ErrorEvent) and not self._response_created
 
     def translate(self, event: Any) -> list[dict]:
         """Map one duplex session event to the server events the client gets.
@@ -589,7 +609,7 @@ class SessionConnection:
             self._response_reported_error = False
             return [
                 realtime_events.response_created_event(
-                    response_id, output_modalities=RESPONSE_OUTPUT_MODALITIES
+                    response_id, output_modalities=self.response_output_modalities()
                 )
             ]
         if isinstance(event, AudioDelta):
@@ -601,7 +621,21 @@ class SessionConnection:
                     event.response_id, event.item_id, event.delta
                 )
             ]
-        if isinstance(event, (TranscriptDelta, TextDelta)):
+        if isinstance(event, TextDelta) or (
+            isinstance(event, TranscriptDelta)
+            and self.response_output_modalities() == ["text"]
+        ):
+            if not event.delta:
+                return []
+            return [
+                realtime_events.response_output_text_event(
+                    "response.output_text.delta",
+                    event.response_id,
+                    event.item_id,
+                    event.delta,
+                )
+            ]
+        if isinstance(event, TranscriptDelta):
             if not event.delta or not self._handler.emit_transcript:
                 return []
             return [
@@ -624,7 +658,7 @@ class SessionConnection:
             if event.status == "completed":
                 return [
                     realtime_events.response_done_event(
-                        response_id, output_modalities=RESPONSE_OUTPUT_MODALITIES
+                        response_id, output_modalities=self.response_output_modalities()
                     )
                 ]
             message = f"response {response_id} ended with status {event.status}"
@@ -658,11 +692,15 @@ class SessionConnection:
             return [realtime_events.server_error_event(event.code, event.message)]
         return []
 
-    @staticmethod
-    def response_failed_event(response_id: str) -> dict:
+    def response_output_modalities(self) -> list[str]:
+        if self._config is not None and "audio" not in self._config.modalities:
+            return ["text"]
+        return ["audio"]
+
+    def response_failed_event(self, response_id: str) -> dict:
         return realtime_events.response_failed_event(
             response_id,
-            output_modalities=RESPONSE_OUTPUT_MODALITIES,
+            output_modalities=self.response_output_modalities(),
             code=GENERATION_ERROR_CODE,
         )
 
