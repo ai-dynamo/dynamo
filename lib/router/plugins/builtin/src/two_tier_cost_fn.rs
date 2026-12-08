@@ -73,7 +73,6 @@ struct Parameters {
     load: Load,
 }
 
-/// What the cache tier's ties and the fallback rank workers by.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Load {
