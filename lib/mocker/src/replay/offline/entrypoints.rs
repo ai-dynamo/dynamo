@@ -23,7 +23,7 @@ use super::normalize_trace_requests;
 use crate::common::handoff::NormalizedHandoffConformance;
 use crate::common::protocols::{DirectRequest, EngineType, MockerConfig, WorkerType};
 use crate::engine_adapter::{aggregated_replay_setup, disaggregated_replay_setup};
-use crate::loadgen::{AgenticTrace, Trace, WorkloadDriver};
+use crate::loadgen::{Trace, WorkloadDriver};
 use crate::replay::{
     OfflineDisaggReplayConfig, ReplayPrefillLoadEstimator, ReplayRouterMode,
     ReplayTelemetryOptions, ReplayWorkerArtifacts, SlaThresholds, TraceSimulationReport,
@@ -679,46 +679,6 @@ pub(crate) fn simulate_concurrency_workload_with_scaling_policy(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn simulate_agentic_trace_workload(
-    args: MockerConfig,
-    router_config: Option<ReplayKvRouterConfig>,
-    prefill_load_estimator: Option<ReplayPrefillLoadEstimator>,
-    trace: AgenticTrace,
-    num_workers: usize,
-    router_mode: ReplayRouterMode,
-    record_per_request: bool,
-    max_sim_time_ms: Option<f64>,
-    agentic_lanes: Option<usize>,
-    agentic_options: crate::replay::AgenticReplayOptions,
-    sla: SlaThresholds,
-    scaling_policy: Option<Box<dyn ReplayScalingPolicy>>,
-    telemetry: Option<ReplayTelemetryOptions>,
-) -> Result<TraceSimulationReport> {
-    let args = args.normalized()?;
-    let driver = agentic_options.into_driver(
-        trace,
-        args.block_size,
-        router_mode == ReplayRouterMode::KvRouter,
-        agentic_lanes,
-        max_sim_time_ms,
-    )?;
-    run_aggregated(
-        args,
-        router_config,
-        prefill_load_estimator,
-        ReplayRuntimeInput::Workload(driver),
-        num_workers,
-        None,
-        router_mode,
-        record_per_request,
-        max_sim_time_ms,
-        sla,
-        scaling_policy,
-        telemetry,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn simulate_trace_disagg_with_scaling_policy(
     config: OfflineDisaggReplayConfig,
     router_config: Option<ReplayKvRouterConfig>,
@@ -855,7 +815,7 @@ mod agentic_host_offload_tests {
     use super::*;
     use crate::loadgen::{
         AGENTIC_MOONCAKE_SCHEMA, AGENTIC_MOONCAKE_VERSION, AgenticHashIdScope,
-        AgenticMooncakeHeader, AgenticMooncakeRow, AgenticSourceProvenance,
+        AgenticMooncakeHeader, AgenticMooncakeRow, AgenticSourceProvenance, AgenticTrace,
     };
 
     fn agentic_input() -> ReplayRuntimeInput {

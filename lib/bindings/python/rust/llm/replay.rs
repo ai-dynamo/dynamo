@@ -689,6 +689,9 @@ pub fn run_mocker_trace_replay(
                 })
             })
             .collect::<PyResult<Vec<_>>>()?;
+        if trace_format == TraceFileFormat::AppliedComputeAgentic {
+            require_finite("trace_shared_prefix_ratio", trace_shared_prefix_ratio)?;
+        }
         let mut traffic = json!({
             "source_type": "trace",
             "load_type": if replay_concurrency.is_some() { "concurrency" } else { "trace_timestamps" },
@@ -1086,11 +1089,14 @@ pub fn run_mocker_synthetic_trace_replay(
         parse_synthetic_load_controller(replay_concurrency, request_rate, arrival_interval_ms);
     if replay_mode == "offline" {
         let load_controller = load_controller.map_err(to_pyerr)?;
-        // JSON has no NaN or infinity: it would reach the builder as a missing delay.
         if !inter_turn_delay_ms.is_finite() || inter_turn_delay_ms < 0.0 {
             return Err(PyValueError::new_err(
                 "inter_turn_delay_ms must be a finite non-negative number",
             ));
+        }
+        require_finite("shared_prefix_ratio", shared_prefix_ratio)?;
+        if matches!(load_controller, SyntheticLoadController::Arrivals(_)) {
+            require_finite("arrival_speedup_ratio", arrival_speedup_ratio)?;
         }
         let mut traffic = json!({
             // Sessions of `turns_per_session` turns; a turn carries the earlier ones only
@@ -1904,6 +1910,17 @@ fn fpm_snapshots_to_json(
             })
         })
         .collect()
+}
+
+/// JSON has no NaN or infinity: either would reach the traffic builder as a missing value and
+/// take its default.
+fn require_finite(name: &str, value: f64) -> PyResult<()> {
+    if !value.is_finite() {
+        return Err(PyValueError::new_err(format!(
+            "{name} must be a finite number, got {value}"
+        )));
+    }
+    Ok(())
 }
 
 /// Reject a goodput SLA threshold that is not a finite, non-negative value;

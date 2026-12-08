@@ -1525,136 +1525,6 @@ pub fn simulate_concurrency_workload_with_router_mode_and_options_and_runtime_ob
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn simulate_agentic_trace_workload_with_router_mode(
-    args: MockerConfig,
-    router_config: Option<KvRouterConfig>,
-    prefill_load_estimator: Option<ReplayPrefillLoadEstimator>,
-    trace: AgenticTrace,
-    num_workers: usize,
-    router_mode: ReplayRouterMode,
-    record_per_request: bool,
-    max_sim_time_ms: Option<f64>,
-    agentic_lanes: Option<usize>,
-    sla: SlaThresholds,
-) -> Result<TraceSimulationReport> {
-    simulate_agentic_trace_workload_with_router_mode_and_telemetry(
-        args,
-        router_config,
-        prefill_load_estimator,
-        trace,
-        num_workers,
-        router_mode,
-        record_per_request,
-        max_sim_time_ms,
-        agentic_lanes,
-        sla,
-        None,
-    )
-}
-
-#[doc(hidden)]
-#[allow(clippy::too_many_arguments)]
-pub fn simulate_agentic_trace_workload_with_router_mode_and_telemetry(
-    args: MockerConfig,
-    router_config: Option<KvRouterConfig>,
-    prefill_load_estimator: Option<ReplayPrefillLoadEstimator>,
-    trace: AgenticTrace,
-    num_workers: usize,
-    router_mode: ReplayRouterMode,
-    record_per_request: bool,
-    max_sim_time_ms: Option<f64>,
-    agentic_lanes: Option<usize>,
-    sla: SlaThresholds,
-    telemetry: Option<super::ReplayTelemetryOptions>,
-) -> Result<TraceSimulationReport> {
-    simulate_agentic_trace_workload_with_router_mode_and_runtime_observers(
-        args,
-        router_config,
-        prefill_load_estimator,
-        trace,
-        num_workers,
-        router_mode,
-        record_per_request,
-        max_sim_time_ms,
-        agentic_lanes,
-        sla,
-        super::ReplayRuntimeObservers {
-            scaling_policy: None,
-            telemetry,
-        },
-    )
-}
-
-#[doc(hidden)]
-#[allow(clippy::too_many_arguments)]
-pub fn simulate_agentic_trace_workload_with_router_mode_and_runtime_observers(
-    args: MockerConfig,
-    router_config: Option<KvRouterConfig>,
-    prefill_load_estimator: Option<ReplayPrefillLoadEstimator>,
-    trace: AgenticTrace,
-    num_workers: usize,
-    router_mode: ReplayRouterMode,
-    record_per_request: bool,
-    max_sim_time_ms: Option<f64>,
-    agentic_lanes: Option<usize>,
-    sla: SlaThresholds,
-    observers: super::ReplayRuntimeObservers,
-) -> Result<TraceSimulationReport> {
-    simulate_agentic_trace_workload_with_options(
-        args,
-        router_config,
-        prefill_load_estimator,
-        trace,
-        num_workers,
-        router_mode,
-        record_per_request,
-        max_sim_time_ms,
-        agentic_lanes,
-        sla,
-        observers,
-        super::AgenticReplayOptions::default(),
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn simulate_agentic_trace_workload_with_options(
-    args: MockerConfig,
-    router_config: Option<KvRouterConfig>,
-    prefill_load_estimator: Option<ReplayPrefillLoadEstimator>,
-    trace: AgenticTrace,
-    num_workers: usize,
-    router_mode: ReplayRouterMode,
-    record_per_request: bool,
-    max_sim_time_ms: Option<f64>,
-    agentic_lanes: Option<usize>,
-    sla: SlaThresholds,
-    observers: super::ReplayRuntimeObservers,
-    agentic_options: super::AgenticReplayOptions,
-) -> Result<TraceSimulationReport> {
-    let super::ReplayRuntimeObservers {
-        scaling_policy,
-        telemetry,
-    } = observers;
-    let args = args.normalized()?;
-    validate_offline_replay_args(&args)?;
-    crate::replay::offline::simulate_agentic_trace_workload(
-        args,
-        router_config,
-        prefill_load_estimator,
-        trace,
-        num_workers,
-        router_mode,
-        record_per_request,
-        max_sim_time_ms,
-        agentic_lanes,
-        agentic_options,
-        sla,
-        scaling_policy,
-        telemetry,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
 pub fn simulate_agentic_trace_live_workload_with_router_mode_and_options(
     args: MockerConfig,
     router_config: Option<KvRouterConfig>,
@@ -3179,17 +3049,30 @@ mod tests {
             if engine_type == EngineType::Sglang {
                 args.sglang.chunked_prefill_size = 64;
             }
-            let report = simulate_agentic_trace_workload_with_router_mode(
-                args,
+            let traffic: TrafficSpec = serde_json::from_value(serde_json::json!({
+                "source_type": "trace",
+                "load_type": "trace_timestamps",
+                "trace_paths": [file.path()],
+                "trace_format": "agentic_mooncake",
+                "trace_block_size": 4,
+                "arrival_speedup_ratio": 2.0,
+                "agentic_lanes": 1,
+                "execution_model": "model",
+            }))
+            .unwrap();
+            let (report, _) = simulate_offline_traffic(
+                OfflineReplayTarget::Aggregated {
+                    args: Box::new(args),
+                    num_workers: 1,
+                },
                 None,
                 None,
-                trace.clone(),
-                1,
+                traffic,
                 ReplayRouterMode::RoundRobin,
                 true,
                 None,
-                Some(1),
                 SlaThresholds::default(),
+                ReplayRuntimeObservers::default(),
             )
             .unwrap();
             assert_eq!(report.request_counts.completed_requests, 2);

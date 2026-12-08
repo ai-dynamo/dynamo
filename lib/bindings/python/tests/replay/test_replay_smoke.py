@@ -940,6 +940,30 @@ def test_run_synthetic_trace_replay_validates_token_lengths_and_turn_delay(
         )
 
 
+@pytest.mark.parametrize("name", ["shared_prefix_ratio", "arrival_speedup_ratio"])
+def test_run_synthetic_trace_replay_rejects_a_non_finite_ratio(name):
+    with pytest.raises(ValueError, match=f"{name} must be a finite number"):
+        run_synthetic_trace_replay(
+            64,
+            2,
+            2,
+            extra_engine_args=_vllm_args(),
+            arrival_interval_ms=1.0,
+            **{name: float("nan")},
+        )
+
+
+def test_run_trace_replay_rejects_a_non_finite_trace_shared_prefix_ratio(tmp_path):
+    with pytest.raises(ValueError, match="trace_shared_prefix_ratio must be a finite"):
+        run_trace_replay(
+            _write_applied_compute_agentic_trace(tmp_path),
+            extra_engine_args=_vllm_args(),
+            replay_concurrency=2,
+            trace_format="applied_compute_agentic",
+            trace_shared_prefix_ratio=float("inf"),
+        )
+
+
 @pytest.mark.parametrize("engine_type", ["vllm", "sglang"])
 @pytest.mark.parametrize("replay_mode", ["offline", "online"])
 def test_run_synthetic_concurrency_replay_counts_match(

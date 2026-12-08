@@ -241,8 +241,9 @@ The new release no longer packages its operation-latency tables. The first proce
 that needs them downloads them from the public Hugging Face dataset `ai-dynamo/aisim-data`, at the
 revision the release pins, into `AISIM_DATA_CACHE` (default `~/.cache/aisim/data`), and verifies their
 hashes. The download is about 250 MiB, and the tables that the process then writes next to it take
-about 250 MiB more. Later processes that share the cache make no network call. Without the tables
-and without network access, the process fails with `MissingDataError`.
+about 250 MiB more. Later processes that share the cache make no network call. Without the tables,
+a process that cannot reach `huggingface.co`, or that runs with `HF_HUB_OFFLINE=1`, fails with
+`MissingDataError`.
 
 **Affected:**
 
@@ -251,8 +252,10 @@ and without network access, the process fails with `MissingDataError`.
 - Planner configurations that load an execution-profile dataset generated with the old pin. Loading
   can fail with `compiled baseline differs from the profile basis`.
 - Mocker workers whose `--ais-perf-model` sets a version that the new release no longer accepts.
-- Planner, DGDR profiler, and mocker Pods that use an AISimulate performance model and cannot reach
-  `huggingface.co`.
+- Planner, DGDR profiler, and mocker Pods that use an AISimulate performance model, and frontend
+  and standalone router Pods that run with `--router-prefill-load-model ais`, when they cannot
+  reach `huggingface.co` or set `HF_HUB_OFFLINE=1`. Every manifest under `recipes/templates/` sets
+  `HF_HUB_OFFLINE=1` on every component.
 
 **Action:**
 
@@ -274,10 +277,13 @@ and without network access, the process fails with `MissingDataError`.
    This field selects AISimulate performance data. It does not upgrade the inference engine. The
    new release has no data for the versions that it no longer accepts. If your workers keep such a
    version, select the accepted version that is closest to it.
-3. Where those Pods cannot reach `huggingface.co`, download the dataset revision that the release
-   pins on a host that can, mount it into the Pods, and set `AISIM_OP_LATENCY_LOCAL` to that
-   directory. `AISIM_DATA_CACHE` must still be writable. To keep the download across Pod restarts
-   elsewhere, point `AISIM_DATA_CACHE` at a persistent volume.
+3. Where those Pods cannot reach `huggingface.co` or set `HF_HUB_OFFLINE=1`, download the dataset
+   revision that the release pins on a host that can, mount it into the Pods, and set
+   `AISIM_OP_LATENCY_LOCAL` to that directory. `aisim data fetch --category op-latency` downloads
+   that revision into `AISIM_DATA_CACHE`, under `<repository>/<commit>`, and
+   `aisim_core.data.default_systems.op_latency_pin()` returns the repository and the commit.
+   `AISIM_DATA_CACHE` must still be writable. To keep the download across Pod restarts elsewhere,
+   point `AISIM_DATA_CACHE` at a persistent volume.
 
 **Existing deployments:** A running DGD keeps the AISimulate version of the images that it names
 until you change those images. An operator upgrade alone moves new profiling work to the new pin:
