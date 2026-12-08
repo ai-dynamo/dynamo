@@ -39,7 +39,9 @@ them; batching and dedup do not affect it.
 event kind changes, the DP rank changes, the storage tier changes, the store
 parent chain breaks, the timeout expires, or the pending block cap is reached.
 The cap is checked after each complete source event, so it bounds coalescing
-without splitting an individual source event.
+without splitting an individual source event. Recurrent checkpoint mutations
+wait in a lane of their own: they do not split an attention run, and checkpoint
+stores merge up to the cap because they have no parent chain.
 
 With `batching_timeout_ms` set to `None` or `0`, the processor flushes the
 compatible tail at each native-list boundary. Compatible events inside that
