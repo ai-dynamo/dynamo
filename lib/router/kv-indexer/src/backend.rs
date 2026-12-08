@@ -790,12 +790,15 @@ impl Indexer {
         }
     }
 
-    /// A replacement may publish as soon as registration returns. Wait for the
-    /// serial indexer's queued retirement before reusing its worker ID.
+    /// Wait for queued removals in the serial primary and prediction indexes
+    /// before a replacement can publish or receive routing decisions under this ID.
     pub async fn remove_worker_and_wait(&self, worker_id: WorkerId) -> Result<(), KvRouterError> {
         self.remove_worker(worker_id).await;
         if let Self::Single { primary, .. } = self {
             primary.flush_and_wait().await?;
+        }
+        if let Some(SideIndexer::KvIndexer(side)) = self.approx() {
+            side.flush_and_wait().await?;
         }
         Ok(())
     }

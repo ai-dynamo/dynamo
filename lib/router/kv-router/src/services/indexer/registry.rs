@@ -442,12 +442,9 @@ enum Removal {
     DpRank(u32),
 }
 
-/// Joins the listeners, then enqueues the removal behind everything they sent.
-///
-/// Both run in a task of their own: the worker has already left the registry, so a
-/// caller dropped in between (a client gone from `/unregister`) must not leave it indexed.
-/// The task keeps `worker_lock` until removal completes, so a replacement sees
-/// the retired rank's empty alias table before it starts publishing fresh blocks.
+/// Wait for retired listeners to finish, then remove the blocks they published.
+/// The task owns the worker's lock through removal, even if the caller disconnects.
+/// A replacement can start publishing after the old residency and aliases are cleared.
 async fn join_then_remove(
     worker_lock: WorkerOperation,
     worker_id: WorkerId,
@@ -2023,7 +2020,7 @@ mod tests {
         future.poll(&mut Context::from_waker(Waker::noop()))
     }
 
-    /// A re-registration of the worker waits until its removal is queued, so the removal
+    /// A re-registration of the worker waits until its removal call returns, so the removal
     /// cannot delete what the new listener indexes. Other workers register meanwhile.
     #[tokio::test]
     async fn reregistration_waits_for_removal() {
