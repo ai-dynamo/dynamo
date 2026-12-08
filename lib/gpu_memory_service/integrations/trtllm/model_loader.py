@@ -52,11 +52,6 @@ def get_gms_lock_mode() -> RequestedLockType:
     return _gms_lock_mode
 
 
-def get_imported_weights_bytes() -> int:
-    """Return total bytes of weights imported/published by the last model load."""
-    return _last_imported_weights_bytes
-
-
 def patch_model_loader() -> None:
     """Patch TensorRT-LLM's ModelLoader to load weights through GMS.
 

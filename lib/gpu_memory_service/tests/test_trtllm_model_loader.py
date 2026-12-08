@@ -28,7 +28,10 @@ pytestmark = [
 
 def test_patch_model_loader_wraps_installed_model_loader(monkeypatch):
     """The patch applies to the installed TensorRT-LLM and delegates when GMS is off."""
-    trt_loader = pytest.importorskip("tensorrt_llm._torch.pyexecutor.model_loader")
+    # On CPU-only runners the import fails with ImportError for libcuda.so.1.
+    trt_loader = pytest.importorskip(
+        "tensorrt_llm._torch.pyexecutor.model_loader", exc_type=ImportError
+    )
 
     calls = []
 
