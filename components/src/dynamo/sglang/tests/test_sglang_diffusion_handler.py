@@ -53,7 +53,7 @@ async def test_diffusion_without_budget_keeps_existing_generation(salt_fields):
     handler._get_input_param = Mock(return_value={"input_ids": [1]})
     handler._build_sampling_params = Mock(return_value={"max_new_tokens": 8})
 
-    async def stream(generator, context):
+    async def stream(generator, context, **kwargs):
         yield {"token_ids": [2]}
 
     handler._process_token_stream = stream

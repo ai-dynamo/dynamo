@@ -2644,14 +2644,21 @@ async def test_generator_inner_follows_rendered_glm_reasoning_state(
 @pytest.mark.asyncio
 @pytest.mark.core
 @pytest.mark.parametrize(
-    ("parser_name", "guidance", "backend_defers_grammar"),
+    ("parser_name", "guidance", "backend_defers_grammar", "include_reasoning"),
     [
-        (parser, guidance, defers)
+        (parser, guidance, defers, False)
         for parser in ("glm45", "glm47")
         for guidance in ("named", "required", "json")
         for defers in (False, True)
     ]
-    + [("qwen3", guidance, False) for guidance in ("named", "required")],
+    + [("qwen3", guidance, False, False) for guidance in ("named", "required")]
+    # Non-GLM parsers rely on the worker grammar policy alone (DYN-5947).
+    + [
+        (parser, guidance, True, False)
+        for parser in ("deepseek_v41", "qwen3")
+        for guidance in ("named", "required")
+    ]
+    + [("deepseek_v41", "required", True, True)],
 )
 @pytest.mark.parametrize("combined_chunk", [False, True], ids=["split", "combined"])
 @pytest.mark.filterwarnings(
@@ -2664,14 +2671,16 @@ async def test_guided_json_follows_worker_grammar_scheduling(
     parser_name,
     guidance,
     backend_defers_grammar,
+    include_reasoning,
     combined_chunk,
 ):
     """Immediate and delayed worker grammars must both preserve hidden tool calls."""
+    thinking = not parser_name.startswith("glm")
     request = {
         "model": MODEL,
         "messages": [{"role": "user", "content": "Hi"}],
-        "chat_template_kwargs": {"enable_thinking": parser_name == "qwen3"},
-        "include_reasoning": False,
+        "chat_template_kwargs": {"enable_thinking": thinking, "thinking": thinking},
+        "include_reasoning": include_reasoning,
         "stream": True,
     }
     answer = '{"city":"Paris"}'
@@ -2695,7 +2704,7 @@ async def test_guided_json_follows_worker_grammar_scheduling(
         parser_name,
         backend_defers_grammar,
     )
-    if parser_name != "qwen3":
+    if parser_name.startswith("glm") or backend_defers_grammar:
         assert metadata["reasoning_ended"] is (not backend_defers_grammar)
         assert post.reasoning_is_done is (not backend_defers_grammar)
     pieces = ["plan", "</think>", answer] if backend_defers_grammar else [answer]
@@ -2714,7 +2723,8 @@ async def test_guided_json_follows_worker_grammar_scheduling(
         )
         if choice:
             deltas.append(choice["delta"])
-    assert not any(delta.get("reasoning_content") for delta in deltas)
+    reasoning = "".join(delta.get("reasoning_content") or "" for delta in deltas)
+    assert reasoning == ("plan" if include_reasoning else "")
     calls = [call for delta in deltas for call in delta.get("tool_calls", [])]
     if guidance == "json":
         assert "".join(delta.get("content", "") for delta in deltas) == answer
@@ -4837,6 +4847,182 @@ class TestToolCallGuidedDecoding:
         function = choice["delta"]["tool_calls"][0]["function"]
         assert function["name"] == "get_weather"
         assert json.loads(function["arguments"]) == {"city": "Paris"}
+
+    # poolside_v1 declines JSON guidance for forced choices, so nothing constrains
+    # the native call's name; a named choice must still expose only that tool.
+    @pytest.mark.parametrize("stream_response", [False, True], ids=["batch", "stream"])
+    @pytest.mark.parametrize(
+        "selected, generated",
+        [
+            ("get_weather", ["get_weather", "search_books"]),
+            ("get_weather", ["search_books", "get_weather", "search_books"]),
+            ("get_weather", ["search_books", "get_weather", "get_weather"]),
+            ("search_books", ["get_weather"]),
+            (None, ["search_books", "get_weather"]),
+        ],
+        ids=["selected_first", "selected_second", "dense", "none_selected", "auto"],
+    )
+    def test_named_choice_drops_other_native_tool_calls(
+        self, tokenizer, selected, generated, stream_response
+    ):
+        from openai.lib.streaming.chat import ChatCompletionStreamState
+        from openai.types.chat import ChatCompletionChunk
+        from vllm.tool_parsers.poolside_v1_tool_parser import PoolsideV1ToolParser
+
+        arguments = {"get_weather": {"city": "Paris"}, "search_books": {"query": "x"}}
+        search_tool = {
+            "type": "function",
+            "function": {
+                "name": "search_books",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"query": {"type": "string"}},
+                },
+            },
+        }
+        request = self._request(
+            tokenizer,
+            tools=[TOOL_REQUEST["tools"][0], search_tool],
+            tool_choice=(
+                {"type": "function", "function": {"name": selected}}
+                if selected
+                else "auto"
+            ),
+        )
+        parser = PoolsideV1ToolParser(tokenizer, request.tools)
+        assert not parser.supports_required_and_named
+        native_output = "".join(
+            f"<tool_call>{name}\n"
+            + "".join(
+                f"<arg_key>{key}</arg_key><arg_value>{value}</arg_value>"
+                for key, value in arguments[name].items()
+            )
+            + "</tool_call>"
+            for name in generated
+        )
+        post = StreamingPostProcessor(
+            tokenizer=tokenizer,
+            request_for_sampling=request,
+            sampling_params=SamplingParams(),
+            prompt_token_ids=[],
+            tool_parser=parser,
+            reasoning_parser_class=None,
+            chat_template_kwargs={},
+            stream_response=stream_response,
+        )
+        # Small text pieces split markers, names and arguments across chunks.
+        pieces = [native_output[i : i + 5] for i in range(0, len(native_output), 5)]
+        choices = []
+        for position, piece in enumerate(pieces):
+            choice = post.process_output(
+                SimpleNamespace(
+                    index=0,
+                    text=piece,
+                    token_ids=[],
+                    finish_reason="stop" if position == len(pieces) - 1 else None,
+                    logprobs=None,
+                )
+            )
+            if choice is not None:
+                choices.append(choice)
+
+        expected = [name for name in generated if selected in (None, name)]
+        emitted = [
+            call for choice in choices for call in choice["delta"].get("tool_calls", [])
+        ]
+        assert {call["index"] for call in emitted} == set(range(len(expected)))
+        assert all(
+            call["function"]["name"] in expected
+            for call in emitted
+            if call.get("function", {}).get("name")
+        )
+        assert not any(choice["delta"].get("content") for choice in choices)
+        assert choices[-1]["finish_reason"] == ("tool_calls" if expected else "stop")
+
+        state = ChatCompletionStreamState()
+        for choice in choices:
+            state.handle_chunk(
+                ChatCompletionChunk(
+                    id="test",
+                    created=0,
+                    model=MODEL,
+                    object="chat.completion.chunk",
+                    choices=[choice],
+                )
+            )
+        calls = state.current_completion_snapshot.choices[0].message.tool_calls or []
+        assert [call.function.name for call in calls] == expected
+        assert [json.loads(call.function.arguments) for call in calls] == [
+            arguments[name] for name in expected
+        ]
+
+    def test_named_choice_holds_arguments_sent_before_the_name(self, tokenizer):
+        def call(index, name=None, arguments=None):
+            return prepost_module.DeltaToolCall(
+                index=index,
+                id=f"call_{index}" if name else None,
+                type="function" if name else None,
+                function=prepost_module.DeltaFunctionCall(
+                    name=name, arguments=arguments
+                ),
+            )
+
+        # Each call's arguments start before its name arrives; index 1 calls
+        # another tool and must be dropped with its early fragment.
+        script = iter(
+            [
+                [call(0, arguments='{"city": ')],
+                [call(0, name="get_weather")],
+                [call(0, arguments='"Paris"}'), call(1, arguments='{"query": ')],
+                [call(1, name="search_books"), call(1, arguments='"x"}')],
+            ]
+        )
+
+        class ScriptedParser(_PassthroughStreamingToolParser):
+            def extract_tool_calls_streaming(self, **kwargs):
+                return prepost_module.DeltaMessage(tool_calls=next(script))
+
+        request = self._request(
+            tokenizer,
+            tool_choice={"type": "function", "function": {"name": "get_weather"}},
+        )
+        post = StreamingPostProcessor(
+            tokenizer=tokenizer,
+            request_for_sampling=request,
+            sampling_params=SamplingParams(),
+            prompt_token_ids=[],
+            tool_parser=ScriptedParser(tokenizer),
+            reasoning_parser_class=None,
+            chat_template_kwargs={},
+        )
+        emitted = []
+        for position in range(4):
+            choice = post.process_output(
+                SimpleNamespace(
+                    index=0,
+                    text="x",
+                    token_ids=[],
+                    finish_reason="stop" if position == 3 else None,
+                    logprobs=None,
+                )
+            )
+            if choice is not None:
+                emitted.extend(choice["delta"].get("tool_calls", []))
+
+        assert {tool_call["index"] for tool_call in emitted} == {0}
+        names = [tool_call["function"].get("name") for tool_call in emitted]
+        assert [name for name in names if name] == ["get_weather"]
+        arguments = "".join(
+            tool_call["function"].get("arguments") or "" for tool_call in emitted
+        )
+        assert json.loads(arguments) == {"city": "Paris"}
+
+    def test_drop_warning_bounds_model_generated_tool_names(self):
+        # Markup parsers take everything up to a delimiter as the name.
+        assert prepost_module._tool_name_for_log("search_books") == "'search_books'"
+        logged = prepost_module._tool_name_for_log("x" * 10_000)
+        assert len(logged) < 100
+        assert logged.endswith("(10000 chars)")
 
     def test_structural_tag_builder_error_uses_forced_json_fallback(self, tokenizer):
         class RaisingParser(_FakeStructuralTagParser):
@@ -7081,6 +7267,84 @@ class TestBufferedToolPathReasoningSplit:
 
         assert content == '{"city":"Paris"}'
         assert reasoning == "Reasoning here."
+
+    @pytest.mark.parametrize("single_token_chunks", [0, 5])
+    def test_json_fallback_after_deferred_grammar_with_one_token_parser(
+        self, tokenizer, single_token_chunks
+    ):
+        """Forced-tool JSON after reasoning must not stream through hunyuan_a13b.
+
+        The worker starts the grammar after reasoning, so the reasoning parser
+        splits the output; a multi-token chunk must not reach its one-token
+        streaming split.
+        """
+        pieces = [
+            (14023, "<"),
+            (771, "think"),
+            (397, ">\n"),
+            (1000, "Reasoning"),
+            (1001, " here."),
+            (198, "\n"),
+            (524, "</"),
+            (27963, "think"),
+            (397, ">\n"),
+            (27, "<"),
+            (9399, "answer"),
+            (397, ">\n"),
+            (2000, '[{"name":"get_weather",'),
+            (2001, '"parameters":{"city":"Paris"}}]'),
+            (198, "\n"),
+            (524, "</"),
+            (9399, "answer"),
+            (29, ">"),
+        ]
+        request = SimpleNamespace(
+            include_reasoning=True,
+            tool_choice="required",
+            parallel_tool_calls=None,
+            tools=None,
+            model_fields=frozenset(),
+        )
+        post = StreamingPostProcessor(
+            tokenizer=tokenizer,
+            request_for_sampling=request,
+            sampling_params=SamplingParams(),
+            prompt_token_ids=tokenizer.encode(
+                "<|im_start|>assistant\n", add_special_tokens=False
+            ),
+            tool_parser=None,
+            reasoning_parser_class=ReasoningParserManager.get_reasoning_parser(
+                "hunyuan_a13b"
+            ),
+            chat_template_kwargs={},
+            response_reasoning_ended=False,
+            uses_dynamo_json_tool_call_fallback=True,
+            backend_defers_grammar=True,
+            tool_catalog_names=frozenset({"get_weather"}),
+        )
+        chunks = [[piece] for piece in pieces[:single_token_chunks]]
+        chunks.append(pieces[single_token_chunks:])
+        deltas = []
+        for n, chunk in enumerate(chunks):
+            choice = post.process_output(
+                SimpleNamespace(
+                    index=0,
+                    text="".join(text for _, text in chunk),
+                    token_ids=[token_id for token_id, _ in chunk],
+                    finish_reason="stop" if n == len(chunks) - 1 else None,
+                    logprobs=None,
+                )
+            )
+            if choice:
+                deltas.append(choice["delta"])
+
+        assert not any(delta.get("content") for delta in deltas)
+        assert "".join(d.get("reasoning_content") or "" for d in deltas) == (
+            "Reasoning here."
+        )
+        calls = [call for delta in deltas for call in delta.get("tool_calls", [])]
+        assert [call["function"]["name"] for call in calls] == ["get_weather"]
+        assert json.loads(calls[0]["function"]["arguments"]) == {"city": "Paris"}
 
 
 @pytest.mark.parametrize(
