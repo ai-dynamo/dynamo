@@ -498,37 +498,44 @@ async fn dump_events(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     }
 }
 
-pub(crate) async fn dump_registry(registry: &IndexRegistry) -> serde_json::Value {
-    let all = registry.all_indexers_with_block_size();
-    let mut handles = Vec::with_capacity(all.len());
+#[derive(Serialize)]
+#[serde(untagged)]
+pub(crate) enum PartitionDump {
+    Events {
+        block_size: u32,
+        events: Vec<dynamo_kv_events::event::RouterEvent>,
+    },
+    Error {
+        error: String,
+    },
+}
 
-    for (key, indexer, block_size) in all {
+pub(crate) async fn capture_partition(indexer: &Indexer, block_size: u32) -> PartitionDump {
+    match indexer.dump_events().await {
+        Ok(events) => PartitionDump::Events { block_size, events },
+        Err(error) => PartitionDump::Error {
+            error: error.to_string(),
+        },
+    }
+}
+
+pub(crate) async fn dump_registry(registry: &IndexRegistry) -> serde_json::Value {
+    let mut handles = Vec::new();
+    for (key, indexer, block_size) in registry.all_indexers_with_block_size() {
         handles.push(tokio::spawn(async move {
-            let events = indexer.dump_events().await;
-            (key, events, block_size)
+            (key, capture_partition(&indexer, block_size).await)
         }));
     }
-
-    let mut result: HashMap<String, serde_json::Value> = HashMap::new();
+    let mut result = HashMap::new();
     for handle in handles {
         match handle.await {
-            Ok((key, Ok(events), block_size)) => {
-                let map_key = format!("{}:{}", key.model_name, key.routing_group);
+            Ok((key, partition)) => {
                 result.insert(
-                    map_key,
-                    serde_json::json!({
-                        "block_size": block_size,
-                        "events": events,
-                    }),
+                    format!("{}:{}", key.model_name, key.routing_group),
+                    partition,
                 );
             }
-            Ok((key, Err(e), _)) => {
-                let map_key = format!("{}:{}", key.model_name, key.routing_group);
-                result.insert(map_key, serde_json::json!({"error": e.to_string()}));
-            }
-            Err(e) => {
-                tracing::warn!("dump task join error: {e}");
-            }
+            Err(error) => tracing::warn!("dump task join error: {error}"),
         }
     }
     serde_json::json!(result)

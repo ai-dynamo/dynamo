@@ -188,9 +188,11 @@ Exclusion tracking is separately bounded to 1,048,576 block IDs per event normal
 
 ### Upgrading Event Publishers
 
-Python SGLang workers with the complete request-scope capability and KV events enabled advertise their canonical block-ID scheme in the model card's `indexer_identity`, together with the model source. Older publishers use native IDs for text blocks; mixing the two schemes in one index can break eviction. The existing worker-group compatibility check rejects that mixture while preserving the active group. Start a separate worker group for the new publishers, or drain the existing group before replacing it.
+Python SGLang workers with the complete request-scope capability and KV events enabled advertise their canonical block-ID scheme in the model card's `indexer_identity`, together with the model source. Older publishers use native IDs for text blocks; mixing the two schemes in one index can break eviction. The existing worker-group compatibility check rejects that mixture while preserving the active group. Drain the existing group before replacing it, or run the new publishers on a separate serving endpoint with its own KV event stream. Broker ingestion subscribes to all publishers on an endpoint. A model-card worker group alone does not isolate their events.
 
-For direct engine-event consumers, upgrade the normalizers together. Restore a peer snapshot carrying normalization state, or rebuild from raw engine events. When a translated source encounters an older peer snapshot without that state, its recovered entries are discarded before live ingestion. Other native-ID sources retain their existing recovery behavior.
+Canonical-ID workers advertise KV transfer with the model-card capability `"router_hint": "native_block_ids_v1"`. Upgraded routers resolve the engine's native block IDs before sending a transfer hint. Older routers still select workers from cache overlap. They skip transfers to and from workers advertising the versioned capability. A state-agent host from an older release omits the canonical-ID cache owner's transfer endpoint. Upgrade the host and routers to enable those transfers.
+
+Upgrade raw engine-event listeners that exchange peer snapshots together. An older listener can read a newer canonical snapshot, lose the native-ID mappings, and continue reporting hits after the engine evicts those blocks. An upgraded listener restores a compatible checkpoint or rebuilds the affected rank from fresh events. Native-only partitions can still recover native-ID snapshots directly.
 
 ### Launch an Aggregated Deployment
 

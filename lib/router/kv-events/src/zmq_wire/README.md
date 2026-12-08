@@ -131,7 +131,10 @@ For engine-owned sources, an event whose `cache_salt` starts with
 `sglang-mm-v1:` and differs from its explicit `request_cache_salt` is accepted
 only when `mm_request_cache_scope` is enabled and the request namespace has
 this prefix and a 64-digit hexadecimal digest. Otherwise the entire store is filtered as `unscoped_multimodal_request`.
-An omitted `request_cache_salt` retains legacy decoding behavior.
+This check also applies to framework disk and external stores before their
+preprocessing bypass, including text-only leading blocks in media requests.
+An omitted `request_cache_salt` retains legacy decoding behavior for hash-only
+stores as well as token-bearing stores.
 
 ## Normalized Native-ID Metadata
 
@@ -148,3 +151,10 @@ include them in normalized recovery dumps. Fetch hints resolve the selected
 source's live aliases; an incomplete translated chain produces no hint.
 Raw-ZMQ peer dumps also carry listener normalization state and cursor so that
 native removals and continuation parents remain interpretable after recovery.
+
+A native worker joining an existing canonical-ID partition learns its own
+native IDs from fresh stores. Its media filtering still follows its advertised
+capabilities. Its listener checkpoint uses version 3 so a reader can restore
+this translation after another restart. Standard native and scoped listeners
+continue writing version 2. A consumer omits a transfer hint when it cannot
+resolve the selected source's native chain in an index that has used routing IDs.

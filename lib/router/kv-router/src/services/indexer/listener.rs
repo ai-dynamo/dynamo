@@ -194,6 +194,7 @@ fn apply_block_refcounts(
     Some(placement_event)
 }
 
+#[derive(Clone)]
 pub(super) struct ListenerIngestState {
     pub(super) normalizer: ZmqEventNormalizer,
     pub(super) dedup: EventDedupFilter,

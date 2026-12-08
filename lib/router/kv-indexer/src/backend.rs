@@ -272,8 +272,8 @@ pub enum Indexer {
 
 impl Indexer {
     /// Resolve the selected source's routing chain to live native transfer IDs.
-    /// Legacy sources keep their original chain; an incomplete canonical mapping
-    /// cannot produce a transfer hint.
+    /// A native-only index can return the chain directly. An index with translated
+    /// sources must resolve the aliases before passing a chain to an engine.
     pub fn transfer_block_hashes<'a>(
         &self,
         source: crate::KvTransferCandidateSource,
@@ -295,7 +295,8 @@ impl Indexer {
             return None;
         }
         let mut translated = None;
-        self.resolve_transfer_block_hashes(source, hashes, &mut translated);
+        let contains_routing_ids =
+            self.resolve_transfer_block_hashes(source, hashes, &mut translated);
         if let Some(ids) = &translated {
             if ids[local_prefix_blocks..].iter().any(Option::is_none) {
                 return None;
@@ -311,6 +312,7 @@ impl Indexer {
             }
         }
         match translated {
+            None if contains_routing_ids => None,
             None => Some(std::borrow::Cow::Borrowed(hashes)),
             Some(translated) => translated
                 .into_iter()
@@ -324,38 +326,54 @@ impl Indexer {
         source: crate::KvTransferCandidateSource,
         hashes: &[ExternalSequenceBlockHash],
         translated: &mut Option<Vec<Option<ExternalSequenceBlockHash>>>,
-    ) {
-        let lower_tier = match self {
+    ) -> bool {
+        let Some((primary, lower_tier)) = self.block_id_tables() else {
+            return false;
+        };
+        let mut contains_routing_ids = primary.resolve_into(source, hashes, translated);
+        for indexer in lower_tier.all() {
+            contains_routing_ids |= indexer
+                .backend()
+                .native_block_ids
+                .resolve_into(source, hashes, translated);
+        }
+        contains_routing_ids
+    }
+
+    /// A reused rank may still share routing IDs with other workers' prefixes.
+    /// Read this at source registration, after the previous source is retired.
+    pub fn has_routing_block_ids(&self) -> bool {
+        self.block_id_tables().is_some_and(|(primary, lower)| {
+            primary.has_routing_block_ids()
+                || lower
+                    .all()
+                    .iter()
+                    .any(|index| index.backend().native_block_ids.has_routing_block_ids())
+        })
+    }
+
+    /// Raw listeners choose the existing partition's scheme before they admit any events.
+    pub fn mark_routing_block_ids(&self) {
+        if let Some((primary, _)) = self.block_id_tables() {
+            primary.mark_routing_block_ids();
+        }
+    }
+
+    fn block_id_tables(
+        &self,
+    ) -> Option<(&crate::native_block_ids::NativeBlockIds, &LowerTierIndexers)> {
+        match self {
             Self::Single {
                 primary,
                 lower_tier,
                 ..
-            } => {
-                primary
-                    .native_block_ids
-                    .resolve_into(source, hashes, translated);
-                Some(lower_tier)
-            }
+            } => Some((&primary.native_block_ids, lower_tier)),
             Self::Concurrent {
                 primary,
                 lower_tier,
                 ..
-            } => {
-                primary
-                    .backend()
-                    .native_block_ids
-                    .resolve_into(source, hashes, translated);
-                Some(lower_tier)
-            }
+            } => Some((&primary.backend().native_block_ids, lower_tier)),
             Self::Remote { .. } | Self::None => None,
-        };
-        if let Some(lower_tier) = lower_tier {
-            for indexer in lower_tier.all() {
-                indexer
-                    .backend()
-                    .native_block_ids
-                    .resolve_into(source, hashes, translated);
-            }
         }
     }
 
@@ -772,6 +790,16 @@ impl Indexer {
         }
     }
 
+    /// A replacement may publish as soon as registration returns. Wait for the
+    /// serial indexer's queued retirement before reusing its worker ID.
+    pub async fn remove_worker_and_wait(&self, worker_id: WorkerId) -> Result<(), KvRouterError> {
+        self.remove_worker(worker_id).await;
+        if let Self::Single { primary, .. } = self {
+            primary.flush_and_wait().await?;
+        }
+        Ok(())
+    }
+
     pub async fn remove_worker_dp_rank(&self, worker_id: WorkerId, dp_rank: u32) {
         if let Some(side) = self.approx() {
             side.remove_worker_dp_rank(worker_id, dp_rank).await;
@@ -879,6 +907,34 @@ impl Indexer {
         };
         self.find_matches_by_tier_ref_with_options(sequence, options)
             .await
+    }
+
+    /// Wait for admitted residency events on every local tier before a recovered
+    /// partition is made available to listeners and transfer-hint lookups.
+    pub async fn flush_residency_events(&self) -> Result<(), KvRouterError> {
+        let lower_tier = match self {
+            Self::Single {
+                primary,
+                lower_tier,
+                ..
+            } => {
+                primary.flush_and_wait().await?;
+                lower_tier
+            }
+            Self::Concurrent {
+                primary,
+                lower_tier,
+                ..
+            } => {
+                primary.flush_and_wait().await?;
+                lower_tier
+            }
+            Self::Remote { .. } | Self::None => return Ok(()),
+        };
+        for indexer in lower_tier.all() {
+            indexer.flush_and_wait().await?;
+        }
+        Ok(())
     }
 
     /// Dump every event tracked by this indexer in a form replayable by a

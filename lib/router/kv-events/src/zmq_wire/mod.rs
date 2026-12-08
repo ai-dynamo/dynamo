@@ -194,6 +194,16 @@ impl ZmqEventNormalizer {
         self
     }
 
+    /// Keep an existing index's routing IDs when this source now reports native
+    /// block IDs. Media filtering and namespace handling still follow this engine.
+    pub fn translate_native_block_ids(&mut self) {
+        self.engine_mm.translate_native_ids = true;
+    }
+
+    pub fn uses_routing_block_ids(&self) -> bool {
+        self.engine_mm.request_cache_scope || self.engine_mm.translate_native_ids
+    }
+
     /// Bound the per-rank exclusion state. Past it a rank falls back to root stores until
     /// its cache is cleared; tests shrink it to exercise that path.
     pub fn with_engine_mm_excluded_capacity(mut self, excluded_capacity: usize) -> Self {
@@ -267,9 +277,8 @@ impl ZmqEventNormalizer {
         // Classify by medium before touching normalizer state:
         //  - Device / HostPinned (GPU, CPU offload #10368) stay on the normalizer
         //    path so their salted namespaces still propagate.
-        //  - Disk / External (STORAGE) are hash-only lower-tier events with no
-        //    extra_keys/cache_namespace, so they must not mutate per-group
-        //    metadata or the salted-namespace chain for framework events. KVCR
+        //  - Disk / External (STORAGE) framework events can be hash-only and
+        //    must not mutate per-group metadata or the salted namespace chain. KVCR
         //    still needs group classification before the conversion bypass.
         //  - Unrecognized media (e.g. vLLM 0.26.0 FS/OBJ) fail closed here so the
         //    listener records an intentional filter. Bypassing to conversion,
@@ -280,7 +289,10 @@ impl ZmqEventNormalizer {
         if let Some(m) = raw.medium() {
             match StorageTier::from_kv_medium(m) {
                 Some(StorageTier::Device | StorageTier::HostPinned) => {}
-                Some(_) if ownership == KvEventOwnership::Framework => return Ok(raw),
+                Some(_) if ownership == KvEventOwnership::Framework => {
+                    self.check_request_scope(&raw)?;
+                    return Ok(raw);
+                }
                 Some(_) => is_lower_tier = true,
                 None => return Err(ZmqEventFilterReason::UnknownMedium),
             }
@@ -317,15 +329,21 @@ impl ZmqEventNormalizer {
             }
             _ => {}
         }
-        if (self.engine_mm.engine_owned() || self.engine_mm.request_cache_scope)
-            && mm_labels::has_unscoped_media(&raw, self.engine_mm.request_cache_scope)
-        {
-            return Err(ZmqEventFilterReason::UnscopedMultimodalRequest);
-        }
+
+        self.check_request_scope(&raw)?;
         if !is_lower_tier {
             self.propagate_cache_namespace(&mut raw, worker)?;
         }
         Ok(raw)
+    }
+
+    fn check_request_scope(&self, raw: &RawKvEvent) -> Result<(), ZmqEventFilterReason> {
+        if (self.engine_mm.engine_owned() || self.engine_mm.request_cache_scope)
+            && mm_labels::has_unscoped_media(raw, self.engine_mm.request_cache_scope)
+        {
+            return Err(ZmqEventFilterReason::UnscopedMultimodalRequest);
+        }
+        Ok(())
     }
 
     pub fn normalize_preprocessed(

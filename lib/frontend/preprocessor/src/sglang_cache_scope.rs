@@ -46,6 +46,8 @@ pub(super) fn apply(request: &mut PreprocessedRequest, entries: &[MmRoutingEntry
 
 #[cfg(test)]
 mod tests {
+    mod boundary;
+
     use std::sync::Arc;
 
     use base64::Engine;

@@ -82,6 +82,9 @@ fn tier_bit(tier: StorageTier) -> u8 {
 pub(super) struct EngineMmState {
     pub(super) engine_owned: bool,
     pub(super) request_cache_scope: bool,
+    // A replacement can report native IDs for a prefix that already has routing IDs.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) translate_native_ids: bool,
     ids: FxHashMap<(WorkerWithDpRank, u64), MappedBlock>,
     #[serde(skip)]
     mapped_residencies: usize,
@@ -125,6 +128,7 @@ impl EngineMmState {
         Self {
             engine_owned,
             request_cache_scope: false,
+            translate_native_ids: false,
             ids: FxHashMap::default(),
             mapped_residencies: 0,
             refs: FxHashMap::default(),
@@ -297,7 +301,7 @@ impl EngineMmState {
         worker: WorkerWithDpRank,
         tier: StorageTier,
     ) -> bool {
-        if !self.request_cache_scope {
+        if !(self.request_cache_scope || self.translate_native_ids) {
             return true;
         }
         let update = event
@@ -410,7 +414,7 @@ impl EngineMmState {
         worker: WorkerWithDpRank,
         tier: StorageTier,
     ) {
-        if self.request_cache_scope
+        if (self.request_cache_scope || self.translate_native_ids)
             && let KvCacheEventData::Removed(remove) = &event.event.data
         {
             event.block_id_mapping = Some(BlockIdMappingUpdate {

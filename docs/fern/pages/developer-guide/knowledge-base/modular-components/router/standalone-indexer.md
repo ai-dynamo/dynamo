@@ -89,11 +89,13 @@ Native-ID sources retain a weakly consistent breadth-first snapshot of the radix
 - **Missing blocks** (partially added branches): live `Stored` events will add them.
 - The tree converges to the correct state after live events catch up.
 
-For sources with `mm_request_cache_scope: true`, the service pauses ingestion between batches while it captures the index and normalization state. This keeps native aliases, namespace inheritance, and the raw-event cursor consistent with the recovered entries. Pause/resume also retains this state. A translated source discards entries from an older peer dump that lacks normalization state before processing live events.
+Each partition with translated sources takes its own checkpoint. Its listeners pause between batches while the indexer captures their block mappings, namespaces, and event cursors. Ingestion resumes for that partition before the service serializes the response. Unrelated partitions continue draining their sockets. A listener with no replay endpoint can still lose events if its own checkpoint fills its socket queue.
 
-A translated source registered without a compatible checkpoint clears that rank's existing entries before starting a fresh normalizer. Its registration can therefore wait for space in the partition's reset queue. Compatible checkpoints preserve recovered state; native sources retain their existing registration behavior.
+A translated source with a compatible checkpoint resumes from its saved cursor. Without one, it clears the rank's recovered entries before admitting fresh stores. Registration can wait for the partition's reset queue. Native-only partitions keep their existing recovery behavior.
 
-After a listener is retired, cleanup continues even if the caller disconnects. Replacement registration waits for the old listener to stop and its entries to be queued for removal.
+When a worker reuses a rank, registration waits for the previous listener to stop and its entries to be removed. Cleanup continues if the caller disconnects. A native worker joining a partition that already uses canonical IDs learns its engine's IDs from fresh stores. The indexer can issue transfer hints once it has the selected source's full native chain.
+
+To enable `mm_request_cache_scope` after other native listeners have started indexing that partition, use a separate `routing_group` or drain those listeners first. This keeps the two block-ID schemes from sharing live native tree entries.
 
 ### Peer Management
 

@@ -16,7 +16,13 @@ pub struct ZmqNormalizerSnapshot {
 
 impl ZmqEventNormalizer {
     pub fn snapshot(&self) -> Result<ZmqNormalizerSnapshot, rmp_serde::encode::Error> {
-        rmp_serde::to_vec_named(self).map(|state| ZmqNormalizerSnapshot { version: 2, state })
+        // Older readers cannot resume a native source that translates block IDs.
+        let version = if self.engine_mm.translate_native_ids {
+            3
+        } else {
+            2
+        };
+        rmp_serde::to_vec_named(self).map(|state| ZmqNormalizerSnapshot { version, state })
     }
 
     pub fn restore_snapshot(
@@ -25,7 +31,7 @@ impl ZmqEventNormalizer {
         engine_owned_mm_identity: bool,
         mm_request_cache_scope: bool,
     ) -> Result<Self, String> {
-        if snapshot.version != 2 {
+        if !matches!(snapshot.version, 2 | 3) {
             return Err("unsupported normalizer snapshot version".to_string());
         }
         let mut restored: Self =
@@ -33,6 +39,7 @@ impl ZmqEventNormalizer {
         if restored.kv_block_size != block_size
             || restored.engine_mm.engine_owned() != engine_owned_mm_identity
             || restored.engine_mm.request_cache_scope != mm_request_cache_scope
+            || restored.engine_mm.translate_native_ids != (snapshot.version == 3)
         {
             return Err("normalizer snapshot does not match the registered source".to_string());
         }
@@ -55,6 +62,22 @@ impl ZmqEventNormalizer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_replacement_requires_a_reader_that_restores_its_aliases() {
+        let mut native = ZmqEventNormalizer::new(4);
+        assert_eq!(native.snapshot().unwrap().version, 2);
+        native.translate_native_block_ids();
+        let mut snapshot = native.snapshot().unwrap();
+        assert_eq!(snapshot.version, 3);
+        assert!(
+            ZmqEventNormalizer::restore_snapshot(&snapshot, 4, false, false)
+                .unwrap()
+                .uses_routing_block_ids()
+        );
+        snapshot.version = 2;
+        assert!(ZmqEventNormalizer::restore_snapshot(&snapshot, 4, false, false).is_err());
+    }
 
     #[test]
     fn snapshot_rejects_unknown_versions_and_source_changes() {

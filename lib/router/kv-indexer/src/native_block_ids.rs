@@ -3,6 +3,8 @@
 
 //! Native aliases for canonical routing IDs, owned by one physical index tier.
 
+use std::sync::OnceLock;
+
 use dashmap::DashMap;
 use rustc_hash::{FxBuildHasher, FxHashMap};
 
@@ -79,7 +81,9 @@ impl SourceIds {
 pub(crate) struct NativeBlockIds {
     // An empty entry still marks a canonical-ID source, so a stale candidate
     // cannot fall back to sending its routing IDs to the engine.
-    sources: DashMap<KvTransferCandidateSource, SourceIds, FxBuildHasher>,
+    // A native-only tier allocates no alias table. Once initialized, a shared
+    // edge may carry routing IDs even after its last translated owner leaves.
+    sources: OnceLock<DashMap<KvTransferCandidateSource, SourceIds, FxBuildHasher>>,
 }
 
 fn source(owner: ResidencyOwner) -> KvTransferCandidateSource {
@@ -92,6 +96,14 @@ fn source(owner: ResidencyOwner) -> KvTransferCandidateSource {
 }
 
 impl NativeBlockIds {
+    pub(crate) fn has_routing_block_ids(&self) -> bool {
+        self.sources.get().is_some()
+    }
+
+    pub(crate) fn mark_routing_block_ids(&self) {
+        self.sources.get_or_init(DashMap::default);
+    }
+
     /// Called on the same mutation lane as the event's index write.
     pub(crate) fn observe(&self, event: &RouterEvent) {
         if matches!(event.event.data, KvCacheEventData::Cleared) {
@@ -119,7 +131,11 @@ impl NativeBlockIds {
         let Ok(owner) = event.residency_owner() else {
             return;
         };
-        let mut ids = self.sources.entry(source(owner)).or_default();
+        let mut ids = self
+            .sources
+            .get_or_init(DashMap::default)
+            .entry(source(owner))
+            .or_default();
         for native in &update.removed {
             ids.remove(*native);
         }
@@ -129,7 +145,9 @@ impl NativeBlockIds {
     }
 
     fn clear(&self, source: KvTransferCandidateSource) {
-        if let Some(mut ids) = self.sources.get_mut(&source) {
+        if let Some(sources) = self.sources.get()
+            && let Some(mut ids) = sources.get_mut(&source)
+        {
             *ids = SourceIds::default();
         }
     }
@@ -139,7 +157,10 @@ impl NativeBlockIds {
     }
 
     pub(crate) fn remove_worker(&self, worker_id: WorkerId) {
-        for mut source in self.sources.iter_mut() {
+        let Some(sources) = self.sources.get() else {
+            return;
+        };
+        for mut source in sources.iter_mut() {
             if matches!(source.key(), KvTransferCandidateSource::Worker(worker) if worker.worker_id == worker_id)
             {
                 *source = SourceIds::default();
@@ -147,25 +168,32 @@ impl NativeBlockIds {
         }
     }
 
+    /// Returns whether this tier can contain routing IDs, even for an unknown source.
     pub(crate) fn resolve_into(
         &self,
         source: KvTransferCandidateSource,
         hashes: &[ExternalSequenceBlockHash],
         translated: &mut Option<Vec<Option<ExternalSequenceBlockHash>>>,
-    ) {
-        let Some(ids) = self.sources.get(&source) else {
-            return;
+    ) -> bool {
+        let Some(sources) = self.sources.get() else {
+            return false;
         };
-        let translated = translated.get_or_insert_with(|| vec![None; hashes.len()]);
-        for (routing, native) in hashes.iter().zip(translated) {
-            if native.is_none() {
-                *native = ids.routing.get(routing).map(|aliases| aliases.first);
+        if let Some(ids) = sources.get(&source) {
+            let translated = translated.get_or_insert_with(|| vec![None; hashes.len()]);
+            for (routing, native) in hashes.iter().zip(translated) {
+                if native.is_none() {
+                    *native = ids.routing.get(routing).map(|aliases| aliases.first);
+                }
             }
         }
+        true
     }
 
     /// Only export aliases for blocks that the physical index actually retained.
     pub(crate) fn attach_to_dump(&self, events: &mut [RouterEvent]) {
+        let Some(sources) = self.sources.get() else {
+            return;
+        };
         for event in events {
             // Lower-tier dumps are retagged by their registry after this call.
             let owner = match event.residency_domain.parse() {
@@ -181,10 +209,13 @@ impl NativeBlockIds {
                 )),
                 Err(_) => continue,
             };
-            let Some(ids) = self.sources.get(&source(owner)) else {
+            let KvCacheEventData::Stored(store) = &event.event.data else {
                 continue;
             };
-            let KvCacheEventData::Stored(store) = &event.event.data else {
+            let Some(ids) = sources.get(&source(owner)) else {
+                // A legacy holder may be the only remaining owner of a shared
+                // routing ID. The peer must keep treating its chain as unresolved.
+                event.block_id_mapping = Some(Default::default());
                 continue;
             };
             let mut stored = Vec::new();

@@ -1,10 +1,10 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use anyhow::{Result, bail};
 use dashmap::DashMap;
@@ -156,6 +156,7 @@ pub struct ListenerRecord {
     replay_endpoint: Option<String>,
     pub(super) engine_owned_mm_identity: bool,
     pub(super) mm_request_cache_scope: bool,
+    pub(super) checkpoint_block_ids: AtomicBool,
     pub(super) idempotent_stores: bool,
     pub(super) block_size: u32,
     indexer: Indexer,
@@ -188,6 +189,7 @@ impl ListenerRecord {
             replay_endpoint,
             engine_owned_mm_identity,
             mm_request_cache_scope,
+            checkpoint_block_ids: AtomicBool::new(mm_request_cache_scope),
             idempotent_stores,
             block_size,
             indexer,
@@ -444,8 +446,8 @@ enum Removal {
 ///
 /// Both run in a task of their own: the worker has already left the registry, so a
 /// caller dropped in between (a client gone from `/unregister`) must not leave it indexed.
-/// The task also keeps `worker_lock` until the removal is queued, so a new registration
-/// of this worker cannot index blocks the removal would then delete.
+/// The task keeps `worker_lock` until removal completes, so a replacement sees
+/// the retired rank's empty alias table before it starts publishing fresh blocks.
 async fn join_then_remove(
     worker_lock: WorkerOperation,
     worker_id: WorkerId,
@@ -463,9 +465,16 @@ async fn join_then_remove(
         let Some(indexer) = indexer else {
             return;
         };
-        match removal {
-            Removal::Worker => indexer.remove_worker(worker_id).await,
-            Removal::DpRank(dp_rank) => indexer.remove_worker_dp_rank(worker_id, dp_rank).await,
+        let result = match removal {
+            Removal::Worker => indexer.remove_worker_and_wait(worker_id).await,
+            Removal::DpRank(dp_rank) => {
+                indexer
+                    .reset_worker_dp_rank_and_wait(worker_id, dp_rank)
+                    .await
+            }
+        };
+        if let Err(error) = result {
+            tracing::error!(worker_id, %error, "Failed to retire KV source");
         }
     });
     if let Err(error) = task.await {
@@ -481,8 +490,10 @@ pub struct WorkerRegistry {
     root_cancel_token: CancellationToken,
     /// The per-partition indexers these listeners feed; shared with whoever reads them.
     pub(super) index: Arc<IndexRegistry>,
-    pub(super) recovered: Mutex<HashMap<(RoutingPartitionId, WorkerWithDpRank), ListenerSnapshot>>,
-    pub(super) legacy_recovered: Mutex<HashSet<(RoutingPartitionId, WorkerWithDpRank)>>,
+    pub(super) recovered:
+        Mutex<HashMap<(RoutingPartitionId, WorkerWithDpRank), Arc<ListenerSnapshot>>>,
+    // Sources recovered without a listener checkpoint, and whether their dump used routing IDs.
+    pub(super) legacy_recovered: Mutex<HashMap<(RoutingPartitionId, WorkerWithDpRank), bool>>,
 }
 
 impl WorkerRegistry {
@@ -528,7 +539,7 @@ impl WorkerRegistry {
             root_cancel_token,
             index,
             recovered: Mutex::new(HashMap::new()),
-            legacy_recovered: Mutex::new(HashSet::new()),
+            legacy_recovered: Mutex::new(HashMap::new()),
         }
     }
 
@@ -556,6 +567,53 @@ impl WorkerRegistry {
     #[cfg(feature = "peer-recovery")]
     pub(super) fn has_worker_operations(&self) -> bool {
         !self.worker_operations.is_empty()
+    }
+
+    /// Native listeners that have not admitted a batch can adopt canonical IDs
+    /// together. Lock them between batches so the first native store cannot race the switch.
+    async fn prepare_scoped_partition(
+        &self,
+        key: &RoutingPartitionId,
+        source: WorkerWithDpRank,
+    ) -> Result<()> {
+        let already_native = || {
+            anyhow::anyhow!(
+                "cannot enable scoped SGLang block IDs for model={} routing_group={} while native sources share the index. Drain them or use a separate routing_group",
+                key.model_name,
+                key.routing_group
+            )
+        };
+        if self
+            .legacy_recovered
+            .lock()
+            .iter()
+            .any(|((partition, worker), translated)| {
+                partition == key && *worker != source && !translated
+            })
+        {
+            return Err(already_native());
+        }
+        let mut native = Vec::new();
+        for entry in self.workers.iter().filter(|entry| &entry.key == key) {
+            for record in entry.listeners.values() {
+                if !record.checkpoint_block_ids.load(Ordering::Acquire) {
+                    native.push(record.clone());
+                }
+            }
+        }
+        let mut guards = Vec::with_capacity(native.len());
+        for record in &native {
+            let guard = record.ingest.clone().lock_owned().await;
+            if record.watermark.load(Ordering::Acquire) != u64::MAX {
+                return Err(already_native());
+            }
+            guards.push(guard);
+        }
+        for (record, mut guard) in native.iter().zip(guards) {
+            guard.normalizer.translate_native_block_ids();
+            record.checkpoint_block_ids.store(true, Ordering::Release);
+        }
+        Ok(())
     }
 
     pub fn signal_ready(&self) {
@@ -626,6 +684,11 @@ impl WorkerRegistry {
         }
 
         let indexer = self.index.claim(&registration, &key, block_size)?;
+        if mm_request_cache_scope && !indexer.has_routing_block_ids() {
+            self.prepare_scoped_partition(&key, WorkerWithDpRank::new(instance_id, dp_rank))
+                .await?;
+            indexer.mark_routing_block_ids();
+        }
         let bs = block_size;
 
         let watermark = self
@@ -905,8 +968,12 @@ impl WorkerRegistry {
         drop(lifecycle);
         // Clone the handle so the shard guard drops before the await.
         let indexer = self.index.indexer(key);
-        if let Some(indexer) = indexer {
-            indexer.remove_worker_dp_rank(worker_id, dp_rank).await;
+        if let Some(indexer) = indexer
+            && let Err(error) = indexer
+                .reset_worker_dp_rank_and_wait(worker_id, dp_rank)
+                .await
+        {
+            tracing::error!(worker_id, dp_rank, %error, "Failed to retire KV source");
         }
     }
 
@@ -921,8 +988,10 @@ impl WorkerRegistry {
         self.forget_recovered_source(key, worker_id, None);
         drop(lifecycle);
         let indexer = self.index.indexer(key);
-        if let Some(indexer) = indexer {
-            indexer.remove_worker(worker_id).await;
+        if let Some(indexer) = indexer
+            && let Err(error) = indexer.remove_worker_and_wait(worker_id).await
+        {
+            tracing::error!(worker_id, %error, "Failed to retire KV source");
         }
     }
 

@@ -11,6 +11,9 @@ use serde_json::json;
 use std::future::Future;
 use std::task::{Context, Poll, Waker};
 
+#[path = "listener_replacement_tests.rs"]
+mod replacement;
+
 async fn register(registry: &WorkerRegistry, endpoint: &str, translated: bool) {
     register_worker(registry, 1, endpoint, translated).await;
 }
@@ -113,6 +116,87 @@ async fn source_score(indexer: &Indexer, source: WorkerWithDpRank, tokens: &[u32
         .scores
         .get(&source)
         .copied()
+}
+
+#[tokio::test]
+async fn snapshot_releases_each_partition_before_waiting_for_another() {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let context = zmq::Context::new();
+        let publisher = context.socket(zmq::PUB).unwrap();
+        publisher.bind("tcp://127.0.0.1:*").unwrap();
+        let endpoint = publisher.get_last_endpoint().unwrap().unwrap();
+        let cancel = CancellationToken::new();
+        let registry = WorkerRegistry::new_with_cancel_token(1, cancel.clone());
+        register(&registry, &endpoint, true).await;
+        registry
+            .register(
+                2,
+                endpoint.clone(),
+                0,
+                "unrelated".into(),
+                "default".into(),
+                4,
+                None,
+                true,
+                true,
+                true,
+            )
+            .await
+            .unwrap();
+        let mut live = registered_listener(&registry, &endpoint);
+        let first = wire(json!({
+            "type": "BlockStored", "block_hashes": [100], "token_ids": [1, 1, 1, 1],
+            "block_size": 4, "cache_salt": "tenant"
+        }));
+        live.apply_live_batch(0, &first).await.unwrap();
+        let a = registry.workers.get(&1).unwrap().listeners[&0].clone();
+        let b = registry.workers.get(&2).unwrap().listeners[&0].clone();
+        let blocked = b.ingest.lock().await;
+        let snapshot = registry.dump_with_normalization();
+        tokio::pin!(snapshot);
+        assert!(matches!(
+            snapshot
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop())),
+            Poll::Pending
+        ));
+        let next = wire(json!({
+            "type": "BlockStored", "block_hashes": [101], "parent_block_hash": 100,
+            "token_ids": [2, 2, 2, 2], "block_size": 4
+        }));
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            tokio::select! {
+                result = live.apply_live_batch(1, &next) => result.unwrap(),
+                _ = &mut snapshot => panic!("B is still locked"),
+            }
+        })
+        .await
+        .expect("A ingests while the unrelated partition is blocked");
+        drop(blocked);
+        let dump = snapshot.await.unwrap();
+        let captured = &dump["model:default"];
+        let watermark = captured["normalization_state"][0]["watermark"]
+            .as_u64()
+            .unwrap();
+        let events: Vec<dynamo_kv_events::event::RouterEvent> =
+            serde_json::from_value(captured["events"].clone()).unwrap();
+        let blocks: usize = events
+            .iter()
+            .map(|event| match &event.event.data {
+                KvCacheEventData::Stored(store) => store.blocks.len(),
+                _ => 0,
+            })
+            .sum();
+        assert_eq!(
+            blocks as u64,
+            watermark + 1,
+            "index and listener captured the same batch"
+        );
+        assert_eq!(a.watermark.load(Ordering::Acquire), 1);
+        cancel.cancel();
+    })
+    .await
+    .expect("partition checkpoint completes");
 }
 
 #[rstest::rstest]

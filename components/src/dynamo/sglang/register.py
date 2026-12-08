@@ -267,8 +267,21 @@ async def _register_model_with_runtime_config(
         True if registration succeeded, False otherwise.
     """
     runtime_config = await get_runtime_config(engine, server_args, dynamo_args)
+    canonical_block_ids = (
+        engine is not None
+        and dynamo_args.use_kv_events
+        and supports_mm_request_cache_scope(
+            engine, getattr(server_args, "kv_events_config", None)
+        )
+    )
     if runtime_config is not None and forwards_kv_hints:
-        publish_kvcr_hint_capabilities(runtime_config, engine, server_args, worker_type)
+        publish_kvcr_hint_capabilities(
+            runtime_config,
+            engine,
+            server_args,
+            worker_type,
+            canonical_block_ids=canonical_block_ids,
+        )
         if inventory_sources(engine):
             runtime_config.kv_event_source_mode = "state_agent_v2"
 
@@ -348,11 +361,7 @@ async def _register_model_with_runtime_config(
             engine, server_args
         )
         indexer_identity = None
-        if (
-            engine is not None
-            and dynamo_args.use_kv_events
-            and supports_mm_request_cache_scope(engine, server_args.kv_events_config)
-        ):
+        if canonical_block_ids:
             # Keep the model identity when replacing the default semantics.
             # Metadata downloads can give identical models different temp paths.
             indexer_identity = {

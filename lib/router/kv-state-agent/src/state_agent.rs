@@ -40,7 +40,6 @@ use dynamo_kv_events::zmq_wire::{
 use dynamo_kv_indexer::host::{
     CanonicalIdentityMaterial, ExplicitIdentityMap, KvIndexerMetrics, KvStateAgentIdentity,
     KvStateAgentStatus, KvStateAttachmentStatus, KvStateProtocolVersion, LocalKvIndexer,
-    RouterHintSourceMetadata,
 };
 use dynamo_router_protocol::identity::{CacheOwnerId, StableDpSlotId};
 use dynamo_router_protocol::worker::WorkerWithDpRank;
@@ -68,7 +67,7 @@ use dynamo_state_sync::{
     membership::kv_state_agent::{
         KV_STATE_ATTACHMENT_TOPIC_V2, KV_STATE_EVENT_TOPIC_V2, KV_STATE_SOURCE_TOPIC_V2,
         KvStateAttachmentAdvertisement, KvStateIngressProtocol, KvStateSourceAdvertisement,
-        attachment_record_id,
+        RouterHintAdvertisement, attachment_record_id,
     },
 };
 
@@ -101,7 +100,7 @@ pub fn resolve_stable_dp_slot_id(explicit_slot: &str) -> Result<StableDpSlotId> 
 pub struct KvStateAgentSlotConfig {
     pub cache_owner_id: CacheOwnerId,
     pub global_dp_rank: u32,
-    pub router_hint_source: Option<RouterHintSourceMetadata>,
+    pub router_hint_source: RouterHintAdvertisement,
 }
 
 #[derive(Debug, Clone)]

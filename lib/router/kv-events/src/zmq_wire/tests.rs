@@ -1984,6 +1984,46 @@ fn test_lower_tier_events_do_not_pollute_cache_namespace_state() {
     assert_eq!(cache_namespace.as_deref(), Some("tenant-a"));
 }
 
+#[test]
+fn explicit_multimodal_scope_is_required_on_every_framework_tier() {
+    let worker = WorkerWithDpRank::new(7, 0);
+    for (medium, tier) in [
+        ("GPU", StorageTier::Device),
+        ("CPU", StorageTier::HostPinned),
+        ("STORAGE", StorageTier::Disk),
+        ("EXTERNAL", StorageTier::External),
+    ] {
+        for scoped in [false, true] {
+            let salt = scoped.then(|| format!("dynamo-sglang-mm-v1:{}", "a".repeat(64)));
+            let wire = serde_json::json!({
+                "type": "BlockStored", "block_hashes": [101],
+                "parent_block_hash": null, "token_ids": [1, 2], "block_size": 2,
+                "medium": medium, "cache_salt": "sglang-mm-v1:test",
+                "request_cache_salt": salt,
+            });
+            let raw: RawKvEvent = from_slice(&to_vec_named(&wire).unwrap()).unwrap();
+            let mut normalizer = ZmqEventNormalizer::new(2)
+                .with_engine_owned_mm_identity(true)
+                .with_mm_request_cache_scope(true);
+            let result = normalizer.preprocess_with_reason(raw, worker);
+            if scoped {
+                let placement = normalizer
+                    .normalize_preprocessed(result.unwrap(), 1, worker)
+                    .unwrap();
+                assert_eq!(placement.placement.tier, tier);
+                assert!(
+                    matches!(placement.event.data, KvCacheEventData::Stored(ref store) if !store.blocks.is_empty())
+                );
+            } else {
+                assert!(
+                    matches!(result, Err(ZmqEventFilterReason::UnscopedMultimodalRequest)),
+                    "{medium}"
+                );
+            }
+        }
+    }
+}
+
 /// Unrecognized media (e.g. vLLM 0.26.0 `FS` / `OBJ`, or any future string) must
 /// be dropped in conversion, never silently indexed on the device (G1) primary
 /// tree — for both store and remove, and regardless of locality.

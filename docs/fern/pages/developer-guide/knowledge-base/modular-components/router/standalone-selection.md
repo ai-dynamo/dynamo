@@ -136,7 +136,7 @@ Content-Type: application/json
 `data_parallel_size` is 1; a multi-rank worker that sets it stays `incomplete`
 because the replay protocol carries no rank.
 
-For raw sources using [wide-token SGLang builds](../backends/sglang/multimodal.md#wide-token-sglang-builds), set the boolean `engine_owned_mm_identity` to `true` in the worker record on each selector replica. It applies to all of that worker's DP ranks and defaults to `false`. It enables exclusion of media blocks. For sources meeting the complete [routing-label and request-scope contract](../backends/sglang/multimodal.md#routing-labels), also set `mm_request_cache_scope: true`. This independent boolean defaults to `false` and enables canonical routing IDs and span translation; wide-pad exclusion alone preserves native text IDs. To update an already registered SGLang worker:
+For raw sources using [wide-token SGLang builds](../backends/sglang/multimodal.md#wide-token-sglang-builds), set the boolean `engine_owned_mm_identity` to `true` in the worker record on each selector replica. It applies to all of that worker's DP ranks and defaults to `false`. It enables exclusion of media blocks. For sources meeting the complete [routing-label and request-scope contract](../backends/sglang/multimodal.md#routing-labels), also set `mm_request_cache_scope: true`. This independent boolean defaults to `false` and enables canonical routing IDs and span translation; wide-pad exclusion alone preserves native text IDs. When other native workers have already indexed blocks, drain the native group or assign the scoped workers a separate routing group. To update an already registered SGLang worker:
 
 ```http
 PATCH /workers/1
@@ -170,6 +170,13 @@ rank:
   "router_hint_source_control_endpoints": { "0": "tcp://worker:5600", "1": "tcp://worker:5601" }
 }
 ```
+
+A worker that publishes canonical SGLang block IDs (`mm_request_cache_scope: true`)
+registers its role in `router_hint_native_ids_worker_type` and uses the same
+per-rank endpoint map. Older selectors can schedule that worker and skip its
+transfer hints. When updating an existing registration with `PATCH`, send both
+`"router_hint_native_ids_worker_type": "decode"` (or the worker's role) and
+`"router_hint_worker_type": ""` to withdraw the previous role on older selectors.
 
 A worker whose KV events come from a state agent sets
 `"kv_event_source_mode": "state_agent_v2"`; it can receive hints but is never
@@ -283,7 +290,7 @@ blocks. `decode_busy` compares it against the worker's `total_kv_blocks` at
 threshold or the capacity is unknown.
 
 A booking response may also carry a `kv_hint` when another worker of the same
-`router_hint_worker_type` (the worker capability key is `router_hint`) holds a
+backend role holds a
 longer cached prefix than the chosen worker and advertises a source control
 endpoint for the matching DP rank. The hint is a versioned action envelope
 whose `message_id` is the `selection_id`:

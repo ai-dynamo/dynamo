@@ -340,3 +340,68 @@ async fn branch_dump_preserves_remaining_native_aliases_across_routing_prefix() 
         assert_eq!(native(&restored, worker, chain).unwrap(), [801, 802]);
     }
 }
+
+#[rstest::rstest]
+#[tokio::test]
+async fn mixed_sources_never_send_an_unresolved_hint(
+    #[values(1, 2)] threads: usize,
+    #[values("GPU", "CPU")] medium: &str,
+) {
+    let index = create_indexer(4, threads);
+    let canonical = WorkerWithDpRank::new(1, 0);
+    let legacy = WorkerWithDpRank::new(2, 0);
+    let mut translated = ZmqEventNormalizer::new(4)
+        .with_engine_owned_mm_identity(true)
+        .with_mm_request_cache_scope(true);
+    let first = normalize(&mut translated, canonical, store(&[201, 202], medium));
+    let KvCacheEventData::Stored(data) = &first.event.data else {
+        panic!("store")
+    };
+    let hashes: Vec<_> = data.blocks.iter().map(|b| b.tokens_hash).collect();
+    apply(&index, first).await;
+    apply(
+        &index,
+        normalize(
+            &mut ZmqEventNormalizer::new(4),
+            legacy,
+            store(&[601, 602], medium),
+        ),
+    )
+    .await;
+
+    let matched = index
+        .find_tiered_matches_ref_with_options(
+            &hashes,
+            LowerTierQueryOptions {
+                retain_kv_transfer_chain: true,
+            },
+        )
+        .await
+        .unwrap();
+    let chain = &matched.kv_transfer_candidates().unwrap().block_hashes;
+    assert_eq!(native(&index, canonical, chain), Some(vec![201, 202]));
+    assert_eq!(native(&index, legacy, chain), None);
+
+    // Even when the last translated owner leaves, the remaining owner's
+    // dump can retain routing IDs for a shared edge. Preserve the fence.
+    index
+        .reset_worker_dp_rank_and_wait(canonical.worker_id, canonical.dp_rank)
+        .await
+        .unwrap();
+    // Lower tiers may drop a second owner's conflicting ID for the same
+    // prefix. Leave an independently owned native edge in that tier's dump.
+    let mut independent = store(&[701, 702], medium);
+    independent["token_ids"] = json!([9, 10, 11, 12, 13, 14, 15, 16]);
+    apply(
+        &index,
+        normalize(&mut ZmqEventNormalizer::new(4), legacy, independent),
+    )
+    .await;
+    let peer = create_indexer(4, threads);
+    let dump = index.dump_events().await.unwrap();
+    assert!(!dump.is_empty());
+    for event in dump {
+        apply(&peer, event).await;
+    }
+    assert_eq!(native(&peer, legacy, chain), None);
+}

@@ -14,6 +14,7 @@ IMAGE_FETCH_ERROR_MESSAGES: Final = {
 
 # TODO: Rename these constants and wire values with the matching KVCC names.
 KV_HINT_TRANSFER_CAPABILITY_KEY = "router_hint"
+KV_HINT_TRANSFER_NATIVE_BLOCK_IDS_V1 = "native_block_ids_v1"
 KV_HINT_TRANSFER_WORKER_TYPE_RUNTIME_KEY = "router_hint_worker_type"
 KV_HINT_TRANSFER_SOURCE_CONTROL_ENDPOINTS_RUNTIME_KEY = (
     "router_hint_source_control_endpoints"
