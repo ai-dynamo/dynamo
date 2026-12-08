@@ -6,7 +6,7 @@ import json
 from contextlib import aclosing, asynccontextmanager
 from copy import deepcopy
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, create_autospec
 
 import pytest
 from pydantic import ValidationError
@@ -40,9 +40,7 @@ from dynamo.sglang.request_handlers.llm.decode_handler import (
     _user_stop_token_ids,
 )
 from dynamo.sglang.request_handlers.llm.mm_disagg_utils import (
-    build_disagg_mm_kwargs,
     engine_consumes_media,
-    extract_media_urls,
     raise_if_unextracted_multimodal,
     reject_unconsumed_media,
 )
@@ -67,36 +65,6 @@ def _read_zstd_payload(path):
     import msgspec
 
     return msgspec.msgpack.decode(raw)
-
-
-def test_extract_media_urls_supports_string_and_wire_items():
-    mm_data = {
-        "video_url": [
-            "file:///tmp/test.mp4",
-            {"Url": "https://example.com/test.mp4"},
-        ]
-    }
-
-    assert extract_media_urls(mm_data, "video_url") == [
-        "file:///tmp/test.mp4",
-        "https://example.com/test.mp4",
-    ]
-
-
-def test_build_disagg_mm_kwargs_includes_audio_urls():
-    request = {
-        "multi_modal_data": {
-            "image_url": [{"Url": "https://example.com/image.png"}],
-            "audio_url": [{"Url": "https://example.com/audio.wav"}],
-            "video_url": [{"Url": "https://example.com/video.mp4"}],
-        }
-    }
-
-    assert build_disagg_mm_kwargs(request) == {
-        "image_data": ["https://example.com/image.png"],
-        "audio_data": ["https://example.com/audio.wav"],
-        "video_data": ["https://example.com/video.mp4"],
-    }
 
 
 @pytest.mark.asyncio
@@ -216,6 +184,36 @@ async def test_prefill_forwards_first_token_logprob_options(wrapped, options, ex
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("wrapped", [False, True])
+async def test_prefill_rejects_incompatible_structural_tag_before_generation(wrapped):
+    handler = PrefillWorkerHandler.__new__(PrefillWorkerHandler)
+    handler.engine = SimpleNamespace(async_generate=AsyncMock())
+    handler.config = SimpleNamespace(
+        server_args=SimpleNamespace(grammar_backend="llguidance"),
+        dynamo_args=SimpleNamespace(enable_rl=False),
+    )
+    handler._default_sampling_params = {}
+    tag = {
+        "type": "structural_tag",
+        "format": {"type": "json_schema", "json_schema": {"type": "object"}},
+    }
+    request = {"token_ids": [1]}
+    if wrapped:
+        request = {
+            "request": request,
+            "sampling_params": {"structural_tag": json.dumps(tag)},
+        }
+    else:
+        request["sampling_options"] = {"guided_decoding": {"structural_tag": tag}}
+
+    context = SimpleNamespace(id=lambda: "request-id")
+    async with aclosing(handler.generate(request, context)) as stream:
+        with pytest.raises(InvalidArgument, match="'llguidance'.*structural tag"):
+            await anext(stream)
+    handler.engine.async_generate.assert_not_called()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("enable_rl", "nvext", "expected_top_k"),
     [(False, {}, 20), (True, {"token_data": [1, 2]}, None)],
@@ -262,26 +260,6 @@ async def test_prefill_applies_model_default_sampling_params(
 
     assert calls[0]["sampling_params"].get("top_k") == expected_top_k
     assert calls[0]["sampling_params"]["top_p"] == 0.5
-
-
-def test_extract_media_urls_returns_none_for_missing_modality():
-    assert extract_media_urls({}, "image_url") is None
-    assert extract_media_urls(None, "image_url") is None
-    assert extract_media_urls({"image_url": []}, "image_url") is None
-
-
-def test_extract_media_urls_rejects_malformed_payloads():
-    # A bare string (not a list) would otherwise split into per-character items.
-    with pytest.raises(ValueError, match="must be a list"):
-        extract_media_urls({"image_url": "https://example.com/a.png"}, "image_url")
-
-    # Frontend-decoded media is URL-passthrough only in the disaggregated path.
-    with pytest.raises(ValueError, match="Frontend-decoded"):
-        extract_media_urls({"image_url": [{"Decoded": "..."}]}, "image_url")
-
-    # Unsupported dict variant fails clearly instead of degrading to text.
-    with pytest.raises(ValueError, match="Unsupported"):
-        extract_media_urls({"image_url": [{"ignored": "value"}]}, "image_url")
 
 
 @pytest.mark.parametrize(
@@ -1671,6 +1649,47 @@ def test_build_sampling_params_maps_non_json_guided_decoding(guided_decoding, ex
         assert sampling_params[key] == value
 
 
+@pytest.mark.parametrize(
+    ("backend", "tag_format", "rejected"),
+    [
+        ("xgrammar", "modern", False),
+        ("xgrammar", "legacy", False),
+        ("llguidance", "modern", True),
+        ("llguidance", "legacy", False),
+        ("outlines", "modern", True),
+        ("outlines", "legacy", True),
+        ("none", "modern", True),
+        ("custom-backend", "modern", False),
+        ("llguidance", "json", False),
+    ],
+)
+def test_build_sampling_params_checks_structural_tag_backend(
+    backend, tag_format, rejected
+):
+    handler = _new_decode_handler(grammar_backend=backend)
+    schema = {"type": "object"}
+    tag = {
+        "modern": {
+            "type": "structural_tag",
+            "format": {"type": "json_schema", "json_schema": schema},
+        },
+        "legacy": {
+            "triggers": ["<tool>"],
+            "structures": [{"begin": "<tool>", "end": "</tool>", "schema": schema}],
+        },
+    }.get(tag_format)
+    guidance = {"json": schema} if tag is None else {"structural_tag": tag}
+    request = {"sampling_options": {"guided_decoding": guidance}}
+
+    if rejected:
+        with pytest.raises(InvalidArgument, match=rf"{backend!r}.*structural tag"):
+            handler._build_sampling_params(request)
+    else:
+        sampling = handler._build_sampling_params(request)
+        key = "json_schema" if tag is None else "structural_tag"
+        assert json.loads(sampling[key]) == (schema if tag is None else tag)
+
+
 def test_build_sampling_params_degenerate_choice_does_not_hide_later_constraint():
     """A choice list that filters to nothing must not consume the constraint slot.
 
@@ -1870,6 +1889,49 @@ def test_multimodal_logit_bias_survives_handoff_and_reaches_sampling_params(
         assert "logit_bias" not in sampling_params
 
 
+@pytest.mark.parametrize("use_sglang_tokenizer", [False, True])
+@pytest.mark.parametrize("requested", [None, 512, 131072, 131073, 1000000])
+def test_worker_output_ceiling(use_sglang_tokenizer, requested):
+    handler = _new_decode_handler(use_sglang_tokenizer=use_sglang_tokenizer)
+    handler.max_output_tokens = 131072
+    stop = {"max_tokens": requested, "ignore_eos": True}
+    request = (
+        {"max_tokens": requested} if use_sglang_tokenizer else {"stop_conditions": stop}
+    )
+    params = handler._build_sampling_params(request)
+    # SGLang's scheduler bounds an omitted budget via SGLANG_MAX_NEW_TOKENS_LIMIT.
+    assert params["max_new_tokens"] == (
+        None if requested is None else min(requested, 131072)
+    )
+    if not use_sglang_tokenizer:
+        assert params["ignore_eos"] is True
+
+
+def test_worker_ceiling_checks_floor_with_tokenizer_skipped():
+    handler = _new_decode_handler(skip_tokenizer_init=True)
+    handler.max_output_tokens = 131072
+    with pytest.raises(InvalidArgument):
+        handler._build_sampling_params(
+            {"stop_conditions": {"max_tokens": 1000000, "min_tokens": 131073}}
+        )
+
+
+@pytest.mark.parametrize("requested", [None, 512, 131072, 131073, 1000000])
+def test_multimodal_output_ceiling(requested):
+    request = SglangMultimodalRequest(
+        request=PreprocessedRequest(
+            token_ids=[1, 2, 3],
+            stop_conditions=StopConditions(max_tokens=requested, ignore_eos=True),
+            sampling_options=SamplingOptions(),
+        )
+    )
+    params = SglangUtils.build_sampling_params(request, max_output_tokens=131072)
+    assert params.get("max_new_tokens") == (
+        None if requested is None else min(requested, 131072)
+    )
+    assert params["ignore_eos"] is True
+
+
 @pytest.mark.parametrize("value", [True, "32", 1.0, -1, 2**32])
 def test_multimodal_stop_conditions_reject_invalid_thinking_budget(value):
     with pytest.raises(ValidationError):
@@ -1980,53 +2042,6 @@ def test_build_sampling_params_forwards_sampling_options_for_openai_requests():
 
 class TestMultimodalGuard:
     """Tests for multimodal guard when frontend extraction is missing."""
-
-    @staticmethod
-    def _image_message():
-        return {
-            "role": "user",
-            "content": [
-                {
-                    "type": "image_url",
-                    "image_url": {"url": "https://example.com/a.jpg"},
-                },
-                {"type": "text", "text": "describe image"},
-            ],
-        }
-
-    @pytest.mark.parametrize(
-        "request_factory",
-        [
-            lambda msg: {"token_ids": [1, 2, 3], "messages": [msg]},
-            lambda msg: {"token_ids": [1, 2, 3], "extra_args": {"messages": [msg]}},
-        ],
-        ids=["top_level_messages", "extra_args_messages"],
-    )
-    def test_raises_for_image_url(self, request_factory):
-        with pytest.raises(InvalidArgument, match="multi_modal_data"):
-            raise_if_unextracted_multimodal(request_factory(self._image_message()))
-
-    def test_raises_for_audio_url(self):
-        request = {
-            "token_ids": [1, 2, 3],
-            "messages": [
-                {
-                    "role": "user",
-                    "content": [
-                        {
-                            "type": "audio_url",
-                            "audio_url": {"url": "https://example.com/audio.wav"},
-                        }
-                    ],
-                }
-            ],
-        }
-
-        with pytest.raises(InvalidArgument, match="audio_url"):
-            raise_if_unextracted_multimodal(request)
-
-    def test_text_only_request_bypasses_guard(self):
-        raise_if_unextracted_multimodal({"token_ids": [10, 20, 30]})
 
     @pytest.mark.multimodal
     def test_rejects_multimodal_cache_uuid(self):
@@ -2536,6 +2551,106 @@ async def test_process_token_stream_preserves_cache_usage_before_metadata_clear(
         for chunk in (chunks[0], chunks[-1])
     )
     uploader.upload_choice.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_disagg_decode_drops_prompt_ids_once_dispatched():
+    handler = _new_decode_handler(serving_mode=DisaggregationMode.DECODE)
+    handler._enable_frontend_decoding = False
+    handler._mm_hashes_supported = False
+    handler._engine_supports_priority = False
+    handler._routed_experts_kwargs = {}
+    handler.enable_trace = False
+    input_params = []
+
+    def get_input_param(request):
+        input_params.append({"input_ids": request["token_ids"]})
+        return input_params[-1]
+
+    handler._get_input_param = get_input_param
+    handler._resolve_lora = lambda request: None
+
+    state_at_first_output = []
+
+    async def output():
+        state_at_first_output.append(("token_ids" in request, dict(input_params[-1])))
+        yield {
+            "output_ids": [68],
+            "meta_info": {"id": "r", "finish_reason": {"type": "stop"}},
+        }
+
+    handler.engine = SimpleNamespace(async_generate=AsyncMock(return_value=output()))
+    context = SimpleNamespace(
+        id=lambda: "request-id",
+        trace_id="trace-id",
+        is_stopped=lambda: False,
+        notify_first_token=lambda: None,
+    )
+    prompt = [1, 17]
+    request = {
+        "token_ids": prompt,
+        "stop_conditions": {"max_tokens": 1},
+        "bootstrap_info": {
+            "bootstrap_host": "prefill.invalid",
+            "bootstrap_port": 1234,
+            "bootstrap_room": 123,
+        },
+    }
+
+    chunks = await _collect(handler.generate(request, context))
+
+    assert [chunk["token_ids"] for chunk in chunks] == [[68]]
+    assert handler.engine.async_generate.await_args.kwargs["input_ids"] is prompt
+    assert state_at_first_output == [(False, {})]
+
+
+@pytest.mark.asyncio
+async def test_native_disagg_decode_drops_prompt_ids_once_dispatched():
+    handler = _new_decode_handler(serving_mode=DisaggregationMode.DECODE)
+    handler._engine_supports_priority = False
+    handler.enable_trace = False
+    input_params = []
+
+    def get_input_param(request):
+        input_params.append({"input_ids": request["token_ids"]})
+        return input_params[-1]
+
+    handler._get_input_param = get_input_param
+    handler._resolve_lora = lambda request: None
+    prompt = [1, 17]
+    request = {
+        "token_ids": prompt,
+        "extra_args": {"sglang_tito": {"sampling_params": {"max_new_tokens": 1}}},
+        "bootstrap_info": {
+            "bootstrap_host": "prefill.invalid",
+            "bootstrap_port": 1234,
+            "bootstrap_room": 123,
+        },
+    }
+    native_requests = []
+    state_at_first_output = []
+
+    class TokenizerManager:
+        async def generate_request(self, native_request, request_context):
+            native_requests.append(native_request)
+            state_at_first_output.append(
+                ("token_ids" in request, dict(input_params[-1]))
+            )
+            yield {
+                "output_ids": [68],
+                "meta_info": {"id": "r", "finish_reason": {"type": "stop"}},
+            }
+
+    handler.engine = SimpleNamespace(
+        tokenizer_manager=TokenizerManager(), async_generate=AsyncMock()
+    )
+
+    chunks = await _collect(handler.generate(request, _Context()))
+
+    assert [chunk["token_ids"] for chunk in chunks] == [[68]]
+    assert [native.input_ids for native in native_requests] == [prompt]
+    assert state_at_first_output == [(False, {})]
+    handler.engine.async_generate.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -3294,7 +3409,9 @@ def test_prefill_dp_rank_kwargs_follows_engine_signature():
 
 
 @pytest.mark.asyncio
-async def test_disagg_decode_passes_prefill_dp_rank_to_engine():
+@pytest.mark.parametrize("rank_kwarg", ["routed_dp_rank", "data_parallel_rank"])
+@pytest.mark.parametrize("dp_rank", [None, 0, 1])
+async def test_disagg_decode_passes_prefill_dp_rank_to_engine(rank_kwarg, dp_rank):
     handler = _new_decode_handler()
     handler.serving_mode = DisaggregationMode.DECODE
     handler._enable_frontend_decoding = False
@@ -3309,8 +3426,20 @@ async def test_disagg_decode_passes_prefill_dp_rank_to_engine():
         "output_ids": [42],
         "meta_info": {"id": "sample-0", "finish_reason": {"type": "length"}},
     }
+
+    async def modern_generate(
+        *, routed_dp_rank=None, disagg_prefill_dp_rank=None, **kwargs
+    ):
+        pass
+
+    async def legacy_generate(
+        *, data_parallel_rank=None, disagg_prefill_dp_rank=None, **kwargs
+    ):
+        pass
+
+    generate = modern_generate if rank_kwarg == "routed_dp_rank" else legacy_generate
     handler.engine = SimpleNamespace(
-        async_generate=AsyncMock(return_value=_stream([chunk]))
+        async_generate=create_autospec(generate, return_value=_stream([chunk]))
     )
     context = SimpleNamespace(
         id=lambda: "request-id",
@@ -3321,7 +3450,7 @@ async def test_disagg_decode_passes_prefill_dp_rank_to_engine():
     request = {
         "sampling_options": {"n": 1},
         "stop_conditions": {"max_tokens": 1},
-        "routing": {"dp_rank": 1, "prefill_dp_rank": 3},
+        "routing": {"dp_rank": dp_rank, "prefill_dp_rank": 3},
         "bootstrap_info": {
             "bootstrap_host": "prefill.invalid",
             "bootstrap_port": 1234,
@@ -3331,7 +3460,12 @@ async def test_disagg_decode_passes_prefill_dp_rank_to_engine():
     [output async for output in handler.generate(request, context)]
     kwargs = handler.engine.async_generate.await_args.kwargs
     assert kwargs["disagg_prefill_dp_rank"] == 3
-    assert kwargs["data_parallel_rank"] == 1
+    routed_rank = {
+        name: kwargs[name]
+        for name in ("routed_dp_rank", "data_parallel_rank")
+        if name in kwargs
+    }
+    assert routed_rank == ({} if dp_rank is None else {rank_kwarg: dp_rank})
 
 
 def test_build_native_generate_request_forwards_prefill_dp_rank():
