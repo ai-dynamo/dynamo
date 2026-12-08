@@ -91,9 +91,8 @@ def _rename_legacy_cuda_graph_args(args: list[str]) -> list[str]:
     return renamed
 
 
-# Generator templates still emit --dp N --enable-dp-attention, which SGLang
-# 1.0.0 rejects. Attention DP runs inside the TP group, so the legacy DP size
-# is dropped rather than kept as a replica count.
+# Generator templates still emit --dp N --enable-dp-attention. Attention DP runs
+# inside the TP group, so the legacy DP size is dropped, not kept as replicas.
 def _translate_legacy_dp_attention_args(args: list[str]) -> list[str]:
     if "--enable-dp-attention" not in args:
         return args
