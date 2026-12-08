@@ -14,6 +14,7 @@ import (
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/common"
 	commonconsts "github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
 	lpxv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo/lpx/scheduler/v1alpha1"
+	"github.com/ai-dynamo/dynamo/deploy/operator/internal/semanticenv"
 	grovev1alpha1 "github.com/ai-dynamo/grove/operator/api/core/v1alpha1"
 	corev1 "k8s.io/api/core/v1"
 )
@@ -21,6 +22,7 @@ import (
 const (
 	gbuildManifestPathEnv = "GBUILD_MANIFEST_PATH"
 	cyborgWeightsPathEnv  = "CYBORG_WEIGHTS_PATH"
+	allocationEnvVar      = "LPX_ALLOCATION"
 )
 
 // configureHybridCyborg consumes a fresh hybrid clique from an admitted source
@@ -31,6 +33,7 @@ func configureHybridCyborg(
 	workloadDigest string,
 	modelStoragePath string,
 	agentTemplateNames []string,
+	environment *semanticenv.ContainerLayers,
 ) error {
 	container := common.FindContainerByName(cyborg.Spec.PodSpec.Containers, commonconsts.MainContainerName)
 
@@ -46,23 +49,24 @@ func configureHybridCyborg(
 		return err
 	}
 
-	// Publish the manifest, the local selection and the checkpoint ahead of authored bindings.
+	// Kubernetes expands environment references in order; publish the manifest, the local selection,
+	// the checkpoint and the allocation ahead of authored bindings.
 	buildRoot, err := projection.buildRuntimePath(modelStoragePath)
 	if err != nil {
 		return fmt.Errorf("resolve GBuild manifest path: %w", err)
 	}
-	prependEnv(container, corev1.EnvVar{Name: gbuildManifestPathEnv, Value: filepath.Join(buildRoot, gbuildDeploymentV1CapnpFile)})
-	applyLocalPartitionIDs(container, projection)
+	environment.Prepend(container, "operator.lpx.manifest", []corev1.EnvVar{{Name: gbuildManifestPathEnv, Value: filepath.Join(buildRoot, gbuildDeploymentV1CapnpFile)}})
+	applyLocalPartitionIDs(container, projection, environment)
 	if projection.checkpoint != nil {
-		prependEnv(container, corev1.EnvVar{Name: cyborgWeightsPathEnv, Value: projection.checkpoint.SnapshotPath(modelStoragePath)})
+		environment.Prepend(container, "operator.lpx.weights", []corev1.EnvVar{{Name: cyborgWeightsPathEnv, Value: projection.checkpoint.SnapshotPath(modelStoragePath)}})
 	}
+	environment.Prepend(container, "operator.lpx.allocation", []corev1.EnvVar{{Name: allocationEnvVar, Value: strings.Join(agentTemplateNames, ":")}})
 
 	cyborg.Annotations = roleAnnotations(
 		cyborg.Annotations,
 		lpxv1alpha1.PodRoleCyborgWorker,
 		workloadDigest,
 	)
-	configureNodeLocalConductorRuntime(&cyborg.Spec.PodSpec, strings.Join(agentTemplateNames, ":"))
 	cyborg.Spec.StartsAfter = slices.Clone(agentTemplateNames)
 	return nil
 }

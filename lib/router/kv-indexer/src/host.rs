@@ -25,8 +25,8 @@ pub use crate::lower_tier_indexers::{
 };
 #[cfg(feature = "export")]
 pub use crate::metrics::{
-    CKF_MUTATION_HELP, CKF_MUTATION_LABELS, KV_CACHE_EVENT_WARNINGS_HELP,
-    KV_CACHE_EVENT_WARNINGS_LABELS, KV_CACHE_EVENTS_APPLIED_HELP, KV_CACHE_EVENTS_APPLIED_LABELS,
+    KV_CACHE_EVENT_WARNINGS_HELP, KV_CACHE_EVENT_WARNINGS_LABELS, KV_CACHE_EVENTS_APPLIED_HELP,
+    KV_CACHE_EVENTS_APPLIED_LABELS,
 };
 pub use crate::metrics::{
     KvIndexerMetrics, METRIC_EVENT_STORED, METRIC_STATUS_PARENT_NOT_FOUND,
@@ -56,7 +56,8 @@ pub use crate::types::{
     KvRouterError, MatchDetails, RoutingDecisionHashes, WireTieredMatchDetails,
 };
 
-// What the frontend host (lib/llm) names beyond the lists above.
+// What the frontend host (lib/frontend/llm, lib/router/state-sync), worker-side publisher
+// (lib/backends/common), and KV state agent (lib/router/kv-state-agent) name beyond the lists above.
 pub use crate::api::{
     IndexerQueryRequest, IndexerQueryResponse, IndexerRecordRoutingDecisionRequest,
     IndexerRecordRoutingDecisionResponse, KV_INDEXER_QUERY_ENDPOINT,
