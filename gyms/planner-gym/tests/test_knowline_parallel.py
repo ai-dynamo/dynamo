@@ -554,7 +554,7 @@ def test_rejected_audit_fails_its_case_without_stopping_recovery(tmp_path, monke
     monkeypatch.setattr(core, "ROOT", tmp_path)
     monkeypatch.setattr(core, "harvest", lambda directory, state: [])
     monkeypatch.setattr(parallel, "summarize_decisions", lambda path: {"errors": 0})
-    cases = ("over-budget", "within-budget")
+    cases = ("over-budget", "unreadable", "within-budget")
     for case in cases:
         attempt = tmp_path / "cases" / case / "attempt-001"
         attempt.mkdir(parents=True)
@@ -574,6 +574,8 @@ def test_rejected_audit_fails_its_case_without_stopping_recovery(tmp_path, monke
     def audit(session, budget):
         if "over-budget" in str(session):
             raise ValueError("GPU budget exceeded at 5000 ms: 12 > 8")
+        if "unreadable" in str(session):
+            raise PermissionError(13, "Permission denied", "telemetry.jsonl")
         return {"peak_allocated_gpus": 8, "gpu_budget": budget, "telemetry_samples": 3}
 
     monkeypatch.setattr(parallel, "audit_budget", audit)
@@ -583,7 +585,14 @@ def test_rejected_audit_fails_its_case_without_stopping_recovery(tmp_path, monke
     assert rejected["state"] == "failed" and "budget_audit" not in rejected
     assert "12 > 8" in rejected["last_error"]["message"]
     assert not core.is_server_failure(rejected)
-    assert core.read_state("within-budget")["state"] == "completed"
+    unreadable = core.read_state("unreadable")
+    assert unreadable["state"] == "failed" and "budget_audit" not in unreadable
+    assert unreadable["last_error"]["type"] == "PermissionError"
+    completed = core.read_state("within-budget")
+    assert completed["state"] == "completed"
+    # The audit is recorded with the result it is of.
+    result = tmp_path / "cases/within-budget/attempt-001/results.json"
+    assert completed["results_sha256"] == core.digest(result)
     # The rejection is saved: a later allocation has nothing left to recover.
     monkeypatch.setattr(parallel, "audit_budget", None)
     parallel.recover_case("over-budget")
@@ -597,7 +606,13 @@ def round_cases(tmp_path, monkeypatch):
     monkeypatch.setattr(core, "TRACE_DIR", tmp_path)
     states = {f"regular-{i}": "pending" for i in range(3)}
     states.update({f"alone-{i}": "pending_isolated" for i in range(2)})
-    monkeypatch.setattr(core, "read_state", lambda case: {"state": states[case]})
+    monkeypatch.setattr(
+        core,
+        "read_state",
+        lambda case: (
+            states[case] if isinstance(states[case], dict) else {"state": states[case]}
+        ),
+    )
     jobs = [{"case_id": case, "bytes": 1} for case in states]
 
     def stage(*cases):
@@ -609,7 +624,7 @@ def round_cases(tmp_path, monkeypatch):
         chosen, isolated = parallel.select_round(active, lanes)
         return tuple(job["case_id"] for job in chosen), isolated
 
-    return SimpleNamespace(stage=stage, select=select)
+    return SimpleNamespace(stage=stage, select=select, states=states)
 
 
 REGULAR = ("regular-0", "regular-1", "regular-2")
@@ -639,6 +654,90 @@ def test_one_case_runs_alone_per_allocation_and_a_staged_one_first(round_cases):
     assert round_cases.select(4, alone) == (("alone-1",), True)
     round_cases.stage("alone-0")
     assert round_cases.select(4, alone) == (("alone-0",), True)
+
+
+@pytest.mark.parametrize("state", ["pending_continuation", "waiting_for_data"])
+def test_a_case_keeps_running_alone_after_a_timeout_or_a_missing_trace(
+    round_cases, state
+):
+    # It ran alone, then timed out or found its trace away: no longer
+    # `pending_isolated`, and still not a case for a shared node.
+    round_cases.states["alone-0"] = {"state": state, "run_alone": True}
+    round_cases.stage("alone-0")
+    assert round_cases.select(4, {"alone-0"}) == (("alone-0",), True)
+    round_cases.stage("regular-1")
+    assert round_cases.select(4) == (REGULAR, False)
+    assert round_cases.select(4, {"alone-0", "alone-1"}) == (("alone-0",), True)
+
+
+def test_a_rejected_decision_log_fails_its_case_and_is_not_read_again(
+    lane_fixture, monkeypatch
+):
+    fixture = lane_fixture
+    reads = []
+
+    def harvest(directory, state):
+        reads.append(directory.name)
+        if directory.name == "case-0":
+            raise ValueError("decision 3 differs from the saved prefix")
+        return []
+
+    def run(job, *args):
+        case = job["case_id"]
+        fixture.states[case]["state"] = "running"
+        # As run_case does after the replay: the attempt's log is merged.
+        parallel.core.harvest(fixture.root / "cases" / case, fixture.states[case])
+        fixture.states[case]["state"] = "completed"
+
+    monkeypatch.setattr(parallel.core, "harvest", harvest)
+    monkeypatch.setattr(parallel.core, "run_case", run)
+    errors = parallel.run_lane(
+        0, fixture.jobs, [0], fixture.root, time.monotonic() + 600, False
+    )
+    assert [error["case_id"] for error in errors] == ["case-0"]
+    assert "differs from the saved prefix" in errors[0]["message"]
+    assert fixture.states["case-0"]["state"] == "failed"
+    assert all(
+        fixture.states[f"case-{i}"]["state"] == "completed" for i in range(1, 10)
+    )
+    # A later allocation leaves the failed case alone and recovers the others.
+    monkeypatch.setattr(parallel.core, "ROOT", fixture.root)
+    reads.clear()
+    for i in range(10):
+        parallel.recover_case(f"case-{i}")
+    assert reads == []
+
+
+def test_recovery_fails_a_case_whose_stopped_attempt_logged_other_decisions(
+    tmp_path, monkeypatch
+):
+    core = parallel.core
+    monkeypatch.setattr(core, "ROOT", tmp_path)
+    for case in ("conflict", "plain"):
+        attempt = tmp_path / "cases" / case / "attempt-001"
+        attempt.mkdir(parents=True)
+        core.save(
+            tmp_path / "cases" / case / "state.json",
+            {"state": "running", "attempts": [{"directory": str(attempt)}]},
+        )
+
+    def harvest(directory, state):
+        if directory.name == "conflict":
+            raise ValueError("decision 3 differs from the saved prefix")
+        return []
+
+    monkeypatch.setattr(core, "harvest", harvest)
+    for case in ("conflict", "plain"):
+        parallel.recover_case(case)
+    rejected = core.read_state("conflict")
+    assert rejected["state"] == "failed"
+    assert "differs from the saved prefix" in rejected["last_error"]["message"]
+    assert not core.is_server_failure(rejected)
+    assert core.read_state("plain")["state"] == "pending_continuation"
+    # Saved as failed: the next allocation does not read the log again.
+    monkeypatch.setattr(core, "harvest", None)
+    parallel.recover_case("conflict")
+    assert core.read_state("conflict")["state"] == "failed"
 
 
 @pytest.fixture
@@ -746,7 +845,3 @@ def test_lane_failure_reaches_the_allocation_after_the_summary_is_saved(shard):
     assert finished["errors"] == [
         {"type": "AttributeError", "message": "test programming error"}
     ]
-
-
-if __name__ == "__main__":
-    unittest.main()

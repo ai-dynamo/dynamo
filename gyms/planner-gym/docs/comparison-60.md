@@ -191,6 +191,12 @@ before it saved the receipt finds the array with `squeue` instead of submitting
 a second one. Each node checks inside its allocation that the replay runtime is
 installed, before any replay.
 
+A worker queues its successor once its allocation has started. A task that
+Slurm ends before that leaves its queue of cases without a job. Run the same
+command again to restart it: a queue with unfinished cases and no pending or
+running job gets a new worker for its next round, and every other queue is left
+as it is.
+
 By default each node needs 64 CPU cores, approximately 2 TiB RAM and eight
 80 GiB GPUs, the nodes the saved results ran on. This schedules at most two
 nodes (16 GPUs), with up to eight concurrent traces.
@@ -237,10 +243,13 @@ allocations reserve a 3h40m work window. A dependent successor continues
 unfinished cases, up to 16 allocations per shard, and is cancelled when the
 shard finishes. Saved decisions retain their original inference latency.
 Continuation replays from the trace start and rejects any changed observation,
-answer or action; replayed decisions do not count as new inference. Two
-allocations without progress mark a case as needing a longer allocation.
-Memory-limited cases continue alone with the guard of a single case (1400 GiB
-on the default nodes). Other failures stay explicit.
+answer or action; replayed decisions do not count as new inference. A case
+whose stopped attempt logged a decision that contradicts the saved ones fails,
+and the rest of its queue continues. Two allocations without progress mark a
+case as needing a longer allocation. Memory-limited cases continue alone with
+the guard of a single case (1400 GiB on the default nodes), and stay alone in
+every later round, also after a timeout or a wait for their trace. Other
+failures stay explicit.
 
 ```bash
 python scripts/run_campaign.py status --workspace runs/benchmark

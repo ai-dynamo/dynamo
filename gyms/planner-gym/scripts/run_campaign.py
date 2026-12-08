@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import getpass
 import json
 import os
 import shutil
@@ -160,12 +161,115 @@ def queued_array(name):
     return listed[0] if listed else None
 
 
+def active_jobs():
+    """The IDs of this user's jobs that Slurm holds as pending or running.
+
+    An element of a job array is listed under `<array>_<index>` and under the
+    ID of its own.
+    """
+    listed = subprocess.check_output(
+        [
+            "squeue",
+            "--noheader",
+            "--array",
+            "--user=" + getpass.getuser(),
+            "--format=%i %A",
+        ],
+        text=True,
+    )
+    return set(listed.split())
+
+
+def shard_jobs(core, array, shard):
+    """The jobs that worked on a shard or were queued for it, and its last round."""
+    jobs, last = {f"{array}_{shard}"}, 0
+    for started in (core.ROOT / "allocations").glob("*/started.json"):
+        record = json.loads(started.read_text())
+        if record["shard"] != shard:
+            continue
+        jobs.add(started.parent.name)
+        last = max(last, record["round"])
+        successor = started.parent / "successor.json"
+        if successor.exists():
+            jobs.add(json.loads(successor.read_text())["job_id"])
+    restarts = core.ROOT / "shards" / f"{shard:02d}" / "restarts.json"
+    if restarts.exists():
+        for entry in json.loads(restarts.read_text())["jobs"]:
+            jobs.add(entry["job_id"])
+            last = max(last, entry["round"])
+    return jobs, last
+
+
+def restart_lost_shards(core, parallel, plan, array, account, partition):
+    """Queue a worker for every unfinished shard that no job works on.
+
+    A worker queues its successor once its allocation has started. One that
+    Slurm ends before that leaves its shard without a job, and Slurm does not
+    restart it. Such a shard gets a new worker here, for its next round. A
+    shard whose worker runs, or has a job pending, is left alone: the worker
+    holds the shard's lock, and Slurm lists the job. Returns the job queued
+    for each restarted shard.
+    """
+    active = None
+    restarted = {}
+    for shard, entry in enumerate(plan["shards"]):
+        if all(
+            core.read_state(case)["state"] in core.TERMINAL
+            for case in entry["case_ids"]
+        ):
+            continue
+        shard_root = core.ROOT / "shards" / f"{shard:02d}"
+        shard_root.mkdir(parents=True, exist_ok=True)
+        with (shard_root / "allocation.lock").open("a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                continue
+            if active is None:
+                active = active_jobs()
+            jobs, last = shard_jobs(core, array, shard)
+            if jobs & active or last >= plan["max_rounds_per_shard"]:
+                continue
+            job = subprocess.check_output(
+                [
+                    "sbatch",
+                    "--parsable",
+                    *parallel.node_options(plan["node"], plan["gpu_resource"]),
+                    *(["--account=" + account] if account else []),
+                    *(["--partition=" + partition] if partition else []),
+                    str(parallel.BATCH),
+                    str(shard),
+                    str(last + 1),
+                ],
+                cwd=GYM,
+                text=True,
+            ).strip()
+            # Saved under the lock: the next call finds this job in Slurm's
+            # list instead of queueing another one.
+            restarts = shard_root / "restarts.json"
+            earlier = (
+                json.loads(restarts.read_text())["jobs"] if restarts.exists() else []
+            )
+            core.save(
+                restarts,
+                {
+                    "jobs": [
+                        *earlier,
+                        {"job_id": job, "round": last + 1, "submitted_at": core.now()},
+                    ]
+                },
+            )
+            restarted[shard] = job
+    return restarted
+
+
 def submit_knowline(workspace, policy_path, account, partition, **shape):
     """Prepare the GPU campaign once, then submit one array task per node queue.
 
     ``shape`` holds the options of ``run_knowline.prepare`` that differ from
     the reference nodes: ``nodes``, ``lanes_per_node``, ``cpu_cores`` and
-    ``memory_gib``.
+    ``memory_gib``. A call for a campaign that is already submitted does not
+    submit it again; it restarts the shards that lost their job.
     """
     core, parallel = knowline_modules(workspace)
     model = core.BASE / "models/KnowLine-31B-Gen1-8f052a8/model-manifest.json"
@@ -202,6 +306,10 @@ def submit_knowline(workspace, policy_path, account, partition, **shape):
     receipt = core.ROOT / "submission.json"
     if receipt.exists():
         print(receipt.read_text())
+        array = json.loads(receipt.read_text())["job_id"].split(";")[0]
+        restarted = restart_lost_shards(core, parallel, plan, array, account, partition)
+        if restarted:
+            print(json.dumps({"restarted_shards": restarted}))
         print(json.dumps(parallel.aggregate_status()["counts"]))
         return
     # The array's name is saved before the array is submitted. A call that
@@ -259,6 +367,7 @@ def publish_results(collection, output):
     code = GYM / "leaderboards/60traces"
     sys.path.insert(0, str(code))
     from build_leaderboards import stale_pages
+    from extract_timelines import exclusive
     from publish_latest import publish, refresh
 
     cases = {
@@ -281,9 +390,14 @@ def publish_results(collection, output):
                 raise ValueError(f"{path} does not hold the export of {job_id}")
             exported[job_id] = value.get("source_sha256")
     output.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(
-        prefix=".publication-", dir=output.parent
-    ) as temporary:
+    # One publication at a time writes `output`: its inputs and its pages are
+    # then of one collection. publish_latest.py takes the same lock.
+    with (
+        exclusive(output / "inputs"),
+        tempfile.TemporaryDirectory(
+            prefix=".publication-", dir=output.parent
+        ) as temporary,
+    ):
         stage = Path(temporary)
         shutil.copytree(code / "inputs", stage / "inputs")
         report = refresh(

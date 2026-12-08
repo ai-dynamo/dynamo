@@ -228,7 +228,24 @@ def recover_case(case):
     state = core.read_state(case)
     if state["state"] != "running":
         return
-    rows = core.harvest(directory, state)
+    try:
+        rows = core.harvest(directory, state)
+    except ValueError as exc:
+        # The log of the stopped attempt contradicts the saved decisions. The
+        # saved prefix stays and the case fails here, so that no later
+        # allocation reads the log again and stops on it before the other
+        # cases of the shard.
+        state.update(
+            state="failed",
+            updated_at=core.now(),
+            last_error={
+                "case_id": case,
+                "type": type(exc).__name__,
+                "message": f"Decision log rejected: {exc}",
+            },
+        )
+        core.save(directory / "state.json", state)
+        return
     attempt = state["attempts"][-1]
     result_path = Path(attempt["directory"]) / "results.json"
     report = json.loads(result_path.read_text()) if result_path.exists() else {}
@@ -245,9 +262,9 @@ def recover_case(case):
                 Path(attempt["directory"]) / "session",
                 results[0]["runtime"]["gpu_budget"],
             )
-        except (ValueError, KeyError) as exc:
-            # A result whose telemetry fails the audit is a failed case, not a
-            # reason to stop the other cases of the shard.
+        except (ValueError, KeyError, OSError) as exc:
+            # A result whose telemetry fails the audit, or cannot be read, is a
+            # failed case, not a reason to stop the other cases of the shard.
             state.update(
                 state="failed",
                 last_error={
@@ -260,6 +277,7 @@ def recover_case(case):
             state.update(
                 state="completed",
                 result=str(result_path),
+                results_sha256=core.digest(result_path),
                 completed_at=core.now(),
                 decision_summary=summarize_decisions(
                     directory / "saved-decisions.jsonl"
@@ -322,13 +340,12 @@ def select_round(active, lanes):
 
     Regular cases share the lanes. A case that exceeded its memory guard runs
     alone, one per allocation, once no regular case can run: either none is
-    left or none has its trace staged. Cases without their trace stay queued,
-    so a lane records the missing input and moves on.
+    left or none has its trace staged. It keeps running alone after a timeout
+    or a wait for its trace. Cases without their trace stay queued, so a lane
+    records the missing input and moves on.
     """
     regular = [
-        job
-        for job in active
-        if core.read_state(job["case_id"])["state"] != "pending_isolated"
+        job for job in active if not core.runs_alone(core.read_state(job["case_id"]))
     ]
     alone = [job for job in active if job not in regular]
     staged = [job for job in alone if input_ready(job)]
@@ -405,7 +422,13 @@ def run_lane(
                         # A rejected input or result fails this case only. Any
                         # other error ends the lane with its traceback.
                         state = core.read_state(case)
-                        core.harvest(directory, state)
+                        try:
+                            core.harvest(directory, state)
+                        except ValueError:
+                            # The decisions of this attempt contradict the
+                            # saved ones, which is the error at hand: the
+                            # saved prefix stays as it is.
+                            pass
                         error = {
                             "case_id": case,
                             "type": type(exc).__name__,

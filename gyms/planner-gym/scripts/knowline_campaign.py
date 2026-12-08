@@ -20,6 +20,7 @@ import yaml
 from audit_gpu_usage import audit_budget
 from autoscaling_arena.decision_replay import (
     complete_rows,
+    dispatched_calls,
     merge_prefix,
     recorded_calls,
 )
@@ -77,6 +78,15 @@ def read_state(case):
     )
 
 
+def runs_alone(state):
+    """Whether a case exceeded the memory guard of a shared node.
+
+    It then runs alone in every later attempt, whatever happens in between: a
+    continuation after a timeout, a wait for its trace, a server retry.
+    """
+    return state["state"] == "pending_isolated" or state.get("run_alone", False)
+
+
 def valid_prefix(path):
     return validated_decision_prefix(path, model=MODEL)
 
@@ -84,7 +94,8 @@ def valid_prefix(path):
 def harvest(directory, state):
     cache = directory / "saved-decisions.jsonl"
     rows = valid_prefix(cache)
-    # A failed or interrupted call is spent although no attempt replays it.
+    # A failed or interrupted call is spent although no attempt replays it,
+    # and so is one whose attempt was ended before it wrote the decision.
     calls = state.get("api_calls_used", 0)
     for attempt in state["attempts"]:
         logs = list(
@@ -94,7 +105,9 @@ def harvest(directory, state):
             raise ValueError("Expected one run per attempt")
         if logs:
             rows = merge_prefix(rows, valid_prefix(logs[0]))
-            calls = max(calls, recorded_calls(complete_rows(logs[0])))
+            calls = max(
+                calls, recorded_calls(complete_rows(logs[0])), dispatched_calls(logs[0])
+            )
     temporary = cache.with_suffix(".tmp")
     with temporary.open("w") as stream:
         for row in rows:
@@ -366,6 +379,7 @@ def start_server(lane, cpus, allocation):
             command, env=env, stdout=log, stderr=subprocess.STDOUT
         )
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    handed_over = False
     try:
         until = time.monotonic() + 1200
         while time.monotonic() < until:
@@ -378,14 +392,16 @@ def start_server(lane, cpus, allocation):
                     f"http://127.0.0.1:{port}/health", timeout=5
                 ) as response:
                     if response.status == 200:
+                        handed_over = True
                         return (process, port)
             except (OSError, TimeoutError):
                 pass
             time.sleep(3)
         raise TimeoutError("Model startup timed out")
-    except BaseException:
-        stop_server(process)
-        raise
+    finally:
+        # The lane owns a healthy server; on any other way out it is stopped.
+        if not handed_over:
+            stop_server(process)
 
 
 def run_case(job, lane, cpus, port, deadline, isolated, memory_gib=None):
@@ -499,6 +515,8 @@ def run_case(job, lane, cpus, port, deadline, isolated, memory_gib=None):
         state["budget_audit"] = audit_budget(
             attempt_dir / "session", config["backend"]["gpu_budget"]
         )
+        # The audit is of this result: a file that replaces it has no audit.
+        state["results_sha256"] = digest(report_path)
         state.update(state="completed", result=str(report_path), completed_at=now())
         state.pop("last_error", None)
         state["decision_summary"] = summarize_decisions(
@@ -514,7 +532,7 @@ def run_case(job, lane, cpus, port, deadline, isolated, memory_gib=None):
             last_error=error,
         )
     elif error.get("type") == "RunMemoryLimitError" and (not isolated):
-        state.update(state="pending_isolated", last_error=error)
+        state.update(state="pending_isolated", run_alone=True, last_error=error)
     else:
         state.update(
             state="failed",

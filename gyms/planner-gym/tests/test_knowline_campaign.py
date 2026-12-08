@@ -113,6 +113,44 @@ def test_failed_server_launch_closes_its_log(tmp_path, monkeypatch):
     assert options["env"]["CUDA_VISIBLE_DEVICES"] == "6,7"
 
 
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize("outcome", ["healthy", "exited", "interrupted"])
+def test_only_a_healthy_server_outlives_its_startup(tmp_path, monkeypatch, outcome):
+    monkeypatch.setattr(campaign, "BASE", tmp_path)
+    model = tmp_path / "models/KnowLine-31B-Gen1-8f052a8"
+    model.mkdir(parents=True)
+    model_snapshot(model)
+    process = Mock()
+    process.poll.return_value = 1 if outcome == "exited" else None
+    process.returncode = 1
+    monkeypatch.setattr(
+        campaign.subprocess, "Popen", lambda command, **options: process
+    )
+    stopped = []
+    monkeypatch.setattr(campaign, "stop_server", stopped.append)
+
+    class Opener:
+        def open(self, url, timeout):
+            if outcome == "interrupted":
+                raise KeyboardInterrupt
+            response = Mock(status=200)
+            response.__enter__ = lambda self: response
+            response.__exit__ = lambda self, *error: False
+            return response
+
+    monkeypatch.setattr(
+        campaign.urllib.request, "build_opener", lambda *handlers: Opener()
+    )
+    if outcome == "healthy":
+        assert campaign.start_server(0, [0, 1], tmp_path) == (process, 18080)
+        assert stopped == []
+    else:
+        expected = RuntimeError if outcome == "exited" else KeyboardInterrupt
+        with pytest.raises(expected):
+            campaign.start_server(0, [0, 1], tmp_path)
+        assert stopped == [process]
+
+
 def test_hung_server_is_killed_and_reaped():
     process = Mock()
     process.poll.return_value = None
@@ -280,21 +318,35 @@ def prepared_case(tmp_path, monkeypatch):
         "bytes": 1,
         "trace_sha256": campaign.digest(trace),
     }
-    fixture = SimpleNamespace(directory=directory, log=[])
+    fixture = SimpleNamespace(directory=directory, log=[], error=None, dispatched=0)
 
     def replay(command, **options):
         session = Path(command[command.index("--session-dir") + 1])
         log = session / "runs/run-0/jev-decisions.jsonl"
         log.parent.mkdir(parents=True)
         log.write_text("".join(json.dumps(row) + "\n" for row in fixture.log))
+        if fixture.dispatched:
+            # The adapter names every call here before it sends it.
+            (log.parent / "jev-decisions.jsonl.dispatched").write_text(
+                "".join(
+                    json.dumps({"api_calls_used": count}) + "\n"
+                    for count in range(1, fixture.dispatched + 1)
+                )
+            )
+        if fixture.error:
+            # The match runner reports how the replay ended.
+            result = {"status": "failed", "error": {"type": fixture.error}}
+            (session.parent / "results.json").write_text(
+                json.dumps({"results": [result]})
+            )
         return SimpleNamespace(returncode=1)
 
     monkeypatch.setattr(campaign.subprocess, "run", replay)
 
-    def attempt(log=()):
+    def attempt(log=(), error=None, isolated=False, dispatched=0):
         """Run one attempt that logs these rows; return its directory and adapter."""
-        fixture.log = list(log)
-        campaign.run_case(job, 0, [0], 18080, time.monotonic() + 1000, False)
+        fixture.log, fixture.error, fixture.dispatched = list(log), error, dispatched
+        campaign.run_case(job, 0, [0], 18080, time.monotonic() + 1000, isolated)
         latest = Path(campaign.read_state("case-0")["attempts"][-1]["directory"])
         config = yaml.safe_load((latest / "config.yaml").read_text())
         return latest, config["backend"]["autoscalers"][0]["config"]
@@ -332,10 +384,38 @@ def test_continuation_charges_a_call_that_saved_no_decision(prepared_case):
     assert "replay_decisions" not in adapter
 
 
+def test_continuation_charges_a_call_that_was_sent_and_wrote_no_row(prepared_case):
+    # The attempt was ended while the model answered its second call.
+    prepared_case.attempt([row(0, api_calls_used=1)], dispatched=2)
+    directory, adapter = prepared_case.attempt()
+    assert adapter["prior_calls"] == 2
+    assert len((directory / "prior-decisions.jsonl").read_text().splitlines()) == 1
+    assert campaign.read_state("case-0")["api_calls_used"] == 2
+
+
 def test_rows_without_a_call_count_are_charged_one_call_each(prepared_case):
     prepared_case.attempt([row(0), row(1)])
     _, adapter = prepared_case.attempt()
     assert adapter["prior_calls"] == 2
+
+
+def test_a_case_that_exceeded_its_memory_guard_runs_alone_from_then_on(prepared_case):
+    prepared_case.attempt(error="RunMemoryLimitError")
+    state = campaign.read_state("case-0")
+    assert state["state"] == "pending_isolated" and campaign.runs_alone(state)
+    # Alone, it makes progress and runs out of time: it continues alone.
+    prepared_case.attempt([row(0, api_calls_used=1)], "RunTimeoutError", True)
+    state = campaign.read_state("case-0")
+    assert state["state"] == "pending_continuation" and campaign.runs_alone(state)
+    # Its trace is away for one allocation: it still comes back alone.
+    trace = campaign.TRACE_DIR / "case-0.jsonl"
+    trace.rename(trace.with_suffix(".away"))
+    prepared_case.attempt(isolated=True)
+    state = campaign.read_state("case-0")
+    assert state["state"] == "waiting_for_data" and campaign.runs_alone(state)
+    # A case that only ran out of time shares its node as before.
+    assert not campaign.runs_alone({"state": "pending_continuation"})
+    assert campaign.runs_alone({"state": "pending_isolated"})
 
 
 def test_attempt_never_reuses_a_directory_left_by_an_interrupted_setup(prepared_case):
@@ -345,7 +425,3 @@ def test_attempt_never_reuses_a_directory_left_by_an_interrupted_setup(prepared_
     assert not list((prepared_case.directory / "attempt-001").iterdir())
     directory, _ = prepared_case.attempt()
     assert directory.name == "attempt-003"
-
-
-if __name__ == "__main__":
-    unittest.main()

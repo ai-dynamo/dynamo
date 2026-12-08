@@ -2,9 +2,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """Check dispatch without a runtime, submitting jobs or running replay."""
 
+import fcntl
 import importlib
 import json
+import os
+import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -115,6 +119,9 @@ def gpu_campaign(monkeypatch, tmp_path):
     submitted = []
 
     def sbatch(command, **kwargs):
+        if command[0] == "squeue":
+            # The array is in the queue: every element under both of its IDs.
+            return "".join(f"4242_{i} {4300 + i}\n" for i in range(8))
         submitted.append(command)
         return "4242\n"
 
@@ -188,16 +195,140 @@ def test_gpu_submission_defaults_to_the_reference_nodes(gpu_campaign):
     assert {"--cpus-per-task=64", "--mem=1900G"} <= set(command)
 
 
+@pytest.fixture
+def submitted_campaign(gpu_campaign, monkeypatch):
+    """A submitted campaign of three shards, with `squeue` and `sbatch` replaced."""
+    workspace, submitted, parallel = gpu_campaign
+    policy = campaign.GYM / POLICY
+    campaign.submit_knowline(workspace, policy, "team", "gpu-nodes", nodes=3)
+    submitted.clear()
+    core = parallel.core
+    fixture = SimpleNamespace(root=core.ROOT, core=core, queued="", sbatch=submitted)
+
+    def check_output(command, **kwargs):
+        if command[0] == "squeue":
+            return fixture.queued
+        submitted.append(command)
+        return f"{5000 + len(submitted)}\n"
+
+    monkeypatch.setattr(campaign.subprocess, "check_output", check_output)
+    fixture.again = lambda: campaign.submit_knowline(
+        workspace, policy, "team", "gpu-nodes"
+    )
+    plan = json.loads(parallel.PLAN.read_text())
+    fixture.plan = plan
+
+    def allocation(job, shard, round_number, successor=None):
+        directory = core.ROOT / "allocations" / str(job)
+        directory.mkdir(parents=True)
+        core.save(directory / "started.json", {"shard": shard, "round": round_number})
+        if successor is not None:
+            core.save(directory / "successor.json", {"job_id": str(successor)})
+
+    fixture.allocation = allocation
+    return fixture
+
+
+def test_a_shard_that_lost_its_job_before_it_queued_a_successor_is_restarted(
+    submitted_campaign,
+):
+    campaign_ = submitted_campaign
+    # Shard 0 runs its first round, shard 2 waits in the queue. The task of
+    # shard 1 was ended by Slurm before it queued its successor.
+    campaign_.queued = "4242_0 4300\n4242_2 4302\n"
+    campaign_.again()
+    (command,) = campaign_.sbatch
+    assert command[:2] == ["sbatch", "--parsable"]
+    assert command[2:] == [
+        *parallel.node_options(campaign_.plan["node"], "gpu"),
+        "--account=team",
+        "--partition=gpu-nodes",
+        str(parallel.BATCH),
+        "1",
+        "1",
+    ]
+    restarts = json.loads((campaign_.root / "shards/01/restarts.json").read_text())
+    assert [(job["job_id"], job["round"]) for job in restarts["jobs"]] == [("5001", 1)]
+    # The restarted worker is in the queue now: nothing more is submitted.
+    campaign_.queued += "5001 5001\n"
+    campaign_.again()
+    assert len(campaign_.sbatch) == 1
+
+
+def test_a_restart_continues_after_the_last_round_that_started(submitted_campaign):
+    campaign_ = submitted_campaign
+    # Shard 1 ran two rounds; the job of its third never started.
+    campaign_.allocation(4301, 1, 1, successor=4400)
+    campaign_.allocation(4400, 1, 2, successor=4401)
+    campaign_.queued = "4242_0 4300\n4242_2 4302\n"
+    campaign_.again()
+    (command,) = campaign_.sbatch
+    assert command[-2:] == ["1", "3"]
+    campaign_.sbatch.clear()
+    # While that successor is pending, the chain is intact and left alone.
+    campaign_.queued += "4401 4401\n"
+    campaign_.again()
+    assert campaign_.sbatch == []
+
+
+def test_a_shard_with_a_worker_or_without_work_is_not_restarted(
+    submitted_campaign, monkeypatch
+):
+    campaign_ = submitted_campaign
+    core = campaign_.core
+    # Nothing of the campaign is in Slurm's list any more.
+    campaign_.queued = ""
+    # Shard 0 is finished, and a worker of shard 1 holds its lock.
+    states = {
+        case: {"state": "completed", "attempts": []}
+        for case in campaign_.plan["shards"][0]["case_ids"]
+    }
+    read = core.read_state
+    monkeypatch.setattr(core, "read_state", lambda case: states.get(case) or read(case))
+    lock_path = campaign_.root / "shards/01/allocation.lock"
+    lock_path.parent.mkdir(parents=True)
+    with lock_path.open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        campaign_.again()
+    assert [command[-2:] for command in campaign_.sbatch] == [["2", "1"]]
+    # A shard that used every round is not given another one.
+    campaign_.sbatch.clear()
+    campaign_.queued = "5001 5001\n"
+    campaign_.allocation(4301, 1, campaign_.plan["max_rounds_per_shard"])
+    campaign_.again()
+    assert campaign_.sbatch == []
+
+
+def test_an_unreadable_queue_restarts_nothing(submitted_campaign, monkeypatch):
+    campaign_ = submitted_campaign
+
+    def check_output(command, **kwargs):
+        if command[0] == "squeue":
+            raise subprocess.CalledProcessError(1, command)
+        campaign_.sbatch.append(command)
+        return "6000\n"
+
+    monkeypatch.setattr(campaign.subprocess, "check_output", check_output)
+    with pytest.raises(subprocess.CalledProcessError):
+        campaign_.again()
+    assert campaign_.sbatch == []
+
+
 def slurm(monkeypatch, listed, accept=True):
     """Replace `sbatch` and `squeue`; return the commands that reach each.
 
-    ``listed`` is what `squeue` prints. Without ``accept`` the launcher stops
-    as `sbatch` returns, before it can save its receipt.
+    ``listed`` is what `squeue` prints for the arrays of a name. Asked for the
+    jobs in the queue, it prints the elements of those arrays. Without
+    ``accept`` the launcher stops as `sbatch` returns, before it can save its
+    receipt.
     """
     calls = {"sbatch": [], "squeue": []}
 
     def check_output(command, **kwargs):
         calls[command[0]].append(command)
+        if command[0] == "squeue" and "--array" in command:
+            arrays = sorted(set(listed.split()))
+            return "".join(f"{job}_{i} {job}{i}\n" for job in arrays for i in range(8))
         if command[0] == "squeue":
             return listed
         if not accept:
@@ -229,8 +360,11 @@ def test_gpu_submission_finds_an_array_whose_receipt_was_not_saved(
     ]
     assert json.loads(receipt.read_text())["job_id"] == "4242"
     assert not (workspace / "campaign/submission-name.json").exists()
+    # A further call submits nothing: it looks for shards without a job, and
+    # the array's tasks are in the queue.
     campaign.submit_knowline(workspace, policy, "team", None)
-    assert resumed == {"sbatch": [], "squeue": [resumed["squeue"][0]]}
+    assert resumed["sbatch"] == [] and len(resumed["squeue"]) == 2
+    assert resumed["squeue"][1][:3] == ["squeue", "--noheader", "--array"]
 
 
 def test_gpu_submission_repeats_one_that_never_reached_slurm(gpu_campaign, monkeypatch):
@@ -304,6 +438,10 @@ def test_publish_needs_the_collected_exports(entrypoint, monkeypatch):
 def collected_exports(tmp_path, monkeypatch):
     """One export file for each of the 360 jobs, holding its job and a new source."""
     monkeypatch.setattr(sys, "path", list(sys.path))
+    # Keep the publication's lock file out of the machine's temporary directory.
+    locks = tmp_path / "locks"
+    locks.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(locks))
     cases = json.loads(
         (campaign.GYM / "leaderboards/60traces/inputs/catalog.json").read_text()
     )["cases"]
@@ -344,6 +482,32 @@ def test_publish_requires_every_saved_result_to_be_replaced(
         campaign.publish_results(collected_exports, tmp_path / "published")
     assert "A-HT-S01-keda" in str(error.value) and "A-HT-S01-static" in str(error.value)
     assert not (tmp_path / "published").exists()
+
+
+def test_publish_holds_the_lock_of_its_output(collected_exports, tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(campaign.GYM / "leaderboards/60traces"))
+    publisher = importlib.import_module("publish_latest")
+    timelines = importlib.import_module("extract_timelines")
+    output = tmp_path / "published"
+    seen = []
+
+    def refresh(inputs, exports):
+        # Another publication of the same output would wait here.
+        lock = timelines.lock_path(output / "inputs")
+        descriptor = os.open(lock, os.O_RDONLY | os.O_CREAT, 0o644)
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            seen.append("free")
+        except BlockingIOError:
+            seen.append("held")
+        finally:
+            os.close(descriptor)
+        return {"counts": {"completed": 0}}
+
+    monkeypatch.setattr(publisher, "refresh", refresh)
+    with pytest.raises(ValueError, match="requires all 360"):
+        campaign.publish_results(collected_exports, output)
+    assert seen == ["held"]
 
 
 def test_status_does_not_check_the_runtime(entrypoint):
