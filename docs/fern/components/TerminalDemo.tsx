@@ -68,6 +68,18 @@ const JS_ELEMENT_ID = "asciinema-player-js";
 const CELL_WIDTH_EM = 0.6;
 const LINE_HEIGHT_EM = 4 / 3;
 
+// The terminal's fonts: the site's code font, then the player's own defaults.
+// The player gets this stack as an option, not only through the CSS below. It
+// measures a cell once, on create, in a probe it appends to <body>, outside
+// this component's CSS. Measured in its default stack instead, which starts
+// with Cascadia Code (0.586em wide, RobotoMono 0.6em), the terminal came out
+// about 2% wider than its box wherever Cascadia Code is installed, and the box
+// cut off the right border and the last column.
+const TERM_WEB_FONT = "RobotoMono";
+const TERM_FONT_FAMILY = `${TERM_WEB_FONT}, "Cascadia Code", "Source Code Pro", Menlo, Consolas, "DejaVu Sans Mono", monospace, "Symbols Nerd Font"`;
+// How long to hold the player for the web font before measuring in a fallback.
+const FONT_WAIT_MS = 3000;
+
 type FitMode = "width" | "height" | "both" | false;
 type ChromeStyle = "dynamo" | "macos";
 type ColorScheme = "light" | "dark";
@@ -189,6 +201,16 @@ function ensureScript(): Promise<void> {
   return scriptPromise;
 }
 
+/**
+ * Load the terminal's web font (client-only). Resolves with the faces loaded,
+ * none where the site doesn't serve the font, so the fallback the terminal is
+ * drawn in is also the one measured. Never rejects.
+ */
+function loadTerminalFont(): Promise<readonly FontFace[]> {
+  if (typeof document === "undefined" || !document.fonts?.load) return Promise.resolve([]);
+  return document.fonts.load(`15px ${TERM_WEB_FONT}`).catch(() => []);
+}
+
 export function TerminalDemo({
   src,
   startAt = 0,
@@ -218,6 +240,9 @@ export function TerminalDemo({
   // on each switch and resumes where the old one was.
   const scheme = useSiteColorScheme(Boolean(theme));
   const resumeRef = useRef<{ src: string; time: number } | null>(null);
+  // Bumped when the web font arrives after the player was measured without
+  // it, which rebuilds the player the same way, to measure again.
+  const [fontEpoch, setFontEpoch] = useState(0);
   // Reserve the terminal's height from its size in cells when the page gives it.
   const reserveStyle =
     cols && rows
@@ -241,6 +266,7 @@ export function TerminalDemo({
     let disposed = false;
     let trimTimer: ReturnType<typeof setInterval> | null = null;
     let releaseTimer: ReturnType<typeof setTimeout> | null = null;
+    let fontTimer: ReturnType<typeof setTimeout> | null = null;
 
     const prefersReducedMotion =
       typeof window !== "undefined" &&
@@ -249,13 +275,25 @@ export function TerminalDemo({
 
     const shouldAutoPlay = autoPlay && !prefersReducedMotion;
 
-    // Resume at the old player's position when only the site's mode changed.
+    // Resume at the old player's position when only the site's mode or the
+    // font changed.
     const resume = resumeRef.current;
     resumeRef.current = null;
     const resumeAt = resume && resume.src === src ? resume.time : undefined;
 
     ensureStylesheet();
-    ensureScript()
+    // The player measures a cell when it's created, in whichever font is
+    // loaded then, so create it once the web font is in, or after FONT_WAIT_MS.
+    const fontLoad = loadTerminalFont();
+    let fontLoaded = false;
+    void fontLoad.then(() => {
+      fontLoaded = true;
+    });
+    const fontWait = new Promise<void>((resolve) => {
+      fontTimer = setTimeout(resolve, FONT_WAIT_MS);
+      void fontLoad.then(() => resolve());
+    });
+    Promise.all([ensureScript(), fontWait])
       .then(() => {
         if (disposed || !containerRef.current) return;
         const AsciinemaPlayer = (
@@ -276,6 +314,8 @@ export function TerminalDemo({
           controls: true,
           fit,
           startAt: resumeAt ?? startAt,
+          // Measure cells in the fonts they're drawn in (see TERM_FONT_FAMILY).
+          terminalFontFamily: TERM_FONT_FAMILY,
           // Only force a named theme when explicitly asked. Otherwise omit it so
           // the player uses the cast's embedded Dynamo Glass term.theme header.
           // Passing theme="asciinema" would override that palette.
@@ -287,6 +327,13 @@ export function TerminalDemo({
         };
 
         player = AsciinemaPlayer.create(src, containerRef.current, options);
+        // The web font came after the wait, so the player measured a fallback:
+        // rebuild it, at the same time, once the font is in.
+        if (!fontLoaded) {
+          void fontLoad.then((faces) => {
+            if (!disposed && faces.length > 0) setFontEpoch((n) => n + 1);
+          });
+        }
 
         // Release the pre-load aspect-ratio reserve only AFTER the player has
         // fetched and fit the cast — the fitted terminal height then matches the
@@ -346,6 +393,7 @@ export function TerminalDemo({
       setLoaded(false);
       if (trimTimer) clearInterval(trimTimer);
       if (releaseTimer) clearTimeout(releaseTimer);
+      if (fontTimer) clearTimeout(fontTimer);
       try {
         const time = player?.getCurrentTime?.();
         if (typeof time === "number" && time > 0) resumeRef.current = { src, time };
@@ -358,7 +406,7 @@ export function TerminalDemo({
         /* already torn down */
       }
     };
-  }, [src, startAt, endAt, idleTimeLimit, speed, loop, autoPlay, theme, scheme, poster, cols, rows, fit, extraOptions]);
+  }, [src, startAt, endAt, idleTimeLimit, speed, loop, autoPlay, theme, scheme, poster, cols, rows, fit, extraOptions, fontEpoch]);
 
   return (
     <div
@@ -586,7 +634,7 @@ const TERMINAL_DEMO_CSS = `
 }
 /* Keep the terminal body solid and predictable; the title bar carries the gradient. */
 .dynamo-terminal-demo .ap-player {
-  --term-font-family: RobotoMono, "Cascadia Code", "Source Code Pro", Menlo, Consolas, "DejaVu Sans Mono", monospace, "Symbols Nerd Font" !important;
+  --term-font-family: ${TERM_FONT_FAMILY} !important;
   --term-color-background: #030804 !important;
   background: #030804;
 }
