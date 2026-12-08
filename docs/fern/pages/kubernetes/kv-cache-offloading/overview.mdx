@@ -95,7 +95,7 @@ Use [LMCache MP](./lmcache.mdx) when the deployment needs shared cross-worker ca
 
 </Step>
 <Step title="Verify" id="verify">
-After the worker is `Running`, send repeated requests that share a long prefix. Compare Time To First Token (TTFT) and LMCache hit metrics across the requests.
+After the worker is `Running`, send repeated requests that share a long prefix and compare Time To First Token (TTFT) across them. For LMCache MP, also check the `lmcache_mp_` metrics as described in [Deploy LMCache MP](./lmcache.mdx).
 
 </Step>
 </Steps>

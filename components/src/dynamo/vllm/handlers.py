@@ -154,6 +154,12 @@ logger = logging.getLogger(__name__)
 _FULL_VOCAB_LOGPROBS_SENTINEL = 2**32 - 1
 
 
+@functools.lru_cache(maxsize=None)
+def _build_tok_params_accepts_default(cls: type) -> bool:
+    """Return whether ``cls.build_tok_params`` accepts ``default_tok_params`` (vLLM 0.35+)."""
+    return "default_tok_params" in inspect.signature(cls.build_tok_params).parameters
+
+
 # Marker set by the Rust conditional-disagg bypass path. When present on a
 # DECODE-mode worker, the request runs as local prefill+decode instead of
 # expecting KV-transfer metadata from an upstream prefill worker.
@@ -772,9 +778,11 @@ def build_sampling_params(
         sampling_params.prompt_logprobs = prompt_logprobs
         explicit_cache_setting = sampling_options.get(
             "skip_reading_prefix_cache",
-            extra_args.get("skip_reading_prefix_cache")
-            if isinstance(extra_args, dict)
-            else None,
+            (
+                extra_args.get("skip_reading_prefix_cache")
+                if isinstance(extra_args, dict)
+                else None
+            ),
         )
         sampling_params.skip_reading_prefix_cache = (
             True if explicit_cache_setting is None else explicit_cache_setting
@@ -3769,9 +3777,11 @@ class DecodeWorkerHandler(BaseWorkerHandler):
         first_token = True
         first_token_output_seen = False
         nvtx_stages = _nvtx.handler_stages(
-            "decode"
-            if self.config.disaggregation_mode == DisaggregationMode.DECODE
-            else "aggregated",
+            (
+                "decode"
+                if self.config.disaggregation_mode == DisaggregationMode.DECODE
+                else "aggregated"
+            ),
             request_id,
         )
         try:
@@ -4887,10 +4897,7 @@ class EmbeddingWorkerHandler:
             )
             # vLLM 0.33 (enterprise) and 0.34 (CPU/XPU) omit default_tok_params;
             # remove the 1-arg branch once they ship 0.35.
-            if (
-                "default_tok_params"
-                in inspect.signature(chat_request.build_tok_params).parameters
-            ):
+            if _build_tok_params_accepts_default(type(chat_request)):
                 tok_params = chat_request.build_tok_params(
                     model_config, renderer.default_chat_tok_params
                 )

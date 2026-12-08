@@ -118,6 +118,7 @@ def _child_acquire_and_hang(lock_path: str, ready_conn: Connection):
 
 
 @pytest.mark.asyncio
+@pytest.mark.timeout(30)
 async def test_process_death_releases(lock_path):
     """SIGKILL a child holding the lock. Parent should acquire."""
     read_conn, write_conn = multiprocessing.Pipe(duplex=False)

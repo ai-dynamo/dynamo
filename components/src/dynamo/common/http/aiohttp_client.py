@@ -236,9 +236,9 @@ class AiohttpClient(HttpClient):
         )
         self._resolvers[(allow_private_ips, via_proxy)] = resolver
         connector_kwargs: dict = {}
-        # cpython#118960 fixed the TLS cleanup bug in 3.12.7+; aiohttp warns if
-        # enable_cleanup_closed=True is passed on newer interpreters.
-        if sys.version_info < (3, 12, 7):
+        # Match aiohttp.connector.NEEDS_CLEANUP_CLOSED: cpython#118960 was fixed in
+        # 3.12.8+ and 3.13.1+; aiohttp warns if enable_cleanup_closed=True on fixed versions.
+        if sys.version_info < (3, 12, 8) or (3, 13, 0) <= sys.version_info < (3, 13, 1):
             connector_kwargs["enable_cleanup_closed"] = True
         connector = aiohttp.TCPConnector(
             limit=self._config.max_connections,
@@ -273,9 +273,11 @@ class AiohttpClient(HttpClient):
                     "keepalive_timeout=%.1fs%s",
                     self._config.max_connections,
                     self._config.keepalive_timeout,
-                    f", total timeout forced to {self._config.per_call_timeout_override:.1f}s via env"
-                    if self._config.per_call_timeout_override is not None
-                    else "; total timeout set per-request",
+                    (
+                        f", total timeout forced to {self._config.per_call_timeout_override:.1f}s via env"
+                        if self._config.per_call_timeout_override is not None
+                        else "; total timeout set per-request"
+                    ),
                 )
         return session
 
