@@ -1745,6 +1745,7 @@ def test_structured_response_respects_legacy_constraint_precedence(
         pytest.param(False, True, True, False, id="inline-reasoning"),
         pytest.param(True, True, True, False, id="pool-reasoning"),
         pytest.param(False, True, False, False, id="separation-disabled"),
+        pytest.param(True, True, False, False, id="pool-separation-disabled"),
         pytest.param(False, True, True, True, id="legacy-regex"),
     ],
 )
@@ -7118,6 +7119,7 @@ class TestReasoningParsing:  # FRONTEND.9 — reasoning ↔ tool-call orchestrat
     """Test reasoning content extraction via post-processor."""
 
     @pytest.mark.core
+    @pytest.mark.parametrize("separate_reasoning", [True, False])
     @pytest.mark.parametrize(
         ("parser_name", "raw", "reasoning", "answer"),
         [
@@ -7139,10 +7141,11 @@ class TestReasoningParsing:  # FRONTEND.9 — reasoning ↔ tool-call orchestrat
                 "Plan.",
                 r' {"note":"a\"<think>x</think>\\","nested":[{}]}',
             ),
+            ("qwen3", 'Plan.</thi{"x":1}', 'Plan.</thi{"x":1}', ""),
         ],
     )
     def test_structured_json_after_reasoning_preserves_literal_markers(
-        self, parser_name, raw, reasoning, answer
+        self, parser_name, raw, reasoning, answer, separate_reasoning
     ):
         wire = raw.encode()
         chunkings = [[wire[:split], wire[split:]] for split in range(len(wire) + 1)]
@@ -7157,8 +7160,9 @@ class TestReasoningParsing:  # FRONTEND.9 — reasoning ↔ tool-call orchestrat
             post = SglangStreamingPostProcessor(
                 tokenizer=TestIncrementalDetokenization.ByteTokenizer(),
                 tool_call_parser=None,
-                reasoning_parser=reasoner,
+                reasoning_parser=reasoner if separate_reasoning else None,
                 structured_json=True,
+                json_reasoning_closer=reasoner.detector.think_end_token,
             )
             choices = []
             for chunk in chunks:
@@ -7168,11 +7172,12 @@ class TestReasoningParsing:  # FRONTEND.9 — reasoning ↔ tool-call orchestrat
             choices.append(
                 post.process_output({"token_ids": [], "finish_reason": "stop"})
             )
-            assert "".join(c["delta"].get("content", "") for c in choices) == answer
-            assert (
-                "".join(c["delta"].get("reasoning_content", "") for c in choices)
-                == reasoning
+            assert "".join(c["delta"].get("content", "") for c in choices) == (
+                answer if separate_reasoning else raw
             )
+            assert "".join(
+                c["delta"].get("reasoning_content", "") for c in choices
+            ) == (reasoning if separate_reasoning else "")
             assert choices[-1]["finish_reason"] == "stop"
 
     def test_reasoning_separated(self, tokenizer):

@@ -1124,6 +1124,7 @@ class SglangStreamingPostProcessor:
         skip_special_tokens: bool | None = None,
         guided_json_is_content: bool = False,
         structured_json: bool = False,
+        json_reasoning_closer: str | None = None,
         recipe_parser: DeepSeekRecipeOutputParser | None = None,
         separate_reasoning: bool = True,
     ) -> None:
@@ -1252,6 +1253,11 @@ class SglangStreamingPostProcessor:
         self._json_escape = False
         self._json_reasoning_tail = ""
         self._json_watch_reasoning = True
+        self._json_reasoning_closer = (
+            reasoning_parser.detector.think_end_token
+            if reasoning_parser is not None
+            else json_reasoning_closer
+        )
         # Text since the genuine opening id, as ``(text, delimiters whose id
         # it carries)``. Released to the parser at the genuine closing id (or
         # finish) only if no delimiter inside was spelled from sub-words;
@@ -2090,7 +2096,9 @@ class SglangStreamingPostProcessor:
             return self._parse_text(text, finish_reason, markers)
 
         reasoner = self.reasoning_parser
-        if reasoner is None or not reasoner.detector.in_reasoning:
+        if not self._json_reasoning_tail and (
+            reasoner is None or not reasoner.detector.in_reasoning
+        ):
             stripped = delta_text.lstrip(" \r\n\t")
             if stripped and stripped[0] in "[{":
                 start = len(delta_text) - len(stripped)
@@ -2108,8 +2116,8 @@ class SglangStreamingPostProcessor:
                     else self._parse_text(remaining, finish_reason, markers),
                 )
 
-        if reasoner is not None and self._json_watch_reasoning:
-            closer = reasoner.detector.think_end_token
+        if self._json_reasoning_closer and self._json_watch_reasoning:
+            closer = self._json_reasoning_closer
             text = self._json_reasoning_tail + delta_text
             self._json_reasoning_tail = ""
             at = text.find(closer) if closer else -1
@@ -2118,7 +2126,7 @@ class SglangStreamingPostProcessor:
                 choice = self._parse_text(
                     text[:end], finish_reason if end == len(text) else None, markers
                 )
-                if not reasoner.detector.in_reasoning:
+                if reasoner is None or not reasoner.detector.in_reasoning:
                     self._json_watch_reasoning = False
                 if end < len(text):
                     choice = self._merge_choices(

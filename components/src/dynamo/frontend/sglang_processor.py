@@ -736,6 +736,27 @@ class SglangProcessor:
                 parse_tool_calls=tool_call_parser is not None,
                 json_content=_guided_json_is_content(dynamo_preproc),
             )
+        structured_json = "json" in (
+            dynamo_preproc["sampling_options"]["guided_decoding"] or {}
+        )
+        json_reasoning_closer = None
+        if (
+            structured_json
+            and reasoning_parser is None
+            and dynamo_preproc["require_reasoning"]
+            and self.reasoning_parser_name
+            and recipe_parser is None
+        ):
+            # When reasoning stays visible, only its boundary is needed here.
+            _, boundary_parser = create_parsers(
+                request,
+                tool_call_parser_name=None,
+                reasoning_parser_name=self.reasoning_parser_name,
+                force_reasoning=True,
+                tokenizer=self.tokenizer,
+            )
+            if boundary_parser is not None:
+                json_reasoning_closer = boundary_parser.detector.think_end_token
         return SglangStreamingPostProcessor(
             tokenizer=self.tokenizer,
             tool_call_parser=tool_call_parser,
@@ -750,8 +771,8 @@ class SglangProcessor:
             named_zero_arg_tool=named_zero_arg_tool,
             named_tool=named_tool,
             guided_json_is_content=_guided_json_is_content(dynamo_preproc),
-            structured_json="json"
-            in (dynamo_preproc["sampling_options"]["guided_decoding"] or {}),
+            structured_json=structured_json,
+            json_reasoning_closer=json_reasoning_closer,
             separate_reasoning=_client_wants_separate_reasoning(request),
             eos_token_ids=self.eos_token_ids,
             prompt_token_ids=prompt_token_ids,
