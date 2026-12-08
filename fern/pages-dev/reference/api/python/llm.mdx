@@ -191,13 +191,13 @@ Chat template kwargs that the frontend applies
 under each request's own kwargs, for every discovered model
 </ParamField>
 <ParamField path="direct_backend" type="Optional[str]">
-Engine family the frontend dials directly ("sglang"); set
+Engine family the frontend dials directly ("sglang" or "policy-scheduler"); set
 only in --direct mode, where the dynamic engine serves the external
 engines listed in engine_urls instead of discovered workers
 </ParamField>
 <ParamField path="engine_urls" type="Optional[List[str]]">
-Engine gRPC endpoints in --direct mode; each engine
-reports its own role
+Engine gRPC endpoints in --direct mode: one per SGLang node,
+where each engine reports its own role, or one per policy-scheduler replica
 </ParamField>
 <ParamField path="native_tool_call_parser" type="Optional[str]">
 Tool call parser override for the native chat processor
