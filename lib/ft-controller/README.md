@@ -29,6 +29,9 @@ controller polls once per `--call-timeout`.
    renumbers); a mismatch means swapped or duplicated URLs and stops the
    controller with exit code 2. While ranks have not answered, it logs a
    warning every 30 s: the world is not protected until every rank answers.
+   The poll that completes formation is already checked for a fault; a
+   `dead` answer in an earlier poll, while some rank had not answered yet,
+   is not remembered.
 2. **Detect.** A fault is suspected as soon as any rank is not healthy. A
    rank is *dead* only when its own front end answers a status poll with
    `dead`, and it stays dead for the rest of the incident, even if its front
@@ -89,7 +92,11 @@ controller polls once per `--call-timeout`.
    survivor is `unhealthy` and idle again: an order was refused or failed,
    or no survivor took the round up within `--checkin-timeout` because the
    orders were lost), or something fatal happens. A round may run until the
-   recovery deadline; `--round-timeout` caps it.
+   recovery deadline; `--round-timeout` caps it. The round's end is fixed
+   before it is recorded (the record's `not_after`), and the round is timed
+   from when the orders go out: a slow disk can shorten a round, never
+   extend it, and a round whose end passes while it is recorded is not
+   sent.
 8. **Recovered:** the removed ranks leave the membership and the controller
    keeps watching. **Failed:** a new round with a new request id, within
    `--max-rounds` and the deadline. **Fatal:** escalate.
@@ -100,8 +107,10 @@ The controller escalates when no survivor is left (every rank reported
 stays unreachable for `--unreachable-grace`), the evidence conflicts (a rank
 that reported `dead` answers again; a round recovers some survivors and
 fails on others; a survivor works on, or finished, a round this controller
-did not send), the round budget is spent, the recovery deadline passes, or a
-round cannot be recorded (it is then never sent).
+did not send), the round budget is spent, the recovery deadline passes, a
+round cannot be recorded or its end passes while it is recorded (it is then
+never sent), or, after a restart, a round is due while no controller saw the
+last round that removed ranks recover the world (see Restarts).
 
 ## vLLM prerequisites
 
@@ -135,7 +144,9 @@ The GPU world must be set up as follows, or recovery cannot work:
   from `--store-port-base`. Worlds that share nodes need ranges that do not
   overlap.
 - **Direct connections.** The controller ignores `HTTP_PROXY`, `HTTPS_PROXY`
-  and `ALL_PROXY` and always connects to the ranks directly.
+  and `ALL_PROXY` and always connects to the ranks directly. Redirects are
+  not followed: give each rank's final URL (a rank behind an http-to-https
+  redirect never forms).
 
 ## Round rules (vLLM 0.34.0)
 
@@ -203,7 +214,7 @@ and so on.
 | `--store-port-base` | `29650` | Port of the first store rebuild |
 | `--poll-interval` | `500ms` | Time between status polls |
 | `--call-timeout` | `2s` | Timeout of each status poll and order |
-| `--unreachable-grace` | `10s` | During a fault, escalate once a rank has been unreachable this long (nothing proves it dead); keep it well above `--call-timeout` |
+| `--unreachable-grace` | `10s` | During a fault, escalate once a rank has been unreachable this long (nothing proves it dead); must be longer than `--call-timeout` plus `--poll-interval` |
 | `--wake-after` | `2s` | Wake survivors still healthy this long after the fault |
 | `--wake-max-gap` | `30s` | Longest gap between two wakes of one rank |
 | `--wake-timeout` | `2s` | Timeout of a wake request |
@@ -214,27 +225,39 @@ and so on.
 | `--retry-abort` | off | Send `{"abort": true}` with retry rounds (vLLM 0.34.0 ignores it) |
 | `--state-dir DIR` | required unless `--dry-run` | Epoch and last round record |
 | `--escalate-cmd TEMPLATE` | none | Run through `sh -c` when escalating |
-| `--escalate-timeout` | `30s` | Kill the escalation command after this |
+| `--escalate-timeout` | `30s` | Kill the escalation command and its process group after this |
 | `--dry-run` | off | Log decisions; send nothing, run nothing, write nothing (see below) |
 | `--log-format` | `text` | `text` or `json` logs on stderr; `RUST_LOG` sets the level |
 
-Durations accept `500ms`, `10s`, `2m` and so on, up to one day.
+Durations accept `500ms`, `10s`, `2m` and so on. Each must be positive and
+at most one day.
 
 ## State, escalation and output
 
 - **State directory.** `<world>.epoch.json` holds the epoch and
   `<world>.round.json` the last round record: `world`, `epoch`, `seq`,
   `request_id`, `instruction`, `params`, `removed`, `survivors`, `store`,
-  `sent_at` and `not_after` (RFC 3339, UTC), `next_store_port`, and
-  `escalated`. Each file is replaced atomically (temporary file, fsync,
-  rename). The record is written before any order is sent; a round that
-  cannot be recorded is not sent and the controller escalates.
+  `sent_at` (when it was recorded) and `not_after` (the round's end; both
+  RFC 3339, UTC), `next_store_port`, `escalated`, and `recovered`. Each file
+  is replaced atomically (temporary file, fsync, rename, fsync of the
+  directory). A missing state directory is created at start (a dry run
+  creates nothing), and the parent
+  of each directory created is synced too. The record is written before any
+  order is sent; a round that cannot be recorded is not sent and the
+  controller escalates. Once the round recovers the world, `recovered` is
+  set.
 - **Restarts.** A restarted controller starts a new epoch and continues the
   store port sequence after `next_store_port`, so ports never repeat while
   the record is kept. If the last round was not followed by an escalation,
-  the world still runs with that round's survivors: `--rank` may list only
+  the world runs with that round's survivors: `--rank` may list only
   those (anything else exits with code 2 and names the ranks), and if that
-  round carried a store address, every later round carries one too. After an
+  round carried a store address, every later round carries one too. The
+  record is written before the orders go out. So if that round removed
+  ranks and the controller stopped before the round recovered the world
+  (`recovered` is false), the removal may not have been applied: the
+  engines may still count the removed ranks as members. A restarted
+  controller then escalates instead of sending a round, until it has seen
+  every rank healthy, which shows that the round took effect. After an
   escalation (`escalated` is true) the supervisor restarts the whole world,
   so any `--rank` list is accepted and the store is back on the lowest rank.
   To protect a world that was restarted some other way, delete
@@ -242,7 +265,10 @@ Durations accept `500ms`, `10s`, `2m` and so on, up to one day.
 - **Escalation fails closed.** The controller logs at error level, marks the
   last round record `escalated`, runs `--escalate-cmd` (`{world}` and
   `{reason}` become single-quoted shell words; `FT_CONTROLLER_WORLD` and
-  `FT_CONTROLLER_REASON` are also set), prints
+  `FT_CONTROLLER_REASON` are also set) in its own process group, which is
+  killed as a whole if the command runs longer than `--escalate-timeout` (a
+  process that starts its own session, such as with `setsid` or as a
+  daemon, leaves the group and is the command's own job), prints
   `FT_CONTROLLER_ESCALATED world=... reason=...` and exits with code 3, so a
   supervisor restarts the world. The reason is always one line: line breaks
   in vLLM errors are escaped.
@@ -298,7 +324,8 @@ GPUs.
 - No fencing. Nothing can prove an unreachable rank dead, so a fault while a
   rank stays unreachable for `--unreachable-grace` ends in a full restart
   (escalation), never in a `scale_down` of that rank. This includes a rank
-  whose front end exits before any status poll sees it answer `dead`.
+  whose front end exits before any status poll sees it answer `dead`, or,
+  while the controller forms, before the poll that completes formation.
 
 ## Later phases
 

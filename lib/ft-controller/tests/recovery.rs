@@ -7,7 +7,7 @@ mod common;
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
 use common::{
@@ -17,7 +17,7 @@ use common::{
 use dynamo_ft_controller::controller::{ConfigError, Event, Outcome};
 use dynamo_ft_controller::decision::StoreAddr;
 use dynamo_ft_controller::protocol::Instruction;
-use dynamo_ft_controller::round::{FileRoundStore, RoundRecord, RoundStore};
+use dynamo_ft_controller::round::{FileRoundStore, MemoryRoundStore, RoundRecord, RoundStore};
 use serde_json::json;
 
 fn assert_clean(fake: &FakeWorld) {
@@ -86,9 +86,19 @@ async fn a_dead_rank_is_scaled_down_with_one_shared_request_id() {
         assert!(line.contains(field), "{field} missing from {line}");
     }
 
-    // The round was recorded before it was sent.
-    let saved = FileRoundStore::new(state.path(), "w-scale").last().unwrap();
-    assert_eq!(saved.as_ref(), Some(round));
+    // The round was recorded before it was sent, and marked once it
+    // recovered the world.
+    let saved = FileRoundStore::new(state.path(), "w-scale")
+        .last()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        saved,
+        RoundRecord {
+            recovered: true,
+            ..round.clone()
+        }
+    );
 
     assert_eq!(fake.members(), BTreeSet::from([0, 1, 3]));
     for rank in [0, 1, 3] {
@@ -376,6 +386,80 @@ async fn a_round_that_cannot_be_recorded_is_never_sent() {
     assert_clean(&fake);
 }
 
+/// A [`RoundStore`] whose disk is slow: recording a new round takes `delay`.
+/// Marking a record escalated or recovered is quick.
+struct SlowDisk {
+    delay: Duration,
+    records: MemoryRoundStore,
+}
+
+impl SlowDisk {
+    fn new(delay: Duration) -> Self {
+        Self {
+            delay,
+            records: MemoryRoundStore::default(),
+        }
+    }
+}
+
+impl RoundStore for SlowDisk {
+    fn begin_epoch(&self) -> Result<u64> {
+        self.records.begin_epoch()
+    }
+
+    fn save(&self, record: &RoundRecord) -> Result<()> {
+        if !record.escalated && !record.recovered {
+            std::thread::sleep(self.delay);
+        }
+        self.records.save(record)
+    }
+
+    fn last(&self) -> Result<Option<RoundRecord>> {
+        self.records.last()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_round_whose_time_runs_out_while_it_is_recorded_is_never_sent() {
+    let fake = FakeWorld::start(3, Timing::default()).await;
+    let disk = Arc::new(SlowDisk::new(ms(700)));
+    let mut config = settings("w-slow");
+    // Less than the save takes: the round's time runs out while it is
+    // being recorded.
+    config.policy.recovery_deadline = ms(600);
+    let mut controller = Running::start(&fake, config, disk.clone());
+    controller.formed().await;
+    let escalator = controller.escalator.clone();
+
+    fake.engine_dies(2);
+    let Outcome::Escalated(reason) = controller.outcome().await else {
+        panic!("expected an escalation");
+    };
+    assert!(reason.contains("recorded but not sent"), "{reason}");
+    assert!(fake.orders().is_empty(), "a round was sent after its end");
+    assert_eq!(escalator.calls.lock().unwrap().len(), 1);
+    // The supervisor restarts the whole world, so the record says so.
+    assert!(disk.last().unwrap().unwrap().escalated);
+    assert_clean(&fake);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_round_is_timed_from_when_it_is_sent() {
+    let fake = FakeWorld::start(4, Timing::default()).await;
+    let save = ms(500);
+    let mut controller = Running::start(&fake, settings("w-timed"), Arc::new(SlowDisk::new(save)));
+    controller.formed().await;
+
+    fake.engine_dies(2);
+    let (rounds, recovery) = controller.recovered().await;
+    assert_eq!(rounds.len(), 1);
+    // The slow save counts before the round is sent, not in the round.
+    assert!(recovery.detect >= save, "{recovery:?}");
+    assert!(recovery.round < save, "{recovery:?}");
+    assert_clean(&fake);
+    assert_eq!(controller.stop().await, Outcome::Stopped);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unreachable_rank_during_a_fault_escalates() {
     // Rank 2's front end hangs (its process is gone), or answers 503 (vLLM's
@@ -506,15 +590,14 @@ async fn a_resize_that_answers_503_on_every_rank_is_ridden_out() {
     // vLLM's resize gate answers 503 at every rank for longer than the
     // grace. That is no fault report: the controller keeps polling, wakes
     // nobody (no rank answers healthy) and acts on nothing.
-    let polls = fake.polls(0);
     for rank in 0..4 {
         fake.answer_503(rank, Some(SCALING));
     }
     tokio::time::sleep(grace + ms(200)).await;
-    assert!(
-        fake.polls(0) >= polls + 10,
-        "the controller stopped polling"
-    );
+    // Still polling past the grace: two more polls of rank 0 mean at least
+    // one whole poll-and-decide step ran after it with every gate still on.
+    let past_grace = fake.polls(0);
+    wait_until(|| fake.polls(0) >= past_grace + 2).await;
     assert!(fake.wakes().is_empty());
     for rank in 0..4 {
         fake.answer_503(rank, None);
@@ -597,6 +680,35 @@ async fn a_store_host_that_reported_dead_then_became_unreachable_is_scaled_down(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dead_answer_in_the_poll_that_completes_formation_is_not_lost() {
+    // Rank 2 is dead before the controller starts. Its front end answers
+    // `dead` to the poll that completes formation, then exits.
+    let fake = FakeWorld::start(4, Timing::default()).await;
+    fake.front_end_exits_after_dead(2);
+    fake.engine_dies(2);
+    let state = tempfile::tempdir().unwrap();
+    let mut controller = Running::start(
+        &fake,
+        settings("w-formed-dead"),
+        file_store(state.path(), "w-formed-dead"),
+    );
+    controller.formed().await;
+
+    // The controller decided on that poll, so rank 2 counts as dead and is
+    // scaled down, not escalated as unreachable.
+    let (rounds, recovery) = controller.recovered().await;
+    assert_eq!(fake.polls(2), 1, "rank 2 answered more than once");
+    assert_eq!(rounds.len(), 1);
+    assert_eq!(rounds[0].instruction, Instruction::ScaleDown);
+    assert_eq!(rounds[0].removed, [2]);
+    assert_eq!(order_ranks(&fake, &rounds[0].request_id), [0, 1, 3]);
+    assert_eq!(recovery.survivors, [0, 1, 3]);
+    assert!(controller.escalator.calls.lock().unwrap().is_empty());
+    assert_clean(&fake);
+    assert_eq!(controller.stop().await, Outcome::Stopped);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ranks_that_never_answer_keep_reminding_while_forming() {
     let fake = FakeWorld::start(3, Timing::default()).await;
     fake.partition(2);
@@ -624,17 +736,14 @@ async fn ranks_that_never_answer_keep_reminding_while_forming() {
     assert_eq!(controller.stop().await, Outcome::Stopped);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_rank_the_last_round_removed_is_refused_at_start() {
-    let fake = FakeWorld::start(3, Timing::default()).await;
-    let state = tempfile::tempdir().unwrap();
-    let rounds = FileRoundStore::new(state.path(), "w-stale");
-    // The world kept running without rank 2 after this round.
-    let mut record = RoundRecord {
-        world: "w-stale".to_string(),
+/// The last round of an earlier controller of `world` (ranks 0 to 2): a
+/// scale_down of rank 2, which no controller saw recover.
+fn removed_rank_2(world: &str) -> RoundRecord {
+    RoundRecord {
+        world: world.to_string(),
         epoch: 4,
         seq: 1,
-        request_id: "w-stale-e4-r1-0000abcd".to_string(),
+        request_id: format!("{world}-e4-r1-0000abcd"),
         instruction: Instruction::ScaleDown,
         params: json!({"removed_dp_ranks": [2]}),
         removed: vec![2],
@@ -644,7 +753,17 @@ async fn a_rank_the_last_round_removed_is_refused_at_start() {
         not_after: "2026-11-25T10:01:50.000Z".to_string(),
         next_store_port: u32::from(STORE_PORT_BASE),
         escalated: false,
-    };
+        recovered: false,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rank_the_last_round_removed_is_refused_at_start() {
+    let fake = FakeWorld::start(3, Timing::default()).await;
+    let state = tempfile::tempdir().unwrap();
+    let rounds = FileRoundStore::new(state.path(), "w-stale");
+    // The world kept running without rank 2 after this round.
+    let mut record = removed_rank_2("w-stale");
     rounds.save(&record).unwrap();
 
     let refused = Running::start(
@@ -661,6 +780,16 @@ async fn a_rank_the_last_round_removed_is_refused_at_start() {
         message.contains("[2]") && message.contains("w-stale-e4-r1-0000abcd"),
         "{message}"
     );
+    // The record is written before the orders go out, so the round may never
+    // have been sent.
+    assert!(
+        message.contains("(recorded 2026-11-25T10:00:00.000Z)"),
+        "{message}"
+    );
+    assert!(
+        message.contains("if that round never recovered the world, restart the whole world"),
+        "{message}"
+    );
     assert_eq!(fake.polls(0), 0, "a refused controller polls nothing");
     assert!(!state.path().join("w-stale.epoch.json").exists());
 
@@ -675,6 +804,87 @@ async fn a_rank_the_last_round_removed_is_refused_at_start() {
     );
     controller.formed().await;
     assert_eq!(controller.stop().await, Outcome::Stopped);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restart_after_an_unconfirmed_removal_escalates_instead_of_sending_a_round() {
+    // The last controller recorded a scale_down of rank 2 and stopped before
+    // any order went out: the engines still count rank 2 as a member, and
+    // the survivors still wait for a round.
+    let fake = FakeWorld::start(3, Timing::default()).await;
+    fake.engine_dies(2);
+    wait_until(|| {
+        [0, 1]
+            .iter()
+            .all(|&rank| fake.status(rank) == Status::Unhealthy)
+    })
+    .await;
+    let state = tempfile::tempdir().unwrap();
+    let rounds = FileRoundStore::new(state.path(), "w-unsent");
+    rounds.save(&removed_rank_2("w-unsent")).unwrap();
+
+    // The restarted controller lists the recorded survivors only. A retry to
+    // them could not pass vLLM's check-in without rank 2, round after round.
+    let controller = Running::start_ranks(
+        &fake,
+        [0, 1],
+        settings("w-unsent"),
+        file_store(state.path(), "w-unsent"),
+    );
+    let escalator = controller.escalator.clone();
+    let Outcome::Escalated(reason) = controller.outcome().await else {
+        panic!("expected an escalation");
+    };
+    assert!(
+        reason.contains("w-unsent-e4-r1-0000abcd") && reason.contains("may not have been applied"),
+        "{reason}"
+    );
+    assert!(fake.orders().is_empty(), "a round was sent");
+    assert_eq!(escalator.calls.lock().unwrap().len(), 1);
+    // The supervisor restarts the whole world, so the next controller may
+    // list every rank again.
+    assert!(rounds.last().unwrap().unwrap().escalated);
+    assert_clean(&fake);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restart_after_a_recovered_removal_sends_rounds_as_usual() {
+    let fake = FakeWorld::start(4, Timing::default()).await;
+    let state = tempfile::tempdir().unwrap();
+    let mut first = Running::start(
+        &fake,
+        settings("w-confirmed"),
+        file_store(state.path(), "w-confirmed"),
+    );
+    first.formed().await;
+    fake.engine_dies(3);
+    first.recovered().await;
+    // The record says that the round recovered the world.
+    let record = FileRoundStore::new(state.path(), "w-confirmed")
+        .last()
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.removed, [3]);
+    assert!(record.recovered);
+    assert_eq!(first.stop().await, Outcome::Stopped);
+
+    // A fault strikes while no controller runs. The restarted controller
+    // never sees every rank healthy, but it trusts the record and retries.
+    fake.transient_fault();
+    wait_until(|| (0..3).all(|rank| fake.status(rank) == Status::Unhealthy)).await;
+    let mut second = Running::start(
+        &fake,
+        settings("w-confirmed"),
+        file_store(state.path(), "w-confirmed"),
+    );
+    let (rounds, recovery) = second.recovered().await;
+    assert_eq!(rounds.len(), 1);
+    assert_eq!(rounds[0].instruction, Instruction::Retry);
+    assert_eq!(order_ranks(&fake, &rounds[0].request_id), [0, 1, 2]);
+    assert_eq!(recovery.survivors, [0, 1, 2]);
+    assert!(second.escalator.calls.lock().unwrap().is_empty());
+    assert_clean(&fake);
+    assert_eq!(second.stop().await, Outcome::Stopped);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

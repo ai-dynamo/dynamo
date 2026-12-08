@@ -181,6 +181,35 @@ async fn dry_run_prints_would_escalate_and_keeps_running() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_relative_nested_state_dir_is_created_at_start() {
+    // `a/b` has the parent `a` and `a` has the parent "", so creating it
+    // must resolve the path first, or syncing the parent of `a` fails.
+    let fake = FakeWorld::start(2, Timing::default()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("controller.log");
+    let mut args = base_args("bin-rel", &fake, &[0, 1]);
+    args.extend(["--state-dir".to_string(), "a/b".to_string()]);
+    let mut child = Command::new(BINARY)
+        .args(&args)
+        .current_dir(dir.path())
+        .env("RUST_LOG", "info")
+        .stdout(Stdio::null())
+        .stderr(std::fs::File::create(&log).unwrap())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let epoch = dir.path().join("a/b/bin-rel.epoch.json");
+    wait_until(|| epoch.exists()).await;
+    polled(&fake, &[0, 1]).await;
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "the controller exited; log:\n{}",
+        std::fs::read_to_string(&log).unwrap_or_default()
+    );
+    child.kill().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn swapped_rank_urls_exit_with_code_2() {
     let fake = FakeWorld::start(2, Timing::default()).await;
     let rank_0 = format!("0={}", fake.url(1));

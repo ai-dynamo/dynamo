@@ -21,8 +21,8 @@ pub enum ApplyError {
     /// The front end answered 4xx: it understood and declined the order.
     #[error("refused with HTTP {status}: {body}")]
     Refused { status: u16, body: String },
-    /// No usable answer (transport error, timeout or 5xx). The order may or
-    /// may not have arrived; it is never resent.
+    /// No usable answer (transport error, timeout, redirect or 5xx). The
+    /// order may or may not have arrived; it is never resent.
     #[error("no answer: {0}")]
     NoAnswer(String),
 }
@@ -43,9 +43,14 @@ pub trait EngineFt: Send + Sync {
 /// The HTTP client the controller uses: direct connections only. Proxy
 /// settings in the environment (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`)
 /// are ignored, so a proxy meant for other traffic never sits between the
-/// controller and the ranks.
+/// controller and the ranks. Redirects are not followed, so an order is
+/// exactly one HTTP request to the rank's own URL; a 3xx answer counts as no
+/// answer to an order and as an unreachable rank to a status poll.
 pub fn http_client() -> reqwest::Result<Client> {
-    Client::builder().no_proxy().build()
+    Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
 }
 
 /// [`EngineFt`] over HTTP.
@@ -224,5 +229,72 @@ mod tests {
             prefixed.completions_url.as_str(),
             "http://gw.local/rank-1/v1/completions"
         );
+    }
+
+    #[tokio::test]
+    async fn redirects_are_not_followed() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use axum::Router;
+        use axum::http::{StatusCode, header};
+        use axum::routing::{any, get, post};
+
+        use crate::protocol::Instruction;
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = hits.clone();
+        let app = Router::new()
+            .route(
+                "/v1/fault_tolerance/apply",
+                post(|| async {
+                    (
+                        StatusCode::TEMPORARY_REDIRECT,
+                        [(header::LOCATION, "/elsewhere")],
+                    )
+                }),
+            )
+            .route(
+                "/v1/fault_tolerance/status",
+                get(|| async {
+                    (
+                        StatusCode::PERMANENT_REDIRECT,
+                        [(header::LOCATION, "/elsewhere")],
+                    )
+                }),
+            )
+            .route(
+                "/elsewhere",
+                any(move || {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    async { StatusCode::OK }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base: Url = format!("http://{}", listener.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let engine = HttpEngine::new(
+            http_client().unwrap(),
+            &base,
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+
+        // A 307 would resend the order and its body to the new location.
+        let order = ApplyRequest {
+            instruction: Instruction::Retry,
+            params: serde_json::json!({}),
+            request_id: "w-e1-r1-0000beef".to_string(),
+        };
+        match engine.apply(&order).await {
+            Err(ApplyError::NoAnswer(why)) => assert!(why.contains("307"), "{why}"),
+            other => panic!("expected no answer, got {other:?}"),
+        }
+        let error = engine.status().await.unwrap_err();
+        assert!(format!("{error:#}").contains("HTTP 308"), "{error:#}");
+        assert_eq!(hits.load(Ordering::SeqCst), 0, "a redirect was followed");
     }
 }

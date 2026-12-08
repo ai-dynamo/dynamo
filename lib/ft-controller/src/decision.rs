@@ -24,10 +24,14 @@ pub struct Policy {
     /// survivor of a sent round gets the same time. Without a fault report,
     /// an unreachable rank never makes the controller escalate. A recovery
     /// in flight that no round of this incident started is waited for first,
-    /// up to the recovery deadline.
+    /// up to the recovery deadline. A failed status poll counts from when it
+    /// was sent, so keep this longer than a status call's timeout plus the
+    /// poll interval: the binary's command line checks that, and a host with
+    /// its own `EngineFt` must check it too.
     pub unreachable_grace: Duration,
     /// Survivors that still report healthy this long after the fault was
-    /// suspected get woken with one tiny request.
+    /// suspected get woken with one tiny request. Must be positive: the gap
+    /// between wakes doubles from it.
     pub wake_after: Duration,
     /// Longest gap between two wakes of one rank. The gap after the n-th wake
     /// is `wake_after * 2^n`, capped at this, so wakes go on at a bounded rate

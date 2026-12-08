@@ -9,7 +9,7 @@
 
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use async_trait::async_trait;
 
 /// Hands a world over to its supervisor.
@@ -23,7 +23,10 @@ pub trait Escalator: Send + Sync {
 ///
 /// `{world}` and `{reason}` in the template become single-quoted shell words.
 /// The command also gets `FT_CONTROLLER_WORLD` and `FT_CONTROLLER_REASON` in
-/// its environment. It is killed after `timeout`.
+/// its environment. On Unix it runs in its own process group, and after
+/// `timeout` the whole group is killed: the shell and everything it started.
+/// A process that starts a session of its own (`setsid`, a daemon) leaves the
+/// group and is the command's own job.
 #[derive(Clone, Debug)]
 pub struct CommandEscalator {
     template: Option<String>,
@@ -42,30 +45,65 @@ impl Escalator for CommandEscalator {
         let Some(template) = &self.template else {
             return Ok(());
         };
-        let command = render(template, world, reason);
-        tracing::warn!(%command, "running the escalation command");
-        let mut child = tokio::process::Command::new("sh")
+        let rendered = render(template, world, reason);
+        tracing::warn!(command = %rendered, "running the escalation command");
+        let mut command = tokio::process::Command::new("sh");
+        command
             .arg("-c")
-            .arg(&command)
+            .arg(&rendered)
             .env("FT_CONTROLLER_WORLD", world)
             .env("FT_CONTROLLER_REASON", reason)
-            .kill_on_drop(true)
+            .kill_on_drop(true);
+        // Its own process group, so a timeout can kill everything it started.
+        #[cfg(unix)]
+        command.process_group(0);
+        let mut child = command
             .spawn()
-            .with_context(|| format!("cannot start the escalation command `{command}`"))?;
-        let status = tokio::time::timeout(self.timeout, child.wait())
-            .await
-            .map_err(|_| {
-                anyhow!(
-                    "the escalation command did not finish within {:?}; killed it",
-                    self.timeout
-                )
-            })?
-            .context("cannot wait for the escalation command")?;
+            .with_context(|| format!("cannot start the escalation command `{rendered}`"))?;
+        let waited = tokio::time::timeout(self.timeout, child.wait()).await;
+        let Ok(status) = waited else {
+            kill_all(&mut child).await;
+            bail!(
+                "the escalation command did not finish within {:?}; killed it and its process group",
+                self.timeout
+            );
+        };
+        let status = status.context("cannot wait for the escalation command")?;
         ensure!(
             status.success(),
             "the escalation command exited with {status}"
         );
         Ok(())
+    }
+}
+
+/// Kills a timed-out escalation command and everything it started in its
+/// process group, then reaps the shell.
+async fn kill_all(child: &mut tokio::process::Child) {
+    #[cfg(unix)]
+    kill_group(child);
+    // Kills the shell, if it still runs, and reaps it.
+    if let Err(error) = child.kill().await {
+        tracing::error!(%error, "cannot kill the escalation command");
+    }
+}
+
+/// Sends SIGKILL to the process group the shell leads.
+#[cfg(unix)]
+fn kill_group(child: &tokio::process::Child) {
+    let Some(group) = child.id().and_then(|pid| libc::pid_t::try_from(pid).ok()) else {
+        return;
+    };
+    // SAFETY: `killpg` only sends a signal and touches no memory of this
+    // process. The shell leads its own group (`process_group(0)`), so its pid
+    // is the group id, and it is not reaped yet, so the id cannot have been
+    // reused.
+    if unsafe { libc::killpg(group, libc::SIGKILL) } != 0 {
+        let error = std::io::Error::last_os_error();
+        // ESRCH: the whole group is gone already.
+        if error.raw_os_error() != Some(libc::ESRCH) {
+            tracing::error!(%error, "cannot kill the escalation command's process group");
+        }
     }
 }
 
@@ -146,5 +184,20 @@ mod tests {
             .escalate("w", "r")
             .await
             .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_timeout_kills_everything_the_command_started() {
+        let dir = tempfile::tempdir().unwrap();
+        let late = dir.path().join("late");
+        // A background child is not the shell itself: killing only the
+        // shell would leave it to write the file a second later.
+        let template = format!("(sleep 1; touch '{}') & wait", late.display());
+        let slow = CommandEscalator::new(Some(template), Duration::from_millis(100));
+        let error = slow.escalate("w", "r").await.unwrap_err();
+        assert!(error.to_string().contains("did not finish"), "{error:#}");
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert!(!late.exists(), "a process the command started outlived it");
     }
 }
