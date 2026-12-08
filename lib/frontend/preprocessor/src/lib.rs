@@ -177,6 +177,43 @@ pub(crate) fn invalid_argument_error(message: impl Into<String>) -> anyhow::Erro
         .into()
 }
 
+const PROMPT_TOKENIZATION_FAILED: &str = "The prompt could not be tokenized by this model's tokenizer. \
+     Very long runs of unbroken or repeated characters can cause this; shorten or split them and retry.";
+
+/// Unwrap a prompt tokenizer task run with `spawn_blocking`. The tokenizer is
+/// validated at startup and `encode` depends only on its input, so a panic or
+/// an `Err` from it is a problem with this prompt, reported as `InvalidArgument`.
+/// Some tokenizers panic instead of returning `Err` when their split regex hits
+/// a runtime limit. A cancelled task is a shutdown, not a client error.
+fn tokenizer_task_output<T>(
+    task: std::result::Result<anyhow::Result<T>, tokio::task::JoinError>,
+) -> anyhow::Result<T> {
+    let diagnostic = match task {
+        Ok(Ok(output)) => return Ok(output),
+        Ok(Err(error)) if error.chain().any(|cause| cause.is::<DynamoError>()) => {
+            return Err(error);
+        }
+        Ok(Err(error)) => format!("{error:#}"),
+        Err(error) if error.is_panic() => {
+            let payload = error.into_panic();
+            let message = payload
+                .downcast_ref::<&str>()
+                .map(|message| message.to_string())
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "non-string panic payload".to_string());
+            format!("tokenizer panicked: {message}")
+        }
+        Err(error) => return Err(error.into()),
+    };
+    tracing::warn!(error = %diagnostic, "Prompt tokenization failed");
+    Err(DynamoError::builder()
+        .error_type(ErrorType::InvalidArgument)
+        .message(diagnostic)
+        .public_message(PROMPT_TOKENIZATION_FAILED)
+        .build()
+        .into())
+}
+
 // Preserves terminal versus recoverable failures when moka shares a
 // dimension fetch among concurrent callers.
 #[cfg(feature = "mm-routing")]
@@ -5755,7 +5792,9 @@ impl OpenAIPreprocessor {
             prompt.to_string()
         };
         let tokenizer = self.tokenizer.clone();
-        let encoding = tokio::task::spawn_blocking(move || tokenizer.encode(&owned)).await??;
+        let encoding = tokenizer_task_output(
+            tokio::task::spawn_blocking(move || tokenizer.encode(&owned)).await,
+        )?;
         if let Some(t) = tracker {
             t.record_tokenize_latency(encode_start.elapsed());
         }
@@ -5784,13 +5823,15 @@ impl OpenAIPreprocessor {
 
         let encode_start = Instant::now();
         let tokenizer = self.tokenizer.clone();
-        let encoding = tokio::task::spawn_blocking(move || {
-            let segments = prompt
-                .encode_segments()
-                .expect("prompt was checked for rendered segments");
-            tokenizer.encode_segments(&segments)
-        })
-        .await??;
+        let encoding = tokenizer_task_output(
+            tokio::task::spawn_blocking(move || {
+                let segments = prompt
+                    .encode_segments()
+                    .expect("prompt was checked for rendered segments");
+                tokenizer.encode_segments(&segments)
+            })
+            .await,
+        )?;
         if let Some(t) = tracker {
             t.record_tokenize_latency(encode_start.elapsed());
         }
@@ -5846,14 +5887,17 @@ impl OpenAIPreprocessor {
             dynamo_protocols::types::EmbeddingInput::StringArray(arr) => {
                 let tokenizer = embedding_tokenizers.tokenizer(effective_add_special_tokens)?;
                 let input_strs: Vec<String> = arr.to_vec();
-                let encodings = tokio::task::spawn_blocking({
-                    let tokenizer = tokenizer.clone();
-                    let strs = input_strs.clone();
-                    move || {
-                        tokenizer.encode_batch(&strs.iter().map(|s| s.as_str()).collect::<Vec<_>>())
-                    }
-                })
-                .await??;
+                let encodings = tokenizer_task_output(
+                    tokio::task::spawn_blocking({
+                        let tokenizer = tokenizer.clone();
+                        let strs = input_strs.clone();
+                        move || {
+                            tokenizer
+                                .encode_batch(&strs.iter().map(|s| s.as_str()).collect::<Vec<_>>())
+                        }
+                    })
+                    .await,
+                )?;
                 encodings
                     .into_iter()
                     .map(|encoding| encoding.token_ids().to_vec())
@@ -12033,6 +12077,101 @@ mod tests {
     }
 
     impl Tokenizer for SystemOneCountingTokenizer {}
+
+    const TOKENIZER_PANIC: &str =
+        "called `Result::unwrap()` on an `Err` value: RuntimeError(StackOverflow)";
+
+    /// Fails every encode, by panicking (as `tiktoken-rs` does when its split
+    /// regex fails) or by returning `Err` (as the Tekken tokenizer does).
+    struct FailingTokenizer {
+        panics: bool,
+    }
+
+    impl FailingTokenizer {
+        fn fail(&self) -> anyhow::Result<Encoding> {
+            if self.panics {
+                panic!("{TOKENIZER_PANIC}");
+            }
+            anyhow::bail!("Failed to match tekken split regex")
+        }
+    }
+
+    impl dynamo_tokenizers::traits::Encoder for FailingTokenizer {
+        fn encode(&self, _input: &str) -> anyhow::Result<Encoding> {
+            self.fail()
+        }
+
+        fn encode_batch(&self, _inputs: &[&str]) -> anyhow::Result<Vec<Encoding>> {
+            self.fail().map(|encoding| vec![encoding])
+        }
+
+        fn encode_segments(
+            &self,
+            _segments: &[dynamo_tokenizers::EncodeSegment<'_>],
+        ) -> anyhow::Result<Encoding> {
+            self.fail()
+        }
+    }
+
+    impl dynamo_tokenizers::traits::Decoder for FailingTokenizer {
+        fn decode(
+            &self,
+            _token_ids: &[TokenIdType],
+            _skip_special_tokens: bool,
+        ) -> anyhow::Result<dynamo_tokenizers::traits::DecodeResult> {
+            Ok(dynamo_tokenizers::traits::DecodeResult::Complete(
+                String::new(),
+            ))
+        }
+    }
+
+    impl Tokenizer for FailingTokenizer {}
+
+    #[tokio::test]
+    async fn tokenizer_failure_is_invalid_argument_with_public_message() {
+        for panics in [true, false] {
+            let mdc = ModelDeploymentCard::load_from_disk(
+                "../llm/tests/data/sample-models/mock-llama-3.1-8b-instruct",
+                None,
+            )
+            .unwrap();
+            let mut preprocessor = match Arc::try_unwrap(OpenAIPreprocessor::new(mdc).unwrap()) {
+                Ok(preprocessor) => preprocessor,
+                Err(_) => panic!("test preprocessor unexpectedly shared"),
+            };
+            preprocessor.tokenizer = Arc::new(FailingTokenizer { panics });
+
+            let chat: NvCreateChatCompletionRequest = serde_json::from_value(serde_json::json!({
+                "model": "test-model",
+                "messages": [{"role": "user", "content": "hello"}]
+            }))
+            .unwrap();
+            let completion: NvCreateCompletionRequest = serde_json::from_value(
+                serde_json::json!({"model": "test-model", "prompt": "hello"}),
+            )
+            .unwrap();
+            let errors = [
+                preprocessor
+                    .preprocess_request(&chat, None)
+                    .await
+                    .unwrap_err(),
+                preprocessor
+                    .gather_tokens(&completion, None, None)
+                    .await
+                    .unwrap_err(),
+            ];
+            for error in errors {
+                let dynamo_error = error
+                    .downcast_ref::<DynamoError>()
+                    .unwrap_or_else(|| panic!("panics={panics}: {error:#}"));
+                assert_eq!(dynamo_error.error_type(), ErrorType::InvalidArgument);
+                assert_eq!(
+                    dynamo_error.public_message(),
+                    Some(PROMPT_TOKENIZATION_FAILED)
+                );
+            }
+        }
+    }
 
     #[test]
     fn systemone_prompt_budget_rejects_before_candidate_tokenization() {
