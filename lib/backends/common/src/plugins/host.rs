@@ -45,7 +45,11 @@ impl EnginePluginRegistryHostExt for EnginePluginRegistry {
         let Some(Registered { hosts, provider }) = self.engines.get(name) else {
             return Err(EnginePluginRegistryError::UnknownType {
                 name: name.to_string(),
-                available: self.engine_types().collect::<Vec<_>>().join(", "),
+                available: if self.engines.is_empty() {
+                    "<none>".to_string()
+                } else {
+                    self.engine_types().collect::<Vec<_>>().join(", ")
+                },
             });
         };
         if !hosts.contains(&host) {

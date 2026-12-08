@@ -325,6 +325,19 @@ mod tests {
     }
 
     #[test]
+    fn an_unknown_engine_type_in_an_empty_registry_lists_none() {
+        let registry = EnginePluginRegistry::default();
+        let Err(error) = registry.resolve(EngineHost::Direct, "c", &EngineParameters::empty())
+        else {
+            panic!("an unregistered engine type must not resolve");
+        };
+        assert_eq!(
+            error.to_string(),
+            r#"unknown engine type "c"; available: <none>"#
+        );
+    }
+
+    #[test]
     fn a_provider_rejects_parameters_at_resolution() {
         let mut registry = EnginePluginRegistry::default();
         registry.register("echo", BOTH, provider()).unwrap();
