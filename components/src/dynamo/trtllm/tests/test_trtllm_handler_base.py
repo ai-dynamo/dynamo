@@ -25,7 +25,7 @@ if not torch.cuda.is_available():
         allow_module_level=True,
     )
 from tensorrt_llm.executor.request import DEFAULT_REQUEST_PRIORITY
-from tensorrt_llm.executor.utils import RequestError
+from tensorrt_llm.executor.utils import EngineDeadError, RequestError
 from tensorrt_llm.llmapi import DisaggregatedParams
 from tensorrt_llm.llmapi.llm import SamplingParams
 from tensorrt_llm.llmapi.llm_args import WaitingQueuePolicy
@@ -51,6 +51,13 @@ pytestmark = [
 
 # Intentionally omit profiled_vram_gib so this import-heavy module runs in the
 # sequential GPU stage instead of starting one TRT-LLM subprocess per test node.
+
+# What TRT-LLM sends every pending request after a CUDA fault kills its event loop.
+_EVENT_LOOP_ERROR = (
+    "Event loop terminated with error: void tensorrt_llm::batch_manager::"
+    "kv_cache_manager_v2::KvCache::discardPendingStats(): KV cache manager is "
+    "unusable. CUDA driver error: 719 (unspecified launch failure)"
+)
 
 
 @dataclass
@@ -1018,6 +1025,7 @@ class TestGenerateLocally:
         handler.additional_metrics = None
         handler.max_seq_len = None
         handler.default_sampling_params = MockSamplingParams()
+        handler.engine.get_health_check_fatal_error.return_value = None
         return handler
 
     def _make_mock_generation_result(self, prompt_logprobs=None):
@@ -1992,6 +2000,63 @@ class TestGenerateLocally:
     @pytest.mark.asyncio
     @pytest.mark.core
     @pytest.mark.parametrize(
+        ("error", "executor_fatal", "emit_token_first"),
+        [
+            (RequestError(_EVENT_LOOP_ERROR), False, False),
+            (RequestError(_EVENT_LOOP_ERROR), False, True),
+            (RequestError("request failed"), True, False),
+            (EngineDeadError(RuntimeError("MPI worker rank 0 died")), False, False),
+        ],
+        ids=[
+            "event-loop-error",
+            "event-loop-error-after-output",
+            "executor-fatal",
+            "engine-dead",
+        ],
+    )
+    async def test_engine_fatal_error_during_iteration_raises_engine_shutdown(
+        self, error, executor_fatal, emit_token_first
+    ):
+        """A dead engine raises EngineShutdown, which the frontend migrates,
+        instead of an error chunk, and exits the worker."""
+        handler = self._make_handler()
+        if executor_fatal:
+            handler.engine.get_health_check_fatal_error.return_value = RuntimeError(
+                "executor died"
+            )
+        token_result = self._make_mock_generation_result_sequence([[], []])
+        first_res = await anext(token_result.__aiter__())
+        generation_result = MagicMock()
+        generation_result.abort = MagicMock()
+
+        async def raise_during_iteration(self_mock):
+            if emit_token_first:
+                yield first_res
+            raise error
+
+        generation_result.__aiter__ = raise_during_iteration
+        handler.engine.llm.generate_async = MagicMock(return_value=generation_result)
+        handler._initiate_shutdown = mock.AsyncMock()
+
+        request = {
+            "token_ids": [1, 2, 3],
+            "stop_conditions": {"max_tokens": 10},
+            "sampling_options": {},
+        }
+        chunks = []
+        with pytest.raises(EngineShutdown) as exc_info:
+            async for chunk in handler.generate_locally(request, self._make_context()):
+                chunks.append(chunk)
+
+        assert exc_info.value.__cause__ is error
+        assert len(chunks) == int(emit_token_first)
+        assert not any(chunk.get("finish_reason") for chunk in chunks)
+        await handler._fatal_shutdown_task
+        handler._initiate_shutdown.assert_awaited_once_with(error)
+
+    @pytest.mark.asyncio
+    @pytest.mark.core
+    @pytest.mark.parametrize(
         "error_msg",
         [
             'Guided decoding error: [12:00:00] json_schema_converter.cc:1: Unsupported type "invalid_type"',
@@ -2092,8 +2157,6 @@ class TestGenerateLocally:
     async def test_engine_dead_error_exits_without_engine_teardown(self, monkeypatch):
         """After an MPI rank dies, TRT-LLM teardown can block forever on IPC to
         the dead rank. The fatal path must skip it and exit promptly."""
-        from tensorrt_llm.executor.utils import EngineDeadError
-
         from dynamo.trtllm import engine_monitor as engine_monitor_module
 
         exit_calls = []
@@ -2118,17 +2181,19 @@ class TestGenerateLocally:
             "stop_conditions": {"max_tokens": 10},
             "sampling_options": {},
         }
+        chunks = []
         try:
-            chunks = [
-                chunk
+            with pytest.raises(EngineShutdown) as exc_info:
                 async for chunk in handler.generate_locally(
                     request, self._make_context()
-                )
-            ]
+                ):
+                    chunks.append(chunk)
+            await handler._fatal_shutdown_task
         finally:
             release.set()
 
-        assert chunks == [{"finish_reason": {"error": str(error)}, "token_ids": []}]
+        assert exc_info.value.__cause__ is error
+        assert chunks == []
         assert exit_calls == [1]
         handler.runtime.shutdown.assert_called_once()
         engine.shutdown.assert_not_called()

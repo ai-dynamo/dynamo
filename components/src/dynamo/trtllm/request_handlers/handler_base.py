@@ -30,7 +30,7 @@ import numpy as np
 import torch
 from tensorrt_llm.executor.request import DEFAULT_REQUEST_PRIORITY
 from tensorrt_llm.executor.result import GenerationResult
-from tensorrt_llm.executor.utils import RequestError
+from tensorrt_llm.executor.utils import EngineDeadError, RequestError
 from tensorrt_llm.llmapi import DisaggregatedParams as LlmDisaggregatedParams
 from tensorrt_llm.llmapi.llm import SamplingParams
 from tensorrt_llm.llmapi.llm_args import WaitingQueuePolicy
@@ -98,6 +98,11 @@ logger = logging.getLogger(__name__)
 _decode_token_cap_warned = False
 
 BYPASS_REMOTE_PREFILL_ANNOTATION = "x-bypass-remote-prefill"
+
+# TRT-LLM sends a RequestError with this prefix to every pending request after
+# its executor event loop dies (BaseWorker._broadcast_event_loop_error). Match it
+# until TRT-LLM preserves a typed error for this across the executor boundary.
+_EVENT_LOOP_TERMINATED_PREFIX = "Event loop terminated with error:"
 
 
 @functools.lru_cache(maxsize=1)
@@ -333,6 +338,9 @@ class HandlerBase(BaseGenerativeHandler):
 
     def __init__(self, config: RequestHandlerConfig):
         self.engine = config.engine
+        # Background worker exit started by an engine-fatal request error; kept
+        # so the task is not garbage-collected before it runs.
+        self._fatal_shutdown_task: Optional[asyncio.Task] = None
         self.default_sampling_params = config.default_sampling_params
         self.max_output_tokens = config.max_output_tokens
         self.publisher = config.publisher
@@ -1023,6 +1031,37 @@ class HandlerBase(BaseGenerativeHandler):
         """
         logging.warning(f"Initiating graceful shutdown due to: {error}")
         await asyncio.to_thread(exit_worker_on_fatal_error, self.engine, self.runtime)
+
+    def _is_engine_fatal(self, error: Exception) -> bool:
+        """Whether an error from the engine means the engine itself is dead."""
+        if isinstance(error, EngineDeadError):
+            return True
+        if isinstance(error, RequestError) and str(error).startswith(
+            _EVENT_LOOP_TERMINATED_PREFIX
+        ):
+            return True
+        try:
+            return self.engine.get_health_check_fatal_error() is not None
+        except Exception:
+            return False
+
+    def _engine_shutdown_error(
+        self, request_id: str, error: Exception
+    ) -> EngineShutdown:
+        """Start the worker exit in the background and return the error to raise.
+
+        The exit ends in os._exit(1), so waiting for it here could end the
+        process before the typed error leaves the worker. The frontend migrates
+        the request on EngineShutdown.
+        """
+        logging.error(
+            "Request %s failed because the engine died: %s", request_id, error
+        )
+        if self._fatal_shutdown_task is None:
+            self._fatal_shutdown_task = asyncio.create_task(
+                self._initiate_shutdown(error)
+            )
+        return EngineShutdown(f"Engine died during generation: {error}")
 
     async def generate_locally(
         self,
@@ -1749,6 +1788,8 @@ class HandlerBase(BaseGenerativeHandler):
 
         # 2. Per-request errors - send to client, don't shutdown
         except RequestError as e:
+            if self._is_engine_fatal(e):
+                raise self._engine_shutdown_error(request_id, e) from e
             error_msg = str(e)
             logging.warning("Request %s error: %s", request_id, error_msg)
             if not output_tokens_per_choice:
@@ -1766,6 +1807,8 @@ class HandlerBase(BaseGenerativeHandler):
 
         # 4. ALL OTHER ERRORS - graceful shutdown
         except Exception as e:
+            if self._is_engine_fatal(e):
+                raise self._engine_shutdown_error(request_id, e) from e
             error_type = type(e).__name__
             error_msg = str(e)
             logging.error(
