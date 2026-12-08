@@ -12,12 +12,12 @@ use wire::{
     policy_scheduler_server::{PolicyScheduler, PolicySchedulerServer},
 };
 
-struct Replica {
+struct Scheduler {
     name: &'static [u8],
     estimate: Arc<AtomicU64>,
 }
 #[tonic::async_trait]
-impl PolicyScheduler for Replica {
+impl PolicyScheduler for Scheduler {
     async fn describe(&self, _: Request<DescribeRequest>) -> Result<Response<PolicyInfo>, Status> {
         Ok(Response::new(PolicyInfo {
             model: "test".into(),
@@ -53,13 +53,13 @@ async fn replica(name: &'static [u8], delay: u64) -> (Client, Arc<AtomicU64>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let estimate = Arc::new(AtomicU64::new(delay));
-    let replica = Replica {
+    let scheduler = Scheduler {
         name,
         estimate: estimate.clone(),
     };
     tokio::spawn(
         tonic::transport::Server::builder()
-            .add_service(PolicySchedulerServer::new(replica))
+            .add_service(PolicySchedulerServer::new(scheduler))
             .serve_with_incoming(TcpListenerStream::new(listener)),
     );
     (
@@ -68,16 +68,24 @@ async fn replica(name: &'static [u8], delay: u64) -> (Client, Arc<AtomicU64>) {
     )
 }
 
+/// A pool of `clients` for `model`, with each replica's position as its URL.
+fn pool(model: &str, clients: Vec<Client>) -> Policy {
+    Policy {
+        replicas: (0..)
+            .zip(clients)
+            .map(|(position, client)| Replica::new(format!("replica-{position}"), client))
+            .collect(),
+        closed: CancellationToken::new(),
+        model: model.into(),
+        next: AtomicUsize::new(0),
+    }
+}
+
 #[tokio::test]
 async fn new_sessions_follow_load_and_open_sessions_stay_on_their_replica() {
     let (a, estimate) = replica(b"a", 1).await;
     let (b, _) = replica(b"b", 20).await;
-    let policy = Policy {
-        clients: vec![a, b],
-        closed: CancellationToken::new(),
-        model: "test".into(),
-        next: AtomicUsize::new(0),
-    };
+    let policy = pool("test", vec![a, b]);
     let input = || {
         Context::new(RequestStream::new(Box::pin(futures::stream::iter([
             ActionFrame::binary(vec![0x80]),
@@ -121,13 +129,8 @@ async fn a_stalled_replica_does_not_delay_session_selection() {
     });
     let stalled = Client::new(Endpoint::from_shared(stalled_url).unwrap().connect_lazy());
     let (healthy, _) = replica(b"healthy", 5).await;
-    let policy = Policy {
-        // Rotation 0 probes the stalled replica first.
-        clients: vec![stalled, healthy],
-        closed: CancellationToken::new(),
-        model: "test".into(),
-        next: AtomicUsize::new(0),
-    };
+    // Rotation 0 probes the stalled replica first.
+    let policy = pool("test", vec![stalled, healthy]);
     let started = tokio::time::Instant::now();
     let (_, info) = policy.select(0).await.unwrap();
     assert_eq!(info.metadata.as_ref(), b"healthy");
@@ -136,6 +139,23 @@ async fn a_stalled_replica_does_not_delay_session_selection() {
         "took {:?}",
         started.elapsed()
     );
+}
+
+#[tokio::test]
+async fn a_pool_that_cannot_serve_says_why_for_each_replica() {
+    let (other_model, _) = replica(b"a", 1).await;
+    let down = Client::new(Endpoint::from_static("http://127.0.0.1:1").connect_lazy());
+    let error = pool("robot-policy", vec![other_model, down])
+        .select(0)
+        .await
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(
+        error.contains(r#"replica-0: serves model "test""#),
+        "{error}"
+    );
+    assert!(error.contains("replica-1: Unavailable"), "{error}");
 }
 
 #[tokio::test]
