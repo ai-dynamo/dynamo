@@ -878,6 +878,10 @@ shared:
   owners:
   - runtime
   - observability
+- glob: lib/runtime/src/logging/
+  owners:
+  - runtime
+  - observability
 - glob: lib/runtime/src/system_health.rs
   owners:
   - runtime
