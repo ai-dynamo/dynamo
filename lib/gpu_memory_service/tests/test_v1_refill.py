@@ -327,6 +327,86 @@ def test_donor_serves_its_engine_rank_not_its_gpu_index(monkeypatch, tmp_path):
     assert (parsed.value.args[0].device, parsed.value.args[0].rank) == (3, 6)
 
 
+def test_donor_answers_on_its_rank_port_not_its_device_port(monkeypatch):
+    """A donor on device 3 holding rank 6 serves rank 6 where peers dial it:
+    MX_WORKER_GRPC_PORT + 6, while its tensors stay on device 3."""
+    pytest.importorskip("modelexpress")
+    from gpu_memory_service.v1.snapshot import mx_source
+    from modelexpress import envs as mx_envs
+    from modelexpress.load_strategy import base as mx_base
+    from modelexpress.metadata import publish as mx_publish
+
+    published = {}
+
+    def publish(mx_client, manager, tensors, worker_rank, device_id, *args, **kw):
+        published.update(
+            rank=worker_rank,
+            device=device_id,
+            port=mx_envs.MX_WORKER_GRPC_PORT + device_id,
+        )
+
+    vmm = SimpleNamespace(
+        ensure_initialized=lambda: None,
+        runtime_set_device=lambda device: None,
+        get_allocation_granularity=lambda device: 4096,
+    )
+    record = SimpleNamespace(aligned_size=4096)
+    monkeypatch.setenv("MX_WORKER_GRPC_PORT", "6555")
+    monkeypatch.setattr(mx_source, "get_vmm", lambda: vmm)
+    monkeypatch.setattr(torch.cuda, "set_device", lambda device: None)
+    monkeypatch.setattr(mx_source, "_GMSClientSession", lambda *args: Mock())
+    monkeypatch.setattr(mx_source, "_verify_session_device", lambda *args: None)
+    monkeypatch.setattr(mx_source, "_list_allocations", lambda session: [record])
+    monkeypatch.setattr(
+        mx_source, "_map_export", lambda *args: (SimpleNamespace(base=0x1000),)
+    )
+    monkeypatch.setattr(mx_source, "_release_mapping", lambda *args: None)
+    monkeypatch.setattr(mx_source, "byte_tensors", lambda extents, device: {})
+    monkeypatch.setattr(
+        mx_source,
+        "mx_load_context",
+        lambda config, rank, device, tensors: SimpleNamespace(
+            nixl_manager=Mock(),
+            worker_rank=rank,
+            device_id=device,
+            tensors=tensors,
+            mx_client=Mock(),
+            identity=Mock(),
+            worker_id="w",
+            accelerator_backend=SimpleNamespace(name="cuda"),
+        ),
+    )
+    monkeypatch.setattr(mx_base, "register_tensors", lambda *args, **kw: None)
+    monkeypatch.setattr(mx_base, "unpublish_metadata", lambda ctx: None)
+    monkeypatch.setattr(mx_publish, "publish_metadata_and_ready", publish)
+    stop = threading.Event()
+    stop.set()
+
+    mx_source.serve("unused.sock", 3, 6, {"mx_source_key": "k"}, stop)
+
+    assert published == {"rank": 6, "device": 3, "port": 6555 + 6}
+
+
+def test_donor_main_serves_the_given_rank(monkeypatch):
+    """`--device 3 --rank 6` serves rank 6 from GMS device 3's GPU."""
+    from gpu_memory_service.v1.snapshot import mx_source
+
+    served = []
+    monkeypatch.setattr(mx_source, "init_vmm", lambda kind: None)
+    monkeypatch.setattr(mx_source.signal, "signal", lambda *args: None)
+    monkeypatch.setattr(mx_source.device_identity, "gpu_uuid", lambda d: f"GPU-{d}")
+    monkeypatch.setattr(
+        mx_source.device_identity, "get_socket_path", lambda uuid, kind: "s.sock"
+    )
+    monkeypatch.setattr(mx_source.device_identity, "cuda_ordinal", lambda uuid: 1)
+    monkeypatch.setattr(
+        mx_source, "serve", lambda path, device, rank, *args: served.append(rank)
+    )
+    mx_source.main(["--device", "3", "--rank", "6", "--source-key", "k"])
+    mx_source.main(["--device", "3", "--source-key", "k"])
+    assert served == [6, 3]
+
+
 def test_donor_refuses_a_rank_without_a_device():
     from gpu_memory_service.v1.snapshot import mx_source
 

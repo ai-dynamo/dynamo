@@ -87,7 +87,9 @@ def engine_rank() -> int:
     """
     import torch.distributed as dist
 
-    # An engine of one process starts no process group and holds one shard.
+    # An engine of one process starts no process group and holds one shard. A
+    # multi-rank engine without one would serve every shard as rank 0, which
+    # the restore's checksum refuses.
     return dist.get_rank() if dist.is_initialized() else 0
 
 

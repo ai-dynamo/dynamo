@@ -44,6 +44,7 @@ def serve(
     stop: threading.Event,
 ) -> None:
     import torch
+    from modelexpress import envs as mx_envs
     from modelexpress.load_strategy.base import register_tensors, unpublish_metadata
     from modelexpress.metadata.publish import publish_metadata_and_ready
 
@@ -75,6 +76,11 @@ def serve(
         resources.callback(ctx.nixl_manager.shutdown)
         # Stop advertising the source before its agent and mappings go away.
         resources.callback(unpublish_metadata, ctx)
+        # ModelExpress listens on MX_WORKER_GRPC_PORT + device_id while peers
+        # dial MX_WORKER_GRPC_PORT + rank, so move this process's base.
+        os.environ["MX_WORKER_GRPC_PORT"] = str(
+            mx_envs.MX_WORKER_GRPC_PORT + rank - ctx.device_id
+        )
         # publish_metadata() only logs a failure, which would leave this
         # process serving nothing. This raises instead.
         publish_metadata_and_ready(
