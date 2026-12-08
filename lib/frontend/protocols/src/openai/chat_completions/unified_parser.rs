@@ -2488,10 +2488,20 @@ impl StructuredJsonAfter {
         mut parse: impl FnMut(&str) -> Result<Vec<UnifiedParserEvent>, E>,
     ) -> Result<(Vec<UnifiedParserEvent>, Option<StructuredJsonDocument>), E> {
         let mut events = Vec::new();
-        while !self.held.is_empty() {
+        let mut consumed = 0;
+        while consumed < self.held.len() {
             if let Some(mut document) = self.probe.take() {
-                let end = self.held.chars().next().map_or(0, char::len_utf8);
-                let prefix = &self.held[..end];
+                let remaining = &self.held[consumed..];
+                let whitespace = remaining
+                    .bytes()
+                    .take_while(|byte| matches!(*byte, b' ' | b'\r' | b'\n' | b'\t'))
+                    .count();
+                let end = if whitespace > 0 {
+                    whitespace
+                } else {
+                    remaining.chars().next().map_or(0, char::len_utf8)
+                };
+                let prefix = &remaining[..end];
                 let scan = document.scan(prefix);
                 if !matches!(
                     scan,
@@ -2504,9 +2514,14 @@ impl StructuredJsonAfter {
                         && parsed.iter().any(|event| {
                             matches!(event, UnifiedParserEvent::Text(text) if text.ends_with(prefix))
                         });
-                    events.extend(parsed);
-                    self.held.drain(..end);
+                    if events.is_empty() {
+                        events = parsed;
+                    } else {
+                        events.extend(parsed);
+                    }
+                    consumed += end;
                     if answer {
+                        self.held.drain(..consumed);
                         return Ok((events, Some(document)));
                     }
                     if matches!(scan, JsonDocumentScan::Pending) {
@@ -2515,21 +2530,33 @@ impl StructuredJsonAfter {
                     continue;
                 }
             }
-            if let Some(at) = self.held.find(self.closer) {
+            let remaining = &self.held[consumed..];
+            if let Some(at) = remaining.find(self.closer) {
                 let end = at + self.closer.len();
-                events.extend(parse(&self.held[..end])?);
-                self.held.drain(..end);
+                let parsed = parse(&remaining[..end])?;
+                if events.is_empty() {
+                    events = parsed;
+                } else {
+                    events.extend(parsed);
+                }
+                consumed += end;
                 self.probe = Some(StructuredJsonDocument::default());
                 continue;
             }
             let end = (1..self.closer.len())
                 .rev()
-                .find(|length| self.held.ends_with(&self.closer[..*length]))
-                .map_or(self.held.len(), |length| self.held.len() - length);
-            events.extend(parse(&self.held[..end])?);
-            self.held.drain(..end);
+                .find(|length| remaining.ends_with(&self.closer[..*length]))
+                .map_or(remaining.len(), |length| remaining.len() - length);
+            let parsed = parse(&remaining[..end])?;
+            if events.is_empty() {
+                events = parsed;
+            } else {
+                events.extend(parsed);
+            }
+            consumed += end;
             break;
         }
+        self.held.drain(..consumed);
         Ok((events, None))
     }
 }
