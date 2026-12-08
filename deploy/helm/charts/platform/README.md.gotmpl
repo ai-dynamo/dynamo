@@ -253,6 +253,22 @@ this upgrade. Step 2 removes it before the upgrade, and step 5 creates it again.
 
 #### Dependency compatibility
 
+##### Snapshot 0.3.2
+
+**Change:** The platform chart bundles Snapshot 0.3.2. The Dynamo operator
+requires new snapshots after the upgrade.
+
+**Affected:** Deployments that use Snapshot for worker startup.
+
+**Action:** Upgrade external Snapshot installations to 0.3.2 or later before
+upgrading Dynamo. With the bundled chart, use `--reset-then-reuse-values`
+and migrate any custom Snapshot timeout keys. Recreate explicitly referenced
+snapshots and update their `checkpointRef`. See the [Snapshot upgrade guide](https://github.com/ai-dynamo/dynamo/blob/main/docs/fern/pages/kubernetes/model-deployment/model-loading/snapshot.mdx#upgrade-from-snapshot-020).
+
+**Existing deployments:** Dynamo takes new automatic snapshots. During capture,
+`WaitForCheckpoint` components have zero serving workers and `Immediate`
+components start their workers cold.
+
 ##### AISimulate 0.15.0.dev202612010000000115
 
 **Change:** Dynamo now pins AISimulate `0.15.0.dev202612010000000115`, replacing

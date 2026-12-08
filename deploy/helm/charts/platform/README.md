@@ -253,6 +253,22 @@ this upgrade. Step 2 removes it before the upgrade, and step 5 creates it again.
 
 #### Dependency compatibility
 
+##### Snapshot 0.3.2
+
+**Change:** The platform chart bundles Snapshot 0.3.2. The Dynamo operator
+requires new snapshots after the upgrade.
+
+**Affected:** Deployments that use Snapshot for worker startup.
+
+**Action:** Upgrade external Snapshot installations to 0.3.2 or later before
+upgrading Dynamo. With the bundled chart, use `--reset-then-reuse-values`
+and migrate any custom Snapshot timeout keys. Recreate explicitly referenced
+snapshots and update their `checkpointRef`. See the [Snapshot upgrade guide](https://github.com/ai-dynamo/dynamo/blob/main/docs/fern/pages/kubernetes/model-deployment/model-loading/snapshot.mdx#upgrade-from-snapshot-020).
+
+**Existing deployments:** Dynamo takes new automatic snapshots. During capture,
+`WaitForCheckpoint` components have zero serving workers and `Immediate`
+components start their workers cold.
+
 ##### AISimulate 0.15.0.dev202612010000000115
 
 **Change:** Dynamo now pins AISimulate `0.15.0.dev202612010000000115`, replacing
@@ -1122,7 +1138,7 @@ Kubernetes: `>=1.30.0-0`
 | https://charts.bitnami.com/bitnami | etcd | 12.0.18 |
 | https://nats-io.github.io/k8s/helm/charts/ | nats | 1.3.2 |
 | oci://ghcr.io/ai-dynamo/grove | grove(grove-charts) | v0.2.1-beta1 |
-| oci://ghcr.io/ai-dynamo/snapshot | snapshot | 0.3.0 |
+| oci://ghcr.io/ai-dynamo/snapshot | snapshot | 0.3.2 |
 | oci://ghcr.io/kai-scheduler/kai-scheduler | kai-scheduler | 0.19.1 |
 
 ## Values

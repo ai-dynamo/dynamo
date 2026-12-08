@@ -22,8 +22,8 @@ github.com/ai-dynamo/grove/operator/api v0.2.1-beta1 h1:fJ3amAPIjEq+uI4ahl8X3tTQ
 github.com/ai-dynamo/grove/operator/api v0.2.1-beta1/go.mod h1:GnZiWRtjZs5GTEKJwhN/iO7DNrVgVIj+niYQVkIGiFY=
 github.com/ai-dynamo/modelexpress/modelexpress_client/go v0.0.0-20261002171923-ac6d03a87a55 h1:Kk9yUPloFZuSSry7P79fXrI7rAvfW/ywjaeOGeE2LEo=
 github.com/ai-dynamo/modelexpress/modelexpress_client/go v0.0.0-20261002171923-ac6d03a87a55/go.mod h1:gmv3oYWWMcnFRaNH3Ij7oaXZPo5Xkrd0rdN0ry6TMkQ=
-github.com/ai-dynamo/snapshot/api v0.3.0 h1:thZHBkBMJc+eA9vnYurrRxDcNoH29BxIuF8r9Ik8DZY=
-github.com/ai-dynamo/snapshot/api v0.3.0/go.mod h1:3281f6BV2R0XYAa2pTvYuNJcorgoUscVDeja0afhZV4=
+github.com/ai-dynamo/snapshot/api v0.3.2 h1:xSxhIztV8eqdZSXT0YvAX1bYn5QuRiMqhGEW0bLqWbQ=
+github.com/ai-dynamo/snapshot/api v0.3.2/go.mod h1:u5TRyTVcEJ9FGgPbYUtgsAD2FMR1sluKcV8+yf+2iTg=
 github.com/antlr4-go/antlr/v4 v4.13.1 h1:SqQKkuVZ+zWkMMNkjy5FZe5mr5WURWnlpmOuzYWrPrQ=
 github.com/antlr4-go/antlr/v4 v4.13.1/go.mod h1:GKmUxMtwp6ZgGwZSva4eWPC5mS6vUAmOABFgjdkM7Nw=
 github.com/armon/go-socks5 v0.0.0-20160902184237-e75332964ef5 h1:0CwZNZbxp69SHPdPJAN/hZIm0C4OItdklCFmMRWYpio=
