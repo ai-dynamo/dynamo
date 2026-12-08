@@ -39,7 +39,7 @@ The protocol ceiling of 255 candidates is not a guarantee that every backend or 
 
 Question branches in one request share a cache namespace and are pinned to the first branch's worker. Separate API calls receive different random cache namespaces, so repeated inputs do not reuse another request's cached prefixes. Trusted tenant-scoped cross-request reuse is not supported by this profile.
 
-### Canonical Decision Workers
+### Canonical decision workers
 
 A worker adapter can advertise `worker_canonical_decision_v1` after initializing its executor. It must be an aggregated worker without required peers. Dynamo sends the complete validated request with the resolved model name and the input-token budget. The adapter must enforce that limit and the model context limit before starting inference, bound its own preparation work, and cancel and settle engine requests before releasing worker capacity. Use a fresh worker-controlled cache scope per request or disable caching. Caller metadata cannot establish a cache scope. Report measured usage for the complete request.
 
