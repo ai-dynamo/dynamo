@@ -120,9 +120,7 @@ def state_agent_descriptors(engine, config) -> list[dict]:
     if set(raw_sources) != set(sources):
         raise ValueError("KVCR inventory requires a reported raw event source per rank")
     engine_owned_mm_identity = sglang_has_wide_mm_pad_values()
-    mm_request_cache_scope = supports_mm_request_cache_scope(
-        engine, getattr(server_args, "kv_events_config", None)
-    )
+    mm_request_cache_scope = supports_mm_request_cache_scope(engine, server_args)
     descriptors = []
     owners = set()
     for rank, source in sorted(sources.items()):

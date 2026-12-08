@@ -1530,9 +1530,10 @@ def test_request_media_scope_requires_complete_wire_contract(
     )
     config = json.dumps({"format": event_format}) if event_format else None
     engine = LabelEngine() if labels else LegacyEngine()
-    assert supports_mm_request_cache_scope(engine, config) is (
-        expected and skip_hash not in ("1", "true")
-    )
+    engine.tokenizer_manager = SimpleNamespace(mm_processor=object())
+    assert supports_mm_request_cache_scope(
+        engine, SimpleNamespace(kv_events_config=config)
+    ) is (expected and skip_hash not in ("1", "true"))
 
 
 @pytest.mark.parametrize("layout", ["current", "legacy"])

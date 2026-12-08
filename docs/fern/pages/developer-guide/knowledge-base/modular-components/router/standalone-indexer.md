@@ -93,9 +93,11 @@ Each partition with translated sources takes its own checkpoint. Its listeners p
 
 A translated source with a compatible checkpoint resumes from its saved cursor. Without one, it clears the rank's recovered entries before admitting fresh stores. Registration can wait for the partition's reset queue. Native-only partitions keep their existing recovery behavior.
 
+Dynamo v1.7.1 native snapshots omit cache-group metadata. After restoring one of these snapshots, an indexer can miss an eviction that names only the group ID until a live store identifies the group's type.
+
 When a worker reuses a rank, registration waits for the previous listener to stop and its entries to be removed. Cleanup continues if the caller disconnects. A native worker joining a partition that already uses canonical IDs learns its engine's IDs from fresh stores. The indexer can issue transfer hints once it has the selected source's full native chain.
 
-To enable `mm_request_cache_scope` after other native listeners have started indexing that partition, use a separate `routing_group` or drain those listeners first. This keeps the two block-ID schemes from sharing live native tree entries.
+When scoped registration succeeds, the indexer retires recovered native ranks in that partition that have no local listener. Registered native listeners with indexed blocks, including blocks restored from a peer, still require draining. Independently owned cache entries also remain in the partition. Drain these entries or use a separate `routing_group` before enabling `mm_request_cache_scope`.
 
 ### Peer Management
 
@@ -284,7 +286,7 @@ For initial `--workers`, the indexer's `--idempotent-stores` flag applies to eve
 
 #### Multimodal Event Sources
 
-For direct sources using [wide-token SGLang builds](../backends/sglang/multimodal.md#wide-token-sglang-builds), set `engine_owned_mm_identity` to `true` in each source's registration. The indexer excludes media blocks and their descendants from predicted cache hits. For sources meeting the complete [routing-label and request-scope contract](../backends/sglang/multimodal.md#routing-labels), also set `mm_request_cache_scope: true` to enable span translation and canonical IDs. This independent boolean defaults to `false`; wide-pad exclusion alone preserves native text IDs. Leave it `false` for legacy sources whose media tokens already match Dynamo's routing tokens. Like other SGLang sources, these also set [`idempotent_stores`](#repeated-block-stores).
+For direct sources using [wide-token SGLang builds](../backends/sglang/multimodal.md#wide-token-sglang-builds), set `engine_owned_mm_identity` to `true` in each source's registration. The indexer excludes media blocks and their descendants from predicted cache hits. For sources meeting the complete [routing-label and request-scope contract](../backends/sglang/multimodal.md#routing-labels), also set `mm_request_cache_scope: true` to enable span translation and canonical IDs. This independent boolean defaults to `false`; wide-pad exclusion alone preserves native text IDs. Leave it `false` for text-only models and for legacy sources whose media tokens already match Dynamo's routing tokens. Like other SGLang sources, these also set [`idempotent_stores`](#repeated-block-stores).
 
 ```bash
 curl -X POST http://localhost:8090/register \

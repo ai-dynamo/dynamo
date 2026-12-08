@@ -25,7 +25,7 @@ from dynamo.sglang.kv_hints import (
 # Marker-only collection may provide only partial SGLang stubs.
 _register_import_error = None
 try:
-    from dynamo.sglang import register
+    from dynamo.sglang import _compat, register
 except ImportError as exc:
     register = None
     _register_import_error = exc
@@ -41,12 +41,14 @@ pytestmark = [
 
 
 class _HintEngine:
-    async def async_generate(self, *, kv_hints=None):
+    tokenizer_manager = SimpleNamespace(mm_processor=None)
+
+    async def async_generate(self, *, kv_hints=None, mm_routing_labels=None):
         return kv_hints
 
 
 class _CanonicalHintEngine(_HintEngine):
-    pass
+    tokenizer_manager = SimpleNamespace(mm_processor=object())
 
 
 class _OldEngine:
@@ -222,6 +224,7 @@ def test_registration_requires_a_hint_forwarding_hicache_worker(
             "page_size": 64,
             "model_path": "test-model",
             "served_model_name": "test-model",
+            "kv_events_config": '{"format": "dynamo"}',
             # Publication must not parse config or derive ports from it.
             "hicache_storage_backend_extra_config": "not JSON",
             **change,
@@ -237,14 +240,17 @@ def test_registration_requires_a_hint_forwarding_hicache_worker(
     register_model = AsyncMock()
     monkeypatch.setattr(register, "register_model", register_model)
     canonical = engine_type is _CanonicalHintEngine
+    monkeypatch.delenv("SGLANG_MM_SKIP_COMPUTE_HASH", raising=False)
     monkeypatch.setattr(
-        register, "supports_mm_request_cache_scope", lambda *_: canonical
+        _compat,
+        "BlockStored",
+        SimpleNamespace(__struct_fields__=("request_cache_salt",)),
     )
     dynamo_args = SimpleNamespace(
         use_sglang_tokenizer=False,
         model_source_uri=None,
         custom_jinja_template=None,
-        use_kv_events=canonical,
+        use_kv_events=True,
     )
     kwargs = {"forwards_kv_hints": True} if forwards_kv_hints else {}
     engine = engine_type()
@@ -276,6 +282,13 @@ def test_registration_requires_a_hint_forwarding_hicache_worker(
         )
     )
     register_model.assert_awaited_once()
+    identity = register_model.await_args.kwargs["indexer_identity"]
+    if canonical:
+        assert (
+            identity["semantics"]["kv_event_block_id_scheme"] == "dynamo-canonical-v1"
+        )
+    else:
+        assert identity is None
     metadata = {
         key: value
         for key, value in metadata.items()

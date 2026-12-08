@@ -7,6 +7,7 @@ use anyhow::{Context, Result};
 use serde::Deserialize;
 
 use dynamo_kv_events::event::RouterEvent;
+use dynamo_kv_events::residency::ResidencyOwner;
 use dynamo_router_protocol::identity::RoutingPartitionId;
 
 use super::registry::{IndexRegistry, WorkerRegistry};
@@ -156,15 +157,19 @@ async fn apply_dump_inner(
             let recovered: HashSet<_> = entry
                 .normalization_state
                 .iter()
-                .map(|snapshot| WorkerWithDpRank::new(snapshot.worker_id, snapshot.dp_rank))
+                .map(|snapshot| {
+                    ResidencyOwner::Worker(WorkerWithDpRank::new(
+                        snapshot.worker_id,
+                        snapshot.dp_rank,
+                    ))
+                })
                 .collect();
-            let owner =
-                |event: &RouterEvent| WorkerWithDpRank::new(event.worker_id, event.event.dp_rank);
             let mut legacy = HashMap::new();
             for event in &entry.events {
-                let worker = owner(event);
-                if !recovered.contains(&worker) {
-                    *legacy.entry(worker).or_insert(false) |= event.block_id_mapping.is_some();
+                if let Ok(owner) = event.residency_owner()
+                    && !recovered.contains(&owner)
+                {
+                    *legacy.entry(owner).or_insert(false) |= event.block_id_mapping.is_some();
                 }
             }
             if !recovered.is_empty() || legacy.values().any(|&translated| translated) {
@@ -173,14 +178,16 @@ async fn apply_dump_inner(
             if indexer.has_routing_block_ids() {
                 // A native-only peer cannot supply the aliases for these rows.
                 // The listener rebuilds them from native stores once it registers.
-                entry
-                    .events
-                    .retain(|event| legacy.get(&owner(event)) != Some(&false));
+                entry.events.retain(|event| {
+                    !event
+                        .residency_owner()
+                        .is_ok_and(|owner| legacy.get(&owner) == Some(&false))
+                });
             }
             listeners.legacy_recovered.lock().extend(
                 legacy
                     .into_iter()
-                    .map(|(worker, translated)| ((key.clone(), worker), translated)),
+                    .map(|(owner, translated)| ((key.clone(), owner), translated)),
             );
             listeners.retain_recovery_snapshots(&key, entry.normalization_state);
         }
@@ -282,6 +289,71 @@ mod tests {
                 .await
                 .unwrap()
                 .is_empty()
+        );
+        cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn recovered_cache_owner_is_independent_of_worker_zero() {
+        use dynamo_router_protocol::identity::{
+            CacheOwnerId, CacheSemanticsId, ClusterId, IdentitySource, IndexerDomainId, PoolId,
+            RoutingScopeId, StableDpSlotId,
+        };
+        let owner = CacheOwnerId::new(
+            PoolId::new(
+                IndexerDomainId::new(
+                    CacheSemanticsId::new([1; 16], IdentitySource::Explicit),
+                    RoutingScopeId::new([2; 16], IdentitySource::Explicit),
+                ),
+                ClusterId::new(3),
+            ),
+            StableDpSlotId::new([4; 16], IdentitySource::Explicit),
+        );
+        let native = store_event(0, 0, 0, &[], &[11], StorageTier::Device);
+        let shared =
+            RouterEvent::with_cache_owner(0, native.event.clone(), StorageTier::HostPinned, owner);
+        let dump = HashMap::from([(
+            "model:default".into(),
+            DumpEntry {
+                block_size: 4,
+                events: vec![native, shared],
+                normalization_state: vec![],
+            },
+        )]);
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let local = WorkerRegistry::new_with_cancel_token(1, cancel.clone());
+        apply_dump(dump, local.index(), Some(&local)).await.unwrap();
+        let context = zmq::Context::new();
+        let publisher = context.socket(zmq::PUB).unwrap();
+        publisher.bind("tcp://127.0.0.1:*").unwrap();
+        let endpoint = publisher.get_last_endpoint().unwrap().unwrap();
+        let register = |worker, scoped| {
+            local.register(
+                worker,
+                endpoint.clone(),
+                0,
+                "model".into(),
+                "default".into(),
+                4,
+                None,
+                scoped,
+                scoped,
+                true,
+            )
+        };
+        register(0, false).await.unwrap();
+        local.deregister(0, "model", "default").await.unwrap();
+        assert!(register(1, true).await.is_err());
+        let index = local
+            .index()
+            .indexer(&RoutingPartitionId::new("model", "default"))
+            .unwrap();
+        let remaining = index.dump_events().await.unwrap();
+        assert!(!index.has_routing_block_ids());
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(
+            remaining[0].residency_owner().unwrap(),
+            ResidencyOwner::CacheOwner(owner)
         );
         cancel.cancel();
     }

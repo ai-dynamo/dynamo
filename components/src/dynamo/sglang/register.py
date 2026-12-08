@@ -270,9 +270,7 @@ async def _register_model_with_runtime_config(
     canonical_block_ids = (
         engine is not None
         and dynamo_args.use_kv_events
-        and supports_mm_request_cache_scope(
-            engine, getattr(server_args, "kv_events_config", None)
-        )
+        and supports_mm_request_cache_scope(engine, server_args)
     )
     if runtime_config is not None and forwards_kv_hints:
         publish_kvcr_hint_capabilities(

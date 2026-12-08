@@ -8,6 +8,7 @@ use std::sync::atomic::Ordering;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
+use dynamo_kv_events::residency::ResidencyOwner;
 use dynamo_kv_events::zmq_wire::{ZmqEventNormalizer, ZmqNormalizerSnapshot};
 use dynamo_router_protocol::identity::RoutingPartitionId;
 use dynamo_router_protocol::worker::{WorkerId, WorkerWithDpRank};
@@ -97,15 +98,17 @@ impl WorkerRegistry {
         worker_id: WorkerId,
         dp_rank: Option<u32>,
     ) {
-        let retain = |(source_key, worker): &(RoutingPartitionId, WorkerWithDpRank)| {
+        let retain = |source_key: &RoutingPartitionId, worker: WorkerWithDpRank| {
             source_key != key
                 || worker.worker_id != worker_id
                 || dp_rank.is_some_and(|rank| rank != worker.dp_rank)
         };
-        self.recovered.lock().retain(|source, _| retain(source));
+        self.recovered
+            .lock()
+            .retain(|(key, worker), _| retain(key, *worker));
         self.legacy_recovered
             .lock()
-            .retain(|source, _| retain(source));
+            .retain(|(key, owner), _| owner.as_worker().is_none_or(|worker| retain(key, worker)));
     }
 
     pub(super) async fn restore_listener(
@@ -118,10 +121,11 @@ impl WorkerRegistry {
         let worker = WorkerWithDpRank::new(worker_id, dp_rank);
         let indexer = record.indexer();
         let source = (key.clone(), worker);
+        let owner = (key.clone(), ResidencyOwner::Worker(worker));
         // A cancelled registration must leave enough peer state for the retry
         // to clear the old aliases or resume the matching checkpoint.
         let snapshot = self.recovered.lock().get(&source).cloned();
-        let legacy = self.legacy_recovered.lock().get(&source).copied();
+        let legacy = self.legacy_recovered.lock().get(&owner).copied();
         if let Some(snapshot) = snapshot
             .as_ref()
             .filter(|snapshot| snapshot.matches(record))
@@ -139,16 +143,20 @@ impl WorkerRegistry {
                 .watermark
                 .store(snapshot.watermark, Ordering::Release);
             self.recovered.lock().remove(&source);
-            self.legacy_recovered.lock().remove(&source);
+            self.legacy_recovered.lock().remove(&owner);
             return Ok(());
         }
 
-        let routing_ids =
-            indexer.has_routing_block_ids() || snapshot.is_some() || legacy == Some(true);
-        if record.mm_request_cache_scope || snapshot.is_some() || (routing_ids && legacy.is_some())
+        let partition_uses_routing_ids = indexer.has_routing_block_ids();
+        let routing_ids = partition_uses_routing_ids || snapshot.is_some() || legacy == Some(true);
+        if record.mm_request_cache_scope && !partition_uses_routing_ids {
+            self.prepare_scoped_partition(key, &indexer, worker).await?;
+        } else if record.mm_request_cache_scope
+            || snapshot.is_some()
+            || (routing_ids && legacy.is_some())
         {
             indexer
-                .reset_worker_dp_rank_and_wait(worker_id, dp_rank)
+                .remove_worker_dp_rank_and_wait(worker_id, dp_rank)
                 .await?;
             if snapshot.is_some() || legacy.is_some() {
                 tracing::warn!(
@@ -175,7 +183,7 @@ impl WorkerRegistry {
         // A native-only peer restores rows without a cursor. Leave that source
         // visible to a future mode switch until the rank is retired.
         if legacy.is_some() && (routing_ids || record.mm_request_cache_scope) {
-            self.legacy_recovered.lock().remove(&source);
+            self.legacy_recovered.lock().remove(&owner);
         }
         if record.checkpoint_block_ids.load(Ordering::Acquire) {
             // Later registrations must see the partition's ID scheme even if

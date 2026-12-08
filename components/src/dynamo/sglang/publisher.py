@@ -427,7 +427,7 @@ class DynamoSglangPublisher:
             # Accepted caller hashes also produce wide values on non-Kimi models.
             engine_owned_mm_identity = sglang_has_wide_mm_pad_values()
             mm_request_cache_scope = supports_mm_request_cache_scope(
-                self.engine, self.server_args.kv_events_config
+                self.engine, self.server_args
             )
 
             # Determine DP attention configuration

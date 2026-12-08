@@ -374,6 +374,18 @@ impl Indexer {
         }
     }
 
+    /// Enable canonical IDs after retiring every native source, with their writers
+    /// quiesced. A concurrent tree can retain unowned edges until its next sweep.
+    pub fn enable_routing_block_ids_after_retirement(&self) -> bool {
+        if let Self::Concurrent { primary, .. } = self
+            && !primary.backend().discard_retired_native_roots()
+        {
+            return false;
+        }
+        self.mark_routing_block_ids();
+        true
+    }
+
     fn block_id_tables(
         &self,
     ) -> Option<(&crate::native_block_ids::NativeBlockIds, &LowerTierIndexers)> {
@@ -775,8 +787,8 @@ impl Indexer {
         Ok(())
     }
 
-    /// Cold-reset one logical rank and wait until every local tier (and the
-    /// side indexer) has completed the removal.
+    /// Reset one logical rank's cache while preserving its recurrent layout
+    /// for the same source. Wait for every local tier and the side indexer.
     pub async fn reset_worker_dp_rank_and_wait(
         &self,
         worker_id: WorkerId,
@@ -789,6 +801,31 @@ impl Indexer {
                 .wait()
                 .await?;
         }
+        self.clear_rank_residency_and_wait(worker_id, dp_rank).await
+    }
+
+    /// Retire a source before reusing its worker ID and rank. Its cache and
+    /// recurrent layout must both be gone before the replacement can publish.
+    pub async fn remove_worker_dp_rank_and_wait(
+        &self,
+        worker_id: WorkerId,
+        dp_rank: DpRank,
+    ) -> Result<(), KvRouterError> {
+        if let Self::Single { lower_tier, .. } | Self::Concurrent { lower_tier, .. } = self {
+            lower_tier
+                .checkpoint_lanes()
+                .remove_worker_rank(WorkerWithDpRank::new(worker_id, dp_rank))?
+                .wait()
+                .await?;
+        }
+        self.clear_rank_residency_and_wait(worker_id, dp_rank).await
+    }
+
+    async fn clear_rank_residency_and_wait(
+        &self,
+        worker_id: WorkerId,
+        dp_rank: DpRank,
+    ) -> Result<(), KvRouterError> {
         match self {
             Self::Single {
                 primary,
@@ -1044,7 +1081,7 @@ impl Indexer {
         for indexer in lower_tier.all() {
             indexer.flush_and_wait().await?;
         }
-        Ok(())
+        lower_tier.checkpoint_lanes().flush().await
     }
 
     /// Dump every event tracked by this indexer in a form replayable by a
@@ -1353,10 +1390,44 @@ mod tests {
         for event in dump {
             target.try_apply_event(event).await.unwrap();
         }
-        flush(&target).await;
+        target.flush_residency_events().await.unwrap();
         assert!(has_checkpoint(&target, 77));
         assert!(!has_checkpoint(&target, 88));
         assert!(!has_checkpoint(&target, 99));
+    }
+
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn retired_rank_does_not_leave_a_recurrent_layout_in_peer_dumps(
+        #[values(1, 2)] threads: usize,
+    ) {
+        let index = create_indexer(4, threads);
+        let rank = WorkerWithDpRank::new(7, 0);
+        let sibling = WorkerWithDpRank::new(7, 1);
+        index.declare_recurrent_layout(rank);
+        index.declare_recurrent_layout(sibling);
+        let has_layout = |events: &[RouterEvent], worker: WorkerWithDpRank| {
+            events.iter().any(|event| {
+                event.kv_cache_group.is_some()
+                    && event.worker_id == worker.worker_id
+                    && event.event.dp_rank == worker.dp_rank
+            })
+        };
+        index.reset_worker_dp_rank_and_wait(7, 0).await.unwrap();
+        assert!(has_layout(&index.dump_events().await.unwrap(), rank));
+
+        index.remove_worker_dp_rank_and_wait(7, 0).await.unwrap();
+        // The replacement only publishes attention blocks.
+        index
+            .try_apply_event(store_event(7, 0, 1, &[], &[77], StorageTier::Device))
+            .await
+            .unwrap();
+        let dump = index.dump_events().await.unwrap();
+        assert!(!has_layout(&dump, rank));
+        assert!(has_layout(&dump, sibling));
+        assert!(dump.iter().any(|event| event.worker_id == 7
+            && event.event.dp_rank == 0
+            && event.kv_cache_group.is_none()));
     }
 
     /// A tagged event whose residency domain does not resolve is counted as

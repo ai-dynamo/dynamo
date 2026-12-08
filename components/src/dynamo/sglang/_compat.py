@@ -531,17 +531,30 @@ def supports_mm_routing_labels(engine: Any) -> bool:
     )
 
 
-def supports_mm_request_cache_scope(engine: Any, kv_events_config: str | None) -> bool:
-    """Whether request-wide routing salts survive the engine's media namespace."""
+def supports_mm_request_cache_scope(engine: Any, server_args: Any) -> bool:
+    """Whether this worker processes media with a routable request namespace."""
+    kv_events_config = getattr(server_args, "kv_events_config", None)
     if not kv_events_config or envs.SGLANG_MM_SKIP_COMPUTE_HASH.get():
         return False
     config = json.loads(kv_events_config)
     # SGLang 0.5.23 lacks the request namespace metadata from sglang#52712.
     # Remove the field probe once every supported engine includes that change.
-    return (
+    if not (
         config.get("format") == "dynamo"
         and "request_cache_salt" in BlockStored.__struct_fields__
         and supports_mm_routing_labels(engine)
+    ):
+        return False
+    manager = getattr(engine, "tokenizer_manager", None)
+    if manager is not None:
+        return getattr(manager, "mm_processor", None) is not None
+    # Non-leader nodes publish their local attention-DP ranks under the leader's
+    # worker ID. They have no tokenizer manager, so use the same conditions
+    # SGLang's TokenizerManager uses to initialize the shared model's processor.
+    return (
+        getattr(server_args, "node_rank", 0) > 0
+        and not getattr(server_args, "language_model_only", False)
+        and get_sglang_model_config(server_args).is_multimodal
     )
 
 

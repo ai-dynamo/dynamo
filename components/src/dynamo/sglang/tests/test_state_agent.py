@@ -17,7 +17,7 @@ from dynamo.llm import WorkerType
 
 pytest.importorskip("sglang")
 
-from dynamo.sglang import state_agent  # noqa: E402
+from dynamo.sglang import _compat, state_agent  # noqa: E402
 from dynamo.sglang.state_agent import (  # noqa: E402
     StateAgentLifecycle,
     state_agent_descriptors,
@@ -91,12 +91,17 @@ def test_descriptors_use_only_reported_sources(
     monkeypatch.setattr(
         state_agent, "sglang_has_wide_mm_pad_values", lambda: wide_pad_values
     )
-    monkeypatch.setattr(
-        state_agent,
-        "supports_mm_request_cache_scope",
-        lambda engine, config: request_scope,
-    )
     engine, config, source, _ = fixture()
+    monkeypatch.delenv("SGLANG_MM_SKIP_COMPUTE_HASH", raising=False)
+    fields = ("request_cache_salt",) if wide_pad_values else ()
+    monkeypatch.setattr(
+        _compat, "BlockStored", SimpleNamespace(__struct_fields__=fields)
+    )
+    config.server_args.kv_events_config = '{"format": "dynamo"}'
+    engine.async_generate = lambda mm_routing_labels=None: None
+    engine.tokenizer_manager = SimpleNamespace(
+        mm_processor=object() if request_scope else None
+    )
     (result,) = state_agent_descriptors(engine, config)
     assert result["cache_owner_id"] == source["cache_owner_id"]
     assert (

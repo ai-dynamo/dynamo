@@ -1889,6 +1889,7 @@ fn normalize_raw_batch(
             Err(
                 ZmqEventFilterReason::NonMainAttentionKind
                 | ZmqEventFilterReason::NonMainAttentionGroup
+                | ZmqEventFilterReason::UnscopedMultimodalRequest
                 | ZmqEventFilterReason::CheckpointUnchanged
                 | ZmqEventFilterReason::RecurrentPlaceholder
                 | ZmqEventFilterReason::RecurrentBlockSize,
@@ -2206,6 +2207,43 @@ mod tests {
                     ));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn unscoped_sglang_store_keeps_the_cache_owner_available() {
+        let worker = WorkerWithDpRank::new(17, 0);
+        for medium in ["CPU", "STORAGE"] {
+            let unscoped = serde_json::from_value(serde_json::json!({
+                "type": "BlockStored", "block_hashes": [101], "token_ids": [10, 11, 12, 13],
+                "block_size": 4, "medium": medium, "ownership": "kvcr",
+                "cache_salt": "sglang-mm-v1:image", "request_cache_salt": null
+            }))
+            .unwrap();
+            let mut owner = ZmqEventNormalizer::new(4)
+                .with_engine_owned_mm_identity(true)
+                .with_mm_request_cache_scope(true);
+            let normalized = normalize_raw_batch(
+                vec![unscoped, raw_store(Some(medium), Some("kvcr"), 102)],
+                worker,
+                4,
+                KvStateIngressProtocol::SglangHiCacheV1,
+                &mut ZmqEventNormalizer::new(4),
+                &mut owner,
+            );
+            assert_eq!(normalized.source_fault, None);
+            assert_eq!(normalized.cache_owner_fault, None);
+            let [event] = normalized.events.as_slice() else {
+                panic!("expected only the subsequent valid store on {medium}");
+            };
+            assert_eq!(
+                event.placement.residency_domain,
+                ResidencyDomain::CacheOwner
+            );
+            assert_eq!(
+                event.block_id_mapping.as_ref().unwrap().stored[0].native,
+                ExternalSequenceBlockHash(102)
+            );
         }
     }
 

@@ -726,10 +726,16 @@ def test_init_kv_event_publish_uses_worker_id_override(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "engine_owned, request_scope", [(False, False), (True, False), (True, True)]
+    "engine_owned, multimodal, language_model_only, request_scope",
+    [
+        (False, True, False, False),
+        (True, False, False, False),
+        (True, True, True, False),
+        (True, True, False, True),
+    ],
 )
-def test_init_kv_event_publish_passes_engine_owned_mm_identity(
-    monkeypatch, engine_owned, request_scope
+def test_nonleader_kv_publishers_use_the_leaders_media_mode(
+    monkeypatch, engine_owned, multimodal, language_model_only, request_scope
 ):
     calls = []
 
@@ -741,10 +747,10 @@ def test_init_kv_event_publish_passes_engine_owned_mm_identity(
     monkeypatch.setattr(
         publisher_mod, "sglang_has_wide_mm_pad_values", lambda: engine_owned
     )
+    monkeypatch.delenv("SGLANG_MM_SKIP_COMPUTE_HASH", raising=False)
+    fields = ("request_cache_salt",) if engine_owned else ()
     monkeypatch.setattr(
-        publisher_mod,
-        "supports_mm_request_cache_scope",
-        lambda engine, config: request_scope,
+        sglang_compat, "BlockStored", SimpleNamespace(__struct_fields__=fields)
     )
     monkeypatch.setattr(publisher_mod, "get_local_ip_auto", lambda: "127.0.0.1")
     monkeypatch.setattr(
@@ -763,12 +769,14 @@ def test_init_kv_event_publish_passes_engine_owned_mm_identity(
     )
     # A non-leader node skips the scheduler metrics sockets.
     server_args = SimpleNamespace(
-        kv_events_config='{"endpoint": "tcp://*:5557"}',
+        kv_events_config='{"endpoint": "tcp://*:5557", "format": "dynamo"}',
         page_size=16,
         dp_size=4,
         enable_dp_attention=True,
         nnodes=2,
         node_rank=1,
+        language_model_only=language_model_only,
+        get_model_config=lambda: SimpleNamespace(is_multimodal=multimodal),
     )
     config = SimpleNamespace(
         server_args=server_args,
@@ -779,7 +787,10 @@ def test_init_kv_event_publish_passes_engine_owned_mm_identity(
         ),
     )
     publisher = DynamoSglangPublisher(
-        engine=SimpleNamespace(),
+        engine=SimpleNamespace(
+            tokenizer_manager=None,
+            async_generate=lambda mm_routing_labels=None: None,
+        ),
         config=config,
         generate_endpoint=SimpleNamespace(),
         component_gauges=SimpleNamespace(),
