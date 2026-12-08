@@ -24,8 +24,10 @@ use dynamo_discovery::types::openai::chat_completions::{
     NvCreateChatCompletionRequest, OpenAIChatCompletionsStreamingEngine,
 };
 use dynamo_discovery::{ModelManager, ModelManagerError, ModelWatcher};
+use dynamo_kv_router::{config::KvRouterConfig, plugins::RouterPluginRegistry};
 use dynamo_metrics::request::Metrics;
 use dynamo_model_card::router_config::RouterConfig;
+use dynamo_router_host::plugins::install_router_plugin_registry;
 use dynamo_runtime::config::environment_names::runtime::DYN_RUNTIME_INHIBITED_DURATION_SECS;
 use dynamo_runtime::discovery::DiscoveryQuery;
 use dynamo_runtime::distributed::DistributedConfig;
@@ -522,6 +524,16 @@ async fn shutdown_lets_a_request_in_flight_finish_before_releasing_its_engine() 
 
 #[tokio::test]
 async fn kv_routing_scores_published_blocks_and_reaches_engines_without_publishers() {
+    let mut registry = RouterPluginRegistry::default();
+    dynamo_router_policies::register(&mut registry).unwrap();
+    assert!(install_router_plugin_registry(registry));
+    let policy_file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(
+        policy_file.path(),
+        "worker_selection:\n  aggregated: dynamo-default-cost-fn\n",
+    )
+    .unwrap();
+
     // `A` publishes its KV events on this socket; `B` advertises none.
     let context = zmq::Context::new();
     let publisher = context.socket(zmq::PUB).unwrap();
@@ -529,6 +541,11 @@ async fn kv_routing_scores_published_blocks_and_reaches_engines_without_publishe
     let kv_events = publisher.get_last_endpoint().unwrap().unwrap();
     let router_config = RouterConfig {
         router_mode: dynamo_runtime::pipeline::RouterMode::KV,
+        // The sequential requests below rely on sampling both idle engines on a tie.
+        kv_router_config: KvRouterConfig {
+            router_policy_config: Some(policy_file.path().display().to_string()),
+            ..Default::default()
+        },
         ..RouterConfig::default()
     };
     let frontend = Frontend::start_with(
