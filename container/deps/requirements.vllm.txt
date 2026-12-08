@@ -65,13 +65,13 @@ pyasn1>=0.6.5,<0.7
 # CUDA only: stripped for the XPU and CPU images in vllm_runtime.Dockerfile.
 pydantic==2.13.5
 pydantic-core==2.46.5
-# Direct runtime dependency for dynamo.vllm --realtime 24->16 kHz resampling
-# (previously pulled in transitively via vllm-omni).
-scipy==1.18.1
 PyNvVideoCodec==2.2.4
 # Dynamo installs with --no-deps, so declare the shared image-cache client
 # explicitly instead of relying on LMCache's unbounded transitive dependency.
 redis>=6.2.0,<9.0.0
+# Direct runtime dependency for dynamo.vllm --realtime 24->16 kHz resampling
+# (previously pulled in transitively via vllm-omni).
+scipy==1.18.1
 # The upstream vllm-openai base installs uv as a Python distribution. Nothing on
 # the runtime path imports it; refresh it to the current release line. uv has no
 # dependencies.
