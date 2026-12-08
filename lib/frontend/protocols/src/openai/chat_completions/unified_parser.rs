@@ -1486,6 +1486,14 @@ fn glm_owns_call(text: &str) -> bool {
     })
 }
 
+/// Start of a trailing owned call with no closer after it, which the response
+/// drops as unfinished.
+fn glm_trailing_open_call(content: &str) -> Option<usize> {
+    let start = content.rfind(GLM_CALL_START)?;
+    let call = &content[start..];
+    (glm_owns_call(call) && !call.contains("</tool_call>")).then_some(start)
+}
+
 /// Resolve the input a quote-aware GLM grammar still holds at EOF, as the end of
 /// the response.
 ///
