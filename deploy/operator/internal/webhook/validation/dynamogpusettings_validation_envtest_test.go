@@ -19,6 +19,7 @@ import (
 	nvidiacomv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1alpha1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	utilyaml "k8s.io/apimachinery/pkg/util/yaml"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	sigsyaml "sigs.k8s.io/yaml"
@@ -219,7 +220,7 @@ func TestDynamoGPUSettingsSchema(t *testing.T) {
 			},
 		},
 		{
-			name: "a lower decisionNumber is refused",
+			name: "a lower decisionNumber within the same term is refused",
 			test: admissionTestCase{
 				oldObject: gpuSettingsForAdmission(),
 				object: func() *nvidiacomv1alpha1.DynamoGPUSettings {
@@ -227,7 +228,51 @@ func TestDynamoGPUSettingsSchema(t *testing.T) {
 					settings.Spec.DecisionNumber = 4
 					return settings
 				}(),
-				wantCELError: `spec.decisionNumber: Invalid value: "integer": decisionNumber must not decrease`,
+				wantCELError: `spec: Invalid value: powerControllerTerm must not decrease, and decisionNumber must not decrease within the same term`,
+			},
+		},
+		{
+			name: "a lower powerControllerTerm is refused even with a higher decisionNumber",
+			test: admissionTestCase{
+				oldObject: func() *nvidiacomv1alpha1.DynamoGPUSettings {
+					settings := gpuSettingsForAdmission()
+					settings.Spec.PowerControllerTerm = 3
+					return settings
+				}(),
+				object: func() *nvidiacomv1alpha1.DynamoGPUSettings {
+					settings := gpuSettingsForAdmission()
+					settings.Spec.PowerControllerTerm = 2
+					settings.Spec.DecisionNumber = 9
+					return settings
+				}(),
+				wantCELError: `spec: Invalid value: powerControllerTerm must not decrease, and decisionNumber must not decrease within the same term`,
+			},
+		},
+		{
+			name: "a higher powerControllerTerm may start decisionNumber again at 1",
+			test: admissionTestCase{
+				oldObject: func() *nvidiacomv1alpha1.DynamoGPUSettings {
+					settings := gpuSettingsForAdmission()
+					settings.Spec.PowerControllerTerm = 3
+					return settings
+				}(),
+				object: func() *nvidiacomv1alpha1.DynamoGPUSettings {
+					settings := gpuSettingsForAdmission()
+					settings.Spec.PowerControllerTerm = 4
+					settings.Spec.DecisionNumber = 1
+					return settings
+				}(),
+			},
+		},
+		{
+			name: "a negative powerControllerTerm is refused",
+			test: admissionTestCase{
+				object: func() *nvidiacomv1alpha1.DynamoGPUSettings {
+					settings := gpuSettingsForAdmission()
+					settings.Spec.PowerControllerTerm = -1
+					return settings
+				}(),
+				wantSchemaError: `spec.powerControllerTerm: Invalid value: -1: spec.powerControllerTerm in body should be greater than or equal to 0`,
 			},
 		},
 		{
@@ -249,6 +294,17 @@ func TestDynamoGPUSettingsSchema(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			runAdmissionTest(t, tt.test)
 		})
+	}
+}
+
+func TestDynamoGPUSettingsTermDefaultsToZero(t *testing.T) {
+	t.Log("Create settings that leave powerControllerTerm out")
+	result := runAdmissionTest(t, admissionTestCase{object: gpuSettingsForAdmission()})
+
+	t.Log("Check that the API server stored the default term")
+	term, found, err := unstructured.NestedInt64(result.Object, "spec", "powerControllerTerm")
+	if err != nil || !found || term != 0 {
+		t.Fatalf("spec.powerControllerTerm = %d, found=%v, err=%v; want the default 0", term, found, err)
 	}
 }
 

@@ -81,20 +81,18 @@ spec:
                       rule: self == oldSelf
                 decisionNumber:
                   description: |-
-                    DecisionNumber counts the controller's decisions. The controller raises it with every
-                    write, including a write that only renews the object without changing a setting, and
-                    power-agent reports the number it applied. It can never go down, so a stale copy of the
-                    controller cannot overwrite a newer decision.
+                    DecisionNumber counts the controller's decisions within one powerControllerTerm. The
+                    controller raises it with every write, including a write that only renews the object
+                    without changing a setting, and power-agent reports the number it applied. The API server
+                    refuses a write that lowers it within the same term; a higher term may start it again at 1.
                   format: int64
                   minimum: 1
                   type: integer
-                  x-kubernetes-validations:
-                    - message: decisionNumber must not decrease
-                      rule: self >= oldSelf
                 default:
                   description: |-
                     Default holds the settings for every GPU of a selected Pod that has no pods entry, such as a
-                    replacement Pod, so that no new Pod runs uncapped until the controller's next decision.
+                    replacement Pod. power-agent applies them within seconds of the kubelet giving such a Pod its
+                    GPUs; until then, the Pod's GPUs keep their current limit.
                   properties:
                     powerLimitWatts:
                       description: |-
@@ -112,7 +110,7 @@ spec:
                   properties:
                     afterSeconds:
                       description: |-
-                        AfterSeconds is how long power-agent waits for a higher decisionNumber before it applies
+                        AfterSeconds is how long power-agent waits for a newer decision before it applies
                         these settings to every GPU this object covers. The lower bound keeps a short API or watch
                         delay from starting the fallback; the upper bound is one day.
                       format: int32
@@ -242,6 +240,18 @@ spec:
                   x-kubernetes-list-map-keys:
                     - podName
                   x-kubernetes-list-type: map
+                powerControllerTerm:
+                  default: 0
+                  description: |-
+                    PowerControllerTerm is the leadership term of the controller copy that writes this object.
+                    A controller that runs more than one copy copies it from its leader-election Lease's
+                    leaseTransitions, never from this object, and a new leader writes before anything else;
+                    the API server then refuses every write from a former leader, whose term is lower. A
+                    controller that runs one copy leaves it at 0. A newer decision has a higher term, or the
+                    same term and a higher decisionNumber.
+                  format: int64
+                  minimum: 0
+                  type: integer
               required:
                 - controller
                 - decisionNumber
@@ -249,6 +259,9 @@ spec:
                 - fallback
                 - podSelector
               type: object
+              x-kubernetes-validations:
+                - message: powerControllerTerm must not decrease, and decisionNumber must not decrease within the same term
+                  rule: self.powerControllerTerm > oldSelf.powerControllerTerm || (self.powerControllerTerm == oldSelf.powerControllerTerm && self.decisionNumber >= oldSelf.decisionNumber)
           required:
             - spec
           type: object

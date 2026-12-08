@@ -12,6 +12,7 @@ import (
 // DynamoGPUSettingsSpec holds one power controller's GPU settings for one pool of Pods.
 // A GPU takes each setting from its gpus entry, else from its Pod's pods entry, else from default.
 // The power limit is the only setting in this version.
+// +kubebuilder:validation:XValidation:rule="self.powerControllerTerm > oldSelf.powerControllerTerm || (self.powerControllerTerm == oldSelf.powerControllerTerm && self.decisionNumber >= oldSelf.decisionNumber)",message="powerControllerTerm must not decrease, and decisionNumber must not decrease within the same term"
 type DynamoGPUSettingsSpec struct {
 	// Controller names the power controller that writes these settings. power-agent applies them
 	// only to Pods in this namespace whose nvidia.com/dynamo-power-controller label has this
@@ -30,17 +31,28 @@ type DynamoGPUSettingsSpec struct {
 	// +kubebuilder:validation:XValidation:rule="(has(self.matchLabels) && size(self.matchLabels) > 0) || (has(self.matchExpressions) && size(self.matchExpressions) > 0)",message="podSelector must select by at least one label"
 	PodSelector metav1.LabelSelector `json:"podSelector"`
 
-	// DecisionNumber counts the controller's decisions. The controller raises it with every
-	// write, including a write that only renews the object without changing a setting, and
-	// power-agent reports the number it applied. It can never go down, so a stale copy of the
-	// controller cannot overwrite a newer decision.
+	// PowerControllerTerm is the leadership term of the controller copy that writes this object.
+	// A controller that runs more than one copy copies it from its leader-election Lease's
+	// leaseTransitions, never from this object, and a new leader writes before anything else;
+	// the API server then refuses every write from a former leader, whose term is lower. A
+	// controller that runs one copy leaves it at 0. A newer decision has a higher term, or the
+	// same term and a higher decisionNumber.
+	// +optional
+	// +kubebuilder:default=0
+	// +kubebuilder:validation:Minimum=0
+	PowerControllerTerm int64 `json:"powerControllerTerm,omitempty"`
+
+	// DecisionNumber counts the controller's decisions within one powerControllerTerm. The
+	// controller raises it with every write, including a write that only renews the object
+	// without changing a setting, and power-agent reports the number it applied. The API server
+	// refuses a write that lowers it within the same term; a higher term may start it again at 1.
 	// +required
 	// +kubebuilder:validation:Minimum=1
-	// +kubebuilder:validation:XValidation:rule="self >= oldSelf",message="decisionNumber must not decrease"
 	DecisionNumber int64 `json:"decisionNumber"`
 
 	// Default holds the settings for every GPU of a selected Pod that has no pods entry, such as a
-	// replacement Pod, so that no new Pod runs uncapped until the controller's next decision.
+	// replacement Pod. power-agent applies them within seconds of the kubelet giving such a Pod its
+	// GPUs; until then, the Pod's GPUs keep their current limit.
 	// +required
 	Default DynamoGPUSettingValues `json:"default"`
 
@@ -103,7 +115,7 @@ type DynamoGPUSettingsGPU struct {
 // DynamoGPUSettingsFallback holds the settings that power-agent applies on its own when the
 // controller goes quiet.
 type DynamoGPUSettingsFallback struct {
-	// AfterSeconds is how long power-agent waits for a higher decisionNumber before it applies
+	// AfterSeconds is how long power-agent waits for a newer decision before it applies
 	// these settings to every GPU this object covers. The lower bound keeps a short API or watch
 	// delay from starting the fallback; the upper bound is one day.
 	// +required
