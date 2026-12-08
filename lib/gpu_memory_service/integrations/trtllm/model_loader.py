@@ -69,13 +69,6 @@ def patch_model_loader() -> None:
     import tensorrt_llm._torch.pyexecutor.model_loader as _trt_loader
 
     _original_load = _trt_loader.ModelLoader.load
-    _original_get_rank_model_storage = _trt_loader.get_rank_model_storage
-
-    def patched_get_rank_model_storage(model) -> int:
-        imported = get_imported_weights_bytes()
-        if imported > 0:
-            return imported
-        return int(_original_get_rank_model_storage(model))
 
     def patched_load(self, checkpoint_dir: str, checkpoint_loader):
         if not _gms_enabled:
@@ -87,7 +80,6 @@ def patch_model_loader() -> None:
             original_load=_original_load,
         )
 
-    _trt_loader.get_rank_model_storage = patched_get_rank_model_storage
     _trt_loader.ModelLoader.load = patched_load
     _model_loader_patched = True
     logger.info("[GMS] Patched TensorRT-LLM ModelLoader.load")
