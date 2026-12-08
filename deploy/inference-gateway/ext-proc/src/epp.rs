@@ -3,9 +3,8 @@
 
 //! Wraps Dynamo's KV-aware router for use from the ext_proc server.
 //!
-//! This is the native-Rust equivalent of the CGO bridge in
-//! `lib/bindings/c/src/lib.rs`. Instead of crossing a C FFI boundary, the
-//! ext_proc server calls these types directly as async Rust.
+//! The ext_proc server calls these types directly as async Rust; no FFI boundary
+//! sits between it and the router.
 
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
@@ -16,18 +15,18 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use dashmap::DashMap;
+use dynamo_discovery::ModelManager;
+use dynamo_frontend_protocols::nvext::{NvExt, NvExtProvider, routing_constraints_to_kv};
+use dynamo_frontend_protocols::request_state::tracker::WORKER_TYPE_DECODE;
+use dynamo_frontend_protocols::types::openai::completions::NvCreateCompletionRequest;
 use dynamo_kv_router::config::try_kv_router_config_from_dynamo_env;
-use dynamo_llm::discovery::{ModelManager, WORKER_TYPE_DECODE};
-use dynamo_llm::kv_router::prefill_router::PrefillReservation;
-use dynamo_llm::kv_router::{FindBestMatchOutcome, ManagedKvRouter, PrefillRouter};
-use dynamo_llm::model_card::ModelDeploymentCard;
-use dynamo_llm::preprocessor::OpenAIPreprocessor;
-use dynamo_llm::protocols::common::extensions::{NvExt, NvExtProvider, routing_constraints_to_kv};
-use dynamo_llm::tokenizers::Encoding;
-use dynamo_llm::types::openai::completions::NvCreateCompletionRequest;
-use dynamo_llm::worker_type::WorkerType;
+use dynamo_model_card::model_card::ModelDeploymentCard;
+use dynamo_preprocessor::OpenAIPreprocessor;
 use dynamo_protocols::types::Prompt;
+use dynamo_router_host::prefill_router::PrefillReservation;
+use dynamo_router_host::{FindBestMatchOutcome, ManagedKvRouter, PrefillRouter};
 use dynamo_router_protocol::worker::WorkerWithDpRank;
+use dynamo_router_protocol::worker_type::WorkerType;
 use dynamo_runtime::discovery::{
     DiscoveryInstance, DiscoveryQuery, hash_container_name, hash_pod_name,
 };
@@ -36,6 +35,7 @@ use dynamo_runtime::namespace::{NamespaceFilter, NamespacePrefixMode};
 use dynamo_runtime::pipeline::RouterMode;
 use dynamo_runtime::{DistributedRuntime, Runtime};
 use dynamo_scheduler::host::{RouterConfigOverride, RoutingConstraints};
+use dynamo_tokenizers::Encoding;
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 
@@ -68,7 +68,7 @@ struct TokenizeResult {
 
 /// A request body parsed into its typed request.
 enum ParsedRequest {
-    Chat(Box<dynamo_llm::types::openai::chat_completions::NvCreateChatCompletionRequest>),
+    Chat(Box<dynamo_frontend_protocols::types::openai::chat_completions::NvCreateChatCompletionRequest>),
     Completion(Box<NvCreateCompletionRequest>),
 }
 
@@ -114,7 +114,7 @@ fn into_token_ids(encoding: Encoding) -> Vec<u32> {
 /// later lets the work finish and drops the result.
 async fn render_and_tokenize(
     preprocessor: Arc<OpenAIPreprocessor>,
-    request: dynamo_llm::types::openai::chat_completions::NvCreateChatCompletionRequest,
+    request: dynamo_frontend_protocols::types::openai::chat_completions::NvCreateChatCompletionRequest,
 ) -> Result<(Vec<u32>, TokenizeTimings)> {
     let queued = Instant::now();
     let slot = Arc::clone(&TOKENIZE_SLOTS)
@@ -346,7 +346,7 @@ impl Router {
             Some(prefill_config),
             None,
             None,
-            dynamo_llm::session_affinity::SessionAffinityMode::Hard,
+            dynamo_router_host::session_affinity::SessionAffinityMode::Hard,
             model_name.clone(),
             actual_namespace.to_string(),
             decode_router.load_context().load_thresholds(),
@@ -455,7 +455,7 @@ impl Router {
     /// blocking pool (see [`render_and_tokenize`]).
     async fn tokenize_chat(
         &self,
-        request: dynamo_llm::types::openai::chat_completions::NvCreateChatCompletionRequest,
+        request: dynamo_frontend_protocols::types::openai::chat_completions::NvCreateChatCompletionRequest,
         headers: &[(String, String)],
     ) -> Result<TokenizeResult> {
         // TODO(epp-request-routing): Reuse shared preprocessing so expected output
@@ -804,7 +804,7 @@ impl Router {
 ///
 /// Negative priorities are clamped to `0.0` so a low-priority hint never
 /// pushes a request behind FCFS arrivals (matches the standalone preprocessor
-/// in `lib/llm/src/preprocessor.rs`). Falls back to the deprecated
+/// in `lib/frontend/preprocessor/src/lib.rs`). Falls back to the deprecated
 /// `latency_sensitivity` alias for callers still on the old field name.
 /// Returns `0.0` when `nvext` is absent. Shared by the chat and completion
 /// paths since both carry the same `nvext` block.
@@ -831,7 +831,7 @@ fn extract_strict_priority(nvext: Option<&NvExt>) -> u32 {
 ///
 /// A request carrying `required_taints` must reach the same hard
 /// placement check the replaced shared/FFI preprocessing applied
-/// (`lib/llm/src/preprocessor.rs`); dropping this here would let a request
+/// (`lib/frontend/preprocessor/src/lib.rs`); dropping this here would let a request
 /// with a hard constraint land on a worker that does not satisfy it.
 /// Returns an empty (no-op) `RoutingConstraints` when absent. Shared by the
 /// chat and completion paths since both carry the same `nvext` block.
@@ -1949,7 +1949,7 @@ mod tests {
         let card = ModelDeploymentCard::load_from_disk(
             concat!(
                 env!("CARGO_MANIFEST_DIR"),
-                "/../../../lib/llm/tests/data/sample-models/TinyLlama_v1.1"
+                "/../../../lib/frontend/llm/tests/data/sample-models/TinyLlama_v1.1"
             ),
             None,
         )
@@ -1961,7 +1961,7 @@ mod tests {
             .unwrap()
             .endpoint("generate");
         sibling.register_endpoint_instance().await.unwrap();
-        dynamo_llm::local_model::register_model_card(&sibling, &card)
+        dynamo_model_card::local_model::register_model_card(&sibling, &card)
             .await
             .unwrap();
 
@@ -2002,7 +2002,7 @@ mod tests {
             .unwrap()
             .endpoint("generate");
         generation.register_endpoint_instance().await.unwrap();
-        dynamo_llm::local_model::register_model_card(&generation, &card)
+        dynamo_model_card::local_model::register_model_card(&generation, &card)
             .await
             .unwrap();
         let selected =
@@ -2031,7 +2031,7 @@ mod tests {
     /// regresses, the GAIE ext-proc path is back to ignoring priority.
     #[test]
     fn priority_jump_lifted_from_agent_hints_priority() {
-        let with_priority: dynamo_llm::types::openai::chat_completions::NvCreateChatCompletionRequest =
+        let with_priority: dynamo_frontend_protocols::types::openai::chat_completions::NvCreateChatCompletionRequest =
             serde_json::from_str(
                 r#"{
                     "model": "test",
@@ -2042,7 +2042,7 @@ mod tests {
             .unwrap();
         assert_eq!(extract_priority_jump(with_priority.nvext.as_ref()), 5.0);
 
-        let without_nvext: dynamo_llm::types::openai::chat_completions::NvCreateChatCompletionRequest =
+        let without_nvext: dynamo_frontend_protocols::types::openai::chat_completions::NvCreateChatCompletionRequest =
             serde_json::from_str(
                 r#"{
                     "model": "test",
@@ -2055,7 +2055,7 @@ mod tests {
 
     #[test]
     fn strict_priority_lifted_from_agent_hints() {
-        let with_priority: dynamo_llm::types::openai::chat_completions::NvCreateChatCompletionRequest =
+        let with_priority: dynamo_frontend_protocols::types::openai::chat_completions::NvCreateChatCompletionRequest =
             serde_json::from_str(
                 r#"{
                     "model": "test",
@@ -2066,7 +2066,7 @@ mod tests {
             .unwrap();
         assert_eq!(extract_strict_priority(with_priority.nvext.as_ref()), 9);
 
-        let without_nvext: dynamo_llm::types::openai::chat_completions::NvCreateChatCompletionRequest =
+        let without_nvext: dynamo_frontend_protocols::types::openai::chat_completions::NvCreateChatCompletionRequest =
             serde_json::from_str(
                 r#"{
                     "model": "test",
@@ -2100,7 +2100,7 @@ mod tests {
     /// hard placement requirement.
     #[test]
     fn routing_constraints_lifted_from_nvext() {
-        let with_constraints: dynamo_llm::types::openai::chat_completions::NvCreateChatCompletionRequest =
+        let with_constraints: dynamo_frontend_protocols::types::openai::chat_completions::NvCreateChatCompletionRequest =
             serde_json::from_str(
                 r#"{
                     "model": "test",
@@ -2113,7 +2113,7 @@ mod tests {
         assert!(constraints.has_hard_constraints());
         assert!(constraints.required_taints.contains("gpu=h100"));
 
-        let without_nvext: dynamo_llm::types::openai::chat_completions::NvCreateChatCompletionRequest =
+        let without_nvext: dynamo_frontend_protocols::types::openai::chat_completions::NvCreateChatCompletionRequest =
             serde_json::from_str(
                 r#"{
                     "model": "test",
@@ -2155,7 +2155,7 @@ mod tests {
         let mdc = ModelDeploymentCard::load_from_disk(
             concat!(
                 env!("CARGO_MANIFEST_DIR"),
-                "/../../../lib/llm/tests/data/sample-models/TinyLlama_v1.1"
+                "/../../../lib/frontend/llm/tests/data/sample-models/TinyLlama_v1.1"
             ),
             None,
         )
@@ -2200,7 +2200,7 @@ mod tests {
 
         // The old, buggy path wrapped the prompt as a chat user message and ran
         // it through the chat template — assert that no longer happens.
-        let chat_wrapped: dynamo_llm::types::openai::chat_completions::NvCreateChatCompletionRequest =
+        let chat_wrapped: dynamo_frontend_protocols::types::openai::chat_completions::NvCreateChatCompletionRequest =
             serde_json::from_str(
                 &serde_json::json!({
                     "model": "default",
@@ -2243,7 +2243,7 @@ mod tests {
         let mdc = ModelDeploymentCard::load_from_disk(
             concat!(
                 env!("CARGO_MANIFEST_DIR"),
-                "/../../../lib/llm/tests/data/sample-models/TinyLlama_v1.1"
+                "/../../../lib/frontend/llm/tests/data/sample-models/TinyLlama_v1.1"
             ),
             None,
         )
@@ -3082,7 +3082,7 @@ mod tests {
         let mdc = ModelDeploymentCard::load_from_disk(
             concat!(
                 env!("CARGO_MANIFEST_DIR"),
-                "/../../../lib/llm/tests/data/sample-models/TinyLlama_v1.1"
+                "/../../../lib/frontend/llm/tests/data/sample-models/TinyLlama_v1.1"
             ),
             None,
         )
@@ -3095,7 +3095,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn chat_tokens_from_the_blocking_pool_match_inline_tokenization() {
         let preprocessor = tinyllama_preprocessor();
-        let request: dynamo_llm::types::openai::chat_completions::NvCreateChatCompletionRequest =
+        let request: dynamo_frontend_protocols::types::openai::chat_completions::NvCreateChatCompletionRequest =
             serde_json::from_value(serde_json::json!({
                 "model": "test-model",
                 "messages": [{"role": "user", "content": "The capital of France is"}],
@@ -3233,9 +3233,9 @@ mod tests {
     #[tokio::test]
     async fn unknown_prefill_class_fails_the_pick_instead_of_falling_back() {
         use dynamo_kv_router::config::KvRouterConfig;
-        use dynamo_llm::kv_router::prefill_router::PrefillError;
-        use dynamo_llm::kv_router::{KvRouter, SelectionPolicySource};
-        use dynamo_llm::local_model::runtime_config::ModelRuntimeConfig;
+        use dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig;
+        use dynamo_router_host::prefill_router::PrefillError;
+        use dynamo_router_host::{KvRouter, SelectionPolicySource};
         use dynamo_runtime::distributed::DistributedConfig;
         use dynamo_scheduler::host::KvSchedulerError;
 

@@ -138,7 +138,7 @@ features:
     enable_throughput_scaling: true
 ```
 
-`optimization_target` must be set to `sla` for `enable_throughput_scaling` and the planner's `ttft_ms`/`itl_ms` SLA targets to take effect. The `PlannerConfig` default is `throughput`, which uses static queue/utilization thresholds: it silently flips `enable_throughput_scaling` to `false` (so pre-deployment profiling is skipped and `planner-profile-data-XXXX` is not emitted) and ignores any `features.planner.ttft_ms`/`itl_ms` values. `enable_load_scaling` is unaffected (easy-mode keeps load scaling enabled). See the [Planner Guide](../planner/planner-guide.md#optimization-target) for the full explanation of each `optimization_target` value.
+`optimization_target` must be set to `sla` for `enable_throughput_scaling` and the planner's `ttft_ms`/`itl_ms` SLA targets to take effect. The `PlannerConfig` default is `throughput`, which uses static queue/utilization thresholds: it silently flips `enable_throughput_scaling` to `false` (so pre-deployment profiling is skipped and `planner-profile-data-XXXX` is not emitted) and ignores any `features.planner.ttft_ms`/`itl_ms` values. `enable_load_scaling` is unaffected (easy-mode keeps load scaling enabled). See [Choose the Optimization Target](../planner/choose-planner-mode.md#choose-the-optimization-target) for the full explanation of each `optimization_target` value.
 
 - **rapid**: Uses AIC simulation to generate interpolation curves (~30s, no GPUs). Consumers use AIS performance-model flags, planner `ais_perf_model`, or in-process interpolation, so `planner-profile-data-XXXX` is not emitted.
 - **thorough**: Deploys the selected engine config on real GPUs and sweeps across ISL/concurrency ranges (2-4h). When profile data is needed, the profiler packages it into `planner-profile-data-XXXX`.
@@ -148,7 +148,7 @@ The generated DGD can include these ConfigMaps:
 - **planner-config-XXXX**: Serialized `PlannerConfig` JSON (with `ais_perf_model` when available and `profile_results_dir` pointing to the profiling data mount)
 - **planner-profile-data-XXXX**: Prefill and decode interpolation data (JSON). Only emitted when `pre_deployment_sweeping_mode: thorough` and either `optimization_target: sla` is set alongside `enable_throughput_scaling: true`, or mocker is enabled. Rapid mode does not emit this ConfigMap.
 
-See the [Planner Guide](../planner/planner-guide.md) for the full `PlannerConfig` reference.
+See the [Planner Configuration reference](../../../../reference/components/planner-configuration.mdx) for every `PlannerConfig` field.
 
 ## Mocker
 
@@ -223,7 +223,7 @@ the operator defaults it to
 
 ```yaml
 spec:
-  image: "nvcr.io/nvidia/ai-dynamo/dynamo-planner:1.7.0"  # dynamo-frontend for Dynamo < 1.1.0
+  image: "nvcr.io/nvidia/ai-dynamo/dynamo-planner:1.7.1"  # dynamo-frontend for Dynamo < 1.1.0
 ```
 
 > [!NOTE]
@@ -255,7 +255,7 @@ metadata:
 spec:
   model: "Qwen/Qwen3-0.6B"
   backend: vllm
-  image: "nvcr.io/nvidia/ai-dynamo/dynamo-planner:1.7.0"  # dynamo-frontend for Dynamo < 1.1.0
+  image: "nvcr.io/nvidia/ai-dynamo/dynamo-planner:1.7.1"  # dynamo-frontend for Dynamo < 1.1.0
 ```
 
 **Step 2: Apply the DGDR**
@@ -325,9 +325,9 @@ For supported DGD versions and merge behavior, see
 [Generated DGD overrides](../../../../reference/kubernetes-api/dynamo-graph-deployment-request.mdx#generated-dgd-overrides).
 
 Registry credentials are namespace-scoped. The operator chart's
-`imagePullSecrets` pull the operator Pod only. A profiling Job that needs
-credentials for the operator image must receive them from its ServiceAccount or
-from `overrides.profilingJob.template.spec.imagePullSecrets` in the DGDR namespace.
+`imagePullSecrets` pull the operator Pod only. For a profiling Job, create the pull
+Secrets in the DGDR namespace and reference them through
+`overrides.profilingJob.template.spec.imagePullSecrets`.
 
 ## Profiling Method
 
@@ -441,7 +441,7 @@ metadata:
 spec:
   model: "Qwen/Qwen3-0.6B"
   backend: vllm
-  image: "nvcr.io/nvidia/ai-dynamo/dynamo-planner:1.7.0"  # dynamo-frontend for Dynamo < 1.1.0
+  image: "nvcr.io/nvidia/ai-dynamo/dynamo-planner:1.7.1"  # dynamo-frontend for Dynamo < 1.1.0
 
   searchStrategy: rapid  # or thorough
   autoApply: true
@@ -514,7 +514,7 @@ features:
 ```
 
 > [!NOTE]
-> Planner arguments use the `PlannerConfig` field names consumed by the planner service. See [SLA Planner documentation](../planner/planner-guide.md) for full list.
+> Planner arguments use the `PlannerConfig` field names consumed by the planner service. See the [Planner Configuration reference](../../../../reference/components/planner-configuration.mdx) for the full list.
 
 ### Model Cache PVC (Advanced)
 
@@ -681,8 +681,9 @@ spec:
 
 The profiling job also runs an `output-copier` sidecar that relays profiler status and
 writes results to the output ConfigMap. By default it uses `bitnami/kubectl:latest`.
-In air-gapped or private-registry clusters, override the sidecar image via
-`overrides.profilingJob`:
+In air-gapped or private-registry clusters, configure all profiling Jobs with
+`dynamo-operator.dgdr.outputCopierImage` in the [Helm chart](https://github.com/ai-dynamo/dynamo/blob/main/deploy/helm/charts/platform/README.md#dgdr-output-copier-image).
+To use a different image for one DGDR, override it in `overrides.profilingJob`:
 
 ```yaml
 overrides:
@@ -691,13 +692,14 @@ overrides:
       spec:
         containers:
         - name: output-copier
-          image: internal-registry/kubectl:1.29
+          image: registry.example.com/tools/kubectl:approved
 ```
 
 The replacement image must include `kubectl` and a shell at `/bin/sh` that supports
 `set -o pipefail` (for example bash; a dash-only `/bin/sh` is not sufficient), plus the
 utilities used by the sidecar script: `grep`, `awk`, `tr`, `sed`, `date`, `cat`, and
-`sleep`. If `kubectl` is missing from the image, the sidecar exits immediately with an error
+`sleep`, all executable by the non-root UID/GID 1000 the container runs as.
+If `kubectl` is missing from the image, the sidecar exits immediately with an error
 instead of polling forever, so the profiling job fails and the DGDR moves to `Failed`.
 For `output-copier`, only `image` and `resources` are merged; other fields
 (`env`, `envFrom`, `volumeMounts`, `securityContext`, `command`/`args`) are ignored so
@@ -800,5 +802,5 @@ Ensure image pull secrets are configured in your namespace for the container reg
 
 - [Profiler README](overview.md) — Quick overview and feature matrix
 - [Profiler Examples](profiler-examples.md) — Complete DGDR YAML examples
-- [Planner Guide](../planner/planner-guide.md) — PlannerConfig reference and scaling modes
+- [Configure Planner](../planner/planner-guide.md) — Where each Planner setting is documented
 - [DGDR API Reference](../../../../reference/kubernetes-api/full-api-reference.mdx) — Full DGDR specification

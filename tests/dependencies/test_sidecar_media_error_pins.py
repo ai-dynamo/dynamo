@@ -29,7 +29,7 @@ pytestmark = [
 ROOT = Path(__file__).resolve().parents[2]
 
 # If a guard fails, inspect the upgraded engine's media-fetch error wording.
-# Fix is_media_fetch_error in lib/sidecar/common/src/media_error.rs and its
+# Fix is_media_fetch_error in lib/backends/common/src/transport/media_error.rs and its
 # fixtures as needed BEFORE updating these reviewed pins; do not just bump them.
 # SGLang upgrades must also retain requests exception/cause ancestry: rerun
 # test_sglang_deployment's mm_pd_qwen3-vl-2b requests with unreachable image URLs
@@ -37,13 +37,13 @@ ROOT = Path(__file__).resolve().parents[2]
 # Resolved tonic upgrades must also recheck source-less local decoder diagnostics.
 RECHECK = (
     "Engine/protocol pin changed: recheck media-fetch error wording and update "
-    "lib/sidecar/common/src/media_error.rs matching and fixtures as needed "
+    "lib/backends/common/src/transport/media_error.rs matching and fixtures as needed "
     "before updating the reviewed pins in this test. For SGLang upgrades, also "
     "recheck the Python media loader's requests exception/cause ancestry and "
     "rerun tests/serve/test_sglang.py::test_sglang_deployment for "
     "mm_pd_qwen3-vl-2b, including unary/SSE requests with unreachable image URLs "
     "and invalid image data. Recheck source-less local decoder diagnostics in "
-    "lib/sidecar/common/src/error.rs when resolved tonic versions change."
+    "lib/backends/common/src/transport/status.rs when resolved tonic versions change."
 )
 
 
@@ -76,11 +76,11 @@ def test_vllm_media_error_version() -> None:
 
 
 def test_sglang_media_error_version() -> None:
-    _reviewed(_python_pin("sglang", "sglang"), "==0.5.23")
+    _reviewed(_python_pin("sglang", "sglang"), "==1.0.0")
 
 
 def test_trtllm_media_error_version() -> None:
-    _reviewed(_python_pin("trtllm", "tensorrt-llm"), "==1.4.0rc4")
+    _reviewed(_python_pin("trtllm", "tensorrt-llm"), "==1.4.0rc5")
 
 
 def test_stock_runtime_media_error_versions() -> None:
@@ -98,9 +98,9 @@ def test_stock_runtime_media_error_versions() -> None:
             ("vllm", "cuda13.0", "vllm/vllm-openai", "v0.34.0"),
             ("vllm", "xpu", "vllm/vllm-openai-xpu", "v0.34.0"),
             ("vllm", "cpu", "vllm/vllm-openai-cpu", "v0.34.0"),
-            ("sglang", "cuda13.0", "lmsysorg/sglang", "v0.5.23-cu130-runtime"),
+            ("sglang", "cuda13.0", "lmsysorg/sglang", "v1.0.0-cu130-runtime"),
             ("sglang", "xpu", "lmsysorg/sglang", "v0.5.23-xpu"),
-            ("trtllm", "cuda13.4", "nvcr.io/nvidia/tensorrt-llm/release", "1.4.0rc4"),
+            ("trtllm", "cuda13.4", "nvcr.io/nvidia/tensorrt-llm/release", "1.4.0rc5"),
         },
     )
 
@@ -108,16 +108,20 @@ def test_stock_runtime_media_error_versions() -> None:
 def test_native_protocol_media_error_versions() -> None:
     dependencies = _load("Cargo.toml")["workspace"]["dependencies"]
     _reviewed(
-        {name: dependencies[name] for name in ("vllm-proto", "sglang-api-types")},
+        {
+            name: dependencies[name]
+            for name in ("vllm-proto", "sglang-api-types", "openengine")
+        },
         {
             "vllm-proto": {"version": "=0.6.0"},
             "sglang-api-types": {"version": "=0.1.1"},
+            "openengine": {"version": "=0.2.2"},
         },
     )
     for relative in ("Cargo.lock", "lib/bindings/python/Cargo.lock"):
         packages = _load(relative)["package"]
         common = [
-            value for value in packages if value["name"] == "dynamo-sidecar-common"
+            value for value in packages if value["name"] == "dynamo-backend-common"
         ]
         _reviewed(len(common), 1)
         _reviewed(

@@ -9,20 +9,20 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use dynamo_backend_common::transport::DEFAULT_MAX_GRPC_MESSAGE_SIZE;
 use dynamo_backend_common::{BackendError, DisaggregationMode, PreprocessedRequest};
-use dynamo_llm::model_card::ModelDeploymentCard;
 use dynamo_mocker::common::protocols::EngineType;
-use dynamo_sidecar_common::DEFAULT_MAX_GRPC_MESSAGE_SIZE;
+use dynamo_model_card::model_card::ModelDeploymentCard;
 use dynamo_sidecar_testkit::control::{Controller, Protocol, RequestHandle};
 use dynamo_sidecar_testkit::fixtures::Outputs;
 use dynamo_sidecar_testkit::server::TestServer;
-use dynamo_vllm_mocker::{MockerServerConfig, ServerMode, VllmMockerService};
-use dynamo_vllm_sidecar::VllmSidecarEngine;
-use dynamo_vllm_sidecar::proto::{
+use dynamo_vllm::VllmEngine;
+use dynamo_vllm::proto::{
     self as pb,
     control_server::{Control, ControlServer},
     inference_server::{Inference, InferenceServer},
 };
+use dynamo_vllm_mocker::{MockerServerConfig, ServerMode, VllmMockerService};
 use futures::stream::BoxStream;
 use tokio::sync::watch;
 use tokio_stream::wrappers::TcpListenerStream;
@@ -138,7 +138,7 @@ impl MediaErrorFixture for Fixture {
 }
 
 impl SidecarFixture for Fixture {
-    type Engine = VllmSidecarEngine;
+    type Engine = VllmEngine;
     type Protocol = Adapter;
     const GENERATE_OPENING: GenerateOpening = GenerateOpening::WaitsForHeaders;
 
@@ -231,9 +231,11 @@ impl SidecarFixture for Fixture {
             "--grpc-connect-attempt-timeout-secs".into(),
             "1".into(),
         ];
-        tokio::task::spawn_blocking(move || VllmSidecarEngine::from_args(Some(argv)).unwrap().0)
+        let args = <dynamo_vllm_sidecar::args::Args as clap::Parser>::try_parse_from(argv);
+        VllmEngine::connect(args.unwrap().engine_options())
             .await
             .unwrap()
+            .0
     }
 
     fn eof_error() -> BackendError {

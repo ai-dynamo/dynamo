@@ -17,7 +17,7 @@ These tests assert that:
   3. Different images on the same prompt produce strictly less overlap
      than identical-image repeats.
 
-The fallback path (model unsupported by the image-processor registry or image-token
+The fallback path (model family without a Rust image counter, or image-token
 unresolvable) is unit-tested via `image_token::tests` and the
 graceful-degrade branches in `gather_mm_exact_routing_info`; reproducing
 it e2e would require a model whose loading is heavy and whose worker
@@ -75,7 +75,7 @@ def _make_process_env(
         "dynamo_scheduler=debug,"
         "dynamo_admission=debug,"
         "dynamo_worker_selection=debug,"
-        "dynamo_llm::kv_router=debug"
+        "dynamo_state_sync=debug,dynamo_router_host=debug,dynamo_discovery::shared_cache=debug,dynamo_backend_common::kv_publisher=debug,dynamo_kv_state_agent=debug"
     ),
     **extra,
 ) -> dict[str, str]:

@@ -19,20 +19,6 @@ pub mod dispatch_gate {
     pub use dynamo_admission::{DispatchDecision, DispatchGate, DispatchHead, DispatchRecheck};
 }
 
-/// Hint policies: engine-directed KV actions for a booked worker, their registration, and the
-/// KV copies they send.
-pub mod hints {
-    pub use crate::plugins::hint_policy::{
-        Commitments, HintContext, HintHost, HintPolicy, HintPolicyConstructor, HintPolicyError,
-        HintPolicyParameters, HintPolicyProvider, HintPolicyProviderError, HintPolicyRegistryError,
-        KvHintAction,
-    };
-    pub use dynamo_kv_hashing::ExternalSequenceBlockHash;
-    pub use dynamo_kv_hints::KvSourceLocationsPayload;
-    pub use dynamo_kv_indexer::KvTransferCandidateSource;
-    pub use dynamo_scheduler::{KvCopyLocations, KvCopySource};
-}
-
 /// Per-rank resident block counts and cache-owner capacity, read by a worker-selection policy.
 pub use dynamo_worker_selection::experimental::resident_blocks;
 

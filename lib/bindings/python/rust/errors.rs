@@ -11,6 +11,7 @@
 //! corresponding entry to the macro invocation below to keep Python exceptions
 //! in sync.
 
+pub use dynamo_error::http::error_class_for_http_status;
 use dynamo_runtime::error::{
     BackendError, DynamoError, ErrorClass, PublicDetails, RetryHint, UpstreamError,
 };
@@ -778,6 +779,16 @@ pub(crate) fn preserve_python_error_content(
     error
 }
 
+/// Raise a request the frontend rejected itself as a [`RoutedEngineError`], so the details
+/// in its `DynamoError` (a context-length limit and counts) reach the client. An
+/// `InvalidArgument` keeps only a message.
+pub fn rejected_request_to_pyerr(err: anyhow::Error) -> PyErr {
+    match find_dynamo_error(err.as_ref()) {
+        Some(error) => routed_engine_error(error, err.to_string()),
+        None => crate::to_pyerr(err),
+    }
+}
+
 fn is_worker_draining(error: &(dyn std::error::Error + 'static)) -> bool {
     let mut current = Some(error);
     while let Some(cause) = current {
@@ -1034,7 +1045,8 @@ pub fn _raise_dispatch_error(message: String, typed: bool, received: bool) -> Py
 /// Message text and source provenance are captured separately from diagnostics.
 /// The frontend blocklist owns disclosure, including remote-fetch failures that
 /// can contain URLs or internal connection details. Legacy public-message
-/// projections are retained separately for older frontend readers.
+/// projections retain exact safe media messages and registered runtime LoRA
+/// status/symbol pairs for older frontend readers.
 pub fn extract_http_like_error(py: Python<'_>, err: &PyErr) -> Option<(u16, String)> {
     let value = err.value(py);
     // Keep main's classification precedence; status_code is captured separately.
@@ -1046,32 +1058,6 @@ pub fn extract_http_like_error(py: Python<'_>, err: &PyErr) -> Option<(u16, Stri
     })?;
     let message = value.getattr("message").ok()?.extract::<String>().ok()?;
     Some((code, message))
-}
-
-/// Map an explicit Python HTTP exception status to Dynamo's semantic class.
-pub fn error_class_for_http_status(code: u16) -> ErrorClass {
-    match code {
-        400 => ErrorClass::InvalidRequest,
-        401 => ErrorClass::Unauthenticated,
-        403 => ErrorClass::PermissionDenied,
-        404 => ErrorClass::NotFound,
-        408 => ErrorClass::DeadlineExceeded,
-        409 => ErrorClass::Conflict,
-        413 => ErrorClass::PayloadTooLarge,
-        415 => ErrorClass::UnsupportedMedia,
-        431 => ErrorClass::PayloadTooLarge,
-        429 => ErrorClass::RateLimited,
-        499 => ErrorClass::Cancelled,
-        501 => ErrorClass::NotImplemented,
-        502 => ErrorClass::BackendProtocol,
-        503 => ErrorClass::Unavailable,
-        504 => ErrorClass::DeadlineExceeded,
-        529 => ErrorClass::CapacityExhausted,
-        402 | 405..=407 | 410..=412 | 414 | 416..=428 | 430 | 432..=498 => {
-            ErrorClass::InvalidRequest
-        }
-        _ => ErrorClass::Internal,
-    }
 }
 
 pub(crate) fn http_like_error_to_dynamo(py: Python<'_>, err: &PyErr) -> Option<DynamoError> {
@@ -1087,10 +1073,11 @@ pub(crate) fn http_like_error_to_dynamo(py: Python<'_>, err: &PyErr) -> Option<D
 /// frontends apply the blocklist to the complete captured error instead.
 /// Python producers must use the same text: the Python test
 /// `test_video_public_message_matches_binding_allowlist` fails if they diverge.
-const PUBLIC_HTTP_MESSAGES: &[&str] = dynamo_llm::preprocessor::media::PUBLIC_MEDIA_MESSAGES;
+const PUBLIC_HTTP_MESSAGES: &[&str] = dynamo_error::http::PUBLIC_MEDIA_MESSAGES;
 
 /// Capture HTTP-shaped content without deciding the enclosing adapter's status ownership.
 pub(crate) fn build_http_like_error(code: u16, message: String) -> DynamoError {
+    let public = dynamo_lora::runtime::public_error_code(code, &message);
     let legacy_message = serde_json::json!({
         "message": &message,
         "code": code,
@@ -1110,7 +1097,9 @@ pub(crate) fn build_http_like_error(code: u16, message: String) -> DynamoError {
         .class(error_class_for_http_status(code))
         .diagnostic(legacy_message)
         .upstream_error(upstream);
-    if (400..=599).contains(&code) && PUBLIC_HTTP_MESSAGES.contains(&message.as_str()) {
+    if let Some(public) = public {
+        builder = builder.public_message(public);
+    } else if (400..=599).contains(&code) && PUBLIC_HTTP_MESSAGES.contains(&message.as_str()) {
         builder = builder.public_message(message);
     }
     builder.build()
@@ -1450,13 +1439,18 @@ mod tests {
     fn http_like_errors_support_semantic_and_legacy_readers() {
         for (code, expected_class) in [
             (7, ErrorClass::Internal),
+            (400, ErrorClass::InvalidRequest),
+            (404, ErrorClass::NotFound),
             (408, ErrorClass::DeadlineExceeded),
             (409, ErrorClass::Conflict),
             (415, ErrorClass::UnsupportedMedia),
             (418, ErrorClass::InvalidRequest),
             (422, ErrorClass::InvalidRequest),
+            (429, ErrorClass::RateLimited),
             (431, ErrorClass::PayloadTooLarge),
+            (500, ErrorClass::Internal),
             (503, ErrorClass::Unavailable),
+            (504, ErrorClass::DeadlineExceeded),
             (529, ErrorClass::CapacityExhausted),
         ] {
             let error = build_http_like_error(code, "private backend detail".to_string());
@@ -1519,6 +1513,27 @@ mod tests {
             "private decoder detail".to_string(),
         ] {
             assert_eq!(build_http_like_error(413, text).public_message(), None);
+        }
+    }
+
+    #[test]
+    fn runtime_public_symbols_are_exact_and_preserve_legacy_status() {
+        for (status, symbol, public) in [
+            (404, "lora_not_found", Some("lora_not_found")),
+            (422, "invalid_lora_adapter", Some("invalid_lora_adapter")),
+            (500, "lora_plugin_error", Some("lora_plugin_error")),
+            (400, "lora_not_found", None),
+            (503, "lora_resolver_unavailable token=secret", None),
+        ] {
+            let error = build_http_like_error(status, symbol.to_string());
+            assert_eq!(error.public_message(), public);
+            let wire = serde_json::to_value(&error).unwrap();
+            let semantic: DynamoError = serde_json::from_value(wire.clone()).unwrap();
+            assert_eq!(semantic.public_message(), public);
+            let legacy: LegacyDynamoError = serde_json::from_value(wire).unwrap();
+            let payload: LegacyHttpError = serde_json::from_str(&legacy.message).unwrap();
+            assert_eq!(payload.code, status);
+            assert_eq!(payload.message, symbol);
         }
     }
 }
