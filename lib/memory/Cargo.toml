@@ -26,7 +26,7 @@ dynamo-truthy = { workspace = true }
 
 anyhow = { workspace = true }
 # Keep at the same version as nixl_ref in container/context.yaml.
-nixl-sys = { version = "=1.5.0" }
+nixl-sys = { version = "=1.5.2" }
 serde = { workspace = true}
 thiserror = { workspace = true }
 tracing = { workspace = true }
