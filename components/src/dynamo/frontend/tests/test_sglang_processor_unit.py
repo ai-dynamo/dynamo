@@ -2666,6 +2666,40 @@ class TestBuildToolCallGuidedDecoding:  # FRONTEND.3 — guided-decoding setup f
                 request, pre.force_reasoning, "glm45", pre.guided_decoding
             )
 
+    @pytest.mark.parametrize(
+        ("constraint", "named", "expected"),
+        [
+            (None, False, "json"),
+            (None, True, "regex"),
+            (("structural_tag", {"structures": []}), False, "json"),
+        ],
+    )
+    def test_glm47_unusable_native_constraint_keeps_forced_tool_fallback(
+        self, monkeypatch, constraint, named, expected
+    ):
+        monkeypatch.setattr(
+            FunctionCallParser, "get_structure_constraint", lambda *args: constraint
+        )
+        tool = parity_tool()
+        if named:
+            tool["function"]["parameters"] = {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": False,
+            }
+        choice = tool_choice_value("named") if named else "required"
+        request = {"tools": [tool], "tool_choice": choice}
+        guided = build_tool_call_guided_decoding(
+            request,
+            tool_call_parser_name="glm47",
+            sglang_tools=convert_tools([tool]),
+            structural_tag_mode="off",
+            full_assistant_ebnf_supported=True,
+        )
+        assert set(guided) == {expected}
+        if named:
+            assert guided == {"regex": r"\{\}"}
+
     @pytest.mark.parametrize("schema_mode", ["auto", "strict"])
     def test_glm47_native_guidance_preserves_enabled_schema_policy(self, schema_mode):
         raw_tools = [
@@ -7922,35 +7956,49 @@ class TestGlmNativeOutput:
         assert wire["require_reasoning"] is True
 
     @pytest.mark.timeout(60)
-    @pytest.mark.parametrize("field", ["chat_template_kwargs", "chat_template_args"])
-    def test_always_thinking_grammar_accepts_reasoning_boundary(
-        self, tokenizer, tool_grammar_compiler, field
+    @pytest.mark.parametrize(
+        ("field", "prompt_open"),
+        [
+            ("chat_template_kwargs", True),
+            ("chat_template_args", True),
+            ("chat_template_kwargs", False),
+        ],
+    )
+    def test_glm47_grammar_follows_rendered_reasoning_boundary(
+        self, tokenizer, tool_grammar_compiler, field, prompt_open
     ):
-        tokenizer = copy.deepcopy(tokenizer)
-        tokenizer.chat_template = (
-            "[gMASK]<sop>Reasoning Effort: Max <tool_call><arg_key><arg_value>"
-            "<|assistant|><think>"
-        )
+        generation = _GLM_OPEN_GENERATION if prompt_open else _GLM_CLOSED_GENERATION
         tool = parity_tool()
         tool["function"]["strict"] = False
-        request = {
-            "tools": [tool],
-            "tool_choice": "required",
-            field: {"enable_thinking": False},
-        }
-        guided = build_tool_call_guided_decoding(
-            request,
+        result = preprocess_chat_request(
+            {
+                "model": MODEL,
+                "messages": [{"role": "user", "content": "Check the weather."}],
+                "tools": [tool],
+                "tool_choice": "required",
+                field: {"enable_thinking": not prompt_open},
+            },
             tool_call_parser_name="glm47",
-            sglang_tools=convert_tools(request["tools"]),
-            tokenizer=tokenizer,
+            reasoning_parser_name="glm45",
+            tokenizer=_glm_tokenizer(tokenizer, generation),
             full_assistant_ebnf_supported=True,
         )
-        compiled = tool_grammar_compiler.compile_grammar(guided["grammar"])
-        matcher = xgr.GrammarMatcher(compiled)
-        assert matcher.accept_string(
-            "Let me check.</think><tool_call>get_weather<arg_key>city</arg_key>"
+        assert result.force_reasoning is prompt_open
+        assert (result.reasoning_parser is not None) is prompt_open
+        assert result.guided_decoding["ebnf_full_assistant"] is True
+
+        compiled = tool_grammar_compiler.compile_grammar(
+            result.guided_decoding["grammar"]
+        )
+        call = (
+            "<tool_call>get_weather<arg_key>city</arg_key>"
             "<arg_value>Paris</arg_value></tool_call>"
         )
+        assert (
+            xgr.GrammarMatcher(compiled).accept_string("Checking.</think>" + call)
+            is prompt_open
+        )
+        assert xgr.GrammarMatcher(compiled).accept_string(call) is not prompt_open
 
     @pytest.mark.parametrize("field", ["chat_template_kwargs", "chat_template_args"])
     @pytest.mark.parametrize("legacy_detector", [False, True])

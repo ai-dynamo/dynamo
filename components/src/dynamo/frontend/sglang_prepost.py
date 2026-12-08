@@ -599,6 +599,7 @@ def build_tool_call_guided_decoding(
     structural_tag_scope: str = "auto",
     structural_tag_schema: str = "auto",
     full_assistant_ebnf_supported: bool = False,
+    reasoning_open: bool = False,
 ) -> dict[str, Any] | None:
     """Build native-SGLang-like tool call constraints for guided decoding."""
     if not sglang_tools:
@@ -665,30 +666,22 @@ def build_tool_call_guided_decoding(
             tool_call_parser="glm47",
             **_parser_tokenizer_kwargs(FunctionCallParser, tokenizer),
         )
-        template = getattr(tokenizer, "chat_template", None)
-        always_reasons = isinstance(template, str) and template_always_reasons(template)
-        template_kwargs = (
-            request.get("chat_template_kwargs")
-            or request.get("chat_template_args")
-            or {}
-        )
-        constraint = _call_structure_constraint(
+        native_constraint = _call_structure_constraint(
             parser.get_structure_constraint,
             sglang_tool_choice,
             parallel_tool_calls=parallel_tool_calls,
-            thinking_mode=(
-                not any(tool.function.strict for tool in native_tools or [])
-                and (
-                    always_reasons
-                    or template_kwargs.get("enable_thinking") is not False
-                )
-            ),
+            thinking_mode=reasoning_open,
         )
-        return _serialize_tool_constraint(
-            constraint,
-            stop_after_first=parallel_tool_calls is False,
-            allow_full_assistant_ebnf=allow_full_assistant_ebnf,
-        )
+        if (
+            isinstance(native_constraint, tuple)
+            and len(native_constraint) == 2
+            and native_constraint[0] == "full_assistant_ebnf"
+            and isinstance(native_constraint[1], str)
+            and native_constraint[1].strip()
+        ):
+            return _serialize_tool_constraint(
+                native_constraint, allow_full_assistant_ebnf=True
+            )
 
     if attempt_structural_tag and tool_call_parser_name:
         guidance_tools = convert_tools(
@@ -739,7 +732,6 @@ def build_tool_call_guided_decoding(
     guided_decoding = _serialize_tool_constraint(
         constraint,
         stop_after_first=parallel_tool_calls is False,
-        allow_full_assistant_ebnf=allow_full_assistant_ebnf,
     )
     if guided_decoding is not None:
         return guided_decoding
@@ -989,7 +981,14 @@ def preprocess_chat_request(
 
     # A known GLM prompt state overrides the thinking flags, as in the Rust
     # preprocessor; the request's template kwargs stay as rendered.
-    if _normalize_sglang_parser_name(reasoning_parser_name) == "glm45":
+    glm_reasoning_parser = (
+        _normalize_sglang_parser_name(reasoning_parser_name) == "glm45"
+    )
+    glm_open = None
+    if glm_reasoning_parser or (
+        full_assistant_ebnf_supported
+        and _normalize_sglang_parser_name(tool_call_parser_name) == "glm47"
+    ):
         template_kwargs = (
             request.get("chat_template_kwargs")
             or request.get("chat_template_args")
@@ -1006,7 +1005,7 @@ def preprocess_chat_request(
                 template_kwargs.get("continue_final_message", False)
             ),
         )
-        if glm_open is not None:
+        if glm_reasoning_parser and glm_open is not None:
             force_reasoning = glm_open
 
     response_format_guided_decoding = build_response_format_guided_decoding(request)
@@ -1019,6 +1018,7 @@ def preprocess_chat_request(
         structural_tag_schema=structural_tag_schema,
         tokenizer=tokenizer,
         full_assistant_ebnf_supported=full_assistant_ebnf_supported,
+        reasoning_open=force_reasoning if glm_open is None else glm_open,
     )
     # This path also never reads the legacy guided_json / guided_regex /
     # guided_grammar / guided_choice fields at all, so those are dropped silently
