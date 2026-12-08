@@ -339,6 +339,11 @@ async fn dispatch_audio_transcription(
         })?;
 
     inflight.mark_ok();
+    // If the engine context was killed (client disconnect), the response was
+    // assembled but never delivered. Override to cancelled.
+    if request_context.is_killed() {
+        inflight.mark_error(ErrorType::Cancelled);
+    }
     Ok((StatusCode::OK, Json(response)).into_response())
 }
 

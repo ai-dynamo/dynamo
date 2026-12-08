@@ -3123,6 +3123,166 @@ async fn test_audio_speech_disconnect_before_first_chunk_cancels_engine() {
     task.await.unwrap().unwrap();
 }
 
+#[derive(Default)]
+struct AudioYieldThenWaitForKillEngine {
+    started: Arc<tokio::sync::Notify>,
+    cancelled: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait]
+impl
+    AsyncEngine<
+        SingleIn<NvCreateAudioSpeechRequest>,
+        ManyOut<Annotated<NvAudioSpeechResponse>>,
+        Error,
+    > for AudioYieldThenWaitForKillEngine
+{
+    async fn generate(
+        &self,
+        request: SingleIn<NvCreateAudioSpeechRequest>,
+    ) -> Result<ManyOut<Annotated<NvAudioSpeechResponse>>, Error> {
+        let (request, context) = request.transfer(());
+        let ctx = context.context();
+        let response_ctx = ctx.clone();
+        let request_id = ctx.id().to_string();
+        let output_format = request.response_format.unwrap_or_else(|| "wav".to_string());
+        let model = request.model.unwrap_or_default();
+        let started = self.started.clone();
+        let cancelled = self.cancelled.clone();
+        let stream = stream! {
+            yield audio_response(
+                &request_id,
+                &model,
+                &output_format,
+                b"complete-audio",
+                "completed",
+            );
+            started.notify_one();
+            ctx.stopped().await;
+            cancelled.notify_one();
+        };
+
+        Ok(ResponseStream::new(Box::pin(stream), response_ctx))
+    }
+}
+
+async fn assert_audio_unary_disconnect_cancelled(
+    engine: OpenAIAudiosStreamingEngine,
+    started: Arc<tokio::sync::Notify>,
+    cancelled: Arc<tokio::sync::Notify>,
+    body: serde_json::Value,
+) {
+    const MODEL: &str = "audio-model";
+
+    let (listener, port) = bind_random_port().await;
+    let service = HttpService::builder().port(port).build().unwrap();
+    service
+        .enable_model_endpoint(EndpointType::Audios, true)
+        .unwrap();
+    let state = service.state_clone();
+    let card = ModelDeploymentCard::with_name_only(MODEL);
+    state
+        .manager()
+        .add_audios_model(MODEL, card.mdcsum(), engine)
+        .unwrap();
+    let metrics = state.metrics_clone();
+    let token = CancellationToken::new();
+    let task = service.spawn_with_listener(token.clone(), listener).await;
+    wait_for_service_ready(port).await;
+
+    let request_task = tokio::spawn(async move {
+        reqwest::Client::new()
+            .post(format!("http://localhost:{port}/v1/audio/speech"))
+            .json(&body)
+            .send()
+            .await
+    });
+
+    timeout(std::time::Duration::from_secs(5), started.notified())
+        .await
+        .expect("audio engine should have started");
+    request_task.abort();
+    assert!(request_task.await.unwrap_err().is_cancelled());
+    timeout(std::time::Duration::from_secs(2), cancelled.notified())
+        .await
+        .expect("disconnect must cancel the audio engine context");
+
+    wait_for_counter(
+        &metrics,
+        MODEL,
+        &Endpoint::Audios,
+        &RequestType::Unary,
+        &Status::Error,
+        &ErrorType::Cancelled,
+        1,
+    )
+    .await;
+    assert_eq!(
+        metrics.get_request_counter(
+            MODEL,
+            &Endpoint::Audios,
+            &RequestType::Unary,
+            &Status::Success,
+            &ErrorType::None,
+        ),
+        0,
+    );
+    assert_eq!(
+        metrics.get_request_counter(
+            MODEL,
+            &Endpoint::Audios,
+            &RequestType::Unary,
+            &Status::Error,
+            &ErrorType::Internal,
+        ),
+        0,
+    );
+
+    token.cancel();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn test_audio_speech_unary_disconnect_is_metered_as_cancelled() {
+    const MODEL: &str = "audio-model";
+
+    for body in [
+        serde_json::json!({
+            "model": MODEL,
+            "input": "hello",
+            "response_format": "mp3",
+            "data_source": "url"
+        }),
+        serde_json::json!({
+            "model": MODEL,
+            "input": "hello",
+            "response_format": "mp3"
+        }),
+    ] {
+        let engine = Arc::new(FirstAudioGateEngine::default());
+        assert_audio_unary_disconnect_cancelled(
+            engine.clone(),
+            engine.started.clone(),
+            engine.cancelled.clone(),
+            body,
+        )
+        .await;
+    }
+
+    let engine = Arc::new(AudioYieldThenWaitForKillEngine::default());
+    assert_audio_unary_disconnect_cancelled(
+        engine.clone(),
+        engine.started.clone(),
+        engine.cancelled.clone(),
+        serde_json::json!({
+            "model": MODEL,
+            "input": "hello",
+            "response_format": "mp3"
+        }),
+    )
+    .await;
+}
+
 /// Audio engine that must not receive a request. The frontend rejects the
 /// request before dispatch. A call to `generate` is a test failure.
 struct UncalledAudiosEngine {}
