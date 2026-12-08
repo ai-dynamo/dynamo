@@ -330,6 +330,7 @@ dep just to read these fields off `PreprocessedRequest`.
        ))
    }
    ```
+   To serve the engine from a `--direct` frontend, or to build its sidecar through the same factory, register it as an engine plugin: see [`../plugins/AGENTS.md`](../plugins/AGENTS.md).
 5. Use `engine.rs` from `lib/backends/common/examples/mocker/` as a template for the `LLMEngine` implementation. That example is one self-contained binary, so it parses its own arguments in `from_args(argv)` and its `main.rs` calls `dynamo_backend_common::run(Arc::new(engine), config)`.
 6. Run the conformance test kit (see Testing below) against your engine.
 
