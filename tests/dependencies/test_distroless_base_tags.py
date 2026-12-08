@@ -1,13 +1,16 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Keep the planner and operator on distroless bases at v4.2.1 or newer.
+"""Keep the planner and operator on distroless bases at v4.2.5 or newer.
 
 The planner runtime stage starts from nvcr.io/nvidia/distroless/python at
 `planner_runtime_image_tag` in `container/context.yaml`. The operator image
 starts from nvcr.io/nvidia/distroless/go in `deploy/operator/Dockerfile`.
-v4.2.1 is the first release of both bases that ships zlib1g
-1:1.3.dfsg+really1.3.1-1+deb13u1, so neither tag may go below it.
+v4.2.5 is the first release of both bases with libc6 2.41-12+deb13u5,
+libssl3t64 and openssl-provider-fips 3.5.10-1~deb13u1, and
+`/usr/bin/shelless_ulimit` and `/usr/bin/sleep` built with Go 1.27.4. The
+Python base also ships libkrb5-3 1.21.3-5+deb13u2, so neither tag may go below
+this release.
 
 `container/context.yaml` is excluded by `.dockerignore`, so the cases skip in
 the images that run this suite. The `distroless-base-tags` pre-commit hook runs
@@ -35,10 +38,11 @@ ROOT = Path(__file__).resolve().parents[2]
 CONTEXT = "container/context.yaml"
 OPERATOR_DOCKERFILE = "deploy/operator/Dockerfile"
 
-# The first distroless release of both bases with the zlib1g build above.
-FLOOR = (4, 2, 1)
+# First release of both bases with the libc6 and OpenSSL packages and Go helper
+# builds above; the Python base also includes the krb5 package.
+FLOOR = (4, 2, 5)
 
-# The release part of a distroless tag: "3.13-v4.2.1" and "v4.2.1" both end in it.
+# The release part of a distroless tag: "3.13-v4.2.5" and "v4.2.5" both end in it.
 _RELEASE = re.compile(r"(?:^|-)v(\d+)\.(\d+)\.(\d+)$")
 _OPERATOR_BASE = re.compile(
     r"^FROM\s+nvcr\.io/nvidia/distroless/go:(\S+)\s*$", re.MULTILINE
@@ -95,12 +99,12 @@ def check_floor() -> None:
         raise CheckFailed(f"below the v{floor} floor: {', '.join(low)}")
 
 
-def test_distroless_bases_meet_the_zlib_floor() -> None:
+def test_distroless_bases_meet_the_floor() -> None:
     check_floor()
 
 
 def test_release_parsing() -> None:
-    assert _release("3.13-v4.2.1") == (4, 2, 1)
+    assert _release("3.13-v4.2.5") == (4, 2, 5)
     assert _release("v4.10.0") == (4, 10, 0)
     assert _release("v4.10.0") > FLOOR
     assert _release("3.13-v4.1.10") < FLOOR
@@ -111,7 +115,7 @@ def test_release_parsing() -> None:
 def test_files_missing_from_the_image_skip(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr(sys.modules[__name__], "ROOT", tmp_path)
     with pytest.raises(pytest.skip.Exception):
-        test_distroless_bases_meet_the_zlib_floor()
+        test_distroless_bases_meet_the_floor()
 
 
 def main() -> int:
