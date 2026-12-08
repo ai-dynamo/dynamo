@@ -63,8 +63,28 @@ const UNKNOWN: u8 = 0;
 const SERVING: u8 = 1;
 const NOT_SERVING: u8 = 2;
 
+/// Why a replica cannot serve. A session that opens while another replica serves drops it
+/// unread, so it is formatted only where it is shown.
+enum ProbeFailure {
+    NoAnswer,
+    Status(tonic::Status),
+    OtherModel(String),
+    NoBatch,
+}
+
+impl std::fmt::Display for ProbeFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoAnswer => write!(f, "no answer in {PROBE_TIMEOUT:?}"),
+            Self::Status(status) => write!(f, "{:?}: {}", status.code(), status.message()),
+            Self::OtherModel(model) => write!(f, "serves model {model:?}"),
+            Self::NoBatch => f.write_str("reports max_batch 0"),
+        }
+    }
+}
+
 /// A replica's place in the rotation, and its answer or why it cannot serve.
-type Probe<'a> = (usize, &'a Replica, Result<PolicyInfo, String>);
+type Probe<'a> = (usize, &'a Replica, Result<PolicyInfo, ProbeFailure>);
 
 impl Replica {
     fn new(url: String, client: Client) -> Self {
@@ -76,7 +96,7 @@ impl Replica {
     }
 
     /// Record a health round's result, and log it when the replica starts or stops serving.
-    fn observed(&self, failure: Option<&str>) {
+    fn observed(&self, failure: Option<&ProbeFailure>) {
         let state = if failure.is_none() {
             SERVING
         } else {
@@ -88,7 +108,7 @@ impl Replica {
         match failure {
             None => tracing::info!(url = %self.url, "policy scheduler replica is serving"),
             Some(reason) => {
-                tracing::warn!(url = %self.url, reason, "policy scheduler replica is not serving")
+                tracing::warn!(url = %self.url, %reason, "policy scheduler replica is not serving")
             }
         }
     }
@@ -115,14 +135,14 @@ impl Policy {
                 let mut client = replica.client.clone();
                 let describe = client.describe(DescribeRequest {});
                 let probe = match tokio::time::timeout(PROBE_TIMEOUT, describe).await {
-                    Err(_) => Err(format!("no answer in {PROBE_TIMEOUT:?}")),
-                    Ok(Err(status)) => Err(format!("{:?}: {}", status.code(), status.message())),
+                    Err(_) => Err(ProbeFailure::NoAnswer),
+                    Ok(Err(status)) => Err(ProbeFailure::Status(status)),
                     Ok(Ok(info)) => {
                         let info = info.into_inner();
                         if info.model != self.model {
-                            Err(format!("serves model {:?}", info.model))
+                            Err(ProbeFailure::OtherModel(info.model))
                         } else if info.max_batch == 0 {
-                            Err("reports max_batch 0".to_string())
+                            Err(ProbeFailure::NoBatch)
                         } else {
                             Ok(info)
                         }
@@ -133,11 +153,15 @@ impl Policy {
             .collect()
     }
 
-    fn unserved(&self, failures: &[String]) -> DynamoError {
+    fn unserved(&self, failures: &[(&Replica, ProbeFailure)]) -> DynamoError {
+        let reasons: Vec<_> = failures
+            .iter()
+            .map(|(replica, failure)| format!("{}: {failure}", replica.url))
+            .collect();
         cannot_connect(format!(
             "no scheduler serves {}: {}",
             self.model,
-            failures.join("; ")
+            reasons.join("; ")
         ))
     }
 
@@ -163,8 +187,8 @@ impl Policy {
             let info = match probe {
                 Ok(info) => info,
                 Err(reason) => {
-                    tracing::debug!(url = %replica.url, reason, "policy scheduler probe failed");
-                    failures.push(format!("{}: {reason}", replica.url));
+                    tracing::debug!(url = %replica.url, %reason, "policy scheduler probe failed");
+                    failures.push((replica, reason));
                     continue;
                 }
             };
@@ -187,8 +211,8 @@ impl Policy {
         let mut failures = Vec::new();
         while let Some((_, replica, probe)) = probes.next().await {
             let failure = probe.err();
-            replica.observed(failure.as_deref());
-            failures.extend(failure.map(|reason| format!("{}: {reason}", replica.url)));
+            replica.observed(failure.as_ref());
+            failures.extend(failure.map(|failure| (replica, failure)));
         }
         if failures.len() < self.replicas.len() {
             Ok(())
