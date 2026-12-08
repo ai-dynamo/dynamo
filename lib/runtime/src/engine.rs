@@ -131,6 +131,7 @@ pub trait AsyncEngineContext: Send + Sync + Debug {
 
     /// Record that the caller closed its connection. This observes the peer's lifecycle
     /// without stopping input delivery, so a bidirectional stream can finish its close handshake.
+    /// Linked children are marked too, as [`AsyncEngineContext::link_child`] describes.
     fn mark_client_disconnected(&self) {}
 
     /// Whether the caller has explicitly observed a peer disconnect.
@@ -164,10 +165,10 @@ pub trait AsyncEngineContext: Send + Sync + Debug {
     /// specific and may not be supported by all engines.
     fn kill(&self);
 
-    /// Links child AsyncEngineContext to this AsyncEngineContext. If the `stop_generating`, `stop`
-    /// or `kill` on this AsyncEngineContext is called, the same method is called on all linked
-    /// child AsyncEngineContext, in the order they are linked, and then the method on this
-    /// AsyncEngineContext continues.
+    /// Links child AsyncEngineContext to this AsyncEngineContext. If the `stop_generating`, `stop`,
+    /// `kill` or `mark_client_disconnected` on this AsyncEngineContext is called, the same method
+    /// is called on all linked child AsyncEngineContext, in the order they are linked, and then
+    /// the method on this AsyncEngineContext continues.
     fn link_child(&self, child: Arc<dyn AsyncEngineContext>);
 
     /// Retain request-scoped state until the engine context is dropped.

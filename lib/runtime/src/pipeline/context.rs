@@ -468,6 +468,18 @@ impl AsyncEngineContext for Controller {
     }
 
     fn mark_client_disconnected(&self) {
+        // Clone child Arcs to avoid deadlock if parent is accidentally linked under child
+        let children = self
+            .child_context
+            .lock()
+            .expect("Failed to lock child context")
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>();
+        for child in children {
+            child.mark_client_disconnected();
+        }
+
         self.client_disconnected.store(true, Ordering::Release);
     }
 
@@ -587,6 +599,19 @@ mod tests {
                 message: format!("Processed length: {}", processed.length),
             }
         }
+    }
+
+    #[test]
+    fn parent_client_disconnect_reaches_linked_children() {
+        let parent = Controller::default();
+        let child = Arc::new(Controller::default());
+        parent.link_child(child.clone());
+
+        parent.mark_client_disconnected();
+
+        assert!(child.is_client_disconnected());
+        // It records who ended the stream and stops neither context.
+        assert!(!parent.is_stopped() && !child.is_stopped());
     }
 
     #[tokio::test]
