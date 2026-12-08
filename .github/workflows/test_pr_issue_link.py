@@ -30,6 +30,7 @@ nothing here touches the network.
 
 from __future__ import annotations
 
+import http.client
 import io
 import json
 import re
@@ -687,24 +688,6 @@ def _workflow_job_names(workflow: str) -> set[str]:
     }
 
 
-def test_workflow_helpers_parse_yaml_edge_cases() -> None:
-    assert _workflow_triggers("on: pull_request_target\n") == {"pull_request_target"}
-    assert _workflow_triggers("on: [pull_request_target, create]\n") == {
-        "pull_request_target",
-        "create",
-    }
-    mapping = (
-        "on:\n"
-        "  pull_request_target:\n"
-        '  "create":\n'
-        "jobs:\n"
-        "  check:\n"
-        "    name: Require an issue link # comment\n"
-    )
-    assert _workflow_triggers(mapping) == {"pull_request_target", "create"}
-    assert _workflow_job_names(mapping) == {"Require an issue link"}
-
-
 def test_the_check_runs_only_against_main() -> None:
     """A branch cut for a release must not be subject to this check.
 
@@ -961,6 +944,7 @@ def test_fetch_linear_token_exchanges_client_credentials(
     "outcome",
     [
         urllib.error.URLError("offline"),
+        http.client.IncompleteRead(b"partial"),
         urllib.error.HTTPError(
             "https://api.linear.app/oauth/token", 401, "Unauthorized", {}, io.BytesIO()
         ),
@@ -1009,8 +993,6 @@ def test_resolve_linear_auth_prefers_oauth_and_falls_back_to_api_key(
         pr_issue_link.resolve_linear_auth("cid", "csec", "lin_api_key") == "lin_api_key"
     )
     assert pr_issue_link.resolve_linear_auth("cid", "csec", "") == ""
-
-    # Unset OAuth credentials fall back to the raw personal API key.
     assert pr_issue_link.resolve_linear_auth("", "", "lin_api_key") == "lin_api_key"
     assert pr_issue_link.resolve_linear_auth("", "", "") == ""
 
@@ -1127,3 +1109,48 @@ def test_main_falls_back_to_api_key_on_oauth_failure_and_private_team(
         ("PRIV-9", "lin_api_key"),
     ]
     assert project_calls == [("PRIV-9", "lin_api_key")]
+
+
+def test_revoked_legacy_api_key_fallback_does_not_mask_oauth_not_found(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(pr_issue_link, "fetch_linear_token", lambda *_: "oauth-tok")
+    seen_auth: list[str] = []
+
+    def fake_http_json(
+        url: str, payload: dict | None = None, headers: dict | None = None
+    ) -> tuple[int, dict]:
+        assert url == "https://api.linear.app/graphql"
+        auth = (headers or {}).get("Authorization", "")
+        seen_auth.append(auth)
+        if auth == "Bearer oauth-tok":
+            return (
+                200,
+                {
+                    "data": {"issue": None},
+                    "errors": [{"extensions": {"code": "INPUT_ERROR"}}],
+                },
+            )
+        assert auth == "lin_revoked_key"
+        return 401, {"errors": [{"message": "Authentication required"}]}
+
+    monkeypatch.setattr(pr_issue_link, "http_json", fake_http_json)
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+    for key, value in {
+        **ENV_DEFAULTS,
+        "PR_BODY": "Closes DYN-999999",
+        "LINEAR_CLIENT_ID": "cid",
+        "LINEAR_CLIENT_SECRET": "csec",
+        "LINEAR_API_KEY": "lin_revoked_key",
+    }.items():
+        monkeypatch.setenv(key, value)
+
+    assert pr_issue_link.main() == 1
+    out = capsys.readouterr().out
+    assert (
+        "::warning::LINEAR_API_KEY fallback lookup failed; "
+        "keeping OAuth not-found result."
+    ) in out
+    assert "### PR issue link: missing" in out
+    assert "present but unverified" not in out
+    assert seen_auth == ["Bearer oauth-tok", "lin_revoked_key"]

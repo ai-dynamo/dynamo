@@ -36,6 +36,7 @@ outages are treated as unverified-but-present so that an upstream outage never
 fails anyone's PR (fail open).
 """
 
+import http.client
 import json
 import os
 import re
@@ -221,7 +222,13 @@ def fetch_linear_token(client_id: str, client_secret: str) -> str:
     try:
         with urllib.request.urlopen(req, timeout=20) as resp:
             body = json.loads(resp.read().decode() or "{}")
-    except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+    except (
+        urllib.error.URLError,
+        http.client.HTTPException,
+        TimeoutError,
+        OSError,
+        ValueError,
+    ):
         return ""
     token = body.get("access_token") if isinstance(body, dict) else None
     return token if isinstance(token, str) else ""
@@ -484,10 +491,15 @@ def main() -> int:
         used_auth = linear_auth
         exists, api_ok = verify_linear_issue(identifier, linear_auth)
         if not exists and api_ok and linear_auth.startswith("Bearer ") and linear_key:
-            fallback_exists, fallback_ok = verify_linear_issue(identifier, linear_key)
-            if fallback_exists or not fallback_ok:
-                exists, api_ok = fallback_exists, fallback_ok
+            fb_exists, fb_api_ok = verify_linear_issue(identifier, linear_key)
+            if fb_exists:
+                exists, api_ok = True, True
                 used_auth = linear_key
+            elif not fb_api_ok:
+                print(
+                    "::warning::LINEAR_API_KEY fallback lookup failed; "
+                    "keeping OAuth not-found result."
+                )
         if exists:
             verified.append(f"Linear issue {identifier}")
             verified_linear = identifier
