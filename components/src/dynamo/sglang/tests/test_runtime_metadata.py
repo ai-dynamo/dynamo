@@ -308,6 +308,11 @@ def test_runtime_config_publishes_supported_disagg_capabilities(
     monkeypatch.setattr(
         register, "supports_disagg_prefill_cancel_anytime", lambda _: runtime_supported
     )
+    monkeypatch.setattr(
+        register,
+        "supports_full_assistant_ebnf",
+        lambda: True,
+    )
     engine = None
     if runtime_supported:
 
@@ -345,6 +350,10 @@ def test_runtime_config_publishes_supported_disagg_capabilities(
         assert json.loads(runtime_config.runtime_data[reasoning_gate]) is True
     structural_tag = register.TOOL_CALL_STRUCTURAL_TAG_SUPPORTED_RUNTIME_KEY
     assert json.loads(runtime_config.runtime_data[structural_tag]) is True
+    full_assistant = register.SGLANG_EBNF_FULL_ASSISTANT_CAPABILITY
+    assert (full_assistant in runtime_config.runtime_data) is (
+        not worker_flags.get("enable_multimodal", False)
+    )
     assert "Failed to get runtime config" not in caplog.text
 
 
