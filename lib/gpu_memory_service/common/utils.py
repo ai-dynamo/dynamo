@@ -6,7 +6,8 @@
 import logging
 import os
 import tempfile
-from typing import NoReturn
+from types import ModuleType
+from typing import Any, NoReturn
 
 logger = logging.getLogger(__name__)
 
@@ -49,6 +50,48 @@ def invalidate_uuid_cache() -> None:
     _uuid_cache.clear()
 
 
+def visible_cuda_devices() -> list[str] | None:
+    """Return the ``CUDA_VISIBLE_DEVICES`` entries, or None when it is unset or empty.
+
+    Entry ``i`` names the GPU behind CUDA device ordinal ``i``: an NVML index (which
+    assumes ``CUDA_DEVICE_ORDER=PCI_BUS_ID``, as the unset case always has) or a full
+    GPU or MIG UUID. Like CUDA, the list ends at the first empty or negative entry, so
+    ``CUDA_VISIBLE_DEVICES=-1`` makes no device visible.
+    """
+    visible = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
+    if not visible:
+        return None
+    entries: list[str] = []
+    for entry in visible.split(","):
+        entry = entry.strip()
+        if not entry or entry.startswith("-"):
+            break
+        entries.append(entry)
+    return entries
+
+
+def nvml_device_handle(pynvml: ModuleType, device: int) -> Any:
+    """Return the NVML handle of CUDA device ordinal ``device``.
+
+    CUDA ordinals follow ``CUDA_VISIBLE_DEVICES``; NVML indices do not, because NVML
+    always enumerates every GPU the process can open. A process started with
+    ``CUDA_VISIBLE_DEVICES=2`` runs on ``cuda:0``, which is NVML device 2. With the
+    variable unset or empty, ``device`` is the NVML index.
+    """
+    entries = visible_cuda_devices()
+    if entries is None:
+        return pynvml.nvmlDeviceGetHandleByIndex(device)
+    if not 0 <= device < len(entries):
+        raise ValueError(
+            f"CUDA device {device} is not visible "
+            f"(CUDA_VISIBLE_DEVICES names {len(entries)} devices)"
+        )
+    entry = entries[device]
+    if entry.isdigit():
+        return pynvml.nvmlDeviceGetHandleByIndex(int(entry))
+    return pynvml.nvmlDeviceGetHandleByUUID(entry)
+
+
 def get_socket_path(device: int, tag: str = "weights") -> str:
     """Get GMS socket path for the given GPU device and tag.
 
@@ -58,7 +101,8 @@ def get_socket_path(device: int, tag: str = "weights") -> str:
     The device type (CUDA vs XPU) is auto-detected via ``get_vmm_device_type()``.
 
     Args:
-        device: GPU device index.
+        device: Device ordinal; on CUDA it is numbered through
+            ``CUDA_VISIBLE_DEVICES``.
 
     Returns:
         Socket path
@@ -78,8 +122,7 @@ def get_socket_path(device: int, tag: str = "weights") -> str:
 
             pynvml.nvmlInit()
             try:
-                handle = pynvml.nvmlDeviceGetHandleByIndex(device)
-                uuid = pynvml.nvmlDeviceGetUUID(handle)
+                uuid = pynvml.nvmlDeviceGetUUID(nvml_device_handle(pynvml, device))
             finally:
                 pynvml.nvmlShutdown()
         _uuid_cache[device] = uuid

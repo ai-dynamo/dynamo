@@ -9,7 +9,11 @@ import functools
 import os
 
 from gpu_memory_service.common.locks import GrantedLockType
-from gpu_memory_service.common.utils import fail
+from gpu_memory_service.common.utils import (
+    fail,
+    nvml_device_handle,
+    visible_cuda_devices,
+)
 from gpu_memory_service.common.vmm.device import VMMDevice
 
 try:
@@ -42,14 +46,22 @@ _cuda_initialized_pid: int | None = None
 
 
 def list_cuda_devices() -> list[int]:
-    """Return list of CUDA device indices visible to this process via NVML."""
-    import pynvml
+    """Return the CUDA device ordinals visible to this process.
 
-    pynvml.nvmlInit()
-    try:
-        count = pynvml.nvmlDeviceGetCount()
-    finally:
-        pynvml.nvmlShutdown()
+    With ``CUDA_VISIBLE_DEVICES`` set, these are its entries; otherwise every GPU
+    NVML enumerates.
+    """
+    entries = visible_cuda_devices()
+    if entries is not None:
+        count = len(entries)
+    else:
+        import pynvml
+
+        pynvml.nvmlInit()
+        try:
+            count = pynvml.nvmlDeviceGetCount()
+        finally:
+            pynvml.nvmlShutdown()
     if count == 0:
         raise SystemExit("no nvidia devices found")
     return list(range(count))
@@ -61,8 +73,7 @@ def cuda_device_memory_info(device: int) -> tuple[int, int]:
 
     pynvml.nvmlInit()
     try:
-        handle = pynvml.nvmlDeviceGetHandleByIndex(device)
-        info = pynvml.nvmlDeviceGetMemoryInfo(handle)
+        info = pynvml.nvmlDeviceGetMemoryInfo(nvml_device_handle(pynvml, device))
         return int(info.free), int(info.total)
     finally:
         pynvml.nvmlShutdown()
