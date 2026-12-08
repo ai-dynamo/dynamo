@@ -402,7 +402,10 @@ def test_mocker_kv_event_publisher_disabled_diagnostic(
     topology,
     request_plane,
     tmp_path,
+    monkeypatch,
 ):
+    monkeypatch.delenv("DYN_ROUTER_WORKER_SELECTION_POLICY", raising=False)
+    monkeypatch.delenv("DYN_ROUTER_DECODE_POLICY", raising=False)
     dp_size = 1 if topology == "aggregated" else 2
     mocker_args = {
         "speedup_ratio": SPEEDUP_RATIO,
@@ -611,8 +614,10 @@ def test_mocker_session_affinity(
     file_storage_backend,
     store_backend,
     tmp_path,
+    monkeypatch,
 ):
     """Replica affinity overrides conflicting per-frontend KV-prefix placement."""
+    monkeypatch.delenv("DYN_ROUTER_WORKER_SELECTION_POLICY", raising=False)
     policy_file = tmp_path / "policy.yaml"
     policy_file.write_text("worker_selection:\n  aggregated: dynamo-default-cost-fn\n")
     mocker_args = {

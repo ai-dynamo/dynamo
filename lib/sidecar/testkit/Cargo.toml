@@ -57,6 +57,7 @@ dynamo-kv-hashing = { workspace = true }
 dynamo-kv-indexer = { workspace = true }
 dynamo-router-protocol = { workspace = true }
 tempfile = { workspace = true }
+temp-env = { version = "0.3.6", features = ["async_closure"] }
 tokio-util = { workspace = true }
 libc = { workspace = true }
 prost-types-v14 = { workspace = true }

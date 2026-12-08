@@ -524,6 +524,14 @@ async fn shutdown_lets_a_request_in_flight_finish_before_releasing_its_engine() 
 
 #[tokio::test]
 async fn kv_routing_scores_published_blocks_and_reaches_engines_without_publishers() {
+    temp_env::async_with_vars(
+        [("DYN_ROUTER_WORKER_SELECTION_POLICY", None::<&str>)],
+        check_kv_routing_scores_published_blocks_and_reaches_engines_without_publishers(),
+    )
+    .await;
+}
+
+async fn check_kv_routing_scores_published_blocks_and_reaches_engines_without_publishers() {
     let mut registry = RouterPluginRegistry::default();
     dynamo_router_policies::register(&mut registry).unwrap();
     assert!(install_router_plugin_registry(registry));

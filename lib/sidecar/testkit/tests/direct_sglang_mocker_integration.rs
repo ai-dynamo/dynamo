@@ -116,6 +116,14 @@ async fn round_robin_reaches_every_engine() {
 
 #[tokio::test]
 async fn kv_routing_follows_the_engines_own_kv_events() {
+    temp_env::async_with_vars(
+        [("DYN_ROUTER_WORKER_SELECTION_POLICY", None::<&str>)],
+        check_kv_routing_follows_the_engines_own_kv_events(),
+    )
+    .await;
+}
+
+async fn check_kv_routing_follows_the_engines_own_kv_events() {
     let mut registry = router_plugin_registry();
     dynamo_router_policies::register(&mut registry).unwrap();
     assert!(install_router_plugin_registry(registry));
