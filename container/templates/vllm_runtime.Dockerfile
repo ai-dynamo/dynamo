@@ -352,22 +352,6 @@ RUN --mount=type=cache,id=uv-root-{{ context.dynamo.uv_version }},target=/root/.
 
 {% endif %}
 
-{% if device == "xpu" %}
-RUN apt-get update && \
-    apt-get install -y --no-install-recommends --fix-missing \
-    #ffmpeg \
-    libsndfile1 \
-    libsm6 \
-    libxext6 \
-    libgl1 \
-    lsb-release \
-    numactl \
-    wget \
-    vim \
-    linux-libc-dev && \
-    apt-get clean && rm -rf /var/lib/apt/lists/*
-{% endif %}
-
 {% if device == "cuda" and variant != "enterprise" %}{# The enterprise base ships no distro FFmpeg stack to purge. #}
 # The upstream vllm/vllm-openai base image ships a GPL/GPL-3.0 ffmpeg built
 # against libx264/libx265/libmp3lame. Purge ONLY the explicitly-named ffmpeg +

@@ -1,0 +1,4903 @@
+{
+  "runs": {
+    "A-LC-S07-knowline31b": {
+      "job_id": "A-LC-S07-knowline31b",
+      "case_id": "A-LC-S07",
+      "planner": "knowline31b",
+      "source_path": "results/A-LC-S07-knowline31b/results.json",
+      "source_sha256": "bd9ce99df094a7c9eda2a1552171e75a3ab4b2c4e7aa22f3171ed0de270a9d95",
+      "trace_sha256": "6a8f1bd5bedd54ce299f545d2e5b52e2a68d5802c4dbca5de1ad875ea858e49f",
+      "duration_s": 7191.734,
+      "timeline_available": true,
+      "timeline": {
+        "samples": 1431,
+        "sample_kinds": {
+          "baseline": 1,
+          "periodic": 1429,
+          "final": 1
+        },
+        "queue_semantics": [
+          "scheduler_waiting_plus_router_pending"
+        ],
+        "initial": {
+          "time_s": 0.0,
+          "active_prefill_replicas": 0,
+          "active_decode_replicas": 2,
+          "provisioned_prefill_replicas": 0,
+          "provisioned_decode_replicas": 2,
+          "queued_prefill_requests": 0,
+          "queued_decode_requests": 1,
+          "total_queued_requests": 1,
+          "router_pending_prefill_requests": 0,
+          "router_pending_decode_requests": 0,
+          "running_prefill_requests": 0,
+          "running_decode_requests": 0,
+          "prefill_active_kv_cache_utilization": null,
+          "decode_active_kv_cache_utilization": 0.0
+        },
+        "last_in_window": {
+          "time_s": 7147.923163113025,
+          "active_prefill_replicas": 0,
+          "active_decode_replicas": 1,
+          "provisioned_prefill_replicas": 0,
+          "provisioned_decode_replicas": 1,
+          "queued_prefill_requests": 0,
+          "queued_decode_requests": 0,
+          "total_queued_requests": 0,
+          "router_pending_prefill_requests": 0,
+          "router_pending_decode_requests": 0,
+          "running_prefill_requests": 0,
+          "running_decode_requests": 0,
+          "prefill_active_kv_cache_utilization": null,
+          "decode_active_kv_cache_utilization": 0.0
+        },
+        "replay_end_s": 7147.923163113025,
+        "stats": {
+          "active_prefill_replicas": {
+            "min": 0,
+            "max": 0,
+            "integral": 0.0,
+            "covered_s": 7147.923163113025,
+            "mean": 0.0
+          },
+          "active_decode_replicas": {
+            "min": 1,
+            "max": 2,
+            "integral": 7317.923163113025,
+            "covered_s": 7147.923163113025,
+            "mean": 1.023783131984027
+          },
+          "provisioned_prefill_replicas": {
+            "min": 0,
+            "max": 0,
+            "integral": 0.0,
+            "covered_s": 7147.923163113025,
+            "mean": 0.0
+          },
+          "provisioned_decode_replicas": {
+            "min": 1,
+            "max": 3,
+            "integral": 7547.923163113025,
+            "covered_s": 7147.923163113025,
+            "mean": 1.0559603105506514
+          },
+          "queued_prefill_requests": {
+            "min": 0,
+            "max": 0,
+            "integral": 0.0,
+            "covered_s": 7147.923163113025,
+            "mean": 0.0
+          },
+          "queued_decode_requests": {
+            "min": 0,
+            "max": 2,
+            "integral": 360.0,
+            "covered_s": 7147.923163113025,
+            "mean": 0.05036427949558634
+          },
+          "total_queued_requests": {
+            "min": 0,
+            "max": 2,
+            "integral": 360.0,
+            "covered_s": 7147.923163113025,
+            "mean": 0.05036427949558634
+          },
+          "router_pending_prefill_requests": {
+            "min": 0,
+            "max": 0,
+            "integral": 0.0,
+            "covered_s": 7147.923163113025,
+            "mean": 0.0
+          },
+          "router_pending_decode_requests": {
+            "min": 0,
+            "max": 0,
+            "integral": 0.0,
+            "covered_s": 7147.923163113025,
+            "mean": 0.0
+          },
+          "running_prefill_requests": {
+            "min": 0,
+            "max": 0,
+            "integral": 0.0,
+            "covered_s": 7147.923163113025,
+            "mean": 0.0
+          },
+          "running_decode_requests": {
+            "min": 0,
+            "max": 84,
+            "integral": 159135.84632622605,
+            "covered_s": 7147.923163113025,
+            "mean": 22.263228450390905
+          },
+          "prefill_active_kv_cache_utilization": {
+            "min": null,
+            "max": null,
+            "integral": 0,
+            "covered_s": 0,
+            "mean": null
+          },
+          "decode_active_kv_cache_utilization": {
+            "min": 0.0,
+            "max": 0.017913076294106548,
+            "integral": 48.11929533358526,
+            "covered_s": 7147.923163113025,
+            "mean": 0.0067319267758648655
+          }
+        },
+        "peaks": {
+          "active_prefill_replicas": {
+            "time_s": 0.0,
+            "active_prefill_replicas": 0,
+            "active_decode_replicas": 2,
+            "provisioned_prefill_replicas": 0,
+            "provisioned_decode_replicas": 2,
+            "queued_prefill_requests": 0,
+            "queued_decode_requests": 1,
+            "total_queued_requests": 1,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 0,
+            "running_decode_requests": 0,
+            "prefill_active_kv_cache_utilization": null,
+            "decode_active_kv_cache_utilization": 0.0
+          },
+          "active_decode_replicas": {
+            "time_s": 0.0,
+            "active_prefill_replicas": 0,
+            "active_decode_replicas": 2,
+            "provisioned_prefill_replicas": 0,
+            "provisioned_decode_replicas": 2,
+            "queued_prefill_requests": 0,
+            "queued_decode_requests": 1,
+            "total_queued_requests": 1,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 0,
+            "running_decode_requests": 0,
+            "prefill_active_kv_cache_utilization": null,
+            "decode_active_kv_cache_utilization": 0.0
+          },
+          "provisioned_prefill_replicas": {
+            "time_s": 0.0,
+            "active_prefill_replicas": 0,
+            "active_decode_replicas": 2,
+            "provisioned_prefill_replicas": 0,
+            "provisioned_decode_replicas": 2,
+            "queued_prefill_requests": 0,
+            "queued_decode_requests": 1,
+            "total_queued_requests": 1,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 0,
+            "running_decode_requests": 0,
+            "prefill_active_kv_cache_utilization": null,
+            "decode_active_kv_cache_utilization": 0.0
+          },
+          "provisioned_decode_replicas": {
+            "time_s": 35.0,
+            "active_prefill_replicas": 0,
+            "active_decode_replicas": 2,
+            "provisioned_prefill_replicas": 0,
+            "provisioned_decode_replicas": 3,
+            "queued_prefill_requests": 0,
+            "queued_decode_requests": 0,
+            "total_queued_requests": 0,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 0,
+            "running_decode_requests": 11,
+            "prefill_active_kv_cache_utilization": null,
+            "decode_active_kv_cache_utilization": 0.0004046376082353188
+          },
+          "queued_prefill_requests": {
+            "time_s": 0.0,
+            "active_prefill_replicas": 0,
+            "active_decode_replicas": 2,
+            "provisioned_prefill_replicas": 0,
+            "provisioned_decode_replicas": 2,
+            "queued_prefill_requests": 0,
+            "queued_decode_requests": 1,
+            "total_queued_requests": 1,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 0,
+            "running_decode_requests": 0,
+            "prefill_active_kv_cache_utilization": null,
+            "decode_active_kv_cache_utilization": 0.0
+          },
+          "queued_decode_requests": {
+            "time_s": 235.0,
+            "active_prefill_replicas": 0,
+            "active_decode_replicas": 1,
+            "provisioned_prefill_replicas": 0,
+            "provisioned_decode_replicas": 2,
+            "queued_prefill_requests": 0,
+            "queued_decode_requests": 2,
+            "total_queued_requests": 2,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 0,
+            "running_decode_requests": 51,
+            "prefill_active_kv_cache_utilization": null,
+            "decode_active_kv_cache_utilization": 0.005235130092039331
+          },
+          "total_queued_requests": {
+            "time_s": 235.0,
+            "active_prefill_replicas": 0,
+            "active_decode_replicas": 1,
+            "provisioned_prefill_replicas": 0,
+            "provisioned_decode_replicas": 2,
+            "queued_prefill_requests": 0,
+            "queued_decode_requests": 2,
+            "total_queued_requests": 2,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 0,
+            "running_decode_requests": 51,
+            "prefill_active_kv_cache_utilization": null,
+            "decode_active_kv_cache_utilization": 0.005235130092039331
+          },
+          "router_pending_prefill_requests": {
+            "time_s": 0.0,
+            "active_prefill_replicas": 0,
+            "active_decode_replicas": 2,
+            "provisioned_prefill_replicas": 0,
+            "provisioned_decode_replicas": 2,
+            "queued_prefill_requests": 0,
+            "queued_decode_requests": 1,
+            "total_queued_requests": 1,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 0,
+            "running_decode_requests": 0,
+            "prefill_active_kv_cache_utilization": null,
+            "decode_active_kv_cache_utilization": 0.0
+          },
+          "router_pending_decode_requests": {
+            "time_s": 0.0,
+            "active_prefill_replicas": 0,
+            "active_decode_replicas": 2,
+            "provisioned_prefill_replicas": 0,
+            "provisioned_decode_replicas": 2,
+            "queued_prefill_requests": 0,
+            "queued_decode_requests": 1,
+            "total_queued_requests": 1,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 0,
+            "running_decode_requests": 0,
+            "prefill_active_kv_cache_utilization": null,
+            "decode_active_kv_cache_utilization": 0.0
+          },
+          "running_prefill_requests": {
+            "time_s": 0.0,
+            "active_prefill_replicas": 0,
+            "active_decode_replicas": 2,
+            "provisioned_prefill_replicas": 0,
+            "provisioned_decode_replicas": 2,
+            "queued_prefill_requests": 0,
+            "queued_decode_requests": 1,
+            "total_queued_requests": 1,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 0,
+            "running_decode_requests": 0,
+            "prefill_active_kv_cache_utilization": null,
+            "decode_active_kv_cache_utilization": 0.0
+          },
+          "running_decode_requests": {
+            "time_s": 455.0,
+            "active_prefill_replicas": 0,
+            "active_decode_replicas": 1,
+            "provisioned_prefill_replicas": 0,
+            "provisioned_decode_replicas": 1,
+            "queued_prefill_requests": 0,
+            "queued_decode_requests": 0,
+            "total_queued_requests": 0,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 0,
+            "running_decode_requests": 84,
+            "prefill_active_kv_cache_utilization": null,
+            "decode_active_kv_cache_utilization": 0.01609744847684341
+          },
+          "decode_active_kv_cache_utilization": {
+            "time_s": 495.0,
+            "active_prefill_replicas": 0,
+            "active_decode_replicas": 1,
+            "provisioned_prefill_replicas": 0,
+            "provisioned_decode_replicas": 1,
+            "queued_prefill_requests": 0,
+            "queued_decode_requests": 0,
+            "total_queued_requests": 0,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 0,
+            "running_decode_requests": 80,
+            "prefill_active_kv_cache_utilization": null,
+            "decode_active_kv_cache_utilization": 0.017913076294106548
+          }
+        },
+        "arrival_peak": {
+          "rps": 2.6,
+          "time_s": 235.0,
+          "window_s": 5.0
+        },
+        "peak_queue_worker_states": {
+          "time_s": 235.0,
+          "active_prefill_ids": 0,
+          "active_decode_ids": 1,
+          "starting_prefill_ids": 0,
+          "starting_decode_ids": 0,
+          "draining_prefill_ids": 0,
+          "draining_decode_ids": 1
+        },
+        "sampled_arrivals": 2201,
+        "sampled_completions": 2201,
+        "fleet_changes": 3,
+        "first_changes": [
+          {
+            "time_s": 20.0,
+            "from": [
+              0,
+              2
+            ],
+            "to": [
+              0,
+              1
+            ]
+          },
+          {
+            "time_s": 35.0,
+            "from": [
+              0,
+              1
+            ],
+            "to": [
+              0,
+              2
+            ]
+          },
+          {
+            "time_s": 185.0,
+            "from": [
+              0,
+              2
+            ],
+            "to": [
+              0,
+              1
+            ]
+          }
+        ],
+        "last_changes": [
+          {
+            "time_s": 20.0,
+            "from": [
+              0,
+              2
+            ],
+            "to": [
+              0,
+              1
+            ]
+          },
+          {
+            "time_s": 35.0,
+            "from": [
+              0,
+              1
+            ],
+            "to": [
+              0,
+              2
+            ]
+          },
+          {
+            "time_s": 185.0,
+            "from": [
+              0,
+              2
+            ],
+            "to": [
+              0,
+              1
+            ]
+          }
+        ],
+        "fleet_residence": [
+          {
+            "prefill": 0,
+            "decode": 1,
+            "seconds": 6977.923163113025
+          },
+          {
+            "prefill": 0,
+            "decode": 2,
+            "seconds": 170.0
+          }
+        ]
+      },
+      "sla": {
+        "ttft_ms": 500.0,
+        "itl_ms": 15.0
+      },
+      "metrics": {
+        "goodput_per_gpu": 0.005959717340670763,
+        "goodput_rps": 0.05033556580374079,
+        "good_rate": 0.16447069513857338,
+        "gpu_hours": 16.872537707340005,
+        "mean_ttft_ms": 212.2977330399438,
+        "p99_ttft_ms": 1116.409512957558,
+        "mean_itl_ms": 19.39875130126266,
+        "oscillation_count": 2,
+        "scale_events": 3
+      }
+    },
+    "A-LC-L03-knowline31b": {
+      "job_id": "A-LC-L03-knowline31b",
+      "case_id": "A-LC-L03",
+      "planner": "knowline31b",
+      "source_path": "results/A-LC-L03-knowline31b/results.json",
+      "source_sha256": "78f648934ef121c07d8f838bc898408b08a15bc2a6f360504631ac54c304d693",
+      "trace_sha256": "2b00e352dac7b648dbc2c3388c2c4d36b5c0ad74cf5dbde2a324e45a912bda23",
+      "duration_s": 7191.734,
+      "timeline_available": true,
+      "timeline": {
+        "samples": 1440,
+        "sample_kinds": {
+          "baseline": 1,
+          "periodic": 1438,
+          "final": 1
+        },
+        "queue_semantics": [
+          "scheduler_waiting_plus_router_pending"
+        ],
+        "initial": {
+          "time_s": 0.0,
+          "active_prefill_replicas": 0,
+          "active_decode_replicas": 16,
+          "provisioned_prefill_replicas": 0,
+          "provisioned_decode_replicas": 16,
+          "queued_prefill_requests": 0,
+          "queued_decode_requests": 4,
+          "total_queued_requests": 4,
+          "router_pending_prefill_requests": 0,
+          "router_pending_decode_requests": 0,
+          "running_prefill_requests": 0,
+          "running_decode_requests": 0,
+          "prefill_active_kv_cache_utilization": null,
+          "decode_active_kv_cache_utilization": 0.0
+        },
+        "last_in_window": {
+          "time_s": 7190.0,
+          "active_prefill_replicas": 0,
+          "active_decode_replicas": 3,
+          "provisioned_prefill_replicas": 0,
+          "provisioned_decode_replicas": 3,
+          "queued_prefill_requests": 0,
+          "queued_decode_requests": 0,
+          "total_queued_requests": 0,
+          "router_pending_prefill_requests": 0,
+          "router_pending_decode_requests": 0,
+          "running_prefill_requests": 0,
+          "running_decode_requests": 0,
+          "prefill_active_kv_cache_utilization": null,
+          "decode_active_kv_cache_utilization": 0.0
+        },
+        "replay_end_s": 7192.853486317999,
+        "stats": {
+          "active_prefill_replicas": {
+            "min": 0,
+            "max": 0,
+            "integral": 0.0,
+            "covered_s": 7191.734,
+            "mean": 0.0
+          },
+          "active_decode_replicas": {
+            "min": 3,
+            "max": 16,
+            "integral": 65275.202000000005,
+            "covered_s": 7191.734,
+            "mean": 9.076420512772025
+          },
+          "provisioned_prefill_replicas": {
+            "min": 0,
+            "max": 0,
+            "integral": 0.0,
+            "covered_s": 7191.734,
+            "mean": 0.0
+          },
+          "provisioned_decode_replicas": {
+            "min": 3,
+            "max": 16,
+            "integral": 66760.202,
+            "covered_s": 7191.734,
+            "mean": 9.282907571386817
+          },
+          "queued_prefill_requests": {
+            "min": 0,
+            "max": 0,
+            "integral": 0.0,
+            "covered_s": 7191.734,
+            "mean": 0.0
+          },
+          "queued_decode_requests": {
+            "min": 0,
+            "max": 6,
+            "integral": 3140.0,
+            "covered_s": 7191.734,
+            "mean": 0.43661236636393946
+          },
+          "total_queued_requests": {
+            "min": 0,
+            "max": 6,
+            "integral": 3140.0,
+            "covered_s": 7191.734,
+            "mean": 0.43661236636393946
+          },
+          "router_pending_prefill_requests": {
+            "min": 0,
+            "max": 0,
+            "integral": 0.0,
+            "covered_s": 7191.734,
+            "mean": 0.0
+          },
+          "router_pending_decode_requests": {
+            "min": 0,
+            "max": 0,
+            "integral": 0.0,
+            "covered_s": 7191.734,
+            "mean": 0.0
+          },
+          "running_prefill_requests": {
+            "min": 0,
+            "max": 0,
+            "integral": 0.0,
+            "covered_s": 7191.734,
+            "mean": 0.0
+          },
+          "running_decode_requests": {
+            "min": 0,
+            "max": 636,
+            "integral": 1387455.0,
+            "covered_s": 7191.734,
+            "mean": 192.92357031002535
+          },
+          "prefill_active_kv_cache_utilization": {
+            "min": null,
+            "max": null,
+            "integral": 0,
+            "covered_s": 0,
+            "mean": null
+          },
+          "decode_active_kv_cache_utilization": {
+            "min": 0.0,
+            "max": 0.014433821833658302,
+            "integral": 47.5415326607139,
+            "covered_s": 7191.734,
+            "mean": 0.006610579960370322
+          }
+        },
+        "peaks": {
+          "active_prefill_replicas": {
+            "time_s": 0.0,
+            "active_prefill_replicas": 0,
+            "active_decode_replicas": 16,
+            "provisioned_prefill_replicas": 0,
+            "provisioned_decode_replicas": 16,
+            "queued_prefill_requests": 0,
+            "queued_decode_requests": 4,
+            "total_queued_requests": 4,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 0,
+            "running_decode_requests": 0,
+            "prefill_active_kv_cache_utilization": null,
+            "decode_active_kv_cache_utilization": 0.0
+          },
+          "active_decode_replicas": {
+            "time_s": 0.0,
+            "active_prefill_replicas": 0,
+            "active_decode_replicas": 16,
+            "provisioned_prefill_replicas": 0,
+            "provisioned_decode_replicas": 16,
+            "queued_prefill_requests": 0,
+            "queued_decode_requests": 4,
+            "total_queued_requests": 4,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 0,
+            "running_decode_requests": 0,
+            "prefill_active_kv_cache_utilization": null,
+            "decode_active_kv_cache_utilization": 0.0
+          },
+          "provisioned_prefill_replicas": {
+            "time_s": 0.0,
+            "active_prefill_replicas": 0,
+            "active_decode_replicas": 16,
+            "provisioned_prefill_replicas": 0,
+            "provisioned_decode_replicas": 16,
+            "queued_prefill_requests": 0,
+            "queued_decode_requests": 4,
+            "total_queued_requests": 4,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 0,
+            "running_decode_requests": 0,
+            "prefill_active_kv_cache_utilization": null,
+            "decode_active_kv_cache_utilization": 0.0
+          },
+          "provisioned_decode_replicas": {
+            "time_s": 0.0,
+            "active_prefill_replicas": 0,
+            "active_decode_replicas": 16,
+            "provisioned_prefill_replicas": 0,
+            "provisioned_decode_replicas": 16,
+            "queued_prefill_requests": 0,
+            "queued_decode_requests": 4,
+            "total_queued_requests": 4,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 0,
+            "running_decode_requests": 0,
+            "prefill_active_kv_cache_utilization": null,
+            "decode_active_kv_cache_utilization": 0.0
+          },
+          "queued_prefill_requests": {
+            "time_s": 0.0,
+            "active_prefill_replicas": 0,
+            "active_decode_replicas": 16,
+            "provisioned_prefill_replicas": 0,
+            "provisioned_decode_replicas": 16,
+            "queued_prefill_requests": 0,
+            "queued_decode_requests": 4,
+            "total_queued_requests": 4,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 0,
+            "running_decode_requests": 0,
+            "prefill_active_kv_cache_utilization": null,
+            "decode_active_kv_cache_utilization": 0.0
+          },
+          "queued_decode_requests": {
+            "time_s": 70.0,
+            "active_prefill_replicas": 0,
+            "active_decode_replicas": 15,
+            "provisioned_prefill_replicas": 0,
+            "provisioned_decode_replicas": 16,
+            "queued_prefill_requests": 0,
+            "queued_decode_requests": 6,
+            "total_queued_requests": 6,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 0,
+            "running_decode_requests": 167,
+            "prefill_active_kv_cache_utilization": null,
+            "decode_active_kv_cache_utilization": 0.0013485124850619536
+          },
+          "total_queued_requests": {
+            "time_s": 70.0,
+            "active_prefill_replicas": 0,
+            "active_decode_replicas": 15,
+            "provisioned_prefill_replicas": 0,
+            "provisioned_decode_replicas": 16,
+            "queued_prefill_requests": 0,
+            "queued_decode_requests": 6,
+            "total_queued_requests": 6,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 0,
+            "running_decode_requests": 167,
+            "prefill_active_kv_cache_utilization": null,
+            "decode_active_kv_cache_utilization": 0.0013485124850619536
+          },
+          "router_pending_prefill_requests": {
+            "time_s": 0.0,
+            "active_prefill_replicas": 0,
+            "active_decode_replicas": 16,
+            "provisioned_prefill_replicas": 0,
+            "provisioned_decode_replicas": 16,
+            "queued_prefill_requests": 0,
+            "queued_decode_requests": 4,
+            "total_queued_requests": 4,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 0,
+            "running_decode_requests": 0,
+            "prefill_active_kv_cache_utilization": null,
+            "decode_active_kv_cache_utilization": 0.0
+          },
+          "router_pending_decode_requests": {
+            "time_s": 0.0,
+            "active_prefill_replicas": 0,
+            "active_decode_replicas": 16,
+            "provisioned_prefill_replicas": 0,
+            "provisioned_decode_replicas": 16,
+            "queued_prefill_requests": 0,
+            "queued_decode_requests": 4,
+            "total_queued_requests": 4,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 0,
+            "running_decode_requests": 0,
+            "prefill_active_kv_cache_utilization": null,
+            "decode_active_kv_cache_utilization": 0.0
+          },
+          "running_prefill_requests": {
+            "time_s": 0.0,
+            "active_prefill_replicas": 0,
+            "active_decode_replicas": 16,
+            "provisioned_prefill_replicas": 0,
+            "provisioned_decode_replicas": 16,
+            "queued_prefill_requests": 0,
+            "queued_decode_requests": 4,
+            "total_queued_requests": 4,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 0,
+            "running_decode_requests": 0,
+            "prefill_active_kv_cache_utilization": null,
+            "decode_active_kv_cache_utilization": 0.0
+          },
+          "running_decode_requests": {
+            "time_s": 270.0,
+            "active_prefill_replicas": 0,
+            "active_decode_replicas": 15,
+            "provisioned_prefill_replicas": 0,
+            "provisioned_decode_replicas": 15,
+            "queued_prefill_requests": 0,
+            "queued_decode_requests": 1,
+            "total_queued_requests": 1,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 0,
+            "running_decode_requests": 636,
+            "prefill_active_kv_cache_utilization": null,
+            "decode_active_kv_cache_utilization": 0.006353020106086337
+          },
+          "decode_active_kv_cache_utilization": {
+            "time_s": 4330.0,
+            "active_prefill_replicas": 0,
+            "active_decode_replicas": 8,
+            "provisioned_prefill_replicas": 0,
+            "provisioned_decode_replicas": 8,
+            "queued_prefill_requests": 0,
+            "queued_decode_requests": 0,
+            "total_queued_requests": 0,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 0,
+            "running_decode_requests": 347,
+            "prefill_active_kv_cache_utilization": null,
+            "decode_active_kv_cache_utilization": 0.014433821833658302
+          }
+        },
+        "arrival_peak": {
+          "rps": 19.0,
+          "time_s": 245.0,
+          "window_s": 5.0
+        },
+        "peak_queue_worker_states": {
+          "time_s": 70.0,
+          "active_prefill_ids": 0,
+          "active_decode_ids": 15,
+          "starting_prefill_ids": 0,
+          "starting_decode_ids": 0,
+          "draining_prefill_ids": 0,
+          "draining_decode_ids": 1
+        },
+        "sampled_arrivals": 19449,
+        "sampled_completions": 19449,
+        "fleet_changes": 13,
+        "first_changes": [
+          {
+            "time_s": 20.0,
+            "from": [
+              0,
+              16
+            ],
+            "to": [
+              0,
+              15
+            ]
+          },
+          {
+            "time_s": 920.0,
+            "from": [
+              0,
+              15
+            ],
+            "to": [
+              0,
+              14
+            ]
+          },
+          {
+            "time_s": 950.0,
+            "from": [
+              0,
+              14
+            ],
+            "to": [
+              0,
+              13
+            ]
+          },
+          {
+            "time_s": 965.0,
+            "from": [
+              0,
+              13
+            ],
+            "to": [
+              0,
+              12
+            ]
+          },
+          {
+            "time_s": 980.0,
+            "from": [
+              0,
+              12
+            ],
+            "to": [
+              0,
+              11
+            ]
+          },
+          {
+            "time_s": 1130.0,
+            "from": [
+              0,
+              11
+            ],
+            "to": [
+              0,
+              10
+            ]
+          },
+          {
+            "time_s": 1190.0,
+            "from": [
+              0,
+              10
+            ],
+            "to": [
+              0,
+              9
+            ]
+          },
+          {
+            "time_s": 2300.0,
+            "from": [
+              0,
+              9
+            ],
+            "to": [
+              0,
+              8
+            ]
+          },
+          {
+            "time_s": 6725.0,
+            "from": [
+              0,
+              8
+            ],
+            "to": [
+              0,
+              7
+            ]
+          },
+          {
+            "time_s": 7025.0,
+            "from": [
+              0,
+              7
+            ],
+            "to": [
+              0,
+              6
+            ]
+          },
+          {
+            "time_s": 7130.0,
+            "from": [
+              0,
+              6
+            ],
+            "to": [
+              0,
+              5
+            ]
+          },
+          {
+            "time_s": 7175.0,
+            "from": [
+              0,
+              5
+            ],
+            "to": [
+              0,
+              4
+            ]
+          }
+        ],
+        "last_changes": [
+          {
+            "time_s": 6725.0,
+            "from": [
+              0,
+              8
+            ],
+            "to": [
+              0,
+              7
+            ]
+          },
+          {
+            "time_s": 7025.0,
+            "from": [
+              0,
+              7
+            ],
+            "to": [
+              0,
+              6
+            ]
+          },
+          {
+            "time_s": 7130.0,
+            "from": [
+              0,
+              6
+            ],
+            "to": [
+              0,
+              5
+            ]
+          },
+          {
+            "time_s": 7175.0,
+            "from": [
+              0,
+              5
+            ],
+            "to": [
+              0,
+              4
+            ]
+          },
+          {
+            "time_s": 7190.0,
+            "from": [
+              0,
+              4
+            ],
+            "to": [
+              0,
+              3
+            ]
+          }
+        ],
+        "fleet_residence": [
+          {
+            "prefill": 0,
+            "decode": 8,
+            "seconds": 4425.0
+          },
+          {
+            "prefill": 0,
+            "decode": 9,
+            "seconds": 1110.0
+          },
+          {
+            "prefill": 0,
+            "decode": 15,
+            "seconds": 900.0
+          },
+          {
+            "prefill": 0,
+            "decode": 7,
+            "seconds": 300.0
+          },
+          {
+            "prefill": 0,
+            "decode": 11,
+            "seconds": 150.0
+          },
+          {
+            "prefill": 0,
+            "decode": 6,
+            "seconds": 105.0
+          },
+          {
+            "prefill": 0,
+            "decode": 10,
+            "seconds": 60.0
+          },
+          {
+            "prefill": 0,
+            "decode": 5,
+            "seconds": 45.0
+          },
+          {
+            "prefill": 0,
+            "decode": 14,
+            "seconds": 30.0
+          },
+          {
+            "prefill": 0,
+            "decode": 16,
+            "seconds": 20.0
+          },
+          {
+            "prefill": 0,
+            "decode": 13,
+            "seconds": 15.0
+          },
+          {
+            "prefill": 0,
+            "decode": 12,
+            "seconds": 15.0
+          },
+          {
+            "prefill": 0,
+            "decode": 4,
+            "seconds": 15.0
+          },
+          {
+            "prefill": 0,
+            "decode": 3,
+            "seconds": 1.7340000000003783
+          }
+        ]
+      },
+      "sla": {
+        "ttft_ms": 500.0,
+        "itl_ms": 15.0
+      },
+      "metrics": {
+        "goodput_per_gpu": 0.005416482772459797,
+        "goodput_rps": 0.40198928380832766,
+        "good_rate": 0.148629890494062,
+        "gpu_hours": 148.26144368790497,
+        "mean_ttft_ms": 205.28563877763025,
+        "p99_ttft_ms": 1052.1705758003518,
+        "mean_itl_ms": 19.344295826028358,
+        "oscillation_count": 0,
+        "scale_events": 13
+      }
+    },
+    "D-HT-S03-static": {
+      "job_id": "D-HT-S03-static",
+      "case_id": "D-HT-S03",
+      "planner": "static",
+      "source_sha256": "48cc82c16c54fc7bca965f687283abd600660f6031397434441ce8632c53a49c",
+      "trace_sha256": "e022eedf62976b018b6104de8e805eea5487a9cce87fe2d4961356655a8b3b19",
+      "duration_s": 86400,
+      "sla": {
+        "ttft_ms": 2000,
+        "itl_ms": 50
+      },
+      "metrics": {
+        "good_count": 918663.0,
+        "goodput_rps": 10.63267361111111,
+        "good_rate": 0.24550178100850858,
+        "goodput_per_gpu": 0.6645421006944444,
+        "goodput_source": "request_records",
+        "gpu_hours": 384.0,
+        "mean_ttft_ms": 49350.39652347187,
+        "p95_ttft_ms": 265540.1204437576,
+        "p99_ttft_ms": 325605.1968129054,
+        "mean_itl_ms": 27.75859052183909
+      },
+      "source_path": "results/D-HT-S03/static/results.json",
+      "timeline_available": true,
+      "timeline": {
+        "samples": 17285,
+        "sample_kinds": {
+          "baseline": 1,
+          "periodic": 17283,
+          "final": 1
+        },
+        "queue_semantics": [
+          "scheduler_waiting_plus_router_pending"
+        ],
+        "initial": {
+          "time_s": 0.0,
+          "active_prefill_replicas": 1,
+          "active_decode_replicas": 1,
+          "provisioned_prefill_replicas": 1,
+          "provisioned_decode_replicas": 1,
+          "queued_prefill_requests": 1,
+          "queued_decode_requests": 0,
+          "total_queued_requests": 1,
+          "router_pending_prefill_requests": 0,
+          "router_pending_decode_requests": 0,
+          "running_prefill_requests": 0,
+          "running_decode_requests": 0,
+          "prefill_active_kv_cache_utilization": 0.0,
+          "decode_active_kv_cache_utilization": 0.0
+        },
+        "last_in_window": {
+          "time_s": 86400.0,
+          "active_prefill_replicas": 1,
+          "active_decode_replicas": 1,
+          "provisioned_prefill_replicas": 1,
+          "provisioned_decode_replicas": 1,
+          "queued_prefill_requests": 48,
+          "queued_decode_requests": 0,
+          "total_queued_requests": 48,
+          "router_pending_prefill_requests": 0,
+          "router_pending_decode_requests": 0,
+          "running_prefill_requests": 2,
+          "running_decode_requests": 113,
+          "prefill_active_kv_cache_utilization": 0.0005546081199214664,
+          "decode_active_kv_cache_utilization": 0.0018572923085742128
+        },
+        "replay_end_s": 86419.36962546415,
+        "stats": {
+          "active_prefill_replicas": {
+            "min": 1,
+            "max": 1,
+            "integral": 86400.0,
+            "covered_s": 86400.0,
+            "mean": 1.0
+          },
+          "active_decode_replicas": {
+            "min": 1,
+            "max": 1,
+            "integral": 86400.0,
+            "covered_s": 86400.0,
+            "mean": 1.0
+          },
+          "provisioned_prefill_replicas": {
+            "min": 1,
+            "max": 1,
+            "integral": 86400.0,
+            "covered_s": 86400.0,
+            "mean": 1.0
+          },
+          "provisioned_decode_replicas": {
+            "min": 1,
+            "max": 1,
+            "integral": 86400.0,
+            "covered_s": 86400.0,
+            "mean": 1.0
+          },
+          "queued_prefill_requests": {
+            "min": 1,
+            "max": 16445,
+            "integral": 181618415.0,
+            "covered_s": 86400.0,
+            "mean": 2102.064988425926
+          },
+          "queued_decode_requests": {
+            "min": 0,
+            "max": 58,
+            "integral": 159120.0,
+            "covered_s": 86400.0,
+            "mean": 1.8416666666666666
+          },
+          "total_queued_requests": {
+            "min": 1,
+            "max": 16445,
+            "integral": 181777535.0,
+            "covered_s": 86400.0,
+            "mean": 2103.9066550925927
+          },
+          "router_pending_prefill_requests": {
+            "min": 0,
+            "max": 0,
+            "integral": 0.0,
+            "covered_s": 86400.0,
+            "mean": 0.0
+          },
+          "router_pending_decode_requests": {
+            "min": 0,
+            "max": 0,
+            "integral": 0.0,
+            "covered_s": 86400.0,
+            "mean": 0.0
+          },
+          "running_prefill_requests": {
+            "min": 0,
+            "max": 8,
+            "integral": 394620.0,
+            "covered_s": 86400.0,
+            "mean": 4.567361111111111
+          },
+          "running_decode_requests": {
+            "min": 0,
+            "max": 248,
+            "integral": 10836565.0,
+            "covered_s": 86400.0,
+            "mean": 125.42320601851851
+          },
+          "prefill_active_kv_cache_utilization": {
+            "min": 0.0,
+            "max": 0.000928287880307829,
+            "integral": 52.874908640135125,
+            "covered_s": 86400.0,
+            "mean": 0.0006119781092608232
+          },
+          "decode_active_kv_cache_utilization": {
+            "min": 0.0,
+            "max": 0.0032402298685851043,
+            "integral": 164.0482236776113,
+            "covered_s": 86400.0,
+            "mean": 0.0018987062925649456
+          }
+        },
+        "peaks": {
+          "active_prefill_replicas": {
+            "time_s": 0.0,
+            "active_prefill_replicas": 1,
+            "active_decode_replicas": 1,
+            "provisioned_prefill_replicas": 1,
+            "provisioned_decode_replicas": 1,
+            "queued_prefill_requests": 1,
+            "queued_decode_requests": 0,
+            "total_queued_requests": 1,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 0,
+            "running_decode_requests": 0,
+            "prefill_active_kv_cache_utilization": 0.0,
+            "decode_active_kv_cache_utilization": 0.0
+          },
+          "active_decode_replicas": {
+            "time_s": 0.0,
+            "active_prefill_replicas": 1,
+            "active_decode_replicas": 1,
+            "provisioned_prefill_replicas": 1,
+            "provisioned_decode_replicas": 1,
+            "queued_prefill_requests": 1,
+            "queued_decode_requests": 0,
+            "total_queued_requests": 1,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 0,
+            "running_decode_requests": 0,
+            "prefill_active_kv_cache_utilization": 0.0,
+            "decode_active_kv_cache_utilization": 0.0
+          },
+          "provisioned_prefill_replicas": {
+            "time_s": 0.0,
+            "active_prefill_replicas": 1,
+            "active_decode_replicas": 1,
+            "provisioned_prefill_replicas": 1,
+            "provisioned_decode_replicas": 1,
+            "queued_prefill_requests": 1,
+            "queued_decode_requests": 0,
+            "total_queued_requests": 1,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 0,
+            "running_decode_requests": 0,
+            "prefill_active_kv_cache_utilization": 0.0,
+            "decode_active_kv_cache_utilization": 0.0
+          },
+          "provisioned_decode_replicas": {
+            "time_s": 0.0,
+            "active_prefill_replicas": 1,
+            "active_decode_replicas": 1,
+            "provisioned_prefill_replicas": 1,
+            "provisioned_decode_replicas": 1,
+            "queued_prefill_requests": 1,
+            "queued_decode_requests": 0,
+            "total_queued_requests": 1,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 0,
+            "running_decode_requests": 0,
+            "prefill_active_kv_cache_utilization": 0.0,
+            "decode_active_kv_cache_utilization": 0.0
+          },
+          "queued_prefill_requests": {
+            "time_s": 33850.0,
+            "active_prefill_replicas": 1,
+            "active_decode_replicas": 1,
+            "provisioned_prefill_replicas": 1,
+            "provisioned_decode_replicas": 1,
+            "queued_prefill_requests": 16445,
+            "queued_decode_requests": 0,
+            "total_queued_requests": 16445,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 8,
+            "running_decode_requests": 149,
+            "prefill_active_kv_cache_utilization": 0.0006352197652588888,
+            "decode_active_kv_cache_utilization": 0.002311583714297998
+          },
+          "queued_decode_requests": {
+            "time_s": 51570.0,
+            "active_prefill_replicas": 1,
+            "active_decode_replicas": 1,
+            "provisioned_prefill_replicas": 1,
+            "provisioned_decode_replicas": 1,
+            "queued_prefill_requests": 8995,
+            "queued_decode_requests": 58,
+            "total_queued_requests": 9053,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 8,
+            "running_decode_requests": 150,
+            "prefill_active_kv_cache_utilization": 0.0005166310781180584,
+            "decode_active_kv_cache_utilization": 0.002119548861405294
+          },
+          "total_queued_requests": {
+            "time_s": 33850.0,
+            "active_prefill_replicas": 1,
+            "active_decode_replicas": 1,
+            "provisioned_prefill_replicas": 1,
+            "provisioned_decode_replicas": 1,
+            "queued_prefill_requests": 16445,
+            "queued_decode_requests": 0,
+            "total_queued_requests": 16445,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 8,
+            "running_decode_requests": 149,
+            "prefill_active_kv_cache_utilization": 0.0006352197652588888,
+            "decode_active_kv_cache_utilization": 0.002311583714297998
+          },
+          "router_pending_prefill_requests": {
+            "time_s": 0.0,
+            "active_prefill_replicas": 1,
+            "active_decode_replicas": 1,
+            "provisioned_prefill_replicas": 1,
+            "provisioned_decode_replicas": 1,
+            "queued_prefill_requests": 1,
+            "queued_decode_requests": 0,
+            "total_queued_requests": 1,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 0,
+            "running_decode_requests": 0,
+            "prefill_active_kv_cache_utilization": 0.0,
+            "decode_active_kv_cache_utilization": 0.0
+          },
+          "router_pending_decode_requests": {
+            "time_s": 0.0,
+            "active_prefill_replicas": 1,
+            "active_decode_replicas": 1,
+            "provisioned_prefill_replicas": 1,
+            "provisioned_decode_replicas": 1,
+            "queued_prefill_requests": 1,
+            "queued_decode_requests": 0,
+            "total_queued_requests": 1,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 0,
+            "running_decode_requests": 0,
+            "prefill_active_kv_cache_utilization": 0.0,
+            "decode_active_kv_cache_utilization": 0.0
+          },
+          "running_prefill_requests": {
+            "time_s": 1005.0,
+            "active_prefill_replicas": 1,
+            "active_decode_replicas": 1,
+            "provisioned_prefill_replicas": 1,
+            "provisioned_decode_replicas": 1,
+            "queued_prefill_requests": 70,
+            "queued_decode_requests": 0,
+            "total_queued_requests": 70,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 8,
+            "running_decode_requests": 112,
+            "prefill_active_kv_cache_utilization": 0.000765273219736597,
+            "decode_active_kv_cache_utilization": 0.0021464194098511015
+          },
+          "running_decode_requests": {
+            "time_s": 6500.0,
+            "active_prefill_replicas": 1,
+            "active_decode_replicas": 1,
+            "provisioned_prefill_replicas": 1,
+            "provisioned_decode_replicas": 1,
+            "queued_prefill_requests": 164,
+            "queued_decode_requests": 0,
+            "total_queued_requests": 164,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 8,
+            "running_decode_requests": 248,
+            "prefill_active_kv_cache_utilization": 0.0008014588916436177,
+            "decode_active_kv_cache_utilization": 0.0027648002980839507
+          },
+          "prefill_active_kv_cache_utilization": {
+            "time_s": 23685.0,
+            "active_prefill_replicas": 1,
+            "active_decode_replicas": 1,
+            "provisioned_prefill_replicas": 1,
+            "provisioned_decode_replicas": 1,
+            "queued_prefill_requests": 284,
+            "queued_decode_requests": 0,
+            "total_queued_requests": 284,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 8,
+            "running_decode_requests": 161,
+            "prefill_active_kv_cache_utilization": 0.000928287880307829,
+            "decode_active_kv_cache_utilization": 0.002684546926725806
+          },
+          "decode_active_kv_cache_utilization": {
+            "time_s": 23595.0,
+            "active_prefill_replicas": 1,
+            "active_decode_replicas": 1,
+            "provisioned_prefill_replicas": 1,
+            "provisioned_decode_replicas": 1,
+            "queued_prefill_requests": 289,
+            "queued_decode_requests": 52,
+            "total_queued_requests": 341,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 7,
+            "running_decode_requests": 168,
+            "prefill_active_kv_cache_utilization": 0.0006900356840883361,
+            "decode_active_kv_cache_utilization": 0.0032402298685851043
+          }
+        },
+        "arrival_peak": {
+          "rps": 74.2,
+          "time_s": 51915.0,
+          "window_s": 5.0
+        },
+        "peak_queue_worker_states": {
+          "time_s": 51570.0,
+          "active_prefill_ids": 1,
+          "active_decode_ids": 1,
+          "starting_prefill_ids": 0,
+          "starting_decode_ids": 0,
+          "draining_prefill_ids": 0,
+          "draining_decode_ids": 0
+        },
+        "sampled_arrivals": 3741981,
+        "sampled_completions": 3741795,
+        "fleet_changes": 0,
+        "first_changes": [],
+        "last_changes": [],
+        "fleet_residence": [
+          {
+            "prefill": 1,
+            "decode": 1,
+            "seconds": 86400.0
+          }
+        ]
+      }
+    },
+    "D-HT-S04-static": {
+      "job_id": "D-HT-S04-static",
+      "case_id": "D-HT-S04",
+      "planner": "static",
+      "source_sha256": "3a591140f7f665368b9fb7a027881d45d905cecb980871baac285cd305b6f6e4",
+      "trace_sha256": "becd7f5e4e5ac87bb8f49031140b7cb66c1e600feed28d824dcf4261f5776828",
+      "duration_s": 604800,
+      "sla": {
+        "ttft_ms": 2000,
+        "itl_ms": 50
+      },
+      "metrics": {
+        "good_count": 12033817.0,
+        "goodput_rps": 19.897184193121692,
+        "good_rate": 0.5775613753484187,
+        "goodput_per_gpu": 1.2435740120701058,
+        "goodput_source": "request_records",
+        "gpu_hours": 2688.0,
+        "mean_ttft_ms": 71392.94143109182,
+        "p95_ttft_ms": 447645.89849853516,
+        "p99_ttft_ms": 604052.4136096835,
+        "mean_itl_ms": 28.68234784446264
+      },
+      "source_path": "results/D-HT-S04/static/results.json",
+      "timeline_available": true,
+      "timeline": {
+        "samples": 120896,
+        "sample_kinds": {
+          "baseline": 1,
+          "periodic": 120894,
+          "final": 1
+        },
+        "queue_semantics": [
+          "scheduler_waiting_plus_router_pending"
+        ],
+        "initial": {
+          "time_s": 0.0,
+          "active_prefill_replicas": 1,
+          "active_decode_replicas": 1,
+          "provisioned_prefill_replicas": 1,
+          "provisioned_decode_replicas": 1,
+          "queued_prefill_requests": 2,
+          "queued_decode_requests": 0,
+          "total_queued_requests": 2,
+          "router_pending_prefill_requests": 0,
+          "router_pending_decode_requests": 0,
+          "running_prefill_requests": 0,
+          "running_decode_requests": 0,
+          "prefill_active_kv_cache_utilization": 0.0,
+          "decode_active_kv_cache_utilization": 0.0
+        },
+        "last_in_window": {
+          "time_s": 604472.6791582666,
+          "active_prefill_replicas": 1,
+          "active_decode_replicas": 1,
+          "provisioned_prefill_replicas": 1,
+          "provisioned_decode_replicas": 1,
+          "queued_prefill_requests": 0,
+          "queued_decode_requests": 0,
+          "total_queued_requests": 0,
+          "router_pending_prefill_requests": 0,
+          "router_pending_decode_requests": 0,
+          "running_prefill_requests": 0,
+          "running_decode_requests": 0,
+          "prefill_active_kv_cache_utilization": 0.0,
+          "decode_active_kv_cache_utilization": 0.0
+        },
+        "replay_end_s": 604472.6791582666,
+        "stats": {
+          "active_prefill_replicas": {
+            "min": 1,
+            "max": 1,
+            "integral": 604472.6791582666,
+            "covered_s": 604472.6791582666,
+            "mean": 1.0
+          },
+          "active_decode_replicas": {
+            "min": 1,
+            "max": 1,
+            "integral": 604472.6791582666,
+            "covered_s": 604472.6791582666,
+            "mean": 1.0
+          },
+          "provisioned_prefill_replicas": {
+            "min": 1,
+            "max": 1,
+            "integral": 604472.6791582666,
+            "covered_s": 604472.6791582666,
+            "mean": 1.0
+          },
+          "provisioned_decode_replicas": {
+            "min": 1,
+            "max": 1,
+            "integral": 604472.6791582666,
+            "covered_s": 604472.6791582666,
+            "mean": 1.0
+          },
+          "queued_prefill_requests": {
+            "min": 0,
+            "max": 127322,
+            "integral": 1464345495.0,
+            "covered_s": 604472.6791582666,
+            "mean": 2422.5172542770893
+          },
+          "queued_decode_requests": {
+            "min": 0,
+            "max": 29005,
+            "integral": 16152530.0,
+            "covered_s": 604472.6791582666,
+            "mean": 26.721687442503665
+          },
+          "total_queued_requests": {
+            "min": 0,
+            "max": 127322,
+            "integral": 1480498025.0,
+            "covered_s": 604472.6791582666,
+            "mean": 2449.2389417195927
+          },
+          "router_pending_prefill_requests": {
+            "min": 0,
+            "max": 0,
+            "integral": 0.0,
+            "covered_s": 604472.6791582666,
+            "mean": 0.0
+          },
+          "router_pending_decode_requests": {
+            "min": 0,
+            "max": 0,
+            "integral": 0.0,
+            "covered_s": 604472.6791582666,
+            "mean": 0.0
+          },
+          "running_prefill_requests": {
+            "min": 0,
+            "max": 8,
+            "integral": 439285.0,
+            "covered_s": 604472.6791582666,
+            "mean": 0.7267243254264331
+          },
+          "running_decode_requests": {
+            "min": 0,
+            "max": 2045,
+            "integral": 47700713.037474796,
+            "covered_s": 604472.6791582666,
+            "mean": 78.91293466546486
+          },
+          "prefill_active_kv_cache_utilization": {
+            "min": 0.0,
+            "max": 0.001065506814371086,
+            "integral": 36.72904992906167,
+            "covered_s": 604472.6791582666,
+            "mean": 6.0762133997862704e-05
+          },
+          "decode_active_kv_cache_utilization": {
+            "min": 0.0,
+            "max": 0.024981011479098297,
+            "integral": 251.3748657815317,
+            "covered_s": 604472.6791582666,
+            "mean": 0.0004158581098017091
+          }
+        },
+        "peaks": {
+          "active_prefill_replicas": {
+            "time_s": 0.0,
+            "active_prefill_replicas": 1,
+            "active_decode_replicas": 1,
+            "provisioned_prefill_replicas": 1,
+            "provisioned_decode_replicas": 1,
+            "queued_prefill_requests": 2,
+            "queued_decode_requests": 0,
+            "total_queued_requests": 2,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 0,
+            "running_decode_requests": 0,
+            "prefill_active_kv_cache_utilization": 0.0,
+            "decode_active_kv_cache_utilization": 0.0
+          },
+          "active_decode_replicas": {
+            "time_s": 0.0,
+            "active_prefill_replicas": 1,
+            "active_decode_replicas": 1,
+            "provisioned_prefill_replicas": 1,
+            "provisioned_decode_replicas": 1,
+            "queued_prefill_requests": 2,
+            "queued_decode_requests": 0,
+            "total_queued_requests": 2,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 0,
+            "running_decode_requests": 0,
+            "prefill_active_kv_cache_utilization": 0.0,
+            "decode_active_kv_cache_utilization": 0.0
+          },
+          "provisioned_prefill_replicas": {
+            "time_s": 0.0,
+            "active_prefill_replicas": 1,
+            "active_decode_replicas": 1,
+            "provisioned_prefill_replicas": 1,
+            "provisioned_decode_replicas": 1,
+            "queued_prefill_requests": 2,
+            "queued_decode_requests": 0,
+            "total_queued_requests": 2,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 0,
+            "running_decode_requests": 0,
+            "prefill_active_kv_cache_utilization": 0.0,
+            "decode_active_kv_cache_utilization": 0.0
+          },
+          "provisioned_decode_replicas": {
+            "time_s": 0.0,
+            "active_prefill_replicas": 1,
+            "active_decode_replicas": 1,
+            "provisioned_prefill_replicas": 1,
+            "provisioned_decode_replicas": 1,
+            "queued_prefill_requests": 2,
+            "queued_decode_requests": 0,
+            "total_queued_requests": 2,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 0,
+            "running_decode_requests": 0,
+            "prefill_active_kv_cache_utilization": 0.0,
+            "decode_active_kv_cache_utilization": 0.0
+          },
+          "queued_prefill_requests": {
+            "time_s": 524305.0,
+            "active_prefill_replicas": 1,
+            "active_decode_replicas": 1,
+            "provisioned_prefill_replicas": 1,
+            "provisioned_decode_replicas": 1,
+            "queued_prefill_requests": 127322,
+            "queued_decode_requests": 0,
+            "total_queued_requests": 127322,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 8,
+            "running_decode_requests": 0,
+            "prefill_active_kv_cache_utilization": 0.00041953882973387406,
+            "decode_active_kv_cache_utilization": 0.0
+          },
+          "queued_decode_requests": {
+            "time_s": 244160.0,
+            "active_prefill_replicas": 1,
+            "active_decode_replicas": 1,
+            "provisioned_prefill_replicas": 1,
+            "provisioned_decode_replicas": 1,
+            "queued_prefill_requests": 31,
+            "queued_decode_requests": 29005,
+            "total_queued_requests": 29036,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 0,
+            "running_decode_requests": 2034,
+            "prefill_active_kv_cache_utilization": 1.4330959171097321e-05,
+            "decode_active_kv_cache_utilization": 0.024746700296650853
+          },
+          "total_queued_requests": {
+            "time_s": 524305.0,
+            "active_prefill_replicas": 1,
+            "active_decode_replicas": 1,
+            "provisioned_prefill_replicas": 1,
+            "provisioned_decode_replicas": 1,
+            "queued_prefill_requests": 127322,
+            "queued_decode_requests": 0,
+            "total_queued_requests": 127322,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 8,
+            "running_decode_requests": 0,
+            "prefill_active_kv_cache_utilization": 0.00041953882973387406,
+            "decode_active_kv_cache_utilization": 0.0
+          },
+          "router_pending_prefill_requests": {
+            "time_s": 0.0,
+            "active_prefill_replicas": 1,
+            "active_decode_replicas": 1,
+            "provisioned_prefill_replicas": 1,
+            "provisioned_decode_replicas": 1,
+            "queued_prefill_requests": 2,
+            "queued_decode_requests": 0,
+            "total_queued_requests": 2,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 0,
+            "running_decode_requests": 0,
+            "prefill_active_kv_cache_utilization": 0.0,
+            "decode_active_kv_cache_utilization": 0.0
+          },
+          "router_pending_decode_requests": {
+            "time_s": 0.0,
+            "active_prefill_replicas": 1,
+            "active_decode_replicas": 1,
+            "provisioned_prefill_replicas": 1,
+            "provisioned_decode_replicas": 1,
+            "queued_prefill_requests": 2,
+            "queued_decode_requests": 0,
+            "total_queued_requests": 2,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 0,
+            "running_decode_requests": 0,
+            "prefill_active_kv_cache_utilization": 0.0,
+            "decode_active_kv_cache_utilization": 0.0
+          },
+          "running_prefill_requests": {
+            "time_s": 5.0,
+            "active_prefill_replicas": 1,
+            "active_decode_replicas": 1,
+            "provisioned_prefill_replicas": 1,
+            "provisioned_decode_replicas": 1,
+            "queued_prefill_requests": 792,
+            "queued_decode_requests": 0,
+            "total_queued_requests": 792,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 8,
+            "running_decode_requests": 0,
+            "prefill_active_kv_cache_utilization": 0.00039983376087361524,
+            "decode_active_kv_cache_utilization": 0.0
+          },
+          "running_decode_requests": {
+            "time_s": 317925.0,
+            "active_prefill_replicas": 1,
+            "active_decode_replicas": 1,
+            "provisioned_prefill_replicas": 1,
+            "provisioned_decode_replicas": 1,
+            "queued_prefill_requests": 17,
+            "queued_decode_requests": 1109,
+            "total_queued_requests": 1126,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 0,
+            "running_decode_requests": 2045,
+            "prefill_active_kv_cache_utilization": 4.3351151492569397e-05,
+            "decode_active_kv_cache_utilization": 0.01001268289886642
+          },
+          "prefill_active_kv_cache_utilization": {
+            "time_s": 486755.0,
+            "active_prefill_replicas": 1,
+            "active_decode_replicas": 1,
+            "provisioned_prefill_replicas": 1,
+            "provisioned_decode_replicas": 1,
+            "queued_prefill_requests": 252,
+            "queued_decode_requests": 0,
+            "total_queued_requests": 252,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 8,
+            "running_decode_requests": 22,
+            "prefill_active_kv_cache_utilization": 0.001065506814371086,
+            "decode_active_kv_cache_utilization": 0.000618022614253572
+          },
+          "decode_active_kv_cache_utilization": {
+            "time_s": 244130.0,
+            "active_prefill_replicas": 1,
+            "active_decode_replicas": 1,
+            "provisioned_prefill_replicas": 1,
+            "provisioned_decode_replicas": 1,
+            "queued_prefill_requests": 15,
+            "queued_decode_requests": 28598,
+            "total_queued_requests": 28613,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 0,
+            "running_decode_requests": 2037,
+            "prefill_active_kv_cache_utilization": 7.165479585548661e-06,
+            "decode_active_kv_cache_utilization": 0.024981011479098297
+          }
+        },
+        "arrival_peak": {
+          "rps": 681.2,
+          "time_s": 255985.0,
+          "window_s": 5.0
+        },
+        "peak_queue_worker_states": {
+          "time_s": 244160.0,
+          "active_prefill_ids": 1,
+          "active_decode_ids": 1,
+          "starting_prefill_ids": 0,
+          "starting_decode_ids": 0,
+          "draining_prefill_ids": 0,
+          "draining_decode_ids": 0
+        },
+        "sampled_arrivals": 20835564,
+        "sampled_completions": 20835564,
+        "fleet_changes": 0,
+        "first_changes": [],
+        "last_changes": [],
+        "fleet_residence": [
+          {
+            "prefill": 1,
+            "decode": 1,
+            "seconds": 604472.6791582666
+          }
+        ]
+      }
+    },
+    "D-HT-S06-static": {
+      "job_id": "D-HT-S06-static",
+      "case_id": "D-HT-S06",
+      "planner": "static",
+      "source_sha256": "f3da9faf73b525ab85ee46fbad99dd19fb6cf4ee8adbaa73bd21026c303a588c",
+      "trace_sha256": "7c7338ad43edb3b02cbf6f481619d2dda9e132616dc75ca739bfb078017a5b85",
+      "duration_s": 7198.879,
+      "sla": {
+        "ttft_ms": 2000,
+        "itl_ms": 50
+      },
+      "metrics": {
+        "good_count": 10562.0,
+        "goodput_rps": 1.4671728751101385,
+        "good_rate": 0.10152450160524444,
+        "goodput_per_gpu": 0.09169830469438366,
+        "goodput_source": "request_records",
+        "gpu_hours": 31.995017777777782,
+        "mean_ttft_ms": 2839.010212479176,
+        "p95_ttft_ms": 4517.643515005708,
+        "p99_ttft_ms": 5836.129813998938,
+        "mean_itl_ms": 35.68716315460048
+      },
+      "source_path": "results/D-HT-S06/static/results.json",
+      "timeline_available": true,
+      "timeline": {
+        "samples": 1488,
+        "sample_kinds": {
+          "baseline": 1,
+          "periodic": 1486,
+          "final": 1
+        },
+        "queue_semantics": [
+          "scheduler_waiting_plus_router_pending"
+        ],
+        "initial": {
+          "time_s": 0.0,
+          "active_prefill_replicas": 1,
+          "active_decode_replicas": 1,
+          "provisioned_prefill_replicas": 1,
+          "provisioned_decode_replicas": 1,
+          "queued_prefill_requests": 2,
+          "queued_decode_requests": 0,
+          "total_queued_requests": 2,
+          "router_pending_prefill_requests": 0,
+          "router_pending_decode_requests": 0,
+          "running_prefill_requests": 0,
+          "running_decode_requests": 0,
+          "prefill_active_kv_cache_utilization": 0.0,
+          "decode_active_kv_cache_utilization": 0.0
+        },
+        "last_in_window": {
+          "time_s": 7195.0,
+          "active_prefill_replicas": 1,
+          "active_decode_replicas": 1,
+          "provisioned_prefill_replicas": 1,
+          "provisioned_decode_replicas": 1,
+          "queued_prefill_requests": 4,
+          "queued_decode_requests": 0,
+          "total_queued_requests": 4,
+          "router_pending_prefill_requests": 0,
+          "router_pending_decode_requests": 0,
+          "running_prefill_requests": 0,
+          "running_decode_requests": 320,
+          "prefill_active_kv_cache_utilization": 0.00015119161925507675,
+          "decode_active_kv_cache_utilization": 0.013875951217414981
+        },
+        "replay_end_s": 7430.670467764964,
+        "stats": {
+          "active_prefill_replicas": {
+            "min": 1,
+            "max": 1,
+            "integral": 7198.879,
+            "covered_s": 7198.879,
+            "mean": 1.0
+          },
+          "active_decode_replicas": {
+            "min": 1,
+            "max": 1,
+            "integral": 7198.879,
+            "covered_s": 7198.879,
+            "mean": 1.0
+          },
+          "provisioned_prefill_replicas": {
+            "min": 1,
+            "max": 1,
+            "integral": 7198.879,
+            "covered_s": 7198.879,
+            "mean": 1.0
+          },
+          "provisioned_decode_replicas": {
+            "min": 1,
+            "max": 1,
+            "integral": 7198.879,
+            "covered_s": 7198.879,
+            "mean": 1.0
+          },
+          "queued_prefill_requests": {
+            "min": 2,
+            "max": 60,
+            "integral": 202605.516,
+            "covered_s": 7198.879,
+            "mean": 28.144036870184927
+          },
+          "queued_decode_requests": {
+            "min": 0,
+            "max": 22,
+            "integral": 5555.0,
+            "covered_s": 7198.879,
+            "mean": 0.7716479190718444
+          },
+          "total_queued_requests": {
+            "min": 2,
+            "max": 68,
+            "integral": 208160.516,
+            "covered_s": 7198.879,
+            "mean": 28.915684789256773
+          },
+          "router_pending_prefill_requests": {
+            "min": 0,
+            "max": 0,
+            "integral": 0.0,
+            "covered_s": 7198.879,
+            "mean": 0.0
+          },
+          "router_pending_decode_requests": {
+            "min": 0,
+            "max": 0,
+            "integral": 0.0,
+            "covered_s": 7198.879,
+            "mean": 0.0
+          },
+          "running_prefill_requests": {
+            "min": 0,
+            "max": 8,
+            "integral": 26530.0,
+            "covered_s": 7198.879,
+            "mean": 3.685296002335919
+          },
+          "running_decode_requests": {
+            "min": 0,
+            "max": 534,
+            "integral": 2976156.28,
+            "covered_s": 7198.879,
+            "mean": 413.4194059936276
+          },
+          "prefill_active_kv_cache_utilization": {
+            "min": 0.0,
+            "max": 0.001754825950500867,
+            "integral": 5.796913089181554,
+            "covered_s": 7198.879,
+            "mean": 0.0008052521912344344
+          },
+          "decode_active_kv_cache_utilization": {
+            "min": 0.0,
+            "max": 0.022071110219406984,
+            "integral": 115.13755165235986,
+            "covered_s": 7198.879,
+            "mean": 0.015993816766799368
+          }
+        },
+        "peaks": {
+          "active_prefill_replicas": {
+            "time_s": 0.0,
+            "active_prefill_replicas": 1,
+            "active_decode_replicas": 1,
+            "provisioned_prefill_replicas": 1,
+            "provisioned_decode_replicas": 1,
+            "queued_prefill_requests": 2,
+            "queued_decode_requests": 0,
+            "total_queued_requests": 2,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 0,
+            "running_decode_requests": 0,
+            "prefill_active_kv_cache_utilization": 0.0,
+            "decode_active_kv_cache_utilization": 0.0
+          },
+          "active_decode_replicas": {
+            "time_s": 0.0,
+            "active_prefill_replicas": 1,
+            "active_decode_replicas": 1,
+            "provisioned_prefill_replicas": 1,
+            "provisioned_decode_replicas": 1,
+            "queued_prefill_requests": 2,
+            "queued_decode_requests": 0,
+            "total_queued_requests": 2,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 0,
+            "running_decode_requests": 0,
+            "prefill_active_kv_cache_utilization": 0.0,
+            "decode_active_kv_cache_utilization": 0.0
+          },
+          "provisioned_prefill_replicas": {
+            "time_s": 0.0,
+            "active_prefill_replicas": 1,
+            "active_decode_replicas": 1,
+            "provisioned_prefill_replicas": 1,
+            "provisioned_decode_replicas": 1,
+            "queued_prefill_requests": 2,
+            "queued_decode_requests": 0,
+            "total_queued_requests": 2,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 0,
+            "running_decode_requests": 0,
+            "prefill_active_kv_cache_utilization": 0.0,
+            "decode_active_kv_cache_utilization": 0.0
+          },
+          "provisioned_decode_replicas": {
+            "time_s": 0.0,
+            "active_prefill_replicas": 1,
+            "active_decode_replicas": 1,
+            "provisioned_prefill_replicas": 1,
+            "provisioned_decode_replicas": 1,
+            "queued_prefill_requests": 2,
+            "queued_decode_requests": 0,
+            "total_queued_requests": 2,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 0,
+            "running_decode_requests": 0,
+            "prefill_active_kv_cache_utilization": 0.0,
+            "decode_active_kv_cache_utilization": 0.0
+          },
+          "queued_prefill_requests": {
+            "time_s": 5150.0,
+            "active_prefill_replicas": 1,
+            "active_decode_replicas": 1,
+            "provisioned_prefill_replicas": 1,
+            "provisioned_decode_replicas": 1,
+            "queued_prefill_requests": 60,
+            "queued_decode_requests": 0,
+            "total_queued_requests": 60,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 8,
+            "running_decode_requests": 418,
+            "prefill_active_kv_cache_utilization": 0.0014080167385603119,
+            "decode_active_kv_cache_utilization": 0.01728600295217759
+          },
+          "queued_decode_requests": {
+            "time_s": 4430.0,
+            "active_prefill_replicas": 1,
+            "active_decode_replicas": 1,
+            "provisioned_prefill_replicas": 1,
+            "provisioned_decode_replicas": 1,
+            "queued_prefill_requests": 20,
+            "queued_decode_requests": 22,
+            "total_queued_requests": 42,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 2,
+            "running_decode_requests": 448,
+            "prefill_active_kv_cache_utilization": 0.000767781137591539,
+            "decode_active_kv_cache_utilization": 0.016553690938534517
+          },
+          "total_queued_requests": {
+            "time_s": 6610.0,
+            "active_prefill_replicas": 1,
+            "active_decode_replicas": 1,
+            "provisioned_prefill_replicas": 1,
+            "provisioned_decode_replicas": 1,
+            "queued_prefill_requests": 50,
+            "queued_decode_requests": 18,
+            "total_queued_requests": 68,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 4,
+            "running_decode_requests": 498,
+            "prefill_active_kv_cache_utilization": 0.0007821120967626363,
+            "decode_active_kv_cache_utilization": 0.0191020937531349
+          },
+          "router_pending_prefill_requests": {
+            "time_s": 0.0,
+            "active_prefill_replicas": 1,
+            "active_decode_replicas": 1,
+            "provisioned_prefill_replicas": 1,
+            "provisioned_decode_replicas": 1,
+            "queued_prefill_requests": 2,
+            "queued_decode_requests": 0,
+            "total_queued_requests": 2,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 0,
+            "running_decode_requests": 0,
+            "prefill_active_kv_cache_utilization": 0.0,
+            "decode_active_kv_cache_utilization": 0.0
+          },
+          "router_pending_decode_requests": {
+            "time_s": 0.0,
+            "active_prefill_replicas": 1,
+            "active_decode_replicas": 1,
+            "provisioned_prefill_replicas": 1,
+            "provisioned_decode_replicas": 1,
+            "queued_prefill_requests": 2,
+            "queued_decode_requests": 0,
+            "total_queued_requests": 2,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 0,
+            "running_decode_requests": 0,
+            "prefill_active_kv_cache_utilization": 0.0,
+            "decode_active_kv_cache_utilization": 0.0
+          },
+          "running_prefill_requests": {
+            "time_s": 950.0,
+            "active_prefill_replicas": 1,
+            "active_decode_replicas": 1,
+            "provisioned_prefill_replicas": 1,
+            "provisioned_decode_replicas": 1,
+            "queued_prefill_requests": 16,
+            "queued_decode_requests": 13,
+            "total_queued_requests": 29,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 8,
+            "running_decode_requests": 322,
+            "prefill_active_kv_cache_utilization": 0.0007086659310107625,
+            "decode_active_kv_cache_utilization": 0.012056635950644176
+          },
+          "running_decode_requests": {
+            "time_s": 5305.0,
+            "active_prefill_replicas": 1,
+            "active_decode_replicas": 1,
+            "provisioned_prefill_replicas": 1,
+            "provisioned_decode_replicas": 1,
+            "queued_prefill_requests": 45,
+            "queued_decode_requests": 0,
+            "total_queued_requests": 45,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 5,
+            "running_decode_requests": 534,
+            "prefill_active_kv_cache_utilization": 0.0010719557459980796,
+            "decode_active_kv_cache_utilization": 0.022071110219406984
+          },
+          "prefill_active_kv_cache_utilization": {
+            "time_s": 4685.0,
+            "active_prefill_replicas": 1,
+            "active_decode_replicas": 1,
+            "provisioned_prefill_replicas": 1,
+            "provisioned_decode_replicas": 1,
+            "queued_prefill_requests": 40,
+            "queued_decode_requests": 0,
+            "total_queued_requests": 40,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 5,
+            "running_decode_requests": 501,
+            "prefill_active_kv_cache_utilization": 0.001754825950500867,
+            "decode_active_kv_cache_utilization": 0.019107109588844783
+          },
+          "decode_active_kv_cache_utilization": {
+            "time_s": 5305.0,
+            "active_prefill_replicas": 1,
+            "active_decode_replicas": 1,
+            "provisioned_prefill_replicas": 1,
+            "provisioned_decode_replicas": 1,
+            "queued_prefill_requests": 45,
+            "queued_decode_requests": 0,
+            "total_queued_requests": 45,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 5,
+            "running_decode_requests": 534,
+            "prefill_active_kv_cache_utilization": 0.0010719557459980796,
+            "decode_active_kv_cache_utilization": 0.022071110219406984
+          }
+        },
+        "arrival_peak": {
+          "rps": 21.4,
+          "time_s": 6625.0,
+          "window_s": 5.0
+        },
+        "peak_queue_worker_states": {
+          "time_s": 4430.0,
+          "active_prefill_ids": 1,
+          "active_decode_ids": 1,
+          "starting_prefill_ids": 0,
+          "starting_decode_ids": 0,
+          "draining_prefill_ids": 0,
+          "draining_decode_ids": 0
+        },
+        "sampled_arrivals": 104027,
+        "sampled_completions": 103703,
+        "fleet_changes": 0,
+        "first_changes": [],
+        "last_changes": [],
+        "fleet_residence": [
+          {
+            "prefill": 1,
+            "decode": 1,
+            "seconds": 7198.879
+          }
+        ]
+      }
+    },
+    "D-HT-L01-planner": {
+      "job_id": "D-HT-L01-planner",
+      "case_id": "D-HT-L01",
+      "planner": "planner",
+      "source_sha256": "964a15463b66291997d78c71eff651bb234e645a68b34523f71b901a252d2796",
+      "trace_sha256": "099a1a177a20eab3cc07fccff17871fdd9900b3aef83de2e651151fb78d759b1",
+      "duration_s": 86400,
+      "sla": {
+        "ttft_ms": 2000,
+        "itl_ms": 50
+      },
+      "metrics": {
+        "goodput_per_gpu": 0.6642056393315645,
+        "goodput_rps": 43.78835648148148,
+        "good_rate": 0.4398384021577381,
+        "gpu_hours": 1582.221669501585,
+        "mean_ttft_ms": 14482.385502652853,
+        "p99_ttft_ms": 133050.08175602555,
+        "mean_itl_ms": 39.70105602247392,
+        "oscillation_count": 1519,
+        "scale_events": 2767
+      },
+      "source_path": "results/D-HT-L01/planner/results.json",
+      "timeline_available": true,
+      "timeline": {
+        "samples": 17274,
+        "sample_kinds": {
+          "baseline": 1,
+          "periodic": 17272,
+          "final": 1
+        },
+        "queue_semantics": [
+          "scheduler_waiting_plus_router_pending"
+        ],
+        "initial": {
+          "time_s": 0.0,
+          "active_prefill_replicas": 12,
+          "active_decode_replicas": 4,
+          "provisioned_prefill_replicas": 12,
+          "provisioned_decode_replicas": 4,
+          "queued_prefill_requests": 1,
+          "queued_decode_requests": 0,
+          "total_queued_requests": 1,
+          "router_pending_prefill_requests": 0,
+          "router_pending_decode_requests": 0,
+          "running_prefill_requests": 0,
+          "running_decode_requests": 0,
+          "prefill_active_kv_cache_utilization": 0.0,
+          "decode_active_kv_cache_utilization": 0.0
+        },
+        "last_in_window": {
+          "time_s": 86364.28919381216,
+          "active_prefill_replicas": 1,
+          "active_decode_replicas": 1,
+          "provisioned_prefill_replicas": 1,
+          "provisioned_decode_replicas": 1,
+          "queued_prefill_requests": 0,
+          "queued_decode_requests": 0,
+          "total_queued_requests": 0,
+          "router_pending_prefill_requests": 0,
+          "router_pending_decode_requests": 0,
+          "running_prefill_requests": 0,
+          "running_decode_requests": 0,
+          "prefill_active_kv_cache_utilization": 0.0,
+          "decode_active_kv_cache_utilization": 0.0
+        },
+        "replay_end_s": 86364.28919381216,
+        "stats": {
+          "active_prefill_replicas": {
+            "min": 1,
+            "max": 18,
+            "integral": 477334.2891938122,
+            "covered_s": 86364.28919381216,
+            "mean": 5.526986832747675
+          },
+          "active_decode_replicas": {
+            "min": 1,
+            "max": 11,
+            "integral": 218199.28919381218,
+            "covered_s": 86364.28919381216,
+            "mean": 2.5264989873782895
+          },
+          "provisioned_prefill_replicas": {
+            "min": 1,
+            "max": 18,
+            "integral": 480834.2891938122,
+            "covered_s": 86364.28919381216,
+            "mean": 5.567512842197549
+          },
+          "provisioned_decode_replicas": {
+            "min": 1,
+            "max": 14,
+            "integral": 227722.15677524864,
+            "covered_s": 86364.28919381216,
+            "mean": 2.6367629364054848
+          },
+          "queued_prefill_requests": {
+            "min": 0,
+            "max": 33947,
+            "integral": 88337300.0,
+            "covered_s": 86364.28919381216,
+            "mean": 1022.84521559322
+          },
+          "queued_decode_requests": {
+            "min": 0,
+            "max": 38279,
+            "integral": 32094910.0,
+            "covered_s": 86364.28919381216,
+            "mean": 371.62246455794997
+          },
+          "total_queued_requests": {
+            "min": 0,
+            "max": 39655,
+            "integral": 120432210.0,
+            "covered_s": 86364.28919381216,
+            "mean": 1394.46768015117
+          },
+          "router_pending_prefill_requests": {
+            "min": 0,
+            "max": 0,
+            "integral": 0.0,
+            "covered_s": 86364.28919381216,
+            "mean": 0.0
+          },
+          "router_pending_decode_requests": {
+            "min": 0,
+            "max": 0,
+            "integral": 0.0,
+            "covered_s": 86364.28919381216,
+            "mean": 0.0
+          },
+          "running_prefill_requests": {
+            "min": 0,
+            "max": 136,
+            "integral": 1140060.0,
+            "covered_s": 86364.28919381216,
+            "mean": 13.20059495240636
+          },
+          "running_decode_requests": {
+            "min": 0,
+            "max": 10454,
+            "integral": 104517081.07615647,
+            "covered_s": 86364.28919381216,
+            "mean": 1210.188632961561
+          },
+          "prefill_active_kv_cache_utilization": {
+            "min": 0.0,
+            "max": 0.0024541767580504165,
+            "integral": 15.922008578998025,
+            "covered_s": 86364.28919381216,
+            "mean": 0.0001843587057524096
+          },
+          "decode_active_kv_cache_utilization": {
+            "min": 0.0,
+            "max": 0.26629286748162057,
+            "integral": 711.363815221944,
+            "covered_s": 86364.28919381216,
+            "mean": 0.008236781913709213
+          }
+        },
+        "peaks": {
+          "active_prefill_replicas": {
+            "time_s": 9635.0,
+            "active_prefill_replicas": 18,
+            "active_decode_replicas": 1,
+            "provisioned_prefill_replicas": 18,
+            "provisioned_decode_replicas": 1,
+            "queued_prefill_requests": 2413,
+            "queued_decode_requests": 9,
+            "total_queued_requests": 2422,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 8,
+            "running_decode_requests": 749,
+            "prefill_active_kv_cache_utilization": 6.0826960037324184e-05,
+            "decode_active_kv_cache_utilization": 0.00744744120724
+          },
+          "active_decode_replicas": {
+            "time_s": 500.0,
+            "active_prefill_replicas": 7,
+            "active_decode_replicas": 11,
+            "provisioned_prefill_replicas": 7,
+            "provisioned_decode_replicas": 11,
+            "queued_prefill_requests": 199,
+            "queued_decode_requests": 0,
+            "total_queued_requests": 199,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 20,
+            "running_decode_requests": 4158,
+            "prefill_active_kv_cache_utilization": 0.000493394451462065,
+            "decode_active_kv_cache_utilization": 0.005912953753994755
+          },
+          "provisioned_prefill_replicas": {
+            "time_s": 9635.0,
+            "active_prefill_replicas": 18,
+            "active_decode_replicas": 1,
+            "provisioned_prefill_replicas": 18,
+            "provisioned_decode_replicas": 1,
+            "queued_prefill_requests": 2413,
+            "queued_decode_requests": 9,
+            "total_queued_requests": 2422,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 8,
+            "running_decode_requests": 749,
+            "prefill_active_kv_cache_utilization": 6.0826960037324184e-05,
+            "decode_active_kv_cache_utilization": 0.00744744120724
+          },
+          "provisioned_decode_replicas": {
+            "time_s": 33620.0,
+            "active_prefill_replicas": 5,
+            "active_decode_replicas": 7,
+            "provisioned_prefill_replicas": 5,
+            "provisioned_decode_replicas": 14,
+            "queued_prefill_requests": 449,
+            "queued_decode_requests": 0,
+            "total_queued_requests": 449,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 34,
+            "running_decode_requests": 1705,
+            "prefill_active_kv_cache_utilization": 0.0006965562705111853,
+            "decode_active_kv_cache_utilization": 0.0019433804275948762
+          },
+          "queued_prefill_requests": {
+            "time_s": 10950.0,
+            "active_prefill_replicas": 14,
+            "active_decode_replicas": 5,
+            "provisioned_prefill_replicas": 14,
+            "provisioned_decode_replicas": 5,
+            "queued_prefill_requests": 33947,
+            "queued_decode_requests": 0,
+            "total_queued_requests": 33947,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 112,
+            "running_decode_requests": 3073,
+            "prefill_active_kv_cache_utilization": 0.0007951635060077429,
+            "decode_active_kv_cache_utilization": 0.011486550394817925
+          },
+          "queued_decode_requests": {
+            "time_s": 29550.0,
+            "active_prefill_replicas": 16,
+            "active_decode_replicas": 3,
+            "provisioned_prefill_replicas": 16,
+            "provisioned_decode_replicas": 3,
+            "queued_prefill_requests": 1019,
+            "queued_decode_requests": 38279,
+            "total_queued_requests": 39298,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 14,
+            "running_decode_requests": 6127,
+            "prefill_active_kv_cache_utilization": 0.0002333931053755428,
+            "decode_active_kv_cache_utilization": 0.23698617540138628
+          },
+          "total_queued_requests": {
+            "time_s": 29545.0,
+            "active_prefill_replicas": 16,
+            "active_decode_replicas": 3,
+            "provisioned_prefill_replicas": 16,
+            "provisioned_decode_replicas": 3,
+            "queued_prefill_requests": 1526,
+            "queued_decode_requests": 38129,
+            "total_queued_requests": 39655,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 47,
+            "running_decode_requests": 6124,
+            "prefill_active_kv_cache_utilization": 0.0005584819573224036,
+            "decode_active_kv_cache_utilization": 0.23887427927217836
+          },
+          "router_pending_prefill_requests": {
+            "time_s": 0.0,
+            "active_prefill_replicas": 12,
+            "active_decode_replicas": 4,
+            "provisioned_prefill_replicas": 12,
+            "provisioned_decode_replicas": 4,
+            "queued_prefill_requests": 1,
+            "queued_decode_requests": 0,
+            "total_queued_requests": 1,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 0,
+            "running_decode_requests": 0,
+            "prefill_active_kv_cache_utilization": 0.0,
+            "decode_active_kv_cache_utilization": 0.0
+          },
+          "router_pending_decode_requests": {
+            "time_s": 0.0,
+            "active_prefill_replicas": 12,
+            "active_decode_replicas": 4,
+            "provisioned_prefill_replicas": 12,
+            "provisioned_decode_replicas": 4,
+            "queued_prefill_requests": 1,
+            "queued_decode_requests": 0,
+            "total_queued_requests": 1,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 0,
+            "running_decode_requests": 0,
+            "prefill_active_kv_cache_utilization": 0.0,
+            "decode_active_kv_cache_utilization": 0.0
+          },
+          "running_prefill_requests": {
+            "time_s": 29355.0,
+            "active_prefill_replicas": 17,
+            "active_decode_replicas": 2,
+            "provisioned_prefill_replicas": 17,
+            "provisioned_decode_replicas": 2,
+            "queued_prefill_requests": 4818,
+            "queued_decode_requests": 2329,
+            "total_queued_requests": 7147,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 136,
+            "running_decode_requests": 4088,
+            "prefill_active_kv_cache_utilization": 0.000812902584040538,
+            "decode_active_kv_cache_utilization": 0.05539202338812537
+          },
+          "running_decode_requests": {
+            "time_s": 22055.0,
+            "active_prefill_replicas": 12,
+            "active_decode_replicas": 7,
+            "provisioned_prefill_replicas": 12,
+            "provisioned_decode_replicas": 7,
+            "queued_prefill_requests": 1746,
+            "queued_decode_requests": 25,
+            "total_queued_requests": 1771,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 8,
+            "running_decode_requests": 10454,
+            "prefill_active_kv_cache_utilization": 0.0001628952359114729,
+            "decode_active_kv_cache_utilization": 0.024686305540144088
+          },
+          "prefill_active_kv_cache_utilization": {
+            "time_s": 27385.0,
+            "active_prefill_replicas": 10,
+            "active_decode_replicas": 1,
+            "provisioned_prefill_replicas": 10,
+            "provisioned_decode_replicas": 1,
+            "queued_prefill_requests": 1237,
+            "queued_decode_requests": 4988,
+            "total_queued_requests": 6225,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 60,
+            "running_decode_requests": 2048,
+            "prefill_active_kv_cache_utilization": 0.0024541767580504165,
+            "decode_active_kv_cache_utilization": 0.08109352383955058
+          },
+          "decode_active_kv_cache_utilization": {
+            "time_s": 29445.0,
+            "active_prefill_replicas": 12,
+            "active_decode_replicas": 2,
+            "provisioned_prefill_replicas": 12,
+            "provisioned_decode_replicas": 2,
+            "queued_prefill_requests": 4548,
+            "queued_decode_requests": 25031,
+            "total_queued_requests": 29579,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 96,
+            "running_decode_requests": 4083,
+            "prefill_active_kv_cache_utilization": 0.000728012725891744,
+            "decode_active_kv_cache_utilization": 0.26629286748162057
+          }
+        },
+        "arrival_peak": {
+          "rps": 1085.0,
+          "time_s": 10855.0,
+          "window_s": 5.0
+        },
+        "peak_queue_worker_states": {
+          "time_s": 29550.0,
+          "active_prefill_ids": 16,
+          "active_decode_ids": 3,
+          "starting_prefill_ids": 0,
+          "starting_decode_ids": 0,
+          "draining_prefill_ids": 0,
+          "draining_decode_ids": 0
+        },
+        "sampled_arrivals": 8601600,
+        "sampled_completions": 8601600,
+        "fleet_changes": 1668,
+        "first_changes": [
+          {
+            "time_s": 35.0,
+            "from": [
+              12,
+              4
+            ],
+            "to": [
+              15,
+              4
+            ]
+          },
+          {
+            "time_s": 80.0,
+            "from": [
+              15,
+              4
+            ],
+            "to": [
+              10,
+              3
+            ]
+          },
+          {
+            "time_s": 95.0,
+            "from": [
+              10,
+              3
+            ],
+            "to": [
+              3,
+              1
+            ]
+          },
+          {
+            "time_s": 110.0,
+            "from": [
+              3,
+              1
+            ],
+            "to": [
+              1,
+              1
+            ]
+          },
+          {
+            "time_s": 140.0,
+            "from": [
+              1,
+              1
+            ],
+            "to": [
+              12,
+              7
+            ]
+          },
+          {
+            "time_s": 155.0,
+            "from": [
+              12,
+              7
+            ],
+            "to": [
+              11,
+              7
+            ]
+          },
+          {
+            "time_s": 170.0,
+            "from": [
+              11,
+              7
+            ],
+            "to": [
+              11,
+              5
+            ]
+          },
+          {
+            "time_s": 185.0,
+            "from": [
+              11,
+              5
+            ],
+            "to": [
+              7,
+              3
+            ]
+          },
+          {
+            "time_s": 200.0,
+            "from": [
+              7,
+              3
+            ],
+            "to": [
+              1,
+              1
+            ]
+          },
+          {
+            "time_s": 290.0,
+            "from": [
+              1,
+              1
+            ],
+            "to": [
+              11,
+              3
+            ]
+          },
+          {
+            "time_s": 350.0,
+            "from": [
+              11,
+              3
+            ],
+            "to": [
+              1,
+              1
+            ]
+          },
+          {
+            "time_s": 380.0,
+            "from": [
+              1,
+              1
+            ],
+            "to": [
+              8,
+              2
+            ]
+          }
+        ],
+        "last_changes": [
+          {
+            "time_s": 86060.0,
+            "from": [
+              5,
+              2
+            ],
+            "to": [
+              1,
+              1
+            ]
+          },
+          {
+            "time_s": 86300.0,
+            "from": [
+              1,
+              1
+            ],
+            "to": [
+              7,
+              3
+            ]
+          },
+          {
+            "time_s": 86315.0,
+            "from": [
+              7,
+              3
+            ],
+            "to": [
+              14,
+              5
+            ]
+          },
+          {
+            "time_s": 86345.0,
+            "from": [
+              14,
+              5
+            ],
+            "to": [
+              11,
+              4
+            ]
+          },
+          {
+            "time_s": 86360.0,
+            "from": [
+              11,
+              4
+            ],
+            "to": [
+              1,
+              1
+            ]
+          }
+        ],
+        "fleet_residence": [
+          {
+            "prefill": 1,
+            "decode": 1,
+            "seconds": 47989.28919381216
+          },
+          {
+            "prefill": 14,
+            "decode": 5,
+            "seconds": 4215.0
+          },
+          {
+            "prefill": 12,
+            "decode": 7,
+            "seconds": 3855.0
+          },
+          {
+            "prefill": 15,
+            "decode": 4,
+            "seconds": 2895.0
+          },
+          {
+            "prefill": 16,
+            "decode": 3,
+            "seconds": 2535.0
+          },
+          {
+            "prefill": 13,
+            "decode": 6,
+            "seconds": 2490.0
+          },
+          {
+            "prefill": 11,
+            "decode": 8,
+            "seconds": 1305.0
+          },
+          {
+            "prefill": 12,
+            "decode": 4,
+            "seconds": 785.0
+          },
+          {
+            "prefill": 11,
+            "decode": 5,
+            "seconds": 750.0
+          },
+          {
+            "prefill": 5,
+            "decode": 2,
+            "seconds": 750.0
+          },
+          {
+            "prefill": 12,
+            "decode": 5,
+            "seconds": 735.0
+          },
+          {
+            "prefill": 11,
+            "decode": 3,
+            "seconds": 705.0
+          },
+          {
+            "prefill": 11,
+            "decode": 4,
+            "seconds": 630.0
+          },
+          {
+            "prefill": 2,
+            "decode": 1,
+            "seconds": 540.0
+          },
+          {
+            "prefill": 5,
+            "decode": 3,
+            "seconds": 525.0
+          },
+          {
+            "prefill": 12,
+            "decode": 3,
+            "seconds": 525.0
+          },
+          {
+            "prefill": 10,
+            "decode": 4,
+            "seconds": 525.0
+          },
+          {
+            "prefill": 17,
+            "decode": 2,
+            "seconds": 510.0
+          },
+          {
+            "prefill": 12,
+            "decode": 6,
+            "seconds": 495.0
+          },
+          {
+            "prefill": 14,
+            "decode": 4,
+            "seconds": 480.0
+          },
+          {
+            "prefill": 13,
+            "decode": 5,
+            "seconds": 480.0
+          },
+          {
+            "prefill": 5,
+            "decode": 1,
+            "seconds": 420.0
+          },
+          {
+            "prefill": 7,
+            "decode": 3,
+            "seconds": 405.0
+          },
+          {
+            "prefill": 10,
+            "decode": 9,
+            "seconds": 405.0
+          },
+          {
+            "prefill": 4,
+            "decode": 2,
+            "seconds": 405.0
+          },
+          {
+            "prefill": 11,
+            "decode": 2,
+            "seconds": 390.0
+          },
+          {
+            "prefill": 3,
+            "decode": 1,
+            "seconds": 375.0
+          },
+          {
+            "prefill": 9,
+            "decode": 3,
+            "seconds": 375.0
+          },
+          {
+            "prefill": 10,
+            "decode": 2,
+            "seconds": 360.0
+          },
+          {
+            "prefill": 11,
+            "decode": 6,
+            "seconds": 345.0
+          },
+          {
+            "prefill": 13,
+            "decode": 4,
+            "seconds": 345.0
+          },
+          {
+            "prefill": 4,
+            "decode": 1,
+            "seconds": 345.0
+          },
+          {
+            "prefill": 10,
+            "decode": 5,
+            "seconds": 345.0
+          },
+          {
+            "prefill": 11,
+            "decode": 7,
+            "seconds": 330.0
+          },
+          {
+            "prefill": 8,
+            "decode": 2,
+            "seconds": 330.0
+          },
+          {
+            "prefill": 10,
+            "decode": 3,
+            "seconds": 315.0
+          },
+          {
+            "prefill": 9,
+            "decode": 2,
+            "seconds": 315.0
+          },
+          {
+            "prefill": 8,
+            "decode": 3,
+            "seconds": 315.0
+          },
+          {
+            "prefill": 6,
+            "decode": 2,
+            "seconds": 315.0
+          },
+          {
+            "prefill": 12,
+            "decode": 2,
+            "seconds": 315.0
+          },
+          {
+            "prefill": 13,
+            "decode": 3,
+            "seconds": 285.0
+          },
+          {
+            "prefill": 9,
+            "decode": 10,
+            "seconds": 270.0
+          },
+          {
+            "prefill": 7,
+            "decode": 2,
+            "seconds": 240.0
+          },
+          {
+            "prefill": 3,
+            "decode": 2,
+            "seconds": 225.0
+          },
+          {
+            "prefill": 10,
+            "decode": 7,
+            "seconds": 210.0
+          },
+          {
+            "prefill": 8,
+            "decode": 4,
+            "seconds": 210.0
+          },
+          {
+            "prefill": 14,
+            "decode": 3,
+            "seconds": 195.0
+          },
+          {
+            "prefill": 13,
+            "decode": 2,
+            "seconds": 195.0
+          },
+          {
+            "prefill": 9,
+            "decode": 4,
+            "seconds": 195.0
+          },
+          {
+            "prefill": 5,
+            "decode": 4,
+            "seconds": 180.0
+          },
+          {
+            "prefill": 2,
+            "decode": 2,
+            "seconds": 180.0
+          },
+          {
+            "prefill": 7,
+            "decode": 4,
+            "seconds": 180.0
+          },
+          {
+            "prefill": 9,
+            "decode": 5,
+            "seconds": 165.0
+          },
+          {
+            "prefill": 5,
+            "decode": 5,
+            "seconds": 165.0
+          },
+          {
+            "prefill": 8,
+            "decode": 5,
+            "seconds": 165.0
+          },
+          {
+            "prefill": 15,
+            "decode": 3,
+            "seconds": 150.0
+          },
+          {
+            "prefill": 6,
+            "decode": 3,
+            "seconds": 150.0
+          },
+          {
+            "prefill": 4,
+            "decode": 3,
+            "seconds": 150.0
+          },
+          {
+            "prefill": 14,
+            "decode": 2,
+            "seconds": 150.0
+          },
+          {
+            "prefill": 10,
+            "decode": 8,
+            "seconds": 150.0
+          },
+          {
+            "prefill": 6,
+            "decode": 4,
+            "seconds": 135.0
+          },
+          {
+            "prefill": 6,
+            "decode": 5,
+            "seconds": 120.0
+          },
+          {
+            "prefill": 6,
+            "decode": 1,
+            "seconds": 120.0
+          },
+          {
+            "prefill": 7,
+            "decode": 5,
+            "seconds": 105.0
+          },
+          {
+            "prefill": 10,
+            "decode": 6,
+            "seconds": 105.0
+          },
+          {
+            "prefill": 9,
+            "decode": 6,
+            "seconds": 90.0
+          },
+          {
+            "prefill": 9,
+            "decode": 7,
+            "seconds": 90.0
+          },
+          {
+            "prefill": 9,
+            "decode": 1,
+            "seconds": 90.0
+          },
+          {
+            "prefill": 7,
+            "decode": 6,
+            "seconds": 75.0
+          },
+          {
+            "prefill": 4,
+            "decode": 4,
+            "seconds": 75.0
+          },
+          {
+            "prefill": 7,
+            "decode": 1,
+            "seconds": 75.0
+          },
+          {
+            "prefill": 10,
+            "decode": 1,
+            "seconds": 60.0
+          },
+          {
+            "prefill": 8,
+            "decode": 7,
+            "seconds": 60.0
+          },
+          {
+            "prefill": 8,
+            "decode": 8,
+            "seconds": 60.0
+          },
+          {
+            "prefill": 9,
+            "decode": 9,
+            "seconds": 60.0
+          },
+          {
+            "prefill": 11,
+            "decode": 1,
+            "seconds": 60.0
+          },
+          {
+            "prefill": 4,
+            "decode": 6,
+            "seconds": 60.0
+          },
+          {
+            "prefill": 8,
+            "decode": 9,
+            "seconds": 45.0
+          },
+          {
+            "prefill": 15,
+            "decode": 2,
+            "seconds": 45.0
+          },
+          {
+            "prefill": 3,
+            "decode": 3,
+            "seconds": 45.0
+          },
+          {
+            "prefill": 8,
+            "decode": 1,
+            "seconds": 45.0
+          },
+          {
+            "prefill": 4,
+            "decode": 7,
+            "seconds": 30.0
+          },
+          {
+            "prefill": 7,
+            "decode": 10,
+            "seconds": 30.0
+          },
+          {
+            "prefill": 7,
+            "decode": 9,
+            "seconds": 30.0
+          },
+          {
+            "prefill": 8,
+            "decode": 6,
+            "seconds": 30.0
+          },
+          {
+            "prefill": 9,
+            "decode": 8,
+            "seconds": 30.0
+          },
+          {
+            "prefill": 6,
+            "decode": 6,
+            "seconds": 30.0
+          },
+          {
+            "prefill": 18,
+            "decode": 1,
+            "seconds": 30.0
+          },
+          {
+            "prefill": 4,
+            "decode": 5,
+            "seconds": 30.0
+          },
+          {
+            "prefill": 7,
+            "decode": 8,
+            "seconds": 30.0
+          },
+          {
+            "prefill": 13,
+            "decode": 1,
+            "seconds": 30.0
+          },
+          {
+            "prefill": 16,
+            "decode": 2,
+            "seconds": 30.0
+          },
+          {
+            "prefill": 7,
+            "decode": 11,
+            "seconds": 15.0
+          },
+          {
+            "prefill": 15,
+            "decode": 1,
+            "seconds": 15.0
+          },
+          {
+            "prefill": 6,
+            "decode": 8,
+            "seconds": 15.0
+          },
+          {
+            "prefill": 3,
+            "decode": 4,
+            "seconds": 15.0
+          },
+          {
+            "prefill": 5,
+            "decode": 7,
+            "seconds": 15.0
+          },
+          {
+            "prefill": 7,
+            "decode": 7,
+            "seconds": 15.0
+          },
+          {
+            "prefill": 3,
+            "decode": 5,
+            "seconds": 15.0
+          },
+          {
+            "prefill": 12,
+            "decode": 1,
+            "seconds": 15.0
+          },
+          {
+            "prefill": 6,
+            "decode": 7,
+            "seconds": 15.0
+          }
+        ]
+      }
+    },
+    "D-HT-L01-knowline31b": {
+      "job_id": "D-HT-L01-knowline31b",
+      "case_id": "D-HT-L01",
+      "planner": "knowline31b",
+      "source_path": "results/D-HT-L01-knowline31b/results.json",
+      "source_sha256": "f146fefc08875ca7edabd6cfecd9ae4b82eecd56551240d7ba38b5059ac8ccaf",
+      "trace_sha256": "099a1a177a20eab3cc07fccff17871fdd9900b3aef83de2e651151fb78d759b1",
+      "duration_s": 86400,
+      "timeline_available": true,
+      "timeline": {
+        "samples": 17271,
+        "sample_kinds": {
+          "baseline": 1,
+          "periodic": 17269,
+          "final": 1
+        },
+        "queue_semantics": [
+          "scheduler_waiting_plus_router_pending"
+        ],
+        "initial": {
+          "time_s": 0.0,
+          "active_prefill_replicas": 12,
+          "active_decode_replicas": 4,
+          "provisioned_prefill_replicas": 12,
+          "provisioned_decode_replicas": 4,
+          "queued_prefill_requests": 1,
+          "queued_decode_requests": 0,
+          "total_queued_requests": 1,
+          "router_pending_prefill_requests": 0,
+          "router_pending_decode_requests": 0,
+          "running_prefill_requests": 0,
+          "running_decode_requests": 0,
+          "prefill_active_kv_cache_utilization": 0.0,
+          "decode_active_kv_cache_utilization": 0.0
+        },
+        "last_in_window": {
+          "time_s": 86346.70321655112,
+          "active_prefill_replicas": 13,
+          "active_decode_replicas": 4,
+          "provisioned_prefill_replicas": 13,
+          "provisioned_decode_replicas": 4,
+          "queued_prefill_requests": 0,
+          "queued_decode_requests": 0,
+          "total_queued_requests": 0,
+          "router_pending_prefill_requests": 0,
+          "router_pending_decode_requests": 0,
+          "running_prefill_requests": 0,
+          "running_decode_requests": 0,
+          "prefill_active_kv_cache_utilization": 0.0,
+          "decode_active_kv_cache_utilization": 0.0
+        },
+        "replay_end_s": 86346.70321655112,
+        "stats": {
+          "active_prefill_replicas": {
+            "min": 1,
+            "max": 17,
+            "integral": 1366822.1418151646,
+            "covered_s": 86346.70321655112,
+            "mean": 15.829465293970474
+          },
+          "active_decode_replicas": {
+            "min": 1,
+            "max": 6,
+            "integral": 210041.81286620448,
+            "covered_s": 86346.70321655112,
+            "mean": 2.4325400396519505
+          },
+          "provisioned_prefill_replicas": {
+            "min": 1,
+            "max": 17,
+            "integral": 1366822.1418151646,
+            "covered_s": 86346.70321655112,
+            "mean": 15.829465293970474
+          },
+          "provisioned_decode_replicas": {
+            "min": 1,
+            "max": 6,
+            "integral": 210436.81286620448,
+            "covered_s": 86346.70321655112,
+            "mean": 2.4371146207915384
+          },
+          "queued_prefill_requests": {
+            "min": 0,
+            "max": 18935,
+            "integral": 16497580.0,
+            "covered_s": 86346.70321655112,
+            "mean": 191.06207168819515
+          },
+          "queued_decode_requests": {
+            "min": 0,
+            "max": 101057,
+            "integral": 297426185.0,
+            "covered_s": 86346.70321655112,
+            "mean": 3444.557509672109
+          },
+          "total_queued_requests": {
+            "min": 0,
+            "max": 101138,
+            "integral": 313923765.0,
+            "covered_s": 86346.70321655112,
+            "mean": 3635.619581360304
+          },
+          "router_pending_prefill_requests": {
+            "min": 0,
+            "max": 0,
+            "integral": 0.0,
+            "covered_s": 86346.70321655112,
+            "mean": 0.0
+          },
+          "router_pending_decode_requests": {
+            "min": 0,
+            "max": 0,
+            "integral": 0.0,
+            "covered_s": 86346.70321655112,
+            "mean": 0.0
+          },
+          "running_prefill_requests": {
+            "min": 0,
+            "max": 136,
+            "integral": 424715.0,
+            "covered_s": 86346.70321655112,
+            "mean": 4.918717034683378
+          },
+          "running_decode_requests": {
+            "min": 0,
+            "max": 8917,
+            "integral": 129770599.91235286,
+            "covered_s": 86346.70321655112,
+            "mean": 1502.901617296237
+          },
+          "prefill_active_kv_cache_utilization": {
+            "min": 0.0,
+            "max": 0.015975247061521123,
+            "integral": 6.256873721585838,
+            "covered_s": 86346.70321655112,
+            "mean": 7.24622190368295e-05
+          },
+          "decode_active_kv_cache_utilization": {
+            "min": 0.0,
+            "max": 0.7982349632410898,
+            "integral": 3318.392318170069,
+            "covered_s": 86346.70321655112,
+            "mean": 0.03843102509481789
+          }
+        },
+        "peaks": {
+          "active_prefill_replicas": {
+            "time_s": 11240.0,
+            "active_prefill_replicas": 17,
+            "active_decode_replicas": 2,
+            "provisioned_prefill_replicas": 17,
+            "provisioned_decode_replicas": 2,
+            "queued_prefill_requests": 1188,
+            "queued_decode_requests": 29,
+            "total_queued_requests": 1217,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 117,
+            "running_decode_requests": 3784,
+            "prefill_active_kv_cache_utilization": 0.000848160958589429,
+            "decode_active_kv_cache_utilization": 0.026629609194743404
+          },
+          "active_decode_replicas": {
+            "time_s": 530.0,
+            "active_prefill_replicas": 13,
+            "active_decode_replicas": 6,
+            "provisioned_prefill_replicas": 13,
+            "provisioned_decode_replicas": 6,
+            "queued_prefill_requests": 142,
+            "queued_decode_requests": 8,
+            "total_queued_requests": 150,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 0,
+            "running_decode_requests": 6132,
+            "prefill_active_kv_cache_utilization": 9.998599975527131e-05,
+            "decode_active_kv_cache_utilization": 0.017208138074014626
+          },
+          "provisioned_prefill_replicas": {
+            "time_s": 11240.0,
+            "active_prefill_replicas": 17,
+            "active_decode_replicas": 2,
+            "provisioned_prefill_replicas": 17,
+            "provisioned_decode_replicas": 2,
+            "queued_prefill_requests": 1188,
+            "queued_decode_requests": 29,
+            "total_queued_requests": 1217,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 117,
+            "running_decode_requests": 3784,
+            "prefill_active_kv_cache_utilization": 0.000848160958589429,
+            "decode_active_kv_cache_utilization": 0.026629609194743404
+          },
+          "provisioned_decode_replicas": {
+            "time_s": 530.0,
+            "active_prefill_replicas": 13,
+            "active_decode_replicas": 6,
+            "provisioned_prefill_replicas": 13,
+            "provisioned_decode_replicas": 6,
+            "queued_prefill_requests": 142,
+            "queued_decode_requests": 8,
+            "total_queued_requests": 150,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 0,
+            "running_decode_requests": 6132,
+            "prefill_active_kv_cache_utilization": 9.998599975527131e-05,
+            "decode_active_kv_cache_utilization": 0.017208138074014626
+          },
+          "queued_prefill_requests": {
+            "time_s": 10900.0,
+            "active_prefill_replicas": 16,
+            "active_decode_replicas": 3,
+            "provisioned_prefill_replicas": 16,
+            "provisioned_decode_replicas": 3,
+            "queued_prefill_requests": 18935,
+            "queued_decode_requests": 33,
+            "total_queued_requests": 18968,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 128,
+            "running_decode_requests": 5503,
+            "prefill_active_kv_cache_utilization": 0.0008239853680906864,
+            "decode_active_kv_cache_utilization": 0.030060381107974224
+          },
+          "queued_decode_requests": {
+            "time_s": 32915.0,
+            "active_prefill_replicas": 17,
+            "active_decode_replicas": 2,
+            "provisioned_prefill_replicas": 17,
+            "provisioned_decode_replicas": 2,
+            "queued_prefill_requests": 81,
+            "queued_decode_requests": 101057,
+            "total_queued_requests": 101138,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 0,
+            "running_decode_requests": 4082,
+            "prefill_active_kv_cache_utilization": 4.3688350531889335e-05,
+            "decode_active_kv_cache_utilization": 0.7982349632410898
+          },
+          "total_queued_requests": {
+            "time_s": 32915.0,
+            "active_prefill_replicas": 17,
+            "active_decode_replicas": 2,
+            "provisioned_prefill_replicas": 17,
+            "provisioned_decode_replicas": 2,
+            "queued_prefill_requests": 81,
+            "queued_decode_requests": 101057,
+            "total_queued_requests": 101138,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 0,
+            "running_decode_requests": 4082,
+            "prefill_active_kv_cache_utilization": 4.3688350531889335e-05,
+            "decode_active_kv_cache_utilization": 0.7982349632410898
+          },
+          "router_pending_prefill_requests": {
+            "time_s": 0.0,
+            "active_prefill_replicas": 12,
+            "active_decode_replicas": 4,
+            "provisioned_prefill_replicas": 12,
+            "provisioned_decode_replicas": 4,
+            "queued_prefill_requests": 1,
+            "queued_decode_requests": 0,
+            "total_queued_requests": 1,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 0,
+            "running_decode_requests": 0,
+            "prefill_active_kv_cache_utilization": 0.0,
+            "decode_active_kv_cache_utilization": 0.0
+          },
+          "router_pending_decode_requests": {
+            "time_s": 0.0,
+            "active_prefill_replicas": 12,
+            "active_decode_replicas": 4,
+            "provisioned_prefill_replicas": 12,
+            "provisioned_decode_replicas": 4,
+            "queued_prefill_requests": 1,
+            "queued_decode_requests": 0,
+            "total_queued_requests": 1,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 0,
+            "running_decode_requests": 0,
+            "prefill_active_kv_cache_utilization": 0.0,
+            "decode_active_kv_cache_utilization": 0.0
+          },
+          "running_prefill_requests": {
+            "time_s": 11590.0,
+            "active_prefill_replicas": 17,
+            "active_decode_replicas": 2,
+            "provisioned_prefill_replicas": 17,
+            "provisioned_decode_replicas": 2,
+            "queued_prefill_requests": 2148,
+            "queued_decode_requests": 10203,
+            "total_queued_requests": 12351,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 136,
+            "running_decode_requests": 4080,
+            "prefill_active_kv_cache_utilization": 0.000858529829048517,
+            "decode_active_kv_cache_utilization": 0.13230108628670517
+          },
+          "running_decode_requests": {
+            "time_s": 3110.0,
+            "active_prefill_replicas": 13,
+            "active_decode_replicas": 6,
+            "provisioned_prefill_replicas": 13,
+            "provisioned_decode_replicas": 6,
+            "queued_prefill_requests": 2697,
+            "queued_decode_requests": 32,
+            "total_queued_requests": 2729,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 104,
+            "running_decode_requests": 8917,
+            "prefill_active_kv_cache_utilization": 0.00047978397732621785,
+            "decode_active_kv_cache_utilization": 0.03587056994224624
+          },
+          "prefill_active_kv_cache_utilization": {
+            "time_s": 16695.0,
+            "active_prefill_replicas": 17,
+            "active_decode_replicas": 2,
+            "provisioned_prefill_replicas": 17,
+            "provisioned_decode_replicas": 2,
+            "queued_prefill_requests": 219,
+            "queued_decode_requests": 30256,
+            "total_queued_requests": 30475,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 5,
+            "running_decode_requests": 4096,
+            "prefill_active_kv_cache_utilization": 0.015975247061521123,
+            "decode_active_kv_cache_utilization": 0.21652682039008872
+          },
+          "decode_active_kv_cache_utilization": {
+            "time_s": 32915.0,
+            "active_prefill_replicas": 17,
+            "active_decode_replicas": 2,
+            "provisioned_prefill_replicas": 17,
+            "provisioned_decode_replicas": 2,
+            "queued_prefill_requests": 81,
+            "queued_decode_requests": 101057,
+            "total_queued_requests": 101138,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 0,
+            "running_decode_requests": 4082,
+            "prefill_active_kv_cache_utilization": 4.3688350531889335e-05,
+            "decode_active_kv_cache_utilization": 0.7982349632410898
+          }
+        },
+        "arrival_peak": {
+          "rps": 1085.0,
+          "time_s": 10855.0,
+          "window_s": 5.0
+        },
+        "peak_queue_worker_states": {
+          "time_s": 32915.0,
+          "active_prefill_ids": 17,
+          "active_decode_ids": 2,
+          "starting_prefill_ids": 0,
+          "starting_decode_ids": 0,
+          "draining_prefill_ids": 0,
+          "draining_decode_ids": 0
+        },
+        "sampled_arrivals": 8601600,
+        "sampled_completions": 8601600,
+        "fleet_changes": 247,
+        "first_changes": [
+          {
+            "time_s": 20.0,
+            "from": [
+              12,
+              4
+            ],
+            "to": [
+              12,
+              3
+            ]
+          },
+          {
+            "time_s": 35.0,
+            "from": [
+              12,
+              3
+            ],
+            "to": [
+              13,
+              3
+            ]
+          },
+          {
+            "time_s": 335.0,
+            "from": [
+              13,
+              3
+            ],
+            "to": [
+              13,
+              2
+            ]
+          },
+          {
+            "time_s": 485.0,
+            "from": [
+              13,
+              2
+            ],
+            "to": [
+              13,
+              3
+            ]
+          },
+          {
+            "time_s": 500.0,
+            "from": [
+              13,
+              3
+            ],
+            "to": [
+              13,
+              4
+            ]
+          },
+          {
+            "time_s": 515.0,
+            "from": [
+              13,
+              4
+            ],
+            "to": [
+              13,
+              5
+            ]
+          },
+          {
+            "time_s": 530.0,
+            "from": [
+              13,
+              5
+            ],
+            "to": [
+              13,
+              6
+            ]
+          },
+          {
+            "time_s": 4385.0,
+            "from": [
+              13,
+              6
+            ],
+            "to": [
+              12,
+              5
+            ]
+          },
+          {
+            "time_s": 4580.0,
+            "from": [
+              12,
+              5
+            ],
+            "to": [
+              12,
+              4
+            ]
+          },
+          {
+            "time_s": 4655.0,
+            "from": [
+              12,
+              4
+            ],
+            "to": [
+              12,
+              3
+            ]
+          },
+          {
+            "time_s": 4700.0,
+            "from": [
+              12,
+              3
+            ],
+            "to": [
+              11,
+              2
+            ]
+          },
+          {
+            "time_s": 5000.0,
+            "from": [
+              11,
+              2
+            ],
+            "to": [
+              11,
+              3
+            ]
+          }
+        ],
+        "last_changes": [
+          {
+            "time_s": 85190.0,
+            "from": [
+              14,
+              3
+            ],
+            "to": [
+              14,
+              2
+            ]
+          },
+          {
+            "time_s": 85370.0,
+            "from": [
+              14,
+              2
+            ],
+            "to": [
+              14,
+              3
+            ]
+          },
+          {
+            "time_s": 85400.0,
+            "from": [
+              14,
+              3
+            ],
+            "to": [
+              14,
+              4
+            ]
+          },
+          {
+            "time_s": 85415.0,
+            "from": [
+              14,
+              4
+            ],
+            "to": [
+              14,
+              5
+            ]
+          },
+          {
+            "time_s": 85760.0,
+            "from": [
+              14,
+              5
+            ],
+            "to": [
+              13,
+              4
+            ]
+          }
+        ],
+        "fleet_residence": [
+          {
+            "prefill": 17,
+            "decode": 2,
+            "seconds": 31305.0
+          },
+          {
+            "prefill": 16,
+            "decode": 3,
+            "seconds": 13170.0
+          },
+          {
+            "prefill": 16,
+            "decode": 2,
+            "seconds": 8640.0
+          },
+          {
+            "prefill": 16,
+            "decode": 1,
+            "seconds": 6390.0
+          },
+          {
+            "prefill": 15,
+            "decode": 4,
+            "seconds": 5580.0
+          },
+          {
+            "prefill": 14,
+            "decode": 2,
+            "seconds": 3990.0
+          },
+          {
+            "prefill": 13,
+            "decode": 6,
+            "seconds": 3855.0
+          },
+          {
+            "prefill": 17,
+            "decode": 1,
+            "seconds": 3525.0
+          },
+          {
+            "prefill": 15,
+            "decode": 3,
+            "seconds": 2940.0
+          },
+          {
+            "prefill": 15,
+            "decode": 2,
+            "seconds": 2205.0
+          },
+          {
+            "prefill": 13,
+            "decode": 2,
+            "seconds": 930.0
+          },
+          {
+            "prefill": 13,
+            "decode": 4,
+            "seconds": 616.7032165511191
+          },
+          {
+            "prefill": 14,
+            "decode": 4,
+            "seconds": 615.0
+          },
+          {
+            "prefill": 14,
+            "decode": 3,
+            "seconds": 435.0
+          },
+          {
+            "prefill": 14,
+            "decode": 5,
+            "seconds": 345.0
+          },
+          {
+            "prefill": 13,
+            "decode": 3,
+            "seconds": 330.0
+          },
+          {
+            "prefill": 11,
+            "decode": 2,
+            "seconds": 315.0
+          },
+          {
+            "prefill": 1,
+            "decode": 1,
+            "seconds": 225.0
+          },
+          {
+            "prefill": 12,
+            "decode": 5,
+            "seconds": 195.0
+          },
+          {
+            "prefill": 12,
+            "decode": 4,
+            "seconds": 110.0
+          },
+          {
+            "prefill": 12,
+            "decode": 3,
+            "seconds": 75.0
+          },
+          {
+            "prefill": 2,
+            "decode": 1,
+            "seconds": 75.0
+          },
+          {
+            "prefill": 13,
+            "decode": 1,
+            "seconds": 60.0
+          },
+          {
+            "prefill": 12,
+            "decode": 1,
+            "seconds": 45.0
+          },
+          {
+            "prefill": 11,
+            "decode": 1,
+            "seconds": 45.0
+          },
+          {
+            "prefill": 11,
+            "decode": 3,
+            "seconds": 30.0
+          },
+          {
+            "prefill": 10,
+            "decode": 1,
+            "seconds": 30.0
+          },
+          {
+            "prefill": 8,
+            "decode": 1,
+            "seconds": 30.0
+          },
+          {
+            "prefill": 7,
+            "decode": 1,
+            "seconds": 30.0
+          },
+          {
+            "prefill": 6,
+            "decode": 1,
+            "seconds": 30.0
+          },
+          {
+            "prefill": 5,
+            "decode": 1,
+            "seconds": 30.0
+          },
+          {
+            "prefill": 4,
+            "decode": 1,
+            "seconds": 30.0
+          },
+          {
+            "prefill": 3,
+            "decode": 1,
+            "seconds": 30.0
+          },
+          {
+            "prefill": 13,
+            "decode": 5,
+            "seconds": 15.0
+          },
+          {
+            "prefill": 11,
+            "decode": 4,
+            "seconds": 15.0
+          },
+          {
+            "prefill": 9,
+            "decode": 1,
+            "seconds": 15.0
+          },
+          {
+            "prefill": 8,
+            "decode": 2,
+            "seconds": 15.0
+          },
+          {
+            "prefill": 9,
+            "decode": 2,
+            "seconds": 15.0
+          },
+          {
+            "prefill": 10,
+            "decode": 2,
+            "seconds": 15.0
+          }
+        ]
+      },
+      "sla": {
+        "ttft_ms": 2000.0,
+        "itl_ms": 50.0
+      },
+      "metrics": {
+        "goodput_per_gpu": 0.2355706376575504,
+        "goodput_rps": 34.426574074074075,
+        "good_rate": 0.3458026413690476,
+        "gpu_hours": 3507.388637198842,
+        "mean_ttft_ms": 36767.87680709068,
+        "p99_ttft_ms": 365005.7216179073,
+        "mean_itl_ms": 48.625352644973816,
+        "oscillation_count": 183,
+        "scale_events": 265
+      }
+    },
+    "D-HT-L03-mpc": {
+      "job_id": "D-HT-L03-mpc",
+      "case_id": "D-HT-L03",
+      "planner": "mpc",
+      "source_path": "results/D-HT-L03/mpc/results.json",
+      "source_sha256": "0e5ab3f6949d372aef72be71093984242a58e31367cfbfb1e3fdcc2493edf9f2",
+      "trace_sha256": "b876a6da842ea519e8135efd0b4f5aa7f424741aedf0b492da7f02c62e25326c",
+      "duration_s": 7191.734,
+      "timeline_available": true,
+      "timeline": {
+        "samples": 1509,
+        "sample_kinds": {
+          "baseline": 1,
+          "periodic": 1507,
+          "final": 1
+        },
+        "queue_semantics": [
+          "scheduler_waiting_plus_router_pending"
+        ],
+        "initial": {
+          "time_s": 0.0,
+          "active_prefill_replicas": 8,
+          "active_decode_replicas": 8,
+          "provisioned_prefill_replicas": 8,
+          "provisioned_decode_replicas": 8,
+          "queued_prefill_requests": 54,
+          "queued_decode_requests": 0,
+          "total_queued_requests": 54,
+          "router_pending_prefill_requests": 0,
+          "router_pending_decode_requests": 0,
+          "running_prefill_requests": 0,
+          "running_decode_requests": 0,
+          "prefill_active_kv_cache_utilization": 0.0,
+          "decode_active_kv_cache_utilization": 0.0
+        },
+        "last_in_window": {
+          "time_s": 7190.0,
+          "active_prefill_replicas": 8,
+          "active_decode_replicas": 10,
+          "provisioned_prefill_replicas": 8,
+          "provisioned_decode_replicas": 10,
+          "queued_prefill_requests": 0,
+          "queued_decode_requests": 0,
+          "total_queued_requests": 0,
+          "router_pending_prefill_requests": 0,
+          "router_pending_decode_requests": 0,
+          "running_prefill_requests": 0,
+          "running_decode_requests": 870,
+          "prefill_active_kv_cache_utilization": 0.0,
+          "decode_active_kv_cache_utilization": 0.007724386993221456
+        },
+        "replay_end_s": 7537.456259999075,
+        "stats": {
+          "active_prefill_replicas": {
+            "min": 2,
+            "max": 9,
+            "integral": 39303.872,
+            "covered_s": 7191.734,
+            "mean": 5.465145401651396
+          },
+          "active_decode_replicas": {
+            "min": 2,
+            "max": 17,
+            "integral": 81892.34,
+            "covered_s": 7191.734,
+            "mean": 11.387009030089265
+          },
+          "provisioned_prefill_replicas": {
+            "min": 2,
+            "max": 9,
+            "integral": 39328.872,
+            "covered_s": 7191.734,
+            "mean": 5.468621614759389
+          },
+          "provisioned_decode_replicas": {
+            "min": 8,
+            "max": 17,
+            "integral": 96307.34,
+            "covered_s": 7191.734,
+            "mean": 13.391393508158115
+          },
+          "queued_prefill_requests": {
+            "min": 0,
+            "max": 1142,
+            "integral": 655225.0,
+            "covered_s": 7191.734,
+            "mean": 91.10806934739243
+          },
+          "queued_decode_requests": {
+            "min": 0,
+            "max": 8140,
+            "integral": 3037260.0,
+            "covered_s": 7191.734,
+            "mean": 422.3265209753308
+          },
+          "total_queued_requests": {
+            "min": 0,
+            "max": 9061,
+            "integral": 3692485.0,
+            "covered_s": 7191.734,
+            "mean": 513.4345903227232
+          },
+          "router_pending_prefill_requests": {
+            "min": 0,
+            "max": 0,
+            "integral": 0.0,
+            "covered_s": 7191.734,
+            "mean": 0.0
+          },
+          "router_pending_decode_requests": {
+            "min": 0,
+            "max": 0,
+            "integral": 0.0,
+            "covered_s": 7191.734,
+            "mean": 0.0
+          },
+          "running_prefill_requests": {
+            "min": 0,
+            "max": 66,
+            "integral": 76940.0,
+            "covered_s": 7191.734,
+            "mean": 10.698393461159714
+          },
+          "running_decode_requests": {
+            "min": 0,
+            "max": 14405,
+            "integral": 41473823.58,
+            "covered_s": 7191.734,
+            "mean": 5766.8739666956535
+          },
+          "prefill_active_kv_cache_utilization": {
+            "min": 0.0,
+            "max": 0.0013420943263732642,
+            "integral": 2.974403950812281,
+            "covered_s": 7191.734,
+            "mean": 0.0004135864800912104
+          },
+          "decode_active_kv_cache_utilization": {
+            "min": 0.0,
+            "max": 0.06044569283022112,
+            "integral": 194.4953694467664,
+            "covered_s": 7191.734,
+            "mean": 0.02704429410859278
+          }
+        },
+        "peaks": {
+          "active_prefill_replicas": {
+            "time_s": 25.0,
+            "active_prefill_replicas": 9,
+            "active_decode_replicas": 4,
+            "provisioned_prefill_replicas": 9,
+            "provisioned_decode_replicas": 10,
+            "queued_prefill_requests": 1142,
+            "queued_decode_requests": 0,
+            "total_queued_requests": 1142,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 65,
+            "running_decode_requests": 1647,
+            "prefill_active_kv_cache_utilization": 0.000893535304317918,
+            "decode_active_kv_cache_utilization": 0.006426987345763052
+          },
+          "active_decode_replicas": {
+            "time_s": 535.0,
+            "active_prefill_replicas": 2,
+            "active_decode_replicas": 17,
+            "provisioned_prefill_replicas": 2,
+            "provisioned_decode_replicas": 17,
+            "queued_prefill_requests": 46,
+            "queued_decode_requests": 6863,
+            "total_queued_requests": 6909,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 14,
+            "running_decode_requests": 14012,
+            "prefill_active_kv_cache_utilization": 0.000680541423637484,
+            "decode_active_kv_cache_utilization": 0.03174726847703211
+          },
+          "provisioned_prefill_replicas": {
+            "time_s": 25.0,
+            "active_prefill_replicas": 9,
+            "active_decode_replicas": 4,
+            "provisioned_prefill_replicas": 9,
+            "provisioned_decode_replicas": 10,
+            "queued_prefill_requests": 1142,
+            "queued_decode_requests": 0,
+            "total_queued_requests": 1142,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 65,
+            "running_decode_requests": 1647,
+            "prefill_active_kv_cache_utilization": 0.000893535304317918,
+            "decode_active_kv_cache_utilization": 0.006426987345763052
+          },
+          "provisioned_decode_replicas": {
+            "time_s": 535.0,
+            "active_prefill_replicas": 2,
+            "active_decode_replicas": 17,
+            "provisioned_prefill_replicas": 2,
+            "provisioned_decode_replicas": 17,
+            "queued_prefill_requests": 46,
+            "queued_decode_requests": 6863,
+            "total_queued_requests": 6909,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 14,
+            "running_decode_requests": 14012,
+            "prefill_active_kv_cache_utilization": 0.000680541423637484,
+            "decode_active_kv_cache_utilization": 0.03174726847703211
+          },
+          "queued_prefill_requests": {
+            "time_s": 25.0,
+            "active_prefill_replicas": 9,
+            "active_decode_replicas": 4,
+            "provisioned_prefill_replicas": 9,
+            "provisioned_decode_replicas": 10,
+            "queued_prefill_requests": 1142,
+            "queued_decode_requests": 0,
+            "total_queued_requests": 1142,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 65,
+            "running_decode_requests": 1647,
+            "prefill_active_kv_cache_utilization": 0.000893535304317918,
+            "decode_active_kv_cache_utilization": 0.006426987345763052
+          },
+          "queued_decode_requests": {
+            "time_s": 400.0,
+            "active_prefill_replicas": 3,
+            "active_decode_replicas": 12,
+            "provisioned_prefill_replicas": 3,
+            "provisioned_decode_replicas": 14,
+            "queued_prefill_requests": 749,
+            "queued_decode_requests": 8140,
+            "total_queued_requests": 8889,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 22,
+            "running_decode_requests": 12311,
+            "prefill_active_kv_cache_utilization": 0.00106072982798072,
+            "decode_active_kv_cache_utilization": 0.03623156083253319
+          },
+          "total_queued_requests": {
+            "time_s": 425.0,
+            "active_prefill_replicas": 3,
+            "active_decode_replicas": 16,
+            "provisioned_prefill_replicas": 3,
+            "provisioned_decode_replicas": 16,
+            "queued_prefill_requests": 1068,
+            "queued_decode_requests": 7993,
+            "total_queued_requests": 9061,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 24,
+            "running_decode_requests": 12994,
+            "prefill_active_kv_cache_utilization": 0.0012331790366729245,
+            "decode_active_kv_cache_utilization": 0.028875583986586222
+          },
+          "router_pending_prefill_requests": {
+            "time_s": 0.0,
+            "active_prefill_replicas": 8,
+            "active_decode_replicas": 8,
+            "provisioned_prefill_replicas": 8,
+            "provisioned_decode_replicas": 8,
+            "queued_prefill_requests": 54,
+            "queued_decode_requests": 0,
+            "total_queued_requests": 54,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 0,
+            "running_decode_requests": 0,
+            "prefill_active_kv_cache_utilization": 0.0,
+            "decode_active_kv_cache_utilization": 0.0
+          },
+          "router_pending_decode_requests": {
+            "time_s": 0.0,
+            "active_prefill_replicas": 8,
+            "active_decode_replicas": 8,
+            "provisioned_prefill_replicas": 8,
+            "provisioned_decode_replicas": 8,
+            "queued_prefill_requests": 54,
+            "queued_decode_requests": 0,
+            "total_queued_requests": 54,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 0,
+            "running_decode_requests": 0,
+            "prefill_active_kv_cache_utilization": 0.0,
+            "decode_active_kv_cache_utilization": 0.0
+          },
+          "running_prefill_requests": {
+            "time_s": 30.0,
+            "active_prefill_replicas": 9,
+            "active_decode_replicas": 4,
+            "provisioned_prefill_replicas": 9,
+            "provisioned_decode_replicas": 10,
+            "queued_prefill_requests": 1111,
+            "queued_decode_requests": 0,
+            "total_queued_requests": 1111,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 66,
+            "running_decode_requests": 2091,
+            "prefill_active_kv_cache_utilization": 0.0007202103147874798,
+            "decode_active_kv_cache_utilization": 0.009577021740065063
+          },
+          "running_decode_requests": {
+            "time_s": 500.0,
+            "active_prefill_replicas": 3,
+            "active_decode_replicas": 16,
+            "provisioned_prefill_replicas": 3,
+            "provisioned_decode_replicas": 16,
+            "queued_prefill_requests": 216,
+            "queued_decode_requests": 7673,
+            "total_queued_requests": 7889,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 10,
+            "running_decode_requests": 14405,
+            "prefill_active_kv_cache_utilization": 0.0005236771330438479,
+            "decode_active_kv_cache_utilization": 0.03338226758766964
+          },
+          "prefill_active_kv_cache_utilization": {
+            "time_s": 1890.0,
+            "active_prefill_replicas": 3,
+            "active_decode_replicas": 13,
+            "provisioned_prefill_replicas": 3,
+            "provisioned_decode_replicas": 16,
+            "queued_prefill_requests": 273,
+            "queued_decode_requests": 0,
+            "total_queued_requests": 273,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 21,
+            "running_decode_requests": 4483,
+            "prefill_active_kv_cache_utilization": 0.0013420943263732642,
+            "decode_active_kv_cache_utilization": 0.018584525650763344
+          },
+          "decode_active_kv_cache_utilization": {
+            "time_s": 275.0,
+            "active_prefill_replicas": 6,
+            "active_decode_replicas": 5,
+            "provisioned_prefill_replicas": 7,
+            "provisioned_decode_replicas": 11,
+            "queued_prefill_requests": 162,
+            "queued_decode_requests": 5943,
+            "total_queued_requests": 6105,
+            "router_pending_prefill_requests": 0,
+            "router_pending_decode_requests": 0,
+            "running_prefill_requests": 19,
+            "running_decode_requests": 9662,
+            "prefill_active_kv_cache_utilization": 0.0007883221790701119,
+            "decode_active_kv_cache_utilization": 0.06044569283022112
+          }
+        },
+        "arrival_peak": {
+          "rps": 188.6,
+          "time_s": 5.0,
+          "window_s": 5.0
+        },
+        "peak_queue_worker_states": {
+          "time_s": 400.0,
+          "active_prefill_ids": 3,
+          "active_decode_ids": 12,
+          "starting_prefill_ids": 0,
+          "starting_decode_ids": 0,
+          "draining_prefill_ids": 0,
+          "draining_decode_ids": 2
+        },
+        "sampled_arrivals": 295962,
+        "sampled_completions": 295092,
+        "fleet_changes": 39,
+        "first_changes": [
+          {
+            "time_s": 10.0,
+            "from": [
+              8,
+              8
+            ],
+            "to": [
+              3,
+              2
+            ]
+          },
+          {
+            "time_s": 20.0,
+            "from": [
+              3,
+              2
+            ],
+            "to": [
+              5,
+              4
+            ]
+          },
+          {
+            "time_s": 25.0,
+            "from": [
+              5,
+              4
+            ],
+            "to": [
+              9,
+              4
+            ]
+          },
+          {
+            "time_s": 195.0,
+            "from": [
+              9,
+              4
+            ],
+            "to": [
+              8,
+              4
+            ]
+          },
+          {
+            "time_s": 205.0,
+            "from": [
+              8,
+              4
+            ],
+            "to": [
+              8,
+              5
+            ]
+          },
+          {
+            "time_s": 270.0,
+            "from": [
+              8,
+              5
+            ],
+            "to": [
+              7,
+              5
+            ]
+          },
+          {
+            "time_s": 275.0,
+            "from": [
+              7,
+              5
+            ],
+            "to": [
+              6,
+              5
+            ]
+          },
+          {
+            "time_s": 280.0,
+            "from": [
+              6,
+              5
+            ],
+            "to": [
+              6,
+              6
+            ]
+          },
+          {
+            "time_s": 285.0,
+            "from": [
+              6,
+              6
+            ],
+            "to": [
+              5,
+              7
+            ]
+          },
+          {
+            "time_s": 295.0,
+            "from": [
+              5,
+              7
+            ],
+            "to": [
+              5,
+              8
+            ]
+          },
+          {
+            "time_s": 305.0,
+            "from": [
+              5,
+              8
+            ],
+            "to": [
+              4,
+              8
+            ]
+          },
+          {
+            "time_s": 310.0,
+            "from": [
+              4,
+              8
+            ],
+            "to": [
+              4,
+              9
+            ]
+          }
+        ],
+        "last_changes": [
+          {
+            "time_s": 4715.0,
+            "from": [
+              6,
+              12
+            ],
+            "to": [
+              6,
+              10
+            ]
+          },
+          {
+            "time_s": 4885.0,
+            "from": [
+              6,
+              10
+            ],
+            "to": [
+              7,
+              10
+            ]
+          },
+          {
+            "time_s": 5100.0,
+            "from": [
+              7,
+              10
+            ],
+            "to": [
+              8,
+              10
+            ]
+          },
+          {
+            "time_s": 5195.0,
+            "from": [
+              8,
+              10
+            ],
+            "to": [
+              8,
+              9
+            ]
+          },
+          {
+            "time_s": 5915.0,
+            "from": [
+              8,
+              9
+            ],
+            "to": [
+              8,
+              10
+            ]
+          }
+        ],
+        "fleet_residence": [
+          {
+            "prefill": 6,
+            "decode": 10,
+            "seconds": 1380.0
+          },
+          {
+            "prefill": 8,
+            "decode": 10,
+            "seconds": 1371.7340000000004
+          },
+          {
+            "prefill": 8,
+            "decode": 9,
+            "seconds": 720.0
+          },
+          {
+            "prefill": 3,
+            "decode": 13,
+            "seconds": 705.0
+          },
+          {
+            "prefill": 2,
+            "decode": 15,
+            "seconds": 690.0
+          },
+          {
+            "prefill": 4,
+            "decode": 13,
+            "seconds": 395.0
+          },
+          {
+            "prefill": 6,
+            "decode": 11,
+            "seconds": 375.0
+          },
+          {
+            "prefill": 2,
+            "decode": 17,
+            "seconds": 310.0
+          },
+          {
+            "prefill": 2,
+            "decode": 16,
+            "seconds": 245.0
+          },
+          {
+            "prefill": 7,
+            "decode": 10,
+            "seconds": 215.0
+          },
+          {
+            "prefill": 9,
+            "decode": 4,
+            "seconds": 170.0
+          },
+          {
+            "prefill": 3,
+            "decode": 16,
+            "seconds": 110.0
+          },
+          {
+            "prefill": 5,
+            "decode": 13,
+            "seconds": 105.0
+          },
+          {
+            "prefill": 3,
+            "decode": 15,
+            "seconds": 85.0
+          },
+          {
+            "prefill": 8,
+            "decode": 5,
+            "seconds": 65.0
+          },
+          {
+            "prefill": 4,
+            "decode": 9,
+            "seconds": 40.0
+          },
+          {
+            "prefill": 6,
+            "decode": 12,
+            "seconds": 35.0
+          },
+          {
+            "prefill": 3,
+            "decode": 10,
+            "seconds": 30.0
+          },
+          {
+            "prefill": 6,
+            "decode": 13,
+            "seconds": 30.0
+          },
+          {
+            "prefill": 3,
+            "decode": 14,
+            "seconds": 15.0
+          },
+          {
+            "prefill": 8,
+            "decode": 8,
+            "seconds": 10.0
+          },
+          {
+            "prefill": 3,
+            "decode": 2,
+            "seconds": 10.0
+          },
+          {
+            "prefill": 8,
+            "decode": 4,
+            "seconds": 10.0
+          },
+          {
+            "prefill": 5,
+            "decode": 7,
+            "seconds": 10.0
+          },
+          {
+            "prefill": 5,
+            "decode": 8,
+            "seconds": 10.0
+          },
+          {
+            "prefill": 3,
+            "decode": 9,
+            "seconds": 10.0
+          },
+          {
+            "prefill": 3,
+            "decode": 12,
+            "seconds": 10.0
+          },
+          {
+            "prefill": 5,
+            "decode": 4,
+            "seconds": 5.0
+          },
+          {
+            "prefill": 7,
+            "decode": 5,
+            "seconds": 5.0
+          },
+          {
+            "prefill": 6,
+            "decode": 5,
+            "seconds": 5.0
+          },
+          {
+            "prefill": 6,
+            "decode": 6,
+            "seconds": 5.0
+          },
+          {
+            "prefill": 4,
+            "decode": 8,
+            "seconds": 5.0
+          },
+          {
+            "prefill": 3,
+            "decode": 11,
+            "seconds": 5.0
+          }
+        ]
+      },
+      "sla": {
+        "ttft_ms": 2000.0,
+        "itl_ms": 50.0
+      },
+      "metrics": {
+        "goodput_per_gpu": 0.08160365693454646,
+        "goodput_rps": 12.31830876948452,
+        "good_rate": 0.2993016632374852,
+        "gpu_hours": 301.55919792995854,
+        "mean_ttft_ms": 13110.889580761093,
+        "p99_ttft_ms": 280980.09428300185,
+        "mean_itl_ms": 38.40859026699671,
+        "oscillation_count": 8,
+        "scale_events": 42
+      }
+    }
+  }
+}

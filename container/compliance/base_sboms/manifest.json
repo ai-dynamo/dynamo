@@ -176,6 +176,26 @@
       "from_image": "nvcr.io/nvidia/vllm-base-enterprise-nightly",
       "from_tag": "20261110-90f0ff8",
       "platform": "linux/arm64"
+    },
+    {
+      "baseline_digest": "sha256:05cefb68f0f626317ecb263e24f082c227bed0328c42b4e515f3433ea59600b1",
+      "baseline_image": "nvcr.io/nvidia/sglang-base-enterprise-nightly",
+      "baseline_sbom": "sglang-base-enterprise-nightly@05cefb68-amd64.cdx.json",
+      "baseline_tag": "20261207-c9de9fc",
+      "from_digest": "sha256:05cefb68f0f626317ecb263e24f082c227bed0328c42b4e515f3433ea59600b1",
+      "from_image": "nvcr.io/nvidia/sglang-base-enterprise-nightly",
+      "from_tag": "20261207-c9de9fc",
+      "platform": "linux/amd64"
+    },
+    {
+      "baseline_digest": "sha256:05cefb68f0f626317ecb263e24f082c227bed0328c42b4e515f3433ea59600b1",
+      "baseline_image": "nvcr.io/nvidia/sglang-base-enterprise-nightly",
+      "baseline_sbom": "sglang-base-enterprise-nightly@05cefb68-arm64.cdx.json",
+      "baseline_tag": "20261207-c9de9fc",
+      "from_digest": "sha256:05cefb68f0f626317ecb263e24f082c227bed0328c42b4e515f3433ea59600b1",
+      "from_image": "nvcr.io/nvidia/sglang-base-enterprise-nightly",
+      "from_tag": "20261207-c9de9fc",
+      "platform": "linux/arm64"
     }
   ],
   "entry_schema": {
@@ -190,6 +210,6 @@
     "platform": "platform pinned for layer-prefix verification, e.g. linux/amd64"
   },
   "format": "CycloneDX 1.6 JSON, slim filter (drop properties/hashes/dependencies; keep evidence). Hard cap 5 MB per file.",
-  "generated_at": "2026-12-02T10:37:01+00:00",
+  "generated_at": "2026-12-08T07:58:12+00:00",
   "schema_version": 2
 }

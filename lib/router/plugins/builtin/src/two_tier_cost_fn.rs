@@ -5,13 +5,13 @@
 //!
 //! Dynamo's built-in selector folds cache overlap and load into one additive cost. This policy
 //! instead ranks on two tiers, taking the first that applies. For each eligible worker it reads
-//! device-KV overlap and active-request count, then:
+//! device and host-pinned KV overlap and active-request count, then:
 //!
 //! 1. Load tier: if active-request spread exceeds `balance_abs_threshold` and the largest count
 //!    exceeds `balance_rel_threshold` times the smallest, select the least-loaded worker.
-//! 2. Cache tier: otherwise, if the largest device-KV overlap is strictly greater than
+//! 2. Cache tier: otherwise, if the largest *effective* KV overlap is strictly greater than
 //!    `cache_threshold` of the request's block count, select the least-loaded worker holding that
-//!    maximum overlap.
+//!    maximum overlap. Effective overlap is `device_blocks + host_cache_hit_weight * host_blocks`.
 //! 3. Otherwise, select the least-loaded worker.
 //!
 //! Both load gates must hold to take step 1, so load displaces cache affinity only when the
@@ -20,8 +20,11 @@
 //! The thresholds and selection order are the exact implementation ported from
 //! `experimental/sgl-router`'s `cache_aware_zmq` policy, using Dynamo's authoritative device-KV
 //! overlap instead of that router's own approximate cache history. The thresholds are exposed as
-//! instance parameters defaulting to that router's values, so an instance with no `parameters`
-//! mapping reproduces it exactly.
+//! instance parameters defaulting to that router's values.
+//!
+//! The weight on host-pinned blocks is the router-wide [`SelectionConfig::host_cache_hit_weight`]
+//! (`DYN_ROUTER_HOST_CACHE_HIT_WEIGHT`, default 0.75), the same one the built-in selector uses.
+//! Setting it to 0.0 reproduces the ported router's device-only cache ranking.
 //!
 //! Ties between equally ranked workers resolve on candidate row order, which the host leaves
 //! unspecified. This matches the ported implementation; note that Dynamo's built-in selector
@@ -36,20 +39,20 @@ use dynamo_kv_router::plugins::worker_selection::*;
 pub const POLICY_TYPE: &str = "dynamo-two-tier-cost-fn";
 
 /// Keep these equal to `experimental/sgl-router`'s `cache_aware_zmq` defaults, so an instance
-/// with no `parameters` mapping reproduces that policy exactly.
+/// uses the same load gates and cache threshold.
 const DEFAULT_CACHE_THRESHOLD: f64 = 0.5;
 const DEFAULT_BALANCE_ABS_THRESHOLD: usize = 32;
 const DEFAULT_BALANCE_REL_THRESHOLD: f64 = 1.1;
 
 /// Tunables for [`POLICY_TYPE`], named after their `sgl-router` counterparts.
 ///
-/// Every field is optional and keeps the upstream default when omitted. Unknown keys are rejected
-/// at startup rather than ignored, so a misremembered name fails loudly.
+/// Every field is optional. Unknown keys are rejected at startup rather than ignored,
+/// so a misremembered name fails loudly.
 #[derive(Debug, Clone, Copy, serde::Deserialize)]
 #[serde(deny_unknown_fields, default)]
 struct Parameters {
-    /// Fraction of the request's blocks that must be device-resident on the best worker before the
-    /// cache tier applies. Compared strictly.
+    /// Minimum effective cache overlap on the best worker, as a fraction of request blocks,
+    /// before the cache tier applies. Compared strictly.
     cache_threshold: f64,
     /// Minimum active-request spread before the load tier applies.
     balance_abs_threshold: usize,
@@ -57,7 +60,16 @@ struct Parameters {
     balance_rel_threshold: f64,
 }
 
+/// Startup values consumed by the picker: the tunables plus the router's host-cache weight.
+struct PolicyParameters {
+    cache_threshold: f64,
+    balance_abs_threshold: usize,
+    balance_rel_threshold: f64,
+    host_cache_weight: f64,
+}
+
 impl Default for Parameters {
+    /// Use the upstream load gates and cache threshold.
     fn default() -> Self {
         Self {
             cache_threshold: DEFAULT_CACHE_THRESHOLD,
@@ -68,6 +80,17 @@ impl Default for Parameters {
 }
 
 impl Parameters {
+    /// Attach the router's host-cache weight.
+    fn resolve(self, config: &SelectionConfig) -> PolicyParameters {
+        PolicyParameters {
+            cache_threshold: self.cache_threshold,
+            balance_abs_threshold: self.balance_abs_threshold,
+            balance_rel_threshold: self.balance_rel_threshold,
+            host_cache_weight: config.host_cache_hit_weight(),
+        }
+    }
+
+    /// Reject invalid thresholds before constructing the policy.
     fn validate(&self) -> Result<(), WorkerSelectionPolicyProviderError> {
         if !self.cache_threshold.is_finite() || !(0.0..=1.0).contains(&self.cache_threshold) {
             return Err(WorkerSelectionPolicyProviderError::new(
@@ -92,9 +115,18 @@ fn least_loaded(load: &[u64], rows: impl Iterator<Item = usize>) -> Option<usize
     rows.min_by_key(|&row| load[row])
 }
 
-/// `load` holds each row's active request count.
+/// Add disjoint device and host matches with weighted host credit.
+fn effective_overlap(cache: WorkerCacheInput<'_>, host_cache_weight: f64) -> f64 {
+    cache.device_overlap_blocks() + host_cache_weight * cache.host_overlap_blocks()
+}
+
+/// Apply the load gates, then weighted cache affinity, with least load as the fallback.
+///
+/// `load` holds each row's active request count. Cache and load rows must describe the same
+/// candidates in the same order. Empty or mismatched inputs return `None`; a zero-block
+/// request falls back to least load.
 fn select_row(
-    parameters: &Parameters,
+    parameters: &PolicyParameters,
     cache: WorkerCacheInputs<'_>,
     load: &[u64],
     request_blocks: u64,
@@ -113,7 +145,7 @@ fn select_row(
 
     let max_overlap = cache
         .iter()
-        .map(|item| item.device_overlap_blocks())
+        .map(|item| effective_overlap(item, parameters.host_cache_weight))
         .max_by(f64::total_cmp)?;
     let cache_ratio = if request_blocks == 0 {
         0.0
@@ -124,7 +156,9 @@ fn select_row(
         return least_loaded(
             load,
             cache.iter().enumerate().filter_map(|(row, item)| {
-                (item.device_overlap_blocks() == max_overlap).then_some(row)
+                // Both values use the same expression, so exact equality is intentional.
+                (effective_overlap(item, parameters.host_cache_weight) == max_overlap)
+                    .then_some(row)
             }),
         );
     }
@@ -133,7 +167,7 @@ fn select_row(
 }
 
 struct TwoTierCostFnPicker {
-    parameters: Parameters,
+    parameters: PolicyParameters,
 }
 
 impl WorkerPicker for TwoTierCostFnPicker {
@@ -143,6 +177,7 @@ impl WorkerPicker for TwoTierCostFnPicker {
         WorkerInputs::CACHE | WorkerInputs::ACTIVE_REQUESTS
     }
 
+    /// Select a candidate row, reporting unavailable cache or load inputs as policy errors.
     fn pick(
         &self,
         request: &WorkerSelectionRequest<'_>,
@@ -164,6 +199,7 @@ impl WorkerPicker for TwoTierCostFnPicker {
     }
 }
 
+/// Build a policy factory with instance overrides taking precedence over router settings.
 fn provider(
     parameters: &WorkerSelectionPolicyParameters,
 ) -> Result<WorkerSelectionPolicyFactory, WorkerSelectionPolicyProviderError> {
@@ -174,7 +210,9 @@ fn provider(
         WorkerSelectionPolicy::new(
             context.worker_type().as_str(),
             Vec::new(),
-            Box::new(TwoTierCostFnPicker { parameters }),
+            Box::new(TwoTierCostFnPicker {
+                parameters: parameters.resolve(context.selection_config()),
+            }),
         )
     }))
 }
@@ -188,6 +226,7 @@ pub fn register(
 #[cfg(test)]
 mod tests {
     use dynamo_kv_router::plugins::testing::{CaseWorker, SelectionCase};
+    use dynamo_worker_selection::host::SelectionConfigHostExt;
 
     use super::*;
 
@@ -206,17 +245,33 @@ mod tests {
         select_with(Parameters::default(), workers)
     }
 
+    /// Apply custom parameters to device-only fixtures by supplying zero host overlap.
     fn select_with(parameters: Parameters, workers: [(u64, usize, usize); 2]) -> WorkerWithDpRank {
+        select_tiers(
+            parameters,
+            workers.map(|(id, device_blocks, active)| (id, device_blocks, 0, active)),
+            SelectionConfig::default(),
+        )
+    }
+
+    /// Select with `(worker_id, device_blocks, host_blocks, active_requests)` fixtures.
+    fn select_tiers(
+        parameters: Parameters,
+        workers: [(u64, usize, usize, usize); 2],
+        config: SelectionConfig,
+    ) -> WorkerWithDpRank {
         let mut case = SelectionCase::new(TEN_BLOCKS, BLOCK_SIZE);
-        for (id, overlap_blocks, active_requests) in workers {
+        for (id, device_blocks, host_blocks, active_requests) in workers {
             case.set_worker(
                 id,
                 CaseWorker::new()
-                    .device_overlap_blocks(overlap_blocks)
+                    .device_overlap_blocks(device_blocks)
+                    .host_overlap_blocks(host_blocks)
                     .active_requests(active_requests)
                     .total_kv_blocks(1024),
             );
         }
+        let parameters = parameters.resolve(&config);
         let policy = WorkerSelectionPolicy::new(
             "test",
             Vec::new(),
@@ -227,8 +282,15 @@ mod tests {
 
     #[test]
     fn cache_tier_outranks_a_less_loaded_worker() {
-        // Six of ten blocks is 0.6, above the 0.5 threshold, so B wins despite carrying more load.
-        assert_eq!(select([(A, 0, 0), (B, 6, 4)]), worker(B));
+        // Six GPU blocks outrank six CPU blocks and clear the 0.5 threshold despite more load.
+        assert_eq!(
+            select_tiers(
+                Parameters::default(),
+                [(A, 0, 6, 0), (B, 6, 0, 4)],
+                SelectionConfig::default(),
+            ),
+            worker(B)
+        );
     }
 
     #[test]
@@ -248,6 +310,33 @@ mod tests {
             ..Parameters::default()
         };
         assert_eq!(select_with(tuned, workers), worker(B));
+    }
+
+    /// CPU-only and mixed residency both provide six effective blocks at the default weight.
+    #[test]
+    fn host_overlap_can_win_the_cache_tier() {
+        for (device_blocks, host_blocks) in [(0, 8), (3, 4)] {
+            assert_eq!(
+                select_tiers(
+                    Parameters::default(),
+                    [(A, 0, 0, 0), (B, device_blocks, host_blocks, 4)],
+                    SelectionConfig::default(),
+                ),
+                worker(B)
+            );
+        }
+    }
+
+    /// The weight is the router's `host_cache_hit_weight`; zero disables CPU cache affinity.
+    #[test]
+    fn host_cache_weight_follows_router_config() {
+        for (router_weight, expected) in [(0.75, B), (0.25, A), (0.0, A)] {
+            let config = SelectionConfig::default().with_host_cache_hit_weight(router_weight);
+            assert_eq!(
+                select_tiers(Parameters::default(), [(A, 0, 0, 0), (B, 0, 8, 4)], config),
+                worker(expected)
+            );
+        }
     }
 
     #[test]

@@ -843,6 +843,14 @@ pub(crate) fn terminal_from_meta(
         }
         FinishKind::Unknown(raw) => (unknown_finish(raw)?, None),
     };
+    // A zero proto3 scalar may be unreported. Leave it to the frontend estimator.
+    let reasoning_tokens = meta.reasoning_tokens.min(u64::from(generated)) as u32;
+    if reasoning_tokens > 0 {
+        completion_usage
+            .completion_tokens_details
+            .get_or_insert_default()
+            .reasoning_tokens = Some(reasoning_tokens);
+    }
     let mut output = output.with_usage(completion_usage);
     output.stop_reason = stop_reason;
     Ok(output)
