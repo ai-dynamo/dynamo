@@ -2337,7 +2337,9 @@ class WorkerFactory:
         # applies here too: vLLM's default ``http`` connector fetches any URL.
         # Set it before the engine starts, since vLLM can cache env reads.
         os.environ["VLLM_MEDIA_CONNECTOR"] = "dynamo"
-        import dynamo.common.multimodal.media_connector  # noqa: F401
+        from dynamo.common.multimodal.media_connector import (
+            configure_vllm_media_connector,
+        )
 
         (
             engine_client,
@@ -2352,6 +2354,7 @@ class WorkerFactory:
             group = engine_cleanup_resource.process_group
             self.shutdown.notify_children = group.begin_shutdown
             self.shutdown.wait_for_children = group.wait_for_shutdown
+        configure_vllm_media_connector(vllm_config.model_config)
 
         handler = EmbeddingWorkerHandler(
             runtime=runtime,
