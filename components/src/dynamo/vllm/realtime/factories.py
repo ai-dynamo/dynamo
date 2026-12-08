@@ -490,9 +490,8 @@ def build_realtime_text_factories(
                     await held.close()
                     held = None
                 if held is None:
-                    # The request field is nullable but EngineCore's decoder requires a
-                    # bool; resolve it as the answer request will so the held request
-                    # can be reused.
+                    # EngineCore's decoder needs a bool here; resolve the nullable
+                    # field as the answer does so the held request can be reused.
                     skip_special_tokens = request.skip_special_tokens
                     if skip_special_tokens is None:
                         skip_special_tokens = serving.default_sampling_params.get(
