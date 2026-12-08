@@ -35,7 +35,6 @@ fn the_first_installed_registry_is_the_one_every_caller_gets() {
         ["catalog-engine", "sglang"]
     );
 
-    // A second install is refused and changes nothing.
     assert!(!install_engine_plugin_registry(
         EnginePluginRegistry::default()
     ));
