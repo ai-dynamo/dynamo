@@ -322,7 +322,9 @@ overrides:
   # --- CUDA 13.2 toolkit dpkgs (vllm/vllm-openai:v0.35.0+) ---
   # Same NVIDIA EULA as the 13.0 variants above.
   - { ecosystem: dpkg, name: cuda-cccl-13-2,                   license: LicenseRef-NVIDIA-Proprietary, source: "NVIDIA CUDA Toolkit EULA" }
-  - { ecosystem: dpkg, name: cuda-crt-13-2,                    license: LicenseRef-NVIDIA-Proprietary, source: "NVIDIA CUDA Toolkit EULA" }
+  # arm64 only. Its copyright file is the CUDA EULA, whose CUDA-GDB clause the parser reads as GPL-3.0.
+  - { ecosystem: dpkg, name: cuda-compat-orin-13-2,            license: LicenseRef-NVIDIA-Proprietary, source: "NVIDIA CUDA Toolkit EULA" }
+  - { ecosystem: dpkg, name: cuda-crt-13-2,                   license: LicenseRef-NVIDIA-Proprietary, source: "NVIDIA CUDA Toolkit EULA" }
   - { ecosystem: dpkg, name: cuda-cudart-13-2,                 license: LicenseRef-NVIDIA-Proprietary, source: "NVIDIA CUDA Toolkit EULA" }
   - { ecosystem: dpkg, name: cuda-cudart-dev-13-2,             license: LicenseRef-NVIDIA-Proprietary, source: "NVIDIA CUDA Toolkit EULA" }
   - { ecosystem: dpkg, name: cuda-culibos-dev-13-2,            license: LicenseRef-NVIDIA-Proprietary, source: "NVIDIA CUDA Toolkit EULA" }
