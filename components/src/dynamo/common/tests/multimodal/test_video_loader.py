@@ -339,16 +339,30 @@ async def test_decode_video_bytes_falls_back_on_nvdec_failure(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("use_nvdec", [True, False])
+@pytest.mark.parametrize(
+    "fixture,cut_marker,expected_codec",
+    [
+        ("240p_10_h264_frag.mp4", b"moof", "h264"),
+        ("240p_10_h265_frag.mp4", b"hvc1", None),
+    ],
+    ids=["h264-before-fragments", "hevc-cut-moov-before-codec"],
+)
 async def test_decode_video_bytes_refuses_truncated_mp4_before_any_decoder(
     monkeypatch,
+    fixture,
+    cut_marker,
+    expected_codec,
+    use_nvdec,
 ):
     # vLLM's software fallback can itself be PyNvVideoCodec
     # (VLLM_VIDEO_LOADER_BACKEND=pynvvideocodec), which kills the process
     # opening these bytes, so neither decoder may see them.
     media = Path(__file__).resolve().parents[6] / "lib/frontend/llm/tests/data/media"
-    data = (media / "240p_10_h264_frag.mp4").read_bytes()
-    truncated = data[: data.index(b"moof") - 4]
-    monkeypatch.setattr(video_loader_module, "should_use_nvdec", lambda c: True)
+    data = (media / fixture).read_bytes()
+    truncated = data[: data.index(cut_marker) - 4]
+    assert video_loader_module.probe_video_codec(truncated) == expected_codec
+    monkeypatch.setattr(video_loader_module, "should_use_nvdec", lambda c: use_nvdec)
 
     def _nvdec(*a, **k):
         raise AssertionError("NVDEC must not open a truncated MP4")
