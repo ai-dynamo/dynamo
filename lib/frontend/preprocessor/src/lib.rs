@@ -177,6 +177,60 @@ pub(crate) fn invalid_argument_error(message: impl Into<String>) -> anyhow::Erro
         .into()
 }
 
+/// fancy-regex's backtracking limits, as its `Display` text (a returned error)
+/// and its `Debug` text (tiktoken-rs unwraps the error, so it reaches us in a
+/// panic message). Inputs such as a very long run of one character hit them.
+const SPLIT_REGEX_LIMIT_MARKERS: [&str; 4] = [
+    "Max stack size exceeded for backtracking",
+    "Max limit for backtracking count exceeded",
+    "RuntimeError(StackOverflow)",
+    "RuntimeError(BacktrackLimitExceeded)",
+];
+
+const UNTOKENIZABLE_PROMPT_MESSAGE: &str = "prompt could not be tokenized: it may contain an \
+     extremely long run of repeated characters or whitespace";
+
+/// Run a tokenizer call on request input of `input_len` bytes. A failure of the
+/// tokenizer's split regex depends on the input, so it is returned as an
+/// invalid-argument error. Other errors are returned and other panics resume.
+fn encode_request_input<T>(
+    input_len: usize,
+    encode: impl FnOnce() -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    let is_split_regex_limit = |text: &str| {
+        SPLIT_REGEX_LIMIT_MARKERS
+            .iter()
+            .any(|marker| text.contains(marker))
+    };
+    let failure = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(encode)) {
+        Ok(Ok(value)) => return Ok(value),
+        Ok(Err(error)) => {
+            let failure = format!("{error:#}");
+            if !is_split_regex_limit(&failure) {
+                return Err(error);
+            }
+            failure
+        }
+        Err(panic) => {
+            let failure = panic
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| panic.downcast_ref::<&str>().copied());
+            match failure {
+                Some(failure) if is_split_regex_limit(failure) => failure.to_owned(),
+                _ => std::panic::resume_unwind(panic),
+            }
+        }
+    };
+    tracing::warn!(input_len, %failure, "Tokenizer failed on request input");
+    Err(DynamoError::builder()
+        .error_type(ErrorType::InvalidArgument)
+        .message(UNTOKENIZABLE_PROMPT_MESSAGE)
+        .public_message(UNTOKENIZABLE_PROMPT_MESSAGE)
+        .build()
+        .into())
+}
+
 // Preserves terminal versus recoverable failures when moka shares a
 // dimension fetch among concurrent callers.
 #[cfg(feature = "mm-routing")]
@@ -3520,14 +3574,16 @@ impl OpenAIPreprocessor {
 
     /// Encode a string to it's tokens
     pub fn tokenize(&self, s: &str) -> anyhow::Result<Encoding> {
-        self.tokenizer.encode(s)
+        encode_request_input(s.len(), || self.tokenizer.encode(s))
     }
 
     /// Encode a rendered prompt while preserving model-specific special-token
     /// boundaries.
     pub fn tokenize_rendered_prompt(&self, prompt: &RenderedPrompt) -> anyhow::Result<Encoding> {
         match prompt.encode_segments() {
-            Some(segments) => self.tokenizer.encode_segments(&segments),
+            Some(segments) => encode_request_input(prompt.as_str().len(), || {
+                self.tokenizer.encode_segments(&segments)
+            }),
             None => self.tokenize(prompt.as_str()),
         }
     }
@@ -5737,30 +5793,6 @@ impl OpenAIPreprocessor {
             .build()
     }
 
-    /// Run a tokenizer call on the blocking pool. Encoder errors and panics depend
-    /// on request input, so they are returned as invalid-argument errors.
-    async fn tokenize_blocking<T: Send + 'static>(
-        input_len: usize,
-        tokenize: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
-    ) -> anyhow::Result<T> {
-        let failure = match tokio::task::spawn_blocking(tokenize).await {
-            Ok(Ok(value)) => return Ok(value),
-            Ok(Err(error)) => format!("{error:#}"),
-            Err(error) if error.is_panic() => error.to_string(),
-            Err(error) => return Err(error.into()),
-        };
-        tracing::warn!(input_len, %failure, "Tokenizer failed on request input");
-        // Fixed text with no request data, so it is safe to show clients.
-        let message = "prompt could not be tokenized: it may contain an extremely long run of \
-                       repeated characters or whitespace";
-        Err(DynamoError::builder()
-            .error_type(ErrorType::InvalidArgument)
-            .message(message)
-            .public_message(message)
-            .build()
-            .into())
-    }
-
     async fn encode_with_timing(
         &self,
         prompt: &str,
@@ -5779,8 +5811,10 @@ impl OpenAIPreprocessor {
             prompt.to_string()
         };
         let tokenizer = self.tokenizer.clone();
-        let encoding =
-            Self::tokenize_blocking(owned.len(), move || tokenizer.encode(&owned)).await?;
+        let encoding = tokio::task::spawn_blocking(move || {
+            encode_request_input(owned.len(), || tokenizer.encode(&owned))
+        })
+        .await??;
         if let Some(t) = tracker {
             t.record_tokenize_latency(encode_start.elapsed());
         }
@@ -5809,13 +5843,15 @@ impl OpenAIPreprocessor {
 
         let encode_start = Instant::now();
         let tokenizer = self.tokenizer.clone();
-        let encoding = Self::tokenize_blocking(prompt.as_str().len(), move || {
+        let encoding = tokio::task::spawn_blocking(move || {
             let segments = prompt
                 .encode_segments()
                 .expect("prompt was checked for rendered segments");
-            tokenizer.encode_segments(&segments)
+            encode_request_input(prompt.as_str().len(), || {
+                tokenizer.encode_segments(&segments)
+            })
         })
-        .await?;
+        .await??;
         if let Some(t) = tracker {
             t.record_tokenize_latency(encode_start.elapsed());
         }
@@ -5866,22 +5902,27 @@ impl OpenAIPreprocessor {
             dynamo_protocols::types::EmbeddingInput::String(s) => {
                 let tokenizer = embedding_tokenizers.tokenizer(effective_add_special_tokens)?;
                 let owned = s.clone();
-                let encoding =
-                    Self::tokenize_blocking(owned.len(), move || tokenizer.encode(&owned)).await?;
+                let encoding = tokio::task::spawn_blocking(move || {
+                    encode_request_input(owned.len(), || tokenizer.encode(&owned))
+                })
+                .await??;
                 vec![encoding.token_ids().to_vec()]
             }
             dynamo_protocols::types::EmbeddingInput::StringArray(arr) => {
                 let tokenizer = embedding_tokenizers.tokenizer(effective_add_special_tokens)?;
                 let input_strs: Vec<String> = arr.to_vec();
                 let input_len = input_strs.iter().map(String::len).sum();
-                let encodings = Self::tokenize_blocking(input_len, {
+                let encodings = tokio::task::spawn_blocking({
                     let tokenizer = tokenizer.clone();
                     let strs = input_strs.clone();
                     move || {
-                        tokenizer.encode_batch(&strs.iter().map(|s| s.as_str()).collect::<Vec<_>>())
+                        encode_request_input(input_len, || {
+                            tokenizer
+                                .encode_batch(&strs.iter().map(|s| s.as_str()).collect::<Vec<_>>())
+                        })
                     }
                 })
-                .await?;
+                .await??;
                 encodings
                     .into_iter()
                     .map(|encoding| encoding.token_ids().to_vec())
@@ -9734,11 +9775,43 @@ mod token_data_tests {
                 !message.contains("panicked") && !message.contains("unwrap"),
                 "{dir}: {message}"
             );
+            // System One and the gateway tokenize synchronously through these.
+            let error = preprocessor
+                .render_systemone_question(
+                    "test-model",
+                    &content,
+                    None,
+                    &["A".to_string(), "B".to_string()],
+                    (usize::MAX, usize::MAX),
+                )
+                .unwrap_err();
+            assert_eq!(
+                error
+                    .downcast_ref::<DynamoError>()
+                    .and_then(DynamoError::public_message),
+                Some(UNTOKENIZABLE_PROMPT_MESSAGE),
+                "{dir}: {error:#}"
+            );
             preprocessor
                 .preprocess_request(&user_request("hello"), None)
                 .await
                 .unwrap();
         }
+    }
+
+    #[test]
+    fn unrelated_tokenizer_failures_are_not_invalid_argument() {
+        let error =
+            encode_request_input::<()>(1, || anyhow::bail!("tokenizer file missing")).unwrap_err();
+        assert!(error.downcast_ref::<DynamoError>().is_none(), "{error:#}");
+        let panic = std::panic::catch_unwind(|| {
+            encode_request_input::<()>(1, || panic!("failed to spawn rayon thread"))
+        })
+        .unwrap_err();
+        assert_eq!(
+            panic.downcast_ref::<&str>(),
+            Some(&"failed to spawn rayon thread")
+        );
     }
 
     #[test]
