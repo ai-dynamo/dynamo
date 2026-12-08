@@ -19,6 +19,7 @@ use axum::{
     response::Response,
     routing::get,
 };
+use dynamo_discovery::ModelManagerError;
 use dynamo_discovery::types::experimental::actions::{
     ActionBidirectionalEngine, ActionFrame, ActionFrameKind, ActionResponse,
 };
@@ -75,14 +76,25 @@ async fn handle_socket(
     state: &service_v2::State,
     model: Option<String>,
 ) -> Option<Message> {
-    let Ok(engine) = state.manager().select_action_engine(model.as_deref()) else {
-        let Ok(text) = serde_json::to_string(&openpi::TextError::policy_unavailable()) else {
-            return Some(close_message(close_code::ERROR, "policy lookup failed"));
-        };
-        let _ = timeout(SOCKET_WRITE_TIMEOUT, ws_tx.send(Message::Text(text.into()))).await;
-        return Some(close_message(close_code::NORMAL, ""));
+    let error = match state.manager().select_action_engine(model.as_deref()) {
+        Ok(engine) => return relay(ws_rx, ws_tx, engine).await,
+        Err(error) => error,
     };
-    relay(ws_rx, ws_tx, engine).await
+    tracing::warn!(model = ?model, %error, "robot OpenPI policy lookup failed");
+    let mut reply = openpi::TextError::policy_unavailable();
+    // Tell a client that named no policy, or one that is not registered, what to correct.
+    // A policy that is down keeps the reference server's text.
+    if matches!(
+        error,
+        ModelManagerError::ModelNameRequired | ModelManagerError::ModelNotFound(_)
+    ) {
+        reply.error = error.to_string();
+    }
+    let Ok(text) = serde_json::to_string(&reply) else {
+        return Some(close_message(close_code::ERROR, "policy lookup failed"));
+    };
+    let _ = timeout(SOCKET_WRITE_TIMEOUT, ws_tx.send(Message::Text(text.into()))).await;
+    Some(close_message(close_code::NORMAL, ""))
 }
 
 async fn relay<S, T>(

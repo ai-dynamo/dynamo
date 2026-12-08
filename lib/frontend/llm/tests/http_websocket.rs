@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Integration tests for the experimental `/v1/realtime` WebSocket endpoint.
+//! Integration tests for the experimental `/v1/realtime` WebSocket endpoint, and for
+//! the upgrade and policy lookup of the OpenPI route beside it.
 //!
 //! Verifies the slice's acceptance criteria: a WebSocket client can connect,
 //! receive the spec-mandated `session.created` server frame, exchange OpenAI
@@ -766,6 +767,34 @@ async fn server_close_reads_the_client_frames_and_close_reply() {
         ),
         "expected the policy error and a Close: {frames:?}"
     );
+}
+
+/// A client that names a policy that is not registered is told so, not that the policy
+/// is unavailable.
+#[tokio::test]
+async fn openpi_route_names_an_unknown_policy() {
+    let (listener, port) = bind_random_port().await;
+    let service = HttpService::builder().port(port).build().unwrap();
+    service
+        .enable_model_endpoint(EndpointType::Actions, true)
+        .unwrap();
+    let token = CancellationToken::new();
+    let handle = service.spawn_with_listener(token.clone(), listener).await;
+    wait_for_health(port).await;
+
+    let url = format!("ws://127.0.0.1:{port}/v1/realtime/robot/openpi?model=missing");
+    let (mut ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+    let frame = tokio::time::timeout(Duration::from_secs(3), ws.next()).await;
+    // Answer the Close that follows, so the server does not wait for the reply.
+    let _ = ws.close(None).await;
+    token.cancel();
+    let _ = handle.await;
+
+    let Ok(Some(Ok(Message::Text(text)))) = frame else {
+        panic!("expected a text error: {frame:?}");
+    };
+    let error: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(error["error"], "Model not found: missing");
 }
 
 #[tokio::test]
