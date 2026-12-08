@@ -27,6 +27,7 @@ pub mod wan;
 
 pub use host::{
     PoolRelay, PoolRelayConfig, PoolRelayHealth, PoolRelayProducerConfig, PoolRelaySources,
+    PoolRelayStartupCancelled,
 };
 #[cfg(feature = "ckf-diagnostics")]
 pub use host::{

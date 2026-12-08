@@ -333,7 +333,16 @@ impl PoolRelay {
                     Ok::<_, anyhow::Error>(relay)
                 })
                 .await
-                .map_err(to_pyerr)?;
+                .map_err(|err| {
+                    if err
+                        .downcast_ref::<dynamo_pool_relay::PoolRelayStartupCancelled>()
+                        .is_some()
+                    {
+                        crate::errors::Cancelled::new_err(err.to_string())
+                    } else {
+                        to_pyerr(err)
+                    }
+                })?;
             Ok(())
         })
     }

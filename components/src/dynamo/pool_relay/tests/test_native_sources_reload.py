@@ -5,6 +5,7 @@
 
 import asyncio
 import json
+import socket
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -212,3 +213,30 @@ async def test_invalid_initial_sources_fail_startup(
         async with relay_factory(sources_file=str(sources_file)):
             pytest.fail("Relay accepted invalid initial sources")
     assert "private-invalid-file" not in str(error.value)
+
+
+@pytest.mark.parametrize("system_port", [False], indirect=True)
+async def test_native_start_distinguishes_cancellation_from_bind_error(runtime):
+    from dynamo.llm import PoolRelay
+    from dynamo.llm.exceptions import Cancelled
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as occupied:
+        occupied.bind(("127.0.0.1", 0))
+        occupied.listen(1)
+        host, port = occupied.getsockname()
+        relay = PoolRelay(
+            runtime.endpoint("test.relay.control"),
+            "test-dc",
+            bind=f"{host}:{port}",
+        )
+        with pytest.raises(Exception, match="binding KV Relay gRPC listener") as exc:
+            await relay.start()
+        assert not isinstance(exc.value, Cancelled)
+
+    runtime.shutdown()
+    cancelled_relay = PoolRelay(
+        runtime.endpoint("test.relay.control"),
+        "test-dc",
+    )
+    with pytest.raises(Cancelled):
+        await cancelled_relay.start()

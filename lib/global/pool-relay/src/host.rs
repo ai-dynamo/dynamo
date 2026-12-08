@@ -102,6 +102,11 @@ fn validate_publication_capacity(expected_unique_blocks: usize) -> anyhow::Resul
     Ok(())
 }
 
+/// Returned by [`PoolRelay::start`] when the runtime cancellation token stops startup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("Pool Relay startup cancelled")]
+pub struct PoolRelayStartupCancelled;
+
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub(crate) enum PoolRelayError {
@@ -777,6 +782,9 @@ impl PoolRelay {
         let relay_identity =
             PoolRelayIdentity::new(component.drt().connection_id(), new_relay_incarnation()?);
         let cancel = component.drt().child_token();
+        if cancel.is_cancelled() {
+            return Err(anyhow::Error::new(PoolRelayStartupCancelled));
+        }
         let membership = DcMembershipWatch::start_sources(
             component.drt().discovery(),
             config.sources,
@@ -844,6 +852,12 @@ impl PoolRelay {
             max_active_streams,
             snapshot_progress_timeout,
         ));
+        if cancel.is_cancelled() {
+            topology.clear();
+            membership.shutdown().await;
+            pools.shutdown().await;
+            return Err(anyhow::Error::new(PoolRelayStartupCancelled));
+        }
         let (transport, serving_load_aggregator) = if let Some(transport_config) = transport_config
         {
             let (serving_load, aggregator) = ServingLoadAggregator::spawn(
