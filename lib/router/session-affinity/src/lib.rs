@@ -1202,11 +1202,6 @@ mod tests {
         }
     }
 
-    fn manual_table() -> SessionAffinity {
-        SessionAffinity::with_manual_clock(SessionAffinityConfig::new(TTL), Instant::now())
-            .expect("affinity table")
-    }
-
     #[test]
     fn session_key_is_fixed_width_xxh3() {
         assert_eq!(std::mem::size_of::<SessionKey>(), 8);
@@ -1216,10 +1211,10 @@ mod tests {
         assert_ne!(key.0 >> 32, 0, "the key must keep all 64 XXH3 bits");
     }
 
-    #[test]
-    fn local_and_replica_tables_lookup_the_same_hashed_key() {
-        let local = manual_table();
-        let replica = manual_table();
+    #[tokio::test(start_paused = true)]
+    async fn local_and_replica_tables_lookup_the_same_hashed_key() {
+        let local = table();
+        let replica = table();
         let session_id = "shared-session";
         let target = AffinityTarget::new(7, Some(5));
         let AcquireStep::Held(Hold::Initialize(initialization)) =
@@ -1253,8 +1248,8 @@ mod tests {
         drop(lease);
     }
 
-    #[test]
-    fn replication_publishes_the_original_session_id() {
+    #[tokio::test(start_paused = true)]
+    async fn replication_publishes_the_original_session_id() {
         #[derive(Default)]
         struct RecordingSink(std::sync::Mutex<Vec<String>>);
 
@@ -1269,7 +1264,7 @@ mod tests {
             }
         }
 
-        let local = manual_table();
+        let local = table();
         let sink = Arc::new(RecordingSink::default());
         assert!(local.enable_replication(1, sink.clone()));
         let session_id = "wire-visible-session";
@@ -1285,11 +1280,11 @@ mod tests {
         assert_eq!(lease.session_id(), session_id);
     }
 
-    #[test]
-    fn overlong_session_ids_are_rejected_before_hashing() {
+    #[tokio::test(start_paused = true)]
+    async fn overlong_session_ids_are_rejected_before_hashing() {
         let mut config = SessionAffinityConfig::new(TTL);
         config.max_session_id_bytes = 3;
-        let table = SessionAffinity::with_manual_clock(config, Instant::now()).unwrap();
+        let table = SessionAffinity::with_config(config).unwrap();
         let session_id = "four";
         assert!(matches!(
             table.try_acquire(session_id, None),
