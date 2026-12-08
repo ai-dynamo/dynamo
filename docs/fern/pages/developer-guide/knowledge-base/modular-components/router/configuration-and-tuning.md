@@ -10,6 +10,8 @@ deployments. For the exact frontend flag names, environment variables, defaults,
 boolean forms, use the [Frontend Configuration Reference](../../../../reference/components/frontend-configuration.mdx#router).
 For the routing cost model and worker-selection behavior, see
 [Routing Concepts](routing-concepts.md).
+For the recommended admission-control setup, see
+[Router Admission Control](../../concepts/admission-control/router.md#recommended-setup).
 
 ## Configuration Scope and Precedence
 
@@ -289,8 +291,8 @@ To write your own policy instead of using a built-in one, see
 ### Policy-Class Queues
 
 A policy profile is one flat list of named classes. Each class has one queue
-and directly sets its DRR quantum, an optional TTFT budget and whether it
-enforces it, its queue limits, and its busy thresholds:
+and directly sets its DRR quantum, an optional client TTFT SLO, whether to
+enforce SLO-derived due times while waiting, its queue limits, and its busy thresholds:
 
 ```yaml
 default_policy_class: standard
@@ -377,14 +379,16 @@ orders its queue; to let these hints reorder a class's queue, set its
 backend engine that has priority scheduling enabled. Earlier releases read an
 omitted `queue_policy` as `fcfs` and reject `edf`, so while an older frontend
 reads the same policy file, set `queue_policy` to `fcfs` or `wspt` explicitly.
-`slo_ttft_ms` is an optional time-to-first-token budget in
-whole milliseconds and must be a positive integer of at most `4294967295`
-(about 49.7 days): leaving it unset means the class has no budget, and `0` is
-rejected. An `edf` class orders each request by its router ingress time plus
-`slo_ttft_ms`, unless a request classifier sets an explicit deadline, which
-takes precedence whether earlier or later. The budget counts from when the
-request entered the router, so classification and queue waits spend it, and a
-later capacity recheck or cache refresh does not restart it.
+`slo_ttft_ms` is the request's client time-to-first-token (TTFT) SLO in
+whole milliseconds: the maximum time from sending the request to the Frontend
+until receiving its first response. It is optional and must be a positive
+integer of at most `4294967295` (about 49.7 days); leaving it unset means the
+class supplies no TTFT SLO, and `0` is rejected. An `edf` class orders each
+request by its router ingress time plus `slo_ttft_ms`, unless a request
+classifier sets an explicit deadline, which takes precedence whether earlier
+or later. This due-time calculation starts at router ingress, so classification
+and queue waits consume time toward it. A later capacity recheck or cache
+refresh does not restart it.
 
 `controlled_delay` is an optional boolean, `false` by default, and only an
 `edf` class may set it to `true`; any other `queue_policy` with `true` is
@@ -397,12 +401,17 @@ scheduling credit, and is counted in
 `reason="due_time_passed"`. A request whose client has already disconnected
 when the router checks it is dropped uncounted. The router wakes at the earliest
 due time across the class queues, so a request expires on time even when no
-request arrives and no capacity frees. Without `controlled_delay`, the budget only orders the class.
-`fcfs` and `wspt` classes neither order by the budget nor expire on it. In
-every class, a classifier's explicit deadline expires a waiting request,
-including one waiting behind an `edf` head whose class due time only orders
-it. The budget bounds waiting for router admission only: it does not limit an
-admitted request or predict its TTFT.
+request arrives and no capacity frees. Without `controlled_delay`, the
+SLO-derived due time only orders the class. `fcfs` and `wspt` classes neither
+order by the class SLO nor expire on it. In every class, a classifier's explicit
+deadline expires a waiting request, including one waiting behind an `edf`
+head whose class due time only orders it.
+
+The TTFT SLO covers the whole client request, not just router waiting.
+The current ingress-based calculation does not subtract time already spent
+before the router or reserve time for backend execution and response delivery.
+It only governs requests still waiting for router admission; passing the check
+does not guarantee the client SLO, and expiry does not stop admitted requests.
 
 > [!NOTE]
 > Older frontends without `controlled_delay` support reject a policy YAML that contains the key,

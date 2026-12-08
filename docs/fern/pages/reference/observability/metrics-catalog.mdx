@@ -145,7 +145,7 @@ Counters for requests that end early: [cancellations](../../developer-guide/know
 | Metric | Type | Labels | Description | Status |
 |---|---|---|---|---|
 | `dynamo_frontend_model_cancellation_total` | counter | [`request_type`](metric-labels.mdx#metric-specific-labels) | Request cancellations detected by the frontend: client disconnect or stream close. `endpoint` is the API route (`chat_completions`, `completions`, `embeddings`, …); `request_type` is `unary` or `stream`. | |
-| `dynamo_frontend_model_rejection_total` | counter | — | Overload responses surfaced to the client as HTTP 529 by default, for worker-scoped `WorkerOverloaded` and pool-scoped `ResourceExhausted` errors. Router queue rejections also return HTTP 529 but are not counted here; see `dynamo_frontend_router_admission_rejected_total`. | |
+| `dynamo_frontend_model_rejection_total` | counter | — | Overload responses surfaced to the client as HTTP 529 by default, for worker-scoped `WorkerOverloaded` and pool-scoped `ResourceExhausted` errors. Router queue-limit rejections use the configured overload status (529 by default), while queue-deadline rejections return HTTP 429 on OpenAI-compatible endpoints. Neither is counted here; see `dynamo_frontend_router_admission_rejected_total`. | |
 
 ### Per-Worker Load and Timing Gauges
 
@@ -316,7 +316,7 @@ The request metrics below are recorded for every endpoint a process serves. vLLM
 | `dynamo_component_cancellation_total` | counter | — | Requests cancelled by the work handler. Counts cancellation signals received by the worker, not whether the engine actually aborted, deduplicated so a control message plus a socket close for the same request counts once. See [Request Cancellation Architecture](../../developer-guide/knowledge-base/concepts/fault-tolerance/request-cancellation-architecture.md). | |
 
 The shared TCP request plane, the default, exposes the following `dynamo_work_handler_*` metrics. They are
-registered once per process and are independent of backend admission; see [Backend Admission Control](../../developer-guide/knowledge-base/concepts/fault-tolerance/admission-control-architecture.md#backend).
+registered once per process and are independent of backend admission; see [Backend Admission Control](../../developer-guide/knowledge-base/concepts/admission-control/backend.md#backend).
 With the NATS request plane, all except `dynamo_work_handler_time_to_first_response_seconds` stay at 0.
 
 | Metric | Type | Labels | Description | Status |
@@ -333,7 +333,7 @@ With the NATS request plane, all except `dynamo_work_handler_time_to_first_respo
 The `dynamo_backend_admission_*` metrics track engine occupancy, queueing, and request outcomes.
 These metrics count requests only when at least one engine limit is configured. With both engine limits
 unlimited, they remain at zero.
-See [Backend Admission Control](../../developer-guide/knowledge-base/concepts/fault-tolerance/admission-control-architecture.md#backend)
+See [Backend Admission Control](../../developer-guide/knowledge-base/concepts/admission-control/backend.md#backend)
 for gate behavior.
 
 These carry a `dp_rank` label: the rank ID, such as `"4"`, or `"unspecified"` for unranked requests.
@@ -495,7 +495,7 @@ vLLM, SGLang, and TensorRT-LLM workers report F4 on the final response chunk of 
 
 ### Router Queue Metrics
 
-These metrics have series once a KV router starts, whether or not queueing is enabled. The `dynamo_frontend_router_queue_*` metrics stay at zero unless queueing is enabled by `--router-queue-threshold` or a threshold in `--router-policy-config`; the `dynamo_frontend_router_admission_*` counters are recorded either way. They carry `model`, `worker_type`, and `policy_class`, but not the `dynamo_namespace`, `dynamo_component`, and `worker_id` labels of the other router metrics. `policy_class` is the resolved class: a request that names no class is reported as the default class, and a request whose class, after any request-classifier override, is unknown fails before it is queued, so these queue metrics do not count it.
+These metrics have series once a KV router starts, whether or not queueing is enabled. Queue gauges report retained work, including requests held by class busy thresholds or an installed dispatch gate; the `dynamo_frontend_router_admission_*` counters are recorded whether or not requests wait. They carry `model`, `worker_type`, and `policy_class`, but not the `dynamo_namespace`, `dynamo_component`, and `worker_id` labels of the other router metrics. `policy_class` is the resolved class: a request that names no class is reported as the default class, and a request whose class, after any request-classifier override, is unknown fails before it is queued, so these queue metrics do not count it.
 
 | Metric | Type | Labels | Description | Status |
 |---|---|---|---|---|
@@ -506,7 +506,7 @@ These metrics have series once a KV router starts, whether or not queueing is en
 | `dynamo_frontend_router_admission_received_total` | counter | — | Attempts received by router admission, including retries. | |
 | `dynamo_frontend_router_admission_rejected_total` | counter | `reason` | Scheduling attempts rejected before admission, by `reason`: `due_time_passed` or `queue_size_exceeded`. The `predicted_miss` reason is reserved and stays zero. | |
 
-Each rejected attempt is counted once in `dynamo_frontend_router_admission_rejected_total`, labeled `due_time_passed` when the request's explicit deadline, or the budget of an `edf` class with `controlled_delay`, passes before admission, or `queue_size_exceeded` when a class queue request or token limit rejects it. An attempt whose response receiver is already closed when the router checks it, because the client went away, is not counted; a receiver that closes after that check can still be counted. A `queue_size_exceeded` rejection is also counted, by limit, in `dynamo_frontend_router_queue_backpressure_total` when the frontend's selection call returns that queue rejection; a cancellation can drop the call before it returns, so the two counts can differ. They describe the same rejections: do not add them together.
+Each rejected attempt is counted once in `dynamo_frontend_router_admission_rejected_total`, labeled `due_time_passed` when the request's explicit deadline, or the SLO-derived due time of an `edf` class with `controlled_delay`, passes before admission, or `queue_size_exceeded` when a class queue request or token limit rejects it. An attempt whose response receiver is already closed when the router checks it, because the client went away, is not counted; a receiver that closes after that check can still be counted. A `queue_size_exceeded` rejection is also counted, by limit, in `dynamo_frontend_router_queue_backpressure_total` when the frontend's selection call returns that queue rejection; a cancellation can drop the call before it returns, so the two counts can differ. They describe the same rejections: do not add them together.
 
 ### KV Indexer Metrics
 
