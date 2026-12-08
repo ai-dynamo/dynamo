@@ -486,6 +486,12 @@ pub trait RawEngine: Send + Sync + 'static {
         Ok(None)
     }
 
+    /// Resolve once the engine can no longer serve (optional, default never).
+    /// See [`LLMEngine::engine_lost`].
+    async fn engine_lost(&self) -> DynamoError {
+        std::future::pending().await
+    }
+
     /// Release all engine resources. Called exactly once; must be null-safe
     /// against partial state and idempotent. See [`LLMEngine::cleanup`].
     async fn cleanup(&self) -> Result<(), DynamoError>;
