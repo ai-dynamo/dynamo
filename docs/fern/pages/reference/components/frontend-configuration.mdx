@@ -151,14 +151,18 @@ failures, such as a download over the byte limit, keep their own status. In Open
 chat-completion and completion streams, late failures carry error code 400 under
 HTTP 200; other streaming APIs use their own error-event formats. For an origin 403
 or 404, the fixed public message identifies the origin status and gives recovery
-advice without exposing the origin response or URL credentials. Other origin
-statuses and timeouts carry a generic 400 message, which does not name the origin
-status:
+advice without exposing the origin response or URL credentials. The worker's image
+loader also writes a message for other origin statuses and for timeouts, but the
+Dynamo Python bindings send a worker's error text to clients only when it exactly
+matches an approved public message. Those failures therefore reach the client with
+a generic message that does not name the origin status:
 
 | Message the client receives | When | What to do |
 | --- | --- | --- |
 | `Image download returned HTTP 403. Refresh the URL or access permissions, or resend the image data before retrying.` | The image origin returned 403. | Refresh the URL or access permissions, or send the image inline. |
 | `Image download returned HTTP 404. Verify the image URL or resend the image data before retrying.` | The image origin returned 404. | Fix the URL, or send the image inline. |
+| `Bad Request` before headers are committed; `Invalid request` in a stream error event | The image origin returned any other HTTP error status. | Verify the image URL, or send the image inline. The worker log records the origin status. |
+| `Bad Request` before headers are committed; `Invalid request` in a stream error event | The image download timed out. | Retry later, or send the image inline. |
 | `Cached image is unavailable on this worker. Resend the request with the image URL or inline image data and the same UUID; UUID-only reuse requires the image to be cached on every worker that processes the image.` | vLLM only: a UUID-only image is missing from a worker's processor cache. | Resend with the URL or inline data and the same UUID. Resending only the UUID does not restore a missing entry. |
 
 An ordinary URL-based image-cache miss is handled internally; the worker fetches
