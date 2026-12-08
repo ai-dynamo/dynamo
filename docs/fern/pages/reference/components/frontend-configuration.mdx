@@ -909,8 +909,8 @@ the [sidecar support notes](https://github.com/ai-dynamo/dynamo/blob/main/lib/si
   select the matching replica with the shortest estimated finish time among those that
   answer `Describe` within 50 ms of the first.
   Keep a stateful episode on one connection. Each connection allows four outstanding
-  scheduler calls and limits incoming WebSocket messages to 16 MiB. This backend requires
-  `--router-mode round-robin`, the default, or `random`.
+  scheduler calls and limits incoming WebSocket messages to 16 MiB. This backend supports only
+  `--router-mode round-robin` (the default) or `random`; any other router mode fails at startup.
 
   ```bash
   python -m dynamo.frontend --direct --direct-backend policy-scheduler \
