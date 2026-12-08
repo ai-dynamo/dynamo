@@ -79,13 +79,17 @@ mod tests {
         })
     }
 
-    fn startup_error(hosts: &[EngineHost], engine_type: &str) -> String {
+    fn startup_error(
+        hosts: &[EngineHost],
+        engine_type: &str,
+        parameters: &EngineParameters,
+    ) -> String {
         let mut registry = EnginePluginRegistry::default();
         registry.register("a", hosts, provider()).unwrap();
         let error = run_target(
             &registry,
             engine_type,
-            &EngineParameters::empty(),
+            parameters,
             "http://127.0.0.1:1".to_string(),
             WorkerConfig::default(),
         )
@@ -96,7 +100,7 @@ mod tests {
 
     #[test]
     fn an_unknown_engine_type_fails_before_the_runtime_starts() {
-        let error = startup_error(&[EngineHost::Sidecar], "nope");
+        let error = startup_error(&[EngineHost::Sidecar], "nope", &EngineParameters::empty());
         assert!(
             error.contains(r#"unknown engine type "nope"; available: a"#),
             "{error}"
@@ -105,8 +109,18 @@ mod tests {
 
     #[test]
     fn a_direct_only_engine_type_fails_before_the_runtime_starts() {
-        let error = startup_error(&[EngineHost::Direct], "a");
+        let error = startup_error(&[EngineHost::Direct], "a", &EngineParameters::empty());
         assert!(error.contains("not supported in sidecar mode"), "{error}");
+    }
+
+    #[test]
+    fn rejected_parameters_fail_before_the_runtime_starts() {
+        let parameters = EngineParameters::from_json(r#"{"x": 1}"#).unwrap();
+        let error = startup_error(&[EngineHost::Sidecar], "a", &parameters);
+        assert!(
+            error.contains(r#"invalid parameters for engine type "a""#),
+            "{error}"
+        );
     }
 
     #[test]
