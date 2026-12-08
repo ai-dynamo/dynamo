@@ -167,11 +167,14 @@ impl Indexer {
     /// a prompt it serves. When the routing decision goes to the
     /// predict-on-route overlay, predict that checkpoint too, so a repeat or
     /// a continuation of the prompt is credited before the worker's events
-    /// arrive.
+    /// arrive. `end` is where the routed prompt ends: see [`prompt_end`].
+    ///
+    /// Call this once the recorder has accepted the decision. A rejected
+    /// decision puts no block in the overlay, so it predicts nothing.
     fn predict_recurrent_checkpoint(
         &self,
         worker: WorkerWithDpRank,
-        sequence_hashes: &[SequenceHash],
+        end: Option<(usize, SequenceHash)>,
     ) {
         let (Self::Single {
             lower_tier,
@@ -187,12 +190,12 @@ impl Indexer {
             return;
         };
         // The prediction lives as long as the predicted blocks beside it.
-        let (Some(&last), Some(ttl)) = (sequence_hashes.last(), side.ttl()) else {
+        let (Some((position, last)), Some(ttl)) = (end, side.ttl()) else {
             return;
         };
         lower_tier.group_residency().predict_checkpoint(
             worker,
-            sequence_hashes.len(),
+            position,
             ExternalSequenceBlockHash(last),
             ttl,
         );
@@ -204,7 +207,7 @@ impl Indexer {
         local_hashes: Vec<LocalBlockHash>,
         sequence_hashes: Vec<SequenceHash>,
     ) -> Result<(), KvRouterError> {
-        self.predict_recurrent_checkpoint(worker, &sequence_hashes);
+        let end = prompt_end(&sequence_hashes);
         self.recording_target()
             .record_routing_hashes(
                 worker,
@@ -213,7 +216,9 @@ impl Indexer {
                     sequence_hashes,
                 },
             )
-            .await
+            .await?;
+        self.predict_recurrent_checkpoint(worker, end);
+        Ok(())
     }
 
     pub async fn record_routing_decision_hashes(
@@ -221,10 +226,12 @@ impl Indexer {
         worker: WorkerWithDpRank,
         hashes: RoutingDecisionHashes,
     ) -> Result<(), KvRouterError> {
-        self.predict_recurrent_checkpoint(worker, &hashes.sequence_hashes);
+        let end = prompt_end(&hashes.sequence_hashes);
         self.recording_target()
             .record_routing_hashes(worker, hashes)
-            .await
+            .await?;
+        self.predict_recurrent_checkpoint(worker, end);
+        Ok(())
     }
 
     pub async fn process_routing_decision_for_request(
@@ -244,7 +251,7 @@ impl Indexer {
 
         let local_hashes = tokens_with_hashes.get_or_compute_block_hashes().to_vec();
         let sequence_hashes = tokens_with_hashes.get_or_compute_seq_hashes().to_vec();
-        self.predict_recurrent_checkpoint(worker, &sequence_hashes);
+        let end = prompt_end(&sequence_hashes);
         target
             .record_routing_hashes(
                 worker,
@@ -253,8 +260,17 @@ impl Indexer {
                     sequence_hashes,
                 },
             )
-            .await
+            .await?;
+        self.predict_recurrent_checkpoint(worker, end);
+        Ok(())
     }
+}
+
+/// Where a routed prompt ends: its length in full blocks and the sequence
+/// hash of its last block. `None` for a prompt shorter than one block.
+fn prompt_end(sequence_hashes: &[SequenceHash]) -> Option<(usize, SequenceHash)> {
+    let last = *sequence_hashes.last()?;
+    Some((sequence_hashes.len(), last))
 }
 
 impl<'a> RouteRecordingTarget<'a> {

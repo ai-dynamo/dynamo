@@ -42,6 +42,10 @@ struct DeviceWorkerState {
     /// it with the rest of the worker's summary. `None` for a worker first
     /// seen later: the view is asked then.
     predicted_from: Option<usize>,
+    /// The Device score a predicted checkpoint lifted the worker to, past
+    /// its confirmed checkpoint; zero without one. Device credits the blocks
+    /// up to it, so a lower tier's hits count from it.
+    predicted_to: usize,
 }
 
 impl DeviceWorkerState {
@@ -51,6 +55,7 @@ impl DeviceWorkerState {
             checkpoint: Checkpoint::ZERO,
             resume_cap: None,
             predicted_from: None,
+            predicted_to: 0,
         }
     }
 
@@ -717,7 +722,8 @@ impl HybridPrefixEvaluator {
     /// `request` is the query's block hashes when the device match includes
     /// predict-on-route scores. A hybrid worker whose score reaches past its
     /// confirmed checkpoint is then also credited up to its deepest predicted
-    /// checkpoint on the request's own chain.
+    /// checkpoint on the request's own chain. Its lower-tier hits count from
+    /// that checkpoint, so no block is credited on two tiers.
     pub(crate) fn finish_with_request(
         &mut self,
         device: &mut MatchDetails,
@@ -821,6 +827,9 @@ impl HybridPrefixEvaluator {
                 }
             }
             let cap = point.position;
+            if predicted_point {
+                self.worker_state(*worker).predicted_to = cap;
+            }
             *blocks = (*blocks).min(cap as u32);
             // A predicted checkpoint is named by the router's own sequence
             // hash. The map holds the engine's hashes, so it gets no entry.
@@ -838,18 +847,30 @@ impl HybridPrefixEvaluator {
         );
         for (tier, details) in tiers.iter_mut() {
             for (worker, hits) in &mut details.hits {
-                let Some(cap) = self.workers.get(worker).and_then(|state| state.resume_cap) else {
+                let Some(state) = self.workers.get(worker) else {
+                    continue;
+                };
+                let Some(cap) = state.resume_cap else {
                     continue;
                 };
                 let Some(next) = details.next_continuations.get_mut(worker) else {
                     continue;
                 };
-                let start = next.start_pos.saturating_sub(*hits);
+                // The blocks a predicted checkpoint credits on Device are
+                // not credited again as this tier's hits.
+                let walked_from = next.start_pos.saturating_sub(*hits);
+                let start = walked_from.max(state.predicted_to);
                 let end = next.start_pos.min(cap);
                 *hits = end.saturating_sub(start);
-                next.start_pos = end;
-                if end == 0 {
-                    next.last_matched_hash = None;
+                if end != next.start_pos || end == 0 {
+                    // The walk's last hash names the block the walk ended
+                    // at, not the one the cut moves the continuation to. A
+                    // cut to the confirmed Device checkpoint continues from
+                    // that checkpoint; one to this tier's checkpoint gets
+                    // its hash below.
+                    let at_device_checkpoint = end > 0 && end == state.checkpoint.position;
+                    next.last_matched_hash = at_device_checkpoint.then_some(state.checkpoint.hash);
+                    next.start_pos = end;
                 }
             }
             // A worker whose hits now end at its deepest checkpoint on the
@@ -1348,7 +1369,8 @@ mod tests {
         let hash = ExternalSequenceBlockHash;
         // The Device checkpoint is at block 2, and the host walk continues over
         // blocks 3 and 4. Host credit ends at the deepest host checkpoint among
-        // those two; one at block 2 or above is outside the walk.
+        // those two; one at block 2 or above is outside the walk. The
+        // continuation ends there too, with the hash of the block it names.
         for (host_checkpoints, expected_hits) in
             [(&[3, 4][..], 2), (&[3][..], 1), (&[2][..], 0), (&[][..], 0)]
         {
@@ -1397,7 +1419,90 @@ mod tests {
                 2 + expected_hits,
                 "{context}"
             );
+            assert_eq!(
+                host.next_continuations[&worker].last_matched_hash,
+                Some(hash(2 + expected_hits as u64)),
+                "{context}"
+            );
             assert_eq!(raw.overlap_scores.scores[&worker], 2, "{context}");
+        }
+    }
+
+    #[test]
+    fn a_predicted_device_checkpoint_is_not_credited_again_on_a_lower_tier() {
+        use crate::LowerTierContinuation;
+        use std::time::Duration;
+        let worker = WorkerWithDpRank::new(7, 0);
+        let request: Vec<_> = (11..=16).map(LocalBlockHash).collect();
+        let chain: Vec<_> = compute_seq_hash_for_block(&request)
+            .into_iter()
+            .map(ExternalSequenceBlockHash)
+            .collect();
+        // The confirmed Device checkpoint is at block 2. The host walk goes
+        // on over blocks 3 to 6, to a host checkpoint at block 6. A routing
+        // decision predicts a Device checkpoint at `predicted`: Device then
+        // credits the blocks up to it, and the host tier the ones after it.
+        for (predicted, on_device, on_host) in [(None, 2, 4), (Some(4), 4, 2), (Some(6), 6, 0)] {
+            let residency = KvCacheGroupResidency::new();
+            residency.declare_layout(ResidencyOwner::worker(worker));
+            for (tier, position) in [(StorageTier::Device, 2), (StorageTier::HostPinned, 6)] {
+                residency.apply(&crate::testing::recurrent_store(
+                    worker,
+                    tier,
+                    chain[position - 1].0,
+                ));
+            }
+            if let Some(position) = predicted {
+                residency.predict_checkpoint(
+                    worker,
+                    position,
+                    chain[position - 1],
+                    Duration::from_secs(60),
+                );
+            }
+            let mut evaluator = HybridPrefixEvaluator::new(&residency, None);
+            evaluator.observe_worker(worker);
+            for position in 1..=2 {
+                evaluator.observe_block(position, chain[position - 1]);
+            }
+            let mut raw = MatchDetails::default();
+            raw.overlap_scores.scores.insert(worker, 2);
+            raw.last_matched_hashes.insert(worker, chain[1]);
+            evaluator.prepare_device(&raw);
+            evaluator.on_tier(StorageTier::HostPinned);
+            evaluator.observe_worker(worker);
+            for position in 3..=6 {
+                evaluator.observe_block(position, chain[position - 1]);
+            }
+            let mut lower = HashMap::from([(
+                StorageTier::HostPinned,
+                LowerTierMatchDetails {
+                    hits: FxHashMap::from_iter([(worker, 4)]),
+                    next_continuations: FxHashMap::from_iter([(
+                        worker,
+                        LowerTierContinuation::new(6, chain[5]),
+                    )]),
+                    ..Default::default()
+                },
+            )]);
+            // The predict-on-route overlay holds all six blocks, and its
+            // score is merged after the host walk.
+            raw.overlap_scores.scores.insert(worker, 6);
+            evaluator.finish_with_request(
+                &mut raw,
+                &mut lower,
+                &Default::default(),
+                Some(request.as_slice()),
+            );
+
+            let context = format!("predicted at {predicted:?}");
+            let host = &lower[&StorageTier::HostPinned];
+            let credit = (raw.overlap_scores.scores[&worker], host.hits[&worker]);
+            assert_eq!(credit, (on_device, on_host), "{context}");
+            // The cap is the host checkpoint, so the continuation stays.
+            let next = &host.next_continuations[&worker];
+            assert_eq!(next.start_pos, 6, "{context}");
+            assert_eq!(next.last_matched_hash, Some(chain[5]), "{context}");
         }
     }
 

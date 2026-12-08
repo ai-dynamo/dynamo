@@ -1795,6 +1795,54 @@ mod tests {
         assert_eq!(scores.scores.get(&hybrid).copied(), Some(1));
     }
 
+    /// A prediction that lifts the Device score over blocks a lower tier
+    /// also matched moves their credit to Device: each block counts once.
+    #[tokio::test]
+    async fn predicted_device_blocks_are_not_credited_again_as_lower_tier_hits() {
+        let (indexer, side) = predicting_indexer(Duration::from_secs(60));
+        let hybrid = WorkerWithDpRank::new(10, 0);
+        let local = [11_u64, 12, 13, 14, 15, 16];
+        let prompt = blocks(&local);
+        let chain = compute_seq_hash_for_block(&prompt);
+        // Device holds blocks 1 and 2 with a checkpoint at block 2. The host
+        // tier holds blocks 3 to 6 with a checkpoint at block 6.
+        let (gpu, host) = local.split_at(2);
+        indexer
+            .try_apply_event(store_event(10, 0, 1, &[], gpu, StorageTier::Device))
+            .await
+            .unwrap();
+        indexer
+            .try_apply_event(store_event(10, 0, 2, gpu, host, StorageTier::HostPinned))
+            .await
+            .unwrap();
+        for (tier, position) in [(StorageTier::Device, 2), (StorageTier::HostPinned, 6)] {
+            indexer
+                .try_apply_event(checkpoint(hybrid, tier, chain[position - 1]))
+                .await
+                .unwrap();
+        }
+        flush_indexer(&indexer).await;
+        let tiered = indexer.find_matches_by_tier(prompt.clone()).await.unwrap();
+        assert_eq!(
+            tiered.device.overlap_scores.scores.get(&hybrid).copied(),
+            Some(2)
+        );
+        assert_eq!(tiered.lower_tier[&StorageTier::HostPinned].hits[&hybrid], 4);
+
+        indexer
+            .record_hashed_routing_decision(hybrid, prompt.clone(), chain)
+            .await
+            .unwrap();
+        flush_indexer(&indexer).await;
+        side.flush().await;
+        let tiered = indexer.find_matches_by_tier(prompt).await.unwrap();
+        assert_eq!(
+            tiered.device.overlap_scores.scores.get(&hybrid).copied(),
+            Some(6)
+        );
+        assert_eq!(tiered.lower_tier[&StorageTier::HostPinned].hits[&hybrid], 0);
+    }
+
     /// A prediction is given the overlay's lifetime, and goes with the
     /// worker's checkpoints. Expiry itself is tested on the table, in
     /// `kv_cache_groups`.
@@ -1844,6 +1892,47 @@ mod tests {
         residency.clear_worker(hybrid);
         let scores = indexer.find_matches(routed).await.unwrap();
         assert!(!scores.scores.contains_key(&hybrid), "{:?}", scores.scores);
+    }
+
+    /// A routing decision the overlay rejects predicts no checkpoint. The
+    /// same decision predicts one once the overlay accepts it.
+    #[tokio::test]
+    async fn a_rejected_routing_decision_predicts_no_checkpoint() {
+        let (indexer, side) = predicting_indexer(Duration::from_secs(60));
+        let hybrid = WorkerWithDpRank::new(10, 0);
+        indexer
+            .try_apply_event(checkpoint(hybrid, StorageTier::Device, 0xdead_beef))
+            .await
+            .unwrap();
+        flush_indexer(&indexer).await;
+        let routed = blocks(&[11, 12, 13]);
+        let chain = compute_seq_hash_for_block(&routed);
+        let Indexer::Concurrent { lower_tier, .. } = &indexer else {
+            unreachable!("built as a concurrent indexer");
+        };
+        let residency = lower_tier.group_residency();
+        let predicted = || {
+            let mut points = Vec::new();
+            residency
+                .read_view()
+                .live_predictions(hybrid, 0, routed.len(), Instant::now(), &mut points);
+            points.len()
+        };
+
+        // Two block hashes for three sequence hashes: the overlay drops it.
+        let rejected = indexer
+            .record_hashed_routing_decision(hybrid, routed[..2].to_vec(), chain.clone())
+            .await;
+        assert!(rejected.is_err());
+        assert_eq!(predicted(), 0);
+
+        indexer
+            .record_hashed_routing_decision(hybrid, routed.clone(), chain)
+            .await
+            .unwrap();
+        flush_indexer(&indexer).await;
+        side.flush().await;
+        assert_eq!(predicted(), 1);
     }
 
     /// Every lower-tier extension needs a usable checkpoint.
