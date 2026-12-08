@@ -876,8 +876,9 @@ curl -s localhost:8000/metrics | grep dynamo_frontend_inter_token_latency_second
 ### Direct engine mode
 
 In direct mode the frontend dials inference engines over their native gRPC API. The engines run with
-no Dynamo sidecar beside them, and the frontend needs no discovery service. Routing, disaggregated
-prefill and decode serving, and request migration work as they do with sidecars. For the limits, see
+no Dynamo sidecar beside them, and the frontend needs no discovery service. For SGLang engines,
+routing, disaggregated prefill and decode serving, and request migration work as they do with
+sidecars. For the limits, see
 the [sidecar support notes](https://github.com/ai-dynamo/dynamo/blob/main/lib/sidecar/SUPPORT_NOTES.md).
 
 <ParamField path="--direct" type="boolean" default="false">
@@ -908,7 +909,8 @@ the [sidecar support notes](https://github.com/ai-dynamo/dynamo/blob/main/lib/si
   select the matching replica with the shortest estimated finish time among those that
   answer `Describe` within 50 ms of the first.
   Keep a stateful episode on one connection. Each connection allows four outstanding
-  scheduler calls and limits incoming WebSocket messages to 16 MiB.
+  scheduler calls and limits incoming WebSocket messages to 16 MiB. This backend requires
+  `--router-mode round-robin`, the default, or `random`.
 
   ```bash
   python -m dynamo.frontend --direct --direct-backend policy-scheduler \
@@ -938,9 +940,11 @@ the [sidecar support notes](https://github.com/ai-dynamo/dynamo/blob/main/lib/si
 
 <ParamField path="--engine-url" type="string" default="[]">
   gRPC endpoint of one engine, as `host:port`, `http://host:port`, or `grpc://host:port`. Repeat the
-  option to list several engines. List one URL per SGLang node: each of a data-parallel node's
-  gRPC listeners reports the whole node, so listing two of them serves the node twice. Each engine reports its own role (aggregated, prefill, or decode), model, and
-  parsers, so aggregated and disaggregated deployments are listed the same way. Requires `--direct`.
+  option to list several engines. For `sglang`, list one URL per SGLang node: each of a data-parallel node's
+  gRPC listeners reports the whole node, so listing two of them serves the node twice. Each SGLang engine reports its own role (aggregated, prefill, or decode), model, and
+  parsers, so aggregated and disaggregated deployments are listed the same way. For
+  `policy-scheduler`, list one URL per scheduler replica; together they serve one policy.
+  Requires `--direct`.
 
   Environment variable: `DYN_ENGINE_URLS` accepts whitespace-separated values. `--engine-url` on the
   command line replaces them.
