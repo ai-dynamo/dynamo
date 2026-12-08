@@ -3275,7 +3275,8 @@ class EntrypointArgs:
             direct_backend: Engine type the frontend dials directly: a linked engine
                 plugin, such as "sglang"; set only in --direct mode, where the dynamic
                 engine serves the external engines listed in engine_urls instead of
-                discovered workers. A type that is not linked raises ValueError
+                discovered workers. An unknown type, or one that does not support
+                direct mode, raises ValueError
             engine_urls: Engine gRPC endpoints in --direct mode; each engine
                 reports its own role
             native_tool_call_parser: Tool call parser override for the native chat processor
