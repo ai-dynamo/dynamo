@@ -202,10 +202,6 @@ def _perf_model_inputs(
             # which keyword it is about.
             raise ValueError(f"router_ais_perf_model: {error}") from error
         native_config = AisPerfConfig(config=router_perf_model)
-    elif ais_perf_config is None and ais_load_model:
-        raise ValueError(
-            "router_prefill_load_model='ais' requires router_ais_perf_model="
-        )
     if ais_perf_model is not None:
         engine_args = {
             "extra_engine_args": extra_engine_args,
@@ -647,10 +643,11 @@ def run_trace_replay(
     disaggregated replay pass both ``prefill_engine_args`` and
     ``decode_engine_args``: neither is created.
     ``router_ais_perf_model`` requires ``router_mode="kv_router"`` and a
-    ``router_config`` with ``router_prefill_load_model="ais"``, and a KV
-    router with that load model requires ``router_ais_perf_model``; it reads
+    ``router_config`` with ``router_prefill_load_model="ais"``; it reads
     the ``prefill`` entry of a disaggregated replay and the ``aggregated``
-    entry otherwise. ``ais_perf_config`` is deprecated: use
+    entry otherwise. Without it, that load model prices each request's prefill
+    as the replayed prefill engines do, with their own timing and chunk size.
+    ``ais_perf_config`` is deprecated: use
     ``router_ais_perf_model``. A ``planner_config`` that writes
     ``ais_perf_model`` with ``roles`` or ``dataset_profiles`` is deprecated
     too and warns once.
