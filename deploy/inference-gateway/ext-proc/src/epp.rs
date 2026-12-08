@@ -21,7 +21,7 @@ use dynamo_frontend_protocols::request_state::tracker::WORKER_TYPE_DECODE;
 use dynamo_frontend_protocols::types::openai::completions::NvCreateCompletionRequest;
 use dynamo_kv_router::config::try_kv_router_config_from_dynamo_env;
 use dynamo_model_card::model_card::ModelDeploymentCard;
-use dynamo_preprocessor::OpenAIPreprocessor;
+use dynamo_preprocessor::{OpenAIPreprocessor, encode_request_text};
 use dynamo_protocols::types::Prompt;
 use dynamo_router_host::prefill_router::PrefillReservation;
 use dynamo_router_host::{FindBestMatchOutcome, ManagedKvRouter, PrefillRouter};
@@ -131,7 +131,7 @@ async fn render_and_tokenize(
         let template = rendered - started;
         metrics::observe_stage(Stage::Template, template);
         let encoding = match prompt {
-            Some(prompt) => preprocessor.tokenize_rendered_prompt(&prompt),
+            Some(prompt) => encode_request_text(|| preprocessor.tokenize_rendered_prompt(&prompt)),
             None => preprocessor.tokenize(""),
         };
         let tokenize = rendered.elapsed();
@@ -174,8 +174,10 @@ async fn gather_completion_tokens(
     Ok(tokens)
 }
 
-/// A tokenizer panic is a bug, not a bad request: re-raise it rather than
-/// answer the client 400. Only a runtime shutting down cancels the task.
+/// A tokenizer panic that reaches here is a bug, not a bad request (input the
+/// tokenizer cannot handle is already an error, see [`encode_request_text`]):
+/// re-raise it rather than answer the client 400. Only a runtime shutting down
+/// cancels the task.
 fn tokenization_join_error(e: tokio::task::JoinError) -> anyhow::Error {
     match e.try_into_panic() {
         Ok(panic) => std::panic::resume_unwind(panic),
