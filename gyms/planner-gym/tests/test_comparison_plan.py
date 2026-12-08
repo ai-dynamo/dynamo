@@ -1380,7 +1380,8 @@ def test_per_case_autoscaler_files_change_only_their_jobs(tmp_path, monkeypatch)
                 assert job == before[job["id"]] and data == old
                 continue
             case = by_case[f"{job['planner']}_config"][job["case_id"]]
-            assert job.pop("autoscaler_config") == case
+            applied = job.pop("autoscaler_config")
+            assert applied == case
             # Only the configuration hash of a job with settings changes.
             assert (job == before[job["id"]]) == (not case)
             job.pop("config_sha256")
