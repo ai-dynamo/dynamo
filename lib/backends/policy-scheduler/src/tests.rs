@@ -128,8 +128,8 @@ fn pool(model: &str, clients: Vec<Client>) -> Policy {
     }
 }
 
-/// A client that is never dialed, for a replica whose probes a test scripts.
-fn undialed() -> Client {
+/// A client for port 1, where nothing listens: a call on it fails as unavailable.
+fn down() -> Client {
     Client::new(Endpoint::from_static("http://127.0.0.1:1").connect_lazy())
 }
 
@@ -153,7 +153,8 @@ async fn scripted(order: usize, replica: &Replica, answer: Option<(u64, u64)>) -
 /// Which replica selection picks, by its place in the rotation, and how long it took, for
 /// probes that answer as `answers` scripts them: `(delay, estimate)` in milliseconds.
 async fn selected(answers: &[Option<(u64, u64)>]) -> (u64, Duration) {
-    let policy = pool("test", answers.iter().map(|_| undialed()).collect());
+    // The probes are scripted, so no client is dialed.
+    let policy = pool("test", answers.iter().map(|_| down()).collect());
     let probes = policy
         .replicas
         .iter()
@@ -241,9 +242,8 @@ async fn the_pool_is_lost_after_consecutive_failed_health_rounds_only() {
 
 #[tokio::test]
 async fn a_health_round_fails_only_when_no_replica_serves() {
-    let down = Client::new(Endpoint::from_static("http://127.0.0.1:1").connect_lazy());
     let (serving, estimate) = replica(b"a", 1).await;
-    let policy = pool("test", vec![down, serving]);
+    let policy = pool("test", vec![down(), serving]);
     policy.check().await.unwrap();
 
     estimate.store(DOWN, Ordering::Relaxed);
@@ -255,8 +255,7 @@ async fn a_health_round_fails_only_when_no_replica_serves() {
 #[tokio::test]
 async fn a_pool_that_cannot_serve_says_why_for_each_replica() {
     let (other_model, _) = replica(b"a", 1).await;
-    let down = Client::new(Endpoint::from_static("http://127.0.0.1:1").connect_lazy());
-    let error = pool("robot-policy", vec![other_model, down])
+    let error = pool("robot-policy", vec![other_model, down()])
         .select(0)
         .await
         .err()
@@ -292,10 +291,8 @@ async fn tagged_predict_preserves_request_id_and_packed_action() {
 
 #[tokio::test]
 async fn stock_scheduler_errors_are_text_frames() {
-    // Nothing listens on port 1, so the predict call fails as unavailable.
-    let client = Client::new(Endpoint::from_static("http://127.0.0.1:1").connect_lazy());
     let request = PolicyRequest::decode(ActionFrame::binary(vec![0x80]), "session", 0).unwrap();
-    let reply = request.predict(client, BUDGET).await;
+    let reply = request.predict(down(), BUDGET).await;
     assert_eq!(reply.kind, ActionFrameKind::Text);
     assert_eq!(reply.data.as_ref(), b"policy scheduler: unavailable");
 }
