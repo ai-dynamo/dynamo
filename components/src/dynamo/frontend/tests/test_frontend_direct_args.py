@@ -19,6 +19,9 @@ def clear_direct_environment(monkeypatch: pytest.MonkeyPatch) -> None:
         "DYN_ENGINE_URLS",
         "DYN_INTERACTIVE",
         "DYN_KSERVE_GRPC_SERVER",
+        "DYN_ROUTER_MODE",
+        "DYN_ROUTER_LOAD_AWARE",
+        "DYN_ROUTER_POLICY_CONFIG",
     ):
         monkeypatch.delenv(name, raising=False)
 
@@ -94,3 +97,45 @@ def test_an_unknown_direct_backend_fails_when_the_entrypoint_args_are_built() ->
     ):
         EntrypointArgs(EngineType.Dynamic, direct_backend="toy", engine_urls=urls)
     EntrypointArgs(EngineType.Dynamic, direct_backend="sglang", engine_urls=urls)
+    # policy-scheduler is not an engine plugin: the frontend builds it itself.
+    EntrypointArgs(
+        EngineType.Dynamic,
+        direct_backend="policy-scheduler",
+        engine_urls=["grpc://a:50051"],
+    )
+
+
+@pytest.mark.parametrize("router_mode", [[], ["--router-mode", "random"]])
+def test_policy_scheduler_accepts_round_robin_and_random(
+    router_mode: list[str],
+) -> None:
+    config = parse_frontend_config(
+        [
+            "--direct",
+            "--direct-backend",
+            "policy-scheduler",
+            "--engine-url",
+            "grpc://a:50051",
+            *router_mode,
+        ]
+    )
+    assert config.direct_backend == "policy-scheduler"
+    assert config.router_mode in ("round-robin", "random")
+
+
+def test_policy_scheduler_rejects_other_router_modes() -> None:
+    with pytest.raises(
+        ValueError,
+        match="policy-scheduler supports --router-mode round-robin or random",
+    ):
+        parse_frontend_config(
+            [
+                "--direct",
+                "--direct-backend",
+                "policy-scheduler",
+                "--engine-url",
+                "grpc://a:50051",
+                "--router-mode",
+                "kv",
+            ]
+        )

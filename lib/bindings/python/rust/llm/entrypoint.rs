@@ -550,10 +550,21 @@ pub(crate) struct EntrypointArgs {
 /// Engines the frontend dials directly over their native gRPC API (`--direct`).
 #[derive(Clone)]
 struct DirectEngines {
-    /// The factory `--direct-backend` resolved to when the arguments were built, so an engine
-    /// type that is not linked fails before any model is fetched.
-    engine: plugins::EngineFactory,
+    /// What `--direct-backend` resolved to when the arguments were built, so an engine type
+    /// that is not linked fails before any model is fetched.
+    backend: DirectBackend,
     urls: Vec<String>,
+}
+
+/// How a `--direct` frontend builds the engines behind its URLs.
+#[derive(Clone)]
+enum DirectBackend {
+    /// One engine per URL, built by the factory of an engine type from the linked plugins.
+    Plugin(plugins::EngineFactory),
+    /// One Actions policy over every URL (`dynamo_robot_policy::direct_pool`). It pools its
+    /// replicas, which a plugin's factory, called once per URL, cannot, so it is not an
+    /// engine plugin.
+    PolicyScheduler,
 }
 
 impl std::fmt::Debug for DirectEngines {
@@ -758,9 +769,10 @@ impl EntrypointArgs {
             ais_perf_config,
             direct: direct_backend
                 .map(|backend| {
-                    let engine = direct_engine(&backend).map_err(PyValueError::new_err)?;
+                    let backend =
+                        resolve_direct_backend(&backend).map_err(PyValueError::new_err)?;
                     Ok::<_, PyErr>(DirectEngines {
-                        engine,
+                        backend,
                         urls: engine_urls.unwrap_or_default(),
                     })
                 })
@@ -916,6 +928,7 @@ fn py_engine_factory_to_callback(factory: PyEngineFactory) -> ChatEngineFactoryC
 async fn serve_direct_engines(
     drt: &dynamo_runtime::DistributedRuntime,
     direct: DirectEngines,
+    model_name: Option<String>,
     namespace: String,
     model_path: Option<String>,
 ) -> anyhow::Result<()> {
@@ -923,24 +936,43 @@ async fn serve_direct_engines(
         namespace,
         model_path,
     };
-    let factory = plugins::host::direct_engine_factory(direct.engine, options);
     let specs = direct_engine_specs(&direct.urls)?;
+    let (specs, factory) = match direct.backend {
+        DirectBackend::PolicyScheduler => {
+            dynamo_robot_policy::direct_pool(specs, options.namespace, model_name)?
+        }
+        DirectBackend::Plugin(engine) => {
+            (specs, plugins::host::direct_engine_factory(engine, options))
+        }
+    };
     dynamo_backend_common::direct::serve_direct_engines(drt, specs, factory).await?;
     Ok(())
 }
 
-/// The factory of the engine type `--direct-backend` names, from the engine plugins linked into
-/// this build. An unknown type is refused with the linked types, and one that does not list the
-/// direct host with the hosts it supports. [`EntrypointArgs`] resolves it when it is built,
-/// before `make_engine` runs.
-fn direct_engine(backend: &str) -> Result<plugins::EngineFactory, String> {
+/// The `--direct-backend` value of the policy-scheduler pool.
+const POLICY_SCHEDULER: &str = "policy-scheduler";
+
+/// What `--direct-backend` names: the policy-scheduler pool, or the factory of an engine type
+/// from the engine plugins linked into this build. An unknown type is refused with the linked
+/// types and `policy-scheduler`, and one that does not list the direct host with the hosts it
+/// supports. [`EntrypointArgs`] resolves it when it is built, before `make_engine` runs.
+fn resolve_direct_backend(backend: &str) -> Result<DirectBackend, String> {
+    if backend == POLICY_SCHEDULER {
+        return Ok(DirectBackend::PolicyScheduler);
+    }
     dynamo_engine_plugins::engine_plugin_registry()
         .resolve(
             plugins::EngineHost::Direct,
             backend,
             &EngineParameters::empty(),
         )
-        .map_err(|error| format!("--direct-backend: {error}"))
+        .map(DirectBackend::Plugin)
+        .map_err(|error| match error {
+            plugins::EnginePluginRegistryError::UnknownType { .. } => {
+                format!("--direct-backend: {error}, {POLICY_SCHEDULER}")
+            }
+            _ => format!("--direct-backend: {error}"),
+        })
 }
 
 /// The namespace direct engines register in: the one this frontend's model
@@ -997,6 +1029,7 @@ async fn select_engine(
                 serve_direct_engines(
                     &distributed_runtime.inner,
                     direct,
+                    args.model_name.clone(),
                     direct_namespace(args.namespace.as_deref(), args.namespace_prefix.as_deref()),
                     args.model_path
                         .as_ref()
@@ -1150,8 +1183,15 @@ mod direct_engine_tests {
 
     #[test]
     fn an_unknown_direct_backend_fails_with_the_linked_engine_types() {
-        assert!(direct_engine("sglang").is_ok());
-        let Err(error) = direct_engine("toy") else {
+        assert!(matches!(
+            resolve_direct_backend("sglang"),
+            Ok(DirectBackend::Plugin(_))
+        ));
+        assert!(matches!(
+            resolve_direct_backend("policy-scheduler"),
+            Ok(DirectBackend::PolicyScheduler)
+        ));
+        let Err(error) = resolve_direct_backend("toy") else {
             panic!("an engine type that is not linked must not resolve");
         };
         assert!(
@@ -1159,6 +1199,7 @@ mod direct_engine_tests {
             "{error}"
         );
         assert!(error.contains("sglang"), "{error}");
+        assert!(error.ends_with(", policy-scheduler"), "{error}");
     }
 
     #[test]
