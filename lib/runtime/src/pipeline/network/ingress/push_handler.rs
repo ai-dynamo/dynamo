@@ -352,7 +352,7 @@ where
     /// at clean stream end, while the request is live).
     async fn pump_response_stream<U>(
         &self,
-        mut stream: ManyOut<U>,
+        stream: ManyOut<U>,
         publisher: &impl ResponsePublisher,
         payload_codec: RequestPlanePayloadCodec,
     ) where
@@ -361,6 +361,10 @@ where
     {
         let context = stream.context();
         let nvtx_key = crate::nvtx::request_key(context.id());
+        // A disconnected client can kill a request while its next chunk is pending.
+        // A soft stop still lets the engine send its terminal response.
+        let stream = stream.take_until(context.killed());
+        tokio::pin!(stream);
 
         // TODO: Detect end-of-stream using Server-Sent Events (SSE)
         let mut send_complete_final = true;
