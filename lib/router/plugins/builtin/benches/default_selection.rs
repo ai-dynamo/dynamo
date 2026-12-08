@@ -389,5 +389,75 @@ fn kv_transfer(c: &mut Criterion) {
     }
 }
 
-criterion_group!(benches, bench, stacked, shared_cache, kv_transfer);
+/// A worker like `support::TestWorker` that may report a prefill budget.
+struct BudgetWorker(Option<u64>);
+impl dynamo_scheduler::host::WorkerConfigLike for BudgetWorker {
+    fn data_parallel_start_rank(&self) -> u32 {
+        0
+    }
+    fn data_parallel_size(&self) -> u32 {
+        2
+    }
+    fn max_num_batched_tokens(&self) -> Option<u64> {
+        self.0
+    }
+    fn total_kv_blocks(&self) -> Option<u64> {
+        Some(16384)
+    }
+}
+
+/// `dynamo-two-tier-cost-fn` under each `load` value, and `prefill_tokens` on workers that report
+/// a prefill budget. Each policy is built on its first run, so a filter can time the default
+/// alone on a build that has no `load` parameter.
+fn two_tier(c: &mut Criterion) {
+    let mut registry = RouterPluginRegistry::default();
+    dynamo_router_policies::register(&mut registry).unwrap();
+    let mut group = c.benchmark_group("two_tier");
+    group
+        .warm_up_time(Duration::from_millis(200))
+        .measurement_time(Duration::from_millis(500))
+        .sample_size(30)
+        .nresamples(1_000);
+    for count in [64, 1024, 4096] {
+        let (_, request) = support::fixture(count, 2048);
+        let workers = |budget| -> std::collections::HashMap<u64, BudgetWorker> {
+            (0..count as u64)
+                .map(|id| (id, BudgetWorker(budget)))
+                .collect()
+        };
+        let (unreported, reported) = (workers(None), workers(Some(8192)));
+        for (name, parameters, workers) in [
+            ("default", "", &unreported),
+            ("prefill_tokens", "load: prefill_tokens", &unreported),
+            (
+                "prefill_tokens_reported_budget",
+                "load: prefill_tokens",
+                &reported,
+            ),
+        ] {
+            let mut policy = None;
+            group.bench_function(BenchmarkId::new(name, count), |b| {
+                let policy = policy.get_or_insert_with(|| {
+                    dynamo_kv_router::plugins::testing::registered_policy(
+                        &registry,
+                        "dynamo-two-tier-cost-fn",
+                        parameters,
+                        WorkerType::Aggregated,
+                    )
+                    .unwrap()
+                });
+                b.iter(|| {
+                    black_box(
+                        policy
+                            .select_worker(support::selection_input(workers, &request, 16))
+                            .unwrap(),
+                    )
+                })
+            });
+        }
+    }
+    group.finish();
+}
+
+criterion_group!(benches, bench, stacked, shared_cache, kv_transfer, two_tier);
 criterion_main!(benches);
