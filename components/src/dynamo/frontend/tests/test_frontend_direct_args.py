@@ -6,6 +6,7 @@ import argparse
 import pytest
 
 from dynamo.frontend.frontend_args import FrontendArgGroup, FrontendConfig
+from dynamo.llm import EngineType, EntrypointArgs
 
 pytestmark = [pytest.mark.pre_merge, pytest.mark.unit, pytest.mark.gpu_0]
 
@@ -81,3 +82,18 @@ def test_direct_backend_is_not_checked_by_the_parser() -> None:
         ["--direct", "--engine-url", "http://a:30001", "--direct-backend", "toy"]
     )
     assert config.direct_backend == "toy"
+
+
+def test_an_unknown_direct_backend_fails_when_the_entrypoint_args_are_built() -> None:
+    # The frontend builds these before make_engine, so a mistyped engine type fails
+    # before any model is fetched.
+    urls = ["http://a:30001"]
+    with pytest.raises(
+        ValueError,
+        match=r'--direct-backend: unknown engine type "toy"; available: .*sglang',
+    ):
+        EntrypointArgs(EngineType.Dynamic, direct_backend="toy", engine_urls=urls)
+    assert isinstance(
+        EntrypointArgs(EngineType.Dynamic, direct_backend="sglang", engine_urls=urls),
+        EntrypointArgs,
+    )

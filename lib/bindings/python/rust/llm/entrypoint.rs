@@ -15,7 +15,7 @@ use pyo3::{
 use pyo3_async_runtimes::TaskLocals;
 
 use dynamo_backend_common::admission_gate::WorkerAdmissionGate;
-use dynamo_backend_common::direct::{DirectEngineFactory, DirectEngineOptions, DirectEngineSpec};
+use dynamo_backend_common::direct::{DirectEngineOptions, DirectEngineSpec};
 use dynamo_backend_common::plugins::{self, EngineParameters, host::EnginePluginRegistryHostExt};
 use dynamo_discovery::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine;
 use dynamo_discovery::{ChatEngineFactoryCallback, PrefillRoutedEngine};
@@ -548,10 +548,22 @@ pub(crate) struct EntrypointArgs {
 }
 
 /// Engines the frontend dials directly over their native gRPC API (`--direct`).
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 struct DirectEngines {
     backend: String,
+    /// The factory `backend` resolved to when the arguments were built, so an engine type that
+    /// is not linked fails before any model is fetched.
+    engine: plugins::EngineFactory,
     urls: Vec<String>,
+}
+
+impl std::fmt::Debug for DirectEngines {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DirectEngines")
+            .field("backend", &self.backend)
+            .field("urls", &self.urls)
+            .finish_non_exhaustive()
+    }
 }
 
 #[pymethods]
@@ -746,10 +758,16 @@ impl EntrypointArgs {
             migration_max_seq_len,
             chat_engine_factory,
             ais_perf_config,
-            direct: direct_backend.map(|backend| DirectEngines {
-                backend,
-                urls: engine_urls.unwrap_or_default(),
-            }),
+            direct: direct_backend
+                .map(|backend| {
+                    let engine = direct_engine(&backend).map_err(PyValueError::new_err)?;
+                    Ok::<_, PyErr>(DirectEngines {
+                        backend,
+                        engine,
+                        urls: engine_urls.unwrap_or_default(),
+                    })
+                })
+                .transpose()?,
         })
     }
 }
@@ -908,26 +926,23 @@ async fn serve_direct_engines(
         namespace,
         model_path,
     };
-    let factory = direct_engine_factory(&direct.backend, options)?;
+    let factory = plugins::host::direct_engine_factory(direct.engine, options);
     let specs = direct_engine_specs(&direct.urls)?;
     dynamo_backend_common::direct::serve_direct_engines(drt, specs, factory).await?;
     Ok(())
 }
 
-/// The factory for the engine type `--direct-backend` names, from the engine plugins linked
-/// into this build. An unknown type, or one that does not list the direct host, fails startup.
-fn direct_engine_factory(
-    backend: &str,
-    options: DirectEngineOptions,
-) -> anyhow::Result<DirectEngineFactory> {
-    let engine = dynamo_engine_plugins::engine_plugin_registry()
+/// The factory of the engine type `--direct-backend` names, from the engine plugins linked into
+/// this build. An unknown type, or one that does not list the direct host, is refused with the
+/// linked types. [`EntrypointArgs`] resolves it when it is built, before `make_engine` runs.
+fn direct_engine(backend: &str) -> Result<plugins::EngineFactory, String> {
+    dynamo_engine_plugins::engine_plugin_registry()
         .resolve(
             plugins::EngineHost::Direct,
             backend,
             &EngineParameters::empty(),
         )
-        .map_err(|error| anyhow::anyhow!("--direct-backend: {error}"))?;
-    Ok(plugins::host::direct_engine_factory(engine, options))
+        .map_err(|error| format!("--direct-backend: {error}"))
 }
 
 /// The namespace direct engines register in: the one this frontend's model
@@ -1137,12 +1152,10 @@ mod direct_engine_tests {
 
     #[test]
     fn an_unknown_direct_backend_fails_with_the_linked_engine_types() {
-        let options = DirectEngineOptions::default();
-        assert!(direct_engine_factory("sglang", options.clone()).is_ok());
-        let Err(error) = direct_engine_factory("toy", options) else {
+        assert!(direct_engine("sglang").is_ok());
+        let Err(error) = direct_engine("toy") else {
             panic!("an engine type that is not linked must not resolve");
         };
-        let error = error.to_string();
         assert!(
             error.starts_with(r#"--direct-backend: unknown engine type "toy"; available: "#),
             "{error}"
