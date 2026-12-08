@@ -40,7 +40,6 @@ from sglang.srt.function_call.core_types import ToolCallItem
 from sglang.srt.function_call.function_call_parser import FunctionCallParser
 from sglang.srt.function_call.json_array_parser import JsonArrayParser
 
-import dynamo.frontend.sglang_glm as sglang_glm_module
 import dynamo.frontend.sglang_prepost as sglang_prepost_module
 import dynamo.frontend.sglang_processor as sglang_processor_module
 import dynamo.frontend.sglang_prompt_renderer as sglang_prompt_renderer_module
@@ -3416,6 +3415,7 @@ class TestChatTemplateErrors:
             raise error
 
         if stage == "render":
+            tokenizer = copy.copy(tokenizer)
             monkeypatch.setattr(tokenizer, "apply_chat_template", fail)
         else:
             target = {
@@ -4801,6 +4801,7 @@ class TestPreprocessChatRequest:  # FRONTEND.1 — chat-template input preproces
     @pytest.mark.parametrize("key", ["chat_template_kwargs", "chat_template_args"])
     def test_enable_thinking_false_forwarded_to_template(self, tokenizer, key):
         """enable_thinking=False reaches apply_chat_template via both key aliases."""
+        tokenizer = copy.copy(tokenizer)
         captured = {}
         original_apply = tokenizer.apply_chat_template
 
@@ -7734,7 +7735,7 @@ class TestGlmNativeOutput:
     _MALFORMED_CALL = '<tool_call>bad<arg_key>value</arg_key><arg_value>{"bad":"unfinished</arg_value></tool_call>'
 
     @staticmethod
-    def _recovery_tools(schema):
+    def _malformed_call_tools():
         return convert_tools(
             [
                 {
@@ -7746,33 +7747,12 @@ class TestGlmNativeOutput:
                 },
                 {
                     "type": "function",
-                    "function": {"name": "f", "parameters": schema},
+                    "function": {
+                        "name": "f",
+                        "parameters": {"properties": {"x": {"type": "string"}}},
+                    },
                 },
             ]
-        )
-
-    @staticmethod
-    def _recovery_output(tools, name="bad"):
-        # Model a streaming detector that emits the first malformed call and
-        # leaves later calls to Dynamo's batch recovery.
-        def parse_chunk(text):
-            return "", (
-                [
-                    ToolCallItem(
-                        tool_index=0,
-                        name=name,
-                        parameters='{"value": {"bad":"unfinished}',
-                    )
-                ]
-                if text
-                else []
-            )
-
-        return GlmOutputParser(
-            reasoning_parser=None,
-            tool_parser=types.SimpleNamespace(parse_stream_chunk=parse_chunk),
-            tools=tools,
-            stream=True,
         )
 
     @pytest.mark.asyncio
@@ -8248,84 +8228,53 @@ class TestGlmNativeOutput:
         assert emitted[0]["arguments"] == '{"value": ' + value + "}"
         assert self._assembled(deltas + output.parse("", "stop")) == emitted
 
-    def test_recursive_schema_does_not_fail_recovery(self):
-        tools = self._recovery_tools({"$ref": "#"})
-        output = self._recovery_output(tools)
-        delta = output.parse(
-            self._MALFORMED_CALL
-            + "<tool_call>f<arg_key>x</arg_key><arg_value>Paris</arg_value></tool_call>",
-            "stop",
-        )
-        calls = self._assembled(delta)
-        assert len(calls) == 1
-        assert calls[0]["name"] == "bad"
-        assert calls[0]["arguments"] == '{"value": {"bad":"unfinished}'
-
-    def test_native_later_call_keeps_original_arguments(self):
-        tools = self._recovery_tools({"properties": {"x": {"type": "number"}}})
+    def test_native_later_call_needs_no_second_parse(self, monkeypatch):
+        tools = self._malformed_call_tools()
         native = FunctionCallParser(tools, "glm47")
         if not hasattr(native, "parse_stream_segments"):
             pytest.skip("Requires the SGLang 1.0 streaming detector")
 
+        def unexpected_batch_parse(*args):
+            pytest.fail("Native streaming should never reparse the output")
+
+        monkeypatch.setattr(
+            FunctionCallParser, "parse_non_stream", unexpected_batch_parse
+        )
         output = GlmOutputParser(
-            reasoning_parser=None,
-            tool_parser=FunctionCallParser(tools, "glm47"),
-            tools=tools,
-            stream=True,
+            reasoning_parser=None, tool_parser=native, tools=tools, stream=True
         )
-        text = (
-            self._MALFORMED_CALL
-            + "<tool_call>f<arg_key>x</arg_key><arg_value>1e999</arg_value></tool_call>"
-        )
-        _, native_calls = native.parse_stream_chunk(text)
-        _, terminal = native.parse_stream_end()
-        expected = {}
-        for call in native_calls + terminal:
-            item = expected.setdefault(call.tool_index, {"name": "", "arguments": ""})
-            item["name"] += call.name or ""
-            item["arguments"] += call.parameters or ""
-
-        assert [item["name"] for item in expected.values()] == ["bad", "f"]
-        assert self._assembled(output.parse(text, "stop")) == expected
-
-    @pytest.mark.parametrize(
-        "guard",
-        [
-            "_MAX_RECOVERY_TEXT",
-            "_MAX_RECOVERY_CALLS",
-            "_MAX_RECOVERY_ARGUMENTS",
-            "large_schema",
-            "pattern",
-            "patternProperties",
-            "overflow",
-        ],
-    )
-    def test_recovery_skips_schema_validation_on_limits_or_overflow(
-        self, guard, monkeypatch
-    ):
-        schema = {"type": "object", "properties": {"x": {"type": "string"}}}
-        if guard.startswith("_MAX_RECOVERY_"):
-            monkeypatch.setattr(sglang_glm_module, guard, 1)
-        elif guard == "large_schema":
-            schema["description"] = "x" * 16_384
-        elif guard == "pattern":
-            schema["properties"]["x"]["pattern"] = "a"
-        elif guard == "patternProperties":
-            schema["patternProperties"] = {"x": {"type": "string"}}
-
-        def validator_for(_schema):
-            assert guard == "overflow"
-            raise OverflowError
-
-        monkeypatch.setattr(sglang_glm_module, "validator_for", validator_for)
-        tools = self._recovery_tools(schema)
-        output = self._recovery_output(tools)
         text = (
             self._MALFORMED_CALL
             + "<tool_call>f<arg_key>x</arg_key><arg_value>Paris</arg_value></tool_call>"
         )
         calls = self._assembled(output.parse(text, "stop"))
-        assert [call["name"] for call in calls.values()] == ["bad"]
+        assert [call["name"] for call in calls.values()] == ["bad", "f"]
+        assert calls[0]["arguments"] == '{"value": {"bad":"unfinished}'
+        assert json.loads(calls[1]["arguments"]) == {"x": "Paris"}
+
+    def test_legacy_detector_keeps_its_malformed_call_without_reparsing(self):
+        def parse_chunk(text):
+            assert text, "The legacy drain stops at malformed arguments"
+            return "", [
+                ToolCallItem(
+                    tool_index=0, name="bad", parameters='{"value": {"bad":"unfinished}'
+                )
+            ]
+
+        tools = self._malformed_call_tools()
+        output = GlmOutputParser(
+            reasoning_parser=None,
+            tool_parser=types.SimpleNamespace(parse_stream_chunk=parse_chunk),
+            tools=tools,
+            stream=True,
+        )
+        text = (
+            self._MALFORMED_CALL
+            + "<tool_call>f<arg_key>x</arg_key><arg_value>Paris</arg_value></tool_call>"
+        )
+        assert self._assembled(output.parse(text, "stop")) == {
+            0: {"name": "bad", "arguments": '{"value": {"bad":"unfinished}'}
+        }
 
     def test_glm45_template_keeps_thinking_opt_out(self):
         template = (
@@ -8404,113 +8353,3 @@ class TestGlmNativeOutput:
         delta = output.parse("<tool_call>unoffered</tool_call>", "stop")
         assert not any(item.get("tool_calls") for item in delta)
         assert not output.has_calls
-
-    @pytest.mark.parametrize("field", ["x", "missing_required_x"])
-    def test_recovery_only_appends_schema_valid_later_calls(self, field):
-        tools = self._recovery_tools(
-            {
-                "type": "object",
-                "properties": {
-                    "x": {"type": "string"},
-                    "pattern": {"type": "string"},
-                },
-                "required": ["x"],
-            }
-        )
-        output = self._recovery_output(tools)
-        text = (
-            self._MALFORMED_CALL
-            + f"<tool_call>f<arg_key>{field}</arg_key><arg_value>Paris</arg_value></tool_call>"
-        )
-        delta = output.parse(text, "stop")
-        calls = self._assembled(delta)
-        # Keep native malformed fragments unchanged; do not invent a repaired first call.
-        assert calls[0]["arguments"] == '{"value": {"bad":"unfinished}'
-        recovered = calls.get(1)
-        assert bool(recovered) is (field == "x")
-        if recovered:
-            assert json.loads(recovered["arguments"]) == {"x": "Paris"}
-
-    def test_recovery_does_not_promote_a_call_inside_an_argument(self):
-        tools = convert_tools(
-            [
-                {
-                    "type": "function",
-                    "function": {
-                        "name": "run",
-                        "parameters": {
-                            "type": "object",
-                            "properties": {"cmd": {"type": "string"}},
-                        },
-                    },
-                },
-                {
-                    "type": "function",
-                    "function": {
-                        "name": "get_weather",
-                        "parameters": {
-                            "type": "object",
-                            "properties": {"city": {"type": "string"}},
-                        },
-                    },
-                },
-            ]
-        )
-        output = self._recovery_output(tools, name="run")
-        delta = output.parse(
-            "<tool_call>run<arg_key>cmd</arg_key><arg_value>before </tool_call>"
-            "<tool_call>get_weather<arg_key>city</arg_key><arg_value>Paris</arg_value></tool_call>"
-            " after</arg_value></tool_call>",
-            "stop",
-        )
-        assert [call["name"] for call in self._assembled(delta).values()] == ["run"]
-
-    def test_recovery_does_not_append_nonfinite_json(self):
-        tools = self._recovery_tools(
-            {"type": "object", "properties": {"x": {"type": "number"}}}
-        )
-        output = self._recovery_output(tools)
-        delta = output.parse(
-            self._MALFORMED_CALL
-            + "<tool_call>f<arg_key>x</arg_key><arg_value>1e999</arg_value></tool_call>",
-            "stop",
-        )
-        assert len(self._assembled(delta)) == 1
-
-    def test_recovery_requires_every_argument_to_be_closed(self):
-        tools = convert_tools(
-            [
-                {
-                    "type": "function",
-                    "function": {
-                        "name": "bad",
-                        "parameters": {
-                            "type": "object",
-                            "properties": {"value": {"type": "object"}},
-                        },
-                    },
-                },
-                {
-                    "type": "function",
-                    "function": {
-                        "name": "echo",
-                        "parameters": {
-                            "type": "object",
-                            "properties": {
-                                "value": {"type": "string"},
-                                "extra": {"type": "string"},
-                            },
-                            "required": ["value"],
-                        },
-                    },
-                },
-            ]
-        )
-        output = self._recovery_output(tools)
-        delta = output.parse(
-            '<tool_call>bad<arg_key>value</arg_key><arg_value>{"x":"unfinished</arg_value></tool_call>'
-            "<tool_call>echo<arg_key>value</arg_key><arg_value>Paris</arg_value>"
-            "<arg_key>extra</arg_key><arg_value>unfinished</tool_call>",
-            "stop",
-        )
-        assert all(call["name"] != "echo" for call in self._assembled(delta).values())

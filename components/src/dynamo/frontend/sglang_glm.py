@@ -1,59 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Native GLM output parsing with bounded Dynamo recovery exceptions."""
+"""Parse GLM output with the installed SGLang detectors."""
 
 import json
-import re
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
-from jsonschema.exceptions import SchemaError
-from jsonschema.validators import validator_for
-from referencing import Registry
-from referencing.exceptions import Unresolvable
 from sglang.srt.function_call.core_types import ToolCallItem
-from sglang.srt.function_call.function_call_parser import FunctionCallParser
-
-if TYPE_CHECKING:
-    from jsonschema.protocols import Validator
-
-
-_MAX_RECOVERY_TEXT = 65_536
-_MAX_RECOVERY_CALLS = 16
-_MAX_RECOVERY_SCHEMA = 16_384
-_MAX_RECOVERY_ARGUMENTS = 16_384
-
-
-def _can_validate_recovery_schema(schema: dict[str, Any]) -> bool:
-    size = 0
-    for part in json.JSONEncoder().iterencode(schema):
-        size += len(part)
-        if size > _MAX_RECOVERY_SCHEMA:
-            return False
-
-    pending: list[Any] = [schema]
-    while pending:
-        node = pending.pop()
-        if isinstance(node, list):
-            pending.extend(node)
-        elif isinstance(node, dict):
-            if "pattern" in node or "patternProperties" in node:
-                return False
-            for key, value in node.items():
-                # These maps contain user-defined names, not schema keywords.
-                if key in {
-                    "$defs",
-                    "definitions",
-                    "properties",
-                    "dependentSchemas",
-                    "dependencies",
-                }:
-                    if isinstance(value, dict):
-                        pending.extend(value.values())
-                elif key not in {"const", "default", "enum", "examples"}:
-                    pending.append(value)
-    return True
 
 
 class GlmOutputParser:
@@ -69,6 +23,7 @@ class GlmOutputParser:
         self.tool_parser = tool_parser
         self.tools = {tool.function.name: tool for tool in tools or []}
         self.stream = stream
+        self._parse_segments = getattr(tool_parser, "parse_stream_segments", None)
         self._text: list[str] = []
         self._text_length = 0
         self._positions: list[tuple[int, str]] = []
@@ -89,7 +44,8 @@ class GlmOutputParser:
                 continue
             if index not in self._indices:
                 self._indices[index] = len(self._indices)
-            self._arguments.setdefault(index, []).append(call.parameters or "")
+            if self.stream and self._parse_segments is None:
+                self._arguments.setdefault(index, []).append(call.parameters or "")
             function: dict[str, Any] = {"arguments": call.parameters or ""}
             if call.name:
                 function["name"] = call.name
@@ -111,109 +67,6 @@ class GlmOutputParser:
             except (ValueError, RecursionError):
                 return True
         return False
-
-    def _recover_later_calls(self) -> list[dict[str, Any]]:
-        # Never rewrite arguments that have already reached the client.
-        if not self.tool_parser or not self._has_malformed_arguments():
-            return []
-        if sum(map(len, self._tool_text)) > _MAX_RECOVERY_TEXT:
-            return []
-        text = "".join(self._tool_text)
-        if text.count("<tool_call>") > _MAX_RECOVERY_CALLS:
-            return []
-        frames = list(re.finditer(r"<tool_call>(.*?)</tool_call>", text, re.DOTALL))
-        end = 0
-        for frame in frames:
-            if "<tool_call>" in frame.group(1) or any(
-                marker in text[end : frame.start()]
-                for marker in ("</arg_value>", "</arg_key>", "</tool_call>")
-            ):
-                return []
-            end = frame.end()
-        if any(
-            marker in text[end:]
-            for marker in ("</arg_value>", "</arg_key>", "</tool_call>")
-        ):
-            return []
-        parser = FunctionCallParser(
-            tools=list(self.tools.values()), tool_call_parser="glm47"
-        )
-        _, calls = parser.parse_non_stream(text)
-        if len(calls) != len(frames):
-            return []
-        highest_index = max(self._names, default=-1)
-        recovered = []
-        validators: dict[str, Validator | None] = {}
-        for ordinal, call in enumerate(calls):
-            if ordinal <= highest_index or call.name not in self.tools:
-                continue
-            name, separator, body = frames[ordinal].group(1).partition("<arg_key>")
-            if not separator or name.strip() != call.name:
-                continue
-            body = "<arg_key>" + body
-            fields = list(
-                re.finditer(
-                    r"<arg_key>(.*?)</arg_key>\s*<arg_value>(.*?)</arg_value>",
-                    body,
-                    re.DOTALL,
-                )
-            )
-            end = 0
-            keys = set()
-            complete = bool(fields)
-            for field in fields:
-                key = field.group(1).strip()
-                if (
-                    body[end : field.start()].strip()
-                    or key in keys
-                    or any(
-                        marker in field.group(1) or marker in field.group(2)
-                        for marker in (
-                            "<arg_key>",
-                            "</arg_key>",
-                            "<arg_value>",
-                            "</arg_value>",
-                        )
-                    )
-                ):
-                    complete = False
-                    break
-                keys.add(key)
-                end = field.end()
-            if not complete or body[end:].strip():
-                continue
-            if len(call.parameters) > _MAX_RECOVERY_ARGUMENTS:
-                continue
-            try:
-                arguments = json.loads(call.parameters)
-                if not isinstance(arguments, dict) or not arguments:
-                    continue
-                json.dumps(arguments, allow_nan=False)
-                if call.name not in validators:
-                    schema = self.tools[call.name].function.parameters or {}
-                    validators[call.name] = None
-                    if _can_validate_recovery_schema(schema):
-                        validator = validator_for(schema)
-                        validator.check_schema(schema)
-                        validators[call.name] = validator(schema, registry=Registry())
-                recovery_validator = validators[call.name]
-                valid = recovery_validator is not None and recovery_validator.is_valid(
-                    arguments
-                )
-            except (
-                TypeError,
-                ValueError,
-                SchemaError,
-                Unresolvable,
-                RecursionError,
-                OverflowError,
-            ):
-                continue
-            if valid:
-                # Batch indices refer to tool definitions, not call ordinals.
-                call.tool_index = ordinal
-                recovered.append(call)
-        return self._calls(recovered)
 
     def parse(
         self,
@@ -317,16 +170,15 @@ class GlmOutputParser:
         if reasoning:
             delta["reasoning_content"] = reasoning
         deltas = []
-        parse_segments = getattr(self.tool_parser, "parse_stream_segments", None)
+        parse_segments = self._parse_segments
         for parser_text, literal_text in pieces:
             segments: list[tuple[str, list[ToolCallItem]]] = [(parser_text, [])]
             if self.tool_parser and (parser_text or (finish_reason and not gate)):
-                self._tool_text.append(parser_text)
-                segments = (
-                    parse_segments(parser_text)
-                    if parse_segments
-                    else [self.tool_parser.parse_stream_chunk(parser_text)]
-                )
+                if parse_segments is None:
+                    self._tool_text.append(parser_text)
+                    segments = [self.tool_parser.parse_stream_chunk(parser_text)]
+                else:
+                    segments = parse_segments(parser_text)
             for segment_text, calls in segments or [("", [])]:
                 if chunk_content := literal_text + (segment_text or ""):
                     delta["content"] = chunk_content
@@ -339,7 +191,7 @@ class GlmOutputParser:
         if delta:
             deltas.append(delta)
         if finish_reason and self.tool_parser:
-            if not parse_segments:
+            if parse_segments is None:
                 malformed = self._has_malformed_arguments()
                 # Older detectors can leave complete calls buffered at finish.
                 for _ in range("".join(self._tool_text).count("</tool_call>") + 1):
@@ -367,6 +219,4 @@ class GlmOutputParser:
                     delta["tool_calls"] = projected
                 if delta:
                     deltas.append(delta)
-        if finish_reason and (recovered := self._recover_later_calls()):
-            deltas.append({"tool_calls": recovered})
         return deltas
