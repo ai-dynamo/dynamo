@@ -35,6 +35,7 @@ import sys
 from pathlib import Path
 
 import pytest
+import yaml
 
 # Allow `import pr_issue_link` when pytest runs from the repo root.
 sys.path.insert(0, str(Path(__file__).parent))
@@ -690,38 +691,37 @@ def test_fork_linear_overflow_does_not_mask_a_github_outage(
 
 
 def _workflow_triggers(workflow: str) -> set[str]:
-    """Return the top-level event keys under `on:` in a workflow file."""
-    block = re.search(
-        r"(?:^|\n)on:\n((?:(?:[ \t]+[^\n]*|#[^\n]*)(?:\n|$)|\n)*)", workflow
-    )
-    assert block, "the workflow has no multi-line `on:` mapping"
+    """Return the event names under `on:` in a workflow file."""
+    data = yaml.safe_load(workflow)
+    assert isinstance(data, dict), "the workflow is not a YAML mapping"
+    triggers = data.get("on") if "on" in data else data.get(True)
+    if isinstance(triggers, str):
+        result = {triggers}
+    elif isinstance(triggers, list):
+        result = {str(event) for event in triggers}
+    elif isinstance(triggers, dict):
+        result = {str(event) for event in triggers}
+    else:
+        result = set()
+    assert result, "the workflow has no `on:` triggers"
+    return result
+
+
+def _workflow_job_names(workflow: str) -> set[str]:
+    """Return the explicit `name:` values of jobs in a workflow file."""
+    data = yaml.safe_load(workflow)
+    assert isinstance(data, dict), "the workflow is not a YAML mapping"
     return {
-        match.group(2)
-        for match in re.finditer(
-            r"""^  (["']?)([A-Za-z0-9_-]+)\1[ \t]*:""",
-            block.group(1),
-            re.MULTILINE,
-        )
+        str(job.get("name"))
+        for job in (data.get("jobs") or {}).values()
+        if isinstance(job, dict) and job.get("name") is not None
     }
 
 
-def _workflow_names(workflow: str) -> set[str]:
-    """Return `name:` scalar values in a workflow, stripping trailing comments."""
-    names: set[str] = set()
-    for match in re.finditer(r"^\s+name:[ \t]*(.+)$", workflow, re.MULTILINE):
-        raw = match.group(1).strip()
-        quoted = re.match(r"""^(["'])(.*?)\1(?:\s+#.*)?$""", raw)
-        if quoted:
-            names.add(quoted.group(2))
-        else:
-            names.add(re.sub(r"[ \t]+#.*$", "", raw).strip())
-    return names
-
-
-def test_workflow_triggers_handles_column_zero_comments_and_quoted_keys() -> None:
+def test_workflow_helpers_parse_yaml_edge_cases() -> None:
     sample = (
         "name: Example\n"
-        "on:\n"
+        "on: # trailing comment\n"
         "  pull_request_target:\n"
         "    branches: [main]\n"
         "# column-zero comment inside on:\n"
@@ -731,7 +731,8 @@ def test_workflow_triggers_handles_column_zero_comments_and_quoted_keys() -> Non
         "jobs:\n"
         "  check:\n"
         "    name: Require an issue link # comment\n"
-        '    name: "Quoted # name" # trailing comment\n'
+        "  quoted:\n"
+        "    'name' : \"Quoted # name\" # trailing comment\n"
     )
     assert _workflow_triggers(sample) == {
         "pull_request_target",
@@ -739,7 +740,12 @@ def test_workflow_triggers_handles_column_zero_comments_and_quoted_keys() -> Non
         "pull_request",
         "push",
     }
-    assert _workflow_names(sample) == {"Require an issue link", "Quoted # name"}
+    assert _workflow_job_names(sample) == {"Require an issue link", "Quoted # name"}
+    assert _workflow_triggers("on: pull_request_target\n") == {"pull_request_target"}
+    assert _workflow_triggers("on: [pull_request_target, create]\n") == {
+        "pull_request_target",
+        "create",
+    }
 
 
 def test_the_check_runs_only_against_main() -> None:
@@ -772,7 +778,7 @@ def test_the_workflow_triggers_only_on_pull_request_target() -> None:
 
     tests_workflow = (workflows / "pr-issue-link-tests.yml").read_text()
     assert _workflow_triggers(tests_workflow) == {"pull_request"}
-    assert "Require an issue link" not in _workflow_names(tests_workflow)
+    assert "Require an issue link" not in _workflow_job_names(tests_workflow)
 
 
 # ------------------------------------------------------------------
