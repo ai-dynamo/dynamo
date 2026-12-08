@@ -73,21 +73,53 @@ pub fn direct_engine_factory(
     options: DirectEngineOptions,
 ) -> DirectEngineFactory {
     Arc::new(move |spec: &DirectEngineSpec| {
-        let worker = WorkerConfig {
-            namespace: options.namespace.clone(),
-            ..WorkerConfig::default()
-        };
-        let built = engine(EngineTarget::new(
-            spec.url.clone(),
-            EngineHost::Direct,
-            worker,
-        ));
+        let engine = engine.clone();
         let options = options.clone();
+        let url = spec.url.clone();
         async move {
-            let (kind, mut config) = built.await?;
+            let worker = WorkerConfig {
+                namespace: options.namespace.clone(),
+                ..WorkerConfig::default()
+            };
+            let target = EngineTarget::new(url, EngineHost::Direct, worker);
+            let (kind, mut config) = engine(target).await?;
             options.apply(&mut config);
             Ok((kind, config))
         }
         .boxed()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use super::*;
+    use crate::error::invalid_argument;
+
+    #[test]
+    fn the_direct_factory_calls_the_plugin_only_when_its_future_is_polled() {
+        let seen = Arc::new(Mutex::new(None));
+        let record = seen.clone();
+        let engine: EngineFactory = Arc::new(move |target: EngineTarget| {
+            *record.lock().unwrap() = Some(target);
+            async { Err(invalid_argument("not built in this test")) }.boxed()
+        });
+        let options = DirectEngineOptions {
+            namespace: "serving".to_string(),
+            model_path: None,
+        };
+        let factory = direct_engine_factory(engine, options);
+
+        let build = factory(&DirectEngineSpec {
+            url: "http://127.0.0.1:1".to_string(),
+        });
+        assert!(seen.lock().unwrap().is_none(), "called before the poll");
+
+        assert!(futures::executor::block_on(build).is_err());
+        let target = seen.lock().unwrap().take().unwrap();
+        assert_eq!(target.url, "http://127.0.0.1:1");
+        assert_eq!(target.host, EngineHost::Direct);
+        assert_eq!(target.worker.namespace, "serving");
+    }
 }
