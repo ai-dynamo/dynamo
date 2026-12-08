@@ -247,6 +247,8 @@ class FrontendConfig(RouterConfigBase, KvRouterConfigBase, AisPerfConfigBase):
     response_plane: Optional[str] = None
     event_plane: Optional[str] = None
     chat_processor: str
+    tool_call_parser: Optional[str] = None
+    reasoning_parser: Optional[str] = None
     chat_processor_config: Optional[Dict[str, Any]] = None
     enable_systemone_api: bool
     strip_anthropic_preamble: bool
@@ -763,7 +765,8 @@ class FrontendArgGroup(ArgGroup):
             env_var="DYN_GRPC_METRICS_PORT",
             default=8788,
             help=(
-                "HTTP metrics port for gRPC service (u16). Only used with --kserve-grpc-server. "
+                "HTTP port for the gRPC service's system routes (/health, /live, "
+                "/metrics) (u16). Only used with --kserve-grpc-server. "
                 "Defaults to 8788."
             ),
             arg_type=int,

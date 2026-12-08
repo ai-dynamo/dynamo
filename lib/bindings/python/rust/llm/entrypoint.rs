@@ -16,14 +16,13 @@ use pyo3_async_runtimes::TaskLocals;
 
 use dynamo_backend_common::admission_gate::WorkerAdmissionGate;
 use dynamo_backend_common::direct::{DirectEngineOptions, DirectEngineSpec};
+use dynamo_discovery::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine;
 use dynamo_discovery::{ChatEngineFactoryCallback, PrefillRoutedEngine};
-use dynamo_frontend_protocols::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine;
 use dynamo_kv_indexer::host::ApproximateCachePolicyKind as RsApproximateCachePolicyKind;
 use dynamo_kv_router::config::{
     KvRouterConfig as RsKvRouterConfig, apply_deprecated_overlap_score_weight_override,
 };
 use dynamo_llm::entrypoint::EngineConfig as RsEngineConfig;
-use dynamo_llm::entrypoint::HttpFrontend;
 use dynamo_llm::entrypoint::input::Input;
 use dynamo_mocker_engine::make_mocker_engine;
 use dynamo_model_card::frontend_config::{
@@ -31,7 +30,7 @@ use dynamo_model_card::frontend_config::{
 };
 use dynamo_model_card::local_model::DEFAULT_HTTP_PORT;
 use dynamo_model_card::local_model::runtime_config::TokenizerBackend;
-use dynamo_model_card::local_model::{LocalModel, LocalModelBuilder};
+use dynamo_model_card::local_model::{LocalModel, LocalModelBuilder, NativeParserOverrides};
 use dynamo_model_card::model_card::ModelDeploymentCard as RsModelDeploymentCard;
 use dynamo_model_card::reasoning_field::ReasoningField;
 use dynamo_model_card::router_config::LoadThresholdConfig as RsLoadThresholdConfig;
@@ -529,6 +528,7 @@ pub(crate) struct EntrypointArgs {
     metrics_config: Option<MetricsConfig>,
     frontend_api_config: Option<FrontendApiConfig>,
     chat_template_defaults: ChatTemplateDefaults,
+    native_parser_overrides: NativeParserOverrides,
     tls_cert_path: Option<PathBuf>,
     tls_key_path: Option<PathBuf>,
     tls_client_ca_cert_path: Option<PathBuf>,
@@ -557,7 +557,7 @@ struct DirectEngines {
 impl EntrypointArgs {
     #[allow(clippy::too_many_arguments)]
     #[new]
-    #[pyo3(signature = (engine_type, model_path=None, model_name=None, endpoint_id=None, template_file=None, router_config=None, kv_cache_block_size=None, http_host=None, http_port=None, http_metrics_port=None, tls_cert_path=None, tls_key_path=None, extra_engine_args=None, mocker_engine_args=None, runtime_config=None, namespace=None, namespace_prefix=None, is_prefill=false, is_decode=false, migration_limit=0, migration_max_seq_len=None, chat_engine_factory=None, ais_perf_config=None, *, tls_client_ca_cert_path=None, metrics_prefix=None, enable_anthropic_api=None, enable_systemone_api=None, strip_anthropic_preamble=None, enable_streaming_tool_dispatch=None, enable_streaming_reasoning_dispatch=None, reasoning_field_name=None, tokenizer_backend=None, tokenizer_fallback=None, batch_gateway_url=None, reject_media=None, reject_media_status_code=None, default_chat_template_kwargs=None, direct_backend=None, engine_urls=None))]
+    #[pyo3(signature = (engine_type, model_path=None, model_name=None, endpoint_id=None, template_file=None, router_config=None, kv_cache_block_size=None, http_host=None, http_port=None, http_metrics_port=None, tls_cert_path=None, tls_key_path=None, extra_engine_args=None, mocker_engine_args=None, runtime_config=None, namespace=None, namespace_prefix=None, is_prefill=false, is_decode=false, migration_limit=0, migration_max_seq_len=None, chat_engine_factory=None, ais_perf_config=None, *, tls_client_ca_cert_path=None, metrics_prefix=None, enable_anthropic_api=None, enable_systemone_api=None, strip_anthropic_preamble=None, enable_streaming_tool_dispatch=None, enable_streaming_reasoning_dispatch=None, reasoning_field_name=None, tokenizer_backend=None, tokenizer_fallback=None, batch_gateway_url=None, reject_media=None, reject_media_status_code=None, default_chat_template_kwargs=None, direct_backend=None, engine_urls=None, native_tool_call_parser=None, native_reasoning_parser=None))]
     pub fn new(
         py: Python<'_>,
         engine_type: EngineType,
@@ -599,6 +599,8 @@ impl EntrypointArgs {
         default_chat_template_kwargs: Option<&Bound<'_, PyAny>>,
         direct_backend: Option<String>,
         engine_urls: Option<Vec<String>>,
+        native_tool_call_parser: Option<String>,
+        native_reasoning_parser: Option<String>,
     ) -> PyResult<Self> {
         let endpoint_id_obj: Option<EndpointId> = endpoint_id.as_deref().map(EndpointId::from);
         if (tls_cert_path.is_some() && tls_key_path.is_none())
@@ -699,6 +701,18 @@ impl EntrypointArgs {
             );
         }
 
+        let native_parser_overrides = NativeParserOverrides {
+            tool_call_parser: native_tool_call_parser.filter(|name| !name.is_empty()),
+            reasoning_parser: native_reasoning_parser.filter(|name| !name.is_empty()),
+        };
+        if !native_parser_overrides.is_empty()
+            && (!matches!(engine_type, EngineType::Dynamic) || chat_engine_factory.is_some())
+        {
+            return Err(PyValueError::new_err(
+                "Parser overrides require the native Dynamo chat processor",
+            ));
+        }
+
         Ok(EntrypointArgs {
             engine_type,
             model_path,
@@ -714,6 +728,7 @@ impl EntrypointArgs {
             metrics_config: metrics_prefix.map(|prefix| MetricsConfig::new(Some(prefix))),
             frontend_api_config,
             chat_template_defaults,
+            native_parser_overrides,
             tls_cert_path,
             tls_key_path,
             tls_client_ca_cert_path,
@@ -777,6 +792,7 @@ pub fn make_engine<'p>(
         builder.frontend_api_config(frontend_api_config);
     }
     builder.chat_template_defaults(args.chat_template_defaults.clone());
+    builder.native_parser_overrides(args.native_parser_overrides.clone());
     builder
         .tls_cert_path(args.tls_cert_path.clone())
         .tls_key_path(args.tls_key_path.clone())
@@ -1055,19 +1071,11 @@ pub fn run_input<'p>(
     )
     .map_err(PyValueError::new_err)?;
     crate::future_into_py(py, async move {
-        if matches!(&input_enum, Input::Http) {
-            HttpFrontend::default()
-                .frontend_route_extensions(frontend_route_extensions)
-                .plugins(plugins)
-                .run(distributed_runtime.inner.clone(), engine_config.inner)
-                .await
-                .map_err(to_pyerr)?;
-            return Ok(());
-        }
-        dynamo_llm::entrypoint::input::run_input_with_frontend_route_extensions(
+        dynamo_llm::entrypoint::input::run_input_with_plugins_and_extensions(
             distributed_runtime.inner.clone(),
             input_enum,
             engine_config.inner,
+            plugins,
             frontend_route_extensions,
         )
         .await
@@ -1085,8 +1093,8 @@ fn validate_router_plugin_input(
         if !is_kv_routing {
             return Err("linked router plugins require --router-mode kv");
         }
-        if !matches!(input, Input::Http) {
-            return Err("linked router plugins require HTTP frontend input");
+        if matches!(input, Input::Endpoint(_)) {
+            return Err("linked router plugins require a frontend input");
         }
     }
     Ok(())
@@ -1149,13 +1157,18 @@ mod plugin_input_tests {
         let plugins = RouterPlugins::default()
             .with_worker_selection(dynamo_router_policies::default_factory());
         assert!(validate_router_plugin_input(&plugins, &Input::Http, true).is_ok());
+        assert!(validate_router_plugin_input(&plugins, &Input::Grpc, true).is_ok());
         assert_eq!(
             validate_router_plugin_input(&plugins, &Input::Http, false),
             Err("linked router plugins require --router-mode kv")
         );
         assert_eq!(
-            validate_router_plugin_input(&plugins, &Input::Grpc, true),
-            Err("linked router plugins require HTTP frontend input")
+            validate_router_plugin_input(
+                &plugins,
+                &Input::Endpoint("dyn://ns.comp.ep".to_string()),
+                true,
+            ),
+            Err("linked router plugins require a frontend input")
         );
     }
 }
