@@ -29,7 +29,7 @@ spec:
       spec:
         containers:
         - name: main
-          image: nvcr.io/nvidia/ai-dynamo/vllm-runtime-nightly:20261107-403ead2@sha256:d4720315eb5ad855d015b4da1f4b55bdaa26b065bc729e2de788829494ee3ee8
+          image: nvcr.io/nvidia/ai-dynamo/vllm-runtime-nightly:20261203-9d6fc17@sha256:b85e821c25ebcac26194c35603fe55d6cb17e890697a7e6a60eb21a5dcfbee30
           imagePullPolicy: IfNotPresent
           command:
           - python3
@@ -95,7 +95,7 @@ spec:
         terminationGracePeriodSeconds: 60
         containers:
         - name: main
-          image: nvcr.io/nvidia/ai-dynamo/vllm-runtime-nightly:20261107-403ead2@sha256:d4720315eb5ad855d015b4da1f4b55bdaa26b065bc729e2de788829494ee3ee8
+          image: nvcr.io/nvidia/ai-dynamo/vllm-runtime-nightly:20261203-9d6fc17@sha256:b85e821c25ebcac26194c35603fe55d6cb17e890697a7e6a60eb21a5dcfbee30
           imagePullPolicy: IfNotPresent
           startupProbe:
             httpGet:
@@ -123,6 +123,9 @@ spec:
           - '4'
           - --max-model-len
           - '1048576'
+          # vLLM 0.34 defaults to 1.0 (extensible KV cache); the published H200 numbers were measured at 0.9.
+          - --gpu-memory-utilization
+          - '0.9'
           - --reasoning-parser
           - deepseek_v41
           - --dyn-reasoning-parser
