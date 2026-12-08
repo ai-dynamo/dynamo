@@ -86,6 +86,13 @@ fn reject_self_connect(stream: &TcpStream) -> io::Result<()> {
     ))
 }
 
+/// A plaintext TCP channel that connects on first use and again after its connection fails,
+/// for a caller that probes an engine that may be down. It dials through the pool's
+/// connector, so a loopback connect made before the engine listens cannot connect to itself.
+pub fn lazy_channel(endpoint: &Endpoint) -> Channel {
+    endpoint.connect_with_connector_lazy(RejectSelfConnect::new())
+}
+
 /// Connected channels distributed in round-robin order.
 pub struct GrpcChannelPool {
     channels: Vec<Channel>,

@@ -16,6 +16,7 @@ use dynamo_backend_common::{
     direct::{DirectEngineFactory, DirectEngineSpec},
     error::{cannot_connect, engine_shutdown, invalid_argument},
     experimental::actions::{ActionEngine, ActionFrame, ActionFrameKind, ActionResponse},
+    transport::lazy_channel,
 };
 use dynamo_runtime::{
     engine::{AsyncEngineContextProvider, ResponseStream},
@@ -120,13 +121,14 @@ pub fn direct_pool(
     let clients: Vec<_> = urls
         .into_iter()
         .map(|url| {
-            let endpoint =
-                Endpoint::from_shared(url).map_err(|e| invalid_argument(e.to_string()))?;
-            Ok(
-                Client::new(endpoint.connect_timeout(PROBE_TIMEOUT).connect_lazy())
-                    .max_encoding_message_size(MAX_RPC_BYTES)
-                    .max_decoding_message_size(MAX_RPC_BYTES),
-            )
+            let endpoint = Endpoint::from_shared(url)
+                .map_err(|e| invalid_argument(e.to_string()))?
+                .connect_timeout(PROBE_TIMEOUT);
+            // The host probes a scheduler that is down every 1 to 30 s, so dial through
+            // the shared connector, which rejects a loopback socket connected to itself.
+            Ok(Client::new(lazy_channel(&endpoint))
+                .max_encoding_message_size(MAX_RPC_BYTES)
+                .max_decoding_message_size(MAX_RPC_BYTES))
         })
         .collect::<Result<_, DynamoError>>()?;
     if clients.is_empty() || model.is_empty() {
