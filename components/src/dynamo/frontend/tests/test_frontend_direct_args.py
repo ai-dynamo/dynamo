@@ -75,7 +75,7 @@ def test_direct_mode_has_no_shared_indexer(flag: str) -> None:
         )
 
 
-def test_direct_backend_names_any_linked_engine_type() -> None:
+def test_direct_backend_is_not_checked_by_the_parser() -> None:
     # The linked engine plugins are checked when the frontend starts, not here.
     config = parse_frontend_config(
         ["--direct", "--engine-url", "http://a:30001", "--direct-backend", "toy"]

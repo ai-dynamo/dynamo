@@ -15,7 +15,7 @@ use pyo3::{
 use pyo3_async_runtimes::TaskLocals;
 
 use dynamo_backend_common::admission_gate::WorkerAdmissionGate;
-use dynamo_backend_common::direct::{DirectEngineOptions, DirectEngineSpec};
+use dynamo_backend_common::direct::{DirectEngineFactory, DirectEngineOptions, DirectEngineSpec};
 use dynamo_backend_common::plugins::{self, EngineParameters, host::EnginePluginRegistryHostExt};
 use dynamo_discovery::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine;
 use dynamo_discovery::{ChatEngineFactoryCallback, PrefillRoutedEngine};
@@ -908,17 +908,26 @@ async fn serve_direct_engines(
         namespace,
         model_path,
     };
-    let engine = dynamo_engine_plugins::engine_plugin_registry()
-        .resolve(
-            plugins::EngineHost::Direct,
-            &direct.backend,
-            &EngineParameters::empty(),
-        )
-        .map_err(|error| anyhow::anyhow!("--direct-backend: {error}"))?;
-    let factory = plugins::host::direct_engine_factory(engine, options);
+    let factory = direct_engine_factory(&direct.backend, options)?;
     let specs = direct_engine_specs(&direct.urls)?;
     dynamo_backend_common::direct::serve_direct_engines(drt, specs, factory).await?;
     Ok(())
+}
+
+/// The factory for the engine type `--direct-backend` names, from the engine plugins linked
+/// into this build. An unknown type, or one that does not list the direct host, fails startup.
+fn direct_engine_factory(
+    backend: &str,
+    options: DirectEngineOptions,
+) -> anyhow::Result<DirectEngineFactory> {
+    let engine = dynamo_engine_plugins::engine_plugin_registry()
+        .resolve(
+            plugins::EngineHost::Direct,
+            backend,
+            &EngineParameters::empty(),
+        )
+        .map_err(|error| anyhow::anyhow!("--direct-backend: {error}"))?;
+    Ok(plugins::host::direct_engine_factory(engine, options))
 }
 
 /// The namespace direct engines register in: the one this frontend's model
@@ -1124,6 +1133,21 @@ mod direct_engine_tests {
 
         let rejected = direct_engine_specs(&["https://engine:30001".to_string()]).unwrap_err();
         assert!(rejected.to_string().contains("--engine-url"), "{rejected}");
+    }
+
+    #[test]
+    fn an_unknown_direct_backend_fails_with_the_linked_engine_types() {
+        let options = DirectEngineOptions::default();
+        assert!(direct_engine_factory("sglang", options.clone()).is_ok());
+        let Err(error) = direct_engine_factory("toy", options) else {
+            panic!("an engine type that is not linked must not resolve");
+        };
+        let error = error.to_string();
+        assert!(
+            error.starts_with(r#"--direct-backend: unknown engine type "toy"; available: "#),
+            "{error}"
+        );
+        assert!(error.contains("sglang"), "{error}");
     }
 
     #[test]
