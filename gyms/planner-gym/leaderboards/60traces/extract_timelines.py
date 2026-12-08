@@ -822,7 +822,11 @@ def main():
     elif args.command == "reduce":
         result = find_and_reduce(args.manifest, args.search, args.output)
     else:
-        result = import_timelines(args.directory, args.inputs)
+        # A publication copies the inputs, merges into the copy and replaces
+        # the files that differ. An import that ran in between would be
+        # replaced with them, so it waits for the publication's lock.
+        with exclusive(args.inputs):
+            result = import_timelines(args.directory, args.inputs)
     print(json.dumps(result, indent=1), flush=True)
 
 

@@ -407,6 +407,37 @@ def test_one_import_at_a_time_merges_into_the_saved_series(tmp_path, report):
     assert finished.is_set() and path.read_bytes() == before
 
 
+@pytest.mark.timeout(120)
+def test_the_import_command_waits_for_a_publication(tmp_path, monkeypatch, capsys):
+    """A publication replaces the input files; an import in between would be lost."""
+    inputs = tmp_path / "inputs"
+    shutil.copytree(ROOT / "inputs", inputs)
+    before = (inputs / "timelines.json").read_bytes()
+    incoming = tmp_path / "incoming"
+    incoming.mkdir()
+    monkeypatch.setattr(
+        "sys.argv",
+        ["extract_timelines.py", "import", str(incoming), "--inputs", str(inputs)],
+    )
+    finished = threading.Event()
+
+    def run():
+        extract_timelines.main()
+        finished.set()
+
+    descriptor = os.open(lock_path(inputs), os.O_RDONLY | os.O_CREAT, 0o644)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        worker = threading.Thread(target=run)
+        worker.start()
+        assert not finished.wait(1)
+    finally:
+        os.close(descriptor)
+    worker.join(60)
+    assert finished.is_set() and (inputs / "timelines.json").read_bytes() == before
+    assert json.loads(capsys.readouterr().out)["rejected"] == {}
+
+
 def test_traces_page_is_written_checked_and_linked_only_when_built(tmp_path, report):
     view = make_trace_view(ROOT / "inputs", report)
     write_report(report, tmp_path / "with", trace_view=view)

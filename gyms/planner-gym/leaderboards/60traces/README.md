@@ -180,7 +180,8 @@ and `session.tar.gz` files, matches them to selected results by content, and
 writes `summary.json` listing the runs it found none for. It hashes the bytes
 it reduces, so a file that is replaced while it is read is rejected. A reduced
 run in the output directory is kept only if `import` would still take it.
-Imports into one inputs directory take turns. `collect_timelines.sh
+Imports into one inputs directory take turns, and an import waits for a
+publication into it. `collect_timelines.sh
 HOST REMOTE_PYTHON SEARCH_DIR...` runs these steps over SSH; each collection
 reduces into a remote directory of its own.
 
