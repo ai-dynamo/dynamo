@@ -383,6 +383,23 @@ impl UnifiedRequestPolicy {
             && starting_state == UnifiedParserStartingState::Response
             && matches!(mode, UnifiedToolOutputMode::Native)
     }
+
+    /// The closer of the outer reasoning block a structured response's JSON
+    /// document follows, when the output does not start in the answer. The
+    /// parser handles the reasoning; the document after the closer bypasses it.
+    fn structured_json_reasoning_closer(
+        self,
+        family: &str,
+        starting_state: UnifiedParserStartingState,
+        mode: &UnifiedToolOutputMode,
+    ) -> Option<&'static str> {
+        if starting_state == UnifiedParserStartingState::Response
+            || !self.owns_structured_json(UnifiedParserStartingState::Response, mode)
+        {
+            return None;
+        }
+        reasoning_marker_pair(family).map(|(_, closer)| closer)
+    }
 }
 
 /// Protect literal markers inside the leading JSON document. Parse any suffix normally.
@@ -2439,6 +2456,9 @@ pub struct ChoiceState {
     parse_error: Option<anyhow::Error>,
     /// Leading JSON document of a structured response, while open.
     structured_json: Option<StructuredJsonDocument>,
+    /// Reasoning closer after which a structured response's JSON document
+    /// starts, with any held bytes that may begin it.
+    structured_json_after: Option<(&'static str, String)>,
 }
 
 impl ChoiceState {
@@ -2614,6 +2634,7 @@ impl ChoiceState {
             failed: false,
             parse_error: None,
             structured_json: None,
+            structured_json_after: None,
         })
     }
 
@@ -2649,9 +2670,32 @@ impl ChoiceState {
         self.structured_json = Some(StructuredJsonDocument::default());
     }
 
+    fn own_structured_json_document_after(&mut self, closer: &'static str) {
+        self.structured_json_after = Some((closer, String::new()));
+    }
+
     pub fn push(&mut self, text: &str) -> Vec<UnifiedParserEvent> {
         if self.failed {
             return text_delta(text.to_string());
+        }
+        if let Some((closer, mut held)) = self.structured_json_after.take() {
+            held.push_str(text);
+            if let Some(at) = held.find(closer) {
+                let end = at + closer.len();
+                let mut events = self.push(&held[..end]);
+                self.own_structured_json_document();
+                events.extend(self.push(&held[end..]));
+                return events;
+            }
+            // Hold a suffix that may begin the closer, so a split closer is still found.
+            let start = (1..closer.len())
+                .rev()
+                .find(|length| held.ends_with(&closer[..*length]))
+                .map_or(held.len(), |length| held.len() - length);
+            let events = self.push(&held[..start]);
+            held.drain(..start);
+            self.structured_json_after = Some((closer, held));
+            return events;
         }
         if let Some(document) = self.structured_json.as_mut() {
             let (end, closed) = match document.scan(text) {
@@ -2887,6 +2931,14 @@ impl ChoiceState {
     }
 
     fn finish_with_eos(&mut self, confirmed_eos: bool) -> Vec<UnifiedParserEvent> {
+        // A held partial reasoning closer is parsed normally.
+        if let Some((_, held)) = self.structured_json_after.take()
+            && !held.is_empty()
+        {
+            let mut events = self.push(&held);
+            events.extend(self.finish_with_eos(confirmed_eos));
+            return events;
+        }
         // Input that never confirmed a JSON root is parsed normally.
         if let Some(document) = self.structured_json.take()
             && !document.held.is_empty()
@@ -3587,14 +3639,21 @@ fn parse_complete_in_mode(
         .flatten()
         .unwrap_or(content.len());
     let starting_state = policy.batch_starting_state(family, &content[..retained])?;
-    let structured_json_end = if policy.owns_structured_json(starting_state, &effective_mode) {
-        match StructuredJsonDocument::default().scan(&content[..retained]) {
-            JsonDocumentScan::Open => retained,
-            JsonDocumentScan::Closed(end) | JsonDocumentScan::Native(end) => end,
-            JsonDocumentScan::Pending | JsonDocumentScan::NotJson => 0,
-        }
+    // The JSON document starts the output, or follows the outer reasoning closer.
+    let structured_json_start = if policy.owns_structured_json(starting_state, &effective_mode) {
+        Some(0)
     } else {
-        0
+        policy
+            .structured_json_reasoning_closer(family, starting_state, &effective_mode)
+            .and_then(|closer| content[..retained].find(closer).map(|at| at + closer.len()))
+    };
+    let (structured_json_start, structured_json_end) = match structured_json_start {
+        Some(start) => match StructuredJsonDocument::default().scan(&content[start..retained]) {
+            JsonDocumentScan::Open => (start, retained),
+            JsonDocumentScan::Closed(end) | JsonDocumentScan::Native(end) => (start, start + end),
+            JsonDocumentScan::Pending | JsonDocumentScan::NotJson => (0, 0),
+        },
+        None => (0, 0),
     };
     let init = UnifiedParserInit {
         prompt_token_ids: if family == "gpt_oss"
@@ -3619,7 +3678,13 @@ fn parse_complete_in_mode(
     let mut text = String::new();
     let mut reasoning = String::new();
     let mut tool_calls = Vec::new();
-    let (structured_json, parser_input) = content.split_at(structured_json_end);
+    let (outer_reasoning, rest) = content.split_at(structured_json_start);
+    let (structured_json, parser_input) =
+        rest.split_at(structured_json_end - structured_json_start);
+    let mut output = UnifiedParserOutput::default();
+    if !outer_reasoning.is_empty() {
+        parser.parse_into(outer_reasoning, &mut output)?;
+    }
     let mut parsed = UnifiedParserOutput::default();
     parser.parse_into(parser_input, &mut parsed)?;
     let incomplete_native_call = if glm_native {
@@ -3632,7 +3697,6 @@ fn parse_complete_in_mode(
         });
         false
     };
-    let mut output = UnifiedParserOutput::default();
     output.push_text(structured_json);
     output.append(&mut parsed);
     let completed_indices: HashSet<_> = output
@@ -4930,14 +4994,20 @@ where
                         };
                         let cache = if uses_request_prefill { harmony_prefill_cache.as_mut() } else { None };
                         // Only a new choice may start a new JSON document.
+                        let detoured = records.get(&original.index).is_some_and(|record| record.detoured);
                         let owns_structured_json = policy
                             .owns_structured_json(choice_prefill.starting_state, &mode)
-                            && !records.get(&original.index).is_some_and(|record| record.detoured);
+                            && !detoured;
+                        let structured_json_closer = policy
+                            .structured_json_reasoning_closer(family, choice_prefill.starting_state, &mode)
+                            .filter(|_| !detoured);
                         match ChoiceState::new_with_prefill_cache(family, &tools, choice_prefill, mode, guided_streaming, argument_framing, cache) {
                             Ok(mut state) => {
                                 state.preserve_message_phases(family == MUSE_SPARK_UNIFIED_FAMILY);
                                 if owns_structured_json {
                                     state.own_structured_json_document();
+                                } else if let Some(closer) = structured_json_closer {
+                                    state.own_structured_json_document_after(closer);
                                 }
                                 // Only a successful checkpoint replaces the request seed.
                                 // Detours use a fresh response parser and never this seed.
@@ -11588,6 +11658,7 @@ pub(crate) mod tests {
             failed: false,
             parse_error: None,
             structured_json: None,
+            structured_json_after: None,
         };
 
         assert_eq!(
@@ -15899,46 +15970,97 @@ pub(crate) mod tests {
             ..Default::default()
         };
         let tools = weather_tools();
-        let reasoning_then_json = "{private thought}</think>{\"answer\":42}";
-        let batch = parse_complete_with_policy(
-            "qwen3",
-            reasoning_then_json,
-            &GuidedToolConstraint::None,
-            &tools,
-            policy,
-        )
-        .unwrap();
-        assert_eq!(batch.reasoning, "{private thought}");
-        assert_eq!(batch.text, "{\"answer\":42}");
-
-        let streamed = apply_stream_with_policy(
-            futures::stream::iter(vec![chunk(reasoning_then_json, true)]),
-            Some(tools.clone()),
-            GuidedToolConstraint::None,
-            stream_prefill("qwen3", true),
-            "qwen3",
-            false,
-            policy,
-        )
-        .collect::<Vec<_>>()
-        .await;
-        let streamed_choices = collect_choices(&streamed);
-        let streamed_text: String = streamed_choices
-            .iter()
-            .filter_map(|choice| match &choice.delta.content {
-                Some(ChatCompletionMessageContent::Text(text)) => Some(text.as_str()),
-                _ => None,
-            })
-            .collect();
-        let streamed_reasoning: String = streamed_choices
-            .iter()
-            .filter_map(|choice| choice.delta.reasoning_content.as_deref())
-            .collect();
-        assert_eq!(
-            streamed_reasoning, "{private thought}",
-            "streamed content was {streamed_text:?}"
-        );
-        assert_eq!(streamed_text, "{\"answer\":42}");
+        let minimax_json = r#"{"city":"Zürich 🙂","note":"</mm:think>","n":"a\"<mm:think>\\"}"#;
+        let minimax_reasoning = format!("Plan.</mm:think>{minimax_json}");
+        let minimax_opened = format!("<mm:think>{minimax_reasoning}");
+        // (family, stream prefill, raw output, reasoning, answer)
+        let cases = [
+            (
+                "qwen3",
+                stream_prefill("qwen3", true),
+                "{private thought}</think>{\"answer\":42}",
+                "{private thought}",
+                "{\"answer\":42}",
+            ),
+            // Delimiters inside the JSON answer after the reasoning block stay text.
+            (
+                "minimax_m3",
+                UnifiedParserStartingState::Reasoning,
+                minimax_reasoning.as_str(),
+                "Plan.",
+                minimax_json,
+            ),
+            (
+                "minimax_m3",
+                UnifiedParserStartingState::None,
+                minimax_opened.as_str(),
+                "Plan.",
+                minimax_json,
+            ),
+            (
+                "qwen3",
+                UnifiedParserStartingState::Reasoning,
+                "plan</think>{\"note\":\"</think><think>\"}",
+                "plan",
+                "{\"note\":\"</think><think>\"}",
+            ),
+            // Whitespace after the closer stays content, as the parser leaves it.
+            (
+                "minimax_m3",
+                UnifiedParserStartingState::None,
+                "<mm:think>plan</mm:think>\n\n{\"a\":\"</mm:think>\"}",
+                "plan",
+                "\n\n{\"a\":\"</mm:think>\"}",
+            ),
+        ];
+        for (family, prefill, raw, reasoning, answer) in cases {
+            let batch = parse_complete_with_policy(
+                family,
+                raw,
+                &GuidedToolConstraint::None,
+                &tools,
+                policy,
+            )
+            .unwrap();
+            assert_eq!(
+                (batch.reasoning.as_str(), batch.text.as_str()),
+                (reasoning, answer),
+                "{family} batch {raw:?}"
+            );
+            for split in (0..=raw.len()).filter(|split| raw.is_char_boundary(*split)) {
+                let streamed = apply_stream_with_policy(
+                    futures::stream::iter(vec![
+                        chunk(&raw[..split], false),
+                        chunk(&raw[split..], true),
+                    ]),
+                    Some(tools.clone()),
+                    GuidedToolConstraint::None,
+                    prefill,
+                    family,
+                    false,
+                    policy,
+                )
+                .collect::<Vec<_>>()
+                .await;
+                let streamed_choices = collect_choices(&streamed);
+                let streamed_text: String = streamed_choices
+                    .iter()
+                    .filter_map(|choice| match &choice.delta.content {
+                        Some(ChatCompletionMessageContent::Text(text)) => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                let streamed_reasoning: String = streamed_choices
+                    .iter()
+                    .filter_map(|choice| choice.delta.reasoning_content.as_deref())
+                    .collect();
+                assert_eq!(
+                    (streamed_reasoning.as_str(), streamed_text.as_str()),
+                    (reasoning, answer),
+                    "{family} {prefill:?} split {split} {raw:?}"
+                );
+            }
+        }
     }
 
     #[test]

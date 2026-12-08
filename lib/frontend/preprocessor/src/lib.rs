@@ -2644,6 +2644,13 @@ impl OpenAIPreprocessor {
         })
     }
 
+    /// Whether the answer is a JSON document whose strings the response parser
+    /// must keep verbatim: a JSON `response_format` or a top-level `guided_json`.
+    /// Reasoning and grammar gates read [`Self::has_structured_response_format`].
+    pub(crate) fn answers_with_json_document(request: &NvCreateChatCompletionRequest) -> bool {
+        Self::has_structured_response_format(request) || request.common.guided_json.is_some()
+    }
+
     /// Match the rendered prompt's reasoning mode before selecting SGLang NativeGrammar.
     fn sglang_effective_reasoning_enabled(
         reasoning_parser: Option<&str>,
@@ -6220,7 +6227,7 @@ impl OpenAIPreprocessor {
             // migrate equivalent batch/stream branches together while preserving legacy/v2 behavior.
             let policy = unified_parser::UnifiedRequestPolicy {
                 reasoning_disabled,
-                structured_response: Self::has_structured_response_format(request),
+                structured_response: Self::answers_with_json_document(request),
                 multiple_choices: request.inner.n.unwrap_or(1) > 1,
             };
             let prefill = policy.resolve_stream_prefill(
@@ -6261,7 +6268,7 @@ impl OpenAIPreprocessor {
             let family = *family;
             let tool_call_parsing_enabled = Self::tool_call_parsing_enabled(request);
             // Some models emit native tool calls without a separate tool constraint.
-            let unified: Pin<Box<dyn Stream<Item = _> + Send>> = if policy.structured_response
+            let unified: Pin<Box<dyn Stream<Item = _> + Send>> = if is_structured_response
                 && !tool_call_parsing_enabled
                 && matches!(
                     guided_tool_constraint,
@@ -9073,7 +9080,7 @@ impl
                         self.tool_call_parser.clone(),
                         self.runtime_config.reasoning_parser.clone(),
                     );
-                    options.structured_response = Self::has_structured_response_format(&request);
+                    options.structured_response = Self::answers_with_json_document(&request);
                     options.tool_choice = request.inner.tool_choice.clone();
                     options.guided_tool_constraint = guided_tool_constraint.clone();
                     options.parallel_tool_calls = request.inner.parallel_tool_calls;
@@ -19113,14 +19120,18 @@ mod tests {
     }
 
     /// The model output as one backend chunk, and as 2-byte chunks so every
-    /// marker and JSON boundary also arrives split.
+    /// marker and JSON boundary also arrives split. A multi-byte character is
+    /// its own chunk.
     fn minimax_m3_backend_chunkings(model_output: &str) -> Vec<(&'static str, Vec<&str>)> {
-        assert!(model_output.is_ascii());
-        let pieces = model_output
-            .as_bytes()
-            .chunks(2)
-            .map(|piece| std::str::from_utf8(piece).unwrap())
-            .collect();
+        let mut pieces = Vec::new();
+        let mut start = 0;
+        for (at, character) in model_output.char_indices() {
+            if at > start && at + character.len_utf8() - start > 2 {
+                pieces.push(&model_output[start..at]);
+                start = at;
+            }
+        }
+        pieces.push(&model_output[start..]);
         vec![("whole", vec![model_output]), ("2-byte", pieces)]
     }
 
@@ -19496,6 +19507,85 @@ mod tests {
                 ("", "hmm</mm:th"),
             ),
         ];
+        assert_eq!(
+            minimax_m3_mismatched_rows(rows, MiniMaxM3StreamEnd::Stop).await,
+            Vec::<(String, (String, String))>::new(),
+            "rows whose (content, reasoning_content) was wrong"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_minimax_m3_json_answer_keeps_literal_think_markers() {
+        // The parser version is process-global; run with the default (no DYN_PARSER_VERSION).
+        if crate::test_utils::run_isolated(
+            concat!(
+                module_path!(),
+                "::test_minimax_m3_json_answer_keeps_literal_think_markers"
+            ),
+            &[],
+        ) {
+            return;
+        }
+        // A thinking delimiter inside a JSON string is answer text, both when
+        // the JSON is the whole answer and when it follows a reasoning block.
+        let guided_json = serde_json::json!({"guided_json": {"type": "object"}});
+        let response_format = serde_json::json!({"response_format": {
+            "type": "json_schema",
+            "json_schema": {"name": "s", "schema": {"type": "object"}}
+        }});
+        let with_control = |body: &serde_json::Value, control: &str| {
+            let control = minimax_m3_thinking_controls()
+                .into_iter()
+                .find(|(label, _)| *label == control)
+                .unwrap()
+                .1;
+            minimax_m3_merge_body(body.clone(), &control)
+        };
+        let closer = r#"{"city":"Zürich 🙂","note":"</mm:think>"}"#;
+        let escaped = r#"{"note":"a\"</mm:think>\\"}"#;
+        let opener = r#"{"note":"<mm:think>x"}"#;
+        let ordinary = r#"{"city":"Paris"}"#;
+        let after_reasoning = |answer: &str| format!("<mm:think>Plan.</mm:think>{answer}");
+        let mut rows = Vec::new();
+        for control in [
+            "thinking_mode=adaptive",
+            "thinking_mode=disabled",
+            "no thinking control",
+        ] {
+            for answer in [closer, escaped, opener, ordinary] {
+                rows.push((
+                    format!("guided_json {control} {answer}"),
+                    with_control(&guided_json, control),
+                    answer.to_string(),
+                    (answer, ""),
+                ));
+            }
+        }
+        for (field, body) in [
+            ("guided_json", &guided_json),
+            ("response_format", &response_format),
+        ] {
+            for answer in [closer, escaped, opener, ordinary] {
+                rows.push((
+                    format!("{field} adaptive after reasoning {answer}"),
+                    with_control(body, "thinking_mode=adaptive"),
+                    after_reasoning(answer),
+                    (answer, "Plan."),
+                ));
+            }
+        }
+        rows.push((
+            "response_format adaptive".to_string(),
+            with_control(&response_format, "thinking_mode=adaptive"),
+            closer.to_string(),
+            (closer, ""),
+        ));
+        let rows = rows
+            .iter()
+            .map(|(label, body, output, expected)| {
+                (label.clone(), body.clone(), output.as_str(), *expected)
+            })
+            .collect();
         assert_eq!(
             minimax_m3_mismatched_rows(rows, MiniMaxM3StreamEnd::Stop).await,
             Vec::<(String, (String, String))>::new(),
