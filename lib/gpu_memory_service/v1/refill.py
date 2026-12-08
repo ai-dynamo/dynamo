@@ -135,6 +135,18 @@ class _Child:
         """The exit status, or None while it runs."""
         return None if self._process is None else self._process.poll()
 
+    def wait(self) -> int | None:
+        """Wait for the child to end.
+
+        Returns:
+            Its exit status, or None when stop() ended it or it never started.
+        """
+        process = self._process
+        if process is None:
+            return None
+        status = process.wait()
+        return None if self._process is not process else status
+
     def stop(self) -> None:
         if self._process is None:
             return
@@ -203,6 +215,7 @@ class Donor:
         self._cuda_device = cuda_device
         self._source_key = config.source_key
         self._child: _Child | None = None
+        self._watcher: threading.Thread | None = None
 
     def _argv(self) -> list[str]:
         """The child's argv for the GPU the rank has now, as a restore may move it."""
@@ -216,14 +229,33 @@ class Donor:
         ]
 
     def start(self) -> None:
+        """Start the donor, and a thread that reports it if it dies unstopped."""
         if self._child is not None and self._child.running:
             raise RuntimeError("GMS V1 donor is already running")
         self._child = _Child(self._argv())
         self._child.start()
+        self._watcher = threading.Thread(
+            target=self._report_exit, args=(self._child,), daemon=True
+        )
+        self._watcher.start()
+
+    def _report_exit(self, child: _Child) -> None:
+        """Log at error level when ``child`` ends without stop()."""
+        if (status := child.wait()) is not None:
+            logger.error(
+                "GMS V1 donor for %s exited with %d; peers restoring from this "
+                "rank wait %s, then reload their weights from files",
+                self._source_key,
+                status,
+                WAIT_ENV,
+            )
 
     def stop(self) -> None:
+        """Stop the donor and its watcher."""
         if self._child is not None:
             self._child.stop()
+        if self._watcher is not None:
+            self._watcher.join()
 
 
 def region_checksums(regions: Mapping[int, int], device: int) -> dict[int, int]:

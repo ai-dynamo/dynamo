@@ -101,10 +101,11 @@ def _refilling_client(monkeypatch, *, granted=GrantedLockType.RW):
     client._weights.lock_type = granted
     client._weight_sums = {}
     monkeypatch.setattr(client, "_raise_if_allocator_failed", Mock())
-    monkeypatch.setattr(torch.cuda, "empty_cache", Mock())
+    monkeypatch.setattr(torch.cuda, "empty_cache", calls.empty_cache)
     monkeypatch.setattr(mempool_module.gc, "collect", Mock())
     sums = iter([{0x1000: 7}, {0x1000: 7}])
-    monkeypatch.setattr(refill, "region_checksums", lambda regions, device: next(sums))
+    calls.region_checksums.side_effect = lambda regions, device: next(sums)
+    monkeypatch.setattr(refill, "region_checksums", calls.region_checksums)
     monkeypatch.setattr(refill, "fill_from_peer", calls.fill)
     return client, calls
 
@@ -114,11 +115,15 @@ def _names(calls):
 
 
 def test_weight_free_suspend_and_refill(monkeypatch):
-    """Suspend stops serving and the server; resume fills, checks, then commits."""
+    """Suspend stops serving and the server, and releases the checksum's
+    temporaries before the checkpoint; resume fills, checks, then commits."""
     client, calls = _refilling_client(monkeypatch)
     client.suspend()
     assert _names(calls) == [
+        "empty_cache",
         "donor.stop",
+        "region_checksums",
+        "empty_cache",
         "weights.unmap_all_vas",
         "weights.disconnect",
         "kv_cache.unmap_all_vas",
@@ -137,6 +142,7 @@ def test_weight_free_suspend_and_refill(monkeypatch):
         "weights.reallocate_all_handles",
         "weights.remap_all_vas",
         "fill",
+        "region_checksums",
         "weights.commit",
         "donor.start",
     ]

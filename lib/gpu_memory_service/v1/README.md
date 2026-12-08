@@ -245,11 +245,13 @@ With `DYN_GMS_MX_SOURCE_KEY` set, each rank runs its GPU's V1 server as a
 child process, so the weights are freed with it:
 
 - After it commits its weights, the rank serves them to peers under the key
-  (`v1.snapshot.mx_source`).
+  (`v1.snapshot.mx_source`). A donor that exits without being stopped is
+  logged at error level; peers restoring from the rank then wait and reload.
 - Suspend stops serving, takes a position-weighted checksum of every live
   weight region (whole Parameter storage; each 32-bit word times a hash of
-  its index), and stops the server. A process checkpoint then holds no
-  weight memory. The server and donor are children that die with the rank.
+  its index), empties Torch's cache of the checksum's temporaries, and stops
+  the server. A process checkpoint then holds no weight memory. The server
+  and donor are children that die with the rank.
 - Resume starts a fresh server, and the donor after the fill, on the GPU the
   rank has now: a restore can place it on another GPU, so each start reads
   the GPU's UUID and GMS index again. When the weights socket grants RW, the rank

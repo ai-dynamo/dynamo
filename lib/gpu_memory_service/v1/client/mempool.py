@@ -223,6 +223,9 @@ class TorchMempoolMemoryClient:
                 self._weight_sums = refill.region_checksums(
                     self._weights.regions, self._device
                 )
+                # Keep the checksum's temporaries out of the checkpoint.
+                torch.cuda.empty_cache()
+                self._raise_if_allocator_failed()
             self._weights.unmap_all_vas()
             self._weights.disconnect()
             self._kv_cache.unmap_all_vas()

@@ -4,6 +4,7 @@
 import argparse
 import functools
 import importlib
+import logging
 import os
 import pathlib
 import subprocess
@@ -310,6 +311,38 @@ def test_child_is_killed_when_it_ignores_sigterm(monkeypatch, sleeper):
     time.sleep(1.0)
     child.stop()
     assert not child.running
+
+
+def test_donor_that_dies_unstopped_is_reported(monkeypatch, caplog, sleeper):
+    """A donor that exits by itself is logged at error level; one that stop()
+    ends, even while its watcher waits on it, is not."""
+    monkeypatch.setattr(refill, "_STOP_TIMEOUT_S", 0.2)
+    donor = refill.Donor(0, refill.RefillConfig("k", 0.0, 25555))
+    monkeypatch.setattr(donor, "_argv", lambda: ["this_module_does_not_exist"])
+    donor.start()
+    donor._watcher.join(30.0)
+    monkeypatch.setattr(donor, "_argv", lambda: [sleeper])
+    donor.start()
+    time.sleep(1.0)
+    donor.stop()
+    assert [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno == logging.ERROR
+    ] == [
+        "GMS V1 donor for k exited with 1; peers restoring from this rank wait "
+        "DYN_GMS_MX_WAIT_SECS, then reload their weights from files"
+    ]
+
+
+def test_donor_stops_after_a_failed_start(monkeypatch):
+    """stop() after a start that raised, as a later suspend does, raises nothing."""
+    donor = refill.Donor(0, refill.RefillConfig("k", 0.0, 25555))
+    monkeypatch.setattr(donor, "_argv", lambda: ["m"])
+    monkeypatch.setattr(refill._Child, "start", Mock(side_effect=RuntimeError("no")))
+    with pytest.raises(RuntimeError, match="no"):
+        donor.start()
+    donor.stop()
 
 
 def test_child_dies_with_its_parent(sleeper):
