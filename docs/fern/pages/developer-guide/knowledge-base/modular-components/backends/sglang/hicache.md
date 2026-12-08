@@ -170,7 +170,17 @@ python -m dynamo.sglang \
 
 Launch additional workers on other GPUs / hosts with the same Mooncake config so they back to the same cluster.
 
-**Dynamo frontend** — configure the Mooncake event endpoint and enable tier-aware routing:
+**Dynamo frontend** — save the following as `worker-selection.yaml` to credit shared-cache hits when selecting an aggregated worker:
+
+```yaml
+worker_selection:
+  aggregated:
+    type: dynamo-default-cost-fn
+    parameters:
+      shared_cache_multiplier: 0.5
+```
+
+For disaggregated serving, configure `prefill` instead of `aggregated` to credit shared-cache hits in the prefill pool. Start the frontend with the policy file and the Mooncake event endpoint:
 
 ```bash
 DYN_MOONCAKE_KV_EVENTS_ENDPOINT=tcp://mooncake-master.internal:5557 \
@@ -178,7 +188,7 @@ python -m dynamo.frontend \
   --http-port 8000 \
   --router-mode kv \
   --shared-cache-type hicache \
-  --shared-cache-multiplier 0.5
+  --router-policy-config worker-selection.yaml
 ```
 
 ## Configuration
