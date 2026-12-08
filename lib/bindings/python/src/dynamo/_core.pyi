@@ -3275,8 +3275,8 @@ class EntrypointArgs:
             direct_backend: Engine family the frontend dials directly ("sglang" or "policy-scheduler"); set
                 only in --direct mode, where the dynamic engine serves the external
                 engines listed in engine_urls instead of discovered workers
-            engine_urls: Engine gRPC endpoints in --direct mode; each engine
-                reports its own role
+            engine_urls: Engine gRPC endpoints in --direct mode: one per SGLang node,
+                where each engine reports its own role, or one per policy-scheduler replica
             native_tool_call_parser: Tool call parser override for the native chat processor
             native_reasoning_parser: Reasoning parser override for the native chat processor
         """
