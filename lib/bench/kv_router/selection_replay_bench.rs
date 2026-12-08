@@ -271,20 +271,16 @@ fn print_summary(result: &RunResult) {
     });
     // Saturation: what set the rate, with both of the router's shares beside it so a
     // rate set partly by each is visible.
-    let bottleneck = match (
-        result.bottleneck,
-        result.admission_wait_share,
-        result.index_wait_share,
-    ) {
-        (Some(bottleneck), Some(slot), Some(index)) => format!(
+    let percent = |share: Option<f64>| share.unwrap_or(0.0) * 100.0;
+    let bottleneck = result.bottleneck.map_or(String::new(), |bottleneck| {
+        format!(
             "bottleneck {} (waited {:.0}% of the window on an admission slot, {:.0}% on event \
              application), ",
             bottleneck.label(),
-            slot * 100.0,
-            index * 100.0
-        ),
-        _ => String::new(),
-    };
+            percent(result.admission_wait_share),
+            percent(result.index_wait_share)
+        )
+    });
     println!(
         "{mode}: {:.0} req/s admitted, {bottleneck}admission p50 {p50_ms:.3} ms p99 {p99_ms:.3} \
          ms, in-flight median {}, index backlog max {} end {}, kept_up={} {}",

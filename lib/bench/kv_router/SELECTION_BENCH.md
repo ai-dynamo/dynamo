@@ -112,13 +112,21 @@ booked rate is therefore the lower of two ceilings, the selection path's and
 event application's, and `bottleneck` names the one that set it.
 `index_wait_share` is the share of the window the request issuer waited for the
 index with an admission slot free, and `admission_wait_share` the share it
-waited for a slot. `bottleneck` reads `admission_slots` when neither the index
-nor the bench's own threads held requests for more than 5% of the window, and
-`event_application` when the index did, for at least twice as long as the
-bench's threads. The wait for a slot does not decide it: each time the index
-lets requests through again the window refills faster than the router empties
-it, so a run the index paces still waits on slots for much of the window. In
-such a run the booked rate reads a few percent under event application's
+waited for a slot. `bottleneck` reads:
+
+- `bench` when the bench's own threads held requests for more than 5% of the
+  window (`harness_wait_share`, below) and the index for less than twice as
+  long. Neither ceiling was reached, and the run is invalid.
+- `event_application` otherwise, when the index held requests for more than 5%
+  of the window.
+- `admission_slots` otherwise: the selection path's ceiling.
+
+The wait for a slot does not decide it: each time the index lets requests
+through again the window refills faster than the router empties it, so a run
+the index paces still waits on slots for much of the window. That refill counts
+as the bench's wait, and the index has work queued through it, which is why the
+bench is named only when the index held for less than twice as long. In a run
+the index paces, the booked rate reads a few percent under event application's
 ceiling, because its threads idle briefly around each hold. To measure the
 selection path alone, give the index more `router_event_threads`.
 
@@ -132,10 +140,9 @@ from the first window request issued to the last one answered, booked or
 rejected. `harness_wait_share` is the share of the window the bench's own
 threads, not the router, held back: the request issuer's waits on prompt
 preparation and engine actions, each weighted by the larger share of admission
-slots free at its start or its end. The run is invalid, and `bottleneck` reads
-`bench`, when that share is above 5% and more than half of `index_wait_share`.
-Below that, the bench's share is the refill after each hold, which the index
-has work queued through.
+slots free at its start or its end. Above 5% the run is invalid, unless the
+index held requests for at least twice as long (`bottleneck`, above). The three
+shares count waits from the first window request's issue.
 
 In both modes, an index more than 20,000 events behind during the window means
 the router routed on a stale index: the run reports `kept_up=false` ("the index
