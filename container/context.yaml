@@ -85,10 +85,9 @@ dynamo:
 vllm:
   cuda13.0:
     base_image: nvcr.io/nvidia/cuda-dl-base
-    # vLLM v0.35.0rc2 release-repo image (x86_64); switch to vllm/vllm-openai:v0.35.0 once published on Docker Hub.
-    runtime_image: public.ecr.aws/q9t5s3a7/vllm-release-repo
+    runtime_image: vllm/vllm-openai
     base_image_tag: 25.11-cuda13.0-devel-ubuntu24.04
-    runtime_image_tag: c16520179720fa8b49a6c0af2333fee21c33bafc-x86_64
+    runtime_image_tag: v0.35.0
     python_version: "3.14"
     # vLLM-Omni 0.34.0 caps Requires-Python <3.14; re-pin once a v0.35 / Python 3.14 release is published.
     vllm_omni_ref: ""

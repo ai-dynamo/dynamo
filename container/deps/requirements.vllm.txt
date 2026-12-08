@@ -26,7 +26,7 @@ cryptography>=50.0.0
 # to the current patch release. dnspython has no required dependencies.
 dnspython==2.9.2
 imageio-ffmpeg>=0.6.0  # binary skipped per --no-binary directive at top of file
-# vLLM 0.35.0rc2 bundles 0.5.7.post1 (pre-LMCache#6457, reads removed resumed_req_ids);
+# vLLM 0.35.0 bundles 0.5.7.post1 (pre-LMCache#6457, reads removed resumed_req_ids);
 # 0.5.8 fixes LMCacheMPConnector on vLLM 0.34+ and ships working cp314 cuda_ops.
 # CUDA only: stripped for enterprise, XPU, and CPU in vllm_runtime.Dockerfile.
 lmcache==0.5.8
