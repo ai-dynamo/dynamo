@@ -691,9 +691,37 @@ def test_fork_linear_overflow_does_not_mask_a_github_outage(
 
 def _workflow_triggers(workflow: str) -> set[str]:
     """Return the top-level event keys under `on:` in a workflow file."""
-    block = re.search(r"(?:^|\n)on:\n((?:[ \t]+[^\n]*\n|\n)*)", workflow)
+    block = re.search(
+        r"(?:^|\n)on:\n((?:(?:[ \t]+[^\n]*|#[^\n]*)(?:\n|$)|\n)*)", workflow
+    )
     assert block, "the workflow has no multi-line `on:` mapping"
-    return set(re.findall(r"^  ([A-Za-z0-9_-]+):", block.group(1), re.MULTILINE))
+    return {
+        match.group(2)
+        for match in re.finditer(
+            r"""^  (["']?)([A-Za-z0-9_-]+)\1:""",
+            block.group(1),
+            re.MULTILINE,
+        )
+    }
+
+
+def test_workflow_triggers_handles_column_zero_comments_and_quoted_keys() -> None:
+    sample = (
+        "name: Example\n"
+        "on:\n"
+        "  pull_request_target:\n"
+        "    branches: [main]\n"
+        "# column-zero comment inside on:\n"
+        '  "create":\n'
+        "  'pull_request':\n"
+        "jobs:\n"
+        "  check:\n"
+    )
+    assert _workflow_triggers(sample) == {
+        "pull_request_target",
+        "create",
+        "pull_request",
+    }
 
 
 def test_the_check_runs_only_against_main() -> None:
