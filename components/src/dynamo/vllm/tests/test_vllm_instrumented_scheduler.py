@@ -48,11 +48,7 @@ from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
 from vllm.v1.request import Request, RequestStatus  # noqa: E402
 
 try:
-    from vllm.v1.kv_cache_interface import (
-        AttentionSpec,
-        KVCacheGroup,
-        ManagerConfig,
-    )
+    from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup, ManagerConfig
 
     _HAS_KV_CACHE_GROUPS = True
 except ImportError:
@@ -6202,9 +6198,7 @@ def test_kvwarm_native_grid_numbering_preserves_each_execution(
         config = KVCacheConfig(
             num_blocks=num_blocks,
             kv_cache_tensors=[],
-            kv_cache_groups=list(
-                gate.kv_cache_manager.kv_cache_config.kv_cache_groups
-            ),
+            kv_cache_groups=list(gate.kv_cache_manager.kv_cache_config.kv_cache_groups),
         )
         stub.kv_cache_manager = kv_cache_manager.KVCacheManager(
             config,
