@@ -852,11 +852,10 @@ def test_engine_generate_requires_object_sampling_params_for_prefill_override():
             "sampling_params[1].regex",
         ),
     ],
-    ids=["single", "batch"],
+    ids=["object", "list_direct_builder"],
 )
-def test_native_generate_rejects_non_string_regex_sampling_param(
-    sampling_params, label
-):
+def test_worker_builder_rejects_non_string_regex_sampling_param(sampling_params, label):
+    """Check the worker builder; HTTP `/generate` accepts only an object."""
     with pytest.raises(ValueError, match=re.escape(label)):
         build_native_generate_request(
             {"sampling_params": sampling_params},
