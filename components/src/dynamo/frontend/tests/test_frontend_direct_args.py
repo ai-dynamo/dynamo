@@ -19,6 +19,8 @@ def clear_direct_environment(monkeypatch: pytest.MonkeyPatch) -> None:
         "DYN_INTERACTIVE",
         "DYN_KSERVE_GRPC_SERVER",
         "DYN_ROUTER_MODE",
+        "DYN_ROUTER_LOAD_AWARE",
+        "DYN_ROUTER_POLICY_CONFIG",
     ):
         monkeypatch.delenv(name, raising=False)
 
