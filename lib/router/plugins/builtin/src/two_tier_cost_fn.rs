@@ -20,12 +20,12 @@
 //!
 //! In steps 2 and 3, "least loaded" means fewest active requests. With `load: prefill_tokens` it
 //! means fewest whole prefill batches once the request is booked, then fewest active requests: the
-//! worker's booked prefill tokens plus the request's tokens not cached on it, divided by its
-//! prefill budget and rounded down. Less than one batch is one engine step of prefill, so it does
-//! not outweigh request counts. The budget is the worker's `max_num_batched_tokens`; a worker that
-//! reports none or 0 gets the router's default, as the busy thresholds do, which in practice ranks
-//! it by request counts. Step 1 picks by active requests in both modes, since that is what its
-//! gates compare.
+//! worker's booked prefill tokens plus the request's tokens not cached on it (none when the
+//! request does not track prefill tokens), divided by its prefill budget and rounded down. Less
+//! than one batch is one engine step of prefill, so it does not outweigh request counts. The
+//! budget is the worker's `max_num_batched_tokens`; a worker that reports none or 0 gets the
+//! router's default, as the busy thresholds do, which in practice ranks it by request counts.
+//! Step 1 picks by active requests in both modes, since that is what its gates compare.
 //!
 //! The thresholds and selection order are the exact implementation ported from
 //! `experimental/sgl-router`'s `cache_aware_zmq` policy, using Dynamo's authoritative device-KV
@@ -81,8 +81,9 @@ enum Load {
     ActiveRequests,
     /// Fewest whole prefill batches once the request is booked, then fewest active requests. A
     /// worker's batches are its booked prefill tokens plus the request's tokens the host's cache
-    /// estimate does not cover, divided by its `max_num_batched_tokens` and rounded down. A worker
-    /// that reports none or 0 gets the router's default budget, so in practice ranks by requests.
+    /// estimate does not cover (none when the request does not track prefill tokens), divided by
+    /// its `max_num_batched_tokens` and rounded down. A worker that reports none or 0 gets the
+    /// router's default budget, so in practice ranks by requests.
     PrefillTokens,
 }
 
@@ -244,7 +245,12 @@ impl WorkerPicker for TwoTierCostFnPicker {
                     let load = input.load().ok_or_else(|| {
                         WorkerSelectionPolicyError::failed("load input unavailable")
                     })?;
-                    let isl_tokens = request.info().isl_tokens();
+                    // A prompt whose prefill runs elsewhere adds no prefill tokens.
+                    let isl_tokens = if request.tracks_prefill_tokens() {
+                        request.info().isl_tokens()
+                    } else {
+                        0
+                    };
                     for (row, (load, cache)) in load.iter().zip(cache.iter()).enumerate() {
                         let info = input.info(row).ok_or_else(|| {
                             WorkerSelectionPolicyError::failed("worker info unavailable")
@@ -360,7 +366,20 @@ mod tests {
         workers: [(u64, CaseWorker); N],
         config: SelectionConfig,
     ) -> WorkerWithDpRank {
-        let mut case = SelectionCase::new(TEN_BLOCKS, BLOCK_SIZE);
+        select_case(
+            SelectionCase::new(TEN_BLOCKS, BLOCK_SIZE),
+            parameters,
+            workers,
+            config,
+        )
+    }
+
+    fn select_case<const N: usize>(
+        mut case: SelectionCase,
+        parameters: Parameters,
+        workers: [(u64, CaseWorker); N],
+        config: SelectionConfig,
+    ) -> WorkerWithDpRank {
         for (id, worker) in workers {
             case.set_worker(id, worker.total_kv_blocks(1024));
         }
@@ -475,6 +494,24 @@ mod tests {
         );
         assert_eq!(
             select_booked(by_prefill(), [(A, 0, 1, 8031), (B, 0, 3, 0)]),
+            worker(A)
+        );
+    }
+
+    #[test]
+    fn prefill_tokens_ignores_an_untracked_prompt() {
+        // The mirror of the case above: a prompt whose prefill runs elsewhere adds no tokens, so
+        // A's 8,032 booked stay under a batch and its fewer requests win.
+        let booked = |active_requests, prefill_tokens| {
+            CaseWorker::new()
+                .active_requests(active_requests)
+                .active_prefill_tokens(prefill_tokens)
+                .max_num_batched_tokens(BATCH)
+        };
+        let case = SelectionCase::new(TEN_BLOCKS, BLOCK_SIZE).track_prefill_tokens(false);
+        let workers = [(A, booked(1, 8032)), (B, booked(3, 0))];
+        assert_eq!(
+            select_case(case, by_prefill(), workers, SelectionConfig::default()),
             worker(A)
         );
     }
