@@ -504,7 +504,7 @@ without the TTL option provides session identity but does not enable router affi
 
 Each session holds one entry in an affinity table until it has been idle for the TTL. A
 frontend keeps one table per worker set it routes to, including the prefill set in
-disaggregated serving, and each table holds at most `65536` entries by default. A request that
+disaggregated serving, and each table holds at most 131,072 entries by default. A request that
 would start a new session past that limit fails as resource exhausted (HTTP 529 by default)
 until an idle session expires. To admit more concurrent sessions, such as one per
 reinforcement-learning rollout, set `--router-session-affinity-max-entries` or
