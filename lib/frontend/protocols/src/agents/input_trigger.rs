@@ -43,10 +43,8 @@ fn classify_create_chat_completion_request(request: &CreateChatCompletionRequest
         ChatCompletionRequestMessage::Tool(_) | ChatCompletionRequestMessage::Function(_) => {
             InputTrigger::ToolResult
         }
-        ChatCompletionRequestMessage::Assistant(_) => InputTrigger::Other,
-        ChatCompletionRequestMessage::System(_) | ChatCompletionRequestMessage::Developer(_) => {
-            InputTrigger::Other
-        }
+        // Assistant and instruction roles do not initiate a user/tool turn.
+        _ => InputTrigger::Other,
     }
 }
 

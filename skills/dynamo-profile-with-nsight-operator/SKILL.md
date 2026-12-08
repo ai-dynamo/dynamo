@@ -1,11 +1,11 @@
 ---
-name: profile-with-nsight-operator
+name: dynamo-profile-with-nsight-operator
 description: >-
   Use to profile, trace, or run Nsight Systems (nsys) on a Dynamo frontend, router, or worker on Kubernetes.
   Inspect pod labels with kubectl, configure and unconfigure Nsight Operator profiling with nsight_operator_dynamo.py
   or manage a per-test profile config, check recreated pods and gateway readiness, capture timed nsys windows with
-  nsight_operator.py, and poll, download, and verify reports for every expected pod. Use deploy-dynamo-recipe for
-  bring-up and troubleshoot-dynamo for failed deployments.
+  nsight_operator.py, and poll, download, and verify reports for every expected pod. Use dynamo-deploy-recipe for
+  bring-up and dynamo-troubleshoot for failed deployments.
 license: Apache-2.0
 metadata:
   author: NVIDIA Dynamo Team <dynamo@nvidia.com>
@@ -157,7 +157,7 @@ spec:
 
 Only pods created after the config exists are profiled.
 
-- New DGD: apply the config first, then hand the DGD to `deploy-dynamo-recipe` (ask before applying it).
+- New DGD: apply the config first, then hand the DGD to `dynamo-deploy-recipe` (ask before applying it).
 - Running DGD: ask before restarting its pods. Restarting GPU workers can stall on a full cluster.
 - Wait until every selected pod is Ready. The first profiled pod in a namespace can wait while Nsight's services start.
 
@@ -174,7 +174,7 @@ Only pods created after the config exists are profiled.
   `otlp-converter-*` entries; they are Nsight's OpenTelemetry converter.
 - If a pod is missing, follow Nsight's sidecar injection checks, check the pod's init containers and its
   `nsight-profile.nvidia.com/profiles` annotation, and set `logOutput` on the rule for the process hook's log. Hand
-  pod failures to `troubleshoot-dynamo`.
+  pod failures to `dynamo-troubleshoot`.
 
 ### 5. Capture One Window
 
@@ -262,7 +262,7 @@ python3 nsight_operator_dynamo.py -n "${NAMESPACE}" configure \
 #    On an early failure after configure, run unconfigure, or record that dynamo-profile-config stays applied for
 #    debugging and must be removed afterward.
 "${K[@]}" delete pods -l "${SELECTOR}"
-wait_until 900 pods_ready || { echo "replacement pods not Ready; hand off to troubleshoot-dynamo" >&2; exit 1; }
+wait_until 900 pods_ready || { echo "replacement pods not Ready; hand off to dynamo-troubleshoot" >&2; exit 1; }
 wait_until 600 gateway_ready || { echo "no Nsight gateway in ${NAMESPACE}" >&2; exit 1; }
 check_context
 python3 nsight_operator.py autoconfigure -n "${NAMESPACE}"   # or configure, to keep the storage key off this machine

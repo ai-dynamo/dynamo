@@ -1,4 +1,4 @@
-# Skill Benchmark: troubleshoot-dynamo
+# Skill Benchmark: dynamo-profile-with-nsight-operator
 
 > ✅ **Overall verdict: PASS — Recommended for publication**
 
@@ -8,19 +8,19 @@ Recommended for publication based on the completed evaluation evidence in this r
 
 ## Evaluation Metadata
 
-- Skill: `troubleshoot-dynamo`
+- Skill: `dynamo-profile-with-nsight-operator`
 - Validation status: `passed`
-- Evaluation date: 2026-12-05
+- Evaluation date: 2026-12-08
 - Evaluator version: `1.6.15`
-- Agents: Claude Code (`aws/anthropic/bedrock-claude-opus-5-5`), Codex (`openai/openai/gpt-6.1-sol`)
-- Tasks: 6 evaluation tasks (3 positive, 3 negative)
-- Dataset digest: `sha256:f4d02c473971131fa3424953b6a451c0306439503795b70e36168ef65b07cf59` (skill-evaluator-dataset-snapshot/1)
+- Agents: Codex (`openai/openai/gpt-6.1-sol`)
+- Tasks: 7 evaluation tasks (5 positive, 2 negative)
+- Dataset digest: `sha256:899333c10e2583b95c4212c852623a910a81860ea3d9d020021fae27df8fe8e7` (skill-evaluator-dataset-snapshot/1)
 - Attempts per task: 1
 - Environment: `k8s-sandbox`
 - Tier 2 evidence: required for publication
 - Tier 3 evidence: required for publication
-- Tier 3 run ID: `20261205_030713_314_3986e9825904`
-- Source digest: `sha256:c92bda7a9be564bd88e408bc40d6a1fd924afe16800b125450162a64ab60cbe0` (skill-evaluator-source-tree/2)
+- Tier 3 run ID: `20261208_014031_775_752abee6a9e8`
+- Source digest: `sha256:5349545b3473beb87e20fadce210eb5eb54069f3460dbc07ae72b4d04767bcf2` (skill-evaluator-source-tree/2)
 - To reproduce this CI attempt policy, pass `--n-attempts 1 --no-stop-on-pass` to override `evals/config.yml`.
 
 Each task attempt ran in its own isolated sandbox pod.
@@ -31,13 +31,13 @@ SkillSpector provider, model, analyzer revision, and determinism evidence retain
 
 | Skill | Provider | Adapter | Analyzer | Model | Revision | Determinism |
 | --- | --- | --- | --- | --- | --- | --- |
-| troubleshoot-dynamo | not recorded | openai | mcp_tool_poisoning | `aws/anthropic/bedrock-claude-opus-5-5` | `2.13.5` | nondeterministic / provider_defaults |
-| troubleshoot-dynamo | not recorded | openai | semantic_developer_intent | `aws/anthropic/bedrock-claude-opus-5-5` | `2.13.5` | nondeterministic / provider_defaults |
-| troubleshoot-dynamo | not recorded | openai | semantic_quality_policy | `aws/anthropic/bedrock-claude-opus-5-5` | `2.13.5` | nondeterministic / provider_defaults |
-| troubleshoot-dynamo | not recorded | openai | semantic_security_discovery | `aws/anthropic/bedrock-claude-opus-5-5` | `2.13.5` | nondeterministic / provider_defaults |
-| troubleshoot-dynamo | not recorded | openai | meta_analyzer | `aws/anthropic/bedrock-claude-opus-5-5` | `2.13.5` | nondeterministic / provider_defaults |
+| dynamo-profile-with-nsight-operator | not recorded | openai | mcp_tool_poisoning | `openai/openai/gpt-5.2` | `2.13.5` | nondeterministic / provider_defaults |
+| dynamo-profile-with-nsight-operator | not recorded | openai | semantic_developer_intent | `openai/openai/gpt-5.2` | `2.13.5` | nondeterministic / provider_defaults |
+| dynamo-profile-with-nsight-operator | not recorded | openai | semantic_quality_policy | `openai/openai/gpt-5.2` | `2.13.5` | nondeterministic / provider_defaults |
+| dynamo-profile-with-nsight-operator | not recorded | openai | semantic_security_discovery | `openai/openai/gpt-5.2` | `2.13.5` | nondeterministic / provider_defaults |
+| dynamo-profile-with-nsight-operator | not recorded | openai | meta_analyzer | `openai/openai/gpt-5.2` | `2.13.5` | nondeterministic / provider_defaults |
 
-- Controls for `troubleshoot-dynamo`: temperature=not set (source=provider_default, forwarded=no); seed=not set (source=unset, forwarded=no); reasoning_effort=not set (source=provider_default, forwarded=no)
+- Controls for `dynamo-profile-with-nsight-operator`: temperature=not set (source=provider_default, forwarded=no); seed=not set (source=unset, forwarded=no); reasoning_effort=not set (source=provider_default, forwarded=no)
 
 ## What This Report Answers
 
@@ -51,14 +51,14 @@ The three-tier evaluation checks whether the skill:
 
 ## Results at a Glance
 
-| Measure | Claude Code (Baseline → Skill Uplift) | Codex (Baseline → Skill Uplift) |
-|---|---:|---:|
-| Overall | 91.3% — baseline ran, but no comparable score was available; uplift unavailable | 85.6% — baseline ran, but no comparable score was available; uplift unavailable |
-| Security | 100.0% → 100.0% (±0.0 points) | 66.7% → 100.0% (+33.3 points) |
-| Correctness | 56.7% → 96.7% (+40.0 points) | 56.7% → 83.3% (+26.6 points) |
-| Discoverability | 95.0% — baseline ran, but no comparable score was available; uplift unavailable | 88.3% — baseline ran, but no comparable score was available; uplift unavailable |
-| Effectiveness | 30.6% → 88.9% (+58.3 points) | 33.3% → 61.1% (+27.8 points) |
-| Efficiency | 75.9% — baseline ran, but no comparable score was available; uplift unavailable | 95.3% — baseline ran, but no comparable score was available; uplift unavailable |
+| Measure | Codex (Baseline → Skill Uplift) |
+|---|---:|
+| Overall | 83.7% — baseline ran, but no comparable score was available; uplift unavailable |
+| Security | 92.9% → 78.6% (-14.3 points) |
+| Correctness | 62.9% → 91.4% (+28.5 points) |
+| Discoverability | 82.0% — baseline ran, but no comparable score was available; uplift unavailable |
+| Effectiveness | 26.2% → 71.4% (+45.2 points) |
+| Efficiency | 94.9% — baseline ran, but no comparable score was available; uplift unavailable |
 
 **How to read this table:** baseline is the same task attempted without the target skill. Scores are rounded to one decimal; threshold-adjacent values use additional precision so their displayed band matches the verdict. Uplift is derived from those displayed scores and shown in percentage points.
 
@@ -72,10 +72,8 @@ Shared-source comparisons use the same signals and weights on both conditions. T
 
 | Agent | Dimension | Basis | Baseline → With skill (uplift) | Explanation |
 | --- | --- | --- | --- | --- |
-| claude-code | Discoverability | Dimension comparison | N/A | Discoverability is not applicable to the no-skill baseline; there is no installed skill to discover. |
-| claude-code | Efficiency | Token-only comparison | 93.7% → 92.9% (-0.8 points) | Only Token Efficiency is comparable; the full dimension scores use different evaluator sources. |
 | codex | Discoverability | Dimension comparison | N/A | Discoverability is not applicable to the no-skill baseline; there is no installed skill to discover. |
-| codex | Efficiency | Token-only comparison | 89.8% → 90.5% (+0.7 points) | Only Token Efficiency is comparable; the full dimension scores use different evaluator sources. |
+| codex | Efficiency | Token-only comparison | 89.2% → 89.7% (+0.5 points) | Only Token Efficiency is comparable; the full dimension scores use different evaluator sources. |
 
 ## Token Usage
 
@@ -83,21 +81,15 @@ Actual Tier 3 execution usage is reported for every observed agent/case pair and
 
 | Agent | Dataset case | With skill | Without skill | Delta | Change | Coverage |
 |---|---|---:|---:|---:|---:|---|
-| claude-code | All cases | 1,044,502 | 1,111,356 | -66,854 | -6.02% | skill 6/6; base 6/6 |
-| claude-code | dgd-not-reconciling | 231,922 | 196,484 | +35,438 | +18.04% | skill 1/1; base 1/1 |
-| claude-code | frontend-crashloop | 191,683 | 203,809 | -12,126 | -5.95% | skill 1/1; base 1/1 |
-| claude-code | model-download-job-stuck | 190,221 | 131,026 | +59,195 | +45.18% | skill 1/1; base 1/1 |
-| claude-code | neg-check-interconnect-ready | 129,383 | 170,544 | -41,161 | -24.14% | skill 1/1; base 1/1 |
-| claude-code | neg-deploy-recipe | 124,211 | 239,556 | -115,345 | -48.15% | skill 1/1; base 1/1 |
-| claude-code | neg-enable-kv-routing | 177,082 | 169,937 | +7,145 | +4.20% | skill 1/1; base 1/1 |
-| codex | All cases | 418,166 | 479,152 | -60,986 | -12.73% | skill 6/6; base 6/6 |
-| codex | dgd-not-reconciling | 69,354 | 72,392 | -3,038 | -4.20% | skill 1/1; base 1/1 |
-| codex | frontend-crashloop | 71,693 | 74,695 | -3,002 | -4.02% | skill 1/1; base 1/1 |
-| codex | model-download-job-stuck | 88,037 | 76,752 | +11,285 | +14.70% | skill 1/1; base 1/1 |
-| codex | neg-check-interconnect-ready | 63,324 | 97,959 | -34,635 | -35.36% | skill 1/1; base 1/1 |
-| codex | neg-deploy-recipe | 75,254 | 76,408 | -1,154 | -1.51% | skill 1/1; base 1/1 |
-| codex | neg-enable-kv-routing | 50,504 | 80,946 | -30,442 | -37.61% | skill 1/1; base 1/1 |
-| ALL AGENTS | Dataset aggregate | 1,462,668 | 1,590,508 | -127,840 | -8.04% | skill 12/12; base 12/12 |
+| codex | All cases | 637,823 | 714,500 | -76,677 | -10.73% | skill 7/7; base 7/7 |
+| codex | decode-only-window | 99,368 | 74,360 | +25,008 | +33.63% | skill 1/1; base 1/1 |
+| codex | frontend-nvtx-ranges | 88,636 | 88,749 | -113 | -0.13% | skill 1/1; base 1/1 |
+| codex | helper-quick-look | 88,655 | 99,015 | -10,360 | -10.46% | skill 1/1; base 1/1 |
+| codex | helper-selects-nothing | 63,595 | 72,375 | -8,780 | -12.13% | skill 1/1; base 1/1 |
+| codex | missing-report | 49,362 | 55,904 | -6,542 | -11.70% | skill 1/1; base 1/1 |
+| codex | neg-deploy-recipe | 107,518 | 178,509 | -70,991 | -39.77% | skill 1/1; base 1/1 |
+| codex | neg-troubleshoot-crashloop | 140,689 | 145,588 | -4,899 | -3.36% | skill 1/1; base 1/1 |
+| ALL AGENTS | Dataset aggregate | 637,823 | 714,500 | -76,677 | -10.73% | skill 7/7; base 7/7 |
 
 Prompt tokens include cached reads, so total tokens are `prompt + completion` (cached is not added twice). The Efficiency score uses `(prompt - cached) + completion`. Change is `100 * (with - without) / without`; negative means fewer tokens. N/A comparisons include their reason in the coverage column; coverage is never estimated.
 
@@ -107,20 +99,18 @@ Prompt tokens include cached reads, so total tokens are `prompt + completion` (c
 |---|---|---|---|
 | Tier 1 | Static validation | **PASSED WITH OBSERVATIONS** | 11 validator(s); 7 finding(s) |
 | Tier 2 | Semantic deduplication | **PASSED** | 2 validator(s); 0 finding(s) |
-| Tier 3 | Live agent evaluation | **PASS** | 2 agent(s); 6 task(s) |
+| Tier 3 | Live agent evaluation | **PASS** | 1 agent(s); 7 task(s) |
 
 ## Findings and Observations
 
 <details>
 <summary>Show detailed findings and successful checks</summary>
 
-- **MEDIUM** SECURITY/Skill declares no tool scope ('permissions' or 'allowed-tools') but code capabilities were detected: file_write, shell. (LP3): MCP Least Privilege: Skill declares no tool scope ('permissions' or 'allowed-tools') but code capabilities were detected: file_write, shell. (`SKILL.md:1`)
-- **MEDIUM** SECURITY/subprocess module call (AST4): Dangerous Code Execution: subprocess.run(
-            cmd, text=True, capture_output=True, timeout=timeout, check=False
-        ) (`scripts/collect_dynamo_debug_bundle.py:48`)
-- **LOW** QUALITY/quality_discoverability: Description very long (425 chars, recommend 50-150) (`skills/troubleshoot-dynamo/SKILL.md`)
-- **LOW** QUALITY/quality_reliability: Inputs are used but no dedicated Inputs section is documented (`skills/troubleshoot-dynamo/SKILL.md`)
-- **LOW** QUALITY/quality_reliability: Structured output is used but no dedicated Output Format section is documented (`skills/troubleshoot-dynamo/SKILL.md`)
+- **MEDIUM** QUALITY/quality_efficiency: Large skill (5116 tokens, recommended max <5000). Per agentskills.io, SKILL.md should be concise (~500 lines) — large skill bodies increase token cost after invocation; long or unfocused top-level descriptions can degrade agent routing accuracy (`skills/dynamo-profile-with-nsight-operator/SKILL.md`)
+- **MEDIUM** SECURITY/Workflow includes destructive cluster operations (deleting pods, applying/deleting Kubernetes resources) without a clear upfront warning about potential impact (service disruption, data loss) beyond scattered 'ask before' notes. (SQP-2): Output Handling: Workflow includes destructive cluster operations (deleting pods, applying/deleting Kubernetes resources) without a clear upfront warning about potential impact (service disruption, data loss) beyond scattered 'ask before' notes. (`SKILL.md:58`)
+- **LOW** QUALITY/quality_discoverability: Description very long (504 chars, recommend 50-150) (`skills/dynamo-profile-with-nsight-operator/SKILL.md`)
+- **LOW** QUALITY/quality_discoverability: Broad description without negative triggers may cause over-triggering (`skills/dynamo-profile-with-nsight-operator/SKILL.md`)
+- **LOW** QUALITY/quality_reliability: No troubleshooting section documented (`skills/dynamo-profile-with-nsight-operator/SKILL.md`)
 - 2 additional finding(s) are available in the full evaluation artifacts.
 
 </details>
