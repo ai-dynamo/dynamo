@@ -1034,6 +1034,10 @@ class HandlerBase(BaseGenerativeHandler):
 
     def _is_engine_fatal(self, error: Exception) -> bool:
         """Whether an error from the engine means the engine itself is dead."""
+        # After the engine dies, TRT-LLM rejects new submissions with an
+        # unprefixed RequestError, so trust an earlier fatal signal first.
+        if self._fatal_shutdown_task is not None:
+            return True
         if isinstance(error, EngineDeadError):
             return True
         if isinstance(error, RequestError) and str(error).startswith(
@@ -1045,7 +1049,7 @@ class HandlerBase(BaseGenerativeHandler):
         except Exception:
             return False
 
-    def _engine_shutdown_error(
+    def _start_fatal_shutdown(
         self, request_id: str, error: Exception
     ) -> EngineShutdown:
         """Start the worker exit in the background and return the error to raise.
@@ -1442,6 +1446,8 @@ class HandlerBase(BaseGenerativeHandler):
             try:
                 generation_result = generate_async(**generate_kwargs)
             except RequestError as e:
+                if self._is_engine_fatal(e):
+                    raise self._start_fatal_shutdown(context.id(), e) from e
                 # The engine owns request validation, including its token budget.
                 # Surface pre-submission rejections as 400 without copying its rules.
                 raise InvalidArgument(str(e)) from e
@@ -1789,7 +1795,7 @@ class HandlerBase(BaseGenerativeHandler):
         # 2. Per-request errors - send to client, don't shutdown
         except RequestError as e:
             if self._is_engine_fatal(e):
-                raise self._engine_shutdown_error(request_id, e) from e
+                raise self._start_fatal_shutdown(context.id(), e) from e
             error_msg = str(e)
             logging.warning("Request %s error: %s", request_id, error_msg)
             if not output_tokens_per_choice:
@@ -1808,7 +1814,7 @@ class HandlerBase(BaseGenerativeHandler):
         # 4. ALL OTHER ERRORS - graceful shutdown
         except Exception as e:
             if self._is_engine_fatal(e):
-                raise self._engine_shutdown_error(request_id, e) from e
+                raise self._start_fatal_shutdown(context.id(), e) from e
             error_type = type(e).__name__
             error_msg = str(e)
             logging.error(

@@ -1858,6 +1858,37 @@ class TestGenerateLocally:
 
     @pytest.mark.asyncio
     @pytest.mark.core
+    async def test_presubmit_request_error_after_engine_death_raises_engine_shutdown(
+        self, caplog
+    ):
+        """After the engine dies, TRT-LLM rejects new submissions with an
+        unprefixed RequestError. That is engine shutdown, not a client error."""
+        handler = self._make_handler()
+        # An earlier request already saw the fatal error and started the exit.
+        shutdown_task = MagicMock()
+        handler._fatal_shutdown_task = shutdown_task
+        error = RequestError("KV cache manager is unusable. CUDA driver error: 719")
+        handler.engine.llm.generate_async = MagicMock(side_effect=error)
+        handler._initiate_shutdown = mock.AsyncMock()
+
+        request = {
+            "id": "payload-id",
+            "token_ids": [1, 2, 3],
+            "stop_conditions": {"max_tokens": 10},
+            "sampling_options": {},
+        }
+        with caplog.at_level(logging.ERROR), pytest.raises(EngineShutdown) as exc_info:
+            async for _ in handler.generate_locally(request, self._make_context()):
+                pass
+
+        assert exc_info.value.__cause__ is error
+        assert "Request test-priority failed because the engine died" in caplog.text
+        assert handler._fatal_shutdown_task is shutdown_task
+        handler.engine.llm.generate_async.assert_called_once()
+        handler._initiate_shutdown.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.core
     async def test_long_encoder_prompt_reaches_engine(self):
         """Let the engine validate decoder length after encoder preprocessing."""
         handler = self._make_handler()
