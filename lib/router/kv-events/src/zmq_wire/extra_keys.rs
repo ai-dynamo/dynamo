@@ -37,6 +37,39 @@ pub fn extra_keys_to_cache_namespace(
     })
 }
 
+pub(super) fn extra_keys_are_text_only(
+    extra_keys: Option<&[Option<Vec<ExtraKeyItem>>]>,
+    lora_name: Option<&str>,
+    cache_namespace: Option<&str>,
+) -> bool {
+    extra_keys.is_none_or(|blocks| {
+        blocks.iter().enumerate().all(|(index, keys)| {
+            let mut unmatched_lora = lora_name.filter(|name| !name.is_empty());
+            let mut unmatched_namespace = if index == 0 {
+                cache_namespace.filter(|namespace| !namespace.is_empty())
+            } else {
+                None
+            };
+            keys.iter().flatten().all(|key| {
+                let ExtraKeyItem::Hash(value) = key else {
+                    return false;
+                };
+                if unmatched_lora == Some(value.as_str()) {
+                    unmatched_lora = None;
+                    return true;
+                }
+                if let Some(namespace) = value.strip_prefix(DYNAMO_CACHE_SALT_PREFIX)
+                    && unmatched_namespace == Some(namespace)
+                {
+                    unmatched_namespace = None;
+                    return true;
+                }
+                false
+            })
+        })
+    })
+}
+
 /// Convert vLLM BlockStored extra_keys to block-level MM infos.
 /// extra_keys is a list aligned with blocks:
 /// - None => no MM content in that block
