@@ -278,7 +278,7 @@ fn reported_prompt_tokens_replace_the_request_count() {
 
 #[test]
 fn terminal_usage_preserves_a_bounded_reasoning_token_count() {
-    for (reported, expected) in [(2, Some(2)), (0, None), (u64::MAX, Some(3))] {
+    for (reported, expected) in [(2, Some(2)), (0, None), (u64::from(u32::MAX) + 1, Some(3))] {
         let mut converter = converter();
         let intermediate = pb::GenerateMetaInfo {
             reasoning_tokens: 1,
@@ -306,21 +306,6 @@ fn terminal_usage_preserves_a_bounded_reasoning_token_count() {
             expected,
         );
     }
-}
-
-#[test]
-fn prefill_terminal_does_not_report_reasoning_tokens() {
-    let mut converter = ResponseConverter::new(true, false, StopConditions::default(), 4);
-    let meta = pb::GenerateMetaInfo {
-        reasoning_tokens: 1,
-        ..meta_with_finish(length())
-    };
-    let FrameOutput::Terminal(terminal) = converter.frame(frame(&[7], meta)).unwrap() else {
-        panic!("expected a terminal");
-    };
-    let usage = terminal.completion_usage.unwrap();
-    assert_eq!(usage.completion_tokens, 0);
-    assert!(usage.completion_tokens_details.is_none());
 }
 
 #[test]
@@ -467,10 +452,11 @@ fn prefill_reports_only_its_terminal_without_tokens() {
             .unwrap(),
         FrameOutput::Skip
     ));
-    let FrameOutput::Terminal(terminal) = converter
-        .frame(frame(&[8], meta_with_finish(length())))
-        .unwrap()
-    else {
+    let meta = pb::GenerateMetaInfo {
+        reasoning_tokens: 1,
+        ..meta_with_finish(length())
+    };
+    let FrameOutput::Terminal(terminal) = converter.frame(frame(&[8], meta)).unwrap() else {
         panic!("expected a terminal");
     };
     assert!(terminal.token_ids.is_empty());
@@ -478,6 +464,7 @@ fn prefill_reports_only_its_terminal_without_tokens() {
     assert_eq!(terminal.finish_reason, Some(FinishReason::Length));
     let usage = terminal.completion_usage.unwrap();
     assert_eq!((usage.prompt_tokens, usage.completion_tokens), (4, 0));
+    assert!(usage.completion_tokens_details.is_none());
 }
 
 #[test]
