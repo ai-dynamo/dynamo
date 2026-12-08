@@ -5752,10 +5752,15 @@ impl OpenAIPreprocessor {
             Err(error) => return Err(error.into()),
         };
         tracing::warn!(input_len, %failure, "Tokenizer failed on request input");
-        Err(invalid_argument_error(
-            "prompt could not be tokenized: it may contain an extremely long run of \
-             repeated characters or whitespace",
-        ))
+        // Fixed text with no request data, so it is safe to show clients.
+        let message = "prompt could not be tokenized: it may contain an extremely long run of \
+                       repeated characters or whitespace";
+        Err(DynamoError::builder()
+            .error_type(ErrorType::InvalidArgument)
+            .message(message)
+            .public_message(message)
+            .build()
+            .into())
     }
 
     async fn encode_with_timing(
@@ -9718,6 +9723,13 @@ mod token_data_tests {
                     .map(DynamoError::error_type),
                 Some(ErrorType::InvalidArgument),
                 "{dir}: {error:#}"
+            );
+            let public_message = error
+                .downcast_ref::<DynamoError>()
+                .and_then(DynamoError::public_message);
+            assert!(
+                public_message.is_some_and(|m| m.starts_with("prompt could not be tokenized")),
+                "{dir}: {public_message:?}"
             );
             let message = format!("{error:#}");
             assert!(
