@@ -5737,6 +5737,27 @@ impl OpenAIPreprocessor {
             .build()
     }
 
+    /// Run a tokenizer call on the blocking pool. An encoder error or panic
+    /// depends on the request input (for example a run of repeated characters
+    /// that exceeds the split regex's backtrack limit), so it is returned as an
+    /// invalid-argument error instead of an internal one.
+    async fn tokenize_blocking<T: Send + 'static>(
+        input_len: usize,
+        tokenize: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+    ) -> anyhow::Result<T> {
+        let failure = match tokio::task::spawn_blocking(tokenize).await {
+            Ok(Ok(value)) => return Ok(value),
+            Ok(Err(error)) => format!("{error:#}"),
+            Err(error) if error.is_panic() => error.to_string(),
+            Err(error) => return Err(error.into()),
+        };
+        tracing::warn!(input_len, %failure, "Tokenizer failed on request input");
+        Err(invalid_argument_error(
+            "prompt could not be tokenized: it may contain an extremely long run of \
+             repeated characters or whitespace",
+        ))
+    }
+
     async fn encode_with_timing(
         &self,
         prompt: &str,
@@ -5755,7 +5776,8 @@ impl OpenAIPreprocessor {
             prompt.to_string()
         };
         let tokenizer = self.tokenizer.clone();
-        let encoding = tokio::task::spawn_blocking(move || tokenizer.encode(&owned)).await??;
+        let encoding =
+            Self::tokenize_blocking(owned.len(), move || tokenizer.encode(&owned)).await?;
         if let Some(t) = tracker {
             t.record_tokenize_latency(encode_start.elapsed());
         }
@@ -5784,13 +5806,13 @@ impl OpenAIPreprocessor {
 
         let encode_start = Instant::now();
         let tokenizer = self.tokenizer.clone();
-        let encoding = tokio::task::spawn_blocking(move || {
+        let encoding = Self::tokenize_blocking(prompt.as_str().len(), move || {
             let segments = prompt
                 .encode_segments()
                 .expect("prompt was checked for rendered segments");
             tokenizer.encode_segments(&segments)
         })
-        .await??;
+        .await?;
         if let Some(t) = tracker {
             t.record_tokenize_latency(encode_start.elapsed());
         }
@@ -5840,20 +5862,23 @@ impl OpenAIPreprocessor {
         let mut all_token_ids = match &request.inner.input {
             dynamo_protocols::types::EmbeddingInput::String(s) => {
                 let tokenizer = embedding_tokenizers.tokenizer(effective_add_special_tokens)?;
-                let encoding = tokenizer.encode(s)?;
+                let owned = s.clone();
+                let encoding =
+                    Self::tokenize_blocking(owned.len(), move || tokenizer.encode(&owned)).await?;
                 vec![encoding.token_ids().to_vec()]
             }
             dynamo_protocols::types::EmbeddingInput::StringArray(arr) => {
                 let tokenizer = embedding_tokenizers.tokenizer(effective_add_special_tokens)?;
                 let input_strs: Vec<String> = arr.to_vec();
-                let encodings = tokio::task::spawn_blocking({
+                let input_len = input_strs.iter().map(String::len).sum();
+                let encodings = Self::tokenize_blocking(input_len, {
                     let tokenizer = tokenizer.clone();
                     let strs = input_strs.clone();
                     move || {
                         tokenizer.encode_batch(&strs.iter().map(|s| s.as_str()).collect::<Vec<_>>())
                     }
                 })
-                .await??;
+                .await?;
                 encodings
                     .into_iter()
                     .map(|encoding| encoding.token_ids().to_vec())
@@ -9669,6 +9694,41 @@ mod token_data_tests {
         let preprocessor = OpenAIPreprocessor::new(mdc).unwrap();
         assert_forwarded(&preprocessor, &[0, 2]).await;
         assert_rejected(&preprocessor, &[0, 3]).await;
+    }
+
+    #[tokio::test]
+    async fn untokenizable_prompt_is_rejected_as_invalid_argument() {
+        // A long run of one character exceeds fancy-regex's backtrack limit in
+        // the split pattern: the TikToken backend panics on it, Tekken returns Err.
+        let content = " ".repeat(1_000_000);
+        for dir in [
+            "../llm/tests/data/sample-models/mock-tiktoken",
+            "../llm/tests/data/sample-models/mock-mistral-tekken",
+        ] {
+            let mdc = ModelDeploymentCard::load_from_disk(dir, None).unwrap();
+            let tokenizer = mdc.tokenizer().unwrap();
+            let preprocessor = OpenAIPreprocessor::new_for_completions(mdc, tokenizer).unwrap();
+            let error = preprocessor
+                .preprocess_request(&user_request(&content), None)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                error
+                    .downcast_ref::<DynamoError>()
+                    .map(DynamoError::error_type),
+                Some(ErrorType::InvalidArgument),
+                "{dir}: {error:#}"
+            );
+            let message = format!("{error:#}");
+            assert!(
+                !message.contains("panicked") && !message.contains("unwrap"),
+                "{dir}: {message}"
+            );
+            preprocessor
+                .preprocess_request(&user_request("hello"), None)
+                .await
+                .unwrap();
+        }
     }
 
     #[test]
