@@ -3730,7 +3730,7 @@ fn parse_complete_in_mode(
     let mut reasoning = String::new();
     let mut tool_calls = Vec::new();
     let mut output = UnifiedParserOutput::default();
-    let mut parser_input = &content[..retained];
+    let mut parser_input = content;
     let document = if policy.owns_structured_json(starting_state, &init.tool_output_mode) {
         Some(StructuredJsonDocument::default())
     } else if let Some(closer) =
@@ -3744,15 +3744,16 @@ fn parse_complete_in_mode(
             Ok::<_, anyhow::Error>(parsed.events)
         })?;
         output.events.extend(events);
-        parser_input = &content[retained - after.held.len()..retained];
+        parser_input = &content[content.len() - after.held.len()..];
         document
     } else {
         None
     };
     let mut bypassed_json = false;
     if let Some(mut document) = document {
-        let end = match document.scan(parser_input) {
-            JsonDocumentScan::Open | JsonDocumentScan::Pending => parser_input.len(),
+        let scan_limit = retained.saturating_sub(content.len() - parser_input.len());
+        let end = match document.scan(&parser_input[..scan_limit]) {
+            JsonDocumentScan::Open | JsonDocumentScan::Pending => scan_limit,
             JsonDocumentScan::Closed(end) | JsonDocumentScan::Native(end) => end,
             JsonDocumentScan::NotJson => 0,
         };
@@ -3767,11 +3768,7 @@ fn parse_complete_in_mode(
     };
     parser.parse_into(parser_input, &mut parsed)?;
     let incomplete_native_call = if glm_native {
-        let input = if bypassed_json {
-            parser_input
-        } else {
-            &content[..retained]
-        };
+        let input = if bypassed_json { parser_input } else { content };
         finish_glm_batch(parser.as_mut(), input, &init, &mut parsed)?
     } else {
         parsed.append(&mut if confirmed_eos {
