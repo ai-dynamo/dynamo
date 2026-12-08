@@ -1043,10 +1043,7 @@ class HandlerBase(BaseGenerativeHandler):
             _EVENT_LOOP_TERMINATED_PREFIX
         ):
             return True
-        try:
-            return self.engine.get_health_check_fatal_error() is not None
-        except Exception:
-            return False
+        return self.engine.get_health_check_fatal_error() is not None
 
     def _start_fatal_shutdown(
         self, request_id: str, error: Exception
