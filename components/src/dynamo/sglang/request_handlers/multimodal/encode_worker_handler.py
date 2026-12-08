@@ -172,7 +172,13 @@ def _install_load_video_passthrough() -> None:
         return
     try:
         from sglang.srt.utils.video_decoder import VideoDecoderWrapper
-    except (ImportError, OSError):
+    except (ImportError, OSError) as exc:
+        if isinstance(exc, OSError) and exc.errno in (
+            errno.EMFILE,
+            errno.ENFILE,
+            errno.ENOMEM,
+        ):
+            raise
         return
 
     def _wrap(module, orig):
@@ -192,7 +198,13 @@ def _install_load_video_passthrough() -> None:
     ):
         try:
             modules.append(importlib.import_module(module_path))
-        except (ImportError, OSError):
+        except (ImportError, OSError) as exc:
+            if isinstance(exc, OSError) and exc.errno in (
+                errno.EMFILE,
+                errno.ENFILE,
+                errno.ENOMEM,
+            ):
+                raise
             continue
 
     patched: list[str] = []

@@ -21,6 +21,7 @@ Runtime data-contract notes (not code-level shims):
 """
 
 import argparse
+import errno
 import importlib
 import importlib.util
 import inspect
@@ -315,7 +316,13 @@ def get_encoder_preprocessor_modules() -> tuple[ModuleType, ...]:
     ):
         try:
             modules.append(importlib.import_module(module_path))
-        except (ImportError, OSError):
+        except (ImportError, OSError) as exc:
+            if isinstance(exc, OSError) and exc.errno in (
+                errno.EMFILE,
+                errno.ENFILE,
+                errno.ENOMEM,
+            ):
+                raise
             continue
     return tuple(modules)
 

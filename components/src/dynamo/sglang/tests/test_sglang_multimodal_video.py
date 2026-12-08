@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
+import builtins
 import errno
 import importlib
 import json
@@ -49,6 +50,52 @@ pytestmark = [
     pytest.mark.pre_merge,
     pytest.mark.skipif(Modality is None, reason="SGLang Modality is required"),
 ]
+
+
+@pytest.mark.timeout(5)
+@pytest.mark.parametrize(
+    "module_path",
+    [
+        "sglang.srt.utils.video_decoder",
+        "sglang.srt.disaggregation.encoder.preprocessor",
+        "sglang.srt.disaggregation.encode_server",
+        "sglang.srt.multimodal.processors.base_processor",
+        "sglang.srt.utils",
+    ],
+)
+@pytest.mark.parametrize(
+    "error",
+    [
+        MemoryError("Cannot allocate memory"),
+        OSError(errno.ENOMEM, "Cannot allocate memory"),
+        OSError(errno.EMFILE, "Too many open files"),
+        OSError(errno.ENFILE, "Too many open files in system"),
+    ],
+)
+def test_video_passthrough_install_preserves_import_resource_fault(
+    monkeypatch, module_path, error
+):
+    real_import = builtins.__import__
+    wrapper_module = SimpleNamespace(VideoDecoderWrapper=type("VideoWrapper", (), {}))
+
+    def import_wrapper(name, *args, **kwargs):
+        if name == "sglang.srt.utils.video_decoder":
+            if name == module_path:
+                raise error
+            return wrapper_module
+        return real_import(name, *args, **kwargs)
+
+    def import_module(name):
+        if name == module_path:
+            raise error
+        return SimpleNamespace(__name__=name)
+
+    monkeypatch.setattr(ewh, "SGLANG_VIDEO_DECODER_AVAILABLE", True)
+    monkeypatch.setattr(builtins, "__import__", import_wrapper)
+    monkeypatch.setattr(importlib, "import_module", import_module)
+    with pytest.raises(type(error)) as raised:
+        ewh._install_load_video_passthrough()
+    assert raised.value is error
 
 
 class _FakeContext:

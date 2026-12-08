@@ -39,6 +39,7 @@ pass. Three properties of the upstream class make that safe (verified against
 
 from __future__ import annotations
 
+import errno
 import logging
 import os
 import tempfile
@@ -58,7 +59,12 @@ try:
     from sglang.srt.utils.video_decoder import VideoDecoderWrapper
 
     SGLANG_VIDEO_DECODER_AVAILABLE = True
-except Exception:  # noqa: BLE001 - SGLang absent (unit tests) or interface moved
+except Exception as exc:  # noqa: BLE001 - SGLang absent or interface moved
+    if isinstance(exc, MemoryError) or (
+        isinstance(exc, OSError)
+        and exc.errno in (errno.EMFILE, errno.ENFILE, errno.ENOMEM)
+    ):
+        raise
     VideoDecoderWrapper = object  # type: ignore[assignment,misc]
     SGLANG_VIDEO_DECODER_AVAILABLE = False
 

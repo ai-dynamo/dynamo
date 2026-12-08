@@ -1,9 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import builtins
 import errno
 import logging
 import sys
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import numpy as np
@@ -781,6 +783,63 @@ def test_cv2_lacks_video_backend_is_false_when_cv2_absent(monkeypatch):
         assert video_loader_module._cv2_lacks_video_backend() is False
     finally:
         video_loader_module._cv2_lacks_video_backend.cache_clear()
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(5)
+@pytest.mark.parametrize("stage", ["import", "decode"])
+@pytest.mark.parametrize(
+    "error",
+    [
+        MemoryError("cv2: Cannot allocate memory"),
+        OSError(errno.ENOMEM, "cv2: Cannot allocate memory"),
+        OSError(errno.EMFILE, "cv2: Too many open files"),
+        OSError(errno.ENFILE, "cv2: Too many open files in system"),
+    ],
+)
+async def test_cv2_resource_fault_does_not_disable_video_backend(
+    monkeypatch, error, stage
+):
+    loader = VideoLoader()
+    monkeypatch.setattr(video_loader_module, "probe_video_codec", lambda _b: None)
+    monkeypatch.setattr(video_loader_module, "should_use_nvdec", lambda _c: False)
+    probe = video_loader_module._cv2_lacks_video_backend
+    probe.cache_clear()
+    real_import = builtins.__import__
+
+    def fail_cv2_import(name, *args, **kwargs):
+        if name == "cv2":
+            raise error
+        return real_import(name, *args, **kwargs)
+
+    def fail_decode(_content):
+        raise error
+
+    try:
+        with monkeypatch.context() as importing:
+            if stage == "import":
+                importing.setattr(builtins, "__import__", fail_cv2_import)
+                media_io = _SystemErrorMediaIO()
+            else:
+                importing.setitem(
+                    sys.modules,
+                    "cv2",
+                    SimpleNamespace(getBuildInformation=lambda: "FFMPEG: NO"),
+                )
+                media_io = SimpleNamespace(load_bytes=fail_decode)
+            with pytest.raises(type(error)) as raised:
+                await loader._decode_video_bytes(b"not-video", media_io)
+            assert raised.value is error
+            assert probe.cache_info().currsize == 0
+
+        monkeypatch.setitem(
+            sys.modules,
+            "cv2",
+            SimpleNamespace(getBuildInformation=lambda: "FFMPEG: YES"),
+        )
+        assert probe() is False
+    finally:
+        probe.cache_clear()
 
 
 @pytest.mark.asyncio
