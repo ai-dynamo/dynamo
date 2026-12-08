@@ -151,3 +151,16 @@ Retrieve components docker registry secret name
   {{- printf "%s-regcred" (include "dynamo-operator.fullname" .) -}}
 {{- end -}}
 {{- end -}}
+
+{{/*
+Admission webhook clientConfig caBundle line. Emitted only for an externally
+managed certificate secret with a CA bundle set; cert-manager and the operator's
+auto mode inject the CA bundle themselves.
+Usage:
+  {{- with include "dynamo-operator.webhookCABundle" . }}{{ . | nindent 4 }}{{- end }}
+*/}}
+{{- define "dynamo-operator.webhookCABundle" -}}
+{{- if and (not .Values.webhook.certManager.enabled) .Values.webhook.certificateSecret.external .Values.webhook.caBundle -}}
+caBundle: {{ .Values.webhook.caBundle }}
+{{- end -}}
+{{- end -}}

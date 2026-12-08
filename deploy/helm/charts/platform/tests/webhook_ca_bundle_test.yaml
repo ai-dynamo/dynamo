@@ -1,0 +1,80 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+suite: admission webhook CA bundle
+templates:
+  - charts/dynamo-operator/templates/webhook-configuration.yaml
+# checkpoint.enabled renders all ten webhooks: six validating (document 0) and
+# four mutating (document 1).
+set:
+  dynamo-operator.checkpoint.enabled: true
+tests:
+  - it: sets the CA bundle on every webhook for an external certificate secret with a CA bundle
+    set:
+      dynamo-operator.webhook.certificateSecret.external: true
+      dynamo-operator.webhook.caBundle: Zm9v
+    asserts:
+      - equal:
+          path: webhooks[0].clientConfig.caBundle
+          value: Zm9v
+        documentIndex: 0
+      - equal:
+          path: webhooks[1].clientConfig.caBundle
+          value: Zm9v
+        documentIndex: 0
+      - equal:
+          path: webhooks[2].clientConfig.caBundle
+          value: Zm9v
+        documentIndex: 0
+      - equal:
+          path: webhooks[3].clientConfig.caBundle
+          value: Zm9v
+        documentIndex: 0
+      - equal:
+          path: webhooks[4].clientConfig.caBundle
+          value: Zm9v
+        documentIndex: 0
+      - equal:
+          path: webhooks[5].clientConfig.caBundle
+          value: Zm9v
+        documentIndex: 0
+      - equal:
+          path: webhooks[0].clientConfig.caBundle
+          value: Zm9v
+        documentIndex: 1
+      - equal:
+          path: webhooks[1].clientConfig.caBundle
+          value: Zm9v
+        documentIndex: 1
+      - equal:
+          path: webhooks[2].clientConfig.caBundle
+          value: Zm9v
+        documentIndex: 1
+      - equal:
+          path: webhooks[3].clientConfig.caBundle
+          value: Zm9v
+        documentIndex: 1
+      - equal:
+          path: webhooks[*].clientConfig.service.name
+          value: RELEASE-NAME-dynamo-operator-webhook-service
+
+  - it: omits the CA bundle for an external certificate secret without a CA bundle
+    set:
+      dynamo-operator.webhook.certificateSecret.external: true
+    asserts:
+      - notExists:
+          path: webhooks[*].clientConfig.caBundle
+      - equal:
+          path: webhooks[*].clientConfig.service.name
+          value: RELEASE-NAME-dynamo-operator-webhook-service
+
+  - it: omits the CA bundle in cert-manager mode, which injects it from the annotation
+    set:
+      dynamo-operator.webhook.certManager.enabled: true
+      dynamo-operator.webhook.certificateSecret.external: true
+      dynamo-operator.webhook.caBundle: Zm9v
+    asserts:
+      - notExists:
+          path: webhooks[*].clientConfig.caBundle
+      - isNotNullOrEmpty:
+          path: metadata.annotations["cert-manager.io/inject-ca-from"]
