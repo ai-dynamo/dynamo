@@ -186,7 +186,7 @@ async def test_python_async_engine_snapshots_reused_mutable_responses(tensor_ser
         infer_input = grpcclient.InferInput("INPUT0", input_data.shape, "INT32")
         infer_input.set_data_from_numpy(input_data)
 
-        client.start_stream(callback=callback)
+        client.start_stream(callback=callback, stream_timeout=15)
         try:
             client.async_stream_infer(
                 model_name=model_name,
@@ -197,8 +197,8 @@ async def test_python_async_engine_snapshots_reused_mutable_responses(tensor_ser
                 await asyncio.to_thread(completed.get, True, 5) for _ in range(64)
             ]
         finally:
-            client.stop_stream()
-            client.close()
+            await asyncio.to_thread(client.stop_stream)
+            await asyncio.to_thread(client.close)
 
     errors = [response for response in responses if isinstance(response, Exception)]
     assert not errors
