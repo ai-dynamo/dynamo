@@ -19,6 +19,9 @@ struct Scheduler {
 #[tonic::async_trait]
 impl PolicyScheduler for Scheduler {
     async fn describe(&self, _: Request<DescribeRequest>) -> Result<Response<PolicyInfo>, Status> {
+        if self.estimate.load(Ordering::Relaxed) == DOWN {
+            return Err(Status::unavailable("down"));
+        }
         Ok(Response::new(PolicyInfo {
             model: "test".into(),
             max_batch: 2,
@@ -48,6 +51,8 @@ fn stock(script: &str) -> ActionFrame {
 }
 
 const BUDGET: Duration = Duration::from_secs(5);
+/// An estimate that makes the test scheduler fail `Describe`.
+const DOWN: u64 = u64::MAX;
 
 async fn replica(name: &'static [u8], delay: u64) -> (Client, Arc<AtomicU64>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -138,6 +143,40 @@ async fn a_stalled_replica_does_not_delay_session_selection() {
         started.elapsed() < PROBE_TIMEOUT / 4,
         "took {:?}",
         started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn the_pool_is_lost_after_consecutive_failed_health_rounds_only() {
+    let (client, estimate) = replica(b"a", DOWN).await;
+    let policy = pool("test", vec![client]);
+    let lost = policy.engine_lost();
+    tokio::pin!(lost);
+    let rounds = |count: u32| HEALTH_CHECK_INTERVAL * count;
+
+    // The first round fails and the next two succeed.
+    assert!(
+        tokio::time::timeout(rounds(3) / 2, &mut lost)
+            .await
+            .is_err(),
+        "one failed round must not withdraw the pool"
+    );
+    estimate.store(1, Ordering::Relaxed);
+    assert!(tokio::time::timeout(rounds(2), &mut lost).await.is_err());
+
+    estimate.store(DOWN, Ordering::Relaxed);
+    // Two more rounds fail. With the first round that makes three failed rounds, but the
+    // served rounds in between reset the count, so the pool stays.
+    assert!(
+        tokio::time::timeout(rounds(2), &mut lost).await.is_err(),
+        "only failed rounds in a row may withdraw the pool"
+    );
+    let error = tokio::time::timeout(rounds(LOST_AFTER_FAILED_ROUNDS + 1), &mut lost)
+        .await
+        .expect("a pool with no serving replica must be reported lost");
+    assert!(
+        error.to_string().contains("replica-0: Unavailable"),
+        "{error}"
     );
 }
 

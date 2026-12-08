@@ -36,6 +36,8 @@ use wire::{DescribeRequest, PolicyInfo, policy_scheduler_client::PolicyScheduler
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const SELECT_GRACE: Duration = Duration::from_millis(50);
 const HEALTH_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+/// Consecutive health rounds with no serving replica before the pool is reported lost.
+const LOST_AFTER_FAILED_ROUNDS: u32 = 3;
 /// How long a Predict call that carries no `remaining_ms` waits for its reply.
 const UNBUDGETED_PREDICT_TIMEOUT: Duration = Duration::from_secs(30);
 /// HTTP/2 keepalive: ping a scheduler that has sent nothing for the interval, and drop the
@@ -268,11 +270,21 @@ impl ActionEngine for Policy {
         })
     }
 
+    /// One failed round is not a lost pool: a scheduler that is busy in a long forward, or
+    /// whose connection was reset, answers the next one. Withdrawing the pool ends every open
+    /// episode, so wait for `LOST_AFTER_FAILED_ROUNDS` rounds in a row.
     async fn engine_lost(&self) -> DynamoError {
+        let mut failed = 0;
         loop {
             tokio::time::sleep(HEALTH_CHECK_INTERVAL).await;
-            if let Err(e) = self.check().await {
-                return e;
+            match self.check().await {
+                Ok(()) => failed = 0,
+                Err(e) => {
+                    failed += 1;
+                    if failed == LOST_AFTER_FAILED_ROUNDS {
+                        return e;
+                    }
+                }
             }
         }
     }
