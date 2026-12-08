@@ -43,6 +43,18 @@ func (r *graphReconciler) updateStatus(ctx context.Context, deployment *v1alpha1
 		deployment.Status.Components[name] = component
 	}
 
+	// Ready can change there and back in one pass: the readiness step sets it, and
+	// an error or a refused plan then replaces it. Only the final status counts as
+	// a transition, so an equal final status keeps the stored transition time.
+	// So set the final condition on the stored one, as for the components.
+	ready := meta.FindStatusCondition(deployment.Status.Conditions, v1alpha1.LPXReadyCondition)
+	stored := meta.FindStatusCondition(previous.Conditions, v1alpha1.LPXReadyCondition)
+	if ready != nil && stored != nil {
+		final := *ready
+		*ready = *stored
+		meta.SetStatusCondition(&deployment.Status.Conditions, final)
+	}
+
 	// Persist the complete observation without overwriting per-workload readiness.
 	if apiequality.Semantic.DeepEqual(previous, &deployment.Status) {
 		return nil

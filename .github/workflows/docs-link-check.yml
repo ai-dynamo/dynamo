@@ -35,6 +35,7 @@ jobs:
         uses: lycheeverse/lychee-action@e7477775783ea5526144ba13e8db5eec57747ce8  # v2.9.0
         with:
           # Only the remapped checkout links override .lycheeignore's file:// exclusion.
+          # The crash-loop diagnostic fixture contains a cluster-local etcd endpoint.
           args: &lychee_args >-
             --cache
             --no-progress
@@ -46,6 +47,7 @@ jobs:
             --include '^file://${{ runner.temp }}/lychee-main-checkout/'
             --exclude-path ".*ATTRIBUTIONS.*"
             --exclude-path "./lib/frontend/llm/tests/data/.*"
+            --exclude-path "(^|/)skills/(troubleshoot-dynamo|dynamo-troubleshoot)/evals/files/frontend-crashloop-bundle[.]txt$"
             --exclude-path "./container/compliance/spdx_licenses/.*"
             --exclude-path "(^|/)lychee/"
             --accept "200..=299, 403, 429"
