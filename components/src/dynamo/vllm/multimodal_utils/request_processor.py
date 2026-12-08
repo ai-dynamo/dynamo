@@ -11,8 +11,10 @@ multimodal UUIDs, and the model-specific prefill/decode handoff.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any, Optional
 
@@ -46,6 +48,11 @@ from dynamo.llm.exceptions import InvalidArgument
 
 from .hash_utils import compute_mm_uuids_from_images
 from .model import ModelFamily, construct_qwen_decode_mm_data, resolve_model_family
+from .models.inkling2 import (
+    INKLING2_MODEL_TYPES,
+    Inkling2ImagePlaceholders,
+    inkling2_rgb,
+)
 from .models.mistral import MistralImagePlaceholders
 from .models.qwen import (
     QwenGridParams,
@@ -60,6 +67,12 @@ IMAGE_URL_KEY = "image_url"
 VIDEO_URL_KEY = "video_url"
 AUDIO_URL_KEY = "audio_url"
 
+MmUuids = dict[str, list[str | None]]
+
+# Dedicated so that a burst of image hashes cannot occupy asyncio's default
+# executor, which media loading and other to_thread callers share.
+_MM_UUID_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="mm-uuid")
+
 
 def mark_forwarded_mm_hashes_for_routing(
     mm_hashes: Sequence[str | None],
@@ -71,7 +84,8 @@ def mark_forwarded_mm_hashes_for_routing(
             marked_hashes.append(None)
             continue
 
-        prefix = value[:16]
+        digest = value.removeprefix("content:")
+        prefix = digest[:16]
         if len(prefix) != 16 or any(
             char not in "0123456789abcdefABCDEF" for char in prefix
         ):
@@ -324,6 +338,7 @@ class PreparedMultimodalInput:
     pre_rendered_prompt: Any = None
     # Custom JSON by engine modality; kept apart so media policy never reads it.
     custom_data: Optional[dict[str, Any]] = None
+    mm_uuids: Optional[MmUuids] = None
 
 
 class MissingMultimodalHandoffError(ValueError):
@@ -392,8 +407,17 @@ class VllmMultimodalRequestProcessor:
         self.enable_frontend_decoding = enable_frontend_decoding
         self.trust_remote_code = trust_remote_code
         self.embedding_loader = embedding_loader
+        model_config = getattr(
+            getattr(engine_client, "vllm_config", None), "model_config", None
+        )
+        hf_config = getattr(model_config, "hf_config", None)
+        to_rgb = (
+            inkling2_rgb
+            if getattr(hf_config, "model_type", None) in INKLING2_MODEL_TYPES
+            else _vllm_rgb
+        )
         self.image_loader = image_loader or ImageLoader(
-            enable_frontend_decoding=enable_frontend_decoding, to_rgb=_vllm_rgb
+            enable_frontend_decoding=enable_frontend_decoding, to_rgb=to_rgb
         )
         self.video_loader = video_loader or VideoLoader(
             enable_frontend_decoding=enable_frontend_decoding
@@ -407,16 +431,15 @@ class VllmMultimodalRequestProcessor:
         self._qwen_grid_params: Optional[QwenGridParams] = None
         self._k3_expansion: Optional[tuple[int, list[int]]] = None
         self._k3_expansion_cached = False
+        self._inkling2_placeholders: Optional[Inkling2ImagePlaceholders] = None
+        self._inkling2_placeholders_cached = False
         self._mistral_placeholders: Optional[MistralImagePlaceholders] = None
         self._mistral_placeholders_cached = False
 
         if use_unified_vision_chunk is None:
-            model_config = getattr(
-                getattr(engine_client, "vllm_config", None), "model_config", None
-            )
             use_unified_vision_chunk = bool(
                 getattr(
-                    getattr(model_config, "hf_config", None),
+                    hf_config,
                     "use_unified_vision_chunk",
                     False,
                 )
@@ -582,14 +605,45 @@ class VllmMultimodalRequestProcessor:
         self._mistral_placeholders_cached = True
         return self._mistral_placeholders
 
+    def _inkling2_image_placeholders(self) -> Optional[Inkling2ImagePlaceholders]:
+        if self._inkling2_placeholders_cached:
+            return self._inkling2_placeholders
+
+        model_config = getattr(
+            getattr(self.engine_client, "vllm_config", None), "model_config", None
+        )
+        hf_config = getattr(model_config, "hf_config", None)
+        if hf_config is None:
+            return None
+
+        model_type = getattr(hf_config, "model_type", None)
+        if model_type is None:
+            return None
+        if model_type not in INKLING2_MODEL_TYPES:
+            self._inkling2_placeholders_cached = True
+            return None
+
+        get_tokenizer = getattr(self.engine_client, "get_tokenizer", None)
+        tokenizer = get_tokenizer() if callable(get_tokenizer) else None
+        if tokenizer is None:
+            raise RuntimeError("Inkling 2 tokenizer is unavailable")
+
+        self._inkling2_placeholders = Inkling2ImagePlaceholders.from_tokenizer(
+            tokenizer
+        )
+        self._inkling2_placeholders_cached = True
+        return self._inkling2_placeholders
+
     def _adapt_image_placeholders(
         self, token_ids: list[int], multi_modal_data: Optional[dict[str, Any]]
     ) -> list[int]:
         """Adapt the frontend's image placeholders for this model's vLLM processor.
 
         The frontend emits one placeholder per image. Kimi K3 renames it to the
-        token vLLM expands. vLLM never expands Mistral-format placeholders, so
-        the worker expands them. Other models take the placeholder as is.
+        token vLLM expands. Inkling 2's HF Jinja template emits a seed pad after
+        ``<|content_image|>`` that vLLM's processor otherwise leaves unembedded.
+        vLLM never expands Mistral-format placeholders, so the worker expands
+        them. Other models take the placeholder as is.
         """
         if not multi_modal_data:
             return token_ids
@@ -597,6 +651,14 @@ class VllmMultimodalRequestProcessor:
         # variant it accepts skips the Mistral path.
         if self._kimi_k3_pad_expansion() is not None:
             return self._expand_kimi_k3_pads(token_ids, multi_modal_data)
+        inkling2 = self._inkling2_image_placeholders()
+        if inkling2 is not None:
+            images = multi_modal_data.get("image")
+            if images is None or isinstance(images, dict):
+                return token_ids
+            if not isinstance(images, (list, tuple)):
+                images = [images]
+            return inkling2.strip_seed_pads(token_ids, images)
         mistral = self._mistral_image_placeholders()
         if mistral is None:
             return token_ids
@@ -978,16 +1040,13 @@ class VllmMultimodalRequestProcessor:
         finally:
             _nvtx.end_range(rng)
 
-    def build_tokens_prompt(
+    async def resolve_mm_uuids(
         self,
         request: dict[str, Any],
         multi_modal_data: Optional[dict[str, Any]],
         mm_processor_kwargs: Optional[dict[str, Any]],
-        *,
-        custom_data: Optional[dict[str, Any]] = None,
-    ) -> TokensPrompt:
-        """Create a TokensPrompt with stable multimodal UUIDs."""
-        extra_args = request.get("extra_args") or {}
+    ) -> Optional[MmUuids]:
+        """Return the client or frontend UUIDs, else hash the loaded images."""
         raw_mm_data = request.get("multi_modal_data") or {}
         mm_uuids = _build_user_mm_uuids(
             request.get("multi_modal_uuids"),
@@ -1001,17 +1060,38 @@ class VllmMultimodalRequestProcessor:
         )
         if mm_uuids is None:
             mm_uuids = _build_forwarded_mm_uuids(
-                extra_args,
+                request.get("extra_args") or {},
                 self.use_unified_vision_chunk,
             )
-        if mm_uuids is None and self.embedding_loader is None:
-            mm_uuids = compute_mm_uuids(multi_modal_data)
-            if mm_uuids is not None:
-                logger.warning(
-                    "No frontend multimodal hashes were provided; recomputed "
-                    "image UUIDs may not match routing decisions"
-                )
+        # In EPD mode multi_modal_data carries pre-computed embeddings from the
+        # encode worker, not raw images, and raw-image identity lives upstream
+        # at the Router / URL-keyed encoder cache.
+        if (
+            mm_uuids is not None
+            or self.embedding_loader is not None
+            or not multi_modal_data
+        ):
+            return mm_uuids
+        mm_uuids = await asyncio.get_running_loop().run_in_executor(
+            _MM_UUID_EXECUTOR, compute_mm_uuids, multi_modal_data
+        )
+        if mm_uuids is not None:
+            logger.warning(
+                "No frontend multimodal hashes were provided; recomputed "
+                "image UUIDs may not match routing decisions"
+            )
+        return mm_uuids
 
+    def build_tokens_prompt(
+        self,
+        request: dict[str, Any],
+        multi_modal_data: Optional[dict[str, Any]],
+        mm_processor_kwargs: Optional[dict[str, Any]],
+        *,
+        custom_data: Optional[dict[str, Any]] = None,
+        mm_uuids: Optional[MmUuids],
+    ) -> TokensPrompt:
+        """Create a TokensPrompt from UUIDs that resolve_mm_uuids returned."""
         prompt_kwargs: dict[str, Any] = {
             "prompt_token_ids": self._adapt_image_placeholders(
                 request["token_ids"],
@@ -1181,10 +1261,18 @@ class VllmMultimodalRequestProcessor:
             raise InvalidArgument(
                 "Custom JSON cannot be merged into frontend-processed multimodal kwargs"
             )
+
+        mm_uuids = None
+        if pre_rendered is None and not request.get("prompt_embeds"):
+            mm_uuids = await self.resolve_mm_uuids(
+                request_for_prompt, multi_modal_data, mm_processor_kwargs
+            )
+
         return PreparedMultimodalInput(
             request=request_for_prompt,
             multi_modal_data=multi_modal_data,
             mm_processor_kwargs=mm_processor_kwargs,
             pre_rendered_prompt=pre_rendered,
             custom_data=custom_data or None,
+            mm_uuids=mm_uuids,
         )

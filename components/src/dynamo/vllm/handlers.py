@@ -142,6 +142,7 @@ from .multimodal_utils.request_processor import (
     IMAGE_URL_KEY,
     URL_VARIANT_KEY,
     MissingMultimodalHandoffError,
+    MmUuids,
     MultimodalTransferError,
     VllmMultimodalRequestProcessor,
 )
@@ -3282,6 +3283,7 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
         log_prefix: str = "",
         mm_processor_kwargs: Dict[str, Any] | None = None,
         custom_data: Dict[str, Any] | None = None,
+        mm_uuids: MmUuids | None = None,
     ) -> TokensPrompt | EmbedsPrompt:
         """
         Build a prompt from request, handling both prompt_embeds and token_ids.
@@ -3333,16 +3335,12 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
                 raise
         # Text-only PD + encoder-worker path.
         # Normal path: use token IDs.
-        # Prefer frontend-forwarded mm_hashes for hash consistency with the
-        # routing layer. Fall back to computing from loaded image data when
-        # not in EPD mode — in EPD mode multi_modal_data carries pre-computed
-        # embeddings from the encode worker, not raw images, and raw-image
-        # identity lives upstream at the Router / URL-keyed encoder cache.
         prompt = self._multimodal_request_processor.build_tokens_prompt(
             request,
             multi_modal_data,
             mm_processor_kwargs,
             custom_data=custom_data,
+            mm_uuids=mm_uuids,
         )
         return prompt
 
@@ -4034,6 +4032,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
             mm_processor_kwargs = None
             pre_rendered = None
             custom_data = None
+            mm_uuids = None
         else:
             try:
                 prepared_input = await self._multimodal_request_processor.prepare_input(
@@ -4056,6 +4055,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
             mm_processor_kwargs = prepared_input.mm_processor_kwargs
             pre_rendered = prepared_input.pre_rendered_prompt
             custom_data = prepared_input.custom_data
+            mm_uuids = prepared_input.mm_uuids
 
         # Build prompt from request. `prompt` is either a pre-rendered
         # MultiModalInput dict (fast path) or a TokensPrompt/EmbedsPrompt from
@@ -4081,6 +4081,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                     multi_modal_data,
                     mm_processor_kwargs=mm_processor_kwargs,
                     custom_data=custom_data,
+                    mm_uuids=mm_uuids,
                 )
 
         _apply_nvext_cache_salt(request, prompt)
@@ -4571,6 +4572,7 @@ class PrefillWorkerHandler(BaseWorkerHandler):
             multi_modal_data,
             log_prefix="Prefill ",
             mm_processor_kwargs=mm_processor_kwargs,
+            mm_uuids=prepared_input.mm_uuids,
         )
 
         _apply_nvext_cache_salt(request, prompt)
