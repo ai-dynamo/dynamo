@@ -144,9 +144,7 @@ class _FakeSession:
 
     async def update(self, session):
         self.commands.append(("update", session))
-        if not self.refuse_updates:
-            return
-        if "voice" in session:
+        if self.refuse_updates and "voice" in session:
             self._reply(
                 ErrorEvent(
                     code="voice_update_after_audio_unsupported",
@@ -354,7 +352,9 @@ def test_unknown_client_events_are_ignored():
     out = asyncio.run(_drive(handler, events, _FakeContext()))
     # Only the session.updated echo; no turn started, no error frame.
     assert [e["type"] for e in out] == ["session.updated"]
-    assert engine.opened == []
+    assert len(engine.opened) == 1
+    assert engine.sessions[0].closed
+    assert not [c for c in engine.sessions[0].commands if c[0] == "commit"]
 
 
 def test_stopped_context_emits_no_turn():
@@ -417,10 +417,14 @@ def test_modality_spellings_replace_each_other():
         {"type": "session.update", "session": {"output_modalities": ["text"]}},
         {"type": "input_audio_buffer.append", "audio": _audio_b64()},
         {"type": "input_audio_buffer.commit"},
+        {"type": "input_audio_buffer.append", "audio": _audio_b64()},
+        {"type": "input_audio_buffer.commit"},
     ]
     asyncio.run(asyncio.wait_for(_drive(handler, events, _FakeContext()), timeout=5))
-    assert engine.opened[0]["output_modalities"] == ["text"]
-    assert "modalities" not in engine.opened[0]
+    assert engine.opened[0]["output_modalities"] == ["audio"]
+    assert ("update", {"output_modalities": ["text"]}) in engine.sessions[0].commands
+    assert engine.opened[1]["output_modalities"] == ["text"]
+    assert "modalities" not in engine.opened[1]
 
 
 @pytest.mark.parametrize(
@@ -642,6 +646,317 @@ def test_stopped_context_ends_an_update_the_engine_never_answers():
     assert session.closed
     assert ("commit", True) not in session.commands
     assert handler.reserve_slot()
+
+
+def test_stopped_context_releases_slot_with_input_iterator_still_open():
+    engine = _FakeEngine(max_sessions=1)
+    handler = _make_handler(engine)
+    context = _FakeContext()
+
+    async def scenario():
+        waiting_for_input = asyncio.Event()
+        input_closed = asyncio.Event()
+
+        async def stream():
+            try:
+                yield {"type": "session.update", "session": {"model": MODEL_NAME}}
+                waiting_for_input.set()
+                await asyncio.Event().wait()
+            finally:
+                input_closed.set()
+
+        async def consume():
+            return [event async for event in handler.generate(stream(), context)]
+
+        first = asyncio.create_task(consume())
+        await waiting_for_input.wait()
+        context.stop()
+        out = await first
+        assert input_closed.is_set()
+        assert engine.sessions[0].closed
+        assert handler._connections == 0
+        next_out = await _drive(
+            handler,
+            [{"type": "session.update", "session": {"model": MODEL_NAME}}],
+            _FakeContext(),
+        )
+        return out, next_out
+
+    first, second = asyncio.run(asyncio.wait_for(scenario(), timeout=5))
+    assert [event["type"] for event in first] == ["session.updated"]
+    assert [event["type"] for event in second] == ["session.updated"]
+    assert handler._connections == 0
+
+
+@pytest.mark.parametrize("rate", [16_000, 24_000])
+def test_append_uses_the_acknowledged_input_rate(rate):
+    engine = _FakeEngine()
+    handler = _make_handler(engine)
+    settings = {"audio": {"input": {"format": {"type": "audio/pcm", "rate": rate}}}}
+    audio = _audio_b64(2400)
+    events = [
+        {"type": "session.update", "session": settings},
+        {"type": "input_audio_buffer.append", "audio": audio},
+        {"type": "input_audio_buffer.commit"},
+    ]
+    out = asyncio.run(
+        asyncio.wait_for(_drive(handler, events, _FakeContext()), timeout=5)
+    )
+    assert out[0]["type"] == "session.updated"
+    assert out[0]["session"]["audio"]["input"]["format"]["rate"] == rate
+    assert ("append", "pcm16", rate) in engine.sessions[0].commands
+    echoed = b"".join(
+        base64.b64decode(event["delta"])
+        for event in out
+        if event["type"] == "response.output_audio.delta"
+    )
+    assert echoed == base64.b64decode(audio)
+    assert out[-1]["response"]["status"] == "completed"
+
+
+def test_expired_audio_requires_clear_and_full_resend():
+    engine = _FakeEngine()
+    handler = _make_handler(engine)
+    prefix, suffix = _audio_b64(48), _audio_b64(32)
+    whole = base64.b64encode(
+        base64.b64decode(prefix) + base64.b64decode(suffix)
+    ).decode()
+
+    async def scenario():
+        loss_reported = asyncio.Event()
+
+        async def stream():
+            yield {"type": "input_audio_buffer.append", "audio": prefix}
+            session = engine.sessions[0]
+            session.closed = True
+            session.close_reason = "idle_timeout"
+            session._pending = b""
+            session._events.put_nowait(SessionClosed(reason="idle_timeout"))
+            await loss_reported.wait()
+            yield {
+                "type": "input_audio_buffer.append",
+                "audio": suffix,
+                "event_id": "suffix",
+            }
+            yield {"type": "input_audio_buffer.commit", "event_id": "partial_commit"}
+            assert len(engine.sessions) == 1
+            assert not [
+                command for command in session.commands if command[0] == "commit"
+            ]
+            yield {"type": "input_audio_buffer.clear"}
+            yield {"type": "input_audio_buffer.append", "audio": whole}
+            yield {"type": "input_audio_buffer.commit"}
+
+        out = []
+        async for event in handler.generate(stream(), _FakeContext()):
+            out.append(event)
+            if event["type"] == "error":
+                loss_reported.set()
+        return out
+
+    out = asyncio.run(asyncio.wait_for(scenario(), timeout=5))
+    errors = [event["error"] for event in out if event["type"] == "error"]
+    assert len(errors) == 3
+    assert all(error["code"] == "input_audio_buffer_expired" for error in errors)
+    assert errors[1]["event_id"] == "suffix"
+    assert errors[2]["event_id"] == "partial_commit"
+    assert len(engine.sessions) == 2
+    assert [event["type"] for event in out].count("response.done") == 1
+    echoed = b"".join(
+        base64.b64decode(event["delta"])
+        for event in out
+        if event["type"] == "response.output_audio.delta"
+    )
+    assert echoed == base64.b64decode(whole)
+    assert out[-1]["response"]["status"] == "completed"
+
+
+@pytest.mark.parametrize("error_after_barrier", [False, True])
+def test_previous_append_error_does_not_reject_a_live_update(
+    monkeypatch, error_after_barrier
+):
+    append_audio = _FakeSession.append_audio
+    heartbeat = _FakeSession.heartbeat
+
+    def earlier_error(session):
+        session._reply(
+            ErrorEvent(code="previous_append_error", message="earlier append failed")
+        )
+
+    async def append_with_error(session, audio, **kwargs):
+        await append_audio(session, audio, **kwargs)
+        if not error_after_barrier:
+            earlier_error(session)
+
+    async def heartbeat_with_late_error(session):
+        await heartbeat(session)
+        if [command[0] for command in session.commands].count("heartbeat") == 1:
+            earlier_error(session)
+
+    monkeypatch.setattr(_FakeSession, "append_audio", append_with_error)
+    if error_after_barrier:
+        monkeypatch.setattr(_FakeSession, "heartbeat", heartbeat_with_late_error)
+    engine = _FakeEngine(reply_delay=0.01)
+    handler = _make_handler(engine)
+    events = [
+        {"type": "input_audio_buffer.append", "audio": _audio_b64()},
+        {"type": "session.update", "session": {"instructions": "Be brief."}},
+        {"type": "input_audio_buffer.commit"},
+        {"type": "input_audio_buffer.append", "audio": _audio_b64()},
+        {"type": "input_audio_buffer.commit"},
+    ]
+    out = asyncio.run(
+        asyncio.wait_for(_drive(handler, events, _FakeContext()), timeout=5)
+    )
+    assert out[0]["error"]["code"] == "previous_append_error"
+    assert out[1]["type"] == "session.updated"
+    assert engine.opened[1]["instructions"] == "Be brief."
+    assert [command[0] for command in engine.sessions[0].commands][:3] == [
+        "append",
+        "heartbeat",
+        "update",
+    ]
+
+
+@pytest.mark.parametrize("ending", ["closed", "eof"])
+@pytest.mark.parametrize("report_error", [False, True])
+def test_unconfirmed_live_update_is_not_adopted_at_eof(
+    monkeypatch, ending, report_error
+):
+    update_session = _FakeSession.update
+
+    async def reject_voice(session, settings):
+        if "voice" not in settings:
+            await update_session(session, settings)
+            return
+        session.commands.append(("update", settings))
+        if report_error:
+            session._reply(
+                ErrorEvent(
+                    code="voice_update_after_audio_unsupported", message="voice refused"
+                )
+            )
+        session.closed = True
+        session.close_reason = "engine_dead"
+        session._reply(SessionClosed(reason="engine_dead"))
+
+    monkeypatch.setattr(_FakeSession, "update", reject_voice)
+    if ending == "eof":
+
+        async def events_until_closed(session):
+            while True:
+                event = await session._events.get()
+                if isinstance(event, SessionClosed):
+                    return
+                yield event
+
+        monkeypatch.setattr(_FakeSession, "events", events_until_closed)
+    engine = _FakeEngine(reply_delay=0.01)
+    handler = _make_handler(engine)
+    events = [
+        {"type": "session.update", "session": {"instructions": "Keep this."}},
+        {"type": "session.update", "session": {"voice": "Ethan"}},
+        {"type": "input_audio_buffer.append", "audio": _audio_b64()},
+        {"type": "input_audio_buffer.commit"},
+        {"type": "input_audio_buffer.append", "audio": _audio_b64()},
+        {"type": "input_audio_buffer.commit"},
+    ]
+    out = asyncio.run(
+        asyncio.wait_for(_drive(handler, events, _FakeContext()), timeout=5)
+    )
+    assert [event["type"] for event in out].count("session.updated") == 1
+    if report_error:
+        assert any(
+            event["type"] == "error"
+            and event["error"]["code"] == "voice_update_after_audio_unsupported"
+            for event in out
+        )
+    assert len(engine.opened) >= 2
+    assert all("voice" not in config for config in engine.opened)
+    assert all(config["instructions"] == "Keep this." for config in engine.opened)
+
+
+@pytest.mark.parametrize("error_type", [ValueError, DuplexSessionError])
+def test_initial_model_rejection_is_not_acknowledged_and_can_be_corrected(
+    monkeypatch, error_type
+):
+    open_session = _FakeEngine.open_session
+
+    class ModelSettingsError(error_type):
+        code = "unsupported_tool_choice"
+
+    async def open_with_model_validation(engine, config):
+        if config.get("tool_choice") == "none":
+            engine.opened.append(config)
+            message = "this model does not support tool_choice none"
+            if error_type is DuplexSessionError:
+                raise ModelSettingsError(message, code="unsupported_tool_choice")
+            raise ModelSettingsError(message)
+        return await open_session(engine, config)
+
+    monkeypatch.setattr(_FakeEngine, "open_session", open_with_model_validation)
+    engine = _FakeEngine()
+    handler = _make_handler(engine)
+    events = [
+        {
+            "type": "session.update",
+            "event_id": "bad_settings",
+            "session": {"tool_choice": "none"},
+        },
+        {"type": "session.update", "session": {"instructions": "Use defaults."}},
+        {"type": "input_audio_buffer.append", "audio": _audio_b64()},
+        {"type": "input_audio_buffer.commit"},
+    ]
+    out = asyncio.run(
+        asyncio.wait_for(_drive(handler, events, _FakeContext()), timeout=5)
+    )
+    assert out[0]["type"] == "error"
+    assert out[0]["error"]["code"] == "unsupported_tool_choice"
+    assert out[0]["error"]["event_id"] == "bad_settings"
+    assert out[1]["type"] == "session.updated"
+    assert [event["type"] for event in out].count("session.updated") == 1
+    assert "tool_choice" not in engine.opened[1]
+    assert engine.opened[1]["instructions"] == "Use defaults."
+    assert out[-1]["response"]["status"] == "completed"
+
+
+@pytest.mark.parametrize("after_append", [False, True])
+@pytest.mark.parametrize("tool_field", ["tools", "extra_body"])
+def test_tool_declarations_are_rejected_without_storing_them(after_append, tool_field):
+    engine = _FakeEngine()
+    handler = _make_handler(engine)
+    append = {"type": "input_audio_buffer.append", "audio": _audio_b64()}
+    tools = [{"type": "function", "name": "weather", "parameters": {"type": "object"}}]
+    settings = (
+        {"tools": tools}
+        if tool_field == "tools"
+        else {"extra_body": {"realtime_tools": tools}}
+    )
+    events = [
+        *([append] if after_append else []),
+        {"type": "session.update", "event_id": "tools", "session": settings},
+        {"type": "session.update", "session": {"tools": []}},
+        *([] if after_append else [append]),
+        {"type": "input_audio_buffer.commit"},
+    ]
+    out = asyncio.run(
+        asyncio.wait_for(_drive(handler, events, _FakeContext()), timeout=5)
+    )
+    assert out[0]["type"] == "error"
+    assert out[0]["error"]["event_id"] == "tools"
+    assert "tool" in out[0]["error"]["message"].lower()
+    assert [event["type"] for event in out].count("session.updated") == 1
+    assert all(not config.get("tools") for config in engine.opened)
+    assert all(
+        not config.get("extra_body", {}).get("realtime_tools")
+        for config in engine.opened
+    )
+    assert not any(
+        command[0] == "update" and command[1].get("tools")
+        for session in engine.sessions
+        for command in session.commands
+    )
+    assert out[-1]["response"]["status"] == "completed"
 
 
 def test_turn_responses_forwarded_in_order():
@@ -878,8 +1193,8 @@ def test_session_capacity_rejection_ends_the_connection():
     out = asyncio.run(
         asyncio.wait_for(_drive(handler, events, _FakeContext()), timeout=5)
     )
-    assert [e["type"] for e in out] == ["session.updated", "error"], out
-    assert out[1]["error"]["code"] == "resource_exhausted"
+    assert [e["type"] for e in out] == ["error"], out
+    assert out[0]["error"]["code"] == "resource_exhausted"
 
 
 def test_connection_keeps_its_slot_between_turns():

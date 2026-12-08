@@ -49,6 +49,13 @@ Omit `--input-audio` to send a short sample clip. The client sends 16 kHz PCM16
 audio, prints `response.output_audio_transcript.delta` text as it arrives, and
 writes each `response.output_audio.delta` chunk as a WAV file in `--output-dir`.
 
+For another PCM16 input rate, set it in `session.update` before sending audio.
+The worker passes the accepted input rate to the model for each audio chunk;
+the default is 16 kHz. Send PCM16 samples at the rate your session uses.
+The worker validates session settings for the served model before sending
+`session.updated`. An invalid update returns an `error` and leaves the last
+accepted settings in place.
+
 ## Limitations
 
 - Each committed utterance is handled independently. This path does not keep
@@ -63,6 +70,13 @@ writes each `response.output_audio.delta` chunk as a WAV file in `--output-dir`.
 - Server VAD (`turn_detection`), `response.create`, `response.cancel`, and
   `conversation.item.*` events are ignored. Commit each utterance with
   `input_audio_buffer.commit`.
+- Tool calls are not supported. A `session.update` with a nonempty `tools` list
+  returns an `error`, because this path cannot accept function results.
+- An idle engine session can expire before you commit its buffered audio.
+  The worker returns an `error` with code `input_audio_buffer_expired` if that
+  utterance has been lost. Send `input_audio_buffer.clear`, then resend the
+  entire utterance before committing;
+  appending only the remaining audio cannot recover it.
 - Session recovery across worker failures is not provided.
 
 ## Next Steps

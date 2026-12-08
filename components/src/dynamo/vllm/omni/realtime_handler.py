@@ -5,8 +5,8 @@
 
 This handler expects ``request_stream`` to yield ``RealtimeClientEvent`` frames.
 Each committed utterance runs in its own engine-resident duplex session
-(``DuplexOmni.open_session``): the session opens on the turn's first
-``input_audio_buffer.append`` (or its ``commit``) and closes once the commit is
+(``DuplexOmni.open_session``): the session opens on ``session.update`` or the
+turn's first ``input_audio_buffer.append`` (or ``commit``), and closes once it is
 answered. Turns therefore share no conversation history, as before duplex
 sessions. A connection holds one of the engine's session slots from its first
 event until it ends, so another connection cannot take the slot between turns.
@@ -20,7 +20,7 @@ Client events:
     client sets no output modalities, the worker's ``--output-modalities``
     apply. ``turn_detection`` is dropped: server VAD stays off.
   * ``input_audio_buffer.append`` -> base64 PCM16 chunk, validated and appended
-    to the turn's session at 16 kHz.
+    to the turn's session at the accepted input rate (16 kHz by default).
   * ``input_audio_buffer.commit`` -> commits the buffered audio, asks for a
     response and forwards it. ``final: false`` keeps the input open.
   * ``input_audio_buffer.clear``  -> discards uncommitted input.
@@ -51,10 +51,12 @@ from vllm_omni.engine.duplex.events import (
     ResponseCreated,
     ResponseDone,
     SessionHeartbeatAck,
+    SessionUpdated,
     TextDelta,
     TranscriptDelta,
 )
 from vllm_omni.engine.duplex.messages import DuplexSessionError
+from vllm_omni.protocol.duplex import RealtimeInputDefaults, realtime_error_type
 
 from dynamo._core import Context
 
@@ -123,13 +125,23 @@ class RealtimeOmniHandler:
         committed turn is answered, or until the context stops."""
         connection = SessionConnection(self, context)
         pump = asyncio.create_task(connection.pump(request_stream))
+
+        async def stop_pump() -> None:
+            await context.async_killed_or_stopped()
+            pump.cancel()
+            await asyncio.gather(pump, return_exceptions=True)
+            await connection.out.put(None)
+
+        stopped = asyncio.create_task(stop_pump())
         try:
             while (event := await connection.out.get()) is not None:
                 yield event
-            await pump
+            if not pump.cancelled():
+                await pump
         finally:
             pump.cancel()
-            await asyncio.gather(pump, return_exceptions=True)
+            stopped.cancel()
+            await asyncio.gather(pump, stopped, return_exceptions=True)
             # Shielded so a second cancellation cannot leak the engine session.
             await asyncio.shield(connection.close())
 
@@ -147,9 +159,11 @@ class RealtimeOmniHandler:
     def validate_session(self, session: dict) -> None:
         """Raise ``DuplexConfigError`` (a ``ValueError``) if vLLM-Omni would
         refuse to open a session with these settings."""
-        DuplexSessionConfig.from_realtime(
+        config = DuplexSessionConfig.from_realtime(
             self.session_config(session), model=self.model_name
         )
+        if config.extra_body.get("realtime_tools"):
+            raise ValueError("tools are not supported by the realtime Omni bridge")
 
 
 class SessionConnection:
@@ -171,7 +185,12 @@ class SessionConnection:
         # Engine session closes still running; the slot waits for them.
         self._closing: set[asyncio.Task[None]] = set()
         self._update_adopted: asyncio.Future[bool] | None = None
+        self._heartbeat_ack: asyncio.Future[bool] | None = None
         self._update_refused = False
+        self._update_accepted = False
+        self._input_defaults = RealtimeInputDefaults()
+        self._has_audio = False
+        self._input_expired = False
         # Set once the turn's commit is answered (or its session ends).
         self._turn_done = asyncio.Event()
         self._commit_sent = False
@@ -220,11 +239,19 @@ class SessionConnection:
                     )
                 )
                 return
-            if self._session is not None and not self._session.closed and patch:
+            if self._session is not None and self._session.closed:
+                if self._reader is not None:
+                    await self._reader
+                await self.close_session()
+            if self._session is None:
+                if not await self.open(config, client_event.get("event_id")):
+                    return
+            elif patch:
                 if not await self.update_session(self._session, patch):
                     # The session's own ``error`` has been forwarded.
                     return
             self._config = config
+            self._input_defaults = self._input_defaults.with_session_payload(patch)
             await self.out.put(realtime_events.session_updated_event(session))
         elif event_type == "input_audio_buffer.append":
             audio_b64 = client_event.get("audio", "")
@@ -242,20 +269,31 @@ class SessionConnection:
                         )
                     )
                 return
-            session = await self.ensure_session()
+            session = await self.ensure_session(client_event.get("event_id"))
+            if session is None:
+                return
             await session.append_audio(
-                pcm16, format="pcm16", sample_rate_hz=INPUT_SAMPLE_RATE_HZ
+                pcm16,
+                format="pcm16",
+                sample_rate_hz=self._input_defaults.input_sample_rate_hz,
             )
+            self._has_audio = True
         elif event_type == "input_audio_buffer.commit":
             # A bare commit closes the input; final=false keeps it open.
             if not client_event.get("final", True):
                 return
-            await self.run_turn(await self.ensure_session())
+            session = await self.ensure_session(client_event.get("event_id"))
+            if session is not None:
+                await self.run_turn(session)
         elif event_type == "input_audio_buffer.clear":
             # Discards uncommitted input. Committed turns have already been
             # answered: a commit runs its turn before the next event.
             if self._session is not None and not self._session.closed:
                 await self._session.clear_input()
+            elif self._session is not None:
+                await self.close_session()
+            self._has_audio = False
+            self._input_expired = False
         else:
             # Events not used by this bridge remain non-fatal.
             logger.debug("realtime omni: ignoring client event %s", event_type)
@@ -263,18 +301,41 @@ class SessionConnection:
     async def update_session(self, session: Any, patch: dict) -> bool:
         """Apply ``patch`` to the open session; ``False`` if it refused it.
 
-        The session answers an update with ``session.updated`` or ``error``
-        before it acknowledges the heartbeat sent after it. Each update waits
-        for its own heartbeat, so a later update cannot see an earlier answer.
+        Fence earlier acknowledgements before submitting the update. Only its
+        ``session.updated`` confirms acceptance; an ended stream rejects it.
         """
+        ack = self._heartbeat_ack = asyncio.get_running_loop().create_future()
+        try:
+            await session.heartbeat()
+            if not await self.wait_unless_stopped(ack):
+                raise SessionUnavailable
+            if not ack.result():
+                await self.out.put(
+                    realtime_events.server_error_event(
+                        "omni_session_error",
+                        "The engine session ended before applying session.update.",
+                    )
+                )
+                return False
+        finally:
+            self._heartbeat_ack = None
         self._update_refused = False
+        self._update_accepted = False
         adopted = self._update_adopted = asyncio.get_running_loop().create_future()
         try:
             await session.update(patch)
             await session.heartbeat()
             if not await self.wait_unless_stopped(adopted):
                 raise SessionUnavailable
-            return adopted.result()
+            accepted = adopted.result()
+            if not accepted and not self._update_refused:
+                await self.out.put(
+                    realtime_events.server_error_event(
+                        "omni_session_error",
+                        "The engine did not confirm session.update.",
+                    )
+                )
+            return accepted
         finally:
             self._update_adopted = None
 
@@ -291,17 +352,24 @@ class SessionConnection:
             raise SessionUnavailable
         self._has_slot = True
 
-    async def ensure_session(self) -> Any:
+    async def ensure_session(self, client_event_id: str | None = None) -> Any:
         """The current turn's session, opened on first use."""
         if self._session is not None and self._session.closed:
-            # The engine ended it (idle expiry); its input is gone.
+            if self._reader is not None:
+                await self._reader
+            if self._has_audio and not self._input_expired:
+                self._input_expired = True
             await self.close_session()
+        if self._input_expired:
+            await self.report_expired_input(client_event_id)
+            return None
         if self._session is None:
-            await self.open()
+            if not await self.open(self._config, client_event_id):
+                return None
         return self._session
 
-    async def open(self) -> None:
-        config = self._handler.session_config(self._config)
+    async def open(self, config: dict, client_event_id: str | None = None) -> bool:
+        config = self._handler.session_config(config)
         try:
             self._session = await self._handler.engine_client.open_session(config)
         except Exception as exc:  # noqa: BLE001 - reported on the wire
@@ -312,8 +380,16 @@ class SessionConnection:
                 exc,
             )
             code = getattr(exc, "code", None) or "omni_session_error"
-            if isinstance(exc, ValueError):
-                error = realtime_events.invalid_request_error_event(code, str(exc))
+            if isinstance(exc, ValueError) or (
+                isinstance(exc, DuplexSessionError)
+                and realtime_error_type(code) == "invalid_request_error"
+            ):
+                await self.out.put(
+                    realtime_events.invalid_request_error_event(
+                        code, str(exc), client_event_id=client_event_id
+                    )
+                )
+                return False
             else:
                 error = realtime_events.server_error_event(code, str(exc))
             await self.out.put(error)
@@ -322,10 +398,12 @@ class SessionConnection:
         self._commit_sent = False
         self._response_created = False
         self._reader = asyncio.create_task(self.read_events(self._session))
+        return True
 
     async def run_turn(self, session: Any) -> None:
         """Commit the turn, forward its answer, then close its session."""
         self._commit_sent = True
+        self._has_audio = False
         try:
             # Without server VAD the session answers a commit only when asked.
             await session.commit(create_response=True)
@@ -382,6 +460,9 @@ class SessionConnection:
             reason = getattr(session, "close_reason", None) or "closed"
             message = f"duplex session ended during the response: {reason}"
             await self.fail_response(message)
+            if self._has_audio and not self._commit_sent:
+                self._input_expired = True
+                await self.report_expired_input()
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 - surface engine errors on the wire
@@ -392,17 +473,36 @@ class SessionConnection:
         finally:
             self._response_id = None
             self._turn_done.set()
-            # The session is gone; the next one opens with the stored settings.
             if self._update_adopted is not None and not self._update_adopted.done():
-                self._update_adopted.set_result(True)
+                self._update_adopted.set_result(False)
+            if self._heartbeat_ack is not None and not self._heartbeat_ack.done():
+                self._heartbeat_ack.set_result(False)
+
+    async def report_expired_input(self, client_event_id: str | None = None) -> None:
+        await self.out.put(
+            realtime_events.invalid_request_error_event(
+                "input_audio_buffer_expired",
+                "The engine session ended and discarded the utterance. Send "
+                "input_audio_buffer.clear, then resend the complete audio before committing.",
+                client_event_id=client_event_id,
+            )
+        )
 
     def settle_update(self, event: Any) -> None:
+        if (
+            isinstance(event, SessionHeartbeatAck)
+            and self._heartbeat_ack is not None
+            and not self._heartbeat_ack.done()
+        ):
+            self._heartbeat_ack.set_result(True)
         if self._update_adopted is None or self._update_adopted.done():
             return
         if isinstance(event, ErrorEvent):
             self._update_refused = True
+        elif isinstance(event, SessionUpdated):
+            self._update_accepted = True
         elif isinstance(event, SessionHeartbeatAck):
-            self._update_adopted.set_result(not self._update_refused)
+            self._update_adopted.set_result(self._update_accepted)
 
     async def fail_response(self, message: str) -> None:
         """End the response in progress, if any, with ``error`` and

@@ -27,6 +27,7 @@ from vllm_omni.engine.duplex.events import (
     ResponseDone,
     SessionClosed,
     SessionHeartbeatAck,
+    SessionUpdated,
     TranscriptDelta,
 )
 
@@ -56,7 +57,7 @@ class _MockSession:
         self._events: asyncio.Queue = asyncio.Queue()
 
     async def update(self, session) -> None:
-        pass
+        self._events.put_nowait(SessionUpdated(session=dict(session)))
 
     async def append_audio(self, audio, *, format, sample_rate_hz) -> None:
         if not self._unacked:
