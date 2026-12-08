@@ -20,7 +20,7 @@ for the variant to reproduce its published result.
 | `agg-h200-agentx` | `dsv41-flash-h200-agg` | 4 | 111 |
 | `disagg-h200-agentx` | `dsv41-flash-h200-disagg` | 16 | 600 |
 | `agg-b200-agentx` | `dsv41-flash-b200-agg` | 4 | 800 |
-| `disagg-b200-agentx` | `dsv41-flash-b200-disagg` | 28 | 6150 |
+| `disagg-b200-agentx` | `dsv41-flash-b200-disagg` | 28 | 6000 |
 | `agg-gb300-agentx` | `dsv41-flash-gb300-agg` | 4 | 1180 |
 | `disagg-gb300-agentx` | `dsv41-flash-gb300-disagg` | 4 | 1250 |
 
@@ -66,10 +66,10 @@ summary table; `profile_export_aiperf.csv` is in the pod until then). Delete the
 - **Warmup is part of the run and grows with concurrency.** The agentic scenario completes about 1.07 requests per
   concurrent session before the measured window starts. Warmup sends requests nearly one at a time and speeds up as it
   goes, so the GPUs look idle at first. At concurrency 1,152 it takes about 110 minutes, so with the 60-minute window the
-  Job runs about 3 hours. At 6,150 (`disagg-b200-agentx`) the Job took about 12 hours end to end;
+  Job runs about 3 hours. At 6,000 (`disagg-b200-agentx`) the Job took about 7 hours end to end;
   `activeDeadlineSeconds` is 16 hours.
 - **Size the client for the request count.** aiperf keeps every record in memory, about 1 GiB per 1,000 requests; at
-  the default 160 GiB limit it was OOM-killed near 157,000 requests. `disagg-b200-agentx` completes about 315,000
+  the default 160 GiB limit it was OOM-killed near 157,000 requests. `disagg-b200-agentx` completes about 336,000
   requests in the hour, so raise the Job's memory to `requests: 384Gi` and `limits: 768Gi` for it. The other targets
   stay under 70,000.
 - **Keepalive.** At high concurrency hundreds of requests wait for their first token at the end of warmup. The Job

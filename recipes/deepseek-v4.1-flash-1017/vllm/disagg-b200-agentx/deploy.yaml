@@ -33,7 +33,7 @@ spec:
       spec:
         containers:
         - name: main
-          image: nvcr.io/nvidia/ai-dynamo/vllm-runtime-nightly:20261107-403ead2@sha256:d4720315eb5ad855d015b4da1f4b55bdaa26b065bc729e2de788829494ee3ee8
+          image: nvcr.io/nvidia/ai-dynamo/vllm-runtime-nightly:20261203-9d6fc17@sha256:b85e821c25ebcac26194c35603fe55d6cb17e890697a7e6a60eb21a5dcfbee30
           imagePullPolicy: IfNotPresent
           command:
           - python3
@@ -104,7 +104,7 @@ spec:
         terminationGracePeriodSeconds: 60
         containers:
         - name: main
-          image: nvcr.io/nvidia/ai-dynamo/vllm-runtime-nightly:20261107-403ead2@sha256:d4720315eb5ad855d015b4da1f4b55bdaa26b065bc729e2de788829494ee3ee8
+          image: nvcr.io/nvidia/ai-dynamo/vllm-runtime-nightly:20261203-9d6fc17@sha256:b85e821c25ebcac26194c35603fe55d6cb17e890697a7e6a60eb21a5dcfbee30
           imagePullPolicy: IfNotPresent
           command:
           - python3
@@ -158,8 +158,10 @@ spec:
           - '{"enable_flashinfer_autotune":true,"sparse_indexer_topk_backend":"deep_select"}'
           - --engram-config
           - '{"cpu_offload":true,"use_thp":true}'
+          # Adaptive verification is off on vLLM 0.34: with it on, disaggregated B200 workers crash at startup
+          # (vllm-project/vllm#71908). Turn it back on once the image carries that fix.
           - --speculative-config
-          - '{"method":"dspark","num_speculative_tokens":5,"draft_sample_method":"probabilistic","rejection_sample_method":"block","enable_adaptive_verification":true,"revision":"1bae0e1088993b9b82de08f59de5be5a34e42170"}'
+          - '{"method":"dspark","num_speculative_tokens":5,"draft_sample_method":"probabilistic","rejection_sample_method":"block","enable_adaptive_verification":false,"revision":"1bae0e1088993b9b82de08f59de5be5a34e42170"}'
           env:
           - name: HF_HOME
             value: /model-cache
@@ -231,7 +233,7 @@ spec:
         terminationGracePeriodSeconds: 60
         containers:
         - name: main
-          image: nvcr.io/nvidia/ai-dynamo/vllm-runtime-nightly:20261107-403ead2@sha256:d4720315eb5ad855d015b4da1f4b55bdaa26b065bc729e2de788829494ee3ee8
+          image: nvcr.io/nvidia/ai-dynamo/vllm-runtime-nightly:20261203-9d6fc17@sha256:b85e821c25ebcac26194c35603fe55d6cb17e890697a7e6a60eb21a5dcfbee30
           imagePullPolicy: IfNotPresent
           command:
           - python3
@@ -291,8 +293,10 @@ spec:
           - '{"enable_flashinfer_autotune":true,"moe_backend":"deep_gemm_mega_moe","sparse_indexer_topk_backend":"deep_select"}'
           - --engram-config
           - '{"cpu_offload":true,"embedding_across_dp":true,"use_thp":true}'
+          # Adaptive verification is off on vLLM 0.34: with it on, disaggregated B200 workers crash at startup
+          # (vllm-project/vllm#71908). Turn it back on once the image carries that fix.
           - --speculative-config
-          - '{"method":"dspark","num_speculative_tokens":5,"draft_sample_method":"probabilistic","rejection_sample_method":"block","enable_adaptive_verification":true,"revision":"1bae0e1088993b9b82de08f59de5be5a34e42170"}'
+          - '{"method":"dspark","num_speculative_tokens":5,"draft_sample_method":"probabilistic","rejection_sample_method":"block","enable_adaptive_verification":false,"revision":"1bae0e1088993b9b82de08f59de5be5a34e42170"}'
           - --max-num-batched-tokens
           - '8192'
           - --compilation-config

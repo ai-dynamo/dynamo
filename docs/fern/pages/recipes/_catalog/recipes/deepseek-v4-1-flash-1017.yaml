@@ -19,7 +19,7 @@ targets:
     count: 4
   runtime:
     framework: vllm
-    image: nvcr.io/nvidia/ai-dynamo/vllm-runtime-nightly:20261107-403ead2
+    image: nvcr.io/nvidia/ai-dynamo/vllm-runtime-nightly:20261203-9d6fc17
   topology: aggregated
   techniques:
   - tp4
@@ -41,7 +41,7 @@ targets:
     asset: recipes/deepseek-v4.1-flash-1017/perf/perf.yaml
   expected_performance:
     available: true
-    summary: 'C=111: 502.5 system tok/s/GPU @ decode p50 50.1 tok/s/user, TTFT p50 609 ms (synthetic DSpark acceptance 3.19).'
+    summary: 'C=111: 522.1 system tok/s/GPU @ decode p50 54.5 tok/s/user, TTFT p50 521 ms (synthetic DSpark acceptance 3.19).'
 - id: disagg-h200-agentx
   recommended: false
   badge: optimized
@@ -50,7 +50,7 @@ targets:
     count: 16
   runtime:
     framework: vllm
-    image: nvcr.io/nvidia/ai-dynamo/vllm-runtime-nightly:20261107-403ead2
+    image: nvcr.io/nvidia/ai-dynamo/vllm-runtime-nightly:20261203-9d6fc17
   topology: disaggregated
   techniques:
   - disaggregated-prefill-decode
@@ -76,7 +76,7 @@ targets:
     asset: recipes/deepseek-v4.1-flash-1017/perf/perf.yaml
   expected_performance:
     available: true
-    summary: 'C=600: 518.1 system tok/s/GPU @ decode p50 50.4 tok/s/user, TTFT p50 827 ms (synthetic DSpark acceptance 3.19).'
+    summary: 'C=600: 533.9 system tok/s/GPU @ decode p50 54.2 tok/s/user, TTFT p50 731 ms (synthetic DSpark acceptance 3.19).'
 - id: agg-b200-agentx
   recommended: true
   badge: optimized
@@ -85,7 +85,7 @@ targets:
     count: 4
   runtime:
     framework: vllm
-    image: nvcr.io/nvidia/ai-dynamo/vllm-runtime-nightly:20261107-403ead2
+    image: nvcr.io/nvidia/ai-dynamo/vllm-runtime-nightly:20261203-9d6fc17
   topology: aggregated
   techniques:
   - dep4
@@ -109,7 +109,7 @@ targets:
     asset: recipes/deepseek-v4.1-flash-1017/perf/perf.yaml
   expected_performance:
     available: true
-    summary: 'C=800: 2,865.1 system tok/s/GPU @ decode p50 50.9 tok/s/user, TTFT p50 569 ms (synthetic DSpark acceptance 3.4).'
+    summary: 'C=800: 3,182.9 system tok/s/GPU @ decode p50 65.5 tok/s/user, TTFT p50 292 ms (synthetic DSpark acceptance 3.4).'
 - id: disagg-b200-agentx
   recommended: false
   badge: optimized
@@ -118,7 +118,7 @@ targets:
     count: 28
   runtime:
     framework: vllm
-    image: nvcr.io/nvidia/ai-dynamo/vllm-runtime-nightly:20261107-403ead2
+    image: nvcr.io/nvidia/ai-dynamo/vllm-runtime-nightly:20261203-9d6fc17
   topology: disaggregated
   techniques:
   - disaggregated-prefill-decode
@@ -144,7 +144,7 @@ targets:
     asset: recipes/deepseek-v4.1-flash-1017/perf/perf.yaml
   expected_performance:
     available: true
-    summary: 'C=6150: 3,055.7 system tok/s/GPU @ decode p50 50.2 tok/s/user, TTFT p50 861 ms (synthetic DSpark acceptance 3.4).'
+    summary: 'C=6000: 3,324.9 system tok/s/GPU @ decode p50 67.0 tok/s/user, TTFT p50 543 ms (synthetic DSpark acceptance 3.4).'
 - id: agg-gb300-agentx
   recommended: false
   badge: optimized
@@ -153,7 +153,7 @@ targets:
     count: 4
   runtime:
     framework: vllm
-    image: nvcr.io/nvidia/ai-dynamo/vllm-runtime-nightly:20261107-403ead2
+    image: nvcr.io/nvidia/ai-dynamo/vllm-runtime-nightly:20261203-9d6fc17
   topology: aggregated
   techniques:
   - dep2
@@ -176,7 +176,7 @@ targets:
     asset: recipes/deepseek-v4.1-flash-1017/perf/perf.yaml
   expected_performance:
     available: true
-    summary: 'C=1180 (590 per worker): 4,137.3 system tok/s/GPU @ decode p50 51.4 tok/s/user, TTFT p50 379 ms (synthetic DSpark acceptance 3.4).'
+    summary: 'C=1180 (590 per worker): 4,504.7 system tok/s/GPU @ decode p50 63.8 tok/s/user, TTFT p50 254 ms (synthetic DSpark acceptance 3.4).'
 - id: disagg-gb300-agentx
   recommended: true
   badge: optimized
@@ -185,7 +185,7 @@ targets:
     count: 4
   runtime:
     framework: vllm
-    image: nvcr.io/nvidia/ai-dynamo/vllm-runtime-nightly:20261107-403ead2
+    image: nvcr.io/nvidia/ai-dynamo/vllm-runtime-nightly:20261203-9d6fc17
   topology: disaggregated
   techniques:
   - disaggregated-prefill-decode
@@ -210,6 +210,6 @@ targets:
     asset: recipes/deepseek-v4.1-flash-1017/perf/perf.yaml
   expected_performance:
     available: true
-    summary: 'C=1250: 4,778.3 system tok/s/GPU @ decode p50 69.9 tok/s/user, TTFT p50 1,916 ms (synthetic DSpark acceptance 3.4).'
+    summary: 'C=1250: 5,117.5 system tok/s/GPU @ decode p50 82.9 tok/s/user, TTFT p50 1,285 ms (synthetic DSpark acceptance 3.4).'
 related_benchmarks: []
 maintainer: null
