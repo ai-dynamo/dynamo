@@ -466,11 +466,8 @@ def build_prompt_renderer(
     )
 
 
-# Audio placeholder for models whose stock chat template renders ``content``
-# only as a string, keyed by ``config.json`` ``model_type``. The value is what
-# vLLM's ``get_placeholder_str`` returns; ``{n}`` is the clip's 1-based index in
-# the conversation. Keep in step with ``audio_placeholder_for`` in
-# lib/frontend/preprocessor/src/prompt.rs.
+# Audio placeholder by ``model_type`` for stock templates that render ``content``
+# only as a string; ``{n}`` is the clip's 1-based index in the conversation.
 _AUDIO_PLACEHOLDERS = {
     "qwen2_audio": "Audio {n}: <|audio_bos|><|AUDIO|><|audio_eos|>",
 }
@@ -710,8 +707,6 @@ def _flatten_audio_messages(
             elif part.get("type") in ("text", "input_text") and part.get("text"):
                 texts.append(part["text"])
         text = "\n".join(texts)
-        # Same counting as vLLM and the Rust renderer: per distinct
-        # placeholder string, add only the copies the text does not hold.
         wanted: dict[str, int] = {}
         for placeholder in placeholders:
             wanted[placeholder] = wanted.get(placeholder, 0) + 1

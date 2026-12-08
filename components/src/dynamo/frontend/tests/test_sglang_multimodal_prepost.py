@@ -145,7 +145,6 @@ def test_qwen2_audio_renders_one_placeholder_per_clip(tmp_path, clips, text):
         {}, messages=messages, template_tools=None, resolved_responses_template=None
     )
 
-    # The same user content the Rust frontend renders for this model.
     expected = "".join(f"Audio {n}: {_AUDIO_SPAN}\n" for n in range(1, clips + 1))
     assert tok.seen == [{"role": "user", "content": expected + _TRANSCRIBE}]
     assert tok.seen[0]["content"].count(_AUDIO_SPAN) == clips
