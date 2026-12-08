@@ -11,9 +11,12 @@
 //! [`follow_relays`] or [`serve_relay_views`] fills from each pool's PoolRelay and
 //! [`measure_round_trips`] from the round trip to each region.
 
+mod affinity;
 mod catalog;
+mod cli;
 mod discovery;
 mod metrics;
+mod model_selector;
 mod proxy;
 mod relay;
 mod relay_receiver;
@@ -22,6 +25,7 @@ mod relay_views;
 mod round_trip;
 
 pub use catalog::{PoolCatalogView, PoolSnapshot};
+pub use cli::run;
 pub use discovery::discover_pools;
 pub use metrics::{Metrics, affinity_store_ms};
 pub use proxy::{
