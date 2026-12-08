@@ -12,6 +12,7 @@ use futures::{
     future::BoxFuture,
     stream::{SplitSink, SplitStream},
 };
+use tracing::Instrument;
 
 use super::{openai::ErrorMessage, service_v2::State};
 
@@ -39,32 +40,37 @@ pub(super) fn upgrade(
         return ErrorMessage::_service_unavailable().into_response();
     }
 
-    upgrade.on_upgrade(move |socket| async move {
-        let _permit = permit;
-        let (mut writer, mut reader) = socket.split();
-        let cancel = state.cancel_token();
-        let close = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => None,
-            close = session(&mut writer, &mut reader, &state) => close,
-        };
-        tokio::select! {
-            biased;
-            _ = async {
-                let close = if cancel.is_cancelled() {
-                    Some(close_message(close_code::RESTART, "service restarting"))
-                } else {
-                    close
-                };
-                if let Some(close) = close {
-                    let _ = writer.send(close).await;
-                }
-                // Flush the automatic reply even when the peer already sent Close.
-                let _ = writer.close().await;
-            } => {},
-            _ = cancel.cancelled() => {},
-            _ = tokio::time::sleep(CLOSE_DRAIN_TIMEOUT) => {},
+    // The upgraded connection runs in a task of its own, which does not inherit this span.
+    let span = tracing::Span::current();
+    upgrade.on_upgrade(move |socket| {
+        async move {
+            let _permit = permit;
+            let (mut writer, mut reader) = socket.split();
+            let cancel = state.cancel_token();
+            let close = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => None,
+                close = session(&mut writer, &mut reader, &state) => close,
+            };
+            tokio::select! {
+                biased;
+                _ = async {
+                    let close = if cancel.is_cancelled() {
+                        Some(close_message(close_code::RESTART, "service restarting"))
+                    } else {
+                        close
+                    };
+                    if let Some(close) = close {
+                        let _ = writer.send(close).await;
+                    }
+                    // Flush the automatic reply even when the peer already sent Close.
+                    let _ = writer.close().await;
+                } => {},
+                _ = cancel.cancelled() => {},
+                _ = tokio::time::sleep(CLOSE_DRAIN_TIMEOUT) => {},
+            }
         }
+        .instrument(span)
     })
 }
 
