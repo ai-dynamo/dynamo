@@ -8,7 +8,7 @@ subtitle: Field reference for the Dynamo-specific CLI flags and environment vari
 `DynamoTrtllmConfig` holds the Dynamo-specific configuration for the TensorRT-LLM backend (`python -m dynamo.trtllm`). Every field, type, default, and choice on this page comes from the [`DynamoTrtllmArgGroup` and `DynamoTrtllmConfig`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/trtllm/backend_args.py) definitions. For features and operational details, see the [TensorRT-LLM Reference Guide](../../developer-guide/knowledge-base/modular-components/backends/tensorrt-llm/reference-guide.md).
 
 <Note>
-  Unlike the vLLM and SGLang backends, TensorRT-LLM's engine configuration is largely owned by the Dynamo flags on this page directly — parallelism, batch limits, and KV cache sizing are all specified here rather than passed through a separate engine config object. Additional low-level engine settings that are not exposed as first-class flags can be supplied via `--extra-engine-args` (a YAML file) or `--override-engine-args` (an inline Python dict string). These flags plus the cross-cutting [Dynamo Runtime](../components/runtime-configuration.mdx) flags (`--namespace`, `--endpoint`, tool/reasoning parsers) form the complete Dynamo configuration surface for this backend.
+  Unlike the vLLM and SGLang backends, TensorRT-LLM's parallelism, batch limits, and KV cache sizing have first-class Dynamo flags on this page. A YAML file passed with `--extra-engine-args`, or `--override-engine-args` (an inline Python dict string), can set the same engine arguments, along with low-level engine settings that have no flag. [Engine argument precedence](#engine-argument-precedence) lists which value the engine uses when more than one source sets an argument. These flags plus the cross-cutting [Dynamo Runtime](../components/runtime-configuration.mdx) flags (`--namespace`, `--endpoint`, tool/reasoning parsers) form the complete Dynamo configuration surface for this backend.
 </Note>
 
 ## How the config is loaded
@@ -55,6 +55,27 @@ Each field is both a CLI flag and an environment variable. The CLI flag takes pr
   </Tab>
 </Tabs>
 </Card>
+
+### Engine argument precedence
+
+Some flags on this page set TensorRT-LLM engine arguments, such as `--tensor-parallel-size` and `--free-gpu-memory-fraction`. `--override-engine-args`, dotted `--trtllm.<group>.<key>` flags, and the YAML file passed with `--extra-engine-args` can set the same engine arguments. The worker applies the sources in this order, and a later source replaces an earlier one:
+
+1. Flag default
+2. Environment variable
+3. CLI flag
+4. YAML file from `--extra-engine-args`
+5. `--override-engine-args` or `--trtllm.<group>.<key>` flags, which are mutually exclusive
+
+A key in the YAML file therefore replaces the value of the matching flag. With `--free-gpu-memory-fraction 0.9` on the command line and this YAML file, the engine uses `0.7`:
+
+```yaml
+kv_cache_config:
+  free_gpu_memory_fraction: 0.7
+```
+
+Inside `kv_cache_config`, the merge is per field: a YAML file that sets other fields and omits `free_gpu_memory_fraction` keeps the flag value.
+
+The worker logs a warning when `--override-engine-args` or a `--trtllm.*` flag replaces a value. The YAML file replaces flag values without a warning. To check the effective values, look for the line that starts with `TensorRT-LLM engine args:` in the worker startup log.
 
 ## Model loading
 
@@ -149,7 +170,7 @@ Each field is both a CLI flag and an environment variable. The CLI flag takes pr
 </ParamField>
 
 <ParamField path="--free-gpu-memory-fraction" type="number" default="0.9">
-  Fraction of free GPU memory (after model weights and buffers are allocated) to reserve for the KV cache pool. Valid range is `(0.0, 1.0]`.
+  Fraction of free GPU memory (after model weights and buffers are allocated) to reserve for the KV cache pool. Valid range is `(0.0, 1.0]`. `kv_cache_config.free_gpu_memory_fraction` in the `--extra-engine-args` YAML file replaces this value. See [Engine argument precedence](#engine-argument-precedence).
 
   Environment variable: `DYN_TRTLLM_FREE_GPU_MEMORY_FRACTION`
 </ParamField>
@@ -175,7 +196,7 @@ Each field is both a CLI flag and an environment variable. The CLI flag takes pr
 ## Engine args passthrough
 
 <ParamField path="--extra-engine-args" type="string" default='""'>
-  Path to a YAML file containing additional keyword arguments to pass through to the TRT-LLM engine at build/load time. Use this for low-level engine settings not exposed as first-class flags.
+  Path to a YAML file containing additional keyword arguments to pass through to the TRT-LLM engine at build/load time. Use this for low-level engine settings not exposed as first-class flags. A key in this file replaces the value of the matching flag on this page. See [Engine argument precedence](#engine-argument-precedence).
 
   Environment variable: `DYN_TRTLLM_EXTRA_ENGINE_ARGS`
 </ParamField>
