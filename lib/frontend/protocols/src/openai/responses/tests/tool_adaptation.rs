@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 use super::super::*;
+use dynamo_model_card_types::parser_family::ConfiguredParsers;
 use dynamo_renderer::{
     ChatTemplate, ContextMixins, OAIChatLikeRequest, OAIPromptFormatter, PromptFormatter,
     ergo::ErgoFormatter, mistral::MistralFormatter,
@@ -187,7 +188,7 @@ fn legacy_history_coalescing_ignores_phases() {
 /// Freeform input remains byte-exact even when it happens to spell JSON.
 #[tokio::test]
 async fn custom_input_is_byte_exact_for_json_looking_payloads() {
-    use dynamo_runtime::protocols::annotated::Annotated;
+    use dynamo_error::annotated::Annotated;
     let req: NvCreateResponse = serde_json::from_value(json!({"model":"m","input":"hi",
         "tools":[{"type":"custom","name":"run","description":"d"}]}))
     .unwrap();
@@ -235,7 +236,7 @@ async fn custom_input_is_byte_exact_for_json_looking_payloads() {
 /// Unary and streaming expose the same interleaved reasoning/message order.
 #[tokio::test]
 async fn unary_and_streaming_preserve_interleaved_reasoning_order() {
-    use dynamo_runtime::protocols::annotated::Annotated;
+    use dynamo_error::annotated::Annotated;
     use futures::StreamExt;
     const TURN: &str = concat!(
         "<|start|>assistant to=self<|message|>R1<|eom|>",
@@ -456,7 +457,7 @@ fn python_history_defaults_to_legacy_coalescing_before_model_selection() {
             "model-independent conversion must retain legacy history"
         );
         let python = phased
-            .python_chat_processor_request_json(&Default::default())
+            .python_chat_processor_request_json(Default::default())
             .unwrap();
         assert_eq!(
             python["messages"],
@@ -464,12 +465,11 @@ fn python_history_defaults_to_legacy_coalescing_before_model_selection() {
         );
         assert!(python.get("responses_history_phases").is_none());
         for (tool, reasoning) in [(Some("muse_spark_open"), None), (None, Some("muse_spark"))] {
-            let config = dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig {
-                tool_call_parser: tool.map(str::to_owned),
-                reasoning_parser: reasoning.map(str::to_owned),
-                ..Default::default()
+            let config = ConfiguredParsers {
+                tool_call_parser: tool,
+                reasoning_parser: reasoning,
             };
-            let spark = phased.python_chat_processor_request_json(&config).unwrap();
+            let spark = phased.python_chat_processor_request_json(config).unwrap();
             assert_eq!(
                 spark["responses_history_phases"],
                 json!([null, "commentary", null])
@@ -491,12 +491,12 @@ fn python_history_defaults_to_legacy_coalescing_before_model_selection() {
         // Even a previously selected phase view cannot leak to another model.
         let mut reused = phased;
         reused.normalize_responses_history_phases(true);
-        let other = dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig {
-            reasoning_parser: Some("qwen3".into()),
+        let other = ConfiguredParsers {
+            reasoning_parser: Some("qwen3"),
             ..Default::default()
         };
         assert_eq!(
-            reused.python_chat_processor_request_json(&other).unwrap()["messages"],
+            reused.python_chat_processor_request_json(other).unwrap()["messages"],
             python["messages"]
         );
     }
@@ -718,7 +718,7 @@ fn python_responses_catalog_preserves_aliases_and_allowed_subset() {
             let before = serde_json::to_value(&chat).unwrap();
             let full_catalog = chat.declared_template_tools().unwrap();
             let payload = chat
-                .python_chat_processor_request_json(&Default::default())
+                .python_chat_processor_request_json(Default::default())
                 .unwrap();
             assert_eq!(payload["responses_declared_template_tools"], full_catalog);
             assert_eq!(payload["tools"], before["tools"]);
@@ -751,8 +751,6 @@ fn python_responses_catalog_preserves_aliases_and_allowed_subset() {
 
 #[test]
 fn python_catalog_metadata_keeps_native_tool_views_separate() {
-    use dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig;
-
     let req: NvCreateResponse = serde_json::from_value(json!({
         "model":"m", "input":"hi", "tools":[
             {"type":"namespace","name":"fs","description":"Files","tools":[func("read")]},
@@ -767,11 +765,11 @@ fn python_catalog_metadata_keeps_native_tool_views_separate() {
     native.normalize_responses_tools(true).unwrap();
     let native = serde_json::to_value(native).unwrap();
     for parser in [None, Some("mistral"), Some("muse_spark_open")] {
-        let config = ModelRuntimeConfig {
-            tool_call_parser: parser.map(str::to_owned),
+        let config = ConfiguredParsers {
+            tool_call_parser: parser,
             ..Default::default()
         };
-        let payload = chat.python_chat_processor_request_json(&config).unwrap();
+        let payload = chat.python_chat_processor_request_json(config).unwrap();
         assert_eq!(
             payload["responses_declared_template_tools"],
             chat.declared_template_tools().unwrap()

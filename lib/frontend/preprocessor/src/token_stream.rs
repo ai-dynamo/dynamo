@@ -31,7 +31,7 @@ use dynamo_frontend_protocols::{
     },
 };
 
-pub(crate) use dynamo_model_card::parser_family::ergo_protocol;
+pub(crate) use dynamo_frontend_protocols::openai::chat_completions::unified_parser::ergo_protocol;
 
 pub(super) struct ErgoStreamConfig {
     tokenizer: Tokenizer,

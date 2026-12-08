@@ -3,7 +3,7 @@
 
 use std::{collections::HashMap, sync::Arc};
 
-use dynamo_runtime::protocols::annotated::{Annotated, AnnotationsProvider};
+use dynamo_error::annotated::{Annotated, AnnotationsProvider};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use validator::Validate;
@@ -989,7 +989,7 @@ mod tests {
             );
             response.comment = Some(vec!["once".into()]);
             response.event = event.map(str::to_owned);
-            response.error = error.then(|| dynamo_runtime::error::DynamoError::msg("test"));
+            response.error = error.then(|| dynamo_error::DynamoError::msg("test"));
             response.data.as_mut().unwrap().llm_metrics = Some(Default::default());
             let expected = response.clone();
             let mut parts = split_stream_choices(response);

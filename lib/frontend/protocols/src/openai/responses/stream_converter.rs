@@ -3014,7 +3014,7 @@ mod tests {
     #[tokio::test]
     async fn mistral_custom_stream_keeps_confirmed_raw_input_on_interrupted_finish() {
         use crate::openai::chat_completions::unified_parser;
-        use dynamo_runtime::protocols::annotated::Annotated;
+        use dynamo_error::annotated::Annotated;
         use futures::StreamExt;
 
         if crate::test_utils::run_isolated(
@@ -3022,10 +3022,7 @@ mod tests {
                 module_path!(),
                 "::mistral_custom_stream_keeps_confirmed_raw_input_on_interrupted_finish"
             ),
-            &[(
-                dynamo_runtime::config::environment_names::llm::DYN_PARSER_VERSION,
-                "2",
-            )],
+            &[(dynamo_env_names::llm::DYN_PARSER_VERSION, "2")],
         ) {
             return;
         }
@@ -3072,7 +3069,7 @@ mod tests {
                     None,
                     false,
                     dynamo_parsers_v2::UnifiedParserStartingState::Response,
-                    dynamo_model_card::parser_family::MISTRAL_UNIFIED_FAMILY,
+                    dynamo_model_card_types::parser_family::MISTRAL_UNIFIED_FAMILY,
                 );
                 futures::pin_mut!(parsed);
                 let mut events = Vec::new();

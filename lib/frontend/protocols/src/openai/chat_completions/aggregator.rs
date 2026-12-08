@@ -20,9 +20,9 @@ use crate::{
     openai::ParsingOptions,
 };
 
+use crate::DataStream;
+use dynamo_error::DynamoError;
 use dynamo_protocols::types::ChatCompletionMessageContent;
-use dynamo_runtime::engine::DataStream;
-use dynamo_runtime::error::DynamoError;
 
 fn is_harmony_parser(parser: &str) -> bool {
     parser == "harmony"
@@ -93,7 +93,7 @@ async fn parse_complete_tool_output(
     {
         anyhow::bail!(
             "{}=2 was requested, but parser {parser:?} has no compatible v2 implementation",
-            dynamo_runtime::config::environment_names::llm::DYN_PARSER_VERSION
+            dynamo_env_names::llm::DYN_PARSER_VERSION
         );
     }
     if constraint.installs_guided_json() {
@@ -706,7 +706,7 @@ impl DeltaAggregator {
         let is_mistral = super::unified_parser::selected_batch_family(
             parsing_options.tool_call_parser.as_deref(),
             parsing_options.reasoning_parser.as_deref(),
-        ) == Some(dynamo_model_card::parser_family::MISTRAL_UNIFIED_FAMILY);
+        ) == Some(dynamo_model_card_types::parser_family::MISTRAL_UNIFIED_FAMILY);
         for choice in aggregator.choices.values_mut() {
             if choice.tool_call_chunks.is_empty() {
                 continue;
@@ -769,7 +769,7 @@ impl DeltaAggregator {
         {
             let version = super::tool_parser_v2::selected_version().map_err(|error| {
                 DynamoError::builder()
-                    .class(dynamo_runtime::error::ErrorClass::InvalidRequest)
+                    .class(dynamo_error::ErrorClass::InvalidRequest)
                     .diagnostic(error.to_string())
                     .build()
             })?;
@@ -784,7 +784,7 @@ impl DeltaAggregator {
             )
             .map_err(|error| {
                 DynamoError::builder()
-                    .class(dynamo_runtime::error::ErrorClass::InvalidRequest)
+                    .class(dynamo_error::ErrorClass::InvalidRequest)
                     .diagnostic(error.to_string())
                     .build()
             })?;
@@ -827,7 +827,7 @@ impl DeltaAggregator {
                         if parsed.incomplete_native_call
                             && matches!(
                                 choice.finish_reason,
-                                Some(
+                                None | Some(
                                     dynamo_protocols::types::FinishReason::Stop
                                         | dynamo_protocols::types::FinishReason::ToolCalls
                                 )
@@ -856,10 +856,11 @@ impl DeltaAggregator {
                         }
                     }
                     Err(error)
-                        if family == dynamo_model_card::parser_family::BEAM_UNIFIED_FAMILY =>
+                        if family
+                            == dynamo_model_card_types::parser_family::BEAM_UNIFIED_FAMILY =>
                     {
                         return Err(DynamoError::builder()
-                            .class(dynamo_runtime::error::ErrorClass::Internal)
+                            .class(dynamo_error::ErrorClass::Internal)
                             .diagnostic(format!("Invalid Beam tool output: {error}"))
                             .build());
                     }
@@ -1399,10 +1400,7 @@ mod tests {
     async fn v2_batch_parser_uses_request_tool_schema() {
         if crate::test_utils::run_isolated(
             concat!(module_path!(), "::v2_batch_parser_uses_request_tool_schema"),
-            &[(
-                dynamo_runtime::config::environment_names::llm::DYN_PARSER_VERSION,
-                "2",
-            )],
+            &[(dynamo_env_names::llm::DYN_PARSER_VERSION, "2")],
         ) {
             return;
         }
@@ -1437,6 +1435,211 @@ mod tests {
             serde_json::from_str::<serde_json::Value>(&calls[0].function.arguments).unwrap(),
             serde_json::json!({"count": 42, "enabled": true})
         );
+    }
+
+    #[tokio::test]
+    async fn glm47_v2_parse_complete_tool_output_covers_calls_text_guided_and_truncation() {
+        if crate::test_utils::run_isolated(
+            concat!(
+                module_path!(),
+                "::glm47_v2_parse_complete_tool_output_covers_calls_text_guided_and_truncation"
+            ),
+            &[(dynamo_env_names::llm::DYN_PARSER_VERSION, "2")],
+        ) {
+            return;
+        }
+
+        let tools = vec![
+            dynamo_parsers::tool_calling::ToolDefinition {
+                name: "set_state".to_string(),
+                parameters: Some(serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "count": {"type": "integer"},
+                        "enabled": {"type": "boolean"}
+                    }
+                })),
+                strict: None,
+            },
+            dynamo_parsers::tool_calling::ToolDefinition {
+                name: "get_weather".to_string(),
+                parameters: Some(serde_json::json!({
+                    "type": "object",
+                    "properties": {"city": {"type": "string"}}
+                })),
+                strict: None,
+            },
+        ];
+
+        let single = "<tool_call>set_state<arg_key>count</arg_key><arg_value>42</arg_value><arg_key>enabled</arg_key><arg_value>true</arg_value></tool_call>";
+        let (calls, normal) = parse_complete_tool_output(
+            single,
+            "glm47",
+            &crate::openai::GuidedToolConstraint::None,
+            &tools,
+        )
+        .await
+        .unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].function.name, "set_state");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&calls[0].function.arguments).unwrap(),
+            serde_json::json!({"count": 42, "enabled": true})
+        );
+        assert_eq!(normal.as_deref(), Some(""));
+
+        let parallel = format!(
+            "Checking now. {single}<tool_call>get_weather<arg_key>city</arg_key><arg_value>Paris</arg_value></tool_call>"
+        );
+        let (calls, normal) = parse_complete_tool_output(
+            &parallel,
+            "glm47",
+            &crate::openai::GuidedToolConstraint::None,
+            &tools,
+        )
+        .await
+        .unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].function.name, "set_state");
+        assert_eq!(calls[1].function.name, "get_weather");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&calls[1].function.arguments).unwrap(),
+            serde_json::json!({"city": "Paris"})
+        );
+        assert_eq!(normal.as_deref(), Some("Checking now. "));
+
+        let (calls, normal) = parse_complete_tool_output(
+            r#"{"city":"Tokyo"}"#,
+            "glm47",
+            &crate::openai::GuidedToolConstraint::GuidedJsonNamed {
+                tool_name: "get_weather".to_string(),
+            },
+            &tools,
+        )
+        .await
+        .unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].function.name, "get_weather");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&calls[0].function.arguments).unwrap(),
+            serde_json::json!({"city": "Tokyo"})
+        );
+        assert_eq!(normal.as_deref(), Some(""));
+
+        // Guided JSON native fallback when backend emits GLM markup instead of JSON.
+        let native_weather =
+            "<tool_call>get_weather<arg_key>city</arg_key><arg_value>Osaka</arg_value></tool_call>";
+        let (calls, _) = parse_complete_tool_output(
+            native_weather,
+            "glm47",
+            &crate::openai::GuidedToolConstraint::GuidedJsonRequired,
+            &tools,
+        )
+        .await
+        .unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].function.name, "get_weather");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&calls[0].function.arguments).unwrap(),
+            serde_json::json!({"city": "Osaka"})
+        );
+
+        // Truncated calls (both mid-<arg_value> and missing </tool_call>) are suppressed.
+        for truncated in [
+            "Prefix. <tool_call>get_weather<arg_key>city</arg_key><arg_value>Bos",
+            "Prefix. <tool_call>get_weather<arg_key>city</arg_key><arg_value>Boston</arg_value>",
+        ] {
+            let (calls, normal) = parse_complete_tool_output(
+                truncated,
+                "glm47",
+                &crate::openai::GuidedToolConstraint::None,
+                &tools,
+            )
+            .await
+            .unwrap();
+            assert!(calls.is_empty(), "truncated call leaked: {truncated}");
+            assert_eq!(normal.as_deref(), Some("Prefix. "));
+        }
+    }
+
+    #[tokio::test]
+    async fn glm47_v2_batch_aggregation_handles_reasoning_parallel_calls_and_truncation() {
+        if crate::test_utils::run_isolated(
+            concat!(
+                module_path!(),
+                "::glm47_v2_batch_aggregation_handles_reasoning_parallel_calls_and_truncation"
+            ),
+            &[(dynamo_env_names::llm::DYN_PARSER_VERSION, "2")],
+        ) {
+            return;
+        }
+
+        let turn = "<think>Check both.</think><tool_call>get_weather<arg_key>city</arg_key><arg_value>Paris</arg_value></tool_call><tool_call>get_time<arg_key>tz</arg_key><arg_value>UTC</arg_value></tool_call>";
+        let delta = create_test_delta(
+            0,
+            turn,
+            Some(dynamo_protocols::types::Role::Assistant),
+            Some(dynamo_protocols::types::FinishReason::Stop),
+            None,
+            None,
+        );
+        let result = DeltaAggregator::apply(
+            Box::pin(stream::iter(vec![delta])),
+            ParsingOptions::new(Some("glm47".to_string()), Some("glm45".to_string())),
+        )
+        .await
+        .unwrap();
+        let choice = &result.inner.choices[0];
+        assert_eq!(
+            choice.message.reasoning_content.as_deref(),
+            Some("Check both.")
+        );
+        assert_eq!(choice.message.content, None);
+        assert_eq!(
+            choice.finish_reason,
+            Some(dynamo_protocols::types::FinishReason::ToolCalls)
+        );
+        let calls = choice.message.tool_calls.as_ref().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].function.name, "get_weather");
+        assert_eq!(calls[1].function.name, "get_time");
+
+        // Unterminated / Stop / Length truncated sibling must always report Length.
+        let truncated = "<tool_call>get_weather<arg_key>city</arg_key><arg_value>Boston</arg_value></tool_call>kept <tool_call>get_time<arg_key>tz</arg_key><arg_value>US/E";
+        for finish in [
+            None,
+            Some(dynamo_protocols::types::FinishReason::Stop),
+            Some(dynamo_protocols::types::FinishReason::Length),
+        ] {
+            let delta = create_test_delta(
+                0,
+                truncated,
+                Some(dynamo_protocols::types::Role::Assistant),
+                finish,
+                None,
+                None,
+            );
+            let result = DeltaAggregator::apply(
+                Box::pin(stream::iter(vec![delta])),
+                ParsingOptions::new(Some("glm47".to_string()), None),
+            )
+            .await
+            .unwrap();
+            let choice = &result.inner.choices[0];
+            assert_eq!(
+                choice.finish_reason,
+                Some(dynamo_protocols::types::FinishReason::Length),
+                "finish={finish:?}"
+            );
+            assert_eq!(
+                choice.message.content,
+                Some(ChatCompletionMessageContent::Text("kept ".to_string())),
+                "finish={finish:?}"
+            );
+            let calls = choice.message.tool_calls.as_ref().unwrap();
+            assert_eq!(calls.len(), 1, "finish={finish:?}");
+            assert_eq!(calls[0].function.name, "get_weather");
+        }
     }
 
     #[allow(deprecated)]
@@ -2691,7 +2894,7 @@ mod tests {
             )
             .env(CHILD, "1")
             .env(
-                dynamo_runtime::config::environment_names::llm::DYN_PARSER_VERSION,
+                dynamo_env_names::llm::DYN_PARSER_VERSION,
                 "2",
             )
             .output()
@@ -3074,10 +3277,7 @@ mod tests {
                 module_path!(),
                 "::mistral_parser_confirmed_call_with_invalid_json_survives_aggregation"
             ),
-            &[(
-                dynamo_runtime::config::environment_names::llm::DYN_PARSER_VERSION,
-                "2",
-            )],
+            &[(dynamo_env_names::llm::DYN_PARSER_VERSION, "2")],
         ) {
             return;
         }
@@ -3158,7 +3358,7 @@ mod tests {
                     None,
                     false,
                     dynamo_parsers_v2::UnifiedParserStartingState::Response,
-                    dynamo_model_card::parser_family::MISTRAL_UNIFIED_FAMILY,
+                    dynamo_model_card_types::parser_family::MISTRAL_UNIFIED_FAMILY,
                 );
 
                 let response = DeltaAggregator::apply_with_tool_terminal_policy(
@@ -3203,10 +3403,7 @@ mod tests {
                 module_path!(),
                 "::mistral_completed_call_exemption_does_not_apply_to_kimi_k2"
             ),
-            &[(
-                dynamo_runtime::config::environment_names::llm::DYN_PARSER_VERSION,
-                "2",
-            )],
+            &[(dynamo_env_names::llm::DYN_PARSER_VERSION, "2")],
         ) {
             return;
         }
@@ -3234,7 +3431,7 @@ mod tests {
             None,
             false,
             dynamo_parsers_v2::UnifiedParserStartingState::Response,
-            dynamo_model_card::parser_family::KIMI_K2_UNIFIED_FAMILY,
+            dynamo_model_card_types::parser_family::KIMI_K2_UNIFIED_FAMILY,
         )
         .collect::<Vec<_>>()
         .await;
@@ -4040,7 +4237,7 @@ mod tests {
                 )
                 .env(CHILD, version)
                 .env(
-                    dynamo_runtime::config::environment_names::llm::DYN_PARSER_VERSION,
+                    dynamo_env_names::llm::DYN_PARSER_VERSION,
                     version,
                 )
                 .output()
@@ -4562,7 +4759,7 @@ mod tests {
 
     #[tokio::test]
     async fn preserves_typed_error_after_partial_output() {
-        use dynamo_runtime::error::{BackendError, ErrorType};
+        use dynamo_error::{BackendError, ErrorType};
 
         let partial = create_test_delta(
             0,

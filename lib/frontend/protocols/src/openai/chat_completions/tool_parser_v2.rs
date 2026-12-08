@@ -4,6 +4,7 @@
 //! Parser-generation validation and legacy guided-JSON conversion.
 //! Compatible families use `unified_parser` for streaming and batch.
 
+use dynamo_env_names::llm as env_llm;
 #[cfg(test)]
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
@@ -11,13 +12,12 @@ use std::sync::LazyLock;
 #[cfg(test)]
 use async_stream::stream;
 #[cfg(test)]
+use dynamo_error::annotated::Annotated;
+#[cfg(test)]
 use dynamo_protocols::types::{
     ChatCompletionMessageContent, ChatCompletionMessageToolCallChunk, FinishReason,
     FunctionCallStream, FunctionType,
 };
-use dynamo_runtime::config::environment_names::llm as env_llm;
-#[cfg(test)]
-use dynamo_runtime::protocols::annotated::Annotated;
 #[cfg(test)]
 use futures::{Stream, StreamExt};
 use uuid::Uuid;
@@ -43,25 +43,20 @@ use super::{NvCreateChatCompletionStreamResponse, stream_choice_chunk_from_templ
 static V1_REASONING_PARSER_NAMES: LazyLock<Vec<&'static str>> =
     LazyLock::new(dynamo_parsers::reasoning::get_available_reasoning_parsers);
 
-// TODO: when glm47 is added here,
-// port the streaming <tool_call> truncation recovery from apply_tool_calling_jail
-// (preprocessor.rs) to tool_parser_v2::apply_stream. The v2 path skips the jail
-// entirely, so the ChoiceRecovery buffer and finish_reason=length synthetic-chunk
-// logic will not run. The aggregator.rs (non-streaming) half is parser-agnostic
-// and keeps working on both paths — only the streaming side needs porting.
 /// Map Dynamo tool-parser names onto the corresponding v2 registry family.
 fn v2_family(parser: &str) -> Option<&'static str> {
     match parser {
         "qwen3_coder" => Some("qwen3_coder"),
         "deepseek_v4" | "deepseek-v4" | "deepseekv4" => Some("deepseek_v4"),
+        "glm47" => Some("glm47"),
         _ => None,
     }
 }
 
-pub(crate) use dynamo_runtime::config::ParserVersion;
+pub(crate) use crate::parser_version::ParserVersion;
 
 pub fn selected_version() -> anyhow::Result<ParserVersion> {
-    dynamo_runtime::config::selected_parser_version()
+    crate::parser_version::selected_parser_version()
 }
 
 #[cfg(test)]
@@ -227,8 +222,18 @@ pub(crate) fn parse_complete(
     tools: Option<&[ToolDefinition]>,
     family: &str,
 ) -> anyhow::Result<(Vec<ToolCallResponse>, String)> {
+    let family = canonical_family(family);
+    let content = if family == dynamo_model_card_types::parser_family::GLM47_UNIFIED_FAMILY {
+        let incomplete_start = super::unified_parser::glm_unfinished_call(
+            content,
+            dynamo_parsers_v2::UnifiedParserStartingState::Response,
+        )?;
+        &content[..incomplete_start.unwrap_or(content.len())]
+    } else {
+        content
+    };
     let v2_tools = to_v2_tools(tools);
-    let mut parser = create_tool_parser_for_family(canonical_family(family), &v2_tools)?;
+    let mut parser = create_tool_parser_for_family(family, &v2_tools)?;
     let result = parser.parse_complete(content)?;
 
     let tool_calls = result
@@ -489,11 +494,9 @@ fn finish_unterminated_choices(
         // A choice that produced tool calls during the stream must terminate
         // with `ToolCalls` even when the backend never sent a finish_reason.
         // Text-only output without an upstream finish reason stays `None`.
-        let finish_reason = if tool_emitted.contains(&index) {
-            Some(FinishReason::ToolCalls)
-        } else {
-            None
-        };
+        let finish_reason = tool_emitted
+            .contains(&index)
+            .then_some(FinishReason::ToolCalls);
         let content = (!result.normal_text.is_empty())
             .then_some(ChatCompletionMessageContent::Text(result.normal_text));
         if content.is_none() && tool_calls.is_none() && finish_reason.is_none() {
@@ -2130,5 +2133,121 @@ mod tests {
             metric_choices[0].delta.reasoning_content.is_some(),
             "packed choice order must not move metrics onto the later visible choice"
         );
+    }
+
+    const GLM47_GET_WEATHER: &str =
+        "<tool_call>get_weather<arg_key>city</arg_key><arg_value>Paris</arg_value></tool_call>";
+    const GLM47_GET_TIME: &str =
+        "<tool_call>get_time<arg_key>tz</arg_key><arg_value>UTC</arg_value></tool_call>";
+
+    fn chunk_with_finish(
+        text: &str,
+        finish_reason: Option<FinishReason>,
+    ) -> Annotated<NvCreateChatCompletionStreamResponse> {
+        let mut c = chunk(text, false);
+        c.data.as_mut().unwrap().inner.choices[0].finish_reason = finish_reason;
+        c
+    }
+
+    #[test]
+    fn glm47_parser_version_validation_and_v2_family_support() {
+        assert!(supports_family("glm47"));
+        assert!(!supports_family("glm45"));
+
+        for version in [ParserVersion::Auto, ParserVersion::V2] {
+            for (tool, reasoning) in [
+                (Some("glm47"), None),
+                (Some("glm47"), Some("glm45")),
+                (Some("glm47"), Some("glm47")),
+                (None, Some("glm45")),
+                (None, Some("glm47")),
+            ] {
+                assert!(
+                    validate_parser_version_for_mode(version, tool, reasoning).is_ok(),
+                    "{version:?} {tool:?}/{reasoning:?}"
+                );
+            }
+        }
+        assert!(validate_parser_version_for_mode(ParserVersion::V1, Some("glm47"), None).is_ok());
+        assert!(
+            validate_parser_version_for_mode(ParserVersion::V1, Some("glm47"), Some("glm45"))
+                .is_ok()
+        );
+        assert!(validate_parser_version_for_mode(ParserVersion::V1, None, Some("glm45")).is_ok());
+        assert!(
+            validate_parser_version_for_mode(ParserVersion::V1, Some("glm47"), Some("glm47"))
+                .is_err()
+        );
+        assert!(validate_parser_version_for_mode(ParserVersion::V1, Some("glm45"), None).is_err());
+    }
+
+    #[tokio::test]
+    async fn glm47_v2_stream_parses_single_parallel_and_mixed_calls() {
+        let turn = format!("Checking now. {GLM47_GET_WEATHER}{GLM47_GET_TIME}");
+        let mut chunks: Vec<_> = turn
+            .as_bytes()
+            .chunks(7)
+            .map(|b| chunk(std::str::from_utf8(b).unwrap(), false))
+            .collect();
+        chunks.push(chunk("", true));
+
+        let out = apply_stream(stream::iter(chunks), None, "glm47".to_string())
+            .collect::<Vec<_>>()
+            .await;
+
+        let (calls, content) = reassemble(&out);
+        assert_eq!(content, "Checking now. ");
+        assert_eq!(calls.len(), 2, "expected two parallel calls: {calls:?}");
+        assert_eq!(calls[0].0, "get_weather");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&calls[0].1).unwrap(),
+            serde_json::json!({"city": "Paris"})
+        );
+        assert_eq!(calls[1].0, "get_time");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&calls[1].1).unwrap(),
+            serde_json::json!({"tz": "UTC"})
+        );
+        assert_eq!(final_finish_reason(&out), Some(FinishReason::ToolCalls));
+    }
+
+    #[tokio::test]
+    async fn glm47_unified_stream_parses_reasoning_parallel_calls_and_truncation() {
+        let turn = format!("<think>Plan tools.</think>{GLM47_GET_WEATHER}{GLM47_GET_TIME}");
+        let mut chunks: Vec<_> = turn
+            .as_bytes()
+            .chunks(9)
+            .map(|b| chunk(std::str::from_utf8(b).unwrap(), false))
+            .collect();
+        chunks.push(chunk("", true));
+
+        let out = apply_unified_stream(stream::iter(chunks), None, "glm47".to_string(), true)
+            .collect::<Vec<_>>()
+            .await;
+        let (calls, content, reasoning) = reassemble_unified(&out);
+        assert_eq!(reasoning, "Plan tools.");
+        assert!(content.is_empty());
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].0, "get_weather");
+        assert_eq!(calls[1].0, "get_time");
+        assert_eq!(final_finish_reason(&out), Some(FinishReason::ToolCalls));
+
+        let truncated = "<think>Check weather.</think>Checking. <tool_call>get_weather<arg_key>city</arg_key><arg_value>Par";
+        let out = apply_unified_stream(
+            stream::iter([
+                chunk_with_finish(&truncated[..35], None),
+                chunk_with_finish(&truncated[35..], Some(FinishReason::Length)),
+            ]),
+            None,
+            "glm47".to_string(),
+            true,
+        )
+        .collect::<Vec<_>>()
+        .await;
+        let (calls, content, reasoning) = reassemble_unified(&out);
+        assert_eq!(reasoning, "Check weather.");
+        assert_eq!(content, "Checking. ");
+        assert!(calls.is_empty());
+        assert_eq!(final_finish_reason(&out), Some(FinishReason::Length));
     }
 }

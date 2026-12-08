@@ -494,6 +494,12 @@ class AdapterStreamingPostProcessor:
     def has_pending_stop_text(self) -> bool:
         return False
 
+    @property
+    def undecoded_token_count(self) -> int:
+        # Native adapters own decoding and stop trimming. Dynamo can account
+        # for every forwarded ID without keeping its own decoder holdback.
+        return 0
+
     def process_output(self, engine_response: dict[str, Any]) -> dict[str, Any] | None:
         if self._finished:
             return None

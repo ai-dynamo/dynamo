@@ -599,7 +599,14 @@ def test_inline_pool_route_same_native_fields_and_release_stream(
     bridge.new_postprocessor = lambda _request: native.AdapterStreamingPostProcessor(
         OutputAdapter(), _request, context_scope=nullcontext
     )
-    engine = FakeRoutedEngine(items=[{"token_ids": [8, 10], "finish_reason": "stop"}])
+    usage = {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}
+    engine = FakeRoutedEngine(
+        items=[
+            {"token_ids": [8]},
+            {"token_ids": [10]},
+            {"token_ids": [], "finish_reason": "stop", "completion_usage": usage},
+        ]
+    )
     processor = module.SglangProcessor(
         tokenizer=None,
         routed_engine=engine,
@@ -640,7 +647,12 @@ def test_inline_pool_route_same_native_fields_and_release_stream(
     assert sent["extra_args"]["sglang_tito"]["sampling_params"]["temperature"] == 0.001
     assert sent["stop_conditions"]["max_tokens"] == 17
     assert sent["stop_conditions"]["stop"] == []
-    assert rows[-1]["data"]["choices"][0]["finish_reason"] == "tool_calls"
+    assert all(row["_dynamo_parsed"] is True for row in rows)
+    assert [row["token_ids"] for row in rows] == [[8], [10], []]
+    assert rows[0]["delta"]["reasoning_content"] == "thought"
+    assert rows[1]["delta"]["tool_calls"][0]["function"]["arguments"] == '{"value":42}'
+    assert rows[-1]["finish_reason"] == "stop"
+    assert rows[-1]["completion_usage"] == usage
     assert engine.stream_released is True
 
 
@@ -708,7 +720,8 @@ def test_transport_eof_does_not_invent_success_terminal(module_stubs, bridge, po
 
     rows = asyncio.run(collect())
     assert rows
-    assert all(row["data"]["choices"][0]["finish_reason"] is None for row in rows)
+    assert [row["token_ids"] for row in rows] == [[8]]
+    assert all(row.get("finish_reason") is None for row in rows)
     assert engine.stream_released is True
 
 

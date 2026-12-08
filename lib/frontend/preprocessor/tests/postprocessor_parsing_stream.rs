@@ -6017,8 +6017,9 @@ async fn postprocessor_parsing_stream_muse_auto_honors_disabled_reasoning() {
 async fn postprocessor_parsing_stream_preserves_repeated_qwen_reason_text_tool_order() {
     let preprocessor = build_preprocessor(Some("qwen3"), Some("qwen3_coder"));
     let request = streaming_tool_request(ChatCompletionToolChoiceOption::Auto);
-    let use_unified_v2 = dynamo_runtime::config::selected_parser_version().unwrap()
-        == dynamo_runtime::config::ParserVersion::V2;
+    let use_unified_v2 = dynamo_frontend_protocols::parser_version::selected_parser_version()
+        .unwrap()
+        == dynamo_frontend_protocols::parser_version::ParserVersion::V2;
     eprintln!(
         "repeated Qwen3 test route: {}",
         if use_unified_v2 {
@@ -6911,8 +6912,9 @@ async fn kimi_native_adapter_releases_open_strings_and_keeps_completed_siblings(
     // native calls before closure, so every route the v2 crate serves (explicit
     // v2 and auto) releases them early; only an explicit v1 selection still
     // buffers them until completion.
-    let uses_unified = dynamo_runtime::config::selected_parser_version().unwrap()
-        != dynamo_runtime::config::ParserVersion::V1;
+    let uses_unified = dynamo_frontend_protocols::parser_version::selected_parser_version()
+        .unwrap()
+        != dynamo_frontend_protocols::parser_version::ParserVersion::V1;
     let q = "q".repeat(4096);
     let mut k3_ids = std::collections::BTreeSet::new();
     let shapes = [

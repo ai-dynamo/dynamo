@@ -10,6 +10,7 @@ from dynamo.frontend.utils import (
     handle_engine_error,
     make_backend_error,
     make_internal_error,
+    parsed_finish_reason,
     request_id_from_context,
     resolve_chat_template,
     validate_legacy_guided_decoding_constraints,
@@ -210,3 +211,43 @@ class TestBackendInvalidArgumentToHttpError:  # FRONTEND.8 — backend 4xx must 
     )
     def test_unrelated_errors_are_left_alone(self, text):
         assert backend_invalid_argument_to_http_error(ValueError(text)) is None
+
+
+@pytest.mark.parametrize(
+    ("engine_finish", "expected"),
+    [
+        # A stop the processor matched cut the output, whatever ended the worker.
+        ("eos", "stop"),
+        ("stop", "stop"),
+        (None, "stop"),
+        # A cancelled or filtered choice stays that.
+        ("cancelled", "cancelled"),
+        ("abort:cancelled", "cancelled"),
+        ("content_filter:policy", "content_filter"),
+    ],
+)
+def test_parsed_finish_reason_with_a_local_stop(engine_finish, expected):
+    assert parsed_finish_reason("stop", engine_finish, local_stop=True) == expected
+
+
+@pytest.mark.parametrize(
+    ("choice_finish", "engine_finish", "expected"),
+    [
+        (None, "stop", None),  # the parser has not finished the choice
+        ("stop", "eos", "eos"),
+        ("tool_calls", "stop", "stop"),  # Dynamo names it `tool_calls`
+        ("length", "length", "length"),
+        # A worker's cancellation is not a stop the processor matched.
+        ("stop", "cancelled", "cancelled"),
+        ("stop", "abort", "cancelled"),
+        ("tool_calls", "abort:cancelled", "cancelled"),
+        # A prefixed content filter loses its detail (vLLM's choice, then SGLang's).
+        ("stop", "content_filter:policy", "content_filter"),
+        ("content_filter:policy", "content_filter:policy", "content_filter"),
+        # The processor matched a stop itself, whatever the engine said.
+        ("stop", None, "stop"),
+        ("stop", "length", "stop"),
+    ],
+)
+def test_parsed_finish_reason(choice_finish, engine_finish, expected):
+    assert parsed_finish_reason(choice_finish, engine_finish) == expected
