@@ -48,8 +48,10 @@ class FakeDuplexSession:
     def __init__(
         self,
         text: str = "hello",
+        text_chunks: tuple[str, ...] | None = None,
         response_numbers: itertools.count | None = None,
         text_only: bool = False,
+        text_as_transcript: bool = False,
         defer_response_created: bool = False,
         reject_before_response: bool = False,
         fail: bool = False,
@@ -61,8 +63,10 @@ class FakeDuplexSession:
         close_gate: asyncio.Event | None = None,
     ) -> None:
         self.text = text
+        self.text_chunks = text_chunks
         self._response_numbers = response_numbers or itertools.count(1)
         self.text_only = text_only
+        self.text_as_transcript = text_as_transcript
         self.defer_response_created = defer_response_created
         self.reject_before_response = reject_before_response
         self._deferred_response: tuple | None = None
@@ -165,8 +169,13 @@ class FakeDuplexSession:
 
     def _respond(self, rid, item, audio):
         put = self._events.put_nowait
-        text_event = TextDelta if self.text_only else TranscriptDelta
-        put(text_event(response_id=rid, item_id=item, delta=self.text))
+        text_event = (
+            TextDelta
+            if self.text_only and not self.text_as_transcript
+            else TranscriptDelta
+        )
+        for text in self.text_chunks or (self.text,):
+            put(text_event(response_id=rid, item_id=item, delta=text))
         if self.fail:
             put(ErrorEvent(code="internal_error", message="boom"))
             put(ResponseDone(response_id=rid, response={"id": rid, "status": "failed"}))

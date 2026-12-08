@@ -237,8 +237,13 @@ def test_commit_with_explicit_no_response_closes_the_turn(monkeypatch, outcome):
 
 
 @pytest.mark.parametrize("client_selects_text", [False, True])
-def test_text_only_response_uses_text_events(client_selects_text):
-    engine = _FakeEngine()
+@pytest.mark.parametrize(
+    "text_as_transcript", [False, True], ids=["text_delta", "qwen_transcript_delta"]
+)
+def test_text_only_response_uses_text_events(client_selects_text, text_as_transcript):
+    engine = _FakeEngine(
+        text_as_transcript=text_as_transcript, text_chunks=("hel", "lo")
+    )
     handler = _make_handler(
         engine,
         default_output_modalities=["audio"] if client_selects_text else ["text"],
@@ -262,10 +267,17 @@ def test_text_only_response_uses_text_events(client_selects_text):
     assert [event["type"] for event in response_events] == [
         "response.created",
         "response.output_text.delta",
+        "response.output_text.delta",
+        "response.output_text.done",
         "response.done",
     ]
     assert response_events[0]["response"]["output_modalities"] == ["text"]
-    assert response_events[1]["delta"] == "hello"
+    assert "".join(event["delta"] for event in response_events[1:3]) == "hello"
+    assert response_events[3]["text"] == "hello"
+    assert response_events[3]["item_id"] == response_events[1]["item_id"]
+    assert response_events[-1]["response"]["output"][0]["content"] == [
+        {"type": "output_text", "text": "hello"}
+    ]
     assert response_events[-1]["response"]["output_modalities"] == ["text"]
     assert response_events[-1]["response"]["status"] == "completed"
 
@@ -384,7 +396,7 @@ def test_acknowledged_settings_carry_over_to_the_next_turn(while_open):
     assert second.max_tokens == 128
     assert second.modalities == ["text"]
     assert second.speed == 1.25
-    assert second.response_format == "g711_ulaw"
+    assert second.response_format == "pcm"
     assert second.extra_body["first_setting"] is True
     assert second.extra_body["second_setting"] is True
     wire = second.extra_body["realtime_session_payload"]

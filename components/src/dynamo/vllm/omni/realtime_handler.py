@@ -193,6 +193,7 @@ class SessionConnection:
         self._response_created = False
         self._response_id: str | None = None
         self._response_has_audio = False
+        self._response_text: dict[str, list[str]] = {}
         self._response_reported_error = False
 
     async def pump(self, request_stream: AsyncGenerator[Any, None]) -> None:
@@ -583,7 +584,10 @@ class SessionConnection:
         await self.out.put(
             realtime_events.server_error_event(GENERATION_ERROR_CODE, message)
         )
-        await self.out.put(self.response_failed_event(self._response_id))
+        text_events, output = self.complete_text(self._response_id, "failed")
+        for event in text_events:
+            await self.out.put(event)
+        await self.out.put(self.response_failed_event(self._response_id, output=output))
 
     def answers_commit(self, event: Any) -> bool:
         if not self._commit_sent:
@@ -606,6 +610,7 @@ class SessionConnection:
             self._response_created = True
             self._response_id = response_id
             self._response_has_audio = False
+            self._response_text.clear()
             self._response_reported_error = False
             return [
                 realtime_events.response_created_event(
@@ -627,6 +632,7 @@ class SessionConnection:
         ):
             if not event.delta:
                 return []
+            self._response_text.setdefault(event.item_id, []).append(event.delta)
             return [
                 realtime_events.response_output_text_event(
                     "response.output_text.delta",
@@ -655,17 +661,24 @@ class SessionConnection:
             response_id = event.response_id or event.response.get("id")
             reported_error = self._response_reported_error
             self._response_id = None
+            text_events, output = self.complete_text(response_id, event.status)
             if event.status == "completed":
                 return [
+                    *text_events,
                     realtime_events.response_done_event(
-                        response_id, output_modalities=self.response_output_modalities()
-                    )
+                        response_id,
+                        output_modalities=self.response_output_modalities(),
+                        output=output,
+                    ),
                 ]
             message = f"response {response_id} ended with status {event.status}"
             logger.warning("realtime omni [%s]: %s", self._context.id(), message)
             # The ``error`` lacks a response id; the failed ``response.done`` carries it
             # so the client can correlate the failure and the response ends.
-            failed = [self.response_failed_event(response_id)]
+            failed = [
+                *text_events,
+                self.response_failed_event(response_id, output=output),
+            ]
             if reported_error:
                 return failed
             return [
@@ -692,17 +705,46 @@ class SessionConnection:
             return [realtime_events.server_error_event(event.code, event.message)]
         return []
 
+    def complete_text(
+        self, response_id: str, status: str
+    ) -> tuple[list[dict], list[dict]]:
+        events, output = [], []
+        for item_id, chunks in self._response_text.items():
+            text = "".join(chunks)
+            events.append(
+                realtime_events.response_output_text_event(
+                    "response.output_text.done", response_id, item_id, text
+                )
+            )
+            output.append(
+                {
+                    "id": item_id,
+                    "object": "realtime.item",
+                    "type": "message",
+                    "status": "completed" if status == "completed" else "incomplete",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": text}],
+                }
+            )
+        self._response_text.clear()
+        return events, output
+
     def response_output_modalities(self) -> list[str]:
         if self._config is not None and "audio" not in self._config.modalities:
             return ["text"]
         return ["audio"]
 
-    def response_failed_event(self, response_id: str) -> dict:
-        return realtime_events.response_failed_event(
+    def response_failed_event(
+        self, response_id: str, *, output: list[dict] | None = None
+    ) -> dict:
+        event = realtime_events.response_failed_event(
             response_id,
             output_modalities=self.response_output_modalities(),
             code=GENERATION_ERROR_CODE,
         )
+        if output:
+            event["response"]["output"] = output
+        return event
 
     async def close_session(self) -> None:
         """Stop reading and close the turn's session; never raises."""
