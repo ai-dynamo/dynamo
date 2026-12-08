@@ -125,6 +125,11 @@ where
     };
     match end {
         RelayEnd::Done(close) => close,
+        RelayEnd::ClientGone => {
+            // No Close frame to deliver: record the initiator, and returning stops the worker.
+            stop.0.mark_client_disconnected();
+            None
+        }
         RelayEnd::WorkerClose(close) => {
             // Publish the close promptly and poll through EOF for the route outcome.
             let _ = timeout(CLOSE_DRAIN_TIMEOUT, async {
@@ -156,6 +161,8 @@ where
 
 enum RelayEnd {
     ClientClose(mpsc::Sender<ActionFrame>, ActionFrame),
+    /// The client's connection ended without a Close frame.
+    ClientGone,
     WorkerClose(Message),
     Done(Option<Message>),
 }
@@ -194,14 +201,15 @@ where
                         CapacityError::MessageTooLong { .. }
                     ))
                 );
-                return RelayEnd::Done(oversized.then(|| {
-                    close_message(
-                        close_code::SIZE,
-                        &format!("frame exceeds limit of {MAX_CLIENT_MESSAGE_BYTES} bytes"),
-                    )
-                }));
+                if !oversized {
+                    return RelayEnd::ClientGone;
+                }
+                return RelayEnd::Done(Some(close_message(
+                    close_code::SIZE,
+                    &format!("frame exceeds limit of {MAX_CLIENT_MESSAGE_BYTES} bytes"),
+                )));
             }
-            None => return RelayEnd::Done(None),
+            None => return RelayEnd::ClientGone,
         };
         // While the queue is full we cannot read the next socket frame, including Close.
         if let Err(mpsc::error::TrySendError::Full(frame)) = requests.try_send(frame)

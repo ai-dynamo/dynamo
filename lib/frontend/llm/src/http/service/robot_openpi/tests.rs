@@ -216,6 +216,10 @@ async fn client_disconnect_stops_the_worker() {
         contexts[0].is_stopped(),
         "worker must learn the client left"
     );
+    assert!(
+        contexts[0].is_client_disconnected(),
+        "a connection that ends without a Close frame is a client disconnect"
+    );
 }
 
 #[tokio::test]
