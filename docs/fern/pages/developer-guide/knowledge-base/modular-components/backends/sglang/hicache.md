@@ -98,7 +98,7 @@ If the event stream starts after Mooncake already contains objects, the shared-p
 
 ### Scoring
 
-For each candidate worker, the router computes a **logit** (lower wins):
+For each candidate worker, the additive policy (`dynamo-default-cost-fn`) computes a **logit** (lower wins):
 
 ```text
 # Without shared cache
@@ -180,7 +180,9 @@ worker_selection:
       shared_cache_multiplier: 0.5
 ```
 
-For disaggregated serving, configure `prefill` instead of `aggregated` to credit shared-cache hits in the prefill pool. Start the frontend with the policy file and the Mooncake event endpoint:
+For disaggregated serving, configure `prefill` instead of `aggregated` to credit shared-cache hits in the prefill pool. If the prefill workers advertise their own routing settings with `--router-mode kv`, also set `--shared-cache-type hicache` on those workers. The prefill hop uses their advertised cache settings, not the frontend's cache settings.
+
+Start the frontend with the policy file and the Mooncake event endpoint:
 
 ```bash
 DYN_MOONCAKE_KV_EVENTS_ENDPOINT=tcp://mooncake-master.internal:5557 \
