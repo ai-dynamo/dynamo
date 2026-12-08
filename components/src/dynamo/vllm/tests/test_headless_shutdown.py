@@ -6,7 +6,6 @@ from datetime import timedelta
 from types import SimpleNamespace
 
 import pytest
-from torch.distributed import TCPStore
 
 from dynamo.vllm.headless import _watch_leader, notify_headless_followers
 
@@ -21,6 +20,8 @@ pytestmark = [
 
 
 def test_leader_releases_current_headless_worker():
+    from torch.distributed import TCPStore
+
     store = TCPStore(
         "127.0.0.1", 0, None, True, timedelta(seconds=5), wait_for_workers=False
     )

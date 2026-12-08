@@ -142,8 +142,11 @@ def _run_follower(args) -> None:
     def kill_worker_group():
         # A crashed supervisor can leave GPU workers in its process group.
         # setsid may not have run yet if startup was interrupted.
+        pid = child.pid
+        if pid is None:
+            return
         try:
-            os.killpg(child.pid, signal.SIGKILL)
+            os.killpg(pid, signal.SIGKILL)
         except ProcessLookupError:
             if child.is_alive():
                 child.kill()
