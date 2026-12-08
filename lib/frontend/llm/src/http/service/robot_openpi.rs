@@ -224,16 +224,26 @@ where
             }
             None => return RelayEnd::ClientGone,
         };
-        // While the queue is full we cannot read the next socket frame, including Close.
-        if let Err(mpsc::error::TrySendError::Full(frame)) = requests.try_send(frame)
-            && timeout(SOCKET_WRITE_TIMEOUT, requests.send(frame))
-                .await
-                .is_err()
-        {
-            return RelayEnd::Done(Some(close_message(
-                close_code::ERROR,
-                "worker input stalled",
-            )));
+        let sent = match requests.try_send(frame) {
+            // While the queue is full we cannot read the next socket frame, including Close.
+            Err(mpsc::error::TrySendError::Full(frame)) => {
+                match timeout(SOCKET_WRITE_TIMEOUT, requests.send(frame)).await {
+                    Ok(sent) => sent.is_ok(),
+                    Err(_) => {
+                        return RelayEnd::Done(Some(close_message(
+                            close_code::ERROR,
+                            "worker input stalled",
+                        )));
+                    }
+                }
+            }
+            result => result.is_ok(),
+        };
+        if !sent {
+            // The worker closed its input, so nothing takes this frame. `drain_deadline`
+            // gives the worker `CLOSE_DRAIN_TIMEOUT` to finish its responses; keep reading
+            // meanwhile, so that a client Close or disconnect still ends the session.
+            tracing::debug!("robot OpenPI frame dropped: the worker closed its input");
         }
     }
 }
