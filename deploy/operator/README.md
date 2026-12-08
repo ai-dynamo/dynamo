@@ -17,7 +17,7 @@ Built with [Kubebuilder](https://book.kubebuilder.io/), it follows Kubernetes be
 
 - **DynamoGraphDeploymentRequest**: High-level interface for SLA-driven configuration generation. Automatically handles profiling and generates an optimized DGD spec based on your performance requirements.
 - **DynamoGraphDeployment**: Lower-level interface for direct deployment configuration with full control over all parameters.
-- **DynamoPowerRequest**: GPU power caps that an external power controller writes for one pool of Pods, for power-agent to apply. The operator only installs its CRD, and power-agent does not act on it yet. See the [sample and its RBAC](samples/dynamo-power-request.yaml).
+- **DynamoGPUSettings**: GPU settings, for now only the power limit, that an external power controller writes for one pool of Pods, for power-agent to apply. The operator only installs its CRD, and power-agent does not act on it yet. See the [sample and its RBAC](samples/dynamo-gpu-settings.yaml).
 - **DynamoPoolRelay**: Active Relay Pods for one DGD. See the [operator setup](../../docs/fern/pages/kubernetes/kv-aware-routing/pool-relay.md#deploy-with-the-operator) and [sample](samples/dynamo-pool-relay.yaml).
 
 

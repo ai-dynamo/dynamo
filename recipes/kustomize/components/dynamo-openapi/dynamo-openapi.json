@@ -749,6 +749,58 @@
         }
       ]
     },
+    "nvidia.com.v1alpha1.DynamoGPUSettings": {
+      "properties": {
+        "apiVersion": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "metadata": {
+          "type": "object"
+        },
+        "spec": {
+          "properties": {
+            "gpus": {
+              "items": {
+                "properties": {
+                  "gpuUUID": {
+                    "type": "string"
+                  }
+                },
+                "type": "object"
+              },
+              "type": "array",
+              "x-kubernetes-patch-merge-key": "gpuUUID",
+              "x-kubernetes-patch-strategy": "merge"
+            },
+            "pods": {
+              "items": {
+                "properties": {
+                  "podName": {
+                    "type": "string"
+                  }
+                },
+                "type": "object"
+              },
+              "type": "array",
+              "x-kubernetes-patch-merge-key": "podName",
+              "x-kubernetes-patch-strategy": "merge"
+            }
+          },
+          "type": "object"
+        }
+      },
+      "type": "object",
+      "x-kubernetes-group-version-kind": [
+        {
+          "group": "nvidia.com",
+          "kind": "DynamoGPUSettings",
+          "version": "v1alpha1"
+        }
+      ]
+    },
     "nvidia.com.v1alpha1.DynamoGraphDeployment": {
       "properties": {
         "apiVersion": {
@@ -1932,58 +1984,6 @@
         {
           "group": "nvidia.com",
           "kind": "DynamoPoolRelay",
-          "version": "v1alpha1"
-        }
-      ]
-    },
-    "nvidia.com.v1alpha1.DynamoPowerRequest": {
-      "properties": {
-        "apiVersion": {
-          "type": "string"
-        },
-        "kind": {
-          "type": "string"
-        },
-        "metadata": {
-          "type": "object"
-        },
-        "spec": {
-          "properties": {
-            "gpuCaps": {
-              "items": {
-                "properties": {
-                  "gpuUUID": {
-                    "type": "string"
-                  }
-                },
-                "type": "object"
-              },
-              "type": "array",
-              "x-kubernetes-patch-merge-key": "gpuUUID",
-              "x-kubernetes-patch-strategy": "merge"
-            },
-            "podCaps": {
-              "items": {
-                "properties": {
-                  "podName": {
-                    "type": "string"
-                  }
-                },
-                "type": "object"
-              },
-              "type": "array",
-              "x-kubernetes-patch-merge-key": "podName",
-              "x-kubernetes-patch-strategy": "merge"
-            }
-          },
-          "type": "object"
-        }
-      },
-      "type": "object",
-      "x-kubernetes-group-version-kind": [
-        {
-          "group": "nvidia.com",
-          "kind": "DynamoPowerRequest",
           "version": "v1alpha1"
         }
       ]

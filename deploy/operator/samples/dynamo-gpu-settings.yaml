@@ -1,32 +1,33 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-# A power controller named power.example.com caps the decode workers of the DGD
-# llama-70b in namespace team-a. power-agent applies these caps only to Pods in
-# team-a that the podSelector selects and whose nvidia.com/dynamo-power-controller
-# label is power.example.com. Every cap is in watts per GPU.
+# A power controller named power.example.com sets the GPU settings of the decode
+# workers of the DGD llama-70b in namespace team-a. The power limit is the only
+# setting in this version, in watts per GPU. power-agent applies these settings
+# only to Pods in team-a that the podSelector selects and whose
+# nvidia.com/dynamo-power-controller label is power.example.com.
 #
-# The Role and RoleBinding let the controller's ServiceAccount write requests in
-# team-a, and nothing else. Grant them once per namespace the controller serves.
+# The Role and RoleBinding let the controller's ServiceAccount write these objects
+# in team-a, and nothing else. Grant them once per namespace the controller serves.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
-  name: power-example-com-requests
+  name: power-example-com-gpu-settings
   namespace: team-a
 rules:
   - apiGroups: ["nvidia.com"]
-    resources: ["dynamopowerrequests"]
+    resources: ["dynamogpusettings"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
-  name: power-example-com-requests
+  name: power-example-com-gpu-settings
   namespace: team-a
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
-  name: power-example-com-requests
+  name: power-example-com-gpu-settings
 subjects:
   # The controller's decision loop. Do not name it planner-serviceaccount, which
   # Dynamo's webhook trusts as the Planner's.
@@ -35,7 +36,7 @@ subjects:
     namespace: power-system
 ---
 apiVersion: nvidia.com/v1alpha1
-kind: DynamoPowerRequest
+kind: DynamoGPUSettings
 metadata:
   name: llama-70b-decode
   namespace: team-a
@@ -45,18 +46,19 @@ spec:
     matchLabels:
       nvidia.com/dynamo-graph-deployment-name: llama-70b
       nvidia.com/dynamo-component-type: decode
-  # Raise this with every write, even when no cap changes; it can never go down.
+  # Raise this with every write, even when no setting changes; it can never go down.
   decisionNumber: 1
-  # For a selected Pod with no podCaps entry yet, such as a replacement Pod.
-  defaultWatts: 700
-  podCaps:
+  # For a selected Pod with no pods entry yet, such as a replacement Pod.
+  default:
+    powerLimitWatts: 700
+  pods:
     - podName: llama-70b-decode-0
-      watts: 650
+      powerLimitWatts: 650
   # A GPU entry overrides the entry of the Pod that holds the GPU.
-  gpuCaps:
+  gpus:
     - gpuUUID: GPU-0b0a5d5a-ec0b-c0f1-d3e4-1234567890ab
-      watts: 600
+      powerLimitWatts: 600
   # With no higher decisionNumber for 120 s, every covered GPU gets 1,000 W.
   fallback:
-    watts: 1000
     afterSeconds: 120
+    powerLimitWatts: 1000
