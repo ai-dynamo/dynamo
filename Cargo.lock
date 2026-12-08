@@ -3728,6 +3728,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "dynamo-robot-policy"
+version = "1.9.0"
+dependencies = [
+ "async-stream",
+ "async-trait",
+ "bytes",
+ "dynamo-backend-common",
+ "dynamo-runtime",
+ "futures",
+ "hyper-util",
+ "prost 0.13.5",
+ "rmp",
+ "rmp-serde",
+ "serde",
+ "serde_bytes",
+ "tokio",
+ "tokio-stream",
+ "tokio-util",
+ "tonic 0.13.1",
+ "tonic-build 0.13.1",
+ "tower 0.5.3",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "dynamo-router-host"
 version = "1.9.0"
 dependencies = [

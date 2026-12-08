@@ -1317,6 +1317,10 @@ shared:
   owners:
   - backend-vllm
   - sidecar
+- glob: lib/backends/robot-policy/
+  owners:
+  - frontend
+  - sidecar
 - glob: lib/backends/sglang/
   owners:
   - backend-sglang
