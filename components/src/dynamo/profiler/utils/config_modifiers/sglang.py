@@ -86,11 +86,24 @@ _SPLIT_DISABLE_CUDA_GRAPH_ARGS = (
 )
 
 
-def _rename_legacy_cuda_graph_args(args: list[str]) -> list[str]:
+def _uses_sglang_1_cli(image: str | None) -> bool:
+    # Published Dynamo 1.8 images are the first to ship SGLang 1.0.
+    # Custom images follow the current main runtime.
+    if not (image or "").startswith("nvcr.io/nvidia/ai-dynamo/sglang-runtime"):
+        return True
+    image_name = (image or "").partition("@")[0].rsplit("/", 1)[-1]
+    tag = image_name.rpartition(":")[2]
+    version = re.match(r"^v?(\d+)\.(\d+)\.(\d+)(?:$|[-.])", tag)
+    return version is None or tuple(map(int, version.groups())) >= (1, 8, 0)
+
+
+def _rename_legacy_cuda_graph_args(
+    args: list[str], *, sglang_1_cli: bool = True
+) -> list[str]:
     parsed_args = break_arguments(args)
     renamed: list[str] = []
     for arg in parsed_args:
-        if arg == "--disable-cuda-graph":
+        if arg == "--disable-cuda-graph" and sglang_1_cli:
             logger.info(
                 "Replacing removed SGLang arg --disable-cuda-graph with %s",
                 " ".join(_SPLIT_DISABLE_CUDA_GRAPH_ARGS),
@@ -110,25 +123,55 @@ def _rename_legacy_cuda_graph_args(args: list[str]) -> list[str]:
     return renamed
 
 
-# Generator templates still emit --dp N --enable-dp-attention. Attention DP runs
-# inside the TP group, so the legacy DP size is dropped, not kept as replicas.
-def _translate_legacy_dp_attention_args(args: list[str]) -> list[str]:
+def _positive_dp_size(args: list[str], keys: tuple[str, ...]) -> int:
+    size = 1
+    for idx, arg in enumerate(args):
+        for key in keys:
+            if arg != key and not arg.startswith(f"{key}="):
+                continue
+            value = (
+                arg.partition("=")[2]
+                if "=" in arg
+                else args[idx + 1]
+                if idx + 1 < len(args)
+                else ""
+            )
+            try:
+                size = int(value)
+            except ValueError as exc:
+                raise ValueError(
+                    "SGLang data parallel size must have an integer value, "
+                    f"got {value!r}"
+                ) from exc
+            if size <= 0:
+                raise ValueError(
+                    "SGLang data parallel size must be greater than zero, "
+                    f"got {size}"
+                )
+    return size
+
+
+def _translate_legacy_dp_attention_args(
+    args: list[str], *, sglang_1_cli: bool = True
+) -> list[str]:
     if "--enable-dp-attention" not in args:
         return args
-    dp_size = _arg_value_any(args, _LEGACY_DP_ARGS)
-    if not dp_size and any(_has_arg(args, key) for key in _LEGACY_DP_ARGS):
-        raise ValueError("SGLang data parallel size must have an integer value")
-    dp_size = dp_size or "1"
+    dp_size = _positive_dp_size(args, _LEGACY_DP_ARGS)
+    attn_dp_size = _positive_dp_size(args, _ATTN_DP_ARGS)
+    if not sglang_1_cli:
+        return args
     translated = [arg for arg in args if arg != "--enable-dp-attention"]
-    for key in _LEGACY_DP_ARGS:
-        translated = remove_all_argument_occurrences(translated, key)
-    if not any(_has_arg(translated, key) for key in _ATTN_DP_ARGS):
+    # SGLang migrates the legacy width only when attention DP is at its default.
+    # With an explicit width above one, legacy DP still counts replicas.
+    if attn_dp_size == 1:
+        for key in (*_LEGACY_DP_ARGS, *_ATTN_DP_ARGS):
+            translated = remove_all_argument_occurrences(translated, key)
         logger.info(
             "Translating removed SGLang arg --enable-dp-attention to "
             "--attn-dp-size %s",
             dp_size,
         )
-        translated = append_argument(translated, ["--attn-dp-size", dp_size])
+        translated = append_argument(translated, ["--attn-dp-size", str(dp_size)])
     return translated
 
 
@@ -250,13 +293,6 @@ class SGLangConfigModifier(BaseConfigModifier):
     def _finalize_disagg_cli_args(
         cls, args: list[str], role: SubComponentType
     ) -> list[str]:
-        if role == SubComponentType.PREFILL:
-            # Rename before the prefill safety check so it sees generated values.
-            args = _normalize_prefill_dp_limits(
-                _translate_legacy_dp_attention_args(
-                    _rename_legacy_cuda_graph_args(args)
-                )
-            )
         # SGLang treats a missing --disaggregation-mode as aggregated serving.
         finalized = set_unique_argument_value(
             break_arguments(args), "--disaggregation-mode", role.value
@@ -275,11 +311,16 @@ class SGLangConfigModifier(BaseConfigModifier):
         gpus: int,
         num_gpus_per_node: int | None = None,
     ) -> None:
+        sglang_1_cli = _uses_sglang_1_cli(get_main_container(component).image)
+        args = _translate_legacy_dp_attention_args(
+            _rename_legacy_cuda_graph_args(cli_args, sglang_1_cli=sglang_1_cli),
+            sglang_1_cli=sglang_1_cli,
+        )
+        if component.component_type == "prefill":
+            args = _normalize_prefill_dp_limits(args)
         super()._apply_worker_config(
             component,
-            _translate_legacy_dp_attention_args(
-                _rename_legacy_cuda_graph_args(cli_args)
-            ),
+            args,
             replicas,
             gpus,
             num_gpus_per_node=num_gpus_per_node,
@@ -440,9 +481,8 @@ class SGLangConfigModifier(BaseConfigModifier):
 
         # Pure TP has no attention DP.
         for flag in _ATTN_DP_ARGS:
-            args = remove_valued_arguments(args, flag)
-        if "--enable-dp-attention" in args:
-            args.remove("--enable-dp-attention")
+            args = remove_all_argument_occurrences(args, flag)
+        args = [arg for arg in args if arg != "--enable-dp-attention"]
 
         get_main_container(worker_service).args = args
         setup_worker_component_resources(worker_service, tp_size, num_gpus_per_node)
@@ -481,9 +521,8 @@ class SGLangConfigModifier(BaseConfigModifier):
 
         # 4. Remove attention DP if present
         for flag in _ATTN_DP_ARGS:
-            args = remove_valued_arguments(args, flag)
-        if "--enable-dp-attention" in args:
-            args.remove("--enable-dp-attention")
+            args = remove_all_argument_occurrences(args, flag)
+        args = [arg for arg in args if arg != "--enable-dp-attention"]
 
         get_main_container(worker_service).args = args
         setup_worker_component_resources(worker_service, tep_size, num_gpus_per_node)
