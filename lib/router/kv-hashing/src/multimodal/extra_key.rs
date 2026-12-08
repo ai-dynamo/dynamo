@@ -5,9 +5,6 @@
 //! 64-character key with a recognizable zero padding, and the router parses only keys in that
 //! form back, so native vLLM hashes never enable exact multimodal routing by accident.
 
-/// Domain tag that vLLM 0.35+ prefixes onto caller-supplied multimodal UUIDs in `extra_keys`.
-const VLLM_UUID_DOMAIN_TAG: &str = "uuid:";
-
 /// Encode a frontend-approved routing hash in the marker form carried through
 /// vLLM `extra_keys`.
 pub fn mark_mm_hash_for_extra_key(mm_hash: u64) -> String {
@@ -23,8 +20,9 @@ pub fn mark_mm_hash_for_extra_key(mm_hash: u64) -> String {
 /// routing for this request.
 pub fn parse_mm_hash_from_extra_key(s: &str) -> Option<u64> {
     // extra_keys mixes MM identifiers with LoRA/cache_salt/prompt-embed metadata.
-    // Only MM identifiers should be mapped into BlockExtraInfo.
-    let s = s.strip_prefix(VLLM_UUID_DOMAIN_TAG).unwrap_or(s);
+    // Newer vLLM prefixes caller-supplied `multi_modal_uuids` with `uuid:`;
+    // strip only that domain tag before checking Dynamo's 48-zero marker.
+    let s = s.strip_prefix("uuid:").unwrap_or(s);
     let bytes = s.as_bytes();
     if bytes.len() == 64
         && bytes[..16].iter().all(u8::is_ascii_hexdigit)
@@ -57,20 +55,21 @@ mod tests {
             ),
             None
         );
-        assert_eq!(parse_mm_hash_from_extra_key("123"), None);
-        assert_eq!(parse_mm_hash_from_extra_key("not_a_hash"), None);
-    }
-
-    #[test]
-    fn marker_behind_vllm_uuid_domain_tag_is_parsed() {
-        let marker = mark_mm_hash_for_extra_key(0x0123_4567_89ab_cdef);
         assert_eq!(
-            parse_mm_hash_from_extra_key(&format!("uuid:{marker}")),
+            parse_mm_hash_from_extra_key(&format!(
+                "uuid:{}",
+                mark_mm_hash_for_extra_key(0x0123_4567_89ab_cdef)
+            )),
             Some(0x0123_4567_89ab_cdef)
         );
         assert_eq!(
-            parse_mm_hash_from_extra_key(&format!("content:{marker}")),
+            parse_mm_hash_from_extra_key(&format!(
+                "content:{}",
+                mark_mm_hash_for_extra_key(0x0123_4567_89ab_cdef)
+            )),
             None
         );
+        assert_eq!(parse_mm_hash_from_extra_key("123"), None);
+        assert_eq!(parse_mm_hash_from_extra_key("not_a_hash"), None);
     }
 }
