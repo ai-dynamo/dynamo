@@ -17,8 +17,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  probe:
-    name: probe (${{ matrix.runner }})
+  probe-tester:
+    name: probe-tester (${{ matrix.runner }})
     strategy:
       fail-fast: false
       matrix:
@@ -34,11 +34,31 @@ jobs:
         PYTHONPATH: /__w/dynamo/probe-deps
         # Staging EKS API endpoint; same value as the runner overlay.
         PROBE_EKS_ENDPOINT: 0D4E2B645B9A0DA1E7454DDA3084F18A.gr7.us-west-2.eks.amazonaws.com
+        PROBE_ROLE: tester
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
         with:
           sparse-checkout: .github/scripts
       - name: Install boto3
         run: pip install --quiet --target /__w/dynamo/probe-deps boto3
+      - name: Run probe
+        run: python3 .github/scripts/untrusted_isolation_probe.py
+
+  # The builder runs jobs in the runner pod itself (no `container:`), so this
+  # checks the builder runner's own network, identity and AWS role.
+  probe-builder:
+    name: probe-builder (stg-builder-untrusted-v1)
+    runs-on: stg-builder-untrusted-v1
+    timeout-minutes: 15
+    env:
+      PROBE_ROLE: builder
+      PYTHONPATH: ${{ runner.temp }}/probe-deps
+      PROBE_EKS_ENDPOINT: 0D4E2B645B9A0DA1E7454DDA3084F18A.gr7.us-west-2.eks.amazonaws.com
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        with:
+          sparse-checkout: .github/scripts
+      - name: Install boto3
+        run: python3 -m pip install --quiet --target "$RUNNER_TEMP/probe-deps" boto3
       - name: Run probe
         run: python3 .github/scripts/untrusted_isolation_probe.py

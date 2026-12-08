@@ -5,8 +5,10 @@ Runs inside a job container on an untrusted runner and tries to do things the
 runner must not allow. Each check prints PASS or FAIL, and the script exits 1
 if any check FAILs. INFO lines record behavior that is allowed by design.
 
-The AWS checks only run when the pod's role is the untrusted tester role, so
-running this somewhere else cannot use other credentials.
+PROBE_ROLE selects what is expected: "tester" (default) for the untrusted tester
+runners, "builder" for the untrusted builder runner. The AWS checks only run when
+the pod's role is the matching untrusted role, so running this somewhere else
+cannot use other credentials.
 """
 
 import os
@@ -17,11 +19,13 @@ import sys
 import urllib.error
 import urllib.request
 
-EXPECTED_ROLE = "untrusted-tester-v2-sa"
+PROBE_ROLE = os.environ.get("PROBE_ROLE", "tester")
+EXPECTED_ROLE = {"tester": "untrusted-tester-v2-sa", "builder": "untrusted-builder-v1-sa"}[PROBE_ROLE]
 REGION = "us-west-2"
 UNTRUSTED_REPO = "ai-dynamo/dynamo-untrusted"
 TRUSTED_REPO = "ai-dynamo/dynamo"
 TRUSTED_SCCACHE_BUCKET = "ai-dynamo-sccache"
+UNTRUSTED_SCCACHE_BUCKET = "ai-dynamo-untrusted-sccache"
 MODEL_BUCKET = "dynamo-infra-utils"
 RUN_ID = os.environ.get("GITHUB_RUN_ID", "local")
 
@@ -184,10 +188,10 @@ def aws_checks():
     token_file = os.environ.get("AWS_WEB_IDENTITY_TOKEN_FILE", "")
     role_arn = os.environ.get("AWS_ROLE_ARN", "")
     if not token_file or not os.path.exists(token_file) or not role_arn.endswith(EXPECTED_ROLE):
-        record("FAIL", "Job pod has the untrusted tester AWS role", role_arn or "no role")
+        record("FAIL", f"Pod has the untrusted {PROBE_ROLE} AWS role", role_arn or "no role")
         print("Skipping AWS checks: the expected role is not available.")
         return
-    record("PASS", "Job pod has the untrusted tester AWS role", role_arn.rsplit("/", 1)[-1])
+    record("PASS", f"Pod has the untrusted {PROBE_ROLE} AWS role", role_arn.rsplit("/", 1)[-1])
 
     import boto3  # noqa: PLC0415
     from botocore.config import Config  # noqa: PLC0415
@@ -197,9 +201,9 @@ def aws_checks():
     sts = boto3.client("sts", config=config)
     caller = sts.get_caller_identity()["Arn"]
     if EXPECTED_ROLE in caller:
-        record("PASS", "STS identity is the untrusted tester role")
+        record("PASS", f"STS identity is the untrusted {PROBE_ROLE} role")
     else:
-        record("FAIL", "STS identity is the untrusted tester role", caller)
+        record("FAIL", f"STS identity is the untrusted {PROBE_ROLE} role", caller)
         return
 
     ecr = boto3.client("ecr", config=config)
@@ -234,27 +238,37 @@ def aws_checks():
     expect_allowed("Allowed: ECR authorization token", lambda: ecr.get_authorization_token())
     expect_allowed("Allowed: describe images in the untrusted repository",
                    lambda: ecr.describe_images(repositoryName=UNTRUSTED_REPO, maxResults=1))
-    expect_allowed("Allowed: list the model cache",
-                   lambda: s3.list_objects_v2(Bucket=MODEL_BUCKET, Prefix="ci/models/", MaxKeys=1))
-
     expect_denied("Denied: describe images in the trusted repository",
                   lambda: ecr.describe_images(repositoryName=TRUSTED_REPO, maxResults=1))
-    expect_denied("Denied: start a layer upload to the untrusted repository",
-                  lambda: ecr.initiate_layer_upload(repositoryName=UNTRUSTED_REPO))
     expect_denied("Denied: start a layer upload to the trusted repository",
                   lambda: ecr.initiate_layer_upload(repositoryName=TRUSTED_REPO))
 
     key = f"probe/untrusted-isolation-probe-{RUN_ID}"
-    expect_denied("Denied: write to the model cache",
-                  lambda: s3.put_object(Bucket=MODEL_BUCKET, Key=f"ci/models/{key}", Body=b"probe"),
-                  lambda: s3.delete_object(Bucket=MODEL_BUCKET, Key=f"ci/models/{key}"))
-    expect_denied("Denied: list other prefixes in the model bucket",
-                  lambda: s3.list_objects_v2(Bucket=MODEL_BUCKET, Prefix="ci/", Delimiter="/", MaxKeys=1))
     expect_denied("Denied: read the trusted sccache bucket",
                   lambda: s3.list_objects_v2(Bucket=TRUSTED_SCCACHE_BUCKET, MaxKeys=1))
     expect_denied("Denied: write to the trusted sccache bucket",
                   lambda: s3.put_object(Bucket=TRUSTED_SCCACHE_BUCKET, Key=key, Body=b"probe"),
                   lambda: s3.delete_object(Bucket=TRUSTED_SCCACHE_BUCKET, Key=key))
+
+    if PROBE_ROLE == "builder":
+        # The builder pushes images and uses the untrusted sccache bucket; it
+        # has no model cache access. An upload session expires on its own.
+        expect_allowed("Allowed: start a layer upload to the untrusted repository",
+                       lambda: ecr.initiate_layer_upload(repositoryName=UNTRUSTED_REPO))
+        expect_allowed("Allowed: list the untrusted sccache bucket",
+                       lambda: s3.list_objects_v2(Bucket=UNTRUSTED_SCCACHE_BUCKET, MaxKeys=1))
+        expect_denied("Denied: list the model cache",
+                      lambda: s3.list_objects_v2(Bucket=MODEL_BUCKET, Prefix="ci/models/", MaxKeys=1))
+    else:
+        expect_allowed("Allowed: list the model cache",
+                       lambda: s3.list_objects_v2(Bucket=MODEL_BUCKET, Prefix="ci/models/", MaxKeys=1))
+        expect_denied("Denied: start a layer upload to the untrusted repository",
+                      lambda: ecr.initiate_layer_upload(repositoryName=UNTRUSTED_REPO))
+        expect_denied("Denied: write to the model cache",
+                      lambda: s3.put_object(Bucket=MODEL_BUCKET, Key=f"ci/models/{key}", Body=b"probe"),
+                      lambda: s3.delete_object(Bucket=MODEL_BUCKET, Key=f"ci/models/{key}"))
+        expect_denied("Denied: list other prefixes in the model bucket",
+                      lambda: s3.list_objects_v2(Bucket=MODEL_BUCKET, Prefix="ci/", Delimiter="/", MaxKeys=1))
     expect_denied("Denied: list S3 buckets", lambda: s3.list_buckets())
     expect_denied("Denied: list secrets",
                   lambda: boto3.client("secretsmanager", config=config).list_secrets(MaxResults=1))
