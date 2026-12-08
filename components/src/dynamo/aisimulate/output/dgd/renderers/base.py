@@ -109,7 +109,9 @@ def _materialize_dgd(*args: Any, **kwargs: Any) -> Any:
     return materialize_dgd(*args, **kwargs)
 
 
-def _apply_router_config(dgd: dict[str, Any], candidate: CandidateLike) -> None:
+def _apply_router_config(
+    dgd: dict[str, Any], candidate: CandidateLike, options: DGDGenerationOptions
+) -> None:
     """Carry the concrete Dynamo router selection into the frontend."""
     adapters = candidate.config.get("adapters")
     if adapters is None:
@@ -147,7 +149,9 @@ def _apply_router_config(dgd: dict[str, Any], candidate: CandidateLike) -> None:
 
     env_values = {"DYN_ROUTER_MODE": router_mode}
     if policy == "kv_router":
-        env_values["DYN_ROUTER_WORKER_SELECTION_POLICY"] = "dynamo-linear-cost-fn"
+        major, minor, _ = map(int, options.dynamo_runtime_version.split("."))
+        if (major, minor) >= (1, 8):
+            env_values["DYN_ROUTER_WORKER_SELECTION_POLICY"] = "dynamo-linear-cost-fn"
         for field, env_name in (
             ("overlap_score_credit", "DYN_ROUTER_KV_OVERLAP_SCORE_CREDIT"),
             ("prefill_load_scale", "DYN_ROUTER_PREFILL_LOAD_SCALE"),
@@ -306,7 +310,7 @@ def patch_dgd_manifest(
             f"renderer output failed legacy DGD finalization: {exc}"
         ) from exc
 
-    _apply_router_config(dgd, candidate)
+    _apply_router_config(dgd, candidate, options)
     _apply_context_length(dgd, candidate)
 
     documents[dgd_index] = dgd

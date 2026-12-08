@@ -330,8 +330,16 @@ spec:
     assert calls[0][1:] == ("trtllm", "Qwen/Qwen3-32B")
 
 
+@pytest.mark.parametrize(
+    ("image_version", "version_override", "expect_linear_policy"),
+    [
+        ("1.7.0", None, False),
+        ("1.8.0", None, True),
+        ("1.8.0", "1.7.0", False),
+    ],
+)
 def test_patch_manifest_router_configuration_round_trips_through_frontend(
-    monkeypatch,
+    monkeypatch, image_version, version_override, expect_linear_policy
 ) -> None:
     _stub_dgd_finalization(monkeypatch)
     candidate = _candidate(
@@ -363,7 +371,10 @@ spec:
           args: []
 """,
         candidate,
-        _options(),
+        _options(
+            runtime_image=f"nvcr.io/nvidia/ai-dynamo/vllm-runtime:{image_version}",
+            runtime_version_override=version_override,
+        ),
         dgd_name="sweeper-dgd",
     )
 
@@ -372,14 +383,16 @@ spec:
         item["name"]: item["value"]
         for item in frontend["podTemplate"]["spec"]["containers"][0]["env"]
     }
-    assert env == {
+    expected_env = {
         "DYN_ROUTER_MODE": "kv",
-        "DYN_ROUTER_WORKER_SELECTION_POLICY": "dynamo-linear-cost-fn",
         "DYN_ROUTER_KV_OVERLAP_SCORE_CREDIT": "0.5",
         "DYN_ROUTER_PREFILL_LOAD_SCALE": "0.25",
         "DYN_ROUTER_TEMPERATURE": "0.2",
         "DYN_ROUTER_PREFILL_LOAD_MODEL": "none",
     }
+    if expect_linear_policy:
+        expected_env["DYN_ROUTER_WORKER_SELECTION_POLICY"] = "dynamo-linear-cost-fn"
+    assert env == expected_env
     for name, value in env.items():
         monkeypatch.setenv(name, value)
 
