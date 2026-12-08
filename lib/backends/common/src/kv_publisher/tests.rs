@@ -914,6 +914,128 @@ mod tests_startup_helpers {
         vec![PlacementEvent::local_gpu(worker_id, event)]
     }
 
+    /// A source that publishes recurrent checkpoints makes its worker known as
+    /// hybrid before the engine reports anything: the first event on the wire
+    /// is a tagged store that names no checkpoint, flushed without waiting
+    /// for the batching timeout, and the local indexer's dump carries the
+    /// worker although it holds no checkpoint.
+    #[tokio::test]
+    async fn recurrent_source_announces_its_worker_before_any_engine_event() {
+        use dynamo_kv_events::residency::{KvCacheGroupKind, KvCacheGroupTag};
+
+        let worker = WorkerWithDpRank::new(7, 0);
+        let token = CancellationToken::new();
+        let local_indexer = Arc::new(LocalKvIndexer::new(
+            token.clone(),
+            4,
+            Arc::new(KvIndexerMetrics::new_unregistered()),
+            100,
+        ));
+        let (component, published) = MockComponent::new();
+        let (tx, rx) = mpsc::unbounded_channel::<PublisherInput>();
+        let next_event_id = AtomicU64::new(0);
+
+        announce_recurrent_worker(&tx, &local_indexer, worker, &next_event_id).unwrap();
+        // The engine's first event follows the announcement.
+        tx.send(PublisherInput::Events(local_gpu_event(
+            worker.worker_id,
+            KvCacheEvent {
+                event_id: next_event_id.fetch_add(1, Ordering::SeqCst),
+                dp_rank: 0,
+                data: KvCacheEventData::Stored(KvCacheStoreData {
+                    parent_hash: None,
+                    start_position: None,
+                    blocks: vec![KvCacheStoredBlockData {
+                        block_hash: ExternalSequenceBlockHash(100),
+                        tokens_hash: LocalBlockHash(200),
+                        mm_extra_info: None,
+                    }],
+                }),
+            },
+        )))
+        .unwrap();
+        // A batching timeout far longer than the test: only the barrier that
+        // follows the announcement can flush it in time.
+        tokio::spawn(start_event_processor(
+            component,
+            worker.worker_id,
+            token.clone(),
+            rx,
+            Some(local_indexer.clone()),
+            Some(10_000),
+            EventDedupPolicy::RefCounted,
+        ));
+
+        let first = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some((_, bytes)) = published.lock().unwrap().first().cloned() {
+                    break bytes;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the announcement was not flushed ahead of the batching timeout");
+        let event: RouterEvent = rmp_serde::from_slice(&first).unwrap();
+        assert_eq!(event.worker_id, worker.worker_id);
+        assert_eq!(
+            event.kv_cache_group,
+            Some(KvCacheGroupTag {
+                kind: KvCacheGroupKind::RecurrentCheckpoint,
+            })
+        );
+        assert!(matches!(
+            &event.event.data,
+            KvCacheEventData::Stored(store) if store.blocks.is_empty()
+        ));
+        // A consumer that predates the tag reads this domain as unsupported
+        // and drops the event instead of indexing it as attention.
+        let wire: serde_json::Value = rmp_serde::from_slice(&first).unwrap();
+        assert_eq!(wire["residency_domain"], "worker+kv_cache_group");
+
+        // The local indexer knows the worker as hybrid: its dump carries a
+        // tagged store that names no checkpoint.
+        let dump = local_indexer.dump_events().await.unwrap();
+        assert!(dump.iter().any(|event| {
+            event.worker_id == worker.worker_id
+                && event.kv_cache_group.is_some()
+                && matches!(
+                    &event.event.data,
+                    KvCacheEventData::Stored(store) if store.blocks.is_empty()
+                )
+        }));
+        token.cancel();
+    }
+
+    /// The guards on a source that publishes recurrent checkpoints.
+    #[test]
+    fn recurrent_source_needs_the_local_indexer_and_a_joinable_group_list() {
+        let source = |recurrent_groups: Option<Vec<u32>>| KvEventSourceConfig::Zmq {
+            endpoint: "ipc://events".to_string(),
+            topic: String::new(),
+            image_token_id: None,
+            video_token_id: None,
+            expected_rank: None,
+            liveness: None,
+            engine_owned_mm_identity: false,
+            idempotent_stores: false,
+            recurrent_groups,
+            recovery: None,
+        };
+        let check = |groups: Option<Vec<u32>>, local_indexer: bool| {
+            publishes_recurrent_checkpoints(Some(&source(groups)), local_indexer)
+        };
+        assert!(!publishes_recurrent_checkpoints(None, false).unwrap());
+        assert!(!check(None, false).unwrap());
+        assert!(check(Some(vec![0, 1]), true).unwrap());
+        assert!(check(Some((0..32).collect()), true).unwrap());
+        // No local indexer: a restarted router could not recover the worker's checkpoints.
+        assert!(check(Some(vec![0, 1]), false).is_err());
+        // The normalizer joins between 1 and 32 groups.
+        assert!(check(Some(Vec::new()), true).is_err());
+        assert!(check(Some((0..33).collect()), true).is_err());
+    }
+
     #[tokio::test]
     async fn unexpected_zmq_listener_exit_retracts_advertised_source() {
         let discovery = Arc::new(MockDiscovery::new(Some(1), SharedMockRegistry::new()));
@@ -1407,6 +1529,8 @@ mod tests_startup_helpers {
                 Some(0),
                 heartbeat_source.then_some((0, std::time::Duration::from_millis(500))),
                 false,
+                false,
+                None,
                 None,
             )
         });
@@ -1566,6 +1690,115 @@ mod tests_startup_helpers {
         let _ = listener_handle.await;
     }
 
+    /// A source that declares its recurrent groups: the listener joins the
+    /// engine's per-group stores into one tagged checkpoint store, and the
+    /// group stores that complete nothing take no event id.
+    #[tokio::test]
+    async fn test_start_zmq_listener_joins_recurrent_groups() {
+        #[derive(serde::Serialize)]
+        struct MapBlockStored {
+            #[serde(rename = "type")]
+            event_type: &'static str,
+            block_hashes: Vec<u64>,
+            parent_block_hash: Option<u64>,
+            token_ids: Vec<u32>,
+            block_size: usize,
+            group_idx: Option<u32>,
+            kv_cache_spec_kind: Option<&'static str>,
+        }
+        let store = |hash, group_idx: Option<u32>| MapBlockStored {
+            event_type: "BlockStored",
+            block_hashes: vec![hash],
+            parent_block_hash: None,
+            token_ids: vec![0, 1, 2, 3],
+            block_size: 4,
+            group_idx,
+            kv_cache_spec_kind: group_idx.map(|_| "mamba"),
+        };
+
+        let (tx, mut rx) = mpsc::unbounded_channel::<PublisherInput>();
+        let (_ipc_dir, endpoint) = unique_ipc_endpoint();
+        let pub_socket = bind_pub_socket(&endpoint).await.unwrap();
+        let token = dynamo_runtime::CancellationToken::new();
+        let listener_handle = tokio::spawn(start_zmq_listener(
+            endpoint.to_string(),
+            String::new(),
+            1,
+            tx,
+            token.clone(),
+            4,
+            Arc::new(AtomicU64::new(0)),
+            None,
+            None,
+            Some(0),
+            None,
+            false,
+            false,
+            Some(vec![0, 1, 2]),
+            None,
+        ));
+
+        // The engine reports each of the three recurrent groups on its own,
+        // then an attention block.
+        let events = vec![
+            store(41, Some(0)),
+            store(41, Some(1)),
+            store(41, Some(2)),
+            store(42, None),
+        ];
+        let frames = vec![
+            Vec::new(),
+            77_u64.to_be_bytes().to_vec(),
+            rmps::to_vec_named(&(0.0, events, Some(0_i32))).unwrap(),
+        ];
+        // Republish until the subscription is established, as the test above does.
+        let event_batch = tokio::time::timeout(tokio::time::Duration::from_secs(5), async {
+            let mut publish_interval =
+                tokio::time::interval(tokio::time::Duration::from_millis(50));
+            loop {
+                tokio::select! {
+                    event_batch = rx.recv() => {
+                        return event_batch.expect("listener channel closed").into_events();
+                    }
+                    _ = publish_interval.tick() => {
+                        send_multipart(&pub_socket, frames.clone())
+                            .await
+                            .expect("failed to send ZMQ test event");
+                    }
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for listener event");
+
+        assert_eq!(event_batch.len(), 2);
+        let checkpoint = &event_batch[0];
+        assert_eq!(checkpoint.event.event_id, 0);
+        assert_eq!(
+            checkpoint.placement.kv_cache_group,
+            Some(dynamo_kv_events::residency::KvCacheGroupTag {
+                kind: dynamo_kv_events::residency::KvCacheGroupKind::RecurrentCheckpoint,
+            })
+        );
+        let KvCacheEventData::Stored(KvCacheStoreData { blocks, .. }) = &checkpoint.event.data
+        else {
+            panic!("expected KvCacheStoreData");
+        };
+        assert_eq!(blocks[0].block_hash.0, 41);
+
+        let attention = &event_batch[1];
+        assert_eq!(attention.event.event_id, 1);
+        assert_eq!(attention.placement.kv_cache_group, None);
+        let KvCacheEventData::Stored(KvCacheStoreData { blocks, .. }) = &attention.event.data
+        else {
+            panic!("expected KvCacheStoreData");
+        };
+        assert_eq!(blocks[0].block_hash.0, 42);
+
+        token.cancel();
+        let _ = listener_handle.await;
+    }
+
     /// Unknown media (e.g. vLLM 0.26.0 `FS`) must be filtered in `preprocess`, not
     /// dropped later in conversion. A conversion-time drop would still burn a
     /// next_event_id (the listener increments it before `normalize_preprocessed`),
@@ -1607,6 +1840,8 @@ mod tests_startup_helpers {
                 None,
                 None,
                 false,
+                false,
+                None,
                 None,
             )
         });
@@ -1710,6 +1945,8 @@ mod tests_startup_helpers {
                 None,
                 None,
                 false,
+                false,
+                None,
                 None,
             )
         });
@@ -1806,6 +2043,8 @@ mod tests_startup_helpers {
                 None,
                 None,
                 false,
+                false,
+                None,
                 None,
             )
         });

@@ -1503,6 +1503,15 @@ class SglangStreamingPostProcessor:
     def has_pending_stop_text(self) -> bool:
         return bool(self._pending_stop_text)
 
+    @property
+    def undecoded_token_count(self) -> int:
+        """Count the latest generated IDs whose text is not decoded yet.
+
+        A stop string found in that text can still drop them, so they are not
+        final. Zero for a request without stop strings.
+        """
+        return len(self._pending_decode_ids) if self._stop_strings else 0
+
     def _matched_stop_string(self, stop_reason: Any) -> str | None:
         if isinstance(stop_reason, str):
             return stop_reason if stop_reason in self._stop_strings else None
