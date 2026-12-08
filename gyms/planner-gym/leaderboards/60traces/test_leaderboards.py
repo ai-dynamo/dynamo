@@ -382,9 +382,18 @@ def run(planner, status="completed", **packages):
 def test_the_simulator_sentence_follows_the_selected_results():
     old, new = SUPERSEDED_SIMULATOR, "0.15.0.dev202611230000000114"
     saved = make_report(ROOT / "inputs")["methodology"][-1]
-    assert saved == simulator_note([run("mpc", aisimulate=old)])
-    assert saved.startswith(f"The saved results were run on AISimulate {old}. ")
-    assert "does not repeat a saved score" in saved
+    assert saved == simulator_note(
+        [run("mpc", aisimulate=old)] * 120 + [run("planner", aisim=new)] * 240
+    )
+    assert saved.startswith(
+        "The saved results were run on more than one simulator version "
+        f"(120 on AISimulate {old}, 240 on AISimulate {new}); "
+    )
+    assert f"scores the replays of {old} differently" in saved
+    assert "does not repeat a score saved on that version" in saved
+    superseded = simulator_note([run("mpc", aisimulate=old)])
+    assert superseded.startswith(f"The saved results were run on AISimulate {old}. ")
+    assert "does not repeat a saved score" in superseded
     replaced = simulator_note([run("mpc", aisim=new), run("keda", aisim=new)])
     assert replaced == f"The saved results were run on AISimulate {new}."
     mixed = simulator_note(

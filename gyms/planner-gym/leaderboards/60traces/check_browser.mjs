@@ -68,7 +68,7 @@ async function pareto(key){
   const shown=planners.filter(p=>values[p]),mean=(p,i)=>values[p].reduce((sum,v)=>sum+v[i],0)/values[p].length,at=Object.fromEntries(shown.map(p=>[p,[mean(p,0),mean(p,1)]]));
   const beaten=p=>shown.some(q=>at[q][0]>=at[p][0]&&at[q][1]>=at[p][1]&&(at[q][0]>at[p][0]||at[q][1]>at[p][1])),front=shown.filter(p=>!beaten(p)),single=traces===1;
   const marks=[...svg.querySelectorAll('.pareto-mark')],dots=[...svg.querySelectorAll('.pareto-dot')],labels=[...svg.querySelectorAll('.pareto-label')],frame=svg.viewBox.baseVal;
-  const num=(e,name)=>Number(e.getAttribute(name)),mark=p=>marks.find(m=>m.dataset.planner===p),color=p=>traceStyle[p].color,name=p=>report.planners[p]+(['†','‡','§','¶'][Object.keys(report.planner_notes).indexOf(p)]||'');
+  const num=(e,name)=>Number(e.getAttribute(name)),mark=p=>marks.find(m=>m.dataset.planner===p),color=p=>traceStyle[p].color,name=p=>report.planners[p]+(['†','‡','§','¶','‖'][Object.keys(report.planner_notes).indexOf(p)]||'');
   // The axes as drawn: their 0 and 100 ticks give the scale every dot and mark must sit on.
   const tick=(anchor,value,name)=>num([...svg.querySelectorAll('text[text-anchor="'+anchor+'"]')].find(t=>t.textContent===value),name);
   const x0=tick('middle','0','x'),x1=tick('middle','100','x'),y0=tick('end','0','y'),y1=tick('end','100','y');
@@ -142,7 +142,7 @@ async function dotTip(){
   const actual=[...tip.children].slice(0,5).map(e=>e.textContent),shown=!tip.hidden;
   dot.dispatchEvent(new PointerEvent('pointerout',{bubbles:true}));
   dot.dispatchEvent(new MouseEvent('click',{bubbles:true}));
-  return {actual,expected:[report.planners[p]+(['†','‡','§','¶'][Object.keys(report.planner_notes).indexOf(p)]||''),c.case_id+' · '+c.dataset,'Goodput'+digits(m.goodput_rps)+' req/s · '+share(m.good_rate*100)+'% of requests','Goodput per GPU'+digits(m.goodput_per_gpu)+' req/s per GPU · '+share(m.goodput_per_gpu/best*100)+'% of best','GPU hours'+share(m.gpu_hours)],shown,closed:tip.hidden,dialog:document.getElementById('case-dialog').open};
+  return {actual,expected:[report.planners[p]+(['†','‡','§','¶','‖'][Object.keys(report.planner_notes).indexOf(p)]||''),c.case_id+' · '+c.dataset,'Goodput'+digits(m.goodput_rps)+' req/s · '+share(m.good_rate*100)+'% of requests','Goodput per GPU'+digits(m.goodput_per_gpu)+' req/s per GPU · '+share(m.goodput_per_gpu/best*100)+'% of best','GPU hours'+share(m.gpu_hours)],shown,closed:tip.hidden,dialog:document.getElementById('case-dialog').open};
  })()`);
  assert.deepEqual(told.actual,told.expected);
  assert(told.shown&&told.closed&&!told.dialog,'trace dot '+JSON.stringify(told));
@@ -209,23 +209,24 @@ try{
   const digest=await sha256(filename);
   await navigate(filename);
   assert.deepEqual(await evaluate(`[...document.querySelectorAll('.nav a:not([hidden])')].map(a=>[a.getAttribute('href'),a.textContent,a.getAttribute('aria-current')])`),Object.entries(tabs).map(([href,name])=>[href,name,href===filename?'page':null]),filename+' navigation');
-  // A planner's note (what each Dynamo entry is; Dynamo-planner: a configuration selected per trace, in-sample) is shown
-  // on every page with results
+  // A planner's note (what the planner is; Dynamo-planner, KEDA and Reactive: a configuration selected per trace,
+  // in-sample) is shown on every page with results
   // outside the folded notes, the folded notes repeat it, and every ranking row of that planner carries the mark
   // that points to it. The Datasets tab shows no planner's results.
   const noted=await evaluate(`(()=>{
    const notes=report.planner_notes||{},texts=Object.values(notes),shown=e=>!e.closest('details')&&e.getClientRects().length>0;
    const rows=[...document.querySelectorAll('table.ranking tbody tr[data-planner],.latency-table tbody tr[data-planner]')].filter(r=>notes[r.dataset.planner]);
-   return {dynamo:(notes.planner||'').includes('selected per trace by its goodput per GPU on that same trace (in-sample)'),
+   return {dynamo:(notes.planner||'').includes('It runs a planner configuration selected per trace by its goodput per GPU on that same trace (in-sample)'),
+    selected:['keda','reactive'].every(p=>(notes[p]||'').includes('It runs settings selected per trace by its goodput per GPU on that same trace (in-sample)')),
     visible:texts.every(t=>[...document.querySelectorAll('.planner-note')].some(e=>shown(e)&&e.textContent.includes(t))),
     folded:[...document.querySelectorAll('details.methodology')].every(d=>texts.every(t=>d.textContent.includes(t))),
     planners:Object.keys(notes).map(p=>report.planners[p]),
     signs:[...new Set([...document.querySelectorAll('.planner-note')].map(e=>e.textContent[0]))].join(''),
-    rows:rows.length,marked:rows.filter(r=>r.querySelector('.note-mark')?.textContent===['†','‡','§'][Object.keys(notes).indexOf(r.dataset.planner)]).length};
+    rows:rows.length,marked:rows.filter(r=>r.querySelector('.note-mark')?.textContent===['†','‡','§','¶','‖'][Object.keys(notes).indexOf(r.dataset.planner)]).length};
   })()`);
-  // Three planners have a note, each with its own mark: one row per noted planner in every ranking or latency table.
-  const noteRows=3*{'index.html':2,'aggregated.html':1,'disaggregated.html':1,'latency.html':2,'datasets.html':0,'traces.html':1}[filename];
-  assert.deepEqual(noted,{dynamo:true,visible:filename!=='datasets.html',folded:true,planners:['Dynamo-planner','Dynamo-MPC','Dynamo-Agent'],signs:filename==='datasets.html'?'':'†‡§',rows:noteRows,marked:noteRows},filename+' planner note');
+  // Five planners have a note, each with its own mark: one row per noted planner in every ranking or latency table.
+  const noteRows=5*{'index.html':2,'aggregated.html':1,'disaggregated.html':1,'latency.html':2,'datasets.html':0,'traces.html':1}[filename];
+  assert.deepEqual(noted,{dynamo:true,selected:true,visible:filename!=='datasets.html',folded:true,planners:['Dynamo-planner','Dynamo-MPC','Dynamo-Agent','KEDA','Reactive'],signs:filename==='datasets.html'?'':'†‡§¶‖',rows:noteRows,marked:noteRows},filename+' planner note');
   assert(await evaluate(`Object.keys(report.experiment_setup.budget_mismatches).length===0`));
   // Every tab but the Overview states the GPU allowance once; the Overview shows no GPU policy at all, folded or
   // not, and points to the Datasets tab. The folded notes name only what their own page has.

@@ -64,8 +64,8 @@ that leaves a case of the catalog out, so edit the entries of the linked file.
 {
   "schema_version": 1,
   "cases": {
-    "A-HT-S01": {},
-    "A-HT-S02": {"load_scaling_down_sensitivity": 50}
+    "D-LC-S01": {},
+    "D-LC-S03": {"load_scaling_down_sensitivity": 100}
   }
 }
 ```
@@ -97,10 +97,7 @@ field of the installed Dynamo's `PlannerConfig`, and on a value that
 is not accepted.
 
 Dynamo-planner's replays repeat on the simulator release that Dynamo pins. The
-saved runs, on an earlier simulator, needed a
-[fixed hash key](reproducibility.md#dynamo-planners-random-hash-key).
-
-The saved Dynamo-planner results were made with this file
+saved Dynamo-planner results were made with this file on that release
 ([Dynamo-planner's row](reproducibility.md#dynamo-planners-row)). Remove the key
 to run Dynamo-planner with the gym's defaults in every case.
 
@@ -110,8 +107,8 @@ Dynamo-MPC has settings for each case as well, in
 Preparation does not read that file: the campaign runs Dynamo-MPC with one
 configuration on all 60 cases.
 
-To do: read Dynamo-MPC's file in preparation, and optimize Dynamo-Agent, KEDA
-and Reactive per trace ([Current standings](../README.md#current-standings)).
+To do: read Dynamo-MPC's file in preparation, and optimize Dynamo-Agent per
+trace ([Current standings](../README.md#current-standings)).
 
 ### KEDA and Reactive settings for each case
 
@@ -133,8 +130,14 @@ set both thresholds of a pair.
 and `reactive-config.json`; errors found after the copy (case ids, Match
 Config checks) name the workspace copy. A file that is already in the
 workspace under the copy name of another key that the policy sets is rejected:
-rename it. `comparison.yaml` sets neither key, so KEDA and Reactive run with
-the adapter defaults in every case.
+rename it.
+
+`comparison.yaml` sets both keys:
+[keda-config.json](../configs/60traces/keda-config.json) and
+[reactive-config.json](../configs/60traces/reactive-config.json). The saved
+KEDA and Reactive results were made with these files
+([the rows of KEDA, Reactive and Static](reproducibility.md#the-rows-of-keda-reactive-and-static)).
+Remove a key to run that planner with the adapter defaults in every case.
 
 ## KnowLine on a GPU cluster
 

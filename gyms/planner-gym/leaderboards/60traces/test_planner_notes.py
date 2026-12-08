@@ -1,7 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Every page carries the planners' footnotes: what each Dynamo entry is, and that
-Dynamo-planner's configuration was selected per trace, in-sample."""
+"""Every page carries the planners' footnotes: what each noted planner is, and that
+the configurations of Dynamo-planner, KEDA and Reactive were selected per trace,
+in-sample."""
 
 import json
 import shutil
@@ -15,14 +16,22 @@ pytestmark = [pytest.mark.pre_merge, pytest.mark.unit, pytest.mark.gpu_0]
 
 ROOT = Path(__file__).parent
 NOTE = PLANNER_NOTES["planner"]
+SELECTED = "selected per trace by its goodput per GPU on that same trace (in-sample)"
 
 
-def test_the_dynamo_note_states_per_trace_selection_and_one_configuration_for_the_others():
+def test_the_notes_state_per_trace_selection_and_one_configuration_for_the_others():
+    assert f"It runs a planner configuration {SELECTED}." in NOTE
+    for planner in ("keda", "reactive"):
+        assert f"It runs settings {SELECTED}." in PLANNER_NOTES[planner]
+    assert "KEDA and Reactive run settings selected the same way." in NOTE
     assert (
-        "selected per trace by its goodput per GPU on that same trace (in-sample)"
-        in NOTE
+        "Dynamo-MPC and Dynamo-Agent run one configuration for all traces, "
+        "and Static keeps the original fleet." in NOTE
     )
-    assert "Every other planner runs one configuration" in NOTE
+    for planner in ("mpc", "knowline31b"):
+        assert "selected per trace" not in PLANNER_NOTES[planner]
+    # The order gives the marks: †, ‡, §, ¶, ‖.
+    assert list(PLANNER_NOTES) == ["planner", "mpc", "knowline31b", "keda", "reactive"]
 
 
 def test_saved_report_and_pages_carry_the_notes():
@@ -30,6 +39,9 @@ def test_saved_report_and_pages_carry_the_notes():
     assert report["planner_notes"] == PLANNER_NOTES
     assert list(report["planner_notes"]) == list(PLANNER_NOTES)
     assert report["planners"] == PLANNERS
+    # The template has a mark for every note.
+    assert "['†','‡','§','¶','‖'][i]" in (ROOT / "leaderboard.html").read_text()
+    assert len(PLANNER_NOTES) == 5
     for filename, _ in [*PAGES, DATASET_PAGE, TRACE_PAGE]:
         page = (ROOT / filename).read_text()
         data = page.split('<script id="report-data" type="application/json">', 1)[1]

@@ -55,7 +55,7 @@ const esc = value => String(value ?? '').replace(/[&<>"']/g, c=>({'&':'&amp;','<
 // report.planner_notes: what a planner is and what to know about its results. A mark by its name, one per
 // planner in the order of the notes; the text below the table.
 const plannerNotes = report.planner_notes || {};
-const noteSign = p => { const i = Object.keys(plannerNotes).indexOf(p); return i < 0 ? '' : ['†','‡','§','¶'][i] || `[${i+1}]`; };
+const noteSign = p => { const i = Object.keys(plannerNotes).indexOf(p); return i < 0 ? '' : ['†','‡','§','¶','‖'][i] || `[${i+1}]`; };
 const noteMark = p => plannerNotes[p] ? `<sup class="note-mark" title="${esc(plannerNotes[p])}">${noteSign(p)}</sup>` : '';
 const noteText = () => Object.keys(plannerNotes).map(p=>`<span class="planner-note">${noteSign(p)} ${esc(plannerNotes[p])}</span>`).join('');
 const number = (x,d=2) => x == null ? '—' : x.toLocaleString('en-US',{maximumFractionDigits:d,minimumFractionDigits:d});
@@ -754,12 +754,15 @@ function drawPareto(key,width){
  const family=getComputedStyle(document.body).fontFamily,inked=(text,font)=>{paretoInk.font=font+family;return paretoInk.measureText(text).width;};
  for(const m of marks)Object.assign(m,{px:X(m.x),py:Y(m.y),label:null,rise:noteSign(m.planner)?2:0,width:inked(name(m.planner),'650 12px ')+(noteSign(m.planner)?1+inked(noteSign(m.planner),'400 8.4px '):0)+16});
  // Two marks closer than a dot are drawn one inside the other. The one on top is smaller, still well larger than a
- // trace dot; the one below is as large as it takes to show 3 px of it around the other. Each can be seen and
+ // trace dot; the one below is as large as it takes to show 3 px of it around the other. Under several marks it
+ // grows until a point just inside its rim is 1.5 px clear of every mark drawn over it. Each can be seen and
  // pointed at.
  const apart=(a,b)=>Math.hypot(a.px-b.px,a.py-b.py);
+ const clear=(m,above)=>Array.from({length:24},(_,k)=>k*Math.PI/12).some(a=>above.every(o=>Math.hypot(m.px+(m.size-1.2)*Math.cos(a)-o.px,m.py+(m.size-1.2)*Math.sin(a)-o.py)>=o.size+1.5));
  for(let i=marks.length;i--;){
-  const m=marks[i],inside=marks.slice(0,i).some(o=>apart(o,m)<r);
-  m.size=Math.max(inside?Math.max(5,r*.75):r,...marks.slice(i+1).filter(o=>apart(o,m)<r).map(o=>o.size+3-apart(o,m)));
+  const m=marks[i],above=marks.slice(i+1),inside=marks.slice(0,i).some(o=>apart(o,m)<r);
+  m.size=Math.max(inside?Math.max(5,r*.75):r,...above.filter(o=>apart(o,m)<r).map(o=>o.size+3-apart(o,m)));
+  while(!clear(m,above))m.size+=1;
  }
  paretoLabels(marks,r,steps.slice(1).map(([x,y],i)=>({x0:Math.min(x,steps[i][0])-1,x1:Math.max(x,steps[i][0])+1,y0:Math.min(y,steps[i][1])-1,y1:Math.max(y,steps[i][1])+1})),{x0:left,x1:w,y0:1,y1:bottom});
  const point=(d,kind,more)=>`<circle class="pareto-${kind}" data-planner="${d.planner}"${d.c?` data-pareto-case="${d.c.case_id}"`:''} data-x="${d.x}" data-y="${d.y}" ${at(d)} fill="${traceStyle[d.planner].color}"${more}/>`;

@@ -1321,6 +1321,21 @@ def test_committed_per_case_file_holds_settings_of_the_published_record():
         assert planner_config.items() <= published[case_id].items(), case_id
 
 
+@pytest.mark.parametrize("planner", ["keda", "reactive"])
+def test_committed_autoscaler_file_holds_the_settings_of_the_published_record(planner):
+    record = json.loads(
+        (
+            ROOT / "leaderboards/60traces/per-case-planner-config"
+            "/per-case-planner-config.json"
+        ).read_text()
+    )["autoscalers"][planner]
+    policy = yaml.safe_load((ROOT / "configs/60traces/comparison.yaml").read_text())
+    name = policy[prepare.PER_CASE[planner][0]]
+    assert record["settings_file"] == f"configs/60traces/{name}"
+    cases = json.loads((ROOT / "configs/60traces" / name).read_text())["cases"]
+    assert cases == {row["case_id"]: row["settings"] for row in record["cases"]}
+
+
 AUTOSCALER_BY_CASE = {
     "keda_config": {
         "A-HT-S01": {"queue_threshold": 2.5, "tolerance": 0.2},
@@ -1475,3 +1490,51 @@ def test_autoscaler_file_is_loaded_like_the_planner_file(campaign, tmp_path, key
     for planner in ("planner", "mpc"):
         with pytest.raises(ValueError, match=f"not keda or reactive: .'{planner}'"):
             prepare.build_jobs(catalog, [], policy, planner_configs, {planner: {}})
+
+
+@pytest.mark.parametrize("planner", ["keda", "reactive"])
+def test_committed_autoscaler_file_is_valid_for_every_case(campaign, tmp_path, planner):
+    jobs, policy = campaign
+    key, field = prepare.PER_CASE[planner]
+    # A KeyError here: the committed policy no longer names the file.
+    source = ROOT / "configs/60traces" / policy[key]
+    cases = json.loads(source.read_text())["cases"]
+    catalog = json.loads((ROOT / "configs/60traces/catalog.json").read_text())
+    assert len(cases) == 60
+    assert sorted(cases) == sorted(c["case_id"] for c in catalog["cases"])
+    fixture = tmp_path / "tiny.jsonl"
+    fixture.write_text(TINY_TRACE)
+    selected = [job for job in jobs if job["planner"] == planner]
+    assert len(selected) == 60
+    # What each published run ran with; a pending record has no run to compare.
+    results = ROOT / "leaderboards/60traces/inputs/results.json"
+    published = {
+        record["job_id"]: record["report"]["results"][0]["runtime"][field]
+        for record in json.loads(results.read_text())["records"]
+        if record["saved_status"] == "completed"
+    }
+    for job in selected:
+        case = cases[job["case_id"]]
+        assert isinstance(case, dict) and job.get(field) == case
+        assert not prepare.RESOURCE_AUTOSCALER_KEYS & set(case)
+        base = yaml.safe_load(
+            (ROOT / f"configs/60traces/{job['case_id']}.yaml").read_text()
+        )
+        config_path = tmp_path / f"{job['id']}.yaml"
+        config = prepare.make_config(base, job, policy, config_path, tmp_path)
+        trace = config["evaluations"]["traces"][0]
+        if "path" in trace:
+            trace["path"] = str(fixture)
+        else:
+            trace["paths"] = [str(fixture)]
+        written = dict(config["backend"]["autoscalers"][0]["config"])
+        # The check of a preparation: its error names the job, the case and the file.
+        prepare.check_config(yaml.safe_dump(config), config_path, job, source)
+        # Next to the pool bounds of the resource policy, only the case's settings.
+        assert set(written) - set(case) <= prepare.RESOURCE_AUTOSCALER_KEYS, job["id"]
+        resolved = parse_match_config(config, source_path=config_path)
+        assert case.items() <= resolved.backend.autoscalers[0].config.items(), job["id"]
+        # The published result ran with exactly this configuration.
+        if job["id"] in published:
+            ran = published[job["id"]]
+            assert resolved.backend.autoscalers[0].config == ran, job["id"]

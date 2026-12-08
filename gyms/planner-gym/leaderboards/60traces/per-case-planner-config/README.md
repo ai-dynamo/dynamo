@@ -5,384 +5,406 @@ SPDX-License-Identifier: Apache-2.0
 
 # Per-case planner configuration for Dynamo-planner
 
-> [!NOTE]
-> The planner port and the simulator that this record describes are those of
-> commit `451acbce6d`; this tree runs Dynamo's own Planner and pinned simulator
-> instead ([what the saved results were run
-> on](../../../docs/reproducibility.md#what-the-saved-results-were-run-on)).
-> The planners carry their leaderboard names. The runs and the two CSVs of
-> commit `92d38b4ada` label them `Dynamo`, `cloudAI-MPC` and `Cognitive Agent`.
-
 For each of the 60 leaderboard cases, this directory records the
-`planner_config` overrides of the pick of the case: the best, by goodput per
-GPU, of the 5 to 15 shortlisted configurations that were run again on that case.
-It also records how that run ranks against the saved results of the other five
-planners. The Dynamo-planner row of the [leaderboard](../README.md) is these picks, run
-again at commit `451acbce6d` with that commit's planner port, simulator and
-fixed hash key, from
+`planner_config` overrides that Dynamo-planner runs on that case, the metrics of
+that run and how it ranks against the other five planners. The Dynamo-planner
+row of the [leaderboard](../README.md) is these configurations, replayed from
 [dynamo-planner-config.json](../../../configs/60traces/dynamo-planner-config.json)
-([how](../../../docs/reproducibility.md#dynamo-planners-row)). In 60 of the 60 cases
-that run had exactly the goodput per GPU recorded here. The match belongs to
-that commit: a replay on this tree is a new measurement. The numbers below are
-those of the runs that selected the picks.
+on 2026-12-07 (UTC) on simulator `aisim 0.15.0.dev202611230000000114` (build 114
+below), the release that Dynamo pins. The record also holds the per-case
+settings of KEDA and Reactive
+([keda-config.json](../../../configs/60traces/keda-config.json) and
+[reactive-config.json](../../../configs/60traces/reactive-config.json)), which
+are their leaderboard rows, beside the runs with their default settings.
+
+Each configuration was selected on its own case by goodput per GPU, the score
+that ranks it, so every rank of a per-case configuration below is in-sample (see
+[Limits](#limits)). The selection made on the earlier simulator build is in this
+file's git history.
 
 | File | Contents |
 | --- | --- |
-| [per-case-planner-config.json](per-case-planner-config.json) | Provenance, the summary below, and one record per case: the exact overrides, the run's metrics and ranks, the untuned run and the Dynamo-planner row the leaderboard had before. The fields are listed under [JSON fields](#json-fields) |
+| [per-case-planner-config.json](per-case-planner-config.json) | Provenance, the summary below, one record per case for Dynamo-planner (the exact overrides, the run's metrics and rank, the untuned run) and one per case for KEDA and for Reactive (the settings, the run's metrics and rank, the run with the default settings). The fields are listed under [JSON fields](#json-fields) |
 
-Both files are written by one export script from the run results and from the
-leaderboard's two run CSVs as they were at commit `92d38b4ada`, before
-Dynamo-planner's row was replaced
-(`git show 92d38b4ada:gyms/planner-gym/leaderboards/60traces/aggregated-runs.csv`,
-and the same for `disaggregated-runs.csv`). The rows of the other five planners
-are the same in today's [aggregated-runs.csv](../aggregated-runs.csv) and
-[disaggregated-runs.csv](../disaggregated-runs.csv). The script and the run
-results are not part of this branch. Generated on 2026-12-02 (UTC).
+Both files are written by one script from the three configuration files, the
+leaderboard's run CSVs and saved results, and the results of the selection runs.
+The script and the selection runs are not part of this branch.
 
 ## Summary
 
-Ranks follow [the ranking rules](../../../README.md#the-ranking-rules): within a
+Ranks follow [the ranking rules](../../../README.md#the-ranking-rules) as the
+[current standings](../../../README.md#current-standings) apply them: within a
 case the six planners are ranked by goodput per GPU, exact ties share the
-average rank, and the mean is taken over the 30 cases of a topology. Each row
-below takes Dynamo-planner's seat in turn; the other five planners keep their saved
-results. "Cases at rank 1" counts untied first places. Every row except the
-first is from seed-0 runs; the row the leaderboard had before was made without
-the fixed hash key.
+average rank, and the mean is taken over the 30 cases of a topology.
+Dynamo-MPC's score is that of its per-trace runs
+([dynamo-mpc-per-trace-runs.csv](../dynamo-mpc-per-trace-runs.csv)); the scores
+of the other planners are their rows of
+[aggregated-runs.csv](../aggregated-runs.csv) and
+[disaggregated-runs.csv](../disaggregated-runs.csv). Each row below takes its
+planner's seat in turn; the other five planners keep these scores. "Cases at
+rank 1" counts untied first places.
 
 ### Aggregated serving, 30 cases
 
 | Dynamo-planner | Mean rank ↓ | HT | LC | Cases at rank 1 | Mean good rate |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| On the leaderboard before | 3.700 | 3.867 | 3.533 | 5 | 81.23% |
-| Untuned, code of these runs | 3.800 | 4.067 | 3.533 | 5 | 77.45% |
-| Best single configuration | 2.483 | 2.433 | 2.533 | 8 | 70.23% |
-| Per-case configuration | 1.483 | 1.700 | 1.267 | 17 | 66.49% |
+| Untuned | 5.033 | 5.200 | 4.867 | 0 | 80.36% |
+| Per-case configuration | 2.167 | 2.767 | 1.567 | 12 | 67.71% |
 
 ### Disaggregated serving, 30 cases
 
 | Dynamo-planner | Mean rank ↓ | HT | LC | Cases at rank 1 | Mean good rate |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| On the leaderboard before | 3.017 | 3.167 | 2.867 | 5 | 62.33% |
-| Untuned, code of these runs | 2.700 | 2.533 | 2.867 | 8 | 66.28% |
-| Best single configuration | 2.100 | 2.467 | 1.733 | 11 | 72.53% |
-| Per-case configuration | 1.367 | 1.600 | 1.133 | 19 | 77.86% |
+| Untuned | 4.450 | 4.833 | 4.067 | 4 | 54.26% |
+| Per-case configuration | 1.667 | 2.067 | 1.267 | 19 | 75.46% |
 
-- **On the leaderboard before** is the Dynamo-planner row of the two CSVs at commit
-  `92d38b4ada`: one untuned configuration.
-- **Untuned, code of these runs** sets no knob, on the planner code described
-  below.
-- **Best single configuration** is one configuration for all 30 cases of the
-  topology, the better of two that were run on every case: aggregated
-  `itl=expected sens=40 hold=0.5 spacing=1 ratio=0.7`, disaggregated
-  `sens=100 hold=0.5 spacing=1 ratio=0.7 thr=feedforward pred=constant int=15 util=0.85 eligible` †
-  (short forms as in [The knobs](#the-knobs)).
-- **Per-case configuration** uses the picks listed under
-  [Per-case configuration](#per-case-configuration). It is the row the
-  leaderboard shows now; its ranks are in-sample (see [Limits](#limits)).
+- **Untuned** sets no `planner_config` key: the gym's defaults for
+  Dynamo-planner, which are SLA load scaling alone with `sens=80` and `tick=5`
+  (short forms as in [The knobs](#the-knobs)), and on HT cases no 8-rank perf
+  model. One run per case on build 114.
+- **Per-case configuration** uses the configurations listed under [Per-case
+  configuration](#per-case-configuration). These are the runs of the
+  leaderboard's Dynamo-planner row; the ranks here are those of the [current
+  standings](../../../README.md#current-standings), and the leaderboard pages
+  rank the same runs against Dynamo-MPC's earlier results (see
+  [Limits](#limits)).
 
-**Seed 1.** Aggregated: 30 of the 30 picks have a seed-1 run. Their mean rank is
-1.483 with seed 1 and 1.483 with seed 0; every rank is the same, and goodput per
-GPU differs by at most 0.37%. Disaggregated: 30 of the 30 picks have a seed-1
-run. Their mean rank is 1.367 with seed 1 and 1.367 with seed 0; every rank is
-the same, and goodput per GPU differs by at most 1.35%. The seed-1 runs of 22 HT
-picks were made on the final state of the overlay, their seed-0 runs on the
-state before it.
+### KEDA and Reactive
 
-## How the runs were made
+The same rule for KEDA and for Reactive, with the adapter's default settings on
+every case and with the per-case settings of the leaderboard. "Cases" is the
+number of cases a row covers.
 
-- **Planner code.** The planner of commit `92d38b4ada` plus the decision logic
-  of [ai-dynamo/dynamo#19700](https://github.com/ai-dynamo/dynamo/pull/19700),
-  applied as a source overlay. The overlay followed the pull request up to
-  commit `babe05e2be`. The pull request was merged on 2026-12-01 as
-  `a720f81a0c`. It adds eight optional `PlannerConfig` fields, all off by
-  default. In a tick-level comparison with the fields set and scripted
-  perf-model answers, the overlay and the pull request's tree made the same
-  decisions; with each tree's own AISimulate build they were not compared. This
-  branch now holds a port: the planner logic of pull request commit `f8f0caa331`
-  on the planner of commit `92d38b4ada`. The leaderboard's Dynamo-planner row was run on
-  this branch's planner code, with the fixed hash key and seed 0.
-- **What was changed.** Only `backend.planner_config` of a case configuration.
-  The GPU ceiling, the starting fleet, the worker bounds, the objectives and
-  `min_endpoint` are those of the case.
-- **HT cases.** The HT engines have 8 attention-DP ranks. Their runs, the
-  untuned one included, build the planner's perf model for 8 ranks
-  (`ais_perf_model` with `attention_dp: 8` for each role). LC engines have one
-  rank and use the gym's default perf model.
-- **Seeds.** Dynamo-planner's replays differ from run to run; the
-  [reproducibility](../../../docs/reproducibility.md) page reports the size and
-  the cause: the iteration order of a Rust standard hash map in which the perf
-  model keeps its regression samples; the map's random key differs from process
-  to process. The runs here were made with a preloaded library that fixes the
-  random key of the standard hash maps of the replay process, which made
-  repeated runs identical on the cases where that was checked: seed 0 for the
-  selection, seed 1 as a check. The library is
-  `scripts/fixed_hashmap_seed.c` of this branch at commit `451acbce6d`.
-  The other planners' results are the saved ones.
-- **Selection.** Three exploration rounds with seed 0, on earlier states of the
-  overlay, covered 326 distinct configurations (168 for aggregated, 158 for
-  disaggregated serving); a case was run with between 17 and 157 of them, HT
-  cases still with a perf model built for one rank. By the same score, goodput
-  per GPU on that case, the best 3 (LC) or 6 (HT) configurations of each case
-  were shortlisted. Added to them were the untuned planner and the candidates
-  for the single configuration on LC cases, and a fixed set of 8 (aggregated) or
-  9 (disaggregated) configurations, the untuned planner among them, on HT cases.
-  The shortlist was run again with seed 0 on the states described next: 5 to 15
-  configurations per case, and the one with the highest goodput per GPU is the
-  pick. In 20 of the 60 cases, 2 to 8 configurations of the shortlist share that
-  highest value exactly; the pick is then the first of them by run name. The
-  configuration of 2 picks (D-HT-S06 and D-HT-S08) is not one of the three
-  rounds; it comes from an earlier check run that was part of the same ranking.
-- **Code state.** The overlay had three states during these runs. The 17 picks
-  that set `load_agg_itl_estimate` ran on the final one. The 22 other HT picks
-  ran on the state before it, and the 21 other LC picks on the state before
-  that, which still had a planner-side correction for attention-DP ranks that
-  the pull request no longer has. The seed-0 runs of these 43 picks were not
-  repeated on the final state. In their place: between the last two states, 58
-  of 58 whole-trace replays of a case with a configuration that does not set
-  `load_agg_itl_estimate` gave byte-identical decision records (52 aggregated
-  ones on 22 cases, 6 disaggregated ones on 3 cases), and 4 of these 43 picks
-  are among those replays (A-HT-S01, A-LC-S08, A-LC-S09 and D-HT-S07). Between
-  the first two states, a tick-level comparison with one attention-DP rank found
-  no difference, and the 15,886 decision records of 8 LC cases were identical.
+**Aggregated serving**
+
+| Planner | Settings | Cases | Mean rank ↓ | HT | LC | Cases at rank 1 | Mean good rate |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| KEDA | Default settings | 30 | 5.500 | 5.267 | 5.733 | 0 | 30.60% |
+| KEDA | Per-case settings | 30 | 2.500 | 2.267 | 2.733 | 6 | 66.07% |
+| Reactive | Default settings | 30 | 5.300 | 4.867 | 5.733 | 0 | 31.53% |
+| Reactive | Per-case settings | 30 | 2.883 | 2.300 | 3.467 | 6 | 64.08% |
+
+**Disaggregated serving**
+
+| Planner | Settings | Cases | Mean rank ↓ | HT | LC | Cases at rank 1 | Mean good rate |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| KEDA | Default settings † | 29 | 5.224 | 4.929 | 5.500 | 0 | 65.21% |
+| KEDA | Per-case settings | 30 | 3.117 | 2.933 | 3.300 | 3 | 72.55% |
+| Reactive | Default settings † | 29 | 4.862 | 4.429 | 5.267 | 0 | 62.87% |
+| Reactive | Per-case settings | 30 | 2.850 | 2.833 | 2.867 | 0 | 72.58% |
+
+† The default rows of disaggregated serving cover 29 cases: on D-HT-L01 neither
+default run finished, so that case has no default result. Over the same 29 cases
+the per-case settings have a mean rank of 3.086 (KEDA) and 2.845 (Reactive) and
+a mean good rate of 72.90% and 73.67%.
+
+On D-HT-L01, five KEDA / Reactive settings (both defaults and three tuned ones)
+did not finish within their 7.7-15 h job limits; the two defaults were stopped
+37-40 % of the way through the 24 h trace. These settings shrink the decode pool
+to one worker and keep it there, so prefill-to-decode handoffs pile up on that
+worker; simulator build 114 then re-scans that worker's waiting queue from the
+head every time a handoff is activated (the dominant cost on this trace, about
+two thirds of replay CPU where we profiled it) and also walks its
+pending-handoff table on every decode pass, so replay time grows with the
+backlog. Both scans are removed upstream by ai-dynamo/aisim#795 (#1130 extends
+the queue fix to handoffs activated out of order), but no published simulator
+build includes them yet. With the two changes backported to build 114, the two
+default settings finish at 0.8 % (Reactive) and 1.6 % (KEDA) of Static's goodput
+per GPU; those numbers come from a patched binary and are not leaderboard
+entries.
+
+## How the configurations were selected
+
+- **What was changed.** For Dynamo-planner only `backend.planner_config` of the
+  case's job, for KEDA and Reactive only the `config` of the autoscaler.
+  `scripts/prepare_comparison.py` merges a case's mapping from the three files
+  into its job.
+- **HT cases.** The HT engines have 8 attention-DP ranks. Every Dynamo-planner
+  configuration compared on an HT case builds the planner's perf model for 8
+  ranks (`ais_perf_model` with `attention_dp: 8` for each role). LC engines have
+  one rank, and the LC configurations do not set the key.
+- **Configurations compared.** All on build 114, by goodput per GPU on the case
+  itself. Dynamo-planner: 15 to 288 distinct configurations with a finished run
+  per case, 11,283 in total; fewer than 60 only on A-HT-S04 (22), D-HT-L01 (15),
+  D-HT-L02 (19) and D-HT-S04 (18). KEDA: 12 to 193 settings per case, 9,584 in
+  total. Reactive: 11 to 151, 7,323 in total. The counts include the default
+  settings where their run finished. The Dynamo-planner counts leave out the
+  runs that were never candidates, among them repeat runs, the perturbation runs
+  of the second check and 1,109 probe runs that tried further settings on 20
+  cases.
+- **Dynamo-planner.** The pick of a case is the configuration with the highest
+  goodput per GPU on that case among the configurations that passed two checks.
+  First, a second run of the same configuration had to give the same score (56
+  of 60 picks; for the other 4, which the second check put in the place of a
+  higher-scoring configuration, the run that was repeated is that of the
+  higher-scoring configuration, and the pick's own score is repeated by its
+  leaderboard run). Second, runs next to it had to support the score. For 42
+  picks these are runs with another sample window of the perf model's regression
+  fit: in them the pick has the best mean score of its case's shortlist, to
+  within 0.5%. For 14 picks, which have fewer than two such runs with a changed
+  replay, it is a configuration that differs in one key and reaches at least
+  0.98 of the pick's score. For 10 of these 14, the runs of the same settings at
+  two other `tick` values also had to reach 0.98 of the pick's score each. The 4
+  picks without a scale event equal Static and needed no second check. On 49 of
+  the 60 cases the pick has the highest goodput per GPU of all configurations
+  compared on the case. On the other 11, 1 to 12 compared configurations scored
+  higher, the highest of them by 0.09% to 31.9% (A-HT-L01). They were not
+  selected: they failed the second check, or their lead, on the score and in the
+  runs next to it, was not above the 0.5% that a replacement needed. The JSON
+  has the count per case.
+- **KEDA and Reactive.** The setting with the highest goodput per GPU on the
+  case among the settings that finished on it. On 17 KEDA and 16 Reactive cases
+  several settings share that value exactly, and one of them is recorded.
+- **Leaderboard runs.** Each selected configuration, and Static, was run again
+  for the leaderboard on 2026-12-07 (UTC). In 240 of the 240 runs (60 each of
+  Dynamo-planner, KEDA, Reactive and Static) the goodput per GPU is exactly that
+  of the selection run. The numbers below are those of the leaderboard runs.
 
 ## Per-case configuration
 
-Rank and ratio are those of seed 0. "× best rival" is the pick's goodput per GPU
-divided by the best goodput per GPU of the five other planners on that case;
-above 1 the pick leads, and 1.000 is an exact tie. "Best rival" names every
-planner with that best value. "Tied configs" is the number of other
-configurations of the case's shortlist with exactly the pick's goodput per GPU;
-where it is not 0, the row shows the first of them by run name. The
+"× best rival" is the pick's goodput per GPU divided by the best goodput per GPU
+of the five other planners on that case; above 1 the pick leads, and 1.000 is an
+exact tie. "Best rival" names every planner with that best value. The
 configuration is a short form explained under [The knobs](#the-knobs), and
 `defaults` means no override. Every HT row also sets the 8-rank perf model. The
 JSON holds the exact overrides.
 
-| Case | Rank | × best rival | Best rival | Scale events | Tied configs | Configuration |
-| --- | ---: | ---: | --- | ---: | ---: | --- |
-| A-HT-L01 | 1 | 1.326 | Dynamo-Agent | 5,930 | 0 | `sens=50 hold=1` |
-| A-HT-L02 | 3 | 0.816 | Reactive | 51 | 3 | `itl=expected sens=40` |
-| A-HT-L03 | 1 | 1.017 | Static | 5 | 2 | `sens=50 hold=1` |
-| A-HT-L04 | 1 | 1.015 | Static | 3 | 0 | `sens=100 cooldown=300` |
-| A-HT-L05 | 1 | 1.027 | Dynamo-Agent | 126 | 0 | `itl=expected sens=80 cooldown=600` |
-| A-HT-S01 | 2 | 0.921 | Dynamo-MPC | 2,073 | 0 | `defaults` |
-| A-HT-S02 | 1 | 1.028 | Dynamo-Agent | 19 | 1 | `itl=expected sens=40 cooldown=120` |
-| A-HT-S03 | 2 | 0.968 | Dynamo-Agent | 1 | 7 | `itl=expected sens=40 cooldown=120` |
-| A-HT-S04 | 2 | 0.959 | Dynamo-MPC | 1,433 | 0 | `itl=expected sens=80 hold=1` |
-| A-HT-S05 | 1 | 1.076 | Dynamo-Agent | 1 | 3 | `itl=expected sens=40 cooldown=120` |
-| A-HT-S06 | 1.5 | 1.000 | Static | 0 | 3 | `itl=expected sens=20 cooldown=120` |
-| A-HT-S07 | 1.5 | 1.000 | Static | 1 | 2 | `thr=only pred=constant int=60 util=2 eligible` |
-| A-HT-S08 | 3 | 0.971 | Dynamo-MPC, Static | 8 | 0 | `itl=expected sens=80 hold=1` |
-| A-HT-S09 | 1.5 | 1.000 | Static | 0 | 3 | `thr=only pred=constant int=60 util=0.7 eligible` |
-| A-HT-S10 | 3 | 0.982 | Reactive | 1 | 1 | `thr=only pred=constant int=60 util=1.3` |
-| A-LC-L01 | 1 | 1.015 | Dynamo-MPC | 6,316 | 2 | `sens=50 hold=1` |
-| A-LC-L02 | 3 | 0.976 | Dynamo-MPC | 474 | 0 | `itl=expected sens=80 hold=0.5 spacing=1 ratio=0.7` |
-| A-LC-L03 | 1 | 1.083 | Dynamo-MPC | 48 | 0 | `sens=100 cooldown=120` |
-| A-LC-L04 | 1 | 1.001 | Static | 2 | 0 | `itl=expected sens=100 cooldown=600` |
-| A-LC-L05 | 1 | 1.011 | Static | 133 | 0 | `itl=expected sens=100 cooldown=600` |
-| A-LC-S01 | 1 | 1.064 | Dynamo-MPC | 1,026 | 0 | `itl=expected sens=80 hold=1` |
-| A-LC-S02 | 1 | 1.002 | Dynamo-MPC | 111 | 0 | `itl=expected sens=80 hold=4` |
-| A-LC-S03 | 1 | 1.004 | Dynamo-MPC | 72 | 0 | `itl=expected sens=80 hold=2` |
-| A-LC-S04 | 2 | 0.967 | Dynamo-Agent | 11,413 | 0 | `sens=80 hold=1` |
-| A-LC-S05 | 1 | 1.022 | Dynamo-MPC | 9 | 0 | `itl=expected sens=80 hold=1` |
-| A-LC-S06 | 1 | 1.099 | Dynamo-MPC | 4 | 0 | `itl=expected sens=80 hold=1` |
-| A-LC-S07 | 1 | 1.143 | Static | 15 | 1 | `itl=expected sens=80` |
-| A-LC-S08 | 1.5 | 1.000 | Static | 0 | 2 | `thr=only pred=arima int=60 util=0.7` |
-| A-LC-S09 | 1.5 | 1.000 | Static | 0 | 2 | `thr=only pred=constant int=60 util=0.7 eligible` |
-| A-LC-S10 | 1 | 1.091 | Static | 5 | 0 | `thr=only pred=arima int=10 util=2` |
-| D-HT-L01 | 2 | 0.985 | Dynamo-MPC | 2,793 | 0 | `thr=only pred=constant int=15 util=0.5 eligible` |
-| D-HT-L02 | 2 | 0.993 | Dynamo-MPC | 1,941 | 0 | `thr=only pred=constant int=15 util=0.85 eligible` |
-| D-HT-L03 | 1 | 1.117 | Static | 37 | 0 | `sens=50 hold=0.5 spacing=1 ratio=0.7` |
-| D-HT-L04 | 1 | 1.064 | KEDA | 13 | 0 | `sens=100` |
-| D-HT-L05 | 2 | 0.972 | Dynamo-MPC | 163 | 0 | `sens=100 hold=2` |
-| D-HT-S01 | 2 | 0.999 | Dynamo-MPC | 602 | 0 | `sens=100 hold=0.5 spacing=1 ratio=0.7 thr=floor pred=constant int=15 util=1 eligible` |
-| D-HT-S02 | 2 | 0.984 | Dynamo-MPC | 338 | 0 | `thr=only pred=kalman int=15 util=0.8 eligible` |
-| D-HT-S03 | 1 | 1.012 | Reactive | 376 | 0 | `thr=only pred=constant int=15 util=1.15 eligible` |
-| D-HT-S04 | 1 | 1.004 | Dynamo-MPC | 2,003 | 0 | `sens=100 hold=0.5 spacing=1 ratio=0.7 thr=floor pred=constant int=15 util=1 eligible` |
-| D-HT-S05 | 2 | 0.987 | Dynamo-MPC | 42 | 0 | `sens=100 hold=0.5 spacing=1 ratio=0.7 thr=floor pred=constant int=15 util=1.2 eligible` |
-| D-HT-S06 | 2 | 0.985 | Static | 280 | 1 | `sens=100 hold=0.5` |
-| D-HT-S07 | 1 | 1.072 | Reactive | 8 | 1 | `sens=100 hold=0.5 spacing=1 ratio=0.7` |
-| D-HT-S08 | 2 | 0.968 | Static | 222 | 0 | `sens=100 hold=0.5` |
-| D-HT-S09 | 1 | 1.014 | Static | 194 | 0 | `sens=100` |
-| D-HT-S10 | 2 | 0.888 | Static | 2,950 | 0 | `sens=100` |
-| D-LC-L01 | 1 | 1.155 | Dynamo-MPC | 3,507 | 0 | `thr=only pred=constant int=15 util=0.6 eligible` † |
-| D-LC-L02 | 2 | 0.998 | Dynamo-MPC | 4,012 | 0 | `thr=only pred=constant int=15 util=0.75 eligible` † |
-| D-LC-L03 | 1 | 1.104 | Dynamo-MPC | 112 | 0 | `sens=100 hold=0.5 spacing=1 ratio=0.7 thr=floor pred=constant int=15 util=1.5 eligible` † |
-| D-LC-L04 | 1 | 1.064 | Static | 13 | 0 | `sens=100 hold=0.5 spacing=1 ratio=0.7 thr=feedforward pred=kalman int=15 util=0.7 eligible` † |
-| D-LC-L05 | 1 | 1.004 | Dynamo-MPC | 409 | 0 | `sens=100 hold=2` |
-| D-LC-S01 | 1 | 1.112 | Dynamo-MPC | 560 | 2 | `sens=80` |
-| D-LC-S02 | 1 | 1.0001 | Dynamo-MPC | 52 | 0 | `thr=only pred=constant int=60 util=0.65 eligible` † |
-| D-LC-S03 | 1 | 1.010 | Dynamo-MPC | 4,434 | 2 | `sens=100 hold=0.5 spacing=1 ratio=0.7` |
-| D-LC-S04 | 2 | 0.975 | Dynamo-Agent | 2,394 | 0 | `sens=100 hold=2` |
-| D-LC-S05 | 1 | 1.045 | Dynamo-Agent | 220 | 0 | `sens=100 hold=0.5 spacing=1 ratio=0.7 thr=feedforward pred=kalman int=15 util=0.7 eligible` † |
-| D-LC-S06 | 1 | 1.028 | KEDA, Reactive, Static | 138 | 0 | `sens=100 thr=feedforward pred=constant int=15 util=0.7 eligible` † |
-| D-LC-S07 | 1 | 1.210 | KEDA, Reactive, Static | 18 | 1 | `sens=100 hold=1` |
-| D-LC-S08 | 1 | 1.012 | Reactive | 174 | 2 | `sens=100` |
-| D-LC-S09 | 1 | 1.007 | Dynamo-MPC, Static | 72 | 2 | `sens=100` |
-| D-LC-S10 | 1 | 1.0004 | Static | 6 | 0 | `thr=only pred=constant int=60 util=2 eligible` † |
-
-† The run's `planner_config` also holds `throughput_rank_aware_capacity: true`,
-a field of an earlier state of the pull request that it no longer has (8 picks,
-all LC, and the LC runs of the best single disaggregated configuration). With
-one attention-DP rank it changed no decision in the comparisons made, and the
-overlay now ignores the key. The JSON lists it under
-`planner_config_keys_not_in_pr`.
+| Case | Rank | × best rival | Best rival | Scale events | Configuration |
+| --- | ---: | ---: | --- | ---: | --- |
+| A-HT-L01 | 3 | 0.714 | Reactive | 5,759 | `sens=35` |
+| A-HT-L02 | 4 | 0.952 | Reactive | 2,396 | `target=load hold=0 cooldown=0 kv_up=0.05 kv_down=0.025 tick=10` |
+| A-HT-L03 | 2 | 0.969 | KEDA | 4 | `sens=50 cooldown=1800 tick=3` |
+| A-HT-L04 | 3 | 0.988 | Reactive | 1 | `sens=50 cooldown=900 tick=20` |
+| A-HT-L05 | 2 | 0.991 | KEDA | 48 | `itl=expected sens=100 cooldown=1800` |
+| A-HT-S01 | 2 | 0.988 | Reactive | 2,769 | `target=load hold=0 cooldown=0 kv_up=0.1 kv_down=0.05 tick=3` |
+| A-HT-S02 | 1 | 1.015 | Dynamo-Agent | 5 | `itl=expected sens=20 cooldown=3600 tick=2` |
+| A-HT-S03 | 5 | 0.829 | KEDA | 0 | `itl=expected sens=20 cooldown=120` |
+| A-HT-S04 | 4 | 0.934 | Dynamo-MPC | 563 | `itl=expected sens=60 hold=4` |
+| A-HT-S05 | 3 | 0.969 | KEDA | 2 | `target=load hold=100 cooldown=600 kv_up=0.4 kv_down=0 tick=10` |
+| A-HT-S06 | 1 | 1.007 | KEDA | 1 | `target=load hold=100 cooldown=600 kv_up=0.57 kv_down=0 tick=10` |
+| A-HT-S07 | 1 | 1.051 | Reactive | 5 | `sens=100 cooldown=1800` |
+| A-HT-S08 | 3.5 | 0.9999 | KEDA | 0 | `thr=only pred=constant int=60 util=0.7 eligible` |
+| A-HT-S09 | 4 | 0.981 | Dynamo-Agent | 16 | `itl=expected sens=85` |
+| A-HT-S10 | 3 | 0.995 | Reactive | 353 | `thr=only pred=constant int=5 util=2` |
+| A-LC-L01 | 2 | 0.934 | Reactive | 10,749 | `sens=80 hold=0.5 spacing=1 ratio=0.7 tick=1` |
+| A-LC-L02 | 1 | 1.010 | Dynamo-MPC | 724 | `thr=only pred=constant int=60 util=0.4` |
+| A-LC-L03 | 1 | 1.043 | KEDA | 36 | `sens=90 cooldown=120 ratio=0.7` |
+| A-LC-L04 | 1 | 1.011 | Reactive | 4 | `itl=expected sens=100 cooldown=300 tick=1` |
+| A-LC-L05 | 2 | 0.999 | KEDA | 131 | `itl=expected sens=100 cooldown=600` |
+| A-LC-S01 | 1 | 1.181 | KEDA | 4,630 | `target=load hold=0 cooldown=0 kv_up=0.05 kv_down=0.025 tick=3` |
+| A-LC-S02 | 1 | 1.004 | KEDA | 41 | `thr=only pred=constant int=120 util=0.45` |
+| A-LC-S03 | 1 | 1.020 | Dynamo-MPC | 96 | `itl=expected sens=80 hold=3 tick=2` |
+| A-LC-S04 | 2 | 0.969 | Dynamo-Agent | 9,917 | `sens=100 hold=4` |
+| A-LC-S05 | 1 | 1.032 | Dynamo-MPC | 17 | `itl=expected sens=90 hold=2` |
+| A-LC-S06 | 1 | 1.033 | Dynamo-MPC | 1 | `itl=expected sens=20 cooldown=120` |
+| A-LC-S07 | 1 | 1.118 | Dynamo-MPC, Static, KEDA, Reactive | 21 | `itl=expected sens=80` |
+| A-LC-S08 | 3 | 1.000 | Dynamo-MPC, Static, KEDA, Reactive | 0 | `thr=only pred=arima int=60 util=0.7` |
+| A-LC-S09 | 2.5 | 1.000 | Static, KEDA, Reactive | 0 | `thr=only pred=constant int=60 util=0.7 eligible` |
+| A-LC-S10 | 3 | 0.997 | KEDA, Reactive | 15 | `target=load hold=0 cooldown=0 kv_up=12.8 kv_down=6.4 tick=10` |
+| D-HT-L01 | 1 | 1.002 | Dynamo-MPC | 2,767 | `thr=only pred=constant int=15 util=0.5 eligible` |
+| D-HT-L02 | 3 | 0.562 | Dynamo-Agent | 2,848 | `thr=only pred=constant int=15 util=0.7 eligible` |
+| D-HT-L03 | 3 | 0.878 | Dynamo-Agent | 401 | `target=load hold=0 cooldown=0 kv_up=100 kv_down=0 queue_up=5000 queue_down=0 tick=10` |
+| D-HT-L04 | 1 | 1.003 | Reactive | 34 | `thr=only pred=kalman int=15 util=0.8 eligible` |
+| D-HT-L05 | 1 | 1.013 | Reactive | 81 | `sens=80 hold=2` |
+| D-HT-S01 | 1 | 1.001 | Reactive | 1,474 | `target=load hold=0 cooldown=0 kv_up=100 kv_down=0 queue_up=10000 queue_down=0 tick=2` |
+| D-HT-S02 | 3 | 0.818 | Dynamo-Agent | 878 | `sens=5 hold=0.5 spacing=1 ratio=0.7 tick=2 thr=floor pred=constant int=15 util=0.6 eligible` |
+| D-HT-S03 | 2 | 0.835 | Dynamo-Agent | 57 | `thr=only pred=constant int=60 util=0.9 eligible` |
+| D-HT-S04 | 1 | 1.014 | Dynamo-Agent | 2,058 | `sens=100 hold=0.5 spacing=1 ratio=0.7 thr=floor pred=constant int=15 util=1 eligible` |
+| D-HT-S05 | 4 | 0.633 | Dynamo-Agent | 34 | `thr=only pred=constant int=60 util=0.8 eligible` |
+| D-HT-S06 | 4 | 0.756 | Dynamo-Agent | 2 | `target=load hold=100 cooldown=0 kv_up=100 kv_down=0 queue_up=20000 queue_down=0 tick=3` |
+| D-HT-S07 | 1 | 1.041 | Reactive | 40 | `sens=100 hold=0.5 spacing=1 ratio=0.7 thr=feedforward pred=constant int=15 util=0.85 eligible` |
+| D-HT-S08 | 2 | 0.995 | KEDA | 82 | `tick=3 thr=only pred=constant int=15 util=2 eligible` |
+| D-HT-S09 | 1 | 1.033 | KEDA | 298 | `sens=80 hold=0.5 tick=1` |
+| D-HT-S10 | 3 | 0.993 | KEDA | 12 | `target=load hold=0 cooldown=0 kv_up=100 kv_down=0 queue_up=1280000 queue_down=0 tick=10` |
+| D-LC-L01 | 1 | 1.137 | Dynamo-MPC | 3,482 | `thr=only pred=constant int=15 util=0.55 eligible` |
+| D-LC-L02 | 2 | 0.997 | Dynamo-MPC | 892 | `thr=only pred=constant int=60 util=0.75 eligible` |
+| D-LC-L03 | 1 | 1.020 | KEDA | 43 | `tick=2 thr=only pred=constant int=120 util=0.7 eligible` |
+| D-LC-L04 | 1 | 1.0002 | Reactive | 6 | `sens=90 hold=0.5 tick=3` |
+| D-LC-L05 | 1 | 1.019 | Reactive | 615 | `sens=100 hold=2 tick=3` |
+| D-LC-S01 | 1 | 1.051 | Reactive | 554 | `defaults` |
+| D-LC-S02 | 1 | 1.001 | Dynamo-MPC | 178 | `thr=only pred=kalman int=15 util=0.65 eligible` |
+| D-LC-S03 | 1 | 1.013 | Dynamo-MPC | 4,402 | `sens=100` |
+| D-LC-S04 | 2 | 0.981 | Dynamo-Agent | 2,110 | `sens=100 hold=4` |
+| D-LC-S05 | 1 | 1.028 | Reactive | 258 | `sens=100 hold=0.5 spacing=1 ratio=0.7 tick=3` |
+| D-LC-S06 | 1 | 1.032 | Reactive | 176 | `sens=100 tick=2 thr=feedforward pred=constant int=15 util=0.7 eligible` |
+| D-LC-S07 | 1 | 1.102 | Reactive | 20 | `sens=100 hold=1` |
+| D-LC-S08 | 1 | 1.021 | Reactive | 356 | `sens=100 tick=2 thr=feedforward pred=constant int=15 util=0.85 eligible` |
+| D-LC-S09 | 1 | 1.011 | Reactive | 146 | `sens=100 tick=2` |
+| D-LC-S10 | 3 | 0.992 | KEDA | 4 | `tick=20 thr=only pred=constant int=60 util=2 eligible` |
 
 ## The knobs
 
-Rows marked PR are fields of
-[ai-dynamo/dynamo#19700](https://github.com/ai-dynamo/dynamo/pull/19700), whose
-description and documentation say when to use each and what it costs; this
-branch's planner has them through the port. The others existed in it before.
+Every key is a field of Dynamo's `PlannerConfig`
+(`components/src/dynamo/planner/config/planner_config.py`), and the meanings
+follow the documentation of the fields. "The gym's default" is the value the gym
+sets when a mapping does not; "default" alone is the field's own.
 
 | Short form | `planner_config` key | Meaning |
 | --- | --- | --- |
-| `itl=expected` | `load_agg_itl_estimate` | PR. Aggregated ITL estimate that SLA load scaling compares with the objective. `worst_case` (default) is the duration of a forward pass that carries a typical prefill; `expected` estimates the mean inter-token latency from the share of recent passes that carried prefill; on average it is at or below that mean, and in the replays made for the pull request it was below the measured mean ITL in 16 of 16 runs (by 5% to 68%), so the planner scales up later and scales down sooner than with the default. |
-| `cooldown=N` | `load_scale_cooldown_seconds` | PR. After a load-scaling change of a pool, further load-scaling changes of that pool (scale-ups included) are held for N seconds. Each pool of a disaggregated deployment has its own cooldown. 0 (default) disables. |
-| `hold=k` | `load_scale_down_hold_share_ticks` | PR. A load-driven scale-down of a pool must be asked for on floor(k × G / g) consecutive load ticks, with G the GPUs of the ready fleet and g the GPUs of one replica of the pool. 0 (default) disables. |
-| `spacing=f` | `load_scale_down_spacing_request_factor` | PR. Minimum time between two load-driven scale-downs of the same pool, as a multiple of the observed mean request duration (at most 600 s). 0 (default) disables. |
-| `ratio=r` | `load_scale_down_min_completion_ratio` | PR. Load-driven scale-downs are held while, over the last traffic window, fewer requests completed than r times the requests that arrived. Unset (default) disables. |
-| `util=u` | `throughput_target_utilization` | PR. Share of the per-worker capacity that throughput sizing plans for: replicas = ceil(demand / (u × capacity)). Below 1 leaves headroom, above 1 plans fewer replicas than the perf model asks for. Default 1.0, at most 2. |
-| `eligible` | `throughput_require_eligible_capacity` | PR. `true`: a pool is not sized from a capacity estimate that misses the objectives; while it misses, the pool has no throughput lower bound. Default `false`. |
-| `thr=floor`, `thr=feedforward` | `throughput_mode` | PR. How throughput scaling combines with load scaling when both are on. `floor` (default, shown as `thr=floor`): the replica count sized on a throughput tick is a lower bound for load scaling. `feedforward`: that count is applied only when load scaling scales a pool up or the demand has risen, and an idle deployment steps down to it. |
-| `sens=N` | `load_scaling_down_sensitivity` | Existing field. How eagerly SLA load scaling removes replicas, 0 to 100 (100 removes most eagerly). The gym's default is 80. |
-| `thr=only` | `enable_load_scaling` | Existing field, set to `false`: load scaling is off and throughput scaling alone sizes the fleet. The gym's default is `true`. |
-| `thr=floor`, `thr=feedforward`, `thr=only` | `enable_throughput_scaling` | Existing field, set to `true` in every row with a `thr=` entry. The gym's default is `false` (load scaling only). |
-| `pred=name` | `load_predictor` | Existing field. Predictor of the next interval's load that throughput scaling sizes for (`constant`, `arima` or `kalman` in the picks). |
-| `int=N` | `throughput_adjustment_interval_seconds` | Existing field. Seconds between two throughput-scaling decisions. |
-| not shown | `max_throughput_scaling_replicas` | Existing field. Largest replica-count change of a component from one throughput-scaling decision. 64 in every row with a `thr=` entry. |
-| not shown | `ais_perf_model` | Existing field. Set in every HT row to build the planner's perf model for 8 attention-DP ranks; the JSON holds the mapping. Its form with `roles` is this branch's; the pull request's tree accepts it and marks it deprecated (read in the code, not run). |
+| `target=load` | `optimization_target` | Scaling optimization target. The gym's default is `sla`: the planner uses the AISimulate performance model to target the TTFT and ITL objectives of the case. `load` uses user-defined thresholds on the prefill queue tokens and on the decode KV utilization, the next four keys. |
+| `kv_up=x` | `decode_scale_up_kv_rate` | Decode KV utilization percentage, 0 to 100, that triggers scale-up when the target is `load`. |
+| `kv_down=x` | `decode_scale_down_kv_rate` | Decode KV utilization percentage, 0 to 100, that allows scale-down when the target is `load`. |
+| `queue_up=N` | `prefill_scale_up_queue_tokens` | Prefill queue token count that triggers scale-up when the target is `load`. |
+| `queue_down=N` | `prefill_scale_down_queue_tokens` | Prefill queue token count that allows scale-down when the target is `load`. |
+| `tick=N` | `load_adjustment_interval_seconds` | Seconds between two load-scaling decisions. The perf model is tuned from live observations at the same interval, also when throughput scaling alone is on. The gym's default is 5. |
+| `itl=expected` | `load_agg_itl_estimate` | Aggregated ITL estimate that SLA load scaling compares with the objective. `worst_case` (default) is the duration of a forward pass that carries a typical prefill; `expected` estimates the mean inter-token latency from the share of recent passes that carried prefill, and on average it is at or below that mean. |
+| `sens=N` | `load_scaling_down_sensitivity` | How eagerly SLA load scaling removes replicas, 0 to 100 (100 removes most eagerly). The gym's default is 80. |
+| `hold=k` | `load_scale_down_hold_share_ticks` | A load-driven scale-down of a pool must be asked for on floor(k × G / g) consecutive load ticks, with G the GPUs of the ready fleet and g the GPUs of one replica of the pool. 0 (default) disables. |
+| `cooldown=N` | `load_scale_cooldown_seconds` | After a load-scaling change of a pool, further load-scaling changes of that pool (scale-ups included) are held for N seconds. Each pool of a disaggregated deployment has its own cooldown. 0 (default) disables. |
+| `spacing=f` | `load_scale_down_spacing_request_factor` | Minimum time between two load-driven scale-downs of the same pool, as a multiple of the observed mean request duration (at most 600 s). 0 (default) disables. |
+| `ratio=r` | `load_scale_down_min_completion_ratio` | Load-driven scale-downs are held while, over the last traffic window, fewer requests completed than r times the requests that arrived. Unset (default) disables. |
+| `thr=only` | `enable_load_scaling` | Set to `false`: load scaling is off and throughput scaling alone sizes the fleet. The gym's default is `true`. |
+| `thr=floor`, `thr=feedforward`, `thr=only` | `enable_throughput_scaling` | Set to `true` in every row with a `thr=` entry. The gym's default is `false` (load scaling only). |
+| `thr=floor`, `thr=feedforward` | `throughput_mode` | How throughput scaling acts next to load scaling when both are on. `floor` (default, shown as `thr=floor`): the replica count sized on a throughput tick is a lower bound for load scaling. `feedforward`: that count is applied only when load scaling scales a pool up or the demand has risen, and an idle deployment steps down to it. |
+| `pred=name` | `load_predictor` | Predictor of the next interval's load that throughput scaling sizes for (`constant`, `arima` or `kalman` in the picks). |
+| `int=N` | `throughput_adjustment_interval_seconds` | Seconds between two throughput-scaling decisions. |
+| `util=u` | `throughput_target_utilization` | Share of the per-worker capacity that throughput sizing plans for: replicas = ceil(demand / (u × capacity)). Below 1 leaves headroom, above 1 plans fewer replicas than the perf model asks for. Default 1.0, at most 2. |
+| `eligible` | `throughput_require_eligible_capacity` | `true`: a pool is not sized from a capacity estimate that misses the objectives; while it misses, the pool has no throughput lower bound. Default `false`. |
+| not shown | `max_throughput_scaling_replicas` | Largest replica-count change of a component from one throughput-scaling decision. 64 in every row with a `thr=` entry. |
+| not shown | `ais_perf_model` | Set in every HT row to build the planner's perf model for 8 attention-DP ranks; the JSON holds the mapping. It uses the form with `roles`, which `PlannerConfig` accepts and documents as deprecated. |
+
+## KEDA and Reactive per case
+
+The settings themselves are in the two configuration files and under
+`autoscalers` in the JSON. "× default" is the goodput per GPU with the per-case
+settings divided by that with the default settings on the same case; the rank is
+that of the per-case settings.
+
+| Case | KEDA rank | KEDA × default | KEDA scale events | Reactive rank | Reactive × default | Reactive scale events |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| A-HT-L01 | 2 | 2.818 | 2,001 | 1 | 1.718 | 18,213 |
+| A-HT-L02 | 3 | 1.326 | 23 | 1 | 1.022 | 3,748 |
+| A-HT-L03 | 1 | 5.341 | 13 | 3 | 1.131 | 3 |
+| A-HT-L04 | 2 | 1.319 | 1 | 1 | 1.206 | 3 |
+| A-HT-L05 | 1 | 3.533 | 3 | 4 | 1.225 | 112 |
+| A-HT-S01 | 3 | 1.365 | 917 | 1 | 1.435 | 3,037 |
+| A-HT-S02 | 3 | 1.052 | 12 | 4 | 1.059 | 45 |
+| A-HT-S03 | 1 | 1.450 | 15 | 3 | 1.708 | 1 |
+| A-HT-S04 | 5 | 1.082 | 178 | 3 | 1.009 | 12,277 |
+| A-HT-S05 | 1 | 1.861 | 2 | 2 | 2.259 | 2 |
+| A-HT-S06 | 2 | 4.067 | 1 | 3 | 6.416 | 1 |
+| A-HT-S07 | 4 | 2.027 | 5 | 2 | 2.189 | 1 |
+| A-HT-S08 | 1 | 1.186 | 2 | 3.5 | 1.215 | 0 |
+| A-HT-S09 | 3 | 2.087 | 1 | 2 | 2.415 | 1 |
+| A-HT-S10 | 2 | 1.002 | 1 | 1 | 1.004 | 69 |
+| A-LC-L01 | 3 | 1.697 | 345 | 1 | 3.240 | 12,855 |
+| A-LC-L02 | 4 | 1.127 | 33 | 3 | 1.001 | 4,238 |
+| A-LC-L03 | 2 | 7.531 | 1 | 3 | 5.653 | 3 |
+| A-LC-L04 | 3.5 | 1.115 | 0 | 2 | 1.041 | 6 |
+| A-LC-L05 | 1 | 1.304 | 3 | 3.5 | 1.047 | 0 |
+| A-LC-S01 | 2 | 2.052 | 1,066 | 5.5 | 1.470 | 0 |
+| A-LC-S02 | 2 | 1.110 | 3 | 5 | 1.103 | 15,785 |
+| A-LC-S03 | 3 | 4.474 | 6 | 5 | 4.649 | 1 |
+| A-LC-S04 | 4 | 1.011 | 150 | 5 | 1.042 | 373 |
+| A-LC-S05 | 3 | 5.214 | 2 | 4.5 | 5.199 | 0 |
+| A-LC-S06 | 3 | 8.920 | 1 | 4 | 31.920 | 1 |
+| A-LC-S07 | 3.5 | 1.947 | 0 | 3.5 | 2.108 | 0 |
+| A-LC-S08 | 3 | 1.361 | 0 | 3 | 1.725 | 0 |
+| A-LC-S09 | 2.5 | 1.295 | 0 | 2.5 | 2.058 | 0 |
+| A-LC-S10 | 1.5 | 1.739 | 1 | 1.5 | 1.738 | 1 |
+| D-HT-L01 | 4 | † | 958 | 3 | † | 7,577 |
+| D-HT-L02 | 4 | 1.000 | 354 | 2 | 1.082 | 218 |
+| D-HT-L03 | 4.5 | 42.476 | 0 | 2 | 43.534 | 687 |
+| D-HT-L04 | 4 | 1.043 | 26 | 2 | 1.073 | 9 |
+| D-HT-L05 | 3 | 1.035 | 153 | 2 | 1.191 | 3 |
+| D-HT-S01 | 3 | 1.366 | 425 | 2 | 1.067 | 2,390 |
+| D-HT-S02 | 2 | 1.165 | 40 | 4 | 1.030 | 3,772 |
+| D-HT-S03 | 3 | 1.474 | 57 | 4 | 1.223 | 1 |
+| D-HT-S04 | 5 | 1.151 | 529 | 3 | 1.035 | 5,316 |
+| D-HT-S05 | 2 | 1.133 | 7 | 3 | 1.038 | 35 |
+| D-HT-S06 | 2.5 | 1.134 | 1 | 5 | 1.223 | 3 |
+| D-HT-S07 | 3 | 1.063 | 2 | 2 | 1.022 | 2 |
+| D-HT-S08 | 1 | 1.369 | 10 | 3.5 | 1.288 | 0 |
+| D-HT-S09 | 2 | 1.182 | 2 | 3 | 1.098 | 68 |
+| D-HT-S10 | 1 | 1.470 | 120 | 2 | 1.415 | 28 |
+| D-LC-L01 | 3 | 12.317 | 2,388 | 4 | 9.448 | 2,879 |
+| D-LC-L02 | 5 | 2.998 | 264 | 4 | 2.230 | 13,254 |
+| D-LC-L03 | 2 | 6.137 | 50 | 3 | 5.673 | 19 |
+| D-LC-L04 | 3.5 | 2.168 | 0 | 2 | 5.203 | 3 |
+| D-LC-L05 | 3 | 1.181 | 31 | 2 | 1.319 | 1,532 |
+| D-LC-S01 | 4 | 1.158 | 399 | 2 | 1.238 | 596 |
+| D-LC-S02 | 4 | 1.031 | 108 | 5 | 1.046 | 1 |
+| D-LC-S03 | 3 | 1.056 | 8 | 5 | 1.031 | 1,629 |
+| D-LC-S04 | 5 | 1.141 | 184 | 4 | 1.014 | 808 |
+| D-LC-S05 | 3 | 1.048 | 1 | 2 | 1.057 | 1 |
+| D-LC-S06 | 4 | 1.000 | 0 | 2 | 1.003 | 8 |
+| D-LC-S07 | 3 | 1.047 | 4 | 2 | 1.099 | 6 |
+| D-LC-S08 | 3 | 1.128 | 130 | 2 | 1.017 | 174 |
+| D-LC-S09 | 3 | 1.021 | 16 | 2 | 1.005 | 24 |
+| D-LC-S10 | 1 | 1.116 | 1,072 | 2 | 1.019 | 928 |
+
+† No default result on this case; see the footnote under
+[Summary](#keda-and-reactive).
 
 ## JSON fields
 
-`provenance` names the sources. `summary` holds the numbers of
-[Summary](#summary); a `single_configs` entry has the run label of the
-configuration, the `planner_config` of its LC runs and, in `ht_runs_add` and
-`ht_runs_omit`, the keys in which its HT runs differ. A topology's
-`seed1.picks_with_seed1_run_by_planner_code` groups the picks that have a
-seed-1 run by `planner_code`, the state their seed-0 run was made on, and not
-by `planner_code_seed1`. `seed_check` and
-`holdout_check` hold the numbers quoted under [Limits](#limits). Each record of
+`provenance` names the sources, the ranking rule and the selection. `summary`
+holds the two Dynamo-planner tables of [Summary](#summary). Each record of
 `cases` has these fields:
 
 | Field | Meaning |
 | --- | --- |
 | `case_id`, `topology`, `regime` | The leaderboard case, `aggregated` or `disaggregated`, `HT` or `LC`. |
-| `planner_config` | The overrides of the pick exactly as run, to be merged into `backend.planner_config` of the case. |
-| `planner_config_keys_not_in_pr` | Keys of `planner_config` that the pull request does not define (†). |
-| `run_label` | Name of the run in the experiment. It cannot be resolved from this branch. |
-| `planner_code` | State of the overlay the seed-0 run was made on: `final`, `previous` (the one before) or `earlier` (the one before that); see Code state. |
-| `goodput_per_gpu`, `good_rate`, `gpu_hours`, `scale_events` | Metrics of the seed-0 run. |
-| `rank`, `ratio_to_best_rival` | Rank of that run in Dynamo-planner's seat, and its goodput per GPU divided by the best of the five other planners. |
+| `planner_config` | The overrides of the case, equal to its mapping in [dynamo-planner-config.json](../../../configs/60traces/dynamo-planner-config.json); they are merged into `backend.planner_config` of the case. |
+| `goodput_per_gpu`, `good_rate`, `gpu_hours`, `scale_events` | Metrics of the leaderboard run. |
+| `rank`, `ratio_to_best_rival` | Rank of that run, and its goodput per GPU divided by the best of the five other planners. |
 | `best_rivals`, `best_rival_goodput_per_gpu` | Every other planner with the best goodput per GPU on the case, and that value. |
-| `rank_seed1`, `goodput_per_gpu_seed1`, `planner_code_seed1` | The same configuration run with seed 1; `null` while that run does not exist. |
-| `configurations_compared` | Number of configurations of the case's shortlist with a finished seed-0 run. |
-| `same_score_configurations` | The other configurations of the shortlist with exactly the pick's goodput per GPU: run label, short form, scale events. |
-| `untuned` | The run with no override on the planner code of these runs: goodput per GPU, good rate, rank in Dynamo-planner's seat. |
-| `leaderboard_dynamo` | The Dynamo-planner row the leaderboard had for the case before (one untuned configuration), same three values. |
+| `configurations_compared` | Number of distinct candidate configurations with a finished run on the case, the pick included. |
+| `configurations_with_higher_score`, `highest_compared_score_ratio` | How many of them have a higher goodput per GPU on the case than the pick, and the highest goodput per GPU among all of them divided by the pick's (1 where the pick is the highest). |
+| `untuned` | The run with no override: goodput per GPU, good rate, and its rank in Dynamo-planner's seat. |
+
+`autoscalers.keda` and `autoscalers.reactive` each hold `summary`, the rows of
+[KEDA and Reactive](#keda-and-reactive) per topology
+(`per_case_on_cases_with_default_result` is the per-case row over the cases of
+the default row), and `cases` with these fields:
+
+| Field | Meaning |
+| --- | --- |
+| `case_id` | The leaderboard case. |
+| `settings` | The settings of the case, equal to its mapping in the planner's configuration file; an empty mapping is the adapter's defaults. |
+| `goodput_per_gpu`, `good_rate`, `scale_events`, `rank` | Metrics and rank of the leaderboard run. |
+| `settings_compared` | Number of distinct settings with a finished run on the case, the pick included. |
+| `default` | The run with the default settings: goodput per GPU, good rate, and its rank in the planner's seat; all `null` where that run did not finish. |
 
 ## Limits
 
-- **The selection is in-sample.** A pick is the best of 5 to 15 runs on the case
-  it is scored on, and those were shortlisted by the same score on the same case
-  from the 17 to 157 configurations of the exploration, so the per-case ranks
-  are optimistic. Of the 36 picks at rank 1, 8 lead the best rival by less than
-  1%. A transfer check on 24 hold-out cases gave each hold-out case the
-  configuration picked for its matching case. Per topology there are 12 of them:
-  7 take another day of the same trace source, 1 another window of the same day
-  and 4 the same short trace with a new seed and a rescaled request rate.
-
-  | Hold-out, mean rank over 12 cases | Aggregated | Disaggregated |
-  | --- | ---: | ---: |
-  | Per-case configuration, transferred from the matching case | 1.667 | 1.542 |
-  | One configuration per topology | 2.000 | 2.042 |
-  | Untuned | 2.417 | 2.625 |
-
-  These ranks are among five planners and do not compare with the tables above:
-  the other four were run on the hold-out cases, and the Dynamo-Agent has no
-  hold-out runs. The suite was not new: it had been scored three times before,
-  on earlier versions of this logic; the per-case configurations were not tuned
-  on it. The check predates the final code. It transferred the picks of that
-  time: 12 of the 24 set the knobs of today's pick of the matching case (10 of
-  12 LC, 2 of 12 HT; 10 are identical, the others differ in the perf model or in
-  the removed key). Its single disaggregated configuration used `util=0.7`. Its
-  HT cases used a perf model built for one rank; 5 of the 12 HT configurations
-  and its single disaggregated configuration also set the planner-side rank
-  factor that the pull request no longer has. The `itl=expected` estimate, set
-  by its single aggregated configuration and by 7 of the 12 transferred
-  aggregated ones, changed afterwards: between the last two states of the
-  overlay, 34 of 98 replays with it made other decisions. The check was not
-  repeated on the final code.
-- **A per-case choice needs the trace to be known.** The step from the best
-  single configuration to the per-case one (aggregated 2.483 to 1.483;
-  disaggregated 2.100 to 1.367) is available only when the best configuration of
-  a trace is known in advance.
-- **Ties between configurations.** On 20 cases the configuration listed is one
-  of 2 to 8 with exactly the same goodput per GPU (column "Tied configs"), so
-  not every knob in such a row had an effect; the JSON names the others under
-  `same_score_configurations`. On D-LC-S01 the untuned run is one of them: the
-  listed `sens=80` sets the gym's default value.
-- **Ties with Static.** 5 picks have exactly Static's goodput per GPU and share
-  its rank (A-HT-S06, A-HT-S07, A-HT-S09, A-LC-S08 and A-LC-S09). 4 of them made
-  no scale event (A-HT-S06, A-HT-S09, A-LC-S08 and A-LC-S09): the planner kept
-  the starting fleet.
-- **Target utilization above 1.** 7 picks set `util` above 1 and so plan fewer
-  replicas than the perf model asks for; 3 of them are at the field's maximum of
-  2 (A-HT-S07, A-LC-S10 and D-LC-S10). Fewer GPUs can raise the score while SLO
-  success falls: on A-LC-S10 the pick's good rate is 37.1% against 84.2%
-  untuned. Such values follow from this scoring rule and are not a recommended
-  setting. Both counts depend on the tie-break: on A-HT-S07, A-HT-S09, A-HT-S10,
-  A-LC-S08 and A-LC-S09 a tied configuration has another `util`, and with
-  another choice among tied configurations 7 to 10 picks would be above 1 and 2
-  to 6 at 2.
-- **Goodput per GPU is not SLO success.** The picks are chosen for the
-  leaderboard's score. Their mean good rate is 66.49% on aggregated serving
-  (untuned on the same code: 77.45%; the leaderboard's row before: 81.23%) and
-  77.86% on disaggregated serving (untuned on the same code: 66.28%; the
-  leaderboard's row before: 62.33%). 34 of the 60 picks have a lower good rate
-  than the untuned run on their case (24 of 30 aggregated, 10 of 30
-  disaggregated), among them all 17 picks with `itl=expected` (mean good rate
-  70.2% against 85.1% untuned).
-- **No cold start.** Every case configuration sets `cold_start_delay_s: 0`. 14
-  picks make more than 1,000 scale events (the most: A-LC-S04 with 11,413). The
-  picks were not run with a start-up delay.
-- **Replaying.** The planner has the eight fields, and a replay stops on a
-  `planner_config` key that `PlannerConfig` does not define.
-  [dynamo-planner-config.json](../../../configs/60traces/dynamo-planner-config.json)
-  holds the picks without the removed key (†), and `scripts/prepare_comparison.py`
-  merges a case's mapping into its Dynamo-planner job. The recorded numbers
-  repeat only at commit `451acbce6d`, with its planner port, its simulator and
-  the hash key fixed (seed 0); without the fixed key that commit's
-  Dynamo-planner results vary from run to run. To repeat them, check out that
-  commit and follow its copy of
-  [reproducibility](../../../docs/reproducibility.md#dynamo-planners-row). On
-  this tree the same 60 jobs run Dynamo's own Planner, which has the pull
-  request merged, on the simulator release that Dynamo pins, and there is no
-  key to fix: that is a new measurement, not a repeat of these numbers. The
-  port sat on the planner of commit `92d38b4ada`, which is the planner of
-  Dynamo main at `45e30e07a4` (2026-10-27); main's planner had changed since,
-  so the port did not decide as main does in every case (example: main's
-  GPU-ceiling clamp no longer grows the decode pool of a disaggregated
-  deployment). When the picks were made, neither the pull request's own tree
-  nor main had been run in the gym.
-- **The untuned row is not the row the leaderboard had before.** With no knob
-  set, the overlay decided as the planner of commit `92d38b4ada` in every
-  comparison made; the planner source is the same at the commit of the runs and
-  at that commit. On the 30 LC cases the two rows have the same goodput per GPU
-  on 16 cases and differ by at most 0.90% (D-LC-L01) on the others, within the
-  run-to-run differences that the reproducibility page reports for Dynamo-planner. On
-  the 30 HT cases the untuned run builds the perf model for 8 ranks and
-  registers the engine's KV capacity per rank, as the pull request does, while
-  that row used the gym's default model: goodput per GPU differs by between
-  -55.6% and +35.0%.
-- **Two seeds only.** All 60 picks have a seed-1 run. Two seeds are two runs,
-  not a distribution. Of all shortlist runs, picks or not, 175 have both seeds
-  (145 on LC and 30 on HT cases). Between the two seeds their goodput per GPU is
-  the same in 79, differs by more than 1% in 7 and by at most 6.3%
-  (`sens=100 hold=0.5 spacing=1 ratio=0.7 thr=feedforward pred=constant int=15 util=0.85 eligible`
-  on D-LC-L03), so a lead of under 1% may not hold with another seed. Repeating
-  the selection with seed 1 among the shortlist runs that have one gives the
-  pick again on 29 of 30 cases; another configuration is higher on A-LC-L01
-  (`defaults`).
-- **A removed key.** 8 LC picks and the LC runs of the best single disaggregated
-  configuration were run with `throughput_rank_aware_capacity: true` (marked †
-  above). Drop the key when applying them to the pull request's code.
+- **The selection is in-sample.** Every configuration was selected on the case
+  it is scored on, by the score that ranks it, among 15 to 288 (Dynamo-planner),
+  12 to 193 (KEDA) and 11 to 151 (Reactive) candidates, so the per-case ranks
+  are optimistic. Of Dynamo-planner's 31 picks at rank 1, 8 lead the best rival
+  by less than 1%. The record has no hold-out check, and a per-case
+  configuration can be chosen only when the trace is known in advance.
+- **One seed.** Every run of a case uses the seed of its case configuration; the
+  record has no run with another seed. Repeated runs of one configuration gave
+  the same score (240 of 240 leaderboard runs), so the record does not measure
+  how a lead changes from run to run.
+- **Dynamo-MPC and Dynamo-Agent were not run for this record.** The ranks take
+  Dynamo-MPC's score from its [per-trace
+  runs](../../../docs/mpc.md#per-trace-settings-for-the-60-traces) and
+  Dynamo-Agent's from its saved results: one configuration on all 60 traces, run
+  on 2026-11-23 and 2026-11-24 (UTC) on simulator
+  `aisimulate 0.13.0.dev202610240000000082`. The leaderboard pages rank
+  Dynamo-MPC from its saved results of those days on that simulator instead,
+  which gives Dynamo-planner a mean rank of 2.150 (aggregated) and 1.933
+  (disaggregated); its rank differs on 11 cases.
+- **Configurations that never scale.** 4 Dynamo-planner picks make no scale
+  event and have exactly Static's goodput per GPU (A-HT-S03, A-HT-S08, A-LC-S08
+  and A-LC-S09): the planner kept the starting fleet. The same holds for 7 KEDA
+  settings (A-LC-L04, A-LC-S07, A-LC-S08, A-LC-S09, D-HT-L03, D-LC-L04 and
+  D-LC-S06) and 8 Reactive settings (A-HT-S08, A-LC-L05, A-LC-S01, A-LC-S05,
+  A-LC-S07, A-LC-S08, A-LC-S09 and D-HT-S08).
+- **Goodput per GPU is not SLO success.** The configurations are chosen for the
+  leaderboard's score. Dynamo-planner's mean good rate is 67.71% on aggregated
+  serving (untuned: 80.36%) and 75.46% on disaggregated serving (untuned:
+  54.26%). 32 of the 60 picks have a lower good rate than the untuned run on
+  their case (26 of 30 aggregated, 6 of 30 disaggregated).
+- **Target utilization at the maximum.** 3 picks set `util=2`, the field's
+  maximum (A-HT-S10, D-HT-S08 and D-LC-S10), and so plan fewer replicas than the
+  perf model asks for. Such values follow from this scoring rule and are not a
+  recommended setting.
+- **No cold start.** Every case configuration sets `cold_start_delay_s: 0`. 13
+  Dynamo-planner picks make more than 1,000 scale events (the most: A-LC-L01
+  with 10,749). The configurations were not run with a start-up delay.
+- **No default result on D-HT-L01.** The default settings of KEDA and Reactive
+  did not finish on that case (footnote under [Summary](#keda-and-reactive)), so
+  their per-case settings there have no default to compare with.

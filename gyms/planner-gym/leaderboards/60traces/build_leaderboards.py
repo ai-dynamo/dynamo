@@ -39,11 +39,13 @@ PLANNERS = {
 CORE = ("mpc", "planner", "keda", "reactive", "static", "knowline31b")
 # A footnote per planner: what it is, and what a reader must know about its
 # results. Every page shows the text, and a mark next to the planner's name
-# points to it. The marks follow this order: †, ‡, §.
+# points to it. The marks follow this order: †, ‡, §, ¶, ‖.
 PLANNER_NOTES = {
-    "planner": "Dynamo-planner is the Planner built into Dynamo, with its load-based and throughput-based scaling policies. It runs a planner configuration selected per trace by its goodput per GPU on that same trace (in-sample). Every other planner runs one configuration for all traces.",
+    "planner": "Dynamo-planner is the Planner built into Dynamo, with its load-based and throughput-based scaling policies. It runs a planner configuration selected per trace by its goodput per GPU on that same trace (in-sample). KEDA and Reactive run settings selected the same way. Dynamo-MPC and Dynamo-Agent run one configuration for all traces, and Static keeps the original fleet.",
     "mpc": "Dynamo-MPC is a model predictive controller. At every step it forecasts the arrival rate, predicts TTFT and ITL of the candidate fleets with a performance model of the engines over a horizon that covers the cold-start delay, and takes the fleet with the most requests within the latency objectives per GPU-second.",
     "knowline31b": "Dynamo-Agent uses the open decision model KnowLine-31B (PelaAI/KnowLine-31B-Gen1) to make every scaling decision directly: from the measured serving outcomes, the model chooses the next fleet among the feasible options.",
+    "keda": "KEDA is a port of the KEDA/HPA scaling policy. It runs settings selected per trace by its goodput per GPU on that same trace (in-sample).",
+    "reactive": "Reactive is a threshold scaling policy: it adds or removes workers when the queue depth or the KV-cache utilization crosses a threshold. It runs settings selected per trace by its goodput per GPU on that same trace (in-sample).",
 }
 # The label recorded in saved runs. The leaderboard shows PLANNERS instead.
 KNOWLINE_RUN_LABEL = "KnowLine-31B"
@@ -1101,7 +1103,7 @@ def make_report(inputs, *, include_diagnostics=True):
             "Only traces completed and validated for every compared controller enter a ranking. A failed or invalid result stops the report build; a metric that was not measured stays empty, never zero.",
             f"Every case allows up to {resource_policy_description(plan['policy']['resources'])}. All planners start with that original fleet; Static holds it fixed. The per-case setup lists the exact worker bounds. Active, starting and draining workers share the GPU ceiling.",
             "The main comparison covers Dynamo-planner, Dynamo-MPC, Dynamo-Agent, Static, KEDA and Reactive on 60 traces. Pending results have no score and do not enter ranks.",
-            "Dynamo-planner runs each trace with its own planner configuration, recorded in configs/60traces/dynamo-planner-config.json. Each configuration was selected on the trace it is scored on, by this score, so its ranks are in-sample. The other planners run one configuration on all 60 traces.",
+            "Dynamo-planner, KEDA and Reactive run each trace with their own configuration, recorded in configs/60traces/dynamo-planner-config.json, keda-config.json and reactive-config.json. Each configuration was selected on the trace it is scored on, by this score, so their ranks are in-sample. Dynamo-MPC and Dynamo-Agent run one configuration on all 60 traces, and Static holds the original fleet.",
             "Dynamo-Agent is a scaling agent built around the open decision model PelaAI/KnowLine-31B-Gen1, whose weights are unchanged and served locally. The agent supplies the measured observations, generates the feasible fleet options, states the efficiency objective and validates every answer before acting. Each completed cell represents one independent full-trace result.",
             "Dynamo-Agent decides worker scaling; throughput, request latency and simulated GPU hours describe the serving workload, not KnowLine inference performance. Decision-call latency is recorded separately and is excluded from simulated time and GPU-hour rankings.",
             "Static uses the current validated fixed-allocation replay in every tab, including ranks, winner highlighting and latency.",
