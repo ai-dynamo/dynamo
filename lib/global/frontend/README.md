@@ -287,10 +287,23 @@ serves:
   (storage was not consulted);
 - `affinity_store_writes_total` by `reason`: `create`, `move`, `refresh` or
   `repair`;
-- `affinity_cache_total` by whether the in-process cache answered a read.
+- `affinity_cache_total` by whether the in-process cache answered a read;
+- `pool_occupancy` by `pool`, `region`, and `kind` (`load`, `slots`, or `kv`
+  when a fresh complete KV view is available), read from `PoolSignals::occupancy`
+  at scrape time for reachable pools and omitted while a pool's load is unknown;
+- `pool_load_known` by `pool` and `region` (`1` with a fresh, complete Relay
+  load report with capacity, `0` when load is unknown and affinity treats the
+  pool as full; emitted only for reachable pools);
+- `pool_capacity` by `pool` and `region`, the `max_concurrency` that `slots`
+  occupancy is computed against (omitted while load is unknown or the pool has
+  no frontends).
 
 The `pool` label is the pool's
-`<cluster>/<namespace>/<DGD name>` and `region` its region. On requests, `local`
+`<cluster>/<namespace>/<DGD name>` and `region` its region (for the three
+affinity pool-load gauges, if two distinct reachable pools share the same
+slash-joined display name and region, their `pool` labels append ` (<pool_id>)`
+or ` (<pool_id>#N)` while peers collide and revert to the plain display name
+when only one remains reachable). On requests, `local`
 says whether the pool is in `--region` (`unknown` without it), which gives the
 share of requests kept in the region. Nothing is labelled from the request
 body. Inter-token latency and token counts need the stream parsed, so they come

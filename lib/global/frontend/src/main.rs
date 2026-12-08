@@ -327,7 +327,7 @@ async fn run() -> Result<()> {
                 let timer = store_ms.clone();
                 let selector = Arc::new(
                     AffinitySelector::with_stats(
-                        signals,
+                        signals.clone(),
                         region,
                         args.headroom_factor,
                         affinity,
@@ -338,12 +338,14 @@ async fn run() -> Result<()> {
                         timer.observe(elapsed.as_secs_f64() * 1000.0);
                     })),
                 );
-                affinity_metrics = Some((counters, store_ms));
+                affinity_metrics = Some((counters, store_ms, signals));
                 selector
             }
         };
-        if let Some((counters, store_ms)) = affinity_metrics {
-            metrics = metrics.with_affinity(counters.affinity, counters.cache, store_ms);
+        if let Some((counters, store_ms, signals)) = affinity_metrics {
+            metrics = metrics
+                .with_affinity(counters.affinity, counters.cache, store_ms)
+                .with_pool_signals(signals);
         }
         app(pools, selector, in_flight, http, metrics)
     };

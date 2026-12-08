@@ -568,6 +568,182 @@ async fn metrics_count_requests_by_pool() {
 }
 
 #[tokio::test]
+async fn metrics_endpoint_exports_pool_occupancy_and_drops_removed_pools() {
+    use dynamo_global_router::affinity::{
+        AffinityConfig, InMemoryAffinityStore, StoreBackedSessionAffinity,
+    };
+    use dynamo_global_router::{AffinitySelector, LoadReport, PoolSignals, RelaySource};
+
+    let frontend_url: Url = "http://127.0.0.1:8000".parse().unwrap();
+    let blue = pool("blue", MODEL, &frontend_url);
+    let mut green = pool("green", MODEL, &frontend_url);
+    green.location.region = "us-west-2".into();
+    let in_flight = Arc::new(InFlightTracker::new());
+    let signals = Arc::new(PoolSignals::new(in_flight.clone()));
+    let source = RelaySource {
+        runtime_id: 1,
+        incarnation: 1,
+    };
+    signals.record_load(
+        &blue.id,
+        source,
+        LoadReport {
+            in_flight: 16,
+            generating: 8,
+            max_concurrency: Some(64),
+            window: Duration::from_secs(20),
+        },
+    );
+    signals.record_kv(&blue.id, source, 4000, 16384, Duration::from_secs(20));
+
+    let (sender, receiver) = watch::channel(Arc::new(PoolSnapshot::new(vec![
+        blue.clone(),
+        green.clone(),
+    ])));
+    let metrics =
+        Metrics::new(Some(REGION.to_owned()), in_flight.clone()).with_pool_signals(signals.clone());
+    let selector = Arc::new(AffinitySelector::new(
+        signals.clone(),
+        REGION.into(),
+        2.0,
+        Arc::new(
+            StoreBackedSessionAffinity::new(
+                Arc::new(InMemoryAffinityStore::default()),
+                Duration::from_secs(1800),
+            )
+            .unwrap(),
+        ),
+        AffinityConfig::default(),
+    ));
+    let app = dynamo_global_frontend::app(receiver, selector, in_flight, client(), metrics);
+    let global = serve_app(app, sender).await;
+
+    let blue_labels = [("pool", "ohio/dynamo/blue"), ("region", REGION)];
+    let green_labels = [("pool", "ohio/dynamo/green"), ("region", "us-west-2")];
+    let expected = signals.occupancy(&blue.id).unwrap();
+    let body = metrics_when(&global.server.url, |metrics| {
+        sample(
+            metrics,
+            "dynamo_global_frontend_pool_load_known",
+            &blue_labels,
+        ) == Some(1.0)
+    })
+    .await;
+    assert_eq!(
+        sample(&body, "dynamo_global_frontend_pool_capacity", &blue_labels),
+        Some(64.0)
+    );
+    for (kind, value) in [
+        ("load", expected.load),
+        ("slots", expected.slots),
+        ("kv", expected.kv.unwrap()),
+    ] {
+        let labels = [blue_labels[0], blue_labels[1], ("kind", kind)];
+        let actual = sample(&body, "dynamo_global_frontend_pool_occupancy", &labels).unwrap();
+        assert!(
+            (actual - value).abs() < 1e-12,
+            "{kind}: {actual} vs {value}"
+        );
+    }
+    assert_eq!(
+        sample(
+            &body,
+            "dynamo_global_frontend_pool_load_known",
+            &green_labels
+        ),
+        Some(0.0)
+    );
+    assert_eq!(
+        sample(&body, "dynamo_global_frontend_pool_capacity", &green_labels),
+        None
+    );
+
+    // Losing all frontends drops blue's occupancy series even while its catalog
+    // entry and fresh Relay report remain.
+    let mut unreachable_blue = blue.clone();
+    unreachable_blue.frontends.clear();
+    global.pools.send_replace(Arc::new(PoolSnapshot::new(vec![
+        unreachable_blue,
+        green.clone(),
+    ])));
+    let body = metrics_when(&global.server.url, |metrics| {
+        sample(
+            metrics,
+            "dynamo_global_frontend_pool_load_known",
+            &blue_labels,
+        )
+        .is_none()
+    })
+    .await;
+    assert_eq!(
+        sample(&body, "dynamo_global_frontend_pool_capacity", &blue_labels),
+        None
+    );
+    assert_eq!(
+        sample(
+            &body,
+            "dynamo_global_frontend_pool_occupancy",
+            &[blue_labels[0], blue_labels[1], ("kind", "load")],
+        ),
+        None
+    );
+    assert_eq!(
+        sample(
+            &body,
+            "dynamo_global_frontend_pool_load_known",
+            &green_labels
+        ),
+        Some(0.0)
+    );
+
+    // Restore blue so it is reachable with visible series again, then remove it
+    // from the catalog to verify removal clears its series independently over HTTP.
+    global
+        .pools
+        .send_replace(Arc::new(PoolSnapshot::new(vec![blue, green.clone()])));
+    metrics_when(&global.server.url, |metrics| {
+        sample(
+            metrics,
+            "dynamo_global_frontend_pool_load_known",
+            &blue_labels,
+        ) == Some(1.0)
+    })
+    .await;
+    global
+        .pools
+        .send_replace(Arc::new(PoolSnapshot::new(vec![green])));
+    let body = metrics_when(&global.server.url, |metrics| {
+        sample(
+            metrics,
+            "dynamo_global_frontend_pool_load_known",
+            &blue_labels,
+        )
+        .is_none()
+    })
+    .await;
+    assert_eq!(
+        sample(&body, "dynamo_global_frontend_pool_capacity", &blue_labels),
+        None
+    );
+    assert_eq!(
+        sample(
+            &body,
+            "dynamo_global_frontend_pool_occupancy",
+            &[blue_labels[0], blue_labels[1], ("kind", "load")],
+        ),
+        None
+    );
+    assert_eq!(
+        sample(
+            &body,
+            "dynamo_global_frontend_pool_load_known",
+            &green_labels
+        ),
+        Some(0.0)
+    );
+}
+
+#[tokio::test]
 async fn forwards_the_request_as_sent() {
     let sse = format!("data: {}\n\ndata: [DONE]\n\n", chat_chunk("ok"));
     let (pool_frontend, seen) = scripted_pool_frontend(sse.leak()).await;

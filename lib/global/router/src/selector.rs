@@ -158,7 +158,7 @@ impl PoolSelector for LeastInFlightSelector {
 
 /// Whether the pool has a frontend to send to.
 pub(crate) fn reachable(pool: &Pool) -> bool {
-    !pool.frontends.is_empty()
+    pool.is_reachable()
 }
 
 /// `pool`, with the next of its frontends in rotation.

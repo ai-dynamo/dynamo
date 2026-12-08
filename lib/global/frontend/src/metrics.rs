@@ -8,24 +8,36 @@
 //! and would mint a series per string. Pool frontends report what needs the
 //! stream parsed, such as inter-token latency and token counts.
 
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 use axum::http::StatusCode;
 use dynamo_global_router::affinity::{AffinityStats, CacheStats};
-use dynamo_global_router::{InFlightTracker, Pool};
+use dynamo_global_router::{InFlightTracker, Pool, PoolSignals};
 use dynamo_metrics::request::generate_log_buckets;
 use dynamo_runtime::metrics::prometheus_names::clamp_u64_to_i64;
+use prometheus::core::{Collector, Desc};
 use prometheus::{
     Histogram, HistogramOpts, HistogramVec, IntCounter, IntCounterVec, IntGaugeVec, Opts, Registry,
-    TextEncoder,
+    TextEncoder, proto,
 };
 
 use crate::PoolSnapshot;
 
 const PREFIX: &str = "dynamo_global_frontend";
 const POOL_LABELS: [&str; 2] = ["pool", "region"];
+const OCCUPANCY_LABELS: [&str; 3] = ["kind", "pool", "region"];
+const OCCUPANCY_HELP: &str = "Pool occupancy as a fraction of capacity (1 is full) used by \
+    affinity routing, by kind: slots (in-flight requests over capacity), kv (estimated KV blocks \
+    over total, when a complete KV view is available), or load (the fuller of the two)";
+const LOAD_KNOWN_HELP: &str = "Whether a fresh, complete Relay load report with capacity is \
+    available for the pool (1), or affinity treats the pool as full because its load is unknown \
+    (0)";
+const CAPACITY_HELP: &str = "Pool request concurrency capacity (max_concurrency) that pool \
+    occupancy is computed against";
 /// `requests_total`'s status for a request the pool sent no response to.
 const NO_RESPONSE: &str = "no_response";
 /// `requests_total`'s status for a request whose client left before the
@@ -47,6 +59,8 @@ pub struct Metrics {
     in_flight: IntGaugeVec,
     /// Present only with `--router-policy affinity`.
     affinity: Option<AffinityCounters>,
+    /// Present only with `--router-policy affinity`.
+    pool_load: Option<PoolLoadMetrics>,
     selection: Histogram,
     /// A scrape resets and refills the gauges, so scrapes must not overlap.
     scrape: Mutex<()>,
@@ -157,6 +171,185 @@ impl AffinityCounters {
                 reported[index] = current;
             }
         }
+    }
+}
+
+/// Scrape-time collector for per-pool affinity load gauges.
+///
+/// Builds `MetricFamily` samples directly from structured `(pool, region[, kind])`
+/// tuples instead of `prometheus::GaugeVec` so distinct pools whose concatenated
+/// label values match (such as `(c/ns/a, bc)` and `(c/ns/ab, c)`) never collide
+/// in `prometheus`'s undelimited label hash.
+#[derive(Clone, Debug)]
+struct PoolLoadCollector {
+    descs: Arc<[Desc; 3]>,
+    families: Arc<Mutex<Vec<proto::MetricFamily>>>,
+}
+
+impl PoolLoadCollector {
+    fn new() -> Self {
+        let desc = |suffix, help: &str, labels: &[&str]| {
+            Desc::new(
+                name(suffix),
+                help.to_owned(),
+                labels.iter().map(|label| (*label).to_owned()).collect(),
+                HashMap::new(),
+            )
+            .expect("metric descriptor is statically valid")
+        };
+        Self {
+            descs: Arc::new([
+                desc("pool_occupancy", OCCUPANCY_HELP, &OCCUPANCY_LABELS),
+                desc("pool_load_known", LOAD_KNOWN_HELP, &POOL_LABELS),
+                desc("pool_capacity", CAPACITY_HELP, &POOL_LABELS),
+            ]),
+            families: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    fn set_families(&self, families: Vec<proto::MetricFamily>) {
+        *self.families.lock().unwrap_or_else(PoisonError::into_inner) = families;
+    }
+}
+
+impl Collector for PoolLoadCollector {
+    fn desc(&self) -> Vec<&Desc> {
+        self.descs.iter().collect()
+    }
+
+    fn collect(&self) -> Vec<proto::MetricFamily> {
+        std::mem::take(&mut *self.families.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+}
+
+fn gauge_metric(labels: &[(&str, &str)], value: f64) -> proto::Metric {
+    let pairs = labels
+        .iter()
+        .map(|(key, val)| {
+            let mut pair = proto::LabelPair::default();
+            pair.set_name((*key).to_owned());
+            pair.set_value((*val).to_owned());
+            pair
+        })
+        .collect();
+    let mut gauge = proto::Gauge::default();
+    gauge.set_value(value);
+    let mut metric = proto::Metric::from_label(pairs);
+    metric.set_gauge(gauge);
+    metric
+}
+
+fn gauge_family(
+    suffix: &str,
+    help: &str,
+    metrics: Vec<proto::Metric>,
+) -> Option<proto::MetricFamily> {
+    if metrics.is_empty() {
+        return None;
+    }
+    let mut family = proto::MetricFamily::default();
+    family.set_name(name(suffix));
+    family.set_help(help.to_owned());
+    family.set_field_type(proto::MetricType::GAUGE);
+    family.set_metric(metrics);
+    Some(family)
+}
+
+/// Per-pool load gauges read from `PoolSignals` at scrape time.
+#[derive(Debug)]
+struct PoolLoadMetrics {
+    signals: Arc<PoolSignals>,
+    collector: PoolLoadCollector,
+}
+
+fn disambiguate_pool_label(
+    name: &str,
+    id: &dynamo_global_common::PoolId,
+    region: &str,
+    plain: &HashMap<(&str, &str), usize>,
+    taken: &HashMap<&str, HashSet<String>>,
+) -> String {
+    let region_taken = taken.get(region);
+    let mut candidate = format!("{name} ({id})");
+    let mut suffix = 2_usize;
+    while plain.contains_key(&(candidate.as_str(), region))
+        || region_taken.is_some_and(|labels| labels.contains(&candidate))
+    {
+        candidate = format!("{name} ({id}#{suffix})");
+        suffix += 1;
+    }
+    candidate
+}
+
+impl PoolLoadMetrics {
+    fn refresh(&self, pools: &PoolSnapshot) {
+        // Match AffinitySelector's reachability predicate: pools without a
+        // frontend cannot receive traffic and must not report occupancy.
+        let mut seen_ids = HashSet::new();
+        let reachable = pools
+            .pools()
+            .iter()
+            .filter(|pool| pool.is_reachable() && seen_ids.insert(&pool.id))
+            .collect::<Vec<_>>();
+        let mut display_counts = HashMap::<(&str, &str), usize>::with_capacity(reachable.len());
+        for pool in &reachable {
+            *display_counts
+                .entry((pool.name.as_str(), pool.location.region.as_str()))
+                .or_default() += 1;
+        }
+
+        let mut taken: HashMap<&str, HashSet<String>> = HashMap::new();
+        let mut occupancy_samples = Vec::new();
+        let mut load_known_samples = Vec::new();
+        let mut capacity_samples = Vec::new();
+        for pool in reachable {
+            let region = pool.location.region.as_str();
+            let pool_label = if display_counts[&(pool.name.as_str(), region)] > 1 {
+                let unique = disambiguate_pool_label(
+                    pool.name.as_str(),
+                    &pool.id,
+                    region,
+                    &display_counts,
+                    &taken,
+                );
+                taken.entry(region).or_default().insert(unique.clone());
+                Cow::Owned(unique)
+            } else {
+                Cow::Borrowed(pool.name.as_str())
+            };
+            let pool_labels = [("pool", pool_label.as_ref()), ("region", region)];
+            let Some(occupancy) = self.signals.occupancy(&pool.id) else {
+                load_known_samples.push(gauge_metric(&pool_labels, 0.0));
+                continue;
+            };
+            load_known_samples.push(gauge_metric(&pool_labels, 1.0));
+            capacity_samples.push(gauge_metric(&pool_labels, occupancy.max_concurrency as f64));
+            for (kind, value) in [
+                ("load", Some(occupancy.load)),
+                ("slots", Some(occupancy.slots)),
+                ("kv", occupancy.kv),
+            ] {
+                if let Some(value) = value {
+                    occupancy_samples.push(gauge_metric(
+                        &[
+                            ("kind", kind),
+                            ("pool", pool_label.as_ref()),
+                            ("region", region),
+                        ],
+                        value,
+                    ));
+                }
+            }
+        }
+        let families = [
+            gauge_family("pool_occupancy", OCCUPANCY_HELP, occupancy_samples),
+            gauge_family("pool_load_known", LOAD_KNOWN_HELP, load_known_samples),
+            gauge_family("pool_capacity", CAPACITY_HELP, capacity_samples),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        self.collector.set_families(families);
     }
 }
 
@@ -279,6 +472,7 @@ impl Metrics {
             duration,
             in_flight,
             affinity: None,
+            pool_load: None,
             selection,
             scrape: Mutex::new(()),
         }
@@ -314,6 +508,20 @@ impl Metrics {
             families,
             reported: Mutex::new(vec![0; series]),
         });
+        self
+    }
+
+    /// Exports each routable pool's occupancy, load-known flag, and request
+    /// concurrency capacity from `signals` at scrape time. Calling this again
+    /// replaces the `PoolSignals` source without re-registering the families.
+    pub fn with_pool_signals(mut self, signals: Arc<PoolSignals>) -> Self {
+        if let Some(pool_load) = &mut self.pool_load {
+            pool_load.signals = signals;
+            return self;
+        }
+        let collector = PoolLoadCollector::new();
+        register(&self.registry, Ok(collector.clone()));
+        self.pool_load = Some(PoolLoadMetrics { signals, collector });
         self
     }
 
@@ -375,6 +583,9 @@ impl Metrics {
         }
         if let Some(affinity) = &self.affinity {
             affinity.drain();
+        }
+        if let Some(pool_load) = &self.pool_load {
+            pool_load.refresh(pools);
         }
         TextEncoder::new().encode_to_string(&self.registry.gather())
     }
@@ -452,11 +663,52 @@ impl Drop for ResponseMetrics {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
+    use dynamo_global_common::PoolKey;
+    use dynamo_global_router::{LoadReport, RelaySource};
+
     use super::*;
+
+    const RELAY: RelaySource = RelaySource {
+        runtime_id: 1,
+        incarnation: 1,
+    };
 
     fn sample<'a>(text: &'a str, series: &str) -> Option<&'a str> {
         text.lines()
             .find_map(|line| line.strip_prefix(series)?.strip_prefix(' '))
+    }
+
+    fn sample_f64(text: &str, series: &str) -> Option<f64> {
+        sample(text, series).map(|value| value.parse().unwrap())
+    }
+
+    fn assert_close(actual: Option<f64>, expected: f64, label: &str) {
+        let actual = actual.unwrap_or_else(|| panic!("missing series {label}"));
+        assert!(
+            (actual - expected).abs() < 1e-12,
+            "{label}: expected {expected}, got {actual}"
+        );
+    }
+
+    fn test_pool(cluster: &str, dgd: &str, region: &str) -> Pool {
+        let key = PoolKey::new(cluster, "dynamo", dgd).unwrap();
+        Pool::new(
+            &key,
+            "qwen",
+            region,
+            vec!["http://pool:8000".parse().unwrap()],
+        )
+    }
+
+    fn fresh_report(in_flight: u64, generating: u64, max_concurrency: Option<u64>) -> LoadReport {
+        LoadReport {
+            in_flight,
+            generating,
+            max_concurrency,
+            window: Duration::from_secs(20),
+        }
     }
 
     #[test]
@@ -519,5 +771,518 @@ mod tests {
             ),
             Some("4")
         );
+    }
+
+    #[test]
+    fn pool_occupancy_metrics_match_signals_for_fresh_kv_and_inflight_deltas() {
+        let in_flight = Arc::new(InFlightTracker::new());
+        let signals = Arc::new(PoolSignals::new(in_flight.clone()));
+        let metrics = Metrics::new(None, in_flight.clone()).with_pool_signals(signals.clone());
+        let blue = test_pool("ohio", "blue", "us-east-2");
+        let pools = PoolSnapshot::new(vec![blue.clone()]);
+
+        // Without any report yet, load_known is 0 and occupancy/capacity are absent.
+        let text = metrics.render(&pools).unwrap();
+        assert_eq!(
+            sample(
+                &text,
+                r#"dynamo_global_frontend_pool_load_known{pool="ohio/dynamo/blue",region="us-east-2"}"#
+            ),
+            Some("0")
+        );
+        assert!(!text.contains("dynamo_global_frontend_pool_occupancy"));
+        assert!(!text.contains("dynamo_global_frontend_pool_capacity"));
+
+        // Fresh report without a KV view: slots and load are exported, kv is omitted.
+        let _before = in_flight.start(&blue.id);
+        signals.record_load(&blue.id, RELAY, fresh_report(64, 32, Some(128)));
+        let _after = [in_flight.start(&blue.id), in_flight.start(&blue.id)];
+        let expected = signals.occupancy(&blue.id).unwrap();
+        let text = metrics.render(&pools).unwrap();
+        assert_eq!(
+            sample(
+                &text,
+                r#"dynamo_global_frontend_pool_load_known{pool="ohio/dynamo/blue",region="us-east-2"}"#
+            ),
+            Some("1")
+        );
+        assert_eq!(
+            sample(
+                &text,
+                r#"dynamo_global_frontend_pool_capacity{pool="ohio/dynamo/blue",region="us-east-2"}"#
+            ),
+            Some("128")
+        );
+        assert_close(
+            sample_f64(
+                &text,
+                r#"dynamo_global_frontend_pool_occupancy{kind="load",pool="ohio/dynamo/blue",region="us-east-2"}"#,
+            ),
+            expected.load,
+            "load without kv",
+        );
+        assert_close(
+            sample_f64(
+                &text,
+                r#"dynamo_global_frontend_pool_occupancy{kind="slots",pool="ohio/dynamo/blue",region="us-east-2"}"#,
+            ),
+            expected.slots,
+            "slots without kv",
+        );
+        assert_eq!(
+            sample(
+                &text,
+                r#"dynamo_global_frontend_pool_occupancy{kind="kv",pool="ohio/dynamo/blue",region="us-east-2"}"#
+            ),
+            None
+        );
+
+        // Fresh KV-bound report: kv dominates load, and all three kinds match occupancy().
+        signals.record_kv(&blue.id, RELAY, 8000, 16384, Duration::from_secs(20));
+        let expected = signals.occupancy(&blue.id).unwrap();
+        let text = metrics.render(&pools).unwrap();
+        assert_close(
+            sample_f64(
+                &text,
+                r#"dynamo_global_frontend_pool_occupancy{kind="load",pool="ohio/dynamo/blue",region="us-east-2"}"#,
+            ),
+            expected.load,
+            "kv-bound load",
+        );
+        assert_close(
+            sample_f64(
+                &text,
+                r#"dynamo_global_frontend_pool_occupancy{kind="slots",pool="ohio/dynamo/blue",region="us-east-2"}"#,
+            ),
+            expected.slots,
+            "kv-bound slots",
+        );
+        assert_close(
+            sample_f64(
+                &text,
+                r#"dynamo_global_frontend_pool_occupancy{kind="kv",pool="ohio/dynamo/blue",region="us-east-2"}"#,
+            ),
+            expected.kv.unwrap(),
+            "kv-bound kv",
+        );
+
+        // Overloaded pool (in_flight > max_concurrency): occupancy exceeds 1.0 without clamping.
+        signals.record_load(&blue.id, RELAY, fresh_report(192, 64, Some(128)));
+        let expected = signals.occupancy(&blue.id).unwrap();
+        assert!(expected.slots > 1.0);
+        let text = metrics.render(&pools).unwrap();
+        assert_close(
+            sample_f64(
+                &text,
+                r#"dynamo_global_frontend_pool_occupancy{kind="slots",pool="ohio/dynamo/blue",region="us-east-2"}"#,
+            ),
+            expected.slots,
+            "overloaded slots",
+        );
+        assert_close(
+            sample_f64(
+                &text,
+                r#"dynamo_global_frontend_pool_occupancy{kind="load",pool="ohio/dynamo/blue",region="us-east-2"}"#,
+            ),
+            expected.load,
+            "overloaded load",
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pool_occupancy_drops_series_on_missing_capacity_and_stale_reports() {
+        let in_flight = Arc::new(InFlightTracker::new());
+        let signals = Arc::new(PoolSignals::new(in_flight.clone()));
+        let metrics = Metrics::new(None, in_flight).with_pool_signals(signals.clone());
+        let blue = test_pool("ohio", "blue", "us-east-2");
+        let pools = PoolSnapshot::new(vec![blue.clone()]);
+
+        // Missing or zero capacity leaves load unknown even when request counts are present.
+        for capacity in [None, Some(0)] {
+            signals.record_load(&blue.id, RELAY, fresh_report(16, 8, capacity));
+            assert_eq!(signals.occupancy(&blue.id), None);
+            let text = metrics.render(&pools).unwrap();
+            assert_eq!(
+                sample(
+                    &text,
+                    r#"dynamo_global_frontend_pool_load_known{pool="ohio/dynamo/blue",region="us-east-2"}"#
+                ),
+                Some("0")
+            );
+            assert!(!text.contains("dynamo_global_frontend_pool_occupancy"));
+            assert!(!text.contains("dynamo_global_frontend_pool_capacity"));
+        }
+
+        // When only KV expires, kind="kv" disappears while load, slots, and capacity remain.
+        let kv_window = Duration::from_secs(1);
+        signals.record_load(&blue.id, RELAY, fresh_report(32, 16, Some(64)));
+        signals.record_kv(&blue.id, RELAY, 8000, 16384, kv_window);
+        let text = metrics.render(&pools).unwrap();
+        assert!(
+            sample(
+                &text,
+                r#"dynamo_global_frontend_pool_occupancy{kind="kv",pool="ohio/dynamo/blue",region="us-east-2"}"#
+            )
+            .is_some()
+        );
+        tokio::time::advance(kv_window * 4).await;
+        let expected = signals.occupancy(&blue.id).unwrap();
+        assert_eq!(expected.kv, None);
+        let text = metrics.render(&pools).unwrap();
+        assert_eq!(
+            sample(
+                &text,
+                r#"dynamo_global_frontend_pool_load_known{pool="ohio/dynamo/blue",region="us-east-2"}"#
+            ),
+            Some("1")
+        );
+        assert_eq!(
+            sample(
+                &text,
+                r#"dynamo_global_frontend_pool_capacity{pool="ohio/dynamo/blue",region="us-east-2"}"#
+            ),
+            Some("64")
+        );
+        assert_eq!(
+            sample(
+                &text,
+                r#"dynamo_global_frontend_pool_occupancy{kind="kv",pool="ohio/dynamo/blue",region="us-east-2"}"#
+            ),
+            None
+        );
+        assert_close(
+            sample_f64(
+                &text,
+                r#"dynamo_global_frontend_pool_occupancy{kind="slots",pool="ohio/dynamo/blue",region="us-east-2"}"#,
+            ),
+            expected.slots,
+            "slots after kv expiry",
+        );
+        assert_close(
+            sample_f64(
+                &text,
+                r#"dynamo_global_frontend_pool_occupancy{kind="load",pool="ohio/dynamo/blue",region="us-east-2"}"#,
+            ),
+            expected.load,
+            "load after kv expiry",
+        );
+
+        // Once the serving-load window expires, load_known becomes 0 and occupancy/capacity clear.
+        tokio::time::advance(Duration::from_secs(60)).await;
+        assert_eq!(signals.occupancy(&blue.id), None);
+        let text = metrics.render(&pools).unwrap();
+        assert_eq!(
+            sample(
+                &text,
+                r#"dynamo_global_frontend_pool_load_known{pool="ohio/dynamo/blue",region="us-east-2"}"#
+            ),
+            Some("0")
+        );
+        assert!(!text.contains("dynamo_global_frontend_pool_occupancy"));
+        assert!(!text.contains("dynamo_global_frontend_pool_capacity"));
+    }
+
+    #[test]
+    fn pool_occupancy_tracks_multiple_pools_replica_failover_and_pool_removal() {
+        let in_flight = Arc::new(InFlightTracker::new());
+        let signals = Arc::new(PoolSignals::new(in_flight.clone()));
+        let metrics = Metrics::new(None, in_flight.clone()).with_pool_signals(signals.clone());
+        let blue = test_pool("ohio", "blue", "us-east-2");
+        let green = test_pool("oregon", "green", "us-west-2");
+        let other = RelaySource {
+            runtime_id: 2,
+            incarnation: 1,
+        };
+
+        // Two pools: blue has two Relay replicas (newer wins), green has no report yet.
+        signals.record_load(&blue.id, RELAY, fresh_report(64, 32, Some(128)));
+        signals.record_load(&blue.id, other, fresh_report(16, 8, Some(64)));
+        let text = metrics
+            .render(&PoolSnapshot::new(vec![blue.clone(), green.clone()]))
+            .unwrap();
+        assert_eq!(
+            sample(
+                &text,
+                r#"dynamo_global_frontend_pool_load_known{pool="ohio/dynamo/blue",region="us-east-2"}"#
+            ),
+            Some("1")
+        );
+        assert_eq!(
+            sample(
+                &text,
+                r#"dynamo_global_frontend_pool_capacity{pool="ohio/dynamo/blue",region="us-east-2"}"#
+            ),
+            Some("64")
+        );
+        assert_close(
+            sample_f64(
+                &text,
+                r#"dynamo_global_frontend_pool_occupancy{kind="load",pool="ohio/dynamo/blue",region="us-east-2"}"#,
+            ),
+            0.25,
+            "newer replica load",
+        );
+        assert_eq!(
+            sample(
+                &text,
+                r#"dynamo_global_frontend_pool_load_known{pool="oregon/dynamo/green",region="us-west-2"}"#
+            ),
+            Some("0")
+        );
+        assert_eq!(
+            sample(
+                &text,
+                r#"dynamo_global_frontend_pool_capacity{pool="oregon/dynamo/green",region="us-west-2"}"#
+            ),
+            None
+        );
+
+        // Newer replica loses capacity -> metrics fall back atomically to surviving replica.
+        signals.record_load(&blue.id, other, fresh_report(16, 8, None));
+        let expected = signals.occupancy(&blue.id).unwrap();
+        let text = metrics
+            .render(&PoolSnapshot::new(vec![blue.clone(), green.clone()]))
+            .unwrap();
+        assert_eq!(
+            sample(
+                &text,
+                r#"dynamo_global_frontend_pool_capacity{pool="ohio/dynamo/blue",region="us-east-2"}"#
+            ),
+            Some("128")
+        );
+        assert_close(
+            sample_f64(
+                &text,
+                r#"dynamo_global_frontend_pool_occupancy{kind="load",pool="ohio/dynamo/blue",region="us-east-2"}"#,
+            ),
+            expected.load,
+            "fallback replica load",
+        );
+
+        // Removing blue from the catalog clears every series for blue without touching green.
+        signals.record_load(&green.id, RELAY, fresh_report(10, 10, Some(40)));
+        let text = metrics.render(&PoolSnapshot::new(vec![green])).unwrap();
+        assert!(!text.contains("ohio/dynamo/blue"));
+        assert_eq!(
+            sample(
+                &text,
+                r#"dynamo_global_frontend_pool_load_known{pool="oregon/dynamo/green",region="us-west-2"}"#
+            ),
+            Some("1")
+        );
+        assert_eq!(
+            sample(
+                &text,
+                r#"dynamo_global_frontend_pool_capacity{pool="oregon/dynamo/green",region="us-west-2"}"#
+            ),
+            Some("40")
+        );
+        assert_close(
+            sample_f64(
+                &text,
+                r#"dynamo_global_frontend_pool_occupancy{kind="load",pool="oregon/dynamo/green",region="us-west-2"}"#,
+            ),
+            0.25,
+            "surviving green pool load",
+        );
+
+        // Without PoolSignals attached, pool occupancy families are not registered.
+        let plain = Metrics::new(None, in_flight.clone())
+            .render(&PoolSnapshot::new(vec![blue.clone()]))
+            .unwrap();
+        assert!(!plain.contains("dynamo_global_frontend_pool_occupancy"));
+        assert!(!plain.contains("dynamo_global_frontend_pool_load_known"));
+        assert!(!plain.contains("dynamo_global_frontend_pool_capacity"));
+
+        // Calling with_pool_signals a second time swaps the source without panicking.
+        let replacement = Arc::new(PoolSignals::new(in_flight.clone()));
+        replacement.record_load(&blue.id, RELAY, fresh_report(12, 12, Some(48)));
+        let swapped = metrics.with_pool_signals(replacement);
+        let text = swapped.render(&PoolSnapshot::new(vec![blue])).unwrap();
+        assert_eq!(
+            sample(
+                &text,
+                r#"dynamo_global_frontend_pool_capacity{pool="ohio/dynamo/blue",region="us-east-2"}"#
+            ),
+            Some("48")
+        );
+    }
+
+    #[test]
+    fn pool_occupancy_excludes_unreachable_pools_avoids_label_collisions_and_preserves_u64_max() {
+        let in_flight = Arc::new(InFlightTracker::new());
+        let signals = Arc::new(PoolSignals::new(in_flight.clone()));
+        let metrics = Metrics::new(None, in_flight).with_pool_signals(signals.clone());
+
+        // Concatenated `(pool, region)` strings are identical ("c/ns/abc"), which collides
+        // under prometheus::GaugeVec's undelimited FNV label hash.
+        let pool_a = Pool::new(
+            &PoolKey::new("c", "ns", "a").unwrap(),
+            "qwen",
+            "bc",
+            vec!["http://a:8000".parse().unwrap()],
+        );
+        let pool_ab = Pool::new(
+            &PoolKey::new("c", "ns", "ab").unwrap(),
+            "qwen",
+            "c",
+            vec!["http://ab:8000".parse().unwrap()],
+        );
+        signals.record_load(&pool_a.id, RELAY, fresh_report(16, 8, Some(64)));
+        signals.record_kv(&pool_a.id, RELAY, 4000, 16384, Duration::from_secs(20));
+        signals.record_load(
+            &pool_ab.id,
+            RELAY,
+            fresh_report(u64::MAX, 1, Some(u64::MAX)),
+        );
+
+        let text = metrics
+            .render(&PoolSnapshot::new(vec![pool_a.clone(), pool_ab.clone()]))
+            .unwrap();
+        assert_eq!(
+            sample(
+                &text,
+                r#"dynamo_global_frontend_pool_capacity{pool="c/ns/a",region="bc"}"#
+            ),
+            Some("64")
+        );
+        assert_close(
+            sample_f64(
+                &text,
+                r#"dynamo_global_frontend_pool_occupancy{kind="slots",pool="c/ns/a",region="bc"}"#,
+            ),
+            0.25,
+            "pool a slots",
+        );
+        let cap_ab = sample_f64(
+            &text,
+            r#"dynamo_global_frontend_pool_capacity{pool="c/ns/ab",region="c"}"#,
+        )
+        .expect("pool ab capacity");
+        assert_eq!(cap_ab, u64::MAX as f64);
+        assert_close(
+            sample_f64(
+                &text,
+                r#"dynamo_global_frontend_pool_occupancy{kind="slots",pool="c/ns/ab",region="c"}"#,
+            ),
+            1.0,
+            "pool ab u64::MAX slots",
+        );
+
+        // Losing all frontends drops all three pool-load families even while the
+        // catalog entry and fresh Relay report remain.
+        let mut unreachable_a = pool_a.clone();
+        unreachable_a.frontends.clear();
+        let text = metrics
+            .render(&PoolSnapshot::new(vec![unreachable_a, pool_ab]))
+            .unwrap();
+        for series in [
+            r#"dynamo_global_frontend_pool_load_known{pool="c/ns/a",region="bc"}"#,
+            r#"dynamo_global_frontend_pool_capacity{pool="c/ns/a",region="bc"}"#,
+            r#"dynamo_global_frontend_pool_occupancy{kind="load",pool="c/ns/a",region="bc"}"#,
+            r#"dynamo_global_frontend_pool_occupancy{kind="slots",pool="c/ns/a",region="bc"}"#,
+            r#"dynamo_global_frontend_pool_occupancy{kind="kv",pool="c/ns/a",region="bc"}"#,
+        ] {
+            assert_eq!(sample(&text, series), None, "{series}");
+        }
+        assert_eq!(
+            sample(
+                &text,
+                r#"dynamo_global_frontend_pool_load_known{pool="c/ns/ab",region="c"}"#
+            ),
+            Some("1")
+        );
+
+        // Distinct reachable PoolIds sharing a slash-joined `(pool, region)` display
+        // tuple are disambiguated by PoolId so both pools remain observable without
+        // emitting duplicate Prometheus label sets; if one becomes unreachable, the
+        // surviving pool keeps its plain display label.
+        let slash_a = Pool::new(
+            &PoolKey::new("x/y", "z", "p").unwrap(),
+            "qwen",
+            "east",
+            vec!["http://sa:8000".parse().unwrap()],
+        );
+        let slash_b = Pool::new(
+            &PoolKey::new("x", "y/z", "p").unwrap(),
+            "llama",
+            "east",
+            vec!["http://sb:8000".parse().unwrap()],
+        );
+        assert_ne!(slash_a.id, slash_b.id);
+        assert_eq!(slash_a.name, slash_b.name);
+        signals.record_load(&slash_a.id, RELAY, fresh_report(8, 8, Some(32)));
+        signals.record_load(&slash_b.id, RELAY, fresh_report(16, 16, Some(64)));
+        let text = metrics
+            .render(&PoolSnapshot::new(vec![slash_a.clone(), slash_b.clone()]))
+            .unwrap();
+        let cap_a = format!(
+            r#"dynamo_global_frontend_pool_capacity{{pool="{} ({})",region="east"}}"#,
+            slash_a.name, slash_a.id
+        );
+        let cap_b = format!(
+            r#"dynamo_global_frontend_pool_capacity{{pool="{} ({})",region="east"}}"#,
+            slash_b.name, slash_b.id
+        );
+        assert_eq!(sample(&text, &cap_a), Some("32"));
+        assert_eq!(sample(&text, &cap_b), Some("64"));
+        assert_eq!(
+            sample(
+                &text,
+                r#"dynamo_global_frontend_pool_capacity{pool="x/y/z/p",region="east"}"#,
+            ),
+            None
+        );
+
+        let mut unreachable_slash_a = slash_a.clone();
+        unreachable_slash_a.frontends.clear();
+        let text = metrics
+            .render(&PoolSnapshot::new(vec![
+                unreachable_slash_a,
+                slash_b.clone(),
+            ]))
+            .unwrap();
+        assert_eq!(
+            sample(
+                &text,
+                r#"dynamo_global_frontend_pool_capacity{pool="x/y/z/p",region="east"}"#,
+            ),
+            Some("64")
+        );
+        assert_eq!(sample(&text, &cap_a), None);
+
+        // Plain labels are reserved before disambiguating colliding pools: a third
+        // reachable pool whose plain display name equals `"{slash_a.name} ({slash_a.id})"`
+        // keeps its plain label while all three pools emit distinct samples.
+        let spoof_plain = Pool::new(
+            &PoolKey::new("x", "y", format!("z/p ({})", slash_a.id)).unwrap(),
+            "mistral",
+            "east",
+            vec!["http://sc:8000".parse().unwrap()],
+        );
+        signals.record_load(&spoof_plain.id, RELAY, fresh_report(4, 4, Some(16)));
+        let text = metrics
+            .render(&PoolSnapshot::new(vec![
+                slash_a.clone(),
+                slash_b.clone(),
+                spoof_plain.clone(),
+            ]))
+            .unwrap();
+        let load_known_count = text
+            .lines()
+            .filter(|line| line.starts_with("dynamo_global_frontend_pool_load_known{"))
+            .count();
+        assert_eq!(load_known_count, 3);
+        let cap_a_stepped = format!(
+            r#"dynamo_global_frontend_pool_capacity{{pool="{} ({}#2)",region="east"}}"#,
+            slash_a.name, slash_a.id
+        );
+        let cap_spoof = format!(
+            r#"dynamo_global_frontend_pool_capacity{{pool="{}",region="east"}}"#,
+            spoof_plain.name
+        );
+        assert_eq!(sample(&text, &cap_a_stepped), Some("32"));
+        assert_eq!(sample(&text, &cap_b), Some("64"));
+        assert_eq!(sample(&text, &cap_spoof), Some("16"));
     }
 }
