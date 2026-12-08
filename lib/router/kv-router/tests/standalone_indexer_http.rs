@@ -807,6 +807,7 @@ async fn peer_dump_is_applied_before_buffered_zmq_removal() {
             BLOCK_SIZE,
             None,
             false,
+            false,
         )
         .await
         .expect("register deferred listener");
