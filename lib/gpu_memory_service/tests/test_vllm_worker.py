@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import logging
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -103,3 +104,46 @@ def test_v1_backend_accepts_level_1_suspend():
     backend._client.suspend.assert_called_once_with()
     with pytest.raises(ValueError):
         backend.suspend({0})
+
+
+@pytest.fixture
+def bare_gms_logger(monkeypatch):
+    """Clear the GMS logger's handlers, restoring them afterwards."""
+    gms = logging.getLogger("gpu_memory_service")
+    monkeypatch.setattr(gms, "handlers", [])
+    monkeypatch.setattr(gms, "propagate", True)
+    monkeypatch.setattr(gms, "level", logging.NOTSET)
+    return gms
+
+
+def test_gms_logs_go_through_vllm_handlers_in_a_rank_process(
+    bare_gms_logger, monkeypatch
+):
+    # pytest's own log capture adds root handlers for the test call.
+    monkeypatch.setattr(logging.getLogger(), "handlers", [])
+    handler = logging.NullHandler()
+    monkeypatch.setattr(logging.getLogger("vllm"), "handlers", [handler])
+    monkeypatch.setattr(logging.getLogger("vllm"), "level", logging.INFO)
+    gms_v1_worker.route_gms_logs_to_vllm()
+    assert bare_gms_logger.handlers == [handler]
+    assert bare_gms_logger.level == logging.INFO
+    assert bare_gms_logger.propagate is False
+
+
+def test_gms_logs_keep_a_configured_root(bare_gms_logger, monkeypatch):
+    monkeypatch.setattr(logging.getLogger(), "handlers", [logging.NullHandler()])
+    gms_v1_worker.route_gms_logs_to_vllm()
+    assert bare_gms_logger.handlers == []
+    assert bare_gms_logger.propagate is True
+
+
+def test_init_device_routes_gms_logs_first(monkeypatch):
+    route = Mock()
+    monkeypatch.setattr(gms_v1_worker, "route_gms_logs_to_vllm", route)
+    worker = object.__new__(gms_v1_worker.GMSV1Worker)
+    worker.vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(enable_sleep_mode=False)
+    )
+    with pytest.raises(RuntimeError, match="sleep mode"):
+        worker.init_device()
+    route.assert_called_once_with()

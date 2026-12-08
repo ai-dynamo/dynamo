@@ -8,10 +8,27 @@ Dynamo selects this worker when ``DYN_GMS_USE_V1=true``.
 
 from __future__ import annotations
 
+import logging
 from contextlib import AbstractContextManager
 
 from gpu_memory_service.v1.integrations.vllm.backend import BACKEND_NAME
 from vllm.v1.worker.gpu_worker import Worker
+
+
+def route_gms_logs_to_vllm() -> None:
+    """Give GMS's loggers vLLM's handlers in a process that configured no root.
+
+    vLLM's rank processes configure only the ``vllm`` logger, so GMS's INFO
+    lines would be dropped and its warnings printed without level or time.
+    """
+    gms = logging.getLogger("gpu_memory_service")
+    if logging.getLogger().handlers or gms.handlers:
+        return
+    vllm = logging.getLogger("vllm")
+    for handler in vllm.handlers:
+        gms.addHandler(handler)
+    gms.setLevel(vllm.level)
+    gms.propagate = False
 
 
 class GMSV1Worker(Worker):
@@ -24,6 +41,7 @@ class GMSV1Worker(Worker):
         return super()._get_sleep_mode_backend()
 
     def init_device(self) -> None:
+        route_gms_logs_to_vllm()
         model_config = self.vllm_config.model_config
         if not model_config.enable_sleep_mode:
             raise RuntimeError("GMS V1 requires vLLM sleep mode")
