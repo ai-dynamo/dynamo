@@ -359,7 +359,7 @@ impl ActionEngine for Policy {
         let stream = async_stream::stream! {
             yield ActionResponse::from_data(ActionFrame::binary(info.metadata));
             // Stock clients match replies to requests by order. Each stock frame, and a
-            // frame that ends the session, takes a turn in arrival order and waits for the
+            // frame this engine rejects, takes a turn in arrival order and waits for the
             // turn before it. The turn is taken while the frame is mapped, because the order
             // in which the buffered futures are first polled is not specified. Tagged
             // requests take no turn: they can return a busy or superseded status while an
@@ -368,9 +368,14 @@ impl ActionEngine for Policy {
             // Limit both outstanding observations and buffered replies per robot.
             let replies = input.enumerate().map(|(index, frame)| {
                 let client = client.clone();
+                let client_close = frame.kind == ActionFrameKind::Close;
                 let request = PolicyRequest::decode(frame, &session, index as u64);
                 let turn = match &request {
                     Ok(request) if request.tagged => None,
+                    // The client's own Close ends the session at once. The route forwards
+                    // nothing after it, so a turn would only keep earlier forwards running
+                    // for replies that are dropped.
+                    Err(_) if client_close => None,
                     _ => {
                         let (done, next) = oneshot::channel::<()>();
                         Some((last_turn.replace(next), done))

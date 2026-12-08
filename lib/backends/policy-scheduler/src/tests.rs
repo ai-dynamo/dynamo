@@ -331,28 +331,48 @@ async fn pipelined_stock_observations_are_answered_in_order() {
     }
 }
 
+/// A session over `frames`, past its metadata frame.
+async fn session(policy: &Policy, frames: [ActionFrame; 2]) -> ManyOut<ActionResponse> {
+    let frames = futures::stream::iter(frames);
+    let mut session = policy
+        .generate(Context::new(RequestStream::new(Box::pin(frames))))
+        .await
+        .unwrap();
+    let metadata = session.next().await.unwrap().0.data.unwrap();
+    assert_eq!(metadata.data.as_ref(), b"a", "metadata comes first");
+    session
+}
+
 #[tokio::test]
-async fn a_frame_that_ends_the_session_waits_for_earlier_stock_replies() {
+async fn a_rejected_frame_waits_for_earlier_stock_replies() {
     let (client, _) = replica(b"a", 1).await;
-    let ends = [
-        ActionFrame::text("not MessagePack"),
-        ActionFrame::close(Some(1000), None),
-    ];
-    for end in ends {
-        let policy = pool("test", vec![client.clone()]);
-        let frames = futures::stream::iter([stock("slow"), end]);
-        let mut session = policy
-            .generate(Context::new(RequestStream::new(Box::pin(frames))))
-            .await
-            .unwrap();
-        let mut reply = async || session.next().await.unwrap().0.data.unwrap();
-        assert_eq!(reply().await.data.as_ref(), b"a", "metadata comes first");
-        assert!(
-            reply().await.data.ends_with(b"slow"),
-            "the Close must not overtake the reply to the stock observation"
-        );
-        assert_eq!(reply().await.kind, ActionFrameKind::Close);
-    }
+    let policy = pool("test", vec![client]);
+    let rejected = ActionFrame::text("not MessagePack");
+    let mut session = session(&policy, [stock("slow"), rejected]).await;
+    let mut reply = async || session.next().await.unwrap().0.data.unwrap();
+    assert!(
+        reply().await.data.ends_with(b"slow"),
+        "the Close must not overtake the reply to the stock observation"
+    );
+    let close = reply().await;
+    assert_eq!(
+        (close.kind, close.code),
+        (ActionFrameKind::Close, Some(1003))
+    );
+}
+
+#[tokio::test]
+async fn a_client_close_ends_the_session_at_once() {
+    let (client, _) = replica(b"a", 1).await;
+    let policy = pool("test", vec![client]);
+    // The scheduler never answers the observation; its reply could not be sent anyway.
+    let close = ActionFrame::close(Some(1000), None);
+    let mut session = session(&policy, [stock("hang"), close]).await;
+    let ended = tokio::time::timeout(Duration::from_secs(1), session.next())
+        .await
+        .expect("a client Close must not wait for a stock reply");
+    assert_eq!(ended.unwrap().0.data.unwrap().kind, ActionFrameKind::Close);
+    assert!(session.next().await.is_none());
 }
 
 #[tokio::test]
