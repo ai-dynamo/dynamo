@@ -7,6 +7,7 @@ import asyncio
 import hashlib
 import logging
 import os
+import signal
 import sys
 from collections.abc import Mapping
 
@@ -65,9 +66,26 @@ async def _shutdown_relay(relay: PoolRelay, *, classify_host_failure: bool) -> N
         _handle_relay_shutdown(await relay.health())
 
 
+def _stop_on_sigterm() -> asyncio.Future[object]:
+    """Return a future that completes on SIGTERM.
+
+    A container runs the Relay as PID 1, and the kernel drops a SIGTERM that
+    PID 1 has no handler for.
+    """
+    sigterm = asyncio.Event()
+
+    def on_sigterm() -> None:
+        logger.info("SIGTERM received; stopping Pool Relay")
+        sigterm.set()
+
+    asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, on_sigterm)
+    return schedule_awaitable(sigterm.wait())
+
+
 @dynamo_worker()
 async def worker(runtime: DistributedRuntime) -> None:
     args = parse_args()
+    stop = _stop_on_sigterm()
     namespace = os.environ.get("DYN_NAMESPACE", "dynamo")
     relay_endpoint = runtime.endpoint(f"{namespace}.pool_relay.control")
     relay = PoolRelay(
@@ -146,7 +164,7 @@ async def worker(runtime: DistributedRuntime) -> None:
                 )
             )
         )
-        await monitor_relay(relay, endpoint_tasks)
+        await monitor_relay(relay, [*endpoint_tasks, stop])
     finally:
         classify_host_failure = sys.exc_info()[0] is None
         for task in endpoint_tasks:
