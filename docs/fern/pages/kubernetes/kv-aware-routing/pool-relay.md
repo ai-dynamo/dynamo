@@ -381,6 +381,12 @@ protected listener through your network ingress. Keep its upstream connection HT
 and allow long-lived server streams. See the
 [gRPC contract](https://github.com/ai-dynamo/dynamo/blob/main/lib/global/pool-relay/src/docs/grpc-contract.md)
 for message sizes, reconnect behavior, and error reasons.
+Within one trusted network whose clusters route each other's pod addresses, the Kubernetes
+Multi-Cluster Services API can make a Relay Service visible in the other clusters instead; see
+[Deploy Multi-Cluster Services](multi-cluster-services.md) and the next section. The Global
+Discovery Service finds a pool by its Service name, `<DGD name>-pool-relay` with the default
+`--pool-service-suffix`, so it does not find the `pool-relay` Service of the manifest above. Export
+the operator's `<DGD name>-pool-relay` Service, or name a Service you create yourself that way.
 
 ### Export to Other Clusters with MCS
 
