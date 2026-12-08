@@ -361,9 +361,10 @@ class RouterArgGroup(ArgGroup):
                 "Deprecated; will be removed in v1.7. Use --active-prefill-tokens-threshold-frac. "
                 "Literal token count threshold for determining when a worker is considered busy "
                 "based on prefill token utilization. When active prefill tokens exceed this "
-                "threshold, the worker is marked as busy. With --router-mode kv, the request's "
-                "own prompt tokens not cached on the worker count, and a worker with no active "
-                "prefill tokens is never busy. Setting a numeric value enables this "
+                "threshold, the worker is marked as busy. With --router-mode kv and prefill "
+                "tracking on, the request's own prompt tokens not cached on the worker count, and "
+                "a worker with no active prefill tokens is never prefill-busy. Setting a numeric "
+                "value enables this "
                 "rejection check. Unset by default; pass 'None' to disable it. Uses OR logic "
                 "with --active-prefill-tokens-threshold-frac."
             ),
@@ -377,9 +378,10 @@ class RouterArgGroup(ArgGroup):
             default=None,
             help=(
                 "Fraction of max_num_batched_tokens for busy detection. Worker is busy when "
-                "active_prefill_tokens > frac * max_num_batched_tokens. With --router-mode kv, "
-                "the request's own prompt tokens not cached on the worker count, and a worker "
-                "with no active prefill tokens is never busy. Setting a numeric value "
+                "active_prefill_tokens > frac * max_num_batched_tokens. With --router-mode kv "
+                "and prefill tracking on, the request's own prompt tokens not cached on the "
+                "worker count, and a worker with no active prefill tokens is never prefill-busy. "
+                "Setting a numeric value "
                 "enables this rejection check. Unset by default; pass 'None' to disable it. Uses "
                 "OR logic with --active-prefill-tokens-threshold."
             ),

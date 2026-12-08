@@ -40,8 +40,8 @@ The scheduler supplies `QueueLane` and answers each head with a `LaneCheck`: `Di
 `Blocked(reason)`; a `bool` answer blocks on capacity. A head whose eligible workers are the
 class's, with no pin, allow-list, LoRA, required taint, or exclusive target, is refused as
 `SharedCapacity`:
-every such head gets the same answer, so the group keeps its own order and a capacity recheck
-asks only its best head. Refused, nothing else is visited. Allowed, that one lane is promoted to
+the group keeps its own order and a capacity recheck asks only its best head, the others
+waiting behind it. Refused, nothing else is visited. Allowed, that one lane is promoted to
 the candidates as the group's stand-in and the rest stay where they are: one free slot admits
 one head. When the stand-in dispatches, the next best is promoted in its place, so n free slots
 admit n heads in n passes at one ask each; refused for the shared reason, the slot is gone and

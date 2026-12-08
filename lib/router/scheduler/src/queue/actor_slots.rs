@@ -112,7 +112,7 @@ impl<P: SequencePublisher + 'static> ActorSlots<P> {
     pub(super) fn record_full_ranks_at(
         &self,
         decay_now: Instant,
-        ranks: impl IntoIterator<Item = WorkerWithDpRank>,
+        ranks: impl IntoIterator<Item = (WorkerWithDpRank, usize)>,
         full_ranks: &mut FullRankCounts,
     ) {
         self.tracker

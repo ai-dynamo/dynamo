@@ -63,7 +63,7 @@ pub use dynamo_kv_indexer::IndexerPolicy;
 // What the frontend host (lib/frontend/llm) names beyond the lists above.
 pub use crate::filter::{RoutingEligibility, WorkerEligibilityError};
 pub use crate::overlap::{CacheHitEstimates, cache_hit_estimates_from_tiered_matches};
-pub use crate::prefill_load::effective_prefill_tokens;
+pub use crate::prefill_load::{PromptPrefill, effective_prefill_tokens};
 pub use crate::queue::{BookingHandle, SchedulerBookingCleanup};
 pub use crate::types::WorkerIdSet;
 pub use crate::types::{

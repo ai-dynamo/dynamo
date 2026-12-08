@@ -75,7 +75,8 @@ With `--router-mode kv`, the router judges the prefill checks for each request:
 `request_uncached_tokens` is the request's own prompt tokens not already cached on that rank, so a
 rank just under a threshold does not take a prompt that would carry it far past. A rank with no active
 prefill tokens is never prefill-busy, so a prompt larger than the threshold still runs on an idle
-worker. Other router modes judge the load that workers publish, with `request_uncached_tokens` of 0.
+worker. With `--no-router-track-prefill-tokens`, `request_uncached_tokens` is 0. Other router modes
+judge the load that workers publish, with `request_uncached_tokens` of 0.
 
 Decode-block rejection depends on the KV router worker-load path. `--router-mode kv` initializes that
 path. `--router-track-output-blocks` adds generated output tokens to the router's observed active-block

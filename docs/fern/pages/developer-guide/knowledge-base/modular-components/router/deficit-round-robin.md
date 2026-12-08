@@ -149,10 +149,11 @@ blocked shared head. A sessionless pinned request whose worker is full waits in
 that worker's lane and holds only the requests pinned to the same worker. A
 keyed lane does not search past its own blocked head, and a blocked lane does
 not prevent another lane, or a dispatchable shared head, from competing for the
-class. Heads that may run on any of the class's workers are the exception: when
-the best of them has no room for its own prompt, the others wait behind it until
-capacity changes, so smaller prompts do not keep passing a larger one. The
-class's queue policy is not bypassed within any individual lane.
+class. Heads that may run on any of the class's workers are each judged on their
+own prompt, so a smaller prompt that fits can go while a larger one waits. Lanes
+of such heads that are refused wait as one group in their own order: a capacity
+change asks only the best of them, and the others wait behind it. The class's
+queue policy is not bypassed within any individual lane.
 
 New arrivals also join an existing backlog in their resolved class instead of
 bypassing queued work. Queue limits, ordering, and DRR charging apply equally

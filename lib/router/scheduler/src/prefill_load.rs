@@ -3,7 +3,9 @@
 
 use std::time::Duration;
 
-use dynamo_slot_tracker::PrefillLoadHint;
+use dynamo_router_protocol::worker::WorkerWithDpRank;
+use dynamo_slot_tracker::{PrefillLoadHint, PrefillTokenDeltas};
+use rustc_hash::FxHashMap;
 
 pub trait PrefillLoadEstimator: Send + Sync {
     fn predict_prefill_duration(
@@ -16,6 +18,62 @@ pub trait PrefillLoadEstimator: Send + Sync {
 
 pub fn effective_prefill_tokens(isl_tokens: usize, weighted_cached_tokens: usize) -> usize {
     isl_tokens.saturating_sub(weighted_cached_tokens.min(isl_tokens))
+}
+
+/// A request's prompt as booking counts it on each rank: the prompt tokens not cached there,
+/// or none when its prefill is not tracked.
+#[derive(Clone, Copy)]
+pub struct PromptPrefill<'a> {
+    isl_tokens: usize,
+    tracked: bool,
+    cached_tokens: &'a FxHashMap<WorkerWithDpRank, usize>,
+}
+
+impl<'a> PromptPrefill<'a> {
+    /// A prompt of `isl_tokens` with `cached_tokens` of it cached on each rank that holds some;
+    /// `tracked` is whether booking counts its prefill.
+    pub fn new(
+        isl_tokens: usize,
+        tracked: bool,
+        cached_tokens: &'a FxHashMap<WorkerWithDpRank, usize>,
+    ) -> Self {
+        Self {
+            isl_tokens,
+            tracked,
+            cached_tokens,
+        }
+    }
+
+    /// The tokens booking adds to `worker`.
+    pub fn tokens_for(self, worker: WorkerWithDpRank) -> usize {
+        if !self.tracked {
+            return 0;
+        }
+        let cached = self.cached_tokens.get(&worker).copied().unwrap_or(0);
+        effective_prefill_tokens(self.isl_tokens, cached)
+    }
+
+    /// The fewest tokens booking adds to any rank.
+    pub fn fewest_tokens(self) -> usize {
+        if !self.tracked {
+            return 0;
+        }
+        let most_cached = self.cached_tokens.values().copied().max().unwrap_or(0);
+        effective_prefill_tokens(self.isl_tokens, most_cached)
+    }
+
+    /// [`Self::tokens_for`] for every rank, as one value a pass over the ranks keeps.
+    pub fn deltas(self) -> PrefillTokenDeltas {
+        if !self.tracked {
+            return PrefillTokenDeltas::none();
+        }
+        let by_worker = self
+            .cached_tokens
+            .iter()
+            .map(|(&worker, &cached)| (worker, effective_prefill_tokens(self.isl_tokens, cached)))
+            .collect();
+        PrefillTokenDeltas::new(self.isl_tokens, by_worker)
+    }
 }
 
 pub fn prefill_load_hint_from_effective_tokens(

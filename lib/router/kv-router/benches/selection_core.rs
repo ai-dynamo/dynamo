@@ -249,17 +249,18 @@ fn core_with_config(
 /// measures the reject check itself on the selection path. It runs without KV events and
 /// its workers register no event endpoint: the check never reads the cache, and in
 /// `cargo test` mode every 4096-worker core that listens holds thousands of sockets until
-/// the process exits. With `target`, the class-queue gate is on too and worker 1 holds the
-/// prompt, so a request that targets worker 1 is judged at the gate on its cached tokens.
+/// the process exits. With `cached_on` above zero, the class-queue gate is on too and workers
+/// 1 to `cached_on` hold the prompt, so a request that targets worker 1 is judged at the gate
+/// on its cached tokens.
 fn core_with_reject_thresholds(
     runtime: &tokio::runtime::Runtime,
     workers: u64,
     reject: bool,
-    target: bool,
+    cached_on: u64,
 ) -> SelectionCore {
     let config = KvRouterConfig {
         use_kv_events: false,
-        router_queue_threshold: target.then_some(1.0),
+        router_queue_threshold: (cached_on > 0).then_some(1.0),
         ..Default::default()
     };
     let reject_thresholds = reject.then(|| {
@@ -282,9 +283,11 @@ fn core_with_reject_thresholds(
     )
     .expect("core");
     upsert_workers(runtime, &core, workers, false, false);
-    if target {
-        runtime.block_on(seed_prefix(&core, 1, usize::MAX));
-    }
+    runtime.block_on(async {
+        for worker_id in 1..=cached_on {
+            seed_prefix(&core, worker_id, usize::MAX).await;
+        }
+    });
     core
 }
 
@@ -500,19 +503,22 @@ fn bench_queue_gate(c: &mut Criterion) {
 /// The host's reject thresholds on the selection path: with `reject_on` the queue judges
 /// every eligible worker's ranks before selecting; nothing is ever shed. `reject_on_target`
 /// adds the class-queue gate and an exclusive affinity target on a worker that holds the
-/// prompt, so the gate also judges every rank for each head, on its cached tokens.
+/// prompt, so the gate also judges the target's ranks for each head, on its cached tokens;
+/// in `reject_on_target_cached_everywhere` every worker holds the prompt.
 fn bench_reject_thresholds(c: &mut Criterion) {
     let mut group = c.benchmark_group("selection_core/select_and_reserve_then_free");
     group.measurement_time(Duration::from_secs(5));
     group.throughput(Throughput::Elements(1));
     for &workers in &[64u64, 512, 4096] {
-        for (name, reject, target) in [
-            ("no_hints_reject_off", false, false),
-            ("no_hints_reject_on", true, false),
-            ("no_hints_reject_on_target", true, true),
+        for (name, reject, cached_on) in [
+            ("no_hints_reject_off", false, 0),
+            ("no_hints_reject_on", true, 0),
+            ("no_hints_reject_on_target", true, 1),
+            ("no_hints_reject_on_target_cached_everywhere", true, workers),
         ] {
             let runtime = runtime();
-            let core = core_with_reject_thresholds(&runtime, workers, reject, target);
+            let core = core_with_reject_thresholds(&runtime, workers, reject, cached_on);
+            let target = cached_on > 0;
             let mut sequence = 0u64;
             group.bench_with_input(BenchmarkId::new(name, workers), &core, |b, core| {
                 b.iter(|| {

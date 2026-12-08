@@ -67,7 +67,7 @@ use dynamo_slot_tracker::{
     ActiveSequencesMultiWorker, SequenceError, SequencePublisher, SequenceRequest,
     WorkerLoadProjection, WorkerLoadReader,
 };
-use dynamo_slot_tracker::{BusyThresholds, FullRankCounts};
+use dynamo_slot_tracker::{BusyThresholds, FullRankCounts, PrefillTokenDeltas};
 use dynamo_worker_selection::WorkerInputs;
 use dynamo_worker_selection::{RuntimePolicyConfig, RuntimePolicyError, RuntimePolicyUpdate};
 use dynamo_worker_selection::{SelectionTrace, SelectionTraceSpec};
@@ -339,28 +339,35 @@ fn reject_limits(provider: Option<&RejectThresholdsProvider>) -> Option<BusyThre
         .filter(BusyThresholds::is_configured)
 }
 
-/// Every rank of `worker_id`, which the reject skip judges as a whole.
+/// Every rank of `worker_id`, which the reject skip judges as a whole, with the tokens
+/// `request` adds to it.
 fn worker_ranks<C: WorkerConfigLike>(
     configs: &HashMap<WorkerId, C>,
     worker_id: WorkerId,
-) -> impl Iterator<Item = WorkerWithDpRank> + '_ {
+    request: &SchedulingRequest,
+) -> impl Iterator<Item = (WorkerWithDpRank, usize)> {
     let ranks = configs.get(&worker_id).map_or(0..0, |config| {
         let start = config.data_parallel_start_rank();
         start..start.saturating_add(config.data_parallel_size())
     });
-    ranks.map(move |rank| WorkerWithDpRank::new(worker_id, rank))
+    let prompt = request.prompt_prefill();
+    ranks.map(move |rank| {
+        let worker = WorkerWithDpRank::new(worker_id, rank);
+        (worker, prompt.tokens_for(worker))
+    })
 }
 
-/// Starts a pass over the ranks judged against `limits` for `request`: the counts to record
-/// full ranks into, or None with the counts emptied when there is nothing to judge.
-fn reset_full_ranks<'a>(
-    counts: &'a mut FullRankCounts,
+/// Starts a pass over the ranks judged against `limits` for a request that adds
+/// `request_tokens` to them: the counts to record full ranks into, or None with the counts
+/// emptied when there is nothing to judge.
+fn reset_full_ranks(
+    counts: &mut FullRankCounts,
     limits: Option<BusyThresholds>,
-    request: &SchedulingRequest,
-) -> Option<&'a mut FullRankCounts> {
+    request_tokens: impl FnOnce() -> PrefillTokenDeltas,
+) -> Option<&mut FullRankCounts> {
     match limits {
         Some(limits) => {
-            counts.reset(limits, request.prefill_token_deltas());
+            counts.reset(limits, request_tokens());
             Some(counts)
         }
         None => {
@@ -371,8 +378,9 @@ fn reset_full_ranks<'a>(
 }
 
 /// Whether every eligible rank is past `limits` once it takes `request`'s tokens for it,
-/// judged on the same `LOAD` row worker selection reads. `room` is a rank to ask first, and
-/// holds the rank found with room when the scan finds one.
+/// judged on the same `LOAD` row worker selection reads: if so, the most tokens the request
+/// adds to any of them, else None. `room` is a rank to ask first, and holds the rank found
+/// with room when the scan finds one.
 fn all_eligible_workers_full<C: WorkerConfigLike>(
     worker_loads: &WorkerLoadReader<'_>,
     configs: &HashMap<WorkerId, C>,
@@ -380,44 +388,41 @@ fn all_eligible_workers_full<C: WorkerConfigLike>(
     eligibility: RoutingEligibility<'_>,
     request: &SchedulingRequest,
     room: &mut Option<WorkerWithDpRank>,
-) -> bool {
-    let has_room = |worker: WorkerWithDpRank, config: &C| {
+) -> Option<usize> {
+    let prompt = request.prompt_prefill();
+    let has_room = |worker: WorkerWithDpRank, config: &C, tokens: usize| {
         let load =
             WorkerLoadInput::from_observed(worker_loads.get(worker), WorkerLoadProjection::default);
-        limits.has_room(
-            &load,
-            WorkerCapacity::of(config),
-            request.prefill_tokens_for(worker),
-        )
+        limits.has_room(&load, WorkerCapacity::of(config), tokens)
     };
 
     if let Some(worker) = eligibility.pinned_worker() {
-        let Ok(config) = eligibility.validate_worker_rank(configs, worker) else {
-            return false;
-        };
-        return !has_room(worker, config);
+        let config = eligibility.validate_worker_rank(configs, worker).ok()?;
+        let tokens = prompt.tokens_for(worker);
+        return (!has_room(worker, config, tokens)).then_some(tokens);
     }
 
     // Only where to look first is kept: the rank's load is read again and judged on this
     // request's own tokens, since frees and peer bookings can land between two heads.
     if let Some(worker) = *room
         && let Ok(config) = eligibility.validate_worker_rank(configs, worker)
-        && has_room(worker, config)
+        && has_room(worker, config, prompt.tokens_for(worker))
     {
-        return false;
+        return None;
     }
 
-    let mut checked_any = false;
+    let mut most_tokens = None;
     let has_available = eligibility.any_eligible_worker_rank(configs, |worker, config| {
-        checked_any = true;
-        let fits = has_room(worker, config);
+        let tokens = prompt.tokens_for(worker);
+        most_tokens = most_tokens.max(Some(tokens));
+        let fits = has_room(worker, config, tokens);
         if fits {
             *room = Some(worker);
         }
         fits
     });
 
-    checked_any && !has_available
+    most_tokens.filter(|_| !has_available)
 }
 
 /// How [`SchedulerQueueActor::admit_one`] ended. Only an admitted request spends its DRR
@@ -548,11 +553,12 @@ struct SchedulerQueueActor<P: SequencePublisher, C: WorkerConfigLike, Sel: Worke
     /// counted per worker. Refilled by `with_projected_loads`; empty while nothing is full.
     full_ranks: FullRankCounts,
     gate_full_ranks: FullRankCounts,
-    /// Per class, within one dispatch pass: whether an unconstrained head, one with no pin,
-    /// allowed set, LoRA, or exclusive target, found no eligible rank with room for its own
-    /// tokens. Every other such head in the class waits behind that refusal, so a capacity
-    /// change walks the ranks once per class rather than once per blocked lane.
-    class_full: Vec<bool>,
+    /// Per class, within one dispatch pass: the fewest tokens an unconstrained head, one with
+    /// no pin, allowed set, LoRA, or exclusive target, was refused at, counted as the most it
+    /// would add to an eligible rank. Room only shrinks as a head's tokens grow, so another
+    /// such head that adds at least as many to every rank is refused without walking the
+    /// ranks, whichever order the queue asks heads in.
+    class_refused_at: Vec<Option<usize>>,
     /// Per class, within one dispatch pass: the rank where an unconstrained head last found
     /// room. The class's next unconstrained head asks it first, on its own tokens, so heads
     /// of one size walk the ranks once per class rather than once per lane.
@@ -805,7 +811,7 @@ impl<
             projected_loads: FxHashMap::default(),
             full_ranks: FullRankCounts::default(),
             gate_full_ranks: FullRankCounts::default(),
-            class_full: Vec::new(),
+            class_refused_at: Vec::new(),
             class_room: Vec::new(),
             reread_ranks: Vec::new(),
             block_size,
@@ -1085,11 +1091,11 @@ impl<
             && !request.overlap.effective_cached_tokens.is_empty()
             && let Some(limits) = reject_limits(self.reject_thresholds.as_ref())
         {
-            full_ranks.reset(limits, request.prefill_token_deltas());
+            full_ranks.reset(limits, PrefillTokenDeltas::none());
             let configs = self.workers_with_configs.borrow();
             self.slots.record_full_ranks_at(
                 Instant::now(),
-                worker_ranks(&configs, target.worker_id),
+                worker_ranks(&configs, target.worker_id, request),
                 &mut full_ranks,
             );
         }
@@ -3559,7 +3565,7 @@ mod tests {
             projected_loads: FxHashMap::with_capacity_and_hasher(8, Default::default()),
             full_ranks: FullRankCounts::default(),
             gate_full_ranks: FullRankCounts::default(),
-            class_full: Vec::new(),
+            class_refused_at: Vec::new(),
             class_room: Vec::new(),
             reread_ranks: Vec::new(),
             block_size: 16,
@@ -5340,6 +5346,31 @@ mod tests {
         assert_eq!(response.unwrap().best_worker, a);
     }
 
+    #[tokio::test]
+    async fn class_refusal_holds_only_heads_that_add_as_many_tokens() {
+        let profile = PolicyProfile::synthetic(Some(0.5), RouterQueuePolicy::Fcfs);
+        let (queue, _slots, _cfg_tx) =
+            make_queue_with_profile_sender_and_reject(1, 16, 100, profile, None);
+        hold_on(&queue, "held", 0, 40).await;
+
+        // 16 cold tokens on top of 40 pass the 50-token mark: the shared head waits.
+        let (large, mut large_rx) = make_request("large", 16);
+        queue.enqueue(large).await;
+        assert!(large_rx.try_recv().is_err());
+
+        // The pass asks the shared heap first and refuses it. The higher-priority keyed head
+        // adds 8, which fits, so that refusal does not hold it.
+        let (mut small, mut small_rx) = make_request("small", 8);
+        small.caller_hints.strict_priority = 1;
+        in_session(&mut small, "session");
+        queue.enqueue_keyed_by_session_for_test(small).await;
+        let response = small_rx
+            .try_recv()
+            .expect("the smaller head must not wait behind the larger one's refusal");
+        assert_eq!(response.unwrap().best_worker, WorkerWithDpRank::new(0, 0));
+        assert!(large_rx.try_recv().is_err());
+    }
+
     /// Two workers with a 100-token prefill budget and `booked` prefill tokens held on each.
     async fn gate_room_fixture(
         booked: [usize; 2],
@@ -5391,6 +5422,7 @@ mod tests {
             request,
             room,
         )
+        .is_some()
     }
 
     #[tokio::test]

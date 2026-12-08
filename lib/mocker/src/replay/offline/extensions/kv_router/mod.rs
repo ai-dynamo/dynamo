@@ -37,18 +37,17 @@ use dynamo_router_protocol::identity::RoutingPartitionRef;
 use dynamo_router_protocol::session::SessionContext;
 use dynamo_router_protocol::worker::{WorkerId, WorkerWithDpRank};
 use dynamo_scheduler::host::{
-    CacheHitWeights, OverlapAnalysis, OverlapSignals, RoutingConstraints, ScheduleMode,
-    SchedulingContext, SchedulingRequest, TrackingHashAlgorithm, TrackingHashContext,
-    TrackingHashScope, WorkerCapacityExt, WorkerSelectionInput, WorkerSelector,
-    effective_prefill_tokens,
+    CacheHitWeights, OverlapAnalysis, OverlapSignals, PromptPrefill, RoutingConstraints,
+    ScheduleMode, SchedulingContext, SchedulingRequest, TrackingHashAlgorithm, TrackingHashContext,
+    TrackingHashScope, WorkerCapacityExt, WorkerConfigLike, WorkerSelectionInput, WorkerSelector,
 };
 use dynamo_session_affinity::host::{
     AcquireStep, AffinityError, AffinityLease, AffinityTarget, Hold, SessionAffinity,
     SessionAffinityConfig, subagent_group_affinity_id,
 };
 use dynamo_slot_tracker::host::{
-    ActiveSequencesMultiWorker, BusyRanksExt, PrefillLoadHint, PrefillTokenDeltas, SequenceRequest,
-    WorkerDpRange, WorkerLoadProjection,
+    ActiveSequencesMultiWorker, BusyRanksExt, PrefillLoadHint, SequenceRequest, WorkerDpRange,
+    WorkerLoadProjection,
 };
 use dynamo_tokens::SequenceHash;
 use dynamo_worker_selection::host::CallerHints;
@@ -574,19 +573,14 @@ impl PendingRequest {
         self.uuid.to_string()
     }
 
-    /// The prefill tokens booking this request adds to each rank, as
-    /// [`SchedulingRequest::prefill_token_deltas`] counts them.
-    fn prefill_token_deltas(&self) -> PrefillTokenDeltas {
-        if !self.track_prefill_tokens {
-            return PrefillTokenDeltas::none();
-        }
-        let by_worker = self
-            .overlap
-            .effective_cached_tokens
-            .iter()
-            .map(|(&worker, &cached)| (worker, effective_prefill_tokens(self.isl_tokens, cached)))
-            .collect();
-        PrefillTokenDeltas::new(self.isl_tokens, by_worker)
+    /// This request's prompt as booking counts it on each rank, as
+    /// [`SchedulingRequest::prompt_prefill`] counts it.
+    fn prompt_prefill(&self) -> PromptPrefill<'_> {
+        PromptPrefill::new(
+            self.isl_tokens,
+            self.track_prefill_tokens,
+            &self.overlap.effective_cached_tokens,
+        )
     }
 
     /// Build the selector input, moving `token_seq` and the KV fetch candidates
@@ -1786,40 +1780,52 @@ impl OfflineReplayRouter {
         let mut admissions = Vec::new();
         // Replay has no dispatch gate: capacity is the only reason a lane blocks.
         self.pending.recheck_blocked_lanes(RecheckScope::Capacity);
-        let mut class_room: Vec<Option<bool>> = vec![None; self.pending.class_count()];
+        let class_count = self.pending.class_count();
+        let mut class_room: Vec<Option<WorkerWithDpRank>> = vec![None; class_count];
+        let mut class_refused_at: Vec<Option<usize>> = vec![None; class_count];
         loop {
             // Most completions find an empty queue, which never consults the
             // predicate, so only snapshot worker loads once one is needed.
             let mut worker_loads = None;
             let slots = &self.slots;
             let workers = &self.workers_with_configs;
-            // Every head without an affinity target asks the same question of the same loads,
-            // so each class answers it once per pass rather than once per session lane.
+            // As in the live queue, within one pass the heads of a class without an affinity
+            // target share the rank where one found room, which the next asks first on its own
+            // tokens, and the fewest tokens one was refused at.
             class_room.fill(None);
+            class_refused_at.fill(None);
             let Some(popped) = self.pending.pop_next(|class_index, class, request| {
-                let unconstrained = request
+                if request
                     .affinity_hold
                     .as_ref()
                     .and_then(Hold::target)
-                    .is_none();
-                let shared = |room: bool| {
-                    if room {
-                        LaneCheck::Dispatch
-                    } else {
-                        LaneCheck::Blocked(BlockReason::SharedCapacity)
-                    }
-                };
-                if unconstrained && let Some(room) = class_room[class_index] {
-                    return shared(room);
+                    .is_some()
+                {
+                    let worker_loads = worker_loads
+                        .get_or_insert_with(|| slots.project_worker_loads(None, decay_now));
+                    return LaneCheck::from(!Self::request_workers_busy(
+                        worker_loads,
+                        workers,
+                        class,
+                        request,
+                    ));
+                }
+                let prompt = request.prompt_prefill();
+                if class_refused_at[class_index]
+                    .is_some_and(|refused_at| prompt.fewest_tokens() >= refused_at)
+                {
+                    return LaneCheck::Blocked(BlockReason::SharedCapacity);
                 }
                 let worker_loads =
                     worker_loads.get_or_insert_with(|| slots.project_worker_loads(None, decay_now));
-                let room = !Self::request_workers_busy(worker_loads, workers, class, request);
-                if unconstrained {
-                    class_room[class_index] = Some(room);
-                    return shared(room);
-                }
-                LaneCheck::from(room)
+                let room = &mut class_room[class_index];
+                let Some(tokens) = Self::all_ranks_full(worker_loads, workers, class, prompt, room)
+                else {
+                    return LaneCheck::Dispatch;
+                };
+                let refused_at = &mut class_refused_at[class_index];
+                *refused_at = Some(refused_at.map_or(tokens, |at| at.min(tokens)));
+                LaneCheck::Blocked(BlockReason::SharedCapacity)
             }) else {
                 break;
             };
@@ -1845,9 +1851,10 @@ impl OfflineReplayRouter {
         class: &PolicyClassConfig,
         request: &PendingRequest,
     ) -> bool {
-        let request_tokens = request.prefill_token_deltas();
+        let prompt = request.prompt_prefill();
         match request.affinity_hold.as_ref().and_then(Hold::target) {
             Some(target) => {
+                let request_tokens = prompt.deltas();
                 workers
                     .get(&target.worker_id)
                     .is_none_or(|config| match target.dp_rank {
@@ -1865,20 +1872,47 @@ impl OfflineReplayRouter {
                         ),
                     })
             }
-            None => Self::all_workers_busy_with(worker_loads, workers, class, &request_tokens),
+            None => Self::all_ranks_full(worker_loads, workers, class, prompt, &mut None).is_some(),
         }
     }
 
-    fn all_workers_busy_with(
+    /// Whether every rank is past the class's limits once it takes `prompt`'s tokens for it,
+    /// as the live queue's gate judges a head without a target: if so, the most tokens the
+    /// prompt adds to any rank, else None. `room` is a rank to ask first, and holds the rank
+    /// found with room when the scan finds one. With no workers every rank is full.
+    fn all_ranks_full(
         worker_loads: &FxHashMap<WorkerWithDpRank, WorkerLoadProjection>,
-        workers_with_configs: &HashMap<WorkerId, ReplayWorkerConfig>,
+        workers: &HashMap<WorkerId, ReplayWorkerConfig>,
         class: &PolicyClassConfig,
-        request_tokens: &PrefillTokenDeltas,
-    ) -> bool {
-        let limits = class.busy_thresholds;
-        workers_with_configs.iter().all(|(&worker_id, config)| {
-            limits.worker_is_full(worker_id, config, worker_loads, request_tokens)
-        })
+        prompt: PromptPrefill<'_>,
+        room: &mut Option<WorkerWithDpRank>,
+    ) -> Option<usize> {
+        let has_room = |worker: WorkerWithDpRank, config: &ReplayWorkerConfig, tokens: usize| {
+            let load = worker_loads.get(&worker).copied().unwrap_or_default();
+            class
+                .busy_thresholds
+                .has_room(&load, WorkerCapacity::of(config), tokens)
+        };
+        if let Some(worker) = *room
+            && let Some(config) = workers.get(&worker.worker_id)
+            && has_room(worker, config, prompt.tokens_for(worker))
+        {
+            return None;
+        }
+        let mut most_tokens = 0;
+        for (&worker_id, config) in workers {
+            let start = config.data_parallel_start_rank();
+            for dp_rank in start..start.saturating_add(config.data_parallel_size()) {
+                let worker = WorkerWithDpRank::new(worker_id, dp_rank);
+                let tokens = prompt.tokens_for(worker);
+                if has_room(worker, config, tokens) {
+                    *room = Some(worker);
+                    return None;
+                }
+                most_tokens = most_tokens.max(tokens);
+            }
+        }
+        Some(most_tokens)
     }
 
     fn snapshot_for(&self, request: &mut PendingRequest) -> QueueSnapshot {
@@ -2972,6 +3006,37 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![Uuid::from_u128(2)]
         );
+    }
+
+    #[test]
+    fn class_gate_judges_each_head_on_its_own_tokens() {
+        // Under a 32-token mark the worker keeps 20 prefill tokens once the 10-token request's
+        // prefill completes, so only the 8-token head fits, whichever lane it waits in. The
+        // keyed head has the higher priority.
+        for (shared_tokens, keyed_tokens) in [(16, 8), (8, 16)] {
+            let mut router =
+                OfflineReplayRouter::new(&queueing_args(), Some(queueing_router_config()), None, 1)
+                    .unwrap();
+            for (uuid, tokens) in [(1, 20), (2, 10)] {
+                let request = request_with_priorities(uuid, uuid as u32, tokens, 0, 0);
+                let effects = router.on_request_arrival(&request, None, 0.0).unwrap();
+                assert_eq!(effects.admissions.len(), 1);
+            }
+            let shared = request_with_priorities(3, 3, shared_tokens, 0, 0);
+            router.on_request_arrival(&shared, None, 0.0).unwrap();
+            let keyed = request_with_priorities(4, 4, keyed_tokens, 0, 1);
+            router
+                .on_request_arrival_for_session(&keyed, None, Some("session".to_string()), 0.0)
+                .unwrap();
+            assert_eq!(router.pending_count(), 2);
+
+            let drained = router
+                .on_prefill_completed(Uuid::from_u128(2), 1.0)
+                .unwrap();
+            let admitted: Vec<_> = drained.admissions.iter().map(|a| a.uuid).collect();
+            let small = if shared_tokens < keyed_tokens { 3 } else { 4 };
+            assert_eq!(admitted, vec![Uuid::from_u128(small)]);
+        }
     }
 
     #[test]

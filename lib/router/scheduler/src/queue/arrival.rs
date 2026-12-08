@@ -73,13 +73,13 @@ impl<
                     let full_ranks = reset_full_ranks(
                         &mut self.gate_full_ranks,
                         reject_limits(reject),
-                        &request,
+                        PrefillTokenDeltas::none,
                     );
                     if let Some(full_ranks) = full_ranks
                         && let Some(target) = request.affinity_target
                     {
                         let configs = self.workers_with_configs.borrow();
-                        let ranks = worker_ranks(&configs, target.worker_id);
+                        let ranks = worker_ranks(&configs, target.worker_id, &request);
                         self.slots
                             .record_full_ranks_at(decay_now, ranks, full_ranks);
                     }
@@ -99,6 +99,7 @@ impl<
                                 &request,
                                 &mut None,
                             )
+                            .is_some()
                         },
                     )
                 });

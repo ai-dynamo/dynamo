@@ -65,7 +65,7 @@ impl BusyThresholds {
 
     /// Whether `load` is under every configured limit for a rank of `capacity` once the rank
     /// takes `request_tokens`, the request's prompt tokens not cached on it. A rank with no
-    /// booked prefill tokens has room for a request of any size.
+    /// booked prefill tokens passes the prefill limits for a request of any size.
     #[inline]
     pub fn has_room<L: RankLoad>(
         &self,
@@ -211,7 +211,6 @@ impl FullRankCounts {
         self.full_rank_ids.clear();
     }
 
-    /// Whether the rank holding `load` has room for the request's tokens on it.
     #[inline]
     fn has_room(
         &self,
@@ -232,7 +231,20 @@ impl FullRankCounts {
         capacity: WorkerCapacity,
         projection: &WorkerLoadProjection,
     ) {
-        if !self.has_room(worker, capacity, projection) {
+        let request_tokens = self.request_tokens.tokens_for(worker);
+        self.record_with(worker, capacity, projection, request_tokens);
+    }
+
+    /// [`Self::record`] for a request that adds `request_tokens` to the rank.
+    #[inline]
+    pub(crate) fn record_with(
+        &mut self,
+        worker: WorkerWithDpRank,
+        capacity: WorkerCapacity,
+        projection: &WorkerLoadProjection,
+        request_tokens: usize,
+    ) {
+        if !self.limits.has_room(projection, capacity, request_tokens) {
             *self.full_ranks.entry(worker.worker_id).or_insert(0) += 1;
             self.full_rank_ids.push(worker);
         }

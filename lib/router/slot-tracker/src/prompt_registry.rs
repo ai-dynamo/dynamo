@@ -545,22 +545,23 @@ impl PromptRegistry {
         true
     }
 
-    /// Judge `ranks` alone at `decay_now` in `full_ranks`, starting its count over. A rank
-    /// that is not registered is skipped.
+    /// Judge `ranks` alone at `decay_now` in `full_ranks`, each for the request tokens paired
+    /// with it, starting its count over. A rank that is not registered is skipped.
     pub(super) fn record_full_ranks_at(
         &self,
         decay_now: Instant,
-        ranks: impl IntoIterator<Item = WorkerWithDpRank>,
+        ranks: impl IntoIterator<Item = (WorkerWithDpRank, usize)>,
         full_ranks: &mut FullRankCounts,
     ) {
         full_ranks.clear();
         let loads = self.loads.read();
-        for worker in ranks {
+        for (worker, request_tokens) in ranks {
             if let Some((index, load)) = loads.get_indexed(worker) {
-                full_ranks.record(
+                full_ranks.record_with(
                     worker,
                     loads.capacity_at(index),
                     &load.projection(decay_now, 0),
+                    request_tokens,
                 );
             }
         }
@@ -953,7 +954,11 @@ mod tests {
         assert_eq!(projections[&worker_a].active_decode_blocks, 7);
         let mut count_only = FullRankCounts::default();
         count_only.reset(limits, PrefillTokenDeltas::none());
-        registry.record_full_ranks_at(decay_now, [worker_a, worker_b, worker_c], &mut count_only);
+        registry.record_full_ranks_at(
+            decay_now,
+            [(worker_a, 0), (worker_b, 0), (worker_c, 0)],
+            &mut count_only,
+        );
         for worker_id in [1, 2, 3] {
             for dp_size in [1, 2] {
                 assert_eq!(
@@ -986,7 +991,11 @@ mod tests {
         assert!(full_ranks.worker_is_full(3, 1));
         assert!(!full_ranks.worker_is_full(3, 2), "one rank is counted once");
         assert_eq!(projections.len(), 2);
-        registry.record_full_ranks_at(decay_now, [worker_a, worker_b, worker_c], &mut count_only);
+        registry.record_full_ranks_at(
+            decay_now,
+            [(worker_a, 0), (worker_b, 0), (worker_c, 0)],
+            &mut count_only,
+        );
         for worker_id in [1, 2, 3] {
             for dp_size in [1, 2] {
                 assert_eq!(

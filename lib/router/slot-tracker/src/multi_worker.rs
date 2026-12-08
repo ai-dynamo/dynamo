@@ -1410,12 +1410,13 @@ impl<P: SequencePublisher + 'static> ActiveSequencesMultiWorker<P> {
         )
     }
 
-    /// Count `ranks` that are full from derived snapshots without materializing request load
-    /// rows; a rank that is not registered is skipped.
+    /// Count `ranks` that are full, each for the request tokens paired with it, from derived
+    /// snapshots without materializing request load rows; a rank that is not registered is
+    /// skipped.
     pub fn record_full_ranks_at(
         &self,
         decay_now: Instant,
-        ranks: impl IntoIterator<Item = WorkerWithDpRank>,
+        ranks: impl IntoIterator<Item = (WorkerWithDpRank, usize)>,
         full_ranks: &mut FullRankCounts,
     ) {
         self.prompt_registry

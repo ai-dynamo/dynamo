@@ -55,9 +55,9 @@ struct DispatchPass<'a, P: SequencePublisher, C> {
     gate_recheck_at: &'a Cell<Option<Instant>>,
     reject: Option<&'a RejectThresholdsProvider>,
     full_ranks: &'a mut FullRankCounts,
-    /// Per class, whether an unconstrained head was refused for capacity, a refusal its
-    /// other unconstrained heads share; all false as the pass starts.
-    class_full: &'a mut [bool],
+    /// Per class, the fewest tokens an unconstrained head was refused at, counted as the most
+    /// it would add to an eligible rank; all None as the pass starts.
+    class_refused_at: &'a mut [Option<usize>],
     /// Per class, the rank where an unconstrained head last found room, which the class's
     /// next unconstrained head asks first; all None as the pass starts.
     class_room: &'a mut [Option<WorkerWithDpRank>],
@@ -84,18 +84,24 @@ impl<P: SequencePublisher + 'static, C: WorkerConfigLike> DispatchPass<'_, P, C>
         let has_exclusive_target = self.eligibility.exclusive && target.is_some();
         let shared_answer =
             !has_exclusive_target && queued.eligibility_refresh.is_none() && unconstrained(request);
-        if shared_answer && self.class_full[class_index] {
+        if shared_answer
+            && self.class_refused_at[class_index]
+                .is_some_and(|refused_at| request.prompt_prefill().fewest_tokens() >= refused_at)
+        {
             return LaneCheck::Blocked(BlockReason::SharedCapacity);
         }
         if self.eligibility.exclusive
             && let Some(target) = target
-            && let Some(full_ranks) =
-                reset_full_ranks(self.full_ranks, reject_limits(self.reject), request)
+            && let Some(full_ranks) = reset_full_ranks(
+                self.full_ranks,
+                reject_limits(self.reject),
+                PrefillTokenDeltas::none,
+            )
         {
             let configs = self.workers.borrow();
             self.slots.record_full_ranks_at(
                 self.decay_now,
-                worker_ranks(&configs, target.worker_id),
+                worker_ranks(&configs, target.worker_id, request),
                 full_ranks,
             );
         }
@@ -105,6 +111,7 @@ impl<P: SequencePublisher + 'static, C: WorkerConfigLike> DispatchPass<'_, P, C>
         } else {
             &mut own_room
         };
+        let mut refused_tokens = None;
         let check = self.eligibility.with_refresh(
             request,
             target,
@@ -113,14 +120,15 @@ impl<P: SequencePublisher + 'static, C: WorkerConfigLike> DispatchPass<'_, P, C>
             false,
             queued.eligibility_refresh.as_ref(),
             |configs, routing, _, _, _| {
-                if !all_eligible_workers_full(
+                refused_tokens = all_eligible_workers_full(
                     &self.slots.worker_load_reader(self.decay_now),
                     configs,
                     class.busy_thresholds,
                     routing,
                     request,
                     room,
-                ) {
+                );
+                if refused_tokens.is_none() {
                     LaneCheck::Dispatch
                 } else if has_exclusive_target
                     && request.pinned_worker.is_none()
@@ -135,11 +143,14 @@ impl<P: SequencePublisher + 'static, C: WorkerConfigLike> DispatchPass<'_, P, C>
                 }
             },
         );
-        if shared_answer && check == LaneCheck::Blocked(BlockReason::Capacity) {
-            // Room depends on each head's own tokens, so only a refusal is shared: every
-            // unconstrained head of the class waits behind it, and the queue probes the best
-            // of them on the next capacity change.
-            self.class_full[class_index] = true;
+        if shared_answer
+            && check == LaneCheck::Blocked(BlockReason::Capacity)
+            && let Some(tokens) = refused_tokens
+        {
+            // Room only shrinks as a head's tokens grow, so the refusal holds for a head that
+            // adds at least as many to every rank, whichever order the queue asks heads in.
+            let refused_at = &mut self.class_refused_at[class_index];
+            *refused_at = Some(refused_at.map_or(tokens, |at| at.min(tokens)));
             return LaneCheck::Blocked(BlockReason::SharedCapacity);
         }
         check
@@ -188,8 +199,9 @@ impl<
         ) -> R,
     ) -> R {
         let gate_recheck_at = Cell::new(self.gate_recheck_at);
-        self.class_full.clear();
-        self.class_full.resize(self.pending.class_count(), false);
+        self.class_refused_at.clear();
+        self.class_refused_at
+            .resize(self.pending.class_count(), None);
         self.class_room.clear();
         self.class_room.resize(self.pending.class_count(), None);
         let mut pass = DispatchPass {
@@ -200,7 +212,7 @@ impl<
             gate_recheck_at: &gate_recheck_at,
             reject: self.reject_thresholds.as_ref(),
             full_ranks: &mut self.gate_full_ranks,
-            class_full: &mut self.class_full,
+            class_refused_at: &mut self.class_refused_at,
             class_room: &mut self.class_room,
             decay_now,
         };
