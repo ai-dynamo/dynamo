@@ -130,11 +130,11 @@ fn pool(model: &str, clients: Vec<Client>) -> Policy {
 
 /// A client whose every connection attempt is refused: a call on it fails as unavailable.
 fn down() -> Client {
-    let refused = tower::service_fn(|_: tonic::transport::Uri| async {
+    let connector = tower::service_fn(|_: tonic::transport::Uri| async {
         let refused = std::io::Error::from(std::io::ErrorKind::ConnectionRefused);
         Err::<hyper_util::rt::TokioIo<tokio::net::TcpStream>, _>(refused)
     });
-    Client::new(Endpoint::from_static("http://replica").connect_with_connector_lazy(refused))
+    Client::new(Endpoint::from_static("http://replica").connect_with_connector_lazy(connector))
 }
 
 /// A probe that answers with `estimate` after `delay` milliseconds, or never answers.
