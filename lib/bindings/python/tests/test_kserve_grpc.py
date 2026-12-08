@@ -3,7 +3,6 @@
 
 import asyncio
 import contextlib
-import queue
 from contextlib import asynccontextmanager
 from typing import Any, AsyncIterator, Optional, Tuple
 
@@ -172,36 +171,27 @@ async def test_model_config_missing_tensor_config_errors(tensor_service):
 async def test_python_async_engine_snapshots_reused_mutable_responses(tensor_service):
     """Snapshot each typed response before polling a reused Python object again."""
     import numpy as np
-    import tritonclient.grpc as grpcclient
+    import tritonclient.grpc.aio as grpcclient
 
     model_name = "tensor-reused-mutable"
-    async with tensor_service(model_name) as (host, port):
-        client = grpcclient.InferenceServerClient(url=f"{host}:{port}")
-        completed: queue.Queue = queue.Queue()
 
-        def callback(result, error):
-            completed.put(error if error is not None else result)
-
+    async def requests():
         input_data = np.array([1], dtype=np.int32)
         infer_input = grpcclient.InferInput("INPUT0", input_data.shape, "INT32")
         infer_input.set_data_from_numpy(input_data)
+        yield {
+            "model_name": model_name,
+            "inputs": [infer_input],
+            "parameters": {"reused_mutable": True},
+        }
 
-        client.start_stream(callback=callback)
-        try:
-            client.async_stream_infer(
-                model_name=model_name,
-                inputs=[infer_input],
-                parameters={"reused_mutable": True},
-            )
-            responses = [
-                await asyncio.to_thread(completed.get, True, 5) for _ in range(64)
-            ]
-        finally:
-            client.stop_stream()
-            client.close()
+    names = []
+    async with tensor_service(model_name) as (host, port):
+        async with grpcclient.InferenceServerClient(url=f"{host}:{port}") as client:
+            async for result, error in client.stream_infer(
+                requests(), stream_timeout=10
+            ):
+                assert error is None, error
+                names.append(result.get_response().model_name)
 
-    errors = [response for response in responses if isinstance(response, Exception)]
-    assert not errors
-    assert [response.get_response().model_name for response in responses] == [
-        f"{model_name}-{sequence}" for sequence in range(64)
-    ]
+    assert names == [f"{model_name}-{sequence}" for sequence in range(64)]
