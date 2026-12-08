@@ -59,7 +59,7 @@ from collections.abc import Mapping
 from contextlib import aclosing
 from dataclasses import dataclass, field
 from io import BytesIO
-from typing import Any, AsyncIterator, Dict, Literal, Optional, cast
+from typing import Any, AsyncGenerator, Dict, Literal, Optional, cast
 
 import numpy as np
 import soundfile as sf
@@ -857,7 +857,8 @@ class DiffusionFormatter:
 
         Args:
             request_id: Identifier included in the response.
-            message: What went wrong; the frontend puts it in the ``error`` frame.
+            message: What went wrong, in text that is safe to show the client:
+                the frontend puts it in the ``error`` frame as it is.
 
         Returns:
             Dict[str, Any]: Serialized failed ``NvVideosResponse``.
@@ -881,7 +882,7 @@ class DiffusionFormatter:
         fps: Any = None,
         gop_frames: Optional[int] = None,
         cancelled: Any = None,
-    ) -> AsyncIterator[Dict[str, Any]]:
+    ) -> AsyncGenerator[Dict[str, Any], None]:
         """Encode a generated clip as a CMAF stream, yielding tagged frames.
 
         The clip is already complete when this runs: what streams is the encode
@@ -1932,7 +1933,7 @@ class OutputFormatter:
         stage_output: Any,
         request_id: str,
         **ctx: Any,
-    ) -> AsyncIterator[Dict[str, Any]]:
+    ) -> AsyncGenerator[Dict[str, Any], None]:
         """Stream a diffusion stage's video as CMAF frames.
 
         Dispatches as ``format`` does, so a diffusion stage is streamed whether

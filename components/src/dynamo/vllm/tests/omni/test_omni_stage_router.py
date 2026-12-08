@@ -4,6 +4,7 @@
 """Unit tests for OmniStageRouter."""
 
 import asyncio
+import logging
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -911,17 +912,25 @@ async def test_nothing_a_client_sends_selects_cmaf_in_the_router():
 
 @pytest.mark.asyncio
 async def test_cmaf_failure_becomes_a_failed_response_not_a_bare_end(
-    fake_cmaf_encoder,
+    fake_cmaf_encoder, caplog
 ):
-    """A failure after frames went out still ends the stream with an error."""
+    """A failure after frames went out still ends the stream with an error.
+
+    The error the client gets names the request and nothing else: the
+    encoder's own text, which can quote ffmpeg's stderr, stays in the log.
+    """
     import numpy as np
 
     from dynamo.vllm.omni.output_formatter import OutputFormatter
 
+    private = "PRIVATE-SENTINEL /srv/models/secret.bin: Permission denied"
+
     class _Failing(fake_cmaf_encoder.cls):
         async def finish(self):
             """Fail like an ffmpeg exit after frames went out."""
-            raise RuntimeError("ffmpeg libvpx-vp9 CMAF encode failed (exit 1)")
+            raise RuntimeError(
+                f"ffmpeg libvpx-vp9 CMAF encode failed (exit 1): {private}"
+            )
             yield  # unreachable; keeps finish an async generator
 
     fake_cmaf_encoder.cls = _Failing
@@ -930,27 +939,34 @@ async def test_cmaf_failure_becomes_a_failed_response_not_a_bare_end(
     )
     router = _cmaf_router(OutputFormatter(model_name="test-model"))
 
-    chunks = await _router_chunks(
-        router, {"prompt": "x", "extra_args": {"cmaf_stream": True}}, result
-    )
+    with caplog.at_level(logging.ERROR, logger=stage_router.logger.name):
+        chunks = await _router_chunks(
+            router, {"prompt": "x", "extra_args": {"cmaf_stream": True}}, result
+        )
 
     assert [chunk["cmaf"] for chunk in chunks[:-1]] == ["cmaf:metadata", "cmaf:init"]
     assert chunks[-1]["status"] == "failed"
-    assert "CMAF encode failed (exit 1)" in chunks[-1]["error"]
+    assert chunks[-1]["error"] == "CMAF video stream failed (request r)"
     assert chunks[-1]["cmaf"] is None
+    assert "PRIVATE-SENTINEL" not in repr(chunks)
+    # The operator still gets the detail, under the same request id.
+    assert "CMAF stream failed for r: ffmpeg libvpx-vp9" in caplog.text
+    assert private in caplog.text
     assert fake_cmaf_encoder.enc.closed
 
 
 @pytest.mark.asyncio
-async def test_cmaf_fetch_failure_becomes_a_failed_response():
+async def test_cmaf_fetch_failure_becomes_a_failed_response(caplog):
     """A final stage that delivers nothing is reported, not streamed as empty."""
     from dynamo.vllm.omni.output_formatter import OutputFormatter
 
     router = _cmaf_router(OutputFormatter(model_name="test-model"))
     stage_output = SimpleNamespace(stage_connector_refs=None, shm_meta=None)
 
-    chunks = [c async for c in router._stream_cmaf(stage_output, "r", {})]
+    with caplog.at_level(logging.ERROR, logger=stage_router.logger.name):
+        chunks = [c async for c in router._stream_cmaf(stage_output, "r", {})]
 
     assert len(chunks) == 1
     assert chunks[0]["status"] == "failed"
-    assert "Final stage produced no output" in chunks[0]["error"]
+    assert chunks[0]["error"] == "CMAF video stream failed (request r)"
+    assert "Final stage produced no output" in caplog.text

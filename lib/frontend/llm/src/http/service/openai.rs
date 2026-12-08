@@ -15581,10 +15581,10 @@ mod tests {
     fn cmaf_item_fails_on_a_worker_error() {
         let mut failed = cmaf_response(None, None);
         failed.status = "failed".to_string();
-        failed.error = Some("ffmpeg libvpx-vp9 CMAF encode failed (exit 1)".to_string());
+        failed.error = Some("CMAF video stream failed (request r)".to_string());
         assert_eq!(
             cmaf_item(Annotated::from_data(failed)),
-            CmafItem::Fail("ffmpeg libvpx-vp9 CMAF encode failed (exit 1)".to_string())
+            CmafItem::Fail("CMAF video stream failed (request r)".to_string())
         );
 
         let mut failed_without_text = cmaf_response(None, None);

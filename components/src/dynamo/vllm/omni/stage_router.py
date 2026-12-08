@@ -326,8 +326,13 @@ class OmniStageRouter:
                 async for frame in frames:
                     yield frame
         except Exception as e:
+            # The exception text can carry ffmpeg's stderr or connector detail,
+            # and the frontend forwards this response's error to the client. The
+            # detail stays in the log, under the request id the client is given.
             logger.error("Router: CMAF stream failed for %s: %s", request_id, e)
-            yield self._formatter.cmaf_error(request_id, str(e))
+            yield self._formatter.cmaf_error(
+                request_id, f"CMAF video stream failed (request {request_id})"
+            )
 
     async def _fetch_final_output(
         self,
