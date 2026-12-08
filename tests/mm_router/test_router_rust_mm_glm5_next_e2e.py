@@ -157,8 +157,10 @@ def _make_process_env(namespace: str, **extra: str) -> dict[str, str]:
     env = os.environ.copy()
     env["DYN_LOG"] = (
         "info,mm_routing=debug,"
-        "dynamo_kv_router::scheduling=debug,"
-        "dynamo_llm::kv_router=debug"
+        "dynamo_scheduler=debug,"
+        "dynamo_admission=debug,"
+        "dynamo_worker_selection=debug,"
+        "dynamo_state_sync=debug,dynamo_router_host=debug,dynamo_discovery::shared_cache=debug,dynamo_backend_common::kv_publisher=debug,dynamo_kv_state_agent=debug"
     )
     env["DYN_NAMESPACE"] = namespace
     env["DYN_REQUEST_PLANE"] = "tcp"
@@ -263,7 +265,8 @@ class SglangGlmWorkerProcess(ManagedProcess):
                 str(REQUESTED_BLOCK_SIZE),
                 "--context-length",
                 str(MAX_MODEL_LEN),
-                "--disable-cuda-graph",
+                "--disable-decode-cuda-graph",
+                "--disable-prefill-cuda-graph",
                 "--disable-piecewise-cuda-graph",
                 *mem_args,
                 "--kv-events-config",

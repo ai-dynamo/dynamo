@@ -82,6 +82,15 @@ impl Default for SimConfig {
 // Churn Metrics
 // ============================================================================
 
+/// Canonical routing placement without wall-clock timestamps or preference order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PlacementSnapshot {
+    lora_name: String,
+    replica_factor: usize,
+    is_active: bool,
+    workers: Vec<WorkerWithDpRank>,
+}
+
 /// Metrics collected during a simulation run
 #[derive(Debug, Clone)]
 struct ChurnMetrics {
@@ -129,6 +138,7 @@ struct ChurnMetrics {
     per_tick_active_loras: Vec<usize>,
     per_tick_routing_entries: Vec<usize>,
     per_tick_cold_start_entries: Vec<usize>,
+    per_tick_placements: Vec<Vec<PlacementSnapshot>>,
     /// Controller recompute latency. This is solver latency for MCF and full recompute latency
     /// for the non-MCF algorithms.
     per_tick_solve_ms: Vec<f64>,
@@ -161,6 +171,7 @@ impl ChurnMetrics {
             per_tick_active_loras: Vec::new(),
             per_tick_routing_entries: Vec::new(),
             per_tick_cold_start_entries: Vec::new(),
+            per_tick_placements: Vec::new(),
             per_tick_solve_ms: Vec::new(),
             per_tick_overflow_count: Vec::new(),
         }

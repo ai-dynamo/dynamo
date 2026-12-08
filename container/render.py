@@ -176,7 +176,7 @@ def validate_args(args):
             "target": [
                 "runtime",
             ],
-            "cuda_version": ["13.4"],
+            "cuda_version": ["13.5"],
         },
         "dynamo": {
             "device": ["cuda"],
