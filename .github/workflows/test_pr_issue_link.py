@@ -689,6 +689,13 @@ def test_fork_linear_overflow_does_not_mask_a_github_outage(
 # ------------------------------------------------------------------
 
 
+def _workflow_triggers(workflow: str) -> set[str]:
+    """Return the top-level event keys under `on:` in a workflow file."""
+    block = re.search(r"(?:^|\n)on:\n((?:[ \t]+[^\n]*\n|\n)*)", workflow)
+    assert block, "the workflow has no multi-line `on:` mapping"
+    return set(re.findall(r"^  ([A-Za-z0-9_-]+):", block.group(1), re.MULTILINE))
+
+
 def test_the_check_runs_only_against_main() -> None:
     """A branch cut for a release must not be subject to this check.
 
@@ -702,6 +709,28 @@ def test_the_check_runs_only_against_main() -> None:
     block = re.search(r"\n  pull_request_target:\n((?:    [^\n]*\n|\n)*)", workflow)
     assert block, "the workflow does not trigger on pull_request_target"
     assert "branches: [main]" in block.group(1)
+
+
+def test_the_workflow_triggers_only_on_pull_request_target() -> None:
+    """No second trigger may live in `pr-issue-link.yml`.
+
+    Every trigger in the same workflow file creates a check run for every job
+    in that file. A non-`pull_request_target` event (such as `create` or
+    `pull_request`) evaluates `check-issue-link` as `skipped`, and GitHub
+    treats `skipped` as passing for required status checks, which masks a
+    prior failure on the same head commit.
+    """
+    workflows = Path(__file__).parent
+    check_workflow = (workflows / "pr-issue-link.yml").read_text()
+    assert _workflow_triggers(check_workflow) == {"pull_request_target"}
+
+    tests_workflow = (workflows / "pr-issue-link-tests.yml").read_text()
+    assert _workflow_triggers(tests_workflow) == {"pull_request"}
+    job_names = {
+        match.strip().strip("\"'")
+        for match in re.findall(r"^\s+name:\s*(.+)$", tests_workflow, re.MULTILINE)
+    }
+    assert "Require an issue link" not in job_names
 
 
 # ------------------------------------------------------------------
@@ -733,9 +762,6 @@ def test_the_template_and_the_workflow_name_the_same_blocking_branch() -> None:
     )
     assert default, "the script does not default BLOCKING_BRANCH"
     assert default.group(1) == branch
-    recheck = re.search(r"github\.event\.ref == '([^']+)'", workflow)
-    assert recheck, "the recheck-at-cut job does not name a branch"
-    assert recheck.group(1) == branch
 
 
 # ------------------------------------------------------------------
