@@ -7,9 +7,9 @@ use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use aisimulate_core::engine::{EngineLaunchConfig, TimingModelConfig};
+use aisim_core::engine::{EngineLaunchConfig, TimingModelConfig};
 use anyhow::{Result, ensure};
-use dynamo_kv_router::config::RouterQueuePolicy;
+use dynamo_admission::host::RouterQueuePolicy;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 use validator::Validate;
@@ -169,6 +169,8 @@ impl MockerConfig {
             .unwrap_or(1))
     }
 
+    /// Count physical GPUs as TP × attention DP × PCP, excluding decode context ranks.
+    /// Return an error for invalid timing configuration or a count that overflows `usize`.
     pub fn ais_gpus_per_worker(&self) -> Result<usize> {
         let pcp = usize::try_from(self.replay_prefill_context_parallel_size()?)?;
         self.tensor_parallel_size

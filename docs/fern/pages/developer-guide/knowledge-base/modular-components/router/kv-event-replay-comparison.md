@@ -53,7 +53,7 @@ The publisher keeps a `deque` of the last `buffer_steps` (default 10,000) serial
 
 ### Dynamo: Buffer + Indexer with Tree Dump Fallback
 
-Dynamo's `LocalKvIndexer` (in `lib/kv-router/src/indexer/local.rs`) wraps a `KvIndexer` (backed by a `RadixTree`) with a circular event buffer:
+Dynamo's `LocalKvIndexer` (in `lib/router/kv-indexer/src/local.rs`) wraps a `KvIndexer` (backed by a `RadixTree`) with a circular event buffer:
 
 ```text
 LocalKvIndexer
@@ -87,12 +87,12 @@ if last_seq >= 0 and seq > last_seq + 1:
     # ... receive and process replayed events
 ```
 
-**Dynamo** (from `lib/llm/src/kv_router/indexer/recovery/worker_query_state.rs`):
+**Dynamo** (from `lib/router/state-sync/src/indexer/recovery/worker_query_state.rs`):
 The router tracks an admission cursor per worker and data-parallel rank. Discovering and activating a source with a recovery target starts an initial full recovery immediately; live events arriving during recovery are admitted or buffered according to the rank state. A later gap buffers the live event and requests events from the next expected ID (`start_event_id=Some(expected)`, `end_event_id=None`), preserving the existing rank and cursor.
 
 The worker selects the recovery response when handling the query: retained history produces `Events`; expired or unavailable history requires `TreeDump`. Buffered events update the existing index, while a successful tree dump clears the rank and then admits the dumped events. The client does not preselect snapshot recovery for an ordinary gap.
 
-After applying the response, the router sorts and deduplicates its local pending events, discards those covered by the response watermark, and admits the remaining suffix in order. Missing IDs, including events evicted from the bounded pending buffer, produce a structured warning; the router continues through the gaps and finishes recovery without another catch-up RPC. This can leave stale or missing advisory cache hints. The cursor advances only after successful queue admission, and source fencing and clear ordering still apply.
+After applying the response, the router sorts and deduplicates its local pending events, discards those covered by the response watermark, and admits the events that follow the watermark without a gap. If an ID is still missing, because an event was lost while the response was in flight or was evicted from the bounded pending buffer, the router keeps the later events buffered and sends one more query starting at that ID, with a single attempt. If that query fails, returns nothing the router can apply, or leaves IDs still missing, the router logs a structured warning, continues through the gaps, and finishes recovery; this can leave stale or missing advisory cache hints. Initial recovery is reported complete only after that query. The cursor advances only after successful queue admission, and source fencing and clear ordering still apply.
 
 Snapshot construction failures preserve existing state and cursor after bounded retries. Other query failures retain degraded live-event processing; admission failures fence the rank. A later independent live-stream gap or source change can trigger another recovery.
 
@@ -114,7 +114,7 @@ For deployments using Dynamo's KV-aware routing, the local indexer is used autom
 
 ## See Also
 
-- **[KV Router Index Data Structures](https://github.com/ai-dynamo/dynamo/blob/main/lib/kv-router/src/indexer/README.md)**: `RadixTree`, `ConcurrentRadixTreeCompressed`, and `PositionalIndexer` internals
+- **[KV Router Index Data Structures](https://github.com/ai-dynamo/dynamo/blob/main/lib/router/kv-indexer/src/README.md)**: `RadixTree`, `ConcurrentRadixTreeCompressed`, and `PositionalIndexer` internals
 - **[Router Guide](router-guide.md)**: Deployment topologies and worker-set configuration
 - **[Configuration and Tuning](configuration-and-tuning.md)**: Router flags and tuning details
 - **[Router Design](router-design.md)**: Architecture details and event transport modes

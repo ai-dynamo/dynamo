@@ -330,7 +330,7 @@ async fn assert_first_response_uses_inactivity_timeout(distributed: &Distributed
         .await
         .unwrap();
     let client = endpoint.client().await.unwrap();
-    client.wait_for_instances().await.unwrap();
+    let instance_id = client.wait_for_instances().await.unwrap()[0].id();
     let router = PushRouter::<u64, TestResponse>::from_client_with_options(
         client.clone(),
         RouterMode::RoundRobin,
@@ -356,6 +356,10 @@ async fn assert_first_response_uses_inactivity_timeout(distributed: &Distributed
     assert!(
         error.to_string().contains("inactivity"),
         "the first response must be bounded by the inactivity timeout, got: {error}"
+    );
+    assert!(
+        poll_until(|| !client.instance_ids_avail().contains(&instance_id)).await,
+        "a worker silent after its prologue must be quarantined by the inactivity timeout"
     );
 
     drop(stream);
