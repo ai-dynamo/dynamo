@@ -8,6 +8,7 @@ import os
 import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -276,6 +277,7 @@ def test_watchdog_recovery(tmp_path, initial_pid, probes, restart_reason, delays
                 [
                     "bash",
                     "-c",
+                    "unset SECONDS; SECONDS=0; "
                     'sleep() { if [[ "$1" != *.* ]]; then SECONDS=$((SECONDS + $1)); fi; '
                     'command sleep "$@"; }; source "$@"',
                     "_",
@@ -304,9 +306,13 @@ def test_watchdog_recovery(tmp_path, initial_pid, probes, restart_reason, delays
             if restart_reason:
                 assert initial_forward.wait(timeout=2) is not None
                 assert pid_file.read_text().strip() != str(initial_forward.pid)
-                assert (
-                    port_log.read_text() == "port-forward -n ci-ns svc/ci-vc 8443:443\n"
-                )
+                deadline = time.monotonic() + 2
+                while True:
+                    log = port_log.read_text() if port_log.exists() else ""
+                    if "\n" in log or time.monotonic() >= deadline:
+                        break
+                    time.sleep(0.01)
+                assert log == "port-forward -n ci-ns svc/ci-vc 8443:443\n"
                 assert f"reason={restart_reason}" in result.stdout
             else:
                 assert initial_forward.poll() is None
