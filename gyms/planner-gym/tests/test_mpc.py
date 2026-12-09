@@ -180,55 +180,21 @@ def _tick(
     )
 
 
-def _mpc(model: CapacityModel, **kwargs) -> MPCAutoscaler:
+def _mpc(model: CapacityModel, free_changes: bool = True, **kwargs) -> MPCAutoscaler:
+    """A controller for a test; ``free_changes`` drops the price of a fleet change."""
     defaults = {
         "mode": "agg",
-        "horizon": 5,
         "slo_ttft_ms": 2000.0,
         "slo_itl_ms": 50.0,
         "poll_interval_s": 5.0,
-        "scale_up_penalty": 0.0,
-        "scale_down_penalty": 0.0,
-        "reactive_queue_threshold": 6.0,
         "min_replicas": 1,
         "max_replicas": 8,
     }
     defaults.update(kwargs)
-    return MPCAutoscaler(capacity_model=model, **defaults)
-
-
-def test_aggregate_downsize_checks_itl_even_with_low_utilization_and_ttft():
-    class DecodeSensitive(_LinearCapacityModel):
-        def itl_ms(self, load_per_worker, isl, osl, kv_hit_rate, *, saturated=False):
-            return 60.0 if load_per_worker > 0.75 else 30.0
-
-    mpc = _mpc(DecodeSensitive(max_kv_tokens=MAX_KV_TOKENS), cold_start_s=0)
-    mpc._book_d.ready = mpc._book_d.expected = mpc._current_replicas = 2
-    mpc._isl_now, mpc._osl_ema = 100.0, 2.0
-    assert 1.0 < 0.75 * mpc._mu(1.0, 1)
-    assert max(step[1] for step in mpc._queue_plan([1.0], 0, 1)) < mpc._slo_ttft * 0.5
-    assert mpc._downsize_feasible([1.0], 0, 2)
-    assert not mpc._downsize_feasible([1.0], 0, 1)
-
-
-def test_aggregate_downsize_checks_the_wait_of_requests_already_queued():
-    class FlatItl(_LinearCapacityModel):
-        def itl_ms(self, load_per_worker, isl, osl, kv_hit_rate, *, saturated=False):
-            return 30.0
-
-    mpc = _mpc(FlatItl(max_kv_tokens=MAX_KV_TOKENS), cold_start_s=0)
-    mpc._book_d.ready = mpc._book_d.expected = mpc._current_replicas = 2
-    mpc._isl_now, mpc._osl_ema = 500.0, 40.0
-    mu = mpc._mu(1.0, 1)  # one worker serves about 50 requests/s
-    assert 1.0 < 0.75 * mu
-    # Sixty waiting requests clear within the first step, so the wait at its
-    # end is only the prefill, but they themselves wait past half the limit.
-    plan = mpc._queue_plan([1.0], 60, 1)
-    assert plan[0][0] == 0 and plan[0][1] < mpc._slo_ttft * 0.5
-    assert plan[0][4] > mpc._slo_ttft * 0.5
-    assert not mpc._downsize_feasible([1.0], 60, 1)
-    # An empty queue still allows the reduction.
-    assert mpc._downsize_feasible([1.0], 0, 1)
+    mpc = MPCAutoscaler(capacity_model=model, **defaults)
+    if free_changes:
+        mpc._scale_up_price = mpc._scale_down_price = 0.0
+    return mpc
 
 
 @pytest.mark.parametrize("mode,p,d", [("agg", 0, 2), ("disagg", 2, 1)])
@@ -265,8 +231,8 @@ def test_mpc_uses_measured_goodput_per_resident_gpu_second(mode, p, d):
 
 
 @pytest.mark.parametrize("poll_interval_s", [5, 10, 15])
-def test_latency_calibration_uses_every_sample_between_decisions(poll_interval_s):
-    """Twelve samples of eight pairs on a steady fleet: all 96 pairs are learned."""
+def test_goodness_curves_use_every_sample_between_decisions(poll_interval_s):
+    """Twelve samples of eight requests on a steady fleet: all 96 are learned from."""
     mpc = _mpc(
         _LinearCapacityModel(max_kv_tokens=MAX_KV_TOKENS),
         poll_interval_s=float(poll_interval_s),
@@ -275,13 +241,29 @@ def test_latency_calibration_uses_every_sample_between_decisions(poll_interval_s
     slo = {"ttft_ms": 2000.0, "itl_ms": 50.0, "e2e_ms": None}
     for at in range(0, 61, 5):
         pairs = [(100.0, 10.0)] * 8 if at else ()
-        mpc.on_telemetry(sample(at, p=0, d=1, slo=slo, pairs=pairs))
+        done = 8 * (at // 5)
+        mpc.on_telemetry(
+            sample(
+                at,
+                p=0,
+                d=1,
+                slo=slo,
+                pairs=pairs,
+                terminal=done,
+                completed=done,
+                good=done,
+                gpu_seconds=at,
+            )
+        )
         if at % poll_interval_s == 0:
             tick, tick_input = _tick(
                 float(at), rps=1.0, isl=500, osl=40, queue=0, ready=1, expected=1
             )
             assert asyncio.run(mpc.tick(tick, tick_input)).scale_to.num_decode == 1
-    assert len(mpc._latency_calibration.residuals) == 96
+    assert mpc._learned_requests == 96
+    # Counts fade with a half-life of fifteen minutes; a minute costs little.
+    for curve in (mpc._good_ttft, mpc._good_itl):
+        assert 90 < curve.observed <= 96
     assert not mpc._unread_samples
 
 
@@ -297,7 +279,7 @@ def test_match_factory_passes_the_scorers_short_output_policy():
     )
     engine = factory(None, None)
     assert engine._feedback.short_output_itl == "fail"
-    assert engine._latency_calibration.short_output_itl == "fail"
+    assert engine._short_output_itl == "fail"
     assert engine._fleet_targets == ((0, 2),)
 
 
@@ -488,7 +470,6 @@ def test_plan_serves_nothing_while_no_worker_is_ready():
     assert [step[2] for step in plan[:6]] == [0] * 6
     assert plan[5][0] == pytest.approx(2.0 * 30.0)
     assert plan[6][2] > 0
-    assert not mpc._downsize_feasible([0.0] * mpc._plan_steps, 0, 1)
     # The model-based efficiency estimate sees no completions either.
     mpc._update_rho(2.0, 0)
     assert mpc._good_ema == 0
@@ -508,7 +489,6 @@ def test_disaggregated_plan_serves_nothing_while_a_pool_has_no_ready_worker():
     plan = mpc._plan_disagg([2.0] * steps, (0, 0), 1, 1)
     assert [step[2] for step in plan[:6]] == [0] * 6
     assert plan[6][2] > 0
-    assert not mpc._feasible_disagg([0.0] * steps, (0, 0), 1, 1)
     mpc._update_rho_disagg(2.0, (0, 0))
     assert mpc._good_ema == 0
 
@@ -564,6 +544,7 @@ def test_queue_spike_floor_holds_in_flight_orders_that_clear_the_backlog():
 
 def test_scale_down_waits_one_cold_start_and_needs_no_pending_orders():
     mpc = _mpc(_LinearCapacityModel(max_kv_tokens=MAX_KV_TOKENS))
+    mpc._learned_requests = mpc._warm_up_requests
     fleet = 4
     decisions = []
     for i in range(12):
@@ -602,11 +583,12 @@ def test_upper_forecast_exceeds_mean_forecast():
 # --------------------------------------------------------------------------- #
 
 
-def test_good_fraction_is_half_at_each_slo_and_one_well_inside():
+def test_good_fraction_is_about_half_at_each_slo_and_one_well_inside():
+    """Before any outcome is seen: the two shares, each a half at its objective."""
     mpc = _mpc(_LinearCapacityModel(max_kv_tokens=MAX_KV_TOKENS))
-    assert mpc._good_fraction(2000.0, 50.0) == pytest.approx(0.25)
-    assert mpc._good_fraction(200.0, 10.0) > 0.999
-    assert mpc._good_fraction(6000.0, 10.0) < 1e-6
+    assert mpc._good_fraction(2000.0, 50.0) == pytest.approx(0.25, abs=0.05)
+    assert mpc._good_fraction(200.0, 10.0) > 0.9
+    assert mpc._good_fraction(6000.0, 10.0) < 0.01
 
 
 def test_itl_under_saturation_is_prefill_plus_decode_step():
@@ -619,26 +601,19 @@ def test_itl_under_saturation_is_prefill_plus_decode_step():
 
 
 def test_rho_tracks_goodput_per_gpu_second():
-    mpc = _mpc(
-        _LinearCapacityModel(max_kv_tokens=MAX_KV_TOKENS),
-        rho_min=0.01,
-        rho_window_s=5.0,
-    )
-    # 2 rps served well on one worker: 10 good per 5 s over 5 GPU-seconds -> rho = 2.0
+    mpc = _mpc(_LinearCapacityModel(max_kv_tokens=MAX_KV_TOKENS))
+    # 2 rps served well on one worker: 10 requests per 5 s over 5 GPU-seconds,
+    # nearly all of them expected good -> rho just below 2.0
     tick, tick_input = _tick(
         0.0, rps=2.0, isl=500, osl=40, queue=0, ready=1, expected=1
     )
     asyncio.run(mpc.tick(tick, tick_input))
-    assert mpc._rho == pytest.approx(2.0, rel=0.05)
+    assert 1.8 < mpc._rho <= 2.0
 
 
 def test_ratio_objective_prefers_one_saturated_replica_over_two_idle_ones():
     """With one worker inside both SLOs, a second GPU only lowers the ratio."""
-    mpc = _mpc(
-        _LinearCapacityModel(max_kv_tokens=MAX_KV_TOKENS),
-        scale_up_penalty=0.0,
-        scale_down_penalty=0.0,
-    )
+    mpc = _mpc(_LinearCapacityModel(max_kv_tokens=MAX_KV_TOKENS))
     mpc._book_d.reconcile(0.0, ready=1, expected=1)
     mpc._current_replicas = 1
     mpc._isl_now, mpc._osl_ema, mpc._rho = 500.0, 40.0, 1.0
@@ -782,7 +757,9 @@ def test_disagg_prefill_learns_its_capacity_from_a_saturated_interval():
     )
     mpc._isl_now, mpc._osl_ema = 4500.0, 1680.0
     modelled = (mpc._mu_prefill(), mpc._mu_decode())
-    state = {"q_prefill": 20, "q_decode": 0}
+    # A backlog: more than the arrivals of one interval are waiting.
+    state = {"q_prefill": 80, "q_decode": 0}
+    assert state["q_prefill"] > 5 * modelled[0]
     # Nothing accumulates, so what arrives is what the two workers deliver.
     _saturated_interval(mpc, first=state, second=state, rps=modelled[0])
     learned = 0.9 + 0.1 * 0.5  # a tenth of the way from 1 to the measured half
@@ -802,8 +779,8 @@ def test_disagg_pool_throughput_counts_what_stays_in_the_pool():
     grown = round(5 * modelled)
     _saturated_interval(
         mpc,
-        first={"q_prefill": 20, "q_decode": 0, "running_p": 2},
-        second={"q_prefill": 20 + grown - 1, "q_decode": 0, "running_p": 3},
+        first={"q_prefill": 80, "q_decode": 0, "running_p": 2},
+        second={"q_prefill": 80 + grown - 1, "q_decode": 0, "running_p": 3},
         rps=modelled + grown / 5,
     )
     assert mpc._pool_bias == [pytest.approx(0.95), 1.0]
@@ -896,7 +873,7 @@ def test_disagg_decode_correction_counts_a_forward_pass_once():
 
 
 @pytest.mark.parametrize("mode", ["agg", "disagg"])
-def test_latency_calibration_skips_a_prediction_made_while_a_worker_starts(mode):
+def test_latency_anchor_skips_a_prediction_made_while_a_worker_starts(mode):
     """Latencies are modelled for the ready workers.
 
     A sample taken once a starting worker is ready is served by a larger
@@ -944,15 +921,17 @@ def test_latency_calibration_skips_a_prediction_made_while_a_worker_starts(mode)
                 exp_d=expected,
             )
         asyncio.run(mpc.tick(*step))
-        return len(mpc._latency_calibration.residuals)
+        return list(mpc._anchor)
 
-    assert decide(0, ready=1, expected=1) == 0
+    unmoved = [0.0, 0.0]
+    assert decide(0, ready=1, expected=1) == unmoved
     # A second worker is starting: this prediction is modelled for one worker.
-    assert decide(5, ready=1, expected=2) == 0
+    assert decide(5, ready=1, expected=2) == unmoved
     # It is ready now, and the sample has two active workers and none starting.
-    assert decide(10, ready=2, expected=2) == 0
-    # The prediction of that decision is modelled for both.
-    assert decide(15, ready=2, expected=2) == 8
+    assert decide(10, ready=2, expected=2) == unmoved
+    # The prediction of that decision is modelled for both: the measured
+    # latencies of the sample now correct the modelled ones.
+    assert decide(15, ready=2, expected=2) != unmoved
 
 
 def test_disagg_sizes_pools_independently_on_a_prefill_backlog():
@@ -995,7 +974,8 @@ def test_disagg_plan_drains_each_stage_at_its_own_capacity():
     assert at_prefill[0][0] == pytest.approx(200 - 5 * mu_p)
     assert at_prefill[-1][0] > 50
     # Each wait is charged at its own stage's capacity.
-    first_token_ms = mpc._prefill_ms() + mpc._kv_transfer_ms()
+    first_token_ms = mpc._disagg_first_token_ms(0.0, 1, 1)
+    assert first_token_ms > mpc._prefill_ms() + mpc._kv_transfer_ms()
     assert at_prefill[0][1] == pytest.approx(200 / mu_p * 1000 + first_token_ms)
     assert at_decode[0][1] == pytest.approx(200 / mu_d * 1000 + first_token_ms)
 
@@ -1024,6 +1004,7 @@ def test_disagg_does_not_add_prefill_workers_for_a_decode_backlog():
 
 def test_disagg_scale_down_needs_the_cold_start_hold_per_pool():
     mpc = _mpc(_LinearCapacityModel(max_kv_tokens=MAX_KV_TOKENS), mode="disagg")
+    mpc._learned_requests = mpc._warm_up_requests
     fleet_p, fleet_d = 4, 4
     seen = []
     for i in range(12):
@@ -1108,7 +1089,12 @@ def test_overload_reallocates_expensive_decode_workers_within_case_budget():
         exp_d=8,
     )
     decision = asyncio.run(mpc.tick(tick, inputs)).scale_to
-    assert (decision.num_prefill, decision.num_decode) == (15, 1)
+    pair = decision.num_prefill, decision.num_decode
+    # The backlog is in front of prefill: decode workers are given up for
+    # prefill workers, as far as the plan allows, inside the budget.
+    assert pair in targets
+    assert pair[0] > 4 and pair[1] < 8
+    assert pair[0] * 4 + pair[1] * 8 <= 80
 
 
 def test_startup_keeps_asymmetric_fleet_until_traffic_is_observed():
@@ -1152,9 +1138,8 @@ def test_attention_dp_changes_worker_capacity_without_inflating_rank_limits():
 def test_unsaturated_itl_respects_the_sequence_limit():
     one_at_a_time = _LinearCapacityModel(max_kv_tokens=MAX_KV_TOKENS, max_num_seqs=1)
     unlimited = _LinearCapacityModel(max_kv_tokens=MAX_KV_TOKENS)
-    # Two requests a second, each resident for about a second, overlap.
-    assert unlimited.concurrency(2.0, 500, 200, 0.0) > 1.5
-    assert one_at_a_time.concurrency(2.0, 500, 200, 0.0) == 1.0
+    # Two requests a second, each resident for about a second, overlap; a
+    # rank that takes one request at a time decodes it alone.
     assert one_at_a_time.itl_ms(2.0, 500, 200) < unlimited.itl_ms(2.0, 500, 200)
     # A limit at the model's own ceiling leaves the estimate where it was.
     at_ceiling = _LinearCapacityModel(max_kv_tokens=MAX_KV_TOKENS, max_num_seqs=256)
@@ -1177,3 +1162,190 @@ def test_efficiency_weight_can_follow_low_goodput_per_gpu():
     mpc._book_d.reconcile(0, 1, 1)
     mpc._update_rho_disagg(0.1, (0, 0))
     assert 0 < mpc._rho < 0.01
+
+
+# --------------------------------------------------------------------------- #
+# settings
+# --------------------------------------------------------------------------- #
+
+
+def _decisions(mpc, *, ticks, fleet, **shape):
+    """Aggregated decisions over ``ticks`` intervals; every order is ready at once."""
+    seen = []
+    for i in range(ticks):
+        tick, tick_input = _tick(5.0 * i, ready=fleet, expected=fleet, **shape)
+        fleet = asyncio.run(mpc.tick(tick, tick_input)).scale_to.num_decode
+        seen.append(fleet)
+    return seen
+
+
+QUIET = {"rps": 0.2, "isl": 500, "osl": 40, "queue": 0}
+BACKLOG = {"rps": 5.4, "isl": 8000, "osl": 40, "queue": 40}
+
+
+def _learned(mpc: MPCAutoscaler) -> MPCAutoscaler:
+    """Past the warm-up: the outcomes of enough requests have been seen."""
+    mpc._learned_requests = mpc._warm_up_requests
+    return mpc
+
+
+def test_scale_down_switch_holds_the_fleet_at_low_load():
+    model = _LinearCapacityModel(max_kv_tokens=MAX_KV_TOKENS)
+    free = _learned(_mpc(model, free_changes=False, cold_start_s=0))
+    held = _learned(_mpc(model, free_changes=False, cold_start_s=0, scale_down=False))
+    assert _decisions(free, ticks=12, fleet=4, **QUIET)[-1] < 4
+    assert _decisions(held, ticks=12, fleet=4, **QUIET) == [4] * 12
+
+
+def test_scale_up_switch_ignores_a_backlog():
+    model = _LinearCapacityModel(max_kv_tokens=MAX_KV_TOKENS)
+    free = _mpc(model, free_changes=False, cold_start_s=0)
+    held = _mpc(model, free_changes=False, cold_start_s=0, scale_up=False)
+    assert _decisions(free, ticks=4, fleet=1, **BACKLOG)[-1] >= 2
+    assert _decisions(held, ticks=4, fleet=1, **BACKLOG) == [1] * 4
+
+
+@pytest.mark.parametrize("shape", [QUIET, BACKLOG], ids=["quiet", "backlog"])
+@pytest.mark.parametrize("target_margin", [None, 1.0], ids=["objective", "target"])
+def test_both_switches_hold_the_starting_fleet(shape, target_margin):
+    mpc = _learned(
+        _mpc(
+            _LinearCapacityModel(max_kv_tokens=MAX_KV_TOKENS),
+            free_changes=False,
+            cold_start_s=0,
+            scale_up=False,
+            scale_down=False,
+            target_margin=target_margin,
+        )
+    )
+    assert _decisions(mpc, ticks=12, fleet=3, **shape) == [3] * 12
+
+
+@pytest.mark.parametrize("shape", [QUIET, BACKLOG], ids=["quiet", "backlog"])
+def test_disaggregated_switches_hold_the_starting_pair(shape):
+    mpc = _learned(
+        _mpc(
+            _LinearCapacityModel(max_kv_tokens=MAX_KV_TOKENS),
+            mode="disagg",
+            free_changes=False,
+            cold_start_s=0,
+            scale_up=False,
+            scale_down=False,
+        )
+    )
+    pair = (3, 3)
+    for i in range(12):
+        tick, tick_input = _disagg_tick(
+            5.0 * i,
+            rps=shape["rps"],
+            isl=shape["isl"],
+            osl=shape["osl"],
+            q_prefill=shape["queue"],
+            q_decode=0,
+            ready_p=pair[0],
+            exp_p=pair[0],
+            ready_d=pair[1],
+            exp_d=pair[1],
+        )
+        decision = asyncio.run(mpc.tick(tick, tick_input)).scale_to
+        pair = (decision.num_prefill, decision.num_decode)
+        assert pair == (3, 3)
+
+
+def test_target_margin_takes_the_smallest_fleet_that_holds_the_target():
+    mpc = _mpc(
+        _LinearCapacityModel(max_kv_tokens=MAX_KV_TOKENS),
+        cold_start_s=0,
+        target_margin=1.0,
+    )
+    mpc._isl_now, mpc._osl_ema = 8000.0, 40.0
+    forecast = [5.4] * mpc._plan_steps
+
+    def start(fleet):
+        mpc._book_d.reconcile(0.0, ready=fleet, expected=fleet)
+        mpc._current_replicas = fleet
+
+    start(1)
+    margins = [mpc._plan_margin(n, forecast, 0) for n in range(1, 9)]
+    # More workers leave more room inside the objectives.
+    assert all(a >= b for a, b in zip(margins, margins[1:]))
+    assert margins[0] > 1.0 > margins[-1]
+    need = next(n for n, margin in zip(range(1, 9), margins) if margin <= 1.0)
+    assert mpc._target_action(forecast, forecast, 0, 1, False) == need
+    # A larger fleet stays until a reduction has paid for itself,
+    start(8)
+    assert mpc._target_action(forecast, forecast, 0, 8, False) == 8
+    # and then goes to the smallest fleet that holds the target with room.
+    reduced = mpc._target_action(forecast, forecast, 0, 8, True)
+    assert need <= reduced < 8
+    assert mpc._plan_margin(reduced, forecast, 0) <= 0.85
+
+
+def test_patience_scales_the_price_of_a_removal():
+    model = _LinearCapacityModel(max_kv_tokens=MAX_KV_TOKENS)
+    quick, slow = _mpc(model, patience=0.3), _mpc(model, patience=3.0)
+    for mpc in (quick, slow):
+        mpc._rho = 2.0
+    # The price is the GPU time a removed worker holds while its requests
+    # finish, at the going rate of good requests per GPU-second.
+    held = quick._gpus_per_worker * quick._drain_s()
+    assert quick._switch_price(0, 1, quick._patience) == pytest.approx(0.3 * 2.0 * held)
+    assert slow._switch_price(0, 1, slow._patience) == pytest.approx(3.0 * 2.0 * held)
+
+
+def test_a_patient_controller_removes_a_worker_later():
+    model = _LinearCapacityModel(max_kv_tokens=MAX_KV_TOKENS)
+
+    def first_removal(patience):
+        mpc = _learned(_mpc(model, cold_start_s=0, patience=patience))
+        seen = _decisions(mpc, ticks=40, fleet=4, **QUIET)
+        return next(i for i, fleet in enumerate(seen) if fleet < 4)
+
+    assert first_removal(0.3) < first_removal(10.0)
+
+
+def test_rho_scale_multiplies_the_efficiency_weight():
+    model = _LinearCapacityModel(max_kv_tokens=MAX_KV_TOKENS)
+    plain, doubled = _mpc(model), _mpc(model, rho_scale=2.0)
+    for mpc in (plain, doubled):
+        tick, tick_input = _tick(
+            0.0, rps=2.0, isl=500, osl=40, queue=0, ready=1, expected=1
+        )
+        asyncio.run(mpc.tick(tick, tick_input))
+    assert doubled._rho == pytest.approx(2.0 * plain._rho)
+
+
+def test_burst_sigma_takes_a_large_change_before_the_bin_is_full():
+    slow, fast = _ArrivalForecaster(bin_s=15.0), _ArrivalForecaster(bin_s=15.0)
+    fast.early_sigma = 4.0
+    for forecaster in (slow, fast):
+        _feed(forecaster, [2.0] * 12)
+        # One poll interval at ten times the rate; the bin holds three.
+        forecaster.update(20.0 * 5.0, 5.0)
+    assert slow.level == pytest.approx(2.0, rel=0.1)
+    assert fast.level == pytest.approx(20.0)
+    mpc = _mpc(_LinearCapacityModel(max_kv_tokens=MAX_KV_TOKENS), burst_sigma=4)
+    assert mpc._forecaster.early_sigma == 4
+
+
+def test_requests_in_flight_carry_into_the_first_plan_steps():
+    concurrency = CapacityModel.concurrency
+    # Without a step of the plan: the larger of the two.
+    assert concurrency(2.0, 10.0, 30.0, None) == 10.0
+    # A residence far longer than the step keeps what is in flight,
+    assert concurrency(2.0, 10.0, 3000.0, (0.0, 5.0)) == pytest.approx(10.0, abs=0.05)
+    # a short one reaches the steady level within the step,
+    assert concurrency(2.0, 10.0, 0.5, (5.0, 10.0)) == pytest.approx(2.0, abs=0.01)
+    # and in between a later step is closer to the steady level.
+    first = concurrency(2.0, 10.0, 10.0, (0.0, 5.0))
+    later = concurrency(2.0, 10.0, 10.0, (20.0, 25.0))
+    assert 2.0 < later < first < 10.0
+
+
+def test_requests_in_flight_raise_the_predicted_itl_of_a_smaller_fleet():
+    mpc = _mpc(_LinearCapacityModel(max_kv_tokens=MAX_KV_TOKENS), cold_start_s=0)
+    mpc._isl_now, mpc._osl_ema = 500.0, 2000.0
+    quiet = mpc._step_itl_ms(0.1, 1, False)
+    mpc._in_flight = 60.0
+    assert mpc._step_itl_ms(0.1, 1, False) > quiet
+    assert mpc._step_itl_ms(0.1, 1, False) > mpc._step_itl_ms(0.1, 2, False)

@@ -2,142 +2,236 @@
   "schema_version": 1,
   "description": "Dynamo-MPC settings for each case: the keys the case adds to `config` of its `type: mpc` autoscaler, beside those that scripts/prepare_comparison.py sets. An empty mapping adds none and leaves the Match Config defaults. Each mapping was selected on its own case by goodput per GPU; docs/mpc.md describes the selection. The policy key dynamo_mpc_config of comparison.yaml names this file, and scripts/prepare_comparison.py merges a case's mapping into its Dynamo-MPC job.",
   "cases": {
-    "A-HT-S01": {},
-    "A-HT-S02": {},
-    "A-HT-S03": {
-      "scale_down_penalty": 100
+    "A-HT-S01": {
+      "patience": 0.1,
+      "burst_sigma": 4
     },
-    "A-HT-S04": {},
+    "A-HT-S02": {
+      "patience": 3.0
+    },
+    "A-HT-S03": {
+      "patience": 0.3
+    },
+    "A-HT-S04": {
+      "patience": 0.3,
+      "target_margin": 1.0
+    },
     "A-HT-S05": {
-      "scale_down_penalty": 100
+      "target_margin": 1.13,
+      "patience": 0.3
     },
     "A-HT-S06": {
-      "scale_down_penalty": 100
+      "poll_interval_s": 15,
+      "rho_scale": 1.4,
+      "scale_down": false
     },
     "A-HT-S07": {
-      "scale_down_penalty": 100
+      "scale_up": false,
+      "scale_down": false
     },
     "A-HT-S08": {
-      "scale_down_penalty": 100
+      "scale_up": false,
+      "scale_down": false
     },
     "A-HT-S09": {
-      "rho_window_s": 1800
+      "scale_up": false,
+      "scale_down": false
     },
-    "A-HT-S10": {},
+    "A-HT-S10": {
+      "rho_scale": 2.0,
+      "patience": 0.3,
+      "poll_interval_s": 15
+    },
     "A-HT-L01": {
-      "scale_down_penalty": 100
+      "rho_scale": 0.5,
+      "patience": 0.3
     },
-    "A-HT-L02": {},
-    "A-HT-L03": {
-      "scale_down_penalty": 100
+    "A-HT-L02": {
+      "target_margin": 1.41,
+      "patience": 0.3
     },
+    "A-HT-L03": {},
     "A-HT-L04": {
-      "rho_window_s": 180
+      "target_margin": 1.41,
+      "patience": 0.3
     },
-    "A-HT-L05": {},
-    "A-LC-S01": {},
-    "A-LC-S02": {},
-    "A-LC-S03": {
-      "horizon": 2
+    "A-HT-L05": {
+      "target_margin": 3.0,
+      "patience": 0.1
     },
+    "A-LC-S01": {
+      "target_margin": 1.0,
+      "patience": 0.3,
+      "burst_sigma": 4
+    },
+    "A-LC-S02": {
+      "rho_scale": 0.5,
+      "patience": 0.1
+    },
+    "A-LC-S03": {},
     "A-LC-S04": {
-      "scale_up_penalty": 15
+      "patience": 0.3
     },
-    "A-LC-S05": {},
+    "A-LC-S05": {
+      "burst_sigma": 4
+    },
     "A-LC-S06": {
-      "rho_window_s": 1800
+      "burst_sigma": 4
     },
     "A-LC-S07": {
-      "scale_up_penalty": 150
+      "patience": 0.3,
+      "rho_scale": 0.714
     },
     "A-LC-S08": {
-      "scale_up_penalty": 150
+      "scale_up": false,
+      "scale_down": false
     },
     "A-LC-S09": {
-      "poll_interval_s": 30
+      "scale_up": false,
+      "scale_down": false
     },
     "A-LC-S10": {
-      "poll_interval_s": 30
+      "rho_scale": 1.96,
+      "scale_up": false
     },
-    "A-LC-L01": {},
-    "A-LC-L02": {},
+    "A-LC-L01": {
+      "target_margin": 1.0,
+      "patience": 0.3,
+      "burst_sigma": 4
+    },
+    "A-LC-L02": {
+      "rho_scale": 0.7
+    },
     "A-LC-L03": {
-      "horizon": 2
+      "target_margin": 1.0,
+      "patience": 0.3,
+      "poll_interval_s": 15
     },
     "A-LC-L04": {
-      "scale_down_penalty": 100
+      "scale_up": false,
+      "scale_down": false
     },
-    "A-LC-L05": {},
+    "A-LC-L05": {
+      "rho_scale": 2.0,
+      "scale_down": false
+    },
     "D-HT-S01": {
-      "horizon": 2
+      "patience": 0.3,
+      "burst_sigma": 4
     },
-    "D-HT-S02": {},
-    "D-HT-S03": {},
-    "D-HT-S04": {},
-    "D-HT-S05": {},
+    "D-HT-S02": {
+      "patience": 0.3,
+      "rho_scale": 1.4
+    },
+    "D-HT-S03": {
+      "rho_scale": 2.0,
+      "poll_interval_s": 15,
+      "scale_down": false
+    },
+    "D-HT-S04": {
+      "patience": 0.3,
+      "target_margin": 1.0
+    },
+    "D-HT-S05": {
+      "target_margin": 1.0,
+      "patience": 0.3,
+      "poll_interval_s": 15
+    },
     "D-HT-S06": {
-      "scale_down_penalty": 100
+      "rho_scale": 1.4,
+      "scale_down": false
     },
     "D-HT-S07": {
-      "scale_down_penalty": 100
+      "scale_up": false,
+      "scale_down": false
     },
-    "D-HT-S08": {},
+    "D-HT-S08": {
+      "rho_scale": 7.0,
+      "patience": 0.1
+    },
     "D-HT-S09": {
-      "poll_interval_s": 30
+      "rho_scale": 7.0,
+      "patience": 0.1
     },
     "D-HT-S10": {
-      "poll_interval_s": 30
+      "scale_up": false,
+      "scale_down": false
     },
-    "D-HT-L01": {},
-    "D-HT-L02": {},
+    "D-HT-L01": {
+      "patience": 0.3
+    },
+    "D-HT-L02": {
+      "patience": 0.3
+    },
     "D-HT-L03": {
-      "scale_down_penalty": 100
+      "rho_scale": 2.0,
+      "scale_down": false
     },
-    "D-HT-L04": {},
-    "D-HT-L05": {},
+    "D-HT-L04": {
+      "target_margin": 0.88,
+      "patience": 0.1
+    },
+    "D-HT-L05": {
+      "patience": 0.3,
+      "target_margin": 1.25
+    },
     "D-LC-S01": {
-      "scale_down_penalty": 0,
-      "scale_up_penalty": 15
+      "target_margin": 1.0,
+      "patience": 0.1,
+      "burst_sigma": 4
     },
-    "D-LC-S02": {},
-    "D-LC-S03": {},
+    "D-LC-S02": {
+      "rho_scale": 0.357,
+      "burst_sigma": 4
+    },
+    "D-LC-S03": {
+      "rho_scale": 1.4
+    },
     "D-LC-S04": {
-      "rho_min": 0.0904694,
-      "rho_window_s": 600
+      "patience": 0.1
     },
-    "D-LC-S05": {},
+    "D-LC-S05": {
+      "poll_interval_s": 15,
+      "rho_scale": 0.714
+    },
     "D-LC-S06": {
-      "scale_up_penalty": 150
+      "scale_up": false,
+      "scale_down": false
     },
     "D-LC-S07": {
-      "poll_interval_s": 30,
-      "reactive_queue_threshold": 1000000000.0,
-      "scale_down_penalty": 0
+      "target_margin": 1.1,
+      "patience": 0.3
     },
     "D-LC-S08": {
-      "poll_interval_s": 30
+      "rho_scale": 7.0,
+      "patience": 0.1
     },
-    "D-LC-S09": {},
+    "D-LC-S09": {
+      "target_margin": 2.2,
+      "patience": 0.1
+    },
     "D-LC-S10": {
-      "poll_interval_s": 30,
-      "reactive_queue_threshold": 1000000000.0,
-      "scale_down_penalty": 0
+      "scale_up": false,
+      "scale_down": false
     },
     "D-LC-L01": {
-      "scale_down_penalty": 0,
-      "scale_up_penalty": 15
+      "patience": 0.3,
+      "rho_scale": 0.5
     },
-    "D-LC-L02": {},
+    "D-LC-L02": {
+      "patience": 0.3,
+      "rho_scale": 0.5
+    },
     "D-LC-L03": {
-      "poll_interval_s": 30
+      "rho_scale": 0.5,
+      "poll_interval_s": 15
     },
     "D-LC-L04": {
-      "rho_min": 0.0900828,
-      "rho_window_s": 600
+      "rho_scale": 0.714
     },
     "D-LC-L05": {
-      "rho_min": 0.109258,
-      "rho_window_s": 600
+      "patience": 0.3,
+      "poll_interval_s": 15
     }
   }
 }

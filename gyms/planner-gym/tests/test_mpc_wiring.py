@@ -290,6 +290,43 @@ def test_mpc_roofline_in_agg_topology_resolves_without_engine_spec(
             """,
             ("poll_interval_s", "multiple of the 5-second telemetry interval"),
         ),
+        (
+            # The horizon and the charges for a fleet change are fixed.
+            """
+            - name: bad
+              type: mpc
+              start: {prefill: 1, decode: 1}
+              config: {horizon: 5, scale_down_penalty: 10}
+            """,
+            ("unknown fields", "horizon", "scale_down_penalty"),
+        ),
+        (
+            """
+            - name: bad
+              type: mpc
+              start: {prefill: 1, decode: 1}
+              config: {scale_up: 0}
+            """,
+            ("scale_up", "expected true or false"),
+        ),
+        (
+            """
+            - name: bad
+              type: mpc
+              start: {prefill: 1, decode: 1}
+              config: {rho_scale: 0}
+            """,
+            ("rho_scale", "must be > 0"),
+        ),
+        (
+            """
+            - name: bad
+              type: mpc
+              start: {prefill: 1, decode: 1}
+              config: {patience: -1}
+            """,
+            ("patience", "must be >= 0"),
+        ),
     ],
 )
 def test_mpc_config_errors(tmp_path: Path, autoscaler: str, message_parts):
@@ -511,7 +548,9 @@ def test_build_sim_factory_mpc_builds_fresh_capacity_models(
     config_before = copy.deepcopy(mpc.config)
     created = _install_fake_mpc_module(monkeypatch)
     capabilities = SimpleNamespace(
-        decode=SimpleNamespace(max_kv_tokens=4096, max_num_seqs=64)
+        decode=SimpleNamespace(
+            max_kv_tokens=4096, max_num_seqs=64, max_num_batched_tokens=2048
+        )
     )
 
     targets = ((1, 1), (2, 1))
@@ -528,6 +567,7 @@ def test_build_sim_factory_mpc_builds_fresh_capacity_models(
         "decode_config": EXPECTED_AIS_SPEC["decode_config"],
         "max_kv_tokens": 4096,
         "max_num_seqs": 64,
+        "max_batched_tokens": 2048,
     }
     assert first.kwargs["capacity_model"] is created["ais"][0]
     assert first.kwargs["feasible_targets"] == targets
@@ -583,13 +623,16 @@ def test_roofline_models_every_attention_dp_rank_of_the_engines(
     }
     created = _install_fake_mpc_module(monkeypatch)
     capabilities = SimpleNamespace(
-        decode=SimpleNamespace(max_kv_tokens=4096, max_num_seqs=64)
+        decode=SimpleNamespace(
+            max_kv_tokens=4096, max_num_seqs=64, max_num_batched_tokens=2048
+        )
     )
     match_runner._build_sim_factory(mpc, topology="agg")(None, capabilities)
     # The limits describe one rank; the model multiplies by the rank count.
     assert created["roofline"][0].kwargs == {
         "max_kv_tokens": 4096,
         "max_num_seqs": 64,
+        "max_batched_tokens": 2048,
         "prefill_parallelism": 4,
         "decode_parallelism": 4,
     }

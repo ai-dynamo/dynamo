@@ -1659,6 +1659,11 @@ def _build_sim_factory(
                 "max_num_seqs": (
                     decode_caps.max_num_seqs if decode_caps is not None else None
                 ),
+                "max_batched_tokens": (
+                    decode_caps.max_num_batched_tokens
+                    if decode_caps is not None
+                    else None
+                ),
             }
             if capacity_type == "ais":
                 capacity_model = mpc_module.AISCapacityModel(
