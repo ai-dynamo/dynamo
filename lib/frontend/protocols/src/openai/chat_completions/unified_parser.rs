@@ -4505,6 +4505,56 @@ pub fn apply_stream_with_policy<S>(
 where
     S: Stream<Item = Annotated<NvCreateChatCompletionStreamResponse>> + Send + 'static,
 {
+    apply_stream_with_policy_and_kimi_native_tool_call_streaming(
+        stream_in,
+        tool_definitions,
+        guided_tool_constraint,
+        prefill,
+        family,
+        guided_streaming,
+        (policy, None),
+    )
+}
+
+#[cfg(test)]
+fn apply_stream_with_kimi_native_tool_call_streaming<S>(
+    stream_in: S,
+    tool_definitions: Option<Vec<ToolDefinition>>,
+    guided_tool_constraint: GuidedToolConstraint,
+    prefill: impl Into<StreamPrefill>,
+    family: &'static str,
+    guided_streaming: bool,
+    kimi_native_tool_call_streaming: bool,
+) -> impl Stream<Item = Annotated<NvCreateChatCompletionStreamResponse>> + Send
+where
+    S: Stream<Item = Annotated<NvCreateChatCompletionStreamResponse>> + Send + 'static,
+{
+    apply_stream_with_policy_and_kimi_native_tool_call_streaming(
+        stream_in,
+        tool_definitions,
+        guided_tool_constraint,
+        prefill,
+        family,
+        guided_streaming,
+        (
+            UnifiedRequestPolicy::default(),
+            Some(kimi_native_tool_call_streaming),
+        ),
+    )
+}
+
+fn apply_stream_with_policy_and_kimi_native_tool_call_streaming<S>(
+    stream_in: S,
+    tool_definitions: Option<Vec<ToolDefinition>>,
+    guided_tool_constraint: GuidedToolConstraint,
+    prefill: impl Into<StreamPrefill>,
+    family: &'static str,
+    guided_streaming: bool,
+    (policy, kimi_native_tool_call_streaming): (UnifiedRequestPolicy, Option<bool>),
+) -> impl Stream<Item = Annotated<NvCreateChatCompletionStreamResponse>> + Send
+where
+    S: Stream<Item = Annotated<NvCreateChatCompletionStreamResponse>> + Send + 'static,
+{
     let StreamPrefill {
         starting_state: prefill,
         prefix: prefill_prefix,
@@ -5051,6 +5101,9 @@ where
                             && !records.get(&original.index).is_some_and(|record| record.detoured);
                         match ChoiceState::new_with_prefill_cache(family, &tools, choice_prefill, mode, guided_streaming, argument_framing, cache) {
                             Ok(mut state) => {
+                                if let Some(streaming) = kimi_native_tool_call_streaming {
+                                    state.stream_kimi_native_tool_calls = streaming;
+                                }
                                 state.preserve_message_phases(family == MUSE_SPARK_UNIFIED_FAMILY);
                                 if owns_structured_json {
                                     state.own_structured_json_document();
@@ -7234,6 +7287,7 @@ pub(crate) mod tests {
             ArgumentFraming::default(),
         )
         .unwrap();
+        state.stream_kimi_native_tool_calls = false;
         let base = empty_choice(0);
         let before_retry = state.choices_for(
             &base,
@@ -7300,6 +7354,7 @@ pub(crate) mod tests {
             ArgumentFraming::default(),
         )
         .unwrap();
+        state.stream_kimi_native_tool_calls = false;
         let buffered = state.choices_for(
             &empty_choice(0),
             vec![partial_call_delta(0, Some("abandoned"), "{\"path\":")],
@@ -9569,7 +9624,7 @@ pub(crate) mod tests {
             "<|close|>tools<|sep|><|close|>message<|sep|>",
         );
 
-        let responses = apply_stream(
+        let responses = apply_stream_with_kimi_native_tool_call_streaming(
             stream::iter([
                 chunk(first, false),
                 chunk(retry, false),
@@ -9577,10 +9632,11 @@ pub(crate) mod tests {
                 chunk(next_call, true),
             ]),
             None,
-            None,
-            false,
+            GuidedToolConstraint::None,
             UnifiedParserStartingState::None,
             KIMI_K3_UNIFIED_FAMILY,
+            true,
+            false,
         )
         .collect::<Vec<_>>()
         .await;
