@@ -130,6 +130,7 @@ jobs:
       - operator-integration
       - helm-chart-tests
       - power-agent
+      - mocker-parity
       - sidecar-build
       - vllm-build
       - vllm-local-dev-build
@@ -171,6 +172,7 @@ jobs:
     needs:
       - changed-files
       - deploy-operator
+      - power-cap-smoke
       - deploy-test-vllm
       - deploy-test-sglang
       - deploy-test-trtllm
@@ -363,6 +365,19 @@ jobs:
 # ============================================================================
 # Sidecar
 # ============================================================================
+
+  mocker-parity:
+    name: mocker-parity
+    needs: changed-files
+    permissions:
+      actions: read
+      contents: read
+    uses: $/.github/workflows/shared-mocker-parity.yml
+    with:
+      base_sha: ${{ needs.changed-files.outputs.merge_base_sha }}
+      builder_name: ${{ needs.changed-files.outputs.builder_name }}
+    secrets:
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
 
   sidecar-build:
     name: dynamo-sidecar
@@ -731,6 +746,8 @@ jobs:
       inline_compliance: true
       artifact_retention_days: '7'
       build_timeout_minutes: 60
+      # The DGDR deploy tests run the -aisim-data image; see planner-copy-to-acr.
+      aisim_data_image: ${{ needs.changed-files.outputs.operator == 'true' || needs.changed-files.outputs.dgdr == 'true' }}
       # OSRB CSV diff baseline: the target branch selects the rule, while the
       # merge-base pins PR->main diffs to the PR's fork point.
       diff_event_context: pr
@@ -1068,6 +1085,27 @@ jobs:
             echo "::error::One or more shared libraries required by /epp are missing from the frontend image (see ldd output above)"
             exit 1
           fi
+      # The AISim wheel no longer ships its operation-latency tables, and the
+      # smoke below runs offline. The cache is the one shared-test.yml keeps.
+      - name: Read the AISim data revision
+        id: aisim-data
+        run: |
+          revision="$(python -c "from aisim_core.data.default_systems import op_latency_pin; print(op_latency_pin()[1])")"
+          echo "revision=${revision}" >> "$GITHUB_OUTPUT"
+          echo "AISIM_DATA_CACHE=${RUNNER_TEMP}/aisim-data" >> "$GITHUB_ENV"
+      - name: Restore the AISim operation-latency tables
+        id: aisim-data-cache
+        # A cache failure only costs the download in the next step.
+        continue-on-error: true
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        with:
+          path: ${{ runner.temp }}/aisim-data
+          key: aisim-data-${{ steps.aisim-data.outputs.revision }}
+      - name: Fetch the AISim operation-latency tables
+        if: ${{ steps.aisim-data-cache.outputs.cache-hit != 'true' }}
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: python -c "from aisim_core.data.default_systems import default_systems_path; default_systems_path()"
       - name: Validate router-side AIC in the frontend image
         working-directory: /workspace
         run: python tests/frontend/router_ais_image_smoke.py
@@ -1255,7 +1293,9 @@ jobs:
       needs.planner-build.result == 'success'
     uses: $/.github/workflows/shared-copy.yml
     with:
-      target_tag_plain: ${{ needs.planner-build.outputs.target_tag_plain }}
+      # Only the DGDR deploy tests use this copy. The CI-only -aisim-data image
+      # holds the AISim tables, so their pods do not download them.
+      target_tag_plain: ${{ needs.planner-build.outputs.target_tag_plain }}-aisim-data
       target_image: ai-dynamo/dynamo-planner
       cuda_version: '[""]'
       override_arch: amd64 # Deploy tests only use AMD64 images.
@@ -1348,6 +1388,62 @@ jobs:
           # endpoint; empty vars -> no cache (workers download from HuggingFace).
           model_cache_server: ${{ vars.AZURE_MODEL_CACHE_SERVER }}
           model_cache_path: ${{ vars.AZURE_MODEL_CACHE_PATH }}
+
+  power-cap-smoke:
+    name: Live Worker Power Cap Smoke
+    needs: [changed-files, deploy-operator]
+    if: |
+      needs.changed-files.outputs.run_deploy_tests == 'true' &&
+      !cancelled() &&
+      needs.deploy-operator.result == 'success' &&
+      (needs.changed-files.outputs.operator == 'true' || needs.changed-files.outputs.deploy == 'true')
+    runs-on: prod-deploy-tester-v1
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Check vCluster availability
+        id: vcluster-check
+        uses: $/.github/actions/check-vcluster-exists
+        with:
+          vcluster_name: ${{ needs.deploy-operator.outputs.vcluster_name }}
+          vcluster_namespace: ${{ needs.deploy-operator.outputs.namespace }}
+      - name: Recover vCluster on job rerun
+        if: steps.vcluster-check.outputs.exists != 'true'
+        uses: $/.github/actions/setup-dynamo-operator
+        with:
+          vcluster_name: ${{ needs.deploy-operator.outputs.vcluster_name }}
+          vcluster_namespace: ${{ needs.deploy-operator.outputs.namespace }}
+          registry: ${{ secrets.AZURE_ACR_HOSTNAME }}
+          repository: ${{ vars.ACR_REPOSITORY }}
+          operator_tag: ${{ needs.deploy-operator.outputs.operator_tag }}
+          hf_token: ${{ secrets.HF_TOKEN }}
+          dockerhub_username: ${{ secrets.DOCKERHUB_LOGIN_USER }}
+          dockerhub_password: ${{ secrets.DOCKERHUB_ACCESS_TOKEN }}
+          model_cache_server: ${{ vars.AZURE_MODEL_CACHE_SERVER }}
+          model_cache_path: ${{ vars.AZURE_MODEL_CACHE_PATH }}
+      - name: Connect to vCluster
+        uses: $/.github/actions/connect-vcluster
+        with:
+          vcluster_name: ${{ needs.deploy-operator.outputs.vcluster_name }}
+          vcluster_namespace: ${{ needs.deploy-operator.outputs.namespace }}
+      - name: Set up Go for CPU power-cap smoke
+        uses: actions/setup-go@44694675825211faa026b3c33043df3e48a5fa00  # v6.0.0
+        with:
+          go-version-file: deploy/operator/go.mod
+          cache-dependency-path: deploy/operator/go.sum
+      - name: Compile CPU power-cap smoke
+        working-directory: deploy/operator
+        run: go test -c -tags=clustertest ./internal/testing/powercap -o "$RUNNER_TEMP/powercap-smoke.test"
+      - name: Verify live cap propagation with real Deployment and Grove controllers
+        # Two serial tests each have four minutes for assertions and one for cleanup.
+        timeout-minutes: 12
+        env:
+          KUBECONFIG: ${{ github.workspace }}/.kubeconfig-vcluster
+          DYNAMO_POWERCAP_TEST_NAMESPACE: default
+        run: '"$RUNNER_TEMP/powercap-smoke.test" -test.v -test.timeout=11m'
 
   deploy-test-vllm:
     name: vllm Deploy Test
@@ -1952,7 +2048,7 @@ jobs:
     if: |
       needs.changed-files.outputs.run_deploy_tests == 'true' &&
       always()
-    needs: [changed-files, deploy-operator, deploy-test-vllm, deploy-test-sglang, deploy-test-trtllm, deploy-test-dgdr]
+    needs: [changed-files, deploy-operator, power-cap-smoke, deploy-test-vllm, deploy-test-sglang, deploy-test-trtllm, deploy-test-dgdr]
     runs-on: prod-deploy-tester-v1
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
@@ -2026,6 +2122,7 @@ jobs:
       - changed-files
       - operator
       - power-agent
+      - mocker-parity
       - sidecar-build
       - planner-test
       - planner-copy-to-acr

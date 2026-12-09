@@ -1,8 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-# Builds the vLLM runtime on the NIM vLLM enterprise base (render.py --variant
-# enterprise) and runs the vLLM post-merge test and deploy suites against it.
+# Builds the vLLM and SGLang runtimes on their NIM enterprise bases (render.py
+# --variant enterprise) and runs the post-merge test and deploy suites against them.
 # Images carry an -enterprise tag suffix so they never collide with post-merge
 # or nightly images at the same SHA.
 
@@ -83,8 +83,26 @@ jobs:
       archive_sources: false
     secrets: inherit
 
+  sglang-build:
+    name: sglang-runtime-enterprise
+    uses: $/.github/workflows/shared-build-image.yml
+    with:
+      framework: sglang
+      target: runtime
+      runtime_variant: enterprise
+      cuda_version: '["13.0"]'
+      platform: 'linux/amd64,linux/arm64'
+      builder_name: b-${{ github.run_id }}-${{ github.run_attempt }}
+      inline_compliance: true
+      build_timeout_minutes: 120
+      # OSRB CSV diff baseline: previous successful scheduled run of this workflow.
+      diff_event_context: nightly
+      image_tag_suffix: '-enterprise'
+      archive_sources: false
+    secrets: inherit
+
   # ============================================================================
-  # TEST JOBS (same suites post-merge runs for vllm-runtime)
+  # TEST JOBS (same suites post-merge runs for vllm-runtime and sglang-runtime)
   # ============================================================================
 
   vllm-test:
@@ -147,6 +165,47 @@ jobs:
       gpu_test_timeout_minutes: 60
     secrets: inherit
 
+  sglang-test:
+    name: sglang-runtime-enterprise
+    needs: [sglang-build]
+    uses: $/.github/workflows/shared-test.yml
+    with:
+      dd_env: enterprise
+      test_suite_name: sglang
+      framework: sglang
+      test_type: Test
+      amd_runner_labels: '["gpu-1","amd64","runner-version-v1","gpu-generic","us-west-2"]'
+      target_tag_plain: ${{ needs.sglang-build.outputs.target_tag_plain }}
+      image_tag_suffix: '-enterprise'
+      cuda_version: '["13.0"]'
+      platform: '["amd64", "arm64"]' # arm64 for CPU tests, single GPU tests are skipped
+      run_cpu_only_tests: true
+      cpu_only_test_markers: '(pre_merge or post_merge) and sglang and gpu_0'
+      gpu_test_markers: '(pre_merge or post_merge) and sglang and gpu_1 and not sidecar'
+      gpu_test_timeout_minutes: 120
+      run_gpu_parallel_tests: true
+      gpu_parallel_max_vram_gib: '24'
+    secrets: inherit
+
+  sglang-multi-gpu-test:
+    name: sglang-runtime-enterprise
+    needs: [sglang-build]
+    uses: $/.github/workflows/shared-test.yml
+    with:
+      dd_env: enterprise
+      test_suite_name: sglang
+      framework: sglang
+      test_type: 2-GPU Test
+      amd_runner_labels: '["gpu-2","amd64","runner-version-v1","gpu-generic","us-west-2"]'
+      target_tag_plain: ${{ needs.sglang-build.outputs.target_tag_plain }}
+      image_tag_suffix: '-enterprise'
+      cuda_version: '["13.0"]'
+      platform: '["amd64"]' # No ARM GPUs available
+      run_sanity_check: false
+      gpu_test_markers: (pre_merge or post_merge) and sglang and gpu_2 and not sidecar
+      gpu_test_timeout_minutes: 60
+    secrets: inherit
+
   # ============================================================================
   # IMAGE COPY JOBS
   # ============================================================================
@@ -157,6 +216,16 @@ jobs:
     uses: $/.github/workflows/shared-copy.yml
     with:
       target_tag_plain: ${{ format('{0}-enterprise', needs.vllm-build.outputs.target_tag_plain) }}
+      cuda_version: '["13.0"]'
+      copy_timeout_minutes: 20
+    secrets: inherit
+
+  sglang-copy-to-acr:
+    name: sglang-runtime-enterprise
+    needs: [sglang-build]
+    uses: $/.github/workflows/shared-copy.yml
+    with:
+      target_tag_plain: ${{ format('{0}-enterprise', needs.sglang-build.outputs.target_tag_plain) }}
       cuda_version: '["13.0"]'
       copy_timeout_minutes: 20
     secrets: inherit
@@ -189,6 +258,38 @@ jobs:
           source_ecr_registry: ${{ vars.ECR_REGISTRY }}
           target_registry: nvcr.io
           target_image: ${{ secrets.NGC_PUBLISH_ORG }}/ai-dynamo/vllm-runtime-enterprise-nightly
+          target_tag: ${{ steps.tag.outputs.tag }}
+          target_registry_user: ${{ secrets.NGC_PUBLISH_USERNAME }}
+          target_registry_password: ${{ secrets.NGC_PUBLISH_TOKEN }}
+
+  sglang-publish-nvstaging:
+    name: Publish sglang-runtime-enterprise-nightly
+    needs: [sglang-build, sglang-test, sglang-multi-gpu-test, deploy-test-sglang]
+    if: >-
+      (github.event_name == 'schedule' && github.ref == 'refs/heads/main')
+      || ((github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+          && startsWith(github.ref, 'refs/heads/release/'))
+    runs-on: prod-builder-amd-v1
+    environment: automated-release
+    timeout-minutes: 30
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Compute nightly tag
+        id: tag
+        run: echo "tag=$(date -u +%Y%m%d)-${GITHUB_SHA::7}" >> "${GITHUB_OUTPUT}"
+      - name: Copy image to NGC
+        uses: $/.github/actions/skopeo-copy
+        with:
+          source_registry: ${{ vars.ECR_REGISTRY }}
+          source_image: ${{ vars.ECR_REPOSITORY }}
+          source_tag: ${{ github.sha }}-${{ needs.sglang-build.outputs.target_tag_plain }}-enterprise
+          source_aws_default_region: ${{ vars.AWS_DEFAULT_REGION }}
+          source_ecr_registry: ${{ vars.ECR_REGISTRY }}
+          target_registry: nvcr.io
+          target_image: ${{ secrets.NGC_PUBLISH_ORG }}/ai-dynamo/sglang-runtime-enterprise-nightly
           target_tag: ${{ steps.tag.outputs.tag }}
           target_registry_user: ${{ secrets.NGC_PUBLISH_USERNAME }}
           target_registry_password: ${{ secrets.NGC_PUBLISH_TOKEN }}
@@ -238,9 +339,22 @@ jobs:
       operator_tag: ${{ needs.deploy-operator.outputs.operator_tag }}
     secrets: inherit
 
+  deploy-test-sglang:
+    needs: [deploy-operator, sglang-copy-to-acr]
+    uses: $/.github/workflows/shared-deploy-test.yml
+    with:
+      dd_env: enterprise
+      framework: sglang
+      profiles: '["agg", "agg_logging", "agg_router"]'
+      image_tag: ${{ needs.sglang-copy-to-acr.outputs.image_tag }}
+      namespace: ${{ needs.deploy-operator.outputs.namespace }}
+      vcluster_name: ${{ needs.deploy-operator.outputs.vcluster_name }}
+      operator_tag: ${{ needs.deploy-operator.outputs.operator_tag }}
+    secrets: inherit
+
   deploy-cleanup:
     if: always()
-    needs: [deploy-operator, deploy-test-vllm]
+    needs: [deploy-operator, deploy-test-vllm, deploy-test-sglang]
     runs-on: prod-deploy-tester-v1
     steps:
     - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
@@ -261,7 +375,7 @@ jobs:
     name: Clean K8s builder if exists
     runs-on: prod-default-small-v2
     if: always()
-    needs: [operator, vllm-build]
+    needs: [operator, vllm-build, sglang-build]
     steps:
     - name: Checkout repository
       uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2

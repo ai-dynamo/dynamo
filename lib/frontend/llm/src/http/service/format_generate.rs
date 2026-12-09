@@ -39,7 +39,8 @@ use dynamo_frontend_protocols::request_state::tracker::RequestTracker;
 use dynamo_frontend_protocols::response_merge::PREFILL_OUTPUT_ANNOTATION;
 use dynamo_frontend_protocols::worker::llm_backend::{LLMEngineOutput, PreprocessedRequest};
 use dynamo_generate_format::{
-    Bound, ClientError, ClientRequest, ErrorPhase, GenerateExchange, Opened, SharedFormat, Worker,
+    Bound, ClientError, ClientRequest, ErrorPhase, GenerateExchange, ImageRouting,
+    ImageRoutingProjection, Opened, SharedFormat, Worker,
 };
 use dynamo_http_server::disconnect::{ConnectionHandle, create_connection_monitor};
 use dynamo_http_server::request::get_body_limit;
@@ -48,6 +49,19 @@ use dynamo_metrics::request::{
 };
 
 pub(super) const DEFAULT_PATH: &str = "/generate";
+
+struct GenerateImageRouting<'a>(&'a dynamo_preprocessor::GenerateImageRouting);
+
+impl ImageRouting for GenerateImageRouting<'_> {
+    fn project(
+        &self,
+        token_ids: &[dynamo_frontend_protocols::TokenIdType],
+        data_urls: &[&str],
+    ) -> Option<ImageRoutingProjection> {
+        let (info, mm_hashes) = self.0.data_url_image_routing(token_ids, data_urls)?;
+        Some(ImageRoutingProjection { info, mm_hashes })
+    }
+}
 
 /// Shared with migration, which asks the exchange how to continue a request.
 /// `RequestContinuation` is `Sync` and `GenerateExchange` is only `Send`, so
@@ -384,6 +398,7 @@ async fn handler(
             return reject(error_response(format, status, &error.to_string()));
         }
     };
+    let image_routing = selection.image_routing.as_deref().map(GenerateImageRouting);
     let worker = Worker {
         model: &model,
         engine_info: &selection.engine_info,
@@ -391,6 +406,9 @@ async fn handler(
         lora_name: selection.lora_name.as_deref(),
         tower_connector_lora_enabled: selection.tower_connector_lora_enabled,
         supports_content_parts: selection.supports_content_parts,
+        image_routing: image_routing
+            .as_ref()
+            .map(|routing| routing as &dyn ImageRouting),
     };
     let Bound {
         mut request,

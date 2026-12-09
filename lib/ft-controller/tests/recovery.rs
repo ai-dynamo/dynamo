@@ -241,16 +241,15 @@ async fn a_poll_between_the_202_and_the_mark_is_not_a_lost_order() {
     // The Python front end marks an order `recovering` only after its 202.
     // Behind a `BaseHTTPMiddleware` a status poll can land in between and
     // still show the rank as it was before the order. The controller waits
-    // on.
+    // on: an order a survivor does not show yet may still start.
     let fake = FakeWorld::start_as(FrontEnd::Python034, 4, Timing::default()).await;
     fake.late_marks();
     let state = tempfile::tempdir().unwrap();
-    let mut config = settings("w-late");
-    // Well above the time to send the orders and answer one more poll: the
-    // check-in clock starts once the round is recorded, just before the
-    // orders go out.
-    config.policy.checkin_timeout = ms(2_000);
-    let mut controller = Running::start(&fake, config, file_store(state.path(), "w-late"));
+    let mut controller = Running::start(
+        &fake,
+        settings("w-late"),
+        file_store(state.path(), "w-late"),
+    );
     controller.formed().await;
 
     fake.engine_dies(2);
@@ -306,43 +305,115 @@ async fn a_survivor_dying_mid_round_escalates() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_lost_order_is_followed_by_a_new_round_with_a_new_request_id() {
+async fn a_lost_order_is_never_followed_by_another_round() {
     let fake = FakeWorld::start(4, Timing::default()).await;
     let state = tempfile::tempdir().unwrap();
-    let mut controller = Running::start(
-        &fake,
-        settings("w-lost"),
-        file_store(state.path(), "w-lost"),
-    );
+    let mut config = settings("w-lost");
+    config.round_timeout = Some(Duration::from_secs(1));
+    let mut controller = Running::start(&fake, config, file_store(state.path(), "w-lost"));
     controller.formed().await;
+    let escalator = controller.escalator.clone();
 
-    // Rank 3 never sees the first round's order. Ranks 0 and 2 wait for it at
-    // check-in, time out and stay unhealthy (vLLM 0.34.0), so the controller
-    // sends a new round.
+    // Rank 3's front end answers the round's order but never takes it up.
+    // Ranks 0 and 2 wait for it at check-in, time out and stay unhealthy
+    // (vLLM 0.34.0). Nothing shows that rank 3's order can no longer start,
+    // so no new round may follow: the round escalates when its time runs
+    // out.
     fake.drop_next_order(3);
     fake.engine_dies(1);
-    let (rounds, recovery) = controller.recovered().await;
-
-    assert_eq!(rounds.len(), 2);
-    assert_ne!(rounds[0].request_id, rounds[1].request_id);
-    for round in &rounds {
-        assert_eq!(round.instruction, Instruction::ScaleDown);
-        assert_eq!(round.removed, [1]);
-        assert_eq!(round.survivors, [0, 2, 3]);
-        assert_eq!(order_ranks(&fake, &round.request_id), [0, 2, 3]);
-    }
+    let Outcome::Escalated(reason) = controller.outcome().await else {
+        panic!("expected an escalation");
+    };
+    assert!(
+        reason.contains("not taken up [3]") && reason.contains("may still start"),
+        "{reason}"
+    );
+    let ids: BTreeSet<String> = fake
+        .orders()
+        .into_iter()
+        .map(|order| order.request_id)
+        .collect();
+    assert_eq!(ids.len(), 1, "{ids:?}");
+    let last = FileRoundStore::new(state.path(), "w-lost")
+        .last()
+        .unwrap()
+        .unwrap();
+    assert!(ids.contains(&last.request_id), "{ids:?}");
+    assert_eq!(order_ranks(&fake, &last.request_id), [0, 2, 3]);
     let lost: Vec<(u32, String)> = fake
         .orders()
         .into_iter()
         .filter(|order| order.dropped)
         .map(|order| (order.rank, order.request_id))
         .collect();
-    assert_eq!(lost, [(3, rounds[0].request_id.clone())]);
+    assert_eq!(lost, [(3, last.request_id.clone())]);
+    assert!(last.escalated);
+    assert_eq!(escalator.calls.lock().unwrap().len(), 1);
+    assert_clean(&fake);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_round_waits_until_a_late_order_has_failed() {
+    let fake = FakeWorld::start(4, Timing::default()).await;
+    let state = tempfile::tempdir().unwrap();
+    let mut controller = Running::start(
+        &fake,
+        settings("w-late"),
+        file_store(state.path(), "w-late"),
+    );
+    controller.formed().await;
+
+    // Every engine faults. Rank 3's front end answers the first round's
+    // order at once but takes it up only 1 s later, after ranks 0 to 2 timed
+    // out at check-in (300 ms). Rank 3 then passes check-in on their stale
+    // keys and waits in the group rebuild without them. vLLM 0.34.0 waits
+    // there past its own recovery clock, so the round would escalate when
+    // its time runs out; the fake fails the vote after `recovery_delay`
+    // instead. The test checks the controller's rule: a new round only once
+    // rank 3's order of the first round has failed.
+    let delay = Duration::from_secs(1);
+    fake.delay_next_order(3, delay);
+    fake.transient_fault();
+    let (rounds, recovery) = controller.recovered().await;
+
+    assert_eq!(rounds.len(), 2);
+    assert_ne!(rounds[0].request_id, rounds[1].request_id);
+    for round in &rounds {
+        assert_eq!(round.instruction, Instruction::Retry);
+        assert_eq!(order_ranks(&fake, &round.request_id), [0, 1, 2, 3]);
+    }
+    let first = &rounds[0].request_id;
+    let orders = fake.orders();
+    let taken_up = orders
+        .iter()
+        .find(|order| order.rank == 3 && order.request_id == *first)
+        .map(|order| order.at + delay)
+        .unwrap();
+    for rank in 0..3 {
+        let failed = fake.failed_at(rank, first).unwrap();
+        assert!(failed < taken_up, "rank {rank} failed the first round late");
+    }
+    let late = fake
+        .failed_at(3, first)
+        .expect("rank 3 never failed the first round");
+    assert!(late >= taken_up);
+    // No order of the second round went out before rank 3 failed the first.
+    for order in orders
+        .iter()
+        .filter(|order| order.request_id == rounds[1].request_id)
+    {
+        assert!(
+            order.at > late,
+            "rank {} got the second round before rank 3 failed the first",
+            order.rank
+        );
+    }
     assert_eq!(recovery.rounds, 2);
     assert_eq!(recovery.request_id, rounds[1].request_id);
-    assert_eq!(fake.members(), BTreeSet::from([0, 2, 3]));
+    // The fake flags an order sent to a rank whose earlier order may still
+    // start.
     assert_clean(&fake);
-    controller.stop().await;
+    assert_eq!(controller.stop().await, Outcome::Stopped);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -985,6 +1056,79 @@ async fn a_rank_the_last_round_removed_is_refused_at_start() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_survivor_left_out_of_the_ranks_is_refused_at_start() {
+    let fake = FakeWorld::start(4, Timing::default()).await;
+    let state = tempfile::tempdir().unwrap();
+    let rounds = FileRoundStore::new(state.path(), "w-short");
+    // The world kept running with ranks 0, 1 and 2 after a round that
+    // removed rank 3.
+    let mut record = RoundRecord {
+        params: json!({"removed_dp_ranks": [3]}),
+        removed: vec![3],
+        survivors: vec![0, 1, 2],
+        recovered: true,
+        ..removed_rank_2("w-short")
+    };
+    rounds.save(&record).unwrap();
+
+    // Rank 2 is left out: no round would reach it, and vLLM's check-in waits
+    // for it, so no round could recover the world.
+    let refused = Running::start_ranks(
+        &fake,
+        [0, 1],
+        settings("w-short"),
+        file_store(state.path(), "w-short"),
+    )
+    .result()
+    .await
+    .unwrap_err();
+    assert!(refused.is::<ConfigError>(), "{refused:#}");
+    let message = refused.to_string();
+    assert!(
+        message.contains("leaves out members [2]") && !message.contains("lists ranks"),
+        "{message}"
+    );
+    assert!(
+        message.contains("w-short-e4-r1-0000abcd") && message.contains("survivors [0, 1, 2]"),
+        "{message}"
+    );
+    // A listed rank that is no survivor and a survivor left out are named
+    // together.
+    let refused = Running::start_ranks(
+        &fake,
+        [0, 1, 3],
+        settings("w-short"),
+        file_store(state.path(), "w-short"),
+    )
+    .result()
+    .await
+    .unwrap_err();
+    assert!(refused.is::<ConfigError>(), "{refused:#}");
+    let message = refused.to_string();
+    assert!(
+        message.contains("lists ranks [3]") && message.contains("leaves out members [2]"),
+        "{message}"
+    );
+    assert!((0..4).all(|rank| fake.polls(rank) == 0));
+    assert!(fake.orders().is_empty());
+    assert!(fake.wakes().is_empty());
+    assert!(!state.path().join("w-short.epoch.json").exists());
+
+    // After an escalation the supervisor restarts the whole world, so any
+    // --rank list is accepted.
+    record.escalated = true;
+    rounds.save(&record).unwrap();
+    let mut controller = Running::start_ranks(
+        &fake,
+        [0, 1],
+        settings("w-short"),
+        file_store(state.path(), "w-short"),
+    );
+    controller.formed().await;
+    assert_eq!(controller.stop().await, Outcome::Stopped);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_restart_after_an_unconfirmed_removal_escalates_instead_of_sending_a_round() {
     // The last controller recorded a scale_down of rank 2 and stopped before
     // any order went out: the engines still count rank 2 as a member, and
@@ -1063,6 +1207,76 @@ async fn a_restart_after_a_recovered_removal_sends_rounds_as_usual() {
     assert!(second.escalator.calls.lock().unwrap().is_empty());
     assert_clean(&fake);
     assert_eq!(second.stop().await, Outcome::Stopped);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_removal_a_restarted_controller_confirms_is_recorded() {
+    let fake = FakeWorld::start(3, Timing::default()).await;
+    let state = tempfile::tempdir().unwrap();
+    let rounds = FileRoundStore::new(state.path(), "w-mark");
+    let mut first = Running::start(
+        &fake,
+        settings("w-mark"),
+        file_store(state.path(), "w-mark"),
+    );
+    first.formed().await;
+    fake.engine_dies(2);
+    first.recovered().await;
+    assert_eq!(first.stop().await, Outcome::Stopped);
+    // That controller stopped before it could record that its scale_down of
+    // rank 2 recovered the world.
+    let mut record = rounds.last().unwrap().unwrap();
+    assert_eq!(record.removed, [2]);
+    record.recovered = false;
+    rounds.save(&record).unwrap();
+
+    // A dry run that sees every rank healthy writes nothing.
+    let mut config = settings("w-mark");
+    config.dry_run = true;
+    let mut dry = Running::start(&fake, config, file_store(state.path(), "w-mark"));
+    dry.formed().await;
+    assert_eq!(dry.stop().await, Outcome::Stopped);
+    assert_eq!(rounds.last().unwrap(), Some(record.clone()));
+
+    // A controller that sees every rank healthy records that the round took
+    // effect.
+    let mut second = Running::start(
+        &fake,
+        settings("w-mark"),
+        file_store(state.path(), "w-mark"),
+    );
+    second.formed().await;
+    assert_eq!(second.stop().await, Outcome::Stopped);
+    assert_eq!(
+        rounds.last().unwrap(),
+        Some(RoundRecord {
+            recovered: true,
+            ..record
+        })
+    );
+
+    // A fault strikes while no controller runs. The next controller never
+    // sees every rank healthy, but it trusts the record and retries.
+    fake.transient_fault();
+    wait_until(|| {
+        [0, 1]
+            .iter()
+            .all(|&rank| fake.status(rank) == Status::Unhealthy)
+    })
+    .await;
+    let mut third = Running::start(
+        &fake,
+        settings("w-mark"),
+        file_store(state.path(), "w-mark"),
+    );
+    let (sent, recovery) = third.recovered().await;
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].instruction, Instruction::Retry);
+    assert_eq!(order_ranks(&fake, &sent[0].request_id), [0, 1]);
+    assert_eq!(recovery.survivors, [0, 1]);
+    assert!(third.escalator.calls.lock().unwrap().is_empty());
+    assert_clean(&fake);
+    assert_eq!(third.stop().await, Outcome::Stopped);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

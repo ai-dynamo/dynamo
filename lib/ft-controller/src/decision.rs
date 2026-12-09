@@ -37,18 +37,19 @@ pub struct Policy {
     /// is `wake_after * 2^n`, capped at this, so wakes go on at a bounded rate
     /// for as long as the fault lasts.
     pub wake_max_gap: Duration,
-    /// vLLM's round check-in timeout (`_ROUND_CHECKIN_TIMEOUT_SEC`, 10 s in
-    /// 0.34.0). A sent round that no survivor has taken up after this was lost
-    /// on the way, so a new round may follow.
-    pub checkin_timeout: Duration,
-    /// Recovery rounds per incident.
+    /// Recovery rounds per incident. Must be at least 1. Once they are spent
+    /// the controller escalates at once, whatever the survivors report: once
+    /// a round was sent, `decide` never clears the incident, so with no round
+    /// left only an escalation can end it.
     pub max_rounds: u32,
-    /// Time from the first survivor fault to giving up. vLLM's own recovery
-    /// clock (`engine_recovery_timeout_sec`, 120 s by default) starts at that
-    /// moment too, so keep this under it. If the fault clears (every survivor
-    /// that reported it answers `healthy` again) before any round is sent and
-    /// while no rank reported `dead`, the time stops; the next fault starts it
-    /// again.
+    /// Time from the first survivor fault to giving up. A survivor is a rank
+    /// that has not reported `dead`: a rank that reports `diagnosing` or
+    /// `unhealthy` on its way to `dead` does not start the time. vLLM's own
+    /// recovery clock (`engine_recovery_timeout_sec`, 120 s by default)
+    /// starts at a survivor's fault too, so keep this under it. If the fault
+    /// clears (every survivor that reported it answers `healthy` again)
+    /// before any round is sent and while no rank reported `dead`, the time
+    /// stops; the next fault starts it again.
     pub recovery_deadline: Duration,
 }
 
@@ -138,11 +139,11 @@ pub enum DeadCause {
 #[derive(Clone, Debug)]
 pub struct Incident {
     started: Instant,
-    faulted_at: Option<Instant>,
-    /// Survivors that reported a fault since `faulted_at`. The fault has
+    /// When each survivor first reported a fault (anything but `healthy`) in
+    /// the current fault. A rank that reports `dead` leaves it. The fault has
     /// cleared only once each of them answers `healthy` again; one that only
     /// went silent has not.
-    fault_ranks: BTreeSet<u32>,
+    fault_since: BTreeMap<u32, Instant>,
     rounds_sent: u32,
     /// Ranks that reported `dead`. The mark lasts for the whole incident: a
     /// rank that then becomes unreachable stays dead, and one that answers
@@ -163,8 +164,7 @@ impl Incident {
     pub fn new(started: Instant) -> Self {
         Self {
             started,
-            faulted_at: None,
-            fault_ranks: BTreeSet::new(),
+            fault_since: BTreeMap::new(),
             rounds_sent: 0,
             dead: BTreeMap::new(),
             sent_to: BTreeSet::new(),
@@ -179,12 +179,14 @@ impl Incident {
 
     /// When a survivor first reported anything but `healthy` in the current
     /// fault. The recovery deadline runs from here, as vLLM's own recovery
-    /// clock does. `None` until then, and `None` again once that fault clears
+    /// clock does. A rank that reports `dead` is no survivor, even if it
+    /// reported a fault first (vLLM's dying rank can report `diagnosing` on
+    /// the way). `None` until then, and `None` again once that fault clears
     /// (every survivor that reported it answers `healthy` again) before any
     /// round is sent while no rank reported `dead`; the next survivor fault
     /// sets it again. An unreachable rank never sets it.
     pub fn faulted_at(&self) -> Option<Instant> {
-        self.faulted_at
+        self.fault_since.values().min().copied()
     }
 
     pub fn rounds_sent(&self) -> u32 {
@@ -215,6 +217,9 @@ impl Incident {
 
     fn mark_dead(&mut self, rank: u32, cause: DeadCause) {
         self.dead.insert(rank, cause);
+        // A fault it reported on its way to `dead` does not start the
+        // survivors' clock.
+        self.fault_since.remove(&rank);
     }
 
     fn wake_due(&self, rank: u32, policy: &Policy, now: Instant) -> bool {
@@ -283,11 +288,14 @@ fn classify(observation: &Observation) -> Class {
 /// waited for first, up to the recovery deadline. Otherwise a round goes out
 /// once every survivor reports `unhealthy` (vLLM accepts orders from no
 /// other state): a retry when no rank reported `dead`, otherwise a
-/// scale-down of exactly the ranks that did. The recovery deadline runs
-/// from the first survivor that reports anything but `healthy`, never from
-/// an unreachable rank, and stops if that fault clears (every survivor that
-/// reported it answers `healthy` again) before a round is sent while no rank
-/// reported `dead`.
+/// scale-down of exactly the ranks that did. Once the round budget is spent
+/// it escalates at once, whatever the survivors report: once a round was
+/// sent it never clears the incident, so with no round left only an
+/// escalation can end it. The recovery deadline runs from the first
+/// survivor that reports anything but `healthy`, never from an unreachable
+/// rank nor from a rank that reports `dead` later, and stops if that fault
+/// clears (every survivor that reported it answers `healthy` again) before
+/// a round is sent while no rank reported `dead`.
 pub fn decide(
     observations: &BTreeMap<u32, Observation>,
     store: &StoreState,
@@ -331,11 +339,11 @@ pub fn decide(
             Class::Healthy => healthy.push(rank),
             Class::Unhealthy => {
                 faulted = true;
-                incident.fault_ranks.insert(rank);
+                incident.fault_since.entry(rank).or_insert(now);
             }
             Class::Recovering => {
                 faulted = true;
-                incident.fault_ranks.insert(rank);
+                incident.fault_since.entry(rank).or_insert(now);
                 recovering.push(rank);
             }
             Class::Suspect { since } => {
@@ -352,7 +360,7 @@ pub fn decide(
             }
             Class::NotReady(status) => {
                 faulted = true;
-                incident.fault_ranks.insert(rank);
+                incident.fault_since.entry(rank).or_insert(now);
                 not_ready.push(format!("{rank} ({status})"));
             }
             // Handled above.
@@ -362,9 +370,6 @@ pub fn decide(
 
     if survivors.is_empty() {
         return Decision::Escalate("no survivors: every rank is dead".to_string());
-    }
-    if faulted && incident.faulted_at.is_none() {
-        incident.faulted_at = Some(now);
     }
     if incident.rounds_sent == 0 && incident.dead.is_empty() && healthy.len() == survivors.len() {
         return Decision::Cleared;
@@ -384,12 +389,11 @@ pub fn decide(
     if !fault_reported
         && incident.dead.is_empty()
         && incident
-            .fault_ranks
-            .iter()
+            .fault_since
+            .keys()
             .all(|rank| healthy.contains(rank))
     {
-        incident.faulted_at = None;
-        incident.fault_ranks.clear();
+        incident.fault_since.clear();
     }
     // Nothing proves a lost rank dead: it may be alive behind a network
     // fault. No round can recover the world without it, so only a full
@@ -411,7 +415,7 @@ pub fn decide(
             "ranks {suspects:?} are unreachable; escalating once one has been unreachable for {}",
             secs(policy.unreachable_grace)
         ))
-    } else if !suspects.is_empty() && incident.faulted_at.is_some() {
+    } else if !suspects.is_empty() && incident.faulted_at().is_some() {
         Some(format!(
             "ranks {suspects:?} are unreachable; no survivor reports a fault now, but the recovery deadline that an earlier survivor fault started still runs"
         ))
@@ -437,7 +441,17 @@ pub fn decide(
         None
     };
 
-    if let Some(faulted_at) = incident.faulted_at {
+    // After a round only an escalation can end the incident (`Cleared` needs
+    // no round, and only a round's own verdict goes back to watching), so
+    // with the budget spent any wait or wake would only use up the
+    // survivors' recovery time.
+    if incident.rounds_sent >= policy.max_rounds {
+        return Decision::Escalate(match &blocker {
+            Some(why) => format!("round budget of {} exhausted; {why}", policy.max_rounds),
+            None => format!("round budget of {} exhausted", policy.max_rounds),
+        });
+    }
+    if let Some(faulted_at) = incident.faulted_at() {
         let elapsed = now.saturating_duration_since(faulted_at);
         if elapsed >= policy.recovery_deadline {
             return Decision::Escalate(format!(
@@ -465,9 +479,6 @@ pub fn decide(
         return Decision::Wait(why);
     }
 
-    if incident.rounds_sent >= policy.max_rounds {
-        return Decision::Escalate(format!("round budget of {} exhausted", policy.max_rounds));
-    }
     let removed: Vec<u32> = incident.dead.keys().copied().collect();
     // The lowest member hosts the store.
     let host_rank = observations.keys().next().copied();
@@ -522,7 +533,8 @@ pub struct SentRound<'a> {
     pub refused: &'a BTreeMap<u32, String>,
     /// When the orders went out.
     pub sent_at: Instant,
-    /// How long the round may run before the controller gives up on it.
+    /// How long the round may run. A round that has not ended by then is
+    /// fatal.
     pub timeout: Duration,
 }
 
@@ -532,14 +544,24 @@ pub enum Verdict {
     Pending,
     /// Every survivor is healthy again.
     Recovered,
-    /// The round failed and left every survivor unhealthy and idle, so a new
-    /// round (new request id) may be tried.
+    /// Every survivor's order ended without success: its front end refused
+    /// it (HTTP 4xx), or the survivor reports that it failed this round. No
+    /// part of the round can still start, so a new round (new request id) may
+    /// be tried.
     Failed(String),
-    /// The round can neither finish nor be repeated safely.
+    /// The round can neither finish nor be repeated safely, for example
+    /// because it has not ended when its time runs out.
     Fatal(String),
 }
 
 /// Judges a sent round from the survivors' latest observations.
+///
+/// vLLM answers an order before its recovery task starts, so a survivor
+/// that shows no sign of the order yet may still start it, however long
+/// that takes. A new round meanwhile could leave survivors working on
+/// different rounds. So a round fails only once every survivor's order has
+/// ended without success, and a round that has not ended when its time runs
+/// out is fatal, even if no survivor took it up.
 pub fn judge_round(
     round: &SentRound<'_>,
     observations: &BTreeMap<u32, Observation>,
@@ -548,8 +570,12 @@ pub fn judge_round(
 ) -> Verdict {
     let id = round.request_id;
     let mut recovered = Vec::new();
+    // Survivors whose order ended without success, and why.
     let mut failed = Vec::new();
+    let mut failed_why = Vec::new();
     let mut in_flight = Vec::new();
+    // Survivors that show no sign of the order yet.
+    let mut not_taken_up = Vec::new();
     let mut suspects = Vec::new();
 
     for &rank in round.survivors {
@@ -607,17 +633,21 @@ pub fn judge_round(
             },
             _ => {
                 if let Some(why) = round.refused.get(&rank) {
-                    failed.push(format!("{rank}: {why}"));
+                    failed.push(rank);
+                    failed_why.push(format!("{rank}: {why}"));
                 } else if ours && report.ft_state == Some(FtState::Failed) {
-                    failed.push(format!(
+                    failed.push(rank);
+                    failed_why.push(format!(
                         "{rank}: {}",
                         report.ft_error.as_deref().unwrap_or("no reason given")
                     ));
                 } else if report.ft_state == Some(FtState::Recovering) {
                     in_flight.push(rank);
+                } else {
+                    // No sign of the order yet (not recovering, no failure of
+                    // this round): it may still start.
+                    not_taken_up.push(rank);
                 }
-                // Otherwise the rank has not taken the order up: it stays
-                // unhealthy and idle.
             }
         }
     }
@@ -628,30 +658,23 @@ pub fn judge_round(
     if !recovered.is_empty() && !failed.is_empty() {
         return Verdict::Fatal(format!(
             "conflicting evidence: round {id} recovered ranks {recovered:?} but failed on [{}]",
-            failed.join("; ")
+            failed_why.join("; ")
         ));
     }
-    let settled = recovered.is_empty() && in_flight.is_empty() && suspects.is_empty();
-    if settled && !failed.is_empty() {
-        return Verdict::Failed(format!("round {id} failed on [{}]", failed.join("; ")));
+    if failed.len() == round.survivors.len() {
+        return Verdict::Failed(format!("round {id} failed on [{}]", failed_why.join("; ")));
     }
-    let running = now.saturating_duration_since(round.sent_at);
-    if settled && running >= policy.checkin_timeout {
-        return Verdict::Failed(format!(
-            "no survivor took round {id} up within {}; its orders were lost",
-            secs(policy.checkin_timeout)
-        ));
-    }
-    if running >= round.timeout {
-        if settled {
-            return Verdict::Failed(format!(
-                "round {id} timed out and no survivor is working on it"
-            ));
-        }
-        return Verdict::Fatal(format!(
-            "round {id} unsettled after {}: recovered {recovered:?}, in flight {in_flight:?}, unreachable {suspects:?}",
+    if now.saturating_duration_since(round.sent_at) >= round.timeout {
+        let mut why = format!(
+            "round {id} did not end within {}: recovered {recovered:?}, failed {failed:?}, in flight {in_flight:?}, not taken up {not_taken_up:?}, unreachable {suspects:?}",
             secs(round.timeout)
-        ));
+        );
+        if !not_taken_up.is_empty() {
+            why.push_str(
+                "; an order not taken up may still start, so no new round can safely follow",
+            );
+        }
+        return Verdict::Fatal(why);
     }
     Verdict::Pending
 }
@@ -726,7 +749,6 @@ mod tests {
             unreachable_grace: 10 * S,
             wake_after: 2 * S,
             wake_max_gap: 30 * S,
-            checkin_timeout: 10 * S,
             max_rounds: 3,
             recovery_deadline: 110 * S,
         }
@@ -1073,6 +1095,75 @@ mod tests {
     }
 
     #[test]
+    fn a_rank_that_reports_a_fault_and_then_dies_does_not_start_the_deadline() {
+        let t0 = Instant::now();
+        let p = policy();
+        let state = store(3);
+        let mut incident = Incident::new(t0);
+        // Rank 1 notices its own failure first and goes `diagnosing`, then
+        // `dead` (vLLM's on_fault, then on_executor_failed), while the
+        // survivors still answer healthy.
+        let diagnosing = world(vec![healthy(), report(EngineStatus::Diagnosing), healthy()]);
+        decide(&diagnosing, &state, &mut incident, &p, t0);
+        assert_eq!(incident.faulted_at(), Some(t0));
+        let died = world(vec![healthy(), dead(), healthy()]);
+        decide(&died, &state, &mut incident, &p, t0 + S);
+        assert_eq!(incident.faulted_at(), None);
+        // The survivors fault 30 s later: their recovery clocks start now.
+        let faulted = world(vec![unhealthy(), dead(), unhealthy()]);
+        decide(&faulted, &state, &mut incident, &p, t0 + 30 * S);
+        assert_eq!(incident.faulted_at(), Some(t0 + 30 * S));
+        let scale_down = Decision::ScaleDown {
+            removed: vec![1],
+            store: None,
+        };
+        assert_eq!(
+            decide(&faulted, &state, &mut incident, &p, t0 + 110 * S),
+            scale_down
+        );
+        assert_eq!(
+            decide(&faulted, &state, &mut incident, &p, t0 + 139 * S),
+            scale_down
+        );
+        let after = decide(&faulted, &state, &mut incident, &p, t0 + 140 * S);
+        assert!(
+            matches!(after, Decision::Escalate(ref why) if why.contains("recovery deadline")),
+            "{after:?}"
+        );
+    }
+
+    #[test]
+    fn a_survivor_that_faulted_before_a_rank_died_keeps_its_own_time() {
+        let t0 = Instant::now();
+        let p = policy();
+        let state = store(3);
+        let mut incident = Incident::new(t0);
+        // Rank 1 reports `diagnosing` first, rank 0 faults 5 s later, and
+        // then rank 1 reports `dead`.
+        let diagnosing = world(vec![healthy(), report(EngineStatus::Diagnosing), healthy()]);
+        decide(&diagnosing, &state, &mut incident, &p, t0);
+        let faulted = world(vec![
+            unhealthy(),
+            report(EngineStatus::Diagnosing),
+            healthy(),
+        ]);
+        decide(&faulted, &state, &mut incident, &p, t0 + 5 * S);
+        assert_eq!(incident.faulted_at(), Some(t0));
+        let died = world(vec![unhealthy(), dead(), healthy()]);
+        decide(&died, &state, &mut incident, &p, t0 + 6 * S);
+        // The deadline runs from rank 0's fault: neither from rank 1's report
+        // nor from its death.
+        assert_eq!(incident.faulted_at(), Some(t0 + 5 * S));
+        let before = decide(&died, &state, &mut incident, &p, t0 + 114 * S);
+        assert!(!matches!(before, Decision::Escalate(_)), "{before:?}");
+        let after = decide(&died, &state, &mut incident, &p, t0 + 115 * S);
+        assert!(
+            matches!(after, Decision::Escalate(ref why) if why.contains("recovery deadline")),
+            "{after:?}"
+        );
+    }
+
+    #[test]
     fn diagnosing_or_unknown_ranks_hold_the_round() {
         let t0 = Instant::now();
         let obs = world(vec![
@@ -1260,6 +1351,39 @@ mod tests {
         }
         let spent = decide(&obs, &store(2), &mut incident, &p, t0 + S);
         assert!(matches!(spent, Decision::Escalate(ref why) if why.contains("budget")));
+    }
+
+    #[test]
+    fn a_spent_round_budget_escalates_at_once_whatever_the_survivors_report() {
+        let t0 = Instant::now();
+        let p = policy();
+        // Rank 2 is not ready for a round: diagnosing, healthy (due a wake),
+        // or unreachable within the grace.
+        for (label, rank_2) in [
+            ("diagnosing", report(EngineStatus::Diagnosing)),
+            ("healthy", healthy()),
+            ("unreachable", unreachable(t0 + 4 * S)),
+        ] {
+            let obs = world(vec![unhealthy(), unhealthy(), rank_2]);
+            let mut incident = Incident::new(t0);
+            for _ in 1..p.max_rounds {
+                incident.record_round([0, 1, 2]);
+            }
+            // With a round left, the controller waits or wakes.
+            let waits = decide(&obs, &store(3), &mut incident, &p, t0 + 5 * S);
+            assert!(
+                matches!(waits, Decision::Wait(_) | Decision::Wake(_)),
+                "{label}: {waits:?}"
+            );
+            // With none left, only an escalation can end the incident, so it
+            // comes at once instead of at the recovery deadline.
+            incident.record_round([0, 1, 2]);
+            let spent = decide(&obs, &store(3), &mut incident, &p, t0 + 5 * S);
+            assert!(
+                matches!(spent, Decision::Escalate(ref why) if why.starts_with("round budget of 3 exhausted")),
+                "{label}: {spent:?}"
+            );
+        }
     }
 
     #[test]
@@ -1461,28 +1585,51 @@ mod tests {
     }
 
     #[test]
-    fn a_settled_failure_allows_another_round() {
+    fn a_round_fails_only_once_every_survivor_reports_its_failure() {
+        let none = BTreeMap::new();
         let failed = after_round(ID, EngineStatus::Unhealthy, Some(FtState::Failed));
         let recovering = after_round(ID, EngineStatus::Unhealthy, Some(FtState::Recovering));
-        // Rank 2 never got the order: it stays unhealthy and idle.
+        // Rank 2 shows no sign of the order yet: unhealthy and idle.
         let mut obs: BTreeMap<u32, Observation> =
             [(0, failed.clone()), (1, recovering), (2, unhealthy())].into();
-        assert_eq!(judge(&obs, &BTreeMap::new(), S), Verdict::Pending);
-        obs.insert(1, failed);
+        assert_eq!(judge(&obs, &none, S), Verdict::Pending);
+        // Ranks 0 and 1 failed, but vLLM may still start rank 2's order: a
+        // new round now could leave rank 2 on this one.
+        obs.insert(1, failed.clone());
+        assert_eq!(judge(&obs, &none, S), Verdict::Pending);
+        assert_eq!(judge(&obs, &none, 30 * S), Verdict::Pending);
+        // Once rank 2 reports that it failed this round too, no part of the
+        // round can still start.
+        obs.insert(2, failed);
         assert!(
-            matches!(judge(&obs, &BTreeMap::new(), S), Verdict::Failed(ref why) if why.contains("boom"))
-        );
-
-        let refused: BTreeMap<u32, String> = [(2, "HTTP 400".to_string())].into();
-        let obs: BTreeMap<u32, Observation> =
-            [(0, unhealthy()), (1, unhealthy()), (2, unhealthy())].into();
-        assert!(
-            matches!(judge(&obs, &refused, S), Verdict::Failed(ref why) if why.contains("HTTP 400"))
+            matches!(judge(&obs, &none, 30 * S), Verdict::Failed(ref why) if why.contains("boom"))
         );
     }
 
     #[test]
-    fn a_round_nobody_took_up_fails_after_the_checkin_timeout() {
+    fn a_round_refused_or_failed_by_every_survivor_fails_at_once() {
+        let idle: BTreeMap<u32, Observation> =
+            [(0, unhealthy()), (1, unhealthy()), (2, unhealthy())].into();
+        // A front end that refused the order (HTTP 4xx) never runs it, but
+        // the others may still start theirs.
+        let some: BTreeMap<u32, String> = [(2, "HTTP 400".to_string())].into();
+        assert_eq!(judge(&idle, &some, S), Verdict::Pending);
+        let every: BTreeMap<u32, String> =
+            (0..3).map(|rank| (rank, "HTTP 400".to_string())).collect();
+        assert!(
+            matches!(judge(&idle, &every, S), Verdict::Failed(ref why) if why.contains("HTTP 400"))
+        );
+        // Failed with this round's id on some survivors, refused on the rest.
+        let failed = after_round(ID, EngineStatus::Unhealthy, Some(FtState::Failed));
+        let mixed: BTreeMap<u32, Observation> =
+            [(0, failed.clone()), (1, failed), (2, unhealthy())].into();
+        assert!(
+            matches!(judge(&mixed, &some, S), Verdict::Failed(ref why) if why.contains("boom") && why.contains("HTTP 400"))
+        );
+    }
+
+    #[test]
+    fn a_round_nobody_took_up_is_fatal_once_its_time_runs_out() {
         let t0 = Instant::now();
         let none = BTreeMap::new();
         // An earlier round's failure is not this round's.
@@ -1493,9 +1640,20 @@ mod tests {
         );
         let idle: BTreeMap<u32, Observation> =
             [(0, unhealthy()), (1, stale), (2, unhealthy())].into();
-        assert_eq!(judge_at(t0, &idle, &none, 9 * S), Verdict::Pending);
+        // vLLM answers an order before its recovery task starts, so long
+        // after its 10 s check-in the orders may still start.
+        for at in [9, 10, 30, 59] {
+            assert_eq!(
+                judge_at(t0, &idle, &none, at * S),
+                Verdict::Pending,
+                "at {at} s"
+            );
+        }
+        // No new round can safely follow: escalate.
+        let late = judge_at(t0, &idle, &none, 60 * S);
         assert!(
-            matches!(judge_at(t0, &idle, &none, 10 * S), Verdict::Failed(ref why) if why.contains("lost")),
+            matches!(late, Verdict::Fatal(ref why) if why.contains("not taken up [0, 1, 2]") && why.contains("may still start")),
+            "{late:?}"
         );
     }
 
