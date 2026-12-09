@@ -51,7 +51,7 @@ RUN --mount=type=bind,source=./container/deps/requirements.test.txt,target=/tmp/
     "$PYTHON" -c 'import importlib.metadata as m, sys; have = {(d.metadata.get("Name") or "").lower().replace("_", "-") for d in m.distributions()}; print("\n".join(f"{p}=={m.version(p)}" for p in sys.argv[1:] if p in have))' \
         huggingface-hub protobuf > /tmp/image-constraints/constraints.txt && \
     CONSTRAINT_ARGS="--constraint /tmp/image-constraints/constraints.txt" && \
-    if [ -n "$VIRTUAL_ENV" ]; then \
+    if [ -n "$VIRTUAL_ENV" ] && command -v uv >/dev/null; then \
         uv pip install ${CONSTRAINT_ARGS} \
             --requirement /tmp/requirements.test.txt; \
     else \
@@ -124,6 +124,23 @@ COPY --from=github_runner_tools /github-runner-tools/opt/dynamo/lib/ /opt/dynamo
 RUN find /workspace -type d -exec chmod o+w {} +
 
 USER dynamo
+
+# CI only: the planner image plus the AISim op-latency tables that its pods
+# otherwise download from Hugging Face on first use, about 4,400 files per pod.
+# The DGDR deploy tests run this image. Release and nightly builds publish the
+# planner image without the tables, and never this image.
+# The cache mount keeps the dataset on the builder, so a warm builder downloads
+# nothing. The optional hf-token secret raises the Hugging Face rate limits.
+# Usage: docker build -f container/Dockerfile.test --target planner_aisim_data --build-arg BASE_IMAGE=<planner-image> .
+FROM ${BASE_IMAGE} AS planner_aisim_data
+RUN --mount=type=bind,source=./container/deps/fetch_aisim_data.py,target=/tmp/fetch_aisim_data.py,readonly \
+    --mount=type=cache,id=aisim-data,target=/var/cache/aisim-data,uid=1000,gid=0,mode=0775,sharing=locked \
+    --mount=type=secret,id=hf-token,env=HF_TOKEN,required=false \
+    ["/opt/dynamo/venv/bin/python", "/tmp/fetch_aisim_data.py", "/var/cache/aisim-data", "/home/dynamo/.cache/aisim/data"]
+# Fail the build unless AISim, with downloads turned off, finds the tables above.
+# AISim names them after the mtimes of its spec files, and image layers keep
+# whole seconds only, so the build must see whole seconds too.
+RUN ["/opt/dynamo/venv/bin/python", "-c", "import os, pathlib; os.environ['AISIM_DATA_OFFLINE'] = '1'; from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR; fractional = [p for p in PACKAGED_SYSTEMS_DIR.rglob('*') if p.is_file() and p.stat().st_mtime_ns % 10**9]; assert not fractional, f'{len(fractional)} AISim spec files have sub-second mtimes'; shipped = set(pathlib.Path('/home/dynamo/.cache/aisim/data/systems').iterdir()); from aisim_core.data.default_systems import default_systems_path; root = pathlib.Path(default_systems_path()); assert root in shipped, f'AISim composed {root} again'"]
 
 FROM test_distroless AS test_planner
 
