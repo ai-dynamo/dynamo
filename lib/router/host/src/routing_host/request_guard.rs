@@ -778,9 +778,8 @@ impl RequestGuard {
         let Some(state) = self.migration_state.as_ref() else {
             return;
         };
-        // A failed KV load is the prefill side's fault: exclude the prefill
-        // worker that staged the KV so the retry is prefilled elsewhere, and
-        // keep this healthy decode worker eligible.
+        // A failed KV load is the prefill worker's fault: exclude it so the retry
+        // is prefilled elsewhere, and keep this healthy decode worker eligible.
         let worker_id = match self.handoff_prefill_worker_id {
             Some(prefill_worker_id)
                 if error.as_ref().is_some_and(|error| {

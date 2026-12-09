@@ -4254,13 +4254,8 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                             kv_params is not None
                             and tok.get("finish_reason") == "error"
                         ):
-                            # vLLM finishes a request with a bare "error" for a
-                            # retryable internal failure. On the decode leg of a
-                            # prefill handoff that is usually a failed KV load
-                            # from the prefill worker (kv_load_failure_policy
-                            # "fail"). KvTransferFailed migrates the request, and
-                            # the KV router retries it on another prefill worker
-                            # while this healthy decode worker stays eligible.
+                            # On the decode leg a bare "error" finish is usually a
+                            # failed prefill KV load (kv_load_failure_policy "fail").
                             raise KvTransferFailed(
                                 f"vLLM failed disaggregated decode request {request_id} "
                                 "with finish_reason=error; loading its KV cache from "
