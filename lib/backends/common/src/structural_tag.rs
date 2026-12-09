@@ -46,6 +46,33 @@ pub fn parse_structural_tag(value: &str) -> Result<StructuralTagFlag, String> {
         .map_err(|error| error.to_string())
 }
 
+/// [`StructuralTagFlag`] as an engine plugin's parameter: a sidecar passes its
+/// `--dyn-structural-tag` through its plugin with it.
+#[derive(Clone, Debug, PartialEq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StructuralTagParameter {
+    Disabled,
+    Enabled(StructuralTagConfig),
+}
+
+impl From<StructuralTagFlag> for StructuralTagParameter {
+    fn from(flag: StructuralTagFlag) -> Self {
+        match flag.0 {
+            None => Self::Disabled,
+            Some(config) => Self::Enabled(config),
+        }
+    }
+}
+
+impl From<StructuralTagParameter> for StructuralTagFlag {
+    fn from(parameter: StructuralTagParameter) -> Self {
+        match parameter {
+            StructuralTagParameter::Disabled => Self(None),
+            StructuralTagParameter::Enabled(config) => Self(Some(config)),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

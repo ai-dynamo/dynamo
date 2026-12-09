@@ -1215,7 +1215,7 @@ mod direct_engine_tests {
         };
         assert_eq!(
             error,
-            r#"--direct-backend: unknown engine type "toy"; available: sglang, policy-scheduler"#
+            r#"--direct-backend: unknown engine type "toy"; available: lpx, sglang, vllm, policy-scheduler"#
         );
     }
 

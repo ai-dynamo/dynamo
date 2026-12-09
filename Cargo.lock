@@ -2642,7 +2642,9 @@ name = "dynamo-engine-plugins"
 version = "1.9.0"
 dependencies = [
  "dynamo-backend-common",
+ "dynamo-lpx",
  "dynamo-sglang",
+ "dynamo-vllm",
 ]
 
 [[package]]
@@ -3329,6 +3331,7 @@ dependencies = [
  "dynamo-trtllm",
  "futures",
  "prost-types 0.14.6",
+ "serde",
  "serde_json",
  "tokio",
  "tokio-stream",

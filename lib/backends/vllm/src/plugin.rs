@@ -1,0 +1,161 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+//! vLLM as an engine plugin: the `vllm` engine type, for the sidecar host. The vLLM sidecar calls
+//! [`engine_factory`] with its command line as [`VllmParameters`]. Direct mode is not built for
+//! vLLM, so a frontend refuses `--direct-backend vllm`.
+
+use std::num::NonZeroU32;
+use std::sync::Arc;
+
+use dynamo_backend_common::plugins::*;
+use dynamo_backend_common::structural_tag::StructuralTagParameter;
+use dynamo_backend_common::transport::GrpcTransportParameters;
+use futures::FutureExt;
+use serde::Deserialize;
+
+use crate::{GrpcEndpoint, HttpEndpoint, VllmEngine, VllmEngineOptions};
+
+/// The engine type vLLM registers as.
+pub const ENGINE_TYPE: &str = "vllm";
+
+/// The vLLM settings a host passes beyond the engine's address and its worker configuration.
+/// A field left unset keeps [`VllmEngineOptions::new`]'s default. The sidecar sets every field
+/// from its command line ([`VllmParameters::from_options`]).
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VllmParameters {
+    #[serde(default)]
+    pub transport: GrpcTransportParameters,
+    /// vLLM's HTTP base URL, for RL compatibility operations.
+    #[serde(default)]
+    pub http_endpoint: Option<String>,
+    #[serde(default)]
+    pub rl_world_size: Option<NonZeroU32>,
+    #[serde(default)]
+    pub structural_tag: Option<StructuralTagParameter>,
+}
+
+impl VllmParameters {
+    /// The parameters that rebuild `options` through the factory: every setting but the engine's
+    /// address and the worker configuration, which the target carries.
+    pub fn from_options(options: &VllmEngineOptions) -> Self {
+        Self {
+            transport: GrpcTransportParameters::from_config(&options.transport),
+            http_endpoint: options
+                .http_endpoint
+                .as_ref()
+                .map(|endpoint| endpoint.as_str().to_string()),
+            rl_world_size: options.rl_world_size,
+            structural_tag: options.structural_tag.clone().map(Into::into),
+        }
+    }
+
+    fn apply(self, options: &mut VllmEngineOptions) -> Result<(), DynamoError> {
+        self.transport.apply(&mut options.transport);
+        options.http_endpoint = self
+            .http_endpoint
+            .map(|endpoint| HttpEndpoint::parse(&endpoint, "--vllm-http-endpoint"))
+            .transpose()?;
+        options.rl_world_size = self.rl_world_size;
+        options.structural_tag = self.structural_tag.map(Into::into);
+        Ok(())
+    }
+}
+
+/// Register the `vllm` engine type for the sidecar host.
+pub fn register(registry: &mut EnginePluginRegistry) -> Result<(), EnginePluginRegistryError> {
+    registry.register(
+        ENGINE_TYPE,
+        &[EngineHost::Sidecar],
+        Arc::new(|parameters: &EngineParameters| Ok(engine_factory(parameters.deserialize()?))),
+    )
+}
+
+/// Build each target with [`VllmEngine::connect`], from what vLLM reports: its model and
+/// parsers. vLLM does not report its disaggregation role, so the target's worker settings carry
+/// it.
+pub fn engine_factory(parameters: VllmParameters) -> EngineFactory {
+    Arc::new(move |target: EngineTarget| {
+        let parameters = parameters.clone();
+        async move {
+            let mut options =
+                VllmEngineOptions::new(GrpcEndpoint::parse(&target.url, "--grpc-endpoint")?);
+            parameters.apply(&mut options)?;
+            options.worker = target.worker;
+            let (engine, config) = VllmEngine::connect(options).await?;
+            Ok(EngineBuild::one(EngineKind::Llm(Arc::new(engine)), config))
+        }
+        .boxed()
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroUsize;
+    use std::time::Duration;
+
+    use dynamo_backend_common::structural_tag::StructuralTagFlag;
+    use dynamo_backend_common::transport::GrpcTransportConfig;
+
+    use super::*;
+
+    fn options() -> VllmEngineOptions {
+        let mut options = VllmEngineOptions::new(
+            GrpcEndpoint::parse("worker.example:50051", "--grpc-endpoint").unwrap(),
+        );
+        options.transport = GrpcTransportConfig {
+            connections: NonZeroUsize::new(3).unwrap(),
+            connect_attempt_timeout: Duration::from_secs(7),
+            retry_interval: Duration::from_secs(2),
+            startup_deadline: Duration::from_secs(11),
+        };
+        options.http_endpoint = Some(
+            HttpEndpoint::parse("http://worker.example:8000", "--vllm-http-endpoint").unwrap(),
+        );
+        options.rl_world_size = NonZeroU32::new(8);
+        options.structural_tag = Some(StructuralTagFlag(None));
+        options
+    }
+
+    #[test]
+    fn parameters_carry_every_sidecar_setting_into_the_factory_options() {
+        let expected = options();
+        let mut rebuilt = VllmEngineOptions::new(expected.endpoint.clone());
+        VllmParameters::from_options(&expected)
+            .apply(&mut rebuilt)
+            .unwrap();
+        let (got, want) = (&rebuilt.transport, &expected.transport);
+        assert_eq!(got.connections, want.connections);
+        assert_eq!(got.connect_attempt_timeout, want.connect_attempt_timeout);
+        assert_eq!(got.retry_interval, want.retry_interval);
+        assert_eq!(got.startup_deadline, want.startup_deadline);
+        assert_eq!(rebuilt.http_endpoint, expected.http_endpoint);
+        assert_eq!(rebuilt.rl_world_size, expected.rl_world_size);
+        assert_eq!(rebuilt.structural_tag, expected.structural_tag);
+    }
+
+    #[test]
+    fn no_parameters_keep_the_defaults() {
+        let defaults = VllmEngineOptions::new(options().endpoint);
+        let mut rebuilt = VllmEngineOptions::new(options().endpoint);
+        VllmParameters::default().apply(&mut rebuilt).unwrap();
+        assert_eq!(
+            rebuilt.transport.connections,
+            defaults.transport.connections
+        );
+        assert_eq!(rebuilt.http_endpoint, None);
+        assert_eq!(rebuilt.rl_world_size, None);
+        assert_eq!(rebuilt.structural_tag, None);
+    }
+
+    #[test]
+    fn vllm_registers_for_the_sidecar_host_only() {
+        let mut registry = EnginePluginRegistry::default();
+        register(&mut registry).unwrap();
+        assert_eq!(
+            registry.hosts(ENGINE_TYPE),
+            Some(&[EngineHost::Sidecar][..])
+        );
+    }
+}

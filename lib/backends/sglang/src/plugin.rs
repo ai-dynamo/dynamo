@@ -7,11 +7,10 @@
 
 use std::num::NonZeroUsize;
 use std::sync::Arc;
-use std::time::Duration;
 
 use dynamo_backend_common::plugins::*;
-use dynamo_backend_common::structural_tag::StructuralTagFlag;
-use dynamo_model_card::local_model::runtime_config::StructuralTagConfig;
+use dynamo_backend_common::structural_tag::StructuralTagParameter;
+use dynamo_backend_common::transport::GrpcTransportParameters;
 use futures::FutureExt;
 use serde::Deserialize;
 
@@ -28,27 +27,13 @@ pub const ENGINE_TYPE: &str = "sglang";
 #[serde(deny_unknown_fields)]
 pub struct SglangParameters {
     #[serde(default)]
-    pub grpc_connections: Option<NonZeroUsize>,
-    #[serde(default)]
-    pub grpc_connect_attempt_timeout_secs: Option<u64>,
-    #[serde(default)]
-    pub grpc_retry_interval_secs: Option<u64>,
-    #[serde(default)]
-    pub grpc_startup_deadline_secs: Option<u64>,
+    pub transport: GrpcTransportParameters,
     #[serde(default)]
     pub bootstrap_host: Option<String>,
     #[serde(default)]
     pub native_http_max_event_bytes: Option<NonZeroUsize>,
     #[serde(default)]
-    pub structural_tag: Option<StructuralTag>,
-}
-
-/// An explicit structural-tag setting: [`StructuralTagFlag`] as a parameter.
-#[derive(Clone, Debug, PartialEq, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum StructuralTag {
-    Disabled,
-    Enabled(StructuralTagConfig),
+    pub structural_tag: Option<StructuralTagParameter>,
 }
 
 impl SglangParameters {
@@ -56,43 +41,21 @@ impl SglangParameters {
     /// address and the worker configuration, which the target carries, and the bootstrap-host
     /// fallback, which follows the host.
     pub fn from_options(options: &SglangEngineOptions) -> Self {
-        let transport = &options.transport;
         Self {
-            grpc_connections: Some(transport.connections),
-            grpc_connect_attempt_timeout_secs: Some(transport.connect_attempt_timeout.as_secs()),
-            grpc_retry_interval_secs: Some(transport.retry_interval.as_secs()),
-            grpc_startup_deadline_secs: Some(transport.startup_deadline.as_secs()),
+            transport: GrpcTransportParameters::from_config(&options.transport),
             bootstrap_host: options.bootstrap_host.clone(),
             native_http_max_event_bytes: Some(options.native_http_max_event_bytes),
-            structural_tag: options.structural_tag.clone().map(|flag| match flag.0 {
-                None => StructuralTag::Disabled,
-                Some(config) => StructuralTag::Enabled(config),
-            }),
+            structural_tag: options.structural_tag.clone().map(Into::into),
         }
     }
 
     fn apply(self, options: &mut SglangEngineOptions) {
-        let transport = &mut options.transport;
-        if let Some(connections) = self.grpc_connections {
-            transport.connections = connections;
-        }
-        if let Some(secs) = self.grpc_connect_attempt_timeout_secs {
-            transport.connect_attempt_timeout = Duration::from_secs(secs);
-        }
-        if let Some(secs) = self.grpc_retry_interval_secs {
-            transport.retry_interval = Duration::from_secs(secs);
-        }
-        if let Some(secs) = self.grpc_startup_deadline_secs {
-            transport.startup_deadline = Duration::from_secs(secs);
-        }
+        self.transport.apply(&mut options.transport);
         options.bootstrap_host = self.bootstrap_host;
         if let Some(bytes) = self.native_http_max_event_bytes {
             options.native_http_max_event_bytes = bytes;
         }
-        options.structural_tag = self.structural_tag.map(|tag| match tag {
-            StructuralTag::Disabled => StructuralTagFlag(None),
-            StructuralTag::Enabled(config) => StructuralTagFlag(Some(config)),
-        });
+        options.structural_tag = self.structural_tag.map(Into::into);
     }
 }
 
@@ -136,6 +99,9 @@ fn bootstrap_host_fallback(host: EngineHost) -> BootstrapHostFallback {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
+    use dynamo_backend_common::structural_tag::StructuralTagFlag;
     use dynamo_backend_common::transport::GrpcTransportConfig;
 
     use super::*;

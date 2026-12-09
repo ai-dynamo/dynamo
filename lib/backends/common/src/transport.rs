@@ -102,5 +102,48 @@ impl Default for GrpcTransportConfig {
     }
 }
 
+/// [`GrpcTransportConfig`] as an engine plugin's parameters: a sidecar passes its transport
+/// flags through its plugin with it. A field left unset keeps the default.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GrpcTransportParameters {
+    #[serde(default)]
+    pub connections: Option<NonZeroUsize>,
+    #[serde(default)]
+    pub connect_attempt_timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub retry_interval_secs: Option<u64>,
+    #[serde(default)]
+    pub startup_deadline_secs: Option<u64>,
+}
+
+impl GrpcTransportParameters {
+    /// Every setting of `config`, in whole seconds, as the sidecars' flags give them.
+    pub fn from_config(config: &GrpcTransportConfig) -> Self {
+        Self {
+            connections: Some(config.connections),
+            connect_attempt_timeout_secs: Some(config.connect_attempt_timeout.as_secs()),
+            retry_interval_secs: Some(config.retry_interval.as_secs()),
+            startup_deadline_secs: Some(config.startup_deadline.as_secs()),
+        }
+    }
+
+    /// Set the fields that are set on `config`.
+    pub fn apply(self, config: &mut GrpcTransportConfig) {
+        if let Some(connections) = self.connections {
+            config.connections = connections;
+        }
+        if let Some(secs) = self.connect_attempt_timeout_secs {
+            config.connect_attempt_timeout = Duration::from_secs(secs);
+        }
+        if let Some(secs) = self.retry_interval_secs {
+            config.retry_interval = Duration::from_secs(secs);
+        }
+        if let Some(secs) = self.startup_deadline_secs {
+            config.startup_deadline = Duration::from_secs(secs);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests;

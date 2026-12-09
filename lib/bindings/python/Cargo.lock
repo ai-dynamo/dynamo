@@ -2290,7 +2290,9 @@ name = "dynamo-engine-plugins"
 version = "1.9.0"
 dependencies = [
  "dynamo-backend-common",
+ "dynamo-lpx",
  "dynamo-sglang",
+ "dynamo-vllm",
 ]
 
 [[package]]
@@ -2683,6 +2685,24 @@ dependencies = [
  "tokio-util",
  "tracing",
  "url",
+]
+
+[[package]]
+name = "dynamo-lpx"
+version = "1.9.0"
+dependencies = [
+ "async-stream",
+ "async-trait",
+ "dynamo-backend-common",
+ "dynamo-runtime",
+ "dynamo-trtllm",
+ "futures",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+ "tonic 0.14.6",
+ "tracing",
 ]
 
 [[package]]

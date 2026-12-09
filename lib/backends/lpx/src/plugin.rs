@@ -1,0 +1,128 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+//! LPX as an engine plugin: the `lpx` engine type, for the sidecar host. The LPX sidecar calls
+//! [`engine_factory`] with its command line as [`LpxParameters`]. Direct mode is not built for
+//! LPX, so a frontend refuses `--direct-backend lpx`.
+
+use std::sync::Arc;
+
+use dynamo_backend_common::plugins::*;
+use dynamo_backend_common::transport::GrpcTransportParameters;
+use futures::FutureExt;
+use serde::Deserialize;
+
+use crate::{GrpcEndpoint, LpxEngine, LpxEngineOptions};
+
+/// The engine type LPX registers as.
+pub const ENGINE_TYPE: &str = "lpx";
+
+/// The LPX settings a host passes beyond the engine's address and its worker configuration.
+/// The sidecar sets every field from its command line ([`LpxParameters::from_options`]).
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LpxParameters {
+    #[serde(default)]
+    pub transport: GrpcTransportParameters,
+    /// Hugging Face model ID or local path for the tokenizer and chat template: the engine's own
+    /// model paths are inside its container.
+    pub model_path: String,
+    /// The model name the engine must serve.
+    #[serde(default)]
+    pub served_model_name: Option<String>,
+}
+
+impl LpxParameters {
+    /// The parameters that rebuild `options` through the factory: every setting but the engine's
+    /// address and the worker configuration, which the target carries.
+    pub fn from_options(options: &LpxEngineOptions) -> Self {
+        Self {
+            transport: GrpcTransportParameters::from_config(&options.transport),
+            model_path: options.model_path.clone(),
+            served_model_name: options.served_model_name.clone(),
+        }
+    }
+
+    fn into_options(self, endpoint: GrpcEndpoint) -> LpxEngineOptions {
+        let mut options = LpxEngineOptions::new(endpoint, self.model_path);
+        self.transport.apply(&mut options.transport);
+        options.served_model_name = self.served_model_name;
+        options
+    }
+}
+
+/// Register the `lpx` engine type for the sidecar host.
+pub fn register(registry: &mut EnginePluginRegistry) -> Result<(), EnginePluginRegistryError> {
+    registry.register(
+        ENGINE_TYPE,
+        &[EngineHost::Sidecar],
+        Arc::new(|parameters: &EngineParameters| Ok(engine_factory(parameters.deserialize()?))),
+    )
+}
+
+/// Build each target with [`LpxEngine::connect`].
+pub fn engine_factory(parameters: LpxParameters) -> EngineFactory {
+    Arc::new(move |target: EngineTarget| {
+        let parameters = parameters.clone();
+        async move {
+            let endpoint = GrpcEndpoint::parse(&target.url, "--grpc-endpoint")?;
+            let mut options = parameters.into_options(endpoint);
+            options.worker = target.worker;
+            let (engine, config) = LpxEngine::connect(options).await?;
+            Ok(EngineBuild::one(EngineKind::Llm(Arc::new(engine)), config))
+        }
+        .boxed()
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroUsize;
+    use std::time::Duration;
+
+    use dynamo_backend_common::transport::GrpcTransportConfig;
+
+    use super::*;
+
+    #[test]
+    fn parameters_carry_every_sidecar_setting_into_the_factory_options() {
+        let endpoint = GrpcEndpoint::parse("worker.example:50051", "--grpc-endpoint").unwrap();
+        let mut expected = LpxEngineOptions::new(endpoint.clone(), "org/model");
+        expected.transport = GrpcTransportConfig {
+            connections: NonZeroUsize::new(3).unwrap(),
+            connect_attempt_timeout: Duration::from_secs(7),
+            retry_interval: Duration::from_secs(2),
+            startup_deadline: Duration::from_secs(11),
+        };
+        expected.served_model_name = Some("served".to_string());
+        let rebuilt = LpxParameters::from_options(&expected).into_options(endpoint);
+        let (got, want) = (&rebuilt.transport, &expected.transport);
+        assert_eq!(got.connections, want.connections);
+        assert_eq!(got.connect_attempt_timeout, want.connect_attempt_timeout);
+        assert_eq!(got.retry_interval, want.retry_interval);
+        assert_eq!(got.startup_deadline, want.startup_deadline);
+        assert_eq!(rebuilt.model_path, "org/model");
+        assert_eq!(rebuilt.served_model_name, expected.served_model_name);
+    }
+
+    #[test]
+    fn registry_parameters_need_the_model_path() {
+        let missing = EngineParameters::from_json("{}").unwrap();
+        assert!(missing.deserialize::<LpxParameters>().is_err());
+        let given = EngineParameters::from_json(r#"{"model_path": "org/model"}"#).unwrap();
+        assert_eq!(
+            given.deserialize::<LpxParameters>().unwrap().model_path,
+            "org/model"
+        );
+    }
+
+    #[test]
+    fn lpx_registers_for_the_sidecar_host_only() {
+        let mut registry = EnginePluginRegistry::default();
+        register(&mut registry).unwrap();
+        assert_eq!(
+            registry.hosts(ENGINE_TYPE),
+            Some(&[EngineHost::Sidecar][..])
+        );
+    }
+}

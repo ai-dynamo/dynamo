@@ -12,7 +12,8 @@
 
 use std::num::NonZeroU32;
 
-use dynamo_lpx::LpxEngine;
+use dynamo_backend_common::plugins::{EngineHost, EngineTarget};
+use dynamo_lpx::plugin::{self, LpxParameters};
 use dynamo_sidecar_common::SidecarStartupError;
 
 use args::Args;
@@ -37,5 +38,13 @@ pub fn run(argv: Vec<String>) -> anyhow::Result<()> {
     }
     let options = args.engine_options();
     options.validate()?;
-    dynamo_sidecar_common::run((options.worker.runtime.clone(), LpxEngine::connect(options)))
+    // Build the engine with the `lpx` plugin's factory, on the sidecar's runtime.
+    let factory = plugin::engine_factory(LpxParameters::from_options(&options));
+    let runtime = options.worker.runtime.clone();
+    let target = EngineTarget::new(
+        options.endpoint.as_str(),
+        EngineHost::Sidecar,
+        options.worker,
+    );
+    dynamo_sidecar_common::run_engine((runtime, async move { factory(target).await }))
 }
