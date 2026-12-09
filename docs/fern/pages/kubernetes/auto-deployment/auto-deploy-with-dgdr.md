@@ -277,7 +277,7 @@ spec:
 > volume and variables to the generated DGD before you apply it (see
 > [Review the generated DGD](#review-the-generated-dgd)).
 
-**Pre-seed the cache.** When the cluster has no Hugging Face access, fill the PVC once from a place that has it. Use the same `dynamo-planner` image as the DGDR: AISim names the composed tables after the files packaged in the image, so another image may compose them again.
+**Pre-seed the cache.** When the Planner can't reach Hugging Face, run this Job once in the PVC's namespace on a node or under a network policy that does allow Hugging Face egress, or copy a pre-filled cache into the PVC from outside the cluster. Use the same `dynamo-planner` image as the DGDR: AISim names the composed tables after the files packaged in the image, so another image may compose them again.
 
 ```yaml
 apiVersion: batch/v1
@@ -291,7 +291,7 @@ spec:
       restartPolicy: Never
       containers:
       - name: seed
-        image: nvcr.io/nvidia/ai-dynamo/dynamo-planner:<version>
+        image: nvcr.io/nvidia/ai-dynamo/dynamo-planner:<operator-version>
         command: ["/bin/sh", "-c"]
         args:
         - |
