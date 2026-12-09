@@ -774,7 +774,9 @@ impl<
             selector,
             prefill_load_estimator,
             head_refresher: overlap_scores_refresh.zip(overlap_refresh_after).map(
-                |(refresher, after)| HeadRefresher::new(refresher, after, Arc::clone(&actor_wake)),
+                |(refresher, after)| {
+                    HeadRefresher::new(refresher, after, Arc::clone(&actor_wake), block_size)
+                },
             ),
             eligibility: eligibility.clone(),
             non_max_overlap_selection_observer: Arc::clone(&non_max_overlap_selection_observer),
