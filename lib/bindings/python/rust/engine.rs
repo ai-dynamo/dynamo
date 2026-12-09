@@ -128,7 +128,10 @@ where
             }
             // A handler that raises before returning its generator gets the
             // same typed error as one that raises on the first `__anext__`.
-            // Input and kwargs conversion errors above stay unclassified.
+            // Input and kwargs conversion errors above stay unclassified. The
+            // `TypeError` Python raises when it cannot bind the handler's
+            // arguments is classified too, so a handler with a broken
+            // signature answers 400 instead of being marked down.
             .map_err(map_python_exception)?;
 
             let locals = TaskLocals::new(event_loop.bind(py).clone());

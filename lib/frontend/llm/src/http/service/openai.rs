@@ -568,11 +568,25 @@ fn is_classified_error(error: &DynamoError) -> bool {
         )
 }
 
+/// The error a stream error event is classified by. As for an `Err` result,
+/// a transport or unclassified wrapper defers to a more specific cause, such
+/// as a worker's typed pre-stream refusal behind `transport.cannot_connect`.
+/// Every other outer error, a cancellation included, is used as is.
+fn stream_event_error(error: &DynamoError) -> &DynamoError {
+    match error.reason().as_str() {
+        "transport.cannot_connect" | "runtime.unclassified" => {
+            find_canonical_error_in_chain(error).unwrap_or(error)
+        }
+        _ => error,
+    }
+}
+
 fn stream_error_type(error: &dynamo_runtime::error::DynamoError) -> ErrorType {
     use dynamo_error::{
         request_was_cancelled, request_was_rejected, request_was_timed_out, request_was_unavailable,
     };
 
+    let error = stream_event_error(error);
     if lora_errors::is_resolver_timeout(error) {
         return ErrorType::ResponseTimeout;
     }
@@ -3507,7 +3521,7 @@ fn extract_backend_error_if_present<T: serde::Serialize>(
     if let Some(event_type) = &event.event
         && event_type == "error"
     {
-        let semantic = event.error.as_ref();
+        let semantic = event.error.as_ref().map(stream_event_error);
 
         // Classify only this event's error, not its causes. An inner invalid
         // argument must not override an outer unavailable or internal error.
@@ -9118,26 +9132,36 @@ mod tests {
     }
 
     #[test]
-    fn overload_causes_are_used_only_without_a_classified_outer_error() {
-        for (class, expected_status, expected_type) in [
+    fn overload_causes_are_used_only_without_a_specific_outer_error() {
+        use dynamo_runtime::error::ErrorType as DynamoErrorType;
+
+        for (outer, expected_status, expected_type) in [
             (
-                ErrorClass::Unknown,
+                DynamoError::builder().class(ErrorClass::Unknown),
+                overload_status_code(),
+                ErrorType::Overload,
+            ),
+            // A worker that raises before its response stream: the router wraps
+            // the typed prologue the way `pre_stream_failure_error` does.
+            (
+                DynamoError::builder()
+                    .error_type(DynamoErrorType::CannotConnect)
+                    .message("Worker generate() failed before response stream: capacity"),
                 overload_status_code(),
                 ErrorType::Overload,
             ),
             (
-                ErrorClass::InvalidRequest,
+                DynamoError::builder().class(ErrorClass::InvalidRequest),
                 StatusCode::BAD_REQUEST,
                 ErrorType::Validation,
             ),
             (
-                ErrorClass::Internal,
+                DynamoError::builder().class(ErrorClass::Internal),
                 StatusCode::INTERNAL_SERVER_ERROR,
                 ErrorType::Internal,
             ),
         ] {
-            let error = DynamoError::builder()
-                .class(class)
+            let error = outer
                 .diagnostic("private source")
                 .cause(
                     DynamoError::builder()
@@ -9145,6 +9169,7 @@ mod tests {
                         .build(),
                 )
                 .build();
+            let outer_reason = error.reason().as_str().to_string();
             let event: Annotated<serde_json::Value> = Annotated {
                 data: None,
                 id: None,
@@ -9154,11 +9179,16 @@ mod tests {
             };
             let response =
                 backend_error_response(extract_backend_error_if_present(&event).unwrap(), false);
-            assert_eq!(response.0, expected_status);
-            assert_eq!(extract_error_type_from_response(&response), expected_type);
+            assert_eq!(response.0, expected_status, "{outer_reason}");
+            assert_eq!(
+                extract_error_type_from_response(&response),
+                expected_type,
+                "{outer_reason}"
+            );
             assert_eq!(
                 stream_error_type(event.error.as_ref().unwrap()),
-                expected_type
+                expected_type,
+                "{outer_reason}"
             );
             assert!(!response.1.message.contains("private"));
         }
