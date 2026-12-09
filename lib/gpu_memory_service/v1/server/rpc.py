@@ -33,6 +33,8 @@ from gpu_memory_service.v1.protocol import (
     FreeRequest,
     HandshakeRequest,
     HandshakeResponse,
+    LeaseStateRequest,
+    LeaseStateResponse,
     ListAllocationsRequest,
     ListAllocationsResponse,
     Message,
@@ -83,6 +85,7 @@ class SessionSnapshot:
     ro_sessions: int
     waiting_writers: int
     writer_reserved: bool
+    epoch: int = 0
 
 
 class GMSSessionManager:
@@ -109,6 +112,7 @@ class GMSSessionManager:
         self._writer_reserved = False
         self._waiting_writers = 0
         self._committed = False
+        self._epoch = 0
 
     def acquire(
         self,
@@ -210,6 +214,7 @@ class GMSSessionManager:
                 ro_sessions=len(self._ro_sessions),
                 waiting_writers=self._waiting_writers,
                 writer_reserved=self._writer_reserved,
+                epoch=self._epoch,
             )
 
     def _require_admission(self) -> None:
@@ -257,6 +262,7 @@ class GMSSessionManager:
             session = ServerSession(GrantedLockType.RW)
             self._rw_session = session
             self._writer_reserved = False
+            self._epoch += 1
             self._condition.notify_all()
             return session
 
@@ -373,6 +379,15 @@ class GMSServerMemoryManager:
             self._require_rw(session)
             self._sessions.close(session)
             return SuccessResponse(), -1
+        if isinstance(request, LeaseStateRequest):
+            self._require_active(session)
+            snapshot = self._sessions.snapshot()
+            return (
+                LeaseStateResponse(
+                    snapshot.epoch, snapshot.ro_sessions, snapshot.waiting_writers
+                ),
+                -1,
+            )
         raise RuntimeError(f"unsupported GMS request {type(request).__name__}")
 
     def close(self, session: ServerSession) -> None:

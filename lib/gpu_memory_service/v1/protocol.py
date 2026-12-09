@@ -62,6 +62,12 @@ class AbortRequest(msgspec.Struct, tag="abort_request", forbid_unknown_fields=Tr
     pass
 
 
+class LeaseStateRequest(
+    msgspec.Struct, tag="lease_state_request", forbid_unknown_fields=True
+):
+    pass
+
+
 class PrepareCheckpointRequest(
     msgspec.Struct, tag="prepare_checkpoint_request", forbid_unknown_fields=True
 ):
@@ -107,6 +113,14 @@ class ListAllocationsResponse(
     allocations: tuple[AllocationRecord, ...]
 
 
+class LeaseStateResponse(
+    msgspec.Struct, tag="lease_state_response", forbid_unknown_fields=True
+):
+    epoch: int
+    readers: int
+    waiting_writers: int
+
+
 class CheckpointStateResponse(
     msgspec.Struct, tag="checkpoint_state_response", forbid_unknown_fields=True
 ):
@@ -126,6 +140,7 @@ Request: TypeAlias = (
     | ListAllocationsRequest
     | CommitRequest
     | AbortRequest
+    | LeaseStateRequest
 )
 CheckpointControlRequest: TypeAlias = (
     PrepareCheckpointRequest
@@ -137,6 +152,7 @@ Response: TypeAlias = (
     SuccessResponse
     | ExportResponse
     | ListAllocationsResponse
+    | LeaseStateResponse
     | CheckpointStateResponse
     | ErrorResponse
 )
@@ -150,6 +166,7 @@ REQUEST_TYPES = (
     ListAllocationsRequest,
     CommitRequest,
     AbortRequest,
+    LeaseStateRequest,
 )
 CHECKPOINT_CONTROL_TYPES = (
     PrepareCheckpointRequest,

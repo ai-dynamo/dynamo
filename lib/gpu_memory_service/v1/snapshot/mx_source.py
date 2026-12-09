@@ -18,6 +18,7 @@ import os
 import signal
 import sys
 import threading
+from time import monotonic
 
 from gpu_memory_service.cli.snapshot import run_per_device
 from gpu_memory_service.common.locks import GrantedLockType, RequestedLockType
@@ -37,6 +38,7 @@ logger = logging.getLogger(__name__)
 
 _ADMISSION_POLL_SECONDS = 5.0
 _SOCKET_POLL_SECONDS = 0.5
+_LEASE_POLL_SECONDS = 0.5
 
 
 def _wait_for_commit(
@@ -67,28 +69,41 @@ def _wait_for_commit(
     return None
 
 
-def serve(
-    socket_path: str,
+def _writer_waits(session: _GMSClientSession, stop: threading.Event) -> bool:
+    """Block until stopped or until this lease alone keeps a writer waiting."""
+    while not stop.wait(_LEASE_POLL_SECONDS):
+        state = session.lease_state()
+        # With another reader, such as a live engine, yielding admits no one.
+        if state.waiting_writers and state.readers == 1:
+            return True
+    return False
+
+
+def _serve_epoch(
+    session: _GMSClientSession,
     device: int,
     rank: int,
     backend_config: dict,
     stop: threading.Event,
-) -> None:
-    import torch
+    yielded_epoch: int | None,
+) -> int | None:
+    """Serve the leased weights until stopped or until a writer waits.
+
+    Returns the epoch given up to a writer, else None. An epoch this source
+    already gave up is not served again: its writer has yet to replace it.
+    """
     from modelexpress.load_strategy.base import register_tensors, unpublish_metadata
     from modelexpress.metadata.publish import publish_metadata_and_ready
 
     vmm = get_vmm()
-    vmm.ensure_initialized()
-    vmm.runtime_set_device(device)
-    torch.cuda.set_device(device)
     granularity = int(vmm.get_allocation_granularity(device))
-    session = _wait_for_commit(socket_path, stop)
-    if session is None:
-        return
+    yielded = False
     with _Cleanup() as resources:
         resources.callback(session.close)
         _verify_session_device(session, device)
+        epoch = session.lease_state().epoch
+        if epoch == yielded_epoch:
+            return epoch
         records = _list_allocations(session)
         if not records:
             raise RuntimeError("GMS V1 weights server has no committed allocations")
@@ -106,28 +121,69 @@ def serve(
         if ctx.nixl_manager is None:
             raise RuntimeError("ModelExpress NIXL registration failed")
         resources.callback(ctx.nixl_manager.shutdown)
-        # Stop advertising the source before its agent and mappings go away.
-        resources.callback(unpublish_metadata, ctx)
-        # publish_metadata() only logs a failure, which would leave this
-        # process serving nothing. This raises instead.
-        publish_metadata_and_ready(
-            ctx.mx_client,
-            ctx.nixl_manager,
-            ctx.tensors,
-            ctx.worker_rank,
-            ctx.device_id,
-            ctx.identity,
-            ctx.worker_id,
-            accelerator=ctx.accelerator_backend.name,
-        )
-        logger.info(
-            "Serving rank %d from device %d: %d allocations, %.2f GiB",
-            rank,
-            device,
-            len(records),
-            sum(r.aligned_size for r in records) / 2**30,
-        )
-        stop.wait()
+        try:
+            # publish_metadata() only logs a failure, which would leave this
+            # process serving nothing. This raises instead.
+            publish_metadata_and_ready(
+                ctx.mx_client,
+                ctx.nixl_manager,
+                ctx.tensors,
+                ctx.worker_rank,
+                ctx.device_id,
+                ctx.identity,
+                ctx.worker_id,
+                accelerator=ctx.accelerator_backend.name,
+            )
+            logger.info(
+                "Serving rank %d from device %d: %d allocations, %.2f GiB",
+                rank,
+                device,
+                len(records),
+                sum(r.aligned_size for r in records) / 2**30,
+            )
+            yielded = _writer_waits(session, stop)
+            yield_started = monotonic()
+        finally:
+            if not yielded:
+                # Stop advertising the source before its agent and mappings
+                # go away.
+                unpublish_metadata(ctx)
+    if not yielded:
+        return None
+    # A waiting writer gets the lease first: its wait is bounded, and
+    # withdrawing the record needs the ModelExpress server. A peer that still
+    # picks the record fails its read and takes another source.
+    logger.info(
+        "Released rank %d on device %d to a waiting writer in %.3fs",
+        rank,
+        device,
+        monotonic() - yield_started,
+    )
+    unpublish_metadata(ctx)
+    return epoch
+
+
+def serve(
+    socket_path: str,
+    device: int,
+    rank: int,
+    backend_config: dict,
+    stop: threading.Event,
+) -> None:
+    import torch
+
+    vmm = get_vmm()
+    vmm.ensure_initialized()
+    vmm.runtime_set_device(device)
+    torch.cuda.set_device(device)
+    yielded_epoch = None
+    while (session := _wait_for_commit(socket_path, stop)) is not None:
+        epoch = _serve_epoch(session, device, rank, backend_config, stop, yielded_epoch)
+        if epoch is None:
+            return
+        if epoch == yielded_epoch:
+            stop.wait(_LEASE_POLL_SECONDS)
+        yielded_epoch = epoch
 
 
 def main(argv: list[str] | None = None) -> None:

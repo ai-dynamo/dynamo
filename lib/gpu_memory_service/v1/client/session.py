@@ -22,6 +22,8 @@ from gpu_memory_service.v1.protocol import (
     FreeRequest,
     HandshakeRequest,
     HandshakeResponse,
+    LeaseStateRequest,
+    LeaseStateResponse,
     Message,
     SuccessResponse,
     receive_message,
@@ -129,6 +131,10 @@ class _GMSClientSession:
     def commit(self) -> None:
         self._call(CommitRequest(), SuccessResponse)
         self._granted_lock_type = GrantedLockType.RO
+
+    def lease_state(self) -> LeaseStateResponse:
+        """The domain's epoch, its readers, and the writers waiting for it."""
+        return self._call(LeaseStateRequest(), LeaseStateResponse)
 
     def close(self) -> None:
         with self._lock:

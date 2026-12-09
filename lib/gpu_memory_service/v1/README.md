@@ -349,6 +349,15 @@ checkpoint prepare refuses while the lease is held, and the pod keeps serving.
 Do not list the source under `checkpoint.job.gmsClientContainers`. The lease
 does not block restored engines, which attach the weights read-only.
 
+An engine that starts cold beside a serving source, for example after its
+container restarts, asks to rewrite the weights. The source polls its lease
+(`LeaseStateRequest`). When a writer waits and the source is the last reader,
+it stops its NIXL agent, releases the weights and its lease, and withdraws from
+ModelExpress, in that order: the writer's wait is bounded and must not depend
+on the ModelExpress server. A transfer in flight fails and its loader takes
+another source. The source serves again only after a writer has committed a new
+epoch.
+
 The source exits with an error if it finds no GPU or cannot start publishing.
 While the ModelExpress server is unreachable it keeps retrying the
 registration (`MX_PUBLISH_TIMEOUT_SECS` defaults to 0, no limit, here). When

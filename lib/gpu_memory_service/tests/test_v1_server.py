@@ -3,11 +3,13 @@
 
 from __future__ import annotations
 
+import importlib.util
 import os
 import socket
 import stat
 import threading
 from time import monotonic
+from types import SimpleNamespace
 
 import pytest
 from _deps import HAS_GMS
@@ -314,3 +316,123 @@ def test_mx_source_takes_its_lease_when_the_weights_are_committed(
     writer.close()
     thread.join(timeout=5)
     assert not thread.is_alive()
+
+
+@pytest.mark.timeout(10)
+def test_lease_state_reports_a_waiting_writer_and_the_epoch(tmp_path, serve) -> None:
+    path = str(tmp_path / "gms.sock")
+    manager = serve(path, FakeVMM(granularity=64))
+    engine = _GMSClientSession(path, RequestedLockType.RW)
+    engine.allocate("weights", 64)
+    engine.commit()
+    source = _GMSClientSession(path, RequestedLockType.RO)
+    state = source.lease_state()
+    assert (state.epoch, state.readers, state.waiting_writers) == (1, 2, 0)
+
+    # A writer asks to rewrite the weights the engine and the source lease.
+    restarted_result, restarted_connected, restarted_thread = _connect_in_thread(
+        path, RequestedLockType.RW
+    )
+    deadline = monotonic() + 5
+    while not manager.session_snapshot().waiting_writers:
+        assert monotonic() < deadline
+    state = source.lease_state()
+    assert (state.epoch, state.readers, state.waiting_writers) == (1, 2, 1)
+    engine.close()
+    state = source.lease_state()
+    assert (state.epoch, state.readers, state.waiting_writers) == (1, 1, 1)
+    assert not restarted_connected.is_set()
+
+    source.close()
+    assert restarted_connected.wait(5)
+    restarted = restarted_result.pop()
+    assert restarted.lease_state().epoch == 2
+
+    restarted.close()
+    restarted_thread.join(timeout=5)
+    assert not restarted_thread.is_alive()
+
+
+@pytest.mark.vllm
+@pytest.mark.skipif(
+    importlib.util.find_spec("modelexpress") is None
+    or importlib.util.find_spec("torch") is None,
+    reason="modelexpress and torch required",
+)
+@pytest.mark.timeout(20)
+def test_restarted_engine_takes_the_weights_from_a_serving_mx_source(
+    tmp_path, monkeypatch, serve
+) -> None:
+    import torch
+    from modelexpress.load_strategy import base as strategy_base
+    from modelexpress.metadata import publish
+
+    path = str(tmp_path / "gms.sock")
+    vmm = FakeVMM(granularity=64)
+    serve(path, vmm)
+    events: list[str] = []
+    ctx = SimpleNamespace(
+        mx_client=None,
+        nixl_manager=None,
+        tensors={},
+        worker_rank=0,
+        device_id=0,
+        identity=None,
+        worker_id="gms-test",
+        accelerator_backend=SimpleNamespace(name="cuda"),
+    )
+
+    def register(_model, context, reuse_discovered):
+        context.nixl_manager = SimpleNamespace(
+            shutdown=lambda: events.append("shutdown agent")
+        )
+
+    monkeypatch.setattr(torch.cuda, "set_device", lambda _device: None)
+    monkeypatch.setattr(mx_source, "get_vmm", lambda: vmm)
+    monkeypatch.setattr(mx_source, "_verify_session_device", lambda *_args: None)
+    monkeypatch.setattr(
+        mx_source, "_map_export", lambda *_args: [SimpleNamespace(base=0x1000)]
+    )
+    monkeypatch.setattr(mx_source, "_release_mapping", lambda *_args: None)
+    monkeypatch.setattr(mx_source, "byte_tensors", lambda *_args: {})
+    monkeypatch.setattr(mx_source, "mx_load_context", lambda *_args: ctx)
+    monkeypatch.setattr(mx_source, "_ADMISSION_POLL_SECONDS", 0.05)
+    monkeypatch.setattr(mx_source, "_LEASE_POLL_SECONDS", 0.01, raising=False)
+    monkeypatch.setattr(strategy_base, "register_tensors", register)
+    monkeypatch.setattr(
+        strategy_base, "unpublish_metadata", lambda _ctx: events.append("unpublish")
+    )
+    monkeypatch.setattr(
+        publish,
+        "publish_metadata_and_ready",
+        lambda *_args, **_kwargs: events.append("publish"),
+    )
+
+    def wait_for(expected: list[str]) -> None:
+        deadline = monotonic() + 5
+        while events != expected:
+            assert monotonic() < deadline, events
+
+    engine = _GMSClientSession(path, RequestedLockType.RW)
+    engine.allocate("weights", 64)
+    engine.commit()
+    stop = threading.Event()
+    source = threading.Thread(
+        target=mx_source.serve, args=(path, 0, 0, {}, stop), daemon=True
+    )
+    source.start()
+    wait_for(["publish"])
+
+    # The engine dies and starts cold: it gets the weights while the source runs.
+    engine.close()
+    restarted = _GMSClientSession(path, RequestedLockType.RW, connect_timeout=2)
+    wait_for(["publish", "shutdown agent", "unpublish"])
+    restarted.allocate("weights", 64)
+    restarted.commit()
+    wait_for(["publish", "shutdown agent", "unpublish", "publish"])
+
+    stop.set()
+    source.join(timeout=5)
+    assert not source.is_alive()
+    assert events[4:] == ["unpublish", "shutdown agent"]
+    restarted.close()
