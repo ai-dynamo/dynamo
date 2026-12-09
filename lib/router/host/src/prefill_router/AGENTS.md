@@ -38,7 +38,8 @@ tests in this directory that guard it.
   `retired_prefill_enforces_handoff_consumption_policy`.
 - **Clients cannot request a conditional bypass.** Strip
   `x-bypass-remote-prefill` from incoming annotations before any policy runs.
-  No test guards this. Add one if you touch that code.
+  Guarded by `client_bypass_marker_is_stripped_and_reported` and, on the
+  bypassed path, `generate_forwards_bypass_marker_only_to_opted_in_clients`.
 - **The prefill hop never starts the classifier lifecycle.** Do not move
   lifecycle start into a path the Prefill phase reaches.
 - **Prefill survives client cancellation**, and decode routing proceeds after

@@ -117,8 +117,11 @@ pub(crate) fn check_candidate_policy(
     Ok(())
 }
 
-pub(crate) fn check_stage(request: &PreprocessedRequest, stage: Stage) -> Result<(), Error> {
-    request_policy(request).check_stage(stage)?;
+/// Whether a request with these routing hints may run `stage`. It reads only
+/// the hints, so a host that plans without the frontend's request gets the
+/// same answer.
+pub(crate) fn check_stage(routing: Option<&RoutingHints>, stage: Stage) -> Result<(), Error> {
+    routing_policy(routing).check_stage(stage)?;
     Ok(())
 }
 
@@ -584,8 +587,8 @@ mod tests {
             assert!(requires_policy(&request));
             assert!(!counts_demand(&request));
             assert!(check_candidate_policy(&request, true).is_err());
-            assert!(check_stage(&request, Stage::Prefill).is_err());
-            assert!(check_stage(&request, Stage::Encoder).is_err());
+            assert!(check_stage(request.routing.as_ref(), Stage::Prefill).is_err());
+            assert!(check_stage(request.routing.as_ref(), Stage::Encoder).is_err());
         }
         request.routing = Some(complete.clone());
         assert!(check_candidate_policy(&request, true).is_ok());

@@ -88,14 +88,22 @@ pub trait RouteRequest: Send + Sync {
         false
     }
 
-    /// The frontend request, for the inputs only it carries: the multimodal
-    /// cache keys device-aware routing reads, and the fields the LoRA
-    /// candidate and admission policies read. `None` for a host that has no
-    /// `PreprocessedRequest`; device-aware routing then weighs device types
-    /// without cache hits, and the LoRA policies apply as
+    /// The frontend request with its context, for the inputs only it
+    /// carries: the encoder export and its release capability, which the
+    /// prefill stage checks before booking. `None` for a host that has no
+    /// `PreprocessedRequest`, which therefore carries no encoder export.
+    fn frontend_request(&self) -> Option<&SingleIn<PreprocessedRequest>> {
+        None
+    }
+
+    /// The frontend request's content, for the inputs only it carries: the
+    /// multimodal cache keys device-aware routing reads, and the fields the
+    /// LoRA candidate and admission policies read. `None` for a host that has
+    /// no `PreprocessedRequest`; device-aware routing then weighs device
+    /// types without cache hits, and the LoRA policies apply as
     /// `lora_routing::policy_request` describes.
     fn preprocessed(&self) -> Option<&PreprocessedRequest> {
-        None
+        self.frontend_request().map(|request| request.content())
     }
 }
 
@@ -144,8 +152,8 @@ impl RouteRequest for SingleIn<PreprocessedRequest> {
         self.content().output_options.prompt_logprobs.is_some()
     }
 
-    fn preprocessed(&self) -> Option<&PreprocessedRequest> {
-        Some(self.content())
+    fn frontend_request(&self) -> Option<&SingleIn<PreprocessedRequest>> {
+        Some(self)
     }
 }
 
