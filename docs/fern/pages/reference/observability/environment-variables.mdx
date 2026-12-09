@@ -315,8 +315,8 @@ Every Dynamo process reads its own environment at startup, so set these on each 
 
   For each data-parallel rank, `on_change` publishes the first pass, every zero-duration frame
   (including heartbeats and queue snapshots), and the first pass after one. During steady work it
-  publishes the next pass after one second.
-  Once 100 ms have elapsed since the last publication, it also sends a pass when a scheduled
+  publishes the next pass once 100 ms have elapsed since the last publication.
+  It sends the current frame immediately when a scheduled
   or queued prefill or decode request count crosses zero, or changes by at least 8 requests
   and 25%. A change of at least 256 tokens and 25% in either prefill tokens or decode KV tokens
   also qualifies. Dynamo checks these totals separately for scheduled and queued requests.

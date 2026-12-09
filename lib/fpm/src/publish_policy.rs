@@ -11,8 +11,7 @@ use serde::Deserialize;
 
 use super::{FPM_VERSION, PendingFpm};
 
-const MIN_CHANGE_INTERVAL: Duration = Duration::from_millis(100);
-const REFRESH_INTERVAL: Duration = Duration::from_secs(1);
+const REFRESH_INTERVAL: Duration = Duration::from_millis(100);
 // Independent relays see the same engine iteration IDs without a cross-rank barrier.
 const SYNC_ITERATION_STRIDE: u64 = 16;
 
@@ -84,9 +83,6 @@ impl Frame {
         };
         if sync_sample {
             return true;
-        }
-        if elapsed < MIN_CHANGE_INTERVAL {
-            return false;
         }
         self.scheduled_requests
             .changed(&previous.scheduled_requests)
@@ -176,21 +172,20 @@ mod tests {
         let select = |pending: &PendingFpm, ms| {
             Frame::from_direct(pending).should_publish(&previous, Duration::from_millis(ms))
         };
-        assert!(!select(&pending, 999));
-        assert!(select(&pending, 1000));
-        pending.snapshot.num_decode_requests = 79;
-        assert!(!select(&pending, 100));
-        pending.snapshot.num_decode_requests = 80;
         assert!(!select(&pending, 99));
         assert!(select(&pending, 100));
+        pending.snapshot.num_decode_requests = 79;
+        assert!(!select(&pending, 99));
+        pending.snapshot.num_decode_requests = 80;
+        assert!(select(&pending, 1));
         pending.snapshot.num_decode_requests = 48;
-        assert!(select(&pending, 100));
+        assert!(select(&pending, 1));
         pending.snapshot.num_decode_requests = 64;
         pending.snapshot.num_queued_prefill = 1;
-        assert!(select(&pending, 100));
+        assert!(select(&pending, 0));
         pending.snapshot.num_queued_prefill = 0;
         pending.snapshot.sum_prefill_tokens = 256;
-        assert!(select(&pending, 100));
+        assert!(select(&pending, 0));
     }
 
     #[test]
@@ -209,7 +204,7 @@ mod tests {
                 Frame::from_direct(pending),
                 Frame::from_relay(&bytes).unwrap(),
             ] {
-                assert!(frame.should_publish(&last, MIN_CHANGE_INTERVAL));
+                assert!(frame.should_publish(&last, Duration::ZERO));
             }
         };
         pending.snapshot.sum_queued_prefill_tokens = 80_000;
@@ -238,7 +233,7 @@ mod tests {
                 let frame = Frame::from_direct(&pending);
                 let selected = last
                     .as_ref()
-                    .is_none_or(|previous| frame.should_publish(previous, MIN_CHANGE_INTERVAL));
+                    .is_none_or(|previous| frame.should_publish(previous, Duration::ZERO));
                 if selected {
                     *last = Some(frame);
                 }
