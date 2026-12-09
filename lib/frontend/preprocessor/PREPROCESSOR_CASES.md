@@ -198,7 +198,7 @@ if you know the answer, fill it in.
    and reasoning-boundary JSON paths.
 6. Add a row to the truth table above with explicit values. `N/A` is
    acceptable but must be stated, not omitted.
-7. Add a unit test in `lib/frontend/preprocessor/src/lib.rs`'s `#[cfg(test)] mod`
-   that asserts `parser_requires_special_tokens(...)` returns the
-   expected value for the new parser. Table-driven, one row per parser
-   in this doc.
+7. Add a row to `test_parser_requires_special_tokens` in
+   `lib/frontend/preprocessor/src/tests.rs` that asserts
+   `parser_requires_special_tokens(...)` returns the expected value for the
+   new parser. Table-driven, one row per parser in this doc.
