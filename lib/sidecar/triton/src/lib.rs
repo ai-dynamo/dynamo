@@ -6,7 +6,6 @@
 //! Parses the sidecar's command line into [`dynamo_triton::TritonEngineOptions`], builds the engines with the `triton` plugin's factory, with those settings as its parameters, once the shared sidecar runner has started probes and connected the runtime, and hosts each model's engine in its own Dynamo worker.
 
 use clap::{CommandFactory, FromArgMatches};
-use dynamo_backend_common::plugins::{EngineHost, EngineTarget};
 use dynamo_triton::plugin::{self, TritonParameters};
 
 use args::Args;
@@ -32,15 +31,16 @@ pub fn run() -> anyhow::Result<()> {
     let Some((url, parameters)) = TritonParameters::from_options(&options) else {
         anyhow::bail!("give Triton's gRPC or HTTP endpoint");
     };
-    // Build with the `triton` plugin's factory, on the sidecar's runtime; `run_engine` serves
-    // every model's worker until one stops or a signal arrives.
-    let factory = plugin::engine_factory(parameters);
-    let runtime = options.worker.runtime.clone();
-    let target = EngineTarget::new(url, EngineHost::Sidecar, options.worker);
+    // `run_engine` serves every model's worker until one stops or a signal arrives.
+    let (runtime, build) = dynamo_sidecar_common::engine_bootstrap(
+        plugin::engine_factory(parameters),
+        &url,
+        options.worker,
+    );
     dynamo_sidecar_common::run_engine((runtime, async move {
         for (option, value) in parsed_values {
             tracing::debug!(option, value, "Parsed");
         }
-        factory(target).await
+        build.await
     }))
 }

@@ -11,7 +11,7 @@
 
 use std::future::Future;
 
-use dynamo_backend_common::plugins::{EngineBuild, EngineHost, EngineTarget};
+use dynamo_backend_common::plugins::EngineBuild;
 use dynamo_backend_common::{DynamoError, RuntimeConfig};
 use dynamo_sidecar_common::SidecarStartupError;
 use dynamo_vllm::plugin::{self, VllmParameters};
@@ -61,15 +61,12 @@ fn bootstrap(
 > {
     let options = args.engine_options();
     options.validate()?;
-    // Build the engine with the `vllm` plugin's factory, on the sidecar's runtime.
     let factory = plugin::engine_factory(VllmParameters::from_options(&options));
-    let runtime = options.worker.runtime.clone();
-    let target = EngineTarget::new(
+    Ok(dynamo_sidecar_common::engine_bootstrap(
+        factory,
         options.endpoint.as_str(),
-        EngineHost::Sidecar,
         options.worker,
-    );
-    Ok((runtime, async move { factory(target).await }))
+    ))
 }
 
 #[cfg(test)]

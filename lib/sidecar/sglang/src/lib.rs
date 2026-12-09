@@ -10,7 +10,6 @@
 //! shared sidecar runner has started probes and connected the runtime.
 
 use clap::{CommandFactory, FromArgMatches};
-use dynamo_backend_common::plugins::{EngineHost, EngineTarget};
 use dynamo_sglang::plugin::{self, SglangParameters};
 use dynamo_sidecar_common::SidecarStartupError;
 
@@ -43,17 +42,12 @@ pub fn run(argv: Vec<String>) -> anyhow::Result<()> {
         .map_err(SidecarStartupError::from)?;
     let options = args.engine_options();
     options.validate().map_err(SidecarStartupError::from)?;
-    // Build the engine with the `sglang` plugin's factory, as a direct frontend does, with this
-    // command line as its parameters.
     let factory = plugin::engine_factory(SglangParameters::from_options(&options));
-    let runtime = options.worker.runtime.clone();
-    let target = EngineTarget::new(
+    dynamo_sidecar_common::run_engine(dynamo_sidecar_common::engine_bootstrap(
+        factory,
         options.endpoint.as_str(),
-        EngineHost::Sidecar,
         options.worker,
-    );
-    // The factory runs inside the future, on the sidecar's runtime.
-    dynamo_sidecar_common::run_engine((runtime, async move { factory(target).await }))
+    ))
 }
 
 #[cfg(test)]

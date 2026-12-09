@@ -4,7 +4,7 @@
 use std::{future::Future, sync::Arc};
 
 use anyhow::Context;
-use dynamo_backend_common::plugins::EngineBuild;
+use dynamo_backend_common::plugins::{EngineBuild, EngineFactory, EngineHost, EngineTarget};
 use dynamo_backend_common::{
     DynamoError, EngineKind, LLMEngine, RuntimeConfig, Worker, WorkerConfig,
 };
@@ -46,6 +46,22 @@ pub fn run_engine(
     run_task(|runtime, shutdown| async move {
         run_until_shutdown(runtime_config, bootstrap, &runtime, shutdown).await
     })
+}
+
+/// What [`run_engine`] takes to host the engine an engine plugin's `factory` builds at `url`:
+/// `worker`'s runtime settings, and the build of an [`EngineHost::Sidecar`] target. The factory
+/// is called inside the future, so it runs on the sidecar's runtime, not before it starts.
+pub fn engine_bootstrap(
+    factory: EngineFactory,
+    url: &str,
+    worker: WorkerConfig,
+) -> (
+    RuntimeConfig,
+    impl Future<Output = Result<EngineBuild, DynamoError>> + use<>,
+) {
+    let runtime = worker.runtime.clone();
+    let target = EngineTarget::new(url, EngineHost::Sidecar, worker);
+    (runtime, async move { factory(target).await })
 }
 
 /// Run a sidecar task with the shared runtime and process-signal lifecycle.
@@ -293,6 +309,29 @@ mod tests {
             }
         })
         .await;
+    }
+
+    #[tokio::test]
+    async fn engine_bootstrap_calls_the_factory_with_a_sidecar_target_only_when_polled() {
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        let record = seen.clone();
+        let factory: EngineFactory = Arc::new(move |target: EngineTarget| {
+            *record.lock().unwrap() = Some(target);
+            async { Err(DynamoError::msg("not built in this test")) }.boxed()
+        });
+        let worker = WorkerConfig {
+            namespace: "serving".to_string(),
+            ..WorkerConfig::default()
+        };
+        let (runtime, build) = engine_bootstrap(factory, "http://engine:50051", worker.clone());
+        assert_eq!(runtime, worker.runtime);
+        assert!(seen.lock().unwrap().is_none());
+
+        assert!(build.await.is_err());
+        let target = seen.lock().unwrap().take().unwrap();
+        assert_eq!(target.url, "http://engine:50051");
+        assert_eq!(target.host, EngineHost::Sidecar);
+        assert_eq!(target.worker.namespace, "serving");
     }
 
     fn local_runtime_vars() -> [(&'static str, Option<&'static str>); 6] {

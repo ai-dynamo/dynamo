@@ -12,7 +12,6 @@
 //! follower relays node-local telemetry.
 
 use clap::Parser;
-use dynamo_backend_common::plugins::{EngineHost, EngineTarget};
 use dynamo_sidecar_common::SidecarStartupError;
 use dynamo_trtllm::plugin::{self, TrtllmParameters};
 
@@ -25,13 +24,10 @@ pub fn run(argv: Vec<String>) -> anyhow::Result<()> {
     let args = Args::try_parse_from(argv).map_err(SidecarStartupError::from)?;
     let options = args.engine_options().map_err(SidecarStartupError::from)?;
     options.validate().map_err(SidecarStartupError::from)?;
-    // Build with the `trtllm` plugin's factory, on the sidecar's runtime.
     let factory = plugin::engine_factory(TrtllmParameters::from_options(&options));
-    let runtime = options.worker.runtime.clone();
-    let target = EngineTarget::new(
+    dynamo_sidecar_common::run_engine(dynamo_sidecar_common::engine_bootstrap(
+        factory,
         options.endpoint.as_str(),
-        EngineHost::Sidecar,
         options.worker,
-    );
-    dynamo_sidecar_common::run_engine((runtime, async move { factory(target).await }))
+    ))
 }
