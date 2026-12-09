@@ -1417,7 +1417,6 @@ impl KvRouter {
                 token_count,
                 local_hashes.len(),
                 usize::try_from(self.block_size).unwrap_or(usize::MAX),
-                self.lookahead_tokens,
             );
             if let Err(error) = lease
                 .acquire(

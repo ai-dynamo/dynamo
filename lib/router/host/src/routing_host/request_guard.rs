@@ -102,16 +102,19 @@ pub(crate) fn prompt_private_blocks(
     token_count: usize,
     complete_blocks: usize,
     block_size: usize,
-    lookahead_tokens: u32,
 ) -> usize {
     let tail_tokens = token_count.saturating_sub(complete_blocks.saturating_mul(block_size));
-    // The last complete block's hash already covers its lookahead tokens.
-    let retained_lookahead = if complete_blocks > 0 {
-        lookahead_tokens as usize
-    } else {
-        0
-    };
-    usize::from(tail_tokens > retained_lookahead)
+    private_tail_blocks(tail_tokens, block_size)
+}
+
+/// Blocks that hold the computed tokens after the last complete block. vLLM allocates a slot
+/// for every computed token but hashes a block only after its lookahead tokens exist, so
+/// those lookahead tokens fill unhashed blocks, and a wide lookahead can span two.
+fn private_tail_blocks(tail_tokens: usize, block_size: usize) -> usize {
+    match block_size {
+        0 => usize::from(tail_tokens > 0),
+        block_size => tail_tokens.div_ceil(block_size),
+    }
 }
 
 /// Incrementally extends the same canonical hash chain used for prompt routing.
@@ -169,8 +172,7 @@ impl CanonicalOutputTracker {
                 .flatten(),
             has_uncomputed_output: false,
         };
-        let reported_private_blocks =
-            prompt_private_blocks(tokens.len(), complete_blocks, stride, lookahead_tokens);
+        let reported_private_blocks = prompt_private_blocks(tokens.len(), complete_blocks, stride);
         Self {
             template,
             branches: HashMap::new(),
@@ -183,23 +185,15 @@ impl CanonicalOutputTracker {
     }
 
     fn initial_private_blocks(&self) -> usize {
-        usize::from(Self::has_private_tail(
-            &self.template,
-            self.lookahead_tokens,
-        ))
+        self.branch_private_blocks(&self.template)
     }
 
-    fn has_private_tail(branch: &OutputHashBranch, lookahead_tokens: u32) -> bool {
+    fn branch_private_blocks(&self, branch: &OutputHashBranch) -> usize {
         let computed_tokens = branch
             .tail
             .len()
             .saturating_sub(usize::from(branch.has_uncomputed_output));
-        let retained_lookahead = if branch.next_position > 0 {
-            lookahead_tokens as usize
-        } else {
-            0
-        };
-        computed_tokens > retained_lookahead
+        private_tail_blocks(computed_tokens, self.block_size as usize)
     }
 
     fn set_prompt_parent(&mut self, parent_hash: Option<u64>) {
@@ -265,8 +259,8 @@ impl CanonicalOutputTracker {
         let private_blocks = self
             .branches
             .values()
-            .filter(|branch| Self::has_private_tail(branch, self.lookahead_tokens))
-            .count();
+            .map(|branch| self.branch_private_blocks(branch))
+            .sum();
         if blocks.is_empty() && private_blocks == self.reported_private_blocks {
             return None;
         }
@@ -1231,6 +1225,67 @@ mod output_hash_tests {
         let completed = tracker.observe(0, &[7, 8, 9]).unwrap();
         assert_eq!(completed.blocks.len(), 1);
         assert_eq!(completed.private_blocks, 0);
+    }
+
+    #[test]
+    fn prompt_private_blocks_cover_every_allocated_unhashed_block() {
+        fn private_blocks(token_count: u32, block_size: u32, lookahead: u32) -> usize {
+            let prompt: Vec<u32> = (0..token_count).collect();
+            let complete_blocks =
+                direct_blocks(&prompt, block_size, None, None, None, lookahead).len();
+            let private = prompt_private_blocks(prompt.len(), complete_blocks, block_size as usize);
+            // vLLM allocates `cdiv(num_tokens, block_size)` blocks but hashes only the
+            // complete ones, so the router must count the rest as private.
+            assert_eq!(
+                complete_blocks + private,
+                prompt.len().div_ceil(block_size as usize),
+                "tokens={token_count} block_size={block_size} lookahead={lookahead}"
+            );
+            let tracker = CanonicalOutputTracker::from_parts(
+                &prompt, None, block_size, lookahead, None, None,
+            );
+            assert_eq!(
+                tracker.initial_private_blocks(),
+                private,
+                "tokens={token_count} block_size={block_size} lookahead={lookahead}"
+            );
+            private
+        }
+
+        for block_size in [2, 16] {
+            for lookahead in [0, 1, 3] {
+                for token_count in 1..=3 * block_size + lookahead {
+                    private_blocks(token_count, block_size, lookahead);
+                }
+            }
+        }
+        // A wide lookahead tail spans two blocks, before or after a complete block.
+        assert_eq!(private_blocks(4, 2, 3), 2);
+        assert_eq!(private_blocks(17, 16, 3), 2);
+        assert_eq!(private_blocks(50, 16, 3), 2);
+        // An Eagle lookahead token fills a block of its own.
+        assert_eq!(private_blocks(33, 16, 1), 1);
+    }
+
+    #[test]
+    fn wide_lookahead_output_tail_counts_every_spanned_block() {
+        let mut tracker = CanonicalOutputTracker::from_parts(&[1, 2], None, 2, 3, None, None);
+        assert_eq!(tracker.initial_private_blocks(), 1);
+
+        // The newest token has no KV entry yet, so the computed tail is still one block.
+        assert!(tracker.observe(0, &[3]).is_none());
+        let spanning = tracker.observe(0, &[4]).unwrap();
+        assert!(spanning.blocks.is_empty());
+        assert_eq!(spanning.private_blocks, 2);
+
+        // Token 5 completes the first hash window. Tokens 3 and 4 have KV entries but no
+        // hash yet, so they still fill one private block.
+        let completed = tracker.observe(0, &[5]).unwrap();
+        assert_eq!(
+            completed.blocks,
+            direct_blocks(&[1, 2, 3, 4, 5], 2, None, None, None, 3)
+        );
+        assert_eq!(completed.private_blocks, 1);
     }
 
     #[test]
