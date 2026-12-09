@@ -2432,6 +2432,9 @@ pub struct ChoiceState {
     parser_call_completion: HashMap<usize, bool>,
     /// Kimi call slots whose truncation evidence may be cleared by a completed retry.
     abandoned_kimi_tool_indices: HashSet<usize>,
+    /// Parser-local indices for buffered Kimi truncations. These stay distinct from
+    /// public slots until a completed sibling establishes the slot ordering.
+    abandoned_kimi_parser_indices: HashSet<usize>,
     /// Pass-through OpenAI call argument fragments awaiting terminal or JSON completion.
     pending_parsed_tool_calls: HashMap<usize, String>,
     /// Native Kimi K3 deltas have no OpenAI completion marker until the parser
@@ -2625,6 +2628,7 @@ impl ChoiceState {
             pending_tool_calls: HashSet::new(),
             parser_call_completion: HashMap::new(),
             abandoned_kimi_tool_indices: HashSet::new(),
+            abandoned_kimi_parser_indices: HashSet::new(),
             pending_parsed_tool_calls: HashMap::new(),
             pending_kimi_native_tool_calls: HashMap::new(),
             tool_emitted: false,
@@ -3407,7 +3411,9 @@ impl ChoiceState {
                     &mut self.next_tool_index,
                     ToolIndexAllocation::Sequential,
                 );
-                self.clear_kimi_abandonment_evidence();
+                let completed_parser_index = call.tool_index + self.tool_index_offset;
+                self.abandoned_kimi_parser_indices
+                    .retain(|abandoned_index| *abandoned_index > completed_parser_index);
                 ready.push(UnifiedParserEvent::ToolCall(call));
             }
         }
@@ -3424,16 +3430,11 @@ impl ChoiceState {
         self.pending_kimi_native_tool_calls
             .remove(&parser_tool_index);
         let parser_tool_index = parser_tool_index + self.tool_index_offset;
-        let tool_index = self
-            .parser_tool_indices
-            .get(&parser_tool_index)
-            .copied()
-            .or_else(|| {
-                // Complete-only fragments have no public index yet. Record truncation at
-                // the next public slot without advancing it, so a completed retry can
-                // claim that slot and clear the abandonment evidence.
-                (!self.stream_kimi_native_tool_calls).then_some(self.next_tool_index)
-            });
+        if !self.stream_kimi_native_tool_calls {
+            self.abandoned_kimi_parser_indices.insert(parser_tool_index);
+            return;
+        }
+        let tool_index = self.parser_tool_indices.get(&parser_tool_index).copied();
         if let Some(tool_index) = tool_index {
             self.pending_tool_calls.remove(&tool_index);
             self.parser_call_completion.insert(tool_index, false);
@@ -3478,6 +3479,7 @@ impl ChoiceState {
             self.incomplete_native_call
                 || !self.pending_tool_calls.is_empty()
                 || !self.pending_parsed_tool_calls.is_empty()
+                || !self.abandoned_kimi_parser_indices.is_empty()
                 || has_incomplete_call_evidence(&self.parser_call_completion),
         )
     }
@@ -3735,6 +3737,8 @@ fn parse_complete_in_mode(
     };
     let glm_native =
         family == GLM47_UNIFIED_FAMILY && matches!(&effective_mode, UnifiedToolOutputMode::Native);
+    let kimi_native = family == KIMI_K3_UNIFIED_FAMILY
+        && matches!(&effective_mode, UnifiedToolOutputMode::Native);
     let retained = glm_native
         .then(|| glm_trailing_open_call(content))
         .flatten()
@@ -3783,7 +3787,7 @@ fn parse_complete_in_mode(
         } else {
             parser.finish()?
         });
-        false
+        kimi_native && incomplete_kimi_native_call(&parsed.events)
     };
     let mut output = UnifiedParserOutput::default();
     output.push_text(structured_json);
@@ -3891,6 +3895,8 @@ struct ChoiceRecord {
     next_tool_index: usize,
     /// Abandoned Kimi attempts whose truncation evidence may be cleared by a retry.
     abandoned_kimi_tool_indices: HashSet<usize>,
+    /// Parser-local indices for buffered Kimi truncations.
+    abandoned_kimi_parser_indices: HashSet<usize>,
     /// Incomplete events from the live UnifiedParser instance.
     pending_tool_calls: HashSet<usize>,
     parser_call_completion: HashMap<usize, bool>,
@@ -4145,6 +4151,7 @@ impl ChoiceRecord {
             self.incomplete_native_call
                 || !self.pending_tool_calls.is_empty()
                 || !self.pending_parsed_tool_calls.is_empty()
+                || !self.abandoned_kimi_parser_indices.is_empty()
                 || has_incomplete_call_evidence(&self.parser_call_completion),
         )
     }
@@ -4163,8 +4170,16 @@ impl ChoiceRecord {
         self.next_tool_index = self.next_tool_index.max(state.next_tool_index);
         self.pending_tool_calls
             .clone_from(&state.pending_tool_calls);
+        for cleared in self
+            .abandoned_kimi_tool_indices
+            .difference(&state.abandoned_kimi_tool_indices)
+        {
+            self.parser_call_completion.remove(cleared);
+        }
         self.abandoned_kimi_tool_indices
             .clone_from(&state.abandoned_kimi_tool_indices);
+        self.abandoned_kimi_parser_indices
+            .clone_from(&state.abandoned_kimi_parser_indices);
         for (&index, &complete) in &state.parser_call_completion {
             self.parser_call_completion
                 .entry(index)
@@ -4281,6 +4296,41 @@ fn normalize_tool_finish_reason(
 
 fn has_incomplete_call_evidence(completion: &HashMap<usize, bool>) -> bool {
     completion.values().any(|complete| !complete)
+}
+
+fn incomplete_kimi_native_call(events: &[UnifiedParserEvent]) -> bool {
+    let mut completion = HashMap::new();
+    let mut abandoned = HashSet::new();
+    for event in events {
+        match event {
+            UnifiedParserEvent::ToolCallAbandoned { tool_index } => {
+                completion.insert(*tool_index, false);
+                abandoned.insert(*tool_index);
+            }
+            UnifiedParserEvent::ToolCall(call) => {
+                if call.complete {
+                    // A completed retry can supersede earlier abandoned call indices,
+                    // but a later abandoned sibling must remain truncation evidence even
+                    // when the parser reports that abandonment before projecting this
+                    // earlier completed call.
+                    abandoned.retain(|index| {
+                        if *index < call.tool_index {
+                            completion.remove(index);
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                }
+                completion
+                    .entry(call.tool_index)
+                    .and_modify(|complete| *complete |= call.complete)
+                    .or_insert(call.complete);
+            }
+            _ => {}
+        }
+    }
+    has_incomplete_call_evidence(&completion)
 }
 
 fn merge_passthrough_completion(
@@ -5169,6 +5219,7 @@ where
                                     state.tool_index_offset = record
                                         .parser_tool_indices
                                         .keys()
+                                        .chain(record.abandoned_kimi_parser_indices.iter())
                                         .max()
                                         .map_or(0, |index| index.saturating_add(1));
                                     state.next_tool_index = record.next_tool_index;
@@ -5195,6 +5246,9 @@ where
                                     state
                                         .abandoned_kimi_tool_indices
                                         .extend(record.abandoned_kimi_tool_indices.iter().copied());
+                                    state.abandoned_kimi_parser_indices.extend(
+                                        record.abandoned_kimi_parser_indices.iter().copied(),
+                                    );
                                     state
                                         .pending_parsed_tool_calls
                                         .clone_from(&record.pending_parsed_tool_calls);
@@ -7321,6 +7375,74 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn buffered_kimi_abandonment_finish_reason_is_independent_of_event_order() {
+        let completed_sibling = call_delta(0, Some("bash"), "{\"command\":\"echo good\"}");
+        let later_abandonment = UnifiedParserEvent::ToolCallAbandoned { tool_index: 1 };
+        let abandoned_attempt = UnifiedParserEvent::ToolCallAbandoned { tool_index: 0 };
+        let completed_retry = call_delta(1, Some("bash"), "{\"command\":\"echo retry\"}");
+
+        assert!(incomplete_kimi_native_call(&[
+            completed_sibling.clone(),
+            later_abandonment.clone(),
+        ]));
+        assert!(incomplete_kimi_native_call(&[
+            later_abandonment,
+            completed_sibling,
+        ]));
+        assert!(incomplete_kimi_native_call(&[
+            partial_call_delta(1, Some("bash"), "{\"command\":"),
+            call_delta(0, Some("bash"), "{\"command\":\"echo good\"}"),
+        ]));
+        assert!(!incomplete_kimi_native_call(&[
+            abandoned_attempt,
+            completed_retry,
+        ]));
+    }
+
+    #[test]
+    fn buffered_kimi_abandonment_keeps_parser_indices_until_retry_order_is_known() {
+        let mut state = ChoiceState::new(
+            KIMI_K3_UNIFIED_FAMILY,
+            &[],
+            UnifiedParserStartingState::None,
+            UnifiedToolOutputMode::Native,
+            true,
+            ArgumentFraming::default(),
+        )
+        .unwrap();
+        state.stream_kimi_native_tool_calls = false;
+        let output = state.complete_only_kimi_native_tool_calls(vec![
+            UnifiedParserEvent::ToolCallAbandoned { tool_index: 1 },
+            call_delta(0, Some("bash"), "{\"command\":\"echo good\"}"),
+        ]);
+
+        assert_eq!(output.len(), 1);
+        assert_eq!(state.parser_tool_indices.get(&0), Some(&0));
+        assert!(state.abandoned_kimi_parser_indices.contains(&1));
+        assert_eq!(
+            state.unterminated_finish_reason(),
+            Some(FinishReason::Length)
+        );
+
+        let mut retry = ChoiceState::new(
+            KIMI_K3_UNIFIED_FAMILY,
+            &[],
+            UnifiedParserStartingState::None,
+            UnifiedToolOutputMode::Native,
+            true,
+            ArgumentFraming::default(),
+        )
+        .unwrap();
+        retry.stream_kimi_native_tool_calls = false;
+        retry.complete_only_kimi_native_tool_calls(vec![
+            UnifiedParserEvent::ToolCallAbandoned { tool_index: 0 },
+            call_delta(1, Some("bash"), "{\"command\":\"echo retry\"}"),
+        ]);
+        assert!(retry.abandoned_kimi_parser_indices.is_empty());
+        assert_eq!(retry.unterminated_finish_reason(), None);
+    }
+
+    #[test]
     fn native_kimi_calls_wait_for_completion_and_receive_compact_public_indices() {
         let mut state = ChoiceState::new(
             KIMI_K3_UNIFIED_FAMILY,
@@ -7661,11 +7783,13 @@ pub(crate) mod tests {
             "<|open|>tools<|sep|>",
             "<|open|>call tool=\"bash\" index=\"0\"<|sep|>",
             "<|open|>argument key=\"command\" type=\"string\"<|sep|>echo unfinished",
+            "<|open|>call tool=\"bash\" index=\"1\"<|sep|>",
+            "<|open|>argument key=\"command\" type=\"string\"<|sep|>echo retry prefix",
             "<|close|>response<|sep|><|open|>tools<|sep|>",
         );
         let retry = concat!(
             "<|open|>response<|sep|><|open|>tools<|sep|>",
-            "<|open|>call tool=\"bash\" index=\"0\"<|sep|>",
+            "<|open|>call tool=\"bash\" index=\"1\"<|sep|>",
             "<|open|>argument key=\"command\" type=\"string\"<|sep|>echo retry",
             "<|close|>argument<|sep|><|close|>call<|sep|>",
             "<|close|>tools<|sep|><|close|>message<|sep|>",
@@ -7676,11 +7800,15 @@ pub(crate) mod tests {
             .content = Some(ChatCompletionMessageContent::Parts(Vec::new()));
 
         for streaming in [false, true] {
+            let mut terminal = chunk("", true);
+            let terminal_delta = &mut terminal.data.as_mut().unwrap().inner.choices[0].delta;
+            terminal_delta.content = Some(ChatCompletionMessageContent::Parts(Vec::new()));
             let responses = apply_stream_with_kimi_native_tool_call_streaming(
                 stream::iter([
                     chunk(first, false),
                     parts_detour.clone(),
-                    chunk(retry, true),
+                    chunk(retry, false),
+                    terminal,
                 ]),
                 None,
                 GuidedToolConstraint::None,
@@ -7692,6 +7820,18 @@ pub(crate) mod tests {
             .collect::<Vec<_>>()
             .await;
             let choices = collect_choices(&responses);
+            let abandoned_call_used_public_index_zero = choices
+                .iter()
+                .filter_map(|choice| choice.delta.tool_calls.as_ref())
+                .flatten()
+                .any(|call| {
+                    call.index == 0
+                        && call
+                            .function
+                            .as_ref()
+                            .and_then(|function| function.arguments.as_deref())
+                            .is_some_and(|arguments| arguments.contains("echo unfinished"))
+                });
             let calls: Vec<_> = choices
                 .iter()
                 .filter_map(|choice| choice.delta.tool_calls.as_ref())
@@ -7699,6 +7839,10 @@ pub(crate) mod tests {
                 .filter_map(|call| call.function.as_ref()?.arguments.as_deref())
                 .collect();
 
+            assert_eq!(
+                abandoned_call_used_public_index_zero, streaming,
+                "only streaming mode exposes the abandoned attempt at public index 0"
+            );
             assert!(
                 calls
                     .iter()
@@ -12425,6 +12569,7 @@ pub(crate) mod tests {
             pending_tool_calls: HashSet::new(),
             parser_call_completion: HashMap::new(),
             abandoned_kimi_tool_indices: HashSet::new(),
+            abandoned_kimi_parser_indices: HashSet::new(),
             pending_parsed_tool_calls: HashMap::new(),
             pending_kimi_native_tool_calls: HashMap::new(),
             tool_emitted: false,
