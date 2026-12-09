@@ -525,6 +525,12 @@ RUN set -eux; \
     python3 -c 'import soundfile, torchaudio; from PIL import Image'
 {% endif %}
 
+{% if target not in ("dev", "local-dev") %}
+# AISim is installed with --no-deps; catch missing CLI and simulation dependencies.
+RUN aisimulate --version && \
+    python3 -c 'import dynamo.replay.simulation'
+{% endif %}
+
 USER dynamo
 ARG DYNAMO_COMMIT_SHA
 ENV DYNAMO_COMMIT_SHA=${DYNAMO_COMMIT_SHA}
