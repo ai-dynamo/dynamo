@@ -51,6 +51,7 @@ def no_op_latency_data(monkeypatch, tmp_path):
     for name in (
         "AICONFIGURATOR_SYSTEMS_PATH",
         "AISIM_DATASET",
+        "AISIM_DATA_LOCAL",
         "AISIM_OP_LATENCY_DATASET",
         "AISIM_OP_LATENCY_LOCAL",
     ):
