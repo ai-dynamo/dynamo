@@ -122,7 +122,7 @@ fn apply_queued(table: &KvCacheGroupResidency, queued: &flume::Receiver<Task>) {
                     let room = REGISTRATION_LOOKAHEAD.saturating_sub(ahead.len());
                     ahead.extend(queued.try_iter().take(room));
                     owners.extend(ahead.iter().filter_map(|task| match task {
-                        Task::Event(event) => KvCacheGroupResidency::owner_registered_by(event),
+                        Task::Event(event) => registered_owner(event),
                         _ => None,
                     }));
                 });
@@ -179,6 +179,13 @@ fn presence_owner(event: &RouterEvent) -> Option<ResidencyOwner> {
         return None;
     }
     event.residency_owner().ok()
+}
+
+/// The owner that an event registers if the table does not list it: of the
+/// events that change an owner's presence, only a `Stored` registers it.
+fn registered_owner(event: &RouterEvent) -> Option<ResidencyOwner> {
+    let stores = matches!(event.event.data, KvCacheEventData::Stored(_));
+    presence_owner(event).filter(|_| stores)
 }
 
 /// The checkpoint table and the lanes that apply its changes.

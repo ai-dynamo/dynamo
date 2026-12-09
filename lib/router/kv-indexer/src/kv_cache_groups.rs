@@ -1802,18 +1802,6 @@ impl KvCacheGroupResidency {
         self.apply_registering(event, |_| {})
     }
 
-    /// The owner that an event registers if the registry does not list it:
-    /// a recurrent checkpoint `Stored` registers its owner.
-    pub(crate) fn owner_registered_by(event: &RouterEvent) -> Option<ResidencyOwner> {
-        let tag = event.kv_cache_group?;
-        if tag.kind != KvCacheGroupKind::RecurrentCheckpoint
-            || !matches!(event.event.data, KvCacheEventData::Stored(_))
-        {
-            return None;
-        }
-        event.residency_owner().ok()
-    }
-
     /// [`Self::apply`] for a caller that holds events it has not applied
     /// yet. If `event` registers its owner, `queued` adds the owners that
     /// those events register, and one snapshot lists them all. `queued` may
