@@ -2279,6 +2279,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "dynamo-engine-catalog"
+version = "1.9.0"
+dependencies = [
+ "dynamo-backend-common",
+]
+
+[[package]]
+name = "dynamo-engine-plugins"
+version = "1.9.0"
+dependencies = [
+ "dynamo-backend-common",
+ "dynamo-sglang",
+]
+
+[[package]]
 name = "dynamo-env-names"
 version = "1.9.0"
 
@@ -3035,6 +3050,8 @@ dependencies = [
  "dynamo-admission",
  "dynamo-backend-common",
  "dynamo-discovery",
+ "dynamo-engine-catalog",
+ "dynamo-engine-plugins",
  "dynamo-error",
  "dynamo-fpm",
  "dynamo-frontend-protocols",
@@ -3059,7 +3076,6 @@ dependencies = [
  "dynamo-router-protocol",
  "dynamo-runtime",
  "dynamo-scheduler",
- "dynamo-sglang",
  "dynamo-sglang-sidecar",
  "dynamo-sidecar-common",
  "dynamo-state-sync",

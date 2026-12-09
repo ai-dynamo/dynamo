@@ -158,11 +158,16 @@ async fn direct_engine_factory_builds_per_url_action_engine_and_serves_metadata(
         namespace: "robotics".to_string(),
         model_path: None,
     });
-    let (kind, config) = factory(&DirectEngineSpec {
+    let build = factory(&DirectEngineSpec {
         url: server.url.clone(),
     })
     .await
     .unwrap();
+    let EngineBuild::Engines(mut engines) = build else {
+        panic!("policy-scheduler must build a single engine");
+    };
+    assert_eq!(engines.len(), 1);
+    let (kind, config) = engines.pop().unwrap();
     assert_eq!(config.namespace, "robotics");
     assert_eq!(config.component, COMPONENT);
     assert_eq!(config.model_input, ModelInput::Text);

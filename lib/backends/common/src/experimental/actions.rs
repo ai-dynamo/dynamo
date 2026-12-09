@@ -27,7 +27,10 @@ use crate::error::DynamoError;
 /// engine's model card and logs why: the policy is then not served, although the
 /// direct-mode host has started the engine and reports it as serving. The host does
 /// not override the frontend's router mode, so a frontend that hosts action engines
-/// must refuse the other modes when it starts.
+/// must refuse the other modes when it starts. `dynamo.frontend` does so by name, for
+/// its `policy-scheduler` backend only. It does not check another engine plugin's action
+/// engine, because an engine type does not declare its kind: there, only discovery's
+/// rejection applies.
 #[async_trait]
 pub trait ActionEngine: Send + Sync + 'static {
     /// Start the engine, or check that it serves, and return what it serves. See

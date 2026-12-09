@@ -17,6 +17,7 @@ use dynamo_backend_common::{
     direct::{DirectEngineFactory, DirectEngineOptions, DirectEngineSpec},
     error::{cannot_connect, engine_shutdown, invalid_argument},
     experimental::actions::{ActionEngine, ActionFrame, ActionFrameKind, ActionResponse},
+    plugins::EngineBuild,
     transport::{GrpcEndpoint, lazy_channel},
 };
 use dynamo_runtime::{
@@ -236,7 +237,10 @@ pub fn direct_engine_factory(options: DirectEngineOptions) -> DirectEngineFactor
                 ..WorkerConfig::default()
             };
             options.apply(&mut config);
-            Ok((EngineKind::Action(Arc::new(replica)), config))
+            Ok(EngineBuild::one(
+                EngineKind::Action(Arc::new(replica)),
+                config,
+            ))
         }
         .boxed()
     })
