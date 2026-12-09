@@ -1073,6 +1073,10 @@ struct HostPool {
     connecting: AtomicBool,
     /// Wake CAS losers when a connect attempt completes (success or failure)
     connect_notify: tokio::sync::Notify,
+    /// Whether the most recent dial to `addr` failed. CAS losers never dial, so
+    /// on retry exhaustion this tells an unreachable address apart from local
+    /// contention, which must not quarantine a healthy worker.
+    last_connect_failed: AtomicBool,
     /// Maximum connections for this host
     max_connections: usize,
     /// Target address
@@ -1095,6 +1099,7 @@ impl HostPool {
             next_id: AtomicU64::new(0),
             connecting: AtomicBool::new(false),
             connect_notify: tokio::sync::Notify::new(),
+            last_connect_failed: AtomicBool::new(false),
             max_connections: config.pool_size,
             addr,
             connect_timeout: config.connect_timeout,
@@ -1243,6 +1248,7 @@ impl HostPool {
                 match connect_result {
                     Ok(stream) => {
                         let new_conn = Arc::new(stream);
+                        self.last_connect_failed.store(false, Ordering::Release);
 
                         // --- Phase C: lock LRU, insert, rebuild snapshot, unlock ---
                         {
@@ -1271,6 +1277,7 @@ impl HostPool {
                         return Ok(new_conn);
                     }
                     Err(e) => {
+                        self.last_connect_failed.store(true, Ordering::Release);
                         self.connect_notify.notify_waiters();
                         return Err(cannot_connect_error(self.addr, e));
                     }
@@ -1331,11 +1338,20 @@ impl HostPool {
             }
         }
 
-        anyhow::bail!(
+        let cause = anyhow::anyhow!(
             "No healthy TCP connection to {} after {} connect retries",
             self.addr,
             MAX_CONNECT_RETRIES
-        )
+        );
+        if self.last_connect_failed.load(Ordering::Acquire) {
+            return Err(cannot_connect_error(self.addr, cause));
+        }
+        Err(anyhow::anyhow!(
+            DynamoError::builder()
+                .error_type(ErrorType::Unavailable)
+                .message(cause.to_string())
+                .build()
+        ))
     }
 }
 
@@ -1695,8 +1711,9 @@ impl RequestPlaneClient for TcpRequestClient {
             .bytes_sent
             .fetch_add(payload_len as u64, Ordering::Relaxed);
 
-        // Get shared connection from pool (Arc, not exclusive borrow). Actual connection
-        // failures are classified at the dial site; local pool errors retain their type.
+        // Get shared connection from pool (Arc, not exclusive borrow). A failed dial is
+        // `CannotConnect`; connect-retry exhaustion is `CannotConnect` only after a failed
+        // dial to this address, else `Unavailable`. Other local pool errors retain their type.
         let conn = self.pool.get_connection(addr).await.map_err(|e| {
             self.stats.errors.fetch_add(1, Ordering::Relaxed);
             TCP_ERRORS_TOTAL.inc();
@@ -2025,6 +2042,73 @@ mod tests {
             "cold connection failure must retain its cause"
         );
         assert_eq!(client.stats.errors.load(Ordering::Relaxed), 1);
+    }
+
+    /// A CAS loser that exhausts its connect retries after another task's dial
+    /// to the address failed must report `CannotConnect`, so the router can
+    /// quarantine the worker and migrate the request.
+    #[tokio::test]
+    async fn test_connect_retry_exhaustion_after_failed_dial_is_cannot_connect() {
+        let pool = HostPool::new(
+            "127.0.0.1:1".parse().unwrap(),
+            &TcpRequestConfig {
+                connect_timeout: Duration::from_millis(20),
+                ..Default::default()
+            },
+        );
+        // Another task holds the connect gate, and the last dial failed.
+        pool.connecting.store(true, Ordering::Release);
+        pool.last_connect_failed.store(true, Ordering::Release);
+
+        let err = match pool.get_connection(&tokio::sync::Semaphore::new(1)).await {
+            Ok(_) => panic!("expected connect retry exhaustion"),
+            Err(err) => err,
+        };
+
+        assert!(match_error_chain(
+            err.as_ref(),
+            &[ErrorType::CannotConnect],
+            &[],
+        ));
+        assert!(
+            format!("{err:#}").contains("after 5 connect retries"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    /// Without a failed dial, retry exhaustion is local contention: it must be
+    /// `Unavailable` (HTTP 503), not `CannotConnect`, so a healthy worker is not
+    /// quarantined.
+    #[tokio::test]
+    async fn test_connect_retry_exhaustion_without_failed_dial_is_unavailable_not_cannot_connect() {
+        let pool = HostPool::new(
+            "127.0.0.1:1".parse().unwrap(),
+            &TcpRequestConfig {
+                connect_timeout: Duration::from_millis(20),
+                ..Default::default()
+            },
+        );
+        pool.connecting.store(true, Ordering::Release);
+
+        let err = match pool.get_connection(&tokio::sync::Semaphore::new(1)).await {
+            Ok(_) => panic!("expected connect retry exhaustion"),
+            Err(err) => err,
+        };
+
+        assert!(match_error_chain(
+            err.as_ref(),
+            &[ErrorType::Unavailable],
+            &[],
+        ));
+        assert!(!match_error_chain(
+            err.as_ref(),
+            &[ErrorType::CannotConnect],
+            &[],
+        ));
+        assert!(
+            err.to_string().contains("after 5 connect retries"),
+            "unexpected error: {err:#}"
+        );
     }
 
     #[tokio::test]
