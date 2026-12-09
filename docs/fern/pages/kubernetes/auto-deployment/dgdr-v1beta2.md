@@ -196,6 +196,102 @@ default is added to a trace workload. See the [trace source and claim lifecycle
 reference](../../reference/kubernetes-api/dynamo-graph-deployment-request.mdx#replay-a-recorded-trace-v1beta2)
 for file permissions, PVC access modes, deletion, and input-override behavior.
 
+## Run a Search in a Restricted Network
+
+The search reads two kinds of data from Hugging Face:
+
+- **Operation data.** The measured operation-latency tables in the `ai-dynamo/aisim-data`
+  dataset. The AISimulate release in the planner image pins one dataset revision. A Run downloads
+  every table of that revision, several thousand files, before it evaluates a Candidate. Without a
+  cache, every Run downloads them again.
+- **Model metadata.** The model's `config.json`, and its `hf_quant_config.json` when it has one.
+  AISimulate bundles these files for many public models, including the Qwen3 family. For other
+  models it downloads them from Hugging Face in every Run and does not cache them.
+
+When the Run Job cannot reach Hugging Face, or Hugging Face rate-limits it with HTTP 429, the
+AISimulate container fails and the Run ends with reason `SearchFailed`. Two optional fields under
+`spec.aisim` help:
+
+```yaml
+spec:
+  aisim:
+    huggingFaceToken:
+      name: hf-search-token
+      key: HF_TOKEN
+    dataCache:
+      persistentVolumeClaim:
+        claimName: aisim-data-cache
+```
+
+`huggingFaceToken` names a Secret key in the Request namespace. The Run Job passes it to the
+AISimulate container only, as `HF_TOKEN`. AISimulate sends it with every Hugging Face download,
+which raises the rate limits and allows gated models. Use a read-only token. The Secret must exist:
+until it does, the container waits with `CreateContainerConfigError` and the Run stays `Pending`
+with that reason.
+
+```bash
+kubectl create secret generic hf-search-token -n inference --from-literal=HF_TOKEN=<read-only-token>
+```
+
+`dataCache.persistentVolumeClaim` names a claim in the Request namespace. The Run Job mounts the
+whole claim at `/var/cache/aisim` into the AISimulate container only and sets `AISIM_DATA_CACHE` to
+that path. The cache holds the operation data, not model metadata. The operator does not create
+or seed the claim, and a missing claim keeps the Run's pod `Pending`. The container runs as UID
+1000 and the pod sets no `fsGroup`, so UID 1000 must be able to read the claim, and to write it
+unless the mount is read-only. Concurrent Runs can share one claim when its access mode allows it,
+for example `ReadWriteMany`: AISimulate writes each file atomically.
+
+Choose one of two ways to use the cache:
+
+- **Writable cache (default).** The first Run with Hugging Face access downloads the operation
+  data into the claim. Later Runs read it and make no operation-data download, even with Hugging
+  Face blocked. After a planner image upgrade that pins a new dataset revision, the next Run
+  downloads that revision once.
+- **Read-only cache.** Set `readOnly: true`. The Run Job mounts the claim read-only and sets
+  `AISIM_DATA_OFFLINE=1`, so AISimulate never downloads operation data and fails when the cache is
+  incomplete. The claim must hold the data that the operator's configured planner image builds.
+  Seed it with that same image, and seed it again after each planner image upgrade.
+
+To seed a claim, run the planner image once where Hugging Face is reachable, with the claim
+mounted read-write. The command builds the same cache that a Run reads:
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: seed-aisim-data-cache
+  namespace: inference
+spec:
+  restartPolicy: Never
+  securityContext:
+    runAsUser: 1000
+    runAsNonRoot: true
+  containers:
+  - name: seed
+    image: <the planner image configured for the operator>
+    command: ["python3", "-c"]
+    args:
+    - from aisim_core.data.default_systems import default_systems_path; print(default_systems_path())
+    env:
+    - name: AISIM_DATA_CACHE
+      value: /var/cache/aisim
+    - name: HF_TOKEN
+      valueFrom:
+        secretKeyRef:
+          name: hf-search-token
+          key: HF_TOKEN
+    volumeMounts:
+    - name: cache
+      mountPath: /var/cache/aisim
+  volumes:
+  - name: cache
+    persistentVolumeClaim:
+      claimName: aisim-data-cache
+```
+
+For a model whose metadata AISimulate does not bundle, the Run Job still needs to reach
+`huggingface.co` to read the model's configuration files. A cache cannot replace that access.
+
 ## Override Native AISimulate Input
 
 Use `spec.aisim.inputOverrides` for supported AISimulate input that is not part of the stable

@@ -3383,6 +3383,43 @@ Package v1beta2 contains API Schema definitions for the nvidia.com v1beta2 API g
 
 
 
+#### AISimDataCachePVCSource
+
+
+
+AISimDataCachePVCSource names a PersistentVolumeClaim, in the Request namespace, that holds the
+AISimulate data cache. The Run Job mounts the whole claim into the AISimulate container only, at
+/var/cache/aisim, and sets AISIM_DATA_CACHE to that path. The container runs as UID 1000 and the
+pod sets no fsGroup, so UID 1000 must be able to read the claim, and to write it unless ReadOnly
+is set. A Run whose claim does not exist or cannot be mounted stays Pending.
+
+
+
+_Appears in:_
+- [AISimDataCacheSpec](#aisimdatacachespec)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `claimName` _string_ | ClaimName is the PersistentVolumeClaim that holds the cache. |  | MaxLength: 253 <br />MinLength: 1 <br />Pattern: `^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$` <br />Required: \{\} <br /> |
+| `readOnly` _boolean_ | ReadOnly mounts the claim read-only and sets AISIM_DATA_OFFLINE=1, so AISimulate makes no<br />download and fails when the cache lacks data it needs. The claim must already hold the data<br />that the operator's configured planner image composes; seed it with that same image. When<br />false, the default, AISimulate reads what the cache holds, downloads only what it lacks, and<br />writes the result back for later Runs. |  | Optional: \{\} <br /> |
+
+
+#### AISimDataCacheSpec
+
+
+
+AISimDataCacheSpec names where the AISimulate data cache lives.
+
+
+
+_Appears in:_
+- [AISimSpec](#aisimspec)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `persistentVolumeClaim` _[AISimDataCachePVCSource](#aisimdatacachepvcsource)_ | PersistentVolumeClaim holds the cache. |  | Required: \{\} <br /> |
+
+
 #### AISimRunStatus
 
 
@@ -3417,6 +3454,8 @@ _Appears in:_
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
 | `inputOverrides` _[RawExtension](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#rawextension-runtime-pkg)_ | InputOverrides is an RFC 7386 JSON Merge Patch over the input lowered from<br />the typed fields. It uses the upstream AISimulate JSON contract, including<br />snake_case names. Values here take precedence, and null deletes a lowered<br />field. The exact `{"$null":true}` alias is valid only as an object-field value<br />outside arrays; all other uses of $null are rejected on every write.<br />Use the alias with client-side kubectl apply, which removes native nulls;<br />kubectl create and server-side apply preserve them. A null document supplies<br />no overrides. The dgdr_run member must remain an object, and its operator-owned<br />transport, identity, and runtime fields name, max_candidates, snapshot_dir,<br />runtime_image, runtime_version_override, derive_runtime_images,<br />num_gpus_per_node, and namespace are operator-owned. Request and Run admission<br />rejects them, and the Run controller enforces its values while lowering the<br />immutable snapshot. A typed spec.workload.trace is an underlay like the other<br />typed fields: it supplies the default traffic.source (type trace, format<br />dynamo and the mounted trace file in paths) and the recorded-arrival<br />traffic.load. Overrides can replace those values, including<br />traffic.source.type, format, and paths, and null deletes the named field or<br />parent object; the Run controller does not restore it. The typed<br />PersistentVolumeClaim source alone decides the Run Job's trace mount and its<br />claim dependency, so overriding a native path adds no volume mount.<br />The operator runs the AISimulate version from its configured planner image;<br />Requests and Runs cannot select a different image or version.<br />Request and Run creation validate the merged input against the bundled AISimulate input<br />schema. Request spec changes require the same validation; Run specs are immutable.<br />Unchanged specs remain metadata-updatable after a bundled schema change. |  | Type: object <br />Optional: \{\} <br /> |
+| `huggingFaceToken` _[SecretKeyReference](#secretkeyreference)_ | HuggingFaceToken names a Secret key, in the Request namespace, that holds a Hugging Face<br />token. The Run Job exposes it to the AISimulate container only, as HF_TOKEN. AISimulate sends<br />it when it downloads the operation data and the model configuration from Hugging Face, which<br />raises the Hub rate limits and allows gated models. The Secret and key must exist: until they<br />do, the AISimulate container does not start and the Run stays Pending with the container's<br />waiting reason. It is not part of the AISimulate input. |  | Optional: \{\} <br /> |
+| `dataCache` _[AISimDataCacheSpec](#aisimdatacachespec)_ | DataCache names a persistent AISimulate data cache. When omitted, every Run downloads the<br />operation data into the container's own file system. It is not part of the AISimulate input. |  | Optional: \{\} <br /> |
 
 
 #### Backend
@@ -4053,6 +4092,23 @@ _Appears in:_
 | --- | --- | --- | --- |
 | `completed` _integer_ | Completed is the number of finished rounds. |  | Required: \{\} <br /> |
 | `total` _integer_ | Total is the number of planned rounds. |  | Required: \{\} <br /> |
+
+
+#### SecretKeyReference
+
+
+
+SecretKeyReference names one key of a Secret in the Request namespace.
+
+
+
+_Appears in:_
+- [AISimSpec](#aisimspec)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `name` _string_ | Name is the Secret name. |  | MaxLength: 253 <br />MinLength: 1 <br />Pattern: `^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$` <br />Required: \{\} <br /> |
+| `key` _string_ | Key is the key within the Secret. |  | MaxLength: 253 <br />MinLength: 1 <br />Pattern: `^[-._a-zA-Z0-9]+$` <br />Required: \{\} <br /> |
 
 
 #### StaticLoadSpec

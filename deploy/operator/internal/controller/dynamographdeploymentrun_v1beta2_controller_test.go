@@ -205,6 +205,15 @@ func TestV1beta2RunControllerCreatesOneIsolatedAISimulateJob(t *testing.T) {
 	assertDGDRRunJobIsolation(t, job, run, f.reconciler.PlannerImage, f.reconciler.OperatorImage)
 	assertDGDRRunInput(t, f.client, job)
 	assertDGDRRunSupportResources(t, f.client, job, run)
+
+	t.Log("A Run that names no token and no data cache gives the sweeper no environment and no cache")
+	sweeper := containerNamed(t, job.Spec.Template.Spec.Containers, dgdrRunSweeperContainer)
+	if len(sweeper.Env) != 0 || len(sweeper.EnvFrom) != 0 {
+		t.Fatalf("sweeper env = %#v, envFrom = %#v, want none", sweeper.Env, sweeper.EnvFrom)
+	}
+	if _, found := dgdrRunVolume(job.Spec.Template.Spec.Volumes, dgdrRunDataCacheVolume); found {
+		t.Fatal("Job unexpectedly has a data cache volume")
+	}
 	stored := f.run()
 	assertDGDRRunPendingStatus(t, stored, job.Name)
 	assertDGDRRunStatusInputMatchesConfigMap(t, f.client, stored, job)
@@ -1272,6 +1281,189 @@ func TestValidateDGDRRunJobExecutionBindsTheTraceMount(t *testing.T) {
 	}
 }
 
+func TestV1beta2RunControllerPassesTheTokenAndDataCacheToTheSweeperOnly(t *testing.T) {
+	token := corev1.EnvVar{Name: "HF_TOKEN", ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{
+		LocalObjectReference: corev1.LocalObjectReference{Name: "hf-search-token"}, Key: "token",
+	}}}
+	cacheDir := corev1.EnvVar{Name: "AISIM_DATA_CACHE", Value: "/var/cache/aisim"}
+	offline := corev1.EnvVar{Name: "AISIM_DATA_OFFLINE", Value: "1"}
+	tests := []struct {
+		name      string
+		aisim     nvidiacomv1beta2.AISimSpec
+		wantEnv   []corev1.EnvVar
+		wantCache *corev1.VolumeMount
+	}{
+		{
+			name:    "token only",
+			aisim:   nvidiacomv1beta2.AISimSpec{HuggingFaceToken: &nvidiacomv1beta2.SecretKeyReference{Name: "hf-search-token", Key: "token"}},
+			wantEnv: []corev1.EnvVar{token},
+		},
+		{
+			name: "writable data cache",
+			aisim: nvidiacomv1beta2.AISimSpec{DataCache: &nvidiacomv1beta2.AISimDataCacheSpec{
+				PersistentVolumeClaim: nvidiacomv1beta2.AISimDataCachePVCSource{ClaimName: "aisim-cache"},
+			}},
+			wantEnv:   []corev1.EnvVar{cacheDir},
+			wantCache: &corev1.VolumeMount{Name: dgdrRunDataCacheVolume, MountPath: "/var/cache/aisim"},
+		},
+		{
+			name: "read-only data cache and token",
+			aisim: nvidiacomv1beta2.AISimSpec{
+				HuggingFaceToken: &nvidiacomv1beta2.SecretKeyReference{Name: "hf-search-token", Key: "token"},
+				DataCache: &nvidiacomv1beta2.AISimDataCacheSpec{
+					PersistentVolumeClaim: nvidiacomv1beta2.AISimDataCachePVCSource{ClaimName: "aisim-cache", ReadOnly: true},
+				},
+			},
+			wantEnv:   []corev1.EnvVar{token, cacheDir, offline},
+			wantCache: &corev1.VolumeMount{Name: dgdrRunDataCacheVolume, MountPath: "/var/cache/aisim", ReadOnly: true},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			run := dgdrRunForTest(t, map[string]any{})
+			run.Spec.AISim.HuggingFaceToken = tt.aisim.HuggingFaceToken
+			run.Spec.AISim.DataCache = tt.aisim.DataCache
+			f := newDGDRRunFixture(t, run)
+			f.reconcile()
+			job := f.job()
+			assertDGDRRunJobIsolation(t, job, run, f.reconciler.PlannerImage, f.reconciler.OperatorImage)
+
+			t.Log("The sweeper reads the token from the named Secret key and finds the cache at the fixed path")
+			sweeper := containerNamed(t, job.Spec.Template.Spec.Containers, dgdrRunSweeperContainer)
+			if !reflect.DeepEqual(sweeper.Env, tt.wantEnv) || len(sweeper.EnvFrom) != 0 {
+				t.Fatalf("sweeper env = %#v, envFrom = %#v, want env %#v", sweeper.Env, sweeper.EnvFrom, tt.wantEnv)
+			}
+
+			t.Log("Only the sweeper mounts the whole claim, with the requested access")
+			var cacheMounts []corev1.VolumeMount
+			for _, mount := range sweeper.VolumeMounts {
+				if mount.Name == dgdrRunDataCacheVolume {
+					cacheMounts = append(cacheMounts, mount)
+				}
+			}
+			volume, found := dgdrRunVolume(job.Spec.Template.Spec.Volumes, dgdrRunDataCacheVolume)
+			if tt.wantCache == nil {
+				if found || len(cacheMounts) != 0 {
+					t.Fatalf("data cache volume = %#v, mounts = %#v, want none", volume, cacheMounts)
+				}
+				return
+			}
+			if !reflect.DeepEqual(cacheMounts, []corev1.VolumeMount{*tt.wantCache}) {
+				t.Fatalf("sweeper data cache mounts = %#v, want exactly %#v", cacheMounts, *tt.wantCache)
+			}
+			wantVolume := corev1.Volume{Name: dgdrRunDataCacheVolume, VolumeSource: corev1.VolumeSource{
+				PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "aisim-cache", ReadOnly: tt.wantCache.ReadOnly},
+			}}
+			if !found || !reflect.DeepEqual(volume, wantVolume) {
+				t.Fatalf("data cache volume = %#v, want %#v", volume, wantVolume)
+			}
+		})
+	}
+}
+
+func TestValidateDGDRRunJobExecutionBindsTheTokenAndDataCache(t *testing.T) {
+	run := dgdrRunForTest(t, map[string]any{})
+	run.Spec.AISim.HuggingFaceToken = &nvidiacomv1beta2.SecretKeyReference{Name: "hf-search-token", Key: "token"}
+	run.Spec.AISim.DataCache = &nvidiacomv1beta2.AISimDataCacheSpec{
+		PersistentVolumeClaim: nvidiacomv1beta2.AISimDataCachePVCSource{ClaimName: "aisim-cache", ReadOnly: true},
+	}
+	f := newDGDRRunFixture(t, run)
+	f.reconcile()
+	job := f.job()
+	configMap := &corev1.ConfigMap{}
+	if err := f.client.Get(t.Context(), client.ObjectKeyFromObject(job), configMap); err != nil {
+		t.Fatalf("get execution ConfigMap: %v", err)
+	}
+	execution, err := dgdrRunExecutionFromConfigMap(configMap)
+	if err != nil {
+		t.Fatalf("decode execution: %v", err)
+	}
+
+	t.Log("The Job built for a Run with a token and a data cache matches its frozen execution")
+	if err := validateDGDRRunJobExecution(job, run, configMap.Name, execution); err != nil {
+		t.Fatalf("validation error = %v, want the built Job accepted", err)
+	}
+
+	t.Log("Any change to the token, the cache claim or its mount is skew")
+	tests := []struct {
+		name    string
+		mutate  func(*batchv1.Job)
+		wantErr string
+	}{
+		{
+			name: "missing token",
+			mutate: func(job *batchv1.Job) {
+				job.Spec.Template.Spec.Containers[0].Env = job.Spec.Template.Spec.Containers[0].Env[1:]
+			},
+			wantErr: "planner environment differs",
+		},
+		{
+			name: "other token Secret",
+			mutate: func(job *batchv1.Job) {
+				job.Spec.Template.Spec.Containers[0].Env[0].ValueFrom.SecretKeyRef.Name = "other-token"
+			},
+			wantErr: "planner environment differs",
+		},
+		{
+			name: "downloads allowed from a read-only cache",
+			mutate: func(job *batchv1.Job) {
+				job.Spec.Template.Spec.Containers[0].Env = job.Spec.Template.Spec.Containers[0].Env[:2]
+			},
+			wantErr: "planner environment differs",
+		},
+		{
+			name: "writable cache claim",
+			mutate: func(job *batchv1.Job) {
+				job.Spec.Template.Spec.Volumes[3].PersistentVolumeClaim.ReadOnly = false
+			},
+			wantErr: "data cache volume differs",
+		},
+		{
+			name: "other cache claim",
+			mutate: func(job *batchv1.Job) {
+				job.Spec.Template.Spec.Volumes[3].PersistentVolumeClaim.ClaimName = "other-cache"
+			},
+			wantErr: "data cache volume differs",
+		},
+		{
+			name: "missing cache claim",
+			mutate: func(job *batchv1.Job) {
+				job.Spec.Template.Spec.Volumes = job.Spec.Template.Spec.Volumes[:3]
+			},
+			wantErr: "input, snapshot or publisher credential volumes differ",
+		},
+		{
+			name: "missing cache mount",
+			mutate: func(job *batchv1.Job) {
+				job.Spec.Template.Spec.Containers[0].VolumeMounts = job.Spec.Template.Spec.Containers[0].VolumeMounts[:2]
+			},
+			wantErr: "planner volume mounts differ",
+		},
+		{
+			name: "token exposed to the publisher",
+			mutate: func(job *batchv1.Job) {
+				job.Spec.Template.Spec.Containers[1].Env = append(
+					job.Spec.Template.Spec.Containers[1].Env,
+					job.Spec.Template.Spec.Containers[0].Env[0],
+				)
+			},
+			wantErr: "publisher pod identity environment differs",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mutated := job.DeepCopy()
+			tt.mutate(mutated)
+			err := validateDGDRRunJobExecution(mutated, run, configMap.Name, execution)
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("validation error = %v, want %q", err, tt.wantErr)
+			}
+		})
+	}
+}
+
 func TestV1beta2RunControllerStopsAllJobsBeforePermanentCompletion(t *testing.T) {
 	run := dgdrRunForTest(t, map[string]any{})
 	markerObservedByReconcile := false
@@ -1496,6 +1688,9 @@ func assertDGDRRunJobIsolation(
 	}
 	if hasMount(publisher.VolumeMounts, dgdrRunTraceVolume) {
 		t.Fatal("publisher unexpectedly mounts the trace claim")
+	}
+	if hasMount(publisher.VolumeMounts, dgdrRunDataCacheVolume) {
+		t.Fatal("publisher unexpectedly mounts the data cache claim")
 	}
 }
 

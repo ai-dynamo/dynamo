@@ -374,6 +374,66 @@ type AISimSpec struct {
 	// +kubebuilder:pruning:PreserveUnknownFields
 	// +kubebuilder:validation:Type=object
 	InputOverrides *runtime.RawExtension `json:"inputOverrides,omitempty"`
+
+	// HuggingFaceToken names a Secret key, in the Request namespace, that holds a Hugging Face
+	// token. The Run Job exposes it to the AISimulate container only, as HF_TOKEN. AISimulate sends
+	// it when it downloads the operation data and the model configuration from Hugging Face, which
+	// raises the Hub rate limits and allows gated models. The Secret and key must exist: until they
+	// do, the AISimulate container does not start and the Run stays Pending with the container's
+	// waiting reason. It is not part of the AISimulate input.
+	// +optional
+	HuggingFaceToken *SecretKeyReference `json:"huggingFaceToken,omitempty"`
+
+	// DataCache names a persistent AISimulate data cache. When omitted, every Run downloads the
+	// operation data into the container's own file system. It is not part of the AISimulate input.
+	// +optional
+	DataCache *AISimDataCacheSpec `json:"dataCache,omitempty"`
+}
+
+// SecretKeyReference names one key of a Secret in the Request namespace.
+type SecretKeyReference struct {
+	// Name is the Secret name.
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`
+	Name string `json:"name"`
+
+	// Key is the key within the Secret.
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	// +kubebuilder:validation:Pattern=`^[-._a-zA-Z0-9]+$`
+	Key string `json:"key"`
+}
+
+// AISimDataCacheSpec names where the AISimulate data cache lives.
+type AISimDataCacheSpec struct {
+	// PersistentVolumeClaim holds the cache.
+	// +required
+	PersistentVolumeClaim AISimDataCachePVCSource `json:"persistentVolumeClaim"`
+}
+
+// AISimDataCachePVCSource names a PersistentVolumeClaim, in the Request namespace, that holds the
+// AISimulate data cache. The Run Job mounts the whole claim into the AISimulate container only, at
+// /var/cache/aisim, and sets AISIM_DATA_CACHE to that path. The container runs as UID 1000 and the
+// pod sets no fsGroup, so UID 1000 must be able to read the claim, and to write it unless ReadOnly
+// is set. A Run whose claim does not exist or cannot be mounted stays Pending.
+type AISimDataCachePVCSource struct {
+	// ClaimName is the PersistentVolumeClaim that holds the cache.
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`
+	ClaimName string `json:"claimName"`
+
+	// ReadOnly mounts the claim read-only and sets AISIM_DATA_OFFLINE=1, so AISimulate makes no
+	// download and fails when the cache lacks data it needs. The claim must already hold the data
+	// that the operator's configured planner image composes; seed it with that same image. When
+	// false, the default, AISimulate reads what the cache holds, downloads only what it lacks, and
+	// writes the result back for later Runs.
+	// +optional
+	ReadOnly bool `json:"readOnly,omitempty"`
 }
 
 // RecommendationSpec controls bounded projection into DGDC resources.
