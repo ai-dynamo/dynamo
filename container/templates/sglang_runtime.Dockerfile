@@ -169,7 +169,9 @@ RUN pip install --no-deps \
         /opt/dynamo/wheelhouse/ai_dynamo_runtime*.whl \
         /opt/dynamo/wheelhouse/ai_dynamo*any.whl \
         /opt/dynamo/wheelhouse/nixl/nixl*.whl \
-        "distro==1.9.0"
+        "distro==1.9.0" \
+        "pydantic==2.13.5" \
+        "pydantic-core==2.46.5"
 {% else %}
 RUN --mount=type=cache,target=/root/.cache/pip,sharing=locked \
     export PIP_CACHE_DIR=/root/.cache/pip && \
