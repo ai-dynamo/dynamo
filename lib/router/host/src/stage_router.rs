@@ -19,7 +19,9 @@ use dynamo_runtime::pipeline::{SingleIn, async_trait};
 ///   is needed at all.
 /// - [`dispatch`](Self::dispatch): send the request as the plan says.
 ///
-/// The frontend operator calls all three in sequence. A host that does not
+/// Nothing calls the trait yet. `PrefillRouter::generate` runs the same steps
+/// through inherent methods, so it can hold the Prefill phase barrier, link
+/// the client's cancellation, and avoid a boxed future. A host that does not
 /// send requests itself, such as the inference-gateway EPP, can call
 /// `schedule` and `preview` and hand the result to the frontend.
 #[async_trait]
@@ -51,8 +53,8 @@ pub(crate) trait StageRouter: Send + Sync {
     /// The method takes no client context, so an implementation cannot tie
     /// the stage's request to the cancellation of the client request it
     /// serves. `PrefillRouter`'s implementation sends a prefill that the
-    /// client cannot cancel; a caller that needs that link uses
-    /// `PrefillRouter::dispatch_prefill` with the client's context.
+    /// client cannot cancel; code inside `prefill_router` that needs that
+    /// link calls `dispatch_prefill` with the client's context.
     // No caller yet: `PrefillRouter::generate` calls `dispatch_prefill`
     // directly, to link the prefill to the client's cancellation.
     #[allow(dead_code)]

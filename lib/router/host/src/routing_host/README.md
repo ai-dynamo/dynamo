@@ -60,10 +60,10 @@ do not fit the mode.
 
 How a KV route runs:
 
-1. **Plan.** Validate request-supplied worker pins. Acquire the session-affinity hold. For a
-   Decode or Aggregated request, start or resume the request's classifier lifecycle. Then
-   select and book the worker with `Lease` admission. The `RoutePlan` now owns the booking,
-   the affinity hold, and the classifier lifecycle.
+1. **Plan.** Validate request-supplied worker pins. For a Decode or Aggregated request,
+   start or resume the request's classifier lifecycle. Then acquire the session-affinity
+   hold and select and book the worker with `Lease` admission. The `RoutePlan` now owns
+   the booking, the affinity hold, and the classifier lifecycle.
 2. **Prepare** (through `dispatch_route` only). `prepare` runs once, with the booked worker. If
    it fails, the plan is aborted and the request never counts as started.
 3. **Dispatch.** The request guard takes over the booking and records the routing decision.

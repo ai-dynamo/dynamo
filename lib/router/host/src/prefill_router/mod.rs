@@ -56,7 +56,8 @@ use handoff::PrefillTask;
 pub use provider::{PrefillEndpointProvider, PrefillKvRouterArgs, PrefillWorkerInfo};
 pub use query::PrefillReservation;
 use stage::{
-    PrefillDispatched, PrefillPreview, require_direct_prefill_worker, strip_client_bypass_marker,
+    PrefillDispatched, PrefillPreview, prefill_leg, require_direct_prefill_worker,
+    strip_client_bypass_marker,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -776,15 +777,7 @@ impl PrefillRouter {
         let prefill_phase_barrier = tracker.set_phase(RequestPhase::Prefill).await;
         handoff.check_cancellation(engine_ctx.as_ref())?;
 
-        let mut prefill_req = req.clone();
-        prefill_req.stop_conditions.max_tokens = Some(1);
-        let mut prefill_context = independent_prefill_context(prefill_req, &context)?;
-        if let Some(session_affinity) = session_affinity {
-            prefill_context.insert(
-                SESSION_AFFINITY_CONTEXT_KEY,
-                session_affinity.as_ref().clone(),
-            );
-        }
+        let prefill_context = prefill_leg(req.clone(), &context, session_affinity)?;
         let prefill_engine_ctx = prefill_context.context();
 
         // A tracker barrier may have outlived the target or its serving generation.
@@ -1542,6 +1535,19 @@ mod tests {
         assert_eq!(downstream.requests.load(Ordering::Relaxed), 0);
         drop(router);
         runtime.shutdown();
+    }
+
+    #[test]
+    fn client_bypass_marker_is_stripped_and_reported() {
+        let mut request = inference_request();
+        assert!(!strip_client_bypass_marker(&mut request));
+
+        request.annotations = vec![
+            "request_id".to_string(),
+            BYPASS_REMOTE_PREFILL_ANNOTATION.to_string(),
+        ];
+        assert!(strip_client_bypass_marker(&mut request));
+        assert_eq!(request.annotations, vec!["request_id".to_string()]);
     }
 
     #[tokio::test]
