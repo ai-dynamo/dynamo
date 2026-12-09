@@ -186,7 +186,7 @@ def telemetry_env(monkeypatch):
     # The stubs below carry effective values already, so pin resolution to the
     # identity rather than let the installed SGLang project a stand-in object.
     # The resolved-configuration case supplies its own projection.
-    monkeypatch.setattr(sglang_compat, "sglang_resolved_view", None)
+    monkeypatch.setattr(sglang_compat, "sglang_resolved_view", lambda sa: sa)
     return monkeypatch
 
 

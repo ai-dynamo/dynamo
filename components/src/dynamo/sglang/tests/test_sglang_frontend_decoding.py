@@ -42,6 +42,26 @@ pytestmark = [
 ]
 
 
+class _MMEncoderFake:
+    """SGLang MMEncoder stand-in whose encode step returns ``encode(...)``."""
+
+    def __init__(self, encode):
+        self.encode = encode
+
+    async def _prepare_encode_context(self, requests, modality, *, use_global_cache):
+        grid_thw, embeddings, aux_data = await self.encode(
+            requests[0]["mm_items"], modality
+        )
+        return SimpleNamespace(
+            preprocess_result=SimpleNamespace(grid_thw=grid_thw),
+            aux_data=aux_data,
+            embeddings=embeddings,
+        )
+
+    async def _compute_embedding(self, context, *, keep_on_gpu):
+        return context.embeddings
+
+
 def _make_config(
     *,
     frontend_decoding: bool = False,
@@ -169,8 +189,8 @@ async def test_encode_worker_caches_frontend_decoded_image(caplog):
     handler._image_loader = SimpleNamespace(
         load_image_batch=AsyncMock(return_value=[decoded_image])
     )
-    handler.encoder = SimpleNamespace(
-        _encode=AsyncMock(
+    handler.encoder = _MMEncoderFake(
+        AsyncMock(
             return_value=(
                 torch.tensor([1, 2, 2]),
                 torch.arange(12, dtype=torch.float32).reshape(4, 3),
@@ -229,7 +249,7 @@ async def test_encode_worker_caches_frontend_decoded_image(caplog):
     handler._image_loader.load_image_batch.assert_awaited_once_with(
         [{"Decoded": decoded_metadata}]
     )
-    handler.encoder._encode.assert_awaited_once_with([decoded_image], Modality.IMAGE)
+    handler.encoder.encode.assert_awaited_once_with([decoded_image], Modality.IMAGE)
     assert handler._embedding_cache.get(content_hash) is not None
     assert "bypass the Dynamo embedding cache" not in caplog.text
 
@@ -353,16 +373,15 @@ async def test_encode_worker_releases_decoded_image_before_streaming():
             self.image_ref = weakref.ref(image)
             return [image]
 
-    class _Encoder:
-        async def _encode(self, media_inputs, modality):
-            assert len(media_inputs) == 1
-            assert isinstance(media_inputs[0], Image.Image)
-            assert modality == Modality.IMAGE
-            return (
-                torch.tensor([1, 2, 2]),
-                torch.arange(12, dtype=torch.float32).reshape(4, 3),
-                None,
-            )
+    async def _encode(media_inputs, modality):
+        assert len(media_inputs) == 1
+        assert isinstance(media_inputs[0], Image.Image)
+        assert modality == Modality.IMAGE
+        return (
+            torch.tensor([1, 2, 2]),
+            torch.arange(12, dtype=torch.float32).reshape(4, 3),
+            None,
+        )
 
     transfer_future = asyncio.get_running_loop().create_future()
     transfer_future.set_result(None)
@@ -392,7 +411,7 @@ async def test_encode_worker_releases_decoded_image_before_streaming():
             return responses()
 
     handler._image_loader = image_loader
-    handler.encoder = _Encoder()
+    handler.encoder = _MMEncoderFake(_encode)
     handler.embedding_sender = _EmbeddingSender()
     handler.pd_worker_client = _PdWorkerClient()
 

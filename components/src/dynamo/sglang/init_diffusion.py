@@ -4,7 +4,8 @@
 import asyncio
 import logging
 import os
-from typing import Awaitable, Callable
+import re
+from typing import Any, Awaitable, Callable
 
 import sglang as sgl
 
@@ -13,7 +14,6 @@ from dynamo.common.storage import get_fs
 from dynamo.common.utils.endpoint_types import parse_endpoint_types
 from dynamo.llm import WorkerType
 from dynamo.runtime import DistributedRuntime
-from dynamo.sglang._compat import diffusers_text_encoder_precision_kwargs
 from dynamo.sglang.args import Config, _diffusion_generator_kwargs
 from dynamo.sglang.health_check import (
     ImageDiffusionHealthCheckPayload,
@@ -36,6 +36,55 @@ from dynamo.sglang.request_handlers import (
     ImageDiffusionWorkerHandler,
     VideoGenerationWorkerHandler,
 )
+
+_TEXT_ENCODER_COMPONENT = re.compile(r"text_encoder(?:_(\d+))?")
+
+
+def diffusers_text_encoder_precision_kwargs(kwargs: dict[str, Any]) -> dict[str, Any]:
+    """Workaround for an SGLang 1.0.0 bug: fill missing encoder precisions.
+
+    SGLang 1.0.0's Diffusers auto-tuner sizes every weighted text encoder, but
+    its generic fallback configures a precision for only one, so a pipeline
+    with more fails with "No configured precision for 'text_encoder_2'". Use
+    the pipeline load dtype for the remaining encoders. Dynamo's diffusion
+    callers do not pass component precision overrides.
+
+    Fixed upstream by sgl-project/sglang#55168. Delete this when Dynamo pins a
+    release with it.
+    """
+    # Keep multimodal imports out of LLM workers, which also import this module.
+    from sglang.multimodal_gen.configs.pipeline_configs.base import PipelineConfig
+    from sglang.multimodal_gen.configs.pipeline_configs.diffusers_generic import (
+        DiffusersGenericPipelineConfig,
+    )
+    from sglang.multimodal_gen.runtime.loader.utils import checkpoint_component_sizes
+
+    # Config resolution can fetch model_index.json for already cached weights.
+    pipeline_config = PipelineConfig.from_kwargs(dict(kwargs))
+    if not isinstance(pipeline_config, DiffusersGenericPipelineConfig):
+        return kwargs
+
+    sizes = checkpoint_component_sizes(
+        kwargs["model_path"], subfolder=None, revision=None
+    )
+    configured = len(pipeline_config.text_encoder_precisions or ())
+    filled = sorted(
+        name
+        for name in sizes or ()
+        if (match := _TEXT_ENCODER_COMPONENT.fullmatch(name))
+        and int(match.group(1) or 1) - 1 >= configured
+    )
+    if not filled:
+        return kwargs
+    component_precisions = {name: pipeline_config.dit_precision for name in filled}
+    logging.info(
+        "Setting %s precision to %s, the Diffusers pipeline load dtype: SGLang's "
+        "Diffusers fallback configures %d text encoder precision(s)",
+        ", ".join(filled),
+        pipeline_config.dit_precision,
+        configured,
+    )
+    return {**kwargs, "component_precisions": component_precisions}
 
 
 async def init_llm_diffusion(

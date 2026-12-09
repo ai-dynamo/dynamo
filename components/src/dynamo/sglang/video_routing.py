@@ -6,14 +6,28 @@
 import json
 import logging
 from collections.abc import Callable
+from types import ModuleType
 from typing import Any, Optional
 
 import transformers
 
 from dynamo.llm import ModelRuntimeConfig
-from dynamo.sglang._compat import import_qwen_vl_media_module
 
-sglang_qwen_vl = import_qwen_vl_media_module()
+sglang_qwen_vl: Optional[ModuleType]
+try:
+    from sglang.srt.multimodal import qwen_vl_media_processing as _sglang_qwen_vl
+except ImportError:
+    # XPU only: keep until the XPU SGLang version is bumped to 1.0.0.
+    # SGLang 0.5.23 keeps these constants in processors.qwen_vl (moved by
+    # sgl-project/sglang#46413).
+    try:
+        from sglang.srt.multimodal.processors import qwen_vl as _sglang_qwen_vl
+    except ImportError:
+        sglang_qwen_vl = None
+    else:
+        sglang_qwen_vl = _sglang_qwen_vl
+else:
+    sglang_qwen_vl = _sglang_qwen_vl
 
 qwen3_smart_resize: Optional[Callable[..., Any]]
 try:

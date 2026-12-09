@@ -295,7 +295,15 @@ def build_gateway_engine():
     from sglang.srt.managers.multi_tokenizer_mixin import read_from_shared_memory
     from sglang.srt.runtime_context import publish
 
-    from dynamo.sglang._compat import get_tokenizer_worker_class
+    try:
+        from sglang.srt.managers.tokenizer_manager import get_tokenizer_worker_class
+    except ImportError:
+        # XPU only: keep until the XPU SGLang version is bumped to 1.0.0.
+        # SGLang 0.5.23 keeps this in multi_tokenizer_mixin (moved by
+        # sgl-project/sglang#48119).
+        from sglang.srt.managers.multi_tokenizer_mixin import (  # type: ignore[no-redef]
+            get_tokenizer_worker_class,
+        )
 
     port_args, server_args, scheduler_info = read_from_shared_memory(
         f"multi_tokenizer_args_{parent_pid}"
