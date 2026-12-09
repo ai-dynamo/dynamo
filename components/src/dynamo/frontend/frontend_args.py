@@ -831,10 +831,9 @@ class FrontendArgGroup(ArgGroup):
                 "that a custom image adds through the engine catalog, or policy-scheduler "
                 "for a gRPC action policy. sglang is SGLang's Rust server "
                 "(SGLANG_RUST_SERVER=1, v0.5.23 or later) with --grpc-port and "
-                "--incremental-streaming-output. The other engines Dynamo ships (LPX, "
-                "Triton, TensorRT-LLM and vLLM) run only behind their sidecars, so direct "
-                "mode does not accept them. An unknown type fails startup with the list "
-                "of accepted ones."
+                "--incremental-streaming-output. Direct mode does not accept the other "
+                "engines that have a sidecar (LPX, Triton, TensorRT-LLM and vLLM). An "
+                "unknown type fails startup with the list of accepted ones."
             ),
             env=self.env,
         )
