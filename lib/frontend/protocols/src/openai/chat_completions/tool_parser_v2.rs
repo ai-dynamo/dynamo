@@ -128,20 +128,6 @@ fn validate_parser_version_for_mode(
         parser.map_or_else(|| "unset".to_string(), |name| format!("{name:?}"))
     };
 
-    if version == ParserVersion::Auto {
-        dynamo_parsers_v2::validate_auto_unified_pair_in(
-            &super::unified_parser::PARSER_REGISTRY,
-            tool_call_parser,
-            reasoning_parser,
-        )
-        .map_err(|error| {
-            anyhow::anyhow!(
-                "{error}; got {} / {}",
-                selector_value(tool_call_parser),
-                selector_value(reasoning_parser),
-            )
-        })?;
-    }
     match version {
         ParserVersion::Auto
             if super::unified_parser::selected_family_for_selection(
@@ -151,7 +137,20 @@ fn validate_parser_version_for_mode(
             )
             .is_some() =>
         {
-            Ok(())
+            // V2 restrictions apply after selection; supported V1 pairs keep their legacy path.
+            dynamo_parsers_v2::validate_auto_unified_pair_in(
+                &super::unified_parser::PARSER_REGISTRY,
+                tool_call_parser,
+                reasoning_parser,
+            )
+            .map_err(|error| {
+                anyhow::anyhow!(
+                    "{}=auto: {error}; got {} / {}",
+                    env_llm::DYN_PARSER_VERSION,
+                    selector_value(tool_call_parser),
+                    selector_value(reasoning_parser),
+                )
+            })
         }
         ParserVersion::Auto | ParserVersion::V1 => {
             let mut unavailable = Vec::new();
