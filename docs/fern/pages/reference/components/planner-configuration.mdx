@@ -207,6 +207,10 @@ When `optimization_target` is `throughput`, `latency`, or `load`, the Planner fo
     Key of a config. `deny` rejects failure of an explicitly selected mode. `allow` tries the other modes in
     `op_level`, `fpm_interpolation`, `fpm_regression` priority order; `regression` permits a regression fallback.
     Auto selection searches the full priority order even with `deny`.
+    The Planner downloads the pinned AISimulate op-latency data only when it builds the estimator for
+    `optimization_target: sla`; the threshold targets never read it. If the data cannot be loaded, `auto`,
+    `allow`, and `regression` fall back to `fpm_regression`. Otherwise, or when `fpm_regression` cannot serve the
+    config, the perf model stays unavailable and the Planner logs how to provide the data.
   </ParamField>
   <ParamField path="systems_paths" type="list[string]" default="[]">
     Key of a config. Ordered performance-data roots. The SDK resolves its packaged root when unset.

@@ -37,3 +37,19 @@ def fake_engine_factory(monkeypatch):
         FakeEngineFactory,
     )
     return FakeEngineFactory
+
+
+@pytest.fixture
+def no_op_latency_data(monkeypatch, tmp_path):
+    """Make the AISimulate op-latency data unobtainable: an empty cache that
+    may not download. Persistent HTTP 429 responses end in the same
+    ``MissingDataError``."""
+    monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path))
+    monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
+    for name in (
+        "AICONFIGURATOR_SYSTEMS_PATH",
+        "AISIM_DATASET",
+        "AISIM_OP_LATENCY_DATASET",
+        "AISIM_OP_LATENCY_LOCAL",
+    ):
+        monkeypatch.delenv(name, raising=False)

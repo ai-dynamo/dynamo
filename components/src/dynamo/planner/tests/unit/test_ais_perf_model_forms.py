@@ -147,6 +147,30 @@ def test_validation_opens_no_file():
     assert _planner(written).ais_perf_model == written
 
 
+@pytest.mark.parametrize("target", ["throughput", "latency", "sla"])
+@pytest.mark.parametrize(
+    "systems_paths", [pytest.param({}, id="unset"), {"systems_paths": ["default"]}]
+)
+@pytest.mark.parametrize(
+    "form",
+    [
+        pytest.param(lambda content: content, id="one-config"),
+        pytest.param(
+            lambda content: [{**content, "worker_type": "decode"}], id="list-entry"
+        ),
+        pytest.param(lambda content: {"roles": {"decode": content}}, id="roles"),
+    ],
+)
+def test_load_needs_no_op_latency_data(no_op_latency_data, target, systems_paths, form):
+    content = {**_CONTENT, "fallback_policy": "allow", **systems_paths}
+
+    config = PlannerConfig(
+        mode="decode", optimization_target=target, ais_perf_model=form(content)
+    )
+
+    assert config.optimization_target == target
+
+
 @pytest.mark.parametrize("worker_type", ["prefill", "decode", "aggregated"])
 def test_adapter_config_equals_old_form(adapter, worker_type):
     content = {

@@ -691,3 +691,71 @@ def test_two_rank_regression_model_answers_decode_capacity():
 
     assert capacity is not None
     assert capacity.rps > 0
+
+
+def _decode_sla_config(**settings) -> PlannerConfig:
+    return PlannerConfig(
+        mode="decode",
+        optimization_target="sla",
+        ais_perf_model={
+            "model": "Qwen/Qwen3-32B",
+            "system": "h200_sxm",
+            "backend": "vllm",
+            **settings,
+        },
+    )
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        {"estimation_mode": "auto"},
+        {"estimation_mode": "op_level", "fallback_policy": "allow"},
+        {"estimation_mode": "op_level", "fallback_policy": "regression"},
+    ],
+)
+def test_missing_op_latency_data_follows_fallback_policy(
+    no_op_latency_data, caplog, settings
+):
+    model = PlannerEnginePerfModel(
+        worker_type="decode",
+        config=_decode_sla_config(**settings),
+        capabilities=_caps(),
+    )
+
+    assert model._engine_diagnostics()["source"] == "fallback_regression"
+    assert "falling back to estimation_mode=fpm_regression" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        pytest.param(
+            {"estimation_mode": "op_level", "fallback_policy": "deny"}, id="deny"
+        ),
+        # fpm_regression cannot model ngram speculation.
+        pytest.param(
+            {
+                "estimation_mode": "auto",
+                "speculation": {
+                    "kind": "ngram",
+                    "params": {"num_speculative_tokens": 2},
+                },
+            },
+            id="fallback-cannot-serve",
+        ),
+    ],
+)
+def test_missing_op_latency_data_without_fallback_reports_recovery(
+    no_op_latency_data, caplog, settings
+):
+    model = PlannerEnginePerfModel(
+        worker_type="decode",
+        config=_decode_sla_config(**settings),
+        capabilities=_caps(),
+    )
+
+    assert model._engine_model is None
+    # AISimulate's error names the dataset pin.
+    assert "op-latency data ai-dynamo/aisim-data@" in caplog.text
+    assert "AISIM_OP_LATENCY_LOCAL" in caplog.text
