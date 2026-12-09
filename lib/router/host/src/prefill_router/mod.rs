@@ -461,7 +461,8 @@ impl
     ///    `Untargeted` passes through to decode unless the request carries an
     ///    encoder export that needs a prefill worker, `Active` continues.
     ///    The request's LoRA policy must allow a prefill stage, and Direct
-    ///    routing mode then requires a preselected prefill worker.
+    ///    routing mode then requires a preselected prefill worker, so step 4
+    ///    never applies under a Direct prefill binding.
     /// 4. Conditional disagg, when enabled: `preview_decode` (the body of
     ///    `StageRouter::preview`) decides whether the request stays on its
     ///    decode worker. If it does, the admitted decode plan is dispatched
@@ -494,9 +495,20 @@ impl
         }
 
         crate::lora_routing::check_stage(&req, dynamo_lora::policy::Stage::Prefill)?;
-        // Fail before any routing work. `prefill_and_decode` checks again
-        // against the binding it serves through, since a replaced target can
-        // change the mode.
+        // Fail before any routing work. Under a Direct prefill binding the
+        // external router (the EPP) picks both workers, so this router's own
+        // conditional disaggregation does not apply: a request that names no
+        // prefill worker is rejected here, before the preview below.
+        // `prefill_and_decode` checks again against the binding it serves
+        // through, since a replaced target can change the mode.
+        //
+        // TODO(gluo): read the EPP's routing mode here. When the EPP itself
+        // decides to keep a request on its decode worker, it names no prefill
+        // worker and marks the request `x-dynamo-routing-mode: aggregated`.
+        // Such a request should skip prefill handling and continue the way
+        // the conditional-disaggregation branch below does (bypass marker,
+        // Decode phase, decode dispatch); the two could become one branch.
+        // Nothing reads that header today, so the request is rejected.
         if let Some(binding) = self.binding() {
             require_direct_prefill_worker(&binding, &req)?;
         }
