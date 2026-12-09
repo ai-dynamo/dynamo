@@ -188,43 +188,19 @@ Driver already installed? Read across from your version — each cell is the new
 | SGLang | Rust server (`SGLANG_RUST_SERVER=1`) | `sglang.api.v1` | [`sglang-api-types`](https://crates.io/crates/sglang-api-types) |
 | TensorRT-LLM | OpenEngine | `openengine.v1` | [`openengine`](https://crates.io/crates/openengine) |
 
-The proto crates are versioned independently of engine releases and follow [semantic versioning](https://semver.org/). Because protobuf ignores unknown fields, a sidecar can serve an engine on an older or newer proto version. A feature added in a newer proto works only when both sides have it. The TensorRT-LLM sidecar reads the engine's `ServerInfo.schema_release` before it enables encoder routing.
-
-The vLLM sidecar works with any engine that serves `vllm-proto` 0.1.0 or later. Some features need a newer engine:
-
-| `vllm-proto` | Adds |
-|---|---|
-| 0.1.0 | Aggregated and disaggregated serving, KV events, and single-node DP |
-| 0.3.0 | Multinode DP: the engine reports `data_parallel_size_local`, so each sidecar registers only the DP ranks its node hosts |
-| 0.6.0 | The engine reports `proto_version`. The sidecar needs it before it sends the reasoning gate, `max_thinking_tokens`, forbidden token sequences, or explicit zero sampling values. On an older engine, start `vllm-rs` with `--reasoning-parser none`; requests that set these controls are rejected |
+The proto crates are versioned independently of engine releases and follow [semantic versioning](https://semver.org/). Because protobuf ignores unknown fields, a sidecar can serve an engine on an older or newer proto version, and a feature added in a newer proto works only when both sides have it. For the proto version an engine release serves, see the engine's release notes: [vLLM](https://github.com/vllm-project/vllm/releases), [SGLang](https://github.com/sgl-project/sglang/releases), and [TensorRT-LLM](https://github.com/NVIDIA/TensorRT-LLM/releases).
 
 Proto version built into each Dynamo sidecar:
 
 | Dynamo | vLLM sidecar | SGLang sidecar | TensorRT-LLM sidecar |
 |---|---|---|---|
-| main (ToT) | `vllm-proto` 0.6.0 | `sglang-api-types` 0.1.1 (`sglang.api.v1`) | `openengine` 0.2.2 (OpenEngine v0.2.0 wire format) |
-| 1.7.0 to 1.7.1 | `vllm-proto` 0.6.0 | Vendored `sglang.runtime.v1` | Vendored OpenEngine v0.1.0 |
-| 1.6.0 to 1.6.2 | `vllm-proto` 0.3.0 | Vendored `sglang.runtime.v1` | Vendored OpenEngine v0.1.0 |
+| main (ToT) | `vllm-proto` 0.6.0 | `sglang-api-types` 0.1.1 (`sglang.api.v1`) | `openengine` 0.2.2 |
+| 1.7.0 to 1.7.1 | `vllm-proto` 0.6.0 | Vendored `sglang.runtime.v1` (deprecated) | Vendored OpenEngine v0.1.0 |
+| 1.6.0 to 1.6.2 | `vllm-proto` 0.3.0 | Vendored `sglang.runtime.v1` (deprecated) | Vendored OpenEngine v0.1.0 |
 
-Proto version served by each engine release:
+The sidecars check the engine's version where a feature depends on it. The vLLM sidecar serves multinode DP only from an engine on `vllm-proto` 0.3.0 or later, and sends the reasoning gate, `max_thinking_tokens`, forbidden token sequences, and explicit zero sampling values only to an engine that reports `vllm-proto` 0.6.0 or later. The TensorRT-LLM sidecar reads the engine's `ServerInfo.schema_release` before it enables encoder routing.
 
-| vLLM | `vllm-proto` |
-|---|---|
-| 0.34.0 | 0.7.0 (not yet published to crates.io) |
-| 0.33.0 | 0.6.0 |
-| 0.32.0 | 0.5.0 |
-| 0.31.0 | 0.4.0 |
-| 0.30.0 | 0.2.0 |
-
-| SGLang | API |
-|---|---|
-| `lmsysorg/sglang:dev` | `sglang.api.v1`, `sglang-api-types` 0.1.1 |
-| 0.5.23 | `sglang.api.v1`, `sglang-api-types` 0.1.0 |
-| 0.5.16 to 0.5.22 | `sglang.runtime.v1` (deprecated), for the 1.6.x and 1.7.x sidecars only |
-
-| TensorRT-LLM | OpenEngine |
-|---|---|
-| 1.4.0 release candidates and nightlies | v0.1.0. KV-aware routing needs `1.4.0a0.dev202610180820` or later. No published image serves the v0.2.0 `Encoder` service yet, so sidecar encoder routing is unavailable. |
+Tested engine versions: nightly CI runs each sidecar against the engine in that Dynamo build's runtime image, the backend engine pins listed below. The TensorRT-LLM sidecar examples are also validated with `nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc6.dev202612040007`, which serves the OpenEngine `Encoder` service.
 
 To move a deployment from in-process workers to sidecars, see [Migrate to Sidecar Backends](../../kubernetes/model-deployment/migrate-to-sidecar-backends.md).
 
