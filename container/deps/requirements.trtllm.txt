@@ -22,19 +22,28 @@ aiohttp>=3.14.3
 # installed with --no-deps in trtllm_runtime.Dockerfile.
 blake3>=1.0.0,<2.0.0
 certifi==2026.10.23
+durationpy>=0.7,<1  # kubernetes import-time dependency; see note above kubernetes
 gitpython>=3.1.58
 
+# Imported by aisim/resources.py when the aisimulate CLI starts. The AISim wheel
+# is installed with --no-deps in trtllm_runtime.Dockerfile.
+ijson>=3.4,<4
 # Used by the trtllm video_diffusion handler to encode generated frames to MP4.
 # Upstream tensorrt-llm/release does not ship them.
 imageio>=2.37.0
 imageio-ffmpeg>=0.6.0  # binary skipped per --no-binary directive at top of file
 jupyter-server>=2.21.0,<3
 jupyterlab>=4.6.4,<5
+# Declared by ai-dynamo, which is installed with --no-deps. `aisimulate predict
+# --stack dynamo` imports it through dynamo.planner. The base image ships its
+# other dependencies but not durationpy, oauthlib or requests-oauthlib.
+kubernetes>=32.0.1,<33.0.0
 mistune>=3.3.0  # JupyterLab stack; see note above jupyter-server
 # Required by ai_dynamo_runtime + gpu_memory_service. Upstream tensorrt-llm/release
 # does not ship them; vllm/vllm-openai does (which is why DYN-2204's vllm path
 # does not need this).
 msgspec>=0.19.0
+oauthlib>=4.0.1,<5  # kubernetes import-time dependency; see note above kubernetes
 # NIXL and its matching Python bindings are provided by the upstream image.
 # Bundled by the upstream image at an older release; floor keeps it on the
 # current release line.
@@ -52,6 +61,7 @@ PyNvVideoCodec==2.2.4
 # Dynamo installs with --no-deps, so the shared image-cache client must be
 # installed explicitly even though the cache is disabled by default.
 redis>=6.2.0,<9.0.0
+requests-oauthlib>=2.0.0,<3  # kubernetes import-time dependency; see note above kubernetes
 soupsieve>=2.8.4  # JupyterLab stack; see note above jupyter-server
 tornado>=6.5.6  # JupyterLab stack; see note above jupyter-server
 # Required by ai_dynamo_runtime (companion to msgspec above).
