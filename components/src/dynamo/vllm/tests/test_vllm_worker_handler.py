@@ -949,6 +949,95 @@ async def test_engine_data_uses_effective_engine_prompt(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("requested", "also_wants_engine_data"),
+    [
+        (True, False),
+        (True, True),
+        (False, False),
+    ],
+    ids=["requested", "requested-with-engine-data", "not-requested"],
+)
+async def test_return_prompt_token_ids_emits_engine_only_key(
+    requested, also_wants_engine_data
+):
+    """``output_options.return_prompt_token_ids`` publishes the engine's own
+    prompt under its own key.
+
+    The frontend needs a sequence it can prove came from the engine. It cannot
+    use ``engine_data.prompt_token_ids`` for that, because that key is also
+    filled from the request's unexpanded prompt, so the two must not be
+    conflated: asking for one must never emit the other.
+    """
+    input_ids = [1, 99, 2]
+    engine_ids = [1, 99, 99, 99, 2]
+    handler = _make_decode_handler(disaggregation_mode="AGGREGATED")
+    request = {
+        "token_ids": input_ids,
+        "sampling_options": {},
+        "stop_conditions": {"max_tokens": 2},
+        "output_options": {},
+    }
+    if requested:
+        request["output_options"]["return_prompt_token_ids"] = True
+    if also_wants_engine_data:
+        request["nvext"] = {"extra_fields": ["engine_data"]}
+    handler._multimodal_request_processor.prepare_input = AsyncMock(
+        return_value=PreparedMultimodalInput(
+            request=request, multi_modal_data=None, mm_processor_kwargs=None
+        )
+    )
+    handler._build_prompt_from_request = MagicMock(
+        return_value=PatchedTokensPrompt(prompt_token_ids=input_ids)
+    )
+    handler._resolve_lora_request = MagicMock(return_value=None)
+    handler._abort_monitor = MagicMock(return_value=nullcontext())
+
+    async def fake_generate(*args, **kwargs):
+        for i, token in enumerate([11, 12]):
+            yield RequestOutput(
+                request_id="req-engine-exact",
+                prompt=None,
+                prompt_token_ids=engine_ids,
+                prompt_logprobs=None,
+                outputs=[
+                    CompletionOutput(
+                        index=0,
+                        text="",
+                        token_ids=[token],
+                        cumulative_logprob=None,
+                        logprobs=None,
+                        finish_reason="stop" if i else None,
+                        stop_reason=None,
+                    )
+                ],
+                finished=bool(i),
+            )
+
+    handler.engine_client = SimpleNamespace(generate=fake_generate, tokenizer=None)
+    chunks = [
+        chunk
+        async for chunk in handler._generate_token_mode(
+            request, MagicMock(), "req-engine-exact"
+        )
+    ]
+    # Never on an intermediate chunk, as with every other engine_data payload.
+    assert "engine_data" not in chunks[0]
+    metadata = chunks[-1].get("engine_data", {})
+
+    if requested:
+        assert metadata["engine_prompt_token_ids"] == engine_ids
+    else:
+        assert "engine_prompt_token_ids" not in metadata
+
+    # The nvext key rides the nvext opt-in and nothing else.
+    if also_wants_engine_data:
+        assert metadata["prompt_token_ids"] == engine_ids
+    else:
+        assert "prompt_token_ids" not in metadata
+
+
+@pytest.mark.asyncio
 async def test_tito_images_take_the_multimodal_path():
     from vllm.multimodal.inputs import PlaceholderRange
 

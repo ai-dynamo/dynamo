@@ -457,6 +457,21 @@ def _nvext_extra_field_requested(request: Dict[str, Any], field: str) -> bool:
     )
 
 
+def _wants_engine_prompt_token_ids(request: Dict[str, Any]) -> bool:
+    """Return True iff the frontend asked for the engine-expanded prompt ids.
+
+    The frontend sets ``output_options.return_prompt_token_ids`` only when it
+    cannot derive the sequence itself -- today, a multimodal prompt, where the
+    engine expands each placeholder token into its full feature span. An older
+    frontend omits the field and an engine that cannot answer simply does not
+    set the response key.
+    """
+    output_options = request.get("output_options")
+    if not isinstance(output_options, dict):
+        return False
+    return bool(output_options.get("return_prompt_token_ids"))
+
+
 # Must match DYNAMO_CACHE_SALT_PREFIX in lib/router/kv-events/src/zmq_wire/extra_keys.rs.
 _DYNAMO_CACHE_SALT_PREFIX = "dynamo-cache-salt:"
 
@@ -3440,6 +3455,7 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
         session_id=None,
         report_kv_cache_hit=True,
         want_engine_data=False,
+        want_engine_prompt_token_ids=False,
         kv_hints=None,
         artifact_session=None,
         emit_routed_experts=True,
@@ -3492,7 +3508,9 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
                 # res is vllm's RequestOutput
                 if nvtx_stages.first_output_pending:
                     nvtx_stages.first_output()
-                if want_engine_data and engine_prompt_token_ids is None:
+                if (
+                    want_engine_data or want_engine_prompt_token_ids
+                ) and engine_prompt_token_ids is None:
                     engine_prompt_token_ids = res.prompt_token_ids
                 if (
                     prompt_logprobs_payload is None
@@ -3599,9 +3617,22 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
                     if finish_reason:
                         out["finish_reason"] = normalized_finish_reason
                         if engine_prompt_token_ids is not None:
-                            out["engine_data"] = {
-                                "prompt_token_ids": list(engine_prompt_token_ids)
-                            }
+                            # Two keys, deliberately. `prompt_token_ids` is the
+                            # nvext engine_data payload and is also filled from
+                            # the REQUEST's (unexpanded) prompt elsewhere, so a
+                            # reader cannot tell whose sequence it holds.
+                            # `engine_prompt_token_ids` is only ever written
+                            # here, from the engine's own output, so the
+                            # frontend can publish it as engine-exact.
+                            engine_data_out = out.setdefault("engine_data", {})
+                            if want_engine_data:
+                                engine_data_out["prompt_token_ids"] = list(
+                                    engine_prompt_token_ids
+                                )
+                            if want_engine_prompt_token_ids:
+                                engine_data_out["engine_prompt_token_ids"] = list(
+                                    engine_prompt_token_ids
+                                )
                         # With n > 1, later samples hit the prompt blocks earlier
                         # ones just cached, and vLLM keeps the first buffered
                         # sample's count when it merges outputs, so no sample's
@@ -4232,6 +4263,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                 # `NvExtResponseFieldSelection.engine_data` so this payload
                 # only reaches clients that asked for it.
                 want_engine_data = _nvext_extra_field_requested(request, "engine_data")
+                want_engine_prompt_token_ids = _wants_engine_prompt_token_ids(request)
                 # Fallback when the engine does not report prompt IDs. MITO
                 # image expansion can change these during engine preprocessing.
                 request_prompt_token_ids = (
@@ -4260,6 +4292,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                         # decode attempt's count would not be local reuse.
                         report_kv_cache_hit=kv_params is None,
                         want_engine_data=want_engine_data or return_token_ids,
+                        want_engine_prompt_token_ids=want_engine_prompt_token_ids,
                         kv_hints=kv_hints,
                         artifact_session=artifact_session,
                         nvtx_stages=nvtx_stages,
