@@ -84,6 +84,12 @@ def test_shared_namespace_fallback_removes_helm_release(helm_mode, secret_status
         step["run"],
         f"HELM_MODE={helm_mode}\nSECRET_STATUS={secret_status}\n"
         """command() { [ "$2" = helm ] && [ "$HELM_MODE" != missing ]; }
+timeout() {
+    [ "$1 $2 $3 $4" = "--kill-after=10s 150s helm uninstall" ] || return 2
+    echo "timeout $*"
+    shift 2
+    "$@"
+}
 helm() {
     [ "$HELM_MODE" != missing ] || return 127
     echo "helm $*"
@@ -101,9 +107,10 @@ kubectl() {
     )
     assert result.returncode == secret_status, result.stderr
     assert "kubectl delete statefulset ci-test" in result.stdout
-    assert ("helm uninstall ci-test -n dynamo-deploy-test" in result.stdout) == (
-        helm_mode != "missing"
-    )
+    assert (
+        "timeout --kill-after=10s 150s helm uninstall ci-test -n dynamo-deploy-test"
+        in result.stdout
+    ) == (helm_mode != "missing")
     assert (
         "kubectl delete secret -n dynamo-deploy-test -l owner=helm,name=ci-test"
         in result.stdout

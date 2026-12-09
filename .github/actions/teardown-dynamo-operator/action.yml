@@ -101,7 +101,8 @@ runs:
           echo "::warning::vcluster delete unavailable or failed; falling back to Helm and kubectl"
           release_cleanup_failed=false
           if ! command -v helm >/dev/null || \
-            ! helm uninstall "${VCLUSTER_NAME}" -n "${NAMESPACE}" --ignore-not-found --timeout 2m; then
+            ! timeout --kill-after=10s 150s helm uninstall "${VCLUSTER_NAME}" \
+              -n "${NAMESPACE}" --ignore-not-found --timeout 2m; then
             if ! kubectl delete secret -n "${NAMESPACE}" \
               -l "owner=helm,name=${VCLUSTER_NAME}" \
               --ignore-not-found --timeout=30s --request-timeout=30s; then
