@@ -48,23 +48,6 @@ pub fn run_engine(
     })
 }
 
-/// Start runtime probes before a sidecar chooses whether to serve inference or
-/// run a node-local telemetry task.
-pub fn run_with_drt<T, B, F, Fut>(
-    runtime_config: RuntimeConfig,
-    bootstrap: B,
-    task: F,
-) -> anyhow::Result<()>
-where
-    B: Future<Output = anyhow::Result<T>>,
-    F: FnOnce(DistributedRuntime, T, CancellationToken) -> Fut,
-    Fut: Future<Output = anyhow::Result<()>>,
-{
-    run_task(|runtime, shutdown| async move {
-        run_drt_task_until_shutdown(runtime_config, bootstrap, task, &runtime, shutdown).await
-    })
-}
-
 /// Run a sidecar task with the shared runtime and process-signal lifecycle.
 /// The task owns discovery and may serve inference or relay telemetry only.
 pub fn run_task<F, Fut>(task: F) -> anyhow::Result<()>

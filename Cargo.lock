@@ -2644,6 +2644,8 @@ dependencies = [
  "dynamo-backend-common",
  "dynamo-lpx",
  "dynamo-sglang",
+ "dynamo-triton",
+ "dynamo-trtllm",
  "dynamo-vllm",
 ]
 
@@ -4390,12 +4392,9 @@ dependencies = [
  "anyhow",
  "clap",
  "dynamo-backend-common",
- "dynamo-runtime",
  "dynamo-sidecar-common",
  "dynamo-triton",
  "tempfile",
- "tokio",
- "tokio-util",
  "tracing",
  "url",
 ]

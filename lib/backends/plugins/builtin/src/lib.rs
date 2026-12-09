@@ -36,6 +36,8 @@ pub fn engine_plugin_registry() -> &'static EnginePluginRegistry {
 pub fn register(registry: &mut EnginePluginRegistry) -> Result<(), EnginePluginRegistryError> {
     dynamo_lpx::plugin::register(registry)?;
     dynamo_sglang::plugin::register(registry)?;
+    dynamo_triton::plugin::register(registry)?;
+    dynamo_trtllm::plugin::register(registry)?;
     dynamo_vllm::plugin::register(registry)?;
     Ok(())
 }
@@ -59,17 +61,17 @@ mod tests {
             .engine_types()
             .map(str::to_owned)
             .collect();
-        assert_eq!(types, ["lpx", "sglang", "vllm"]);
+        assert_eq!(types, ["lpx", "sglang", "triton", "trtllm", "vllm"]);
     }
 
     #[test]
-    fn sglang_ships_for_both_hosts_and_vllm_and_lpx_for_the_sidecar() {
+    fn sglang_ships_for_both_hosts_and_the_others_for_the_sidecar() {
         let registry = default_registry();
         assert_eq!(
             registry.hosts("sglang"),
             Some(&[EngineHost::Direct, EngineHost::Sidecar][..])
         );
-        for sidecar_only in ["vllm", "lpx"] {
+        for sidecar_only in ["lpx", "triton", "trtllm", "vllm"] {
             assert_eq!(
                 registry.hosts(sidecar_only),
                 Some(&[EngineHost::Sidecar][..])

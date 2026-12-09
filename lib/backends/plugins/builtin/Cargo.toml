@@ -15,4 +15,6 @@ description = "Engine plugins shipped with Dynamo"
 dynamo-backend-common = { workspace = true }
 dynamo-lpx = { workspace = true }
 dynamo-sglang = { workspace = true }
+dynamo-triton = { workspace = true }
+dynamo-trtllm = { workspace = true }
 dynamo-vllm = { workspace = true }
