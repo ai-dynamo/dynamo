@@ -3,40 +3,24 @@
 
 //! Common image-token accounting and placeholder resolution for MM-aware routing.
 //!
-//! The families that `dynamo-multimodal` plans use its planners. Nemotron,
-//! whose routing contract cannot be expressed by a per-image interface, uses a
-//! focused adapter in this module tree. Other model types get no processor, so
-//! MM-aware routing is off for them.
+//! The families that `dynamo-multimodal` plans use its planners, and Inkling 2
+//! uses a Dynamo-side planner. Other model types get no processor, so MM-aware
+//! routing is off for them.
 
 use std::path::Path;
-use std::sync::Arc;
-
-use anyhow::{Result, anyhow};
 
 use dynamo_frontend_protocols::TokenIdType;
-use dynamo_tokenizers::traits::Tokenizer as RuntimeTokenizer;
-
-use super::{dmm, inkling2, nemotron};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImagePromptKind {
-    /// The rendered prompt already contains any model-specific wrapper; only
-    /// the single image pad is replaced by the per-image feature-token run.
-    RepeatedPad,
+    /// The planner's token layout replaces each image placeholder.
+    Planner,
     /// Kimi-K3's renderer emits one structural `<|media_pad|>` per image, but
     /// the backend replaces it with a dimension-bearing media block.
     KimiK3,
-    /// vLLM wraps each expanded image-token run in `<img>` and `</img>`.
-    Nemotron,
 }
 
-/// Maps image dimensions to model-visible token counts using the model's HF
-/// configuration. Most processors count each image independently; Nemotron's
-/// dynamic path also consumes request-wide context.
-pub struct ImageRoutingProcessor {
-    processor: Box<dyn ImageRoutingBackend>,
-    model_id: String,
-}
+pub use super::dmm::ImageRoutingProcessor;
 
 /// Runtime contract available to an exact-routing image processor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,241 +29,15 @@ pub(crate) enum ImageRoutingRuntime {
     VllmNativeGenerate,
 }
 
-/// Model-family behavior needed to construct a backend-exact routing prompt.
-///
-/// Per-image processors use the default behavior. Adapters such as Nemotron
-/// override the request-wide or runtime-specific pieces
-/// without leaking model checks into the generic preprocessor.
-pub(super) trait ImageRoutingBackend: Send + Sync {
-    fn count_tokens(&self, width: u32, height: u32) -> Result<usize>;
-
-    fn count_tokens_for_images(
-        &self,
-        dimensions: &[(u32, u32)],
-        _max_model_len: usize,
-        _text_prompt_len: usize,
-    ) -> Result<Vec<usize>> {
-        dimensions
-            .iter()
-            .map(|&(width, height)| self.count_tokens(width, height))
-            .collect()
-    }
-
-    /// Check model-specific layout constraints before expanding placeholders.
-    /// The default applies no constraints.
-    fn validate_image_prompt(&self, _token_ids: &[TokenIdType]) -> Result<()> {
-        Ok(())
-    }
-
-    fn uses_request_context_budget(&self) -> bool {
-        false
-    }
-
-    fn validate_runtime(&self, _runtime: ImageRoutingRuntime) -> Result<()> {
-        Ok(())
-    }
-
-    fn routing_prompt_kind(&self) -> Option<ImagePromptKind>;
-
-    /// The chat-template image placeholder, when the planner's configuration
-    /// owns it.
-    fn placeholder_token_id(&self) -> Option<TokenIdType> {
-        None
-    }
-
-    fn context_budget_prompt(
-        &self,
-        _formatted_prompt: &str,
-        _image_count: usize,
-    ) -> Result<String> {
-        Err(anyhow!(
-            "image processor does not use request-context budgeting"
-        ))
-    }
-}
-
-impl ImageRoutingProcessor {
-    /// Returns `Err` when the processor configuration is missing or invalid,
-    /// or neither `dynamo-multimodal` nor the Nemotron adapter handles
-    /// `model_type`. Every processor needs `config.json` plus
-    /// `preprocessor_config.json`; `glm5_next`, the Kimi families and
-    /// Qwen3-Omni also accept the nested `processor_config.json` when that file
-    /// is absent, and Qwen3-Omni reads the nested file first. Callers
-    /// should treat the error as "MM-aware routing disabled for this model"
-    /// rather than failing the request: the preprocessor logs a warning and
-    /// routes by text prefix only.
-    ///
-    /// Uses sync filesystem I/O. This is intentional: `try_new` is called
-    /// once per model during preprocessor construction (a startup-time path
-    /// already guarded by sync setup like `PromptFormatter::from_mdc` and
-    /// `ModelDeploymentCard::tokenizer`), not from a per-request hot path.
-    /// Switching to async would cascade through `OpenAIPreprocessor::new`
-    /// and every caller of it.
-    pub fn try_new(model_id: &str, model_type: Option<&str>, model_dir: &Path) -> Result<Self> {
-        if let Some(model_type) = model_type.filter(|t| dmm::supports_model_type(t)) {
-            return Ok(Self {
-                processor: Box::new(dmm::DmmImageRoutingBackend::try_new(model_type, model_dir)?),
-                model_id: model_id.to_string(),
-            });
-        }
-        if inkling2::supports_model_type(model_type) {
-            return Ok(Self {
-                processor: Box::new(inkling2::Inkling2ImageRoutingBackend::try_new(model_dir)?),
-                model_id: model_id.to_string(),
-            });
-        }
-        anyhow::ensure!(
-            nemotron::supports_model_type(model_type),
-            "mm-routing: no image processor for model_id={model_id:?} model_type={model_type:?}"
-        );
-        Ok(Self {
-            processor: Box::new(nemotron::NemotronImageTokenCounter::try_new(model_dir)?),
-            model_id: model_id.to_string(),
-        })
-    }
-
-    /// Construct a processor and validate that its exact-routing contract is
-    /// supported by the active backend runtime.
-    pub(crate) fn try_new_for_runtime(
-        model_id: &str,
-        model_type: Option<&str>,
-        model_dir: &Path,
-        runtime: ImageRoutingRuntime,
-    ) -> Result<Self> {
-        let processor = Self::try_new(model_id, model_type, model_dir)?;
-        processor.processor.validate_runtime(runtime)?;
-        Ok(processor)
-    }
-
-    /// Count one image. Unsupported geometry must disable exact routing;
-    /// callers must not substitute a zero or approximate count on failure.
-    pub fn count_tokens(&self, width: u32, height: u32) -> Result<usize> {
-        self.processor.count_tokens(width, height)
-    }
-
-    pub(crate) fn validate_image_prompt(&self, token_ids: &[TokenIdType]) -> Result<()> {
-        self.processor.validate_image_prompt(token_ids)
-    }
-
-    /// Return backend-exact image counts for one request. Nemotron shares the
-    /// remaining context budget across the entire image batch; the
-    /// `dynamo-multimodal` planners count each image independently.
-    pub fn count_tokens_for_images(
-        &self,
-        dimensions: &[(u32, u32)],
-        max_model_len: usize,
-        text_prompt_len: usize,
-    ) -> Result<Vec<usize>> {
-        self.processor
-            .count_tokens_for_images(dimensions, max_model_len, text_prompt_len)
-    }
-
-    /// Whether exact counting needs a request-wide context budget, as opposed
-    /// to only the independent image dimensions.
-    pub fn uses_request_context_budget(&self) -> bool {
-        self.processor.uses_request_context_budget()
-    }
-
-    /// Return the backend-exact prompt shape selected by the processor.
-    pub fn routing_prompt_kind(&self) -> Option<ImagePromptKind> {
-        self.processor.routing_prompt_kind()
-    }
-
-    pub(crate) fn placeholder_token_id(&self) -> Option<TokenIdType> {
-        self.processor.placeholder_token_id()
-    }
-
-    /// Tokenize the model-specific processor text used to derive a request-wide
-    /// image budget without blocking the async frontend runtime.
-    pub(crate) async fn context_budget_text_len(
-        &self,
-        tokenizer: Arc<dyn RuntimeTokenizer>,
-        formatted_prompt: Option<&str>,
-        image_count: usize,
-    ) -> Option<usize> {
-        let prompt = match formatted_prompt {
-            Some(prompt) => prompt,
-            None => {
-                tracing::debug!(
-                    target: "mm_routing",
-                    model = self.model_id(),
-                    "rendered prompt unavailable for request-wide image budgeting; skipping MM routing info"
-                );
-                return None;
-            }
-        };
-        let budget_prompt = match self.processor.context_budget_prompt(prompt, image_count) {
-            Ok(prompt) => prompt,
-            Err(error) => {
-                tracing::warn!(
-                    target: "mm_routing",
-                    model = self.model_id(),
-                    %error,
-                    "rendered prompt does not match its image batch; skipping MM routing info"
-                );
-                return None;
-            }
-        };
-        match tokio::task::spawn_blocking(move || tokenizer.encode(&budget_prompt)).await {
-            Ok(Ok(encoding)) => Some(encoding.token_ids().len()),
-            Ok(Err(error)) => {
-                tracing::warn!(
-                    target: "mm_routing",
-                    model = self.model_id(),
-                    %error,
-                    "failed to tokenize request-budgeted image prompt; skipping MM routing info"
-                );
-                None
-            }
-            Err(error) => {
-                tracing::warn!(
-                    target: "mm_routing",
-                    model = self.model_id(),
-                    %error,
-                    "image-budget tokenizer task failed; skipping MM routing info"
-                );
-                None
-            }
-        }
-    }
-
-    pub fn model_id(&self) -> &str {
-        &self.model_id
-    }
-}
-
-fn resolve_model_token_with_config(
-    model_id: &str,
-    config: &serde_json::Value,
-) -> Option<TokenIdType> {
-    if !nemotron::is_nemotron_config(config) {
-        return None;
-    }
-    let token_id = match nemotron::image_context_token_id(config) {
-        Ok(token_id) => token_id,
-        Err(error) => {
-            tracing::warn!(
-                target: "mm_routing",
-                model_id = %model_id,
-                %error,
-                "mm-routing: invalid Nemotron image prompt contract"
-            );
-            return None;
-        }
-    };
-    Some(token_id)
-}
-
 /// Bundle of routing-side token info resolved from a model's HF JSON
 /// configs. All fields default to `None` when the corresponding lookup
 /// fails — callers disable the respective routing path without erroring.
 ///
-/// Built by [`resolve_routing_tokens`]; reads `config.json` and
-/// `tokenizer_config.json` at most once each.
+/// Built by [`resolve_routing_tokens`]; reads `tokenizer_config.json` at
+/// most once.
 pub struct RoutingTokens {
-    /// Image-placeholder token id the chat template emits per image: from the
-    /// counter's planner, else Nemotron's `img_context_token_id` from
-    /// `config.json`. `None` disables MM-aware routing.
+    /// Image-placeholder token id the chat template emits per image, from the
+    /// counter's planner. `None` disables MM-aware routing.
     pub image_token_id: Option<TokenIdType>,
     /// Model-specific shape of the routing-side image prompt, derived from
     /// the same selected vision processor used for image-token counting.
@@ -305,8 +63,7 @@ impl RoutingTokens {
 }
 
 /// Resolve all routing-side token info from a model directory in a single
-/// pass. Reads `config.json` only for the Nemotron placeholder fallback, and
-/// `tokenizer_config.json` once for BOS. Replaces the
+/// pass. Reads `tokenizer_config.json` once for BOS. Replaces the
 /// in-`preprocessor.rs` `read_image_token_id_from_config` /
 /// `read_bos_token_from_config` helpers so config parsing lives next to
 /// the rest of the MM-routing token resolution. `counter` is the processor
@@ -319,25 +76,17 @@ pub fn resolve_routing_tokens(
 ) -> RoutingTokens {
     let tokenizer_config = read_json(model_dir, "tokenizer_config.json");
 
-    let resolved = match counter.and_then(ImageRoutingProcessor::placeholder_token_id) {
-        Some(token_id) => Some((token_id, "image routing processor")),
-        None => read_json(model_dir, "config.json")
-            .and_then(|config| resolve_model_token_with_config(model_id, &config))
-            .map(|token_id| (token_id, "nemotron config.json")),
-    };
+    let image_token_id = counter.map(ImageRoutingProcessor::placeholder_token_id);
     // The MM router e2e test checks for this line at startup.
-    if let Some((token_id, source)) = resolved {
+    if let Some(token_id) = image_token_id {
         tracing::debug!(
             target: "mm_routing",
             model_id = %model_id,
             image_token_id = token_id,
-            source,
             "resolved image-placeholder token id"
         );
     }
-    let image_token_id = resolved.map(|(token_id, _)| token_id);
-    let image_prompt_kind =
-        image_token_id.and(counter.and_then(ImageRoutingProcessor::routing_prompt_kind));
+    let image_prompt_kind = counter.map(ImageRoutingProcessor::routing_prompt_kind);
     let bos_token_string = tokenizer_config
         .as_ref()
         .and_then(extract_bos_token_from_tokenizer_config);
@@ -357,9 +106,7 @@ pub fn resolve_exact_routing_image_token_id(
     model_id: &str,
     model_dir: &Path,
 ) -> Option<TokenIdType> {
-    let config = read_json(model_dir, "config.json")?;
-    let model_type = config.get("model_type").and_then(serde_json::Value::as_str);
-    let counter = ImageRoutingProcessor::try_new(model_id, model_type, model_dir).ok()?;
+    let counter = ImageRoutingProcessor::try_new(model_id, model_dir).ok()?;
     resolve_routing_tokens(model_id, model_dir, Some(&counter)).exact_routing_image_token_id(true)
 }
 
@@ -421,84 +168,48 @@ fn extract_bos_token_from_tokenizer_config(cfg: &serde_json::Value) -> Option<St
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
+    use crate::mm_routing::dmm;
     use crate::{
         ModelDeploymentCard, NvCreateChatCompletionRequest, OpenAIPreprocessor,
         RoutingImagePromptLayout,
     };
     use dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest;
 
-    struct TestImageRoutingBackend {
-        failing_width: Option<u32>,
-    }
-
-    impl ImageRoutingBackend for TestImageRoutingBackend {
-        fn count_tokens(&self, width: u32, _height: u32) -> Result<usize> {
-            anyhow::ensure!(Some(width) != self.failing_width, "test counting failure");
-            Ok(8)
-        }
-
-        fn routing_prompt_kind(&self) -> Option<ImagePromptKind> {
-            Some(ImagePromptKind::RepeatedPad)
-        }
-    }
-
-    fn test_counter(failing_width: Option<u32>) -> ImageRoutingProcessor {
-        ImageRoutingProcessor {
-            processor: Box::new(TestImageRoutingBackend { failing_width }),
-            model_id: "test-image-counter".to_string(),
-        }
-    }
-
-    #[test]
-    fn batch_count_propagates_any_image_failure() {
-        let dimensions = [(1, 1), (2, 1)];
-        assert_eq!(
-            test_counter(None)
-                .count_tokens_for_images(&dimensions, 4096, 5)
-                .unwrap(),
-            [8, 8]
-        );
-        for width in [1, 2] {
-            let counter = test_counter(Some(width));
-            assert!(counter.count_tokens(width, 1).is_err());
-            assert!(
-                counter
-                    .count_tokens_for_images(&dimensions, 4096, 5)
-                    .is_err()
-            );
-        }
-    }
-
     #[tokio::test]
     async fn image_count_failure_discards_partial_routing_and_metrics() {
         use base64::Engine;
 
-        let image_urls: Vec<_> = [1, 2]
-            .into_iter()
-            .map(|width| {
-                let mut png = std::io::Cursor::new(Vec::new());
-                ::image::DynamicImage::new_rgb8(width, 1)
-                    .write_to(&mut png, ::image::ImageFormat::Png)
-                    .unwrap();
-                format!(
-                    "data:image/png;base64,{}",
-                    base64::engine::general_purpose::STANDARD.encode(png.into_inner())
-                )
-            })
-            .collect();
-        let request: NvCreateChatCompletionRequest = serde_json::from_value(serde_json::json!({
-            "model": "test-image-counter",
-            "messages": [{"role": "user", "content": [
-                {"type": "image_url", "image_url": {"url": image_urls[0]}},
-                {"type": "image_url", "image_url": {"url": image_urls[1]}}
-            ]}]
-        }))
-        .unwrap();
-        let ids = vec![7, 10, 8, 10, 9];
-        // Include a successful control and failures before and after a valid
+        let image_url = |height: u32| {
+            let mut png = std::io::Cursor::new(Vec::new());
+            ::image::DynamicImage::new_rgb8(1, height)
+                .write_to(&mut png, ::image::ImageFormat::Png)
+                .unwrap();
+            format!(
+                "data:image/png;base64,{}",
+                base64::engine::general_purpose::STANDARD.encode(png.into_inner())
+            )
+        };
+        let model_dir = dmm::tests::qwen3_vl_model_dir();
+        let ids = vec![7, 151655, 8, 151655, 9];
+        // Include a successful control and refusals before and after a valid
         // count, so neither partial totals nor cache keys can survive an error.
-        for failing_width in [None, Some(1), Some(2)] {
+        // Qwen refuses an aspect ratio over 200.
+        for failing_image in [None, Some(0), Some(1)] {
+            let heights: Vec<u32> = (0..2)
+                .map(|image| if failing_image == Some(image) { 255 } else { 1 })
+                .collect();
+            let request: NvCreateChatCompletionRequest =
+                serde_json::from_value(serde_json::json!({
+                    "model": "test-image-counter",
+                    "messages": [{"role": "user", "content": [
+                        {"type": "image_url", "image_url": {"url": image_url(heights[0])}},
+                        {"type": "image_url", "image_url": {"url": image_url(heights[1])}}
+                    ]}]
+                }))
+                .unwrap();
             let mut mdc = ModelDeploymentCard::load_from_disk(
                 "../llm/tests/data/sample-models/mock-llama-3.1-8b-instruct",
                 None,
@@ -507,9 +218,11 @@ mod tests {
             mdc.kv_cache_block_size = 16;
             let mut preprocessor = OpenAIPreprocessor::new(mdc).unwrap();
             let preprocessor = Arc::get_mut(&mut preprocessor).unwrap();
-            preprocessor.image_token_counter = Some(test_counter(failing_width));
-            preprocessor.routing_image_token_id = Some(10);
-            preprocessor.routing_image_prompt_layout = Some(RoutingImagePromptLayout::RepeatedPad);
+            preprocessor.image_token_counter = Some(
+                ImageRoutingProcessor::try_new("test-image-counter", model_dir.path()).unwrap(),
+            );
+            preprocessor.routing_image_token_id = Some(151655);
+            preprocessor.routing_image_prompt_layout = Some(RoutingImagePromptLayout::Planner);
             let mut builder = PreprocessedRequest::builder();
             builder
                 .model("test-image-counter".to_string())
@@ -522,8 +235,8 @@ mod tests {
                 .await
                 .unwrap();
             let result = builder.build().unwrap();
-            let success = failing_width.is_none();
-            assert_eq!(image_tokens, success.then_some(16));
+            let success = failing_image.is_none();
+            assert_eq!(image_tokens, success.then_some(128));
             assert_eq!(result.mm_routing_info.is_some(), success);
             let extra = result.extra_args.as_ref().unwrap();
             assert_eq!(extra.get("mm_hashes").is_some(), success);
@@ -536,80 +249,40 @@ mod tests {
         }
     }
 
-    fn write_nemotron_omni_configs(model_dir: &Path) {
-        std::fs::write(
-            model_dir.join("config.json"),
-            serde_json::json!({
-                "architectures": [nemotron::MODEL_TYPE],
-                "model_type": nemotron::MODEL_TYPE,
-                "force_image_size": 512,
-                "patch_size": 16,
-                "downsample_ratio": 0.5,
-                "img_context_token": nemotron::IMAGE_CONTEXT,
-                "img_context_token_id": 18,
-                "img_start_token": nemotron::IMAGE_START,
-                "img_end_token": nemotron::IMAGE_END,
-                "vision_config": {
-                    "args": {
-                        "min_num_patches": 1024,
-                        "max_num_patches": 13312
-                    }
-                }
-            })
-            .to_string(),
-        )
-        .unwrap();
-        std::fs::write(
-            model_dir.join("preprocessor_config.json"),
-            serde_json::json!({
-                "image_processor_type": "NemotronH_Nano_Omni_Reasoning_V3ImageProcessor",
-                "image_size": 512,
-                "patch_size": 16,
-                "downsample_ratio": 0.5
-            })
-            .to_string(),
-        )
-        .unwrap();
-    }
-
     #[test]
     fn routing_tokens_resolve_nemotron_prompt_contract() {
         let model_dir = tempfile::tempdir().unwrap();
-        write_nemotron_omni_configs(model_dir.path());
+        dmm::tests::write_nemotron_omni_configs(model_dir.path());
         let model_id = "nvidia/Nemotron-3-Nano-Omni-30B-A3B-Reasoning-FP8";
-        let counter =
-            ImageRoutingProcessor::try_new(model_id, Some(nemotron::MODEL_TYPE), model_dir.path())
-                .unwrap();
+        let counter = ImageRoutingProcessor::try_new(model_id, model_dir.path()).unwrap();
         let resolved = resolve_routing_tokens(model_id, model_dir.path(), Some(&counter));
 
         assert!(counter.uses_request_context_budget());
-        assert_eq!(
-            counter.routing_prompt_kind(),
-            Some(ImagePromptKind::Nemotron)
-        );
+        assert_eq!(counter.routing_prompt_kind(), ImagePromptKind::Planner);
         assert_eq!(resolved.image_token_id, Some(18));
-        assert_eq!(resolved.image_prompt_kind, Some(ImagePromptKind::Nemotron));
+        assert_eq!(resolved.image_prompt_kind, Some(ImagePromptKind::Planner));
         assert_eq!(
             resolve_exact_routing_image_token_id(model_id, model_dir.path()),
             Some(18)
         );
+        assert_eq!(counter.count_tokens(1920, 1080).unwrap(), 2040);
         assert_eq!(
             counter
-                .count_tokens_for_images(&[(1920, 1080); 3], 4096, 10)
+                .count_tokens_for_images(&[(1920, 1080); 3], 4086)
                 .unwrap(),
             vec![1344, 1344, 1344]
         );
+        assert!(counter.count_tokens_for_images(&[(1920, 1080)], 3).is_err());
     }
 
     #[test]
     fn nemotron_runtime_requirement_is_owned_by_adapter() {
         let model_dir = tempfile::tempdir().unwrap();
-        write_nemotron_omni_configs(model_dir.path());
+        dmm::tests::write_nemotron_omni_configs(model_dir.path());
         let model_id = "nvidia/Nemotron-3-Nano-Omni-30B-A3B-Reasoning-FP8";
 
         let error = ImageRoutingProcessor::try_new_for_runtime(
             model_id,
-            Some(nemotron::MODEL_TYPE),
             model_dir.path(),
             ImageRoutingRuntime::BackendNeutral,
         )
@@ -624,7 +297,6 @@ mod tests {
         assert!(
             ImageRoutingProcessor::try_new_for_runtime(
                 model_id,
-                Some(nemotron::MODEL_TYPE),
                 model_dir.path(),
                 ImageRoutingRuntime::VllmNativeGenerate,
             )
@@ -635,41 +307,30 @@ mod tests {
     #[test]
     fn routing_tokens_reject_nemotron_prompt_contract_drift() {
         let model_dir = tempfile::tempdir().unwrap();
-        write_nemotron_omni_configs(model_dir.path());
+        dmm::tests::write_nemotron_omni_configs(model_dir.path());
         let config_path = model_dir.path().join("config.json");
         let mut config: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
         config["img_start_token"] = serde_json::json!("<different>");
         std::fs::write(&config_path, config.to_string()).unwrap();
 
-        let counter = ImageRoutingProcessor::try_new(
-            "nvidia/Nemotron-3-Nano-Omni-30B-A3B-Reasoning-FP8",
-            Some(nemotron::MODEL_TYPE),
-            model_dir.path(),
-        )
-        .unwrap();
-        let resolved = resolve_routing_tokens(
-            "nvidia/Nemotron-3-Nano-Omni-30B-A3B-Reasoning-FP8",
-            model_dir.path(),
-            Some(&counter),
+        let model_id = "nvidia/Nemotron-3-Nano-Omni-30B-A3B-Reasoning-FP8";
+        assert!(ImageRoutingProcessor::try_new(model_id, model_dir.path()).is_err());
+        assert_eq!(
+            resolve_exact_routing_image_token_id(model_id, model_dir.path()),
+            None
         );
-
-        assert_eq!(resolved.image_token_id, None);
-        assert_eq!(resolved.image_prompt_kind, None);
     }
 
     #[test]
     fn routing_tokens_classify_kimi_k3_via_selected_vision_processor() {
         for model_type in ["kimi_k3", "kimi_k31"] {
             let model_dir = dmm::tests::kimi_k3_model_dir(model_type);
-            let counter = ImageRoutingProcessor::try_new(
-                "/models/internal-checkpoint",
-                Some(model_type),
-                model_dir.path(),
-            )
-            .unwrap();
+            let counter =
+                ImageRoutingProcessor::try_new("/models/internal-checkpoint", model_dir.path())
+                    .unwrap();
 
-            assert_eq!(counter.routing_prompt_kind(), Some(ImagePromptKind::KimiK3));
+            assert_eq!(counter.routing_prompt_kind(), ImagePromptKind::KimiK3);
             let resolved = resolve_routing_tokens(
                 "/models/internal-checkpoint",
                 model_dir.path(),
@@ -708,16 +369,21 @@ mod tests {
     }
 
     #[test]
-    fn model_types_outside_dmm_and_nemotron_get_no_image_processor() {
+    fn model_types_dmm_does_not_plan_get_no_image_processor() {
         let model_dir = dmm::tests::qwen3_vl_model_dir();
-        for (model_id, model_type) in [
-            ("/models/vision-model", Some("qwen3_6")),
-            ("Qwen/Qwen3-VL-2B-Instruct", None),
-            ("llava-hf/llava-1.5-7b-hf", Some("llava")),
+        let config_path = model_dir.path().join("config.json");
+        let mut config: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        for model_type in [
+            serde_json::json!("qwen3_6"),
+            serde_json::json!("llama"),
+            serde_json::Value::Null,
         ] {
+            config["model_type"] = model_type.clone();
+            std::fs::write(&config_path, config.to_string()).unwrap();
             assert!(
-                ImageRoutingProcessor::try_new(model_id, model_type, model_dir.path()).is_err(),
-                "{model_id} {model_type:?}"
+                ImageRoutingProcessor::try_new("/models/vision-model", model_dir.path()).is_err(),
+                "{model_type}"
             );
         }
     }

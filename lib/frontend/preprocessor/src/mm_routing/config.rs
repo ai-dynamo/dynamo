@@ -6,8 +6,6 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use serde_json::Value;
 
-use dynamo_frontend_protocols::TokenIdType;
-
 pub(super) fn read_model_config(
     model_id: &str,
     expected_model_type: &str,
@@ -46,20 +44,4 @@ pub(super) fn read_json(model_dir: &Path, filename: &str) -> Result<Value> {
         .with_context(|| format!("mm-routing: failed to read {}", path.display()))?;
     serde_json::from_str(&raw)
         .with_context(|| format!("mm-routing: failed to parse {}", path.display()))
-}
-
-pub(super) fn required_usize(value: &Value, field: &str, family: &str) -> Result<usize> {
-    value
-        .get(field)
-        .and_then(Value::as_u64)
-        .and_then(|value| usize::try_from(value).ok())
-        .with_context(|| format!("mm-routing: missing or invalid {family} field {field:?}"))
-}
-
-pub(super) fn required_token_id(value: &Value, field: &str, family: &str) -> Result<TokenIdType> {
-    value
-        .get(field)
-        .and_then(Value::as_u64)
-        .and_then(|value| TokenIdType::try_from(value).ok())
-        .with_context(|| format!("mm-routing: missing or invalid {family} token id {field:?}"))
 }
