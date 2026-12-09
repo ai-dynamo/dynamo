@@ -475,13 +475,37 @@ impl
             context.id().to_string(),
             context.metadata().clone(),
         );
+        let excluded_encoders = request
+            .migration_state
+            .as_ref()
+            .map(|state| state.excluded_encoder_worker_ids())
+            .unwrap_or_default();
+        let mut resolved_worker = None;
         let encode_result = async {
             let binding = binding
                 .ok_or_else(|| self.unavailable("encoder binding changed during activation"))?;
             let (route, response) = binding
                 .router
-                .select_and_dispatch_with_pinned_route(encode_context)
-                .await?;
+                .select_and_dispatch_with_pinned_route_excluding(
+                    encode_context,
+                    &excluded_encoders,
+                    &mut resolved_worker,
+                )
+                .await
+                .map_err(|error| {
+                    if error
+                        .downcast_ref::<dynamo_runtime::pipeline::NoUntriedInstances>()
+                        .is_some()
+                        && let Some(exhausted) = request
+                            .migration_state
+                            .as_ref()
+                            .and_then(|state| state.encoder_exhausted_error())
+                    {
+                        anyhow::Error::new(exhausted)
+                    } else {
+                        error
+                    }
+                })?;
             let mut cleanup = EncoderResultCleanup {
                 route,
                 request: None,
@@ -503,6 +527,14 @@ impl
                 cleanup
             }
             Err(error) => {
+                if let (Some(worker_id), Some(state)) =
+                    (resolved_worker, request.migration_state.as_ref())
+                {
+                    let typed_error = error
+                        .chain()
+                        .find_map(|cause| cause.downcast_ref::<DynamoError>().cloned());
+                    state.record_encoder_failure(worker_id, typed_error);
+                }
                 if self.needs_encoder() {
                     return Err(error.context("Required encoder hop failed"));
                 }
@@ -1101,5 +1133,188 @@ mod tests {
         )
         .await;
         assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn required_encoder_excludes_failed_encode_workers_across_migration_retries() {
+        use dynamo_runtime::{
+            component::Instance,
+            error::{ErrorReason, ErrorType},
+            pipeline::{AddressedRequest, ManyIn, PushRouterOptions, StreamingDispatch},
+        };
+
+        struct CancelFirstEncoder {
+            attempts: Mutex<Vec<u64>>,
+        }
+
+        #[async_trait]
+        impl StreamingDispatch<PreprocessedRequest, Annotated<LLMEngineOutput>> for CancelFirstEncoder {
+            async fn generate(
+                &self,
+                request: SingleIn<AddressedRequest<PreprocessedRequest>>,
+            ) -> anyhow::Result<ManyOut<Annotated<LLMEngineOutput>>> {
+                let (addressed, context) = request.transfer(());
+                let (_, _, instance) = addressed.into_parts();
+                let worker_id = instance.expect("selected encoder instance").id();
+                let mut attempts = self.attempts.lock().unwrap();
+                let attempt = attempts.len();
+                attempts.push(worker_id);
+                drop(attempts);
+                if attempt == 0 {
+                    return Err(DynamoError::builder()
+                        .error_type(ErrorType::Unavailable)
+                        .reason(ErrorReason::new("backend.dispatch_cancelled").unwrap())
+                        .message("Generate: CANCELLED")
+                        .build()
+                        .into());
+                }
+                let output = LLMEngineOutput::encode_terminal(
+                    json!({"schema_version": 1}).as_object().unwrap().clone(),
+                );
+                Ok(ResponseStream::new(
+                    Box::pin(stream::iter([Annotated::from_data(output)])),
+                    context.context(),
+                ))
+            }
+
+            async fn generate_bidirectional(
+                &self,
+                _instance: Instance,
+                _address: String,
+                _input: ManyIn<PreprocessedRequest>,
+            ) -> anyhow::Result<ManyOut<Annotated<LLMEngineOutput>>> {
+                unreachable!("unary only")
+            }
+        }
+
+        struct LinkedEncoder {
+            encoder: Arc<EncoderRouter>,
+            next: ServerStreamingEngine<PreprocessedRequest, Annotated<LLMEngineOutput>>,
+        }
+
+        #[async_trait]
+        impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutput>>, Error>
+            for LinkedEncoder
+        {
+            async fn generate(
+                &self,
+                request: SingleIn<PreprocessedRequest>,
+            ) -> std::result::Result<ManyOut<Annotated<LLMEngineOutput>>, Error> {
+                self.encoder.generate(request, self.next.clone()).await
+            }
+        }
+
+        let runtime = Runtime::from_current().unwrap();
+        let store = tempfile::tempdir().unwrap();
+        let make_drt = || async {
+            let config = DistributedConfig {
+                discovery_backend: DiscoveryBackend::KvStore(kv::Selector::File(
+                    store.path().to_path_buf(),
+                )),
+                nats_config: None,
+                request_plane: RequestPlaneMode::Tcp,
+                response_plane: None,
+                event_transport_kind: EventTransportKind::Zmq,
+            };
+            DistributedRuntime::new(runtime.clone(), config)
+                .await
+                .unwrap()
+        };
+        let router_drt = make_drt().await;
+        let w1_drt = make_drt().await;
+        let w2_drt = make_drt().await;
+        let ep = |drt: &DistributedRuntime| {
+            drt.namespace("enc-mig-excl".to_string())
+                .unwrap()
+                .component("encode".to_string())
+                .unwrap()
+                .endpoint("generate")
+        };
+        ep(&w1_drt).register_endpoint_instance().await.unwrap();
+        ep(&w2_drt).register_endpoint_instance().await.unwrap();
+        let client = ep(&router_drt)
+            .client_with_inhibited_duration(Duration::from_secs(60))
+            .await
+            .unwrap();
+        let mut avail = client.instance_avail_watcher();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if avail.borrow_and_update().len() == 2 {
+                    return;
+                }
+                avail.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("both encoder workers must become routable");
+
+        let dispatch = Arc::new(CancelFirstEncoder {
+            attempts: Mutex::new(Vec::new()),
+        });
+        let push_router = Arc::new(
+            PushRouter::from_client_with_options(
+                client.clone(),
+                RouterMode::Random,
+                PushRouterOptions {
+                    dispatch: Some(dispatch.clone()),
+                    ..crate::plugins::push_router_options()
+                },
+            )
+            .await
+            .unwrap(),
+        );
+        let encoder = EncoderRouter::new("model".into(), "enc-mig-excl".into());
+        encoder.needs_encoder.store(true, Ordering::Release);
+        encoder.binding.store(Some(Arc::new(EncoderBinding {
+            target_id: WorkerSetTargetId::Legacy(ep(&router_drt).id()),
+            router: push_router,
+        })));
+        encoder
+            .lifecycle
+            .store(EncoderLifecycleState::Active as u8, Ordering::Release);
+
+        let downstream = Arc::new(CaptureEngine::default());
+        let next: ServerStreamingEngine<PreprocessedRequest, Annotated<LLMEngineOutput>> =
+            downstream.clone();
+        let migration = crate::migration::Migration::new(
+            1,
+            None,
+            "test".to_string(),
+            Arc::new(dynamo_metrics::request::Metrics::new()),
+        );
+        let pipeline: ServerStreamingEngine<PreprocessedRequest, Annotated<LLMEngineOutput>> =
+            Arc::new(LinkedEncoder { encoder, next });
+
+        let _responses: Vec<_> = migration
+            .generate(SingleIn::new(multimodal_request()), pipeline)
+            .await
+            .unwrap()
+            .collect()
+            .await;
+
+        let attempts = dispatch.attempts.lock().unwrap().clone();
+        assert_eq!(attempts.len(), 2);
+        assert_ne!(attempts[0], attempts[1]);
+        assert_eq!(
+            client.instance_ids_avail().len(),
+            2,
+            "single dispatch cancellation must keep both encoders routable"
+        );
+        let forwarded = downstream.request.lock().unwrap().take().unwrap();
+        assert!(
+            forwarded.encoder_result.is_some(),
+            "second encoder attempt must supply encoder_result"
+        );
+        assert!(
+            forwarded
+                .migration_state
+                .as_ref()
+                .unwrap()
+                .excluded_worker_ids()
+                .is_empty(),
+            "encoder exclusions must not exclude downstream decode workers"
+        );
+
+        runtime.shutdown();
     }
 }

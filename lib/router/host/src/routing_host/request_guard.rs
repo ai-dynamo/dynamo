@@ -650,6 +650,7 @@ pub(super) struct RequestGuard {
     output_hashes: Option<CanonicalOutputTracker>,
     record_itl_at_completion: bool,
     prefill_marked: bool,
+    phase: RequestPhase,
     migration_state: Option<MigrationState>,
     kv_hit: Option<KvHitTracking>,
     affinity_lease: Option<AffinityLease>,
@@ -717,6 +718,7 @@ impl RequestGuard {
             output_hashes,
             record_itl_at_completion: false,
             prefill_marked: false,
+            phase,
             migration_state: request
                 .migration_state
                 .clone()
@@ -732,6 +734,7 @@ impl RequestGuard {
         worker_id: u64,
         occupancy_reservation: Option<OccupancyReservation>,
         attempt_lease: Option<LoraDemandLease>,
+        phase: RequestPhase,
         request: &PreprocessedRequest,
     ) -> Self {
         request_metrics.requests_started_total.inc();
@@ -751,6 +754,7 @@ impl RequestGuard {
             output_hashes: None,
             record_itl_at_completion: true,
             prefill_marked: false,
+            phase,
             migration_state: request
                 .migration_state
                 .clone()
@@ -767,7 +771,7 @@ impl RequestGuard {
 
     pub(super) fn record_migration_failure(&self, error: Option<DynamoError>) {
         if let Some(state) = self.migration_state.as_ref() {
-            state.record_failure(self.cleanup.worker_id(), error);
+            state.record_failure_for_phase(self.phase, self.cleanup.worker_id(), error);
         }
     }
 

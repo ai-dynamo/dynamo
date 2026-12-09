@@ -44,7 +44,9 @@ use axum::{
     routing::get,
 };
 use dynamo_runtime::engine::AsyncEngineContextProvider;
-use dynamo_runtime::pipeline::{Context, ManyIn, ManyOut, RequestStream};
+use dynamo_runtime::pipeline::{
+    Context, ManyIn, ManyOut, ROUTE_ATTEMPT_EXCLUSIONS_KEY, RequestStream, RouteAttemptExclusions,
+};
 use dynamo_runtime::protocols::annotated::Annotated;
 use futures::{SinkExt, StreamExt};
 use tokio::sync::mpsc;
@@ -225,12 +227,25 @@ impl RealtimeSession {
     {
         let (req_tx, req_rx) = mpsc::channel(REQUEST_CHANNEL_CAPACITY);
         req_tx.try_send(setup)?;
-        let input = Context::new(RequestStream::new(Box::pin(ReceiverStream::new(req_rx))));
+        let mut input = Context::new(RequestStream::new(Box::pin(ReceiverStream::new(req_rx))));
+        let exclusions = Arc::new(RouteAttemptExclusions::new(
+            self.recovery.excluded_worker_ids().to_vec(),
+        ));
+        input.insert_arc(ROUTE_ATTEMPT_EXCLUSIONS_KEY, Arc::clone(&exclusions));
         let _stop = StopGeneration(input.context());
-        let Some(responses) = self.connect_worker(ws_rx, input).await? else {
+        let Some(responses) = self.connect_worker(ws_rx, input).await.inspect_err(|_| {
+            self.recovery
+                .record_failed_worker(exclusions.resolved_worker_id());
+        })?
+        else {
             return Ok(());
         };
-        self.forward_events(ws_rx, ws_tx, &req_tx, responses).await
+        self.forward_events(ws_rx, ws_tx, &req_tx, responses)
+            .await
+            .inspect_err(|_| {
+                self.recovery
+                    .record_failed_worker(exclusions.resolved_worker_id());
+            })
     }
 
     /// Wait for a worker while buffering at most one client event and observing recovery's deadline.

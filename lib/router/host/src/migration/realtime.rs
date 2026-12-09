@@ -29,6 +29,7 @@ pub struct RealtimeRecovery {
     journal: Option<Journal>,
     attempts: AttemptBudget,
     deadline: Option<Instant>,
+    excluded_worker_ids: Vec<u64>,
 }
 
 impl RealtimeRecovery {
@@ -39,6 +40,19 @@ impl RealtimeRecovery {
                 .flatten(),
             attempts: AttemptBudget::new(migration_limit),
             deadline: None,
+            excluded_worker_ids: Vec::new(),
+        }
+    }
+
+    pub fn excluded_worker_ids(&self) -> &[u64] {
+        &self.excluded_worker_ids
+    }
+
+    pub fn record_failed_worker(&mut self, worker_id: Option<u64>) {
+        if let Some(worker_id) = worker_id
+            && !self.excluded_worker_ids.contains(&worker_id)
+        {
+            self.excluded_worker_ids.push(worker_id);
         }
     }
 
@@ -97,6 +111,7 @@ impl RealtimeRecovery {
                 );
             }
             self.deadline = None;
+            self.excluded_worker_ids.clear();
         }
         Ok(event)
     }

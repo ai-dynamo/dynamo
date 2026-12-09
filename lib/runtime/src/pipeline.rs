@@ -14,6 +14,7 @@ pub use network::egress::addressed_router::{
     propagate_first_response_guard,
 };
 pub use network::egress::push_router::{
-    MultimodalCacheIndex, MultimodalCacheKeyExtractor, PinnedRoute, PushRouter, PushRouterOptions,
-    RouterMode, WorkerLoadMonitor,
+    MultimodalCacheIndex, MultimodalCacheKeyExtractor, NoUntriedInstances, PinnedRoute,
+    PreDispatchFailure, PushRouter, PushRouterOptions, ROUTE_ATTEMPT_EXCLUSIONS_KEY,
+    RouteAttemptExclusions, RouterMode, WorkerLoadMonitor,
 };

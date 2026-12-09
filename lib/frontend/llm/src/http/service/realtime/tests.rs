@@ -405,3 +405,168 @@ async fn application_error_during_replay_preserves_input_and_the_client_session(
         assert!(engine.contexts.lock().iter().all(|ctx| ctx.is_stopped()));
     }
 }
+
+#[tokio::test]
+async fn realtime_recovery_excludes_previously_failed_workers_across_attempts() {
+    use dynamo_runtime::{
+        DistributedRuntime, Runtime,
+        component::Instance,
+        discovery::EventTransportKind,
+        distributed::{DiscoveryBackend, DistributedConfig, RequestPlaneMode},
+        error::ErrorReason,
+        pipeline::{
+            AddressedRequest, PushRouter, PushRouterOptions, RouterMode, SingleIn,
+            StreamingDispatch,
+        },
+        storage::kv,
+    };
+
+    struct CancelOnceBidiDispatch {
+        attempts: Mutex<Vec<u64>>,
+    }
+
+    #[async_trait]
+    impl StreamingDispatch<DynamoRealtimeClientEvent, Annotated<RealtimeServerEvent>>
+        for CancelOnceBidiDispatch
+    {
+        async fn generate(
+            &self,
+            _request: SingleIn<AddressedRequest<DynamoRealtimeClientEvent>>,
+        ) -> anyhow::Result<ManyOut<Annotated<RealtimeServerEvent>>> {
+            unreachable!("bidirectional only")
+        }
+
+        async fn generate_bidirectional(
+            &self,
+            instance: Instance,
+            _address: String,
+            input: ManyIn<DynamoRealtimeClientEvent>,
+        ) -> anyhow::Result<ManyOut<Annotated<RealtimeServerEvent>>> {
+            let mut attempts = self.attempts.lock();
+            let attempt = attempts.len();
+            attempts.push(instance.id());
+            drop(attempts);
+
+            let context = input.context();
+            match attempt {
+                // Attempt 0: acknowledge session, then EOF (UnexpectedEnd; leaves worker routable).
+                0 => {
+                    let updated = Annotated::from_data(serde_json::from_value(json!({
+                        "type": "session.updated", "event_id": "s0", "session": configuration().session
+                    }))?);
+                    Ok(ResponseStream::new(
+                        Box::pin(futures::stream::iter([updated])),
+                        context,
+                    ))
+                }
+                // Attempt 1: replacement worker cancels pre-stream (leaves worker routable).
+                1 => Err(DynamoError::builder()
+                    .error_type(ErrorType::Unavailable)
+                    .reason(ErrorReason::new("backend.dispatch_cancelled").unwrap())
+                    .message("Generate: CANCELLED")
+                    .build()
+                    .into()),
+                // Attempt 2: third worker succeeds and completes the session cleanly.
+                _ => {
+                    let updated = Annotated::from_data(serde_json::from_value(json!({
+                        "type": "session.updated", "event_id": "s2", "session": configuration().session
+                    }))?);
+                    Ok(ResponseStream::new(
+                        Box::pin(futures::stream::iter([updated])),
+                        context,
+                    ))
+                }
+            }
+        }
+    }
+
+    let runtime = Runtime::from_current().unwrap();
+    let store = tempfile::tempdir().unwrap();
+    let make_drt = || async {
+        let config = DistributedConfig {
+            discovery_backend: DiscoveryBackend::KvStore(kv::Selector::File(
+                store.path().to_path_buf(),
+            )),
+            nats_config: None,
+            request_plane: RequestPlaneMode::Tcp,
+            response_plane: None,
+            event_transport_kind: EventTransportKind::Zmq,
+        };
+        DistributedRuntime::new(runtime.clone(), config)
+            .await
+            .unwrap()
+    };
+    let router_drt = make_drt().await;
+    let w1_drt = make_drt().await;
+    let w2_drt = make_drt().await;
+    let w3_drt = make_drt().await;
+
+    let endpoint_for = |drt: &DistributedRuntime| {
+        drt.namespace("realtime-recovery-excl".to_string())
+            .unwrap()
+            .component("asr".to_string())
+            .unwrap()
+            .endpoint("realtime")
+    };
+    for drt in [&w1_drt, &w2_drt, &w3_drt] {
+        endpoint_for(drt)
+            .register_endpoint_instance()
+            .await
+            .unwrap();
+    }
+    // Use a fresh client per iteration so independent sessions do not accumulate
+    // shared per-worker cancellation streaks across randomized runs.
+    for _ in 0..10 {
+        let client = endpoint_for(&router_drt)
+            .client_with_inhibited_duration(Duration::from_secs(60))
+            .await
+            .unwrap();
+        let mut avail = client.instance_avail_watcher();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if avail.borrow_and_update().len() == 3 {
+                    return;
+                }
+                avail.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("all 3 realtime workers must become routable");
+
+        let dispatch = Arc::new(CancelOnceBidiDispatch {
+            attempts: Mutex::new(Vec::new()),
+        });
+        let router = PushRouter::from_client_with_options(
+            client.clone(),
+            RouterMode::Random,
+            PushRouterOptions {
+                dispatch: Some(dispatch.clone()),
+                ..dynamo_router_host::plugins::push_router_options()
+            },
+        )
+        .await
+        .unwrap();
+        let mut sess = session(Arc::new(router), 2);
+        let mut incoming = futures::stream::pending();
+        let outgoing =
+            futures::sink::unfold((), |(), _: Message| async { Ok::<_, axum::Error>(()) });
+        tokio::pin!(outgoing);
+        // Attempt 2 ends cleanly after replay finishes (`stream_ended` fails with UnexpectedEnd
+        // when budget is exhausted, or we check attempts directly).
+        let _ = sess
+            .run(&mut incoming, &mut outgoing, configuration())
+            .await;
+        let attempts = dispatch.attempts.lock().clone();
+        assert_eq!(attempts.len(), 3, "must try 3 distinct workers");
+        assert_ne!(attempts[0], attempts[1]);
+        assert_ne!(attempts[0], attempts[2]);
+        assert_ne!(attempts[1], attempts[2]);
+        assert_eq!(
+            client.instance_ids_avail().len(),
+            3,
+            "all 3 workers must remain routable so avoidance comes from session exclusions"
+        );
+    }
+
+    runtime.shutdown();
+}

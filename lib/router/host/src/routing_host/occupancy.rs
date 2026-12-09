@@ -11,6 +11,7 @@ use dynamo_worker_selection::host::{HostedSelectionRequest, HostedWorkerPicker};
 
 use crate::plugins::worker_device;
 
+use dynamo_frontend_protocols::request_state::tracker::RequestPhase;
 use dynamo_frontend_protocols::worker::llm_backend::LLMEngineOutput;
 use dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest;
 
@@ -35,7 +36,9 @@ impl HostedOccupancy {
         router: &PushRouter<PreprocessedRequest, Annotated<LLMEngineOutput>>,
         picker: &HostedWorkerPicker,
         request: &PreprocessedRequest,
+        phase: RequestPhase,
         pinned_worker: Option<u64>,
+        migration_excluded: &[u64],
     ) -> Result<HostedOccupancySelection> {
         if let Some(worker_id) = pinned_worker {
             router.ensure_routable(worker_id)?;
@@ -48,7 +51,13 @@ impl HostedOccupancy {
             });
         }
 
-        let candidates = router.selectable_worker_ids()?;
+        let mut candidates = router.selectable_worker_ids()?;
+        if !migration_excluded.is_empty() {
+            candidates.retain(|worker_id| !migration_excluded.contains(worker_id));
+            if candidates.is_empty() {
+                return Err(super::hosted::exhausted_migration_error(request, phase));
+            }
+        }
         if let Some(worker_id) = router.select_full_cache_holder(request, &candidates) {
             return Ok(HostedOccupancySelection {
                 worker_id,

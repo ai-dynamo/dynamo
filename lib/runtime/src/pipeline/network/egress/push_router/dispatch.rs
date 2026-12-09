@@ -4,8 +4,40 @@
 use std::{collections::HashSet, time::Instant};
 
 use async_trait::async_trait;
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use tracing::Instrument;
+
+/// Context key carrying [`RouteAttemptExclusions`] for retryable `PushRouter` dispatches.
+pub const ROUTE_ATTEMPT_EXCLUSIONS_KEY: &str = "dynamo.route_attempt_exclusions";
+
+/// Per-attempt excluded worker IDs and resolved-worker feedback carried on a request `Context`.
+#[derive(Debug, Default)]
+pub struct RouteAttemptExclusions {
+    excluded_worker_ids: Vec<u64>,
+    resolved_worker_id: Mutex<Option<u64>>,
+}
+
+impl RouteAttemptExclusions {
+    pub fn new(excluded_worker_ids: Vec<u64>) -> Self {
+        Self {
+            excluded_worker_ids,
+            resolved_worker_id: Mutex::new(None),
+        }
+    }
+
+    pub fn excluded_worker_ids(&self) -> &[u64] {
+        &self.excluded_worker_ids
+    }
+
+    pub fn record_resolved_worker(&self, worker_id: u64) {
+        *self.resolved_worker_id.lock() = Some(worker_id);
+    }
+
+    pub fn resolved_worker_id(&self) -> Option<u64> {
+        *self.resolved_worker_id.lock()
+    }
+}
 
 use super::{
     PinnedRoute, PushRouter, RouterMode, occupancy::track_occupancy_stream,
@@ -76,7 +108,22 @@ where
     where
         F: FnOnce(&mut T, &Instance) -> anyhow::Result<M>,
     {
-        let selected = self.select_by(mode, Some(request.content()))?;
+        self.select_and_dispatch_by_excluding(mode, request, &[], None, prepare)
+            .await
+    }
+
+    async fn select_and_dispatch_by_excluding<M, F>(
+        &self,
+        mode: RouterMode,
+        request: SingleIn<T>,
+        excluded: &[u64],
+        resolved_worker: Option<&mut Option<u64>>,
+        prepare: F,
+    ) -> anyhow::Result<(M, ManyOut<U>)>
+    where
+        F: FnOnce(&mut T, &Instance) -> anyhow::Result<M>,
+    {
+        let selected = self.select_by_excluding(mode, Some(request.content()), excluded)?;
         tracing::info!(
             router_mode = mode.telemetry_label(),
             worker_id = selected.instance_id,
@@ -84,8 +131,20 @@ where
             load = selected.load,
             "Selected worker"
         );
-        self.dispatch_selected(selected.instance_id, request, selected.reservation, prepare)
-            .await
+        let fallback = if excluded.is_empty() {
+            TransportFallback::Allow
+        } else {
+            TransportFallback::Exclude(excluded)
+        };
+        self.dispatch_selected_with_fallback(
+            selected.instance_id,
+            request,
+            selected.reservation,
+            fallback,
+            resolved_worker,
+            prepare,
+        )
+        .await
     }
 
     /// Issue a request to exactly one endpoint without transport fallback.
@@ -126,6 +185,41 @@ where
         F: FnOnce(&mut T, u64) -> anyhow::Result<M>,
     {
         let fallback = allowed_fallback.map_or(TransportFallback::Allow, TransportFallback::Within);
+        self.direct_with_fallback_prepared(request, instance_id, fallback, prepare)
+            .await
+    }
+
+    /// Like [`Self::direct_within_prepared`], constraining transport fallback by excluding
+    /// previously failed worker IDs instead of pre-allocating an allowlist snapshot.
+    pub async fn direct_excluding_prepared<M, F>(
+        &self,
+        request: SingleIn<T>,
+        instance_id: u64,
+        excluded_fallback: &[u64],
+        prepare: F,
+    ) -> anyhow::Result<(M, ManyOut<U>)>
+    where
+        F: FnOnce(&mut T, u64) -> anyhow::Result<M>,
+    {
+        let fallback = if excluded_fallback.is_empty() {
+            TransportFallback::Allow
+        } else {
+            TransportFallback::Exclude(excluded_fallback)
+        };
+        self.direct_with_fallback_prepared(request, instance_id, fallback, prepare)
+            .await
+    }
+
+    async fn direct_with_fallback_prepared<M, F>(
+        &self,
+        request: SingleIn<T>,
+        instance_id: u64,
+        fallback: TransportFallback<'_>,
+        prepare: F,
+    ) -> anyhow::Result<(M, ManyOut<U>)>
+    where
+        F: FnOnce(&mut T, u64) -> anyhow::Result<M>,
+    {
         // Fallback resolution owns the unavailable-target decision. Allowing it
         // to see a worker already absent from discovery preserves Direct's
         // historical standalone fallback; `Deny` remains exact-target behavior.
@@ -136,14 +230,7 @@ where
                 .free_ids()
                 .iter()
                 .copied()
-                .any(|candidate| {
-                    candidate != instance_id
-                        && match fallback {
-                            TransportFallback::Allow => true,
-                            TransportFallback::Deny => false,
-                            TransportFallback::Within(allowed) => allowed.contains(&candidate),
-                        }
-                });
+                .any(|candidate| candidate != instance_id && fallback.allows(candidate));
             if !fallback_is_available {
                 self.ensure_discovered_for_dispatch(instance_id)?;
             }
@@ -154,6 +241,7 @@ where
                 request,
                 fallback,
                 OverloadCheck::Required,
+                None,
                 |request, instance| {
                     let resolved_instance_id = instance.id();
                     prepare(request, resolved_instance_id)
@@ -183,6 +271,58 @@ where
     where
         F: FnOnce(&mut T, u64) -> anyhow::Result<M>,
     {
+        self.dispatch_preselected_within_prepared(request, instance_id, None, prepare)
+            .await
+    }
+
+    /// Like [`Self::dispatch_preselected_prepared`], constraining transport fallback to
+    /// `allowed_fallback` when provided.
+    pub async fn dispatch_preselected_within_prepared<M, F>(
+        &self,
+        request: SingleIn<T>,
+        instance_id: u64,
+        allowed_fallback: Option<&HashSet<u64>>,
+        prepare: F,
+    ) -> anyhow::Result<(M, ManyOut<U>)>
+    where
+        F: FnOnce(&mut T, u64) -> anyhow::Result<M>,
+    {
+        let fallback = allowed_fallback.map_or(TransportFallback::Allow, TransportFallback::Within);
+        self.dispatch_preselected_with_fallback_prepared(request, instance_id, fallback, prepare)
+            .await
+    }
+
+    /// Like [`Self::dispatch_preselected_prepared`], constraining transport fallback by
+    /// excluding previously failed worker IDs.
+    pub async fn dispatch_preselected_excluding_prepared<M, F>(
+        &self,
+        request: SingleIn<T>,
+        instance_id: u64,
+        excluded_fallback: &[u64],
+        prepare: F,
+    ) -> anyhow::Result<(M, ManyOut<U>)>
+    where
+        F: FnOnce(&mut T, u64) -> anyhow::Result<M>,
+    {
+        let fallback = if excluded_fallback.is_empty() {
+            TransportFallback::Allow
+        } else {
+            TransportFallback::Exclude(excluded_fallback)
+        };
+        self.dispatch_preselected_with_fallback_prepared(request, instance_id, fallback, prepare)
+            .await
+    }
+
+    async fn dispatch_preselected_with_fallback_prepared<M, F>(
+        &self,
+        request: SingleIn<T>,
+        instance_id: u64,
+        fallback: TransportFallback<'_>,
+        prepare: F,
+    ) -> anyhow::Result<(M, ManyOut<U>)>
+    where
+        F: FnOnce(&mut T, u64) -> anyhow::Result<M>,
+    {
         // Fallback-enabled dispatch still honors a selected worker while it remains in
         // discovery. Local inhibition only filters worker selection owned by this router;
         // fallback is considered only if the selected worker disappears after this check.
@@ -191,8 +331,9 @@ where
         self.dispatch_with_fault_detection(
             instance_id,
             request,
-            TransportFallback::Allow,
+            fallback,
             OverloadCheck::Required,
+            None,
             |request, instance| prepare(request, instance.id()),
         )
         .await
@@ -260,14 +401,32 @@ where
         &self,
         request: SingleIn<T>,
     ) -> anyhow::Result<(PinnedRoute<T, U>, ManyOut<U>)> {
-        self.select_and_dispatch_instance(request, |_, instance| {
-            Ok(PinnedRoute::new(
-                self.addressed.clone(),
-                instance,
-                self.establish_timeout
-                    .filter(|_| self.fault_detection_enabled),
-            ))
-        })
+        let mut resolved_worker = None;
+        self.select_and_dispatch_with_pinned_route_excluding(request, &[], &mut resolved_worker)
+            .await
+    }
+
+    /// Like [`Self::select_and_dispatch_with_pinned_route`], excluding previously failed
+    /// workers from selection and transport fallback and reporting the resolved worker ID.
+    pub async fn select_and_dispatch_with_pinned_route_excluding(
+        &self,
+        request: SingleIn<T>,
+        excluded: &[u64],
+        resolved_worker: &mut Option<u64>,
+    ) -> anyhow::Result<(PinnedRoute<T, U>, ManyOut<U>)> {
+        self.select_and_dispatch_instance_excluding(
+            request,
+            excluded,
+            Some(resolved_worker),
+            |_, instance| {
+                Ok(PinnedRoute::new(
+                    self.addressed.clone(),
+                    instance,
+                    self.establish_timeout
+                        .filter(|_| self.fault_detection_enabled),
+                ))
+            },
+        )
         .await
     }
 
@@ -279,20 +438,45 @@ where
     where
         F: FnOnce(&mut T, &Instance) -> anyhow::Result<M>,
     {
+        self.select_and_dispatch_instance_excluding(request, &[], None, prepare)
+            .await
+    }
+
+    async fn select_and_dispatch_instance_excluding<M, F>(
+        &self,
+        request: SingleIn<T>,
+        excluded: &[u64],
+        resolved_worker: Option<&mut Option<u64>>,
+        prepare: F,
+    ) -> anyhow::Result<(M, ManyOut<U>)>
+    where
+        F: FnOnce(&mut T, &Instance) -> anyhow::Result<M>,
+    {
         match self.router_mode {
             RouterMode::KV => anyhow::bail!("KV routing should not call select_and_dispatch"),
             RouterMode::Direct => anyhow::bail!(
                 "Direct routing should use direct_within_prepared instead of select_and_dispatch"
             ),
-            mode => self.select_and_dispatch_by(mode, request, prepare).await,
+            mode => {
+                self.select_and_dispatch_by_excluding(
+                    mode,
+                    request,
+                    excluded,
+                    resolved_worker,
+                    prepare,
+                )
+                .await
+            }
         }
     }
 
-    pub(super) async fn dispatch_selected<M, F>(
+    async fn dispatch_selected_with_fallback<M, F>(
         &self,
         instance_id: u64,
         request: SingleIn<T>,
         mut reservation: Option<OccupancyReservation>,
+        fallback: TransportFallback<'_>,
+        resolved_worker: Option<&mut Option<u64>>,
         prepare: F,
     ) -> anyhow::Result<(M, ManyOut<U>)>
     where
@@ -302,8 +486,9 @@ where
             .dispatch_with_fault_detection(
                 instance_id,
                 request,
-                TransportFallback::Allow,
+                fallback,
                 OverloadCheck::Required,
+                resolved_worker,
                 |request, instance| {
                     if let Some(reservation) = reservation.as_mut() {
                         reservation.retarget(instance.id());
@@ -331,6 +516,7 @@ where
             request,
             fallback,
             overload_check,
+            None,
             |_, _| Ok(()),
         )
         .await
@@ -343,6 +529,7 @@ where
         mut request: SingleIn<T>,
         fallback: TransportFallback<'_>,
         overload_check: OverloadCheck,
+        resolved_worker: Option<&mut Option<u64>>,
         prepare: F,
     ) -> anyhow::Result<(M, ManyOut<U>)>
     where
@@ -373,7 +560,7 @@ where
                 otel.status_description = tracing::field::Empty,
             )
         };
-        let (instance_id, address, transport_kind, instance) = match self
+        let (instance_id, address, transport_kind, instance, cancel_slot) = match self
             .resolve_transport(instance_id, fallback)
         {
             Ok(resolved) => resolved,
@@ -383,6 +570,9 @@ where
                 return Err(error);
             }
         };
+        if let Some(slot) = resolved_worker {
+            *slot = Some(instance_id);
+        }
         record_route_span_start(&route_span, route_trace_context.as_deref(), instance_id);
         if matches!(overload_check, OverloadCheck::Required)
             && let Err(error) = self.check_workers_available(instance_id, &request_id)
@@ -416,7 +606,12 @@ where
             .generate(request)
             .instrument(route_span.clone())
             .await;
-        let stream = self.wrap_with_fault_detection(stream, instance_id, route_span)?;
+        let stream = self.wrap_with_fault_detection_for_slot(
+            stream,
+            instance_id,
+            cancel_slot.as_deref(),
+            route_span,
+        )?;
         Ok((metadata, stream))
     }
 
@@ -426,6 +621,7 @@ where
         instance_id: u64,
         input: ManyIn<T>,
         mut reservation: Option<OccupancyReservation>,
+        exclusions: Option<&RouteAttemptExclusions>,
     ) -> anyhow::Result<ManyOut<U>> {
         let route_start = Instant::now();
         let request_id = input.context().id().to_string();
@@ -449,8 +645,14 @@ where
             otel.status_description = tracing::field::Empty,
         );
 
-        let (instance_id, address, transport_kind, instance) = match self
-            .resolve_transport(instance_id, TransportFallback::Allow)
+        let fallback = match exclusions {
+            Some(exclusions) if !exclusions.excluded_worker_ids().is_empty() => {
+                TransportFallback::Exclude(exclusions.excluded_worker_ids())
+            }
+            _ => TransportFallback::Allow,
+        };
+        let (instance_id, address, transport_kind, instance, cancel_slot) = match self
+            .resolve_transport(instance_id, fallback)
         {
             Ok(resolved) => resolved,
             Err(error) => {
@@ -459,6 +661,9 @@ where
                 return Err(error);
             }
         };
+        if let Some(exclusions) = exclusions {
+            exclusions.record_resolved_worker(instance_id);
+        }
         if let Some(reservation) = reservation.as_mut() {
             reservation.retarget(instance_id);
         }
@@ -477,7 +682,12 @@ where
             .addressed
             .generate_bidirectional(instance, address, input);
         let stream = instrument_bidirectional_setup(&route_span, setup).await;
-        let stream = self.wrap_with_fault_detection(stream, instance_id, route_span)?;
+        let stream = self.wrap_with_fault_detection_for_slot(
+            stream,
+            instance_id,
+            cancel_slot.as_deref(),
+            route_span,
+        )?;
         Ok(match reservation {
             Some(reservation) => track_occupancy_stream(reservation, stream),
             None => stream,
@@ -544,7 +754,15 @@ where
             }
         };
 
-        let selected = self.select_by(mode, None)?;
+        let attempt_exclusions = input
+            .get_optional::<RouteAttemptExclusions>(ROUTE_ATTEMPT_EXCLUSIONS_KEY)
+            .ok()
+            .flatten();
+        let excluded = attempt_exclusions
+            .as_deref()
+            .map(RouteAttemptExclusions::excluded_worker_ids)
+            .unwrap_or(&[]);
+        let selected = self.select_by_excluding(mode, None, excluded)?;
         // The route span that `bidirectional_dispatch` opens records the worker and the mode.
         tracing::debug!(
             router_mode = mode.telemetry_label(),
@@ -553,8 +771,13 @@ where
             load = selected.load,
             "Selected worker"
         );
-        self.bidirectional_dispatch(selected.instance_id, input, selected.reservation)
-            .await
+        self.bidirectional_dispatch(
+            selected.instance_id,
+            input,
+            selected.reservation,
+            attempt_exclusions.as_deref(),
+        )
+        .await
     }
 }
 
@@ -872,7 +1095,7 @@ mod tests {
         let input: ManyIn<u64> =
             Context::new(RequestStream::new(Box::pin(tokio_stream::iter(vec![1u64]))));
         let session = router
-            .bidirectional_dispatch(stale_id, input, Some(reservation))
+            .bidirectional_dispatch(stale_id, input, Some(reservation), None)
             .await
             .unwrap();
 
