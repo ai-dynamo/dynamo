@@ -51,7 +51,7 @@ RUN --mount=type=bind,source=./container/deps/requirements.test.txt,target=/tmp/
     "$PYTHON" -c 'import importlib.metadata as m, sys; have = {(d.metadata.get("Name") or "").lower().replace("_", "-") for d in m.distributions()}; print("\n".join(f"{p}=={m.version(p)}" for p in sys.argv[1:] if p in have))' \
         huggingface-hub protobuf > /tmp/image-constraints/constraints.txt && \
     CONSTRAINT_ARGS="--constraint /tmp/image-constraints/constraints.txt" && \
-    if [ -n "$VIRTUAL_ENV" ]; then \
+    if [ -n "$VIRTUAL_ENV" ] && command -v uv >/dev/null; then \
         uv pip install ${CONSTRAINT_ARGS} \
             --requirement /tmp/requirements.test.txt; \
     else \

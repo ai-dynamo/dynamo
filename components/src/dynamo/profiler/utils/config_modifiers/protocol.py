@@ -165,6 +165,7 @@ class BaseConfigModifier:
 
     # Subclasses should override, e.g. "vllm" / "sglang" / "trtllm"
     BACKEND: str = ""
+    DATA_PARALLEL_USES_WORKER_GPU_COUNT: bool = False
 
     @classmethod
     def load_default_config(cls, mode: str = "disagg") -> dict:
@@ -648,8 +649,16 @@ class BaseConfigModifier:
             sanitize_cli_args(list(cli_args))
         )
 
-        # Apply resources after args so multinode sizing can inspect final TP/PP flags.
-        setup_worker_component_resources(component, gpus, num_gpus_per_node)
+        # Apply resources after args so multinode sizing can inspect final
+        # engine parallelism flags.
+        setup_worker_component_resources(
+            component,
+            gpus,
+            num_gpus_per_node,
+            data_parallel_uses_worker_gpu_count=(
+                cls.DATA_PARALLEL_USES_WORKER_GPU_COUNT
+            ),
+        )
 
     @classmethod
     def _finalize_disagg_cli_args(

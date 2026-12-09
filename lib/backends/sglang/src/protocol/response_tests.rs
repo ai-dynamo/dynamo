@@ -277,6 +277,38 @@ fn reported_prompt_tokens_replace_the_request_count() {
 }
 
 #[test]
+fn terminal_usage_preserves_a_bounded_reasoning_token_count() {
+    for (reported, expected) in [(2, Some(2)), (0, None), (u64::from(u32::MAX) + 1, Some(3))] {
+        let mut converter = converter();
+        let intermediate = pb::GenerateMetaInfo {
+            reasoning_tokens: 1,
+            ..Default::default()
+        };
+        let FrameOutput::Delta(delta) = converter.frame(frame(&[7, 8], intermediate)).unwrap()
+        else {
+            panic!("expected a delta");
+        };
+        assert!(delta.completion_usage.is_none());
+
+        let meta = pb::GenerateMetaInfo {
+            reasoning_tokens: reported,
+            ..meta_with_finish(length())
+        };
+        let FrameOutput::Terminal(terminal) = converter.frame(frame(&[9], meta)).unwrap() else {
+            panic!("expected a terminal");
+        };
+        let usage = terminal.completion_usage.unwrap();
+        assert_eq!(usage.completion_tokens, 3);
+        assert_eq!(
+            usage
+                .completion_tokens_details
+                .and_then(|details| details.reasoning_tokens),
+            expected,
+        );
+    }
+}
+
+#[test]
 fn prompt_logprobs_from_the_first_frame_attach_to_the_terminal_only() {
     // Rust incremental streams send input logprobs once, on the first frame,
     // and empty lists afterwards.
@@ -420,10 +452,11 @@ fn prefill_reports_only_its_terminal_without_tokens() {
             .unwrap(),
         FrameOutput::Skip
     ));
-    let FrameOutput::Terminal(terminal) = converter
-        .frame(frame(&[8], meta_with_finish(length())))
-        .unwrap()
-    else {
+    let meta = pb::GenerateMetaInfo {
+        reasoning_tokens: 1,
+        ..meta_with_finish(length())
+    };
+    let FrameOutput::Terminal(terminal) = converter.frame(frame(&[8], meta)).unwrap() else {
         panic!("expected a terminal");
     };
     assert!(terminal.token_ids.is_empty());
@@ -431,6 +464,7 @@ fn prefill_reports_only_its_terminal_without_tokens() {
     assert_eq!(terminal.finish_reason, Some(FinishReason::Length));
     let usage = terminal.completion_usage.unwrap();
     assert_eq!((usage.prompt_tokens, usage.completion_tokens), (4, 0));
+    assert!(usage.completion_tokens_details.is_none());
 }
 
 #[test]

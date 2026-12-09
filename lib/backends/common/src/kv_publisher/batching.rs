@@ -15,12 +15,15 @@ use super::sinks::emit;
 /// Pure accumulator for adjacent compatible placement mutations.
 ///
 /// The caller-provided key carries the exact logical owner/source and physical
-/// tier. The coalescer adds DP-rank, operation, and Store-chain boundaries. It
+/// tier. The coalescer adds DP-rank, operation, and Store-chain boundaries. A
+/// recurrent store names checkpoints, which have no chain, so two of them
+/// always merge. It
 /// deliberately owns no event IDs, timers, indexers, publishers, or error
 /// policy, so both publisher lifecycles can share it without sharing commits.
 #[derive(Debug)]
 pub struct PlacementEventCoalescer<K> {
     pending: Option<(K, PlacementEvent)>,
+    recurrent_pending: Option<(K, PlacementEvent)>,
     max_batch_blocks: usize,
 }
 
@@ -28,54 +31,98 @@ impl<K: Eq> PlacementEventCoalescer<K> {
     pub fn new(max_batch_blocks: usize) -> Self {
         Self {
             pending: None,
+            recurrent_pending: None,
             max_batch_blocks,
         }
     }
 
     pub(super) fn has_pending(&self) -> bool {
-        self.pending.is_some()
+        self.pending.is_some() || self.recurrent_pending.is_some()
     }
 
-    /// Push one input and return up to two ready outputs in stream order.
-    ///
-    /// Two outputs are possible when an incompatible or oversized mutation
-    /// follows a pending mutation, or when `Cleared` flushes the pending value
-    /// and then passes through as its own barrier.
-    pub fn push(&mut self, key: K, event: PlacementEvent) -> [Option<PlacementEvent>; 2] {
-        if matches!(&event.event.data, KvCacheEventData::Cleared) {
-            return [self.flush(), Some(event)];
+    /// Whether the lane that a mutation of the other kind waits in holds a
+    /// run: the attention lane for a recurrent mutation, and the reverse.
+    pub(super) fn other_lane_has_pending(&self, is_recurrent: bool) -> bool {
+        if is_recurrent {
+            self.pending.is_some()
+        } else {
+            self.recurrent_pending.is_some()
         }
+    }
 
-        let can_merge = self.pending.as_ref().is_some_and(|(pending_key, pending)| {
+    /// Push one store or removal and return up to two ready outputs in
+    /// stream order.
+    ///
+    /// Attention and recurrent mutations commute; their pending runs are
+    /// kept separate. Two outputs are possible when an incompatible or
+    /// oversized mutation follows a pending mutation in its lane. A
+    /// `Cleared` is a barrier for both lanes and goes to [`Self::clear`];
+    /// one that is pushed panics, in release builds too.
+    pub fn push(&mut self, key: K, event: PlacementEvent) -> [Option<PlacementEvent>; 2] {
+        assert!(
+            !matches!(&event.event.data, KvCacheEventData::Cleared),
+            "a Cleared goes to `clear`: it is a barrier for both lanes"
+        );
+        let is_recurrent = names_checkpoints(&event);
+        let lane = if is_recurrent {
+            &mut self.recurrent_pending
+        } else {
+            &mut self.pending
+        };
+        Self::push_lane(lane, self.max_batch_blocks, key, event, is_recurrent)
+    }
+
+    /// Pass a `Cleared` through as its own barrier: what is pending in
+    /// either lane goes out ahead of it. The one case with three outputs.
+    pub fn clear(&mut self, cleared: PlacementEvent) -> [Option<PlacementEvent>; 3] {
+        debug_assert!(matches!(&cleared.event.data, KvCacheEventData::Cleared));
+        [self.flush(), self.flush(), Some(cleared)]
+    }
+
+    fn push_lane(
+        lane: &mut Option<(K, PlacementEvent)>,
+        max_batch_blocks: usize,
+        key: K,
+        event: PlacementEvent,
+        is_recurrent: bool,
+    ) -> [Option<PlacementEvent>; 2] {
+        let can_merge = lane.as_ref().is_some_and(|(pending_key, pending)| {
             pending_key == &key
                 && pending.event.dp_rank == event.event.dp_rank
                 && pending.session_id == event.session_id
-                && compatible_data(&pending.event.data, &event.event.data)
+                && compatible_data(&pending.event.data, &event.event.data, is_recurrent)
         });
         if can_merge {
-            let pending = &mut self
-                .pending
+            let pending = &mut lane
                 .as_mut()
                 .expect("merge compatibility requires one pending event")
                 .1;
             merge_data(&mut pending.event.data, event.event.data);
-            if event_block_count(pending) >= self.max_batch_blocks {
-                return [self.flush(), None];
+            if event_block_count(pending) >= max_batch_blocks {
+                return [lane.take().map(|(_, event)| event), None];
             }
             return [None, None];
         }
 
-        let flushed = self.flush();
-        if event_block_count(&event) >= self.max_batch_blocks {
+        let flushed = lane.take().map(|(_, event)| event);
+        if event_block_count(&event) >= max_batch_blocks {
             return [flushed, Some(event)];
         }
-        self.pending = Some((key, event));
+        *lane = Some((key, event));
         [flushed, None]
     }
 
     pub fn flush(&mut self) -> Option<PlacementEvent> {
-        self.pending.take().map(|(_, event)| event)
+        self.pending
+            .take()
+            .or_else(|| self.recurrent_pending.take())
+            .map(|(_, event)| event)
     }
+}
+
+/// A recurrent mutation names checkpoints and waits in a lane of its own.
+fn names_checkpoints(event: &PlacementEvent) -> bool {
+    event.placement.kv_cache_group.is_some()
 }
 
 fn merge_data(pending: &mut KvCacheEventData, next: KvCacheEventData) {
@@ -90,10 +137,16 @@ fn merge_data(pending: &mut KvCacheEventData, next: KvCacheEventData) {
     }
 }
 
-fn compatible_data(pending: &KvCacheEventData, next: &KvCacheEventData) -> bool {
+fn compatible_data(
+    pending: &KvCacheEventData,
+    next: &KvCacheEventData,
+    is_recurrent: bool,
+) -> bool {
     match (pending, next) {
         (KvCacheEventData::Stored(pending), KvCacheEventData::Stored(next)) => {
-            next.parent_hash == pending.blocks.last().map(|block| block.block_hash)
+            // An attention store continues the pending one's chain. A
+            // recurrent store names checkpoints: there is no chain to follow.
+            is_recurrent || next.parent_hash == pending.blocks.last().map(|block| block.block_hash)
         }
         (KvCacheEventData::Removed(_), KvCacheEventData::Removed(_)) => true,
         _ => false,
@@ -114,6 +167,7 @@ fn event_block_count(event: &PlacementEvent) -> usize {
 pub(super) struct BatchingState {
     coalescer: PlacementEventCoalescer<Placement>,
     pub(super) next_publish_id: u64,
+    /// When the batching timer last restarted. No pending run is older.
     pub(super) last_flush_time: Instant,
     worker_dedup_policy: EventDedupPolicy,
 }
@@ -164,7 +218,7 @@ impl BatchingState {
         dedup: &mut EventDedupFilter,
         output: &mut Vec<RouterEvent>,
     ) {
-        if let Some(event) = self.coalescer.flush() {
+        while let Some(event) = self.coalescer.flush() {
             self.emit_ready(event, local_indexer, worker_id, dedup, output)
                 .await;
         }
@@ -180,13 +234,17 @@ impl BatchingState {
         output: &mut Vec<RouterEvent>,
     ) {
         let key = event.placement.clone();
+        let is_recurrent = names_checkpoints(&event);
         let ready = self.coalescer.push(key, event);
         let flushed = ready.iter().any(Option::is_some);
         for ready in ready.into_iter().flatten() {
             self.emit_ready(ready, local_indexer, worker_id, dedup, output)
                 .await;
         }
-        if flushed {
+        // One timer bounds the wait in both lanes. An output from this
+        // event's lane leaves the other lane's run as old as it was, so the
+        // timer restarts only when that lane is empty.
+        if flushed && !self.coalescer.other_lane_has_pending(is_recurrent) {
             self.record_flush_time();
         }
     }
@@ -201,10 +259,14 @@ impl BatchingState {
     ) {
         let tier = placement_event.placement.tier;
         let domain = placement_event.placement.residency_domain;
+        let kv_cache_group = placement_event.placement.kv_cache_group;
         let policy = self.dedup_policy(domain);
         let session_id = placement_event.session_id;
         let mut event = placement_event.event;
+        // Recurrent-group events are set-like presence at hashes the attention
+        // group also uses; keep them out of the attention reference counts.
         event.data = match event.data {
+            data if kv_cache_group.is_some() => data,
             KvCacheEventData::Removed(data) => {
                 let Some(filtered) =
                     dedup.filter_remove_in_domain(event.dp_rank, tier, domain, policy, data)
@@ -225,8 +287,7 @@ impl BatchingState {
         let _ = emit(
             local_indexer,
             worker_id,
-            tier,
-            domain,
+            &placement_event.placement,
             event,
             session_id,
             output,
@@ -280,20 +341,164 @@ mod tests {
     }
 
     #[test]
+    fn recurrent_events_do_not_split_attention_runs_and_clear_flushes_both() {
+        use dynamo_kv_events::residency::{KvCacheGroupKind, KvCacheGroupTag};
+        let mut coalescer = PlacementEventCoalescer::new(128);
+        let mut recurrent = stored(None, 1);
+        recurrent.placement.kv_cache_group = Some(KvCacheGroupTag {
+            kind: KvCacheGroupKind::RecurrentCheckpoint,
+        });
+        let mut output = Vec::new();
+        for input in [stored(None, 1), recurrent, stored(Some(1), 2)] {
+            output.extend(
+                coalescer
+                    .push(input.placement.clone(), input)
+                    .into_iter()
+                    .flatten(),
+            );
+        }
+        assert!(output.is_empty());
+        output.extend(
+            coalescer
+                .clear(event(KvCacheEventData::Cleared))
+                .into_iter()
+                .flatten(),
+        );
+        assert_eq!(output.len(), 3);
+        assert!(
+            matches!(&output[0].event.data, KvCacheEventData::Stored(data) if data.blocks.len() == 2)
+        );
+        assert!(output[1].placement.kv_cache_group.is_some());
+        assert!(matches!(output[2].event.data, KvCacheEventData::Cleared));
+        assert!(!coalescer.has_pending());
+    }
+
+    /// Checkpoint stores have no parent chain. They merge up to the batch
+    /// size, where an attention store that continues no chain does not.
+    #[test]
+    fn recurrent_stores_merge_without_a_parent_chain() {
+        use dynamo_kv_events::residency::{KvCacheGroupKind, KvCacheGroupTag};
+        let recurrent = |block| {
+            let mut event = stored(None, block);
+            event.placement.kv_cache_group = Some(KvCacheGroupTag {
+                kind: KvCacheGroupKind::RecurrentCheckpoint,
+            });
+            event
+        };
+        let blocks = |event: &PlacementEvent| match &event.event.data {
+            KvCacheEventData::Stored(data) => data
+                .blocks
+                .iter()
+                .map(|block| block.block_hash.0)
+                .collect::<Vec<_>>(),
+            _ => unreachable!(),
+        };
+        let mut coalescer = PlacementEventCoalescer::new(3);
+        let mut output = Vec::new();
+        for input in [
+            recurrent(1),
+            recurrent(7),
+            stored(None, 20),
+            stored(None, 30),
+            recurrent(4),
+            recurrent(9),
+        ] {
+            output.extend(
+                coalescer
+                    .push(input.placement.clone(), input)
+                    .into_iter()
+                    .flatten(),
+            );
+        }
+        while let Some(event) = coalescer.flush() {
+            output.push(event);
+        }
+        // The second attention store flushes the first; the third checkpoint
+        // fills a batch of three.
+        assert_eq!(
+            output.iter().map(blocks).collect::<Vec<_>>(),
+            [vec![20], vec![1, 7, 4], vec![30], vec![9]]
+        );
+        assert!(output[0].placement.kv_cache_group.is_none());
+        assert!(output[1].placement.kv_cache_group.is_some());
+    }
+
+    #[test]
+    #[should_panic(expected = "a Cleared goes to `clear`")]
+    fn push_rejects_a_cleared() {
+        let mut coalescer = PlacementEventCoalescer::new(128);
+        let cleared = event(KvCacheEventData::Cleared);
+        let _ = coalescer.push(cleared.placement.clone(), cleared);
+    }
+
+    /// One timer bounds the wait in both lanes. An output from one lane
+    /// must not restart it while a run still waits in the other, or steady
+    /// traffic in one lane holds the other lane's run past the timeout.
+    #[tokio::test]
+    async fn an_output_from_one_lane_keeps_the_timer_running_for_the_other() {
+        use dynamo_kv_events::residency::{KvCacheGroupKind, KvCacheGroupTag};
+        let recurrent = |mut event: PlacementEvent| {
+            event.placement.kv_cache_group = Some(KvCacheGroupTag {
+                kind: KvCacheGroupKind::RecurrentCheckpoint,
+            });
+            event
+        };
+        let mut state = BatchingState::new(128, EventDedupPolicy::RefCounted);
+        let mut dedup = EventDedupFilter::new();
+        let mut output = Vec::new();
+        let started = state.last_flush_time;
+        // Let the clock move, so that a restart of the timer shows.
+        tokio::time::sleep(Duration::from_millis(2)).await;
+
+        // A checkpoint waits. Attention stores that continue no chain
+        // follow: the second sends the first.
+        for input in [
+            recurrent(stored(None, 1)),
+            stored(None, 10),
+            stored(None, 20),
+        ] {
+            state.push(input, &None, 7, &mut dedup, &mut output).await;
+        }
+        assert_eq!(output.len(), 1);
+        assert!(output[0].kv_cache_group.is_none());
+        assert_eq!(state.last_flush_time, started);
+
+        // The reverse: a checkpoint removal sends the checkpoint store
+        // while the attention store of block 20 waits.
+        state
+            .push(recurrent(removed(1)), &None, 7, &mut dedup, &mut output)
+            .await;
+        assert_eq!(output.len(), 2);
+        assert!(output[1].kv_cache_group.is_some());
+        assert_eq!(state.last_flush_time, started);
+
+        // With the other lane empty, an output restarts the timer as before.
+        state.flush(&None, 7, &mut dedup, &mut output).await;
+        assert_eq!(output.len(), 4);
+        let flushed_at = state.last_flush_time;
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        for input in [stored(None, 30), stored(None, 40)] {
+            state.push(input, &None, 7, &mut dedup, &mut output).await;
+        }
+        assert_eq!(output.len(), 5);
+        assert!(state.last_flush_time > flushed_at);
+    }
+
+    #[test]
     fn coalesces_legacy_mutations_and_keeps_clear_as_a_boundary() {
         let mut coalescer = PlacementEventCoalescer::new(128);
         let mut output = Vec::new();
-        for input in [
-            stored(None, 1),
-            stored(Some(1), 2),
-            removed(1),
-            removed(2),
-            event(KvCacheEventData::Cleared),
-        ] {
+        for input in [stored(None, 1), stored(Some(1), 2), removed(1), removed(2)] {
             let key = input.placement.clone();
             output.extend(coalescer.push(key, input).into_iter().flatten());
         }
-        output.extend(coalescer.flush());
+        output.extend(
+            coalescer
+                .clear(event(KvCacheEventData::Cleared))
+                .into_iter()
+                .flatten(),
+        );
+        assert!(!coalescer.has_pending());
 
         assert_eq!(output.len(), 3);
         assert!(matches!(

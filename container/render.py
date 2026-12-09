@@ -116,7 +116,7 @@ def parse_args():
         choices=["", "enterprise"],
         help=(
             "Optional runtime variant from context.yaml's <framework>.variants.\n"
-            "  enterprise  vllm cuda runtime on the NIM vLLM enterprise base"
+            "  enterprise  vllm or sglang cuda runtime on the NIM enterprise base"
         ),
     )
     parser.add_argument(
@@ -207,13 +207,13 @@ def validate_args(args):
         args.cuda_version = valid_inputs["triton"]["cuda_version"][0]
 
     if args.variant == "enterprise" and not (
-        args.framework == "vllm"
+        args.framework in ("vllm", "sglang")
         and args.device == "cuda"
         and args.target == "runtime"
         and not args.make_efa
     ):
         raise ValueError(
-            "--variant enterprise requires --framework vllm --device cuda "
+            "--variant enterprise requires --framework vllm or sglang --device cuda "
             "--target runtime without --make-efa"
         )
 

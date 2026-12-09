@@ -37,6 +37,7 @@ use crate::engine::{
     EngineConfig, KvEventSource, LLMEngine, MetricsBindings, MetricsCtx, RawEngine,
 };
 use crate::error::{BackendError, DynamoError, ErrorType};
+use crate::experimental::actions::ActionEngine;
 use crate::first_token::FirstTokenSource;
 use crate::publisher::{PublisherHandles, setup_publishers};
 
@@ -297,29 +298,37 @@ enum EngineRouteLifecycle {
     ShuttingDown,
 }
 
-/// The engine a [`Worker`] drives, tagged by request modality. Both variants
-/// share the lifecycle (driven via the forwarders below); they differ only in
-/// the serve-loop adapter: `Llm` → token pipeline ([`EngineAdapter`]), `Raw` →
-/// JSON passthrough ([`RawEngineAdapter`]) for media. A new media modality is
-/// a new `Raw` engine, not a new variant.
+/// An engine a host drives, tagged by request modality: the sidecar [`Worker`]
+/// or the direct-mode host in [`crate::direct`]. The variants share the
+/// lifecycle (driven via the forwarders below); they differ in the adapter
+/// that serves their requests: `Llm` → token pipeline ([`EngineAdapter`]),
+/// `Raw` → JSON passthrough ([`RawEngineAdapter`]) for media, `Action` →
+/// opaque bidirectional frames. A new media modality is a new `Raw` engine,
+/// not a new variant.
 #[derive(Clone)]
-pub(crate) enum EngineKind {
+#[non_exhaustive]
+pub enum EngineKind {
     Llm(Arc<dyn LLMEngine>),
     Raw(Arc<dyn RawEngine>),
+    /// Experimental; served in direct mode only. See
+    /// [`crate::experimental::actions`].
+    Action(Arc<dyn ActionEngine>),
 }
 
 impl EngineKind {
-    async fn start(&self, worker_id: u64) -> Result<EngineConfig, DynamoError> {
+    pub(crate) async fn start(&self, worker_id: u64) -> Result<EngineConfig, DynamoError> {
         match self {
             EngineKind::Llm(e) => e.start(worker_id).await,
             EngineKind::Raw(e) => e.start(worker_id).await,
+            EngineKind::Action(e) => e.start(worker_id).await,
         }
     }
 
-    async fn cleanup(&self) -> Result<(), DynamoError> {
+    pub(crate) async fn cleanup(&self) -> Result<(), DynamoError> {
         match self {
             EngineKind::Llm(e) => e.cleanup().await,
             EngineKind::Raw(e) => e.cleanup().await,
+            EngineKind::Action(e) => e.cleanup().await,
         }
     }
 
@@ -328,6 +337,7 @@ impl EngineKind {
         match self {
             EngineKind::Llm(e) => e.is_quiescent().await,
             EngineKind::Raw(e) => e.is_quiescent().await,
+            EngineKind::Action(_) => Ok(None),
         }
     }
 
@@ -335,22 +345,24 @@ impl EngineKind {
         match self {
             EngineKind::Llm(e) => e.setup_metrics(ctx).await,
             EngineKind::Raw(e) => e.setup_metrics(ctx).await,
+            EngineKind::Action(_) => Ok(MetricsBindings::default()),
         }
     }
 
     /// See [`LLMEngine::engine_lost`].
-    async fn engine_lost(&self) -> DynamoError {
+    pub(crate) async fn engine_lost(&self) -> DynamoError {
         match self {
             EngineKind::Llm(e) => e.engine_lost().await,
-            EngineKind::Raw(_) => std::future::pending().await,
+            EngineKind::Raw(e) => e.engine_lost().await,
+            EngineKind::Action(e) => e.engine_lost().await,
         }
     }
 
-    async fn kv_event_sources(&self) -> Result<Vec<KvEventSource>, DynamoError> {
+    pub(crate) async fn kv_event_sources(&self) -> Result<Vec<KvEventSource>, DynamoError> {
         match self {
             EngineKind::Llm(e) => e.kv_event_sources().await,
-            // Raw media engines have no block-structured KV cache to route on.
-            EngineKind::Raw(_) => Ok(Vec::new()),
+            // Raw media and action engines have no block-structured KV cache to route on.
+            EngineKind::Raw(_) | EngineKind::Action(_) => Ok(Vec::new()),
         }
     }
 
@@ -358,12 +370,13 @@ impl EngineKind {
         match self {
             EngineKind::Llm(e) => e.health_check_payload().await,
             EngineKind::Raw(e) => e.health_check_payload().await,
+            EngineKind::Action(_) => Ok(None),
         }
     }
 
     fn tensor_model_config(&self) -> Option<dynamo_model_card::tensor_model::TensorModelConfig> {
         match self {
-            EngineKind::Llm(_) => None,
+            EngineKind::Llm(_) | EngineKind::Action(_) => None,
             EngineKind::Raw(engine) => engine.tensor_model_config(),
         }
     }
@@ -371,8 +384,8 @@ impl EngineKind {
     async fn supported_controls(&self) -> Result<Vec<String>, DynamoError> {
         match self {
             EngineKind::Llm(e) => e.supported_controls().await,
-            // Raw media engines advertise no semantic engine controls.
-            EngineKind::Raw(_) => Ok(Vec::new()),
+            // Raw media and action engines advertise no semantic engine controls.
+            EngineKind::Raw(_) | EngineKind::Action(_) => Ok(Vec::new()),
         }
     }
 
@@ -383,7 +396,7 @@ impl EngineKind {
     ) -> Result<serde_json::Value, DynamoError> {
         match self {
             EngineKind::Llm(e) => e.engine_control(control, body).await,
-            EngineKind::Raw(_) => Ok(serde_json::json!({
+            EngineKind::Raw(_) | EngineKind::Action(_) => Ok(serde_json::json!({
                 "status": "error",
                 "message": format!("unsupported engine control: {control}"),
             })),
@@ -397,15 +410,15 @@ impl EngineKind {
     ) -> Result<(), DynamoError> {
         match self {
             EngineKind::Llm(e) => e.validate_engine_control(control, body),
-            EngineKind::Raw(_) => Ok(()),
+            EngineKind::Raw(_) | EngineKind::Action(_) => Ok(()),
         }
     }
 
     async fn supported_updates(&self) -> Result<Vec<String>, DynamoError> {
         match self {
             EngineKind::Llm(e) => e.supported_updates().await,
-            // Raw media engines advertise no semantic engine updates.
-            EngineKind::Raw(_) => Ok(Vec::new()),
+            // Raw media and action engines advertise no semantic engine updates.
+            EngineKind::Raw(_) | EngineKind::Action(_) => Ok(Vec::new()),
         }
     }
 
@@ -416,7 +429,7 @@ impl EngineKind {
     ) -> Result<serde_json::Value, DynamoError> {
         match self {
             EngineKind::Llm(e) => e.engine_update(update, body).await,
-            EngineKind::Raw(_) => Ok(serde_json::json!({
+            EngineKind::Raw(_) | EngineKind::Action(_) => Ok(serde_json::json!({
                 "status": "error",
                 "message": format!("unsupported engine update: {update}"),
             })),
@@ -429,8 +442,8 @@ impl EngineKind {
     ) -> Result<(), DynamoError> {
         match self {
             EngineKind::Llm(e) => e.on_endpoint_ready(endpoint).await,
-            // Raw media engines publish no discovery records of their own.
-            EngineKind::Raw(_) => Ok(()),
+            // Raw media and action engines publish no discovery records of their own.
+            EngineKind::Raw(_) | EngineKind::Action(_) => Ok(()),
         }
     }
 
@@ -1196,6 +1209,7 @@ impl Worker {
                 })?;
                 (ingress, raw_adapter)
             }
+            EngineKind::Action(_) => return Err(action_engine_in_worker()),
         };
 
         let metrics_labels = if self.config.metrics_labels.is_empty() {
@@ -2227,7 +2241,15 @@ fn validate_model_input(model_input: ModelInput, engine: &EngineKind) -> Result<
                 Ok(())
             }
         }
+        EngineKind::Action(_) => Err(action_engine_in_worker()),
     }
+}
+
+fn action_engine_in_worker() -> DynamoError {
+    err(
+        ErrorType::Backend(BackendError::InvalidArgument),
+        "an ActionEngine is served in direct mode only, not by a Worker".to_string(),
+    )
 }
 
 pub(crate) async fn build_local_model(
@@ -4684,68 +4706,45 @@ mod handoff_and_lifecycle_tests {
         worker.begin_engine_route_shutdown().await;
     }
 
-    /// A lost engine withdraws the serving worker, runs cleanup, and makes the
-    /// worker return the engine's error.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn lost_engine_withdraws_the_worker_and_returns_its_error() {
-        struct LostEngine {
-            lost: CancellationToken,
-            cleanup_calls: std::sync::atomic::AtomicUsize,
-        }
+    #[derive(Default)]
+    struct LostEngineState {
+        lost: CancellationToken,
+        cleanup_calls: std::sync::atomic::AtomicUsize,
+    }
 
-        #[async_trait]
-        impl LLMEngine for LostEngine {
-            async fn start(&self, _worker_id: u64) -> Result<EngineConfig, DynamoError> {
-                Ok(EngineConfig {
-                    model: "lost-mock".to_string(),
-                    ..EngineConfig::default()
-                })
-            }
-
-            async fn generate(
-                &self,
-                _request: PreprocessedRequest,
-                _ctx: crate::engine::GenerateContext,
-            ) -> Result<
-                BoxStream<'static, Result<crate::engine::LLMEngineOutput, DynamoError>>,
-                DynamoError,
-            > {
-                unreachable!("not used in engine-loss tests")
-            }
-
-            async fn cleanup(&self) -> Result<(), DynamoError> {
-                self.cleanup_calls
-                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                Ok(())
-            }
-
-            async fn engine_lost(&self) -> DynamoError {
-                self.lost.cancelled().await;
-                DynamoError::builder()
-                    .error_type(ErrorType::Backend(BackendError::EngineShutdown))
-                    .message("synthetic engine loss")
-                    .build()
+    impl LostEngineState {
+        fn config() -> EngineConfig {
+            EngineConfig {
+                model: "lost-mock".to_string(),
+                ..EngineConfig::default()
             }
         }
 
+        fn cleanup(&self) {
+            self.cleanup_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        async fn engine_lost(&self) -> DynamoError {
+            self.lost.cancelled().await;
+            DynamoError::builder()
+                .error_type(ErrorType::Backend(BackendError::EngineShutdown))
+                .message("synthetic engine loss")
+                .build()
+        }
+    }
+
+    async fn lost_engine_stops_the_worker(worker: Worker, engine: &LostEngineState) {
         let runtime = dynamo_runtime::Runtime::from_current().unwrap();
         let config = dynamo_runtime::distributed::DistributedConfig::process_local();
         let drt = DistributedRuntime::new(runtime, config).await.unwrap();
-        let engine = Arc::new(LostEngine {
-            lost: CancellationToken::new(),
-            cleanup_calls: Default::default(),
-        });
-        let config = WorkerConfig::default();
         let query = DiscoveryQuery::Endpoint {
-            namespace: config.namespace.clone(),
-            component: config.component.clone(),
-            endpoint: config.endpoint.clone(),
+            namespace: worker.config.namespace.clone(),
+            component: worker.config.component.clone(),
+            endpoint: worker.config.endpoint.clone(),
         };
         let shutdown = CancellationToken::new();
-        let run = tokio::spawn(
-            Worker::new(engine.clone(), config).run_with_drt(drt.clone(), shutdown.clone()),
-        );
+        let run = tokio::spawn(worker.run_with_drt(drt.clone(), shutdown.clone()));
         tokio::time::timeout(Duration::from_secs(30), async {
             while drt
                 .discovery()
@@ -4785,6 +4784,85 @@ mod handoff_and_lifecycle_tests {
             1
         );
         assert!(shutdown.is_cancelled(), "engine loss uses the SIGTERM path");
+    }
+
+    /// A lost engine withdraws the serving worker, runs cleanup, and makes the
+    /// worker return the engine's error.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn lost_engine_withdraws_the_worker_and_returns_its_error() {
+        struct LostEngine(Arc<LostEngineState>);
+
+        #[async_trait]
+        impl LLMEngine for LostEngine {
+            async fn start(&self, _worker_id: u64) -> Result<EngineConfig, DynamoError> {
+                Ok(LostEngineState::config())
+            }
+
+            async fn generate(
+                &self,
+                _request: PreprocessedRequest,
+                _ctx: crate::engine::GenerateContext,
+            ) -> Result<
+                BoxStream<'static, Result<crate::engine::LLMEngineOutput, DynamoError>>,
+                DynamoError,
+            > {
+                unreachable!("not used in engine-loss tests")
+            }
+
+            async fn cleanup(&self) -> Result<(), DynamoError> {
+                self.0.cleanup();
+                Ok(())
+            }
+
+            async fn engine_lost(&self) -> DynamoError {
+                self.0.engine_lost().await
+            }
+        }
+
+        let state = Arc::new(LostEngineState::default());
+        let worker = Worker::new(Arc::new(LostEngine(state.clone())), WorkerConfig::default());
+        lost_engine_stops_the_worker(worker, &state).await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn lost_raw_engine_withdraws_the_worker_and_returns_its_error() {
+        struct LostRawEngine(Arc<LostEngineState>);
+
+        #[async_trait]
+        impl RawEngine for LostRawEngine {
+            async fn start(&self, _worker_id: u64) -> Result<EngineConfig, DynamoError> {
+                Ok(LostEngineState::config())
+            }
+
+            async fn generate(
+                &self,
+                _request: serde_json::Value,
+                _ctx: crate::engine::GenerateContext,
+            ) -> Result<BoxStream<'static, Result<serde_json::Value, DynamoError>>, DynamoError>
+            {
+                unreachable!("not used in engine-loss tests")
+            }
+
+            async fn cleanup(&self) -> Result<(), DynamoError> {
+                self.0.cleanup();
+                Ok(())
+            }
+
+            async fn engine_lost(&self) -> DynamoError {
+                self.0.engine_lost().await
+            }
+        }
+
+        let state = Arc::new(LostEngineState::default());
+        let config = WorkerConfig {
+            model_input: ModelInput::Text,
+            endpoint_types: "images".to_string(),
+            ..WorkerConfig::default()
+        };
+        let worker = Worker::new_raw(Arc::new(LostRawEngine(state.clone())), config);
+        lost_engine_stops_the_worker(worker, &state).await;
     }
 
     /// Ensures a payload-free Rust backend publishes readiness while it is

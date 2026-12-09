@@ -120,7 +120,7 @@ link no catalog and reject a configured policy type at startup.
 | `dynamo-default-cost-fn` | The default cost model with configurable scoring and sampling parameters. |
 | `kvcr` | The default cost model plus credit for the blocks a worker could copy from a peer through a [KV fetch hint](topology-aware-kv-transfer.md#kv-fetch-hints), weighted by `shared_cache_multiplier`. Takes the same parameters as `dynamo-default-cost-fn`. |
 | `thunderagent` | Honors the paired ThunderAgent classifier's worker/rank preference, then falls back to the least-loaded eligible worker. Enable both roles for program-aware admission and repacking; see [Schedule Agents with ThunderAgent](../../../../use-cases/agents/thunderagent-program-scheduler.md#native-frontend-plugin). |
-| `dynamo-two-tier-cost-fn` | Ranks on two tiers instead of one additive cost: active-request load first, then device-KV prefix overlap. Prefers the worker holding the largest prefix overlap unless load is badly imbalanced. Thresholds and selection order ported from the experimental SGLang router's `cache_aware_zmq` policy. Thresholds are tunable; the defaults reproduce it exactly. |
+| `dynamo-two-tier-cost-fn` | Ranks on two tiers instead of one additive cost: active-request load first, then prefix overlap on device and in host-pinned (CPU offload) memory. Prefers the worker holding the largest weighted prefix overlap unless load is badly imbalanced. Thresholds and selection order ported from the experimental SGLang router's `cache_aware_zmq` policy. Thresholds are tunable; the defaults reproduce its thresholds exactly. Host-pinned blocks count at the router-wide host cache weight (`--router-host-cache-hit-weight`, `DYN_ROUTER_HOST_CACHE_HIT_WEIGHT`, or `host_cache_hit_weight` under the `router` section; default `0.75`). Set it to `0.0` for device-only ranking. Unlike the default policy, this policy doesn't accept `host_cache_hit_weight` in its own `parameters`; setting it there fails at startup. |
 | `dynamo-sticky-min-load` | Session-sticky least-loaded placement. A session's first request goes to the eligible worker with the fewest active requests; later requests carrying the same `X-Dynamo-Session-ID` return to that worker until it leaves the candidate set. Ignores cache overlap and load once a session is bound. Requests without a session ID go to the least-loaded worker. Inspired by SMG's `manual` policy with `assignment_mode: min_load`. |
 
 Name the policy type under each worker role in the same YAML file that `--router-policy-config`
@@ -224,8 +224,7 @@ Start with `--router-mode kv --router-policy-config worker-selection.yaml`. The 
 #### Tune a Policy
 
 A role's policy may carry a `parameters` mapping that the policy itself validates at startup.
-Omitting it keeps every default, so a bare `dynamo-two-tier-cost-fn` reproduces the experimental
-router exactly. Add any subset to tune it:
+Omitting it keeps every default. Add any subset to tune it:
 
 ```yaml
 worker_selection:
@@ -239,7 +238,7 @@ worker_selection:
 
 | Parameter | Default | Meaning |
 |---|---|---|
-| `cache_threshold` | `0.5` | Fraction of the request's blocks that must be device-resident on the best worker before the cache tier applies. Compared strictly. Must be in `[0.0, 1.0]`. |
+| `cache_threshold` | `0.5` | Fraction of the request's blocks that must be cached, as weighted overlap, on the best worker before the cache tier applies. Compared strictly. Must be in `[0.0, 1.0]`. |
 | `balance_abs_threshold` | `32` | Minimum active-request spread before the load tier applies. |
 | `balance_rel_threshold` | `1.1` | Minimum ratio of largest to smallest active-request count before the load tier applies. Must be at least `1.0`. |
 
@@ -247,7 +246,7 @@ Both load gates must hold before the load tier displaces the cache tier. Paramet
 startup, so an out-of-range value or an unknown key fails the process immediately, naming the key,
 rather than being silently ignored. It selects the least-loaded worker once the active-request spread is greater than 32 and the
 largest count is more than 1.1 times the smallest; otherwise it prefers the worker holding the
-largest device-KV overlap when that overlap covers more than 50% of the request's blocks.
+largest weighted overlap when that overlap covers more than 50% of the request's blocks.
 
 `dynamo-sticky-min-load` accepts two parameters:
 

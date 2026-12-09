@@ -1,0 +1,910 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light">
+<title>Planner · 60-trace leaderboards</title>
+<style>
+:root{--ink:#172c3b;--muted:#536775;--line:#dbe4e7;--bg:#f5f7f6;--paper:#fff;--accent:#096b63;--pale:#e7f3ed;--warn:#93501b;--warn-bg:#fff2df;--blue:#305d9a;--shadow:0 6px 25px #183c4610}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}a{color:var(--accent);text-underline-offset:3px}button,input,select{font:inherit}button,a,input,summary{touch-action:manipulation}button{cursor:pointer}button:focus-visible,a:focus-visible,input:focus-visible,summary:focus-visible{outline:3px solid #4094d2;outline-offset:4px}button{color:inherit}h1,h2,h3,p{margin-top:0}h1{font-size:clamp(32px,4vw,46px);letter-spacing:-1.5px;line-height:1.13;margin-bottom:14px}h2{font-size:22px;letter-spacing:-.45px;margin-bottom:7px}h3{font-size:17px;margin-bottom:7px}p{margin-bottom:12px}.muted{color:var(--muted)}.small{font-size:13px}.mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace}.num{font-variant-numeric:tabular-nums}.eyebrow{font-size:11px;letter-spacing:1.7px;font-weight:750;text-transform:uppercase;color:var(--accent);margin-bottom:13px}.wrap{padding:0 clamp(32px,3.4vw,96px)}.hubbar{border-bottom:1px solid var(--line);background:#fff;font-size:13px}.hubbar .wrap{padding-top:9px;padding-bottom:9px;line-height:20px}.hubbar a{color:var(--muted);text-decoration:none}.hubbar a:hover{color:var(--accent);text-decoration:underline}.topbar{border-bottom:1px solid var(--line);background:#fff}.topbar .wrap{min-height:70px;display:flex;align-items:center;justify-content:space-between;gap:20px}.brand{font-size:17px;font-weight:750;letter-spacing:-.4px;text-decoration:none;color:var(--ink);white-space:nowrap}.brand span{font-weight:400;color:var(--muted);margin-left:10px}.nav{display:flex;gap:6px;flex-wrap:wrap}.nav a{padding:8px 13px;border-radius:7px;font-size:13px;text-decoration:none;color:var(--muted)}.nav a[aria-current=page]{background:var(--pale);color:var(--accent);font-weight:700}.hero{padding:45px 0 25px;display:flex;justify-content:space-between;gap:28px;align-items:center}.hero p{max-width:700px;color:var(--muted);font-size:16px}.tag{display:inline-block;padding:4px 9px;background:var(--pale);color:var(--accent);border-radius:5px;font-size:11px;font-weight:700;letter-spacing:.4px}.arch{display:flex;align-items:center;gap:9px;min-width:240px;justify-content:center;font-size:12px;color:var(--muted)}.arch-box{padding:15px 18px;border:1px solid #bbd5ce;border-radius:10px;text-align:center;background:var(--paper);color:var(--accent);box-shadow:var(--shadow)}.arch-box b{display:block;font-size:14px}.arch-separate{display:flex;gap:7px;align-items:center}.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:14px;margin:3px 0 25px}.stat{padding:19px 22px;border:1px solid var(--line);border-radius:12px;background:var(--paper)}.stat-value{font-size:29px;font-weight:700;letter-spacing:-.8px;margin:2px 0 4px;line-height:1.2}.stat-value span{font-size:18px;font-weight:450;color:var(--muted)}.stat-label{font-size:12px;color:var(--muted)}.stat .small{font-size:12px;color:var(--muted)}.filterbar{display:flex;justify-content:space-between;gap:20px;align-items:center;margin-bottom:20px}.segmented{display:flex;flex-wrap:wrap;gap:4px;background:#e9eeec;border-radius:9px;padding:4px;width:max-content;max-width:100%}.segmented button{border:0;border-radius:6px;padding:8px 16px;background:transparent;color:var(--muted);font-size:13px}.segmented button[aria-pressed=true]{background:#fff;color:var(--ink);font-weight:700;box-shadow:0 2px 6px #223b4212}.panel{background:var(--paper);border:1px solid var(--line);border-radius:13px;box-shadow:var(--shadow);margin-bottom:23px;overflow:hidden}.panel-head{padding:23px 25px 16px;display:flex;align-items:flex-start;justify-content:space-between;gap:22px}.panel-head p{font-size:13px;color:var(--muted);margin-bottom:0;max-width:760px}.right-note{text-align:right;white-space:nowrap;font-size:12px;color:var(--muted)}.table-scroll{overflow-x:auto}table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums;text-align:left}th{padding:12px 20px;background:#f7f9f8;color:var(--muted);font-size:11px;font-weight:650;letter-spacing:.2px;white-space:nowrap}td{padding:14px 20px;border-top:1px solid #e8edee;font-size:14px}td:first-child,th:first-child{padding-left:25px}td:last-child,th:last-child{padding-right:25px}.ranking td:nth-child(2){font-weight:700}.ranking .top td{background:#f2f8f4}.place{display:inline-flex;width:29px;height:29px;border-radius:50%;align-items:center;justify-content:center;font-size:12px;font-weight:650;background:#eef1f2;color:var(--muted)}.top .place{background:var(--accent);color:#fff}.rank-value{font-weight:700;display:inline-block;min-width:44px}.track{display:inline-block;vertical-align:middle;position:relative;width:100px;height:6px;border-radius:5px;margin-left:15px;background:linear-gradient(90deg,#b3dbcb,#e5ebeb)}.track:after{position:absolute;top:-3px;left:var(--position);content:"";width:12px;height:12px;border-radius:50%;background:var(--accent);border:2px solid #fff;box-shadow:0 0 0 1px var(--accent);transform:translateX(-50%)}.footnote{padding:13px max(25px,100% - 1025px) 13px 25px;border-top:1px solid var(--line);color:var(--muted);font-size:12px}.footnote.warning{background:#fffbf3;color:#795123}.split{display:grid;grid-template-columns:1fr 1fr;gap:22px}.split .panel-head{padding-bottom:14px}.compact td,.compact th{padding:11px 16px;font-size:12px}.compact .track{display:none}.compact .place{width:24px;height:24px;font-size:11px}.compact .rank-value{min-width:auto}.info-body{padding:0 25px 22px}.source-row{display:flex;align-items:center;justify-content:space-between;gap:20px;border-top:1px solid #e9eeec;padding:11px 0;font-size:13px}.source-row b{font-size:14px}.source-row:first-child{border-top:0}.source-bar{display:flex;height:9px;border-radius:5px;overflow:hidden;margin:5px 0 17px;background:#e3ece9}.source-bar span{background:var(--accent)}.source-bar span:nth-child(2){background:#3b8e80}.source-bar span:nth-child(3){background:#74b2a3}.source-bar span:nth-child(4){background:#416e9a}.source-bar span:nth-child(5){background:#849eb9}.tools{display:flex;gap:16px;align-items:center;flex-wrap:wrap;padding:0 25px 17px}.search{padding:9px 12px;border:1px solid #cdd9dc;border-radius:7px;min-width:270px;background:#fff}.tools label{font-size:12px;color:var(--muted);display:flex;align-items:center;gap:7px}.matrix td{padding:13px 15px;white-space:nowrap}.matrix th{padding:11px 15px}.matrix td:first-child,.matrix th:first-child{padding-left:25px}.matrix td:first-child{min-width:245px}.case-button{border:0;padding:0;background:transparent;text-decoration:underline;text-underline-offset:3px;color:var(--accent);font-size:13px;font-weight:700}.dataset{font-size:11px;color:var(--muted);margin-top:3px}.best{background:#e8f4ec;color:#0b6348;font-weight:700}.reference{color:#697780;background:#f7f8f8;border-left:1px solid var(--line)}.badge{display:inline-block;font-size:10px;font-weight:650;padding:3px 6px;border-radius:4px;background:#edf1f2;color:#60727c}.badge.fail{color:var(--warn);background:var(--warn-bg)}.legend{display:flex;gap:18px;flex-wrap:wrap;font-size:12px;color:var(--muted)}.swatch{display:inline-block;vertical-align:middle;width:11px;height:11px;border-radius:3px;margin-right:5px;background:#d3ebdc}.failure-list{padding:0 25px 8px}.failure{border-top:1px solid var(--line);padding:16px 0;display:flex;justify-content:space-between;gap:16px;font-size:13px}.failure:first-child{border-top:0}.failure p{margin:4px 0 0;color:var(--muted);font-size:12px}.failure-diagnostic{text-align:right;min-width:150px;color:var(--muted);font-size:12px}.pill{display:inline-block;padding:4px 9px;border-radius:5px;font-size:12px;background:var(--warn-bg);color:var(--warn)}details.methodology{padding:20px 25px;margin-bottom:25px;border:1px solid var(--line);border-radius:12px;background:#fff}summary{cursor:pointer;font-weight:650}.methodology ul{padding-left:20px;font-size:13px;color:var(--muted);max-width:1000px}.methodology li{margin:8px 0}.downloads{display:flex;flex-wrap:wrap;gap:18px;font-size:12px;margin-top:18px}.footer{display:flex;justify-content:space-between;gap:20px;align-items:center;color:var(--muted);font-size:12px;padding:8px 0 34px}.overview-grid{display:grid;grid-template-columns:1fr 1fr;gap:24px}.overview-card{min-width:0;padding:28px;background:#fff;border:1px solid var(--line);border-radius:14px;box-shadow:var(--shadow)}.overview-card h2{font-size:26px;margin-top:15px}.overview-card .winner{font-size:32px;font-weight:700;letter-spacing:-1px;margin:23px 0 2px}.overview-card .ranking{margin:22px -2px}.overview-card td,.overview-card th{padding:10px;font-size:12px}.primary-link{display:inline-block;text-decoration:none;background:var(--accent);color:#fff;padding:11px 17px;border-radius:7px;font-size:13px;font-weight:650}.overview-note{max-width:1100px;border-left:3px solid #93b6a8;padding:0 0 0 17px;margin:27px 0;color:var(--muted);font-size:14px}.hidden{display:none!important}dialog{max-width:1100px;width:calc(100% - 40px);border:1px solid var(--line);border-radius:15px;padding:0;box-shadow:0 30px 100px #0e263844;color:var(--ink);max-height:90vh}dialog::backdrop{background:#14273575;backdrop-filter:blur(3px)}.dialog-head{padding:23px 26px;border-bottom:1px solid var(--line);display:flex;justify-content:space-between;gap:20px}.dialog-head h2{margin:0 0 4px}.dialog-head p{margin:0;color:var(--muted);font-size:13px}.close{border:1px solid var(--line);background:#fff;border-radius:6px;align-self:start;padding:5px 12px;font-size:13px}.dialog-body{padding:22px 26px}.case-specs{display:flex;gap:24px;flex-wrap:wrap;margin-bottom:20px}.case-specs div{font-size:13px}.case-specs b{display:block;font-size:11px;font-weight:400;color:var(--muted);margin-bottom:4px}.detail-table td,.detail-table th{padding:11px;font-size:12px;white-space:nowrap}.evidence{padding:14px 0;border-top:1px solid var(--line);font-size:12px}.evidence summary{font-weight:500}.evidence pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#f6f8f7;padding:14px;border-radius:6px;font:11px/1.6 ui-monospace,SFMono-Regular,Menlo,monospace}.empty{text-align:center;color:var(--muted);padding:30px}
+.split>div{min-width:0}
+.experiment-case{font-size:11px;line-height:1.55;color:var(--muted);font-weight:400;white-space:normal;max-width:330px;margin-top:6px}.experiment-case div+div{margin-top:3px}.setup-table td{font-size:12px;vertical-align:top}.setup-table td:first-child{min-width:150px;font-weight:650}.setup-table td{min-width:180px}.setup-table th{white-space:normal}
+.diagnose-button{border:0;background:transparent;padding:4px 0;margin-top:3px;color:#a32222;text-decoration:underline;text-underline-offset:3px;font-size:11px;font-weight:650}.diagnosis-dialog{max-width:720px}.diagnosis-dialog .close{white-space:nowrap;flex-shrink:0}.diagnosis-text{font-size:16px;line-height:1.7}.diagnosis-note{font-size:12px;color:var(--muted);margin-bottom:0}
+.note-mark{font-size:.7em;font-weight:400;color:var(--muted);margin-left:2px;line-height:0;cursor:help}.planner-note{display:block;margin-top:6px}
+.latency-guide{margin-bottom:23px}.latency-slo-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;padding:0 25px 20px}.latency-slo-card{border:1px solid var(--line);border-radius:8px;padding:14px;background:#f7f9f8;font-size:12px}.latency-slo-card b{display:block;color:var(--accent);margin-bottom:5px}.latency-slo-card .mono{font-size:11px;margin-bottom:8px}.latency-slo-card strong{font-variant-numeric:tabular-nums}.latency-rules{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;padding:0 25px 20px}.latency-rule{padding:12px 14px;border-radius:7px;font-size:12px;background:#e8f4ec;color:#0b6348}.latency-rule b{display:block;margin-bottom:4px}.latency-rule.over{background:#fff2df;color:#8a470d}.latency-rule.severe{background:#fff0f0;color:#a32222}.latency-health{margin-left:auto;font-size:10px;line-height:1.7;padding:1px 5px;border-radius:4px;background:#e8f4ec;color:#0b6348;font-weight:650}.latency-health.over{background:#ffeac7;color:#8a470d}.latency-health.severe{background:#fbdada;color:#a32222}.latency-health.missing{background:#edf1f2;color:#60727c}.latency-good.over{color:#8a470d}.latency-good.severe{color:#a32222}.latency-value.latency-unreported{font-weight:400;color:var(--muted)}
+@media(max-width:950px){.latency-slo-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:640px){.latency-slo-grid{grid-template-columns:1fr;padding:0 18px 15px}.latency-rules{grid-template-columns:1fr;padding:0 18px 15px}}
+.latency-intro{max-width:930px;margin-bottom:23px;color:var(--muted);font-size:13px}.latency-intro p{margin-bottom:8px}.latency-legend{display:flex;gap:10px;flex-wrap:wrap;margin-top:13px}.latency-scroll{max-height:690px;overflow:auto;isolation:isolate}.latency-table{width:max-content;min-width:100%;border-collapse:separate;border-spacing:0}.latency-table th,.latency-table td{padding:12px 14px;border-right:1px solid #e8edee;vertical-align:top}.latency-table thead th{position:sticky;top:0;z-index:2;background:#f7f9f8;width:260px;min-width:260px;white-space:normal}.latency-table thead th:first-child,.latency-table tbody th{position:sticky;left:0;width:145px;min-width:145px;max-width:145px;background:#fff;box-shadow:2px 0 4px #172c3b12}.latency-table thead th:first-child{z-index:3;background:#f7f9f8}.latency-table tbody th{z-index:1;border-top:1px solid #e8edee;font-size:13px;color:var(--ink);vertical-align:middle}.latency-table td{font-size:12px;height:99px;background:#fff}.latency-table td.latency-over{background:#fffaf0}.latency-table td.latency-severe{background:#fff0f0}.latency-table td.latency-missing{background:#f6f7f8}.latency-table .dataset{font-weight:400;letter-spacing:0}.latency-objectives{font-weight:400;font-size:10px;color:var(--muted);margin-top:6px;letter-spacing:0}.latency-line{display:flex;align-items:baseline;gap:7px;white-space:nowrap;line-height:1.95}.latency-label{width:33px;flex-shrink:0;font-size:10px;color:var(--muted)}.latency-value{font-weight:600;flex:1;text-align:right}.latency-good{font-size:15px;font-weight:750}.latency-ratio{display:inline-block;min-width:57px;text-align:right;font-size:10px;line-height:1.65;font-weight:650;border-radius:4px;padding:1px 5px;background:#e8f4ec;color:#0b6348}.latency-ratio.over{background:#ffeac7;color:#8a470d}.latency-ratio.severe{background:#fbdada;color:#a32222}.latency-legend .latency-ratio{min-width:0}.latency-missing .latency-value{font-weight:400;color:var(--muted)}
+.trace-controls{padding:18px 25px}.trace-picker{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:16px}.trace-picker label{font-size:12px;color:var(--muted);margin-right:4px}.trace-picker select{padding:9px 12px;border:1px solid #cdd9dc;border-radius:7px;background:#fff;min-width:290px;max-width:100%}.trace-picker button{border:1px solid #cdd9dc;background:#fff;border-radius:7px;padding:8px 13px}.trace-picker button:disabled,.trace-steps button:disabled{opacity:.45;cursor:default}.trace-controls .case-specs{margin-bottom:0}.trace-controls .experiment-case{margin-top:0;max-width:none}.trace-controls .case-specs .wide{flex-basis:100%}.trace-table td,.trace-table th{text-align:right;padding-left:6px;padding-right:6px}.trace-table th{vertical-align:bottom;white-space:normal}.trace-table td:first-child,.trace-table th:first-child{padding-left:20px}.trace-table td:last-child,.trace-table th:last-child{padding-right:20px}.trace-table th span{display:block;font-weight:400;font-size:10px}.trace-table td:nth-child(-n+2),.trace-table th:nth-child(-n+2){text-align:left}.trace-table td.latency-good{font-size:12px;font-weight:700}.trace-table .latency-health{margin-left:0}.trace-table .latency-ratio{min-width:0;margin-left:5px;padding:1px 4px}.trace-name{display:inline-flex;align-items:center;gap:8px;white-space:nowrap}.trace-line{display:inline-block;flex-shrink:0;width:18px;height:0;border-top:3px solid var(--c)}.trace-line.dashed{border-top-style:dashed}#trace-behavior{overflow:visible}.trace-bar{position:sticky;top:0;z-index:3;background:var(--paper);border-top:1px solid #e8edee;border-bottom:1px solid var(--line);padding:11px 0 8px}.trace-bar .tools{padding-bottom:9px}.trace-legend{gap:8px 18px}.trace-legend label{color:var(--ink);font-size:13px}.trace-zoom{gap:8px 14px}.trace-zoom .spacer{flex:1}.trace-zoom .segmented{padding:3px}.trace-zoom .segmented button{padding:5px 11px;font-size:12px}.trace-steps{display:flex;flex-wrap:wrap;gap:4px}.trace-steps button{border:1px solid #cdd9dc;background:#fff;border-radius:7px;padding:5px 10px;font-size:12px;min-width:31px}.trace-range{flex:0 0 262px;font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums}.trace-nav{padding:0 25px}.trace-nav canvas{display:block;width:100%;height:44px;touch-action:none;cursor:crosshair}.trace-bar+.trace-note{margin-top:12px;margin-bottom:0}.trace-note{max-width:1000px;margin:0 25px 14px;padding:11px 14px;border-radius:7px;background:var(--warn-bg);color:#795123;font-size:12px}.trace-charts{position:relative;padding:12px 25px 12px}.trace-charts:focus-visible{outline:3px solid #4094d2;outline-offset:-3px}.trace-charts.pan canvas{cursor:grab}.trace-charts.moving canvas{cursor:grabbing}.trace-panel{margin-bottom:8px}.trace-panel-title{display:flex;justify-content:space-between;gap:12px;font-size:12px;color:var(--muted);padding-left:62px}.trace-panel-title b{color:var(--ink);font-weight:650}.trace-reference{display:inline-block;vertical-align:middle;width:18px;border-top:1px dashed #a32222;margin-left:4px}.trace-panel canvas{display:block;width:100%;height:124px;touch-action:pan-y;cursor:crosshair}.trace-panel.last canvas{height:142px}.trace-tip{position:absolute;z-index:4;pointer-events:none;min-width:200px;padding:9px 11px;border:1px solid var(--line);border-radius:8px;background:#fff;box-shadow:0 8px 28px #183c462b;font-size:12px;line-height:1.55}.trace-tip div{display:flex;justify-content:space-between;gap:16px;white-space:nowrap}.trace-tip b{font-variant-numeric:tabular-nums}
+@media(max-width:640px){.trace-controls{padding:16px 18px}.trace-picker select{min-width:0;flex:1}.trace-note{margin:0 18px 12px}.trace-charts{padding:10px 8px 10px}.trace-nav{padding:0 8px}.trace-zoom .spacer{display:none}.trace-range{flex-basis:100%}}
+@media(max-width:950px),(max-height:720px){.trace-bar{position:static}}
+@media print{.trace-nav{display:none}}
+.pareto{min-width:0}.pareto .trace-picker{margin-bottom:0}.pareto-intro{max-width:1000px;color:var(--muted);font-size:13px;margin-bottom:16px}.pareto-legend{display:flex;flex-wrap:wrap;gap:7px;padding:0 25px 15px}.pareto-legend button{display:inline-flex;align-items:center;gap:7px;border:1px solid #cdd9dc;border-radius:15px;background:#fff;padding:4px 12px 4px 9px;font-size:12px}.pareto-legend button[aria-pressed=false]{background:#f1f4f4;color:var(--muted);text-decoration:line-through}.pareto-key{display:inline-block;flex-shrink:0;width:11px;height:11px;border-radius:50%;border:2px solid var(--c);background:var(--c)}[aria-pressed=false] .pareto-key{background:transparent}.pareto-body{display:flex;flex-wrap:wrap;align-items:flex-start;gap:14px 28px;padding:0 25px 16px}.pareto-chart{flex:1.6 1 620px;min-width:0;max-width:1200px}.pareto-table{flex:1 1 380px;min-width:0;max-width:760px}.split .pareto-chart,.split .pareto-table{flex-basis:100%}.pareto-table th{white-space:normal;vertical-align:bottom}.pareto-table th span{display:block;font-weight:400;font-size:10px}.pareto-table td,.pareto-table th{padding:9px 10px;font-size:12px}.pareto-table .top td{background:#f2f8f4}.pareto-axis{font-size:12px;color:var(--muted)}.pareto-axis.x{text-align:right}.pareto-plot{position:relative;margin:5px 0 3px}.pareto-plot svg{display:block;width:100%;height:auto}.pareto-plot text{font-size:11px;fill:var(--muted)}.pareto-plot line{stroke:#e8edee}.pareto-plot line.base{stroke:#b9c7cc}.pareto-plot line.leader{stroke:#8fa3ad}.pareto-plot text,.pareto-plot line,.pareto-plot path,.pareto-plot rect,.pareto-ring{pointer-events:none}.pareto-dot{fill-opacity:.6;stroke:transparent;stroke-width:8px}.pareto-dot.on,.pareto-dot:focus{fill-opacity:1;outline:0}.pareto-front,.pareto-ring{fill:none;stroke:var(--ink);stroke-width:1.6px;stroke-linejoin:round}.pareto-mark{stroke:#fff;stroke-width:1.5px}.pareto-mark:focus-visible{outline:3px solid #4094d2;outline-offset:3px}.pareto-plot text.pareto-label{font-size:12px;font-weight:650;fill:var(--ink);paint-order:stroke;stroke:#fff;stroke-width:3.5px;stroke-linejoin:round}.pareto-plot .note-mark{fill:var(--muted)}.pareto-plot .trace-tip{max-width:100%}.pareto-plot .trace-tip div{flex-wrap:wrap;gap:0 16px}
+@media(max-width:640px){.pareto-legend{padding-left:18px;padding-right:18px}.pareto-body{padding:0 10px 14px}.pareto-table td,.pareto-table th{padding:9px 6px}.pareto-table .trace-name{white-space:normal}}
+@media print{.pareto-chart,.pareto-table{flex-basis:100%}.pareto-chart{max-width:660px}}
+.dataset-guide{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,400px),1fr));gap:14px 38px;padding:0 25px 20px;font-size:13px;color:var(--muted)}.dataset-guide h3{font-size:14px;color:var(--ink)}.dataset-guide p{margin-bottom:7px;max-width:640px}.dataset-guide b{color:var(--ink)}.dataset-guide .case-specs{gap:9px 24px;margin-bottom:9px;color:var(--ink)}.dataset-bar,.dataset-filters,.dataset-filters>div{flex-wrap:wrap}.dataset-filters,.dataset-filters>div{display:flex;align-items:center;gap:8px 12px}.dataset-filters{column-gap:24px}#dataset-count{margin:-8px 0 16px}.trace-cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,440px),1fr));gap:16px;padding:0 25px 25px}.trace-card{min-width:0;border:1px solid var(--line);border-radius:10px;padding:15px 17px 14px;background:#fcfdfd}.trace-card h3{display:flex;flex-wrap:wrap;align-items:center;gap:6px 7px;margin-bottom:11px;font-size:14px}.trace-card h3 .case-button{font-size:14px;margin-right:5px}.trace-card h4{margin:0;font-size:11px;line-height:18.6px;font-weight:650;letter-spacing:.3px;text-transform:uppercase;color:var(--muted)}.load-title{font-size:12px;color:var(--muted)}.load-title b{color:var(--ink);font-weight:650}.load-plot{position:relative;height:112px;margin:10px 4px 0 46px}.load-plot svg{display:block;width:100%;height:100%;overflow:visible}.load-plot line,.load-plot path{vector-effect:non-scaling-stroke}.load-plot line{stroke:#e8edee}.load-plot line.base{stroke:#b9c7cc}.load-area{fill:#172c3b1a}.load-line{fill:none;stroke:var(--ink);stroke-width:1.3px;stroke-linejoin:round}.load-y,.load-x span{position:absolute;font-size:11px;color:var(--muted);white-space:nowrap;font-variant-numeric:tabular-nums}.load-y{right:100%;margin-right:7px;transform:translateY(-50%)}.load-y.peak{color:var(--ink);font-weight:650}.load-peak{position:absolute;width:8px;height:8px;border-radius:50%;background:var(--accent);border:1.5px solid #fff;transform:translate(-50%,-50%)}.load-x{position:relative;height:17px;margin:5px 4px 10px 46px}.load-x span{transform:translateX(-50%)}.load-x span.first{transform:none}.load-x span.last{transform:translateX(-100%)}.trace-card .case-specs{gap:8px 24px;margin-bottom:13px}.trace-facts{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:7px 18px;border-top:1px solid #e8edee;padding-top:12px;font-size:12px;line-height:1.55;color:var(--muted)}.trace-facts b,.trace-facts strong{color:var(--ink);font-weight:650}.trace-facts [data-fact]:not([data-fact=args]),.trace-facts [data-sla] strong{white-space:nowrap}
+@media(max-width:640px){.dataset-guide{padding:0 18px 16px}.trace-cards{padding:0 12px 14px;gap:12px}.trace-card{padding:14px 13px 12px}.trace-facts{grid-template-columns:1fr;gap:2px}.trace-facts h4{margin-top:6px}}
+@media print{.dataset-guide,.trace-cards{padding:0 12px 12px}.trace-card{break-inside:avoid}#dataset-count{display:none}}
+@media(max-width:950px){.wrap{padding:0 22px}.topbar .wrap{align-items:flex-start;flex-direction:column;gap:10px;padding-top:16px;padding-bottom:12px}.arch{display:none}.track{width:70px}.split{grid-template-columns:1fr}.stats{gap:10px}.stat{padding:16px}.stat-value{font-size:25px}}
+@media(max-width:640px){.wrap{padding:0 16px}.brand span{font-size:14px}.nav a{padding:6px 10px}.hero{padding-top:30px}.hero p{font-size:14px}.stats{grid-template-columns:1fr 1fr}.filterbar{align-items:flex-start;flex-direction:column;gap:10px}.panel-head{padding:20px 18px 14px}.right-note{display:none}.ranking{min-width:560px}.compact{min-width:480px}td,th{padding-left:15px;padding-right:15px}.footnote{padding:13px 18px}.overview-grid{grid-template-columns:1fr}.overview-card .ranking{min-width:0}.tools{padding:0 18px 15px}.search{min-width:0;width:100%}.failure-list,.info-body{padding-left:18px;padding-right:18px}.failure{flex-direction:column}.failure-diagnostic{text-align:left}.footer{align-items:flex-start;flex-direction:column}.track{display:none}.dialog-head,.dialog-body{padding:18px}.overview-card{padding:23px}}
+@media print{body{background:#fff;font-size:11px}.wrap{padding:0}.hubbar,.topbar,.filterbar,.tools,.downloads,.primary-link,.arch{display:none}.hero{padding-top:12px}.panel,.stat,.overview-card{box-shadow:none;break-inside:avoid}.table-scroll{overflow:visible}.matrix td{white-space:normal;font-size:10px}.panel-head{padding:12px}.stats{gap:8px}.split{display:block}.footnote{padding:9px}.reference{background:#fff}.footer{padding-bottom:0}dialog{display:none}}
+</style>
+</head>
+<body>
+<div class="hubbar" id="hub-link" hidden><div class="wrap"><a href="https://ai-dynamo.org/#dashboards">← All dashboards</a></div></div>
+<script>
+// The Dynamo Hub (ai-dynamo.org) serves a copy of these pages. There, and nowhere else, a page links back to the hub's dashboards.
+// Decided here, before the top bar is drawn, so that the top bar does not move when the rest of the page has loaded.
+const onHub = host => host==='ai-dynamo.org' || host.endsWith('.ai-dynamo.org');
+document.getElementById('hub-link').hidden=!onHub(location.hostname);
+</script>
+<header class="topbar"><div class="wrap"><a class="brand" href="index.html">PLANNER <span>60-trace benchmark</span></a><nav class="nav" aria-label="Leaderboards"><a href="index.html" data-nav="overview">Overview</a><a href="aggregated.html" data-nav="agg">Aggregated</a><a href="disaggregated.html" data-nav="disagg">Disaggregated</a><a href="latency.html" data-nav="latency">Latency &amp; SLO</a><a href="datasets.html" data-nav="datasets" hidden>Datasets</a><a href="traces.html" data-nav="trace" hidden>Traces</a></nav></div></header>
+<main class="wrap" id="app"></main>
+<dialog id="case-dialog" aria-labelledby="case-title"><div class="dialog-head"><div><h2 id="case-title"></h2><p id="case-subtitle"></p></div><button class="close" id="close-dialog">Close ×</button></div><div class="dialog-body" id="case-content"></div></dialog>
+<noscript><p style="padding:30px">Enable JavaScript to view these offline leaderboards, or open leaderboard-summary.csv and the per-case CSV files alongside this page.</p></noscript>
+<script id="report-data" type="application/json">__REPORT_DATA__</script>
+<script>
+'use strict';
+const {report,selected,traces,trace_page,arrivals,dataset_page} = JSON.parse(document.getElementById('report-data').textContent);
+const app = document.getElementById('app');
+if (report.counts.pending) {
+ const notice = document.createElement('div');
+ notice.className = 'wrap';
+ notice.setAttribute('role', 'status');
+ notice.style.cssText = 'padding-top:18px;color:var(--warn)';
+ notice.textContent = `${report.counts.pending} corrected results are pending. Only validated current results are shown; rankings use completed shared cases.`;
+ app.before(notice);
+}
+const state = {regime:'all',topology:'all',query:'',attention:false};
+const plannerIds = report.core;
+const esc = value => String(value ?? '').replace(/[&<>"']/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+// report.planner_notes: what a planner is and what to know about its results. A mark by its name, one per
+// planner in the order of the notes; the text below the table.
+const plannerNotes = report.planner_notes || {};
+const noteSign = p => { const i = Object.keys(plannerNotes).indexOf(p); return i < 0 ? '' : ['†','‡','§','¶','‖'][i] || `[${i+1}]`; };
+const noteMark = p => plannerNotes[p] ? `<sup class="note-mark" title="${esc(plannerNotes[p])}">${noteSign(p)}</sup>` : '';
+const noteText = () => Object.keys(plannerNotes).map(p=>`<span class="planner-note">${noteSign(p)} ${esc(plannerNotes[p])}</span>`).join('');
+const number = (x,d=2) => x == null ? '—' : x.toLocaleString('en-US',{maximumFractionDigits:d,minimumFractionDigits:d});
+const percent = x => x == null ? '—' : number(x*100,1)+'%';
+const hours = s => s == null ? '—' : number(s/3600,2)+' h';
+const score = x => x == null ? '—' : x === 0 ? '0' : x.toLocaleString('en-US',{maximumSignificantDigits:4});
+const errorMessage = row => row.status === 'pending' ? 'Waiting for a validated full-trace result.' : typeof row.error === 'object' && row.error ? row.error.message : row.error || '';
+const failureLabel = row => row.status === 'pending' ? 'Pending' : /memory|RSS/i.test(errorMessage(row)) ? 'Memory limit' : /time/i.test(errorMessage(row)) ? 'Timeout' : row.status === 'invalid' ? 'Invalid result' : 'Failed';
+const activePage = report.pages[selected] || null;
+const csvName = selected==='agg' ? 'aggregated-runs.csv' : 'disaggregated-runs.csv';
+const date = new Date(report.generated_at).toLocaleDateString('en-US',{year:'numeric',month:'short',day:'numeric',timeZone:'America/Los_Angeles'});
+const isIncomplete = c => report.core.some(p=>c.rows[p].status!=='completed');
+const regimeLabel = () => state.regime==='all' ? 'All cases' : state.regime==='HT' ? 'HT · throughput' : 'LC · latency';
+document.querySelector('[data-nav="trace"]').hidden=!trace_page;
+document.querySelector('[data-nav="datasets"]').hidden=!dataset_page;
+document.querySelector(`[data-nav="${selected || 'overview'}"]`).setAttribute('aria-current','page');
+document.getElementById('close-dialog').onclick=()=>document.getElementById('case-dialog').close();
+function rankTable(cohort,compact=false){
+ const leaders=cohort.rows, best=Math.min(...leaders.map(r=>r.mean_rank ?? Infinity));
+ return `<div class="table-scroll"><table class="ranking ${compact?'compact':''}" aria-label="Core controller rankings"><thead><tr><th>Place</th><th>Controller</th><th title="Average rank within each shared case; lower is better">Mean rank ↓</th><th title="Case wins; exact ties split one win">Wins</th><th title="Mean SLO success fraction across the same shared cases">SLO success</th>${compact?'':'<th title="Successful runs out of planned runs in this view">Completed</th>'}</tr></thead><tbody>${leaders.map(r=>`<tr class="${r.mean_rank!=null&&r.mean_rank===best?'top':''}" data-planner="${r.planner}"><td><span class="place">${r.rank == null?'—':number(r.rank,Number.isInteger(r.rank)?0:1)}</span></td><td>${esc(r.name)}${noteMark(r.planner)}</td><td><span class="rank-value">${number(r.mean_rank,3)}</span><span class="track" style="--position:${r.mean_rank==null?0:(r.mean_rank-1)/(leaders.length-1)*100}%" aria-hidden="true"></span></td><td>${number(r.wins,Number.isInteger(r.wins)?0:2)}</td><td>${percent(r.mean_good_rate)}</td>${compact?'':`<td>${r.completed}<span class="muted"> / ${r.expected}</span></td>`}</tr>`).join('')}</tbody></table></div>`;
+}
+function stats(view){
+ const failed=view.expected-(view.counts.completed||0);
+ return `<div class="stats" aria-live="polite"><div class="stat"><div class="stat-label">Validated results</div><div class="stat-value">${view.counts.completed||0}<span> / ${view.expected}</span></div><div class="small">Six planners across 60 traces</div></div><div class="stat"><div class="stat-label">Shared cases</div><div class="stat-value">${view.core.shared_cases.length}<span> / ${view.core.case_count}</span></div><div class="small">Same cases for every planner</div></div><div class="stat"><div class="stat-label">Planners ranked</div><div class="stat-value">${report.core.length}</div><div class="small">Including ${esc(report.planners.static)} and ${esc(report.planners.knowline31b)}</div></div><div class="stat"><div class="stat-label">Pending or failed runs</div><div class="stat-value" style="color:${failed?'var(--warn)':'var(--accent)'}">${failed}</div><div class="small">${failed?'Kept visible; excluded from ranks':'Every planned run in this view complete'}</div></div></div>`;
+}
+
+const resourceMultiplier=report.resource_policy.gpu_budget_multiplier;
+const extraWorkers=report.resource_policy.gpu_budget_extra_workers;
+const additiveBudget=Number.isInteger(extraWorkers);
+const resourcePolicyKey=additiveBudget?`baseline-plus-${extraWorkers}-max-workers`:`${resourceMultiplier}x`;
+const resourcePolicyTitle=additiveBudget?`Static + ${extraWorkers} × max(worker GPUs)`:`${resourceMultiplier}× Static`;
+const resourcePolicyText=additiveBudget?`the original Static GPU allocation plus ${extraWorkers} × the largest per-worker GPU cost`:`${resourceMultiplier}× the original Static GPU allocation`;
+const workerPolicyText=report.resource_policy.worker_limits ? `Total workers: ${report.resource_policy.worker_limits.min_total}–${report.resource_policy.worker_limits.max_total}, matching the retained campaign.` : 'Minimum: one worker per active pool; maxima follow the GPU ceiling.';
+const resourcePolicyNote=`<b>GPU allowance = ${esc(resourcePolicyText)}.</b> All planners start with the original fleet. ${esc(workerPolicyText)} Active, starting and draining workers share the ceiling.`;
+const poolName=p=>p==='aggregate'?'Shared pool':p==='prefill'?'Prefill':'Decode';
+function setupFor(c){return report.experiment_setup.rows[c.case_id];}
+function initialAllocation(c){
+ const s=setupFor(c),parts=Object.entries(s.initial_workers).map(([p,n])=>`${n} ${p==='aggregate'?'shared':p} ${n===1?'worker':'workers'} × ${s.gpus_per_worker[p]} GPUs`);
+ return parts.join(' + ')+' = '+s.initial_gpus+' GPUs';
+}
+function poolLimits(c){
+ const s=setupFor(c);
+ return Object.keys(s.gpus_per_worker).map(p=>`${poolName(p)}: ${s.min_workers[p]}–${s.max_workers[p]} workers (${s.min_workers[p]*s.gpus_per_worker[p]}–${s.max_workers[p]*s.gpus_per_worker[p]} GPUs)`);
+}
+function totalLimits(c){const s=setupFor(c);return `${s.worker_limits.min_total}–${s.worker_limits.max_total} workers total · ${s.min_gpus}–${s.gpu_budget} GPUs`;}
+function experimentCase(c){return `<div class="experiment-case" data-setup-case="${c.case_id}"><div><b>Initial / Static:</b> ${esc(initialAllocation(c))}</div><div><b>Maximum (${esc(resourcePolicyTitle)}):</b> ${setupFor(c).gpu_budget} GPUs</div>${poolLimits(c).map(t=>`<div>${esc(t)}</div>`).join('')}${c.topology==='disagg'?`<div><b>Combined:</b> ${esc(totalLimits(c))}</div>`:''}</div>`;}
+function experimentSetup(topology=null){
+ const groups=new Map();
+ for(const page of Object.values(report.pages))for(const c of page.cases){
+  if(topology&&c.topology!==topology)continue;
+  const s=setupFor(c), key=JSON.stringify([c.topology,c.topology==='agg'?'both':c.regime,s.initial_workers,s.gpu_budget]);
+  if(!groups.has(key))groups.set(key,c);
+ }
+ return `<section class="panel experiment-setup" id="experiment-setup"><div class="panel-head"><div><h2>GPU policy: ${esc(resourcePolicyTitle)}</h2><p>Every planner starts with the original case fleet. Static keeps it fixed. Dynamic planners share a ceiling of ${esc(resourcePolicyText)}. ${esc(workerPolicyText)}</p></div></div><div class="table-scroll"><table class="setup-table" aria-label="Experiment GPU and worker limits"><thead><tr><th>Experiment</th><th>Static / starting fleet</th><th>Static GPUs</th><th>Maximum GPUs</th><th>Worker bounds</th></tr></thead><tbody>${[...groups.values()].map(c=>{const s=setupFor(c);return `<tr data-setup-group="${c.case_id}"><td>${c.topology==='agg'?'Aggregated · HT & LC':`Disaggregated · ${c.regime}`} · ${c.size}</td><td>${esc(initialAllocation(c))}</td><td>${s.baseline_gpus}</td><td><b>${s.gpu_budget}</b></td><td>${poolLimits(c).map(esc).join('<br>')}</td></tr>`;}).join('')}</tbody></table></div><div class="footnote">Worker maxima are derived from the GPU ceiling. Prefill and decode share that ceiling; their individual maxima cannot be used simultaneously. Active, starting and draining workers all count. GPU-hour scores charge actual allocated resources, including draining workers. Each trace lists its exact fleet and allowance.</div></section>`;
+}
+function methods(){
+ // The Overview shows no GPU policy: its notes say where the limits are. The other tabs state the policy on the page.
+ const notes=[
+  'Rank planners by goodput per GPU within each trace, then average those ranks. Lower mean rank is better.',
+  'Every trace has equal weight. Exact ties share the average rank and split win credit.',
+  'Compare the same completed traces for all six planners: 30 aggregated and 30 disaggregated.',
+  ...(selected?[`Every case has a maximum GPU allowance of ${resourcePolicyText}. Every planner starts with that original fleet.`,workerPolicyText,'Active, starting and draining workers all count against the GPU ceiling. Unused allowance is not billed as GPU usage.']:[])
+ ];
+ const limits=!selected?(dataset_page?'the <a href="datasets.html">Datasets tab</a> lists':'the Aggregated and Disaggregated tabs list')+' every trace’s fleet and GPU limits':`see ${selected==='trace'?'the GPU allowance at the top of this page':'the GPU policy panel above'} and each trace’s allocation`;
+ return `<details class="methodology"><summary>How to read these results</summary><ul>${[...notes,...Object.values(plannerNotes)].map(x=>`<li>${esc(x)}</li>`).join('')}<li>HT is the throughput-focused regime; LC is the latency-focused regime. S and L denote initial worker counts: 2 or 16. GPU counts depend on the topology and prefill/decode split; ${limits}.</li><li>Goodput per GPU is successful requests per second divided by average simulated GPUs over the arrival window. SLO success is the fraction of attempted requests meeting the case's latency objectives.</li></ul><div class="downloads"><a href="validation.json" download>Validation record</a><a href="leaderboards.json" download>Full scoring evidence (JSON)</a></div></details>`;
+}
+function footer(){return `<footer class="footer"><span>Generated ${esc(date)} · Saved CPU simulations · Offline report</span><div class="downloads" style="margin:0"><a href="leaderboard-summary.csv" download>Summary CSV</a>${activePage?`<a href="${csvName}" download>Per-case CSV</a>`:''}</div></footer>`;}
+function overview(){
+ document.title='Planner · Aggregated & disaggregated leaderboards';
+ app.innerHTML=`<div class="hero"><div><div class="eyebrow">60 traces · 6 planners · ${esc(date)}</div><h1>One benchmark.<br>Two serving topologies.</h1><p>Separate leaderboards for aggregated and disaggregated serving, with a shared-case ranking and the raw result behind every score.</p></div><span class="tag">60 CASES · ${report.counts.completed} / ${report.expected} RESULTS VALIDATED</span></div><div class="overview-grid">${Object.entries(report.pages).map(([key,page])=>{
+  const v=page.views.all,winner=v.core.rows[0];
+  return `<article class="overview-card"><span class="tag">${key==='agg'?'A · AGGREGATED':'D · DISAGGREGATED'}</span><h2>${esc(page.title)}</h2><p class="muted small">${key==='agg'?'Prefill and decode share the same workers.':'Prefill and decode use separate worker pools.'}</p><div class="winner">${winner.mean_rank==null?'Awaiting shared cases':esc(winner.name)+noteMark(winner.planner)}</div><p class="small muted">Leads the core comparison · ${number(winner.mean_rank,3)} mean rank</p><div class="table-scroll"><table class="ranking"><thead><tr><th>Controller</th><th>Mean rank ↓</th><th>Completed</th></tr></thead><tbody>${v.core.rows.map((r,i)=>`<tr data-planner="${r.planner}" class="${r.mean_rank!=null&&r.mean_rank===winner.mean_rank?'top':''}"><td>${esc(r.name)}${noteMark(r.planner)}</td><td>${number(r.mean_rank,3)}</td><td>${r.completed} / ${r.expected}</td></tr>`).join('')}</tbody></table></div><p class="small muted" style="margin:17px 0">${v.core.shared_cases.length} shared cases · ${v.counts.completed} / ${v.expected} valid runs · ${v.counts.failed||0} failed</p><a class="primary-link" href="${key==='agg'?'aggregated':'disaggregated'}.html">Open ${key==='agg'?'aggregated':'disaggregated'} leaderboard →</a></article>`;
+ }).join('')}</div><p class="overview-note">Rank by goodput per GPU within each case, then average the ranks. Only cases completed by all ${report.core.length} core planners count. Each leaderboard includes HT / LC views.${noteText()}</p><section aria-labelledby="pareto-heading"><h2 id="pareto-heading">Goodput per GPU against goodput</h2><p class="pareto-intro">${paretoIntro} Each chart shows both for one topology, over all its traces.</p><div class="split">${Object.entries(report.pages).map(([key,page])=>paretoPanel(key,`<h3>${esc(page.title)}</h3>`)).join('')}</div></section>${methods()}${footer()}`;
+ paretoListen();Object.keys(report.pages).forEach(renderPareto);
+}
+function page(){
+ document.title=`Planner · ${activePage.title} leaderboard`;
+ app.innerHTML=`<div class="hero"><div><div class="eyebrow">${selected==='agg'?'A · Aggregated':'D · Disaggregated'} / 30 cases / ${esc(date)}</div><h1>${esc(activePage.title)}</h1><p>${selected==='agg'?'Prefill and decode share workers.':'Prefill and decode use separate worker pools.'} Compare controller efficiency across the same completed traces.</p></div><div class="arch" aria-hidden="true">${selected==='agg'?'<span>Requests →</span><div class="arch-box"><b>Prefill + decode</b>Shared worker pool</div>':'<div class="arch-separate"><div class="arch-box"><b>Prefill</b>Worker pool</div><span>→</span><div class="arch-box"><b>Decode</b>Worker pool</div></div>'}</div></div><div class="filterbar"><div class="segmented" role="group" aria-label="Benchmark regime"><button data-regime="all" aria-pressed="true">All cases</button><button data-regime="HT" aria-pressed="false">HT · throughput</button><button data-regime="LC" aria-pressed="false">LC · latency</button></div><span class="small muted">Rank metric: goodput per simulated GPU</span></div><div id="view-summary"></div><div id="core-ranking"></div>${paretoPanel(selected,`<h2>Goodput per GPU against goodput</h2><p>${paretoIntro} This chart shows both for the traces of the view, or for one of them. A planner’s mean share of requests served within SLO is its SLO success in the leaderboard above.</p>`)}<section class="panel" aria-labelledby="case-heading"><div class="panel-head"><div><h2 id="case-heading">Explore every case</h2><p>Goodput per GPU (requests/s/GPU). Click a case for latency, GPU hours, execution diagnostics and source evidence.</p></div><span class="right-note" id="case-count"></span></div><div class="tools"><input class="search" id="search" type="search" placeholder="Search case ID or dataset…" aria-label="Search cases"><label><input id="attention" type="checkbox"> Only cases with pending or failed runs</label></div><div class="table-scroll"><table class="matrix" aria-label="Per-case controller efficiency"><thead><tr><th>Case / dataset</th>${plannerIds.map(p=>`<th>${esc(report.planners[p])}${p==='knowline31b'?' <span class="badge">KnowLine-31B</span>':p==='static'?' <span class="badge">baseline</span>':''}</th>`).join('')}</tr></thead><tbody id="case-rows"></tbody></table></div><div class="footnote legend"><span><i class="swatch"></i>Best core score, including Static, where all ${report.core.length} completed</span><span>— = not scheduled</span><span>Static = fixed-allocation replay; included in ranks</span></div></section><div id="coverage"></div><div id="failures"></div>${experimentSetup(selected)}${methods()}${footer()}`;
+ document.querySelectorAll('[data-regime]').forEach(button=>button.onclick=()=>{state.regime=button.dataset.regime;update();});
+ document.getElementById('search').oninput=e=>{state.query=e.target.value.toLowerCase();renderCases();};
+ document.getElementById('attention').onchange=e=>{state.attention=e.target.checked;renderCases();};
+ app.addEventListener('click',e=>{const button=e.target.closest('[data-case]');if(button)showCase(button.dataset.case);});
+ paretoListen();
+ update();
+}
+function update(){
+ const view=activePage.views[state.regime];
+ document.querySelectorAll('[data-regime]').forEach(button=>button.setAttribute('aria-pressed',String(button.dataset.regime===state.regime)));
+ document.getElementById('view-summary').innerHTML=stats(view);
+ const excluded=view.core.excluded_cases;
+ document.getElementById('core-ranking').innerHTML=`<section class="panel"><div class="panel-head"><div><h2>Core leaderboard</h2><p>${regimeLabel()} · ${report.core.map(p=>esc(report.planners[p])).join(", ")} on ${view.core.shared_cases.length} shared cases. Lower mean rank is better; every case has equal weight.</p></div><div class="right-note">Rank range<br><b>1 best → ${report.core.length}</b></div></div>${rankTable(view.core)}<div class="footnote ${excluded.length?'warning':''}">${excluded.length?`Excluded from all ${report.core.length} planners’ ranks: ${excluded.map(c=>`<button class="case-button" data-case="${c}">${c}</button>`).join(', ')}. A failed run removes that case from the shared comparison.`:'All cases in this view are complete for every core controller.'} Wins split credit for exact ties. SLO success is averaged across the same shared cases.${noteText()}</div></section>`;
+ renderPareto(selected);renderCases();renderFailures();
+}
+function filteredCases(){return activePage.cases.filter(c=>(state.regime==='all'||c.regime===state.regime)&&(!state.attention||isIncomplete(c))&&(!state.query||`${c.case_id} ${c.dataset} ${c.source_id}`.toLowerCase().includes(state.query)));}
+function renderCases(){
+ const cases=filteredCases();
+ document.getElementById('case-count').textContent=`${cases.length} cases shown`;
+ document.getElementById('case-rows').innerHTML=cases.length?cases.map(c=>{
+  const complete=!isIncomplete(c),best=complete?Math.max(...report.core.map(p=>c.rows[p].metrics.goodput_per_gpu)):null;
+  return `<tr><td><button class="case-button mono" data-case="${c.case_id}">${c.case_id} ↗</button><div class="dataset">${esc(c.dataset)}</div>${experimentCase(c)}</td>${plannerIds.map(p=>{const r=c.rows[p];if(r.status==='not_scheduled')return '<td class="muted" title="Not scheduled on this trace">—</td>';if(r.status!=='completed')return `<td><span class="badge fail" title="${esc(errorMessage(r))}">${failureLabel(r)}</span></td>`;return `<td class="${report.core.includes(p)&&complete&&r.metrics.goodput_per_gpu===best?'best':''}" title="${esc(r.source)} · SLO success ${percent(r.metrics.good_rate)}">${score(r.metrics.goodput_per_gpu)}</td>`;}).join('')}</tr>`;
+ }).join(''):'<tr><td colspan="${plannerIds.length+1}" class="empty">No cases match these filters.</td></tr>';
+}
+function renderFailures(){
+ const issues=report.issues.filter(r=>r.case_id.startsWith(activePage.prefix+'-')&&(state.regime==='all'||r.case_id.includes('-'+state.regime+'-')));
+ document.getElementById('failures').innerHTML=issues.length?`<section class="panel"><div class="panel-head"><div><h2>Pending or failed runs</h2><p>These runs have no valid final score. Their cases are excluded from the shared core ranking.</p></div><span class="pill">${issues.length} runs</span></div><div class="failure-list">${issues.map(r=>`<div class="failure"><div><button class="case-button mono" data-case="${r.case_id}">${r.case_id}</button> <b>· ${esc(r.name)}</b> <span class="badge fail">${failureLabel(r)}</span><p>${esc(errorMessage(r))}</p><p>${esc(r.source)}</p></div><div class="failure-diagnostic"><b>${hours(r.execution.wall_time_s)}</b> elapsed<br><b>${r.execution.peak_rss_mb==null?'—':number(r.execution.peak_rss_mb/1024,1)+' GiB'}</b> peak RAM</div></div>`).join('')}</div></section>`:'';
+}
+function staticDetails(c){
+ if(c.rows.static?.status!=='completed')return "";
+ return `<p class="small muted" style="margin:14px 0 23px">Static holds ${number(c.rows.static.runtime.simulated_gpus,0)} simulated GPUs fixed for the full trace. Every tab uses the same validated replay for scores, good rate and latency. AISimulate version: ${esc(c.rows.static.provenance.aisimulate_version)}.</p>`;
+}
+function decisionDetails(c){
+ const r=c.rows.knowline31b,d=r.decision_summary,m=r.decision_model;
+ if(!d||!m)return '';
+ return `<h3>KnowLine decision model</h3><p class="small muted">${esc(m.model)} chooses worker scaling actions when multiple choices are feasible. ${d.calls===0&&d.forced_decisions>0?'This case permits only one fleet, so its actions are fixed by the resource limits and require no model calls. ':''}The scores above describe the simulated serving workload. Model inference time is measured separately and is excluded from the simulation clock.</p><div class="case-specs" style="margin-top:15px"><div><b>Model decisions</b>${number(d.calls,0)}</div><div><b>Actions fixed by resource limits</b>${number(d.forced_decisions??0,0)}</div><div><b>Decision errors</b>${number(d.errors,0)}</div><div><b>Median decision latency</b>${number(d.p50_wall_latency_s,3)} s</div><div><b>P95 decision latency</b>${number(d.p95_wall_latency_s,3)} s</div><div><b>Total model-call time</b>${hours(d.total_wall_latency_s)}</div></div>`;
+}
+function showCase(id){
+ document.getElementById('case-dialog').classList.remove('diagnosis-dialog');
+ let c=(selected==='latency'?Object.values(report.pages).flatMap(p=>p.cases):activePage.cases).find(x=>x.case_id===id);if(!c)return;
+ if(selected==='latency')c={...c,rows:{...c.rows,static:latencyResult(c,'static')}};
+ document.getElementById('case-title').textContent=c.case_id+' · '+c.dataset;
+ document.getElementById('case-subtitle').textContent=`${report.pages[c.topology].title} · ${c.regime==='HT'?'Throughput-focused':'Latency-focused'} · ${c.size} initial deployment`;
+ const cell=(r,k,formatter=number)=>r.status==='completed'?formatter(r.metrics[k]):'—';
+ document.getElementById('case-content').innerHTML=`<div class="case-specs"><div><b>Trace window</b>${hours(c.duration_s)}</div><div><b>Requests</b>${number(c.requests,0)}</div><div><b>TTFT objective</b>${number(c.ttft_ms,0)} ms</div><div><b>ITL objective</b>${number(c.itl_ms,0)} ms</div></div><div style="margin-bottom:20px">${experimentCase(c)}</div>${trace_page?`<p><a class="primary-link" href="traces.html#${c.case_id}">All metrics and behavior over time →</a></p>`:''}<div class="table-scroll"><table class="detail-table"><thead><tr><th>Controller</th><th>Status</th><th>Goodput / GPU ↑</th><th>Goodput (req/s)</th><th>SLO success</th><th>GPU hours</th><th>P99 TTFT (ms)</th></tr></thead><tbody>${plannerIds.map(p=>{const r=c.rows[p];return `<tr data-planner="${p}"><td><b>${esc(r.name)}</b></td><td>${r.status==='completed'?'Completed':r.status==='not_scheduled'?'Not scheduled':`<span class="badge fail">${failureLabel(r)}</span>`}</td><td>${cell(r,'goodput_per_gpu',score)}</td><td>${cell(r,'goodput_rps',score)}</td><td>${cell(r,'good_rate',percent)}</td><td>${cell(r,'gpu_hours')}</td><td>${cell(r,'p99_ttft_ms')}</td></tr>`;}).join('')}</tbody></table></div>${staticDetails(c)}${decisionDetails(c)}<h3>Execution resources</h3><p class="small muted">Wall time and peak RAM describe the CPU simulation process. GPU hours above describe the simulated serving deployment.</p>${plannerIds.filter(p=>c.rows[p].status!=='not_scheduled').map(p=>{const r=c.rows[p],ex=r.execution||{};return `<details class="evidence"><summary><b>${esc(r.name)}</b> · ${hours(ex.wall_time_s)} elapsed · ${ex.peak_rss_mb==null?'—':number(ex.peak_rss_mb/1024,1)+' GiB'} peak RAM</summary>${r.error?`<p class="small" style="color:var(--warn);margin-top:12px">${esc(errorMessage(r))}</p>`:''}<pre>${esc(JSON.stringify({source_sha256:r.source_sha256,execution:r.execution,decision_model:r.decision_model,decision_summary:r.decision_summary,trace_sha256:r.trace_sha256,derived_metrics:r.derived_metrics},null,2))}</pre></details>`;}).join('')}`;
+ document.getElementById('case-dialog').showModal();
+}
+const latencyPolicy = Object.freeze({meanWarning:1,meanSevere:5,goodWarning:.5,goodSevere:.2});
+function latencyBand(ratio){return ratio>=latencyPolicy.meanSevere?'severe':ratio>latencyPolicy.meanWarning?'over':'';}
+function goodRateBand(rate){return rate<latencyPolicy.goodSevere?'severe':rate<=latencyPolicy.goodWarning?'over':'';}
+function latencyAssessment(goodRate,ttftRatio,itlRatio){
+ const validGood=Number.isFinite(goodRate)&&goodRate>=0&&goodRate<=1;
+ const measures=[['Mean TTFT',ttftRatio],['Mean ITL',itlRatio]];
+ const missing=!validGood||measures.some(([,ratio])=>!Number.isFinite(ratio)||ratio<0);
+ const signals=[];
+ if(validGood)signals.push({band:goodRateBand(goodRate),reason:`Good rate ${number(goodRate*100,4)}%`});
+ for(const [name,ratio] of measures)if(Number.isFinite(ratio)&&ratio>=0)signals.push({band:latencyBand(ratio),reason:`${name} ${number(ratio,4)}× SLO`});
+ const band=signals.some(s=>s.band==='severe')?'severe':signals.some(s=>s.band==='over')?'over':missing?'missing':'';
+ const reasons=signals.filter(s=>s.band).map(s=>s.reason);
+ if(!reasons.length&&!missing)reasons.push('Good rate > 50%; both means ≤ 1× SLO');
+ if(missing)reasons.push('Incomplete metrics; available metrics can trigger an alert, but cannot clear the cell');
+ return {band,missing,label:{severe:'Red',over:'Yellow',missing:'Incomplete','':'No alert'}[band],reason:reasons.join('; ')};
+}
+function latencyMetric(value,objective,label){
+ if(!Number.isFinite(value)||value<0)return `<div class="latency-line"><span class="latency-label">${label}</span><span class="latency-value latency-unreported">— not reported</span></div>`;
+ const ratio=value/objective;
+ return `<div class="latency-line" data-metric="${label.toLowerCase()}" data-value="${value}" data-ratio="${ratio}"><span class="latency-label">${label}</span><span class="latency-value">${number(value,1)} ms</span><span class="latency-ratio ${latencyBand(ratio)}" title="Mean ${label} / ${number(objective,0)} ms SLO">${number(ratio,2)}×</span></div>`;
+}
+function latencyResult(c,p){return p==='static'&&report.static_latency?.rows[c.case_id]||c.rows[p];}
+function assessMetrics(c,m){
+ const ratios=[['mean_ttft_ms','ttft_ms'],['mean_itl_ms','itl_ms']].map(([metric,slo])=>Number.isFinite(m[metric])&&m[metric]>=0?m[metric]/c[slo]:null);
+ return latencyAssessment(m.good_rate,...ratios);
+}
+function latencyCell(c,p,row=latencyResult(c,p)){
+ const m=row.metrics;
+ if(row.status!=='completed')return `<td data-case="${c.case_id}" data-planner="${p}" class="latency-missing"><span class="badge fail">${esc(row.status)}</span><div class="dataset">Metrics unavailable</div></td>`;
+ const health=assessMetrics(c,m),validGood=Number.isFinite(m.good_rate)&&m.good_rate>=0&&m.good_rate<=1;
+ return `<td data-case="${c.case_id}" data-planner="${p}" data-health="${health.band||'clear'}" data-incomplete="${health.missing}" title="${esc(health.reason)}" class="${health.band?'latency-'+health.band:''}"><div class="latency-line"><span class="latency-label">Good</span><span class="latency-good ${validGood?goodRateBand(m.good_rate):''}" data-good-rate="${validGood?m.good_rate:''}">${validGood?percent(m.good_rate):'—'}</span><span class="latency-health ${health.band}">${health.label}${health.missing&&health.band!=='missing'?' *':''}</span></div>${latencyMetric(m.mean_ttft_ms,c.ttft_ms,'TTFT')}${latencyMetric(m.mean_itl_ms,c.itl_ms,'ITL')}${health.band==='severe'&&report.diagnostics?.rows[c.case_id+'-'+p]?`<button class="diagnose-button" data-diagnose-case="${c.case_id}" data-diagnose-planner="${p}" aria-haspopup="dialog" aria-label="Diagnose ${esc(report.planners[p])} on ${c.case_id}">Diagnose ↗</button>`:''}</td>`;
+}
+function showDiagnosis(caseId,planner){
+ const c=Object.values(report.pages).flatMap(p=>p.cases).find(c=>c.case_id===caseId);
+ const diagnosis=report.diagnostics?.rows[caseId+'-'+planner];
+ if(!c||!diagnosis)return;
+ const m=latencyResult(c,planner).metrics,dialog=document.getElementById('case-dialog');
+ document.getElementById('case-title').textContent=report.planners[planner]+' · '+caseId;
+ document.getElementById('case-subtitle').textContent=c.dataset+' · '+report.pages[c.topology].title+' · Red result';
+ document.getElementById('case-content').innerHTML=`<p class="diagnosis-text">${esc(diagnosis.summary)}</p><div class="case-specs"><div><b>Good rate</b>${percent(m.good_rate)}</div><div><b>Mean TTFT / ${number(c.ttft_ms,0)} ms SLO</b>${number(m.mean_ttft_ms,1)} ms · ${number(m.mean_ttft_ms/c.ttft_ms,2)}×</div><div><b>Mean ITL / ${number(c.itl_ms,0)} ms SLO</b>${number(m.mean_itl_ms,1)} ms · ${number(m.mean_itl_ms/c.itl_ms,2)}×</div></div><p class="diagnosis-note">${esc(diagnosis.note)}</p>`;
+ dialog.classList.add('diagnosis-dialog');
+ dialog.showModal();
+}
+function latencySummaryCounts(){
+ const result={},total={yellow:0,red:0,clear:0,missing:0,count:0};
+ for(const topology of ['disagg','agg']){
+  const counts={yellow:0,red:0,clear:0,missing:0,count:0};
+  for(const c of report.pages[topology].cases)for(const p of report.core){
+   const band=assessMetrics(c,latencyResult(c,p).metrics).band;
+   counts[band==='severe'?'red':band==='over'?'yellow':band==='missing'?'missing':'clear']++;
+   counts.count++;
+  }
+  result[topology]=counts;
+  for(const key of Object.keys(total))total[key]+=counts[key];
+ }
+ return {...result,total};
+}
+function latencySummary(){
+ const counts=latencySummaryCounts();
+ return `<section class="panel" id="latency-summary"><div class="panel-head"><div><h2>Results at a glance</h2><p>Whole benchmark · 6 planners × 30 traces × 2 topologies = ${counts.total.count} results. Each result counts once; red overrides yellow.</p></div></div><div class="table-scroll"><table aria-label="Latency color summary for all results"><thead><tr><th scope="col">Topology</th><th scope="col">Yellow</th><th scope="col">Red</th><th scope="col">No alert</th>${counts.total.missing?'<th scope="col">Incomplete</th>':''}</tr></thead><tbody>${[['disagg','Disaggregated'],['agg','Aggregated'],['total','Total: '+counts.total.count]].map(([key,label])=>`<tr data-summary="${key}"${key==='total'?' style="font-weight:700;background:#f7f9f8"':''}><th scope="row">${label}</th><td style="color:var(--warn)">${counts[key].yellow}</td><td style="color:#a32222">${counts[key].red}</td><td>${counts[key].clear}</td>${counts.total.missing?`<td>${counts[key].missing}</td>`:''}</tr>`).join('')}</tbody></table></div></section>`;
+}
+function traceRanges(suffixes){
+ return ['S','L'].flatMap(prefix=>{
+  const values=[...new Set(suffixes.filter(s=>s.startsWith(prefix)).map(s=>Number(s.slice(1))))].sort((a,b)=>a-b),ranges=[];
+  const label=n=>prefix+String(n).padStart(2,'0');
+  for(let i=0;i<values.length;i++){
+   const start=values[i];let end=start;
+   while(values[i+1]===end+1)end=values[++i];
+   ranges.push(label(start)+(end===start?'':'–'+label(end)));
+  }
+  return ranges;
+ }).join(' · ');
+}
+function latencyGuide(){
+ const groups=new Map();
+ for(const page of Object.values(report.pages))for(const c of page.cases){
+  const key=`${c.regime}:${c.ttft_ms}:${c.itl_ms}`;
+  if(!groups.has(key))groups.set(key,{regime:c.regime,ttft:c.ttft_ms,itl:c.itl_ms,cases:[]});
+  groups.get(key).cases.push(c.case_id);
+ }
+ return `<section class="panel latency-guide" id="latency-guide"><div class="panel-head"><div><h2>SLA / SLO limits</h2><p>Saved per-request latency limits, shared by aggregated (A) and disaggregated (D) traces. Every trace column repeats its own limits.</p></div></div><div class="latency-slo-grid">${[...groups.values()].map(g=>`<div class="latency-slo-card" data-slo-regime="${g.regime}" data-ttft="${g.ttft}" data-itl="${g.itl}" data-traces="${g.cases.join(',')}"><b>${g.regime==='HT'?'HT · Throughput-focused':'LC · Latency-focused'}</b><div class="mono">${traceRanges(g.cases.map(id=>id.split('-').at(-1)))}</div><div>TTFT ≤ <strong>${number(g.ttft,0)} ms</strong></div><div>Request-mean ITL ≤ <strong>${number(g.itl,0)} ms</strong></div></div>`).join('')}</div><div class="panel-head" style="padding-top:0"><div><h3>How cell colors are decided</h3><p>Evaluate good rate, mean TTFT / SLO and mean ITL / SLO separately, then use the worst color. Red always overrides yellow.</p></div></div><div class="latency-rules"><div class="latency-rule severe"><b>Red</b>Good rate &lt; ${number(latencyPolicy.goodSevere*100,0)}%, or either mean ≥ ${latencyPolicy.meanSevere}× its SLO.</div><div class="latency-rule over"><b>Yellow · if no red rule applies</b>Good rate ${number(latencyPolicy.goodSevere*100,0)}–${number(latencyPolicy.goodWarning*100,0)}% inclusive, or either mean &gt; ${latencyPolicy.meanWarning}× and &lt; ${latencyPolicy.meanSevere}× its SLO.</div><div class="latency-rule"><b>No alert · all three metrics required</b>Good rate &gt; ${number(latencyPolicy.goodWarning*100,0)}% and both means ≤ ${latencyPolicy.meanWarning}× their SLOs.</div></div><div class="footnote">These are display thresholds; “No alert” does not mean every request meets SLO. Good rate is the percentage of attempted requests meeting the saved scoring contract. Missing metrics remain unavailable: known values may trigger red/yellow (*), otherwise the cell is gray. Hover over a cell for the triggered rules.</div></section>`;
+}
+function renderLatencyTables(){
+ document.querySelectorAll('[data-regime]').forEach(button=>button.setAttribute('aria-pressed',String(button.dataset.regime===state.regime)));
+ document.getElementById('latency-tables').innerHTML=['disagg','agg'].map(topology=>{
+  const page=report.pages[topology],cases=page.cases.filter(c=>(state.regime==='all'||c.regime===state.regime)&&(!state.query||`${c.case_id} ${c.dataset} ${c.source_id}`.toLowerCase().includes(state.query)));
+  return `<section class="panel" id="latency-${topology}"><div class="panel-head"><div><h2>${esc(page.title)}</h2><p>Rows: planners · Columns: traces · Each cell: good rate, mean TTFT and mean ITL</p></div><span class="right-note">${cases.length} traces · ${report.core.length} planners</span></div><div class="table-scroll latency-scroll" tabindex="0" role="region" aria-label="${esc(page.title)} latency table; scroll horizontally for all traces">${cases.length?`<table class="latency-table" aria-label="${esc(page.title)} good rate and mean latency by planner and trace"><thead><tr><th scope="col">Planner<span class="dataset" style="display:block">Mean latency · ms<br>Badge = × trace SLO</span></th>${cases.map(c=>`<th scope="col" data-trace="${c.case_id}"><button class="case-button mono" data-case="${c.case_id}">${c.case_id} ↗</button><div class="dataset">${esc(c.dataset)}</div>${experimentCase(c)}<div class="latency-objectives">SLO: TTFT ${number(c.ttft_ms,0)} ms · ITL ${number(c.itl_ms,0)} ms</div></th>`).join('')}</tr></thead><tbody>${report.core.map(p=>`<tr data-planner="${p}"><th scope="row">${esc(report.planners[p])}${noteMark(p)}${p==='static'&&report.static_latency?'<div class="dataset">Latency evaluation</div>':''}</th>${cases.map(c=>latencyCell(c,p)).join('')}</tr>`).join('')}</tbody></table>`:'<p class="empty">No traces match these filters.</p>'}</div><div class="footnote">Scroll horizontally to see every trace. Planner names stay visible. Click Diagnose in a red cell for a brief explanation. Click a trace ID for its saved result details.</div></section>`;
+ }).join('');
+}
+function latencyPage(){
+ document.title='Planner · Latency & SLO';
+ app.innerHTML=`<div class="hero"><div><div class="eyebrow">60 traces / 6 planners / serving latency</div><h1>Latency &amp; SLO</h1><p>Good rate measures how many requests meet the objectives. Mean TTFT and ITL show the magnitude of latency degradation.</p></div><span class="tag">360 PLANNER / TRACE RESULTS</span></div>${latencySummary()}${latencyGuide()}${experimentSetup()}<div class="latency-intro"><p>Each cell shows good rate, mean TTFT and mean ITL in milliseconds, plus latency / SLO multiples. Static uses the same current validated replay in every tab. Each completed result supplies its good rate and latency measurements; pending cells remain blank. Per-metric colors show each signal; the cell color shows the worst signal.${noteText()}</p></div><div class="filterbar"><div class="segmented" role="group" aria-label="Benchmark regime"><button data-regime="all" aria-pressed="true">All traces</button><button data-regime="HT" aria-pressed="false">HT</button><button data-regime="LC" aria-pressed="false">LC</button></div><input class="search" id="latency-search" type="search" placeholder="Search trace ID or dataset…" aria-label="Search traces in both latency tables"></div><div id="latency-tables"></div><div class="downloads" style="margin-bottom:20px"><a href="static-latency-runs.csv" download>Static rerun metrics (CSV)</a></div>${footer()}`;
+ document.querySelectorAll('[data-regime]').forEach(button=>button.onclick=()=>{state.regime=button.dataset.regime;renderLatencyTables();});
+ document.getElementById('latency-search').oninput=e=>{state.query=e.target.value.toLowerCase();renderLatencyTables();};
+ app.addEventListener('click',e=>{const diagnosis=e.target.closest('button[data-diagnose-case]');if(diagnosis){showDiagnosis(diagnosis.dataset.diagnoseCase,diagnosis.dataset.diagnosePlanner);return;}const button=e.target.closest('button[data-case]');if(button)showCase(button.dataset.case);});
+ renderLatencyTables();
+}
+
+const allCases = Object.values(report.pages).flatMap(p=>p.cases);
+const traceStyle = {mpc:{color:'#0072B2'},planner:{color:'#009E73'},keda:{color:'#E69F00'},reactive:{color:'#CC79A7'},static:{color:'#5f6b73',dash:[6,4]},knowline31b:{color:'#D55E00'}};
+// A planner without a color of its own is drawn in a spare one, so a new planner still has its pages.
+plannerIds.filter(p=>!traceStyle[p]).forEach((p,i)=>{traceStyle[p]={color:['#56B4E9','#7A5230','#000000'][i%3]};});
+const traceState = {caseId:null,hidden:new Set(),log:false,fit:true,mode:'zoom',view:null,hover:null,drag:null,nav:null,frame:0,panels:[],data:null};
+const traceTickSteps = [1,2,5,10,15,30,60,120,300,600,900,1800,3600,7200,10800,21600,43200,86400,172800];
+const traceMargin = {left:62,right:12,top:8};
+const traceSwatch = p=>`<i class="trace-line${traceStyle[p].dash?' dashed':''}" style="--c:${traceStyle[p].color}"></i>`;
+const traceTimeline = (c,p)=>traces.timelines[c.case_id+'-'+p];
+function traceOrder(c){
+ const value=p=>c.rows[p].metrics.goodput_per_gpu;
+ const done=plannerIds.filter(p=>c.rows[p].status==='completed').sort((a,b)=>value(b)-value(a)||report.planners[a].localeCompare(report.planners[b]));
+ const ranks={};
+ for(let start=0;start<done.length;){
+  let end=start+1;
+  while(end<done.length&&value(done[end])===value(done[start]))end++;
+  for(let i=start;i<end;i++)ranks[done[i]]=(start+1+end)/2;
+  start=end;
+ }
+ return {order:[...done,...plannerIds.filter(p=>!done.includes(p))],ranks,best:done.length?value(done[0]):null};
+}
+function traceLeaderboard(c){
+ const {order,ranks,best}=traceOrder(c);
+ const ms=value=>number(value,value>=1000?0:1);
+ const ratio=(value,objective)=>value==null?'':`<span class="latency-ratio ${latencyBand(value/objective)}" title="Mean / ${number(objective,0)} ms SLO">${number(value/objective,2)}×</span>`;
+ const columns=[['Rank','','Rank by goodput per GPU on this trace; exact ties share the average rank'],['Planner','',''],['Goodput / GPU ↑','req/s per GPU','Requests per second that met both latency objectives, per average simulated GPU. The ranking metric.'],['Good rate','of requests','Share of attempted requests that met both latency objectives'],['Goodput','req/s','Requests per second that met both latency objectives'],['GPU hours','simulated','Simulated GPU hours over the trace window, including starting and draining workers'],['Avg GPUs','','GPU hours divided by the trace window'],['Mean TTFT','ms · × SLO','Mean time to first token, and its multiple of the TTFT objective'],['P95 TTFT','ms',''],['P99 TTFT','ms',''],['Mean ITL','ms · × SLO','Request-mean inter-token latency, and its multiple of the ITL objective'],['P95 E2E','s','95th percentile of end-to-end request latency'],['Oscillations','','Scaling reversals: a pool scaled one way and then back'],['Scale events','','Changes of the worker count of a pool'],['SLO status','','Same colors as the Latency & SLO tab']];
+ const rows=order.map(p=>{
+  const r=c.rows[p],m=r.metrics,d=traces.details[c.case_id+'-'+p]||{},name=`<span class="trace-name">${traceSwatch(p)}<span>${esc(report.planners[p])}${noteMark(p)}</span></span>`;
+  if(r.status!=='completed')return `<tr data-planner="${p}"><td>—</td><td>${name}</td><td colspan="${columns.length-2}" style="text-align:left"><span class="badge fail">${failureLabel(r)}</span> ${esc(errorMessage(r))}</td></tr>`;
+  const health=assessMetrics(c,m);
+  return `<tr data-planner="${p}" data-rank="${ranks[p]}" class="${m.goodput_per_gpu===best?'top':''}"><td><span class="place">${number(ranks[p],Number.isInteger(ranks[p])?0:1)}</span></td><td>${name}</td><td><b>${score(m.goodput_per_gpu)}</b></td><td class="latency-good ${goodRateBand(m.good_rate)}">${percent(m.good_rate)}</td><td>${score(m.goodput_rps)}</td><td>${number(m.gpu_hours,1)}</td><td>${number(d.average_gpus,1)}</td><td>${ms(m.mean_ttft_ms)}${ratio(m.mean_ttft_ms,c.ttft_ms)}</td><td>${ms(d.p95_ttft_ms)}</td><td>${ms(m.p99_ttft_ms)}</td><td>${number(m.mean_itl_ms,2)}${ratio(m.mean_itl_ms,c.itl_ms)}</td><td>${number(d.p95_e2e_latency_ms==null?null:d.p95_e2e_latency_ms/1000,2)}</td><td>${number(d.oscillation_count,0)}</td><td>${number(d.scale_events,0)}</td><td><span class="latency-health ${health.band}" title="${esc(health.reason)}">${health.label}</span></td></tr>`;
+ }).join('');
+ return `<section class="panel" id="trace-leaderboard"><div class="panel-head"><div><h2>Leaderboard · ${c.case_id}</h2><p>Ranked by goodput per GPU on this trace; higher is better. All ${plannerIds.length} planners replay the same ${number(c.requests,0)} requests under the same GPU ceiling.</p></div><span class="right-note">TTFT ≤ ${number(c.ttft_ms,0)} ms<br>ITL ≤ ${number(c.itl_ms,0)} ms</span></div><div class="table-scroll"><table class="ranking detail-table trace-table" aria-label="Planner results on ${c.case_id}"><thead><tr>${columns.map(([label,unit,title])=>`<th${title?` title="${esc(title)}"`:''}>${label}${unit?`<span>${unit}</span>`:''}</th>`).join('')}</tr></thead><tbody>${rows}</tbody></table></div><div class="footnote">Latency badges are multiples of this trace’s objective. GPU hours and average GPUs are simulated. Oscillations and scale events count worker changes; Static holds its fleet fixed.${noteText()}</div></section>`;
+}
+// Arriving requests per second in each time bucket of a trace, at the middle of the bucket. The last bucket can be shorter.
+function arrivalRates(c,saved){
+ const width=saved.bucket_s,span=i=>Math.min(width,c.duration_s-i*width);
+ return {width,x:saved.counts.map((_,i)=>i*width+span(i)/2),rates:saved.counts.map((v,i)=>v/span(i))};
+}
+function traceData(c){
+ const saved=traces.arrivals[c.case_id],{width,x,rates}=arrivalRates(c,saved),setup=setupFor(c);
+ const lines={};
+ for(const p of plannerIds){
+  if(c.rows[p].status!=='completed')continue;
+  const series=traceTimeline(c,p);
+  if(series)lines[p]={series,measured:true};
+  else if(p==='static'){
+   const fleet=setup.initial_workers,flat=value=>saved.counts.map(()=>value);
+   lines[p]={series:{ready_prefill:flat(fleet.prefill??0),ready_decode:flat(fleet.decode??fleet.aggregate),gpus:flat(setup.baseline_gpus)},measured:false};
+  }
+ }
+ return {width,count:saved.counts.length,x,arrivals:rates,lines,setup};
+}
+function tracePanels(c,data){
+ const shown=plannerIds.filter(p=>data.lines[p]&&!traceState.hidden.has(p));
+ const per=(key,title,unit,options={})=>({key,title,unit,...options,lines:shown.filter(p=>data.lines[p].series[key]?.some(v=>v!=null)).map(p=>({planner:p,values:options.scale?data.lines[p].series[key].map(v=>v==null?null:v*options.scale):data.lines[p].series[key]}))});
+ const fleet=c.topology==='disagg'?[per('ready_prefill','Ready prefill workers','workers'),per('ready_decode','Ready decode workers','workers')]:[per('ready_decode','Ready workers','workers')];
+ return [{key:'arrivals',title:'Arriving requests',unit:'req/s',lines:[{planner:null,values:data.arrivals}]},per('queued','Requests in queue','requests',{log:true}),per('ttft_ms','TTFT','ms',{log:true,reference:c.ttft_ms,referenceLabel:'SLO'}),per('itl_ms','ITL','ms',{log:true,reference:c.itl_ms,referenceLabel:'SLO'}),per('kv_utilization','KV cache utilization','%',{scale:100}),per('cache_reuse','Prefix cache reuse','%',{scale:100}),...fleet,per('gpus','Provisioned GPUs','GPUs',{reference:data.setup.gpu_budget,referenceLabel:'Ceiling'})].filter(panel=>panel.lines.length);
+}
+function traceSteps(span,choices){
+ const power=10**Math.floor(Math.log10(span)),step=choices.map(m=>m*power).find(s=>span/s<=6)??10*power;
+ return step;
+}
+// The period shown; `view` is null for the whole trace. A zoom stops at four points of the saved series.
+function traceWindow(){return traceState.view||[0,traceCase().duration_s];}
+function traceSetView(from,to){
+ const full=traceCase().duration_s,span=Math.min(full,Math.max(traceState.data.width*4,to-from));
+ const start=Math.min(full-span,Math.max(0,from+(to-from-span)/2));
+ traceState.view=span>=full*(1-1e-9)?null:[start,start+span];
+ traceControls();traceRedraw();
+}
+function traceZoom(factor,anchor){
+ const [x0,x1]=traceWindow(),span=Math.min(traceCase().duration_s,Math.max(traceState.data.width*4,(x1-x0)*factor));
+ const at=anchor??(x0+x1)/2,start=at-(at-x0)*span/(x1-x0);
+ traceSetView(start,start+span);
+}
+function tracePan(seconds){const [x0,x1]=traceWindow();traceSetView(x0+seconds,x1+seconds);}
+function traceTicks(c,x0,x1,room){
+ const step=traceTickSteps.find(s=>(x1-x0)/s<=room)??traceTickSteps.at(-1),ticks=[];
+ for(let t=Math.ceil(x0/step-1e-9)*step;t<=x1+step*1e-9;t+=step)ticks.push(t);
+ const label=step%86400===0?t=>t/86400+' d':step%3600===0&&c.duration_s<=2*86400?t=>t/3600+' h':step%60===0&&c.duration_s<=3*3600?t=>t/60+' min':t=>traceClock(t,step%60!==0);
+ return {ticks,label};
+}
+function traceClock(seconds,withSeconds=true){
+ const s=Math.round(seconds),days=Math.floor(s/86400),two=v=>String(v).padStart(2,'0');
+ return (days?days+'d ':'')+two(Math.floor(s%86400/3600))+':'+two(Math.floor(s%3600/60))+(withSeconds?':'+two(s%60):'');
+}
+function traceLength(seconds){
+ // Two units at most, rounded to the smaller one: 7,199 s is 2 h, not 1 h 59 min.
+ const units=[[86400,'d'],[3600,'h'],[60,'min'],[1,'s']],fine=units[Math.min(3,units.findIndex(([size])=>seconds>=size)+1)][0],s=Math.round(seconds/fine)*fine;
+ return units.map(([size,unit],i)=>[Math.floor((i?s%units[i-1][0]:s)/size),unit]).filter(([n])=>n).map(([n,unit])=>n+' '+unit).join(' ')||'0 s';
+}
+function traceControls(){
+ const c=traceCase(),view=traceState.view,[x0,x1]=traceWindow(),charts=document.getElementById('trace-charts');
+ const set=(id,off)=>{const button=document.getElementById(id);if(off&&document.activeElement===button)charts.focus({preventScroll:true});button.disabled=off;};
+ set('trace-reset',!view);set('trace-out',!view);set('trace-in',x1-x0<=traceState.data.width*4*(1+1e-9));set('trace-left',x0<=0);set('trace-right',x1>=c.duration_s);
+ document.getElementById('trace-range').textContent=view?`${traceClock(x0)} – ${traceClock(x1)} (${traceLength(x1-x0)})`:`Whole trace (${traceLength(c.duration_s)})`;
+}
+function traceRedraw(){if(!traceState.frame)traceState.frame=requestAnimationFrame(()=>{traceState.frame=0;drawTrace();});}
+const traceValue = v=>v==null?'—':v>=1e6?number(v/1e6,2)+'M':v>=1e4?number(v/1e3,1)+'k':number(v,v>=100?0:v>=10?1:2);
+const traceTick = v=>v>=1e6?v/1e6+'M':v>=1e4?v/1e3+'k':v.toLocaleString('en-US',{maximumFractionDigits:6});
+function traceScale(panel){
+ // Fitted to the period shown, with one point beyond each end so the lines enter and leave inside the range.
+ const data=traceState.data,[x0,x1]=traceWindow(),fit=traceState.fit&&traceState.view;
+ const values=panel.lines.flatMap(l=>fit?l.values.slice(Math.max(0,Math.floor(x0/data.width)-1),Math.floor(x1/data.width)+2):l.values).filter(v=>v!=null),most=Math.max(0,...values);
+ const top=Math.max(most,panel.reference&&panel.reference<=Math.max(most,1e-9)*4?panel.reference:0)||1;
+ if(traceState.log&&panel.log){
+  const positive=values.filter(v=>v>0),high=Math.ceil(Math.log10(Math.max(top,1e-9))-1e-9),low=Math.max(high-6,Math.floor(Math.log10(positive.length?Math.min(...positive):top/10)+1e-9));
+  const lo=low===high?low-1:low,ticks=[];
+  for(let e=lo;e<=high;e++)ticks.push(10**e);
+  return {ticks,position:v=>(Math.log10(Math.max(v,10**lo))-lo)/(high-lo)};
+ }
+ const step=traceSteps(top*1.05,[1,2,2.5,5]),limit=Math.ceil(top*1.05/step-1e-9)*step,ticks=[];
+ for(let v=0;v<=limit+step*1e-9;v+=step)ticks.push(v);
+ return {ticks,position:v=>v/limit};
+}
+function traceCanvas(canvas){
+ const ratio=window.devicePixelRatio||1,w=canvas.clientWidth,h=canvas.clientHeight,W=Math.round(w*ratio),H=Math.round(h*ratio);
+ if(canvas.width!==W||canvas.height!==H){canvas.width=W;canvas.height=H;}
+ const g=canvas.getContext('2d');
+ g.setTransform(ratio,0,0,ratio,0,0);g.clearRect(0,0,w,h);
+ g.font='11px -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif';g.lineWidth=1;g.textBaseline='middle';
+ return {g,w,h};
+}
+function drawTracePanel(panel,c){
+ if(!panel.canvas.clientWidth)return;
+ const {g,w,h}=traceCanvas(panel.canvas),data=traceState.data,[x0,x1]=traceWindow(),scale=traceScale(panel);
+ const left=traceMargin.left,right=w-traceMargin.right,top=traceMargin.top,bottom=h-(panel.last?26:8);
+ const axis=traceTicks(c,x0,x1,Math.max(3,Math.min(9,Math.floor((right-left)/84))));
+ const X=t=>left+(t-x0)/(x1-x0)*(right-left),Y=v=>bottom-scale.position(v)*(bottom-top);
+ for(const tick of scale.ticks){
+  const y=Math.round(Y(tick))+.5;
+  g.strokeStyle=tick===scale.ticks[0]?'#b9c7cc':'#e8edee';g.beginPath();g.moveTo(left,y);g.lineTo(right,y);g.stroke();
+  g.fillStyle='#536775';g.textAlign='right';g.fillText(traceTick(tick),left-7,y);
+ }
+ g.textBaseline='top';g.textAlign='center';
+ for(const tick of axis.ticks){
+  const x=Math.round(X(tick))+.5;
+  g.strokeStyle='#eef2f3';g.beginPath();g.moveTo(x,top);g.lineTo(x,bottom);g.stroke();
+  if(panel.last){const text=axis.label(tick);g.fillStyle='#536775';g.fillText(text,Math.min(x,w-g.measureText(text).width/2-1),bottom+7);}
+ }
+ g.save();g.beginPath();g.rect(left,top-1,right-left,bottom-top+2);g.clip();
+ if(panel.reference!=null&&scale.position(panel.reference)<=1){
+  const y=Math.round(Y(panel.reference))+.5;
+  g.strokeStyle='#a32222';g.setLineDash([3,4]);g.beginPath();g.moveTo(left,y);g.lineTo(right,y);g.stroke();g.setLineDash([]);
+ }
+ // Each saved point is marked once the points are far enough apart to tell them from the line.
+ const first=Math.max(0,Math.floor(x0/data.width)-1),last=Math.min(data.count-1,Math.floor(x1/data.width)+1),marked=(right-left)*data.width/(x1-x0)>=9;
+ for(const line of panel.lines){
+  const style=line.planner?traceStyle[line.planner]:{color:'#172c3b'};
+  g.strokeStyle=g.fillStyle=style.color;g.lineWidth=1.7;g.lineJoin='round';g.setLineDash(style.dash||[]);g.beginPath();
+  let open=false;
+  for(let i=first;i<=last;i++){
+   const v=line.values[i];
+   if(v==null){open=false;continue;}
+   if(open)g.lineTo(X(data.x[i]),Y(v));else g.moveTo(X(data.x[i]),Y(v));
+   open=true;
+  }
+  g.stroke();g.setLineDash([]);
+  if(marked)for(let i=first;i<=last;i++)if(line.values[i]!=null){g.beginPath();g.arc(X(data.x[i]),Y(line.values[i]),2.2,0,2*Math.PI);g.fill();}
+ }
+ if(traceState.drag?.kind==='select'){
+  const a=X(traceState.drag.start),b=X(traceState.drag.end);
+  g.fillStyle='#096b6322';g.fillRect(Math.min(a,b),top,Math.abs(b-a),bottom-top);
+ }else if(traceState.hover!=null&&!traceState.drag){
+  const i=traceBucket(traceState.hover),x=Math.round(X(data.x[i]))+.5;
+  g.strokeStyle='#172c3b66';g.lineWidth=1;g.beginPath();g.moveTo(x,top);g.lineTo(x,bottom);g.stroke();
+  for(const line of panel.lines){
+   if(line.values[i]==null)continue;
+   g.fillStyle=line.planner?traceStyle[line.planner].color:'#172c3b';g.beginPath();g.arc(X(data.x[i]),Y(line.values[i]),3,0,2*Math.PI);g.fill();
+  }
+ }
+ g.restore();
+}
+// The whole trace as its arriving requests, with the period shown as a window that can be dragged.
+function drawTraceNav(c){
+ const canvas=document.getElementById('trace-nav');
+ if(!canvas.clientWidth)return;
+ const {g,w,h}=traceCanvas(canvas),data=traceState.data,left=traceMargin.left,right=w-traceMargin.right,top=2,bottom=h-2,most=Math.max(1e-9,...data.arrivals);
+ const X=t=>left+t/c.duration_s*(right-left),[x0,x1]=traceWindow(),a=X(x0),b=Math.max(X(x1),a+3);
+ g.fillStyle='#536775';g.textAlign='right';g.fillText('Whole',left-7,h/2-6);g.fillText('trace',left-7,h/2+7);
+ g.fillStyle='#f1f5f5';g.fillRect(left,top,right-left,bottom-top);
+ g.beginPath();g.moveTo(left,bottom);
+ for(let i=0;i<data.count;i++)g.lineTo(X(data.x[i]),bottom-data.arrivals[i]/most*(bottom-top-3));
+ g.lineTo(right,bottom);g.closePath();g.fillStyle='#8fa3ad';g.fill();
+ if(traceState.view){g.fillStyle='#ffffff9e';g.fillRect(left,top,a-left,bottom-top);g.fillRect(b,top,right-b,bottom-top);}
+ if(traceState.nav?.kind==='select'){
+  const p=X(traceState.nav.at),q=X(traceState.nav.end);
+  g.fillStyle='#096b6322';g.fillRect(Math.min(p,q),top,Math.abs(q-p),bottom-top);
+ }
+ g.strokeStyle=g.fillStyle='#096b63';g.lineWidth=1.5;g.strokeRect(a+.75,top+.75,b-a-1.5,bottom-top-1.5);
+ for(const x of [a,b])g.fillRect(x-2,h/2-8,4,16);
+}
+const traceBucket = t=>Math.min(traceState.data.count-1,Math.max(0,Math.floor(t/traceState.data.width)));
+function drawTrace(){const c=traceCase();for(const panel of traceState.panels)drawTracePanel(panel,c);drawTraceNav(c);}
+function traceCase(){return allCases.find(c=>c.case_id===traceState.caseId);}
+function traceTip(panel,event){
+ const tip=document.getElementById('trace-tip'),c=traceCase(),data=traceState.data;
+ if(traceState.hover==null||traceState.drag||!panel){tip.hidden=true;return;}
+ const i=traceBucket(traceState.hover),start=i*data.width,end=Math.min(start+data.width,c.duration_s);
+ tip.innerHTML=`<div><b>${traceClock(start)} – ${traceClock(end)}</b></div><div class="muted">${esc(panel.title)} (${esc(panel.unit)})</div>${panel.lines.map(line=>`<div><span class="trace-name">${line.planner?traceSwatch(line.planner)+esc(report.planners[line.planner]):'All planners'}</span><b>${traceValue(line.values[i])}</b></div>`).join('')}${panel.reference!=null?`<div class="muted"><span>${panel.referenceLabel}</span><span>${traceValue(panel.reference)}</span></div>`:''}`;
+ tip.hidden=false;
+ const host=document.getElementById('trace-charts').getBoundingClientRect(),x=event.clientX-host.left,y=event.clientY-host.top;
+ tip.style.left=Math.max(4,x+16+tip.offsetWidth>host.width?x-16-tip.offsetWidth:x+16)+'px';
+ tip.style.top=Math.max(0,y-tip.offsetHeight/2)+'px';
+}
+function traceTimeAt(canvas,event){
+ const box=canvas.getBoundingClientRect(),[x0,x1]=traceWindow();
+ const share=(event.clientX-box.left-traceMargin.left)/(box.width-traceMargin.left-traceMargin.right);
+ return x0+Math.min(1,Math.max(0,share))*(x1-x0);
+}
+function traceBehavior(c){
+ const data=traceState.data=traceData(c),panels=traceState.panels=tracePanels(c,data);
+ const measured=plannerIds.filter(p=>data.lines[p]?.measured),absent=plannerIds.filter(p=>c.rows[p].status==='completed'&&!data.lines[p]?.measured);
+ const fixed=data.lines.static&&!data.lines.static.measured;
+ document.getElementById('trace-legend').innerHTML=plannerIds.map(p=>`<label><input type="checkbox" data-trace-planner="${p}"${traceState.hidden.has(p)?'':' checked'}${data.lines[p]?'':' disabled'}>${traceSwatch(p)}${esc(report.planners[p])}${data.lines[p]?.measured?'':`<span class="badge">${data.lines[p]?'fixed fleet':'no time series'}</span>`}</label>`).join('');
+ const note=document.getElementById('trace-note');
+ note.hidden=!absent.length;
+ note.textContent=absent.length?`${measured.length?'Only '+measured.map(p=>report.planners[p]).join(', ')+' ha'+(measured.length===1?'s':'ve')+' a saved time series on this trace. ':'No per-planner time series is saved for this trace yet. '}Missing: ${absent.map(p=>report.planners[p]).join(', ')}.${fixed?' Static holds its fleet, so its workers and GPUs are drawn as constants; its queue and latency over time are not.':''} Arriving requests come from the trace and are the same for every planner.`:'';
+ document.getElementById('trace-bucket').innerHTML=`${number(data.width,0)} s per point<br>${data.count} points`;
+ document.getElementById('trace-charts').innerHTML=panels.map((panel,i)=>`<div class="trace-panel${i===panels.length-1?' last':''}" data-trace-panel="${panel.key}"><div class="trace-panel-title"><b>${esc(panel.title)} <span class="muted" style="font-weight:400">(${esc(panel.unit)})</span></b>${panel.reference!=null?`<span>${panel.referenceLabel} ${number(panel.reference,0)} ${esc(panel.unit)} <i class="trace-reference"></i></span>`:''}</div><canvas role="img" aria-label="${esc(panel.title)} over time on ${c.case_id}: ${esc(panel.lines.map(l=>l.planner?report.planners[l.planner]:'all planners').join(', '))}"></canvas></div>`).join('')+'<div class="trace-tip" id="trace-tip" hidden></div>';
+ panels.forEach((panel,i)=>{panel.last=i===panels.length-1;panel.canvas=document.querySelector(`[data-trace-panel="${panel.key}"] canvas`);});
+ traceControls();drawTrace();
+}
+function showTrace(id,replace=false){
+ const c=allCases.find(c=>c.case_id===id)||allCases[0];
+ traceState.caseId=c.case_id;traceState.view=traceState.hover=traceState.drag=traceState.nav=null;
+ if(location.hash.slice(1)!==c.case_id)history[replace?'replaceState':'pushState'](null,'','#'+c.case_id);
+ document.title=`Planner · ${c.case_id} · ${c.dataset}`;
+ document.getElementById('trace-select').value=c.case_id;
+ const index=allCases.indexOf(c);
+ document.getElementById('trace-prev').disabled=index===0;document.getElementById('trace-next').disabled=index===allCases.length-1;
+ document.getElementById('trace-specs').innerHTML=`<div><b>Dataset</b>${esc(c.dataset)}</div><div><b>Serving</b>${esc(report.pages[c.topology].title)}</div><div><b>Regime</b>${c.regime==='HT'?'HT · throughput':'LC · latency'}</div><div><b>Initial deployment</b>${esc(c.size)}</div><div><b>Trace window</b>${hours(c.duration_s)}</div><div><b>Requests</b>${number(c.requests,0)}</div><div><b>TTFT objective</b>${number(c.ttft_ms,0)} ms</div><div><b>ITL objective</b>${number(c.itl_ms,0)} ms</div><div class="wide">${experimentCase(c)}</div>`;
+ document.getElementById('trace-table').innerHTML=traceLeaderboard(c);
+ traceBehavior(c);
+}
+function tracePage(){
+ const groups=[['agg','HT'],['agg','LC'],['disagg','HT'],['disagg','LC']];
+ app.innerHTML=`<div class="hero"><div><div class="eyebrow">60 traces / 6 planners / one trace at a time</div><h1>Traces</h1><p>Pick a trace to see every planner’s result on it and how each planner behaved while the trace replayed.</p></div><span class="tag">RANKED BY GOODPUT PER GPU</span></div><section class="panel trace-controls"><div class="trace-picker"><label for="trace-select">Trace</label><button type="button" id="trace-prev" aria-label="Previous trace">←</button><select id="trace-select">${groups.map(([topology,regime])=>`<optgroup label="${esc(report.pages[topology].title)} · ${regime==='HT'?'HT · throughput':'LC · latency'}">${report.pages[topology].cases.filter(c=>c.regime===regime).map(c=>`<option value="${c.case_id}">${c.case_id} · ${esc(c.dataset)} · ${esc(c.size)}</option>`).join('')}</optgroup>`).join('')}</select><button type="button" id="trace-next" aria-label="Next trace">→</button></div><div class="case-specs" id="trace-specs"></div></section><div id="trace-table"></div><section class="panel" id="trace-behavior" aria-labelledby="trace-behavior-title"><div class="panel-head"><div><h2 id="trace-behavior-title">Behavior over time</h2><p>One line per planner, on the time of the trace. Scroll over a chart to zoom in and out around the pointer. Drag across a chart to pick a period, or to move along the trace; holding Shift swaps the two. The strip above the charts is the whole trace: drag its window or its edges. Double-click for the whole trace.</p></div><span class="right-note" id="trace-bucket"></span></div><div class="trace-bar"><div class="tools trace-legend" id="trace-legend"></div><div class="tools trace-zoom"><div class="segmented" role="group" aria-label="What dragging across a chart does"><button type="button" data-trace-mode="zoom" aria-pressed="true">Drag to zoom</button><button type="button" data-trace-mode="pan" aria-pressed="false">Drag to move</button></div><div class="trace-steps" role="group" aria-label="Period shown"><button type="button" id="trace-left" title="Move to the earlier half (← key)">‹ Earlier</button><button type="button" id="trace-out" aria-label="Zoom out" title="Zoom out (− key)">−</button><button type="button" id="trace-in" aria-label="Zoom in" title="Zoom in (+ key)">+</button><button type="button" id="trace-right" title="Move to the later half (→ key)">Later ›</button><button type="button" id="trace-reset" title="Show the whole trace (0 key)">Whole trace</button></div><span class="trace-range" id="trace-range"></span><span class="spacer"></span><label title="Each value axis covers the period shown instead of the whole trace"><input type="checkbox" id="trace-fit" checked> Fit values to period</label><label title="Logarithmic value axis for queue, TTFT and ITL"><input type="checkbox" id="trace-log"> Log scale</label></div><div class="trace-nav"><canvas id="trace-nav" aria-hidden="true"></canvas></div></div><p class="trace-note" id="trace-note" role="status" hidden></p><div class="trace-charts" id="trace-charts" tabindex="0" role="group" aria-label="Charts of behavior over time. Arrow keys move the period shown, plus and minus zoom, 0 shows the whole trace."></div><div class="footnote">Each point is the mean over its time bucket: queue, cache use, workers and GPUs are averaged over time; TTFT and ITL are averaged over the requests that produced them. Ready workers serve requests; provisioned GPUs also count starting and draining workers, which is what GPU hours charge. Zooming shows the same points and marks each one once they are far enough apart; a change shorter than a bucket is not visible.</div></section>${methods()}${footer()}`;
+ const move=step=>showTrace(allCases[allCases.indexOf(traceCase())+step].case_id);
+ document.getElementById('trace-select').onchange=e=>showTrace(e.target.value);
+ document.getElementById('trace-prev').onclick=()=>move(-1);document.getElementById('trace-next').onclick=()=>move(1);
+ const section=document.getElementById('trace-behavior'),charts=document.getElementById('trace-charts'),nav=document.getElementById('trace-nav');
+ section.addEventListener('change',e=>{
+  if(e.target.id==='trace-fit'){traceState.fit=e.target.checked;drawTrace();return;}
+  if(e.target.id==='trace-log')traceState.log=e.target.checked;
+  else if(e.target.dataset.tracePlanner)traceState.hidden[e.target.checked?'delete':'add'](e.target.dataset.tracePlanner);
+  else return;
+  // The redraw replaces the legend: the keyboard stays on the checkbox that was toggled.
+  const held=document.activeElement===e.target&&e.target.dataset.tracePlanner;
+  traceBehavior(traceCase());
+  if(held)document.querySelector(`[data-trace-planner="${held}"]`).focus();
+ });
+ const whole=()=>traceSetView(0,traceCase().duration_s),shown=()=>{const [x0,x1]=traceWindow();return x1-x0;};
+ const steps={'trace-reset':whole,'trace-in':()=>traceZoom(.5),'trace-out':()=>traceZoom(2),'trace-left':()=>tracePan(-shown()/2),'trace-right':()=>tracePan(shown()/2)};
+ section.addEventListener('click',e=>{
+  const mode=e.target.dataset.traceMode;
+  if(!mode){steps[e.target.id]?.();return;}
+  traceState.mode=mode;charts.classList.toggle('pan',mode==='pan');
+  section.querySelectorAll('[data-trace-mode]').forEach(button=>button.setAttribute('aria-pressed',button===e.target));
+ });
+ section.addEventListener('keydown',e=>{
+  if(e.ctrlKey||e.metaKey||e.altKey)return;
+  const share=e.shiftKey?.5:.1,act={ArrowLeft:()=>tracePan(-shown()*share),ArrowRight:()=>tracePan(shown()*share),'+':()=>traceZoom(.5),'=':()=>traceZoom(.5),'-':()=>traceZoom(2),'_':()=>traceZoom(2),'0':whole,Escape:whole}[e.key];
+  if(act){e.preventDefault();act();}
+ });
+ const panelOf=canvas=>traceState.panels.find(panel=>panel.canvas===canvas);
+ // The plotted part of a canvas, in page pixels: the charts and the strip share it.
+ const plot=canvas=>{const box=canvas.getBoundingClientRect();return {left:box.left+traceMargin.left,width:box.width-traceMargin.left-traceMargin.right};};
+ const hoverAt=e=>{traceState.hover=traceTimeAt(e.target,e);traceRedraw();traceTip(panelOf(e.target),e);};
+ const touches=new Map();
+ charts.addEventListener('pointerdown',e=>{
+  if(e.target.tagName!=='CANVAS'||e.button)return;
+  const area=plot(e.target),[x0,x1]=traceWindow(),time=x=>x0+(x-area.left)/area.width*(x1-x0),at=traceTimeAt(e.target,e);
+  if(e.pointerType==='touch')touches.set(e.pointerId,e.clientX);else charts.focus({preventScroll:true});
+  // Two fingers pinch. One pointer picks a period or moves along the trace; Shift swaps the two.
+  traceState.drag=touches.size===2?{kind:'pinch',ids:[...touches.keys()],times:[...touches.values()].map(time),area}:(traceState.mode==='pan')!==e.shiftKey?{kind:'pan',from:e.clientX,window:[x0,x1],area}:{kind:'select',start:at,end:at,canvas:e.target};
+  e.target.setPointerCapture(e.pointerId);charts.classList.toggle('moving',traceState.drag.kind==='pan');
+  traceState.hover=null;traceTip(null);traceRedraw();
+ });
+ charts.addEventListener('pointermove',e=>{
+  const drag=traceState.drag;
+  if(touches.has(e.pointerId))touches.set(e.pointerId,e.clientX);
+  if(!drag){if(e.target.tagName==='CANVAS')hoverAt(e);return;}
+  if(drag.kind==='select'){drag.end=traceTimeAt(drag.canvas,e);traceRedraw();return;}
+  if(drag.kind==='pan'){const shift=(drag.from-e.clientX)/drag.area.width*(drag.window[1]-drag.window[0]);traceSetView(drag.window[0]+shift,drag.window[1]+shift);return;}
+  // Each finger keeps the moment of the trace it first touched.
+  const [p,q]=drag.ids.map(id=>touches.get(id)),[s,t]=drag.times,span=(t-s)/(q-p)*drag.area.width,start=s-(p-drag.area.left)/drag.area.width*span;
+  if(Math.abs(q-p)>=24&&span>0)traceSetView(start,start+span);
+ });
+ const release=e=>{
+  touches.delete(e.pointerId);
+  const drag=traceState.drag;if(!drag)return;
+  traceState.drag=null;charts.classList.remove('moving');
+  const [x0,x1]=traceWindow(),from=Math.min(drag.start,drag.end),to=Math.max(drag.start,drag.end);
+  if(drag.kind==='select'&&e.type==='pointerup'&&to-from>(x1-x0)*.01)traceSetView(from,to);else traceRedraw();
+ };
+ charts.addEventListener('pointerup',release);charts.addEventListener('pointercancel',release);
+ charts.addEventListener('pointerleave',()=>{if(traceState.drag)return;traceState.hover=null;traceRedraw();traceTip(null);});
+ charts.addEventListener('dblclick',()=>{if(traceState.view)whole();});
+ // The wheel zooms around the pointer and, sideways or with Shift, moves along the trace. A turn that is
+ // already scrolling the page keeps scrolling it, and so does zooming out of the whole trace after a pause.
+ let pageScrolled=-1e9,wheelZoomed=-1e9;
+ window.addEventListener('scroll',()=>{pageScrolled=performance.now();},{passive:true});
+ charts.addEventListener('wheel',e=>{
+  if(e.target.tagName!=='CANVAS')return;
+  const unit=e.deltaMode===1?16:e.deltaMode===2?400:1,dx=e.deltaX*unit,dy=e.deltaY*unit,now=performance.now();
+  if(Math.abs(dx)>Math.abs(dy)||e.shiftKey){e.preventDefault();tracePan((dx||dy)/plot(e.target).width*shown());}
+  else{
+   if(!e.ctrlKey&&(now-pageScrolled<300||dy>0&&!traceState.view&&now-wheelZoomed>400))return;
+   e.preventDefault();wheelZoomed=now;
+   traceZoom(Math.exp(Math.max(-60,Math.min(60,dy))*(e.ctrlKey?.01:.0025)),traceTimeAt(e.target,e));
+  }
+  hoverAt(e);
+ },{passive:false});
+ // The strip: drag the window to move it, an edge to resize it, elsewhere to pick a new period; a click brings the window there.
+ const navTime=e=>{const area=plot(nav);return Math.min(1,Math.max(0,(e.clientX-area.left)/area.width))*traceCase().duration_s;};
+ const navPart=e=>{
+  if(!traceState.view)return 'select';
+  const area=plot(nav),x=e.clientX-area.left,[a,b]=traceState.view.map(t=>t/traceCase().duration_s*area.width),grip=Math.min(7,(b-a)/3);
+  return x>a+grip&&x<b-grip?'move':x>=a-7&&x<=a+grip?'start':x>=b-grip&&x<=b+7?'end':'select';
+ };
+ const navCursor={move:'grab',start:'ew-resize',end:'ew-resize',select:'crosshair'};
+ nav.addEventListener('pointerdown',e=>{
+  if(e.button)return;
+  const at=navTime(e);
+  traceState.nav={kind:navPart(e),at,end:at,window:traceWindow()};
+  nav.setPointerCapture(e.pointerId);if(traceState.nav.kind==='move')nav.style.cursor='grabbing';
+ });
+ nav.addEventListener('pointermove',e=>{
+  const drag=traceState.nav;
+  if(!drag){nav.style.cursor=navCursor[navPart(e)];return;}
+  const at=navTime(e),[x0,x1]=drag.window,least=traceState.data.width*4;
+  if(drag.kind==='move')traceSetView(x0+at-drag.at,x1+at-drag.at);
+  else if(drag.kind==='start')traceSetView(Math.min(at,x1-least),x1);
+  else if(drag.kind==='end')traceSetView(x0,Math.max(at,x0+least));
+  else{drag.end=at;traceRedraw();}
+ });
+ const navRelease=e=>{
+  const drag=traceState.nav;if(!drag)return;
+  traceState.nav=null;nav.style.cursor=navCursor[navPart(e)];
+  const from=Math.min(drag.at,drag.end),to=Math.max(drag.at,drag.end),half=(drag.window[1]-drag.window[0])/2;
+  if(drag.kind!=='select'||e.type!=='pointerup')traceRedraw();
+  else if(to-from>traceCase().duration_s*.01)traceSetView(from,to);
+  else if(traceState.view)traceSetView(drag.at-half,drag.at+half);
+  else traceRedraw();
+ };
+ nav.addEventListener('pointerup',navRelease);nav.addEventListener('pointercancel',navRelease);
+ nav.addEventListener('dblclick',()=>{if(traceState.view)whole();});
+ window.addEventListener('resize',drawTrace);
+ window.addEventListener('hashchange',()=>{if(location.hash.slice(1)!==traceState.caseId)showTrace(location.hash.slice(1),true);});
+ showTrace(location.hash.slice(1),true);
+}
+
+// Goodput per GPU against goodput, one chart per topology: a planner can win goodput per GPU by serving fewer
+// requests within SLO. The colors are the Traces tab's. Small dots are single traces; the large marks are each
+// planner's mean over the traces shown or, on one trace, the planners themselves. A table states the marks in numbers.
+const paretoState = Object.fromEntries(Object.keys(report.pages).map(key=>[key,{hidden:new Set(),trace:'',width:0,data:null}]));
+const paretoIntro = 'The rank compares goodput per GPU only, and a planner can raise it by serving fewer requests within SLO.';
+const paretoPrintWidth = 660;
+const paretoInk = document.createElement('canvas').getContext('2d');
+const paretoKey = p=>`<i class="pareto-key" style="--c:${traceStyle[p].color}"></i>`;
+const paretoView = key=>report.pages[key].cases.filter(c=>state.regime==='all'||c.regime===state.regime);
+// What a chart shows. x: the share of the trace's requests served within SLO. y: goodput per GPU against the best
+// planner on the trace. The means are over the traces that every planner completed, as the ranks are; one trace
+// shows the planners that completed it. On the front: no other mark is at least as good on both axes and better on one.
+function paretoData(key){
+ const s=paretoState[key],view=paretoView(key),shared=report.pages[key].views[state.regime].core.shared_cases;
+ const cases=view.filter(c=>s.trace?c.case_id===s.trace:shared.includes(c.case_id)),points=[];
+ for(const c of cases){
+  const done=plannerIds.filter(p=>c.rows[p].status==='completed'),best=Math.max(...done.map(p=>c.rows[p].metrics.goodput_per_gpu));
+  if(best>0)for(const p of done)points.push({planner:p,c,x:c.rows[p].metrics.good_rate*100,y:c.rows[p].metrics.goodput_per_gpu/best*100});
+ }
+ const traces=new Set(points.map(d=>d.c)).size,shown=points.filter(d=>!s.hidden.has(d.planner)),mean=(group,axis)=>group.reduce((sum,d)=>sum+d[axis],0)/group.length;
+ const marks=traces===1?shown.map(d=>({...d})):plannerIds.map(p=>shown.filter(d=>d.planner===p)).filter(g=>g.length).map(g=>({planner:g[0].planner,n:g.length,x:mean(g,'x'),y:mean(g,'y')}));
+ for(const m of marks)m.front=!marks.some(b=>b.x>=m.x&&b.y>=m.y&&(b.x>m.x||b.y>m.y));
+ return {traces,shown,marks,one:traces===1?points[0].c:null,incomplete:s.trace?0:view.length-shared.length,empty:cases.length-traces,missing:s.trace?plannerIds.filter(p=>cases[0].rows[p].status!=='completed'):[]};
+}
+// Each label takes the place around its mark that costs least: on the plot, clear of the marks and of the other
+// labels, off the front, close to its own mark and no closer to another. A label that does not touch its mark, or
+// that is nearer to another mark, is tied to its own by a line. A place on a mark, on a label or off the plot costs
+// more than a line through another label, and that costs more than any distance.
+function paretoLabels(marks,r,lines,area){
+ const shared=(a,b)=>Math.max(0,Math.min(a.x1,b.x1)-Math.max(a.x0,b.x0))*Math.max(0,Math.min(a.y1,b.y1)-Math.max(a.y0,b.y0));
+ const tie=(m,box)=>[m.px,m.py,Math.min(box.x1,Math.max(box.x0,m.px)),Math.min(box.y1,Math.max(box.y0,m.py))];
+ const away=(m,box)=>{const [x0,y0,x1,y1]=tie(m,box);return Math.hypot(x1-x0,y1-y0);};
+ // Whether a line passes through a box: each side of the box cuts down the part of the line that can be inside.
+ const cut=([x0,y0,x1,y1],box)=>{
+  let from=0,to=1;
+  for(const [step,room] of [[x0-x1,x0-box.x0],[x1-x0,box.x1-x0],[y0-y1,y0-box.y0],[y1-y0,box.y1-y0]]){
+   if(step<0)from=Math.max(from,room/step);else if(step>0)to=Math.min(to,room/step);else if(room<0)return false;
+  }
+  return from<to;
+ };
+ const disc=m=>({x0:m.px-m.size,x1:m.px+m.size,y0:m.py-m.size,y1:m.py+m.size}),hard=area=>area>.5?1e5:0;
+ // The places a label can take, the cheapest first. box: the room it is given. ink: what is drawn there, the square
+ // and the name. cost: what the place costs wherever the other labels are.
+ const places=marks.map(m=>{
+  const reach=Math.max(r,m.size),list=[];
+  for(const [x0,side] of [[m.px-m.width/2,10],[area.x1-m.width,10],[area.x0,10],...[4,14,24,44,64,94,124].flatMap(gap=>[[m.px+reach+gap,0],[m.px-reach-gap-m.width,3]])])for(let row=-10;row<=10;row++){
+   const y=m.py+row*9,box={x0,x1:x0+m.width,y0:y-8,y1:y+8},ink={x0:x0+2,x1:x0+m.width-2,y0:y-7-m.rise,y1:y+7},room={x0:x0-2,x1:x0+m.width+2,y0:y-10,y1:y+10};
+   const own=away(m,box),out=m.width*16-shared(box,area),nearer=marks.some(o=>o!==m&&away(o,ink)<away(m,ink)-.5),line=own>reach+6||nearer?tie(m,box):null;
+   // A line through a mark that does not touch its own costs as much as a long way. A label further than 96 px
+   // from its mark is taken only when every nearer place lies on a mark or on another label.
+   const through=line&&marks.some(o=>Math.hypot(o.px-m.px,o.py-m.py)>=m.size+o.size&&cut(line,disc(o)));
+   list.push({y,box,ink,room,tie:line,cost:own*3+Math.max(0,own-30)**2/3+(own>96)*5e3+side+Math.abs(row)*4+hard(out)+out*100+nearer*60+through*400+lines.reduce((sum,line)=>sum+shared(box,line),0)*2+marks.reduce((sum,o)=>sum+hard(shared(ink,disc(o)))+shared(room,disc(o))*30,0)});
+  }
+  return list.sort((a,b)=>a.cost-b.cost);
+ });
+ // What a label costs beside another: one on the other, and a line through a label.
+ const pair=(a,b)=>hard(shared(a.ink,b.ink))+shared(a.room,b.box)*30+((a.tie&&cut(a.tie,b.box)?1:0)+(b.tie&&cut(b.tie,a.box)?1:0))*1e4;
+ // Each label in turn takes its cheapest place with the others where they are, until none moves. A label that is
+ // held keeps its place.
+ const settle=(taken,order,held=-1)=>{
+  for(let round=0,moved=true;moved&&round<6;round++){
+   moved=false;
+   for(const i of order){
+    if(i===held)continue;
+    let least=Infinity,place=taken[i];
+    for(const p of places[i]){
+     if(p.cost>=least)break;
+     const cost=p.cost+taken.reduce((sum,o,j)=>sum+(j===i||!o?0:pair(p,o)),0);
+     if(cost<least){least=cost;place=p;}
+    }
+    if(place!==taken[i]){taken[i]=place;moved=true;}
+   }
+  }
+  return taken;
+ };
+ const sum=taken=>taken.reduce((sum,a,i)=>sum+a.cost+taken.reduce((more,b,j)=>more+(j===i?0:pair(a,b)),0),0);
+ // The order of the turns changes the result: every order is tried from each mark, both ways, and the cheapest
+ // result is kept.
+ const turns=marks.map((m,i)=>i);
+ let best=Infinity,kept;
+ for(const first of turns)for(const order of [[...turns.slice(first),...turns.slice(0,first)],[...turns.slice(first),...turns.slice(0,first)].reverse()]){
+  const taken=settle(marks.map(()=>null),order),total=sum(taken);
+  if(total<best){best=total;kept=taken;}
+ }
+ // A label left out of reach of its mark, because the others took the room first: it takes each nearer place in
+ // turn and the others settle again around it, until the whole is cheaper.
+ for(const i of turns){
+  if(kept[i].cost<5e3)continue;
+  for(const p of places[i]){
+   if(p.cost>=5e3)break;
+   const trial=kept.slice();trial[i]=p;
+   const total=sum(settle(trial,turns,i));
+   if(total<best){best=total;kept=trial;break;}
+  }
+ }
+ marks.forEach((m,i)=>{m.label=kept[i];});
+}
+function paretoPanel(key,head){
+ return `<section class="panel pareto" data-pareto="${key}" aria-label="${esc(report.pages[key].title)}: goodput per GPU against goodput"><div class="panel-head"><div>${head}</div><span class="right-note" data-pareto-count></span></div>${activePage?'<div class="tools trace-picker"><label for="pareto-trace">Traces</label><select id="pareto-trace"></select></div>':''}<div class="pareto-legend" role="group" aria-label="Planners shown">${plannerIds.map(p=>`<button type="button" data-pareto-planner="${p}" aria-pressed="true">${paretoKey(p)}<span>${esc(report.planners[p])}${noteMark(p)}</span></button>`).join('')}</div><div class="pareto-body"><div class="pareto-chart"><div class="pareto-axis">↑ Goodput per GPU, % of the best planner on the trace</div><div class="pareto-plot"></div><div class="pareto-axis x">Goodput, % of the trace’s requests served within SLO →</div></div><div class="table-scroll pareto-table"></div></div><div class="footnote"></div></section>`;
+}
+// The chart at the width of its place on the page, or at the width given.
+function drawPareto(key,width){
+ const host=document.querySelector(`[data-pareto="${key}"]`),s=paretoState[key],plot=host.querySelector('.pareto-plot'),w=width||plot.clientWidth;
+ const {traces,shown,marks}=s.data,name=p=>report.planners[p],held=plot.contains(document.activeElement)?document.activeElement:null;
+ s.width=w;
+ if(!w)return;
+ const h=Math.round(Math.max(300,w/1.6)),left=40,right=w-14,top=16,bottom=h-24,r=w<480?6:7;
+ const X=v=>left+v/100*(right-left),Y=v=>bottom-v/100*(bottom-top),at=d=>`cx="${X(d.x).toFixed(1)}" cy="${Y(d.y).toFixed(1)}"`;
+ let grid='';
+ for(let v=0;v<=100;v+=right-left<620?20:10){
+  const x=Math.round(X(v))+.5,y=Math.round(Y(v))+.5,base=v?'':' class="base"';
+  grid+=`<line${base} x1="${left}" x2="${right}" y1="${y}" y2="${y}"/><line${base} x1="${x}" x2="${x}" y1="${top}" y2="${bottom}"/><text x="${left-7}" y="${y}" text-anchor="end" dominant-baseline="central">${v}</text><text x="${x}" y="${bottom+16}" text-anchor="middle">${v}</text>`;
+ }
+ // The front as steps: everything below and left of the line is beaten on both axes by a planner on it.
+ const front=marks.filter(m=>m.front).sort((a,b)=>a.x-b.x||b.y-a.y),steps=front.flatMap((m,i)=>[[X(m.x),Y(m.y)],[X(m.x),Y(front[i+1]?.y??0)]]);
+ if(front.length)steps.unshift([X(0),Y(front[0].y)]);
+ // A label is as wide as its name in the label's font plus its note mark, which is drawn smaller (.note-mark) 1 px on
+ // and raised: rise is how far it stands above the name.
+ const family=getComputedStyle(document.body).fontFamily,inked=(text,font)=>{paretoInk.font=font+family;return paretoInk.measureText(text).width;};
+ for(const m of marks)Object.assign(m,{px:X(m.x),py:Y(m.y),label:null,rise:noteSign(m.planner)?2:0,width:inked(name(m.planner),'650 12px ')+(noteSign(m.planner)?1+inked(noteSign(m.planner),'400 8.4px '):0)+16});
+ // Two marks closer than a dot are drawn one inside the other. The one on top is smaller, still well larger than a
+ // trace dot; the one below is as large as it takes to show 3 px of it around the other. Under several marks it
+ // grows until a point just inside its rim is 1.5 px clear of every mark drawn over it. Each can be seen and
+ // pointed at.
+ const apart=(a,b)=>Math.hypot(a.px-b.px,a.py-b.py);
+ const clear=(m,above)=>Array.from({length:24},(_,k)=>k*Math.PI/12).some(a=>above.every(o=>Math.hypot(m.px+(m.size-1.2)*Math.cos(a)-o.px,m.py+(m.size-1.2)*Math.sin(a)-o.py)>=o.size+1.5));
+ for(let i=marks.length;i--;){
+  const m=marks[i],above=marks.slice(i+1),inside=marks.slice(0,i).some(o=>apart(o,m)<r);
+  m.size=Math.max(inside?Math.max(5,r*.75):r,...above.filter(o=>apart(o,m)<r).map(o=>o.size+3-apart(o,m)));
+  while(!clear(m,above))m.size+=1;
+ }
+ paretoLabels(marks,r,steps.slice(1).map(([x,y],i)=>({x0:Math.min(x,steps[i][0])-1,x1:Math.max(x,steps[i][0])+1,y0:Math.min(y,steps[i][1])-1,y1:Math.max(y,steps[i][1])+1})),{x0:left,x1:w,y0:1,y1:bottom});
+ const point=(d,kind,more)=>`<circle class="pareto-${kind}" data-planner="${d.planner}"${d.c?` data-pareto-case="${d.c.case_id}"`:''} data-x="${d.x}" data-y="${d.y}" ${at(d)} fill="${traceStyle[d.planner].color}"${more}/>`;
+ const told=m=>`${name(m.planner)}${m.c?' on '+m.c.case_id:''}: ${m.c?'':'mean '}goodput ${number(m.x,1)}% of requests, ${m.c?'':'mean '}goodput per GPU ${number(m.y,1)}% of the best planner${m.c?'':`, ${m.n} ${m.n===1?'trace':'traces'}`}${m.front?', on the front':''}${plannerNotes[m.planner]?'. '+plannerNotes[m.planner]:''}`;
+ plot.innerHTML=`<svg viewBox="0 0 ${w} ${h}" role="group" aria-label="${esc(report.pages[key].title)}: goodput per GPU against goodput, ${marks.length} planners on ${traces} ${traces===1?'trace':'traces'}">${grid}${traces===1?'':shown.map(d=>point(d,'dot',` r="${r/2.4}" tabindex="-1"`)).join('')}${front.length?`<path class="pareto-front" d="M${steps.map(p=>p.map(v=>v.toFixed(1)).join(' ')).join('L')}"/>`:''}${marks.map(m=>m.label.tie?`<line class="leader" data-planner="${m.planner}" ${m.label.tie.map((v,i)=>`${'xyxy'[i]}${i>>1?2:1}="${v.toFixed(1)}"`).join(' ')}/>`:'').join('')}${marks.map(m=>(m.front?`<circle class="pareto-ring" ${at(m)} r="${(Math.max(r,m.size)+4).toFixed(1)}"/>`:'')+point(m,'mark',` r="${m.size.toFixed(1)}" tabindex="0" role="img" aria-label="${esc(told(m))}"${m.n?` data-n="${m.n}"`:''}${m.front?' data-front':''}`)).join('')}${marks.map(m=>`<rect class="pareto-swatch" x="${(m.label.box.x0+2).toFixed(1)}" y="${(m.label.y-4).toFixed(1)}" width="8" height="8" rx="2" fill="${traceStyle[m.planner].color}"/><text class="pareto-label" data-planner="${m.planner}" x="${(m.label.box.x0+14).toFixed(1)}" y="${m.label.y.toFixed(1)}" dominant-baseline="central">${esc(name(m.planner))}${plannerNotes[m.planner]?`<tspan class="note-mark" dx="1" dy="-4">${noteSign(m.planner)}</tspan>`:''}</text>`).join('')}</svg><div class="trace-tip" hidden></div>`;
+ // A redraw keeps the keyboard on the mark it was on.
+ if(held)plot.querySelector(`.${held.classList[0]}[data-planner="${held.dataset.planner}"]${held.dataset.paretoCase?`[data-pareto-case="${held.dataset.paretoCase}"]`:''}`)?.focus({preventScroll:true});
+}
+function renderPareto(key){
+ const host=document.querySelector(`[data-pareto="${key}"]`),s=paretoState[key],select=host.querySelector('select'),view=paretoView(key);
+ // A trace picked in another view is not in this one: back to the whole view.
+ if(!view.some(c=>c.case_id===s.trace))s.trace='';
+ if(select){
+  select.innerHTML=`<option value="">All traces in view</option>${[...new Set(view.map(c=>c.dataset))].map(dataset=>`<optgroup label="${esc(dataset)}">${view.filter(c=>c.dataset===dataset).map(c=>`<option value="${c.case_id}">${c.case_id} · ${esc(c.dataset)}</option>`).join('')}</optgroup>`).join('')}`;
+  select.value=s.trace;
+ }
+ host.querySelectorAll('[data-pareto-planner]').forEach(button=>button.setAttribute('aria-pressed',String(!s.hidden.has(button.dataset.paretoPlanner))));
+ const {traces,marks,one,incomplete,empty,missing}=s.data=paretoData(key),count=n=>`${n} ${n===1?'trace':'traces'}`,names=list=>list.map(p=>esc(report.planners[p])).join(', ');
+ host.querySelector('[data-pareto-count]').textContent=`${count(traces)} · ${marks.length} of ${plannerIds.length} planners`;
+ host.querySelector('.pareto-table').innerHTML=marks.length?`<table aria-label="${esc(report.pages[key].title)}: the planners of the chart in numbers"><thead><tr><th>Planner</th><th>Goodput<span>${one?'':'mean · '}% of requests${one?' · req/s':''}</span></th><th>Goodput per GPU<span>${one?'':'mean · '}% of best${one?' · req/s per GPU':''}</span></th>${one?'':'<th>Traces</th>'}<th title="On the Pareto front of the planners shown">Front</th></tr></thead><tbody>${marks.map(m=>{
+  const v=m.c?.rows[m.planner].metrics;
+  return `<tr data-planner="${m.planner}"${m.front?' class="top"':''}><td><span class="trace-name">${paretoKey(m.planner)}<span>${esc(report.planners[m.planner])}${noteMark(m.planner)}</span></span></td><td>${number(m.x,1)}%${v?`<div class="dataset">${score(v.goodput_rps)} req/s</div>`:''}</td><td>${number(m.y,1)}%${v?`<div class="dataset">${score(v.goodput_per_gpu)} req/s per GPU</div>`:''}</td>${one?'':`<td>${m.n}</td>`}<td>${m.front?'<b>Yes</b>':'<span class="muted">No</span>'}</td></tr>`;
+ }).join('')}</tbody></table>`:'';
+ host.querySelector('.footnote').innerHTML=(!traces?`No planner has goodput per GPU above zero on ${s.trace?'this trace':'the traces of this view'}.`:!marks.length?'No planner is selected.':`Up and right is better. ${one?`Each dot is one planner on ${one.case_id} · ${esc(one.dataset)}.`:`Small dots are single traces; each large dot is a planner’s mean over the ${count(traces)} shown.`} Where two ${one?'planners':'means'} are closer than a dot, the one on top is drawn smaller. The line is the Pareto front${one?'':' of the means'}: it runs through the ringed planners, and no other planner shown is at least as good on both axes and better on one. On the vertical axis, 100% is the best planner on the trace, shown or hidden.`)+(incomplete?` Left out: ${count(incomplete)} that not every planner completed.`:'')+(traces&&empty?` Left out: ${count(empty)} with no goodput per GPU above zero.`:'')+(missing.length?` No result on this trace: ${names(missing)}.`:'')+noteText();
+ drawPareto(key);
+}
+function paretoTip(mark){
+ const plot=mark.closest('.pareto-plot'),tip=plot.querySelector('.trace-tip'),d=mark.dataset,c=allCases.find(c=>c.case_id===d.paretoCase),m=c?.rows[d.planner].metrics;
+ tip.innerHTML=`<div><span class="trace-name">${paretoKey(d.planner)}<b>${esc(report.planners[d.planner])}${noteMark(d.planner)}</b></span></div><div class="muted">${c?`${c.case_id} · ${esc(c.dataset)}`:`Mean over ${d.n} ${d.n==='1'?'trace':'traces'}`}</div><div><span>Goodput</span><b>${c?score(m.goodput_rps)+' req/s · ':''}${number(+d.x,1)}% of requests</b></div><div><span>Goodput per GPU</span><b>${c?score(m.goodput_per_gpu)+' req/s per GPU · ':''}${number(+d.y,1)}% of best</b></div>${c?`<div><span>GPU hours</span><b>${number(m.gpu_hours,1)}</b></div>`:''}${'front' in d?'<div class="muted">On the Pareto front of the planners shown</div>':''}`;
+ tip.hidden=false;
+ const x=+mark.getAttribute('cx'),y=+mark.getAttribute('cy');
+ tip.style.left=Math.max(0,x+14+tip.offsetWidth>plot.clientWidth?x-14-tip.offsetWidth:x+14)+'px';
+ tip.style.top=(y-12-tip.offsetHeight<0?y+14:y-12-tip.offsetHeight)+'px';
+}
+function paretoListen(){
+ app.addEventListener('click',e=>{
+  const button=e.target.closest('[data-pareto-planner]');
+  if(!button)return;
+  const key=button.closest('[data-pareto]').dataset.pareto;
+  paretoState[key].hidden[button.getAttribute('aria-pressed')==='true'?'add':'delete'](button.dataset.paretoPlanner);
+  renderPareto(key);
+ });
+ app.addEventListener('change',e=>{if(e.target.id==='pareto-trace'){paretoState[selected].trace=e.target.value;renderPareto(selected);}});
+ // A trace dot has a wide area to point at, which can reach over a neighbor. The dot that answers is the one whose
+ // center is nearest to the pointer, and a click moves the focus to that dot.
+ const marked=e=>e.target.matches('.pareto-dot,.pareto-mark');
+ let aimed=null,told=null;
+ const aim=e=>{
+  if(!e.target.matches('.pareto-dot'))return e.target;
+  const svg=e.target.ownerSVGElement,box=svg.getBoundingClientRect(),scale=svg.viewBox.baseVal.width/box.width;
+  const far=d=>Math.hypot(d.cx.baseVal.value-(e.clientX-box.left)*scale,d.cy.baseVal.value-(e.clientY-box.top)*scale);
+  return aimed=[...svg.querySelectorAll('.pareto-dot')].reduce((a,b)=>far(b)<far(a)?b:a,e.target);
+ };
+ const tell=mark=>{if(mark!==told){told?.classList.remove('on');(told=mark).classList.add('on');paretoTip(mark);}};
+ const quiet=()=>{const tip=told?.closest('.pareto-plot')?.querySelector('.trace-tip');if(tip)tip.hidden=true;told?.classList.remove('on');told=null;};
+ for(const type of ['pointerover','pointermove'])app.addEventListener(type,e=>{if(marked(e))tell(aim(e));});
+ app.addEventListener('focusin',e=>{
+  if(!marked(e))return;
+  if(e.target.matches('.pareto-dot')&&aimed!==e.target&&aimed?.ownerSVGElement===e.target.ownerSVGElement)aimed.focus({preventScroll:true});else tell(e.target);
+ });
+ for(const type of ['pointerout','focusout'])app.addEventListener(type,e=>{if(marked(e))quiet();});
+ // A chart is drawn again when the width of its place changes, and for a printed page while the page prints.
+ const charts=[...document.querySelectorAll('[data-pareto]')].map(host=>host.dataset.pareto);
+ let printing=false;
+ const resized=new ResizeObserver(()=>{if(!printing)charts.forEach(key=>{if(document.querySelector(`[data-pareto="${key}"] .pareto-plot`).clientWidth!==paretoState[key].width)drawPareto(key);});});
+ document.querySelectorAll('.pareto-plot').forEach(plot=>resized.observe(plot));
+ window.addEventListener('beforeprint',()=>{printing=true;charts.forEach(key=>drawPareto(key,paretoPrintWidth));});
+ window.addEventListener('afterprint',()=>{printing=false;charts.forEach(key=>drawPareto(key));});
+}
+
+// The Datasets tab: what every trace asks of the system and what serves it. One panel per dataset, one card per
+// trace. The arrival series are those of the Traces tab; the engine settings come from the cases' base configs.
+// What is set for a trace and for the engine of each of its worker pools, as [key,label,value] in the order shown.
+function engineFacts(c){
+ const e=report.engines.rows[c.case_id],s=setupFor(c),settings=o=>Object.entries(o).map(([k,v])=>`${k}=${v}`).join(' · ');
+ return [[null,[['model','Model',e.model],['router','Router',e.router]]],...Object.entries(e.engines).map(([pool,x])=>[pool,[['system','System',x.system],['backend','Backend',`${x.backend} ${x.backend_version}`],['gpus','GPUs per worker',s.gpus_per_worker[pool]],['tp','TP',x.tp_size],['attention-dp','Attention DP',x.attention_dp_size],['moe','MoE TP / EP',`${x.moe_tp_size} / ${x.moe_ep_size}`],['args','Engine arguments',settings(x.extra_args)],['runtime','Runtime',settings(x.runtime)]]])];
+}
+function gpuLimits(c){
+ const s=setupFor(c);
+ return `<div><b>Static:</b> ${esc(initialAllocation(c))}</div><div><b>Ceiling:</b> ${s.gpu_budget} GPUs = ${additiveBudget?`${s.baseline_gpus} + ${extraWorkers} × ${s.max_worker_gpus}`:`${resourceMultiplier} × ${s.baseline_gpus}`} · <b>Minimum:</b> ${s.min_gpus} GPUs</div><div>${poolLimits(c).map(esc).join(' · ')}</div>`;
+}
+// The load is a picture that stretches with its card; its labels are text beside it and keep their size. The peak
+// is the highest full bucket: a shorter last bucket is drawn, and the chart is as high as the highest bucket drawn.
+// The peak on the axis and the peak rate below the chart are one number, written the same way.
+function traceCard(c,shared){
+ const {width,x,rates}=arrivalRates(c,arrivals[c.case_id]),full=rates.filter((_,i)=>c.duration_s-i*width>=width),peak=Math.max(...full),at=rates.indexOf(peak),axis=traceTicks(c,0,c.duration_s,6);
+ const X=t=>(t/c.duration_s*1000).toFixed(1),Y=v=>100-v/Math.max(...rates)*100,points=rates.map((v,i)=>`${X(x[i])} ${Y(v).toFixed(1)}`),mean=c.requests/c.duration_s;
+ const engine=engineFacts(c).map(([pool,facts])=>{
+  const own=facts.filter(([key])=>!shared.has(key)).map(([key,label,value])=>`<span data-fact="${key}">${label} <strong>${esc(value)}</strong></span>`);
+  return pool?`<div data-pool="${pool}"><b>${poolName(pool)}:</b> ${own.join(' · ')}</div>`:own.map(fact=>`<div>${fact}</div>`).join('');
+ }).join('');
+ return `<article class="trace-card" data-trace="${c.case_id}"><h3>${trace_page?`<a class="case-button mono" href="traces.html#${c.case_id}" title="Results and behavior over time on the Traces tab">${c.case_id} ↗</a>`:`<span class="mono">${c.case_id}</span>`}<span class="badge">${c.topology==='agg'?'Aggregated':'Disaggregated'}</span><span class="badge">${c.regime==='HT'?'HT · throughput':'LC · latency'}</span><span class="badge">${esc(c.size)}</span></h3><div class="load-title"><b>Arriving requests</b> (req/s)</div><div class="load-plot" role="img" aria-label="Arriving requests over the ${traceLength(c.duration_s)} of ${c.case_id}: mean ${score(mean)} req/s, peak ${score(peak)} req/s"><svg viewBox="0 0 1000 100" preserveAspectRatio="none" data-peak="${peak}">${[peak,peak/2,0].map(v=>`<line${v?'':' class="base"'} x1="0" x2="1000" y1="${Y(v).toFixed(1)}" y2="${Y(v).toFixed(1)}"/>`).join('')}${axis.ticks.map(t=>`<line x1="${X(t)}" x2="${X(t)}" y1="0" y2="100"/>`).join('')}<path class="load-area" d="M${X(x[0])} 100L${points.join('L')}L${X(x.at(-1))} 100Z"/><path class="load-line" d="M${points.join('L')}"/></svg><i class="load-peak" style="left:${x[at]/c.duration_s*100}%;top:${Y(peak)}%"></i><span class="load-y peak" style="top:${Y(peak)}%">${score(peak)}</span><span class="load-y" style="top:${Y(peak/2)}%">${score(peak/2)}</span><span class="load-y" style="top:100%">0</span></div><div class="load-x">${axis.ticks.map(t=>`<span${t===0?' class="first"':t>c.duration_s*.93?' class="last"':''} style="left:${t/c.duration_s*100}%">${axis.label(t)}</span>`).join('')}</div><div class="case-specs" data-load><div><b>Requests</b>${number(c.requests,0)}</div><div><b>Length</b>${traceLength(c.duration_s)}</div><div><b>Mean rate</b>${score(mean)} req/s</div><div><b>Peak rate · highest full ${number(width,0)} s bucket</b>${score(peak)} req/s</div></div><div class="trace-facts"><h4>Target SLA</h4><div data-sla>TTFT ≤ <strong>${number(c.ttft_ms,0)} ms</strong> · Request-mean ITL ≤ <strong>${number(c.itl_ms,0)} ms</strong></div><h4>Engine</h4><div data-engine>${engine}</div><h4>GPUs</h4><div data-gpus>${gpuLimits(c)}</div></div></article>`;
+}
+function filterDatasets(){
+ for(const key of ['topology','regime'])document.querySelectorAll(`button[data-${key}]`).forEach(button=>button.setAttribute('aria-pressed',String(button.dataset[key]===state[key])));
+ const shown=new Set(allCases.filter(c=>(state.topology==='all'||c.topology===state.topology)&&(state.regime==='all'||c.regime===state.regime)&&`${c.case_id} ${c.dataset} ${c.source_id}`.toLowerCase().includes(state.query.toLowerCase())).map(c=>c.case_id));
+ const panels=[...document.querySelectorAll('[data-dataset]')];
+ let datasets=0;
+ for(const panel of panels){
+  const cards=[...panel.querySelectorAll('[data-trace]')],count=cards.filter(card=>!card.classList.toggle('hidden',!shown.has(card.dataset.trace))).length;
+  panel.classList.toggle('hidden',!count);
+  panel.querySelector('[data-dataset-count]').textContent=count===cards.length?'':`${count} of ${cards.length} traces shown`;
+  if(count)datasets++;
+ }
+ document.getElementById('dataset-count').textContent=shown.size?`Showing ${shown.size} of ${allCases.length} traces in ${datasets} of ${panels.length} datasets`:'No traces match these filters.';
+ history.replaceState({topology:state.topology,regime:state.regime,query:state.query},'');
+}
+function datasetPage(){
+ document.title='Planner · Datasets';
+ const names=[...new Set(allCases.map(c=>c.dataset))],seen={};
+ for(const c of allCases)for(const [,facts] of engineFacts(c))for(const [key,,value] of facts)(seen[key]||(seen[key]=new Set())).add(String(value));
+ // A setting with one value on every trace and worker pool is stated once, above the traces.
+ const shared=new Set(Object.keys(seen).filter(key=>seen[key].size===1));
+ const common=engineFacts(allCases[0]).slice(0,2).flatMap(([,facts])=>facts).filter(([key])=>shared.has(key));
+ const workers=size=>[...new Set(allCases.filter(c=>c.size===size).map(c=>Object.values(setupFor(c).initial_workers).reduce((a,b)=>a+b,0)))].sort((a,b)=>a-b).join(' or ');
+ const buckets=allCases.map(c=>arrivals[c.case_id].bucket_s);
+ app.innerHTML=`<div class="hero"><div><div class="eyebrow">${names.length} datasets / ${allCases.length} traces / what every planner is given</div><h1>Datasets</h1><p>The benchmark replays ${allCases.length} traces derived from ${names.length} datasets. Each trace is its dataset’s test window, scaled in request count for one topology, regime and deployment size.</p></div><span class="tag">${names.length} DATASETS · ${allCases.length} TRACES</span></div><section class="panel" id="dataset-guide" aria-labelledby="dataset-guide-title"><div class="panel-head"><div><h2 id="dataset-guide-title">How to read a trace</h2><p>Every trace below shows its load over time, its latency targets, the engines that serve it and the GPUs a planner may use.</p></div></div><div class="dataset-guide"><div><h3>Trace IDs</h3><p>A trace ID such as <span class="mono">${allCases[0].case_id}</span> names the serving topology, the regime and the initial deployment.</p><p>${Object.entries(report.pages).map(([key,page])=>`<b>${page.prefix}</b> · ${esc(page.title)}: prefill and decode ${key==='agg'?'share the same workers':'use separate worker pools'}.`).join(' ')}</p><p><b>HT</b> · high throughput, the throughput-focused regime. <b>LC</b> · low concurrency, the latency-focused regime.</p><p><b>S</b> · small initial deployment, ${workers('small')} workers. <b>L</b> · large initial deployment, ${workers('large')} workers. The number tells the traces of a group apart.</p></div><div><h3>Load over time</h3><p>Arriving requests per second over the time of the trace, the same series as on the Traces tab. Each point is the mean over one time bucket of ${number(Math.min(...buckets),0)} s to ${number(Math.max(...buckets),0)} s, by trace length; the last bucket of a trace can be shorter.</p><p>The peak rate is the highest full bucket, so a shorter last bucket is drawn but not counted; a dot marks the peak on the chart. The mean rate is all requests over the length of the trace.</p></div><div data-resource-policy="${resourcePolicyKey}"><h3>GPU policy</h3><p>${resourcePolicyNote}</p><p>Static keeps that fleet fixed. Prefill and decode share the ceiling; their individual maxima cannot be used simultaneously.</p></div><div><h3>All ${allCases.length} traces use</h3><div class="case-specs" id="dataset-shared">${common.map(([key,label,value])=>`<div data-shared="${key}"><b>${label}</b>${esc(value)}</div>`).join('')}</div><p>Each trace lists the engine settings that differ between traces or worker pools.</p></div></div></section><div class="filterbar dataset-bar"><div class="dataset-filters"><div><span class="small muted">Topology</span><div class="segmented" role="group" aria-label="Serving topology"><button data-topology="all">All</button><button data-topology="agg">Aggregated</button><button data-topology="disagg">Disaggregated</button></div></div><div><span class="small muted">Regime</span><div class="segmented" role="group" aria-label="Benchmark regime"><button data-regime="all">All</button><button data-regime="HT">HT · throughput</button><button data-regime="LC">LC · latency</button></div></div></div><input class="search" id="dataset-search" type="search" autocomplete="off" placeholder="Search trace ID or dataset…" aria-label="Search traces"></div><p class="small muted" id="dataset-count" role="status"></p>${names.map((name,i)=>{
+  const cases=allCases.filter(c=>c.dataset===name),lengths=new Set(cases.map(c=>c.duration_s));
+  return `<section class="panel" data-dataset="${esc(name)}" aria-labelledby="dataset-${i}"><div class="panel-head"><div><h2 id="dataset-${i}">${esc(name)}</h2><p>${cases.length} traces${lengths.size===1?`, each ${traceLength(cases[0].duration_s)} long`:''}</p></div><span class="right-note" data-dataset-count></span></div><div class="trace-cards">${cases.map(c=>traceCard(c,shared)).join('')}</div></section>`;
+ }).join('')}${footer()}`;
+ app.addEventListener('click',e=>{
+  const button=e.target.closest('button[data-topology],button[data-regime]');
+  if(!button)return;
+  Object.assign(state,button.dataset);filterDatasets();
+ });
+ // The filters are kept with the history entry: Back from a trace returns to the traces that were shown.
+ const search=document.getElementById('dataset-search');
+ Object.assign(state,history.state);search.value=state.query;
+ search.oninput=()=>{state.query=search.value.trim();filterDatasets();};
+ filterDatasets();
+}
+
+if(selected==='trace')tracePage();else if(selected==='datasets')datasetPage();else if(selected==='latency')latencyPage();else if(selected)page();else overview();
+// Every results tab but the Overview opens with the GPU allowance. The Datasets tab explains it in its guide.
+if(selected&&selected!=='datasets')app.insertAdjacentHTML('afterbegin', `<div class="panel" data-resource-policy="${resourcePolicyKey}" style="padding:16px 22px;margin:20px 0">${resourcePolicyNote}</div>`);
+</script>
+</body>
+</html>

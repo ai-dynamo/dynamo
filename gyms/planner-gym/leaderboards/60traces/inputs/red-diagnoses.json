@@ -1,0 +1,72 @@
+{
+  "policy": {
+    "mean_severe_ratio": 5,
+    "good_rate_severe_below": 0.2
+  },
+  "rows": {
+    "A-LC-S07-knowline31b": {
+      "source_sha256": "bd9ce99df094a7c9eda2a1552171e75a3ab4b2c4e7aa22f3171ed0de270a9d95",
+      "trace_sha256": "6a8f1bd5bedd54ce299f545d2e5b52e2a68d5802c4dbca5de1ad875ea858e49f",
+      "basis": "timeline",
+      "evidence_key": "A-LC-S07-knowline31b",
+      "summary": "16.4% of requests met both objectives. The queue peaked at 2 requests. The most frequent ready fleet was 1 shared worker, present for 97.0% of the arrival window; the ready fleet changed 3 times.",
+      "note": "The case allows 40 GPUs. These histories show the applied fleet and observed queues; they do not by themselves establish which alternative scaling decisions would improve SLOs."
+    },
+    "A-LC-L03-knowline31b": {
+      "source_sha256": "78f648934ef121c07d8f838bc898408b08a15bc2a6f360504631ac54c304d693",
+      "trace_sha256": "2b00e352dac7b648dbc2c3388c2c4d36b5c0ad74cf5dbde2a324e45a912bda23",
+      "basis": "timeline",
+      "evidence_key": "A-LC-L03-knowline31b",
+      "summary": "14.9% of requests met both objectives. The queue peaked at 6 requests. The most frequent ready fleet was 8 shared workers, present for 61.5% of the arrival window; the ready fleet changed 13 times.",
+      "note": "The case allows 152 GPUs. These histories show the applied fleet and observed queues; they do not by themselves establish which alternative scaling decisions would improve SLOs."
+    },
+    "D-HT-S03-static": {
+      "source_sha256": "48cc82c16c54fc7bca965f687283abd600660f6031397434441ce8632c53a49c",
+      "trace_sha256": "e022eedf62976b018b6104de8e805eea5487a9cce87fe2d4961356655a8b3b19",
+      "basis": "timeline",
+      "evidence_key": "D-HT-S03-static",
+      "summary": "24.6% of requests met both objectives. Queues peaked at 16,445 prefill and 58 decode requests. The most frequent ready fleet was 1 prefill and 1 decode worker, present for 100.0% of the arrival window; the ready fleet changed 0 times.",
+      "note": "The case allows 40 GPUs. These histories show the applied fleet and observed queues; they do not by themselves establish which alternative scaling decisions would improve SLOs."
+    },
+    "D-HT-S04-static": {
+      "source_sha256": "3a591140f7f665368b9fb7a027881d45d905cecb980871baac285cd305b6f6e4",
+      "trace_sha256": "becd7f5e4e5ac87bb8f49031140b7cb66c1e600feed28d824dcf4261f5776828",
+      "basis": "timeline",
+      "evidence_key": "D-HT-S04-static",
+      "summary": "57.8% of requests met both objectives. Queues peaked at 127,322 prefill and 29,005 decode requests. The most frequent ready fleet was 1 prefill and 1 decode worker, present for 99.9% of the arrival window; the ready fleet changed 0 times.",
+      "note": "The case allows 40 GPUs. These histories show the applied fleet and observed queues; they do not by themselves establish which alternative scaling decisions would improve SLOs."
+    },
+    "D-HT-S06-static": {
+      "source_sha256": "f3da9faf73b525ab85ee46fbad99dd19fb6cf4ee8adbaa73bd21026c303a588c",
+      "trace_sha256": "7c7338ad43edb3b02cbf6f481619d2dda9e132616dc75ca739bfb078017a5b85",
+      "basis": "timeline",
+      "evidence_key": "D-HT-S06-static",
+      "summary": "10.2% of requests met both objectives. Queues peaked at 60 prefill and 22 decode requests. The most frequent ready fleet was 1 prefill and 1 decode worker, present for 100.0% of the arrival window; the ready fleet changed 0 times.",
+      "note": "The case allows 40 GPUs. These histories show the applied fleet and observed queues; they do not by themselves establish which alternative scaling decisions would improve SLOs."
+    },
+    "D-HT-L01-planner": {
+      "source_sha256": "964a15463b66291997d78c71eff651bb234e645a68b34523f71b901a252d2796",
+      "trace_sha256": "099a1a177a20eab3cc07fccff17871fdd9900b3aef83de2e651151fb78d759b1",
+      "basis": "timeline",
+      "evidence_key": "D-HT-L01-planner",
+      "summary": "44.0% of requests met both objectives. Queues peaked at 33,947 prefill and 38,279 decode requests. The most frequent ready fleet was 1 prefill and 1 decode worker, present for 55.5% of the arrival window; the ready fleet changed 1,668 times.",
+      "note": "The case allows 152 GPUs. These histories show the applied fleet and observed queues; they do not by themselves establish which alternative scaling decisions would improve SLOs."
+    },
+    "D-HT-L01-knowline31b": {
+      "source_sha256": "f146fefc08875ca7edabd6cfecd9ae4b82eecd56551240d7ba38b5059ac8ccaf",
+      "trace_sha256": "099a1a177a20eab3cc07fccff17871fdd9900b3aef83de2e651151fb78d759b1",
+      "basis": "timeline",
+      "evidence_key": "D-HT-L01-knowline31b",
+      "summary": "34.6% of requests met both objectives. Queues peaked at 18,935 prefill and 101,057 decode requests. The most frequent ready fleet was 17 prefill and 2 decode workers, present for 36.2% of the arrival window; the ready fleet changed 247 times.",
+      "note": "The case allows 152 GPUs. These histories show the applied fleet and observed queues; they do not by themselves establish which alternative scaling decisions would improve SLOs."
+    },
+    "D-HT-L03-mpc": {
+      "source_sha256": "0e5ab3f6949d372aef72be71093984242a58e31367cfbfb1e3fdcc2493edf9f2",
+      "trace_sha256": "b876a6da842ea519e8135efd0b4f5aa7f424741aedf0b492da7f02c62e25326c",
+      "basis": "timeline",
+      "evidence_key": "D-HT-L03-mpc",
+      "summary": "29.9% of requests met both objectives. Queues peaked at 1,142 prefill and 8,140 decode requests. The most frequent ready fleet was 6 prefill and 10 decode workers, present for 19.2% of the arrival window; the ready fleet changed 39 times.",
+      "note": "The case allows 152 GPUs. These histories show the applied fleet and observed queues; they do not by themselves establish which alternative scaling decisions would improve SLOs."
+    }
+  }
+}

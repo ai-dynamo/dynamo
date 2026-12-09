@@ -160,6 +160,33 @@ def test_tp_larger_than_one_node_materializes_multinode_worker() -> None:
     assert worker["multinode"] == {"nodeCount": 2}
 
 
+def test_vllm_dep_larger_than_one_node_materializes_multinode_worker() -> None:
+    candidate = dict(
+        REAL_CANDIDATE_TEP_TRTLLM,
+        backend="vllm",
+        strategy="dep",
+        moe_ep=16,
+        replicas=1,
+        used_gpus=16,
+    )
+
+    result = materialize_dgd_from_candidate(
+        candidate, image=_IMAGE, num_gpus_per_node=8
+    )
+
+    worker = next(
+        component
+        for component in result.dgd["spec"]["components"]
+        if component.get("type") == "worker"
+    )
+    container = worker["podTemplate"]["spec"]["containers"][0]
+    args = container["args"]
+    assert args[args.index("--tensor-parallel-size") + 1] == "1"
+    assert args[args.index("--data-parallel-size") + 1] == "16"
+    assert container["resources"]["limits"]["nvidia.com/gpu"] == "8"
+    assert worker["multinode"] == {"nodeCount": 2}
+
+
 def test_vllm_fixed_kv_capacity_uses_num_gpu_blocks_override() -> None:
     candidate = dict(
         REAL_CANDIDATE_TEP_TRTLLM,

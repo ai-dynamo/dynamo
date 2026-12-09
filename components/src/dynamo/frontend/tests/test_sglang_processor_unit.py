@@ -21,6 +21,7 @@ from enum import IntEnum
 import pytest
 import xgrammar as xgr
 from _routed_engine_fakes import FakeRoutedEngine, FakeRoutedItem
+from _routed_engine_fakes import reported_tokens as _reported_tokens
 from _thinking_parity import RESOLVED_DISABLED, RESOLVED_ENABLED, THINKING_PARITY_CASES
 from _tool_guidance_parity import (
     TOOL_GUIDANCE_PARITY_CASES,
@@ -35,6 +36,7 @@ from sglang.srt.constrained.xgrammar_backend import (
     XGrammarGrammar,
     XGrammarGrammarBackend,
 )
+from sglang.srt.function_call.core_types import ToolCallItem
 from sglang.srt.function_call.function_call_parser import FunctionCallParser
 from sglang.srt.function_call.json_array_parser import JsonArrayParser
 
@@ -48,6 +50,7 @@ from dynamo.common.backend.logprobs import (
     extract_prompt_logprobs_from_sglang_meta,
 )
 from dynamo.common.constants import IMAGE_FETCH_ERROR_MESSAGES
+from dynamo.frontend.sglang_glm import GlmOutputParser
 from dynamo.frontend.sglang_prepost import (
     SglangPreprocessResult,
     SglangStreamingPostProcessor,
@@ -114,12 +117,17 @@ MODEL = "Qwen/Qwen3-0.6B"
 BYTE_FALLBACK_MODEL = "TinyLlama/TinyLlama-1.1B-Chat-v1.0"
 
 
-class FakeContext:
-    def __init__(self, request_id="ctx-request"):
-        self._request_id = request_id
+def _delta_steps(items, *, keep_events=False):
+    """The parsed steps that carry a delta, as the processor yielded them.
 
-    def id(self):
-        return self._request_id
+    Dynamo builds the response chunks: it names the finish reason for the
+    client (``tool_calls`` after a tool call) and adds IDs, usage and metrics.
+    """
+    return [
+        item
+        for item in items
+        if "delta" in item or (keep_events and not item.get("_dynamo_parsed"))
+    ]
 
 
 @pytest.fixture(scope="module")
@@ -1689,16 +1697,15 @@ def test_glm_tool_decoder_only_receives_answer(
 
     output = asyncio.run(collect())
     assert not any(item.get("event") == "error" for item in output), output
-    choices = [
-        choice for item in output for choice in item.get("data", {}).get("choices", [])
-    ]
+    choices = _delta_steps(output)
     deltas = [choice["delta"] for choice in choices]
     calls = [call for delta in deltas for call in delta.get("tool_calls", [])]
     assert len(calls) == int(expect_call)
     if expect_call:
         assert calls[0]["function"]["name"] == "get_weather"
         assert json.loads(calls[0]["function"]["arguments"]) == arguments
-    assert choices[-1]["finish_reason"] == ("tool_calls" if expect_call else "stop")
+    # The engine's reason; Dynamo reports `tool_calls` for a choice that called a tool.
+    assert choices[-1]["finish_reason"] in ("eos", "stop")
     visible_reasoning = "".join(delta.get("reasoning_content", "") for delta in deltas)
     content = "".join(delta.get("content", "") for delta in deltas)
     assert visible_reasoning == (reasoning if separate_reasoning else "")
@@ -1813,9 +1820,7 @@ def test_structured_response_content_and_reasoning_gate(
     async def collect():
         return [item async for item in processor.generator(request)]
 
-    choices = [
-        choice for item in asyncio.run(collect()) for choice in item["data"]["choices"]
-    ]
+    choices = _delta_steps(asyncio.run(collect()))
     deltas = [choice["delta"] for choice in choices]
     assert "".join(delta.get("content", "") for delta in deltas) == (
         answer if separate_reasoning else text
@@ -1992,10 +1997,8 @@ def test_gpt_oss_structured_response_preserves_harmony_reasoning(
         return [item async for item in processor.generator(request)]
 
     items = asyncio.run(collect())
-    assert all("data" in item or item.get("event") == "llm_metrics" for item in items)
-    choices = [
-        choice for item in items if "data" in item for choice in item["data"]["choices"]
-    ]
+    assert all(item.get("_dynamo_parsed") for item in items)
+    choices = _delta_steps(items)
     deltas = [choice["delta"] for choice in choices]
     assert "".join(delta.get("reasoning_content", "") for delta in deltas) == "Plan."
     assert "".join(delta.get("content", "") for delta in deltas) == answer
@@ -2253,7 +2256,7 @@ def test_forced_structural_tag_returns_tool_call(
 
     # Check the actual installed guidance, not just the requested policy.
     assert "structural_tag" in engine.requests[0]["sampling_options"]["guided_decoding"]
-    choices = [choice for item in output for choice in item["data"]["choices"]]
+    choices = _delta_steps(output)
     calls = [
         call for choice in choices for call in choice["delta"].get("tool_calls", [])
     ]
@@ -2266,7 +2269,8 @@ def test_forced_structural_tag_returns_tool_call(
         "".join(call["function"].get("arguments", "") for call in calls)
     ) == {"city": "Paris"}
     assert not any(choice["delta"].get("content") for choice in choices)
-    assert choices[-1]["finish_reason"] == "tool_calls"
+    # The engine's reason; Dynamo reports `tool_calls` for a choice that called a tool.
+    assert choices[-1]["finish_reason"] in ("eos", "stop")
 
 
 @pytest.mark.core
@@ -2599,6 +2603,128 @@ class TestBuildToolCallGuidedDecoding:  # FRONTEND.3 — guided-decoding setup f
 
         assert seen["tool_call_parser"] == "minimax-m3"
         assert guided == {"structural_tag": {"type": "object"}}
+
+    def test_glm47_native_guidance_requires_worker_capability(self):
+        raw_tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "f",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"x": {"type": "string"}},
+                    },
+                },
+            }
+        ]
+        guided = build_tool_call_guided_decoding(
+            {"tools": raw_tools, "tool_choice": "auto"},
+            tool_call_parser_name="glm47",
+            sglang_tools=convert_tools(raw_tools),
+            full_assistant_ebnf_supported=False,
+        )
+        assert guided is None
+
+    @pytest.mark.parametrize("structural_tag_mode", ["off", "on"])
+    @pytest.mark.parametrize(
+        "capability,budget,expect_ebnf",
+        [(None, None, False), (True, 0, False), (True, None, True)],
+    )
+    def test_glm47_full_assistant_guidance_respects_worker_and_budget(
+        self, tokenizer, structural_tag_mode, capability, budget, expect_ebnf
+    ):
+        tool = parity_tool()
+        tool["function"]["strict"] = False
+        request = {
+            "model": MODEL,
+            "messages": [{"role": "user", "content": "Weather in Paris?"}],
+            "tools": [tool],
+            "tool_choice": "required",
+        }
+        if budget is not None:
+            request["thinking_token_budget"] = budget
+        worker_options = {}
+        if capability is not None:
+            worker_options["full_assistant_ebnf_supported"] = capability
+        pre = preprocess_chat_request(
+            request,
+            tokenizer=tokenizer,
+            tool_call_parser_name="glm47",
+            reasoning_parser_name="glm45",
+            structural_tag_mode=structural_tag_mode,
+            structural_tag_scope="always",
+            **worker_options,
+        )
+
+        if expect_ebnf:
+            assert pre.guided_decoding["ebnf_full_assistant"] is True
+        else:
+            assert set(pre.guided_decoding) == {"json"}
+        if budget is not None:
+            assert _guided_output_requires_reasoning(
+                request, pre.force_reasoning, "glm45", pre.guided_decoding
+            )
+
+    @pytest.mark.parametrize(
+        ("constraint", "named", "expected"),
+        [
+            (None, False, "json"),
+            (None, True, "regex"),
+            (("structural_tag", {"structures": []}), False, "json"),
+        ],
+    )
+    def test_glm47_unusable_native_constraint_keeps_forced_tool_fallback(
+        self, monkeypatch, constraint, named, expected
+    ):
+        monkeypatch.setattr(
+            FunctionCallParser, "get_structure_constraint", lambda *args: constraint
+        )
+        tool = parity_tool()
+        if named:
+            tool["function"]["parameters"] = {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": False,
+            }
+        choice = tool_choice_value("named") if named else "required"
+        request = {"tools": [tool], "tool_choice": choice}
+        guided = build_tool_call_guided_decoding(
+            request,
+            tool_call_parser_name="glm47",
+            sglang_tools=convert_tools([tool]),
+            structural_tag_mode="off",
+            full_assistant_ebnf_supported=True,
+        )
+        assert set(guided) == {expected}
+        if named:
+            assert guided == {"regex": r"\{\}"}
+
+    @pytest.mark.parametrize("schema_mode", ["auto", "strict"])
+    def test_glm47_native_guidance_preserves_enabled_schema_policy(self, schema_mode):
+        raw_tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "f",
+                    "strict": False,
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"x": {"type": "string"}},
+                        "required": ["x"],
+                    },
+                },
+            }
+        ]
+        guided = build_tool_call_guided_decoding(
+            {"tools": raw_tools, "tool_choice": "required"},
+            tool_call_parser_name="glm47",
+            sglang_tools=convert_tools(raw_tools),
+            structural_tag_mode="on",
+            structural_tag_schema=schema_mode,
+            full_assistant_ebnf_supported=True,
+        )
+        assert ("structural_tag" in guided) is (schema_mode == "strict")
+        assert raw_tools[0]["function"]["strict"] is False
 
     @pytest.mark.parametrize(
         "tool_choice_field",
@@ -3289,6 +3415,7 @@ class TestChatTemplateErrors:
             raise error
 
         if stage == "render":
+            tokenizer = copy.copy(tokenizer)
             monkeypatch.setattr(tokenizer, "apply_chat_template", fail)
         else:
             target = {
@@ -4674,6 +4801,7 @@ class TestPreprocessChatRequest:  # FRONTEND.1 — chat-template input preproces
     @pytest.mark.parametrize("key", ["chat_template_kwargs", "chat_template_args"])
     def test_enable_thinking_false_forwarded_to_template(self, tokenizer, key):
         """enable_thinking=False reaches apply_chat_template via both key aliases."""
+        tokenizer = copy.copy(tokenizer)
         captured = {}
         original_apply = tokenizer.apply_chat_template
 
@@ -5515,9 +5643,7 @@ def test_generator_preserves_decode_options(requested, use_pool, monkeypatch):
         output = asyncio.run(collect())
 
     content = "".join(
-        choice["delta"].get("content", "")
-        for item in output
-        for choice in item.get("data", {}).get("choices", [])
+        chunk["delta"].get("content", "") for chunk in _delta_steps(output)
     )
     assert content == ("<special>A" if requested is False else "A")
     assert engine.requests[0]["output_options"]["skip_special_tokens"] is (
@@ -5708,9 +5834,7 @@ class TestIncrementalDetokenization:  # FRONTEND.6 — token-id stream → text
             }
         ]
 
-    @pytest.mark.parametrize("count", [None, 0])
-    @pytest.mark.parametrize("include_nvext", [False, True])
-    def test_prompt_logprobs_survive_batched_output(self, count, include_nvext):
+    def test_prompt_logprobs_survive_batched_output(self):
         payload = [None, {"17": {"logprob": -0.25, "rank": 1}}]
         processor = SglangProcessor(
             tokenizer=self.ByteTokenizer(),
@@ -5734,32 +5858,23 @@ class TestIncrementalDetokenization:  # FRONTEND.6 — token-id stream → text
             tool_call_parser=None,
             reasoning_parser=None,
         )
-        request = {"model": MODEL, "nvext": {"extra_fields": ["stop_reason"]}}
-        if count is not None:
-            request["prompt_logprobs"] = count
-        if include_nvext:
-            request["nvext"]["extra_fields"].append("prompt_logprobs")
+        request = {"model": MODEL, "prompt_logprobs": 0}
 
         async def collect():
             return [
-                item["data"]
+                item
                 async for item in processor._generate_and_stream(
-                    "prompt-logprobs", request, {}, [], post
+                    "prompt-logprobs", request, {}, post
                 )
-                if "data" in item
             ]
 
-        chunks = asyncio.run(collect())
+        # The engine data waits with the batched tokens and reaches Dynamo on
+        # the step that ends the choice.
+        chunks = _delta_steps(asyncio.run(collect()))
         assert len(chunks) == 2
-        assert "prompt_logprobs" not in chunks[0]
-        assert chunks[1].get("prompt_logprobs") == (
-            payload if count is not None else None
-        )
-        assert chunks[1]["nvext"].get("prompt_logprobs") == (
-            payload if include_nvext else None
-        )
-        assert chunks[1]["nvext"]["stop_reason"] == "END"
-        assert "prompt_logprobs" not in chunks[1]["choices"][0]
+        assert "engine_data" not in chunks[0]
+        assert chunks[1]["engine_data"] == {"prompt_logprobs": payload}
+        assert chunks[1]["stop_reason"] == "END"
 
     def _run_logprob_stream(
         self, items, request=None, eos_token_ids=None, prompt_ids=()
@@ -5783,14 +5898,13 @@ class TestIncrementalDetokenization:  # FRONTEND.6 — token-id stream → text
 
         async def collect():
             return [
-                item["data"]
+                item
                 async for item in processor._generate_and_stream(
-                    "req-logprobs", request, {}, list(prompt_ids), post
+                    "req-logprobs", request, {}, post
                 )
-                if "data" in item
             ]
 
-        return asyncio.run(collect())
+        return _delta_steps(asyncio.run(collect()))
 
     def test_hidden_eos_keeps_score_and_requested_ids(self):
         """All 48 generated tokens keep a score and ID; only EOS text stays hidden."""
@@ -5814,7 +5928,7 @@ class TestIncrementalDetokenization:  # FRONTEND.6 — token-id stream → text
             prompt_ids=[1, 2, 3],
         )
 
-        choices = [chunk["choices"][0] for chunk in chunks]
+        choices = chunks
         content = "".join(choice["delta"].get("content", "") for choice in choices)
         assert content == "x" * 47
         assert choices[-1]["finish_reason"] == "stop"
@@ -5825,13 +5939,9 @@ class TestIncrementalDetokenization:  # FRONTEND.6 — token-id stream → text
         ]
         assert scores == logprobs
         completion_ids = [
-            token_id
-            for chunk in chunks
-            for token_id in chunk["nvext"]["completion_token_ids"]
+            token_id for chunk in chunks for token_id in chunk["completion_token_ids"]
         ]
         assert completion_ids == generated
-        prompt_ids = [chunk["nvext"].get("prompt_token_ids") for chunk in chunks]
-        assert prompt_ids == [None] * (len(chunks) - 1) + [[1, 2, 3]]
 
     @pytest.mark.parametrize(
         "prompt_count,logprobs,top_logprobs,expected_top_count",
@@ -5899,12 +6009,8 @@ class TestIncrementalDetokenization:  # FRONTEND.6 — token-id stream → text
             },
         ]
         assert len(chunks) == 1
-        assert chunks[0]["nvext"]["prompt_logprobs"] == expected_prompt
-        if stream:
-            assert "prompt_logprobs" not in chunks[0]
-        else:
-            assert chunks[0]["prompt_logprobs"] == expected_prompt
-        completion_logprobs = chunks[0]["choices"][0]["logprobs"]
+        assert chunks[0]["engine_data"]["prompt_logprobs"] == expected_prompt
+        completion_logprobs = chunks[0]["logprobs"]
         if expected_top_count is None:
             assert completion_logprobs is None
         else:
@@ -5927,7 +6033,7 @@ class TestIncrementalDetokenization:  # FRONTEND.6 — token-id stream → text
             ]
         )
 
-        choices = [chunk["choices"][0] for chunk in chunks]
+        choices = chunks
         assert [choice["delta"]["content"] for choice in choices] == [
             "A",
             "B",
@@ -5959,7 +6065,7 @@ class TestIncrementalDetokenization:  # FRONTEND.6 — token-id stream → text
             ]
         )
 
-        choices = [chunk["choices"][0] for chunk in chunks]
+        choices = chunks
         assert [choice["delta"]["content"] for choice in choices] == ["A", "BCD"]
         assert [entry["logprob"] for entry in choices[1]["logprobs"]["content"]] == [
             -0.2,
@@ -6060,17 +6166,16 @@ class TestIncrementalDetokenization:  # FRONTEND.6 — token-id stream → text
 
         async def collect():
             return [
-                item["data"]
+                item
                 async for item in processor._generate_and_stream(
-                    "req-stop", {"model": "test-model"}, {}, [], post
+                    "req-stop", {"model": "test-model"}, {}, post
                 )
-                if "data" in item
             ]
 
-        chunks = asyncio.run(collect())
+        chunks = _delta_steps(asyncio.run(collect()))
 
-        assert chunks[0]["choices"][0]["delta"]["content"] == "A"
-        assert chunks[0]["choices"][0]["finish_reason"] == "stop"
+        assert chunks[0]["delta"]["content"] == "A"
+        assert chunks[0]["finish_reason"] == "stop"
 
     @pytest.mark.parametrize("with_tool_parser", [False, True])
     @pytest.mark.parametrize(
@@ -6083,6 +6188,7 @@ class TestIncrementalDetokenization:  # FRONTEND.6 — token-id stream → text
             "error",
             "error-finish",
             "cancelled",
+            "usage-then-eof",
         ],
     )
     @pytest.mark.parametrize("usage_mode", ["stream", "unary"])
@@ -6110,6 +6216,12 @@ class TestIncrementalDetokenization:  # FRONTEND.6 — token-id stream → text
             }
         elif backend_end == "cancelled":
             terminal["finish_reason"] = "cancelled"
+        elif backend_end == "usage-then-eof":
+            # A usage report without the prompt logprobs, then the stream ends.
+            terminal = {
+                "token_ids": list(b"late"),
+                "completion_usage": {"prompt_tokens": 7, "completion_tokens": 11},
+            }
         routed_engine = FakeRoutedEngine(
             items=[
                 {
@@ -6156,7 +6268,7 @@ class TestIncrementalDetokenization:  # FRONTEND.6 — token-id stream → text
 
         async def collect():
             return [
-                item.get("data", item)
+                item
                 async for item in processor._generate_and_stream(
                     "req-stop",
                     {
@@ -6174,21 +6286,17 @@ class TestIncrementalDetokenization:  # FRONTEND.6 — token-id stream → text
                         ),
                     },
                     {},
-                    [1, 2],
                     post,
                     context,
                 )
-                if "data" in item or item.get("event") == "error"
             ]
 
-        chunks = asyncio.run(collect())
+        items = asyncio.run(collect())
+        chunks = _delta_steps(items, keep_events=True)
 
-        assert chunks[0]["choices"][0]["delta"]["content"] == "A"
-        assert chunks[0]["choices"][0]["finish_reason"] is None
-        assert [
-            entry["token"] for entry in chunks[0]["choices"][0]["logprobs"]["content"]
-        ] == ["A"]
-        assert "usage" not in chunks[0]
+        assert chunks[0]["delta"]["content"] == "A"
+        assert chunks[0].get("finish_reason") is None
+        assert [entry["token"] for entry in chunks[0]["logprobs"]["content"]] == ["A"]
         assert not context.stopped
         assert routed_engine.yielded == (
             2 if backend_end in {"unrequested", "eof"} else 3
@@ -6199,27 +6307,20 @@ class TestIncrementalDetokenization:  # FRONTEND.6 — token-id stream → text
             assert chunks[1]["event"] == "error"
             assert "backend disconnected" in chunks[1]["comment"][0]
             return
-        assert chunks[1]["choices"][0]["delta"] == {}
-        assert chunks[1]["choices"][0]["finish_reason"] == "stop"
-        assert chunks[1]["choices"][0]["logprobs"] is None
-        expected_usage = {
-            "prompt_tokens": 7 if backend_end == "metadata" else 2,
-            "completion_tokens": 11,
-            "total_tokens": 18 if backend_end == "metadata" else 13,
-        }
-        if backend_end == "metadata":
-            expected_usage["prompt_tokens_details"] = {"cached_tokens": 0}
-        assert chunks[1]["usage"] == expected_usage
-        if backend_end == "metadata":
-            assert chunks[1]["llm_metrics"]["cached_tokens"] == 0
-            assert chunks[1]["llm_metrics"]["input_tokens"] == 2
-            assert chunks[1]["llm_metrics"]["output_tokens"] == 11
-        projected_logprobs = (
-            chunks[1].get("nvext", {}).get("prompt_logprobs")
-            if usage_mode == "stream"
-            else chunks[1].get("prompt_logprobs")
+        assert chunks[1]["delta"] == {}
+        assert chunks[1]["finish_reason"] == "stop"
+        assert chunks[1]["logprobs"] is None
+        # Only the tokens through the stop (`AEND`) are reported, and the worker's
+        # late report reaches Dynamo as it sent it.
+        assert _reported_tokens(items) == 4
+        assert chunks[1].get("completion_usage") == (
+            terminal["completion_usage"]
+            if backend_end in {"metadata", "usage-then-eof"}
+            else None
         )
-        assert projected_logprobs == (payload if backend_end == "metadata" else None)
+        assert chunks[1].get("engine_data") == (
+            {"prompt_logprobs": payload} if backend_end == "metadata" else None
+        )
 
     @pytest.mark.parametrize("include_prompt_logprobs", [False, True])
     def test_logprob_shape_flush_finishes_without_stopping_parent_context(
@@ -6267,7 +6368,7 @@ class TestIncrementalDetokenization:  # FRONTEND.6 — token-id stream → text
 
         async def collect():
             return [
-                item["data"]
+                item
                 async for item in processor._generate_and_stream(
                     "req-stop",
                     {
@@ -6282,29 +6383,24 @@ class TestIncrementalDetokenization:  # FRONTEND.6 — token-id stream → text
                         "stream_options": {"include_usage": True},
                     },
                     {},
-                    [1, 2],
                     post,
                     context,
                 )
-                if "data" in item
             ]
 
-        chunks = asyncio.run(collect())
+        items = asyncio.run(collect())
+        chunks = _delta_steps(items)
 
-        assert chunks[0]["choices"][0]["delta"]["content"] == "A"
-        assert chunks[1]["choices"][0]["delta"] == {}
-        assert chunks[1]["choices"][0]["finish_reason"] == "stop"
-        assert chunks[1]["usage"] == {
-            "prompt_tokens": 2,
-            "completion_tokens": 4,
-            "total_tokens": 6,
-        }
+        assert chunks[0]["delta"]["content"] == "A"
+        assert chunks[1]["delta"] == {}
+        assert chunks[1]["finish_reason"] == "stop"
+        assert _reported_tokens(items) == 4
         assert not context.stopped
         assert routed_engine.yielded == (4 if include_prompt_logprobs else 3)
         assert routed_engine.stream_released
         assert len(chunks) == 2
-        assert chunks[1].get("nvext", {}).get("prompt_logprobs") == (
-            payload if include_prompt_logprobs else None
+        assert chunks[1].get("engine_data") == (
+            {"prompt_logprobs": payload} if include_prompt_logprobs else None
         )
 
     def test_split_stop_string_suffix_is_not_emitted(self, tokenizer):
@@ -6476,54 +6572,132 @@ class TestIncrementalDetokenization:  # FRONTEND.6 — token-id stream → text
             return [
                 item
                 async for item in processor._generate_and_stream(
-                    "req-stop", request, {}, [], post
+                    "req-stop", request, {}, post
                 )
             ]
 
         items = asyncio.run(collect())
 
         assert len(items) == 1
-        chunk = items[0]["data"]
-        assert chunk["nvext"]["stop_reason"] == "END"
-        assert "stop_reason" not in chunk["choices"][0]
+        assert items[0]["stop_reason"] == "END"
+        assert "stop_reason" not in items[0]["delta"]
 
-    @pytest.mark.parametrize("context_id", ["ctx-123", None])
-    def test_stream_keeps_caller_request_id(self, tokenizer, context_id):
+    @pytest.mark.parametrize("want_ids", [False, True])
+    def test_local_stop_in_the_workers_last_frame_is_the_reported_stop(self, want_ids):
+        """A stop string matched in the frame that also ends the worker's stream
+        is the reported stop, and the tokens after it are not reported."""
+        tokenizer = self.ByteTokenizer()
+        processor = SglangProcessor(
+            tokenizer=tokenizer,
+            routed_engine=FakeRoutedEngine(
+                items=[
+                    {
+                        "token_ids": list(b"hello END after"),
+                        "finish_reason": "eos",
+                        "stop_reason": 2,
+                    }
+                ]
+            ),
+            tool_call_parser_name=None,
+            reasoning_parser_name=None,
+            eos_token_ids=None,
+        )
+        post = SglangStreamingPostProcessor(
+            tokenizer=tokenizer,
+            tool_call_parser=None,
+            reasoning_parser=None,
+            stop_strings={"END"},
+        )
+        request = {"model": "test-model"}
+        if want_ids:
+            request["nvext"] = {"extra_fields": ["completion_token_ids"]}
+
         async def collect():
-            processor = SglangProcessor(
-                tokenizer=tokenizer,
-                routed_engine=FakeRoutedEngine(
-                    items=[
-                        {"token_ids": [101], "finish_reason": None},
-                        {"token_ids": [], "finish_reason": "stop"},
-                    ]
-                ),
-                tool_call_parser_name=None,
-                reasoning_parser_name=None,
-                eos_token_ids=None,
-            )
-            post = SglangStreamingPostProcessor(
-                tokenizer=tokenizer, tool_call_parser=None, reasoning_parser=None
-            )
             return [
                 item
                 async for item in processor._generate_and_stream(
-                    "local-req",
-                    {"model": "test-model"},
-                    {},
-                    [],
-                    post,
-                    context=FakeContext(context_id),
+                    "req-stop", request, {}, post
                 )
             ]
 
-        items = asyncio.run(collect())
+        (step,) = asyncio.run(collect())
+        assert step["delta"]["content"] == "hello "
+        assert step["token_ids"] == list(b"hello END")
+        assert step["finish_reason"] == "stop"
+        assert step["stop_reason"] == "END"
+        if want_ids:
+            assert step["completion_token_ids"] == list(b"hello END")
 
-        data_frames = [
-            item for item in items if item.get("_dynamo_annotated") and "data" in item
-        ]
-        assert data_frames
-        assert all(item["data"]["id"] == "chatcmpl-local-req" for item in data_frames)
+    def _split_character_steps(self, frames, stop_strings, request):
+        tokenizer = self.ByteTokenizer()
+        processor = SglangProcessor(
+            tokenizer=tokenizer,
+            routed_engine=FakeRoutedEngine(items=frames),
+            tool_call_parser_name=None,
+            reasoning_parser_name=None,
+            eos_token_ids=None,
+        )
+        post = SglangStreamingPostProcessor(
+            tokenizer=tokenizer,
+            tool_call_parser=None,
+            reasoning_parser=None,
+            stop_strings=stop_strings,
+        )
+
+        async def collect():
+            return [
+                item
+                async for item in processor._generate_and_stream(
+                    "req-split", request, {}, post
+                )
+            ]
+
+        return asyncio.run(collect())
+
+    @pytest.mark.parametrize("want_ids", [False, True])
+    def test_stop_found_after_a_split_character_drops_earlier_ids(self, want_ids):
+        """A frame that ends inside a multi-byte character has no text yet. A stop
+        string found once the character completes drops the tokens after it,
+        the ones from that earlier frame included."""
+        first_byte, second_byte = "\u00e9".encode()
+        request = {"model": "test-model"}
+        if want_ids:
+            request["nvext"] = {"extra_fields": ["completion_token_ids"]}
+
+        steps = self._split_character_steps(
+            [
+                {"token_ids": [*b"hello END after ", first_byte]},
+                {"token_ids": [second_byte]},
+            ],
+            {"END"},
+            request,
+        )
+
+        reported = [token_id for step in steps for token_id in step["token_ids"]]
+        assert reported == list(b"hello END")
+        assert steps[-1]["delta"]["content"] == "hello "
+        assert steps[-1]["finish_reason"] == "stop"
+        assert steps[-1]["stop_reason"] == "END"
+        if want_ids:
+            assert steps[-1]["completion_token_ids"] == list(b"hello END")
+
+    @pytest.mark.parametrize("stop_strings", [None, {"END"}])
+    def test_ids_of_a_split_character_are_all_reported(self, stop_strings):
+        """IDs that wait for their text are reported once it is decoded. Without
+        stop strings nothing can drop them, so they do not wait."""
+        first_byte, second_byte = "\u00e9".encode()
+        steps = self._split_character_steps(
+            [
+                {"token_ids": [*b"hi ", first_byte]},
+                {"token_ids": [second_byte], "finish_reason": "length"},
+            ],
+            stop_strings,
+            {"model": "test-model"},
+        )
+
+        reported = [token_id for step in steps for token_id in step["token_ids"]]
+        assert reported == [*b"hi ", first_byte, second_byte]
+        assert bool(steps[0]["token_ids"]) == (stop_strings is None)
 
     def _run_stream(self, tokenizer, items, engine=None):
         processor = SglangProcessor(
@@ -6541,17 +6715,10 @@ class TestIncrementalDetokenization:  # FRONTEND.6 — token-id stream → text
             raw_items = [
                 item
                 async for item in processor._generate_and_stream(
-                    "req-err", {"model": "test-model"}, {}, [], post
+                    "req-err", {"model": "test-model"}, {}, post
                 )
             ]
-            return [
-                (
-                    item["data"]
-                    if item.get("_dynamo_annotated") and "data" in item
-                    else item
-                )
-                for item in raw_items
-            ]
+            return _delta_steps(raw_items, keep_events=True)
 
         return asyncio.run(collect())
 
@@ -6569,8 +6736,8 @@ class TestIncrementalDetokenization:  # FRONTEND.6 — token-id stream → text
         )
         assert len(items) == len(prefix) + 1
         if after_output:
-            assert items[0]["choices"][0]["delta"]["content"] == "A"
-            assert items[0]["choices"][0]["finish_reason"] is None
+            assert items[0]["delta"]["content"] == "A"
+            assert items[0].get("finish_reason") is None
         assert items[-1] == {
             "_dynamo_annotated": True,
             "event": "error",
@@ -6597,18 +6764,13 @@ class TestIncrementalDetokenization:  # FRONTEND.6 — token-id stream → text
         items = self._run_stream(self.ByteTokenizer(), [], engine=engine)
         assert len(items) == len(prefix) + 1
         if after_output:
-            assert items[0]["choices"][0]["delta"]["content"] == "A"
-            assert items[0]["choices"][0]["finish_reason"] is None
+            assert items[0]["delta"]["content"] == "A"
+            assert items[0].get("finish_reason") is None
         assert items[-1] == {
             "_dynamo_annotated": True,
             "event": "error",
             "comment": ["kv transfer failed"],
         }
-        assert not any(
-            choice.get("finish_reason") == "error"
-            for item in items
-            for choice in item.get("choices", [])
-        )
         # The chunk after the error was never read from the routed stream.
         assert engine.yielded == len(prefix) + 1
 
@@ -6641,12 +6803,12 @@ class TestIncrementalDetokenization:  # FRONTEND.6 — token-id stream → text
                 tokenizer=tokenizer, tool_call_parser=None, reasoning_parser=None
             )
             stream = processor._generate_and_stream(
-                "req-invalid", {"model": "test-model"}, {}, [], post
+                "req-invalid", {"model": "test-model"}, {}, post
             )
             if after_output:
                 first = await anext(stream)
-                assert first["data"]["choices"][0]["delta"]["content"] == "A"
-                assert first["data"]["choices"][0]["finish_reason"] is None
+                assert first["delta"]["content"] == "A"
+                assert "finish_reason" not in first
             with pytest.raises(InvalidArgument) as error:
                 await anext(stream)
             assert str(error.value) == message
@@ -6666,7 +6828,7 @@ class TestIncrementalDetokenization:  # FRONTEND.6 — token-id stream → text
         )
         # Only the real chunk is yielded; the None-data item is dropped silently.
         assert len(items) == 1
-        assert items[0]["choices"][0]["finish_reason"] == "stop"
+        assert items[0]["finish_reason"] == "stop"
 
     def test_malformed_engine_response_yields_engine_error(self, tokenizer):
         """A response dict missing token_ids goes through handle_engine_error."""
@@ -6886,21 +7048,19 @@ class TestIncrementalDetokenization:  # FRONTEND.6 — token-id stream → text
 
         async def collect():
             return [
-                item["data"]
+                item
                 async for item in processor._generate_and_stream(
                     "req-length",
                     {"model": "test-model", "logprobs": True},
                     {},
-                    [],
                     post,
                 )
-                if "data" in item
             ]
 
-        chunks = asyncio.run(collect())
+        chunks = _delta_steps(asyncio.run(collect()))
 
         assert len(chunks) == 1
-        choice = chunks[0]["choices"][0]
+        choice = chunks[0]
         assert choice["delta"]["content"] == "A"
         assert choice["finish_reason"] == "length"
         assert choice["logprobs"]["content"] == [
@@ -6989,9 +7149,7 @@ class TestIncrementalDetokenization:  # FRONTEND.6 — token-id stream → text
 
         items = asyncio.run(collect())
         content = "".join(
-            item["data"]["choices"][0]["delta"].get("content", "")
-            for item in items
-            if "data" in item
+            chunk["delta"].get("content", "") for chunk in _delta_steps(items)
         )
 
         assert routed_engine.requests[0]["stop_conditions"]["stop_token_ids"] == [
@@ -7561,3 +7719,637 @@ def test_preprocess_preserves_responses_native_tools(native, choice, exclude):
         assert rendered_tools[0]["type"] == "function"
         assert rendered_tools[0]["function"]["name"] == "read"
     assert request["tools"][0]["function"]["name"] == "read"
+
+
+class TestGlmNativeOutput:
+    @staticmethod
+    def _assembled(delta):
+        calls = {}
+        deltas = delta if isinstance(delta, list) else [delta]
+        for call in (call for delta in deltas for call in delta.get("tool_calls", [])):
+            target = calls.setdefault(call["index"], {"name": "", "arguments": ""})
+            target["name"] += call["function"].get("name") or ""
+            target["arguments"] += call["function"].get("arguments") or ""
+        return calls
+
+    _MALFORMED_CALL = '<tool_call>bad<arg_key>value</arg_key><arg_value>{"bad":"unfinished</arg_value></tool_call>'
+
+    @staticmethod
+    def _malformed_call_tools():
+        return convert_tools(
+            [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "bad",
+                        "parameters": {"properties": {"value": {"type": "object"}}},
+                    },
+                },
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "f",
+                        "parameters": {"properties": {"x": {"type": "string"}}},
+                    },
+                },
+            ]
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("stream", [True, False])
+    @pytest.mark.parametrize(
+        "tool_choice",
+        ["auto", "required", {"type": "function", "function": {"name": "get_weather"}}],
+    )
+    async def test_reasoning_and_tool_output_follow_request_mode(
+        self, tokenizer, stream, tool_choice
+    ):
+        text = (
+            "done</think><tool_call>get_weather<arg_key>city</arg_key>"
+            "<arg_value><think>Paris</think></arg_value></tool_call>"
+        )
+        token_ids = tokenizer.encode(text, add_special_tokens=False)
+        engine = FakeRoutedEngine(
+            items=[{"token_ids": token_ids, "finish_reason": "stop"}]
+        )
+        processor = SglangProcessor(
+            tokenizer,
+            engine,
+            "glm47",
+            "glm45",
+            [tokenizer.eos_token_id],
+            full_assistant_ebnf_supported=True,
+        )
+        request = {
+            "model": "test",
+            "messages": [{"role": "user", "content": "weather"}],
+            "tools": [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "get_weather",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {"city": {"type": "string"}},
+                        },
+                    },
+                }
+            ],
+            "stream": stream,
+            "tool_choice": tool_choice,
+        }
+        choices = []
+        async for step in processor._generator_inner(request):
+            if "delta" in step:
+                choices.append(step)
+        calls = self._assembled(
+            {
+                "tool_calls": [
+                    call
+                    for choice in choices
+                    for call in choice["delta"].get("tool_calls", [])
+                ]
+            }
+        )
+        city = json.loads(calls[0]["arguments"])["city"]
+        assert city == ("Paris</think>" if stream else "<think>Paris</think>")
+        assert choices[-1]["finish_reason"] == "stop"
+        assert engine.requests[0]["sampling_options"]["guided_decoding"][
+            "ebnf_full_assistant"
+        ]
+        assert engine.requests[0]["require_reasoning"] is False
+
+    @pytest.mark.parametrize("stream", [True, False])
+    def test_native_reasoning_is_emitted_as_content_when_requested(
+        self, tokenizer, stream
+    ):
+        _, reasoning_parser = create_parsers(
+            {},
+            tool_call_parser_name=None,
+            reasoning_parser_name="glm45",
+            force_reasoning=True,
+        )
+        post = SglangStreamingPostProcessor(
+            tokenizer=tokenizer,
+            tool_call_parser=None,
+            reasoning_parser=reasoning_parser,
+            native_glm_stream=stream,
+            separate_reasoning=False,
+        )
+        token_ids = tokenizer.encode("plan</think>answer", add_special_tokens=False)
+        choice = post.process_output({"token_ids": token_ids, "finish_reason": "stop"})
+        assert choice["delta"]["content"] == "plananswer"
+        assert "reasoning_content" not in choice["delta"]
+
+    def test_native_guidance_survives_worker_preprocessing(
+        self, tokenizer, monkeypatch
+    ):
+        for name, value in {
+            "_w_tokenizer": tokenizer,
+            "_w_tool_call_parser_name": "glm47",
+            "_w_reasoning_parser_name": "glm45",
+            "_w_full_assistant_ebnf_supported": True,
+            "_w_structural_tag_mode": "off",
+            "_w_prompt_renderer": build_prompt_renderer(
+                tokenizer, tool_call_parser_name="glm47", reasoning_parser_name="glm45"
+            ),
+        }.items():
+            monkeypatch.setattr(sglang_processor_module, name, value)
+        request = {
+            "model": MODEL,
+            "messages": [{"role": "user", "content": "test"}],
+            "tools": [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "f",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {"x": {"type": "string"}},
+                        },
+                    },
+                }
+            ],
+            "tool_choice": "required",
+        }
+        result = _preprocess_worker(request, MODEL, [tokenizer.eos_token_id])
+        guided = result.dynamo_preproc["sampling_options"]["guided_decoding"]
+        assert guided["ebnf_full_assistant"] is True
+        assert result.dynamo_preproc["require_reasoning"] is False
+        parser, _ = create_parsers(
+            result.request,
+            tool_call_parser_name="glm47",
+            reasoning_parser_name="glm45",
+            force_reasoning=result.force_reasoning,
+            guided_decoding=guided,
+            tokenizer=tokenizer,
+        )
+        assert isinstance(parser, FunctionCallParser)
+
+    def test_always_thinking_template_overrides_enable_thinking_false(self):
+        template = (
+            "[gMASK]<sop>Reasoning Effort: Max <tool_call><arg_key><arg_value>"
+            "<|assistant|><think>"
+        )
+        force = sglang_prepost_module.detect_force_reasoning_from_template(template)
+        assert force
+        assert resolve_request_force_reasoning(
+            {"chat_template_kwargs": {"enable_thinking": False}},
+            "glm45",
+            force,
+            template=template,
+        )
+
+    @pytest.mark.parametrize("field", ["thinking_token_budget", "nvext"])
+    @pytest.mark.parametrize("budget", [0, 16])
+    def test_explicit_budget_keeps_legacy_guidance(self, tokenizer, field, budget):
+        tool = parity_tool()
+        tool["function"]["strict"] = False
+        request = {
+            "model": MODEL,
+            "messages": [{"role": "user", "content": "Weather in Paris?"}],
+            "tools": [tool],
+            "tool_choice": "required",
+            field: {"max_thinking_tokens": budget} if field == "nvext" else budget,
+        }
+        pre = preprocess_chat_request(
+            request,
+            tokenizer=tokenizer,
+            tool_call_parser_name="glm47",
+            reasoning_parser_name="glm45",
+            full_assistant_ebnf_supported=True,
+        )
+        assert pre.guided_decoding
+        assert not pre.guided_decoding.get("ebnf_full_assistant")
+        assert _guided_output_requires_reasoning(
+            request, pre.force_reasoning, "glm45", pre.guided_decoding
+        )
+        wire = _build_dynamo_preproc(
+            pre.request,
+            pre.prompt_token_ids,
+            MODEL,
+            None,
+            force_reasoning=pre.force_reasoning,
+            guided_decoding=pre.guided_decoding,
+        )
+        assert wire["stop_conditions"]["max_thinking_tokens"] == budget
+        assert wire["require_reasoning"] is True
+
+    @pytest.mark.timeout(60)
+    @pytest.mark.parametrize(
+        ("field", "prompt_open"),
+        [
+            ("chat_template_kwargs", True),
+            ("chat_template_args", True),
+            ("chat_template_kwargs", False),
+        ],
+    )
+    def test_glm47_grammar_follows_rendered_reasoning_boundary(
+        self, tokenizer, tool_grammar_compiler, field, prompt_open
+    ):
+        generation = _GLM_OPEN_GENERATION if prompt_open else _GLM_CLOSED_GENERATION
+        tool = parity_tool()
+        tool["function"]["strict"] = False
+        result = preprocess_chat_request(
+            {
+                "model": MODEL,
+                "messages": [{"role": "user", "content": "Check the weather."}],
+                "tools": [tool],
+                "tool_choice": "required",
+                field: {"enable_thinking": not prompt_open},
+            },
+            tool_call_parser_name="glm47",
+            reasoning_parser_name="glm45",
+            tokenizer=_glm_tokenizer(tokenizer, generation),
+            full_assistant_ebnf_supported=True,
+        )
+        assert result.force_reasoning is prompt_open
+        assert (result.reasoning_parser is not None) is prompt_open
+        assert result.guided_decoding["ebnf_full_assistant"] is True
+
+        compiled = tool_grammar_compiler.compile_grammar(
+            result.guided_decoding["grammar"]
+        )
+        call = (
+            "<tool_call>get_weather<arg_key>city</arg_key>"
+            "<arg_value>Paris</arg_value></tool_call>"
+        )
+        assert (
+            xgr.GrammarMatcher(compiled).accept_string("Checking.</think>" + call)
+            is prompt_open
+        )
+        assert xgr.GrammarMatcher(compiled).accept_string(call) is not prompt_open
+
+    @pytest.mark.parametrize("field", ["chat_template_kwargs", "chat_template_args"])
+    @pytest.mark.parametrize("legacy_detector", [False, True])
+    def test_force_nonempty_content_reaches_native_parser(
+        self, field, legacy_detector, monkeypatch
+    ):
+        if legacy_detector:
+            detector = sglang_prepost_module.ReasoningParser.DetectorMap["glm45"]
+
+            class LegacyGlm45Detector(detector):
+                # SGLang 0.5.11's constructor does not accept parser options.
+                def __init__(self, stream_reasoning=True, force_reasoning=False):
+                    super().__init__(
+                        stream_reasoning=stream_reasoning,
+                        force_reasoning=force_reasoning,
+                    )
+
+            monkeypatch.setitem(
+                sglang_prepost_module.ReasoningParser.DetectorMap,
+                "glm45",
+                LegacyGlm45Detector,
+            )
+        request = {field: {"force_nonempty_content": True}}
+        _, reasoning = create_parsers(
+            request,
+            tool_call_parser_name=None,
+            reasoning_parser_name="glm45",
+            force_reasoning=True,
+        )
+        # Older detectors keep their existing reasoning-only behavior.
+        expected = ("Hello", "") if legacy_detector else ("", "Hello")
+        assert reasoning.parse_non_stream("Hello") == expected
+        assert request[field] == {"force_nonempty_content": True}
+
+    @pytest.mark.parametrize("call_count", [2, 3])
+    @pytest.mark.parametrize("batch_size", [1, 20, 10000])
+    def test_finish_drains_buffered_tool_calls(self, tokenizer, call_count, batch_size):
+        tools = convert_tools([parity_tool()])
+        output = GlmOutputParser(
+            reasoning_parser=None,
+            tool_parser=FunctionCallParser(tools, "glm47"),
+            tools=tools,
+            stream=True,
+        )
+        token_ids = tokenizer.encode(
+            "".join(
+                "<tool_call>get_weather<arg_key>city</arg_key>"
+                f"<arg_value>City{index}</arg_value></tool_call>"
+                for index in range(call_count)
+            ),
+            add_special_tokens=False,
+        )
+        deltas = [
+            delta
+            for start in range(0, len(token_ids), batch_size)
+            for delta in output.parse(
+                tokenizer.decode(token_ids[start : start + batch_size]),
+                "stop" if start + batch_size >= len(token_ids) else None,
+            )
+        ]
+        calls = self._assembled(
+            {
+                "tool_calls": [
+                    call for delta in deltas for call in delta.get("tool_calls", [])
+                ]
+            }
+        )
+        assert [call["name"] for call in calls.values()] == ["get_weather"] * call_count
+        assert [json.loads(call["arguments"]) for call in calls.values()] == [
+            {"city": f"City{index}"} for index in range(call_count)
+        ]
+
+    @pytest.mark.parametrize("stream", [True, False])
+    @pytest.mark.parametrize("calls", [(), ("Paris",), ("Tokyo",)])
+    def test_only_dedicated_token_ids_open_glm_tools(self, tokenizer, stream, calls):
+        raw_tools = [parity_tool()]
+        tool_parser, _ = create_parsers(
+            {"tools": raw_tools},
+            tool_call_parser_name="glm47",
+            reasoning_parser_name=None,
+        )
+        post = SglangStreamingPostProcessor(
+            tokenizer=tokenizer,
+            tool_call_parser=tool_parser,
+            reasoning_parser=None,
+            sglang_tools=convert_tools(raw_tools),
+            tool_call_parser_name="glm47",
+            native_glm_stream=stream,
+        )
+        marker_ids = sglang_prepost_module.tool_call_marker_token_ids(
+            tokenizer, "glm47"
+        )
+        assert len(marker_ids) == 2
+        pieces = ["Here is an XML example: "]
+        token_ids = tokenizer.encode(pieces[0], add_special_tokens=False)
+        for city in ("Paris", "Tokyo"):
+            body = f"get_weather<arg_key>city</arg_key><arg_value>{city}</arg_value>"
+            frame = f"<tool_call>{body}</tool_call>"
+            native_ids = tokenizer.encode(frame, add_special_tokens=False)
+            assert set(marker_ids) <= set(native_ids)
+            literal_ids = [
+                token
+                for piece in ("<", "tool_call", ">", body, "</", "tool_call", ">")
+                for token in tokenizer.encode(piece, add_special_tokens=False)
+            ]
+            assert not set(marker_ids).intersection(literal_ids)
+            assert (
+                tokenizer.decode(native_ids) == tokenizer.decode(literal_ids) == frame
+            )
+            token_ids.extend(native_ids if city in calls else literal_ids)
+            if city not in calls:
+                pieces.append(frame)
+
+        # Spread ordinary and dedicated markers across engine chunks as well.
+        choices = []
+        for index in range(0, len(token_ids), 3):
+            end = index + 3
+            result = post.process_output(
+                {
+                    "token_ids": token_ids[index:end],
+                    "finish_reason": "stop" if end >= len(token_ids) else None,
+                }
+            )
+            choices.extend(
+                result if isinstance(result, list) else [result] if result else []
+            )
+        assert "".join(
+            choice["delta"].get("content", "") for choice in choices
+        ) == "".join(pieces)
+        assembled = self._assembled(
+            {
+                "tool_calls": [
+                    call
+                    for choice in choices
+                    for call in choice["delta"].get("tool_calls", [])
+                ]
+            }
+        )
+        assert [
+            json.loads(call["arguments"])["city"] for call in assembled.values()
+        ] == list(calls)
+        assert choices[-1]["finish_reason"] == ("tool_calls" if calls else "stop")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("delimiter_gate", [True, False])
+    async def test_terminal_drain_preserves_event_order_and_metadata(
+        self, tokenizer, monkeypatch, delimiter_gate
+    ):
+        assert sglang_prepost_module.tool_call_marker_token_ids(tokenizer, "glm47")
+        if not delimiter_gate:
+            monkeypatch.setattr(
+                sglang_prepost_module, "tool_call_marker_token_ids", lambda *_: ()
+            )
+        text = (
+            "<tool_call>get_weather<arg_key>city</arg_key><arg_value>Paris</arg_value></tool_call>"
+            " then "
+            "<tool_call>get_weather<arg_key>city</arg_key><arg_value>Tokyo</arg_value></tool_call>"
+            " done."
+        )
+        token_ids = tokenizer.encode(text, add_special_tokens=False)
+        earlier_ids = tokenizer.encode("Checking. ", add_special_tokens=False)
+        engine = FakeRoutedEngine(
+            items=[
+                {"token_ids": earlier_ids, "finish_reason": None},
+                {
+                    "token_ids": token_ids,
+                    "finish_reason": "stop",
+                    "completion_usage": {"prompt_tokens": 1},
+                },
+            ]
+        )
+        processor = SglangProcessor(
+            tokenizer,
+            engine,
+            "glm47",
+            None,
+            [tokenizer.eos_token_id],
+            full_assistant_ebnf_supported=True,
+        )
+        request = {
+            "model": MODEL,
+            "messages": [{"role": "user", "content": "Check both cities."}],
+            "tools": [parity_tool()],
+            "stream": True,
+            "stream_options": {"include_usage": True},
+            "nvext": {"extra_fields": ["completion_token_ids"]},
+        }
+        frames = _delta_steps(
+            [step async for step in processor._generator_inner(request)]
+        )
+        events = []
+        for frame in frames:
+            delta = frame["delta"]
+            if content := delta.get("content"):
+                events.append(("content", content))
+            for call in delta.get("tool_calls", []):
+                if name := call["function"].get("name"):
+                    events.append(("tool", name))
+        assert events == [
+            ("content", "Checking. "),
+            ("tool", "get_weather"),
+            ("content", " then "),
+            ("tool", "get_weather"),
+            ("content", " done."),
+        ]
+        assert all("finish_reason" not in frame for frame in frames[:-1])
+        assert frames[-1]["finish_reason"] == "stop"
+        assert frames[0]["completion_token_ids"] == earlier_ids
+        assert all(not frame.get("token_ids") for frame in frames[1:-1])
+        assert all(not frame.get("completion_token_ids") for frame in frames[1:-1])
+        assert all("completion_usage" not in frame for frame in frames[:-1])
+        assert frames[-1]["completion_usage"] == {"prompt_tokens": 1}
+        assert frames[-1]["completion_token_ids"] == token_ids
+        assert _reported_tokens(frames) == len(earlier_ids) + len(token_ids)
+
+    @pytest.mark.skipif(
+        sys.get_int_max_str_digits() == 0,
+        reason="Python integer conversion limit disabled",
+    )
+    def test_oversized_integer_does_not_fail_finalization(self):
+        tools = convert_tools(
+            [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "f",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {"value": {"type": "object"}},
+                        },
+                    },
+                }
+            ]
+        )
+        output = GlmOutputParser(
+            reasoning_parser=None,
+            tool_parser=FunctionCallParser(tools, "glm47"),
+            tools=tools,
+            stream=True,
+        )
+        value = '{"n":' + "1" * (sys.get_int_max_str_digits() + 1) + "}"
+        deltas = output.parse(
+            f"<tool_call>f<arg_key>value</arg_key><arg_value>{value}</arg_value></tool_call>",
+            None,
+        )
+        emitted = self._assembled(deltas)
+        assert emitted[0]["arguments"] == '{"value": ' + value + "}"
+        assert self._assembled(deltas + output.parse("", "stop")) == emitted
+
+    def test_native_later_call_needs_no_second_parse(self, monkeypatch):
+        tools = self._malformed_call_tools()
+        native = FunctionCallParser(tools, "glm47")
+        if not hasattr(native, "parse_stream_segments"):
+            pytest.skip("Requires the SGLang 1.0 streaming detector")
+
+        def unexpected_batch_parse(*args):
+            pytest.fail("Native streaming should never reparse the output")
+
+        monkeypatch.setattr(
+            FunctionCallParser, "parse_non_stream", unexpected_batch_parse
+        )
+        output = GlmOutputParser(
+            reasoning_parser=None, tool_parser=native, tools=tools, stream=True
+        )
+        text = (
+            self._MALFORMED_CALL
+            + "<tool_call>f<arg_key>x</arg_key><arg_value>Paris</arg_value></tool_call>"
+        )
+        calls = self._assembled(output.parse(text, "stop"))
+        assert [call["name"] for call in calls.values()] == ["bad", "f"]
+        assert calls[0]["arguments"] == '{"value": {"bad":"unfinished}'
+        assert json.loads(calls[1]["arguments"]) == {"x": "Paris"}
+
+    def test_legacy_detector_keeps_its_malformed_call_without_reparsing(self):
+        def parse_chunk(text):
+            assert text, "The legacy drain stops at malformed arguments"
+            return "", [
+                ToolCallItem(
+                    tool_index=0, name="bad", parameters='{"value": {"bad":"unfinished}'
+                )
+            ]
+
+        tools = self._malformed_call_tools()
+        output = GlmOutputParser(
+            reasoning_parser=None,
+            tool_parser=types.SimpleNamespace(parse_stream_chunk=parse_chunk),
+            tools=tools,
+            stream=True,
+        )
+        text = (
+            self._MALFORMED_CALL
+            + "<tool_call>f<arg_key>x</arg_key><arg_value>Paris</arg_value></tool_call>"
+        )
+        assert self._assembled(output.parse(text, "stop")) == {
+            0: {"name": "bad", "arguments": '{"value": {"bad":"unfinished}'}
+        }
+
+    def test_glm45_template_keeps_thinking_opt_out(self):
+        template = (
+            "[gMASK]<sop><tool_call><arg_key><arg_value>"
+            "{% if enable_thinking %}<|assistant|><think>{% endif %}"
+        )
+        force = sglang_prepost_module.detect_force_reasoning_from_template(template)
+        assert not resolve_request_force_reasoning(
+            {"chat_template_kwargs": {"enable_thinking": False}},
+            "glm45",
+            force,
+            template=template,
+        )
+
+    @pytest.mark.parametrize("batch_size", [1, 10000])
+    def test_tool_fragments_arrive_before_finish(self, tokenizer, batch_size):
+        tools = convert_tools(
+            [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "f",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {"x": {"type": "string"}},
+                        },
+                    },
+                }
+            ]
+        )
+        parser = create_parsers(
+            {"tools": [tool.model_dump() for tool in tools]},
+            tool_call_parser_name="glm47",
+            reasoning_parser_name=None,
+        )[0]
+        post = SglangStreamingPostProcessor(
+            tokenizer=tokenizer,
+            tool_call_parser=parser,
+            reasoning_parser=None,
+            sglang_tools=tools,
+            tool_call_parser_name="glm47",
+            native_glm_stream=True,
+        )
+        ids = tokenizer.encode(
+            "<tool_call>f<arg_key>x</arg_key><arg_value>one</arg_value></tool_call>After.",
+            add_special_tokens=False,
+        )
+        choices = [
+            choice
+            for i in range(0, len(ids), batch_size)
+            for result in [post.process_output({"token_ids": ids[i : i + batch_size]})]
+            for choice in (result if isinstance(result, list) else [result])
+        ]
+        tool_positions = [
+            i for i, c in enumerate(choices) if c and c["delta"].get("tool_calls")
+        ]
+        assert tool_positions
+        if batch_size == 1:
+            text_positions = [
+                i for i, c in enumerate(choices) if c and c["delta"].get("content")
+            ]
+            assert text_positions and tool_positions[0] < text_positions[0]
+        terminal = post.process_output({"token_ids": [], "finish_reason": "stop"})
+        if isinstance(terminal, list):
+            terminal = terminal[-1]
+        assert terminal["finish_reason"] == "tool_calls"
+
+    def test_unoffered_tool_names_are_not_exposed(self):
+        tools = convert_tools([{"type": "function", "function": {"name": "f"}}])
+        output = GlmOutputParser(
+            reasoning_parser=None,
+            tool_parser=FunctionCallParser(tools, "glm47"),
+            tools=tools,
+            stream=True,
+        )
+        delta = output.parse("<tool_call>unoffered</tool_call>", "stop")
+        assert not any(item.get("tool_calls") for item in delta)
+        assert not output.has_calls

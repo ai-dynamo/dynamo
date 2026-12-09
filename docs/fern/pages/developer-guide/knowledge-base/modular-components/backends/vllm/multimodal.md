@@ -172,7 +172,7 @@ For the user-facing workflow, see [Multimodal KV Routing](../../../../../use-cas
 
 Dynamo supports multimodal image and video requests for Vision Language Models (VLMs). `Qwen/Qwen3-VL-2B-Instruct` is a good example because the same model can handle both `image_url` and `video_url` requests through the standard OpenAI chat endpoint.
 
-The vLLM worker pastes a transparent image on a white background, as vLLM does. A separate encode worker and the Python chat processor do the same.
+The vLLM worker pastes a transparent image on a white background, as vLLM does. A separate encode worker and the Python chat processor do the same. A request can choose another colour, as in vLLM, with `"media_io_kwargs": {"image": {"rgba_background_color": [255, 0, 0]}}`. With a separate encode worker, the vLLM worker then loads that image itself. With `--frontend-decoding`, the frontend rejects the option with a 400 when the request has a media URL, including a `data:` URL, and ignores it when the request's only media are UUID-only images. vLLM then uses the cached image.
 
 ### Aggregated Serving
 
@@ -559,7 +559,7 @@ The session accepts 24 kHz PCM16 input, which the worker resamples to 16 kHz wit
 pip install 'scipy>=1.14,<2'
 ```
 
-The model transcribes each 5-second segment as it arrives. Each segment's text starts on a new line with its own `language <Language><asr_text>` prefix, and a very short final segment can repeat the previous segment's text.
+Each time another 5 seconds of audio arrives, and once more after the commit, the worker transcribes all of the turn's audio so far. Each delta extends the transcript, so a clip shorter than 5 seconds gets its first delta only after the commit. The transcript starts with one `language <Language><asr_text>` prefix.
 
 #### Kubernetes Deployment
 

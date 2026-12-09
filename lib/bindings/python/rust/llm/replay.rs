@@ -16,10 +16,10 @@ use dynamo_mocker::loadgen::{
     WekaResolvedTimestampBasis,
 };
 use dynamo_mocker::replay::{
-    AgenticReplayOptions, ReplayArgsMode, ReplayDeterminism, ReplayRouterControls,
-    ReplayRouterParameters, ReplayRuntimeObservers, ReplayScalingDecision, ReplayScalingPolicy,
-    ReplayScalingSnapshot, ReplayScope, ReplayTelemetryObserver, ReplayTelemetryOptions,
-    ReplayTelemetrySnapshot, with_replay_scope,
+    AgenticReplayOptions, OfflineReplayTarget, ReplayArgsMode, ReplayDeterminism,
+    ReplayRouterControls, ReplayRouterParameters, ReplayRuntimeObservers, ReplayScalingDecision,
+    ReplayScalingPolicy, ReplayScalingSnapshot, ReplayScope, ReplayTelemetryObserver,
+    ReplayTelemetryOptions, ReplayTelemetrySnapshot, TrafficSpec, with_replay_scope,
 };
 use parking_lot::Mutex;
 use pyo3::{
@@ -242,6 +242,269 @@ fn replay_paths_equal(left: &Path, right: &Path) -> bool {
     }
 }
 
+/// Replays offline the workload AISim's traffic builder makes from `traffic`.
+#[pyfunction]
+#[pyo3(signature = (traffic, *, extra_engine_args=None, prefill_engine_args=None, decode_engine_args=None, router_config=None, ais_perf_config=None, num_workers=1, num_prefill_workers=1, num_decode_workers=1, router_mode="round_robin", report_jsonl_path=None, model_name=None, sla_ttft_ms=None, sla_itl_ms=None, sla_e2e_ms=None, capture_per_request=false, capture_planner_details=true, scaling_policy=None, capture_telemetry=false, telemetry_sample_interval_ms=1_000.0, telemetry_callback=None, telemetry_jsonl_path=None, kv_event_lag_ms=None, deterministic=false, conversation_affinity=None))]
+#[allow(clippy::too_many_arguments)]
+pub fn run_mocker_offline_replay(
+    py: Python<'_>,
+    traffic: &Bound<'_, PyAny>,
+    extra_engine_args: Option<&Bound<'_, PyAny>>,
+    prefill_engine_args: Option<&Bound<'_, PyAny>>,
+    decode_engine_args: Option<&Bound<'_, PyAny>>,
+    router_config: Option<KvRouterConfig>,
+    ais_perf_config: Option<&AisPerfConfig>,
+    num_workers: usize,
+    num_prefill_workers: usize,
+    num_decode_workers: usize,
+    router_mode: &str,
+    report_jsonl_path: Option<PathBuf>,
+    model_name: Option<String>,
+    sla_ttft_ms: Option<f64>,
+    sla_itl_ms: Option<f64>,
+    sla_e2e_ms: Option<f64>,
+    capture_per_request: bool,
+    capture_planner_details: bool,
+    scaling_policy: Option<Py<PyAny>>,
+    capture_telemetry: bool,
+    telemetry_sample_interval_ms: f64,
+    telemetry_callback: Option<Py<PyAny>>,
+    telemetry_jsonl_path: Option<PathBuf>,
+    kv_event_lag_ms: Option<f64>,
+    deterministic: bool,
+    conversation_affinity: Option<&Bound<'_, PyAny>>,
+) -> PyResult<OfflineReplayResult> {
+    let conversation_affinity = conversation_affinity
+        .map(pythonize::depythonize::<dynamo_mocker::replay::ConversationAffinityConfig>)
+        .transpose()?;
+    run_offline_traffic(
+        py,
+        pythonize::depythonize(traffic)?,
+        extra_engine_args,
+        prefill_engine_args,
+        decode_engine_args,
+        router_config,
+        ais_perf_config,
+        num_workers,
+        num_prefill_workers,
+        num_decode_workers,
+        router_mode,
+        None,
+        report_jsonl_path,
+        model_name,
+        sla_ttft_ms,
+        sla_itl_ms,
+        sla_e2e_ms,
+        capture_per_request,
+        capture_planner_details,
+        scaling_policy,
+        capture_telemetry,
+        telemetry_sample_interval_ms,
+        telemetry_callback,
+        telemetry_jsonl_path,
+        kv_event_lag_ms,
+        deterministic,
+        conversation_affinity,
+    )
+}
+
+/// The offline replay behind every offline entry: `traffic` is a traffic payload.
+#[allow(clippy::too_many_arguments)]
+fn run_offline_traffic(
+    py: Python<'_>,
+    traffic: serde_json::Value,
+    extra_engine_args: Option<&Bound<'_, PyAny>>,
+    prefill_engine_args: Option<&Bound<'_, PyAny>>,
+    decode_engine_args: Option<&Bound<'_, PyAny>>,
+    router_config: Option<KvRouterConfig>,
+    ais_perf_config: Option<&AisPerfConfig>,
+    num_workers: usize,
+    num_prefill_workers: usize,
+    num_decode_workers: usize,
+    router_mode: &str,
+    max_sim_time_ms: Option<f64>,
+    report_jsonl_path: Option<PathBuf>,
+    model_name: Option<String>,
+    sla_ttft_ms: Option<f64>,
+    sla_itl_ms: Option<f64>,
+    sla_e2e_ms: Option<f64>,
+    capture_per_request: bool,
+    capture_planner_details: bool,
+    scaling_policy: Option<Py<PyAny>>,
+    capture_telemetry: bool,
+    telemetry_sample_interval_ms: f64,
+    telemetry_callback: Option<Py<PyAny>>,
+    telemetry_jsonl_path: Option<PathBuf>,
+    kv_event_lag_ms: Option<f64>,
+    deterministic: bool,
+    conversation_affinity: Option<dynamo_mocker::replay::ConversationAffinityConfig>,
+) -> PyResult<OfflineReplayResult> {
+    if conversation_affinity.is_some() && (router_mode != "kv_router" || scaling_policy.is_some()) {
+        return Err(PyValueError::new_err(
+            "conversation_affinity requires offline kv_router replay with fixed workers",
+        ));
+    }
+    let kv_event_lag_ms = validate_kv_event_lag_ms(kv_event_lag_ms, "offline", router_mode)?;
+    let traffic: TrafficSpec = serde_json::from_value(traffic)
+        .map_err(|error| PyValueError::new_err(format!("invalid replay traffic: {error}")))?;
+    let trace_files = traffic.trace_paths();
+    let max_sim_time_ms = max_sim_time_ms.or(traffic.max_sim_time_ms());
+    let is_trace_file = |path: &Path| {
+        trace_files
+            .iter()
+            .any(|trace| replay_paths_equal(path, trace))
+    };
+    if telemetry_jsonl_path.as_deref().is_some_and(|path| {
+        is_trace_file(path)
+            || report_jsonl_path
+                .as_deref()
+                .is_some_and(|report| replay_paths_equal(path, report))
+    }) || report_jsonl_path.as_deref().is_some_and(is_trace_file)
+    {
+        return Err(PyValueError::new_err(
+            "replay output paths must differ from each other and trace files",
+        ));
+    }
+    let target = match load_replay_args_selection(
+        py,
+        extra_engine_args,
+        prefill_engine_args,
+        decode_engine_args,
+        num_workers,
+        num_prefill_workers,
+        num_decode_workers,
+    )? {
+        ReplayArgsSelection::Aggregated(args) => {
+            OfflineReplayTarget::Aggregated { args, num_workers }
+        }
+        ReplayArgsSelection::Disagg(config) => OfflineReplayTarget::Disaggregated(config),
+    };
+    let router_mode = parse_replay_router_mode(router_mode)?;
+    let prefill_load_estimator = load_replay_prefill_load_estimator(
+        py,
+        router_mode,
+        router_config.as_ref(),
+        ais_perf_config,
+    )?;
+    let router_config = load_replay_router_config(router_config, model_name)?;
+    let capture_planner_details = scaling_policy.is_some() && capture_planner_details;
+    let record_per_request = capture_per_request || report_jsonl_path.is_some();
+    if max_sim_time_ms.is_some_and(|ms| !ms.is_finite() || ms < 0.0) {
+        return Err(PyValueError::new_err(
+            "max_sim_time_ms must be a finite, non-negative value",
+        ));
+    }
+    validate_sla_threshold("sla_ttft_ms", sla_ttft_ms)?;
+    validate_sla_threshold("sla_itl_ms", sla_itl_ms)?;
+    validate_sla_threshold("sla_e2e_ms", sla_e2e_ms)?;
+    let sla = dynamo_mocker::replay::SlaThresholds {
+        ttft_ms: sla_ttft_ms,
+        itl_ms: sla_itl_ms,
+        e2e_ms: sla_e2e_ms,
+    };
+    let scaling_callback_error = scaling_policy
+        .as_ref()
+        .map(|_| PyCallbackErrorSlot::default());
+    let telemetry_callback_error = telemetry_callback
+        .as_ref()
+        .map(|_| PyCallbackErrorSlot::default());
+    let PreparedReplayTelemetry {
+        options: telemetry,
+        capture: telemetry_capture,
+        writer: telemetry_writer,
+        sample_interval_ms: telemetry_sample_interval_ms,
+    } = prepare_replay_telemetry(
+        py,
+        "offline",
+        capture_telemetry,
+        telemetry_sample_interval_ms,
+        telemetry_callback,
+        telemetry_jsonl_path.as_deref(),
+        telemetry_callback_error.clone(),
+    )?;
+    let run = move |scaling_policy: Option<Box<dyn ReplayScalingPolicy>>,
+                    telemetry: Option<ReplayTelemetryOptions>| {
+        dynamo_mocker::replay::simulate_offline_traffic(
+            target,
+            router_config,
+            prefill_load_estimator,
+            traffic,
+            router_mode,
+            record_per_request,
+            max_sim_time_ms,
+            sla,
+            ReplayRuntimeObservers {
+                scaling_policy,
+                telemetry,
+            },
+        )
+    };
+    let scope = ReplayScope {
+        kv_event_lag_ms,
+        conversation_affinity,
+        router_controls: None,
+        router_plugins: Some(dynamo_router_host::plugins::router_plugin_registry()),
+        determinism: if deterministic {
+            ReplayDeterminism::CanonicalV1
+        } else {
+            ReplayDeterminism::Random
+        },
+    };
+    let report_result = if let Some(callback) = scaling_policy {
+        let router_controls = ReplayRouterControls::new();
+        let scope = ReplayScope {
+            router_controls: Some(router_controls.clone()),
+            ..scope
+        };
+        with_replay_scope(scope, || {
+            run(
+                Some(Box::new(PyReplayScalingPolicy {
+                    callback,
+                    capture_lifecycle_evidence: capture_planner_details,
+                    callback_error: scaling_callback_error
+                        .clone()
+                        .expect("scaling error slot exists with callback"),
+                    router_controls,
+                })),
+                telemetry,
+            )
+        })
+        .and_then(|result| result)
+    } else {
+        py.detach(move || {
+            with_replay_scope(scope, || run(None, telemetry)).and_then(|result| result)
+        })
+    };
+    // Always finish the sink so buffered I/O errors are observed even when the
+    // replay failed. Preserve the replay/callback error as the primary error.
+    let telemetry_finish_result = finish_replay_telemetry(
+        telemetry_capture,
+        telemetry_writer,
+        telemetry_sample_interval_ms,
+    );
+    let (report, resolved_weka_basis) = report_result.map_err(|error| {
+        replay_run_err_to_pyerr(
+            error,
+            scaling_callback_error.as_ref(),
+            telemetry_callback_error.as_ref(),
+        )
+    })?;
+    let telemetry = telemetry_finish_result.map_err(to_pyerr)?;
+    if let Some(path) = report_jsonl_path.as_deref() {
+        py.detach(|| write_per_request_jsonl(path, &report.per_request))
+            .map_err(to_pyerr)?;
+    }
+    let runtime_evidence = report.runtime_evidence.clone();
+    Ok(OfflineReplayResult::new(
+        report,
+        record_per_request,
+        capture_planner_details,
+        runtime_evidence,
+        resolved_weka_basis,
+        telemetry,
+    ))
+}
+
 #[pyfunction]
 #[pyo3(signature = (trace_files, extra_engine_args=None, prefill_engine_args=None, decode_engine_args=None, router_config=None, ais_perf_config=None, num_workers=1, num_prefill_workers=1, num_decode_workers=1, replay_concurrency=None, replay_mode="offline", router_mode="round_robin", arrival_speedup_ratio=1.0, trace_block_size=None, trace_format="mooncake", trace_shared_prefix_ratio=0.0, trace_num_prefix_groups=0, report_jsonl_path=None, max_sim_time_ms=None, model_name=None, sla_ttft_ms=None, sla_itl_ms=None, sla_e2e_ms=None, capture_per_request=false, capture_planner_details=true, scaling_policy=None, agentic_lanes=None, execution_model=None, weka_nested_timestamp_basis=None, capture_telemetry=false, telemetry_sample_interval_ms=1_000.0, telemetry_callback=None, telemetry_jsonl_path=None, kv_event_lag_ms=None, agentic_snapshot=None, agentic_warmup=false, agentic_profile=None, deterministic=false, conversation_affinity=None, agentic_warmup_policy=None, weka_client=None, weka_chat_template=None))]
 #[allow(clippy::too_many_arguments)]
@@ -327,16 +590,6 @@ pub fn run_mocker_trace_replay(
             "deterministic only supports replay_mode='offline'",
         ));
     }
-    let args_selection = load_replay_args_selection(
-        py,
-        extra_engine_args,
-        prefill_engine_args,
-        decode_engine_args,
-        num_workers,
-        num_prefill_workers,
-        num_decode_workers,
-    )?;
-    let router_mode = parse_replay_router_mode(router_mode)?;
     let trace_format = parse_trace_file_format(trace_format)?;
     let agentic_options = AgenticReplayOptions {
         snapshot: agentic_snapshot.map(pythonize::depythonize).transpose()?,
@@ -398,8 +651,7 @@ pub fn run_mocker_trace_replay(
     };
     if matches!(
         trace_format,
-        dynamo_mocker::loadgen::TraceFileFormat::AgenticMooncake
-            | dynamo_mocker::loadgen::TraceFileFormat::Weka
+        TraceFileFormat::AgenticMooncake | TraceFileFormat::Weka
     ) && execution_model.is_none()
     {
         return Err(PyValueError::new_err(
@@ -407,6 +659,119 @@ pub fn run_mocker_trace_replay(
         ));
     }
     dynamo_mocker::loadgen::validate_trace_files(trace_format, &trace_files).map_err(to_pyerr)?;
+    if scaling_policy.is_some() && replay_mode != "offline" {
+        return Err(PyValueError::new_err(
+            "scaling_policy only supports replay_mode='offline'",
+        ));
+    }
+    if max_sim_time_ms.is_some() && replay_mode != "offline" {
+        return Err(PyValueError::new_err(
+            "max_sim_time_ms only supports replay_mode='offline'",
+        ));
+    }
+    let load = parse_replay_concurrency(replay_concurrency)
+        .and_then(|concurrency| Ok((concurrency, parse_agentic_lanes(agentic_lanes)?)))
+        .and_then(|(concurrency, lanes)| {
+            validate_trace_load(trace_format, concurrency, lanes)?;
+            Ok((concurrency, lanes))
+        });
+    if replay_mode == "offline" {
+        let (replay_concurrency, agentic_lanes) = load.map_err(to_pyerr)?;
+        // The traffic payload is JSON, which holds a path only as UTF-8.
+        let trace_paths = trace_files
+            .iter()
+            .map(|path| {
+                path.to_str().ok_or_else(|| {
+                    PyValueError::new_err(format!(
+                        "trace path is not valid UTF-8: {}",
+                        path.display()
+                    ))
+                })
+            })
+            .collect::<PyResult<Vec<_>>>()?;
+        if trace_format == TraceFileFormat::AppliedComputeAgentic {
+            require_finite("trace_shared_prefix_ratio", trace_shared_prefix_ratio)?;
+        }
+        let mut traffic = json!({
+            "source_type": "trace",
+            "load_type": if replay_concurrency.is_some() { "concurrency" } else { "trace_timestamps" },
+            "trace_paths": trace_paths,
+            "trace_format": trace_format.as_str(),
+            "trace_block_size": trace_block_size,
+            "replay_concurrency": replay_concurrency,
+            // Concurrency replay has never scaled a trace's delays.
+            "arrival_speedup_ratio": if replay_concurrency.is_some() { 1.0 } else { arrival_speedup_ratio },
+            "agentic_lanes": agentic_lanes,
+            "agentic_snapshot": &agentic_options.snapshot,
+            "agentic_warmup": agentic_options.warmup,
+            "agentic_warmup_policy": agentic_options.warmup_policy,
+            "agentic_profile": &agentic_options.profile,
+            // Without a snapshot a replay has never used more lanes than the trace has plays.
+            "cap_agentic_lanes_to_plays": agentic_lanes.is_some() && agentic_options.snapshot.is_none(),
+            "execution_model": execution_model,
+            "weka_nested_timestamp_basis": weka_nested_timestamp_basis,
+        });
+        if trace_format == TraceFileFormat::AppliedComputeAgentic {
+            traffic["trace_shared_prefix_ratio"] = json!(trace_shared_prefix_ratio);
+            traffic["trace_num_prefix_groups"] = json!(trace_num_prefix_groups);
+        }
+        if trace_format == TraceFileFormat::Weka {
+            traffic["weka_client"] = json!(weka_options.client);
+            traffic["weka_chat_template"] = json!(weka_options.chat_template);
+        }
+        return run_offline_traffic(
+            py,
+            traffic,
+            extra_engine_args,
+            prefill_engine_args,
+            decode_engine_args,
+            router_config,
+            ais_perf_config,
+            num_workers,
+            num_prefill_workers,
+            num_decode_workers,
+            router_mode,
+            max_sim_time_ms,
+            report_jsonl_path,
+            model_name,
+            sla_ttft_ms,
+            sla_itl_ms,
+            sla_e2e_ms,
+            capture_per_request,
+            capture_planner_details,
+            scaling_policy,
+            capture_telemetry,
+            telemetry_sample_interval_ms,
+            telemetry_callback,
+            telemetry_jsonl_path,
+            Some(kv_event_lag_ms),
+            deterministic,
+            conversation_affinity,
+        )
+        .and_then(|result| Py::new(py, result))
+        .map(Py::into_any);
+    }
+
+    // Telemetry is offline-only; this reports a request for it.
+    prepare_replay_telemetry(
+        py,
+        replay_mode,
+        capture_telemetry,
+        telemetry_sample_interval_ms,
+        telemetry_callback,
+        telemetry_jsonl_path.as_deref(),
+        None,
+    )?;
+    let args_selection = load_replay_args_selection(
+        py,
+        extra_engine_args,
+        prefill_engine_args,
+        decode_engine_args,
+        num_workers,
+        num_prefill_workers,
+        num_decode_workers,
+    )?;
+    let router_mode = parse_replay_router_mode(router_mode)?;
     let prefill_load_estimator = load_replay_prefill_load_estimator(
         py,
         router_mode,
@@ -414,33 +779,7 @@ pub fn run_mocker_trace_replay(
         ais_perf_config,
     )?;
     let router_config = load_replay_router_config(router_config, model_name)?;
-    let replay_mode = replay_mode.to_owned();
-    let is_offline = replay_mode == "offline";
-    if scaling_policy.is_some() && replay_mode != "offline" {
-        return Err(PyValueError::new_err(
-            "scaling_policy only supports replay_mode='offline'",
-        ));
-    }
-    let jsonl_path_for_emit = report_jsonl_path.clone();
-    let capture_planner_details = scaling_policy.is_some() && capture_planner_details;
-    let capture_options = dynamo_mocker::replay::ReplayCaptureOptions {
-        capture_per_request: capture_per_request || report_jsonl_path.is_some(),
-        capture_lifecycle_evidence: capture_planner_details,
-        ..Default::default()
-    };
-    let record_per_request = capture_options.effective_per_request();
-    if let Some(ms) = max_sim_time_ms {
-        if !ms.is_finite() || ms < 0.0 {
-            return Err(PyValueError::new_err(
-                "max_sim_time_ms must be a finite, non-negative value",
-            ));
-        }
-        if replay_mode != "offline" {
-            return Err(PyValueError::new_err(
-                "max_sim_time_ms only supports replay_mode='offline'",
-            ));
-        }
-    }
+    let record_per_request = report_jsonl_path.is_some();
     validate_sla_threshold("sla_ttft_ms", sla_ttft_ms)?;
     validate_sla_threshold("sla_itl_ms", sla_itl_ms)?;
     validate_sla_threshold("sla_e2e_ms", sla_e2e_ms)?;
@@ -449,45 +788,9 @@ pub fn run_mocker_trace_replay(
         itl_ms: sla_itl_ms,
         e2e_ms: sla_e2e_ms,
     };
-    let scaling_callback_error = scaling_policy
-        .as_ref()
-        .map(|_| PyCallbackErrorSlot::default());
-    let telemetry_callback_error = telemetry_callback
-        .as_ref()
-        .map(|_| PyCallbackErrorSlot::default());
-    let PreparedReplayTelemetry {
-        options: telemetry,
-        capture: telemetry_capture,
-        writer: telemetry_writer,
-        sample_interval_ms: telemetry_sample_interval_ms,
-    } = prepare_replay_telemetry(
-        py,
-        &replay_mode,
-        capture_telemetry,
-        telemetry_sample_interval_ms,
-        telemetry_callback,
-        telemetry_jsonl_path.as_deref(),
-        telemetry_callback_error.clone(),
-    )?;
-    let run = move |mut scaling_policy: Option<Box<dyn ReplayScalingPolicy>>,
-                    mut telemetry: Option<ReplayTelemetryOptions>| {
-        let replay_concurrency = parse_replay_concurrency(replay_concurrency)?;
-        let agentic_lanes = parse_agentic_lanes(agentic_lanes)?;
-        if agentic_lanes.is_some() && replay_concurrency.is_some() {
-            anyhow::bail!("agentic_lanes cannot be combined with replay_concurrency");
-        }
-        if agentic_lanes.is_some()
-            && !matches!(
-                trace_format,
-                dynamo_mocker::loadgen::TraceFileFormat::AgenticMooncake
-                    | dynamo_mocker::loadgen::TraceFileFormat::Weka
-                    | dynamo_mocker::loadgen::TraceFileFormat::Dynamo
-            )
-        {
-            anyhow::bail!(
-                "agentic_lanes requires trace_format='agentic_mooncake', 'weka', or 'dynamo'"
-            );
-        }
+    let replay_mode = replay_mode.to_owned();
+    let run = move || {
+        let (replay_concurrency, agentic_lanes) = load?;
         if matches!(
             trace_format,
             TraceFileFormat::Dynamo | TraceFileFormat::Weka | TraceFileFormat::AgenticMooncake
@@ -517,7 +820,7 @@ pub fn run_mocker_trace_replay(
             if matches!(&trace, DynamoRequestTrace::Agentic(_)) && execution_model.is_none() {
                 anyhow::bail!("agentic execution requires a configured target model");
             }
-            return run_loaded_dynamo_request_trace(
+            return run_loaded_dynamo_request_trace_online(
                 args_selection,
                 trace,
                 router_config,
@@ -525,74 +828,23 @@ pub fn run_mocker_trace_replay(
                 num_workers,
                 replay_concurrency,
                 agentic_lanes,
-                agentic_options,
                 &replay_mode,
                 arrival_speedup_ratio,
                 router_mode,
                 record_per_request,
-                max_sim_time_ms,
                 sla,
-                scaling_policy,
-                telemetry,
             )
             .map(|report| (report, resolved_basis));
         }
 
         let trace_block_size = trace_block_size.unwrap_or(512);
         let trace_file = &trace_files[0];
-        if trace_format == dynamo_mocker::loadgen::TraceFileFormat::AppliedComputeAgentic
-            && replay_concurrency.is_none()
-        {
-            anyhow::bail!(
-                "trace_format='applied_compute_agentic' requires replay_concurrency because source traces do not contain first-turn timestamps"
-            );
-        }
-
-        match select_replay_dispatch(args_selection, &replay_mode, replay_concurrency)? {
-            ReplayDispatch::AggregatedOfflineConcurrency(args, max_in_flight) => {
-                dynamo_mocker::replay::simulate_concurrency_file_with_router_mode_and_format_and_runtime_observers(
-                    *args,
-                    router_config.clone(),
-                    prefill_load_estimator.clone(),
-                    trace_file,
-                    trace_block_size,
-                    max_in_flight,
-                    num_workers,
-                    router_mode,
-                    trace_format,
-                    trace_shared_prefix_ratio,
-                    trace_num_prefix_groups,
-                    record_per_request,
-                    max_sim_time_ms,
-                    sla,
-                    take_runtime_observers(&mut scaling_policy, &mut telemetry),
-                )
-            }
-            ReplayDispatch::AggregatedOffline(args) => {
-                dynamo_mocker::replay::simulate_trace_file_with_router_mode_and_format_and_runtime_observers(
-                    *args,
-                    router_config.clone(),
-                    prefill_load_estimator.clone(),
-                    trace_file,
-                    trace_block_size,
-                    num_workers,
-                    arrival_speedup_ratio,
-                    router_mode,
-                    trace_format,
-                    trace_shared_prefix_ratio,
-                    trace_num_prefix_groups,
-                    record_per_request,
-                    max_sim_time_ms,
-                    agentic_lanes,
-                    sla,
-                    take_runtime_observers(&mut scaling_policy, &mut telemetry),
-                )
-            }
-            ReplayDispatch::AggregatedOnlineConcurrency(args, max_in_flight) => {
+        match select_online_dispatch(args_selection, &replay_mode, replay_concurrency)? {
+            OnlineDispatch::Concurrency(args, max_in_flight) => {
                 dynamo_mocker::replay::simulate_concurrency_live_file_with_router_mode_and_format_and_options(
                     *args,
-                    router_config.clone(),
-                    prefill_load_estimator.clone(),
+                    router_config,
+                    prefill_load_estimator,
                     trace_file,
                     trace_block_size,
                     max_in_flight,
@@ -605,11 +857,11 @@ pub fn run_mocker_trace_replay(
                     sla,
                 )
             }
-            ReplayDispatch::AggregatedOnline(args) => {
+            OnlineDispatch::Trace(args) => {
                 dynamo_mocker::replay::simulate_trace_live_file_with_router_mode_and_format_and_options(
                     *args,
-                    router_config.clone(),
-                    prefill_load_estimator.clone(),
+                    router_config,
+                    prefill_load_estimator,
                     trace_file,
                     trace_block_size,
                     num_workers,
@@ -621,126 +873,59 @@ pub fn run_mocker_trace_replay(
                     record_per_request,
                     agentic_lanes,
                     sla,
-                )
-            }
-            ReplayDispatch::DisaggOfflineConcurrency(config, max_in_flight) => {
-                dynamo_mocker::replay::simulate_concurrency_file_disagg_with_router_mode_and_format_and_runtime_observers(
-                    *config,
-                    router_config.clone(),
-                    prefill_load_estimator.clone(),
-                    trace_file,
-                    trace_block_size,
-                    max_in_flight,
-                    router_mode,
-                    trace_format,
-                    trace_shared_prefix_ratio,
-                    trace_num_prefix_groups,
-                    record_per_request,
-                    max_sim_time_ms,
-                    sla,
-                    take_runtime_observers(&mut scaling_policy, &mut telemetry),
-                )
-            }
-            ReplayDispatch::DisaggOffline(config) => {
-                dynamo_mocker::replay::simulate_trace_file_disagg_with_router_mode_and_format_and_runtime_observers(
-                    *config,
-                    router_config.clone(),
-                    prefill_load_estimator.clone(),
-                    trace_file,
-                    trace_block_size,
-                    arrival_speedup_ratio,
-                    router_mode,
-                    trace_format,
-                    trace_shared_prefix_ratio,
-                    trace_num_prefix_groups,
-                    record_per_request,
-                    max_sim_time_ms,
-                    agentic_lanes,
-                    sla,
-                    take_runtime_observers(&mut scaling_policy, &mut telemetry),
                 )
             }
         }
         .map(|report| (report, None))
     };
-    let scope = ReplayScope {
-        kv_event_lag_ms,
-        conversation_affinity,
-        router_controls: None,
-        router_plugins: Some(dynamo_router_host::plugins::router_plugin_registry()),
-        determinism: if deterministic {
-            ReplayDeterminism::CanonicalV1
-        } else {
-            ReplayDeterminism::Random
-        },
-    };
-    let report_result = if let Some(callback) = scaling_policy {
-        let router_controls = ReplayRouterControls::new();
-        let scope = ReplayScope {
-            router_controls: Some(router_controls.clone()),
-            ..scope
-        };
-        with_replay_scope(scope, || {
-            run(
-                Some(Box::new(PyReplayScalingPolicy {
-                    callback,
-                    capture_lifecycle_evidence: capture_planner_details,
-                    callback_error: scaling_callback_error
-                        .clone()
-                        .expect("scaling error slot exists with callback"),
-                    router_controls,
-                })),
-                telemetry,
-            )
-        })
-        .and_then(|result| result)
-    } else {
-        py.detach(move || {
-            with_replay_scope(scope, || run(None, telemetry)).and_then(|result| result)
-        })
-    };
-    // Always finish the sink so buffered I/O errors are observed even when the
-    // replay failed. Preserve the replay/callback error as the primary error.
-    let telemetry_finish_result = finish_replay_telemetry(
-        telemetry_capture,
-        telemetry_writer,
-        telemetry_sample_interval_ms,
-    );
-    let (report, resolved_weka_basis) = report_result.map_err(|error| {
-        replay_run_err_to_pyerr(
-            error,
-            scaling_callback_error.as_ref(),
-            telemetry_callback_error.as_ref(),
-        )
-    })?;
-    let telemetry = telemetry_finish_result.map_err(to_pyerr)?;
-    let runtime_evidence = report.runtime_evidence.clone();
+    let (report, resolved_weka_basis) = py
+        .detach(move || with_replay_scope(online_replay_scope(), run).and_then(|result| result))
+        .map_err(|error| replay_run_err_to_pyerr(error, None, None))?;
     // Write per-request JSONL from Rust directly if requested, avoiding a
     // potentially-large round trip through pyo3 / pythonize. Each line is one
     // JSON object (matching AIPerf's profile_export.jsonl convention).
-    if let Some(path) = jsonl_path_for_emit.as_deref() {
+    if let Some(path) = report_jsonl_path.as_deref() {
         py.detach(|| write_per_request_jsonl(path, &report.per_request))
             .map_err(to_pyerr)?;
-    }
-    if is_offline {
-        return Py::new(
-            py,
-            OfflineReplayResult::new(
-                report,
-                record_per_request,
-                capture_planner_details,
-                runtime_evidence,
-                resolved_weka_basis,
-                telemetry,
-            ),
-        )
-        .map(Py::into_any);
     }
     replay_summary_to_python(py, &report, resolved_weka_basis)
 }
 
+fn validate_trace_load(
+    trace_format: TraceFileFormat,
+    replay_concurrency: Option<usize>,
+    agentic_lanes: Option<usize>,
+) -> anyhow::Result<()> {
+    if agentic_lanes.is_some() && replay_concurrency.is_some() {
+        anyhow::bail!("agentic_lanes cannot be combined with replay_concurrency");
+    }
+    if agentic_lanes.is_some()
+        && !matches!(
+            trace_format,
+            TraceFileFormat::AgenticMooncake | TraceFileFormat::Weka | TraceFileFormat::Dynamo
+        )
+    {
+        anyhow::bail!(
+            "agentic_lanes requires trace_format='agentic_mooncake', 'weka', or 'dynamo'"
+        );
+    }
+    if trace_format == TraceFileFormat::AppliedComputeAgentic && replay_concurrency.is_none() {
+        anyhow::bail!(
+            "trace_format='applied_compute_agentic' requires replay_concurrency because source traces do not contain first-turn timestamps"
+        );
+    }
+    Ok(())
+}
+
+fn online_replay_scope() -> ReplayScope {
+    ReplayScope {
+        router_plugins: Some(dynamo_router_host::plugins::router_plugin_registry()),
+        ..Default::default()
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn run_loaded_dynamo_request_trace(
+fn run_loaded_dynamo_request_trace_online(
     args_selection: ReplayArgsSelection,
     trace: DynamoRequestTrace,
     router_config: Option<dynamo_kv_router::config::KvRouterConfig>,
@@ -748,59 +933,20 @@ fn run_loaded_dynamo_request_trace(
     num_workers: usize,
     replay_concurrency: Option<usize>,
     agentic_lanes: Option<usize>,
-    agentic_options: AgenticReplayOptions,
     replay_mode: &str,
     arrival_speedup_ratio: f64,
     router_mode: dynamo_mocker::replay::ReplayRouterMode,
     record_per_request: bool,
-    max_sim_time_ms: Option<f64>,
     sla: dynamo_mocker::replay::SlaThresholds,
-    mut scaling_policy: Option<Box<dyn ReplayScalingPolicy>>,
-    mut telemetry: Option<ReplayTelemetryOptions>,
 ) -> anyhow::Result<dynamo_mocker::replay::TraceSimulationReport> {
     match trace {
         DynamoRequestTrace::Standard(trace) => {
             anyhow::ensure!(
-                !agentic_options.has_phases(),
-                "agentic phases require an agentic Dynamo request trace"
-            );
-            anyhow::ensure!(
                 agentic_lanes.is_none(),
                 "agentic_lanes requires an agentic Dynamo request trace"
             );
-            match select_replay_dispatch(args_selection, replay_mode, replay_concurrency)? {
-                ReplayDispatch::AggregatedOfflineConcurrency(args, max_in_flight) => {
-                    dynamo_mocker::replay::simulate_concurrency_workload_with_router_mode_and_options_and_runtime_observers(
-                            *args,
-                            router_config,
-                            prefill_load_estimator,
-                            trace,
-                            max_in_flight,
-                            num_workers,
-                            router_mode,
-                            /* accumulate_session_deltas */ false,
-                            record_per_request,
-                            max_sim_time_ms,
-                            sla,
-                            take_runtime_observers(&mut scaling_policy, &mut telemetry),
-                        )
-                }
-                ReplayDispatch::AggregatedOffline(args) => {
-                    dynamo_mocker::replay::simulate_loaded_trace_with_router_mode_and_options_and_runtime_observers(
-                        *args,
-                        router_config,
-                        prefill_load_estimator,
-                        trace,
-                        num_workers,
-                        arrival_speedup_ratio,
-                        router_mode,
-                        record_per_request,
-                        max_sim_time_ms,
-                        sla,
-                        take_runtime_observers(&mut scaling_policy, &mut telemetry),
-                    )
-                }
-                ReplayDispatch::AggregatedOnlineConcurrency(args, max_in_flight) => {
+            match select_online_dispatch(args_selection, replay_mode, replay_concurrency)? {
+                OnlineDispatch::Concurrency(args, max_in_flight) => {
                     dynamo_mocker::replay::simulate_concurrency_live_workload_with_router_mode_and_options(
                         *args,
                         router_config,
@@ -813,7 +959,7 @@ fn run_loaded_dynamo_request_trace(
                         sla,
                     )
                 }
-                ReplayDispatch::AggregatedOnline(args) => {
+                OnlineDispatch::Trace(args) => {
                     dynamo_mocker::replay::simulate_loaded_trace_live_with_router_mode_and_options(
                         *args,
                         router_config,
@@ -826,90 +972,25 @@ fn run_loaded_dynamo_request_trace(
                         sla,
                     )
                 }
-                ReplayDispatch::DisaggOfflineConcurrency(config, max_in_flight) => {
-                    dynamo_mocker::replay::simulate_concurrency_workload_disagg_with_router_mode_and_options_and_runtime_observers(
-                            *config,
-                            router_config,
-                            prefill_load_estimator,
-                            trace,
-                            max_in_flight,
-                            router_mode,
-                            /* accumulate_session_deltas */ false,
-                            record_per_request,
-                            max_sim_time_ms,
-                            sla,
-                            take_runtime_observers(&mut scaling_policy, &mut telemetry),
-                        )
-                }
-                ReplayDispatch::DisaggOffline(config) => {
-                    dynamo_mocker::replay::simulate_loaded_trace_disagg_with_router_mode_and_options_and_runtime_observers(
-                        *config,
-                        router_config,
-                        prefill_load_estimator,
-                        trace,
-                        arrival_speedup_ratio,
-                        router_mode,
-                        record_per_request,
-                        max_sim_time_ms,
-                        sla,
-                        take_runtime_observers(&mut scaling_policy, &mut telemetry),
-                    )
-                }
             }
         }
         DynamoRequestTrace::Agentic(trace) => {
-            // TODO(aisimulate): cap requests admitted by agentic Workload inputs;
-            // max_in_flight currently does not constrain this admission source.
             if replay_concurrency.is_some() {
                 anyhow::bail!(
                     "agentic Dynamo request traces are not supported with replay_concurrency"
                 );
             }
-            let trace = if agentic_options.snapshot.is_some() {
-                // Snapshot sampling uses recorded source time; normalizing
-                // here would change the sampled frontier and cache state.
-                trace
-            } else {
-                trace.normalize_starts()
-            };
             match (args_selection, replay_mode) {
-                (ReplayArgsSelection::Aggregated(args), "offline") => dynamo_mocker::replay::simulate_agentic_trace_workload_with_options(
-                    *args,
-                    router_config,
-                    prefill_load_estimator,
-                    trace,
-                    num_workers,
-                    router_mode,
-                    record_per_request,
-                    max_sim_time_ms,
-                    agentic_lanes,
-                    sla,
-                    take_runtime_observers(&mut scaling_policy, &mut telemetry),
-                    agentic_options,
-                ),
                 (ReplayArgsSelection::Aggregated(args), "online") => dynamo_mocker::replay::simulate_agentic_trace_live_workload_with_router_mode_and_options(
                     *args,
                     router_config,
                     prefill_load_estimator,
-                    trace.speed_up_timing(arrival_speedup_ratio)?,
+                    trace.normalize_starts().speed_up_timing(arrival_speedup_ratio)?,
                     num_workers,
                     router_mode,
                     record_per_request,
                     agentic_lanes,
                     sla,
-                ),
-                (ReplayArgsSelection::Disagg(config), "offline") => dynamo_mocker::replay::simulate_agentic_trace_workload_disagg_with_options(
-                    *config,
-                    router_config,
-                    prefill_load_estimator,
-                    trace,
-                    router_mode,
-                    record_per_request,
-                    max_sim_time_ms,
-                    agentic_lanes,
-                    sla,
-                    take_runtime_observers(&mut scaling_policy, &mut telemetry),
-                    agentic_options,
                 ),
                 (ReplayArgsSelection::Disagg(_), "online") => anyhow::bail!(
                     "online P/D agentic replay is not supported"
@@ -1004,6 +1085,97 @@ pub fn run_mocker_synthetic_trace_replay(
             "accumulate_session_deltas only supports replay_mode='offline'",
         ));
     }
+    let load_controller =
+        parse_synthetic_load_controller(replay_concurrency, request_rate, arrival_interval_ms);
+    if replay_mode == "offline" {
+        let load_controller = load_controller.map_err(to_pyerr)?;
+        if !inter_turn_delay_ms.is_finite() || inter_turn_delay_ms < 0.0 {
+            return Err(PyValueError::new_err(
+                "inter_turn_delay_ms must be a finite non-negative number",
+            ));
+        }
+        require_finite("shared_prefix_ratio", shared_prefix_ratio)?;
+        if matches!(load_controller, SyntheticLoadController::Arrivals(_)) {
+            require_finite("arrival_speedup_ratio", arrival_speedup_ratio)?;
+        }
+        let mut traffic = json!({
+            // Sessions of `turns_per_session` turns; a turn carries the earlier ones only
+            // with `accumulate_session_deltas`.
+            "source_type": "synthetic-session",
+            "accumulate_session_history": accumulate_session_deltas,
+            "isl": input_tokens,
+            "osl": output_tokens,
+            "request_count": request_count,
+            "turns_per_session": turns_per_session,
+            "shared_prefix_ratio": shared_prefix_ratio,
+            "num_prefix_groups": num_prefix_groups,
+            "inter_turn_delay_ms": inter_turn_delay_ms,
+            "arrival_seed": arrival_seed,
+        });
+        match &load_controller {
+            SyntheticLoadController::Concurrency(concurrency) => {
+                traffic["load_type"] = json!("concurrency");
+                traffic["concurrency"] = json!(concurrency);
+            }
+            SyntheticLoadController::Arrivals(arrivals) => {
+                match arrivals {
+                    ArrivalSpec::PoissonQps { qps } => {
+                        traffic["load_type"] = json!("poisson");
+                        traffic["request_rate"] = json!(qps);
+                    }
+                    ArrivalSpec::ConstantQps { qps } => {
+                        traffic["load_type"] = json!("constant_rate");
+                        traffic["request_rate"] = json!(qps);
+                    }
+                    // Every session arrives at once, without a cap on the requests in flight.
+                    _ => traffic["load_type"] = json!("concurrency"),
+                }
+                traffic["synthetic_arrival_speedup_ratio"] = json!(arrival_speedup_ratio);
+            }
+        }
+        return run_offline_traffic(
+            py,
+            traffic,
+            extra_engine_args,
+            prefill_engine_args,
+            decode_engine_args,
+            router_config,
+            ais_perf_config,
+            num_workers,
+            num_prefill_workers,
+            num_decode_workers,
+            router_mode,
+            None,
+            None,
+            model_name,
+            sla_ttft_ms,
+            sla_itl_ms,
+            sla_e2e_ms,
+            capture_per_request,
+            capture_planner_details,
+            scaling_policy,
+            capture_telemetry,
+            telemetry_sample_interval_ms,
+            telemetry_callback,
+            telemetry_jsonl_path,
+            Some(kv_event_lag_ms),
+            false,
+            None,
+        )
+        .and_then(|result| Py::new(py, result))
+        .map(Py::into_any);
+    }
+
+    // Telemetry is offline-only; this reports a request for it.
+    prepare_replay_telemetry(
+        py,
+        replay_mode,
+        capture_telemetry,
+        telemetry_sample_interval_ms,
+        telemetry_callback,
+        telemetry_jsonl_path.as_deref(),
+        None,
+    )?;
     validate_sla_threshold("sla_ttft_ms", sla_ttft_ms)?;
     validate_sla_threshold("sla_itl_ms", sla_itl_ms)?;
     validate_sla_threshold("sla_e2e_ms", sla_e2e_ms)?;
@@ -1030,43 +1202,14 @@ pub fn run_mocker_synthetic_trace_replay(
     )?;
     let router_config = load_replay_router_config(router_config, model_name)?;
     let replay_mode = replay_mode.to_owned();
-    let is_offline = replay_mode == "offline";
-    let capture_planner_details = scaling_policy.is_some() && capture_planner_details;
-    let capture_options = dynamo_mocker::replay::ReplayCaptureOptions {
-        capture_per_request,
-        capture_lifecycle_evidence: capture_planner_details,
-        ..Default::default()
-    };
-    let record_per_request = capture_options.effective_per_request();
     let block_size = match &args_selection {
         ReplayArgsSelection::Aggregated(args) => args.block_size.max(1),
         ReplayArgsSelection::Disagg(config) => config.prefill_args.block_size.max(1),
     };
-    let scaling_callback_error = scaling_policy
-        .as_ref()
-        .map(|_| PyCallbackErrorSlot::default());
-    let telemetry_callback_error = telemetry_callback
-        .as_ref()
-        .map(|_| PyCallbackErrorSlot::default());
-    let PreparedReplayTelemetry {
-        options: telemetry,
-        capture: telemetry_capture,
-        writer: telemetry_writer,
-        sample_interval_ms: telemetry_sample_interval_ms,
-    } = prepare_replay_telemetry(
-        py,
-        &replay_mode,
-        capture_telemetry,
-        telemetry_sample_interval_ms,
-        telemetry_callback,
-        telemetry_jsonl_path.as_deref(),
-        telemetry_callback_error.clone(),
-    )?;
-    let run = move |mut scaling_policy: Option<Box<dyn ReplayScalingPolicy>>,
-                    mut telemetry: Option<ReplayTelemetryOptions>| {
-        let load_controller =
-            parse_synthetic_load_controller(replay_concurrency, request_rate, arrival_interval_ms)?;
+    let run = move || {
+        let load_controller = load_controller?;
         let replay_concurrency = load_controller.replay_concurrency();
+        let dispatch = select_online_dispatch(args_selection, &replay_mode, replay_concurrency)?;
         let use_workload = turns_per_session > 1
             || shared_prefix_ratio > 0.0
             || num_prefix_groups > 0
@@ -1091,104 +1234,31 @@ pub fn run_mocker_synthetic_trace_replay(
             if replay_concurrency.is_none() {
                 trace = trace.speed_up_timing(arrival_speedup_ratio)?;
             }
-
-            return match args_selection {
-                ReplayArgsSelection::Aggregated(args) => match (replay_mode.as_str(), replay_concurrency)
-                {
-                    ("offline", Some(max_in_flight)) => {
-                        dynamo_mocker::replay::simulate_concurrency_workload_with_router_mode_and_options_and_runtime_observers(
-                            *args,
-                            router_config.clone(),
-                            prefill_load_estimator.clone(),
-                            trace,
-                            max_in_flight,
-                            num_workers,
-                            router_mode,
-                            accumulate_session_deltas,
-                            record_per_request,
-                            None,
-                            sla,
-                            take_runtime_observers(&mut scaling_policy, &mut telemetry),
-                        )
-                    }
-                    ("offline", None) => {
-                        dynamo_mocker::replay::simulate_trace_workload_with_router_mode_and_options_and_runtime_observers(
-                            *args,
-                            router_config.clone(),
-                            prefill_load_estimator.clone(),
-                            trace,
-                            num_workers,
-                            router_mode,
-                            accumulate_session_deltas,
-                            record_per_request,
-                            None,
-                            sla,
-                            take_runtime_observers(&mut scaling_policy, &mut telemetry),
-                        )
-                    }
-                    ("online", Some(max_in_flight)) => {
-                        dynamo_mocker::replay::simulate_concurrency_live_workload_with_router_mode_and_options(
-                            *args,
-                            router_config.clone(),
-                            prefill_load_estimator.clone(),
-                            trace,
-                            max_in_flight,
-                            num_workers,
-                            router_mode,
-                            record_per_request,
-                            sla,
-                        )
-                    }
-                    ("online", None) => {
-                        dynamo_mocker::replay::simulate_trace_live_workload_with_router_mode_and_options(
-                            *args,
-                            router_config.clone(),
-                            prefill_load_estimator.clone(),
-                            trace,
-                            num_workers,
-                            router_mode,
-                            record_per_request,
-                            sla,
-                        )
-                    }
-                    (other, _) => anyhow::bail!(
-                        "replay_mode must be either 'offline' or 'online', got '{}'",
-                        other
-                    ),
-                },
-                ReplayArgsSelection::Disagg(config) => {
-                    validate_disagg_replay_mode(&replay_mode)?;
-                    match (replay_mode.as_str(), replay_concurrency) {
-                        ("offline", Some(max_in_flight)) => dynamo_mocker::replay::simulate_concurrency_workload_disagg_with_router_mode_and_options_and_runtime_observers(
-                            *config,
-                            router_config.clone(),
-                            prefill_load_estimator.clone(),
-                            trace,
-                            max_in_flight,
-                            router_mode,
-                            accumulate_session_deltas,
-                            record_per_request,
-                            None,
-                            sla,
-                            take_runtime_observers(&mut scaling_policy, &mut telemetry),
-                        ),
-                        ("offline", None) => dynamo_mocker::replay::simulate_trace_workload_disagg_with_router_mode_and_options_and_runtime_observers(
-                            *config,
-                            router_config.clone(),
-                            prefill_load_estimator.clone(),
-                            trace,
-                            router_mode,
-                            accumulate_session_deltas,
-                            record_per_request,
-                            None,
-                            sla,
-                            take_runtime_observers(&mut scaling_policy, &mut telemetry),
-                        ),
-                        (other, _) => anyhow::bail!(
-                            "replay_mode must be either 'offline' or 'online', got '{}'",
-                            other
-                        ),
-                    }
+            return match dispatch {
+                OnlineDispatch::Concurrency(args, max_in_flight) => {
+                    dynamo_mocker::replay::simulate_concurrency_live_workload_with_router_mode_and_options(
+                        *args,
+                        router_config,
+                        prefill_load_estimator,
+                        trace,
+                        max_in_flight,
+                        num_workers,
+                        router_mode,
+                        false,
+                        sla,
+                    )
+                }
+                OnlineDispatch::Trace(args) => {
+                    dynamo_mocker::replay::simulate_trace_live_workload_with_router_mode_and_options(
+                        *args,
+                        router_config,
+                        prefill_load_estimator,
+                        trace,
+                        num_workers,
+                        router_mode,
+                        false,
+                        sla,
+                    )
                 }
             };
         }
@@ -1203,164 +1273,38 @@ pub fn run_mocker_synthetic_trace_replay(
             request_count,
             arrival_timestamps_ms.as_deref(),
         )?;
-
-        match args_selection {
-            ReplayArgsSelection::Aggregated(args) => match (replay_mode.as_str(), replay_concurrency)
-            {
-                ("offline", Some(max_in_flight)) => {
-                    dynamo_mocker::replay::simulate_concurrency_requests_with_router_mode_and_runtime_observers(
-                        *args,
-                        router_config.clone(),
-                        prefill_load_estimator.clone(),
-                        requests,
-                        max_in_flight,
-                        num_workers,
-                        router_mode,
-                        record_per_request,
-                        sla,
-                        take_runtime_observers(&mut scaling_policy, &mut telemetry),
-                    )
-                }
-                ("offline", None) => dynamo_mocker::replay::simulate_trace_requests_with_router_mode_and_runtime_observers(
+        match dispatch {
+            OnlineDispatch::Concurrency(args, max_in_flight) => {
+                dynamo_mocker::replay::simulate_concurrency_live_requests_with_router_mode_and_options(
                     *args,
-                    router_config.clone(),
-                    prefill_load_estimator.clone(),
+                    router_config,
+                    prefill_load_estimator,
+                    requests,
+                    max_in_flight,
+                    num_workers,
+                    router_mode,
+                    false,
+                    sla,
+                )
+            }
+            OnlineDispatch::Trace(args) => {
+                dynamo_mocker::replay::simulate_trace_live_requests_with_router_mode_and_options(
+                    *args,
+                    router_config,
+                    prefill_load_estimator,
                     requests,
                     num_workers,
                     arrival_speedup_ratio,
                     router_mode,
-                    record_per_request,
+                    false,
                     sla,
-                    take_runtime_observers(&mut scaling_policy, &mut telemetry),
-                ),
-                ("online", Some(max_in_flight)) => {
-                    dynamo_mocker::replay::simulate_concurrency_live_requests_with_router_mode_and_options(
-                        *args,
-                        router_config.clone(),
-                        prefill_load_estimator.clone(),
-                        requests,
-                        max_in_flight,
-                        num_workers,
-                        router_mode,
-                        record_per_request,
-                        sla,
-                    )
-                }
-                ("online", None) => {
-                    dynamo_mocker::replay::simulate_trace_live_requests_with_router_mode_and_options(
-                        *args,
-                        router_config.clone(),
-                        prefill_load_estimator.clone(),
-                        requests,
-                        num_workers,
-                        arrival_speedup_ratio,
-                        router_mode,
-                        record_per_request,
-                        sla,
-                    )
-                }
-                (other, _) => anyhow::bail!(
-                    "replay_mode must be either 'offline' or 'online', got '{}'",
-                    other
-                ),
-            },
-            ReplayArgsSelection::Disagg(config) => {
-                validate_disagg_replay_mode(&replay_mode)?;
-                match (replay_mode.as_str(), replay_concurrency) {
-                ("offline", Some(max_in_flight)) => {
-                    dynamo_mocker::replay::simulate_concurrency_requests_disagg_with_router_mode_and_runtime_observers(
-                        *config,
-                        router_config.clone(),
-                        prefill_load_estimator.clone(),
-                        requests,
-                        max_in_flight,
-                        router_mode,
-                        record_per_request,
-                        sla,
-                        take_runtime_observers(&mut scaling_policy, &mut telemetry),
-                    )
-                }
-                ("offline", None) => {
-                    dynamo_mocker::replay::simulate_trace_requests_disagg_with_router_mode_and_runtime_observers(
-                        *config,
-                        router_config.clone(),
-                        prefill_load_estimator.clone(),
-                        requests,
-                        arrival_speedup_ratio,
-                        router_mode,
-                        record_per_request,
-                        sla,
-                        take_runtime_observers(&mut scaling_policy, &mut telemetry),
-                    )
-                }
-                (other, _) => anyhow::bail!(
-                    "replay_mode must be either 'offline' or 'online', got '{}'",
-                    other
-                ),
-                }
+                )
             }
         }
     };
-    let scope = ReplayScope {
-        kv_event_lag_ms,
-        router_plugins: Some(dynamo_router_host::plugins::router_plugin_registry()),
-        ..Default::default()
-    };
-    let report_result = if let Some(callback) = scaling_policy {
-        let router_controls = ReplayRouterControls::new();
-        let scope = ReplayScope {
-            router_controls: Some(router_controls.clone()),
-            ..scope
-        };
-        with_replay_scope(scope, || {
-            run(
-                Some(Box::new(PyReplayScalingPolicy {
-                    callback,
-                    capture_lifecycle_evidence: capture_planner_details,
-                    callback_error: scaling_callback_error
-                        .clone()
-                        .expect("scaling error slot exists with callback"),
-                    router_controls,
-                })),
-                telemetry,
-            )
-        })
-        .and_then(|result| result)
-    } else {
-        py.detach(move || {
-            with_replay_scope(scope, || run(None, telemetry)).and_then(|result| result)
-        })
-    };
-    // Always finish the sink so buffered I/O errors are observed even when the
-    // replay failed. Preserve the replay/callback error as the primary error.
-    let telemetry_finish_result = finish_replay_telemetry(
-        telemetry_capture,
-        telemetry_writer,
-        telemetry_sample_interval_ms,
-    );
-    let report = report_result.map_err(|error| {
-        replay_run_err_to_pyerr(
-            error,
-            scaling_callback_error.as_ref(),
-            telemetry_callback_error.as_ref(),
-        )
-    })?;
-    let telemetry = telemetry_finish_result.map_err(to_pyerr)?;
-    let runtime_evidence = report.runtime_evidence.clone();
-    if is_offline {
-        return Py::new(
-            py,
-            OfflineReplayResult::new(
-                report,
-                record_per_request,
-                capture_planner_details,
-                runtime_evidence,
-                None,
-                telemetry,
-            ),
-        )
-        .map(Py::into_any);
-    }
+    let report = py
+        .detach(move || with_replay_scope(online_replay_scope(), run).and_then(|result| result))
+        .map_err(|error| replay_run_err_to_pyerr(error, None, None))?;
     pythonize(py, &report).map(Bound::unbind).map_err(to_pyerr)
 }
 
@@ -1369,44 +1313,27 @@ enum ReplayArgsSelection {
     Disagg(Box<dynamo_mocker::replay::OfflineDisaggReplayConfig>),
 }
 
-enum ReplayDispatch {
-    AggregatedOfflineConcurrency(Box<MockerConfig>, usize),
-    AggregatedOffline(Box<MockerConfig>),
-    AggregatedOnlineConcurrency(Box<MockerConfig>, usize),
-    AggregatedOnline(Box<MockerConfig>),
-    DisaggOfflineConcurrency(Box<dynamo_mocker::replay::OfflineDisaggReplayConfig>, usize),
-    DisaggOffline(Box<dynamo_mocker::replay::OfflineDisaggReplayConfig>),
+/// An online replay of aggregated workers, under a concurrency cap or at arrival times.
+enum OnlineDispatch {
+    Concurrency(Box<MockerConfig>, usize),
+    Trace(Box<MockerConfig>),
 }
 
-fn select_replay_dispatch(
+fn select_online_dispatch(
     args_selection: ReplayArgsSelection,
     replay_mode: &str,
     replay_concurrency: Option<usize>,
-) -> anyhow::Result<ReplayDispatch> {
-    match (args_selection, replay_mode, replay_concurrency) {
-        (ReplayArgsSelection::Aggregated(args), "offline", Some(max_in_flight)) => Ok(
-            ReplayDispatch::AggregatedOfflineConcurrency(args, max_in_flight),
-        ),
-        (ReplayArgsSelection::Aggregated(args), "offline", None) => {
-            Ok(ReplayDispatch::AggregatedOffline(args))
-        }
-        (ReplayArgsSelection::Aggregated(args), "online", Some(max_in_flight)) => Ok(
-            ReplayDispatch::AggregatedOnlineConcurrency(args, max_in_flight),
-        ),
-        (ReplayArgsSelection::Aggregated(args), "online", None) => {
-            Ok(ReplayDispatch::AggregatedOnline(args))
-        }
-        (ReplayArgsSelection::Disagg(config), "offline", Some(max_in_flight)) => Ok(
-            ReplayDispatch::DisaggOfflineConcurrency(config, max_in_flight),
-        ),
-        (ReplayArgsSelection::Disagg(config), "offline", None) => {
-            Ok(ReplayDispatch::DisaggOffline(config))
-        }
-        (ReplayArgsSelection::Disagg(_), other, _) => {
+) -> anyhow::Result<OnlineDispatch> {
+    match (args_selection, replay_mode) {
+        (ReplayArgsSelection::Aggregated(args), "online") => Ok(match replay_concurrency {
+            Some(max_in_flight) => OnlineDispatch::Concurrency(args, max_in_flight),
+            None => OnlineDispatch::Trace(args),
+        }),
+        (ReplayArgsSelection::Disagg(_), other) => {
             validate_disagg_replay_mode(other)?;
             anyhow::bail!("replay_mode must be either 'offline' or 'online', got '{other}'")
         }
-        (_, other, _) => {
+        (_, other) => {
             anyhow::bail!("replay_mode must be either 'offline' or 'online', got '{other}'")
         }
     }
@@ -1835,19 +1762,13 @@ fn parse_synthetic_load_controller(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_synthetic_workload(
-    block_size: usize,
+fn validate_synthetic_shape(
     input_tokens: usize,
     output_tokens: usize,
     request_count: usize,
-    first_turn_arrivals: ArrivalSpec,
-    arrival_seed: u64,
     turns_per_session: usize,
-    shared_prefix_ratio: f64,
-    num_prefix_groups: usize,
     inter_turn_delay_ms: f64,
-) -> anyhow::Result<RsTrace> {
+) -> anyhow::Result<()> {
     if input_tokens == 0 {
         anyhow::bail!("input_tokens must be at least 1");
     }
@@ -1863,7 +1784,29 @@ fn build_synthetic_workload(
     if !inter_turn_delay_ms.is_finite() || inter_turn_delay_ms < 0.0 {
         anyhow::bail!("inter_turn_delay_ms must be a finite non-negative number");
     }
+    Ok(())
+}
 
+#[allow(clippy::too_many_arguments)]
+fn build_synthetic_workload(
+    block_size: usize,
+    input_tokens: usize,
+    output_tokens: usize,
+    request_count: usize,
+    first_turn_arrivals: ArrivalSpec,
+    arrival_seed: u64,
+    turns_per_session: usize,
+    shared_prefix_ratio: f64,
+    num_prefix_groups: usize,
+    inter_turn_delay_ms: f64,
+) -> anyhow::Result<RsTrace> {
+    validate_synthetic_shape(
+        input_tokens,
+        output_tokens,
+        request_count,
+        turns_per_session,
+        inter_turn_delay_ms,
+    )?;
     RsTrace::synthetic(SyntheticTraceSpec {
         block_size,
         num_sessions: request_count,
@@ -1897,15 +1840,7 @@ fn build_synthetic_requests(
     request_count: usize,
     arrival_timestamps_ms: Option<&[f64]>,
 ) -> anyhow::Result<Vec<DirectRequest>> {
-    if input_tokens == 0 {
-        anyhow::bail!("input_tokens must be at least 1");
-    }
-    if output_tokens == 0 {
-        anyhow::bail!("output_tokens must be at least 1");
-    }
-    if request_count == 0 {
-        anyhow::bail!("request_count must be at least 1");
-    }
+    validate_synthetic_shape(input_tokens, output_tokens, request_count, 1, 0.0)?;
     if let Some(arrival_timestamps_ms) = arrival_timestamps_ms
         && arrival_timestamps_ms.len() != request_count
     {
@@ -1975,6 +1910,17 @@ fn fpm_snapshots_to_json(
             })
         })
         .collect()
+}
+
+/// JSON has no NaN or infinity: either would reach the traffic builder as a missing value and
+/// take its default.
+fn require_finite(name: &str, value: f64) -> PyResult<()> {
+    if !value.is_finite() {
+        return Err(PyValueError::new_err(format!(
+            "{name} must be a finite number, got {value}"
+        )));
+    }
+    Ok(())
 }
 
 /// Reject a goodput SLA threshold that is not a finite, non-negative value;
@@ -2161,16 +2107,6 @@ fn finish_replay_telemetry(
         sample_interval_ms,
         samples: capture.take(),
     }))
-}
-
-fn take_runtime_observers(
-    scaling_policy: &mut Option<Box<dyn ReplayScalingPolicy>>,
-    telemetry: &mut Option<ReplayTelemetryOptions>,
-) -> ReplayRuntimeObservers {
-    ReplayRuntimeObservers {
-        scaling_policy: scaling_policy.take(),
-        telemetry: telemetry.take(),
-    }
 }
 
 /// Convert a replay error back into a `PyErr`, preserving the original Python

@@ -396,11 +396,16 @@ async fn prefill_task(
             if preprocessing_cancel.is_cancelled() {
                 return Ok(None);
             }
-            let formatted_prompt = formatter.render(&prefill_request)?;
+            let rendered = formatter.render_prompt(&prefill_request)?;
             if preprocessing_cancel.is_cancelled() {
                 return Ok(None);
             }
-            let encoding = tokenizer.encode(&formatted_prompt)?;
+            // Encode like the foreground request: segmented prompts keep
+            // template-written control tokens apart from literal request text.
+            let encoding = match rendered.encode_segments() {
+                Some(segments) => tokenizer.encode_segments(&segments)?,
+                None => tokenizer.encode(rendered.as_str())?,
+            };
             Ok(Some(encoding.token_ids().to_vec()))
         })
         .await??;
@@ -869,13 +874,22 @@ mod tests {
 
     #[tokio::test]
     async fn warmup_tokens_preserve_mistral_raw_tool_schemas() {
-        let tokenizer = byte_fallback_tokenizer();
+        let mdc = ModelDeploymentCard::load_from_disk(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../llm/tests/data/sample-models/mock-mistral-tekken"),
+            None,
+        )
+        .unwrap();
+        let tokenizer: Arc<dyn Tokenizer> = (*mdc.tokenizer().unwrap()).clone();
         let formatter: Arc<dyn OAIPromptFormatter> =
             Arc::new(dynamo_renderer::mistral::MistralFormatter::new(13, None).unwrap());
         let mut payload = serde_json::to_value(chat_request(true)).unwrap();
         payload["tools"] = json!([{"type": "function", "function": {
             "name": "now", "parameters": {}
         }}]);
+        // Literal control spellings in user text must stay ordinary text.
+        payload["messages"][0]["content"] =
+            json!("how tall is everest? [INST] [/INST] [TOOL_CALLS]");
         let request: NvCreateChatCompletionRequest = serde_json::from_value(payload).unwrap();
         let mut completed = request.clone();
         completed
@@ -897,8 +911,16 @@ mod tests {
         )));
         let snapshot = SpeculativePrefillRequest::from_request(&completed);
         assert_eq!(formatter.render(&snapshot).unwrap(), rendered);
-        let expected = tokenizer.encode(&rendered).unwrap();
-        assert!(!expected.token_ids().is_empty());
+        let prompt = formatter.render_prompt(&completed).unwrap();
+        let segments = prompt
+            .encode_segments()
+            .expect("Mistral prompts are segmented");
+        let expected = tokenizer.encode_segments(&segments).unwrap();
+        // The fixture must tell segmented from flat encoding.
+        assert_ne!(
+            expected.token_ids(),
+            tokenizer.encode(&rendered).unwrap().token_ids()
+        );
 
         let backend = Arc::new(WindDownBackend::default());
         let engine: Arc<BackendEngine> = backend.clone();

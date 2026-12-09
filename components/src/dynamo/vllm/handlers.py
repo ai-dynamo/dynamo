@@ -142,6 +142,7 @@ from .multimodal_utils.request_processor import (
     IMAGE_URL_KEY,
     URL_VARIANT_KEY,
     MissingMultimodalHandoffError,
+    MmUuids,
     MultimodalTransferError,
     VllmMultimodalRequestProcessor,
 )
@@ -1543,49 +1544,8 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
             self._scale_ep_in_progress = True
 
         try:
-            # TODO(upstream-vllm): remove this patch once vLLM fixes
-            # add_dp_placement_groups in vllm/v1/engine/utils.py to use ray.nodes()
-            # instead of ray.util.state.list_nodes().
-            #
-            # Patch ray.util.state.list_nodes to use the GCS API instead of the
-            # dashboard HTTP API (127.0.0.1:8265/api/v0/nodes). The dynamo image
-            # installs ray core only (not ray[default]), so the dashboard HTTP server
-            # starts in --minimal mode with the HTTP server disabled. vLLM's
-            # add_dp_placement_groups calls list_nodes() which requires that HTTP
-            # endpoint, causing scale_elastic_ep to fail with "Failed to connect to
-            # API server".
-            #
-            # ray.nodes() uses the GCS gRPC channel directly (no dashboard process
-            # needed) and returns the same information. Imported lazily so ray is not
-            # required at module load time (absent in non-elastic-EP deployments).
-            #
-            # Format mapping:
-            #   list_nodes() -> objects with .node_ip and .node_id
-            #   ray.nodes()  -> dicts with "NodeManagerAddress" and "NodeID"
-            import ray
-            import ray.util.state as _ray_util_state
-
-            class _NodeInfo:
-                __slots__ = ("node_id", "node_ip")
-
-                def __init__(self, d: dict) -> None:
-                    self.node_ip: str = d["NodeManagerAddress"]
-                    self.node_id: str = d["NodeID"]
-
-            async def _scale_engine(size: int) -> None:
-                # add_dp_placement_groups calls ray.util.state.list_nodes();
-                # patch it to the GCS API for the duration of the reconfigure.
-                original_list_nodes = _ray_util_state.list_nodes
-                try:
-                    _ray_util_state.list_nodes = lambda **kw: [
-                        _NodeInfo(n) for n in ray.nodes() if n.get("Alive", False)
-                    ]
-                    await self.engine_client.scale_elastic_ep(size)
-                finally:
-                    _ray_util_state.list_nodes = original_list_nodes
-
             try:
-                await _scale_engine(new_dp_size)
+                await self.engine_client.scale_elastic_ep(new_dp_size)
             except EngineDeadError as dead_err:
                 # Engine died mid-grow. Restart it the same way every other engine
                 # path here does, so it comes back clean and re-registers.
@@ -3282,6 +3242,7 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
         log_prefix: str = "",
         mm_processor_kwargs: Dict[str, Any] | None = None,
         custom_data: Dict[str, Any] | None = None,
+        mm_uuids: MmUuids | None = None,
     ) -> TokensPrompt | EmbedsPrompt:
         """
         Build a prompt from request, handling both prompt_embeds and token_ids.
@@ -3333,16 +3294,12 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
                 raise
         # Text-only PD + encoder-worker path.
         # Normal path: use token IDs.
-        # Prefer frontend-forwarded mm_hashes for hash consistency with the
-        # routing layer. Fall back to computing from loaded image data when
-        # not in EPD mode — in EPD mode multi_modal_data carries pre-computed
-        # embeddings from the encode worker, not raw images, and raw-image
-        # identity lives upstream at the Router / URL-keyed encoder cache.
         prompt = self._multimodal_request_processor.build_tokens_prompt(
             request,
             multi_modal_data,
             mm_processor_kwargs,
             custom_data=custom_data,
+            mm_uuids=mm_uuids,
         )
         return prompt
 
@@ -4034,6 +3991,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
             mm_processor_kwargs = None
             pre_rendered = None
             custom_data = None
+            mm_uuids = None
         else:
             try:
                 prepared_input = await self._multimodal_request_processor.prepare_input(
@@ -4056,6 +4014,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
             mm_processor_kwargs = prepared_input.mm_processor_kwargs
             pre_rendered = prepared_input.pre_rendered_prompt
             custom_data = prepared_input.custom_data
+            mm_uuids = prepared_input.mm_uuids
 
         # Build prompt from request. `prompt` is either a pre-rendered
         # MultiModalInput dict (fast path) or a TokensPrompt/EmbedsPrompt from
@@ -4081,6 +4040,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                     multi_modal_data,
                     mm_processor_kwargs=mm_processor_kwargs,
                     custom_data=custom_data,
+                    mm_uuids=mm_uuids,
                 )
 
         _apply_nvext_cache_salt(request, prompt)
@@ -4571,6 +4531,7 @@ class PrefillWorkerHandler(BaseWorkerHandler):
             multi_modal_data,
             log_prefix="Prefill ",
             mm_processor_kwargs=mm_processor_kwargs,
+            mm_uuids=prepared_input.mm_uuids,
         )
 
         _apply_nvext_cache_salt(request, prompt)

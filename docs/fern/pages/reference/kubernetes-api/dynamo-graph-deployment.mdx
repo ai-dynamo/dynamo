@@ -48,6 +48,16 @@ spec:
               image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.4.0
 ```
 
+## Grove multinode restart cascade (opt-in)
+
+Set `metadata.annotations["nvidia.com/grove-recreate-group-on-pod-restart"]: "true"` on a Grove-backed DGD to delete all Pods of an eligible multi-node replica when any of its containers restarts, instead of restarting the container in place; Grove then creates replacement Pods that must be scheduled again. Use it for multi-node backends, such as vLLM, whose peers do not exit when the leader or a worker restarts. The operator waits until the triggering Pod is at least 60 seconds old before cascading, and an operator restart can lose an in-flight update or pending delay. Inter-pod GMS, failover (intra-pod and inter-pod), and LPX components are rejected at admission and excluded. Each recreation records a `Warning` event with reason `MultinodeRestartCascade` on the DGD (with the restarted Pod as the related object), so you can confirm it with `kubectl describe dgd` or `kubectl get events --field-selector reason=MultinodeRestartCascade`.
+
+```yaml
+metadata:
+  annotations:
+    nvidia.com/grove-recreate-group-on-pod-restart: "true"
+```
+
 ## Grove update strategy
 
 Set `metadata.annotations["nvidia.com/grove-update-strategy"]` on the DGD to select the generated Grove `PodCliqueSet` update strategy. Accepted values are `Coherent`, `RollingRecreate`, and `OnDelete`. DGDs with LPX components accept only `Coherent` and `RollingRecreate`. Under `OnDelete`, running LPX Pods keep their old templates after an update; the LPX scheduler treats that drift as a lost dependency and releases the pipeline, which cannot recover until Grove replaces the Pods. Admission rejects other updates to an existing LPX DGD that still uses `OnDelete`, so remove the annotation first. Removing it changes only the strategy and does not replace Pods that already run an old template; then set a new `spec.restart.id` with `restart.strategy.type: Parallel`, or delete those Pods. This annotation belongs to the DGD's metadata; `spec.annotations` propagates annotations to child resources instead.
@@ -79,7 +89,7 @@ Dynamo includes a shared worker-generation hash in rendered worker templates. A 
 | `minAvailable` | Size of this component's minimum viable unit (MVU): the number of pods or complete scaling-group replicas replaced together in the coordinated unit. It also retains its gang scheduling and availability role. |
 | `rollingUpdate.maxUnavailable` | Per-component ceiling on unavailable pods or scaling-group replicas during the rollout. It must be at least `minAvailable` and defaults to that value. Unavailable replacements limit further disruption; already-unavailable old replicas can be replaced by a corrective update. |
 
-Grove has no surge support: it removes old capacity before replacements become available. A larger `minAvailable` therefore requires a larger disruption budget; it is not a promise that this many replicas will remain serving throughout the update. Increasing `maxUnavailable` permits more unavailable capacity without reducing the MVU size. The budget gates further rollout deletions; unrelated failures can independently reduce availability.
+Grove has no surge support for preserving available replicas during a rollout. Terminating pods can still overlap with their replacements; see [GPU capacity during worker replacement](#gpu-capacity-during-worker-replacement). A larger `minAvailable` therefore requires a larger disruption budget; it is not a promise that this many replicas will remain serving throughout the update. Increasing `maxUnavailable` permits more unavailable capacity without reducing the MVU size. The budget gates further rollout deletions; unrelated failures can independently reduce availability.
 
 For a component with eight replicas:
 
@@ -113,6 +123,32 @@ Set `maxUnavailable` through a component-level provider override; see [Grove rol
   Adding, removing, or migrating a minimum availability field does not select Coherent. Removing the Coherent annotation returns to RollingRecreate after any active Grove update finishes.
 </Note>
 
+### GPU capacity during worker replacement
+
+With Grove and KAI, a worker pod can remain running during graceful termination while Grove
+creates its replacement. Two desired workers that each request one GPU can therefore temporarily
+appear as three GPU-requesting pods: one surviving worker, one terminating worker, and one
+replacement. This overlap does not require increasing the desired replica count or enabling
+rollout surge.
+
+If permitted spare GPU capacity is available, the replacement can start before the terminating
+worker exits. Without spare capacity, the replacement waits for schedulable resources, which can
+reduce serving capacity during replacement. Pod counts and declared GPU requests alone do not
+establish how many GPUs are allocated or actively computing; check pod scheduling, container state,
+and GPU telemetry separately.
+
+The desired replica count and `rollingUpdate.maxUnavailable` do not cap GPU requests across all
+pods, including terminating pods. To cap the namespace's requested whole GPUs, set a
+[ResourceQuota](https://kubernetes.io/docs/concepts/policy/resource-quotas/#quota-for-extended-resources)
+on `requests.nvidia.com/gpu`. While a terminating worker is still charged to quota, a replacement
+that exceeds the quota is rejected with `403 Forbidden`, even if the cluster has an idle GPU.
+Look for a failed pod creation; the replacement cannot be created until quota is available.
+
+To cap allocations, use a scheduler policy that enforces the allocation limit. An admitted
+replacement pod can exist and remain Pending until the scheduler can allocate resources, while
+all three pods still declare GPU requests. In either case, validate that the remaining workers
+meet your serving SLOs while replacement is delayed.
+
 ### Configure native minimum availability
 
 Set an explicit minimum at component scope. Dynamo resolves the target when omitted, so generated PCS names are not required. An omitted minimum resolves to `1` during rendering; admission leaves an absent `providerOverride` absent and does not add availability fields to a topology-only override.
@@ -142,6 +178,28 @@ Admission returns a deprecation warning when a component introduces or changes t
 A shared LPX draft has a legacy minimum of `1` but no independent scaling group. Remove that legacy field without adding a draft override; its effective default remains `1`, and the target component owns the native workload minimum.
 
 Both fields retain their native hub/spoke conversion mapping. Converting between `v1alpha1` and `v1beta1` preserves the chosen form and does not migrate a deployment or select a strategy.
+
+## Runtime GPU power limits
+
+Set `spec.components[].experimental.power.limitWattsPerGPU` on a `worker`, `prefill`, or `decode` component in a DGD without Planner. The value must be a positive integer in watts. This feature is validated for Grove and single-node components on the component workload provider. Admission rejects it for multinode components on the component provider and for the `disaggregatedset` provider as limits of the validated scope.
+
+```yaml
+components:
+  - name: decode
+    type: decode
+    experimental:
+      power:
+        limitWattsPerGPU: 350
+```
+
+A runtime cap conflicts with `dynamo.nvidia.com/gpu-power-limit` on that component's Pod template, in graph-level `spec.annotations`, or in the same service's preserved `v1alpha1` annotations.
+Recreate the DGD to switch between a component's legacy Pod-template cap and a runtime cap.
+
+Adding or changing the runtime limit patches eligible running Pods without triggering a rollout. New Pods start without the annotation and receive it after creation. If you change the image at the same time, the normal image rollout applies. Removing the runtime limit stops updates for that component. Its existing Pods retain the last annotation until replacement.
+
+Use `v1beta1` to view, set, or remove the runtime limit. Updates through `v1alpha1` preserve an existing limit.
+
+`PowerCapPropagationReady` reports annotation convergence on observed Pods for the condition's generation. Hardware enforcement is handled separately by Power Agent. The condition is removed when the graph has no remaining runtime power limits.
 
 ## Change the backend framework
 
@@ -546,7 +604,7 @@ Replica information for a single component, keyed by component name in `status.c
 </ParamField>
 
 <ParamField path="gpuPowerLimitWatts" type="integer">
-  Effective per-GPU power limit configured for the component. Omitted when no positive component-level power limit is configured. Minimum `1`.
+  Per-GPU power limit from workload template annotations, when present. Minimum `1`. Runtime limits are available in the component spec and their delivery is reported by `PowerCapPropagationReady`.
 </ParamField>
 
 <ParamField path="gpusPerEngine" type="integer">

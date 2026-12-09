@@ -30,6 +30,7 @@ pub fn worker() -> Worker<'static> {
         lora_name: None,
         tower_connector_lora_enabled: false,
         supports_content_parts: false,
+        image_routing: None,
     }
 }
 
