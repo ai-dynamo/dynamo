@@ -6,8 +6,13 @@ fn documented_compatibility_excludes_removed_paths() {
     let readme = include_str!("../README.md");
     let releases =
         include_str!("../../../../docs/fern/pages/reference/general/releases/deprecations.mdx");
+    let rustdoc = include_str!("../src/lib.rs");
 
-    for (name, text) in [("router README", readme), ("deprecations page", releases)] {
+    for (name, text) in [
+        ("router README", readme),
+        ("deprecations page", releases),
+        ("router rustdoc", rustdoc),
+    ] {
         let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(
             text.contains("supported public 1.7 Rust API"),
@@ -28,6 +33,10 @@ fn documented_compatibility_excludes_removed_paths() {
             "{name} must point readers to the removed paths"
         );
     }
+
+    let indexer_readme = include_str!("../../kv-indexer/README.md");
+    assert!(indexer_readme.contains("`dynamo_kv_indexer::HashInput` is its only import path"));
+    assert!(indexer_readme.contains("whether it stays after v1.10.0 is undecided"));
 }
 
 #[test]

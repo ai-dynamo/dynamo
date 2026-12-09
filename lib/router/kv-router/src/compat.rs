@@ -5,8 +5,8 @@
 //!
 //! Dynamo 1.7 shipped the router as one crate. 1.8 splits it into the vocabulary, stage, kernel,
 //! and composition crates under `lib/router`, and every item below now lives in another crate or
-//! in another module of this one. This file keeps the 1.7 paths resolving so out-of-tree Rust code
-//! keeps compiling through 1.9; the schedule and the migration table are on the deprecations page,
+//! in another module of this one. This file keeps the listed 1.7 paths resolving so out-of-tree
+//! Rust code keeps compiling through 1.9; the schedule and migration table are on the deprecations page,
 //! <https://docs.nvidia.com/dynamo/reference/releases/deprecations>.
 //!
 //! Shape: one `pub mod` block per pre-split module, each a named list of re-exports from the owner
