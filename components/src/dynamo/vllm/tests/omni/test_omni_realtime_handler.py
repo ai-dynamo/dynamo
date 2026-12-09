@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import itertools
+import sys
 import warnings
 
 import numpy as np
@@ -35,6 +36,7 @@ with warnings.catch_warnings():
         from vllm_omni.engine.duplex.messages import DuplexSessionError
         from vllm_omni.protocol.duplex import RealtimeInputDefaults
 
+        from dynamo.vllm.omni import realtime_utils
         from dynamo.vllm.omni.realtime_handler import (
             INPUT_SAMPLE_RATE_HZ,
             MAX_AUDIO_CHUNK_BYTES,
@@ -1181,6 +1183,38 @@ def test_clear_discards_uncommitted_input():
         "heartbeat",
         "close",
     ]
+
+
+@pytest.mark.parametrize("engine_version", ["0.34.0", "0.35.0"])
+def test_realtime_encoder_workaround_is_limited_to_034(monkeypatch, engine_version):
+    monkeypatch.setattr(realtime_utils, "version", lambda _: engine_version)
+    upstream_engine = object()
+    monkeypatch.setattr(
+        realtime_utils.DuplexOmni,
+        "_create_engine",
+        lambda self, **kwargs: upstream_engine,
+    )
+    monkeypatch.setattr(realtime_utils, "DuplexOmniEngine", lambda **kwargs: kwargs)
+    engine = realtime_utils.RealtimeDuplexOmni.__new__(
+        realtime_utils.RealtimeDuplexOmni
+    )
+    created = engine._create_engine(model="test-model")
+    if engine_version != "0.34.0":
+        assert created is upstream_engine
+        return
+    assert created["model"] == "test-model"
+    monkeypatch.setitem(sys.modules, "av", None)
+    encoder = created["duplex_audio_encoder"]
+    samples = np.array([0.0, 0.5, -0.5, 1.5], dtype=np.float32)
+    for _ in range(2):
+        encoded = encoder(samples, 24_000, "pcm", None)
+        assert np.frombuffer(base64.b64decode(encoded), dtype="<i2").tolist() == [
+            0,
+            16383,
+            -16383,
+            32767,
+        ]
+    assert encoder(samples, 24_000, "wav", None) is None
 
 
 class TestDecodePcm16:

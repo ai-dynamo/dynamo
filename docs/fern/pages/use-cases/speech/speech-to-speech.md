@@ -94,6 +94,8 @@ accepted settings in place.
   utterance has been lost. Send `input_audio_buffer.clear`, then resend the
   entire utterance before committing;
   appending only the remaining audio cannot recover it.
+- On vLLM-Omni 0.34.0, committing pure silence can stall the connection
+  until the engine session ends.
 - Session recovery across worker failures is not provided.
 
 ## Next Steps

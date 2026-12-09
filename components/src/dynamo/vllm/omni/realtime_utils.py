@@ -10,8 +10,13 @@ and installs a typed realtime PushRouter; see
 """
 
 import asyncio
+import base64
 import logging
+from importlib.metadata import version
+from typing import Any
 
+import numpy as np
+from vllm_omni.engine.duplex_omni_engine import DuplexOmniEngine
 from vllm_omni.entrypoints.duplex_omni import DuplexOmni
 
 from dynamo import prometheus_names
@@ -26,6 +31,43 @@ from .args import OmniConfig
 from .utils import resolve_realtime_deploy_config
 
 logger = logging.getLogger(__name__)
+
+
+class RealtimeDuplexOmni(DuplexOmni):
+    """Use a PCM16 encoder for the vLLM-Omni 0.34.0 runtime image."""
+
+    def _create_engine(self, **engine_kwargs) -> DuplexOmniEngine:
+        if version("vllm-omni") != "0.34.0":
+            return super()._create_engine(**engine_kwargs)
+        # In 0.34.0, audio_encoding.py imports entrypoints.openai ->
+        # media_utils.py -> av, which the runtime image excludes. Remove this
+        # workaround once upstream decouples audio encoding from av.
+        return DuplexOmniEngine(
+            duplex_audio_encoder=encode_model_audio, **engine_kwargs
+        )
+
+
+def encode_model_audio(
+    audio_data: Any,
+    sample_rate_hz: int,
+    response_format: str,
+    speed: float | None,
+) -> str | None:
+    """Encode model audio as PCM16 at its original rate, without changing speed."""
+    if audio_data is None:
+        return None
+    if response_format not in ("pcm", "pcm16"):
+        logger.warning(
+            "realtime omni: unsupported output audio format %r", response_format
+        )
+        return None
+    if hasattr(audio_data, "detach"):
+        audio_data = audio_data.detach().float().cpu().numpy()
+    audio = np.asarray(audio_data, dtype=np.float32).reshape(-1)
+    if not audio.size:
+        return None
+    pcm16 = (np.clip(audio, -1.0, 1.0) * 32767.0).astype("<i2")
+    return base64.b64encode(pcm16.tobytes()).decode("utf-8")
 
 
 async def init_omni_realtime(
@@ -56,7 +98,7 @@ async def init_omni_realtime(
         config=config,
         default_sampling_params={},
         shutdown_event=shutdown_event,
-        engine_class=DuplexOmni,
+        engine_class=RealtimeDuplexOmni,
     )
 
     handler = RealtimeOmniHandler(
