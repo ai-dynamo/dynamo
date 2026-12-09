@@ -167,6 +167,15 @@ impl Drop for SessionAffinityReplicaHandle {
     }
 }
 
+#[derive(Serialize)]
+struct SessionAffinityUpdateRef<'a> {
+    session_id: &'a str,
+    worker_id: u64,
+    dp_rank: Option<u32>,
+    sequence: u64,
+    writer_id: u64,
+}
+
 struct HandleAffinitySink {
     handle: StateSyncHandle<SessionAffinityUpdate>,
     ttl: Duration,
@@ -174,16 +183,16 @@ struct HandleAffinitySink {
 
 impl AffinityReplicaSink for HandleAffinitySink {
     fn publish(&self, session_id: &str, target: AffinityTarget, version: AffinityVersion) {
-        let update = SessionAffinityUpdate {
-            session_id: session_id.to_string(),
+        let update = SessionAffinityUpdateRef {
+            session_id,
             worker_id: target.worker_id,
             dp_rank: target.dp_rank,
             sequence: version.sequence,
             writer_id: version.writer_id,
         };
-        if let Err(error) = self
-            .handle
-            .try_upsert(session_id.as_bytes(), &update, Some(self.ttl))
+        if let Err(error) =
+            self.handle
+                .try_upsert_ref(session_id.as_bytes(), &update, Some(self.ttl))
         {
             tracing::trace!(
                 worker_id = target.worker_id,
