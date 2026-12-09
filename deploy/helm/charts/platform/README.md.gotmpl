@@ -205,14 +205,25 @@ kubectl get dynamopoolrelays -A \
   | grep -F '$'
 ```
 
-For each one, compare its `clusterId` with the cluster ID that its Relay logged at startup:
+Give each one a new `clusterId` in the
+[DNS-1123 format](#dynamopoolrelay-cluster-ids-are-dns-1123-subdomains). With MCS, use the name
+that the MCS implementation gives this cluster: its ID in its ClusterSet with `mcs`, or its member
+cluster name with `karmada`. Without MCS, any such name that is unique per cluster works. If the
+relay's `podTemplate` sets `DYN_RELAY_ROUTING_POOL` (`<cluster>/<namespace>/<DGD>`), set its
+cluster to the new `clusterId` in the same edit. A `clusterId` without `$` reaches the Relay
+unchanged before and after the upgrade.
+
+To keep the pool's current name, reuse the cluster ID that the relay's Pods logged at startup:
 
 ```bash
-kubectl logs -n <namespace> deployment/<name>-pool-relay | grep -m1 'Pool Relay started for cluster_id='
+uid=$(kubectl get dynamopoolrelay -n <namespace> <name> -o jsonpath='{.metadata.uid}')
+kubectl logs -n <namespace> -l nvidia.com/relay-uid="$uid" --prefix --tail=-1 \
+  | grep 'Pool Relay started for cluster_id='
 ```
 
-Where they differ, set `clusterId` to the logged value before you upgrade. After the upgrade, the
-Relay runs under that value.
+Reuse it only if every Pod logged the same value and that value meets the rules above. A
+`clusterId` such as `$(POD_NAME)` gave each Pod its own value, which changed whenever the Pod was
+replaced, so there is no one name to keep.
 
 ##### LPX units-only deployment contract
 
