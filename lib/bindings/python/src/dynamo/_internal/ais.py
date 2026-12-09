@@ -34,13 +34,22 @@ def config_to_dict(config: ForwardPassPerfModelConfig) -> dict[str, Any]:
     """Validate explicit roots while preserving ordered default-root entries."""
     payload = config.to_dict(resolve_systems_paths=False)
     roots = []
+    require_directory = (
+        not isinstance(config.estimator_config, Mapping)
+        or config.estimator_config.get("state_snapshot") is None
+    )
     for entry in config.systems_paths:
-        if isinstance(entry, str) and entry.lower() == "default":
-            roots.append("default")
+        if not isinstance(entry, str) or not entry.strip():
+            raise ValueError("systems_paths entries must be nonempty strings")
+        if entry.lower() == "default":
+            path = "default"
         else:
-            roots.extend(
-                replace(config, systems_paths=(entry,)).to_dict()["systems_paths"]
-            )
+            path = os.path.abspath(os.path.expanduser(entry))
+            if require_directory and not os.path.isdir(path):
+                raise ValueError(
+                    f"forward-pass systems path is not a directory: {path}"
+                )
+        roots.append(path)
     payload["systems_paths"] = roots
     return payload
 
@@ -75,9 +84,13 @@ def resolve_config_systems_paths(config: Mapping[str, Any]) -> dict[str, Any]:
     missing_default = None
     for entry in roots:
         try:
-            resolved.extend(
-                replace(request, systems_paths=(entry,)).to_dict()["systems_paths"]
+            single_root = replace(request, systems_paths=(entry,))
+            payload = (
+                single_root.to_dict()
+                if isinstance(entry, str) and entry.lower() == "default"
+                else config_to_dict(single_root)
             )
+            resolved.extend(payload["systems_paths"])
         except op_data_errors() as error:
             if not isinstance(entry, str) or entry.lower() != "default":
                 raise
