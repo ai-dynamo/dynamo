@@ -503,7 +503,7 @@ jobs:
       run: cargo test --locked --no-run
     - name: Run Doc Tests
       working-directory: ${{ matrix.dir }}
-      run: cargo doc --no-deps && cargo test --locked --doc
+      run: cargo test --locked --doc
     - name: Run Unit Tests
       working-directory: ${{ matrix.dir }}
       run: cargo test --locked --lib --bins --tests --examples
