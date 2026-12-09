@@ -1282,7 +1282,7 @@ where
 
 // A router built without a dispatch does not call `generate` or
 // `generate_bidirectional` here: to save a boxed future per request, its
-// default dispatch (`TransportDispatch` in push_router.rs) calls what they
+// default dispatch (`TransportDispatch` in push_router/transport.rs) calls what they
 // forward to. Keep them forwarding only: logic added to them would not run
 // for those routers. The lifecycle hooks are the ones it calls.
 #[async_trait::async_trait]
