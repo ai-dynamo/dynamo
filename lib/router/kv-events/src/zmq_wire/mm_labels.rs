@@ -6,12 +6,11 @@
 //! Since sgl-project/sglang#43043, SGLang fills each multimodal item with pad
 //! values derived from its own identity, so event tokens no longer equal
 //! Dynamo's routing pads. SGLang echoes the caller's per-item routing label as
-//! block-relative spans. With request-cache scope enabled, this module rewrites those positions to
-//! `pad_value_for_mm_hash(label)` before hashing and gives every block from an
-//! request-scoped source a Dynamo-owned id, `compute_next_seq_hash(parent, local)`.
-//! This includes text-only chains: SGLang namespaces a whole multimodal request
-//! by its media, so even leading text can have several engine ids for one local
-//! routing hash.
+//! block-relative spans. With `mm_request_cache_scope` enabled, this module
+//! rewrites those positions to `pad_value_for_mm_hash(label)` before hashing
+//! and gives every block of the source, text-only chains included, a
+//! Dynamo-owned id, `compute_next_seq_hash(parent, local)`, under the caller's
+//! cache namespace.
 //! Because those ids derive only from Dynamo's own hashes, the index sees one
 //! id chain per local hash chain even when several engine blocks share a label,
 //! for example two different images behind one URL. Engine ids are translated
@@ -27,9 +26,8 @@
 //! Every source excludes values that did not fit in `u32`: they all narrow to
 //! one sentinel, so indexing them would give different images one local hash.
 //! Engine-owned sources also exclude values at or above `MM_PAD_SHIFT_VALUE`;
-//! only request-scoped sources map labeled spans. Legacy
-//! sources keep those values, because their pads are Dynamo's own routing
-//! values.
+//! only `mm_request_cache_scope` sources map labeled spans. Legacy sources keep
+//! those values, because their pads are Dynamo's own routing values.
 //!
 //! Raw extra keys take the same exclusion path. Decoding marks the first block
 //! carrying a msgpack `bin`, such as vLLM's prompt-embeds digest, with the sentinel
@@ -102,7 +100,9 @@ enum BlockIssue {
     InvalidSpan,
 }
 
-pub(super) fn has_unscoped_media(raw: &RawKvEvent, request_cache_scope: bool) -> bool {
+/// A store cached under SGLang's internal `sglang-mm-v1:` namespace, which
+/// no request reproduces, unless the caller's salt is that namespace.
+pub(super) fn has_unscoped_media(raw: &RawKvEvent) -> bool {
     let RawKvEvent::BlockStored {
         cache_namespace: Some(engine_namespace),
         request_cache_salt: Some(request_namespace),
@@ -113,14 +113,6 @@ pub(super) fn has_unscoped_media(raw: &RawKvEvent, request_cache_scope: bool) ->
     };
     engine_namespace.starts_with("sglang-mm-v1:")
         && request_namespace.as_ref() != Some(engine_namespace)
-        && !(request_cache_scope
-            && request_namespace.as_deref().is_some_and(|namespace| {
-                namespace
-                    .strip_prefix(super::SGLANG_MM_REQUEST_SALT_PREFIX)
-                    .is_some_and(|digest| {
-                        digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
-                    })
-            }))
 }
 
 impl EngineMmState {
@@ -292,7 +284,7 @@ impl EngineMmState {
         !block_hashes.is_empty()
     }
 
-    /// Replace engine ids with Dynamo-owned ids for request-scoped sources.
+    /// Replace engine ids with Dynamo-owned ids for span-translating sources.
     /// Leading blocks already indexed under the same Dynamo-owned id are
     /// dropped from the store. Returns `false` when nothing new remains.
     pub(super) fn translate_store(

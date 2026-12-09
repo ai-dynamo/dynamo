@@ -296,7 +296,8 @@ struct KvIndexerCli {
     #[arg(long)]
     engine_owned_mm_identity: bool,
 
-    /// Initial workers echo request cache scope and multimodal routing labels
+    /// Translate initial workers' SGLang routing-label spans so every block
+    /// gets a Dynamo canonical ID
     #[arg(long)]
     mm_request_cache_scope: bool,
 
@@ -1542,8 +1543,8 @@ impl KvEventPublisher {
     ///         state. When set, the publisher joins the events of these groups
     ///         into one tagged event per complete checkpoint. When None, events
     ///         of recurrent groups are filtered.
-    ///     mm_request_cache_scope: Enable canonical IDs for sources echoing
-    ///         the request cache salt and per-item multimodal routing labels.
+    ///     mm_request_cache_scope: Translate SGLang routing-label spans so
+    ///         every block of the source gets a Dynamo canonical ID.
     ///         A ZMQ source rejects this option together with recurrent groups
     ///         because recurrent checkpoints require native block IDs.
     #[new]

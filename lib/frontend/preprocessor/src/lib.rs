@@ -13,8 +13,6 @@ pub mod media;
 pub(crate) mod mistral_grammar;
 #[cfg(feature = "mm-routing")]
 pub mod mm_routing;
-#[cfg(feature = "mm-routing")]
-mod sglang_cache_scope;
 
 #[cfg(all(test, feature = "mm-routing"))]
 mod glm5_next_tests;
@@ -22,6 +20,8 @@ pub mod parsing_options;
 pub mod prompt;
 pub mod request_envelope;
 pub mod request_metrics;
+#[cfg(all(test, feature = "mm-routing"))]
+mod sglang_mm_prefix_tests;
 pub mod speculative_prefill;
 pub mod structural_tag;
 pub use structural_tag::structural_tag_parser_names;
@@ -2204,8 +2204,6 @@ pub struct OpenAIPreprocessor {
     runtime_config: dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig,
     /// Resolve grammar timing against the selected worker during mixed-version serving.
     runtime_configs: Option<RuntimeConfigWatch>,
-    #[cfg(feature = "mm-routing")]
-    sglang_mm_request_scope: bool,
     structural_tag_reasoning_boundary: structural_tag::ResolvedReasoningBoundary,
     /// KV cache block size published in the model deployment card.
     kv_cache_block_size: usize,
@@ -3258,8 +3256,6 @@ impl OpenAIPreprocessor {
         #[cfg(feature = "mm-routing")]
         let model_dir_for_routing: Option<std::path::PathBuf> = mdc_model_dir(&mdc);
         #[cfg(feature = "mm-routing")]
-        let sglang_mm_request_scope = sglang_cache_scope::enabled(&mdc);
-        #[cfg(feature = "mm-routing")]
         let fastokens_active = runtime_config.effective_tokenizer_backend().is_fastokens();
         // TODO(mm-routing): fastokens lacks a special-token mutator, so it
         // can't merge tokenizer_config.json specials and would BPE-shatter
@@ -3551,8 +3547,6 @@ impl OpenAIPreprocessor {
             token_id_bound,
             runtime_config,
             runtime_configs,
-            #[cfg(feature = "mm-routing")]
-            sglang_mm_request_scope,
             structural_tag_reasoning_boundary,
             kv_cache_block_size,
             tool_call_parser,
@@ -3780,8 +3774,7 @@ impl OpenAIPreprocessor {
         };
         TOKENIZE_SECONDS.observe(tokenize_start.elapsed().as_secs_f64());
 
-        #[cfg_attr(not(feature = "mm-routing"), allow(unused_variables))]
-        let (mm_routing_entries, image_tokens) = self
+        let (_mm_routing_entries, image_tokens) = self
             .gather_multi_modal_data_with_image_tokens(
                 request,
                 &mut builder,
@@ -3807,10 +3800,6 @@ impl OpenAIPreprocessor {
         }
 
         let mut preprocessed = builder.build()?;
-        #[cfg(feature = "mm-routing")]
-        if self.sglang_mm_request_scope {
-            sglang_cache_scope::apply(&mut preprocessed, &mm_routing_entries);
-        }
         preprocessed.require_reasoning |=
             Self::is_minimax_m3_reasoning_parser(self.runtime_config.reasoning_parser.as_deref())
                 && prompt_injected_reasoning.legacy

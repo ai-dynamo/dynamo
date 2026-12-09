@@ -68,8 +68,8 @@ async fn canonical_session_stores_survive_dedup_and_final_eviction() {
                         "parent_block_hash": null, "block_size": 4,
                         "token_ids": (1..=ids.len() as u32 * 4).collect::<Vec<_>>(),
                         "session_id": session,
-                        "cache_salt": format!("sglang-mm-v1:{:064x}", ids[0]),
-                        "request_cache_salt": format!("dynamo-sglang-mm-v1:{:064x}", 1),
+                        "cache_salt": "tenant-a",
+                        "request_cache_salt": "tenant-a",
                     })
                 } else {
                     json!({"type": "BlockRemoved", "block_hashes": ids})

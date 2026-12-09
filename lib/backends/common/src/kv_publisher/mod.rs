@@ -89,10 +89,10 @@ pub enum KvEventSourceConfig {
         liveness: Option<(u32, std::time::Duration)>,
         /// The source derives multimodal pad values from engine identities.
         /// Tokens at or above `MM_PAD_SHIFT_VALUE` are excluded unless the
-        /// separately enabled request-scope contract maps them.
+        /// separately enabled span translation maps them.
         engine_owned_mm_identity: bool,
-        /// The source echoes request cache scope and routing labels, enabling
-        /// canonical IDs while retaining native aliases for transfer hints.
+        /// Translate SGLang routing-label spans so every block of the source
+        /// gets a Dynamo canonical ID; native aliases remain for transfer hints.
         mm_request_cache_scope: bool,
         /// The source emits one remove per block however many times it stored
         /// it (SGLang), so the publisher does not count repeated Worker-domain

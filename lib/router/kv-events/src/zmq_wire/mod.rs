@@ -50,9 +50,6 @@ pub use types::{
     MmRoutingSpanWire, RawKvEvent, WIDE_TOKEN_SENTINEL,
 };
 
-/// Request namespace carrying SGLang's complete ordered routing-label scope.
-pub const SGLANG_MM_REQUEST_SALT_PREFIX: &str = "dynamo-sglang-mm-v1:";
-
 use filter::KvCacheEventMetadata;
 
 pub fn decode_event_batch(payload: &[u8]) -> Result<KvEventBatch, rmps::decode::Error> {
@@ -267,8 +264,8 @@ impl ZmqEventNormalizer {
         self
     }
 
-    /// Enable canonical IDs and span rewriting for a source that echoes the
-    /// complete request cache scope and per-item routing labels.
+    /// Translate SGLang routing-label spans so every block of this source gets
+    /// a Dynamo canonical ID.
     pub fn with_mm_request_cache_scope(mut self, enabled: bool) -> Self {
         self.engine_mm.request_cache_scope = enabled;
         self
@@ -387,7 +384,7 @@ impl ZmqEventNormalizer {
             match StorageTier::from_kv_medium(m) {
                 Some(StorageTier::Device | StorageTier::HostPinned) => {}
                 Some(_) if ownership == KvEventOwnership::Framework && !recurrent => {
-                    self.check_request_scope(&raw)?;
+                    self.check_mm_namespace(&raw)?;
                     return Ok(raw);
                 }
                 Some(_) => is_lower_tier = true,
@@ -428,7 +425,7 @@ impl ZmqEventNormalizer {
                     return Err(ZmqEventFilterReason::RecurrentBlockSize);
                 }
             }
-            self.check_request_scope(&raw)?;
+            self.check_mm_namespace(&raw)?;
             // Recurrent-group events share positional hashes with the
             // attention group but are not part of its namespace chain: a
             // Mamba store or removal must not mark or delete attention
@@ -472,16 +469,16 @@ impl ZmqEventNormalizer {
             _ => {}
         }
 
-        self.check_request_scope(&raw)?;
+        self.check_mm_namespace(&raw)?;
         if !is_lower_tier {
             self.propagate_cache_namespace(&mut raw, worker)?;
         }
         Ok(raw)
     }
 
-    fn check_request_scope(&self, raw: &RawKvEvent) -> Result<(), ZmqEventFilterReason> {
+    fn check_mm_namespace(&self, raw: &RawKvEvent) -> Result<(), ZmqEventFilterReason> {
         if (self.engine_mm.engine_owned() || self.engine_mm.request_cache_scope)
-            && mm_labels::has_unscoped_media(raw, self.engine_mm.request_cache_scope)
+            && mm_labels::has_unscoped_media(raw)
         {
             return Err(ZmqEventFilterReason::UnscopedMultimodalRequest);
         }

@@ -90,47 +90,37 @@ block-relative token offsets and lengths. The label echoes Dynamo's hexadecimal
 first four tokens of the second block. The field adds no positional slot.
 The `engine_owned_mm_identity` flag enables conservative wide-pad exclusion.
 The independent, default-false `mm_request_cache_scope` flag enables span
-translation only for sources satisfying the complete request-scope contract.
+translation and canonical block IDs for sources that echo routing labels and
+`request_cache_salt`.
 
 SGLang's `dynamo` format can also report `request_cache_salt`, the request
 namespace supplied to the engine, including one set by a proxy. Selection is by field
 presence: a string selects that namespace, explicit `null` selects unsalted
 routing, and only an omitted field falls back to `cache_salt` and the legacy
 namespace rules. Empty strings are unsalted. LoRA identity remains independent.
-For example, `{"cache_salt": "sglang-mm-v1:...", "request_cache_salt": null}`
-selects the unsalted namespace during decoding. An engine-owned media source
-without a compatible whole-request scope is then filtered as described below. This adds no
-positional slot. SGLang omits the field when it equals `cache_salt`.
+This adds no positional slot. SGLang omits the field when it equals
+`cache_salt`.
 
-For `mm_request_cache_scope` sources, all indexed blocks receive canonical
-routing IDs, including text-only requests and text before media. The internal
-media salt gives identical text prefixes different engine IDs; translating only
-media blocks would leave those prefixes aliased during eviction. A continuation
-whose parent mapping is unknown is excluded until its chain can be reconstructed.
+## Multimodal Span Translation
 
-## Whole-Request Media Scope
+SGLang caches a multimodal request under the caller's `cache_salt` and shares
+prefixes across media sets: text before the first item, and earlier items
+followed by different later ones. For `mm_request_cache_scope` sources, the
+normalizer rewrites each labeled span to Dynamo's routing pad for its label,
+hashes the block under the namespace selected above, and gives every indexed
+block, text-only requests included, a canonical ID chained from its parent's.
+A request hashed with the same caller namespace, LoRA, and routing pads at its
+media positions produces the same block hashes, so `[T][A]` and `[T][B]` share
+the `T` blocks and `[T][A][D]` extends `[T][A]`. A continuation whose parent
+mapping is unknown is excluded until its chain can be reconstructed.
 
-A worker advertising `indexer_identity.semantics.kv_event_request_scope` as
-`sglang-routing-labels-v1` uses one routing namespace for the whole request.
-For requests with a complete media layout, compute BLAKE3 over this byte frame:
-
-1. The UTF-8 bytes `dynamo-sglang-mm-v1:`.
-2. The original caller namespace's byte length as little-endian `u64`, then its
-   UTF-8 bytes. Absent and empty namespaces both encode length zero.
-3. The number of media entries as little-endian `u64`.
-4. Each entry in prompt order: one modality byte (`0` for image, `1` for video),
-   then its full routing-label hash as little-endian `u64`.
-
-The effective namespace is `dynamo-sglang-mm-v1:` followed by the digest's 64
-lowercase hexadecimal characters. Use it for request hashing and forward it as
-SGLang's `cache_salt`. SGLang reports it as `request_cache_salt`, including on
-leading text-only pages. LoRA remains an independent hash input. Requests with
-no media keep their original namespace.
-
-For engine-owned sources, an event whose `cache_salt` starts with
-`sglang-mm-v1:` and differs from its explicit `request_cache_salt` is accepted
-only when `mm_request_cache_scope` is enabled and the request namespace has
-this prefix and a 64-digit hexadecimal digest. Otherwise the entire store is filtered as `unscoped_multimodal_request`.
+SGLang still uses an internal `sglang-mm-v1:<digest>` cache salt for special
+cases, such as sessions, input embeddings, non-causal positions, or
+`SGLANG_FORCE_MM_KV_NAMESPACE`. A request reproduces that namespace only when
+the caller's salt is that string. For engine-owned sources, a store whose
+`cache_salt` starts with `sglang-mm-v1:` and differs from its explicit
+`request_cache_salt` is filtered as
+`unscoped_multimodal_request`, including explicit `null`.
 This check also applies to framework disk and external stores before their
 preprocessing bypass, including text-only leading blocks in media requests.
 An omitted `request_cache_salt` retains legacy decoding behavior for hash-only

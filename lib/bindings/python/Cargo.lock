@@ -2910,7 +2910,6 @@ dependencies = [
  "async-stream",
  "async-trait",
  "base64 0.22.1",
- "blake3",
  "dynamo-frontend-protocols",
  "dynamo-kv-events",
  "dynamo-kv-hashing",

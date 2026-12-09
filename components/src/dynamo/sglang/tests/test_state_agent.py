@@ -210,7 +210,6 @@ def test_linker_registration_uses_state_agent(monkeypatch, request_scope):
             "semantics": {
                 "model_source": "test-model",
                 "kv_event_block_id_scheme": "dynamo-canonical-v1",
-                "kv_event_request_scope": "sglang-routing-labels-v1",
             }
         }
         if request_scope

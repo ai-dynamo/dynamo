@@ -1408,8 +1408,8 @@ class KvEventPublisher:
                 When set, the publisher joins the events of these groups into one
                 tagged event per complete checkpoint. When None, events of recurrent
                 groups are filtered.
-            mm_request_cache_scope: Enable canonical IDs for sources echoing
-                the request cache salt and per-item multimodal routing labels.
+            mm_request_cache_scope: Translate SGLang routing-label spans so
+                every block of the source gets a Dynamo canonical ID.
                 A ZMQ source rejects this option together with recurrent groups
                 because recurrent checkpoints require native block IDs.
         """

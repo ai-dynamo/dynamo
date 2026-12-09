@@ -540,7 +540,11 @@ def supports_mm_routing_labels(engine: Any) -> bool:
 
 
 def supports_mm_request_cache_scope(engine: Any, server_args: Any) -> bool:
-    """Whether this worker processes media with a routable request namespace."""
+    """Whether the normalizer can translate this worker's routing-label spans.
+
+    SGLang must echo labels and the caller's ``request_cache_salt``; every
+    block of the source then gets a Dynamo canonical ID.
+    """
     kv_events_config = getattr(server_args, "kv_events_config", None)
     if not kv_events_config or envs.SGLANG_MM_SKIP_COMPUTE_HASH.get():
         return False

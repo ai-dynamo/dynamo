@@ -592,7 +592,7 @@ async def test_handlers_forward_scoped_routing_labels(
     handler.engine = SimpleNamespace(async_generate=fake_async_generate)
     handler._mm_routing_labels_supported = supports_mm_routing_labels(handler.engine)
     handler._mm_hashes_supported = False
-    salt = "dynamo-sglang-mm-v1:" + "12" * 32
+    salt = "tenant-a"
     request = {
         "token_ids": [1, 2, 3],
         "routing": {"cache_salt": salt},
@@ -839,8 +839,7 @@ def _new_prefill_handler() -> PrefillWorkerHandler:
         DisaggregationMode.DECODE,
     ],
 )
-@pytest.mark.parametrize("salt", ["tenant-a", "dynamo-sglang-mm-v1:" + "12" * 32])
-async def test_cache_salt_reaches_engine(mode, salt, unused_tcp_port):
+async def test_cache_salt_reaches_engine(mode, unused_tcp_port):
     handler = (
         _new_prefill_handler()
         if mode == DisaggregationMode.PREFILL
@@ -851,7 +850,7 @@ async def test_cache_salt_reaches_engine(mode, salt, unused_tcp_port):
     handler.engine = recorder
     request = {
         "token_ids": [1, 2, 3],
-        "routing": {"cache_salt": salt},
+        "routing": {"cache_salt": "tenant-a"},
         "extra_args": {"nvext": {"cache_salt": "body-salt"}},
         "bootstrap_info": {
             "bootstrap_host": "prefill.invalid",
@@ -869,7 +868,7 @@ async def test_cache_salt_reaches_engine(mode, salt, unused_tcp_port):
         pass
 
     assert len(recorder.calls) == 1
-    assert recorder.calls[0]["cache_salt"] == salt
+    assert recorder.calls[0]["cache_salt"] == "tenant-a"
 
     del request["routing"]
     del request["extra_args"]

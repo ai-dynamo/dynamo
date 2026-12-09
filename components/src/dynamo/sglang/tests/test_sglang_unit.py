@@ -2764,10 +2764,6 @@ async def test_register_model_preserves_source_with_sglang_modelexpress(
         if request_scope and worker_name == "Aggregated"
         else None
     )
-    if expected_identity is not None and request_scope:
-        expected_identity["semantics"][
-            "kv_event_request_scope"
-        ] = "sglang-routing-labels-v1"
     assert captured["kwargs"]["indexer_identity"] == expected_identity
 
 

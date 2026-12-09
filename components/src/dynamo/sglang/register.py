@@ -369,7 +369,6 @@ async def _register_model_with_runtime_config(
                     "model_source": dynamo_args.model_source_uri
                     or server_args.model_path,
                     "kv_event_block_id_scheme": "dynamo-canonical-v1",
-                    "kv_event_request_scope": "sglang-routing-labels-v1",
                 }
             }
         await register_model(

@@ -2592,28 +2592,35 @@ fn test_lower_tier_events_do_not_pollute_cache_namespace_state() {
 }
 
 #[test]
-fn explicit_multimodal_scope_is_required_on_every_framework_tier() {
+fn sglang_internal_media_namespace_is_filtered_on_every_framework_tier() {
     let worker = WorkerWithDpRank::new(7, 0);
+    let internal = "sglang-mm-v1:test";
+    let former_frontend_scope = format!("dynamo-sglang-mm-v1:{}", "a".repeat(64));
     for (medium, tier) in [
         ("GPU", StorageTier::Device),
         ("CPU", StorageTier::HostPinned),
         ("STORAGE", StorageTier::Disk),
         ("EXTERNAL", StorageTier::External),
     ] {
-        for scoped in [false, true] {
-            let salt = scoped.then(|| format!("dynamo-sglang-mm-v1:{}", "a".repeat(64)));
+        for (engine_salt, request_salt, accepted) in [
+            (internal, None, false),
+            (internal, Some("tenant-a"), false),
+            (internal, Some(former_frontend_scope.as_str()), false),
+            (internal, Some(internal), true),
+            ("tenant-a", Some("tenant-a"), true),
+        ] {
             let wire = serde_json::json!({
                 "type": "BlockStored", "block_hashes": [101],
                 "parent_block_hash": null, "token_ids": [1, 2], "block_size": 2,
-                "medium": medium, "cache_salt": "sglang-mm-v1:test",
-                "request_cache_salt": salt,
+                "medium": medium, "cache_salt": engine_salt,
+                "request_cache_salt": request_salt,
             });
             let raw: RawKvEvent = from_slice(&to_vec_named(&wire).unwrap()).unwrap();
             let mut normalizer = ZmqEventNormalizer::new(2)
                 .with_engine_owned_mm_identity(true)
                 .with_mm_request_cache_scope(true);
             let result = normalizer.preprocess_with_reason(raw, worker);
-            if scoped {
+            if accepted {
                 let placement = normalizer
                     .normalize_preprocessed(result.unwrap(), 1, worker)
                     .unwrap();
@@ -2624,7 +2631,7 @@ fn explicit_multimodal_scope_is_required_on_every_framework_tier() {
             } else {
                 assert!(
                     matches!(result, Err(ZmqEventFilterReason::UnscopedMultimodalRequest)),
-                    "{medium}"
+                    "{medium} {request_salt:?}"
                 );
             }
         }
