@@ -10,6 +10,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::ConcurrentRadixTreeCompressed;
 use crate::ThreadPoolIndexer;
+use crate::checkpoint_lanes::LaneBarrier;
 use crate::config::{ApproximateCachePolicyKind, IndexerConfig};
 use crate::prelude::{
     DpRank, ExternalSequenceBlockHash, KvCacheEventData, LocalBlockHash, OverlapScores,
@@ -25,6 +26,20 @@ use crate::{
 
 use super::lookup::{HashInput, merge_side_or_warn};
 use super::session_updates::{SessionMutation, SessionUpdateSender};
+
+/// Whether the event has a part in recurrent checkpoint presence: a tagged
+/// event belongs to it, and a clear resets it. An untagged store or removal,
+/// which is almost every event, has none and stays off the checkpoint lanes.
+fn changes_checkpoints(event: &RouterEvent) -> bool {
+    event.kv_cache_group.is_some() || matches!(event.event.data, KvCacheEventData::Cleared)
+}
+
+/// Wait until the checkpoint lanes have applied a queued change.
+async fn checkpoints_applied(
+    queued: Result<LaneBarrier, KvRouterError>,
+) -> Result<(), KvRouterError> {
+    queued?.wait().await
+}
 
 /// How the device-tier primary is populated.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -320,8 +335,19 @@ impl Indexer {
 
     /// Apply an event without tier dispatch — kept for callers that have
     /// already determined this is a device-tier event. Most callers should
-    /// use [`Self::apply_event_routed`].
-    pub async fn apply_event(&self, event: RouterEvent) {
+    /// use [`Self::apply_event_routed`]. A group-tagged event still goes to
+    /// the presence table, never to the attention tree.
+    pub async fn apply_event(&self, mut event: RouterEvent) {
+        if changes_checkpoints(&event) {
+            let (rest, checkpoints) = self.queue_checkpoint_change(event);
+            if let Err(error) = checkpoints {
+                tracing::error!(%error, "Failed to queue a recurrent checkpoint change");
+            }
+            let Some(rest) = rest else {
+                return;
+            };
+            event = rest;
+        }
         match self {
             Indexer::Single { primary, .. } => primary.apply_event(event).await,
             Indexer::Concurrent { primary, .. } => primary.apply_event(event).await,
@@ -336,7 +362,7 @@ impl Indexer {
     /// indexer otherwise. `Cleared` events fan out to their applicable physical
     /// indexes according to the event's reset scope. Failures are logged and
     /// the first one is returned after every tier was attempted.
-    pub async fn apply_event_routed(&self, event: RouterEvent) -> Result<(), KvRouterError> {
+    pub async fn apply_event_routed(&self, mut event: RouterEvent) -> Result<(), KvRouterError> {
         let targets_primary = match event.targets_primary() {
             Ok(targets_primary) => targets_primary,
             Err(_) => {
@@ -350,6 +376,19 @@ impl Indexer {
             }
         };
         let is_clear = matches!(&event.event.data, KvCacheEventData::Cleared);
+        let mut reset_error = None;
+        if changes_checkpoints(&event) {
+            let (rest, checkpoints) = self.queue_checkpoint_change(event);
+            let Some(rest) = rest else {
+                return checkpoints_applied(checkpoints).await;
+            };
+            // Only a clear leaves something to wait for.
+            if let Err(error) = checkpoints_applied(checkpoints).await {
+                tracing::warn!(%error, "Failed to reset recurrent checkpoint presence");
+                reset_error = Some(error);
+            }
+            event = rest;
+        }
         match self {
             Indexer::Single {
                 primary,
@@ -357,12 +396,11 @@ impl Indexer {
                 ..
             } => {
                 if is_clear {
-                    let mut reset_error = None;
                     if targets_primary
                         && let Err(error) = primary.apply_event_and_wait(event.clone()).await
                     {
                         tracing::warn!(%error, "Failed to reset primary residency");
-                        reset_error = Some(error);
+                        reset_error.get_or_insert(error);
                     }
                     for indexer in lower_tier.all() {
                         if let Err(error) = indexer.apply_event_and_wait(event.clone()).await {
@@ -388,12 +426,11 @@ impl Indexer {
                 ..
             } => {
                 if is_clear {
-                    let mut reset_error = None;
                     if targets_primary
                         && let Err(error) = primary.apply_event_and_wait(event.clone()).await
                     {
                         tracing::warn!(%error, "Failed to reset primary residency");
-                        reset_error = Some(error);
+                        reset_error.get_or_insert(error);
                     }
                     for indexer in lower_tier.all() {
                         if let Err(error) = indexer.apply_event_and_wait(event.clone()).await {
@@ -420,12 +457,50 @@ impl Indexer {
         Ok(())
     }
 
+    /// Whether [`Self::declare_recurrent_layout`] has an effect on this
+    /// indexer.
+    pub fn keeps_recurrent_layouts(&self) -> bool {
+        matches!(self, Self::Single { .. } | Self::Concurrent { .. })
+    }
+
+    /// See [`crate::KvCacheGroupResidency::declare_layout`]. The declaration
+    /// is queued on the worker's checkpoint lane, behind its earlier changes.
+    pub fn declare_recurrent_layout(&self, worker: WorkerWithDpRank) {
+        if let Self::Single { lower_tier, .. } | Self::Concurrent { lower_tier, .. } = self {
+            lower_tier
+                .checkpoint_lanes()
+                .declare(crate::prelude::ResidencyOwner::worker(worker));
+        }
+    }
+
+    /// Queue the event's part in recurrent checkpoint presence on the
+    /// checkpoint lanes: nothing of it is applied on the calling task.
+    ///
+    /// A tagged event belongs to presence alone, never to the attention
+    /// indexes, so `None` comes back in its place. An untagged event comes
+    /// back; an untagged clear invalidates both, and the barrier completes
+    /// once the lanes have applied its checkpoint part. Callers pass only an
+    /// event that [`changes_checkpoints`].
+    fn queue_checkpoint_change(
+        &self,
+        event: RouterEvent,
+    ) -> (Option<RouterEvent>, Result<LaneBarrier, KvRouterError>) {
+        match self {
+            Self::Single { lower_tier, .. } | Self::Concurrent { lower_tier, .. } => {
+                lower_tier.checkpoint_lanes().admit(event)
+            }
+            Self::Remote { .. } | Self::None => (Some(event), Ok(LaneBarrier::default())),
+        }
+    }
+
     /// Admit one event with backpressure: a `Cleared` event completes only once
     /// every local tier has applied it (a completion barrier for recovery), a
     /// device event waits for the primary's queue to accept it, and a lower-tier
-    /// event is enqueued. Unlike [`Self::apply_event_routed`], the first failure
-    /// stops the fan-out.
-    pub async fn try_apply_event(&self, event: RouterEvent) -> Result<(), KvRouterError> {
+    /// or recurrent checkpoint event is enqueued. Unlike
+    /// [`Self::apply_event_routed`], the first failure stops the fan-out.
+    pub async fn try_apply_event(&self, mut event: RouterEvent) -> Result<(), KvRouterError> {
+        // Checked before the checkpoint lanes take a tagged event, so that
+        // one whose domain does not resolve is counted and not dropped there.
         let targets_primary = match event.targets_primary() {
             Ok(targets_primary) => targets_primary,
             Err(_) => {
@@ -440,6 +515,15 @@ impl Indexer {
                 return Ok(());
             }
         };
+        if changes_checkpoints(&event) {
+            let (rest, checkpoints) = self.queue_checkpoint_change(event);
+            // Only a clear leaves something to wait for.
+            checkpoints_applied(checkpoints).await?;
+            let Some(rest) = rest else {
+                return Ok(());
+            };
+            event = rest;
+        }
         let session_update = match self {
             Self::Single {
                 session_updates, ..
@@ -592,6 +676,13 @@ impl Indexer {
         worker_id: WorkerId,
         dp_rank: DpRank,
     ) -> Result<(), KvRouterError> {
+        if let Self::Single { lower_tier, .. } | Self::Concurrent { lower_tier, .. } = self {
+            lower_tier
+                .checkpoint_lanes()
+                .clear_worker(WorkerWithDpRank::new(worker_id, dp_rank))?
+                .wait()
+                .await?;
+        }
         match self {
             Self::Single {
                 primary,
@@ -653,6 +744,12 @@ impl Indexer {
         if let Some(side) = self.approx() {
             side.remove_worker(worker_id).await;
         }
+        if let Self::Single { lower_tier, .. } | Self::Concurrent { lower_tier, .. } = self
+            && let Err(error) =
+                checkpoints_applied(lower_tier.checkpoint_lanes().remove_worker(worker_id)).await
+        {
+            tracing::error!(worker_id, %error, "Failed to remove a worker's recurrent checkpoints");
+        }
         match self {
             Indexer::Single {
                 primary,
@@ -687,6 +784,16 @@ impl Indexer {
     pub async fn remove_worker_dp_rank(&self, worker_id: WorkerId, dp_rank: u32) {
         if let Some(side) = self.approx() {
             side.remove_worker_dp_rank(worker_id, dp_rank).await;
+        }
+        if let Self::Single { lower_tier, .. } | Self::Concurrent { lower_tier, .. } = self
+            && let Err(error) = checkpoints_applied(
+                lower_tier
+                    .checkpoint_lanes()
+                    .remove_worker_rank(WorkerWithDpRank::new(worker_id, dp_rank)),
+            )
+            .await
+        {
+            tracing::error!(worker_id, dp_rank, %error, "Failed to remove a worker rank's recurrent checkpoints");
         }
         match self {
             Indexer::Single {
@@ -826,6 +933,12 @@ impl Indexer {
                 event.storage_tier = tier;
                 out.push(event);
             }
+        }
+        if let Self::Single { lower_tier, .. } | Self::Concurrent { lower_tier, .. } = self {
+            // As each index's dump does, this one holds what the lanes had
+            // queued when it was asked for.
+            lower_tier.checkpoint_lanes().flush().await?;
+            out.extend(lower_tier.group_residency().dump_events());
         }
         Ok(out)
     }
@@ -981,6 +1094,10 @@ pub mod test_util {
 
     /// Wait until every locally enqueued event and routing decision is applied.
     pub async fn flush(indexer: &Indexer) {
+        if let Indexer::Single { lower_tier, .. } | Indexer::Concurrent { lower_tier, .. } = indexer
+        {
+            let _ = lower_tier.checkpoint_lanes().flush().await;
+        }
         match indexer {
             Indexer::Single {
                 primary, approx, ..
@@ -1017,6 +1134,194 @@ mod tests {
     };
     #[cfg(feature = "export")]
     use crate::{METRIC_EVENT_CLEARED, METRIC_STATUS_OK};
+
+    /// Recovery replaces a rank by resetting it and admitting the source's dump
+    /// (`replace_rank`). Recurrent presence has to come back with it, or a
+    /// restarted router scores hybrid workers as dense.
+    #[tokio::test]
+    async fn recurrent_presence_survives_dump_and_rank_replacement() {
+        use crate::prelude::{
+            ExternalSequenceBlockHash, KvCacheGroupKind, KvCacheGroupTag, KvCacheStoreData,
+            KvCacheStoredBlockData, ResidencyOwner,
+        };
+
+        let worker = WorkerWithDpRank::new(9, 0);
+        let owner = ResidencyOwner::worker(worker);
+        let tagged = |event_id: u64, hashes: &[u64]| {
+            RouterEvent::with_storage_tier(
+                worker.worker_id,
+                KvCacheEvent {
+                    event_id,
+                    data: KvCacheEventData::Stored(KvCacheStoreData {
+                        parent_hash: None,
+                        start_position: None,
+                        blocks: hashes
+                            .iter()
+                            .map(|&hash| KvCacheStoredBlockData {
+                                block_hash: ExternalSequenceBlockHash(hash),
+                                tokens_hash: LocalBlockHash(0),
+                                mm_extra_info: None,
+                            })
+                            .collect(),
+                    }),
+                    dp_rank: worker.dp_rank,
+                },
+                StorageTier::Device,
+            )
+            .with_kv_cache_group(KvCacheGroupTag {
+                kind: KvCacheGroupKind::RecurrentCheckpoint,
+            })
+        };
+        let has_checkpoint = |indexer: &Indexer, hash: u64| {
+            let Indexer::Single { lower_tier, .. } = indexer else {
+                panic!("single indexer");
+            };
+            lower_tier.group_residency().holds(
+                owner,
+                ExternalSequenceBlockHash(hash),
+                StorageTier::Device,
+            )
+        };
+
+        // A tagged event is queued on the worker's checkpoint lane; the dump
+        // waits for the lanes, so it needs no flush before it.
+        let source = create_indexer(4, 1);
+        source.try_apply_event(tagged(1, &[77])).await.unwrap();
+        let dump = source.dump_events().await.unwrap();
+        assert!(has_checkpoint(&source, 77));
+        assert!(!has_checkpoint(&source, 88));
+
+        let target = create_indexer(4, 1);
+        target.try_apply_event(tagged(1, &[99])).await.unwrap();
+        flush(&target).await;
+        assert!(has_checkpoint(&target, 99));
+
+        // The reset returns once the lane has cleared the rank, and the
+        // dump is queued behind it.
+        target
+            .reset_worker_dp_rank_and_wait(worker.worker_id, worker.dp_rank)
+            .await
+            .unwrap();
+        assert!(!has_checkpoint(&target, 99));
+        for event in dump {
+            target.try_apply_event(event).await.unwrap();
+        }
+        flush(&target).await;
+        assert!(has_checkpoint(&target, 77));
+        assert!(!has_checkpoint(&target, 88));
+        assert!(!has_checkpoint(&target, 99));
+    }
+
+    /// A tagged event whose residency domain does not resolve is counted as
+    /// unsupported: on the recovery ingest path, where the checkpoint lanes
+    /// do not take it first and drop it uncounted, and by a worker's own
+    /// index. Every indexer of the process counts into one total, so the two
+    /// cases run here one after the other: neither can pass on the other's
+    /// count.
+    #[tokio::test]
+    async fn a_tagged_event_with_an_unresolved_domain_is_counted() {
+        use crate::prelude::{
+            KvCacheGroupKind, KvCacheGroupTag, KvCacheStoreData, WireResidencyDomain,
+        };
+
+        let indexer = create_indexer(4, 1);
+        let mut tagged = RouterEvent::with_storage_tier(
+            9,
+            KvCacheEvent {
+                event_id: 1,
+                data: KvCacheEventData::Stored(KvCacheStoreData {
+                    parent_hash: None,
+                    start_position: None,
+                    blocks: Vec::new(),
+                }),
+                dp_rank: 0,
+            },
+            StorageTier::Device,
+        )
+        .with_kv_cache_group(KvCacheGroupTag {
+            kind: KvCacheGroupKind::RecurrentCheckpoint,
+        });
+        tagged.residency_domain =
+            WireResidencyDomain::Unknown("future_domain+kv_cache_group".into());
+
+        // Other tests may count into the same total, so only its rise is
+        // checked, once per case.
+        let before = crate::metrics::ignored_residency_events();
+        indexer.try_apply_event(tagged.clone()).await.unwrap();
+        let after_router = crate::metrics::ignored_residency_events();
+        assert!(after_router > before);
+        flush(&indexer).await;
+        if let Indexer::Single { lower_tier, .. } = &indexer {
+            assert!(!lower_tier.group_residency().is_active());
+        }
+
+        let local = crate::LocalKvIndexer::new(
+            CancellationToken::new(),
+            4,
+            Arc::new(KvIndexerMetrics::new_unregistered()),
+            16,
+        );
+        local.apply_event_with_buffer(tagged).await.unwrap();
+        assert!(crate::metrics::ignored_residency_events() > after_router);
+        assert!(local.dump_events().await.unwrap().is_empty());
+    }
+
+    /// Tagged events on the recovery ingest path go to recurrent presence,
+    /// not into the attention tree, and a rank reset forgets them.
+    #[tokio::test]
+    async fn try_apply_event_routes_tagged_events_to_group_residency() {
+        use crate::prelude::{
+            ExternalSequenceBlockHash, KvCacheGroupKind, KvCacheGroupTag, KvCacheStoreData,
+            KvCacheStoredBlockData,
+        };
+
+        let indexer = create_indexer(4, 1);
+        let worker = WorkerWithDpRank::new(9, 0);
+        let tagged = RouterEvent::with_storage_tier(
+            worker.worker_id,
+            KvCacheEvent {
+                event_id: 1,
+                data: KvCacheEventData::Stored(KvCacheStoreData {
+                    parent_hash: None,
+                    start_position: None,
+                    blocks: vec![KvCacheStoredBlockData {
+                        block_hash: ExternalSequenceBlockHash(77),
+                        tokens_hash: LocalBlockHash(11),
+                        mm_extra_info: None,
+                    }],
+                }),
+                dp_rank: worker.dp_rank,
+            },
+            StorageTier::Device,
+        )
+        .with_kv_cache_group(KvCacheGroupTag {
+            kind: KvCacheGroupKind::RecurrentCheckpoint,
+        });
+        indexer.try_apply_event(tagged).await.unwrap();
+        flush(&indexer).await;
+        let owner = crate::prelude::ResidencyOwner::worker(worker);
+        if let Indexer::Single { lower_tier, .. } = &indexer {
+            let table = lower_tier.group_residency();
+            assert!(table.is_active());
+            assert!(table.holds(owner, ExternalSequenceBlockHash(77), StorageTier::Device));
+        }
+        // The attention tree never saw the hash.
+        let scores = indexer
+            .find_matches(vec![LocalBlockHash(11)])
+            .await
+            .unwrap();
+        assert!(scores.scores.is_empty());
+
+        indexer
+            .reset_worker_dp_rank_and_wait(worker.worker_id, worker.dp_rank)
+            .await
+            .unwrap();
+        if let Indexer::Single { lower_tier, .. } = &indexer {
+            let table = lower_tier.group_residency();
+            assert!(table.is_active());
+            assert!(!table.holds(owner, ExternalSequenceBlockHash(77), StorageTier::Device));
+        }
+    }
 
     /// Dump every tier's events from a populated indexer, replay through a
     /// fresh indexer with `apply_event_routed`, and assert the tiered query
