@@ -987,10 +987,10 @@ fn resolve_direct_backend(backend: &str) -> Result<DirectBackend, String> {
         )
         .map(DirectBackend::Plugin)
         .map_err(|error| match error {
-            plugins::EnginePluginRegistryError::UnknownType { .. } => {
-                format!("--direct-backend: {error}, {POLICY_SCHEDULER}")
-            }
-            _ => format!("--direct-backend: {error}"),
+            plugins::EnginePluginRegistryError::UnknownType { name, available } => format!(
+                "--direct-backend: unknown engine type {name:?}; available: {available}, {POLICY_SCHEDULER}"
+            ),
+            other => format!("--direct-backend: {other}"),
         })
 }
 
@@ -1213,12 +1213,10 @@ mod direct_engine_tests {
         let Err(error) = resolve_direct_backend("toy") else {
             panic!("an engine type that is not linked must not resolve");
         };
-        assert!(
-            error.starts_with(r#"--direct-backend: unknown engine type "toy"; available: "#),
-            "{error}"
+        assert_eq!(
+            error,
+            r#"--direct-backend: unknown engine type "toy"; available: sglang, policy-scheduler"#
         );
-        assert!(error.contains("sglang"), "{error}");
-        assert!(error.ends_with(", policy-scheduler"), "{error}");
     }
 
     /// A catalog that registers the engine type `name` for the direct host.
