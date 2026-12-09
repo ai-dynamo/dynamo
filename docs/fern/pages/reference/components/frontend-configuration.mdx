@@ -1072,7 +1072,11 @@ Set `"return_weight_versions": true` at the top level of a `/v1/chat/completions
 ]
 ```
 
-For streaming requests, the complete list appears on each choice's final chunk. A supported choice with zero generated tokens can return an empty list. The frontend returns HTTP 400 when the model has no generation transport that supports attribution. Dynamo disables request migration for attributed generation because a new worker would number its spans from the start of its own output.
+For streaming requests, the complete list appears on each choice's final chunk. A supported choice with zero generated tokens can return an empty list.
+
+Dynamo routes attributed generation to worker sets that advertise `weight_version_spans`. The frontend returns HTTP 400 when the requested model has no generation transport that advertises the capability. Backend support lands separately. See the [vLLM integration](https://github.com/ai-dynamo/dynamo/pull/19966) and the [SGLang integration](https://github.com/ai-dynamo/dynamo/pull/19967).
+
+Dynamo disables request migration for attributed generation because a new worker would number its spans from the start of its own output.
 
 ### Log-probability limits
 
