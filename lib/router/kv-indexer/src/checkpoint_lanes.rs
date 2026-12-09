@@ -22,7 +22,9 @@
 //! as a dense worker and credits its whole attention prefix. The store that
 //! lists a rank is therefore applied before the task delivers the rank's
 //! attention blocks (`CheckpointLanes::admit`), and a removal unlists the
-//! rank after its attention blocks are gone (`Indexer::remove_worker`).
+//! rank after its attention blocks are gone (`Indexer::remove_worker`). A
+//! dump lists its checkpoint stores last, so its replay delivers them first
+//! (`Indexer::replay_dump`).
 //!
 //! The lanes start with the first tagged event or declared owner. A fleet
 //! without hybrid workers starts none and queues nothing: its table stays
@@ -52,7 +54,7 @@ enum Task {
     RemoveWorkerRank(WorkerWithDpRank),
     /// Answered once the lane has applied everything queued before it.
     Barrier(oneshot::Sender<()>),
-    /// Stops the lane until the test releases it.
+    /// Stops the lane until the test releases it or ends its thread.
     #[cfg(test)]
     Hold(std::sync::mpsc::Receiver<()>),
 }
@@ -132,8 +134,11 @@ fn apply_queued(table: &KvCacheGroupResidency, queued: &flume::Receiver<Task>) {
             }
             #[cfg(test)]
             Task::Hold(released) => {
-                // Dropping the sender releases the lane too.
-                let _ = released.recv();
+                // Dropping the sender releases the lane. A message ends the
+                // lane's thread with its tasks queued, as a panic does.
+                if released.recv().is_ok() {
+                    return;
+                }
             }
         }
     }
@@ -346,8 +351,28 @@ impl CheckpointLanes {
         Ok(barrier)
     }
 
+    /// A barrier that completes once the owners' lanes have applied what was
+    /// queued before this call. A replay of a dump ends with it: the dump's
+    /// checkpoint stores are only queued, and a lane that ends with one of
+    /// them queued fails the barrier.
+    pub(crate) fn applied(&self, owners: &[ResidencyOwner]) -> Result<LaneBarrier, KvRouterError> {
+        let mut barrier = LaneBarrier::default();
+        let Some(lanes) = self.started() else {
+            return Ok(barrier);
+        };
+        let mut waited = vec![false; lanes.len()];
+        for &owner in owners {
+            let index = self.lane_index(owner);
+            if !std::mem::replace(&mut waited[index], true) {
+                barrier.after(&lanes[index])?;
+            }
+        }
+        Ok(barrier)
+    }
+
     /// Stop the owner's lane behind what it has queued, until the sender
-    /// that comes back is dropped.
+    /// that comes back is dropped. A message on the sender ends the lane's
+    /// thread instead.
     #[cfg(test)]
     pub(crate) fn hold(&self, owner: ResidencyOwner) -> std::sync::mpsc::Sender<()> {
         let (release, released) = std::sync::mpsc::channel();

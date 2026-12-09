@@ -674,6 +674,35 @@ impl Indexer {
         Ok(())
     }
 
+    /// Replay a dump, as recovery does once it has reset the rank that the
+    /// dump replaces. Each event is admitted as [`Self::try_apply_event`]
+    /// admits it. The replay returns once the checkpoint lanes have applied
+    /// the dump's recurrent checkpoint stores, and fails if a lane ends with
+    /// one of them queued: the caller then does not take the dump's cursor.
+    ///
+    /// The recurrent checkpoint stores are admitted first, though a dump
+    /// lists them last. A lookup reads a rank the checkpoint table does not
+    /// list as a dense worker, so the store that lists a rank goes ahead of
+    /// the rank's attention blocks.
+    pub async fn replay_dump(&self, events: Vec<RouterEvent>) -> Result<(), KvRouterError> {
+        let (checkpoints, attention): (Vec<_>, Vec<_>) = events
+            .into_iter()
+            .partition(|event| event.kv_cache_group.is_some());
+        let owners: Vec<_> = checkpoints
+            .iter()
+            .filter_map(|event| event.residency_owner().ok())
+            .collect();
+        for event in checkpoints.into_iter().chain(attention) {
+            self.try_apply_event(event).await?;
+        }
+        match self {
+            Self::Single { lower_tier, .. } | Self::Concurrent { lower_tier, .. } => {
+                checkpoints_applied(lower_tier.checkpoint_lanes().applied(&owners)).await
+            }
+            Self::Remote { .. } | Self::None => Ok(()),
+        }
+    }
+
     pub fn session_residency_version(&self, worker: WorkerWithDpRank) -> Option<u64> {
         match self {
             Self::Single {
@@ -1356,10 +1385,8 @@ mod tests {
             .await
             .unwrap();
         assert!(!has_checkpoint(&target, 99));
-        for event in dump {
-            target.try_apply_event(event).await.unwrap();
-        }
-        flush(&target).await;
+        // The replay returns with the dump's checkpoints applied: no flush.
+        target.replay_dump(dump).await.unwrap();
         assert!(has_checkpoint(&target, 77));
         assert!(!has_checkpoint(&target, 88));
         assert!(!has_checkpoint(&target, 99));
@@ -2213,6 +2240,65 @@ mod tests {
         }
     }
 
+    /// A recurrent checkpoint store of `worker` that names `hashes`. With no
+    /// hash, it is how a publisher announces a hybrid rank.
+    fn checkpoint_store(worker: WorkerWithDpRank, hashes: &[u64]) -> RouterEvent {
+        use crate::prelude::{
+            KvCacheGroupKind, KvCacheGroupTag, KvCacheStoreData, KvCacheStoredBlockData,
+        };
+
+        let blocks = hashes
+            .iter()
+            .map(|&hash| KvCacheStoredBlockData {
+                block_hash: ExternalSequenceBlockHash(hash),
+                tokens_hash: LocalBlockHash(0),
+                mm_extra_info: None,
+            })
+            .collect();
+        RouterEvent::with_storage_tier(
+            worker.worker_id,
+            KvCacheEvent {
+                event_id: 1,
+                data: KvCacheEventData::Stored(KvCacheStoreData {
+                    parent_hash: None,
+                    start_position: None,
+                    blocks,
+                }),
+                dp_rank: worker.dp_rank,
+            },
+            StorageTier::Device,
+        )
+        .with_kv_cache_group(KvCacheGroupTag {
+            kind: KvCacheGroupKind::RecurrentCheckpoint,
+        })
+    }
+
+    /// Whether the checkpoint table holds `hash` for `worker` on the device.
+    fn has_checkpoint(indexer: &Indexer, worker: WorkerWithDpRank, hash: u64) -> bool {
+        let table = local_lower_tier(indexer).group_residency();
+        let mut held = false;
+        table.device_records().visit(
+            ExternalSequenceBlockHash(hash),
+            u64::MAX,
+            |workers| held = workers.contains(&worker),
+        );
+        held
+    }
+
+    /// Waits for the attention primary alone: the checkpoint lanes may be
+    /// stopped.
+    async fn flush_attention(indexer: &Indexer) {
+        match indexer {
+            Indexer::Single { primary, .. } => {
+                let _ = primary.flush().await;
+            }
+            Indexer::Concurrent { primary, .. } => {
+                let _ = primary.flush().await;
+            }
+            Indexer::Remote { .. } | Indexer::None => unreachable!("a local indexer"),
+        }
+    }
+
     /// A removal unlists a hybrid rank after its attention blocks are gone.
     /// A lookup reads a rank the table does not list as a dense worker, so a
     /// rank that was unlisted first would be credited with the attention
@@ -2269,7 +2355,7 @@ mod tests {
     /// those blocks in full. Each way an event reaches the indexer waits.
     #[tokio::test]
     async fn a_hybrid_rank_is_listed_before_its_attention_blocks_are_indexed() {
-        use crate::prelude::{KvCacheGroupKind, KvCacheGroupTag, KvCacheStoreData, ResidencyOwner};
+        use crate::prelude::ResidencyOwner;
         use crate::testing::make_store_event_with_dp_rank;
 
         #[derive(Clone, Copy, Debug)]
@@ -2287,26 +2373,6 @@ mod tests {
             }
         }
 
-        // A tagged store that names no checkpoint.
-        fn announcement(worker: WorkerWithDpRank) -> RouterEvent {
-            RouterEvent::with_storage_tier(
-                worker.worker_id,
-                KvCacheEvent {
-                    event_id: 1,
-                    data: KvCacheEventData::Stored(KvCacheStoreData {
-                        parent_hash: None,
-                        start_position: None,
-                        blocks: Vec::new(),
-                    }),
-                    dp_rank: worker.dp_rank,
-                },
-                StorageTier::Device,
-            )
-            .with_kv_cache_group(KvCacheGroupTag {
-                kind: KvCacheGroupKind::RecurrentCheckpoint,
-            })
-        }
-
         let worker = WorkerWithDpRank::new(1, 0);
         for threads in [1, 4] {
             for ingest in [Ingest::Apply, Ingest::Routed, Ingest::Try] {
@@ -2319,7 +2385,9 @@ mod tests {
                 let delivery = tokio::spawn({
                     let indexer = indexer.clone();
                     async move {
-                        deliver(&indexer, ingest, announcement(worker)).await;
+                        // A tagged store that names no checkpoint.
+                        let announcement = checkpoint_store(worker, &[]);
+                        deliver(&indexer, ingest, announcement).await;
                         let attention = make_store_event_with_dp_rank(1, &[1, 2, 3], 0);
                         deliver(&indexer, ingest, attention).await;
                     }
@@ -2329,15 +2397,7 @@ mod tests {
                 // drains, and holds nothing of the rank: the announcement
                 // is still waiting.
                 tokio::time::sleep(Duration::from_millis(100)).await;
-                match &indexer {
-                    Indexer::Single { primary, .. } => {
-                        let _ = primary.flush().await;
-                    }
-                    Indexer::Concurrent { primary, .. } => {
-                        let _ = primary.flush().await;
-                    }
-                    Indexer::Remote { .. } | Indexer::None => unreachable!(),
-                }
+                flush_attention(&indexer).await;
                 assert_eq!(counts.load().get(worker), None, "{threads} {ingest:?}");
                 assert!(!lower_tier.group_residency().is_hybrid(worker));
                 assert!(!delivery.is_finished());
@@ -2349,6 +2409,91 @@ mod tests {
                 assert_eq!(counts.load().get(worker), Some(3), "{threads} {ingest:?}");
             }
         }
+    }
+
+    /// Recovery replays a rank's dump and then takes the dump's cursor, so
+    /// the replay returns with the dump's recurrent checkpoints applied. For
+    /// a rank the table lists, everything is queued and the replay then
+    /// waits for the checkpoint lane. A rank the table does not list is
+    /// listed first: the replay hands over no attention block before that,
+    /// though the dump lists the attention blocks first.
+    #[tokio::test]
+    async fn a_replayed_dump_s_checkpoints_are_applied_when_the_replay_returns() {
+        use crate::prelude::ResidencyOwner;
+        use crate::testing::make_store_event_with_dp_rank;
+
+        let worker = WorkerWithDpRank::new(1, 0);
+        let source = create_indexer(16, 1);
+        source
+            .apply_event(make_store_event_with_dp_rank(1, &[1, 2, 3], 0))
+            .await;
+        source.apply_event(checkpoint_store(worker, &[77])).await;
+        flush(&source).await;
+        let dump = source.dump_events().await.unwrap();
+
+        for (threads, listed) in [(1, true), (1, false), (4, true), (4, false)] {
+            let target = create_indexer(16, threads);
+            let lower_tier = local_lower_tier(&target);
+            let counts = target.track_resident_blocks().unwrap();
+            if listed {
+                target.declare_recurrent_layout(worker);
+                flush(&target).await;
+            }
+            let held = lower_tier
+                .checkpoint_lanes()
+                .hold(ResidencyOwner::worker(worker));
+            let replay = tokio::spawn({
+                let target = target.clone();
+                let dump = dump.clone();
+                async move { target.replay_dump(dump).await }
+            });
+
+            // The checkpoint lane is stopped.
+            if listed {
+                wait_until(|| counts.load().get(worker) == Some(3)).await;
+            } else {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                flush_attention(&target).await;
+                assert_eq!(counts.load().get(worker), None, "{threads}");
+            }
+            assert!(!replay.is_finished(), "{threads} {listed}");
+            assert!(!has_checkpoint(&target, worker, 77));
+
+            drop(held);
+            replay.await.unwrap().unwrap();
+            // No flush: the checkpoint is there when the replay returns.
+            assert!(has_checkpoint(&target, worker, 77), "{threads} {listed}");
+            flush(&target).await;
+            assert_eq!(counts.load().get(worker), Some(3), "{threads} {listed}");
+        }
+    }
+
+    /// A checkpoint lane that ends with a store of the dump queued fails the
+    /// replay, so recovery does not take the dump's cursor.
+    #[tokio::test]
+    async fn a_replayed_dump_fails_when_its_checkpoint_lane_ends() {
+        use crate::prelude::ResidencyOwner;
+
+        let worker = WorkerWithDpRank::new(1, 0);
+        let target = create_indexer(16, 1);
+        target.declare_recurrent_layout(worker);
+        flush(&target).await;
+        let held = local_lower_tier(&target)
+            .checkpoint_lanes()
+            .hold(ResidencyOwner::worker(worker));
+        let replay = tokio::spawn({
+            let target = target.clone();
+            let dump = vec![checkpoint_store(worker, &[77])];
+            async move { target.replay_dump(dump).await }
+        });
+        // The store is queued behind the stopped lane, and the replay waits
+        // for it.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!replay.is_finished());
+
+        held.send(()).unwrap();
+        assert!(replay.await.unwrap().is_err());
+        assert!(!has_checkpoint(&target, worker, 77));
     }
 
     #[test]
