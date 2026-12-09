@@ -14,7 +14,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::SidecarStartupError;
 
-/// Result of discovering an engine and preparing its worker configuration.
+/// Result of discovering an engine and preparing its worker configuration: what an engine's
+/// `connect(options)` returns, and what [`run`] takes.
 pub type EngineBootstrapResult<E> = Result<(E, WorkerConfig), DynamoError>;
 
 /// Start sidecar probes and runtime dependencies before discovering engine metadata.
@@ -22,6 +23,11 @@ pub type EngineBootstrapResult<E> = Result<(E, WorkerConfig), DynamoError>;
 /// the first connection, including in embedded Python launchers.
 /// CLI parsing must happen before constructing `bootstrap` so help and argument
 /// errors do not require a listener or any runtime connections.
+///
+/// This is the entry point for an engine that is not an engine plugin: it takes the engine's
+/// own `connect(options)` future (`lib/backends/common/AGENTS.md`, "Adding a New Engine"). The
+/// sidecars Dynamo ships build through their plugins and call [`run_engine`] with
+/// [`engine_bootstrap`].
 pub fn run<E: LLMEngine + 'static>(
     (runtime_config, bootstrap): (
         RuntimeConfig,
