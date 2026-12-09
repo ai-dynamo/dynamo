@@ -1239,13 +1239,6 @@ class SglangStreamingPostProcessor:
         self._named_zero_arg_tool = named_zero_arg_tool
         self._named_tool = named_tool or named_zero_arg_tool
         self._fast_plain_text = tool_call_parser is None and reasoning_parser is None
-        # Preserve special tokens when a parser is active so tool-call and
-        # reasoning delimiters remain visible during incremental decoding.
-        self._skip_special_tokens = resolve_skip_special_tokens(
-            skip_special_tokens, has_parser=not self._fast_plain_text
-        )
-        if recipe_parser is not None:
-            self._skip_special_tokens = False
         # Bare answer JSON is already structured by generation. Keep the original
         # decoding policy, and retain the parser for forced tool-call JSON arrays.
         if guided_json_is_content and not isinstance(tool_call_parser, JsonArrayParser):
@@ -1256,6 +1249,18 @@ class SglangStreamingPostProcessor:
             ):
                 self.reasoning_parser = reasoning_parser = None
             self._fast_plain_text = reasoning_parser is None
+        # Preserve special tokens when a parser is active so tool-call and
+        # reasoning delimiters remain visible during incremental decoding.
+        # Computed after the guided-JSON drop above: once the parsers are
+        # gone nothing needs the delimiters, and decoding must skip the
+        # framing special tokens at the token level, so control-token
+        # framing is removed while the same spellings inside JSON string
+        # values (ordinary tokens, not special tokens) survive.
+        self._skip_special_tokens = resolve_skip_special_tokens(
+            skip_special_tokens, has_parser=not self._fast_plain_text
+        )
+        if recipe_parser is not None:
+            self._skip_special_tokens = False
         # Parsers must see their closing delimiters before display trimming.
         # Prefer the complete declaration over the legacy single-tool closer.
         if isinstance(tool_call_parser, JsonArrayParser):
