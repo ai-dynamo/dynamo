@@ -19,36 +19,30 @@ fn digest(parts: &[&str]) -> String {
     hasher.finalize().to_hex().to_string()
 }
 
-pub(crate) fn key_pair(key: &AffinityKey) -> (String, String) {
-    (
-        format!(
-            "AFFINITY#v1#{}",
-            digest(&[&key.scope, &key.tenant, &key.session])
-        ),
-        format!(
-            "MODEL#{}#POLICY#{}",
-            digest(&[&key.model]),
-            digest(&[&key.policy])
-        ),
-    )
-}
-
-pub(crate) fn key_from_pair(pk: String, sk: String) -> Item {
+pub(crate) fn key(key: &AffinityKey) -> Item {
     HashMap::from([
-        ("itemHashKey".into(), AttributeValue::S(pk)),
-        ("sortKey".into(), AttributeValue::S(sk)),
+        (
+            "itemHashKey".into(),
+            AttributeValue::S(format!(
+                "AFFINITY#v1#{}",
+                digest(&[&key.scope, &key.tenant, &key.session])
+            )),
+        ),
+        (
+            "sortKey".into(),
+            AttributeValue::S(format!(
+                "MODEL#{}#POLICY#{}",
+                digest(&[&key.model]),
+                digest(&[&key.policy])
+            )),
+        ),
     ])
 }
 
-pub(crate) fn key(key: &AffinityKey) -> Item {
-    let (pk, sk) = key_pair(key);
-    key_from_pair(pk, sk)
-}
-
-pub(crate) fn item_key_pair(item: &Item) -> Option<(String, String)> {
-    let pk = item.get("itemHashKey")?.as_s().ok()?.clone();
-    let sk = item.get("sortKey")?.as_s().ok()?.clone();
-    Some((pk, sk))
+/// The key attributes of a stored item or of a key to read.
+pub(crate) fn key_pair(item: &Item) -> Option<(&str, &str)> {
+    let attribute = |name| Some(item.get(name)?.as_s().ok()?.as_str());
+    Some((attribute("itemHashKey")?, attribute("sortKey")?))
 }
 
 pub(crate) fn encode(affinity_key: &AffinityKey, binding: &AffinityBinding) -> Item {
@@ -75,7 +69,7 @@ pub(crate) fn encode(affinity_key: &AffinityKey, binding: &AffinityBinding) -> I
     item
 }
 
-pub(crate) fn decode(item: &Item) -> Result<AffinityBinding, AffinityError> {
+pub(crate) fn decode(item: Item) -> Result<AffinityBinding, AffinityError> {
     let invalid = |field: &str| AffinityError::InvalidRecord(format!("missing or invalid {field}"));
     let number = |field: &str| -> Result<u64, AffinityError> {
         item.get(field)
@@ -165,9 +159,9 @@ mod tests {
 
     #[test]
     fn refuses_corrupt_or_unknown_records() {
-        assert!(decode(&HashMap::new()).is_err());
+        assert!(decode(HashMap::new()).is_err());
         let mut item = key(&example());
         item.insert("schemaVersion".into(), AttributeValue::N("2".into()));
-        assert!(decode(&item).is_err());
+        assert!(decode(item).is_err());
     }
 }

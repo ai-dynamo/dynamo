@@ -10,8 +10,6 @@
 
 mod item;
 
-use std::collections::{HashMap, HashSet};
-
 use async_trait::async_trait;
 use aws_sdk_dynamodb::{
     Client,
@@ -21,9 +19,6 @@ use aws_sdk_dynamodb::{
 use dynamo_global_router::affinity::{
     AffinityBinding, AffinityError, AffinityKey, AffinityStore, Expected, WriteOutcome,
 };
-
-/// DynamoDB `BatchGetItem` accepts at most 100 keys per request.
-const BATCH_GET_MAX_KEYS: usize = 100;
 
 /// Reuses one SDK client, whose region, endpoint, credentials, timeout and retry
 /// policy are configured by the host. Table creation and TTL are infrastructure.
@@ -70,77 +65,58 @@ impl AffinityStore for DynamoDbAffinityStore {
                     code.unwrap_or("transport")
                 ))
             })?;
-        output.item.as_ref().map(item::decode).transpose()
+        output.item.map(item::decode).transpose()
     }
 
+    /// One `BatchGetItem`, which takes up to 100 distinct keys.
     async fn read_many(
         &self,
         keys: &[AffinityKey],
-    ) -> Result<Vec<Result<Option<AffinityBinding>, AffinityError>>, AffinityError> {
+    ) -> Result<Vec<Option<AffinityBinding>>, AffinityError> {
         if keys.is_empty() {
             return Ok(Vec::new());
         }
-        if keys.len() == 1 {
-            return match self.read(&keys[0]).await {
-                Ok(binding) => Ok(vec![Ok(binding)]),
-                Err(error @ AffinityError::InvalidRecord(_)) => Ok(vec![Err(error)]),
-                Err(error) => Err(error),
-            };
+        let wanted = keys.iter().map(item::key).collect::<Vec<_>>();
+        let request = KeysAndAttributes::builder()
+            .set_keys(Some(wanted.clone()))
+            .consistent_read(self.consistent_reads)
+            .build()
+            .map_err(|error| AffinityError::Backend(format!("BatchGetItem: {error}")))?;
+        let output = self
+            .client
+            .batch_get_item()
+            .request_items(&self.table, request)
+            .send()
+            .await
+            .map_err(|error| {
+                let code = error.as_service_error().and_then(|error| error.code());
+                AffinityError::Backend(format!(
+                    "BatchGetItem: {} ({error})",
+                    code.unwrap_or("transport")
+                ))
+            })?;
+        // Throttled keys come back unread rather than as an error.
+        if output
+            .unprocessed_keys
+            .as_ref()
+            .and_then(|unprocessed| unprocessed.get(&self.table))
+            .is_some_and(|pending| !pending.keys().is_empty())
+        {
+            return Err(AffinityError::Backend(
+                "BatchGetItem: unprocessed keys".into(),
+            ));
         }
-
-        let pairs = keys.iter().map(item::key_pair).collect::<Vec<_>>();
-        let mut seen = HashSet::with_capacity(pairs.len());
-        let unique = pairs
+        let mut rows = output
+            .responses
+            .and_then(|mut responses| responses.remove(&self.table))
+            .unwrap_or_default();
+        Ok(wanted
             .iter()
-            .filter(|pair| seen.insert((*pair).clone()))
-            .map(|(pk, sk)| item::key_from_pair(pk.clone(), sk.clone()))
-            .collect::<Vec<_>>();
-
-        let mut found = HashMap::with_capacity(unique.len());
-        for chunk in unique.chunks(BATCH_GET_MAX_KEYS) {
-            let request = KeysAndAttributes::builder()
-                .set_keys(Some(chunk.to_vec()))
-                .consistent_read(self.consistent_reads)
-                .build()
-                .map_err(|error| AffinityError::Backend(format!("BatchGetItem: {error}")))?;
-            let output = self
-                .client
-                .batch_get_item()
-                .request_items(&self.table, request)
-                .send()
-                .await
-                .map_err(|error| {
-                    let code = error.as_service_error().and_then(|error| error.code());
-                    AffinityError::Backend(format!(
-                        "BatchGetItem: {} ({error})",
-                        code.unwrap_or("transport")
-                    ))
-                })?;
-            if output
-                .unprocessed_keys
-                .as_ref()
-                .and_then(|unprocessed| unprocessed.get(&self.table))
-                .is_some_and(|pending| !pending.keys().is_empty())
-            {
-                return Err(AffinityError::Backend(
-                    "BatchGetItem: unprocessed keys".into(),
-                ));
-            }
-            if let Some(items) = output
-                .responses
-                .and_then(|mut responses| responses.remove(&self.table))
-            {
-                for row in items {
-                    if let Some(pair) = item::item_key_pair(&row) {
-                        found.insert(pair, row);
-                    }
-                }
-            }
-        }
-
-        Ok(pairs
-            .iter()
-            .map(|pair| found.get(pair).map(item::decode).transpose())
+            .map(|wanted| {
+                let key = item::key_pair(wanted);
+                let found = rows.iter().position(|row| item::key_pair(row) == key)?;
+                item::decode(rows.swap_remove(found)).ok()
+            })
             .collect())
     }
 
@@ -163,9 +139,12 @@ impl AffinityStore for DynamoDbAffinityStore {
             Expected::Absent => put
                 .condition_expression("attribute_not_exists(#pk)")
                 .expression_attribute_names("#pk", "itemHashKey"),
-            // Repairing a row no reader can decode, or writing a derived prefix
-            // pin without reading it first: an unconditional PutItem replaces
-            // any corrupt or expired row in place.
+            // Repairing a row no reader can decode: its revision cannot be
+            // read, and a conditional write would fail forever, leaving the
+            // row to outlive even DynamoDB's TTL sweep when `expiresAt` is
+            // what is corrupt. An unconditional PutItem restores a row that
+            // every version in the deployment can read.
+            // A derived pin is written the same way, without a read.
             Expected::Unreadable | Expected::Any => put,
         };
         match put.send().await {

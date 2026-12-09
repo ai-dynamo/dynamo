@@ -231,6 +231,9 @@ fn body_limit() -> usize {
         * 1024
 }
 
+/// Routes whose input is a conversation, which a later request may continue.
+const CONVERSATION_ROUTES: [&str; 3] = ["/v1/chat/completions", "/v1/messages", "/v1/responses"];
+
 /// The fields read from a request: its model, and the fields that hold its
 /// input (see [`RequestInput`]), borrowed from the body.
 #[derive(Deserialize)]
@@ -283,10 +286,12 @@ async fn forward(
     headers.remove(header::HOST);
     headers.insert(header::CONTENT_LENGTH, body.len().into());
     let session = session_affinity_from_headers(&headers);
-    // Without a named session, the input shows which request this one
-    // continues.
+    // Without a named session, a conversation's input shows which request
+    // this one continues.
     let prefix = match session {
-        None if proxy.selector.uses_sessions() => input.prefix_keys(&model),
+        None if proxy.selector.uses_sessions() && CONVERSATION_ROUTES.contains(&uri.path()) => {
+            input.prefix_keys(&model)
+        }
         _ => Vec::new(),
     };
     // Selection happens before the pool authorizes the request, so a session

@@ -697,7 +697,19 @@ async fn the_selector_sees_the_session() {
         }
         ok_json(request.send().await.unwrap()).await;
     }
-    // Without a session, the selector gets the input's prefix keys instead.
+    // On other routes the same fields are not a conversation.
+    let messages = json!([{"role": "user", "content": "hi"}]);
+    for (route, body) in [
+        ("v1/embeddings", json!({"model": MODEL, "input": "hi"})),
+        (
+            "v1/messages/count_tokens",
+            json!({"model": MODEL, "messages": messages}),
+        ),
+    ] {
+        post(&global.server.url, route, &body).await;
+    }
+    // Without a session, the selector gets a conversation's prefix keys
+    // instead.
     let sessions = recorder.sessions.lock().unwrap();
     assert_eq!(
         *sessions,
@@ -705,6 +717,8 @@ async fn the_selector_sees_the_session() {
             (Some("session-123".to_owned()), 0),
             (Some("claude-456".to_owned()), 0),
             (None, 1),
+            (None, 0),
+            (None, 0),
         ]
     );
 }
@@ -1391,6 +1405,7 @@ async fn a_failover_does_not_move_the_session_pin() {
 
     // Blue, in the Global Frontend's region, is busy for its first request.
     let busy = Arc::new(AtomicBool::new(true));
+    let busy_again = busy.clone();
     let blue_server = pool_frontend(axum::Router::new().route(
         "/v1/chat/completions",
         axum::routing::post(move || {
@@ -1445,81 +1460,31 @@ async fn a_failover_does_not_move_the_session_pin() {
     assert_eq!(served, ["green", "blue"]);
     assert_eq!(stats.misses.load(Ordering::Relaxed), 1);
     assert_eq!(stats.hits.load(Ordering::Relaxed), 1);
-}
 
-#[tokio::test]
-async fn a_failover_does_not_move_a_derived_session_pin() {
-    use dynamo_global_router::affinity::{
-        AffinityConfig, InMemoryAffinityStore, StoreBackedSessionAffinity,
-    };
-    use dynamo_global_router::{AffinitySelector, PoolSignals};
-
-    let busy = Arc::new(AtomicBool::new(true));
-    let blue_server = pool_frontend(axum::Router::new().route(
-        "/v1/chat/completions",
-        axum::routing::post(move || {
-            let busy = busy.swap(false, Ordering::Relaxed);
-            async move {
-                if busy {
-                    (
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        axum::Json(json!({"pool": "busy"})),
-                    )
-                } else {
-                    (StatusCode::OK, axum::Json(json!({"pool": "blue"})))
-                }
-            }
-        }),
-    ))
-    .await;
-    let green_server = pool_frontend(axum::Router::new().route(
-        "/v1/chat/completions",
-        axum::routing::post(|| async { axum::Json(json!({"pool": "green"})) }),
-    ))
-    .await;
-    let mut blue = pool("blue", MODEL, &blue_server.url);
-    blue.location.region = "east".into();
-    let mut green = pool("green", MODEL, &green_server.url);
-    green.location.region = "west".into();
-    let in_flight = Arc::new(InFlightTracker::new());
-    let store = Arc::new(InMemoryAffinityStore::default());
-    let selector = Arc::new(AffinitySelector::new(
-        Arc::new(PoolSignals::new(in_flight.clone())),
-        "east".into(),
-        2.0,
-        Arc::new(StoreBackedSessionAffinity::new(store, Duration::from_secs(1800)).unwrap()),
-        AffinityConfig::default(),
-    ));
-    let stats = selector.stats();
-    let global = global_frontend_with(vec![blue, green], selector, in_flight).await;
-
-    let turn1 = json!({
-        "model": MODEL,
-        "messages": [{"role": "user", "content": "hi"}],
-    });
-    let turn2 = json!({
-        "model": MODEL,
-        "messages": [
+    // The same holds for a session derived from the input: blue is busy for
+    // a conversation's first turn, and its next turn still goes to blue.
+    busy_again.store(true, Ordering::Relaxed);
+    let turns = [
+        json!([{"role": "user", "content": "hi"}]),
+        json!([
             {"role": "user", "content": "hi"},
             {"role": "assistant", "content": "hello"},
             {"role": "user", "content": "next"},
-        ],
-    });
+        ]),
+    ];
     let mut served = Vec::new();
-    for body in [turn1, turn2] {
+    for messages in turns {
         let response = client()
             .post(global.server.url.join("v1/chat/completions").unwrap())
-            .json(&body)
+            .json(&json!({"model": MODEL, "messages": messages}))
             .send()
             .await
             .unwrap();
         served.push(ok_json(response).await["pool"].clone());
     }
-    // Turn 1 fails over to green without touching the store on retry, so the
-    // derived pin stays on blue and turn 2 routes back to blue.
     assert_eq!(served, ["green", "blue"]);
-    assert_eq!(stats.misses.load(Ordering::Relaxed), 1);
-    assert_eq!(stats.hits.load(Ordering::Relaxed), 1);
+    assert_eq!(stats.misses.load(Ordering::Relaxed), 2);
+    assert_eq!(stats.hits.load(Ordering::Relaxed), 2);
 }
 
 /// Routes round robin for its first selection and finds no pool after that,

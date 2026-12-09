@@ -13,7 +13,9 @@ use std::fmt;
 
 use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::value::RawValue;
-use xxhash_rust::const_xxh3::xxh3_64 as const_xxh3_64;
+use xxhash_rust::const_xxh3::{
+    xxh3_64 as const_xxh3_64, xxh3_64_with_seed as const_xxh3_64_with_seed,
+};
 use xxhash_rust::xxh3::xxh3_64_with_seed;
 
 const PREFIX_SEED: u64 = const_xxh3_64(b"dynamo.global-router.prefix-key.v1");
@@ -23,14 +25,19 @@ const DERIVED_SESSION_PREFIX: &str = "\u{1}px:";
 /// breakpoints, and reasoning, which they drop from earlier turns.
 const SKIPPED_FIELDS: &[&str] = &["cache_control", "reasoning", "reasoning_content"];
 
-/// Objects, by their `type`, that clients drop from earlier turns: Responses
-/// reasoning items and Anthropic thinking parts. Other types are not text.
-const SKIPPED_TYPES: &[&str] = &["reasoning", "thinking", "redacted_thinking"];
-
 // Seeds for each kind of value, so that `"1"` and `1` differ.
 const STRING: u64 = 1;
 const NUMBER: u64 = 2;
 const BOOL: u64 = 3;
+
+/// Objects, by the hash of their `type`, that clients drop from earlier
+/// turns: Responses reasoning items and Anthropic thinking parts. Other types
+/// are not text.
+const SKIPPED_TYPES: [u64; 3] = [
+    const_xxh3_64_with_seed(b"reasoning", STRING),
+    const_xxh3_64_with_seed(b"thinking", STRING),
+    const_xxh3_64_with_seed(b"redacted_thinking", STRING),
+];
 
 /// One prefix of a request's input: see [`RequestInput::prefix_keys`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -102,16 +109,12 @@ fn json(value: &RawValue) -> serde_json::Deserializer<serde_json::de::StrRead<'_
     serde_json::Deserializer::from_str(value.get())
 }
 
-fn leaf(seed: u64, bytes: &[u8]) -> u64 {
-    xxh3_64_with_seed(bytes, seed)
-}
-
 /// Empty strings count as absent, as nulls do.
 fn string(value: &str) -> u64 {
     if value.is_empty() {
         0
     } else {
-        leaf(STRING, value.as_bytes())
+        xxh3_64_with_seed(value.as_bytes(), STRING)
     }
 }
 
@@ -174,19 +177,19 @@ impl<'de> Visitor<'de> for Text {
     }
 
     fn visit_bool<E>(self, value: bool) -> Result<u64, E> {
-        Ok(leaf(BOOL, &[value as u8]))
+        Ok(xxh3_64_with_seed(&[value as u8], BOOL))
     }
 
     fn visit_i64<E>(self, value: i64) -> Result<u64, E> {
-        Ok(leaf(NUMBER, &value.to_le_bytes()))
+        Ok(xxh3_64_with_seed(&value.to_le_bytes(), NUMBER))
     }
 
     fn visit_u64<E>(self, value: u64) -> Result<u64, E> {
-        Ok(leaf(NUMBER, &value.to_le_bytes()))
+        Ok(xxh3_64_with_seed(&value.to_le_bytes(), NUMBER))
     }
 
     fn visit_f64<E>(self, value: f64) -> Result<u64, E> {
-        Ok(leaf(NUMBER, &value.to_le_bytes()))
+        Ok(xxh3_64_with_seed(&value.to_le_bytes(), NUMBER))
     }
 
     fn visit_str<E>(self, value: &str) -> Result<u64, E> {
@@ -210,7 +213,8 @@ impl<'de> Visitor<'de> for Text {
         let mut skipped = false;
         while let Some(field) = map.next_key_seed(FieldName)? {
             match field {
-                Field::Type => skipped |= map.next_value_seed(SkippedType)?,
+                // Read as any value: a tool argument may be named `type`.
+                Field::Type => skipped |= SKIPPED_TYPES.contains(&map.next_value_seed(Text)?),
                 Field::Skipped => drop(map.next_value::<IgnoredAny>()?),
                 Field::Text => text = text.wrapping_add(map.next_value_seed(Text)?),
             }
@@ -250,29 +254,6 @@ impl<'de> Visitor<'de> for FieldName {
             name if SKIPPED_FIELDS.contains(&name) => Field::Skipped,
             _ => Field::Text,
         })
-    }
-}
-
-/// Reads a `type` value: whether it is one of [`SKIPPED_TYPES`].
-struct SkippedType;
-
-impl<'de> DeserializeSeed<'de> for SkippedType {
-    type Value = bool;
-
-    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<bool, D::Error> {
-        deserializer.deserialize_str(self)
-    }
-}
-
-impl<'de> Visitor<'de> for SkippedType {
-    type Value = bool;
-
-    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
-        formatter.write_str("a type name")
-    }
-
-    fn visit_str<E>(self, name: &str) -> Result<bool, E> {
-        Ok(SKIPPED_TYPES.contains(&name))
     }
 }
 
@@ -354,6 +335,20 @@ mod tests {
         ]));
         assert_eq!(edited[0], sent[0]);
         assert_ne!(edited[1], sent[1]);
+    }
+
+    #[test]
+    fn a_tool_argument_named_type_keeps_the_keys() {
+        let first = chat(json!([{"role": "user", "content": "draw"}]));
+        let second = chat(json!([
+            {"role": "user", "content": "draw"},
+            {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "t1", "name": "shape", "input": {"type": 2, "fill": {"type": null}}},
+            ]},
+        ]));
+        assert_eq!(first.len(), 1);
+        assert_eq!(second.len(), 2);
+        assert_eq!(second[0], first[0]);
     }
 
     #[test]

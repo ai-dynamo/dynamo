@@ -15,7 +15,6 @@ use super::{
     AffinityError, AffinityKey, AffinitySnapshot, Expected, SessionAffinity, WriteOutcome,
 };
 use crate::Pool;
-use crate::prefix_key::PrefixKey;
 use crate::selector::{Cursors, PoolSelector, PoolTarget, RoutingRequest, reachable, target};
 use crate::signals::PoolSignals;
 
@@ -246,76 +245,63 @@ impl PoolSelector for AffinitySelector {
     ) -> Option<PoolTarget<'a>> {
         let placed = place(candidates, &self.region, &self.signals);
         let mut choice = headroom(&placed, placed.first(), self.headroom_factor)?;
-        enum Lookup<'b> {
-            Named(&'b str),
-            Prefix {
-                last: PrefixKey,
-                earlier: &'b [PrefixKey],
-            },
-        }
-        let lookup = match (request.session, request.prefix.split_last()) {
-            (Some(session), _) => Lookup::Named(session),
-            (None, Some((&last, earlier))) => Lookup::Prefix { last, earlier },
-            (None, None) => return target(&self.frontends, choice.pool),
-        };
-        if !self.breaker.admit() {
-            self.stats.skipped.fetch_add(1, Ordering::Relaxed);
-            return target(&self.frontends, choice.pool);
-        }
-        let key_for = |session: String| AffinityKey {
-            scope: self.scope.clone(),
-            tenant: request.tenant.to_owned(),
-            policy: self.policy.clone(),
-            model: request.model.to_owned(),
-            session,
-        };
-        let update = async {
-            match lookup {
-                Lookup::Named(session) => {
-                    let key = key_for(session.to_owned());
-                    // At most one retry for a regional conditional-write conflict.
-                    for _ in 0..2 {
-                        // A failed lookup propagates before any binding write.
-                        let observed = self.affinity.lookup(&key).await?;
-                        let pinned = observed.pool.as_ref().and_then(|pool| {
-                            placed.iter().find(|candidate| candidate.pool.id == *pool)
-                        });
-                        let counter = if pinned.is_some() {
-                            &self.stats.hits
-                        } else {
-                            &self.stats.misses
-                        };
-                        counter.fetch_add(1, Ordering::Relaxed);
-                        choice = headroom(&placed, pinned.or(placed.first()), self.headroom_factor)
-                            .expect("placement candidates are nonempty");
-                        if self.affinity.bind(&key, &observed, &choice.pool.id).await?
-                            == WriteOutcome::Applied
-                        {
-                            return Ok::<(), AffinityError>(());
-                        }
-                    }
-                    self.stats.conflicts.fetch_add(1, Ordering::Relaxed);
-                    tracing::debug!("affinity updates conflicted; using the selected pool");
-                    Ok(())
-                }
-                Lookup::Prefix { last, earlier } => {
+        if request.session.is_some() || !request.prefix.is_empty() {
+            if !self.breaker.admit() {
+                self.stats.skipped.fetch_add(1, Ordering::Relaxed);
+                return target(&self.frontends, choice.pool);
+            }
+            let key_for = |session: String| AffinityKey {
+                scope: self.scope.clone(),
+                tenant: request.tenant.to_owned(),
+                policy: self.policy.clone(),
+                model: request.model.to_owned(),
+                session,
+            };
+            let update = async {
+                let Some(session) = request.session else {
+                    let Some((last, earlier)) = request.prefix.split_last() else {
+                        return Ok(());
+                    };
                     // Only an earlier request's whole input counts, never this
                     // request's own: identical first turns are each placed anew.
-                    let probe_keys = earlier
+                    let probes = earlier
                         .iter()
                         .rev()
                         .take(MAX_PREFIX_LOOKUPS)
                         .map(|key| key_for(key.session_id()))
                         .collect::<Vec<_>>();
-                    let pinned = if probe_keys.is_empty() {
-                        None
+                    let pools = self.affinity.lookup_many(&probes).await?;
+                    let pinned = pools.iter().flatten().find_map(|pool| {
+                        placed.iter().find(|candidate| candidate.pool.id == *pool)
+                    });
+                    let counter = if pinned.is_some() {
+                        &self.stats.hits
                     } else {
-                        let snapshots = self.affinity.lookup_many(&probe_keys).await?;
-                        snapshots.iter().find_map(|snapshot| {
-                            let pool = snapshot.pool.as_ref()?;
-                            placed.iter().find(|candidate| candidate.pool.id == *pool)
-                        })
+                        &self.stats.misses
                     };
+                    counter.fetch_add(1, Ordering::Relaxed);
+                    let followed = pinned.or(placed.first());
+                    if let Some(best) = headroom(&placed, followed, self.headroom_factor) {
+                        choice = best;
+                    }
+                    // This request's own input was not read, so its pin is
+                    // written whatever is there.
+                    let unread = AffinitySnapshot {
+                        expected: Expected::Any,
+                        ..AffinitySnapshot::default()
+                    };
+                    let key = key_for(last.session_id());
+                    self.affinity.bind(&key, &unread, &choice.pool.id).await?;
+                    return Ok(());
+                };
+                let key = key_for(session.to_owned());
+                // At most one retry for a regional conditional-write conflict.
+                for _ in 0..2 {
+                    // A failed lookup propagates before any binding write.
+                    let observed = self.affinity.lookup(&key).await?;
+                    let pinned = observed.pool.as_ref().and_then(|pool| {
+                        placed.iter().find(|candidate| candidate.pool.id == *pool)
+                    });
                     let counter = if pinned.is_some() {
                         &self.stats.hits
                     } else {
@@ -324,48 +310,46 @@ impl PoolSelector for AffinitySelector {
                     counter.fetch_add(1, Ordering::Relaxed);
                     choice = headroom(&placed, pinned.or(placed.first()), self.headroom_factor)
                         .expect("placement candidates are nonempty");
-                    let full_key = key_for(last.session_id());
-                    let observed = AffinitySnapshot {
-                        expected: Expected::Any,
-                        ..AffinitySnapshot::default()
-                    };
-                    let _ = self
-                        .affinity
-                        .bind(&full_key, &observed, &choice.pool.id)
-                        .await?;
-                    Ok(())
+                    if self.affinity.bind(&key, &observed, &choice.pool.id).await?
+                        == WriteOutcome::Applied
+                    {
+                        return Ok::<(), AffinityError>(());
+                    }
                 }
+                self.stats.conflicts.fetch_add(1, Ordering::Relaxed);
+                tracing::debug!("affinity updates conflicted; using the selected pool");
+                Ok(())
+            };
+            let started = Instant::now();
+            let result = tokio::time::timeout(self.config.timeout, update).await;
+            if let Some(timer) = &self.store_timer {
+                timer(started.elapsed());
             }
-        };
-        let started = Instant::now();
-        let result = tokio::time::timeout(self.config.timeout, update).await;
-        if let Some(timer) = &self.store_timer {
-            timer(started.elapsed());
-        }
-        match result {
-            Ok(Ok(())) => {
-                if self.breaker.succeeded() {
-                    tracing::info!("session affinity storage recovered");
+            match result {
+                Ok(Ok(())) => {
+                    if self.breaker.succeeded() {
+                        tracing::info!("session affinity storage recovered");
+                    }
                 }
-            }
-            Ok(Err(error)) => {
-                self.stats.failures.fetch_add(1, Ordering::Relaxed);
-                if self.breaker.failed() {
-                    tracing::warn!(
-                        %error,
-                        cooldown = ?self.config.breaker.cooldown,
-                        "affinity unavailable; routing without it until the cooldown passes"
-                    );
+                Ok(Err(error)) => {
+                    self.stats.failures.fetch_add(1, Ordering::Relaxed);
+                    if self.breaker.failed() {
+                        tracing::warn!(
+                            %error,
+                            cooldown = ?self.config.breaker.cooldown,
+                            "affinity unavailable; routing without it until the cooldown passes"
+                        );
+                    }
                 }
-            }
-            Err(_) => {
-                self.stats.timeouts.fetch_add(1, Ordering::Relaxed);
-                if self.breaker.failed() {
-                    tracing::warn!(
-                        budget = ?self.config.timeout,
-                        cooldown = ?self.config.breaker.cooldown,
-                        "affinity deadline expired; routing without it until the cooldown passes"
-                    );
+                Err(_) => {
+                    self.stats.timeouts.fetch_add(1, Ordering::Relaxed);
+                    if self.breaker.failed() {
+                        tracing::warn!(
+                            budget = ?self.config.timeout,
+                            cooldown = ?self.config.breaker.cooldown,
+                            "affinity deadline expired; routing without it until the cooldown passes"
+                        );
+                    }
                 }
             }
         }
@@ -451,7 +435,10 @@ mod tests {
     use crate::signals::{LoadReport, RelaySource};
 
     use super::*;
-    use crate::affinity::{InMemoryAffinityStore, StoreBackedSessionAffinity};
+    use crate::affinity::{
+        AffinityBinding, AffinityStore, InMemoryAffinityStore, StoreBackedSessionAffinity,
+    };
+    use crate::prefix_key::PrefixKey;
 
     const OHIO: &str = "us-east-2";
     const OREGON: &str = "us-west-2";
@@ -665,6 +652,72 @@ mod tests {
             "ohio-b"
         );
         assert_eq!(pick_with(&selector, &pools, None, &first).await, "ohio-b");
+    }
+
+    /// Counts the reads of one key and of several.
+    #[derive(Default)]
+    struct Reads {
+        inner: InMemoryAffinityStore,
+        single: AtomicU64,
+        batched: AtomicU64,
+    }
+
+    #[async_trait]
+    impl AffinityStore for Reads {
+        async fn read(&self, key: &AffinityKey) -> Result<Option<AffinityBinding>, AffinityError> {
+            self.single.fetch_add(1, Ordering::Relaxed);
+            self.inner.read(key).await
+        }
+
+        async fn read_many(
+            &self,
+            keys: &[AffinityKey],
+        ) -> Result<Vec<Option<AffinityBinding>>, AffinityError> {
+            self.batched.fetch_add(1, Ordering::Relaxed);
+            self.inner.read_many(keys).await
+        }
+
+        async fn compare_exchange(
+            &self,
+            key: &AffinityKey,
+            expected: &Expected,
+            binding: &AffinityBinding,
+        ) -> Result<WriteOutcome, AffinityError> {
+            self.inner.compare_exchange(key, expected, binding).await
+        }
+    }
+
+    #[tokio::test]
+    async fn prefixes_are_probed_in_one_read_within_the_tenant() {
+        let (pools, signals) = fleet();
+        let store = Arc::new(Reads::default());
+        let selector = AffinitySelector::new(
+            signals.clone(),
+            OHIO.into(),
+            2.0,
+            Arc::new(
+                StoreBackedSessionAffinity::new(store.clone(), Duration::from_secs(60)).unwrap(),
+            ),
+            AffinityConfig::default(),
+        );
+        set_occupancy(&pools, &signals, [0.1, 0.5, 0.5, 0.5]);
+        assert_eq!(
+            pick_with(&selector, &pools, None, &keys(&[1, 2])).await,
+            "ohio-a"
+        );
+        set_occupancy(&pools, &signals, [0.5, 0.1, 0.5, 0.5]);
+        let second = keys(&[1, 2, 3, 4]);
+        assert_eq!(pick_with(&selector, &pools, None, &second).await, "ohio-a");
+        assert_eq!(store.batched.load(Ordering::Relaxed), 2);
+        assert_eq!(store.single.load(Ordering::Relaxed), 0);
+
+        // Another tenant sending the same input does not follow that pin.
+        let candidates = pools.iter().collect::<Vec<_>>();
+        let request = RoutingRequest::new("qwen")
+            .with_prefix(&second)
+            .with_tenant("another");
+        let target = selector.select(&request, &candidates).await.unwrap();
+        assert_eq!(target.frontend.host_str().unwrap(), "ohio-b");
     }
 
     #[tokio::test]

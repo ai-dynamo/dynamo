@@ -63,10 +63,12 @@ are held in this process unless `--affinity-store dynamodb` shares them (see
 [Session affinity storage](#session-affinity-storage)).
 
 A request's session is the one its headers name: `x-dynamo-session-id`, or a
-coding agent's own header (`x-claude-code-agent-id` or
-`x-claude-code-session-id`, Codex's `thread-id`, OpenCode's `x-session-id`).
-A request that names none continues the session of an earlier request whose
-whole input its own input begins with, as a conversation's next turn does.
+coding agent's own header: Claude Code's `x-claude-code-session-id` (sent with
+it, a subagent's `x-claude-code-agent-id` names the session instead), Codex's
+`thread-id`, or OpenCode's `x-session-id`.
+A request to `/v1/chat/completions`, `/v1/messages` or `/v1/responses` that
+names none continues the session of an earlier request whose whole input its
+own input begins with, as a conversation's next turn does.
 The input is the text of Anthropic's `system`, then each item of `messages` or
 of the Responses `input` (a string `input` being a user message). Field order,
 cache breakpoints, and reasoning do not count, so a client may change them in
@@ -151,6 +153,10 @@ undecodable row is repaired, and once the pin is past half its idle window
 turns of a conversation only read, and parallel requests of one session, such
 as concurrent tool calls, do not conflict with each other.
 
+A request that names no session costs more: it reads up to 16 of its input's
+prefixes in one `BatchGetItem`, and writes an item for its own input every
+time. Those reads are not cached.
+
 Reads are cached in this process for `--affinity-cache-ttl-ms` (default 1000,
 0 to disable) across at most `--affinity-cache-entries` sessions (default
 100000), so a busy session reads the table about once per TTL rather than once
@@ -163,8 +169,10 @@ loses its conditional write and is re-read.
 
 Provision the table yourself; the frontend never creates it. It needs a string
 partition key `itemHashKey`, a string sort key `sortKey`, and TTL enabled on
-`expiresAt`. On-demand capacity suits the access pattern: one `GetItem` per
-cache miss, and a `PutItem` only when a binding changes or needs a refresh.
+`expiresAt`. On-demand capacity suits the access pattern: for a named session,
+one `GetItem` per cache miss, and a `PutItem` only when a binding changes or
+needs a refresh; for a request that names none, one `BatchGetItem` and one
+`PutItem`.
 
 A Global Table (MREC) uses exactly this schema, and its pins are soft: last
 writer wins between regions. Conditional writes serialize against the

@@ -348,7 +348,7 @@ async fn independent_selectors_and_restarts_reuse_persisted_bindings() {
 
 #[tokio::test]
 #[ignore = "requires DynamoDB Local at DYNAMODB_LOCAL_ENDPOINT"]
-async fn read_many_batches_present_absent_and_duplicate_keys() {
+async fn read_many_returns_present_and_absent_keys_in_order() {
     let table = Table::create().await;
     let store = table.store();
     let k1 = AffinityKey {
@@ -380,14 +380,7 @@ async fn read_many_batches_present_absent_and_duplicate_keys() {
         WriteOutcome::Applied
     );
 
-    let results = store
-        .read_many(&[k1.clone(), k2, k3.clone(), k1])
-        .await
-        .unwrap();
-    assert_eq!(results.len(), 4);
-    assert_eq!(results[0].as_ref().unwrap().as_ref(), Some(&b1));
-    assert_eq!(results[1].as_ref().unwrap().as_ref(), None);
-    assert_eq!(results[2].as_ref().unwrap().as_ref(), Some(&b3));
-    assert_eq!(results[3].as_ref().unwrap().as_ref(), Some(&b1));
+    let read = store.read_many(&[k1, k2, k3]).await.unwrap();
+    assert_eq!(read, [Some(b1), None, Some(b3)]);
     table.delete().await;
 }

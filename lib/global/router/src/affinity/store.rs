@@ -87,25 +87,23 @@ pub enum AffinityError {
 pub trait AffinityStore: Send + Sync {
     async fn read(&self, key: &AffinityKey) -> Result<Option<AffinityBinding>, AffinityError>;
 
-    /// Reads each key in `keys`, returning results in the same order.
-    ///
-    /// Remote stores should override this with a batched RPC (such as DynamoDB
-    /// `BatchGetItem`) so multi-prefix probes take one round trip. Per-key
-    /// [`AffinityError::InvalidRecord`] errors are returned in their slot so
-    /// one unreadable prefix does not hide an earlier match.
+    /// Reads each key in `keys`, in order, for a caller that writes none of
+    /// them back. A record that cannot be decoded reads as absent, since
+    /// there is nothing to repair. A remote store overrides this with one
+    /// round trip.
     async fn read_many(
         &self,
         keys: &[AffinityKey],
-    ) -> Result<Vec<Result<Option<AffinityBinding>, AffinityError>>, AffinityError> {
-        let mut results = Vec::with_capacity(keys.len());
+    ) -> Result<Vec<Option<AffinityBinding>>, AffinityError> {
+        let mut bindings = Vec::with_capacity(keys.len());
         for key in keys {
-            match self.read(key).await {
-                Ok(binding) => results.push(Ok(binding)),
-                Err(error @ AffinityError::InvalidRecord(_)) => results.push(Err(error)),
+            bindings.push(match self.read(key).await {
+                Ok(binding) => binding,
+                Err(AffinityError::InvalidRecord(_)) => None,
                 Err(error) => return Err(error),
-            }
+            });
         }
-        Ok(results)
+        Ok(bindings)
     }
 
     /// Applies `binding` only if the stored record still matches `expected`.
