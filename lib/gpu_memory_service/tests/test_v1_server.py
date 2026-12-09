@@ -339,6 +339,10 @@ def test_lease_state_reports_a_waiting_writer_and_the_epoch(tmp_path, serve) -> 
     state = source.lease_state()
     assert (state.epoch, state.readers, state.waiting_writers) == (1, 2, 1)
     engine.close()
+    # The server drops a reader when its connection thread sees the close.
+    deadline = monotonic() + 5
+    while source.lease_state().readers != 1:
+        assert monotonic() < deadline
     state = source.lease_state()
     assert (state.epoch, state.readers, state.waiting_writers) == (1, 1, 1)
     assert not restarted_connected.is_set()
