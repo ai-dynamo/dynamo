@@ -318,7 +318,9 @@ vllm_configs = {
             pytest.mark.core,
             pytest.mark.lmcache,
             pytest.mark.gpu_1,
-            pytest.mark.profiled_vram_gib(3.8),
+            # No profiled_vram_gib: the parallel GPU stage requires a
+            # requested_vllm_kv_cache_bytes cap, and LMCacheMPConnector rejects
+            # --kv-cache-memory-bytes. So this test runs in the sequential stage.
             pytest.mark.timeout(640),  # 3x ~213s under new scheduler (3d1554f)
             pytest.mark.pre_merge,
         ],
