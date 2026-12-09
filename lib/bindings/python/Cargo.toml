@@ -65,7 +65,7 @@ request-trace-s3 = ["dynamo-llm/request-trace-s3"]
 # former AIC crate surface. The `python` feature is required for
 # AicEngineBuilder; this extension supplies the interpreter, so the dependency
 # must not enable `extension-module`.
-aisim-core = { version = "=0.15.0-dev.202611230000000114", optional = true, features = ["python"] }
+aisim-core = { version = "=0.15.0-dev.202612010000000115", optional = true, features = ["python"] }
 dynamo-runtime = { path = "../../runtime" }
 dynamo-pool-relay = { path = "../../global/pool-relay" }
 dynamo-discovery = { path = "../../frontend/discovery" }
@@ -78,11 +78,12 @@ dynamo-model-card = { path = "../../model-card" }
 dynamo-error = { path = "../../error", features = ["http"] }
 dynamo-mocker = { path = "../../mocker" }
 dynamo-mocker-engine = { path = "../../mocker/engine" }
-dynamo-parsers = { version = "=11.0.16" }
+dynamo-parsers = { version = "=12.0.2" }
 dynamo-backend-common = { path = "../../backends/common" }
 dynamo-fpm = { path = "../../fpm" }
 dynamo-kv-state-agent = { path = "../../router/kv-state-agent" }
 dynamo-sidecar-common = { path = "../../sidecar/common" }
+dynamo-robot-policy = { path = "../../backends/robot-policy" }
 dynamo-sglang = { path = "../../backends/sglang" }
 # default-features = false: sidecar defaults (mm-routing, jemalloc) must not reach the wheel.
 dynamo-sglang-sidecar = { path = "../../sidecar/sglang", default-features = false }
