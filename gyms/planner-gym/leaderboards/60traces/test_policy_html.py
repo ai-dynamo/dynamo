@@ -107,3 +107,44 @@ process.stdout.write(result);
     if "gpu_budget_extra_workers" in policy:
         assert "plus 3 × the largest per-worker GPU cost" in result["text"]
         assert "3× Static" not in result["html"]
+
+
+def test_the_link_to_the_hub_shows_only_on_the_hub():
+    template = Path(__file__).with_name("leaderboard.html").read_text()
+    bar = '<div class="hubbar" id="hub-link" hidden><div class="wrap"><a href="https://ai-dynamo.org/#dashboards">'
+    assert template.count(bar) == 1
+    assert template.index(bar) < template.index('<header class="topbar">')
+    # Shown or hidden before the top bar is drawn, so the top bar does not move.
+    decided = "document.getElementById('hub-link').hidden=!onHub(location.hostname);"
+    assert template.count(decided) == 1
+    assert template.index(bar) < template.index(decided)
+    assert template.index(decided) < template.index('<header class="topbar">')
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node is required to execute the HTML's JavaScript helpers")
+    helper = "const onHub =" + template.split("const onHub =", 1)[1].split("\n", 1)[0]
+    hosts = {
+        "ai-dynamo.org": True,
+        "www.ai-dynamo.org": True,
+        "": False,
+        "127.0.0.1": False,
+        "localhost": False,
+        "notai-dynamo.org": False,
+        "ai-dynamo.org.example.com": False,
+    }
+    program = """
+const fs = require('node:fs');
+const vm = require('node:vm');
+const data = JSON.parse(fs.readFileSync(0, 'utf8'));
+process.stdout.write(vm.runInNewContext(data.source + '\\nJSON.stringify(hosts.map(onHub))', {hosts:data.hosts}));
+"""
+    completed = subprocess.run(
+        [node, "-e", program],
+        input=json.dumps({"source": helper, "hosts": list(hosts)}),
+        text=True,
+        capture_output=True,
+        check=True,
+        timeout=10,
+    )
+    assert json.loads(completed.stdout) == list(hosts.values())
