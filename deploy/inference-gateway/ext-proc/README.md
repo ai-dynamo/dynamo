@@ -24,11 +24,12 @@ body and headers. It then keeps each booking instead of dispatching it:
 
 | Stage | Selection | Booking | Released by |
 |---|---|---|---|
-| Prefill | `StageRouter::schedule` on the `PrefillRouter` | `RoutePlan::into_booking`, kept in `prefill_bookings` | The first of the prefill-complete or request-complete callbacks |
+| Prefill | `StageRouter::schedule` on the `PrefillRouter` | `RoutePlan::into_booking`, kept by `PickBookings` under the reservation id | The first of the prefill-complete or request-complete callbacks |
 | Decode | `RoutingHost::plan_route` on a decode host built over the decode `KvRouter` | `RoutePlan::detach_booking`, kept under the reservation id | `mark_prefill_completed`, then `free`, by reservation id from the response callbacks |
 
 With no prefill target, or on a prefill selection error, the request routes aggregated. An
-invalid request, such as an unknown policy class, fails the pick instead.
+invalid request, such as an unknown policy class, fails the pick instead. A pick that fails after
+selection, such as when the decode worker has no endpoint, aborts both plans.
 
 ### Planned
 
