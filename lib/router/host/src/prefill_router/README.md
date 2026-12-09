@@ -72,11 +72,13 @@ Each user handles the states as follows:
 Known gap: the EPP column does not fail closed during `Pending`. See
 [Use 3](#use-3-the-inference-gateway-epp).
 
-The hot path reads the lifecycle state with one atomic load. A request without
-an encoder export takes the target lock only when the state is not `Active`.
-A request with an export also takes it once at the send, to check that the
-binding it was planned for is still the active one (`dispatch_prefill`, and
-`dispatch_local_decode` when the bypass decision used a binding).
+The frontend hot path reads the lifecycle state with one atomic load and takes
+the target lock only when the state is not `Active`, with two exceptions that
+take it once at the send to check the binding is still the active one: a
+request with an encoder export (`dispatch_prefill`), and a request with an
+export or raw media that conditional disaggregation keeps local
+(`dispatch_local_decode`). The EPP's `schedule` resolves the binding the same
+way (`binding_for_request`).
 
 ## Use 1: The Frontend Pipeline
 
@@ -206,8 +208,9 @@ load policy treats it as not busy. Three causes produce `None`:
 - No threshold resolves: neither `conditional_disagg_prefill_busy_threshold`
   nor `router_queue_threshold` is set. The load policy then never fires, and
   nothing warns about it.
-- No binding. After the gate this happens only in the target-replacement
-  window, where the second check fails the request anyway.
+- No binding. After `generate`'s gate this happens only in the target-replacement
+  window (where `prefill_and_decode`'s second check fails the request unless
+  `isl_or_load` still bypasses on ISL), or when `preview` is called without the gate.
 - The probe returned an error.
 
 ### Prefill survives client cancellation
