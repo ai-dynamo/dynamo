@@ -420,6 +420,7 @@ mod tests {
                 weight: 1.0,
                 preserve_sticky_sessions: true,
             }],
+            selector_policy: None,
         }
     }
 

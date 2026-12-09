@@ -41,6 +41,7 @@ mod policy_api;
 mod pool;
 mod replicas;
 mod routing_policy;
+pub mod selector_expr;
 mod virtual_pool;
 mod watch;
 
@@ -55,8 +56,14 @@ pub use policy_api::{
 pub use pool::{PoolId, PoolIdDeriver, PoolKey, PoolKeyError, PoolLocation, V1PoolIdDeriver};
 pub use replicas::{RouterReplica, RouterReplicaEvent, RouterReplicaId};
 pub use routing_policy::{
-    ArrivalContext, CostFunctionConfig, MAX_PREDICATE_DEPTH, NumericOp, ParamValue, Predicate,
-    RoutingDecision, RoutingMatch, RoutingPolicy, RoutingPolicyError, RoutingRule,
+    ArrivalContext, CostFunctionConfig, FORBIDDEN_POST_GENERATION_KEYS, MAX_PREDICATE_DEPTH,
+    NumericOp, ParamValue, Predicate, RoutingDecision, RoutingMatch, RoutingPolicy,
+    RoutingPolicyError, RoutingRule,
+};
+pub use selector_expr::{
+    CompiledSelector, ExprType, MAX_AST_DEPTH, MAX_AST_NODES, MAX_EXPR_BYTES, PoolEvalContext,
+    SelectionMode, SelectorAuditReport, SelectorError, SelectorInputs, SelectorPolicy,
+    TierAuditSummary,
 };
 pub use virtual_pool::{
     MAX_IDENTIFIER_LEN, RolloutId, RolloutPhase, VirtualPoolBinding, VirtualPoolBindingError,
@@ -80,6 +87,10 @@ mod schema_tests {
             schemars::schema_for!(Predicate),
             schemars::schema_for!(CostFunctionConfig),
             schemars::schema_for!(RoutingPolicy),
+            schemars::schema_for!(SelectionMode),
+            schemars::schema_for!(SelectorPolicy),
+            schemars::schema_for!(SelectorInputs),
+            schemars::schema_for!(SelectorAuditReport),
             schemars::schema_for!(VirtualPoolBinding),
             schemars::schema_for!(RoutingPolicyDocument),
             schemars::schema_for!(PutRoutingPolicyRequest),

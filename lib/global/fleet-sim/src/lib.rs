@@ -12,7 +12,10 @@
 
 pub mod adapter;
 
-pub use adapter::{DynamoGlobalRouter, DynamoKvPoolRunner, DynamoRoutingPolicyAdapter};
+pub use adapter::{
+    DynamoGlobalRouter, DynamoKvPoolRunner, DynamoRoutingPolicyAdapter, SharedSelectorBridge,
+    SharedSelectorHandle,
+};
 pub use aisim_core::fleet::{
     AisimPoolTelemetryCapture, CapturedPoolRequest, CapturedPoolSample, EngineBackend, EngineMode,
     EventCaptureConfig, EventExecutionRecord, FLEET_PARQUET_SCHEMA_VERSION,
@@ -48,12 +51,14 @@ fn local_pool_runner(config: &FleetSimConfig) -> Result<Option<Arc<dyn FleetPool
 pub fn run_simulation(config: FleetSimConfig) -> Result<FleetSimOutput> {
     let pool_runner = local_pool_runner(&config)?;
     let regions = collect_regions(&config);
-    let router = DynamoGlobalRouter::new(
+    let bridge = SharedSelectorHandle::default();
+    let router = DynamoGlobalRouter::new_with_bridge(
         &regions,
         config.ingress_replicas_per_region,
         &config.routing,
+        Arc::clone(&bridge),
     );
-    let policy = DynamoRoutingPolicyAdapter::default();
+    let policy = DynamoRoutingPolicyAdapter::new_with_bridge(bridge);
     FleetReplayer::new_with_pool_runner(config, router, policy, pool_runner)?.run()
 }
 
@@ -69,12 +74,14 @@ pub fn run_simulation_to_parquet_dir(
 ) -> Result<FleetParquetSummary> {
     let pool_runner = local_pool_runner(&config)?;
     let regions = collect_regions(&config);
-    let router = DynamoGlobalRouter::new(
+    let bridge = SharedSelectorHandle::default();
+    let router = DynamoGlobalRouter::new_with_bridge(
         &regions,
         config.ingress_replicas_per_region,
         &config.routing,
+        Arc::clone(&bridge),
     );
-    let policy = DynamoRoutingPolicyAdapter::default();
+    let policy = DynamoRoutingPolicyAdapter::new_with_bridge(bridge);
     FleetReplayer::new_with_parquet_sink_and_pool_runner(
         config,
         router,

@@ -199,6 +199,7 @@ fn rollout_doc(b1: VirtualPoolBinding, b2: VirtualPoolBinding) -> RoutingPolicyD
                 preserve_sticky_sessions: true,
             },
         ],
+        selector_policy: None,
     }
 }
 

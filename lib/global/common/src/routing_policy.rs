@@ -28,8 +28,9 @@ pub const MAX_PREDICATE_DEPTH: usize = 32;
 
 /// Reserved post-generation field names rejected in [`Predicate::ParamExists`],
 /// [`Predicate::ParamEq`], [`Predicate::ParamIn`], and [`Predicate::ParamNumeric`]
-/// as defense-in-depth against accidental trace leakage.
-const FORBIDDEN_POST_GENERATION_KEYS: &[&str] = &[
+/// (and in [`crate::SelectorPolicy`] expressions) as defense-in-depth against
+/// accidental trace leakage.
+pub const FORBIDDEN_POST_GENERATION_KEYS: &[&str] = &[
     "output_tokens",
     "completion_tokens",
     "reasoning_tokens",

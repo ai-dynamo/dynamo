@@ -803,3 +803,109 @@ fn kv_aware_local_router_routes_shared_prefixes_to_warm_worker() {
         );
     }
 }
+
+#[test]
+fn asl_selector_policy_routes_length_tiered_kv_aware_spillover_and_reject() {
+    // End-to-end fleet-sim test exercising an ASL SelectorPolicy JSON:
+    // - Short prompts (<= 2048 tokens) prefer `vp-short` (`east-short`, 1 slot),
+    //   spilling over to `vp-long` (`east-long`) once `pool.load >= 0.8` via `hinge`.
+    // - Long prompts (> 2048 tokens) route directly to `vp-long`.
+    // - Requests with `sla_tier == 'shed'` evaluate to `reject` on every pool (503).
+    let asl_policy = json!({
+        "expr": "let tok = coalesce(req.input_tokens, 512); \
+                 let base = pool.load + 0.5 * pool.kv_util + hinge(pool.load, 0.8) * 20.0; \
+                 if(req.sla_tier == 'shed', reject, \
+                   if(tok <= 2048, \
+                     match(pool.vp, 'vp-short' => base, 'vp-long' => base + 2.0, _ => reject), \
+                     match(pool.vp, 'vp-long' => base, _ => reject)))",
+        "selection": { "mode": "arg_min" }
+    });
+
+    let req = |id: &str, at_ms: f64, isl: usize, osl: usize, tier: &str| {
+        json!({
+            "request_id": id,
+            "arrival_ms": at_ms,
+            "model": "m",
+            "client_region": "east",
+            "sla_tier": tier,
+            "input_tokens": isl,
+            "output_tokens": osl,
+            "prefix_hashes": [],
+        })
+    };
+
+    let mut cfg = config(
+        vec![
+            virtual_pool("east-short", "vp-short", json!({ "replicas": 1 }), Some(1)),
+            virtual_pool("east-long", "vp-long", json!({ "replicas": 2 }), Some(8)),
+        ],
+        vec![],
+        vec![],
+        "affinity",
+    );
+    cfg["duration_ms"] = json!(0.0);
+    cfg["routing_policy"] = asl_policy;
+    cfg["requests"] = json!([
+        req("short-0", 5.0, 512, 400, "realtime"),
+        req("short-spill", 6.0, 512, 40, "realtime"),
+        req("long-0", 7.0, 4096, 40, "interactive"),
+        req("shed-0", 8.0, 512, 40, "shed"),
+    ]);
+
+    let output = run(&cfg);
+    let records = by_request_id(&output);
+    assert_eq!(records.len(), 4);
+
+    assert!(records["short-0"].ok);
+    assert_eq!(records["short-0"].pool_id.as_deref(), Some("east-short"));
+
+    // While short-0 holds east-short's single slot (load = 1.0 -> hinge penalty 4.0 > 2.0),
+    // short-spill smoothly spills over onto east-long.
+    assert!(records["short-spill"].ok);
+    assert_eq!(records["short-spill"].pool_id.as_deref(), Some("east-long"));
+
+    assert!(records["long-0"].ok);
+    assert_eq!(records["long-0"].pool_id.as_deref(), Some("east-long"));
+
+    // All pools returned `reject` -> 503 with no pool assigned.
+    assert!(!records["shed-0"].ok);
+    assert_eq!(records["shed-0"].status_code, Some(503));
+    assert_eq!(records["shed-0"].pool_id, None);
+}
+
+#[test]
+fn asl_selector_inside_routing_policy_document_runs_in_fleet_sim() {
+    let doc_json = json!({
+        "policy": {
+            "rules": [],
+            "fallback_virtual_pool": "vp-a"
+        },
+        "virtual_pool_bindings": [],
+        "selector_policy": {
+            "expr": "if(pool.vp == 'vp-b', pool.load, pool.load + 10.0)",
+            "selection": { "mode": "arg_min" }
+        }
+    });
+
+    let mut cfg = config(
+        vec![
+            virtual_pool("east-a", "vp-a", json!({ "replicas": 1 }), Some(4)),
+            virtual_pool("east-b", "vp-b", json!({ "replicas": 1 }), Some(4)),
+        ],
+        vec![],
+        vec![],
+        "affinity",
+    );
+    cfg["duration_ms"] = json!(0.0);
+    cfg["routing_policy"] = doc_json;
+    cfg["requests"] = json!([
+        trace_request("r0", 0.0, 20, &[]),
+        trace_request("r1", 50.0, 20, &[]),
+    ]);
+
+    let output = run(&cfg);
+    let records = by_request_id(&output);
+    assert!(records.values().all(|r| r.ok));
+    assert_eq!(records["r0"].pool_id.as_deref(), Some("east-b"));
+    assert_eq!(records["r1"].pool_id.as_deref(), Some("east-b"));
+}

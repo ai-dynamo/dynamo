@@ -14,17 +14,23 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use dynamo_global_common::PoolId;
+use dynamo_global_common::{
+    ArrivalContext, CompiledSelector, PoolEvalContext, PoolId, RolloutPhase,
+};
 use parking_lot::Mutex;
 
 use crate::affinity::{
-    AffinityBinding, AffinityConfig, AffinityError, AffinityKey, AffinityStats, Breaker,
-    CacheStats, Expected, StoreBackedSessionAffinity, WriteOutcome, headroom, place_at,
+    ANONYMOUS_TENANT, AffinityBinding, AffinityConfig, AffinityError, AffinityKey, AffinityStats,
+    Breaker, CacheStats, Expected, StoreBackedSessionAffinity, WriteOutcome, headroom, place_at,
 };
 use crate::load::{InFlightGuard, InFlightTracker};
+use crate::policy::{SelectorPoolCandidate, next_u01, select_with_compiled_selector};
 use crate::pool::Pool;
 use crate::selector::{Cursors, RoutingRequest, reachable};
 use crate::signals::{LoadReport, PoolSignals, RelaySource};
+
+/// Default deterministic RNG seed for [`VirtualSelectorPolicy`].
+const DEFAULT_VIRTUAL_SELECTOR_RNG_SEED: u64 = 0xD1A0_5E1E_C701_2026;
 
 /// Virtual-clock policy configuration for a [`VirtualRouterGroup`].
 #[derive(Clone, Debug)]
@@ -32,6 +38,73 @@ pub enum VirtualPolicy {
     RoundRobin,
     LeastInFlight,
     Affinity(VirtualAffinityPolicy),
+    Selector(VirtualSelectorPolicy),
+}
+
+/// Configuration for virtual-clock [`VirtualPolicy::Selector`] executing a
+/// compiled ASL [`CompiledSelector`].
+#[derive(Clone, Debug)]
+pub struct VirtualSelectorPolicy {
+    pub selector: Arc<CompiledSelector>,
+    /// Optional `PoolId -> virtual_pool` label mapping. Defaults to `pool.id`
+    /// when a pool is not explicitly mapped.
+    pub virtual_pools: HashMap<PoolId, String>,
+    /// Optional `PoolId -> display pool_id` mapping (e.g., short pool names in
+    /// fleet-sim). Defaults to `pool.id.to_string()`.
+    pub pool_names: HashMap<PoolId, String>,
+    /// Optional affinity store configuration used for reads (when
+    /// `selector.inputs().reads_affinity`) and warm writes (whenever a session
+    /// and backend are present).
+    pub affinity: Option<VirtualAffinityPolicy>,
+    /// Deterministic PRNG seed for `Softmax` and `TopKRandom` selection modes.
+    pub rng_seed: u64,
+}
+
+impl VirtualSelectorPolicy {
+    pub fn new(selector: Arc<CompiledSelector>) -> Self {
+        Self {
+            selector,
+            virtual_pools: HashMap::new(),
+            pool_names: HashMap::new(),
+            affinity: None,
+            rng_seed: DEFAULT_VIRTUAL_SELECTOR_RNG_SEED,
+        }
+    }
+
+    pub fn with_virtual_pools(mut self, virtual_pools: HashMap<PoolId, String>) -> Self {
+        self.virtual_pools = virtual_pools;
+        self
+    }
+
+    pub fn with_pool_names(mut self, pool_names: HashMap<PoolId, String>) -> Self {
+        self.pool_names = pool_names;
+        self
+    }
+
+    pub fn with_affinity(mut self, affinity: VirtualAffinityPolicy) -> Self {
+        self.affinity = Some(affinity);
+        self
+    }
+
+    pub fn with_rng_seed(mut self, seed: u64) -> Self {
+        self.rng_seed = seed;
+        self
+    }
+}
+
+/// Candidate pool descriptor passed to
+/// [`VirtualRouterGroup::select_with_selector_at`].
+#[derive(Clone, Copy, Debug)]
+pub struct VirtualSelectorPool<'a> {
+    pub pool: &'a Pool,
+    pub virtual_pool: &'a str,
+    pub pool_name: &'a str,
+    pub phase: RolloutPhase,
+    pub weight: f64,
+    /// Optional fallback capacity used when no Relay load report has arrived yet.
+    pub max_concurrency: Option<u64>,
+    /// Optional live in-flight fallback used when no Relay load report has arrived yet.
+    pub fallback_in_flight: Option<u64>,
 }
 
 /// Configuration for virtual-clock [`VirtualPolicy::Affinity`].
@@ -110,6 +183,8 @@ struct BackendInner {
 pub struct VirtualAffinityBackend {
     config: VirtualAffinityStoreConfig,
     inner: Mutex<BackendInner>,
+    reads: AtomicU64,
+    writes: AtomicU64,
 }
 
 impl VirtualAffinityBackend {
@@ -124,11 +199,23 @@ impl VirtualAffinityBackend {
         Arc::new(Self {
             config,
             inner: Mutex::new(inner),
+            reads: AtomicU64::new(0),
+            writes: AtomicU64::new(0),
         })
     }
 
     pub fn config(&self) -> &VirtualAffinityStoreConfig {
         &self.config
+    }
+
+    /// Total number of backend `read_at` calls executed on this store.
+    pub fn read_count(&self) -> u64 {
+        self.reads.load(Ordering::Relaxed)
+    }
+
+    /// Total number of backend `compare_exchange_at` calls executed on this store.
+    pub fn write_count(&self) -> u64 {
+        self.writes.load(Ordering::Relaxed)
     }
 
     /// Inject or clear an outage for a specific region (`Some(region)`) or globally (`None`).
@@ -185,6 +272,7 @@ impl VirtualAffinityBackend {
         key: &AffinityKey,
         now_ms: f64,
     ) -> Result<(Option<AffinityBinding>, f64), AffinityError> {
+        self.reads.fetch_add(1, Ordering::Relaxed);
         let mut inner = self.inner.lock();
         Self::flush_replications(&mut inner, now_ms);
         if Self::is_down(&inner, region) {
@@ -208,6 +296,7 @@ impl VirtualAffinityBackend {
         binding: &AffinityBinding,
         now_ms: f64,
     ) -> Result<(WriteOutcome, f64), AffinityError> {
+        self.writes.fetch_add(1, Ordering::Relaxed);
         let mut inner = self.inner.lock();
         Self::flush_replications(&mut inner, now_ms);
         if Self::is_down(&inner, region) {
@@ -314,6 +403,9 @@ pub enum VirtualAffinityOutcome {
     NoSession,
     Hit,
     Miss,
+    /// Affinity read was statically skipped because `!selector.inputs().reads_affinity`
+    /// (0ms read latency), while the write/upsert still ran to keep bindings warm.
+    ReadSkipped,
     SkippedBreakerOpen,
     BackendError,
     Timeout,
@@ -358,6 +450,7 @@ struct VirtualReplica {
     signals: Arc<PoolSignals>,
     rr_pools: Cursors<String>,
     lif_ties: AtomicUsize,
+    rng_state: AtomicU64,
     breaker: Breaker,
     cache: Option<VirtualAffinityCache>,
     affinity_stats: Arc<AffinityStats>,
@@ -391,8 +484,12 @@ impl VirtualRouterGroup {
     ) -> Self {
         let replica_count = replica_count.max(1);
         let region = region.into();
+        let base_seed = match &policy {
+            VirtualPolicy::Selector(cfg) => cfg.rng_seed,
+            _ => DEFAULT_VIRTUAL_SELECTOR_RNG_SEED,
+        };
         let mut replicas = Vec::with_capacity(replica_count);
-        for _ in 0..replica_count {
+        for replica_idx in 0..replica_count {
             let in_flight = Arc::new(InFlightTracker::new());
             let signals = Arc::new(PoolSignals::new(in_flight.clone()));
             let affinity_stats = Arc::new(AffinityStats::default());
@@ -405,13 +502,28 @@ impl VirtualRouterGroup {
                     });
                     (breaker, cache)
                 }
+                VirtualPolicy::Selector(cfg) => match &cfg.affinity {
+                    Some(aff) => {
+                        let breaker = Breaker::new(aff.config.breaker);
+                        let cache = aff.cache_ttl.map(|ttl| {
+                            VirtualAffinityCache::new(ttl, aff.cache_capacity, cache_stats.clone())
+                        });
+                        (breaker, cache)
+                    }
+                    None => (Breaker::new(Default::default()), None),
+                },
                 _ => (Breaker::new(Default::default()), None),
             };
+            let seed = base_seed
+                ^ (replica_idx as u64)
+                    .wrapping_add(1)
+                    .wrapping_mul(0x9E37_79B9_7F4A_7C15);
             replicas.push(VirtualReplica {
                 in_flight,
                 signals,
                 rr_pools: Cursors::default(),
                 lif_ties: AtomicUsize::new(0),
+                rng_state: AtomicU64::new(seed),
                 breaker,
                 cache,
                 affinity_stats,
@@ -584,7 +696,500 @@ impl VirtualRouterGroup {
             VirtualPolicy::Affinity(cfg) => {
                 self.select_affinity_at(replica_idx, replica, cfg, now_ms, request, candidates)
             }
+            VirtualPolicy::Selector(cfg) => {
+                let owned_ids: Vec<String> = candidates
+                    .iter()
+                    .map(|p| {
+                        cfg.pool_names
+                            .get(&p.id)
+                            .cloned()
+                            .unwrap_or_else(|| p.id.to_string())
+                    })
+                    .collect();
+                let vp_pools: Vec<VirtualSelectorPool<'_>> = candidates
+                    .iter()
+                    .zip(owned_ids.iter())
+                    .map(|(pool, name)| {
+                        let vp = cfg
+                            .virtual_pools
+                            .get(&pool.id)
+                            .map(String::as_str)
+                            .unwrap_or(name.as_str());
+                        VirtualSelectorPool {
+                            pool,
+                            virtual_pool: vp,
+                            pool_name: name.as_str(),
+                            phase: RolloutPhase::Active,
+                            weight: 1.0,
+                            max_concurrency: None,
+                            fallback_in_flight: None,
+                        }
+                    })
+                    .collect();
+                self.select_selector_at(
+                    replica_idx,
+                    replica,
+                    &cfg.selector,
+                    cfg.affinity.as_ref(),
+                    now_ms,
+                    request,
+                    &vp_pools,
+                )
+            }
         }
+    }
+
+    /// Route one request at virtual time `now_ms` using an explicit
+    /// [`CompiledSelector`] and per-candidate virtual-pool metadata, picking
+    /// the next ingress replica round-robin.
+    ///
+    /// This allows callers such as `fleet-sim` to hot-swap ASL selector
+    /// policies mid-simulation while preserving each replica's [`PoolSignals`],
+    /// [`InFlightTracker`], circuit breaker, and affinity cache.
+    pub fn select_with_selector_at(
+        &self,
+        now_ms: f64,
+        compiled: &CompiledSelector,
+        affinity_cfg: Option<&VirtualAffinityPolicy>,
+        request: &RoutingRequest<'_>,
+        candidates: &[VirtualSelectorPool<'_>],
+    ) -> Option<VirtualRoutingDecision> {
+        let replica_idx = self.lb_cursor.fetch_add(1, Ordering::Relaxed) % self.replicas.len();
+        let replica = &self.replicas[replica_idx];
+        replica.requests.fetch_add(1, Ordering::Relaxed);
+        let default_aff = match &self.policy {
+            VirtualPolicy::Affinity(cfg) => Some(cfg),
+            VirtualPolicy::Selector(cfg) => cfg.affinity.as_ref(),
+            _ => None,
+        };
+        self.select_selector_at(
+            replica_idx,
+            replica,
+            compiled,
+            affinity_cfg.or(default_aff),
+            now_ms,
+            request,
+            candidates,
+        )
+    }
+
+    fn region_rtt_ms_for(&self, replica: &VirtualReplica, pool: &Pool) -> f64 {
+        if pool.location.region == self.region {
+            return 0.0;
+        }
+        replica
+            .signals
+            .region_round_trips()
+            .get(&pool.location.region)
+            .map_or(0.0, |rtt| rtt.as_secs_f64() * 1000.0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn select_selector_at(
+        &self,
+        replica_idx: usize,
+        replica: &VirtualReplica,
+        compiled: &CompiledSelector,
+        affinity_cfg: Option<&VirtualAffinityPolicy>,
+        now_ms: f64,
+        request: &RoutingRequest<'_>,
+        candidates: &[VirtualSelectorPool<'_>],
+    ) -> Option<VirtualRoutingDecision> {
+        let now_instant = self.instant_at(now_ms);
+
+        // Hard system guards outside the AST: model match, reachable, exclude Inactive.
+        let live: Vec<VirtualSelectorPool<'_>> = candidates
+            .iter()
+            .copied()
+            .filter(|c| {
+                c.pool.model == request.model
+                    && reachable(c.pool)
+                    && c.phase != RolloutPhase::Inactive
+            })
+            .collect();
+        if live.is_empty() {
+            return None;
+        }
+
+        let owned_arrival;
+        let arrival = match request.arrival {
+            Some(ctx) => ctx,
+            None => {
+                owned_arrival = ArrivalContext {
+                    model: Some(request.model.to_owned()),
+                    org_id: (request.tenant != ANONYMOUS_TENANT).then(|| request.tenant.to_owned()),
+                    has_session: request.session.is_some(),
+                    ..ArrivalContext::default()
+                };
+                &owned_arrival
+            }
+        };
+
+        let has_draining = live.iter().any(|c| c.phase == RolloutPhase::Draining);
+        let needs_affinity_read = compiled.inputs().reads_affinity || has_draining;
+
+        let build_candidates = |pinned_id: Option<&PoolId>| -> Vec<SelectorPoolCandidate<'_, '_>> {
+            live.iter()
+                .filter(|c| {
+                    matches!(c.phase, RolloutPhase::Active | RolloutPhase::Canary) && c.weight > 0.0
+                })
+                .map(|c| {
+                    let occupancy = replica.signals.occupancy_at(&c.pool.id, now_instant);
+                    let (sig_in_flight, sig_max_conc) =
+                        replica.signals.load_counts_at(&c.pool.id, now_instant);
+                    let max_concurrency = sig_max_conc.or(c.max_concurrency);
+                    let (load, slots, kv_util, in_flight) = match occupancy {
+                        Some(occ) => (occ.load, occ.slots, occ.kv.unwrap_or(0.0), sig_in_flight),
+                        None => {
+                            let inf = c.fallback_in_flight.unwrap_or(sig_in_flight);
+                            let sl = max_concurrency
+                                .filter(|&cap| cap > 0)
+                                .map_or(0.0, |cap| inf as f64 / cap as f64);
+                            (sl, sl, 0.0, inf)
+                        }
+                    };
+                    let prefill_queue = replica
+                        .signals
+                        .prefill_queue_ratio_at(&c.pool.id, now_instant)
+                        .unwrap_or(0.0);
+                    let rtt_ms = self.region_rtt_ms_for(replica, c.pool);
+                    let is_local_region = c.pool.location.region == self.region;
+                    let is_pinned = pinned_id.is_some_and(|id| id == &c.pool.id);
+                    SelectorPoolCandidate {
+                        pool: c.pool,
+                        eval_ctx: PoolEvalContext {
+                            virtual_pool: c.virtual_pool,
+                            pool_id: c.pool_name,
+                            region: c.pool.location.region.as_str(),
+                            phase: c.phase,
+                            load,
+                            slots,
+                            kv_util,
+                            prefill_queue,
+                            rtt_ms,
+                            is_pinned,
+                            is_local_region,
+                            weight: c.weight,
+                            in_flight,
+                            max_concurrency,
+                        },
+                        weighted_rollout_vp: c.phase == RolloutPhase::Canary,
+                    }
+                })
+                .collect()
+        };
+
+        let pick_pool = |pinned_id: Option<&PoolId>| -> Option<&Pool> {
+            // Preserve sticky sessions pinned to a Draining pool.
+            if let Some(pid) = pinned_id
+                && let Some(draining) = live
+                    .iter()
+                    .find(|c| c.phase == RolloutPhase::Draining && c.pool.id == *pid)
+            {
+                return Some(draining.pool);
+            }
+            let scored_candidates = build_candidates(pinned_id);
+            if scored_candidates.is_empty() {
+                return None;
+            }
+            let u01 = next_u01(&replica.rng_state);
+            let tie_turn = replica.lif_ties.fetch_add(1, Ordering::Relaxed);
+            select_with_compiled_selector(
+                compiled,
+                arrival,
+                &scored_candidates,
+                u01,
+                tie_turn,
+                |_vp| next_u01(&replica.rng_state),
+            )
+        };
+
+        let mut overhead_ms = 0.0;
+        let mut outcome = VirtualAffinityOutcome::NoSession;
+        let mut moved = false;
+
+        let chosen_pool: &Pool = if !needs_affinity_read {
+            // Static affinity read gating: 0 backend reads, 0ms read latency!
+            let chosen = pick_pool(None)?;
+
+            // Keep affinity store warm via unconditional upsert when a session + store exist.
+            if let (Some(session), Some(cfg), Some(backend)) =
+                (request.session, affinity_cfg, &self.backend)
+            {
+                let now_millis_u64 = now_ms.max(0.0) as u64;
+                if !replica.breaker.admit_at(now_millis_u64) {
+                    replica
+                        .affinity_stats
+                        .skipped
+                        .fetch_add(1, Ordering::Relaxed);
+                    outcome = VirtualAffinityOutcome::SkippedBreakerOpen;
+                } else {
+                    let key = AffinityKey {
+                        scope: cfg.config.scope.as_str().into(),
+                        tenant: request.tenant.to_owned(),
+                        policy: cfg.config.policy.as_str().into(),
+                        model: request.model.to_owned(),
+                        session: session.to_owned(),
+                    };
+                    let timeout_ms = cfg.config.timeout.as_secs_f64() * 1000.0;
+                    let unix_now = self.unix_duration_at(now_ms);
+                    let upsert_obs = crate::affinity::AffinitySnapshot {
+                        pool: None,
+                        expires_at: None,
+                        expected: Expected::Unreadable,
+                    };
+                    if let Ok(Some(new_binding)) = StoreBackedSessionAffinity::prepare_bind_at(
+                        &upsert_obs,
+                        &chosen.id,
+                        cfg.idle_ttl,
+                        &replica.affinity_stats,
+                        unix_now,
+                        backend.next_revision(),
+                    ) {
+                        match backend.compare_exchange_at(
+                            &self.region,
+                            &key,
+                            &Expected::Unreadable,
+                            &new_binding,
+                            now_ms,
+                        ) {
+                            Ok((WriteOutcome::Applied, lat_ms)) => {
+                                overhead_ms += lat_ms;
+                                if overhead_ms > timeout_ms {
+                                    overhead_ms = timeout_ms;
+                                    replica
+                                        .affinity_stats
+                                        .timeouts
+                                        .fetch_add(1, Ordering::Relaxed);
+                                    replica.breaker.failed_at(now_millis_u64);
+                                    outcome = VirtualAffinityOutcome::Timeout;
+                                } else {
+                                    if let Some(cache) = &replica.cache {
+                                        cache.remember_at(&key, Some(new_binding), now_ms);
+                                    }
+                                    replica.breaker.succeeded();
+                                    outcome = VirtualAffinityOutcome::ReadSkipped;
+                                }
+                            }
+                            Ok((WriteOutcome::Conflict, lat_ms)) => {
+                                overhead_ms += lat_ms.min(timeout_ms);
+                                replica
+                                    .affinity_stats
+                                    .conflicts
+                                    .fetch_add(1, Ordering::Relaxed);
+                                replica.breaker.succeeded();
+                                outcome = VirtualAffinityOutcome::ReadSkipped;
+                            }
+                            Err(_) => {
+                                replica
+                                    .affinity_stats
+                                    .failures
+                                    .fetch_add(1, Ordering::Relaxed);
+                                replica.breaker.failed_at(now_millis_u64);
+                                outcome = VirtualAffinityOutcome::BackendError;
+                            }
+                        }
+                    } else {
+                        outcome = VirtualAffinityOutcome::ReadSkipped;
+                    }
+                }
+            }
+            chosen
+        } else if let (Some(session), Some(cfg), Some(backend)) =
+            (request.session, affinity_cfg, &self.backend)
+        {
+            let now_millis_u64 = now_ms.max(0.0) as u64;
+            if !replica.breaker.admit_at(now_millis_u64) {
+                replica
+                    .affinity_stats
+                    .skipped
+                    .fetch_add(1, Ordering::Relaxed);
+                outcome = VirtualAffinityOutcome::SkippedBreakerOpen;
+                pick_pool(None)?
+            } else {
+                let key = AffinityKey {
+                    scope: cfg.config.scope.as_str().into(),
+                    tenant: request.tenant.to_owned(),
+                    policy: cfg.config.policy.as_str().into(),
+                    model: request.model.to_owned(),
+                    session: session.to_owned(),
+                };
+                let timeout_ms = cfg.config.timeout.as_secs_f64() * 1000.0;
+                let unix_now = self.unix_duration_at(now_ms);
+                let mut timed_out = false;
+                let mut backend_err = false;
+                let mut applied = false;
+                let mut selected: Option<&Pool> = None;
+
+                for _attempt in 0..2 {
+                    let binding = if let Some(cache) = &replica.cache {
+                        if let Some(cached) = cache.fresh_at(&key, now_ms) {
+                            replica.cache_stats.hits.fetch_add(1, Ordering::Relaxed);
+                            cached
+                        } else {
+                            replica.cache_stats.misses.fetch_add(1, Ordering::Relaxed);
+                            match backend.read_at(&self.region, &key, now_ms) {
+                                Ok((val, lat_ms)) => {
+                                    overhead_ms += lat_ms;
+                                    if overhead_ms > timeout_ms {
+                                        overhead_ms = timeout_ms;
+                                        timed_out = true;
+                                        break;
+                                    }
+                                    cache.remember_at(&key, val.clone(), now_ms);
+                                    val
+                                }
+                                Err(_) => {
+                                    cache.forget(&key);
+                                    backend_err = true;
+                                    break;
+                                }
+                            }
+                        }
+                    } else {
+                        match backend.read_at(&self.region, &key, now_ms) {
+                            Ok((val, lat_ms)) => {
+                                overhead_ms += lat_ms;
+                                if overhead_ms > timeout_ms {
+                                    overhead_ms = timeout_ms;
+                                    timed_out = true;
+                                    break;
+                                }
+                                val
+                            }
+                            Err(_) => {
+                                backend_err = true;
+                                break;
+                            }
+                        }
+                    };
+
+                    let observed =
+                        StoreBackedSessionAffinity::snapshot_from_binding_at(binding, unix_now);
+                    let pinned_live = observed
+                        .pool
+                        .as_ref()
+                        .filter(|pid| live.iter().any(|c| c.pool.id == **pid));
+                    if pinned_live.is_some() {
+                        replica.affinity_stats.hits.fetch_add(1, Ordering::Relaxed);
+                        outcome = VirtualAffinityOutcome::Hit;
+                    } else {
+                        replica
+                            .affinity_stats
+                            .misses
+                            .fetch_add(1, Ordering::Relaxed);
+                        outcome = VirtualAffinityOutcome::Miss;
+                    }
+
+                    let Some(choice) = pick_pool(pinned_live) else {
+                        // All pools rejected by the selector expression.
+                        return None;
+                    };
+                    selected = Some(choice);
+                    moved = pinned_live.is_some_and(|p| *p != choice.id);
+
+                    let prepared = StoreBackedSessionAffinity::prepare_bind_at(
+                        &observed,
+                        &choice.id,
+                        cfg.idle_ttl,
+                        &replica.affinity_stats,
+                        unix_now,
+                        backend.next_revision(),
+                    );
+                    let Ok(maybe_binding) = prepared else {
+                        backend_err = true;
+                        break;
+                    };
+                    let Some(new_binding) = maybe_binding else {
+                        applied = true;
+                        break;
+                    };
+
+                    match backend.compare_exchange_at(
+                        &self.region,
+                        &key,
+                        &observed.expected,
+                        &new_binding,
+                        now_ms,
+                    ) {
+                        Ok((WriteOutcome::Applied, lat_ms)) => {
+                            overhead_ms += lat_ms;
+                            if overhead_ms > timeout_ms {
+                                overhead_ms = timeout_ms;
+                                timed_out = true;
+                                break;
+                            }
+                            if let Some(cache) = &replica.cache {
+                                cache.remember_at(&key, Some(new_binding), now_ms);
+                            }
+                            applied = true;
+                            break;
+                        }
+                        Ok((WriteOutcome::Conflict, lat_ms)) => {
+                            overhead_ms += lat_ms;
+                            if let Some(cache) = &replica.cache {
+                                cache.forget(&key);
+                            }
+                            if overhead_ms > timeout_ms {
+                                overhead_ms = timeout_ms;
+                                timed_out = true;
+                                break;
+                            }
+                        }
+                        Err(_) => {
+                            if let Some(cache) = &replica.cache {
+                                cache.forget(&key);
+                            }
+                            backend_err = true;
+                            break;
+                        }
+                    }
+                }
+
+                if timed_out {
+                    replica
+                        .affinity_stats
+                        .timeouts
+                        .fetch_add(1, Ordering::Relaxed);
+                    replica.breaker.failed_at(now_millis_u64);
+                    outcome = VirtualAffinityOutcome::Timeout;
+                } else if backend_err {
+                    replica
+                        .affinity_stats
+                        .failures
+                        .fetch_add(1, Ordering::Relaxed);
+                    replica.breaker.failed_at(now_millis_u64);
+                    outcome = VirtualAffinityOutcome::BackendError;
+                } else {
+                    if !applied {
+                        replica
+                            .affinity_stats
+                            .conflicts
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                    replica.breaker.succeeded();
+                }
+
+                match selected {
+                    Some(pool) => pool,
+                    None => pick_pool(None)?,
+                }
+            }
+        } else {
+            pick_pool(None)?
+        };
+
+        let guard = replica.in_flight.start(&chosen_pool.id);
+        Some(VirtualRoutingDecision {
+            pool_id: chosen_pool.id.clone(),
+            pool_region: chosen_pool.location.region.clone(),
+            replica_index: replica_idx,
+            local: chosen_pool.location.region == self.region,
+            affinity_overhead_ms: overhead_ms,
+            affinity_outcome: outcome,
+            affinity_moved: moved,
+            in_flight_guard: guard,
+        })
     }
 
     fn select_affinity_at(
@@ -1013,5 +1618,165 @@ mod tests {
         );
         assert_eq!(east.stats().affinity_failures, 2);
         assert_eq!(east.stats().affinity_skipped, 1);
+    }
+
+    #[test]
+    fn virtual_selector_skips_affinity_reads_when_unused_and_keeps_writes_warm() {
+        use dynamo_global_common::{SelectionMode, SelectorPolicy};
+
+        let short_pool = regional_pool("us-east-2", "short", "qwen", &["http://short:8000"]);
+        let long_pool = regional_pool("us-east-2", "long", "qwen", &["http://long:8000"]);
+        let candidates = [&short_pool, &long_pool];
+
+        let backend = VirtualAffinityBackend::new(
+            VirtualAffinityStoreConfig {
+                read_latency_ms: 4.0,
+                write_latency_ms: 7.0,
+                mrec_replication_lag_ms: 0.0,
+                strongly_consistent: true,
+            },
+            vec!["us-east-2".into()],
+        );
+
+        let no_aff_compiled = Arc::new(
+            SelectorPolicy {
+                org_lists: BTreeMap::new(),
+                app_lists: BTreeMap::new(),
+                expr: "if(coalesce(req.input_tokens, 0) <= 2048, if(pool.vp == 'short', pool.load, pool.load + 10.0), if(pool.vp == 'long', pool.load, pool.load + 10.0))".to_owned(),
+                selection: SelectionMode::ArgMin,
+            }
+            .compile()
+            .unwrap(),
+        );
+        assert!(!no_aff_compiled.inputs().reads_affinity);
+
+        let vp_map = HashMap::from([
+            (short_pool.id.clone(), "short".to_owned()),
+            (long_pool.id.clone(), "long".to_owned()),
+        ]);
+        let policy = VirtualPolicy::Selector(
+            VirtualSelectorPolicy::new(no_aff_compiled)
+                .with_virtual_pools(vp_map.clone())
+                .with_affinity(VirtualAffinityPolicy::default())
+                .with_rng_seed(7),
+        );
+        let group = VirtualRouterGroup::new("us-east-2", 1, policy, Some(backend.clone()));
+
+        let ctx = ArrivalContext {
+            input_tokens: Some(512),
+            has_session: true,
+            ..ArrivalContext::default()
+        };
+        let req = RoutingRequest::new("qwen")
+            .with_session(Some("sess-asl-1"))
+            .with_arrival(Some(&ctx));
+
+        let d1 = group.select_at(10.0, &req, &candidates).unwrap();
+        assert_eq!(d1.pool_id, short_pool.id);
+        assert_eq!(d1.affinity_outcome, VirtualAffinityOutcome::ReadSkipped);
+        // 0ms read latency, 7ms write latency only!
+        assert!((d1.affinity_overhead_ms - 7.0).abs() < 1e-9);
+        assert_eq!(backend.read_count(), 0);
+        assert_eq!(backend.write_count(), 1);
+
+        // Now evaluate an affinity-reading selector against the SAME backend:
+        // because the previous write kept the store warm, turn 2 immediately HITS `short_pool`!
+        let with_aff_compiled = Arc::new(
+            SelectorPolicy {
+                org_lists: BTreeMap::new(),
+                app_lists: BTreeMap::new(),
+                expr: "if(pool.is_pinned, 0.0, 5.0)".to_owned(),
+                selection: SelectionMode::ArgMin,
+            }
+            .compile()
+            .unwrap(),
+        );
+        assert!(with_aff_compiled.inputs().reads_affinity);
+        let group_aff = VirtualRouterGroup::new(
+            "us-east-2",
+            1,
+            VirtualPolicy::Selector(
+                VirtualSelectorPolicy::new(with_aff_compiled)
+                    .with_virtual_pools(vp_map)
+                    .with_affinity(VirtualAffinityPolicy::default()),
+            ),
+            Some(backend.clone()),
+        );
+        let d2 = group_aff.select_at(20.0, &req, &candidates).unwrap();
+        assert_eq!(d2.pool_id, short_pool.id);
+        assert_eq!(d2.affinity_outcome, VirtualAffinityOutcome::Hit);
+        assert_eq!(backend.read_count(), 1);
+    }
+
+    #[test]
+    fn virtual_selector_supports_all_reject_softmax_and_topk_random() {
+        use dynamo_global_common::{SelectionMode, SelectorPolicy};
+
+        let a = regional_pool("us-east-2", "a", "qwen", &["http://a:8000"]);
+        let b = regional_pool("us-east-2", "b", "qwen", &["http://b:8000"]);
+        let candidates = [&a, &b];
+        let vp_map = HashMap::from([
+            (a.id.clone(), "a".to_owned()),
+            (b.id.clone(), "b".to_owned()),
+        ]);
+
+        // All-reject returns None.
+        let reject_sel = Arc::new(
+            SelectorPolicy {
+                org_lists: BTreeMap::new(),
+                app_lists: BTreeMap::new(),
+                expr: "if(pool.load < 0.0, 0.0, reject)".to_owned(),
+                selection: SelectionMode::ArgMin,
+            }
+            .compile()
+            .unwrap(),
+        );
+        let reject_group = VirtualRouterGroup::new(
+            "us-east-2",
+            1,
+            VirtualPolicy::Selector(
+                VirtualSelectorPolicy::new(reject_sel).with_virtual_pools(vp_map.clone()),
+            ),
+            None,
+        );
+        assert!(
+            reject_group
+                .select_at(0.0, &RoutingRequest::new("qwen"), &candidates)
+                .is_none()
+        );
+
+        // TopKRandom with k=2, epsilon=0.0 distributes across both pools deterministically.
+        let topk_sel = Arc::new(
+            SelectorPolicy {
+                org_lists: BTreeMap::new(),
+                app_lists: BTreeMap::new(),
+                expr: "if(pool.vp == 'a', 1.0, 2.0)".to_owned(),
+                selection: SelectionMode::TopKRandom { k: 2, epsilon: 0.0 },
+            }
+            .compile()
+            .unwrap(),
+        );
+        let topk_group = VirtualRouterGroup::new(
+            "us-east-2",
+            1,
+            VirtualPolicy::Selector(
+                VirtualSelectorPolicy::new(topk_sel)
+                    .with_virtual_pools(vp_map)
+                    .with_rng_seed(12345),
+            ),
+            None,
+        );
+        let (mut a_cnt, mut b_cnt) = (0usize, 0usize);
+        for i in 0..100 {
+            let dec = topk_group
+                .select_at(i as f64, &RoutingRequest::new("qwen"), &candidates)
+                .unwrap();
+            if dec.pool_id == a.id {
+                a_cnt += 1;
+            } else if dec.pool_id == b.id {
+                b_cnt += 1;
+            }
+        }
+        assert!(a_cnt > 25 && b_cnt > 25, "a={a_cnt} b={b_cnt}");
     }
 }

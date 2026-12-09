@@ -284,7 +284,11 @@ impl PoolSignals {
     /// (`(in_flight - generating) / max_concurrency`). `None` without a fresh
     /// load report or reported `max_concurrency`.
     pub fn prefill_queue_ratio(&self, pool: &PoolId) -> Option<f64> {
-        let now = Instant::now();
+        self.prefill_queue_ratio_at(pool, Instant::now())
+    }
+
+    /// Virtual-clock variant of [`prefill_queue_ratio`](Self::prefill_queue_ratio).
+    pub fn prefill_queue_ratio_at(&self, pool: &PoolId, now: Instant) -> Option<f64> {
         let sources = self.reports.get(pool)?;
         let (_, current) = sources
             .iter()
@@ -307,6 +311,36 @@ impl PoolSignals {
             (current.report.in_flight + self.in_flight.get(pool)).saturating_sub(current.ours);
         let queued = in_flight.saturating_sub(current.report.generating);
         Some(queued as f64 / capacity as f64)
+    }
+
+    /// Effective `(in_flight, max_concurrency)` for `pool` at `now`, falling back
+    /// to this process's local `InFlightTracker` count when no fresh Relay report
+    /// is available.
+    pub fn load_counts_at(&self, pool: &PoolId, now: Instant) -> (u64, Option<u64>) {
+        let local = self.in_flight.get(pool);
+        let Some(sources) = self.reports.get(pool) else {
+            return (local, None);
+        };
+        let Some((_, current)) = sources
+            .iter()
+            .filter_map(|(source, source_report)| {
+                source_report
+                    .load
+                    .as_ref()
+                    .filter(|current| now <= current.expires)
+                    .map(|current| (source, current))
+            })
+            .max_by_key(|(source, current)| (current.received, **source))
+        else {
+            return (local, None);
+        };
+        let in_flight = (current.report.in_flight + local).saturating_sub(current.ours);
+        (in_flight, current.report.max_concurrency)
+    }
+
+    /// Effective `(in_flight, max_concurrency)` at wall-clock `Instant::now()`.
+    pub fn load_counts(&self, pool: &PoolId) -> (u64, Option<u64>) {
+        self.load_counts_at(pool, Instant::now())
     }
 
     /// Replaces the measured round trip to each region.

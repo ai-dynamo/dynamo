@@ -20,6 +20,7 @@ use crate::replicas::RouterReplicaId;
 use crate::routing_policy::{
     CostFunctionConfig, NumericOp, ParamValue, Predicate, RoutingPolicy, RoutingPolicyError,
 };
+use crate::selector_expr::{SelectionMode, SelectorError, SelectorPolicy};
 use crate::virtual_pool::{
     RolloutPhase, VirtualPoolBinding, VirtualPoolBindingError, VirtualPoolId,
     validate_virtual_pool_bindings,
@@ -75,12 +76,19 @@ pub struct RoutingPolicyDocument {
     /// virtual pool referenced by `policy`.
     #[serde(default)]
     pub virtual_pool_bindings: Vec<VirtualPoolBinding>,
+    /// Optional unified Selector Expression Language ("ASL") policy.
+    ///
+    /// When present, Global Routers compile and evaluate this selector across
+    /// candidate physical pools instead of the legacy rule-list path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selector_policy: Option<SelectorPolicy>,
 }
 
 impl RoutingPolicyDocument {
-    /// Validates the policy, all virtual pool bindings, and verifies that every
-    /// virtual pool referenced by `policy` (including fallback and spillovers)
-    /// has valid physical DGD bindings.
+    /// Validates the policy, all virtual pool bindings, any optional ASL
+    /// [`SelectorPolicy`], and verifies that every virtual pool referenced by
+    /// `policy` (including fallback and spillovers) and `selector_policy` has
+    /// valid physical DGD bindings.
     pub fn validate(&self) -> Result<(), RoutingPolicyDocumentError> {
         self.policy.validate()?;
         validate_virtual_pool_bindings(&self.virtual_pool_bindings)?;
@@ -97,6 +105,15 @@ impl RoutingPolicyDocument {
                     virtual_pool_id: referenced.clone(),
                 });
             }
+        }
+
+        if let Some(selector) = &self.selector_policy {
+            let compiled = selector.compile()?;
+            compiled.validate_against_virtual_pools(
+                self.virtual_pool_bindings
+                    .iter()
+                    .map(|b| b.virtual_pool_id.as_str()),
+            )?;
         }
         Ok(())
     }
@@ -126,6 +143,10 @@ impl RoutingPolicyDocument {
             hash_u8(&mut hasher, phase_tag(binding.phase));
             hash_f64(&mut hasher, binding.weight);
             hash_u8(&mut hasher, u8::from(binding.preserve_sticky_sessions));
+        }
+        if let Some(selector) = &self.selector_policy {
+            hash_u8(&mut hasher, 1);
+            hash_selector_policy(&mut hasher, selector);
         }
         format!("policy-v1-{}", hasher.finalize().to_hex())
     }
@@ -239,6 +260,9 @@ pub enum RoutingPolicyDocumentError {
 
     #[error(transparent)]
     Bindings(#[from] VirtualPoolBindingError),
+
+    #[error(transparent)]
+    Selector(#[from] SelectorError),
 
     #[error("routing policy references virtual pool `{virtual_pool_id}` with no physical bindings")]
     UnboundVirtualPool { virtual_pool_id: VirtualPoolId },
@@ -500,6 +524,38 @@ fn hash_policy(hasher: &mut blake3::Hasher, policy: &RoutingPolicy) {
     hash_cost_function(hasher, &policy.default_cost_function);
 }
 
+fn hash_selector_policy(hasher: &mut blake3::Hasher, selector: &SelectorPolicy) {
+    hash_u64(hasher, selector.org_lists.len() as u64);
+    for (name, members) in &selector.org_lists {
+        hash_str(hasher, name);
+        hash_u64(hasher, members.len() as u64);
+        for member in members {
+            hash_str(hasher, member);
+        }
+    }
+    hash_u64(hasher, selector.app_lists.len() as u64);
+    for (name, members) in &selector.app_lists {
+        hash_str(hasher, name);
+        hash_u64(hasher, members.len() as u64);
+        for member in members {
+            hash_str(hasher, member);
+        }
+    }
+    hash_str(hasher, &selector.expr);
+    match selector.selection {
+        SelectionMode::ArgMin => hash_u8(hasher, 1),
+        SelectionMode::Softmax { temperature } => {
+            hash_u8(hasher, 2);
+            hash_f64(hasher, temperature);
+        }
+        SelectionMode::TopKRandom { k, epsilon } => {
+            hash_u8(hasher, 3);
+            hash_u64(hasher, k as u64);
+            hash_f64(hasher, epsilon);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -548,6 +604,7 @@ mod tests {
                     preserve_sticky_sessions: true,
                 },
             ],
+            selector_policy: None,
         }
     }
 
@@ -654,5 +711,35 @@ mod tests {
             bad_req.validate(),
             Err(RoutingPolicyDocumentError::InvalidUpdatedBy)
         );
+    }
+
+    #[test]
+    fn selector_policy_validates_against_bindings_and_updates_digest() {
+        let mut doc = sample_document();
+        let baseline_digest = doc.digest();
+
+        doc.selector_policy = Some(SelectorPolicy {
+            org_lists: BTreeMap::new(),
+            app_lists: BTreeMap::new(),
+            expr: "if(pool.vp == 'fast', pool.load, pool.load + 1.0)".to_owned(),
+            selection: SelectionMode::ArgMin,
+        });
+        doc.validate().unwrap();
+        let with_selector_digest = doc.digest();
+        assert_ne!(baseline_digest, with_selector_digest);
+
+        let mut bad_vp = doc.clone();
+        bad_vp.selector_policy = Some(SelectorPolicy {
+            org_lists: BTreeMap::new(),
+            app_lists: BTreeMap::new(),
+            expr: "if(pool.vp == 'nonexistent', pool.load, reject)".to_owned(),
+            selection: SelectionMode::ArgMin,
+        });
+        assert!(matches!(
+            bad_vp.validate(),
+            Err(RoutingPolicyDocumentError::Selector(
+                SelectorError::UnknownVirtualPool { .. }
+            ))
+        ));
     }
 }

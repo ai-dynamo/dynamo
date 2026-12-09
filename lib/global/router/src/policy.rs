@@ -5,20 +5,21 @@
 //! parameterized cost-function scoring, spillover, and `virtual_pool_id`
 //! rolling DGD replacement.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 use dynamo_global_common::{
-    ArrivalContext, CostFunctionConfig, PoolId, RolloutPhase, RoutingPolicyDocument,
-    VirtualPoolBinding, VirtualPoolId,
+    ArrivalContext, CompiledSelector, CostFunctionConfig, PoolEvalContext, PoolId, RolloutPhase,
+    RoutingPolicyDocument, VirtualPoolBinding, VirtualPoolId,
 };
+use parking_lot::Mutex;
 use tokio::sync::watch;
 
 use crate::Pool;
 use crate::affinity::{
-    ANONYMOUS_TENANT, AffinityConfig, AffinityKey, AffinitySnapshot, SessionAffinity,
+    ANONYMOUS_TENANT, AffinityConfig, AffinityKey, AffinitySnapshot, Expected, SessionAffinity,
 };
 use crate::selector::{Cursors, PoolSelector, PoolTarget, RoutingRequest, reachable, target};
 use crate::signals::PoolSignals;
@@ -29,6 +30,113 @@ const WEIGHT_EQUALITY_EPSILON: f64 = 1e-6;
 /// stateless requests so empirical traffic shares tightly match configured
 /// weights.
 const GOLDEN_RATIO_CONJUGATE: f64 = 0.618_033_988_749_894_9;
+/// Default deterministic PRNG seed for stochastic [`SelectionMode`] policies.
+const DEFAULT_SELECTOR_RNG_SEED: u64 = 0xD1A0_5E1E_C701_2026;
+
+/// One candidate physical pool prepared for [`select_with_compiled_selector`].
+#[derive(Clone, Copy, Debug)]
+pub struct SelectorPoolCandidate<'a, 'b> {
+    pub pool: &'a Pool,
+    pub eval_ctx: PoolEvalContext<'b>,
+    /// True when this pool's virtual pool is currently in a canary/rollout or
+    /// has unequal binding weights, requiring weighted selection within the VP
+    /// before comparing across virtual pools.
+    pub weighted_rollout_vp: bool,
+}
+
+/// Evaluates `compiled` over `candidates`, preserves `VirtualPoolBinding.weight`
+/// for any virtual pool in rollout/canary (or with unequal weights), and applies
+/// `compiled.selection()` (`ArgMin`, `Softmax`, or `TopKRandom`).
+///
+/// Returns `None` if `candidates` is empty or every candidate evaluates to
+/// `reject` (`None`).
+pub fn select_with_compiled_selector<'a, 'b, F>(
+    compiled: &CompiledSelector,
+    arrival: &ArrivalContext,
+    candidates: &[SelectorPoolCandidate<'a, 'b>],
+    u01: f64,
+    tie_turn: usize,
+    mut weighted_draw_for_vp: F,
+) -> Option<&'a Pool>
+where
+    F: FnMut(&str) -> f64,
+{
+    if candidates.is_empty() {
+        return None;
+    }
+
+    let mut direct_scored: Vec<(usize, f64)> = Vec::with_capacity(candidates.len());
+    let mut rollout_groups: BTreeMap<&str, Vec<(usize, f64, f64)>> = BTreeMap::new();
+
+    for (idx, cand) in candidates.iter().enumerate() {
+        let Some(cost) = compiled.eval(arrival, &cand.eval_ctx) else {
+            continue;
+        };
+        if !cost.is_finite() {
+            continue;
+        }
+        if cand.weighted_rollout_vp {
+            rollout_groups
+                .entry(cand.eval_ctx.virtual_pool)
+                .or_default()
+                .push((idx, cand.eval_ctx.weight, cost));
+        } else {
+            direct_scored.push((idx, cost));
+        }
+    }
+
+    for (vp, mut group) in rollout_groups {
+        if group.len() == 1 {
+            direct_scored.push((group[0].0, group[0].2));
+            continue;
+        }
+        // Sort canonically by physical pool id for deterministic weighted draws.
+        group.sort_unstable_by(|(a, _, _), (b, _, _)| {
+            candidates[*a].pool.id.cmp(&candidates[*b].pool.id)
+        });
+        let total_weight: f64 = group.iter().map(|(_, w, _)| *w).sum();
+        if total_weight <= 0.0 || !total_weight.is_finite() {
+            continue;
+        }
+        let draw = weighted_draw_for_vp(vp).clamp(0.0, 1.0 - f64::EPSILON);
+        let target_weight = draw * total_weight;
+        let mut cumulative = 0.0;
+        let mut chosen = group.last().copied();
+        for item in &group {
+            cumulative += item.1;
+            if target_weight < cumulative {
+                chosen = Some(*item);
+                break;
+            }
+        }
+        if let Some((idx, _, cost)) = chosen {
+            direct_scored.push((idx, cost));
+        }
+    }
+
+    let chosen_idx = compiled
+        .selection()
+        .select_from_scored(&direct_scored, u01, tie_turn)?;
+    Some(candidates[chosen_idx].pool)
+}
+
+/// Lock-free SplitMix64 step producing a uniform `f64` in `[0.0, 1.0)`.
+pub(crate) fn next_u01(state: &AtomicU64) -> f64 {
+    let mut cur = state.load(Ordering::Relaxed);
+    loop {
+        let next = cur.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        match state.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => {
+                let mut z = next;
+                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                z ^= z >> 31;
+                return ((z >> 11) as f64) / ((1u64 << 53) as f64);
+            }
+            Err(actual) => cur = actual,
+        }
+    }
+}
 
 /// Dynamic [`PoolSelector`] backed by an atomically-swapped
 /// [`RoutingPolicyDocument`] (`tokio::sync::watch`).
@@ -47,6 +155,8 @@ pub struct PolicySelector {
     frontends: Cursors<PoolId>,
     weighted_counter: AtomicU64,
     tie_counter: AtomicUsize,
+    rng_state: AtomicU64,
+    compiled_cache: Mutex<Option<(Arc<RoutingPolicyDocument>, Arc<CompiledSelector>)>>,
 }
 
 impl PolicySelector {
@@ -72,7 +182,16 @@ impl PolicySelector {
             frontends: Cursors::default(),
             weighted_counter: AtomicU64::new(0),
             tie_counter: AtomicUsize::new(0),
+            rng_state: AtomicU64::new(DEFAULT_SELECTOR_RNG_SEED),
+            compiled_cache: Mutex::new(None),
         }
+    }
+
+    /// Sets the deterministic PRNG seed used by stochastic ASL selection modes
+    /// (`Softmax`, `TopKRandom`).
+    pub fn with_rng_seed(self, seed: u64) -> Self {
+        self.rng_state.store(seed, Ordering::Relaxed);
+        self
     }
 
     /// Enables sticky session tracking so pinned sessions remain on `Active`,
@@ -244,9 +363,13 @@ impl PolicySelector {
     /// - Stateless requests use a golden-ratio low-discrepancy sequence so
     ///   empirical traffic ratios match binding weights closely.
     fn weighted_draw(&self, vp_id: &VirtualPoolId, request: &RoutingRequest<'_>) -> f64 {
+        self.weighted_draw_str(vp_id.as_str(), request)
+    }
+
+    fn weighted_draw_str(&self, vp: &str, request: &RoutingRequest<'_>) -> f64 {
         if let Some(session) = request.session {
             let mut hasher = blake3::Hasher::new_derive_key("dynamo.global_router.vp_weight.v1");
-            hasher.update(vp_id.as_str().as_bytes());
+            hasher.update(vp.as_bytes());
             hasher.update(&[0]);
             hasher.update(request.tenant.as_bytes());
             hasher.update(&[0]);
@@ -259,6 +382,203 @@ impl PolicySelector {
             let n = self.weighted_counter.fetch_add(1, Ordering::Relaxed);
             ((n as f64) * GOLDEN_RATIO_CONJUGATE).fract()
         }
+    }
+
+    fn compiled_selector_for(
+        &self,
+        doc: &Arc<RoutingPolicyDocument>,
+    ) -> Option<Arc<CompiledSelector>> {
+        let selector_policy = doc.selector_policy.as_ref()?;
+        {
+            let guard = self.compiled_cache.lock();
+            if let Some((cached_doc, compiled)) = guard.as_ref()
+                && Arc::ptr_eq(cached_doc, doc)
+            {
+                return Some(Arc::clone(compiled));
+            }
+        }
+        let compiled = Arc::new(selector_policy.compile().ok()?);
+        let mut guard = self.compiled_cache.lock();
+        *guard = Some((Arc::clone(doc), Arc::clone(&compiled)));
+        Some(compiled)
+    }
+
+    fn make_affinity_key(&self, request: &RoutingRequest<'_>) -> Option<AffinityKey> {
+        let session = request.session?;
+        Some(AffinityKey {
+            scope: Arc::clone(&self.affinity_scope),
+            policy: Arc::clone(&self.affinity_policy),
+            tenant: request.tenant.to_owned(),
+            session: session.to_owned(),
+            model: request.model.to_owned(),
+        })
+    }
+
+    async fn select_with_selector_doc<'a>(
+        &self,
+        doc: &Arc<RoutingPolicyDocument>,
+        compiled: &CompiledSelector,
+        arrival: &ArrivalContext,
+        request: &RoutingRequest<'_>,
+        candidates: &[&'a Pool],
+    ) -> Option<PoolTarget<'a>> {
+        // Hard system guards outside the AST: model match + reachable(pool).
+        let reachable_by_id: HashMap<&PoolId, &'a Pool> = candidates
+            .iter()
+            .copied()
+            .filter(|pool| pool.model == request.model && reachable(pool))
+            .map(|pool| (&pool.id, pool))
+            .collect();
+        if reachable_by_id.is_empty() {
+            return None;
+        }
+
+        // Check if any bound reachable pool is in Draining with sticky preservation.
+        let has_draining_sticky = doc.virtual_pool_bindings.iter().any(|b| {
+            b.phase == RolloutPhase::Draining
+                && b.accepts_sticky_sessions()
+                && reachable_by_id.contains_key(&b.physical_pool_id())
+        });
+
+        // Static affinity read gating:
+        // When `!compiled.inputs().reads_affinity` and no draining pool needs
+        // sticky preservation, skip `lookup_session` completely (0 read RPCs).
+        let needs_affinity_read = compiled.inputs().reads_affinity || has_draining_sticky;
+        let session_state = if needs_affinity_read {
+            self.lookup_session(request).await
+        } else {
+            None
+        };
+        let pinned_id = session_state
+            .as_ref()
+            .and_then(|(_, snap)| snap.pool.clone());
+
+        // Hard system guard: preserve sticky sessions on a Draining DGD so
+        // in-flight conversations drain with zero disruption.
+        if let (Some((key, snapshot)), Some(pinned)) = (&session_state, &pinned_id)
+            && let Some(&pinned_pool) = reachable_by_id.get(pinned)
+        {
+            let draining_sticky = doc.virtual_pool_bindings.iter().any(|b| {
+                b.phase == RolloutPhase::Draining
+                    && b.accepts_sticky_sessions()
+                    && b.physical_pool_id() == pinned_pool.id
+            });
+            if draining_sticky {
+                self.bind_session(key, snapshot, &pinned_pool.id).await;
+                return target(&self.frontends, pinned_pool);
+            }
+        }
+
+        // Determine per-VP rollout / unequal-weight status across all bindings.
+        let mut vp_bindings: HashMap<&str, Vec<&VirtualPoolBinding>> = HashMap::new();
+        for b in &doc.virtual_pool_bindings {
+            vp_bindings
+                .entry(b.virtual_pool_id.as_str())
+                .or_default()
+                .push(b);
+        }
+
+        let mut vp_is_weighted_rollout: HashMap<&str, bool> = HashMap::new();
+        for (vp_name, bindings) in &vp_bindings {
+            let in_rollout = bindings
+                .iter()
+                .any(|b| b.rollout_id.is_some() || b.phase == RolloutPhase::Canary);
+            let active_weights: Vec<f64> = bindings
+                .iter()
+                .filter(|b| accepts_new_session(b))
+                .map(|b| b.weight)
+                .collect();
+            let unequal_weights = active_weights.first().is_some_and(|first| {
+                active_weights
+                    .iter()
+                    .any(|w| (*w - *first).abs() > WEIGHT_EQUALITY_EPSILON)
+            });
+            vp_is_weighted_rollout.insert(*vp_name, in_rollout || unequal_weights);
+        }
+
+        // Build eligible selector candidates (excluding Inactive, Draining, and w <= 0.0).
+        let mut eligible: Vec<SelectorPoolCandidate<'a, '_>> = Vec::new();
+        let mut owned_pool_ids: Vec<String> = Vec::new();
+        let mut raw_entries: Vec<(&VirtualPoolBinding, &'a Pool)> = Vec::new();
+
+        for binding in &doc.virtual_pool_bindings {
+            if !accepts_new_session(binding) {
+                continue;
+            }
+            let pid = binding.physical_pool_id();
+            if let Some(&pool) = reachable_by_id.get(&pid) {
+                raw_entries.push((binding, pool));
+                owned_pool_ids.push(pool.id.to_string());
+            }
+        }
+        if raw_entries.is_empty() {
+            return None;
+        }
+
+        for ((binding, pool), pool_id_str) in raw_entries.iter().zip(owned_pool_ids.iter()) {
+            let occupancy = self.signals.occupancy(&pool.id);
+            let load = occupancy.map_or(0.0, |o| o.load);
+            let slots = occupancy.map_or(0.0, |o| o.slots);
+            let kv_util = occupancy.and_then(|o| o.kv).unwrap_or(0.0);
+            let prefill_queue = self.signals.prefill_queue_ratio(&pool.id).unwrap_or(0.0);
+            let rtt_ms = self.region_rtt_ms(pool);
+            let (in_flight, max_concurrency) = self.signals.load_counts(&pool.id);
+            let is_local_region = self
+                .region
+                .as_deref()
+                .is_some_and(|local| local == pool.location.region);
+            let is_pinned = pinned_id.as_ref().is_some_and(|id| id == &pool.id);
+            let vp_name = binding.virtual_pool_id.as_str();
+            let weighted_rollout_vp = vp_is_weighted_rollout
+                .get(vp_name)
+                .copied()
+                .unwrap_or(false);
+
+            eligible.push(SelectorPoolCandidate {
+                pool,
+                eval_ctx: PoolEvalContext {
+                    virtual_pool: vp_name,
+                    pool_id: pool_id_str.as_str(),
+                    region: pool.location.region.as_str(),
+                    phase: binding.phase,
+                    load,
+                    slots,
+                    kv_util,
+                    prefill_queue,
+                    rtt_ms,
+                    is_pinned,
+                    is_local_region,
+                    weight: binding.weight,
+                    in_flight,
+                    max_concurrency,
+                },
+                weighted_rollout_vp,
+            });
+        }
+
+        let u01 = next_u01(&self.rng_state);
+        let tie_turn = self.tie_counter.fetch_add(1, Ordering::Relaxed);
+        let chosen =
+            select_with_compiled_selector(compiled, arrival, &eligible, u01, tie_turn, |vp| {
+                self.weighted_draw_str(vp, request)
+            })?;
+
+        // Always keep session affinity warm when a session + store are present,
+        // even when reads were skipped (`!reads_affinity`).
+        if let Some((key, snapshot)) = &session_state {
+            self.bind_session(key, snapshot, &chosen.id).await;
+        } else if self.affinity.is_some()
+            && let Some(key) = self.make_affinity_key(request)
+        {
+            let upsert_snapshot = AffinitySnapshot {
+                pool: None,
+                expires_at: None,
+                expected: Expected::Unreadable,
+            };
+            self.bind_session(&key, &upsert_snapshot, &chosen.id).await;
+        }
+
+        target(&self.frontends, chosen)
     }
 }
 
@@ -295,6 +615,13 @@ impl PoolSelector for PolicySelector {
                 &owned_arrival
             }
         };
+
+        if doc.selector_policy.is_some() {
+            let compiled = self.compiled_selector_for(&doc)?;
+            return self
+                .select_with_selector_doc(&doc, &compiled, arrival, request, candidates)
+                .await;
+        }
 
         let matched = doc.policy.evaluate(arrival);
         let cost = matched.cost_function;
@@ -546,6 +873,7 @@ mod tests {
                     preserve_sticky_sessions: true,
                 },
             ],
+            selector_policy: None,
         };
         doc.validate().unwrap();
 
@@ -669,6 +997,7 @@ mod tests {
                     preserve_sticky_sessions: true,
                 },
             ],
+            selector_policy: None,
         };
 
         // Heavy RTT weight keeps traffic in local us-east-1 despite higher load.
@@ -755,6 +1084,7 @@ mod tests {
                     preserve_sticky_sessions: true,
                 },
             ],
+            selector_policy: None,
         };
         doc.validate().unwrap();
 
@@ -826,6 +1156,7 @@ mod tests {
                     default_cost_function: CostFunctionConfig::default(),
                 },
                 virtual_pool_bindings: vec![b1, b2],
+                selector_policy: None,
             };
             doc.validate().unwrap();
             Arc::new(doc)
@@ -1094,5 +1425,348 @@ mod tests {
             .unwrap();
         assert_eq!(first.pool.id, a.id);
         assert_eq!(second.pool.id, b.id);
+    }
+
+    struct CountingAffinity {
+        inner: Arc<dyn SessionAffinity>,
+        lookups: AtomicU64,
+        binds: AtomicU64,
+    }
+
+    impl CountingAffinity {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                inner: make_affinity(),
+                lookups: AtomicU64::new(0),
+                binds: AtomicU64::new(0),
+            })
+        }
+
+        fn lookup_count(&self) -> u64 {
+            self.lookups.load(Ordering::Relaxed)
+        }
+
+        fn bind_count(&self) -> u64 {
+            self.binds.load(Ordering::Relaxed)
+        }
+    }
+
+    #[async_trait]
+    impl SessionAffinity for CountingAffinity {
+        async fn lookup(
+            &self,
+            key: &AffinityKey,
+        ) -> Result<AffinitySnapshot, crate::affinity::AffinityError> {
+            self.lookups.fetch_add(1, Ordering::Relaxed);
+            self.inner.lookup(key).await
+        }
+
+        async fn bind(
+            &self,
+            key: &AffinityKey,
+            observed: &AffinitySnapshot,
+            pool: &PoolId,
+        ) -> Result<crate::affinity::WriteOutcome, crate::affinity::AffinityError> {
+            self.binds.fetch_add(1, Ordering::Relaxed);
+            self.inner.bind(key, observed, pool).await
+        }
+    }
+
+    #[tokio::test]
+    async fn asl_static_affinity_read_gating_skips_reads_and_keeps_writes_warm() {
+        use dynamo_global_common::{SelectionMode, SelectorPolicy};
+
+        let short = regional_pool("us-east-1", "short-v1", "qwen", &["http://short:8000"]);
+        let long = regional_pool("us-east-1", "long-v1", "qwen", &["http://long:8000"]);
+        let candidates = [&short, &long];
+
+        // Expression does NOT reference `pool.is_pinned` -> `!reads_affinity`.
+        let no_aff_selector = SelectorPolicy {
+            org_lists: BTreeMap::new(),
+            app_lists: BTreeMap::new(),
+            expr: "if(coalesce(req.input_tokens, 0) <= 2048, if(pool.vp == 'short', pool.load, pool.load + 5.0), if(pool.vp == 'long', pool.load, pool.load + 5.0))".to_owned(),
+            selection: SelectionMode::ArgMin,
+        };
+        assert!(!no_aff_selector.compile().unwrap().inputs().reads_affinity);
+
+        let build_doc = |sel: SelectorPolicy| RoutingPolicyDocument {
+            policy: RoutingPolicy {
+                org_lists: BTreeMap::new(),
+                app_lists: BTreeMap::new(),
+                rules: Vec::new(),
+                fallback_virtual_pool: vp("short"),
+                fallback_spillover_virtual_pools: Vec::new(),
+                default_cost_function: CostFunctionConfig::default(),
+            },
+            virtual_pool_bindings: vec![
+                VirtualPoolBinding {
+                    virtual_pool_id: vp("short"),
+                    physical_pool: pk("us-east-1", "short-v1"),
+                    rollout_id: None,
+                    phase: RolloutPhase::Active,
+                    weight: 1.0,
+                    preserve_sticky_sessions: true,
+                },
+                VirtualPoolBinding {
+                    virtual_pool_id: vp("long"),
+                    physical_pool: pk("us-east-1", "long-v1"),
+                    rollout_id: None,
+                    phase: RolloutPhase::Active,
+                    weight: 1.0,
+                    preserve_sticky_sessions: true,
+                },
+            ],
+            selector_policy: Some(sel),
+        };
+
+        let counting = CountingAffinity::new();
+        let (tx, rx) = watch::channel(Some(Arc::new(build_doc(no_aff_selector))));
+        let signals = Arc::new(PoolSignals::new(Arc::new(InFlightTracker::new())));
+        let selector = PolicySelector::new(
+            rx,
+            signals,
+            Some("us-east-1".into()),
+            Arc::new(RoundRobinSelector::new()),
+        )
+        .with_affinity(counting.clone(), AffinityConfig::default());
+
+        let short_ctx = ArrivalContext {
+            input_tokens: Some(512),
+            has_session: true,
+            ..ArrivalContext::default()
+        };
+        for _ in 0..3 {
+            let chosen = selector
+                .select(
+                    &RoutingRequest::new("qwen")
+                        .with_session(Some("sess-warm"))
+                        .with_arrival(Some(&short_ctx)),
+                    &candidates,
+                )
+                .await
+                .unwrap();
+            assert_eq!(chosen.pool.id, short.id);
+        }
+        assert_eq!(
+            counting.lookup_count(),
+            0,
+            "must perform 0 affinity reads when !reads_affinity"
+        );
+        assert!(
+            counting.bind_count() >= 3,
+            "must still perform affinity writes to keep store warm, got {}",
+            counting.bind_count()
+        );
+
+        // Now hot-swap to an expression that DOES read `pool.is_pinned`.
+        // Because the previous turns kept the store warm, `sess-warm` is ALREADY pinned to `short`!
+        let with_aff_selector = SelectorPolicy {
+            org_lists: BTreeMap::new(),
+            app_lists: BTreeMap::new(),
+            expr: "if(pool.is_pinned, 0.0, 10.0)".to_owned(),
+            selection: SelectionMode::ArgMin,
+        };
+        assert!(with_aff_selector.compile().unwrap().inputs().reads_affinity);
+        tx.send(Some(Arc::new(build_doc(with_aff_selector))))
+            .unwrap();
+
+        let chosen = selector
+            .select(
+                &RoutingRequest::new("qwen").with_session(Some("sess-warm")),
+                &candidates,
+            )
+            .await
+            .unwrap();
+        assert_eq!(chosen.pool.id, short.id);
+        assert_eq!(counting.lookup_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn asl_selection_modes_all_reject_and_rollout_weights() {
+        use dynamo_global_common::{SelectionMode, SelectorPolicy};
+
+        let a = regional_pool("us-east-1", "a-v1", "qwen", &["http://a:8000"]);
+        let b = regional_pool("us-east-1", "b-v1", "qwen", &["http://b:8000"]);
+        let c = regional_pool("us-east-1", "c-v1", "qwen", &["http://c:8000"]);
+        let candidates = [&a, &b, &c];
+
+        let signals = Arc::new(PoolSignals::new(Arc::new(InFlightTracker::new())));
+        let base_doc = |sel: SelectorPolicy, bindings: Vec<VirtualPoolBinding>| {
+            let doc = RoutingPolicyDocument {
+                policy: RoutingPolicy {
+                    org_lists: BTreeMap::new(),
+                    app_lists: BTreeMap::new(),
+                    rules: Vec::new(),
+                    fallback_virtual_pool: vp("vp-a"),
+                    fallback_spillover_virtual_pools: Vec::new(),
+                    default_cost_function: CostFunctionConfig::default(),
+                },
+                virtual_pool_bindings: bindings,
+                selector_policy: Some(sel),
+            };
+            doc.validate().unwrap();
+            Arc::new(doc)
+        };
+
+        let three_vps = vec![
+            VirtualPoolBinding {
+                virtual_pool_id: vp("vp-a"),
+                physical_pool: pk("us-east-1", "a-v1"),
+                rollout_id: None,
+                phase: RolloutPhase::Active,
+                weight: 1.0,
+                preserve_sticky_sessions: true,
+            },
+            VirtualPoolBinding {
+                virtual_pool_id: vp("vp-b"),
+                physical_pool: pk("us-east-1", "b-v1"),
+                rollout_id: None,
+                phase: RolloutPhase::Active,
+                weight: 1.0,
+                preserve_sticky_sessions: true,
+            },
+            VirtualPoolBinding {
+                virtual_pool_id: vp("vp-c"),
+                physical_pool: pk("us-east-1", "c-v1"),
+                rollout_id: None,
+                phase: RolloutPhase::Active,
+                weight: 1.0,
+                preserve_sticky_sessions: true,
+            },
+        ];
+
+        // 1. All-reject returns None (no queuing).
+        let reject_doc = base_doc(
+            SelectorPolicy {
+                org_lists: BTreeMap::new(),
+                app_lists: BTreeMap::new(),
+                expr: "if(req.sla_tier == 'vip', 0.0, reject)".to_owned(),
+                selection: SelectionMode::ArgMin,
+            },
+            three_vps.clone(),
+        );
+        let (tx, rx) = watch::channel(Some(reject_doc));
+        let selector = PolicySelector::new(
+            rx,
+            signals.clone(),
+            Some("us-east-1".into()),
+            Arc::new(RoundRobinSelector::new()),
+        )
+        .with_rng_seed(42);
+        let batch_ctx = ArrivalContext {
+            sla_tier: Some("batch".into()),
+            ..ArrivalContext::default()
+        };
+        assert!(
+            selector
+                .select(
+                    &RoutingRequest::new("qwen").with_arrival(Some(&batch_ctx)),
+                    &candidates,
+                )
+                .await
+                .is_none()
+        );
+
+        // 2. Softmax with large cost offset (1e9) is numerically stable and favors lowest-cost pool.
+        let softmax_doc = base_doc(
+            SelectorPolicy {
+                org_lists: BTreeMap::new(),
+                app_lists: BTreeMap::new(),
+                expr: "match(pool.vp, 'vp-a' => 1e9, 'vp-b' => 1e9 + 1.0, _ => 1e9 + 100.0)"
+                    .to_owned(),
+                selection: SelectionMode::Softmax { temperature: 1.0 },
+            },
+            three_vps.clone(),
+        );
+        tx.send(Some(softmax_doc)).unwrap();
+        let (mut a_hits, mut b_hits, mut c_hits) = (0usize, 0usize, 0usize);
+        for _ in 0..200 {
+            let chosen = selector
+                .select(&RoutingRequest::new("qwen"), &candidates)
+                .await
+                .unwrap();
+            if chosen.pool.id == a.id {
+                a_hits += 1;
+            } else if chosen.pool.id == b.id {
+                b_hits += 1;
+            } else if chosen.pool.id == c.id {
+                c_hits += 1;
+            }
+        }
+        assert!(
+            a_hits > b_hits && b_hits > 0 && c_hits == 0,
+            "a={a_hits} b={b_hits} c={c_hits}"
+        );
+
+        // 3. TopKRandom with k=2, epsilon=0.5 picks only from vp-a (1.0) and vp-b (1.3), never vp-c (5.0).
+        let topk_doc = base_doc(
+            SelectorPolicy {
+                org_lists: BTreeMap::new(),
+                app_lists: BTreeMap::new(),
+                expr: "match(pool.vp, 'vp-a' => 1.0, 'vp-b' => 1.3, _ => 5.0)".to_owned(),
+                selection: SelectionMode::TopKRandom { k: 2, epsilon: 0.5 },
+            },
+            three_vps,
+        );
+        tx.send(Some(topk_doc)).unwrap();
+        let (mut a_k, mut b_k, mut c_k) = (0usize, 0usize, 0usize);
+        for _ in 0..100 {
+            let chosen = selector
+                .select(&RoutingRequest::new("qwen"), &candidates)
+                .await
+                .unwrap();
+            if chosen.pool.id == a.id {
+                a_k += 1;
+            } else if chosen.pool.id == b.id {
+                b_k += 1;
+            } else if chosen.pool.id == c.id {
+                c_k += 1;
+            }
+        }
+        assert!(a_k > 25 && b_k > 25 && c_k == 0, "a={a_k} b={b_k} c={c_k}");
+
+        // 4. Canary rollout weights inside a virtual pool are preserved under ASL.
+        let rollout_bindings = vec![
+            VirtualPoolBinding {
+                virtual_pool_id: vp("vp-a"),
+                physical_pool: pk("us-east-1", "a-v1"),
+                rollout_id: Some(rid("rollout-asl")),
+                phase: RolloutPhase::Active,
+                weight: 0.8,
+                preserve_sticky_sessions: true,
+            },
+            VirtualPoolBinding {
+                virtual_pool_id: vp("vp-a"),
+                physical_pool: pk("us-east-1", "b-v1"),
+                rollout_id: Some(rid("rollout-asl")),
+                phase: RolloutPhase::Canary,
+                weight: 0.2,
+                preserve_sticky_sessions: true,
+            },
+        ];
+        let rollout_doc = base_doc(
+            SelectorPolicy {
+                org_lists: BTreeMap::new(),
+                app_lists: BTreeMap::new(),
+                expr: "pool.load".to_owned(),
+                selection: SelectionMode::ArgMin,
+            },
+            rollout_bindings,
+        );
+        tx.send(Some(rollout_doc)).unwrap();
+        let mut canary_hits = 0usize;
+        for _ in 0..200 {
+            let chosen = selector
+                .select(&RoutingRequest::new("qwen"), &[&a, &b])
+                .await
+                .unwrap();
+            if chosen.pool.id == b.id {
+                canary_hits += 1;
+            }
+        }
+        assert!(
+            (35..=45).contains(&canary_hits),
+            "expected ~40/200 (20%) canary traffic, got {canary_hits}/200"
+        );
     }
 }
