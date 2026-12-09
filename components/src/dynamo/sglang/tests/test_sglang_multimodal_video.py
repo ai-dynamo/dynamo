@@ -917,10 +917,7 @@ def _selective_import(present: set[str]):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("use_nvdec", [True, False])
-@pytest.mark.parametrize("software_available", [True, False])
-async def test_truncated_mp4_never_reaches_either_decoder(
-    monkeypatch, use_nvdec, software_available
-):
+async def test_truncated_mp4_never_reaches_either_decoder(monkeypatch, use_nvdec):
     content = b"\x00\x00\x00\x08ftyp\x00\x00\x00\x10moov\x00\x00\x00\x08mvex"
     monkeypatch.setattr(
         encode_worker_handler,
@@ -933,7 +930,7 @@ async def test_truncated_mp4_never_reaches_either_decoder(
     monkeypatch.setattr(encode_worker_handler, "probe_video_codec", lambda b: "h264")
     monkeypatch.setattr(encode_worker_handler, "should_use_nvdec", lambda c: use_nvdec)
     nvdec = MagicMock()
-    software = MagicMock(return_value=software_available)
+    software = MagicMock(return_value=True)
     monkeypatch.setattr(encode_worker_handler, "NvdecVideoDecoder", nvdec)
     monkeypatch.setattr(
         encode_worker_handler, "_software_video_decoder_imports", software

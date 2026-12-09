@@ -5,6 +5,7 @@
 
 import base64
 from io import BytesIO
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -16,9 +17,11 @@ from dynamo.common.http.url_validator import MediaSizeError, UrlValidationError
 from dynamo.common.multimodal.image_loader import ImageLoader
 
 try:
+    from vllm.multimodal.media import VideoMediaIO
     from vllm.multimodal.media.image import ImageMediaIO
 except ImportError:  # vLLM is optional here; the vllm-marked tests skip without it
     ImageMediaIO = None  # type: ignore[assignment,misc]
+    VideoMediaIO = None  # type: ignore[assignment,misc]
 
 pytestmark = [
     pytest.mark.unit,
@@ -212,6 +215,62 @@ async def test_connector_downloads_remote_media_with_dynamo_fetcher(
     if vllm_max_bytes is not None:
         expected_cap = min(expected_cap, vllm_max_bytes)
     assert kwargs["max_bytes"] == expected_cap
+
+
+@pytest.mark.vllm
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+@pytest.mark.parametrize("source", ["remote", "data", "file"])
+@pytest.mark.parametrize("use_async", [True, False], ids=["async", "sync"])
+@pytest.mark.parametrize("truncated", [True, False], ids=["truncated", "whole"])
+async def test_connector_checks_video_before_decoding(
+    source, use_async, truncated, monkeypatch, tmp_path
+):
+    connector_class = getattr(media_connector_module, "DynamoMediaConnector", None)
+    if connector_class is None:
+        pytest.skip("vLLM is not installed")
+
+    media = Path(__file__).resolve().parents[6] / "lib/frontend/llm/tests/data/media"
+    content = (media / "240p_10_h264_frag.mp4").read_bytes()
+    if truncated:
+        content = content[: content.index(b"moof") - 4]
+    monkeypatch.setattr(media_connector_module, "validate_media_url", AsyncMock())
+    monkeypatch.setattr(
+        media_connector_module, "fetch_bytes", AsyncMock(return_value=content)
+    )
+    connector = object.__new__(connector_class)
+    connector.allowed_media_domains = None
+    connector.allowed_local_media_path = tmp_path
+    connector._media_cache_dir = None
+    connector.download_budget = None
+    connector.connection = MagicMock()
+    connector.connection.get_bytes.return_value = content
+    media_io = object.__new__(VideoMediaIO)
+    decode = MagicMock(return_value=object())
+    media_io.load_bytes = decode
+
+    if source == "remote":
+        url = "https://example.com/clip.mp4"
+    elif source == "data":
+        url = "data:video/mp4;base64," + base64.b64encode(content).decode()
+    else:
+        clip = tmp_path / "clip.mp4"
+        clip.write_bytes(content)
+        url = clip.as_uri()
+
+    async def load():
+        if use_async:
+            return await connector.load_from_url_async(url, media_io)
+        return connector.load_from_url(url, media_io)
+
+    if truncated:
+        with pytest.raises(ValueError, match="truncated"):
+            await load()
+        decode.assert_not_called()
+    else:
+        assert await load() is decode.return_value
+        decode.assert_called_once_with(content)
+    assert media_io.load_bytes is decode
 
 
 @pytest.mark.vllm
