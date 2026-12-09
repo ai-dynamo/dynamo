@@ -242,22 +242,31 @@ or seed the claim. When the claim does not exist or cannot be mounted, the Run's
 and the pod sets no `fsGroup`, so UID 1000 must be able to read the claim, and to write it unless
 the mount is read-only. A new volume's root directory often belongs to root with mode `0755`; in
 that case make UID 1000 its owner once, for example with `chown 1000 <mount path>` from a Pod
-that runs as root, before you seed it or attach it writable. Concurrent Runs can share one claim when its access mode allows it,
-for example `ReadWriteMany`: AISimulate writes each file atomically.
+that runs as root, before you seed it or attach it writable.
+
+Keep one writer per dataset revision until the cache is warm. AISimulate can remove a cached
+file before replacing it, so two Runs populating the same revision can interrupt each other's
+verification. Let one seed Pod or Run finish before starting other Runs that use that revision.
+Once the cache is warm, concurrent Runs can read it when the claim's access mode allows it,
+for example `ReadWriteMany`. Repeat this sequence after a planner image upgrade that pins a new
+dataset revision.
 
 Choose one of two ways to use the cache:
 
 - **Writable cache (default).** The first Run with Hugging Face access downloads the operation
   data into the claim. Later Runs read it and make no operation-data download, even with Hugging
   Face blocked. After a planner image upgrade that pins a new dataset revision, the next Run
-  downloads that revision once.
+  downloads that revision once; wait for it to finish before starting other Runs for that revision.
 - **Read-only cache.** Set `readOnly: true`. The Run Job mounts the claim read-only and sets
   `AISIM_DATA_OFFLINE=1`, so AISimulate never downloads operation data and fails when the cache is
   incomplete. The claim must hold the data that the operator's configured planner image builds.
   Seed it with that same image, and seed it again after each planner image upgrade.
 
 To seed a claim, run the planner image once where Hugging Face is reachable, with the claim
-mounted read-write. The command builds the same cache that a Run reads:
+mounted read-write. Keep `runAsUser: 1000` and `runAsNonRoot: true`: the generated AISimulate
+Run also uses UID 1000, so it can read files that the seed process makes readable only by their
+owner, including through a read-only mount. Apply any additional security settings required by
+your namespace's Pod policy. The command builds the same cache that a Run reads:
 
 ```yaml
 apiVersion: v1
