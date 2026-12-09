@@ -36,8 +36,9 @@ pub struct TrtllmParameters {
     pub subagent_affinity_auth_key: Option<String>,
     #[serde(default)]
     pub structural_tag: Option<StructuralTagParameter>,
+    /// Unset keeps the engine's default, which allows them.
     #[serde(default)]
-    pub allow_remote_media_urls: bool,
+    pub allow_remote_media_urls: Option<bool>,
 }
 
 impl TrtllmParameters {
@@ -50,7 +51,7 @@ impl TrtllmParameters {
             context_length: options.context_length,
             subagent_affinity_auth_key: options.subagent_affinity_auth_key.clone(),
             structural_tag: options.structural_tag.clone().map(Into::into),
-            allow_remote_media_urls: options.allow_remote_media_urls,
+            allow_remote_media_urls: Some(options.allow_remote_media_urls),
         }
     }
 
@@ -60,7 +61,9 @@ impl TrtllmParameters {
         options.context_length = self.context_length;
         options.subagent_affinity_auth_key = self.subagent_affinity_auth_key;
         options.structural_tag = self.structural_tag.map(Into::into);
-        options.allow_remote_media_urls = self.allow_remote_media_urls;
+        if let Some(allow) = self.allow_remote_media_urls {
+            options.allow_remote_media_urls = allow;
+        }
         options
     }
 }
@@ -127,7 +130,7 @@ mod tests {
         expected.context_length = Some(8192);
         expected.subagent_affinity_auth_key = Some("secret".to_string());
         expected.structural_tag = Some(StructuralTagFlag(None));
-        expected.allow_remote_media_urls = true;
+        expected.allow_remote_media_urls = false;
         let rebuilt = TrtllmParameters::from_options(&expected).into_options(endpoint);
         let (got, want) = (&rebuilt.transport, &expected.transport);
         assert_eq!(got.connections, want.connections);
@@ -141,6 +144,27 @@ mod tests {
             Some("secret")
         );
         assert_eq!(rebuilt.structural_tag, expected.structural_tag);
+        assert!(!rebuilt.allow_remote_media_urls);
+    }
+
+    #[test]
+    fn registry_parameters_keep_the_engine_defaults() {
+        let endpoint = GrpcEndpoint::parse("worker.example:50051", "--grpc-endpoint").unwrap();
+        let defaults = TrtllmEngineOptions::new(endpoint.clone(), "org/model".to_string());
+        let parameters = EngineParameters::from_json(r#"{"model_path": "org/model"}"#).unwrap();
+        let rebuilt = parameters
+            .deserialize::<TrtllmParameters>()
+            .unwrap()
+            .into_options(endpoint);
+        assert_eq!(
+            rebuilt.transport.connections,
+            defaults.transport.connections
+        );
+        assert_eq!(rebuilt.context_length, defaults.context_length);
+        assert_eq!(rebuilt.subagent_affinity_auth_key, None);
+        assert_eq!(rebuilt.structural_tag, None);
+        // The engine allows remote media URLs unless a host turns them off.
+        assert!(defaults.allow_remote_media_urls);
         assert!(rebuilt.allow_remote_media_urls);
     }
 
