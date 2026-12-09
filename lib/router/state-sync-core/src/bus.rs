@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(any(test, feature = "testing"))]
 use std::collections::{HashMap, VecDeque};
 
+use bytes::Bytes;
 #[cfg(any(test, feature = "testing"))]
 use dashmap::{DashMap, mapref::entry::Entry};
 use parking_lot::Mutex;
@@ -20,10 +21,19 @@ use tokio::sync::mpsc;
 use super::hlc::generate_incarnation_id;
 
 pub const DEFAULT_CHANNEL_CAPACITY: usize = 4_096;
+pub(crate) const DEFAULT_MSGPACK_ENCODE_CAPACITY: usize = 128;
 #[cfg(any(test, feature = "testing"))]
 const MAX_RECORDED_OPS: usize = 4_096;
 
-pub type SnapshotProvider = Arc<dyn Fn() -> Vec<u8> + Send + Sync>;
+pub type SnapshotProvider = Arc<dyn Fn() -> Bytes + Send + Sync>;
+
+pub(crate) fn encode_msgpack_named<T: Serialize>(
+    value: &T,
+) -> Result<Bytes, rmp_serde::encode::Error> {
+    let mut buf = Vec::with_capacity(DEFAULT_MSGPACK_ENCODE_CAPACITY);
+    rmp_serde::encode::write_named(&mut buf, value)?;
+    Ok(Bytes::from(buf))
+}
 
 /// Capabilities advertised by a [`ReplicaBus`] backend.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -40,16 +50,16 @@ pub struct BusCapabilities {
 pub enum ReplicaOp {
     Upsert {
         key: Vec<u8>,
-        payload: Vec<u8>,
+        payload: Bytes,
         ttl_ms: Option<u64>,
     },
     Delete {
         key: Vec<u8>,
-        payload: Vec<u8>,
+        payload: Bytes,
         ttl_ms: Option<u64>,
     },
     Event {
-        payload: Vec<u8>,
+        payload: Bytes,
     },
 }
 
@@ -58,11 +68,11 @@ impl ReplicaOp {
         match self {
             Self::Upsert { payload, .. }
             | Self::Delete { payload, .. }
-            | Self::Event { payload } => payload,
+            | Self::Event { payload } => payload.as_ref(),
         }
     }
 
-    pub fn into_payload(self) -> Vec<u8> {
+    pub fn into_payload(self) -> Bytes {
         match self {
             Self::Upsert { payload, .. }
             | Self::Delete { payload, .. }
@@ -95,7 +105,7 @@ pub enum EnvelopeKind {
 pub struct ReplicaEnvelope {
     pub source_id: u64,
     pub kind: EnvelopeKind,
-    pub payload: Vec<u8>,
+    pub payload: Bytes,
 }
 
 impl ReplicaEnvelope {
@@ -257,12 +267,14 @@ impl ReplicaPublisher {
         (self.publish)(op)
     }
 
-    pub fn try_publish(&self, payload: Vec<u8>) -> Result<(), ReplicaPublishError> {
-        self.try_publish_op(ReplicaOp::Event { payload })
+    pub fn try_publish(&self, payload: impl Into<Bytes>) -> Result<(), ReplicaPublishError> {
+        self.try_publish_op(ReplicaOp::Event {
+            payload: payload.into(),
+        })
     }
 
     pub fn try_publish_msgpack<T: Serialize>(&self, value: &T) -> Result<(), ReplicaMessageError> {
-        let payload = rmp_serde::to_vec_named(value)?;
+        let payload = encode_msgpack_named(value)?;
         self.try_publish(payload)?;
         Ok(())
     }
@@ -342,7 +354,7 @@ impl ReplicaChannel {
         self.publisher.try_publish_op(op)
     }
 
-    pub fn try_publish(&self, payload: Vec<u8>) -> Result<(), ReplicaPublishError> {
+    pub fn try_publish(&self, payload: impl Into<Bytes>) -> Result<(), ReplicaPublishError> {
         self.publisher.try_publish(payload)
     }
 

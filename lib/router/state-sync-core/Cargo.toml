@@ -19,6 +19,7 @@ default = []
 testing = []
 
 [dependencies]
+bytes = { workspace = true }
 dashmap = { workspace = true }
 fastrand = "2"
 parking_lot = { workspace = true }

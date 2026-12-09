@@ -20,7 +20,7 @@ use dynamo_runtime::{
     },
 };
 use dynamo_state_sync_core::{
-    BusCapabilities, ChannelSpec, EnvelopeKind, InboundItem, ReplicaBus, ReplicaBusError,
+    BusCapabilities, Bytes, ChannelSpec, EnvelopeKind, InboundItem, ReplicaBus, ReplicaBusError,
     ReplicaChannel, ReplicaEnvelope, ReplicaOp, ReplicaPublishError,
 };
 use parking_lot::Mutex;
@@ -72,7 +72,7 @@ impl Drop for BusTasks {
 pub struct EventPlaneSubjectBus {
     replica_id: u64,
     subject: &'static str,
-    outbound_tx: mpsc::Sender<Vec<u8>>,
+    outbound_tx: mpsc::Sender<Bytes>,
     inbound_rx: Mutex<Option<mpsc::Receiver<InboundItem>>>,
     dropped_inbound: Arc<AtomicU64>,
     tasks: Arc<BusTasks>,
@@ -107,7 +107,7 @@ impl EventPlaneSubjectBus {
                 let item = InboundItem::Message(ReplicaEnvelope {
                     source_id: envelope.publisher_id,
                     kind: EnvelopeKind::Delta,
-                    payload: envelope.payload.to_vec(),
+                    payload: envelope.payload,
                 });
                 if let Err(error) = handler_tx.try_send(item) {
                     let total = handler_drops.fetch_add(1, Ordering::Relaxed) + 1;
@@ -185,7 +185,7 @@ impl EventPlaneSubjectBus {
                             let item = InboundItem::Message(ReplicaEnvelope {
                                 source_id: envelope.publisher_id,
                                 kind: EnvelopeKind::Delta,
-                                payload: envelope.payload.to_vec(),
+                                payload: envelope.payload,
                             });
                             if let Err(error) = inbound_tx.try_send(item) {
                                 let total = sub_drops.fetch_add(1, Ordering::Relaxed) + 1;
@@ -211,7 +211,7 @@ impl EventPlaneSubjectBus {
             })
         };
 
-        let (outbound_tx, mut outbound_rx) = mpsc::channel::<Vec<u8>>(outbound_capacity.max(1));
+        let (outbound_tx, mut outbound_rx) = mpsc::channel::<Bytes>(outbound_capacity.max(1));
         let publisher_cancel = cancel.clone();
         let publisher_task = tokio::spawn(async move {
             loop {
@@ -222,7 +222,7 @@ impl EventPlaneSubjectBus {
                 let Some(payload) = payload else {
                     return;
                 };
-                if let Err(error) = publisher.publish_bytes(payload).await {
+                if let Err(error) = publisher.publish_bytes_ref(payload.as_ref()).await {
                     tracing::trace!(
                         %error,
                         subject,

@@ -40,6 +40,7 @@ anyhow = { workspace = true }
 arc-swap = "1.9.1"
 async-trait = { workspace = true }
 blake3 = { workspace = true }
+bytes = { workspace = true }
 dashmap = { workspace = true }
 futures = { workspace = true }
 parking_lot = { workspace = true }

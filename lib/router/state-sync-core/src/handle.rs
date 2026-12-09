@@ -6,6 +6,7 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 use std::time::Duration;
 
+use bytes::Bytes;
 use parking_lot::Mutex;
 use serde::{Serialize, de::DeserializeOwned};
 use tokio::task::JoinHandle;
@@ -13,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::bus::{
     BusCapabilities, ChannelSpec, EnvelopeKind, InboundItem, ReplicaBus, ReplicaBusError,
-    ReplicaMessageError, ReplicaOp, ReplicaPublisher, ReplicaSubscriber,
+    ReplicaMessageError, ReplicaOp, ReplicaPublisher, ReplicaSubscriber, encode_msgpack_named,
 };
 use super::hlc::{HlcClock, HlcTimestamp, HlcVersion, SystemTimeSource, TimeSource};
 
@@ -289,14 +290,14 @@ where
             spec = spec.with_snapshot_provider(Arc::new(move || {
                 let items = provider();
                 match rmp_serde::to_vec_named(&items) {
-                    Ok(bytes) => bytes,
+                    Ok(bytes) => Bytes::from(bytes),
                     Err(error) => {
                         tracing::warn!(
                             %error,
                             topic = %snap_topic,
                             "failed to encode state-sync snapshot"
                         );
-                        Vec::new()
+                        Bytes::new()
                     }
                 }
             }));
@@ -361,7 +362,18 @@ where
         value: &T,
         ttl: Option<Duration>,
     ) -> Result<(), ReplicaMessageError> {
-        let payload = rmp_serde::to_vec_named(value)?;
+        self.try_upsert_ref(key, value, ttl)
+    }
+
+    /// Variant of [`Self::try_upsert`] that serializes a borrowed wire view
+    /// (for example, a struct borrowing `&str` instead of allocating `String`).
+    pub fn try_upsert_ref<U: Serialize>(
+        &self,
+        key: impl AsRef<[u8]>,
+        value: &U,
+        ttl: Option<Duration>,
+    ) -> Result<(), ReplicaMessageError> {
+        let payload = encode_msgpack_named(value)?;
         let op = if self.inner.capabilities.supports_keys {
             ReplicaOp::Upsert {
                 key: key.as_ref().to_vec(),
@@ -381,7 +393,16 @@ where
         value: &T,
         ttl: Option<Duration>,
     ) -> Result<(), ReplicaMessageError> {
-        let payload = rmp_serde::to_vec_named(value)?;
+        self.try_delete_ref(key, value, ttl)
+    }
+
+    pub fn try_delete_ref<U: Serialize>(
+        &self,
+        key: impl AsRef<[u8]>,
+        value: &U,
+        ttl: Option<Duration>,
+    ) -> Result<(), ReplicaMessageError> {
+        let payload = encode_msgpack_named(value)?;
         let op = if self.inner.capabilities.supports_keys {
             ReplicaOp::Delete {
                 key: key.as_ref().to_vec(),

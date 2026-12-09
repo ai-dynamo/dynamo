@@ -17,6 +17,8 @@ mod hlc;
 #[cfg(test)]
 mod tests;
 
+pub use bytes::Bytes;
+
 pub use bus::{
     BusCapabilities, ChannelSpec, DEFAULT_CHANNEL_CAPACITY, EnvelopeKind, InboundItem, ReplicaBus,
     ReplicaBusError, ReplicaChannel, ReplicaEnvelope, ReplicaMessageError, ReplicaOp,
