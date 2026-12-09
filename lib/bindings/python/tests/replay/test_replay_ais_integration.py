@@ -188,6 +188,13 @@ def test_canonical_python_presets_survive_mocker_round_trip_and_replay(
     )
     expected["systems_paths"] = payload["systems_paths"]
     assert AisPerfConfig(payload).to_dict() == expected
+    expected_launch = ForwardPassPerfModelConfig(
+        **{
+            **payload,
+            "systems_paths": payload["systems_paths"] if "custom" in roots else [],
+        }
+    ).to_dict(resolve_systems_paths="custom" in roots)
+    expected_launch["systems_paths"] = list(expected_launch["systems_paths"])
     raw = {
         "engine": {
             "num_gpu_blocks": 1000,
@@ -199,10 +206,10 @@ def test_canonical_python_presets_survive_mocker_round_trip_and_replay(
         }
     }
     args = normalize_mocker_config(raw if input_kind == "mapping" else json.dumps(raw))
-    assert args["engine"]["timing_model"]["config"] == expected
+    assert args["engine"]["timing_model"]["config"] == expected_launch
     args["engine"]["num_gpu_blocks"] = 1001
     restored = normalize_mocker_config(json.dumps(args))
-    assert restored["engine"]["timing_model"]["config"] == expected
+    assert restored["engine"]["timing_model"]["config"] == expected_launch
     assert restored["engine"]["num_gpu_blocks"] == 1001
     report = run_mocker_synthetic_trace_replay(
         128, 2, 1, extra_engine_args=restored, replay_concurrency=1
