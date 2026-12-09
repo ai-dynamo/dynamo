@@ -1167,10 +1167,10 @@ impl TryFrom<NvCreateResponse> for NvCreateChatCompletionRequest {
     /// Convert a Responses request using one alias map for tools, history, and choices.
     /// Return an error for tool types or choices that Chat Completions cannot represent.
     fn try_from(resp: NvCreateResponse) -> Result<Self, Self::Error> {
-        let effective_tools = effective_response_tools(&resp)?;
+        let effective_tools = located_response_tools(&resp)?;
         let inner_tools: Vec<_> = effective_tools
             .iter()
-            .map(|tool| tool.inner.clone())
+            .map(|tool| tool.tool.inner.clone())
             .collect();
         let names = ToolNameMap::new(&inner_tools, Some(&resp.inner.input));
         let mut history_phases = HashMap::new();
@@ -1305,8 +1305,12 @@ impl TryFrom<NvCreateResponse> for NvCreateChatCompletionRequest {
                 })
                 .collect()
         });
+        let tool_locations = callable_tool_locations(&effective_tools, selected_tools.as_ref());
         let responses_tools = Some(ResponsesToolContext {
-            tools: effective_tools,
+            tools: effective_tools
+                .into_iter()
+                .map(|entry| entry.tool)
+                .collect(),
             declared_tools: resp.inner.tools.clone().unwrap_or_default(),
             native: false,
             names: fallback_names,
@@ -1316,6 +1320,7 @@ impl TryFrom<NvCreateResponse> for NvCreateChatCompletionRequest {
             history_tool_calls,
             tool_choice_name,
             selected_tools,
+            tool_locations,
         });
         Ok(NvCreateChatCompletionRequest {
             preserve_thinking: None,

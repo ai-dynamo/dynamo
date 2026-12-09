@@ -41,6 +41,7 @@ pub use watcher::{ModelUpdate, ModelWatcher};
 
 pub mod chat_input;
 pub mod engines;
+pub mod experimental;
 pub mod shared_cache;
 pub mod types;
 
