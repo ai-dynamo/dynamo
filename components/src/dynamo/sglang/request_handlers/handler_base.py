@@ -564,6 +564,8 @@ class BaseWorkerHandler(
     - Disaggregated serving support
     """
 
+    max_output_tokens: int | None = None
+
     def __init__(
         self,
         engine: sgl.Engine,
@@ -587,6 +589,7 @@ class BaseWorkerHandler(
         # LLM-specific initialization
         self.engine = engine
         self.config = config
+        self.max_output_tokens = config.dynamo_args.max_output_tokens
         self.generate_endpoint = generate_endpoint
         self.publisher = publisher
         self.shutdown_event = shutdown_event
@@ -1199,7 +1202,10 @@ class BaseWorkerHandler(
 
         grammar = guided_decoding.get("grammar")
         if grammar is not None:
-            return {"ebnf": grammar}
+            sampling_params = {"ebnf": grammar}
+            if guided_decoding.get("ebnf_full_assistant") is True:
+                sampling_params["ebnf_full_assistant"] = True
+            return sampling_params
 
         structural_tag = guided_decoding.get("structural_tag")
         if structural_tag is not None:

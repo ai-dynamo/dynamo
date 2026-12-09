@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use dynamo_backend_common::LLMEngine;
+use dynamo_backend_common::EngineKind;
 use dynamo_backend_common::direct::{DirectEngineFactory, DirectEngineOptions, DirectEngineSpec};
 use futures::FutureExt;
 
@@ -30,7 +30,7 @@ pub fn direct_engine_factory(options: DirectEngineOptions) -> DirectEngineFactor
             engine_options.bootstrap_host_fallback = BootstrapHostFallback::EndpointHost;
             let (engine, mut config) = SglangEngine::connect(engine_options).await?;
             options.apply(&mut config);
-            Ok((Arc::new(engine) as Arc<dyn LLMEngine>, config))
+            Ok((EngineKind::Llm(Arc::new(engine)), config))
         }
         .boxed()
     })

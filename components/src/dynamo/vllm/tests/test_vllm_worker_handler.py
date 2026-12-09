@@ -12,6 +12,7 @@ import base64
 import json
 import sqlite3
 from contextlib import asynccontextmanager, nullcontext
+from dataclasses import field, make_dataclass
 from types import SimpleNamespace
 from typing import Optional
 from unittest.mock import AsyncMock, MagicMock, call, patch
@@ -45,6 +46,19 @@ pytestmark = [
     pytest.mark.gpu_0,
     pytest.mark.multimodal,
 ]
+
+
+def test_supports_weight_version_spans_accepts_dataclass_default_factory(monkeypatch):
+    output = make_dataclass(
+        "CompletionOutput", [("weight_versions", list, field(default_factory=list))]
+    )
+    async_update = SimpleNamespace(update_weight_version=AsyncMock())
+    sync_update = SimpleNamespace(update_weight_version=MagicMock())
+
+    monkeypatch.setattr(mod, "CompletionOutput", output)
+
+    assert mod.supports_weight_version_spans(async_update)
+    assert not mod.supports_weight_version_spans(sync_update)
 
 
 def test_rl_weight_world_size_accepts_tensor_parallel_topology():
@@ -502,6 +516,50 @@ class TestReasoningParserForwarding:
         else:
             assert all("text" not in chunk for chunk in chunks)
             assert all("weight_versions" not in chunk for chunk in chunks)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "worker_finish_reason, finish_reason",
+        [("abort", "cancelled"), ("error: worker failed", "error: worker failed")],
+    )
+    async def test_generate_tokens_keeps_failed_terminal_without_weight_versions(
+        self, worker_finish_reason, finish_reason
+    ):
+        handler = _make_handler()
+        handler._extract_logprobs = MagicMock(return_value=(None, None))
+
+        async def fake_generate(*args, **kwargs):
+            yield SimpleNamespace(
+                outputs=[
+                    SimpleNamespace(
+                        index=0,
+                        token_ids=[],
+                        finish_reason=worker_finish_reason,
+                    )
+                ],
+                prompt_token_ids=[1],
+                prompt_logprobs=None,
+                num_cached_tokens=None,
+            )
+
+        handler.engine_client = MagicMock()
+        handler.engine_client.generate = fake_generate
+        sampling_params = mod.build_sampling_params(
+            {"stop_conditions": {"stop": ["HALT"]}, "return_weight_versions": True},
+            {},
+        )
+        [terminal] = [
+            chunk
+            async for chunk in handler.generate_tokens(
+                PatchedTokensPrompt(prompt_token_ids=[1]),
+                sampling_params,
+                "req-failed-versions",
+                return_weight_versions=True,
+            )
+        ]
+
+        assert terminal["finish_reason"] == finish_reason
+        assert "weight_versions" not in terminal
 
     @pytest.mark.asyncio
     async def test_generate_tokens_emits_sampling_mask_only_on_final_chunk(self):
@@ -1791,6 +1849,35 @@ class TestDecodeWorkerMultimodalBranching:
         # Should reach _build_prompt_from_request (not error at decode guard)
         handler._build_prompt_from_request.assert_called_once()
 
+    async def test_decode_passes_resolved_uuids_to_prompt_builder(self):
+        handler = _make_decode_handler(disaggregation_mode="AGGREGATED")
+        request = {
+            "token_ids": [1, 2, 3],
+            "multi_modal_data": {"image_url": [{"Url": "http://img.png"}]},
+            "sampling_options": {},
+            "stop_conditions": {},
+            "output_options": {},
+        }
+        mm_uuids = {"image": ["a" * 64]}
+        handler._multimodal_request_processor.prepare_input = AsyncMock(
+            return_value=PreparedMultimodalInput(
+                request=request,
+                multi_modal_data={"image": object()},
+                mm_processor_kwargs=None,
+                mm_uuids=mm_uuids,
+            )
+        )
+        handler._build_prompt_from_request = MagicMock(
+            side_effect=RuntimeError("test stop")
+        )
+
+        with pytest.raises(RuntimeError, match="test stop"):
+            async for _ in handler._generate_token_mode(request, MagicMock(), "req-1"):
+                pass
+
+        call = handler._build_prompt_from_request.call_args
+        assert call.kwargs["mm_uuids"] is mm_uuids
+
     async def test_aggregated_mode_calls_extract_multimodal_data(self):
         """Aggregated mode delegates media loading to the shared processor."""
         handler = _make_decode_handler(disaggregation_mode="AGGREGATED")
@@ -2172,12 +2259,14 @@ async def test_prefill_delegates_mode_policy_to_shared_processor():
     prepared_request = {"token_ids": [9, 10]}
     multi_modal_data = {"image": object()}
     mm_processor_kwargs = {"max_pixels": 4096}
+    mm_uuids = {"image": ["a" * 64]}
     processor = SimpleNamespace(
         prepare_input=AsyncMock(
             return_value=PreparedMultimodalInput(
                 request=prepared_request,
                 multi_modal_data=multi_modal_data,
                 mm_processor_kwargs=mm_processor_kwargs,
+                mm_uuids=mm_uuids,
             )
         )
     )
@@ -2204,6 +2293,7 @@ async def test_prefill_delegates_mode_policy_to_shared_processor():
         multi_modal_data,
         log_prefix="Prefill ",
         mm_processor_kwargs=mm_processor_kwargs,
+        mm_uuids=mm_uuids,
     )
 
 

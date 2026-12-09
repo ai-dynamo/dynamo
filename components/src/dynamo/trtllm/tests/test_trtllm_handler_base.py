@@ -25,7 +25,7 @@ if not torch.cuda.is_available():
         allow_module_level=True,
     )
 from tensorrt_llm.executor.request import DEFAULT_REQUEST_PRIORITY
-from tensorrt_llm.executor.utils import RequestError
+from tensorrt_llm.executor.utils import EngineDeadError, RequestError
 from tensorrt_llm.llmapi import DisaggregatedParams
 from tensorrt_llm.llmapi.llm import SamplingParams
 from tensorrt_llm.llmapi.llm_args import WaitingQueuePolicy
@@ -439,6 +439,7 @@ class TestDeferredAbortGuard:
 
     def _make_handler(self) -> HandlerBase:
         config = MagicMock()
+        config.max_output_tokens = None
         config.shutdown_event = None
         config.conversation_affinity = False
         return _ConcreteHandler(config)
@@ -648,6 +649,7 @@ class TestMultimodalGuard:
 
     def _make_handler(self, multimodal_processor=None) -> HandlerBase:
         config = MagicMock()
+        config.max_output_tokens = None
         config.multimodal_processor = multimodal_processor
         config.shutdown_event = None
         config.conversation_affinity = False
@@ -730,6 +732,7 @@ class TestPrefillPromptMetadata:
 
     def _make_handler(self) -> HandlerBase:
         config = MagicMock()
+        config.max_output_tokens = None
         config.multimodal_processor = MagicMock()
         config.shutdown_event = None
         config.conversation_affinity = False
@@ -802,6 +805,7 @@ class TestDisaggRequestId:
 
     def _make_prefill_handler(self, machine_id: int = 42) -> HandlerBase:
         config = MagicMock()
+        config.max_output_tokens = None
         config.shutdown_event = None
         config.disagg_machine_id = machine_id
         config.conversation_affinity = False
@@ -811,6 +815,7 @@ class TestDisaggRequestId:
 
     def _make_decode_handler(self) -> HandlerBase:
         config = MagicMock()
+        config.max_output_tokens = None
         config.shutdown_event = None
         handler = _ConcreteHandler(config)
         handler.disaggregation_mode = DisaggregationMode.DECODE
@@ -962,8 +967,48 @@ class TestGenerateLocally:
     at DEFAULT_REQUEST_PRIORITY (0.5) otherwise.
     """
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("requested", [None, 512, 131072, 131073, 1000000])
+    async def test_output_ceiling_reaches_engine(self, requested):
+        handler = self._make_handler()
+        handler.max_output_tokens = 131072
+        handler.default_sampling_params = SamplingParams(max_tokens=131072)
+        result = self._make_mock_generation_result()
+        handler.engine.llm.generate_async = MagicMock(return_value=result)
+        request = {
+            "token_ids": [1, 2, 3],
+            "stop_conditions": {"max_tokens": requested, "ignore_eos": True},
+            "sampling_options": {},
+        }
+        chunks = [
+            chunk
+            async for chunk in handler.generate_locally(request, self._make_context())
+        ]
+        assert chunks
+        params = handler.engine.llm.generate_async.call_args.kwargs["sampling_params"]
+        assert params.max_tokens == (
+            131072 if requested is None else min(requested, 131072)
+        )
+        assert params.ignore_eos is True
+
+    @pytest.mark.asyncio
+    async def test_output_ceiling_rejects_floor_before_engine_submission(self):
+        handler = self._make_handler()
+        handler.max_output_tokens = 131072
+        handler.default_sampling_params = SamplingParams(max_tokens=131072)
+        request = {
+            "token_ids": [1, 2, 3],
+            "stop_conditions": {"max_tokens": 1000000, "min_tokens": 131073},
+            "sampling_options": {},
+        }
+        with pytest.raises(InvalidArgument):
+            async for _ in handler.generate_locally(request, self._make_context()):
+                pass
+        handler.engine.llm.generate_async.assert_not_called()
+
     def _make_handler(self) -> HandlerBase:
         config = MagicMock()
+        config.max_output_tokens = None
         config.shutdown_event = None
         config.disaggregation_mode = DisaggregationMode.AGGREGATED
         config.conversation_affinity = False
@@ -973,6 +1018,7 @@ class TestGenerateLocally:
         handler.additional_metrics = None
         handler.max_seq_len = None
         handler.default_sampling_params = MockSamplingParams()
+        handler.engine.get_health_check_fatal_error.return_value = None
         return handler
 
     def _make_mock_generation_result(self, prompt_logprobs=None):
@@ -1805,6 +1851,40 @@ class TestGenerateLocally:
 
     @pytest.mark.asyncio
     @pytest.mark.core
+    @pytest.mark.parametrize("shutdown_started", [False, True])
+    async def test_presubmit_request_error_after_engine_death_is_migratable(
+        self, shutdown_started
+    ):
+        """A submission refused because the engine already died migrates the
+        request instead of returning 400, and starts the worker exit once."""
+        handler = self._make_handler()
+        fatal_error = RuntimeError("CUDA error: unspecified launch failure")
+        if not shutdown_started:
+            handler.engine.get_health_check_fatal_error.return_value = fatal_error
+        error = RequestError("CUDA error: unspecified launch failure")
+        handler.engine.llm.generate_async = MagicMock(side_effect=error)
+        handler._initiate_shutdown = mock.AsyncMock()
+        if shutdown_started:
+            handler._end_request_on_engine_death("earlier-request", fatal_error)
+            await handler._engine_death_shutdown
+
+        request = {
+            "token_ids": [1, 2, 3],
+            "stop_conditions": {"max_tokens": 10},
+            "sampling_options": {},
+        }
+        with pytest.raises(EngineShutdown) as exc_info:
+            async for _ in handler.generate_locally(request, self._make_context()):
+                pass
+
+        assert exc_info.value.__cause__ is error
+        await handler._engine_death_shutdown
+        handler._initiate_shutdown.assert_awaited_once_with(
+            fatal_error if shutdown_started else error
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.core
     async def test_long_encoder_prompt_reaches_engine(self):
         """Let the engine validate decoder length after encoder preprocessing."""
         handler = self._make_handler()
@@ -1947,6 +2027,93 @@ class TestGenerateLocally:
     @pytest.mark.asyncio
     @pytest.mark.core
     @pytest.mark.parametrize(
+        "yield_token", [False, True], ids=["before-token", "after-token"]
+    )
+    @pytest.mark.parametrize(
+        "error, engine_fatal_error, shutdown_started",
+        [
+            (
+                RequestError(
+                    "Event loop terminated with error: void "
+                    "tensorrt_llm::batch_manager::kv_cache_manager::KVCacheManager::"
+                    "discardPendingStats(): KV cache manager is unusable. "
+                    "CUDA driver error: 719 (unspecified launch failure)"
+                ),
+                None,
+                False,
+            ),
+            (
+                RequestError("request failed"),
+                RuntimeError("CUDA error: unspecified launch failure"),
+                False,
+            ),
+            (EngineDeadError(RuntimeError("MPI worker rank 0 exited")), None, False),
+            (
+                RuntimeError("executor failed"),
+                RuntimeError("CUDA error: unspecified launch failure"),
+                False,
+            ),
+            (RequestError("request failed"), None, True),
+            (RuntimeError("executor failed"), None, True),
+        ],
+        ids=[
+            "event-loop-error",
+            "engine-fatal-state",
+            "engine-dead-error",
+            "catch-all-fatal-state",
+            "request-error-after-shutdown",
+            "catch-all-after-shutdown",
+        ],
+    )
+    async def test_engine_death_during_iteration_is_migratable(
+        self, error, engine_fatal_error, shutdown_started, yield_token
+    ):
+        """An engine-level failure ends the request with EngineShutdown, which
+        the frontend migrates, and starts the worker exit once."""
+        handler = self._make_handler()
+        handler.engine.get_health_check_fatal_error.return_value = engine_fatal_error
+        token_result = self._make_mock_generation_result_sequence([[], []])
+        generation_result = MagicMock()
+        generation_result.abort = MagicMock()
+
+        async def raise_during_iteration(self_mock):
+            if yield_token:
+                async for result in token_result:
+                    yield result
+                    break
+            raise error
+
+        generation_result.__aiter__ = raise_during_iteration
+        handler.engine.llm.generate_async = MagicMock(return_value=generation_result)
+        handler._initiate_shutdown = mock.AsyncMock()
+        fatal_error = RuntimeError("earlier engine failure")
+        if shutdown_started:
+            handler._end_request_on_engine_death("earlier-request", fatal_error)
+            await handler._engine_death_shutdown
+
+        request = {
+            "token_ids": [1, 2, 3],
+            "stop_conditions": {"max_tokens": 10},
+            "sampling_options": {},
+        }
+        chunks = []
+        with pytest.raises(EngineShutdown) as exc_info:
+            async for chunk in handler.generate_locally(request, self._make_context()):
+                chunks.append(chunk)
+
+        assert [chunk["token_ids"] for chunk in chunks] == (
+            [[42]] if yield_token else []
+        )
+        assert all("finish_reason" not in chunk for chunk in chunks)
+        assert exc_info.value.__cause__ is error
+        await handler._engine_death_shutdown
+        handler._initiate_shutdown.assert_awaited_once_with(
+            fatal_error if shutdown_started else error
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.core
+    @pytest.mark.parametrize(
         "error_msg",
         [
             'Guided decoding error: [12:00:00] json_schema_converter.cc:1: Unsupported type "invalid_type"',
@@ -2074,16 +2241,13 @@ class TestGenerateLocally:
             "sampling_options": {},
         }
         try:
-            chunks = [
-                chunk
-                async for chunk in handler.generate_locally(
-                    request, self._make_context()
-                )
-            ]
+            with pytest.raises(EngineShutdown):
+                async for _ in handler.generate_locally(request, self._make_context()):
+                    pass
+            await handler._engine_death_shutdown
         finally:
             release.set()
 
-        assert chunks == [{"finish_reason": {"error": str(error)}, "token_ids": []}]
         assert exit_calls == [1]
         handler.runtime.shutdown.assert_called_once()
         engine.shutdown.assert_not_called()
@@ -2513,6 +2677,7 @@ class TestConversationAffinity:
         dp_rank_source: str = "engine",
     ) -> HandlerBase:
         config = MagicMock()
+        config.max_output_tokens = None
         config.shutdown_event = None
         config.disaggregation_mode = DisaggregationMode.AGGREGATED
         config.conversation_affinity = False
@@ -2805,6 +2970,7 @@ class TestEngineIdMapLogging:
 
     def _make_handler(self) -> HandlerBase:
         config = MagicMock()
+        config.max_output_tokens = None
         config.shutdown_event = None
         config.disaggregation_mode = DisaggregationMode.AGGREGATED
         config.conversation_affinity = False
