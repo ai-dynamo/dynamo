@@ -369,7 +369,6 @@ def compare_runs(
         cp = candidate_map[key]
 
         if not bp.aiperf or not cp.aiperf:
-            # No verdict without measurements on both sides.
             print(
                 f"{'c' + str(key[0]) + '_isl' + str(key[1]):>20} "
                 f"{_ms_cell(bp.aiperf, 'ttft_p50_ms')} "
