@@ -709,10 +709,12 @@ jobs:
       # CI only: the DGDR deploy tests run this image, so their pods do not
       # download the AISim op-latency tables from Hugging Face. See the
       # planner_aisim_data stage in container/Dockerfile.test. If this step
-      # fails, the other planner jobs still run, and the DGDR image copy fails.
+      # fails, a rerun of this job builds it again, and the cache mount keeps
+      # the files that are already downloaded.
       - name: Build and Push AISim Data Image
         if: ${{ inputs.aisim_data_image && inputs.target == 'planner' && inputs.push_image && !inputs.compliance_only }}
-        continue-on-error: true
+        # Keep a slow Hugging Face download within the job's own time limit.
+        timeout-minutes: 20
         shell: bash
         env:
           IMAGE_URI: ${{ steps.calculate-target-tag.outputs.image_uri }}
