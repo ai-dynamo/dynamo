@@ -28,11 +28,14 @@ tests in this directory that guard it.
   KV-routed. Guarded by `pending_target_still_serves_query_only_requests`,
   `conditional_disagg_query_only_forwards_to_decode_host`, and
   `instance_annotation_does_not_bypass_prefill_on_executing_routes`.
-- **An encoder export that must be consumed reaches a prefill worker.** Such a
-  request never takes the conditional bypass, never passes through to decode,
-  and its prefill is not linked to the client's cancellation. Guarded by
-  `retired_prefill_enforces_handoff_consumption_policy` and
-  `nonreleasable_handoff_survives_late_client_cancellation`.
+- **An encoder export that must be consumed never takes the conditional
+  bypass**, and its prefill is not linked to the client's cancellation.
+  Guarded by `nonreleasable_handoff_survives_late_client_cancellation`.
+- **An export passes through to decode unless the prefill set requires it.**
+  With no prefill target, a request with an export fails only when the
+  prefill set advertised `requires_encoder_result`; otherwise it passes
+  through like any other request. Guarded by
+  `retired_prefill_enforces_handoff_consumption_policy`.
 - **Clients cannot request a conditional bypass.** Strip
   `x-bypass-remote-prefill` from incoming annotations before any policy runs.
   No test guards this. Add one if you touch that code.

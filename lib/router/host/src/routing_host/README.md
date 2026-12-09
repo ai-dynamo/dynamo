@@ -43,7 +43,7 @@ do not fit the mode.
 | `kv_router` | Required | Rejected |
 | `load_context` | Optional (the `KvRouter` owns the client) | Required |
 | `affinity_coordinator` | Optional | Optional |
-| `lora` | Rejected. The `KvRouter` takes the request's LoRA name as a selection input instead | `RoundRobin` and `Random` only, and not together with session affinity |
+| `lora_policy` (or the legacy `lora`) | Rejected. The `KvRouter` takes the request's LoRA name as a selection input instead | `RoundRobin` and `Random` only, and not together with session affinity |
 | `multimodal_cache` | Not used | `DeviceAwareWeighted` |
 | `dispatch` | Optional: sends through the given hop instead of the request plane, for a host that does not send requests itself, such as a gateway endpoint picker, or a test | Same |
 
@@ -54,7 +54,7 @@ do not fit the mode.
 | `generate` | The pipeline's terminal engine: select, book, send. | The response stream releases the booking when it ends. |
 | `generate` with `query_instance_id` | An advisory lookup. | Nothing: it selects with `Query` admission and returns the selection as `routing_data` without sending. |
 | `plan_route`, then `dispatch_route` | A stage router that books before it sends, such as the prefill hop. | The `RoutePlan` owns the booking until `dispatch_route` moves it into the request guard, or until `abort`. |
-| `preview_kv_route`, then `plan_kv_route_from_preview`, then `dispatch_kv_plan` | Conditional disaggregation: decide from a decode preview before booking anything. | A `RoutePreview` holds nothing. The plan made from it books the previewed worker. |
+| `preview_kv_route`, then `plan_kv_route_from_preview`, then `dispatch_kv_plan_with_validation` | Conditional disaggregation: decide from a decode preview before booking anything. | A `RoutePreview` holds nothing. The plan made from it books the previewed worker. A failed validation releases it. |
 | `prefill_worker_busy` | The conditional-disaggregation prefill-load probe. | Nothing. |
 | `kv_router()` | Direct `KvRouter` queries, such as the EPP's prefill reservation. | Whatever the caller books there. |
 
@@ -66,8 +66,10 @@ How a KV route runs:
    the affinity hold, and the classifier lifecycle.
 2. **Prepare** (through `dispatch_route` only). `prepare` runs once, with the booked worker. If
    it fails, the plan is aborted and the request never counts as started.
-3. **Dispatch.** The request guard takes over the booking and records the routing decision. The
-   request is sent to the booked worker exactly; there is no transport fallback.
+3. **Dispatch.** The request guard takes over the booking and records the routing decision.
+   `dispatch_kv_plan_with_validation` then runs its `validate` step; a failure aborts the
+   guard and the request is not sent. The request is sent to the booked worker exactly; there
+   is no transport fallback.
 4. **Release.** Stream end, an error, or a drop releases the booking. `attempt_release()`
    gives an early-release handle, which Migration uses to free a prefill booking before it
    retries.

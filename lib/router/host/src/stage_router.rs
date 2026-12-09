@@ -41,9 +41,18 @@ pub(crate) trait StageRouter: Send + Sync {
     async fn schedule(&self, request: &SingleIn<PreprocessedRequest>) -> Result<Self::Plan>;
 
     /// Look at the next stage for this request without dispatching anything.
+    // No caller yet: `PrefillRouter::generate` calls the inherent
+    // `preview_decode`, whose future is not boxed.
+    #[allow(dead_code)]
     async fn preview(&self, request: &SingleIn<PreprocessedRequest>) -> Result<Self::Preview>;
 
     /// Send `request` as `plan` says.
+    ///
+    /// The method takes no client context, so an implementation cannot tie
+    /// the stage's request to the cancellation of the client request it
+    /// serves. `PrefillRouter`'s implementation sends a prefill that the
+    /// client cannot cancel; a caller that needs that link uses
+    /// `PrefillRouter::dispatch_prefill` with the client's context.
     // No caller yet: `PrefillRouter::generate` calls `dispatch_prefill`
     // directly, to link the prefill to the client's cancellation.
     #[allow(dead_code)]

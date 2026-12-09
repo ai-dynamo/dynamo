@@ -29,7 +29,6 @@ use crate::{
     encoder_router::EncoderResultReleaseSupported,
     routing_host::cancelled_error,
     session_affinity::{AffinityTarget, SessionAffinityMode},
-    stage_router::StageRouter,
     worker_set_target::{RouterTargetState, WorkerSetTarget, WorkerSetTargetId},
 };
 use dynamo_frontend_protocols::response_merge::{
@@ -455,14 +454,17 @@ impl
     ///    conditional-disagg policy below may add it. Remember whether the
     ///    client listed it, to echo it on a bypass.
     /// 2. Worker lookups (`query_instance_id` under KV routing) go straight
-    ///    to decode.
+    ///    to decode. A request whose releasable encoder export outlived its
+    ///    client is cancelled here.
     /// 3. Activation gate: `Pending` fails closed with a migratable error,
-    ///    `Untargeted` passes through to decode unchanged, `Active` continues.
+    ///    `Untargeted` passes through to decode unless the request carries an
+    ///    encoder export that needs a prefill worker, `Active` continues.
     ///    The request's LoRA policy must allow a prefill stage, and Direct
     ///    routing mode then requires a preselected prefill worker.
-    /// 4. Conditional disagg, when enabled: [`StageRouter::preview`] decides
-    ///    whether the request stays on its decode worker. If it does, the
-    ///    admitted decode plan is dispatched without a prefill hop.
+    /// 4. Conditional disagg, when enabled: `preview_decode` (the body of
+    ///    `StageRouter::preview`) decides whether the request stays on its
+    ///    decode worker. If it does, the admitted decode plan is dispatched
+    ///    without a prefill hop.
     /// 5. Otherwise `prefill_and_decode` selects the prefill worker,
     ///    dispatches to it, waits for prefill as far as decode needs, and
     ///    sends the decode leg.
@@ -504,9 +506,12 @@ impl
 
         let passthrough_phase = req.phase();
         let request = context.map(|_| req);
-        // Skip the boxed trait call when conditional disagg is off.
-        if self.conditional_disagg_policy.is_enabled()
-            && let PrefillPreview::LocalDecode(decision) = self.preview(&request).await?
+        // Call the inherent method, not `StageRouter::preview`: the trait
+        // call would box its future and recompute `handoff` and
+        // `requires_prefill` on every request.
+        if let PrefillPreview::LocalDecode(decision) = self
+            .preview_decode(&request, handoff, requires_prefill)
+            .await?
         {
             return self
                 .dispatch_local_decode(request, decision, client_requested_bypass_marker)
@@ -1541,6 +1546,7 @@ mod tests {
 
     #[tokio::test]
     async fn schedule_selects_a_built_in_prefill_worker() {
+        use crate::stage_router::StageRouter;
         use dynamo_runtime::{DistributedRuntime, Runtime, distributed::DistributedConfig};
 
         let runtime = Runtime::from_current().unwrap();
