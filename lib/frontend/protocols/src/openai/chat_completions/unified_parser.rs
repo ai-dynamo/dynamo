@@ -3145,16 +3145,7 @@ impl ChoiceState {
         emit_tool_calls: bool,
         finish_reason: Option<FinishReason>,
     ) -> Vec<ChatChoiceStream> {
-        let only_abandonment = finish_reason.is_none()
-            && deltas.len() == 1
-            && matches!(
-                deltas.first(),
-                Some(UnifiedParserEvent::ToolCallAbandoned { .. })
-            );
         let deltas = self.complete_only_kimi_native_tool_calls(deltas);
-        if only_abandonment {
-            return Vec::new();
-        }
         self.message_boundaries.clear();
         let terminal_tool_call_delta = finish_reason_closes_tool_calls(finish_reason.as_ref());
         // Queued reasoning belongs to its earlier source response. Coalescing it
@@ -7296,6 +7287,65 @@ pub(crate) mod tests {
             serde_json::json!({"path":"ok"})
         );
         assert_eq!(state.opened_calls, HashSet::from([0]));
+    }
+
+    #[test]
+    fn kimi_abandonment_only_chunk_preserves_source_logprobs() {
+        let mut state = ChoiceState::new(
+            KIMI_K3_UNIFIED_FAMILY,
+            &[],
+            UnifiedParserStartingState::None,
+            UnifiedToolOutputMode::Native,
+            true,
+            ArgumentFraming::default(),
+        )
+        .unwrap();
+        let buffered = state.choices_for(
+            &empty_choice(0),
+            vec![partial_call_delta(0, Some("abandoned"), "{\"path\":")],
+            true,
+            None,
+        );
+        assert!(buffered.is_empty());
+        assert_eq!(state.pending_kimi_native_tool_calls.len(), 1);
+
+        let mut source = empty_choice(0);
+        source.logprobs = Some(
+            serde_json::from_value(serde_json::json!({
+                "content": [{
+                    "token": "retry",
+                    "logprob": -0.5,
+                    "bytes": [114, 101, 116, 114, 121],
+                    "top_logprobs": []
+                }],
+                "refusal": null
+            }))
+            .unwrap(),
+        );
+        let expected_logprobs = source.logprobs.clone();
+
+        let choices = state.choices_for(
+            &source,
+            vec![UnifiedParserEvent::ToolCallAbandoned { tool_index: 0 }],
+            true,
+            None,
+        );
+
+        assert_eq!(choices.len(), 1);
+        assert_eq!(choices[0].index, 0);
+        assert_eq!(choices[0].logprobs, expected_logprobs);
+        assert_eq!(choices[0].finish_reason, None);
+        assert!(state.pending_kimi_native_tool_calls.is_empty());
+        assert_eq!(state.next_tool_index, 0);
+
+        let without_logprobs = state.choices_for(
+            &empty_choice(0),
+            vec![UnifiedParserEvent::ToolCallAbandoned { tool_index: 0 }],
+            true,
+            None,
+        );
+        assert!(without_logprobs.is_empty());
+        assert_eq!(state.next_tool_index, 0);
     }
 
     #[test]
