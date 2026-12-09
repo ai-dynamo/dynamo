@@ -478,6 +478,11 @@ managed KAI Scheduler, use the bundled version as the reference and retain the
 [KAI staleness setting](#v150) when using Grove's KAI backend.
 For KAI Scheduler upgrades, see the [KAI Scheduler migration guides](https://github.com/kai-scheduler/KAI-Scheduler/blob/main/docs/migrationguides/README.md).
 
+KAI Scheduler `v0.19.1` defaults to `NonMemoryEnforced` GPU sharing. If GPU
+sharing should stay disabled, set `global.gpuSharingMode: Disabled` in the KAI
+chart values. For bundled KAI, place this under `kai-scheduler.global` in the
+Dynamo platform values. See the [KAI Scheduler GPU sharing guide](https://github.com/kai-scheduler/KAI-Scheduler/blob/v0.19.1/docs/gpu-sharing/README.md).
+
 ### v1.7.0
 
 #### Deployment Tool Compatibility
