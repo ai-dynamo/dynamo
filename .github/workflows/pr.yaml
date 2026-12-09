@@ -746,6 +746,8 @@ jobs:
       inline_compliance: true
       artifact_retention_days: '7'
       build_timeout_minutes: 60
+      # The DGDR deploy tests run the -aisim-data image; see planner-copy-to-acr.
+      aisim_data_image: ${{ needs.changed-files.outputs.operator == 'true' || needs.changed-files.outputs.dgdr == 'true' }}
       # OSRB CSV diff baseline: the target branch selects the rule, while the
       # merge-base pins PR->main diffs to the PR's fork point.
       diff_event_context: pr
@@ -1291,7 +1293,9 @@ jobs:
       needs.planner-build.result == 'success'
     uses: $/.github/workflows/shared-copy.yml
     with:
-      target_tag_plain: ${{ needs.planner-build.outputs.target_tag_plain }}
+      # Only the DGDR deploy tests use this copy. The CI-only -aisim-data image
+      # holds the AISim tables, so their pods do not download them.
+      target_tag_plain: ${{ needs.planner-build.outputs.target_tag_plain }}-aisim-data
       target_image: ai-dynamo/dynamo-planner
       cuda_version: '[""]'
       override_arch: amd64 # Deploy tests only use AMD64 images.
