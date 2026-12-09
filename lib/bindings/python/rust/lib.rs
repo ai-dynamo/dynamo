@@ -435,6 +435,7 @@ fn register_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(run_slot_tracker, m)?)?;
     m.add_function(wrap_pyfunction!(run_select_service, m)?)?;
     m.add_function(wrap_pyfunction!(llm::entrypoint::make_engine, m)?)?;
+    m.add_function(wrap_pyfunction!(llm::replay::run_mocker_offline_replay, m)?)?;
     m.add_function(wrap_pyfunction!(llm::replay::run_mocker_trace_replay, m)?)?;
     m.add_function(wrap_pyfunction!(
         llm::replay::run_mocker_synthetic_trace_replay,
@@ -877,6 +878,13 @@ fn register_model<'p>(
         }
     }
 
+    let is_actions = model_type.inner.supports_actions();
+    if is_actions && !matches!(model_input, ModelInput::Text) {
+        return Err(PyValueError::new_err(
+            "register_model: ModelType.Actions requires ModelInput.Text (frames pass through opaque)",
+        ));
+    }
+
     let model_input = match model_input {
         ModelInput::Text => dynamo_model_card::model_type::ModelInput::Text,
         ModelInput::Tokens => dynamo_model_card::model_type::ModelInput::Tokens,
@@ -1005,7 +1013,13 @@ fn register_model<'p>(
         // These model types handle model loading internally. External adapters can
         // opt into the same minimal card without resolving local or HF assets.
         // Ordinary audio registrations retain the builder's metadata and checksum.
-        if is_tensor_based || is_images || is_videos || is_realtime || skip_model_assets {
+        if is_tensor_based
+            || is_images
+            || is_videos
+            || is_realtime
+            || is_actions
+            || skip_model_assets
+        {
             let model_name = model_name.unwrap_or_else(|| source_path.clone());
             let mut card =
                 dynamo_model_card::model_card::ModelDeploymentCard::with_name_only(&model_name);
@@ -1027,15 +1041,13 @@ fn register_model<'p>(
             card.worker_type = worker_type_value;
             card.needs = needs_value.clone();
             card.user_data = user_data_json;
-            // The audio handler resolves aliases to the primary model name.
-            // Preserve the existing alias behavior for other minimal-card types.
-            if is_audios {
+            if is_audios || is_actions {
                 card.set_aliases(model_aliases);
             } else if !model_aliases.is_empty() {
                 tracing::warn!(
                     model_name = %model_name,
                     "Ignoring served-model-name aliases: not supported for \
-                     non-audio minimal model cards"
+                     this minimal model card"
                 );
             }
 
@@ -1443,6 +1455,10 @@ impl ModelType {
     #[classattr]
     const Realtime: Self = ModelType {
         inner: dynamo_model_card::model_type::ModelType::Realtime,
+    };
+    #[classattr]
+    const Actions: Self = ModelType {
+        inner: dynamo_model_card::model_type::ModelType::Actions,
     };
     #[classattr]
     const Classify: Self = ModelType {
@@ -2363,29 +2379,7 @@ impl Client {
         annotated: Option<bool>,
         context: Option<context::Context>,
     ) -> PyResult<Bound<'p, PyAny>> {
-        let request: rmpv::Value = pythonize::depythonize(&request.into_bound(py))?;
-        let request_ctx = create_request_context(request, &context);
-        let annotated = annotated.unwrap_or(false);
-
-        let (tx, rx) = tokio::sync::mpsc::channel(32);
-        let client = self.router.clone();
-
-        crate::future_into_py(py, async move {
-            let stream = match context {
-                Some(context) => {
-                    // Always instrument with appropriate span (none if no trace context)
-                    let span = get_span_for_context(&context, "round_robin");
-                    client
-                        .round_robin(request_ctx)
-                        .instrument(span)
-                        .await
-                        .map_err(to_pyerr)?
-                }
-                _ => client.round_robin(request_ctx).await.map_err(to_pyerr)?,
-            };
-            tokio::spawn(process_stream(stream, tx));
-            Ok(AsyncResponseStream::new(rx, annotated))
-        })
+        self.route_request(py, request, annotated, context, ClientRoute::RoundRobin)
     }
 
     /// Send a request to a random endpoint.
@@ -2397,29 +2391,7 @@ impl Client {
         annotated: Option<bool>,
         context: Option<context::Context>,
     ) -> PyResult<Bound<'p, PyAny>> {
-        let request: rmpv::Value = pythonize::depythonize(&request.into_bound(py))?;
-        let request_ctx = create_request_context(request, &context);
-        let annotated = annotated.unwrap_or(false);
-
-        let (tx, rx) = tokio::sync::mpsc::channel(32);
-        let client = self.router.clone();
-
-        crate::future_into_py(py, async move {
-            let stream = match context {
-                Some(context) => {
-                    // Always instrument with appropriate span (none if no trace context)
-                    let span = get_span_for_context(&context, "random");
-                    client
-                        .random(request_ctx)
-                        .instrument(span)
-                        .await
-                        .map_err(to_pyerr)?
-                }
-                _ => client.random(request_ctx).await.map_err(to_pyerr)?,
-            };
-            tokio::spawn(process_stream(stream, tx));
-            Ok(AsyncResponseStream::new(rx, annotated))
-        })
+        self.route_request(py, request, annotated, context, ClientRoute::Random)
     }
 
     /// Send a request using device-aware weighted routing.
@@ -2435,31 +2407,13 @@ impl Client {
         annotated: Option<bool>,
         context: Option<context::Context>,
     ) -> PyResult<Bound<'p, PyAny>> {
-        let request: rmpv::Value = pythonize::depythonize(&request.into_bound(py))?;
-        let request_ctx = create_request_context(request, &context);
-        let annotated = annotated.unwrap_or(false);
-
-        let (tx, rx) = tokio::sync::mpsc::channel(32);
-        let client = self.router.clone();
-
-        crate::future_into_py(py, async move {
-            let stream = match context {
-                Some(context) => {
-                    let span = get_span_for_context(&context, "device_aware_weighted");
-                    client
-                        .device_aware_weighted(request_ctx)
-                        .instrument(span)
-                        .await
-                        .map_err(to_pyerr)?
-                }
-                _ => client
-                    .device_aware_weighted(request_ctx)
-                    .await
-                    .map_err(to_pyerr)?,
-            };
-            tokio::spawn(process_stream(stream, tx));
-            Ok(AsyncResponseStream::new(rx, annotated))
-        })
+        self.route_request(
+            py,
+            request,
+            annotated,
+            context,
+            ClientRoute::DeviceAwareWeighted,
+        )
     }
 
     /// Directly send a request to a specific endpoint.
@@ -2472,57 +2426,116 @@ impl Client {
         annotated: Option<bool>,
         context: Option<context::Context>,
     ) -> PyResult<Bound<'p, PyAny>> {
+        self.route_request(
+            py,
+            request,
+            annotated,
+            context,
+            ClientRoute::Direct(instance_id),
+        )
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ClientRoute {
+    RoundRobin,
+    Random,
+    DeviceAwareWeighted,
+    /// The destination instance, which the client span also records.
+    Direct(u64),
+}
+
+impl ClientRoute {
+    fn span(self, context: &context::Context) -> tracing::Span {
+        match self {
+            Self::RoundRobin => get_span_for_context(context, "round_robin"),
+            Self::Random => get_span_for_context(context, "random"),
+            Self::DeviceAwareWeighted => get_span_for_context(context, "device_aware_weighted"),
+            Self::Direct(instance_id) => {
+                get_span_for_direct_context(context, "direct", &instance_id.to_string())
+            }
+        }
+    }
+
+    async fn dispatch(
+        self,
+        router: &rs::pipeline::PushRouter<rmpv::Value, RsAnnotated<rmpv::Value>>,
+        request: SingleIn<rmpv::Value>,
+    ) -> anyhow::Result<ManyOut<RsAnnotated<rmpv::Value>>> {
+        match self {
+            Self::RoundRobin => router.round_robin(request).await,
+            Self::Random => router.random(request).await,
+            Self::DeviceAwareWeighted => router.device_aware_weighted(request).await,
+            Self::Direct(instance_id) => router.direct(request, instance_id).await,
+        }
+    }
+}
+
+impl Client {
+    // The request converts before the future is created, so a conversion error raises
+    // at the call rather than at the await.
+    fn route_request<'p>(
+        &self,
+        py: Python<'p>,
+        request: Py<PyAny>,
+        annotated: Option<bool>,
+        context: Option<context::Context>,
+        route: ClientRoute,
+    ) -> PyResult<Bound<'p, PyAny>> {
         let request: rmpv::Value = pythonize::depythonize(&request.into_bound(py))?;
         let request_ctx = create_request_context(request, &context);
         let annotated = annotated.unwrap_or(false);
 
-        let (tx, rx) = tokio::sync::mpsc::channel(32);
         let client = self.router.clone();
 
         crate::future_into_py(py, async move {
             let stream = match context {
+                // Always instrument with appropriate span (none if no trace context)
                 Some(context) => {
-                    // Always instrument with appropriate span (none if no trace context)
-                    let span =
-                        get_span_for_direct_context(&context, "direct", &instance_id.to_string());
-                    client
-                        .direct(request_ctx, instance_id)
-                        .instrument(span)
+                    route
+                        .dispatch(&client, request_ctx)
+                        .instrument(route.span(&context))
                         .await
-                        .map_err(to_pyerr)?
                 }
-                _ => client
-                    .direct(request_ctx, instance_id)
-                    .await
-                    .map_err(to_pyerr)?,
-            };
-
+                None => route.dispatch(&client, request_ctx).await,
+            }
+            .map_err(to_pyerr)?;
+            let (tx, rx) = tokio::sync::mpsc::channel(32);
             tokio::spawn(process_stream(stream, tx));
-
             Ok(AsyncResponseStream::new(rx, annotated))
         })
     }
+}
+
+pub(crate) async fn pump_responses<T, F>(
+    mut stream: EngineStream<RsAnnotated<T>>,
+    tx: tokio::sync::mpsc::Sender<RsAnnotated<PendingPy>>,
+    mut on_item: F,
+) -> Result<(), ()>
+where
+    T: Into<PendingPy>,
+    F: FnMut(&mut RsAnnotated<T>),
+{
+    while let Some(mut response) = stream.next().await {
+        on_item(&mut response);
+        let annotated = response.map_data(|data| Ok(data.into()));
+        let is_error = annotated.is_error();
+
+        tx.send(annotated).await.map_err(|_| ())?;
+
+        if is_error {
+            break;
+        }
+    }
+    Ok(())
 }
 
 async fn process_stream(
     stream: EngineStream<RsAnnotated<rmpv::Value>>,
     tx: tokio::sync::mpsc::Sender<RsAnnotated<PendingPy>>,
 ) {
-    let mut stream = stream;
-    while let Some(response) = stream.next().await {
-        let is_error = response.is_error();
-
-        if let Err(e) = tx
-            .send(response.map_data(|data| Ok(PendingPy::Value(data))))
-            .await
-        {
-            tracing::error!("Failed to send response: {:?}", e);
-            break;
-        }
-
-        if is_error {
-            break;
-        }
+    if pump_responses(stream, tx, |_| {}).await.is_err() {
+        tracing::debug!(receiver_closed = true, "Stopped sending responses");
     }
 }
 
@@ -2536,6 +2549,18 @@ async fn process_stream(
 pub(crate) enum PendingPy {
     Value(rmpv::Value),
     EngineOutput(LLMEngineOutput),
+}
+
+impl From<rmpv::Value> for PendingPy {
+    fn from(value: rmpv::Value) -> Self {
+        Self::Value(value)
+    }
+}
+
+impl From<LLMEngineOutput> for PendingPy {
+    fn from(output: LLMEngineOutput) -> Self {
+        Self::EngineOutput(output)
+    }
 }
 
 impl<'py> IntoPyObject<'py> for PendingPy {
