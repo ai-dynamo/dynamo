@@ -33,6 +33,18 @@ pub struct AffinitySnapshot {
 pub trait SessionAffinity: Send + Sync {
     async fn lookup(&self, key: &AffinityKey) -> Result<AffinitySnapshot, AffinityError>;
 
+    /// Looks up each key in `keys`, returning snapshots in the same order.
+    async fn lookup_many(
+        &self,
+        keys: &[AffinityKey],
+    ) -> Result<Vec<AffinitySnapshot>, AffinityError> {
+        let mut snapshots = Vec::with_capacity(keys.len());
+        for key in keys {
+            snapshots.push(self.lookup(key).await?);
+        }
+        Ok(snapshots)
+    }
+
     /// Record a selection and refresh idle expiration if `observed` still holds.
     ///
     /// An implementation may return [`WriteOutcome::Applied`] without
@@ -85,31 +97,55 @@ fn expiry_seconds(deadline: Duration) -> u64 {
     deadline.as_secs() + u64::from(deadline.subsec_nanos() > 0)
 }
 
+fn snapshot_from_read(
+    read: Result<Option<AffinityBinding>, AffinityError>,
+    now_secs: u64,
+) -> Result<AffinitySnapshot, AffinityError> {
+    let binding = match read {
+        Ok(Some(binding)) => binding,
+        Ok(None) => return Ok(AffinitySnapshot::default()),
+        // A record this build cannot decode, from a newer schema or a
+        // damaged write, would otherwise pin the session to fail-open
+        // forever: no revision to match, and `Absent` never matches a
+        // present item. Replace it with a record this build can read.
+        Err(AffinityError::InvalidRecord(reason)) => {
+            tracing::warn!(reason, "replacing an unreadable affinity record");
+            return Ok(AffinitySnapshot {
+                expected: Expected::Unreadable,
+                ..AffinitySnapshot::default()
+            });
+        }
+        Err(error) => return Err(error),
+    };
+    let live = binding.expires_at > now_secs;
+    Ok(AffinitySnapshot {
+        pool: live.then_some(binding.pool),
+        expires_at: live.then_some(binding.expires_at),
+        expected: Expected::Revision(binding.revision),
+    })
+}
+
 #[async_trait]
 impl SessionAffinity for StoreBackedSessionAffinity {
     async fn lookup(&self, key: &AffinityKey) -> Result<AffinitySnapshot, AffinityError> {
-        let binding = match self.store.read(key).await {
-            Ok(Some(binding)) => binding,
-            Ok(None) => return Ok(AffinitySnapshot::default()),
-            // A record this build cannot decode, from a newer schema or a
-            // damaged write, would otherwise pin the session to fail-open
-            // forever: no revision to match, and `Absent` never matches a
-            // present item. Replace it with a record this build can read.
-            Err(AffinityError::InvalidRecord(reason)) => {
-                tracing::warn!(reason, "replacing an unreadable affinity record");
-                return Ok(AffinitySnapshot {
-                    expected: Expected::Unreadable,
-                    ..AffinitySnapshot::default()
-                });
-            }
-            Err(error) => return Err(error),
-        };
-        let live = binding.expires_at > unix_now()?.as_secs();
-        Ok(AffinitySnapshot {
-            pool: live.then_some(binding.pool),
-            expires_at: live.then_some(binding.expires_at),
-            expected: Expected::Revision(binding.revision),
-        })
+        let read = self.store.read(key).await;
+        let now_secs = unix_now()?.as_secs();
+        snapshot_from_read(read, now_secs)
+    }
+
+    async fn lookup_many(
+        &self,
+        keys: &[AffinityKey],
+    ) -> Result<Vec<AffinitySnapshot>, AffinityError> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let reads = self.store.read_many(keys).await?;
+        let now_secs = unix_now()?.as_secs();
+        reads
+            .into_iter()
+            .map(|read| snapshot_from_read(read, now_secs))
+            .collect()
     }
 
     async fn bind(

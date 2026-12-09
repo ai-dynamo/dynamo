@@ -48,6 +48,10 @@ pub enum Expected {
     /// read and `Absent` never matches a present item. Concurrent repairs are
     /// last-writer-wins, which is within what soft affinity already allows.
     Unreadable,
+    /// Whatever is there, or absent. Used when writing a derived prefix pin
+    /// without reading it first, so an expired or repeated prefix is updated
+    /// in place without a round trip.
+    Any,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,6 +86,27 @@ pub enum AffinityError {
 #[async_trait]
 pub trait AffinityStore: Send + Sync {
     async fn read(&self, key: &AffinityKey) -> Result<Option<AffinityBinding>, AffinityError>;
+
+    /// Reads each key in `keys`, returning results in the same order.
+    ///
+    /// Remote stores should override this with a batched RPC (such as DynamoDB
+    /// `BatchGetItem`) so multi-prefix probes take one round trip. Per-key
+    /// [`AffinityError::InvalidRecord`] errors are returned in their slot so
+    /// one unreadable prefix does not hide an earlier match.
+    async fn read_many(
+        &self,
+        keys: &[AffinityKey],
+    ) -> Result<Vec<Result<Option<AffinityBinding>, AffinityError>>, AffinityError> {
+        let mut results = Vec::with_capacity(keys.len());
+        for key in keys {
+            match self.read(key).await {
+                Ok(binding) => results.push(Ok(binding)),
+                Err(error @ AffinityError::InvalidRecord(_)) => results.push(Err(error)),
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(results)
+    }
 
     /// Applies `binding` only if the stored record still matches `expected`.
     /// A store must not silently convert an expired item into an absent item.

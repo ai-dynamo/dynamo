@@ -10,11 +10,20 @@
 
 mod item;
 
+use std::collections::{HashMap, HashSet};
+
 use async_trait::async_trait;
-use aws_sdk_dynamodb::{Client, error::ProvideErrorMetadata, types::AttributeValue};
+use aws_sdk_dynamodb::{
+    Client,
+    error::ProvideErrorMetadata,
+    types::{AttributeValue, KeysAndAttributes},
+};
 use dynamo_global_router::affinity::{
     AffinityBinding, AffinityError, AffinityKey, AffinityStore, Expected, WriteOutcome,
 };
+
+/// DynamoDB `BatchGetItem` accepts at most 100 keys per request.
+const BATCH_GET_MAX_KEYS: usize = 100;
 
 /// Reuses one SDK client, whose region, endpoint, credentials, timeout and retry
 /// policy are configured by the host. Table creation and TTL are infrastructure.
@@ -61,7 +70,78 @@ impl AffinityStore for DynamoDbAffinityStore {
                     code.unwrap_or("transport")
                 ))
             })?;
-        output.item.map(item::decode).transpose()
+        output.item.as_ref().map(item::decode).transpose()
+    }
+
+    async fn read_many(
+        &self,
+        keys: &[AffinityKey],
+    ) -> Result<Vec<Result<Option<AffinityBinding>, AffinityError>>, AffinityError> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        if keys.len() == 1 {
+            return match self.read(&keys[0]).await {
+                Ok(binding) => Ok(vec![Ok(binding)]),
+                Err(error @ AffinityError::InvalidRecord(_)) => Ok(vec![Err(error)]),
+                Err(error) => Err(error),
+            };
+        }
+
+        let pairs = keys.iter().map(item::key_pair).collect::<Vec<_>>();
+        let mut seen = HashSet::with_capacity(pairs.len());
+        let unique = pairs
+            .iter()
+            .filter(|pair| seen.insert((*pair).clone()))
+            .map(|(pk, sk)| item::key_from_pair(pk.clone(), sk.clone()))
+            .collect::<Vec<_>>();
+
+        let mut found = HashMap::with_capacity(unique.len());
+        for chunk in unique.chunks(BATCH_GET_MAX_KEYS) {
+            let request = KeysAndAttributes::builder()
+                .set_keys(Some(chunk.to_vec()))
+                .consistent_read(self.consistent_reads)
+                .build()
+                .map_err(|error| AffinityError::Backend(format!("BatchGetItem: {error}")))?;
+            let output = self
+                .client
+                .batch_get_item()
+                .request_items(&self.table, request)
+                .send()
+                .await
+                .map_err(|error| {
+                    let code = error.as_service_error().and_then(|error| error.code());
+                    AffinityError::Backend(format!(
+                        "BatchGetItem: {} ({error})",
+                        code.unwrap_or("transport")
+                    ))
+                })?;
+            if output
+                .unprocessed_keys
+                .as_ref()
+                .and_then(|unprocessed| unprocessed.get(&self.table))
+                .is_some_and(|pending| !pending.keys().is_empty())
+            {
+                return Err(AffinityError::Backend(
+                    "BatchGetItem: unprocessed keys".into(),
+                ));
+            }
+            if let Some(items) = output
+                .responses
+                .and_then(|mut responses| responses.remove(&self.table))
+            {
+                for row in items {
+                    if let Some(pair) = item::item_key_pair(&row) {
+                        found.insert(pair, row);
+                    }
+                }
+            }
+        }
+
+        Ok(pairs
+            .iter()
+            .map(|pair| found.get(pair).map(item::decode).transpose())
+            .collect())
     }
 
     async fn compare_exchange(
@@ -83,12 +163,10 @@ impl AffinityStore for DynamoDbAffinityStore {
             Expected::Absent => put
                 .condition_expression("attribute_not_exists(#pk)")
                 .expression_attribute_names("#pk", "itemHashKey"),
-            // Repairing a row no reader can decode: its revision cannot be
-            // read, and a conditional write would fail forever, leaving the
-            // row to outlive even DynamoDB's TTL sweep when `expiresAt` is
-            // what is corrupt. An unconditional PutItem restores a row that
-            // every version in the deployment can read.
-            Expected::Unreadable => put,
+            // Repairing a row no reader can decode, or writing a derived prefix
+            // pin without reading it first: an unconditional PutItem replaces
+            // any corrupt or expired row in place.
+            Expected::Unreadable | Expected::Any => put,
         };
         match put.send().await {
             Ok(_) => Ok(WriteOutcome::Applied),

@@ -14,6 +14,7 @@
 pub mod affinity;
 mod load;
 mod pool;
+mod prefix_key;
 mod selection_core;
 mod selector;
 mod signals;
@@ -21,6 +22,7 @@ mod signals;
 pub use affinity::AffinitySelector;
 pub use load::{InFlightGuard, InFlightTracker};
 pub use pool::Pool;
+pub use prefix_key::{PrefixKey, RequestInput};
 pub use selection_core::{SelectionCorePolicy, SelectionCoreSelector};
 pub use selector::{
     LeastInFlightSelector, PoolSelector, PoolTarget, RoundRobinSelector, RoutingRequest,

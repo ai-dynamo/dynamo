@@ -11,10 +11,17 @@ use dynamo_global_common::PoolId;
 use tokio::time::Instant;
 
 use super::stats::AffinityStats;
-use super::{AffinityError, AffinityKey, SessionAffinity, WriteOutcome};
+use super::{
+    AffinityError, AffinityKey, AffinitySnapshot, Expected, SessionAffinity, WriteOutcome,
+};
 use crate::Pool;
+use crate::prefix_key::PrefixKey;
 use crate::selector::{Cursors, PoolSelector, PoolTarget, RoutingRequest, reachable, target};
 use crate::signals::PoolSignals;
+
+/// How many of a request's input prefixes, deepest first, are looked up. A
+/// conversation's previous turn is a few messages back.
+const MAX_PREFIX_LOOKUPS: usize = 16;
 
 /// Scope and budget for best-effort affinity. The scope and policy must match
 /// across replicas that share bindings, independent of their AWS region.
@@ -144,7 +151,12 @@ impl Breaker {
 
 /// Keeps a session on its selected pool, moving only for substantially more
 /// headroom. New sessions start in the nearest region. Affinity never overrides
-/// candidate eligibility, and requests without a session do not access it.
+/// candidate eligibility.
+///
+/// A request's session is the one it names. A request that names none continues
+/// the session of an earlier request whose whole input its own input begins
+/// with, or starts one (see [`crate::RequestInput::prefix_keys`]). Requests
+/// with neither a session ID nor input do not access storage.
 ///
 /// Storage failures or deadline expiry leave the request on the best candidate
 /// selected so far, and repeated failures take storage out of the path until a
@@ -234,26 +246,76 @@ impl PoolSelector for AffinitySelector {
     ) -> Option<PoolTarget<'a>> {
         let placed = place(candidates, &self.region, &self.signals);
         let mut choice = headroom(&placed, placed.first(), self.headroom_factor)?;
-        if let Some(session) = request.session {
-            if !self.breaker.admit() {
-                self.stats.skipped.fetch_add(1, Ordering::Relaxed);
-                return target(&self.frontends, choice.pool);
-            }
-            let key = AffinityKey {
-                scope: self.scope.clone(),
-                tenant: request.tenant.to_owned(),
-                policy: self.policy.clone(),
-                model: request.model.to_owned(),
-                session: session.to_owned(),
-            };
-            let update = async {
-                // At most one retry for a regional conditional-write conflict.
-                for _ in 0..2 {
-                    // A failed lookup propagates before any binding write.
-                    let observed = self.affinity.lookup(&key).await?;
-                    let pinned = observed.pool.as_ref().and_then(|pool| {
-                        placed.iter().find(|candidate| candidate.pool.id == *pool)
-                    });
+        enum Lookup<'b> {
+            Named(&'b str),
+            Prefix {
+                last: PrefixKey,
+                earlier: &'b [PrefixKey],
+            },
+        }
+        let lookup = match (request.session, request.prefix.split_last()) {
+            (Some(session), _) => Lookup::Named(session),
+            (None, Some((&last, earlier))) => Lookup::Prefix { last, earlier },
+            (None, None) => return target(&self.frontends, choice.pool),
+        };
+        if !self.breaker.admit() {
+            self.stats.skipped.fetch_add(1, Ordering::Relaxed);
+            return target(&self.frontends, choice.pool);
+        }
+        let key_for = |session: String| AffinityKey {
+            scope: self.scope.clone(),
+            tenant: request.tenant.to_owned(),
+            policy: self.policy.clone(),
+            model: request.model.to_owned(),
+            session,
+        };
+        let update = async {
+            match lookup {
+                Lookup::Named(session) => {
+                    let key = key_for(session.to_owned());
+                    // At most one retry for a regional conditional-write conflict.
+                    for _ in 0..2 {
+                        // A failed lookup propagates before any binding write.
+                        let observed = self.affinity.lookup(&key).await?;
+                        let pinned = observed.pool.as_ref().and_then(|pool| {
+                            placed.iter().find(|candidate| candidate.pool.id == *pool)
+                        });
+                        let counter = if pinned.is_some() {
+                            &self.stats.hits
+                        } else {
+                            &self.stats.misses
+                        };
+                        counter.fetch_add(1, Ordering::Relaxed);
+                        choice = headroom(&placed, pinned.or(placed.first()), self.headroom_factor)
+                            .expect("placement candidates are nonempty");
+                        if self.affinity.bind(&key, &observed, &choice.pool.id).await?
+                            == WriteOutcome::Applied
+                        {
+                            return Ok::<(), AffinityError>(());
+                        }
+                    }
+                    self.stats.conflicts.fetch_add(1, Ordering::Relaxed);
+                    tracing::debug!("affinity updates conflicted; using the selected pool");
+                    Ok(())
+                }
+                Lookup::Prefix { last, earlier } => {
+                    // Only an earlier request's whole input counts, never this
+                    // request's own: identical first turns are each placed anew.
+                    let probe_keys = earlier
+                        .iter()
+                        .rev()
+                        .take(MAX_PREFIX_LOOKUPS)
+                        .map(|key| key_for(key.session_id()))
+                        .collect::<Vec<_>>();
+                    let pinned = if probe_keys.is_empty() {
+                        None
+                    } else {
+                        let snapshots = self.affinity.lookup_many(&probe_keys).await?;
+                        snapshots.iter().find_map(|snapshot| {
+                            let pool = snapshot.pool.as_ref()?;
+                            placed.iter().find(|candidate| candidate.pool.id == *pool)
+                        })
+                    };
                     let counter = if pinned.is_some() {
                         &self.stats.hits
                     } else {
@@ -262,50 +324,56 @@ impl PoolSelector for AffinitySelector {
                     counter.fetch_add(1, Ordering::Relaxed);
                     choice = headroom(&placed, pinned.or(placed.first()), self.headroom_factor)
                         .expect("placement candidates are nonempty");
-                    if self.affinity.bind(&key, &observed, &choice.pool.id).await?
-                        == WriteOutcome::Applied
-                    {
-                        return Ok::<(), AffinityError>(());
-                    }
+                    let full_key = key_for(last.session_id());
+                    let observed = AffinitySnapshot {
+                        expected: Expected::Any,
+                        ..AffinitySnapshot::default()
+                    };
+                    let _ = self
+                        .affinity
+                        .bind(&full_key, &observed, &choice.pool.id)
+                        .await?;
+                    Ok(())
                 }
-                self.stats.conflicts.fetch_add(1, Ordering::Relaxed);
-                tracing::debug!("affinity updates conflicted; using the selected pool");
-                Ok(())
-            };
-            let started = Instant::now();
-            let result = tokio::time::timeout(self.config.timeout, update).await;
-            if let Some(timer) = &self.store_timer {
-                timer(started.elapsed());
             }
-            match result {
-                Ok(Ok(())) => {
-                    if self.breaker.succeeded() {
-                        tracing::info!("session affinity storage recovered");
-                    }
+        };
+        let started = Instant::now();
+        let result = tokio::time::timeout(self.config.timeout, update).await;
+        if let Some(timer) = &self.store_timer {
+            timer(started.elapsed());
+        }
+        match result {
+            Ok(Ok(())) => {
+                if self.breaker.succeeded() {
+                    tracing::info!("session affinity storage recovered");
                 }
-                Ok(Err(error)) => {
-                    self.stats.failures.fetch_add(1, Ordering::Relaxed);
-                    if self.breaker.failed() {
-                        tracing::warn!(
-                            %error,
-                            cooldown = ?self.config.breaker.cooldown,
-                            "affinity unavailable; routing without it until the cooldown passes"
-                        );
-                    }
+            }
+            Ok(Err(error)) => {
+                self.stats.failures.fetch_add(1, Ordering::Relaxed);
+                if self.breaker.failed() {
+                    tracing::warn!(
+                        %error,
+                        cooldown = ?self.config.breaker.cooldown,
+                        "affinity unavailable; routing without it until the cooldown passes"
+                    );
                 }
-                Err(_) => {
-                    self.stats.timeouts.fetch_add(1, Ordering::Relaxed);
-                    if self.breaker.failed() {
-                        tracing::warn!(
-                            budget = ?self.config.timeout,
-                            cooldown = ?self.config.breaker.cooldown,
-                            "affinity deadline expired; routing without it until the cooldown passes"
-                        );
-                    }
+            }
+            Err(_) => {
+                self.stats.timeouts.fetch_add(1, Ordering::Relaxed);
+                if self.breaker.failed() {
+                    tracing::warn!(
+                        budget = ?self.config.timeout,
+                        cooldown = ?self.config.breaker.cooldown,
+                        "affinity deadline expired; routing without it until the cooldown passes"
+                    );
                 }
             }
         }
         target(&self.frontends, choice.pool)
+    }
+
+    fn uses_sessions(&self) -> bool {
+        true
     }
 }
 
@@ -480,10 +548,26 @@ mod tests {
     }
 
     async fn pick(selector: &AffinitySelector, pools: &[Pool], session: Option<&str>) -> String {
+        pick_with(selector, pools, session, &[]).await
+    }
+
+    async fn pick_with(
+        selector: &AffinitySelector,
+        pools: &[Pool],
+        session: Option<&str>,
+        prefix: &[PrefixKey],
+    ) -> String {
         let candidates = pools.iter().collect::<Vec<_>>();
-        let request = RoutingRequest::new("qwen").with_session(session);
+        let request = RoutingRequest::new("qwen")
+            .with_session(session)
+            .with_prefix(prefix);
         let target = selector.select(&request, &candidates).await.unwrap();
         target.frontend.host_str().unwrap().to_owned()
+    }
+
+    /// Stand-ins for the keys of a conversation's input prefixes.
+    fn keys(prefixes: &[u64]) -> Vec<PrefixKey> {
+        prefixes.iter().copied().map(PrefixKey).collect()
     }
 
     #[tokio::test]
@@ -543,13 +627,65 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn requests_without_a_session_are_placed_but_not_pinned() {
+    async fn requests_without_a_session_or_input_are_placed_but_not_pinned() {
         let (pools, signals) = fleet();
-        let selector = selector(&signals, Duration::from_secs(60));
+        let store = Arc::new(InMemoryAffinityStore::default());
+        let selector = AffinitySelector::new(
+            signals.clone(),
+            OHIO.into(),
+            2.0,
+            Arc::new(
+                StoreBackedSessionAffinity::new(store.clone(), Duration::from_secs(60)).unwrap(),
+            ),
+            AffinityConfig::default(),
+        );
         set_occupancy(&pools, &signals, [0.5, 0.3, 0.9, 0.0]);
         assert_eq!(pick(&selector, &pools, None).await, "ohio-b");
         set_occupancy(&pools, &signals, [0.9, 0.9, 0.9, 0.0]);
         assert_eq!(pick(&selector, &pools, None).await, "tokyo-a");
+        assert!(store.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_request_that_continues_another_stays_on_its_pool() {
+        let (pools, signals) = fleet();
+        let selector = selector(&signals, Duration::from_secs(60));
+        let first = keys(&[1, 2]);
+        set_occupancy(&pools, &signals, [0.1, 0.5, 0.5, 0.5]);
+        assert_eq!(pick_with(&selector, &pools, None, &first).await, "ohio-a");
+
+        // Ohio-b is now emptier, but not by twice the room.
+        set_occupancy(&pools, &signals, [0.5, 0.1, 0.5, 0.5]);
+        let second = keys(&[1, 2, 3, 4]);
+        assert_eq!(pick_with(&selector, &pools, None, &second).await, "ohio-a");
+        // A request that continues neither is placed, and so is one that
+        // repeats the first request's input rather than continuing it.
+        assert_eq!(
+            pick_with(&selector, &pools, None, &keys(&[1, 5])).await,
+            "ohio-b"
+        );
+        assert_eq!(pick_with(&selector, &pools, None, &first).await, "ohio-b");
+    }
+
+    #[tokio::test]
+    async fn a_named_session_outranks_the_input() {
+        let (pools, signals) = fleet();
+        let selector = selector(&signals, Duration::from_secs(60));
+        set_occupancy(&pools, &signals, [0.5, 0.1, 0.5, 0.5]);
+        assert_eq!(pick(&selector, &pools, Some("s")).await, "ohio-b");
+        set_occupancy(&pools, &signals, [0.1, 0.5, 0.5, 0.5]);
+        assert_eq!(
+            pick_with(&selector, &pools, None, &keys(&[1, 2])).await,
+            "ohio-a"
+        );
+
+        set_occupancy(&pools, &signals, [0.3, 0.3, 0.5, 0.5]);
+        let second = keys(&[1, 2, 3, 4]);
+        assert_eq!(
+            pick_with(&selector, &pools, Some("s"), &second).await,
+            "ohio-b"
+        );
+        assert_eq!(pick_with(&selector, &pools, None, &second).await, "ohio-a");
     }
 
     #[tokio::test]

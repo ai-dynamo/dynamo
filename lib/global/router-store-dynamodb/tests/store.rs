@@ -345,3 +345,49 @@ async fn independent_selectors_and_restarts_reuse_persisted_bindings() {
     );
     table.delete().await;
 }
+
+#[tokio::test]
+#[ignore = "requires DynamoDB Local at DYNAMODB_LOCAL_ENDPOINT"]
+async fn read_many_batches_present_absent_and_duplicate_keys() {
+    let table = Table::create().await;
+    let store = table.store();
+    let k1 = AffinityKey {
+        session: "\u{1}px:0000000000000001".into(),
+        ..key()
+    };
+    let k2 = AffinityKey {
+        session: "\u{1}px:0000000000000002".into(),
+        ..key()
+    };
+    let k3 = AffinityKey {
+        session: "\u{1}px:0000000000000003".into(),
+        ..key()
+    };
+    let b1 = binding("east", "rev-1");
+    let b3 = binding("west", "rev-3");
+    assert_eq!(
+        store
+            .compare_exchange(&k1, &Expected::Any, &b1)
+            .await
+            .unwrap(),
+        WriteOutcome::Applied
+    );
+    assert_eq!(
+        store
+            .compare_exchange(&k3, &Expected::Any, &b3)
+            .await
+            .unwrap(),
+        WriteOutcome::Applied
+    );
+
+    let results = store
+        .read_many(&[k1.clone(), k2, k3.clone(), k1])
+        .await
+        .unwrap();
+    assert_eq!(results.len(), 4);
+    assert_eq!(results[0].as_ref().unwrap().as_ref(), Some(&b1));
+    assert_eq!(results[1].as_ref().unwrap().as_ref(), None);
+    assert_eq!(results[2].as_ref().unwrap().as_ref(), Some(&b3));
+    assert_eq!(results[3].as_ref().unwrap().as_ref(), Some(&b1));
+    table.delete().await;
+}

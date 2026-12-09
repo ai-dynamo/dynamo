@@ -149,6 +149,63 @@ impl AffinityStore for CachedAffinityStore {
         Ok(binding)
     }
 
+    async fn read_many(
+        &self,
+        keys: &[AffinityKey],
+    ) -> Result<Vec<Result<Option<AffinityBinding>, AffinityError>>, AffinityError> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut results: Vec<Option<Result<Option<AffinityBinding>, AffinityError>>> =
+            (0..keys.len()).map(|_| None).collect();
+        let mut miss_indices = Vec::new();
+        let mut miss_keys = Vec::new();
+        for (index, key) in keys.iter().enumerate() {
+            if let Some(binding) = self.fresh(key) {
+                self.stats.hits.fetch_add(1, Ordering::Relaxed);
+                results[index] = Some(Ok(binding));
+            } else {
+                self.stats.misses.fetch_add(1, Ordering::Relaxed);
+                miss_indices.push(index);
+                miss_keys.push(key.clone());
+            }
+        }
+        if !miss_keys.is_empty() {
+            let fetched = match self.inner.read_many(&miss_keys).await {
+                Ok(fetched) => fetched,
+                Err(error) => {
+                    for key in &miss_keys {
+                        self.forget(key);
+                    }
+                    return Err(error);
+                }
+            };
+            if fetched.len() != miss_keys.len() {
+                for key in &miss_keys {
+                    self.forget(key);
+                }
+                return Err(AffinityError::Backend(format!(
+                    "affinity store read_many returned {} results for {} keys",
+                    fetched.len(),
+                    miss_keys.len()
+                )));
+            }
+            for ((index, key), outcome) in
+                miss_indices.into_iter().zip(miss_keys.iter()).zip(fetched)
+            {
+                match &outcome {
+                    Ok(binding) => self.remember(key, binding.clone()),
+                    Err(_) => self.forget(key),
+                }
+                results[index] = Some(outcome);
+            }
+        }
+        Ok(results
+            .into_iter()
+            .map(|slot| slot.expect("every requested key has a result"))
+            .collect())
+    }
+
     async fn compare_exchange(
         &self,
         key: &AffinityKey,
@@ -408,5 +465,121 @@ mod tests {
             Err(AffinityError::InvalidRecord(_))
         ));
         assert!(cache.is_empty());
+    }
+
+    #[tokio::test]
+    async fn read_many_serves_cache_hits_and_batches_misses() {
+        struct BatchCounting {
+            inner: InMemoryAffinityStore,
+            batch_calls: AtomicUsize,
+            batch_keys: AtomicUsize,
+            corrupt_session: String,
+        }
+
+        #[async_trait]
+        impl AffinityStore for BatchCounting {
+            async fn read(
+                &self,
+                key: &AffinityKey,
+            ) -> Result<Option<AffinityBinding>, AffinityError> {
+                if key.session == self.corrupt_session {
+                    return Err(AffinityError::InvalidRecord("corrupt".into()));
+                }
+                self.inner.read(key).await
+            }
+
+            async fn read_many(
+                &self,
+                keys: &[AffinityKey],
+            ) -> Result<Vec<Result<Option<AffinityBinding>, AffinityError>>, AffinityError>
+            {
+                self.batch_calls.fetch_add(1, Ordering::Relaxed);
+                self.batch_keys.fetch_add(keys.len(), Ordering::Relaxed);
+                let mut out = Vec::with_capacity(keys.len());
+                for key in keys {
+                    out.push(self.read(key).await);
+                }
+                Ok(out)
+            }
+
+            async fn compare_exchange(
+                &self,
+                key: &AffinityKey,
+                expected: &Expected,
+                binding: &AffinityBinding,
+            ) -> Result<WriteOutcome, AffinityError> {
+                self.inner.compare_exchange(key, expected, binding).await
+            }
+        }
+
+        let store = Arc::new(BatchCounting {
+            inner: InMemoryAffinityStore::default(),
+            batch_calls: AtomicUsize::new(0),
+            batch_keys: AtomicUsize::new(0),
+            corrupt_session: "corrupt".into(),
+        });
+        let key_with = |session: &str| AffinityKey {
+            session: session.into(),
+            ..key()
+        };
+        let k_hit = key_with("hit");
+        let k_miss = key_with("miss");
+        let k_corrupt = key_with("corrupt");
+        let k_absent = key_with("absent");
+        store
+            .inner
+            .compare_exchange(&k_hit, &Expected::Absent, &binding("hit-rev"))
+            .await
+            .unwrap();
+        store
+            .inner
+            .compare_exchange(&k_miss, &Expected::Absent, &binding("miss-rev"))
+            .await
+            .unwrap();
+
+        let cache = cache(store.clone(), Duration::from_secs(60));
+        // Warm k_hit only.
+        assert_eq!(
+            cache.read(&k_hit).await.unwrap().unwrap().revision,
+            "hit-rev"
+        );
+
+        // One batched read_many for [k_hit, k_miss, k_corrupt, k_absent]:
+        // k_hit is served from cache; the three misses go in one batch call.
+        let results = cache
+            .read_many(&[
+                k_hit.clone(),
+                k_miss.clone(),
+                k_corrupt.clone(),
+                k_absent.clone(),
+            ])
+            .await
+            .unwrap();
+        assert_eq!(store.batch_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(store.batch_keys.load(Ordering::Relaxed), 3);
+        assert_eq!(
+            results[0].as_ref().unwrap().as_ref().unwrap().revision,
+            "hit-rev"
+        );
+        assert_eq!(
+            results[1].as_ref().unwrap().as_ref().unwrap().revision,
+            "miss-rev"
+        );
+        assert!(matches!(results[2], Err(AffinityError::InvalidRecord(_))));
+        assert!(results[3].as_ref().unwrap().is_none());
+
+        // k_miss and k_absent are now cached; k_corrupt was NOT cached.
+        let again = cache
+            .read_many(&[k_miss, k_corrupt, k_absent])
+            .await
+            .unwrap();
+        assert_eq!(store.batch_calls.load(Ordering::Relaxed), 2);
+        assert_eq!(store.batch_keys.load(Ordering::Relaxed), 4);
+        assert_eq!(
+            again[0].as_ref().unwrap().as_ref().unwrap().revision,
+            "miss-rev"
+        );
+        assert!(matches!(again[1], Err(AffinityError::InvalidRecord(_))));
+        assert!(again[2].as_ref().unwrap().is_none());
     }
 }
