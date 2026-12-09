@@ -952,18 +952,23 @@ async fn serve_direct_engines(
 /// The `--direct-backend` value of the policy-scheduler pool.
 const POLICY_SCHEDULER: &str = "policy-scheduler";
 
-/// Refuse a build whose engine plugins include a type named `policy-scheduler`:
-/// `--direct-backend policy-scheduler` always selects the frontend's own pool, so that plugin
-/// could never be chosen.
-pub(crate) fn check_reserved_engine_types(
-    registry: &plugins::EnginePluginRegistry,
-) -> Result<(), String> {
-    if registry.hosts(POLICY_SCHEDULER).is_some() {
+/// The engine plugins this build links: the shipped ones, then what `catalog` registers. A
+/// catalog cannot take a shipped engine type's name, which is registered first, or
+/// `policy-scheduler`: `--direct-backend policy-scheduler` always selects the frontend's own
+/// pool, so that plugin could never be chosen.
+pub(crate) fn linked_engine_plugins(
+    catalog: impl FnOnce(
+        &mut plugins::EnginePluginRegistry,
+    ) -> Result<(), plugins::EnginePluginRegistryError>,
+) -> Result<plugins::EnginePluginRegistry, String> {
+    let mut engines = dynamo_engine_plugins::default_registry();
+    catalog(&mut engines).map_err(|error| error.to_string())?;
+    if engines.hosts(POLICY_SCHEDULER).is_some() {
         return Err(format!(
             "engine type {POLICY_SCHEDULER:?} is reserved for the frontend's own direct backend"
         ));
     }
-    Ok(())
+    Ok(engines)
 }
 
 /// What `--direct-backend` names: the policy-scheduler pool, or the factory of an engine type
@@ -1216,21 +1221,35 @@ mod direct_engine_tests {
         assert!(error.ends_with(", policy-scheduler"), "{error}");
     }
 
-    #[test]
-    fn a_linked_engine_type_cannot_take_the_policy_scheduler_name() {
-        let mut registry = dynamo_engine_plugins::default_registry();
-        assert!(check_reserved_engine_types(&registry).is_ok());
-        registry
-            .register(
-                "policy-scheduler",
+    /// A catalog that registers the engine type `name` for the direct host.
+    fn catalog_with(
+        name: &'static str,
+    ) -> impl FnOnce(&mut plugins::EnginePluginRegistry) -> Result<(), plugins::EnginePluginRegistryError>
+    {
+        move |registry| {
+            registry.register(
+                name,
                 &[plugins::EngineHost::Direct],
                 Arc::new(|_: &EngineParameters| {
                     Err(plugins::EngineProviderError::new("not built in this test"))
                 }),
             )
-            .unwrap();
-        let error = check_reserved_engine_types(&registry).unwrap_err();
-        assert!(error.contains("reserved"), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_catalog_adds_engine_types_but_cannot_take_a_shipped_or_reserved_name() {
+        let linked = linked_engine_plugins(catalog_with("toy")).unwrap();
+        assert_eq!(linked.engine_types().collect::<Vec<_>>(), ["sglang", "toy"]);
+
+        let Err(shipped) = linked_engine_plugins(catalog_with("sglang")) else {
+            panic!("a catalog must not replace a shipped engine type");
+        };
+        assert!(shipped.contains("already registered"), "{shipped}");
+        let Err(reserved) = linked_engine_plugins(catalog_with("policy-scheduler")) else {
+            panic!("a catalog must not take the policy-scheduler name");
+        };
+        assert!(reserved.contains("reserved"), "{reserved}");
     }
 
     #[test]

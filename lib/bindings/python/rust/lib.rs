@@ -390,12 +390,11 @@ fn register_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
 
     // The engine plugins `--direct` frontends dial: the shipped ones first, so a catalog that
     // reuses one of their names fails here instead of replacing it.
-    #[allow(unused_mut)]
-    let mut engines = dynamo_engine_plugins::default_registry();
     #[cfg(feature = "custom-engine")]
-    dynamo_engine_catalog::register(&mut engines)
-        .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
-    llm::entrypoint::check_reserved_engine_types(&engines).map_err(PyRuntimeError::new_err)?;
+    let engines = llm::entrypoint::linked_engine_plugins(dynamo_engine_catalog::register);
+    #[cfg(not(feature = "custom-engine"))]
+    let engines = llm::entrypoint::linked_engine_plugins(|_| Ok(()));
+    let engines = engines.map_err(PyRuntimeError::new_err)?;
     if !dynamo_engine_plugins::install_engine_plugin_registry(engines) {
         return Err(PyRuntimeError::new_err(
             "engine plugin registry already installed",
