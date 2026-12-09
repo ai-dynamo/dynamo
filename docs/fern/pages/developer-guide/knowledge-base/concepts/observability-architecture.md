@@ -13,13 +13,13 @@ workflows consistent while allowing each signal to use its native collection mod
 
 ```mermaid
 flowchart LR
-    P[Prometheus] -->|scrapes /metrics| D[Dynamo processes]
+    D[Dynamo processes] -->|/metrics, scraped| P[Prometheus]
     D -->|OTLP traces and logs| O[OpenTelemetry Collector]
     O --> T[Tempo]
     O --> L[Loki]
-    P --> G[Grafana]
-    T --> G
-    L --> G
+    P -->|metrics| G[Grafana]
+    T -->|traces| G
+    L -->|logs| G
 ```
 
 Metrics use a pull model: each Dynamo process exposes Prometheus text format, and Prometheus scrapes
