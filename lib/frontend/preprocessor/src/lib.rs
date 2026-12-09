@@ -3382,11 +3382,25 @@ impl OpenAIPreprocessor {
                             model_dir,
                             counter.as_ref(),
                         );
-                        // Exact routing needs both the counter and the placeholder
-                        // id. The worker resolves the same static prerequisites; the
-                        // frontend-issued MM UUID marks request-time readiness.
+                        // Exact routing needs the counter, the placeholder id and a
+                        // tokenizer that encodes the image prompt. The worker resolves
+                        // the same static prerequisites; the frontend-issued MM UUID
+                        // marks request-time readiness.
+                        let tokenizer_ok = counter.as_ref().is_some_and(|counter| {
+                            counter
+                                .check_tokenizer(tokenizer.as_ref())
+                                .inspect_err(|e| {
+                                    tracing::warn!(
+                                        target: "mm_routing",
+                                        model = %model_id,
+                                        error = %e,
+                                        "model-specific routing image prompt could not be resolved; exact MM routing disabled"
+                                    );
+                                })
+                                .is_ok()
+                        });
                         (
-                            routing_tokens.exact_routing_image_token_id(counter.is_some()),
+                            routing_tokens.exact_routing_image_token_id(tokenizer_ok),
                             routing_tokens.bos_token_string,
                         )
                     };
@@ -3411,7 +3425,8 @@ impl OpenAIPreprocessor {
                                 reasons.push(
                                     "image-placeholder token or model-specific prompt layout \
                                      unresolvable from config.json, \
-                                     preprocessor_config.json or processor_config.json"
+                                     preprocessor_config.json, processor_config.json \
+                                     or the tokenizer"
                                         .to_string(),
                                 );
                             }
@@ -14492,6 +14507,32 @@ mod tests {
             None,
             "overflow must omit the aggregate rather than wrap"
         );
+    }
+
+    #[cfg(feature = "mm-routing")]
+    #[test]
+    fn kimi_k3_tokenizer_check_lays_out_one_image() {
+        let kimi_dir = mm_routing::dmm::tests::kimi_k3_model_dir("kimi_k3");
+        let kimi = mm_routing::image::ImageRoutingProcessor::try_new(
+            "moonshotai/Kimi-K3",
+            kimi_dir.path(),
+        )
+        .unwrap();
+        kimi.check_tokenizer(&mm_routing::dmm::tests::RoutingTestTokenizer)
+            .unwrap();
+        kimi.check_tokenizer(&FailingTokenizer { panics: false })
+            .unwrap_err();
+        // Nemotron's layout needs a context length that the check does not have.
+        let nemotron_dir = tempfile::tempdir().unwrap();
+        mm_routing::dmm::tests::write_nemotron_omni_configs(nemotron_dir.path());
+        let nemotron = mm_routing::image::ImageRoutingProcessor::try_new(
+            "nvidia/Nemotron-3-Nano-Omni-30B-A3B-Reasoning-FP8",
+            nemotron_dir.path(),
+        )
+        .unwrap();
+        nemotron
+            .check_tokenizer(&FailingTokenizer { panics: true })
+            .unwrap();
     }
 
     #[cfg(feature = "mm-routing")]

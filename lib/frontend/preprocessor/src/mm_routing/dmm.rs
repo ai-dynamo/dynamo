@@ -219,6 +219,15 @@ impl ImageRoutingProcessor {
         Ok(parts)
     }
 
+    /// Lays out one image when the family's prompt prints the image size, so a
+    /// tokenizer that cannot encode that prompt fails at startup.
+    pub(crate) fn check_tokenizer(&self, tokenizer: &dyn Tokenizer) -> Result<()> {
+        if matches!(self.planner, Planner::KimiK3(_)) {
+            self.image_parts(&[self.image_token_id], &[(224, 224)], usize::MAX, tokenizer)?;
+        }
+        Ok(())
+    }
+
     /// Return the backend-exact prompt shape of the planner's family.
     pub fn routing_prompt_kind(&self) -> ImagePromptKind {
         match self.planner {
