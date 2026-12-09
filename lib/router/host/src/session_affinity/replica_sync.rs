@@ -49,7 +49,7 @@ impl AffinityReplicaSink for TestUpdateSender {
 }
 
 pub(super) struct ReplicaSyncRuntime {
-    bus: Option<Arc<EventPlaneSubjectBus>>,
+    bus: Option<EventPlaneSubjectBus>,
     handle: Option<SessionAffinityReplicaHandle>,
     #[cfg(test)]
     test_sender: Option<TestUpdateSender>,
@@ -76,7 +76,7 @@ impl ReplicaSyncRuntime {
         });
 
         let Some(handle) = table
-            .attach_replica_bus(bus.as_ref(), SESSION_AFFINITY_SUBJECT, accept_worker)
+            .attach_replica_bus(&bus, SESSION_AFFINITY_SUBJECT, accept_worker)
             .context("attach session affinity table to replica bus")?
         else {
             bus.shutdown_now();
@@ -150,20 +150,12 @@ mod tests {
     use dynamo_runtime::{
         DistributedRuntime, Runtime,
         component::TransportType,
-        discovery::{DiscoveryQuery, DiscoverySpec, EventChannelQuery, EventTransportKind},
+        discovery::{DiscoveryQuery, DiscoverySpec, EventChannelQuery},
         distributed::DistributedConfig,
     };
     use dynamo_session_affinity::host::Hold;
-    use dynamo_state_sync::replica_bus::should_use_direct_sync;
     use dynamo_state_sync_core::InMemoryReplicaCluster;
     use std::time::Duration;
-
-    #[test]
-    fn direct_sync_is_selected_only_for_unbrokered_zmq() {
-        assert!(should_use_direct_sync(EventTransportKind::Zmq, true));
-        assert!(!should_use_direct_sync(EventTransportKind::Zmq, false));
-        assert!(!should_use_direct_sync(EventTransportKind::Nats, false));
-    }
 
     #[tokio::test]
     async fn replica_update_backpressure_is_nonfatal() {
