@@ -1713,9 +1713,8 @@ impl RequestPlaneClient for TcpRequestClient {
             .bytes_sent
             .fetch_add(payload_len as u64, Ordering::Relaxed);
 
-        // Get shared connection from pool (Arc, not exclusive borrow). A failed dial is
-        // `CannotConnect`; connect-retry exhaustion is `CannotConnect` only after a failed
-        // dial to this address, else `Unavailable`. Other local pool errors retain their type.
+        // Get shared connection from pool. A failed dial, and retry exhaustion after one, is
+        // `CannotConnect`; other exhaustion is `Unavailable`; other pool errors keep their type.
         let conn = self.pool.get_connection(addr).await.map_err(|e| {
             self.stats.errors.fetch_add(1, Ordering::Relaxed);
             TCP_ERRORS_TOTAL.inc();
