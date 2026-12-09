@@ -236,6 +236,7 @@ async fn handle_request(
     state: Arc<service_v2::State>,
     request_id: String,
     mut request: CanonicalRequest,
+    read_kwargs: serde_json::Map<String, serde_json::Value>,
 ) -> Response {
     let dialect = request.dialect;
     if request.questions.is_empty() {
@@ -274,8 +275,11 @@ async fn handle_request(
     };
     let selection = match state
         .manager()
-        .get_systemone_execution_selection(&request.model, supports)
-    {
+        .get_systemone_execution_selection_with_read_kwargs(
+            &request.model,
+            !read_kwargs.is_empty(),
+            supports,
+        ) {
         Ok(selection) => selection,
         Err(SystemOneSelectionError::NotFound) => {
             return error(dialect, StatusCode::NOT_FOUND, "model is not registered");
@@ -301,6 +305,13 @@ async fn handle_request(
         return decision_error(cause);
     }
 
+    if !read_kwargs.is_empty() && !selection.card.supports_decision_read_kwargs() {
+        return decision_error(DecisionError::unsupported(
+            dialect,
+            "selected decision profile does not support read_kwargs",
+        ));
+    }
+
     let branch_count = u32::try_from(request.questions.len()).unwrap_or(u32::MAX);
     let admission_permit = match acquire_admission(
         state.systemone_admission(),
@@ -321,7 +332,11 @@ async fn handle_request(
     let preflight_started = Instant::now();
     let (branches, admission_permit) = match &selection.engine {
         DecisionEngine::WorkerCanonicalV1(_) => (
-            PreparedDecision::WorkerCanonicalV1(worker::prepare(request.clone(), max_input_tokens)),
+            PreparedDecision::WorkerCanonicalV1(worker::prepare(
+                request.clone(),
+                max_input_tokens,
+                read_kwargs,
+            )),
             admission_permit,
         ),
         DecisionEngine::DynamoFrontend { .. } => {
