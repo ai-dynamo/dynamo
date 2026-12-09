@@ -1288,6 +1288,25 @@ class VllmProcessor:
         context: Any | None = None,
     ) -> AsyncGenerator[dict[str, Any], None]:
         sp = vllm_preproc.sampling_params
+        # vLLM's `return_token_ids` reports the prompt the engine ran. Dynamo does
+        # not tokenize on this path, so it has no sequence of its own and would
+        # otherwise omit the field. `vllm_preproc.prompt_token_ids` is what the
+        # engine core receives, placeholders already expanded, so it lines up with
+        # the generated ids. Sent on the first step only: Dynamo keeps the first
+        # and the prompt would otherwise ride every chunk.
+        pending_prompt_token_ids: list[int] | None = (
+            list(vllm_preproc.prompt_token_ids)
+            if request.get("return_token_ids")
+            else None
+        )
+
+        def _with_prompt(step: dict[str, Any]) -> dict[str, Any]:
+            nonlocal pending_prompt_token_ids
+            if pending_prompt_token_ids is not None:
+                step["prompt_token_ids"] = pending_prompt_token_ids
+                pending_prompt_token_ids = None
+            return step
+
         output_request_ids: dict[int, str]
         registered_request_ids: list[str]
 
@@ -1440,18 +1459,20 @@ class VllmProcessor:
                         if pending_idx == output_idx:
                             terminal.update(engine_report)
                             engine_report = {}
-                        yield terminal
+                        yield _with_prompt(terminal)
 
                 if output_request_id in locally_stopped_requests:
                     if locally_finished and not pending_terminals:
                         break
                     # The choice ended here, but the worker's late usage still counts.
                     if engine_report:
-                        yield {
-                            "_dynamo_parsed": True,
-                            "index": output_idx,
-                            **engine_report,
-                        }
+                        yield _with_prompt(
+                            {
+                                "_dynamo_parsed": True,
+                                "index": output_idx,
+                                **engine_report,
+                            }
+                        )
                     continue
 
                 # Count active choices before processing: tool/reasoning
@@ -1577,15 +1598,17 @@ class VllmProcessor:
                     if step_idx == output_idx and accounting is not None:
                         step.update(accounting)
                         accounting = None
-                    yield step
+                    yield _with_prompt(step)
                 if accounting is not None:
-                    yield {"_dynamo_parsed": True, "index": output_idx, **accounting}
+                    yield _with_prompt(
+                        {"_dynamo_parsed": True, "index": output_idx, **accounting}
+                    )
 
                 if locally_finished and not pending_terminals:
                     break
             else:
                 for terminal in pending_terminals.values():
-                    yield terminal
+                    yield _with_prompt(terminal)
             _nvtx.end_range(rng_stream)
         except VLLMClientError:
             # Preserve request-side 400/404/422 errors for generator(), which

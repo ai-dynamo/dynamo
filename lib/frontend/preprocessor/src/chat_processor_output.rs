@@ -59,6 +59,14 @@ pub struct ParsedOutput {
     /// The ids to return as `nvext.completion_token_ids` with this step, when they are not
     /// `token_ids`: a processor that withholds text may release its ids with a later step.
     completion_token_ids: Option<Vec<TokenIdType>>,
+    /// The prompt the processor tokenized, as the engine will run it.
+    ///
+    /// Dynamo does not tokenize on this path, so this is the only prompt it can report
+    /// for `return_token_ids`. A processor sends it once; the tracker keeps the first.
+    /// A processor that omits it leaves the response field omitted, rather than
+    /// publishing a sequence that does not line up with the generated ids.
+    #[serde(default)]
+    prompt_token_ids: Option<Vec<TokenIdType>>,
 }
 
 /// What a chat processor yields.
@@ -265,6 +273,9 @@ impl ChatResponseStage {
         // The transform builds a step's chunk in the poll that reads the step, so the slot
         // holds the parts of the one step whose chunk is being built. Its only other chunks,
         // the usage trailer, come after the steps end and find it empty.
+        // Taken before the generator is moved into the transform below.
+        let tracker = self.generator.tracker();
+
         let pending = Arc::new(Mutex::new(None::<MessageParts>));
         // Set by a finished chunk among the steps. The response ends at the error built for it.
         let mismatched = Arc::new(AtomicBool::new(false));
@@ -272,10 +283,17 @@ impl ChatResponseStage {
             let pending = pending.clone();
             let mismatched = mismatched.clone();
             let context = context.clone();
+            let tracker = tracker.clone();
             steps.map(move |step| {
                 let mut parts = None;
                 let output = step.map_data(|data| match data {
                     ChatProcessorItem::Parsed(parsed) => {
+                        // The processor tokenized this request, so its prompt is the
+                        // engine's. `set_prompt_token_ids` keeps the first, so a
+                        // processor that repeats it on later steps cannot change it.
+                        if let Some(prompt_token_ids) = parsed.prompt_token_ids.clone() {
+                            tracker.set_prompt_token_ids(prompt_token_ids, true);
+                        }
                         let (output, message) = parsed.split();
                         parts = Some(message);
                         Ok(output)
@@ -560,5 +578,71 @@ mod tests {
         assert_eq!(chunks[0].data.as_ref().unwrap().inner.id, "chatcmpl-req-1");
         assert!(chunks[1].data.is_none() && chunks[1].error.is_some());
         assert!(context.is_stopped());
+    }
+
+    /// `return_token_ids` on the chat-processor path. Dynamo does not tokenize here, so
+    /// the prompt comes from the processor; the generated ids are the step's own.
+    #[tokio::test]
+    async fn return_token_ids_reports_the_processor_prompt() {
+        let chunks = respond(
+            serde_json::json!({"stream": true, "return_token_ids": true}),
+            vec![
+                step(serde_json::json!({
+                    "delta": {"content": "he"},
+                    "token_ids": [10, 11],
+                    "prompt_token_ids": [1, 2, 3],
+                })),
+                step(serde_json::json!({
+                    "delta": {"content": "llo"},
+                    "token_ids": [12],
+                    "finish_reason": "stop",
+                })),
+            ],
+        )
+        .await;
+
+        // The prompt rides the first chunk's root, once.
+        assert_eq!(chunks[0]["prompt_token_ids"], serde_json::json!([1, 2, 3]));
+        for chunk in &chunks[1..] {
+            assert!(
+                chunk.get("prompt_token_ids").is_none(),
+                "the prompt is reported once, not on {chunk}"
+            );
+        }
+
+        // Each choice carries that chunk's generated ids, as a delta.
+        let per_chunk: Vec<_> = chunks
+            .iter()
+            .filter_map(|chunk| chunk["choices"].get(0))
+            .map(|choice| choice.get("token_ids").cloned())
+            .collect();
+        assert_eq!(
+            per_chunk,
+            vec![
+                Some(serde_json::json!([10, 11])),
+                Some(serde_json::json!([12])),
+            ]
+        );
+    }
+
+    /// A client that did not opt in sees neither field.
+    #[tokio::test]
+    async fn without_return_token_ids_nothing_is_reported() {
+        let chunks = respond(
+            serde_json::json!({"stream": true}),
+            vec![step(serde_json::json!({
+                "delta": {"content": "hello"},
+                "token_ids": [10],
+                "prompt_token_ids": [1, 2, 3],
+                "finish_reason": "stop",
+            }))],
+        )
+        .await;
+        for chunk in &chunks {
+            assert!(chunk.get("prompt_token_ids").is_none(), "{chunk}");
+            if let Some(choice) = chunk["choices"].get(0) {
+                assert!(choice.get("token_ids").is_none(), "{chunk}");
+            }
+        }
     }
 }
