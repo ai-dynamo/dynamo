@@ -23,8 +23,9 @@ A third trait is experimental and has no compatibility guarantee:
   protocol. Only the direct-mode host (`direct.rs`) serves it: it dispatches
   sessions in-process, with no adapter. The policy's card carries no routing
   of its own, so the frontend's router mode applies, and discovery rejects an
-  action card under any mode but round-robin and random: a frontend that
-  hosts one must refuse the other modes at startup. A `Worker` rejects one.
+  action card under any mode except round-robin, random, and least-loaded: a
+  frontend that hosts one must refuse the other modes at startup. A `Worker`
+  rejects one.
 
 `Worker` registration honours `WorkerConfig.model_input`: `LLMEngine`
 requires `ModelInput::Tokens`; `RawEngine` requires `Text`/`Tensor`.

@@ -22,11 +22,12 @@ use crate::error::DynamoError;
 /// of the same name. Today only the direct-mode host serves these engines; see
 /// [`crate::direct`].
 ///
-/// A frontend routes sessions to action engines round-robin or at random only. Under any
-/// other router mode, discovery rejects the engine's model card and logs why: the policy
-/// is then not served, although the direct-mode host has started the engine and reports
-/// it as serving. The host does not override the frontend's router mode, so a frontend
-/// that hosts action engines must refuse the other modes when it starts.
+/// A frontend routes sessions to action engines under `--router-mode round-robin`,
+/// `random`, or `least-loaded`. Under any other router mode, discovery rejects the
+/// engine's model card and logs why: the policy is then not served, although the
+/// direct-mode host has started the engine and reports it as serving. The host does
+/// not override the frontend's router mode, so a frontend that hosts action engines
+/// must refuse the other modes when it starts.
 #[async_trait]
 pub trait ActionEngine: Send + Sync + 'static {
     /// Start the engine, or check that it serves, and return what it serves. See

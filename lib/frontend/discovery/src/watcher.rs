@@ -1321,9 +1321,8 @@ impl ControllerHost for ModelWatcher {
             role_routing::serving_set_routing(card.router_config.as_ref(), &self.router_config)
                 .router_mode;
         anyhow::ensure!(
-            !card.model_type.supports_actions()
-                || matches!(router_mode, RouterMode::RoundRobin | RouterMode::Random),
-            "model '{}': action policies require round-robin or random routing; got {}",
+            !card.model_type.supports_actions() || router_mode.supports_actions(),
+            "model '{}': action policies require round-robin, random, or least-loaded routing; got {}",
             card.name(),
             router_mode.telemetry_label(),
         );
@@ -3583,12 +3582,16 @@ request_classifier:
     }
 
     #[tokio::test]
-    async fn actions_require_round_robin_or_random_after_worker_override() {
+    async fn actions_require_supported_routing_after_worker_override() {
         let runtime = Runtime::from_current().unwrap();
         let drt = DistributedRuntime::new(runtime.clone(), DistributedConfig::process_local())
             .await
             .unwrap();
-        for frontend_mode in [RouterMode::RoundRobin, RouterMode::LeastLoaded] {
+        for frontend_mode in [
+            RouterMode::RoundRobin,
+            RouterMode::LeastLoaded,
+            RouterMode::KV,
+        ] {
             let watcher = ModelWatcher::new(
                 drt.clone(),
                 Arc::new(ModelManager::new()),
@@ -3603,12 +3606,12 @@ request_classifier:
                 Arc::new(Metrics::new()),
             );
             for (worker_mode, supported) in [
-                (None, frontend_mode == RouterMode::RoundRobin),
+                (None, frontend_mode.supports_actions()),
                 (Some(RouterMode::RoundRobin), true),
                 (Some(RouterMode::Random), true),
+                (Some(RouterMode::LeastLoaded), true),
                 (Some(RouterMode::Direct), false),
                 (Some(RouterMode::KV), false),
-                (Some(RouterMode::LeastLoaded), false),
                 (Some(RouterMode::DeviceAwareWeighted), false),
                 (Some(RouterMode::PowerOfTwoChoices), false),
             ] {
@@ -3628,7 +3631,7 @@ request_classifier:
                 } else {
                     let message = result.unwrap_err().to_string();
                     assert!(
-                        message.contains("require round-robin or random"),
+                        message.contains("require round-robin, random, or least-loaded"),
                         "{message}"
                     );
                     assert!(
