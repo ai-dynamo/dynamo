@@ -174,13 +174,13 @@ fn token_end(s: &str) -> Option<usize> {
 
 /// Encode binary NULs only in tool result text. In affected strings, quote existing
 /// backslashes too, so an actual NUL and the characters `\u0000` remain distinguishable.
-pub(super) fn escape_tool_output_nuls(messages: &mut serde_json::Value) -> bool {
-    fn escape(value: &mut serde_json::Value) -> bool {
+pub(super) fn escape_tool_output_nuls(messages: &mut serde_json::Value) -> Result<bool> {
+    fn escape(value: &mut serde_json::Value) -> Result<bool> {
         let serde_json::Value::String(text) = value else {
-            return false;
+            return Ok(false);
         };
         if !text.contains('\0') {
-            return false;
+            return Ok(false);
         }
 
         // Reserve once before changing the string. If it does not fit, the
@@ -193,9 +193,7 @@ pub(super) fn escape_tool_output_nuls(messages: &mut serde_json::Value) -> bool 
             })
         });
         let mut printable = String::new();
-        if size.is_none_or(|size| printable.try_reserve_exact(size).is_err()) {
-            return false;
-        }
+        printable.try_reserve_exact(size.context("Escaped tool text length overflow")?)?;
         let mut start = 0;
         for (at, matched) in text.match_indices(['\\', '\0']) {
             printable.push_str(&text[start..at]);
@@ -204,11 +202,11 @@ pub(super) fn escape_tool_output_nuls(messages: &mut serde_json::Value) -> bool 
         }
         printable.push_str(&text[start..]);
         *text = printable;
-        true
+        Ok(true)
     }
 
     let Some(messages) = messages.as_array_mut() else {
-        return false;
+        return Ok(false);
     };
     let mut changed = false;
     for message in messages {
@@ -221,15 +219,15 @@ pub(super) fn escape_tool_output_nuls(messages: &mut serde_json::Value) -> bool 
                     if part["type"] == "text"
                         && let Some(text) = part.get_mut("text")
                     {
-                        changed |= escape(text);
+                        changed |= escape(text)?;
                     }
                 }
             } else {
-                changed |= escape(content);
+                changed |= escape(content)?;
             }
         }
     }
-    changed
+    Ok(changed)
 }
 
 /// Parse `tool_calls[*].function.arguments` from JSON string to object before

@@ -4638,18 +4638,19 @@ impl OpenAIPreprocessor {
                 // Only tool output has a printable binary-text representation. Re-render
                 // from structured fields so a NUL can never join two control-token halves.
                 drop(formatted_prompt);
+                let reject_nul =
+                    || invalid_argument_error("Rendered chat prompt contains a NUL byte");
                 let mut messages = if let Some(messages) = request.template_messages_json_override()
                 {
                     messages
                 } else if let Some(messages) = request.typed_messages() {
-                    dynamo_protocols::types::chat_messages_for_function_template(messages)?
+                    dynamo_protocols::types::chat_messages_for_function_template(messages)
+                        .map_err(|_| reject_nul())?
                 } else {
-                    serde_json::to_value(request.messages())?
+                    serde_json::to_value(request.messages()).map_err(|_| reject_nul())?
                 };
-                if !prompt::escape_tool_output_nuls(&mut messages) {
-                    return Err(invalid_argument_error(
-                        "Rendered chat prompt contains a NUL byte",
-                    ));
+                if !prompt::escape_tool_output_nuls(&mut messages).map_err(|_| reject_nul())? {
+                    return Err(reject_nul());
                 }
                 let view = NormalizedArgsRequest {
                     inner: request,
@@ -4665,9 +4666,7 @@ impl OpenAIPreprocessor {
                     .render_prompt(&view)
                     .map_err(Self::map_prompt_render_error)?;
                 if formatted_prompt.as_str().contains('\0') {
-                    return Err(invalid_argument_error(
-                        "Rendered chat prompt contains a NUL byte",
-                    ));
+                    return Err(reject_nul());
                 }
             }
             Ok(Some(formatted_prompt))
@@ -10238,9 +10237,9 @@ mod token_data_tests {
         let mut expected = messages.clone();
         expected[1]["content"][0]["text"] = serde_json::json!(r"a\u0000b");
         expected[2]["content"] = serde_json::json!(r"second\u0000");
-        assert!(prompt::escape_tool_output_nuls(&mut messages));
+        assert!(prompt::escape_tool_output_nuls(&mut messages).unwrap());
         assert_eq!(messages, expected);
-        assert!(!prompt::escape_tool_output_nuls(&mut messages));
+        assert!(!prompt::escape_tool_output_nuls(&mut messages).unwrap());
     }
 
     #[tokio::test]
