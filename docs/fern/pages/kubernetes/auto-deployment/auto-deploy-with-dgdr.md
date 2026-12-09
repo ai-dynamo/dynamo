@@ -317,8 +317,23 @@ spec:
 
 - `op_latency_pin()` prints the dataset repository and the commit that the image's AISim release pins. `default_systems_path()` downloads that revision into `AISIM_DATA_CACHE`, under `ai-dynamo__aisim-data/<commit>`, and composes the tables that the Planner reads. `aisim data fetch --category op-latency` downloads the same revision without composing the tables.
 - `hf download` writes the model metadata into `HF_HOME` for the profiler, which reads it there. The Planner does not read this copy. Replace `Qwen/Qwen3-8B` with your model.
-- AISim ships the `config.json` of the models it lists by default. For another model, AISim reads `config.json` from Hugging Face when it starts, so the Planner for that model still needs Hugging Face access. To check a model, run `python3 -c "from aisim_core.sdk.common import DefaultHFModels; print('<model>' in DefaultHFModels)"` in the image.
+- AISim ships the `config.json` of the models in `DefaultHFModels`. To check a model, run `python3 -c "from aisim_core.sdk.common import DefaultHFModels; print('<model>' in DefaultHFModels)"` in the image. For a model outside that set, follow the version-specific instructions below.
 - If you already have a copy of the dataset revision, mount it and set `AISIM_OP_LATENCY_LOCAL` to its directory instead. `AISIM_DATA_CACHE` must still be writable.
+
+> [!NOTE]
+> With AISim `0.15.0` in the Dynamo `1.8.0-rc.3` image, a model outside
+> `DefaultHFModels` also needs its metadata in `AISIM_DATA_CACHE/model-configs`.
+> Keep the seed Job's `hf download` command for the profiler, and add the command
+> below after it for your model while Hugging Face access is available. Run it in
+> the same image with the same `AISIM_DATA_CACHE` as the seed Job. It stores the
+> model files and their pinned commit so the Planner can read them with
+> `AISIM_DATA_OFFLINE=1`; populating `HF_HOME` alone does not fill this cache.
+
+```bash
+aisim data fetch --category model-config --model <model>
+```
+
+The older AISim `0.15.0.dev202612010000000115` pin does not have the `model-config` category and uses a different metadata reader. For that version, leave this command out of the seed Job; the Planner still needs Hugging Face access for a model outside `DefaultHFModels`.
 
 </Step>
 
