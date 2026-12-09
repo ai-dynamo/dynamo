@@ -10,31 +10,32 @@ class TerminalReasoningUsage:
 
     def __init__(self, num_choices: int) -> None:
         self.num_choices = num_choices
-        self.by_index: dict[int, tuple[int, int]] = {}
+        self.by_index: dict[int, tuple[int, int | None]] = {}
 
     def record(
         self, index: int, meta_info: Mapping[str, Any]
     ) -> tuple[int, int] | None:
-        reasoning_tokens = meta_info.get("reasoning_tokens")
         completion_tokens = meta_info.get("completion_tokens")
-        if (
-            type(reasoning_tokens) is not int
-            or reasoning_tokens < 0
-            or type(completion_tokens) is not int
-            or completion_tokens < 0
-        ):
+        if type(completion_tokens) is not int or completion_tokens < 0:
             return None
 
-        # A partial count would replace the estimate for the whole request.
-        self.by_index[index] = (
-            completion_tokens,
-            min(reasoning_tokens, completion_tokens),
+        reasoning_tokens = meta_info.get("reasoning_tokens")
+        bounded_reasoning = (
+            min(reasoning_tokens, completion_tokens)
+            if type(reasoning_tokens) is int and reasoning_tokens >= 0
+            else None
         )
+        self.by_index[index] = (completion_tokens, bounded_reasoning)
         if len(self.by_index) != self.num_choices:
             return None
+
         completion_total = sum(completion for completion, _ in self.by_index.values())
-        reasoning_total = sum(reasoning for _, reasoning in self.by_index.values())
-        return (completion_total, reasoning_total) if reasoning_total else None
+        # Partial reasoning counts would replace the frontend's request-wide estimate.
+        if any(reasoning is None for _, reasoning in self.by_index.values()):
+            return completion_total, 0
+        return completion_total, sum(
+            reasoning or 0 for _, reasoning in self.by_index.values()
+        )
 
 
 def sglang_completion_usage(

@@ -227,7 +227,14 @@ async def _stream(items):
 
 
 @pytest.mark.asyncio
-async def test_multimodal_stream_keeps_reading_after_one_choice_finishes():
+@pytest.mark.parametrize(
+    ("last_finish", "last_reasoning"),
+    [("length", 2), ("length", 0), ("abort", 2)],
+    ids=["reasoning", "zero-reasoning", "cancelled"],
+)
+async def test_multimodal_stream_keeps_reading_after_one_choice_finishes(
+    last_finish, last_reasoning
+):
     chunks = [
         chunk
         async for chunk in StreamProcessor.process_sglang_stream(
@@ -261,10 +268,11 @@ async def test_multimodal_stream_keeps_reading_after_one_choice_finishes():
                         "output_ids": [],
                         "text": "b",
                         "meta_info": {
-                            "finish_reason": {"type": "length"},
+                            "finish_reason": {"type": last_finish},
                             "prompt_tokens": 4,
                             "completion_tokens": 2,
-                            "reasoning_tokens": 2,
+                            "cached_tokens": 1,
+                            "reasoning_tokens": last_reasoning,
                         },
                     },
                 ]
@@ -281,16 +289,22 @@ async def test_multimodal_stream_keeps_reading_after_one_choice_finishes():
         None,
         None,
         "length",
-        "length",
+        "cancelled" if last_finish == "abort" else last_finish,
     ]
 
     assert all("completion_usage" not in output for output in outputs[:-1])
-    assert outputs[-1]["completion_usage"] == {
-        "prompt_tokens": 4,
-        "completion_tokens": 3,
-        "total_tokens": 7,
-        "completion_tokens_details": {"reasoning_tokens": 2},
-    }
+    if last_finish == "abort":
+        assert "completion_usage" not in outputs[-1]
+    else:
+        expected = {
+            "prompt_tokens": 4,
+            "completion_tokens": 3,
+            "total_tokens": 7,
+            "prompt_tokens_details": {"cached_tokens": 1},
+        }
+        if last_reasoning:
+            expected["completion_tokens_details"] = {"reasoning_tokens": last_reasoning}
+        assert outputs[-1]["completion_usage"] == expected
 
 
 async def _rejecting_stream(chunks, error):

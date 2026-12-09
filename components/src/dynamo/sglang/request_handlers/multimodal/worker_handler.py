@@ -665,7 +665,9 @@ class MultimodalWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, str]):
         rng_first = _nvtx.start_range("mm:dec:first_token", color="purple")
         first_token = True
         try:
-            async for output in StreamProcessor.process_sglang_stream(decode_stream):
+            async for output in StreamProcessor.process_sglang_stream(
+                decode_stream, num_choices=sampling_params.get("n") or 1
+            ):
                 if first_token:
                     end_ttft()
                     _nvtx.end_range(rng_first)
@@ -741,7 +743,7 @@ class MultimodalWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, str]):
             first_token = True
             try:
                 async for output in StreamProcessor.process_sglang_stream(
-                    agg_stream, num_choices=sampling_params.get("n", 1)
+                    agg_stream, num_choices=sampling_params.get("n") or 1
                 ):
                     if first_token:
                         if tensor_id is not None:

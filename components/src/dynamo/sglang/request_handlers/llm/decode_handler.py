@@ -962,7 +962,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                     report_kv_cache_hit=not _has_parallel_prefix_warmup(
                         sampling_params
                     ),
-                    num_choices=sampling_params.get("n", 1),
+                    num_choices=sampling_params.get("n") or 1,
                 ):
                     yield out
             else:
@@ -1066,7 +1066,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                     report_kv_cache_hit=not _has_parallel_prefix_warmup(
                         sampling_params
                     ),
-                    num_choices=sampling_params.get("n", 1),
+                    num_choices=sampling_params.get("n") or 1,
                 ):
                     yield out
             else:
