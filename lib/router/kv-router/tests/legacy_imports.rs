@@ -37,6 +37,10 @@ fn documented_compatibility_excludes_removed_paths() {
     let indexer_readme = include_str!("../../kv-indexer/README.md");
     assert!(indexer_readme.contains("`dynamo_kv_indexer::HashInput` is its only import path"));
     assert!(indexer_readme.contains("whether it stays after v1.10.0 is undecided"));
+
+    let indexer_rustdoc = include_str!("../../kv-indexer/src/lib.rs");
+    assert!(indexer_rustdoc.contains("supported public 1.7 Rust API"));
+    assert!(indexer_rustdoc.contains("**Removed**"));
 }
 
 #[test]
