@@ -49,3 +49,15 @@ def test_descriptor_goes_on_an_allocation_a_parameter_lives_in():
     assert writer.descriptor_allocation(manager, model) == "weight"
     with pytest.raises(RuntimeError, match="parameter in GMS memory"):
         writer.descriptor_allocation(SimpleNamespace(mappings={}), model)
+
+
+def test_vllm_shard_records_are_cleared_before_the_final_snapshot():
+    """vLLM 0.34 leaves them filled on quantized models; a reader loads nothing."""
+    loaded = torch.nn.Linear(2, 2)
+    loaded.loaded_shard_ids = {"weight": {0, 1}, "weight_scale": {0, 1}}
+    plain = torch.nn.Linear(2, 2)
+
+    writer.forget_load_records(torch.nn.Sequential(loaded, plain))
+
+    assert loaded.loaded_shard_ids == {}
+    assert "loaded_shard_ids" not in vars(plain)

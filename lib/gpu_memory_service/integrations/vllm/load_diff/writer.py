@@ -64,6 +64,19 @@ def routing_digest(module: torch.nn.Module) -> dict | None:
     }
 
 
+def forget_load_records(model: torch.nn.Module) -> None:
+    """Clear vLLM's record of the checkpoint shards one load delivered.
+
+    vLLM (0.34+) records them per stacked linear layer so that its loader can
+    reject a weight that was only partly filled, and clears the record after
+    that check. The check runs for unquantized models only, so on a quantized
+    model the record stays. It describes one load; a reader loads nothing.
+    """
+    for module in model.modules():
+        if isinstance(vars(module).get("loaded_shard_ids"), dict):
+            module.loaded_shard_ids = {}
+
+
 def descriptor_allocation(manager: "GMSClientMemoryManager", model) -> str:
     """An allocation that outlives the write: one a parameter lives in.
 
@@ -93,6 +106,7 @@ def publish(
     Runs after the model's tensors are registered and before the writer
     copies non-parameters out of GMS.
     """
+    forget_load_records(model)
     final = snapshot(model)
     changed = diff(construct, final)
     registered = set(manager.metadata_list())
