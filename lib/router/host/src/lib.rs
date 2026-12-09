@@ -97,7 +97,8 @@ pub use prefill_router::PrefillRouter;
 pub use route_request::RouteRequest;
 pub use routing_host::{EVERY_ROLE, check_hint_policies_route_on_kv_path};
 pub use routing_host::{
-    KvPushRouter, LlmDispatch, MultimodalCache, RoutingHost, RoutingHostBuilder,
+    KvPushRouter, LlmDispatch, MultimodalCache, RouteBooking, RoutePlan, RoutingHost,
+    RoutingHostBuilder,
 };
 
 use dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig;
