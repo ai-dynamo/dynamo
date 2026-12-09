@@ -513,7 +513,7 @@ jobs:
       inline_compliance: false
       archive_sources: false
       source_ref: ${{ needs.resolve-source-sha.outputs.source_sha }}
-      image_tag_suffix: '-cuda135-nightly'
+      image_tag_suffix: '-rubin-cuda135-nightly'
       dev_version_suffix: ${{ needs.compute-dev-version.outputs.dev_suffix }}
     secrets: inherit
 
@@ -1237,7 +1237,7 @@ jobs:
       run_gpu_parallel_tests: true
       gpu_parallel_max_vram_gib: '24'
       source_ref: ${{ needs.resolve-source-sha.outputs.source_sha }}
-      image_tag_suffix: '-cuda135-nightly'
+      image_tag_suffix: '-rubin-cuda135-nightly'
     secrets: inherit
 
   vllm-multi-gpu-test:
