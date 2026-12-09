@@ -2967,6 +2967,11 @@ mod tests {
             ),
             (ErrorType::Conflict, ErrorType::CannotConnect, false),
             (ErrorType::NotImplemented, ErrorType::NotImplemented, false),
+            (
+                ErrorType::UnsupportedMedia,
+                ErrorType::UnsupportedMedia,
+                false,
+            ),
             (ErrorType::Internal, ErrorType::CannotConnect, true),
             (
                 ErrorType::Backend(BackendError::Unknown),

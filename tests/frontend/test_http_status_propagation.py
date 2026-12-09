@@ -36,14 +36,11 @@ BACKEND_MESSAGE = "unsupported-media-via-wire"
 EXPECTED_MESSAGE = "Unsupported Media Type"
 TYPED_MODEL_NAME = "test-http-status-prop-typed"
 TYPED_ENDPOINT_PATH = "test.http_status_prop.generate_typed"
-# Default of DYN_HTTP_OVERLOAD_STATUS_CODE, which this test leaves unset.
+# The fixture pins DYN_HTTP_OVERLOAD_STATUS_CODE to its default.
 OVERLOAD_STATUS = 529
 # After a worker overload the router refuses that worker itself for 1 s
 # (`REQUEST_PATH_OVERLOAD_COOLDOWN`); waiting it out sends the next case to the worker.
 OVERLOAD_LEASE_WAIT_S = 1.5
-# A pre-stream rejection outside the request-scoped classes marks the worker
-# down for `DYN_RUNTIME_INHIBITED_DURATION_SECS`, which the fixture pins to 5 s.
-INHIBIT_WAIT_S = 5.5
 
 pytestmark = [
     pytest.mark.pre_merge,
@@ -96,7 +93,7 @@ def services(
         extra_args=["--discovery-backend", "etcd", "--request-plane", "tcp"],
         extra_env={
             "DYN_MM_ALLOW_INTERNAL": "0",
-            "DYN_RUNTIME_INHIBITED_DURATION_SECS": "5",
+            "DYN_HTTP_OVERLOAD_STATUS_CODE": str(OVERLOAD_STATUS),
         },
         terminate_all_matching_process_names=False,
     ):
@@ -134,8 +131,8 @@ def test_typed_handler_errors_same_status_at_entry_and_first_advance(
 ) -> None:
     """Every case runs against the same worker, so a case with no wait before
     the next one also proves its rejection did not mark the worker down. The
-    entry status and entry generic cases go last: before the stream starts,
-    only invalid-request and overload rejections are request-scoped.
+    entry generic case goes last because an unclassified failure before the
+    stream starts marks the worker down.
     """
     # (content, stream, expected status, seconds to wait before the next case)
     cases = [
@@ -145,8 +142,8 @@ def test_typed_handler_errors_same_status_at_entry_and_first_advance(
         ("entry overload", False, OVERLOAD_STATUS, OVERLOAD_LEASE_WAIT_S),
         ("entry overload", True, OVERLOAD_STATUS, OVERLOAD_LEASE_WAIT_S),
         ("advance overload", False, OVERLOAD_STATUS, OVERLOAD_LEASE_WAIT_S),
+        ("entry status", False, EXPECTED_STATUS, 0),
         ("advance generic", False, 500, 0),
-        ("entry status", False, EXPECTED_STATUS, INHIBIT_WAIT_S),
         ("entry generic", False, 500, 0),
     ]
     mismatches = []
