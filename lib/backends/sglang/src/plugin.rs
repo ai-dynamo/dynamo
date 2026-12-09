@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use dynamo_backend_common::plugins::*;
 use dynamo_backend_common::structural_tag::StructuralTagFlag;
-use dynamo_backend_common::transport::GrpcTransportParameters;
+use dynamo_backend_common::transport::GrpcTransportConfig;
 use futures::FutureExt;
 use serde::Deserialize;
 
@@ -27,7 +27,7 @@ pub const ENGINE_TYPE: &str = "sglang";
 #[serde(deny_unknown_fields)]
 pub struct SglangParameters {
     #[serde(default)]
-    pub transport: GrpcTransportParameters,
+    pub transport: GrpcTransportConfig,
     pub bootstrap_host: Option<String>,
     pub native_http_max_event_bytes: Option<NonZeroUsize>,
     pub structural_tag: Option<StructuralTagFlag>,
@@ -49,7 +49,7 @@ impl SglangParameters {
             worker: _,
         } = options;
         Self {
-            transport: GrpcTransportParameters::from_config(transport),
+            transport: *transport,
             bootstrap_host: bootstrap_host.clone(),
             native_http_max_event_bytes: Some(*native_http_max_event_bytes),
             structural_tag: structural_tag.clone(),
@@ -64,7 +64,7 @@ impl SglangParameters {
             native_http_max_event_bytes,
             structural_tag,
         } = self;
-        transport.apply(&mut options.transport);
+        options.transport = transport;
         options.bootstrap_host = bootstrap_host;
         if let Some(bytes) = native_http_max_event_bytes {
             options.native_http_max_event_bytes = bytes;
@@ -114,8 +114,6 @@ fn bootstrap_host_fallback(host: EngineHost) -> BootstrapHostFallback {
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
-
-    use dynamo_backend_common::transport::GrpcTransportConfig;
 
     use super::*;
 

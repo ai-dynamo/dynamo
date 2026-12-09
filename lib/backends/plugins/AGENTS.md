@@ -53,6 +53,6 @@ cargo test -p dynamo-backend-common --lib plugins
 cargo test -p dynamo-llm --test direct_engines    # the direct host, built through the registry
 cargo test -p dynamo-sidecar-testkit --test direct_sglang_mocker_integration   # the sglang plugin, resolved from the registry
 cargo test -p dynamo-sglang -p dynamo-vllm -p dynamo-lpx -p dynamo-trtllm -p dynamo-triton --lib plugin::   # each plugin: its parameters carry every sidecar setting, and its hosts
-cargo test -p dynamo-backend-common --lib -- transport::tests::parameters transport::tests::registry_parameters structural_tag   # the parameter types the plugins share
+cargo test -p dynamo-backend-common --lib -- transport::tests::as_parameters structural_tag   # the parameter types the plugins share
 cargo test -p dynamo-sidecar-common --lib   # run_engine and engine_bootstrap, the sidecar host
 ```

@@ -9,7 +9,6 @@
 use std::sync::Arc;
 
 use dynamo_backend_common::plugins::*;
-use dynamo_backend_common::transport::GrpcTransportParameters;
 use futures::FutureExt;
 use serde::Deserialize;
 
@@ -40,7 +39,7 @@ pub struct TritonParameters {
     #[serde(default)]
     pub protocol: TritonProtocol,
     #[serde(default)]
-    pub transport: GrpcTransportParameters,
+    pub transport: GrpcTransportConfig,
     #[serde(default)]
     pub model_names: Vec<String>,
     #[serde(default)]
@@ -76,7 +75,7 @@ impl TritonParameters {
         };
         let parameters = Self {
             protocol,
-            transport: GrpcTransportParameters::from_config(transport),
+            transport: *transport,
             model_names: model_names.clone(),
             classify_models: classify_models.clone(),
             embeddings_models: embeddings_models.clone(),
@@ -88,7 +87,7 @@ impl TritonParameters {
         // Exhaustive, so a new parameter fails to compile until it is applied.
         let Self {
             protocol,
-            transport: transport_parameters,
+            transport,
             model_names,
             classify_models,
             embeddings_models,
@@ -102,8 +101,6 @@ impl TritonParameters {
                 Some(HttpEndpoint::parse(&http_endpoint, "--http-endpoint")?),
             ),
         };
-        let mut transport = GrpcTransportConfig::default();
-        transport_parameters.apply(&mut transport);
         Ok(TritonEngineOptions {
             grpc_endpoint,
             http_endpoint,

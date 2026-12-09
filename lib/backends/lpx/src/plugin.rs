@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 use dynamo_backend_common::plugins::*;
-use dynamo_backend_common::transport::GrpcTransportParameters;
+use dynamo_backend_common::transport::GrpcTransportConfig;
 use futures::FutureExt;
 use serde::Deserialize;
 
@@ -23,7 +23,7 @@ pub const ENGINE_TYPE: &str = "lpx";
 #[serde(deny_unknown_fields)]
 pub struct LpxParameters {
     #[serde(default)]
-    pub transport: GrpcTransportParameters,
+    pub transport: GrpcTransportConfig,
     /// Hugging Face model ID or local path for the tokenizer and chat template: the engine's own
     /// model paths are inside its container.
     pub model_path: String,
@@ -44,7 +44,7 @@ impl LpxParameters {
             worker: _,
         } = options;
         Self {
-            transport: GrpcTransportParameters::from_config(transport),
+            transport: *transport,
             model_path: model_path.clone(),
             served_model_name: served_model_name.clone(),
         }
@@ -58,7 +58,7 @@ impl LpxParameters {
             served_model_name,
         } = self;
         let mut options = LpxEngineOptions::new(endpoint, model_path);
-        transport.apply(&mut options.transport);
+        options.transport = transport;
         options.served_model_name = served_model_name;
         options
     }
@@ -96,8 +96,6 @@ pub fn engine_factory(parameters: LpxParameters) -> EngineFactory {
 mod tests {
     use std::num::NonZeroUsize;
     use std::time::Duration;
-
-    use dynamo_backend_common::transport::GrpcTransportConfig;
 
     use super::*;
 

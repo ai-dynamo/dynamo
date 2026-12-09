@@ -12,7 +12,7 @@ use dynamo_backend_common::BackendError;
 use dynamo_backend_common::error::backend_error;
 use dynamo_backend_common::plugins::*;
 use dynamo_backend_common::structural_tag::StructuralTagFlag;
-use dynamo_backend_common::transport::GrpcTransportParameters;
+use dynamo_backend_common::transport::GrpcTransportConfig;
 use futures::FutureExt;
 use serde::Deserialize;
 
@@ -28,7 +28,7 @@ pub const ENGINE_TYPE: &str = "trtllm";
 #[serde(deny_unknown_fields)]
 pub struct TrtllmParameters {
     #[serde(default)]
-    pub transport: GrpcTransportParameters,
+    pub transport: GrpcTransportConfig,
     /// Hugging Face model ID or local path for tokenization and templates.
     pub model_path: String,
     pub context_length: Option<u32>,
@@ -55,7 +55,7 @@ impl TrtllmParameters {
             worker: _,
         } = options;
         Self {
-            transport: GrpcTransportParameters::from_config(transport),
+            transport: *transport,
             model_path: model_path.clone(),
             context_length: *context_length,
             subagent_affinity_auth_key: subagent_affinity_auth_key.clone(),
@@ -75,7 +75,7 @@ impl TrtllmParameters {
             allow_remote_media_urls,
         } = self;
         let mut options = TrtllmEngineOptions::new(endpoint, model_path);
-        transport.apply(&mut options.transport);
+        options.transport = transport;
         options.context_length = context_length;
         options.subagent_affinity_auth_key = subagent_affinity_auth_key;
         options.structural_tag = structural_tag;
@@ -132,8 +132,6 @@ pub fn engine_factory(parameters: TrtllmParameters) -> EngineFactory {
 mod tests {
     use std::num::NonZeroUsize;
     use std::time::Duration;
-
-    use dynamo_backend_common::transport::GrpcTransportConfig;
 
     use super::*;
 

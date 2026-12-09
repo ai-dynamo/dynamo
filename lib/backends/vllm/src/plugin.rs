@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use dynamo_backend_common::plugins::*;
 use dynamo_backend_common::structural_tag::StructuralTagFlag;
-use dynamo_backend_common::transport::GrpcTransportParameters;
+use dynamo_backend_common::transport::GrpcTransportConfig;
 use futures::FutureExt;
 use serde::Deserialize;
 
@@ -26,7 +26,7 @@ pub const ENGINE_TYPE: &str = "vllm";
 #[serde(deny_unknown_fields)]
 pub struct VllmParameters {
     #[serde(default)]
-    pub transport: GrpcTransportParameters,
+    pub transport: GrpcTransportConfig,
     /// vLLM's HTTP base URL, for RL compatibility operations.
     pub http_endpoint: Option<String>,
     pub rl_world_size: Option<NonZeroU32>,
@@ -47,7 +47,7 @@ impl VllmParameters {
             worker: _,
         } = options;
         Self {
-            transport: GrpcTransportParameters::from_config(transport),
+            transport: *transport,
             http_endpoint: http_endpoint
                 .as_ref()
                 .map(|endpoint| endpoint.as_str().to_string()),
@@ -64,7 +64,7 @@ impl VllmParameters {
             rl_world_size,
             structural_tag,
         } = self;
-        transport.apply(&mut options.transport);
+        options.transport = transport;
         options.http_endpoint = http_endpoint
             .map(|endpoint| HttpEndpoint::parse(&endpoint, "--vllm-http-endpoint"))
             .transpose()?;
@@ -109,8 +109,6 @@ pub fn engine_factory(parameters: VllmParameters) -> EngineFactory {
 mod tests {
     use std::num::NonZeroUsize;
     use std::time::Duration;
-
-    use dynamo_backend_common::transport::GrpcTransportConfig;
 
     use super::*;
 

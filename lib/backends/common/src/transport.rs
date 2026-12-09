@@ -58,12 +58,27 @@ const DEFAULT_GRPC_CONNECTIONS: NonZeroUsize = NonZeroUsize::new(32).unwrap();
 const DEFAULT_GRPC_RETRY_INTERVAL_SECS: u64 = 1;
 const DEFAULT_GRPC_STARTUP_DEADLINE_SECS: u64 = 1800;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// As an engine plugin's parameters it deserializes with every key optional (a missing one keeps
+/// the default) and the durations in whole seconds (`connect_attempt_timeout_secs`), as the
+/// sidecars' flags are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct GrpcTransportConfig {
     pub connections: NonZeroUsize,
+    #[serde(
+        rename = "connect_attempt_timeout_secs",
+        deserialize_with = "whole_seconds"
+    )]
     pub connect_attempt_timeout: Duration,
+    #[serde(rename = "retry_interval_secs", deserialize_with = "whole_seconds")]
     pub retry_interval: Duration,
+    #[serde(rename = "startup_deadline_secs", deserialize_with = "whole_seconds")]
     pub startup_deadline: Duration,
+}
+
+fn whole_seconds<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Duration, D::Error> {
+    let seconds: u64 = serde::Deserialize::deserialize(deserializer)?;
+    Ok(Duration::from_secs(seconds))
 }
 
 impl GrpcTransportConfig {
@@ -98,83 +113,6 @@ impl Default for GrpcTransportConfig {
             connect_attempt_timeout: Duration::from_secs(DEFAULT_GRPC_CONNECT_ATTEMPT_TIMEOUT_SECS),
             retry_interval: Duration::from_secs(DEFAULT_GRPC_RETRY_INTERVAL_SECS),
             startup_deadline: Duration::from_secs(DEFAULT_GRPC_STARTUP_DEADLINE_SECS),
-        }
-    }
-}
-
-/// [`GrpcTransportConfig`] as an engine plugin's parameters: a sidecar passes its transport
-/// flags through its plugin with it. A field left unset keeps the default. As registry
-/// parameters the durations are whole seconds (`connect_attempt_timeout_secs`), as the sidecars'
-/// flags are.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct GrpcTransportParameters {
-    pub connections: Option<NonZeroUsize>,
-    #[serde(
-        default,
-        rename = "connect_attempt_timeout_secs",
-        deserialize_with = "whole_seconds"
-    )]
-    pub connect_attempt_timeout: Option<Duration>,
-    #[serde(
-        default,
-        rename = "retry_interval_secs",
-        deserialize_with = "whole_seconds"
-    )]
-    pub retry_interval: Option<Duration>,
-    #[serde(
-        default,
-        rename = "startup_deadline_secs",
-        deserialize_with = "whole_seconds"
-    )]
-    pub startup_deadline: Option<Duration>,
-}
-
-fn whole_seconds<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<Duration>, D::Error> {
-    let seconds: Option<u64> = serde::Deserialize::deserialize(deserializer)?;
-    Ok(seconds.map(Duration::from_secs))
-}
-
-impl GrpcTransportParameters {
-    /// Every setting of `config`, exactly: a typed caller's sub-second duration is kept.
-    pub fn from_config(config: &GrpcTransportConfig) -> Self {
-        // Exhaustive, so a new setting fails to compile until it is carried.
-        let GrpcTransportConfig {
-            connections,
-            connect_attempt_timeout,
-            retry_interval,
-            startup_deadline,
-        } = *config;
-        Self {
-            connections: Some(connections),
-            connect_attempt_timeout: Some(connect_attempt_timeout),
-            retry_interval: Some(retry_interval),
-            startup_deadline: Some(startup_deadline),
-        }
-    }
-
-    /// Overwrite the fields of `config` that are set here.
-    pub fn apply(self, config: &mut GrpcTransportConfig) {
-        // Exhaustive, so a new parameter fails to compile until it is applied.
-        let Self {
-            connections,
-            connect_attempt_timeout,
-            retry_interval,
-            startup_deadline,
-        } = self;
-        if let Some(connections) = connections {
-            config.connections = connections;
-        }
-        if let Some(timeout) = connect_attempt_timeout {
-            config.connect_attempt_timeout = timeout;
-        }
-        if let Some(interval) = retry_interval {
-            config.retry_interval = interval;
-        }
-        if let Some(deadline) = startup_deadline {
-            config.startup_deadline = deadline;
         }
     }
 }
