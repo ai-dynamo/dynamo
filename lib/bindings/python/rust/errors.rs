@@ -13,7 +13,7 @@
 
 pub use dynamo_error::http::error_class_for_http_status;
 use dynamo_preprocessor::media::{IMAGE_FETCH_FORBIDDEN_MESSAGE, IMAGE_FETCH_NOT_FOUND_MESSAGE};
-use dynamo_runtime::error::{BackendError, DynamoError, ErrorClass, RetryHint};
+use dynamo_runtime::error::{BackendError, DynamoError, ErrorClass, ErrorReason, RetryHint};
 use dynamo_runtime::protocols::annotated::Annotated;
 use pyo3::prelude::*;
 use pyo3::types::PyModule;
@@ -180,6 +180,30 @@ pub(crate) fn worker_unavailable_to_dynamo(py: Python<'_>, err: &PyErr) -> Optio
     Some(error.build())
 }
 
+// Raised by a disaggregated decode worker that could not load the KV cache its
+// prefill worker staged. It is a `Disconnected` with its own reason, so the
+// frontend migrates the request and the router excludes the prefill worker
+// rather than this healthy decode worker.
+pyo3::create_exception!(dynamo._core, KvTransferFailed, Disconnected);
+
+pub(crate) fn kv_transfer_failed_to_dynamo(py: Python<'_>, err: &PyErr) -> Option<DynamoError> {
+    if !err.is_instance_of::<KvTransferFailed>(py) {
+        return None;
+    }
+    let message = err
+        .value(py)
+        .str()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    Some(
+        DynamoError::builder()
+            .error_type(ErrorClass::Backend(BackendError::Disconnected))
+            .reason(ErrorReason::new(ErrorReason::KV_TRANSFER_FAILED).expect("registered reason"))
+            .message(message)
+            .build(),
+    )
+}
+
 // Raised by the in-process `SelectionService` bindings for selector failures
 // that are not malformed input. Instances carry `kind` (a stable,
 // machine-readable category) and `status_code` (an HTTP-style status) so
@@ -251,6 +275,7 @@ macro_rules! define_dynamo_exceptions {
             )?;
             m.add("WorkerUnavailable", m.py().get_type::<WorkerUnavailable>())?;
             m.add("WorkerDraining", m.py().get_type::<WorkerDraining>())?;
+            m.add("KvTransferFailed", m.py().get_type::<KvTransferFailed>())?;
             m.add("RoutedEngineError", m.py().get_type::<RoutedEngineError>())?;
             $(
                 m.add(stringify!($name), m.py().get_type::<$name>())?;

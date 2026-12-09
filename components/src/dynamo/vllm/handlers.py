@@ -100,9 +100,9 @@ from dynamo.llm import (
 )
 from dynamo.llm.exceptions import (
     Cancelled,
-    Disconnected,
     EngineShutdown,
     InvalidArgument,
+    KvTransferFailed,
     WorkerOverloaded,
 )
 from dynamo.runtime import Client
@@ -4258,11 +4258,10 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                             # retryable internal failure. On the decode leg of a
                             # prefill handoff that is usually a failed KV load
                             # from the prefill worker (kv_load_failure_policy
-                            # "fail"), so let the frontend migrate the request to
-                            # a new prefill/decode pair. Disconnected rather than
-                            # StreamIncomplete: the router quarantines a worker
-                            # that returns StreamIncomplete, and this one is healthy.
-                            raise Disconnected(
+                            # "fail"). KvTransferFailed migrates the request, and
+                            # the KV router retries it on another prefill worker
+                            # while this healthy decode worker stays eligible.
+                            raise KvTransferFailed(
                                 f"vLLM failed disaggregated decode request {request_id} "
                                 "with finish_reason=error; loading its KV cache from "
                                 "the prefill worker likely failed"

@@ -118,6 +118,7 @@ fn is_migration_eligible(reason: &ErrorReason) -> bool {
             | "backend.response_timeout"
             | "backend.engine_shutdown"
             | "backend.stream_incomplete"
+            | "backend.kv_transfer_failed"
             | "backend.worker_unavailable"
             | "capacity.worker_overloaded"
     )
@@ -2114,6 +2115,11 @@ mod tests {
                 false,
             ),
             (ErrorClass::Unavailable, "transport.disconnected", true),
+            (
+                ErrorClass::Unavailable,
+                ErrorReason::KV_TRANSFER_FAILED,
+                true,
+            ),
             (ErrorClass::Unavailable, "backend.unavailable", false),
         ];
 

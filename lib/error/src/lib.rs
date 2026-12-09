@@ -405,6 +405,11 @@ pub struct ErrorReason(String);
 impl ErrorReason {
     pub const MAX_BYTES: usize = 128;
 
+    /// A disaggregated decode worker could not load the KV cache its prefill
+    /// worker staged for it. The decode worker is healthy; the prefill worker
+    /// that served the handoff is the one a retry should avoid.
+    pub const KV_TRANSFER_FAILED: &'static str = "backend.kv_transfer_failed";
+
     pub fn new(value: impl Into<String>) -> Result<Self, InvalidErrorReason> {
         let value = value.into();
         if value.is_empty() {
@@ -443,7 +448,8 @@ impl ErrorReason {
             | "backend.cannot_connect"
             | "backend.disconnected"
             | "backend.engine_shutdown"
-            | "backend.stream_incomplete" => Some(ErrorClass::Unavailable),
+            | "backend.stream_incomplete"
+            | "backend.kv_transfer_failed" => Some(ErrorClass::Unavailable),
             "transport.connection_timeout"
             | "backend.response_timeout"
             | "backend.connection_timeout"

@@ -27,7 +27,7 @@ from dynamo.common.memory.multimodal_embedding_cache_manager import (
     MultimodalEmbeddingCacheManager,
 )
 from dynamo.health_check import HEALTH_CHECK_KEY
-from dynamo.llm.exceptions import Disconnected, HttpError, InvalidArgument
+from dynamo.llm.exceptions import HttpError, InvalidArgument, KvTransferFailed
 from dynamo.vllm.health_check import VllmPrefillHealthCheckPayload
 from dynamo.vllm.multimodal_utils.protocol import (
     PatchedTokensPrompt,
@@ -999,7 +999,7 @@ async def test_generate_engine_failure_status(case):
     vLLM's internal request failure (KV load, encoder cache, ...), which vLLM
     itself maps to 500, so on an aggregated worker it stays the terminal error
     chunk. On the decode leg of a prefill handoff it is a failed KV load from
-    the prefill worker, raised as Disconnected so the frontend migrates it."""
+    the prefill worker, raised as KvTransferFailed so the frontend migrates it."""
     from vllm.exceptions import VLLMValidationError
 
     disagg = case == "disagg_kv_load_failure"
@@ -1062,7 +1062,7 @@ async def test_generate_engine_failure_status(case):
         assert chunks[-1]["finish_reason"] == "error"
         return
     if disagg:
-        with pytest.raises(Disconnected, match="prefill worker"):
+        with pytest.raises(KvTransferFailed, match="prefill worker"):
             async for chunk in generate:
                 assert chunk.get("finish_reason") != "error"
         return
