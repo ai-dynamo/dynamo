@@ -233,10 +233,10 @@ impl NativeBlockIds {
                     }
                 }
             }
-            event.block_id_mapping = Some(BlockIdMappingUpdate {
+            event.block_id_mapping = Some(Box::new(BlockIdMappingUpdate {
                 stored,
                 removed: Vec::new(),
-            });
+            }));
         }
     }
 }

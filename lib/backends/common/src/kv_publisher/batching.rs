@@ -128,8 +128,8 @@ impl<K: Eq> PlacementEventCoalescer<K> {
 }
 
 fn compatible_mappings(
-    pending: &Option<BlockIdMappingUpdate>,
-    next: &Option<BlockIdMappingUpdate>,
+    pending: &Option<Box<BlockIdMappingUpdate>>,
+    next: &Option<Box<BlockIdMappingUpdate>>,
 ) -> bool {
     match (pending, next) {
         (None, None) => true,
@@ -373,7 +373,7 @@ mod tests {
         let native_b = ExternalSequenceBlockHash(u64::MAX);
         let routing = ExternalSequenceBlockHash(1);
         let with_alias = |mut event: PlacementEvent, native, stored: bool| {
-            event.block_id_mapping = Some(if stored {
+            event.block_id_mapping = Some(Box::new(if stored {
                 BlockIdMappingUpdate {
                     stored: vec![BlockIdMapping { native, routing }],
                     removed: vec![],
@@ -383,7 +383,7 @@ mod tests {
                     stored: vec![],
                     removed: vec![native],
                 }
-            });
+            }));
             event
         };
         let noop = || {

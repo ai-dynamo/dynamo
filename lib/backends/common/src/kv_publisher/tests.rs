@@ -4396,10 +4396,10 @@ mod event_plane_batch_tests {
                     routing: block.block_hash,
                 });
             }
-            event.block_id_mapping = Some(BlockIdMappingUpdate {
+            event.block_id_mapping = Some(Box::new(BlockIdMappingUpdate {
                 stored,
                 removed: Vec::new(),
-            });
+            }));
         }
         assert!(encoded_wire_size(&events) > NATS_DEFAULT_MAX_PAYLOAD_BYTES);
         let batches = event_plane_event_batches(

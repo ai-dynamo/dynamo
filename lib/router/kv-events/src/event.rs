@@ -174,8 +174,9 @@ pub struct RouterEvent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
     /// Native transfer identities, independent of the routing index's IDs.
+    /// Boxed so native-only events do not carry the two alias vectors inline.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub block_id_mapping: Option<BlockIdMappingUpdate>,
+    pub block_id_mapping: Option<Box<BlockIdMappingUpdate>>,
     /// Set when the event describes recurrent state rather than attention
     /// blocks: its hashes name complete recurrent checkpoints. Absent on the
     /// legacy wire and for attention-group events. Named MessagePack only, as
@@ -183,6 +184,9 @@ pub struct RouterEvent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kv_cache_group: Option<KvCacheGroupTag>,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<RouterEvent>() <= 208);
 
 impl RouterEvent {
     /// Create a new `RouterEvent`.
@@ -325,6 +329,40 @@ mod tests {
     use super::*;
     use crate::residency::KvCacheGroupKind;
     use dynamo_kv_hashing::routing::compute_block_hash;
+
+    #[test]
+    fn alias_payload_preserves_named_wire_shape() {
+        for mapping in [
+            None,
+            Some(serde_json::json!({"stored": [], "removed": []})),
+            Some(serde_json::json!({
+                "stored": [{"native": u64::MAX, "routing": 123}],
+                "removed": [7]
+            })),
+        ] {
+            let mut wire = serde_json::json!({
+                "worker_id": 7,
+                "storage_tier": "device",
+                "residency_domain": "worker",
+                "event": {
+                    "event_id": 45,
+                    "dp_rank": 0,
+                    "data": {"removed": {"block_hashes": []}}
+                }
+            });
+            if let Some(mapping) = mapping {
+                wire["block_id_mapping"] = mapping;
+            }
+            let event: RouterEvent =
+                rmp_serde::from_slice(&rmp_serde::to_vec_named(&wire).unwrap()).unwrap();
+            assert_eq!(serde_json::to_value(&event).unwrap(), wire);
+            let encoded = rmp_serde::to_vec_named(&event).unwrap();
+            assert_eq!(
+                rmp_serde::from_slice::<serde_json::Value>(&encoded).unwrap(),
+                wire
+            );
+        }
+    }
 
     mod residency_domain_compat {
         use super::*;

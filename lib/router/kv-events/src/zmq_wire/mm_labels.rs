@@ -296,9 +296,7 @@ impl EngineMmState {
         if !(self.request_cache_scope || self.translate_native_ids) {
             return true;
         }
-        let update = event
-            .block_id_mapping
-            .get_or_insert_with(BlockIdMappingUpdate::default);
+        let update = event.block_id_mapping.get_or_insert_with(Box::default);
         let KvCacheEventData::Stored(store) = &mut event.event.data else {
             return true;
         };
@@ -409,10 +407,10 @@ impl EngineMmState {
         if (self.request_cache_scope || self.translate_native_ids)
             && let KvCacheEventData::Removed(remove) = &event.event.data
         {
-            event.block_id_mapping = Some(BlockIdMappingUpdate {
+            event.block_id_mapping = Some(Box::new(BlockIdMappingUpdate {
                 stored: Vec::new(),
                 removed: remove.block_hashes.clone(),
-            });
+            }));
         }
         if self.ids.is_empty() && self.excluded.is_empty() {
             return;

@@ -56,8 +56,11 @@ pub struct PlacementEvent {
     pub session_id: Option<String>,
     /// Native aliases for this placement's owner and tier.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub block_id_mapping: Option<BlockIdMappingUpdate>,
+    pub block_id_mapping: Option<Box<BlockIdMappingUpdate>>,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<PlacementEvent>() <= 128);
 
 impl PlacementEvent {
     pub fn new(placement: Placement, event: KvCacheEvent) -> Self {
