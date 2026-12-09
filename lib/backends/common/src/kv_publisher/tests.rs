@@ -1027,6 +1027,7 @@ mod tests_startup_helpers {
                 mm_request_cache_scope,
                 idempotent_stores: false,
                 recurrent_groups,
+                hash_lookahead_tokens: None,
                 recovery: None,
             };
         let check = |groups: Option<Vec<u32>>, local_indexer: bool| {
@@ -1547,6 +1548,7 @@ mod tests_startup_helpers {
                 false,
                 None,
                 None,
+                None,
             )
         });
 
@@ -1752,6 +1754,7 @@ mod tests_startup_helpers {
             false,
             Some(vec![0, 1, 2]),
             None,
+            None,
         ));
 
         // The engine reports each of the three recurrent groups on its own,
@@ -1860,6 +1863,7 @@ mod tests_startup_helpers {
                 false,
                 None,
                 None,
+                None,
             )
         });
 
@@ -1925,6 +1929,123 @@ mod tests_startup_helpers {
         let _ = listener_handle.await;
     }
 
+    /// The listener hands the registered lookahead to its normalizer. With
+    /// L = 2 registered, the two L = 2 stores reach the publisher with the
+    /// hashes the router computes for a request, and the plain store between
+    /// them is filtered without taking an event id.
+    #[tokio::test]
+    async fn test_start_zmq_listener_filters_stores_with_another_lookahead() {
+        use dynamo_kv_hashing::routing::{BlockHashOptions, compute_block_hash_for_seq};
+
+        #[derive(serde::Serialize)]
+        #[serde(tag = "type")]
+        enum LookaheadKvEvent {
+            BlockStored {
+                block_hashes: Vec<u64>,
+                parent_block_hash: Option<u64>,
+                token_ids: Vec<u32>,
+                block_size: usize,
+                lookahead_token_ids: Option<Vec<Vec<u32>>>,
+            },
+        }
+
+        let (tx, mut rx) = mpsc::unbounded_channel::<PublisherInput>();
+        let (_ipc_dir, endpoint) = unique_ipc_endpoint();
+        let pub_socket = bind_pub_socket(&endpoint).await.unwrap();
+        let token = dynamo_runtime::CancellationToken::new();
+        let listener_handle = tokio::spawn({
+            let token = token.clone();
+            start_zmq_listener(
+                endpoint,
+                String::new(),
+                1,
+                tx,
+                token,
+                2,
+                Arc::new(AtomicU64::new(0)),
+                None,
+                None,
+                None,
+                None,
+                false,
+                false,
+                false,
+                None,
+                Some(2),
+                None,
+            )
+        });
+
+        // Blocks [10,11] and [12,13]. With L = 2, vLLM hashes block 0 over
+        // [10,11]+[12,13] and block 1 over [12,13]+[14,15].
+        let stored =
+            |hash: u64, lookahead_token_ids: Option<Vec<Vec<u32>>>| LookaheadKvEvent::BlockStored {
+                block_hashes: vec![hash, hash + 1],
+                parent_block_hash: None,
+                token_ids: vec![10, 11, 12, 13],
+                block_size: 2,
+                lookahead_token_ids,
+            };
+        let wide = || Some(vec![vec![12, 13], vec![14, 15]]);
+        let batch = (
+            0.0,
+            vec![stored(61, wide()), stored(71, None), stored(81, wide())],
+            Some(0_i32),
+        );
+        let payload = rmps::to_vec_named(&batch).unwrap();
+        let frames = vec![Vec::new(), 0_u64.to_be_bytes().to_vec(), payload];
+
+        let event_batch = tokio::time::timeout(tokio::time::Duration::from_secs(5), async {
+            let mut publish_interval =
+                tokio::time::interval(tokio::time::Duration::from_millis(50));
+            loop {
+                tokio::select! {
+                    event_batch = rx.recv() => {
+                        return event_batch.expect("listener channel closed").into_events();
+                    }
+                    _ = publish_interval.tick() => {
+                        send_multipart(&pub_socket, frames.clone())
+                            .await
+                            .expect("failed to send ZMQ test event");
+                    }
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for listener event");
+
+        assert_eq!(
+            event_batch.len(),
+            2,
+            "the plain store must be filtered, leaving the two L = 2 stores"
+        );
+        assert_eq!(event_batch[0].event.event_id, 0);
+        assert_eq!(event_batch[1].event.event_id, 1);
+
+        // The hashes the router computes for a request [10..16) on this worker.
+        let request_hashes = compute_block_hash_for_seq(
+            &[10, 11, 12, 13, 14, 15],
+            2,
+            BlockHashOptions {
+                lookahead_tokens: Some(2),
+                ..Default::default()
+            },
+        );
+        for (placement, first_hash) in event_batch.iter().zip([61, 81]) {
+            let KvCacheEventData::Stored(KvCacheStoreData { blocks, .. }) = &placement.event.data
+            else {
+                panic!("expected KvCacheStoreData");
+            };
+            let block_hashes: Vec<u64> = blocks.iter().map(|b| b.block_hash.0).collect();
+            assert_eq!(block_hashes, vec![first_hash, first_hash + 1]);
+            let tokens_hashes: Vec<_> = blocks.iter().map(|b| b.tokens_hash).collect();
+            assert_eq!(tokens_hashes, request_hashes[..2]);
+        }
+
+        token.cancel();
+        let _ = listener_handle.await;
+    }
+
     #[tokio::test]
     async fn test_start_zmq_listener_skips_fully_filtered_native_batch() {
         #[derive(serde::Serialize)]
@@ -1964,6 +2085,7 @@ mod tests_startup_helpers {
                 false,
                 false,
                 false,
+                None,
                 None,
                 None,
             )
@@ -2063,6 +2185,7 @@ mod tests_startup_helpers {
                 false,
                 false,
                 false,
+                None,
                 None,
                 None,
             )

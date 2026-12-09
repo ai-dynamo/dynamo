@@ -851,6 +851,51 @@ def test_kv_event_publisher_receives_video_token_id(monkeypatch):
     assert publisher.call_args.kwargs["video_token_id"] == 200
 
 
+@pytest.mark.parametrize(
+    ("vllm_config", "expected"),
+    [
+        # vLLM 0.35 under MTP with three speculative tokens.
+        (SimpleNamespace(num_hash_lookahead_tokens=3), 3),
+        (SimpleNamespace(num_hash_lookahead_tokens=0), 0),
+        # Older vLLM has no such attribute and hashes plain blocks.
+        (SimpleNamespace(), 0),
+    ],
+)
+def test_kv_event_publisher_receives_hash_lookahead(monkeypatch, vllm_config, expected):
+    """The publisher drops stores whose lookahead differs from this value, so
+    it must be the lookahead vLLM hashes with."""
+    vllm_main = _load_vllm_main()
+    publisher = Mock()
+    monkeypatch.setattr(vllm_main, "KvEventPublisher", publisher)
+    monkeypatch.setattr(vllm_main, "get_dp_range_for_worker", lambda _: (0, 1))
+    monkeypatch.setattr(vllm_main, "get_configured_kv_event_block_size", lambda _: 16)
+    monkeypatch.setattr(vllm_main, "_resolve_image_token_id", lambda *_: None)
+    monkeypatch.setattr(vllm_main, "_resolve_video_token_id", lambda _: None)
+    monkeypatch.setattr(
+        vllm_main.ZmqEventPublisher,
+        "offset_endpoint_port",
+        lambda endpoint, data_parallel_rank: endpoint,
+    )
+    config = SimpleNamespace(
+        engine_args=SimpleNamespace(
+            enable_prefix_caching=True,
+            kv_events_config=SimpleNamespace(
+                enable_kv_cache_events=True,
+                endpoint="tcp://*:5557",
+            ),
+        ),
+        enable_local_indexer=True,
+        kv_state_endpoint=None,
+    )
+
+    publishers = vllm_main.setup_kv_event_publisher(
+        config, SimpleNamespace(), vllm_config
+    )
+
+    assert publishers is not None and len(publishers) == 1
+    assert publisher.call_args.kwargs["hash_lookahead_tokens"] == expected
+
+
 def _hybrid_vllm_config() -> SimpleNamespace:
     """A hybrid model in the geometry ``recurrent_kv_layout`` supports."""
     unit = 576

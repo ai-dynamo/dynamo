@@ -353,6 +353,121 @@ fn missing_or_null_lookahead_is_unchanged() {
     assert_eq!(lookahead_tokens, Some(0));
 }
 
+/// A vLLM store of blocks [10,11] and [12,13], as vLLM's named map encodes it.
+fn vllm_store(lookahead: serde_json::Value) -> RawKvEvent {
+    serde_json::from_value(serde_json::json!({
+        "type": "BlockStored",
+        "block_hashes": [11, 12],
+        "parent_block_hash": null,
+        "token_ids": [10, 11, 12, 13],
+        "block_size": 2,
+        "lookahead_token_ids": lookahead,
+    }))
+    .unwrap()
+}
+
+/// The router hashes requests with the lookahead the worker registered, so a
+/// store with another lookahead names no block a request can match. It is
+/// filtered; a store with the registered lookahead passes.
+#[test]
+fn store_with_a_different_lookahead_than_registered_is_filtered() {
+    let worker = WorkerWithDpRank::new(7, 0);
+    let wide = || vllm_store(serde_json::json!([[12, 13], [14, 15]])); // L = 2
+    let plain = || vllm_store(serde_json::Value::Null); // L = 0
+    let mismatch = Some(ZmqEventFilterReason::LookaheadMismatch);
+
+    let mut registered_two = ZmqEventNormalizer::new(2).with_hash_lookahead_tokens(Some(2));
+    assert!(
+        registered_two
+            .preprocess_with_reason(wide(), worker)
+            .is_ok()
+    );
+    assert_eq!(
+        registered_two.preprocess_with_reason(plain(), worker).err(),
+        mismatch
+    );
+    // Every later mismatched store is filtered too, not only the first.
+    assert_eq!(
+        registered_two.preprocess_with_reason(plain(), worker).err(),
+        mismatch
+    );
+    assert!(
+        registered_two
+            .preprocess_with_reason(wide(), worker)
+            .is_ok()
+    );
+
+    let mut registered_plain = ZmqEventNormalizer::new(2).with_hash_lookahead_tokens(Some(0));
+    assert!(
+        registered_plain
+            .preprocess_with_reason(plain(), worker)
+            .is_ok()
+    );
+    assert_eq!(
+        registered_plain
+            .preprocess_with_reason(wide(), worker)
+            .err(),
+        mismatch
+    );
+
+    // A source that declares no lookahead checks nothing.
+    let mut undeclared = ZmqEventNormalizer::new(2);
+    assert!(undeclared.preprocess_with_reason(wide(), worker).is_ok());
+    assert!(undeclared.preprocess_with_reason(plain(), worker).is_ok());
+
+    assert_eq!(
+        ZmqEventFilterReason::LookaheadMismatch.as_label(),
+        "lookahead_mismatch"
+    );
+}
+
+/// vLLM's CPU offload tier stores come in two shapes. Its placeholder
+/// names a hash with no tokens, so it has no lookahead to compare and
+/// passes. A copy with tokens but no lookahead (LMCache, the simple CPU
+/// offload) has plain token hashes the router cannot match, so it is filtered.
+#[test]
+fn cpu_offload_store_is_checked_only_when_it_carries_tokens() {
+    let worker = WorkerWithDpRank::new(7, 0);
+    let mut normalizer = ZmqEventNormalizer::new(2).with_hash_lookahead_tokens(Some(2));
+    let cpu_store = |token_ids: &[u32], block_size: usize| {
+        serde_json::from_value::<RawKvEvent>(serde_json::json!({
+            "type": "BlockStored",
+            "block_hashes": [11],
+            "parent_block_hash": null,
+            "token_ids": token_ids,
+            "block_size": block_size,
+            "medium": "CPU",
+        }))
+        .unwrap()
+    };
+
+    assert!(
+        normalizer
+            .preprocess_with_reason(cpu_store(&[], 0), worker)
+            .is_ok()
+    );
+    assert_eq!(
+        normalizer
+            .preprocess_with_reason(cpu_store(&[10, 11], 2), worker)
+            .err(),
+        Some(ZmqEventFilterReason::LookaheadMismatch)
+    );
+}
+
+/// A removal names hashes only and carries no lookahead, so it passes even
+/// on a worker whose stores are filtered for their lookahead.
+#[test]
+fn removal_passes_the_lookahead_check() {
+    let worker = WorkerWithDpRank::new(7, 0);
+    let mut normalizer = ZmqEventNormalizer::new(2).with_hash_lookahead_tokens(Some(2));
+    let removed = serde_json::from_value::<RawKvEvent>(serde_json::json!({
+        "type": "BlockRemoved",
+        "block_hashes": [11, 12],
+    }))
+    .unwrap();
+    assert!(normalizer.preprocess_with_reason(removed, worker).is_ok());
+}
+
 #[test]
 fn decodes_ownership_on_positional_events() {
     let stored = (

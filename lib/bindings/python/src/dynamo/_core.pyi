@@ -1423,6 +1423,7 @@ class KvEventPublisher:
         idempotent_stores: bool = False,
         recurrent_groups: Optional[List[int]] = None,
         mm_request_cache_scope: bool = False,
+        hash_lookahead_tokens: Optional[int] = None,
     ) -> None:
         """
         Create a `KvEventPublisher` object.
@@ -1459,6 +1460,10 @@ class KvEventPublisher:
                 every block of the source gets a Dynamo canonical ID.
                 A ZMQ source rejects this option together with recurrent groups
                 because recurrent checkpoints require native block IDs.
+            hash_lookahead_tokens: Tokens after each block that the worker's
+                registered block hashes cover. KV events whose lookahead differs are
+                dropped with a warning, because the router cannot match them. When
+                None, nothing is checked.
         """
 
     def publish_stored(

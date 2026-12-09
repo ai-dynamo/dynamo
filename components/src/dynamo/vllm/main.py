@@ -87,6 +87,7 @@ from .capacity import (
     publish_vllm_lookahead_block_hashing,
     publish_vllm_max_logprobs,
     publish_vllm_token_budget,
+    vllm_hash_lookahead_tokens,
 )
 from .constants import MX_LOAD_FORMATS
 from .decision_execution import (
@@ -712,6 +713,9 @@ def setup_kv_event_publisher(
                 if recurrent_layout is not None
                 else None
             ),
+            # Events whose lookahead differs from the registered one are
+            # dropped, because the router cannot match them.
+            hash_lookahead_tokens=vllm_hash_lookahead_tokens(vllm_config),
         )
         kv_publishers.append(kv_publisher)
 
