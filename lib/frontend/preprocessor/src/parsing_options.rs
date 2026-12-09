@@ -217,6 +217,8 @@ mod tests {
                             // its private channel even when thinking=false is requested.
                             "muse_spark" => false,
                             "mistral_4" => false,
+                            // Hy4's template ignores generic thinking toggles.
+                            "hy_v4" => false,
                             _ => thinking == Some(false),
                         },
                         "{selector} {tool:?} {reasoning:?} {thinking:?}"
