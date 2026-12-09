@@ -142,10 +142,12 @@ with. Earlier operators accepted any value of 1 to 128 characters without surrou
 **Action:** Give such a relay a `clusterId` in the format before you create it again or set
 `globalDiscovery` on it. Changing `clusterId` restarts the relay's Pods.
 
-**Existing deployments:** Installing the CRDs does not rewrite stored relays. Kubernetes 1.30 and
-later ratchet the rule while `clusterId` is unchanged, so such a relay keeps running and accepts
-other updates, but the API server rejects `globalDiscovery` on it until its `clusterId` has the
-format.
+**Existing deployments:** Installing the CRDs does not rewrite stored relays, and the operator
+keeps running such a relay. The API server accepts other updates to it while `clusterId` is
+unchanged, through CRD validation ratcheting: the `CRDValidationRatcheting` feature gate, on by
+default from Kubernetes 1.30 and always on from 1.33. The platform's CRDs need that feature;
+without it, the API server rejects the `DynamoGraphDeployment` CRD. The API server still rejects
+`globalDiscovery` on such a relay until its `clusterId` has the format.
 
 ##### Reserved DGDR null-deletion directives
 
