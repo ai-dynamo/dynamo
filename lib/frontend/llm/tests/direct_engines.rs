@@ -716,7 +716,7 @@ async fn watch_hosted_policies_in(
     };
     let factory: DirectEngineFactory = Arc::new(move |spec: &DirectEngineSpec| {
         let engine = EngineKind::Action(policy(&spec.url));
-        futures::future::ready(Ok((engine, config.clone()))).boxed()
+        futures::future::ready(Ok(EngineBuild::one(engine, config.clone()))).boxed()
     });
     let specs = urls
         .iter()
