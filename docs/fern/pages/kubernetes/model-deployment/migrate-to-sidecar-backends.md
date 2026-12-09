@@ -35,7 +35,7 @@ The example manifests pull the Dynamo images from `nvcr.io/nvidia/ai-dynamo` and
 | Worker init container | None | `runtime`: `dynamo-sidecar` image, `command: [dynamo-<engine>-sidecar]`, `restartPolicy: Always` |
 | Worker health probes | Dynamo system endpoint | Probes on `main` against the engine's gRPC health: `grpc` probes for vLLM; `exec` probes that call the engine's health RPC for SGLang and TensorRT-LLM (see the example manifests) |
 
-The container names `main` and `runtime` turn on the operator's sidecar handling. The TensorRT-LLM `agg.yaml` and `disagg.yaml` examples run `python3 -m dynamo.trtllm.sidecar` from the `tensorrtllm-runtime` image as `runtime` instead; the TensorRT-LLM KV-router and multinode examples use `dynamo-sidecar`.
+The container names `main` and `runtime` turn on the operator's sidecar handling.
 
 Engine commands, with gRPC on port 30001:
 
