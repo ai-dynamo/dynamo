@@ -338,8 +338,11 @@ impl UnifiedRequestPolicy {
         inferred: UnifiedParserStartingState,
     ) -> UnifiedParserStartingState {
         if self.reasoning_disabled
-            && registration(family)
-                .is_some_and(|entry| entry.descriptor.force_response_start_when_reasoning_disabled)
+            && registration(family).is_some_and(|entry| {
+                entry
+                    .descriptor
+                    .force_response_start_when_reasoning_disabled
+            })
         {
             // Gemma's Response state preserves literal thought delimiters and still parses tools.
             // Nemotron 3 defaults to an implicit open thought; `enable_thinking=false` renders
