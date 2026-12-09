@@ -1,10 +1,15 @@
 // SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::cell::Cell;
-use std::collections::{BTreeSet, HashMap, HashSet};
+//! The scheduler queue: [`SchedulerQueue`] is the handle callers hold, and its actor admits
+//! their requests in order. The actor's loop is in `actor`, arrivals in `arrival`, dispatch in
+//! `dispatch` and `refresh`, admission in `admit`, caller-prepared work in `prepared`, and
+//! booking cleanup in `cleanup`.
+
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
 use std::marker::PhantomData;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -17,11 +22,17 @@ use tokio::time::Instant;
 
 use self::actor_slots::ActorSlots;
 use self::capacity::CapacityUpdates;
+use self::cleanup::{AdmissionCleanup, AdmissionLifecycleTransfer, DirectBookingRelease, Release};
+pub use self::cleanup::{
+    BookingHandle, RequestLifecycleLease, SchedulerBookingCleanup, SchedulerCleanupAck,
+};
+use self::prepared::{LOAD_MAPS, LoadMapPool, PreparedAdmission, TurnPrepared};
+use self::refresh::{HeadRefresh, HeadRefresher};
 use super::filter::{RoutingEligibility, worker_config_for_rank};
 use super::overlap::SelectedWorkerTierSnapshot;
 use super::overlap_refresh::{
     NoopOverlapScoresRefresh, OVERLAP_REFRESH_TIMEOUT, OverlapScoresRefresh, RefreshedOverlap,
-    read_overlap_refresh_after, refresh_overlap, should_refresh_overlap,
+    read_overlap_refresh_after,
 };
 use super::prefill_load::{PrefillLoadEstimator, effective_prefill_tokens};
 use super::selector::{
@@ -44,11 +55,13 @@ use dynamo_admission::{
     DispatchHead, DispatchRecheck, LaneCheck, LaneKey, RecheckScope,
 };
 use dynamo_admission::{PolicyClassConfig, PolicyProfile};
-use dynamo_admission::{PolicyQueue, QueueMetadata, QueueSnapshot};
+use dynamo_admission::{PolicyQueue, QueueMetadata, QueueSnapshot, SharedQueueStats};
 use dynamo_kv_hashing::LocalBlockHash;
 use dynamo_kv_indexer::ResidentBlockCountsHandle;
 use dynamo_router_protocol::worker::{WorkerId, WorkerWithDpRank};
+use dynamo_session_affinity::WorkerAffinityTarget;
 use dynamo_slot_tracker::PrefillLoadHint;
+pub use dynamo_slot_tracker::SchedulerBookingDescriptor;
 use dynamo_slot_tracker::host::BusyThresholdsHostExt;
 use dynamo_slot_tracker::{
     ActiveSequencesMultiWorker, SequenceError, SequencePublisher, SequenceRequest,
@@ -60,8 +73,15 @@ use dynamo_worker_selection::{RuntimePolicyConfig, RuntimePolicyError, RuntimePo
 use dynamo_worker_selection::{SelectionTrace, SelectionTraceSpec};
 use dynamo_worker_selection::{WorkerCapacity, WorkerInputRows, WorkerLoadInput};
 
+mod actor;
 mod actor_slots;
+mod admit;
+mod arrival;
 mod capacity;
+mod cleanup;
+mod dispatch;
+mod prepared;
+mod refresh;
 
 /// Callers build an Enqueue's prepared rows only once they hold a slot, so this also
 /// bounds the rows in flight: ranks x ~120 B each, about 8 MiB at 2048 ranks, and nearly
@@ -82,36 +102,13 @@ const ADMISSION_CHANNEL_CAPACITY: usize = 32;
 /// A taken batch has freed its channel slots, so its rows add to those the capacity bounds.
 const ADMISSION_BATCH: usize = 8;
 
+/// What the actor received and rejected for one class. What is parked in the class's queue
+/// is counted by the queue itself; see `SchedulerQueue::pending_stats`.
 #[derive(Default)]
 struct ClassQueueCounters {
-    pending_count: AtomicUsize,
-    pending_isl_tokens: AtomicUsize,
-    pending_cached_tokens: AtomicUsize,
     received_total: AtomicU64,
     rejected_due_time_passed_total: AtomicU64,
     rejected_queue_size_exceeded_total: AtomicU64,
-}
-
-impl ClassQueueCounters {
-    fn add(&self, snapshot: QueueSnapshot) {
-        self.pending_count.fetch_add(1, AtomicOrdering::Relaxed);
-        self.pending_isl_tokens
-            .fetch_add(snapshot.raw_isl_tokens, AtomicOrdering::Relaxed);
-        self.pending_cached_tokens
-            .fetch_add(snapshot.cached_tokens, AtomicOrdering::Relaxed);
-    }
-
-    fn sub(&self, snapshot: QueueSnapshot) {
-        debug_assert!(self.pending_count.load(AtomicOrdering::Relaxed) > 0);
-        debug_assert!(
-            self.pending_isl_tokens.load(AtomicOrdering::Relaxed) >= snapshot.raw_isl_tokens
-        );
-        self.pending_count.fetch_sub(1, AtomicOrdering::Relaxed);
-        self.pending_isl_tokens
-            .fetch_sub(snapshot.raw_isl_tokens, AtomicOrdering::Relaxed);
-        self.pending_cached_tokens
-            .fetch_sub(snapshot.cached_tokens, AtomicOrdering::Relaxed);
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -131,13 +128,15 @@ pub struct ClassQueueStats {
 
 struct QueuedRequest {
     request: SchedulingRequest,
+    eligibility_refresh: Option<crate::types::RequestEligibilityRefresh>,
     attempt_tx: Option<oneshot::Sender<AttemptId>>,
     lifecycle_transfer: Option<Arc<AdmissionLifecycleTransfer>>,
     enqueue_at: Instant,
     /// When the request expires: its explicit deadline, else its class due time when the
     /// class expires them. It stays fixed through refresh and admission.
     due_at: Option<Instant>,
-    block_hashes: Option<Vec<LocalBlockHash>>,
+    /// The request's overlap refresh, for a queue that refreshes after a long wait.
+    refresh: RefCell<HeadRefresh>,
     /// Actor turn that received the request. Its prepared rows last only that turn.
     enqueue_turn: u64,
     /// The dispatch gate's last `Go` target for this head, written by the dispatch predicate
@@ -148,6 +147,16 @@ struct QueuedRequest {
 impl QueuedRequest {
     fn dispatch_head<'a>(&'a self, policy_class: &'a str) -> DispatchHead<'a> {
         dispatch_head_of(&self.request, policy_class, self.enqueue_at)
+    }
+
+    /// The affinity target admission selects under: the dispatch gate's last `Go` target
+    /// unless the caller pinned a worker, else the request's own.
+    fn affinity_target(&self) -> Option<WorkerAffinityTarget> {
+        self.gate_target
+            .get()
+            .filter(|_| self.request.pinned_worker.is_none())
+            .map(Into::into)
+            .or(self.request.affinity_target)
     }
 }
 
@@ -168,42 +177,6 @@ pub fn dispatch_head_of<'a>(
     )
 }
 
-/// Whether a head's eligible ranks are the class's: no pin, caller allow-list, LoRA, required
-/// taint, or, under an exclusive selector, affinity target. Such heads share one room answer
-/// per class.
-fn unconstrained(request: &SchedulingRequest, exclusive: bool) -> bool {
-    request.pinned_worker.is_none()
-        && request.allowed_worker_ids.is_none()
-        && request.lora_name.is_none()
-        && !request.routing_constraints.has_hard_constraints()
-        && !(exclusive && request.affinity_target.is_some())
-}
-
-/// Asks the dispatch gate about one head inside a dispatch predicate: `false` holds the head
-/// and records the earliest requested recheck still in the future; `true` stores the gate's
-/// target on the head.
-fn gate_allows(
-    gate: &dyn DispatchGate,
-    policy_class: &str,
-    queued: &QueuedRequest,
-    recheck_at: &Cell<Option<Instant>>,
-) -> bool {
-    match gate.check(&queued.dispatch_head(policy_class)) {
-        DispatchDecision::Go { target } => {
-            queued.gate_target.set(target);
-            true
-        }
-        DispatchDecision::Hold { until } => {
-            // A deadline that already passed arms nothing: re-arming it would wake the actor
-            // again at once while the gate still holds.
-            if let Some(until) = until.filter(|until| *until > Instant::now()) {
-                recheck_at.set(Some(recheck_at.get().map_or(until, |at| at.min(until))));
-            }
-            false
-        }
-    }
-}
-
 /// The channel a capacity change wakes the actor on: the capacity channel when a class queues
 /// on capacity, else the actor's wake channel once a dispatch gate is installed, since a held
 /// gate head may be waiting for room. `None` when nothing waits on capacity.
@@ -221,86 +194,9 @@ fn capacity_wake<'a>(
 // becomes overloaded, unavailable, or host-full; admission still needs capacity.
 const AFFINITY_RECHECK_INTERVAL: Duration = Duration::from_millis(100);
 
-/// Candidate rows built on the caller task, before the request reaches the actor.
-///
-/// The actor selects from them only when it would build the same rows: the worker
-/// configuration, availability, and overload it reads at selection match the ones
-/// the rows were built from. Load inputs and the ranks past the host's reject
-/// thresholds depend on the actor's earlier bookings. The caller fills the loads from
-/// its own projection, `load`; at selection the actor fills again those of the ranks it
-/// wrote since, or all of them, and drops the rows of workers whose every rank is full.
-/// Full ranks require fresh rows only when exclusive affinity or fetch sources can
-/// change preparation's eligibility.
-///
-/// The actor's checks, in the order it makes them:
-///
-/// | Check | The caller read | The actor requires | Otherwise it |
-/// |---|---|---|---|
-/// | `TurnPrepared::drop_judged_load` | reject limits | no await since | builds load |
-/// | `TurnPrepared::take_for` | | same turn, no refreshed overlap | builds rows and load |
-/// | `adopt_prepared_load` | limits, overlap, writes, table version | see there | builds load |
-/// | `adopt_prepared_rows` | generation, availability, overload | those and the configuration unchanged; no full rank that needs fresh rows | builds rows |
-/// | `select_with_policy` | the policy's inputs | same inputs, no filters | builds rows |
-///
-/// "Builds load" is the actor projecting every rank itself. When preparation starts to read
-/// another input, add it to the check that owns it and to this table.
-struct PreparedAdmission {
-    candidates: PreparedCandidates,
-    /// Configuration generation, loaded before the configuration was read.
-    workers_generation: u64,
-    available_worker_ids: Option<Arc<WorkerIdSet>>,
-    overloaded_worker_ids: Option<Arc<HashSet<WorkerId>>>,
-    load: Option<PreparedLoad>,
-}
-
-/// Projected loads the caller read for its request, with the ranks that pass found past
-/// the host's reject thresholds. The actor re-reads and judges again the ranks it wrote
-/// since, then selects with them instead of projecting every rank itself. A rank another
-/// task changed since (a release, a prefill mark, a replica's booking) keeps the pass's
-/// load, fullness and prefill decay for this selection. The commands ahead of the caller's
-/// (under `ADMISSION_CHANNEL_CAPACITY + ADMISSION_BATCH`) and what they drain lie between.
-struct PreparedLoad {
-    loads: FxHashMap<WorkerWithDpRank, WorkerLoadProjection>,
-    /// The ranks of `loads` past `limits`; empty without limits.
-    full_ranks: FullRankCounts,
-    /// The reject thresholds the pass judged, when any was configured.
-    limits: Option<BusyThresholds>,
-    /// The actor's write count, loaded before the pass.
-    actor_writes: u64,
-    /// The load table's version, as the pass read it.
-    load_table_version: u64,
-    decay_now: Instant,
-    /// Whether the pass counted each rank's overlap with the request's active prompts.
-    overlap: bool,
-    pool: Arc<LoadMapPool>,
-}
-
-impl Drop for PreparedLoad {
-    fn drop(&mut self) {
-        // Back to the pool for the next preparation; a full pool drops it instead.
-        if self.loads.capacity() > 0 {
-            let _ = self.pool.push((
-                std::mem::take(&mut self.loads),
-                std::mem::take(&mut self.full_ranks),
-            ));
-        }
-    }
-}
-
-/// Reused projection maps with their full-rank counts, so a caller's pass refreshes one
-/// in place.
-type LoadMapPool = ArrayQueue<(
-    FxHashMap<WorkerWithDpRank, WorkerLoadProjection>,
-    FullRankCounts,
-)>;
-const LOAD_MAPS: usize = 64;
-
 /// Ranks the actor counted every write of, by its own bookings and releases, so a prepared
 /// load can be brought up to date with them.
 const ACTOR_WRITE_LOG: usize = 1024;
-/// A prepared load is re-read rank by rank only while at most one rank in this many
-/// changed; past that, projecting every rank costs about as much.
-const PREPARED_LOAD_MAX_STALE: usize = 16;
 
 /// The ranks the actor's own bookings and releases changed, in order. Only the actor
 /// writes or reads the ranks; callers read the count.
@@ -343,83 +239,6 @@ impl ActorWriteLog {
     }
 }
 
-/// The rows a caller prepared for the request the actor received in its current turn.
-///
-/// A turn is one command or wakeup, including one handled during an overlap refresh. A
-/// request admitted in the turn that received it may select from its caller's rows. The
-/// next turn drops them: a request still queued rebuilds its rows when it is admitted, so
-/// parked requests hold none. A request admitted on arrival without entering the queue
-/// takes its rows straight to admission and never passes through here.
-#[derive(Default)]
-struct TurnPrepared {
-    turn: u64,
-    prepared: Option<Box<PreparedAdmission>>,
-}
-
-impl TurnPrepared {
-    /// Starts the next turn and drops the last one's rows.
-    fn begin_turn(&mut self) {
-        self.turn = self.turn.wrapping_add(1);
-        self.prepared = None;
-    }
-
-    /// The current turn, stamped on a request as it enters the queue.
-    fn turn(&self) -> u64 {
-        self.turn
-    }
-
-    /// Holds the rows of the request that enters the queue this turn.
-    fn stash(&mut self, prepared: Option<Box<PreparedAdmission>>) {
-        self.prepared = prepared;
-    }
-
-    /// After an await inside a turn: the held rows' request is not admitted yet, and the
-    /// fullness its caller judged before the await is stale, so the actor judges again.
-    fn drop_judged_load(&mut self) {
-        if let Some(prepared) = &mut self.prepared {
-            prepared.load.take_if(|load| load.limits.is_some());
-        }
-    }
-
-    /// The rows for a request leaving the queue, unless it arrived in an earlier turn or a
-    /// refresh replaced the overlap they were built from.
-    fn take_for(&mut self, enqueue_turn: u64, refreshed: bool) -> Option<Box<PreparedAdmission>> {
-        if enqueue_turn == self.turn && !refreshed {
-            self.prepared.take()
-        } else {
-            None
-        }
-    }
-}
-
-struct SelectedWorkerForRequest {
-    selection: WorkerSelectionResult,
-    selection_trace: Option<SelectionTrace>,
-    selected_worker_tiers: SelectedWorkerTierSnapshot,
-    selected_worker_load: AdvisoryWorkerLoad,
-    non_max_overlap_selection: Option<NonMaxOverlapSelection>,
-}
-
-impl SelectedWorkerForRequest {
-    /// The response for this selection, which takes the request's fetch candidates with it.
-    fn into_response(self, request: &mut SchedulingRequest) -> SchedulingResponse {
-        let selection = self.selection;
-        SchedulingResponse {
-            best_worker: selection.worker,
-            effective_overlap_blocks: selection.effective_overlap_blocks,
-            cached_tokens: selection.cached_tokens,
-            max_raw_cached_tokens: selection.max_raw_cached_tokens,
-            selected_raw_cached_tokens: selection.selected_raw_cached_tokens,
-            selected_worker_tiers: self.selected_worker_tiers,
-            kv_copy_source: request.kv_copy_source(selection.worker, selection.kv_transfer_source),
-            kv_transfer_candidates: request.kv_transfer_candidates.take(),
-            potential_decode_blocks: selection.potential_decode_blocks,
-            selection_trace: self.selection_trace,
-            log_fields: selection.log_fields,
-        }
-    }
-}
-
 #[derive(Clone)]
 struct QueueEligibility {
     overloaded: Option<OverloadedWorkerProvider>,
@@ -428,12 +247,17 @@ struct QueueEligibility {
 }
 
 impl QueueEligibility {
-    fn with<C: WorkerConfigLike, R>(
+    /// `affinity_target` is the one `request` selects under: its own, or for a queued head
+    /// the dispatch gate's.
+    #[allow(clippy::too_many_arguments)]
+    fn with_refresh<C: WorkerConfigLike, R>(
         &self,
         request: &SchedulingRequest,
+        affinity_target: Option<WorkerAffinityTarget>,
         workers: &watch::Receiver<HashMap<WorkerId, C>>,
         full_ranks: &FullRankCounts,
         selection: bool,
+        refresh: Option<&crate::types::RequestEligibilityRefresh>,
         handle: impl FnOnce(
             &watch::Ref<'_, HashMap<WorkerId, C>>,
             RoutingEligibility<'_>,
@@ -442,8 +266,12 @@ impl QueueEligibility {
             Option<&Arc<HashSet<WorkerId>>>,
         ) -> R,
     ) -> R {
-        let available = self.available.as_ref().and_then(|ids| ids.get(request));
-        let exclusive = self.exclusive && request.affinity_target.is_some();
+        let available = match (refresh, self.available.as_ref()) {
+            (None, provider) => provider.and_then(|ids| ids.get()),
+            (Some(refresh), Some(provider)) => provider.refreshed(refresh),
+            (Some(refresh), None) => crate::types::narrow_available_workers(None, refresh),
+        };
+        let exclusive = self.exclusive && affinity_target.is_some();
         let overloaded = if selection || exclusive {
             self.overloaded.as_ref().and_then(|provider| provider())
         } else {
@@ -460,7 +288,7 @@ impl QueueEligibility {
             eligibility = eligibility.with_full_worker_ranks(full_ranks);
         }
         if self.exclusive
-            && let Some(target) = request.affinity_target
+            && let Some(target) = affinity_target
             && eligibility.affinity_target_is_eligible(&workers, target)
         {
             eligibility = eligibility.with_affinity_target(target);
@@ -493,89 +321,6 @@ impl QueueEligibility {
     }
 }
 
-/// One expiry timer per class queue, armed at the earliest due time at which an entry of that
-/// class expires. A single ordered index over the armed timers lets the actor wait for the
-/// earliest without scanning classes.
-struct ClassTimers {
-    armed: Vec<Option<Instant>>,
-    by_deadline: BTreeSet<(Instant, usize)>,
-}
-
-impl ClassTimers {
-    fn new(class_count: usize) -> Self {
-        Self {
-            armed: vec![None; class_count],
-            by_deadline: BTreeSet::new(),
-        }
-    }
-
-    /// Arms the class timer at `due_at`, replacing its previous deadline; `None` disarms it.
-    fn arm(&mut self, class_index: usize, due_at: Option<Instant>) {
-        let armed = &mut self.armed[class_index];
-        if *armed == due_at {
-            return;
-        }
-        if let Some(previous) = armed.take() {
-            self.by_deadline.remove(&(previous, class_index));
-        }
-        if let Some(due_at) = due_at {
-            self.by_deadline.insert((due_at, class_index));
-        }
-        *armed = due_at;
-    }
-
-    /// Moves the class timer to `due_at` if that is earlier: an arrival can only advance it.
-    fn arm_if_earlier(&mut self, class_index: usize, due_at: Instant) {
-        if self.armed[class_index].is_none_or(|armed| due_at < armed) {
-            self.arm(class_index, Some(due_at));
-        }
-    }
-
-    fn next_deadline(&self) -> Option<Instant> {
-        self.by_deadline.first().map(|&(due_at, _)| due_at)
-    }
-
-    /// Disarms and returns a class whose timer is due at `now`, earliest deadline first.
-    fn pop_due(&mut self, now: Instant) -> Option<usize> {
-        let &(due_at, class_index) = self.by_deadline.first()?;
-        if due_at > now {
-            return None;
-        }
-        self.by_deadline.pop_first();
-        self.armed[class_index] = None;
-        Some(class_index)
-    }
-}
-
-/// Scheduler work that arrives during an optional overlap refresh.
-#[allow(clippy::large_enum_variant)]
-enum RefreshEvent {
-    ClassTimer,
-    Capacity,
-    Command(AdmissionCommand),
-}
-
-/// How the optional overlap refresh of an extracted candidate ended. Every ending but `Finished`
-/// drops the refresh unfinished, and a candidate still dispatched keeps its queued scores. A
-/// transient return value, never stored, so its refreshed scores stay unboxed.
-#[allow(clippy::large_enum_variant)]
-#[derive(Debug)]
-enum RefreshEnd {
-    /// The scores to use, or `None` to keep the queued ones.
-    Finished(Option<RefreshedOverlap>),
-    /// The candidate's due time passed first.
-    DueTimePassed,
-    /// The candidate's response closed first.
-    ResponseClosed,
-    /// The caller released the candidate's lifecycle first. The candidate leaves unanswered,
-    /// as a queued entry that cleanup removes does.
-    Released,
-    /// Every command sender is gone. The actor stops once the candidate is settled.
-    Shutdown,
-    /// The refresh outlasted [`OVERLAP_REFRESH_TIMEOUT`].
-    TimedOut,
-}
-
 /// What admission needs besides the request, for the direct and queued paths alike.
 struct AdmissionContext {
     class_index: usize,
@@ -584,6 +329,7 @@ struct AdmissionContext {
     due_at: Option<Instant>,
     attempt_tx: Option<oneshot::Sender<AttemptId>>,
     lifecycle_transfer: Option<Arc<AdmissionLifecycleTransfer>>,
+    eligibility_refresh: Option<crate::types::RequestEligibilityRefresh>,
 }
 
 /// The host's reject thresholds as its provider reports them now, when any is configured.
@@ -641,141 +387,6 @@ fn all_eligible_workers_full<C: WorkerConfigLike>(
     checked_any && !has_available
 }
 
-/// One pass over the ready lane heads, asking whether each may dispatch now: the gate
-/// first, then capacity for a class that queues on it. Load is read per head, so a head
-/// sees the bookings made earlier in the drain. The ranks past the host's reject
-/// thresholds are recorded at most once per pass, when a head first needs them.
-struct DispatchPass<'a, P: SequencePublisher, C> {
-    slots: &'a ActorSlots<P>,
-    eligibility: &'a QueueEligibility,
-    workers: &'a watch::Receiver<HashMap<WorkerId, C>>,
-    gate: Option<&'a dyn DispatchGate>,
-    /// The earliest recheck a held head asked for.
-    gate_recheck_at: &'a Cell<Option<Instant>>,
-    /// The host's reject thresholds, judged only while an affinity lane waits.
-    reject: Option<&'a RejectThresholdsProvider>,
-    full_ranks: &'a mut FullRankCounts,
-    /// Whether this pass has recorded `full_ranks` yet.
-    full_ranks_fresh: bool,
-    /// Per class, the room answer its unconstrained heads share; all None as the pass starts.
-    class_room: &'a mut [Option<bool>],
-    decay_now: Instant,
-}
-
-impl<P: SequencePublisher + 'static, C: WorkerConfigLike> DispatchPass<'_, P, C> {
-    fn check(
-        &mut self,
-        class_index: usize,
-        class: &PolicyClassConfig,
-        queued: &QueuedRequest,
-    ) -> LaneCheck {
-        if let Some(gate) = self.gate
-            && !gate_allows(gate, &class.name, queued, self.gate_recheck_at)
-        {
-            return LaneCheck::Blocked(BlockReason::Gate);
-        }
-        if !class.queueing_enabled() {
-            return LaneCheck::Dispatch;
-        }
-        let shared_answer = unconstrained(&queued.request, self.eligibility.exclusive);
-        if shared_answer && let Some(room) = self.class_room[class_index] {
-            return if room {
-                LaneCheck::Dispatch
-            } else {
-                LaneCheck::Blocked(BlockReason::SharedCapacity)
-            };
-        }
-        if !self.full_ranks_fresh {
-            let rejecting = reset_full_ranks(self.full_ranks, reject_limits(self.reject));
-            if let Some(full_ranks) = rejecting {
-                self.slots
-                    .record_full_worker_ranks_at(self.decay_now, full_ranks);
-            }
-            self.full_ranks_fresh = true;
-        }
-        let request = &queued.request;
-        let check = self.eligibility.with(
-            request,
-            self.workers,
-            self.full_ranks,
-            false,
-            |configs, routing, _, _, _| {
-                if !all_eligible_workers_full(
-                    &self.slots.worker_load_reader(self.decay_now),
-                    configs,
-                    class.busy_thresholds,
-                    routing,
-                ) {
-                    LaneCheck::Dispatch
-                } else if self.eligibility.exclusive
-                    && request.pinned_worker.is_none()
-                    && request.affinity_target.is_some()
-                    && !routing.has_affinity_target()
-                {
-                    // `QueueEligibility::with` keeps an exclusive target only while it is
-                    // eligible. It is gone: the head may go anywhere with room, so it
-                    // competes on every pass.
-                    LaneCheck::Blocked(BlockReason::Fallback)
-                } else {
-                    LaneCheck::Blocked(BlockReason::Capacity)
-                }
-            },
-        );
-        if shared_answer {
-            self.class_room[class_index] = Some(check == LaneCheck::Dispatch);
-            if check == LaneCheck::Blocked(BlockReason::Capacity) {
-                // Every unconstrained head of the class shares this refusal, so the queue
-                // probes one of them on the next capacity change.
-                return LaneCheck::Blocked(BlockReason::SharedCapacity);
-            }
-        }
-        check
-    }
-}
-
-/// How an arrival's attempt to enter its class queue ended.
-enum Insertion {
-    /// The arrival entered the queue.
-    Queued,
-    /// The arrival was answered with a rejection, counted once, or dropped uncounted because
-    /// its receiver was already closed. `exposed` reports whether expiry during the attempt
-    /// removed an entry from a class that kept others, which can expose a head that runs.
-    Refused { exposed: bool },
-}
-
-/// A command's reply, sent when the drain that follows the command ends or first awaits a
-/// refresh, or at once for a command applied during a refresh.
-#[allow(clippy::large_enum_variant)]
-enum CommandReply {
-    Enqueue {
-        ack_tx: oneshot::Sender<Option<Box<RequestLifecycleLease>>>,
-        lease: Option<Box<RequestLifecycleLease>>,
-    },
-    SelectWithoutAdmission {
-        resp_tx: oneshot::Sender<Result<AdvisorySchedulingResponse, KvSchedulerError>>,
-        result: Result<AdvisorySchedulingResponse, KvSchedulerError>,
-    },
-    Update {
-        ack_tx: oneshot::Sender<()>,
-    },
-}
-
-impl CommandReply {
-    fn send(self) {
-        match self {
-            Self::Enqueue { ack_tx, lease } => {
-                let _ = ack_tx.send(lease);
-            }
-            Self::SelectWithoutAdmission { resp_tx, result } => {
-                let _ = resp_tx.send(result);
-            }
-            Self::Update { ack_tx } => {
-                let _ = ack_tx.send(());
-            }
-        }
-    }
-}
-
 /// How [`SchedulerQueueActor::admit_one`] ended. Only an admitted request spends its DRR
 /// charge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -789,84 +400,6 @@ enum Admission {
     Refused,
 }
 
-/// The drain a command calls for, and how many blocked lanes it rechecks first.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Drain {
-    /// Nothing made work ready.
-    None,
-    /// An arrival entered the queue or was booked. Blocked lanes are rechecked only when a
-    /// capacity change was recorded, so an older held session competes with later shared
-    /// arrivals once anything changed.
-    Enqueued,
-    /// Every blocked lane is rechecked.
-    Full,
-}
-
-impl Drain {
-    fn full_if(ready: bool) -> Self {
-        if ready { Self::Full } else { Self::None }
-    }
-}
-
-fn non_max_overlap_selection<C: WorkerConfigLike>(
-    workers: &HashMap<WorkerId, C>,
-    request: &SchedulingRequest,
-    eligibility: RoutingEligibility<'_>,
-    selected_worker: WorkerWithDpRank,
-    selected_overlap_blocks: f64,
-) -> Option<NonMaxOverlapSelection> {
-    if eligibility.pinned_worker().is_some() {
-        return None;
-    }
-
-    let mut highest_overlap = None;
-    for (&worker, &overlap_blocks) in &request.overlap.effective_overlap_blocks {
-        if overlap_blocks <= selected_overlap_blocks
-            || eligibility.validate_worker_rank(workers, worker).is_err()
-        {
-            continue;
-        }
-        let is_better = highest_overlap.is_none_or(
-            |(current_worker, current_overlap): (WorkerWithDpRank, f64)| {
-                overlap_blocks > current_overlap
-                    || (overlap_blocks == current_overlap && worker < current_worker)
-            },
-        );
-        if is_better {
-            highest_overlap = Some((worker, overlap_blocks));
-        }
-    }
-
-    let (highest_overlap_worker, highest_overlap_blocks) = highest_overlap?;
-    (highest_overlap_blocks > selected_overlap_blocks).then_some(NonMaxOverlapSelection {
-        selected_worker,
-        highest_overlap_worker,
-        highest_overlap_blocks,
-        selected_overlap_blocks,
-    })
-}
-
-/// Highest raw cached-prefix tokens over workers eligible under `eligibility`, starting
-/// from the selector's own maximum. Workers with no overlap contribute zero, so only the
-/// workers present in the tier overlap maps are visited.
-fn best_eligible_raw_cached_tokens<C: WorkerConfigLike>(
-    workers: &HashMap<WorkerId, C>,
-    request: &SchedulingRequest,
-    eligibility: RoutingEligibility<'_>,
-    selector_max: usize,
-    block_size: u32,
-) -> usize {
-    let tiers = &request.overlap.tier_overlap_blocks;
-    tiers
-        .device
-        .keys()
-        .chain(tiers.host_pinned.keys())
-        .chain(tiers.disk.keys())
-        .filter(|&&worker| eligibility.validate_worker_rank(workers, worker).is_ok())
-        .map(|&worker| request.raw_cached_tokens_for(worker, block_size))
-        .fold(selector_max, usize::max)
-}
-
 #[allow(clippy::large_enum_variant)]
 enum AdmissionCommand {
     PolicyConfig {
@@ -875,6 +408,7 @@ enum AdmissionCommand {
     },
     Enqueue {
         request: SchedulingRequest,
+        eligibility_refresh: Option<crate::types::RequestEligibilityRefresh>,
         attempt_tx: Option<oneshot::Sender<AttemptId>>,
         block_hashes: Option<Vec<LocalBlockHash>>,
         prepared: Option<Box<PreparedAdmission>>,
@@ -884,6 +418,7 @@ enum AdmissionCommand {
     },
     SelectWithoutAdmission {
         request: SchedulingRequest,
+        eligibility_refresh: Option<crate::types::RequestEligibilityRefresh>,
         resp_tx: oneshot::Sender<Result<AdvisorySchedulingResponse, KvSchedulerError>>,
     },
     Update {
@@ -927,287 +462,6 @@ impl RuntimePolicyControl {
     }
 }
 
-pub use dynamo_slot_tracker::SchedulerBookingDescriptor;
-
-#[derive(Debug)]
-enum SchedulerCleanupTarget {
-    AdmissionLifecycle(Arc<AdmissionLifecycleTransfer>),
-    Booking(SchedulerBookingDescriptor),
-    ExpiredBooking(SchedulerBookingDescriptor),
-}
-
-#[derive(Debug)]
-enum AdmissionLifecycleState {
-    Unarmed { request_id: String },
-    Pending { request_id: String },
-    Booking(SchedulerBookingDescriptor),
-    Disarmed,
-}
-
-#[derive(Debug)]
-struct AdmissionLifecycleTransfer {
-    state: Mutex<AdmissionLifecycleState>,
-}
-
-impl AdmissionLifecycleTransfer {
-    fn new(request_id: String) -> Self {
-        Self {
-            state: Mutex::new(AdmissionLifecycleState::Unarmed { request_id }),
-        }
-    }
-
-    fn arm_pending(&self) {
-        let mut state = self.state.lock();
-        let AdmissionLifecycleState::Unarmed { request_id } = &*state else {
-            return;
-        };
-        *state = AdmissionLifecycleState::Pending {
-            request_id: request_id.clone(),
-        };
-    }
-
-    fn arm_booking(&self, booking: SchedulerBookingDescriptor) {
-        let mut state = self.state.lock();
-        if matches!(
-            *state,
-            AdmissionLifecycleState::Unarmed { .. } | AdmissionLifecycleState::Pending { .. }
-        ) {
-            *state = AdmissionLifecycleState::Booking(booking);
-        }
-    }
-
-    fn disarm(&self) {
-        *self.state.lock() = AdmissionLifecycleState::Disarmed;
-    }
-
-    /// Disarms the transfer and returns the state it held, which names what cleanup releases.
-    fn take_state(&self) -> AdmissionLifecycleState {
-        std::mem::replace(&mut *self.state.lock(), AdmissionLifecycleState::Disarmed)
-    }
-
-    fn is_armed(&self) -> bool {
-        matches!(
-            *self.state.lock(),
-            AdmissionLifecycleState::Pending { .. } | AdmissionLifecycleState::Booking(_)
-        )
-    }
-}
-
-#[derive(Default)]
-struct AdmissionCleanup {
-    dirty: SegQueue<SchedulerCleanupTarget>,
-    pending: AtomicBool,
-}
-
-impl AdmissionCleanup {
-    fn enqueue(&self, target: SchedulerCleanupTarget) -> bool {
-        self.dirty.push(target);
-        !self.pending.swap(true, AtomicOrdering::AcqRel)
-    }
-
-    fn drain(&self) -> Vec<SchedulerCleanupTarget> {
-        if !self.pending.load(AtomicOrdering::Acquire) {
-            return Vec::new();
-        }
-
-        // Drain to a quiescent point to preserve the coalesced-wake handoff. A large burst of
-        // active lease drops can delay actor commands; any bounded or interleaved drain
-        // must preserve wake correctness and be benchmarked.
-        let mut dirty = Vec::new();
-        loop {
-            while let Some(target) = self.dirty.pop() {
-                dirty.push(target);
-            }
-            self.pending.store(false, AtomicOrdering::Release);
-            if self.dirty.is_empty() {
-                return dirty;
-            }
-            self.pending.store(true, AtomicOrdering::Release);
-        }
-    }
-}
-
-fn enqueue_cleanup_entry(
-    cleanup: &AdmissionCleanup,
-    actor_tx: &mpsc::Sender<AdmissionCommand>,
-    target: SchedulerCleanupTarget,
-) {
-    if !cleanup.enqueue(target) {
-        return;
-    }
-    match actor_tx.try_send(AdmissionCommand::Cleanup) {
-        Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
-        Err(mpsc::error::TrySendError::Closed(_)) => {
-            // No actor remains to consume destructor-only cleanup.
-            cleanup.drain();
-        }
-    }
-}
-
-/// Cloneable non-blocking ingress for attempt-scoped scheduler cleanup.
-#[derive(Clone)]
-pub struct SchedulerBookingCleanup {
-    cleanup: Arc<AdmissionCleanup>,
-    actor_tx: mpsc::Sender<AdmissionCommand>,
-    direct_release: DirectBookingRelease,
-}
-
-type DirectBookingRelease =
-    Arc<dyn Fn(&SchedulerBookingDescriptor) -> Result<(), SequenceError> + Send + Sync>;
-
-/// The scheduler's acknowledgement of an enqueued booking release; `wait` resolves with
-/// the release outcome.
-pub struct SchedulerCleanupAck {
-    response: Result<(), SequenceError>,
-}
-
-#[cfg(any(test, feature = "testing"))]
-impl SchedulerCleanupAck {
-    /// The cleanup outcome, for tests that assert on acknowledgement.
-    pub fn response(&self) -> &Result<(), SequenceError> {
-        &self.response
-    }
-}
-
-impl SchedulerCleanupAck {
-    pub async fn wait(self) -> Result<(), SequenceError> {
-        self.response
-    }
-}
-
-impl SchedulerBookingCleanup {
-    fn enqueue_entry(&self, target: SchedulerCleanupTarget) {
-        enqueue_cleanup_entry(&self.cleanup, &self.actor_tx, target);
-    }
-
-    pub fn enqueue(&self, booking: SchedulerBookingDescriptor) {
-        self.enqueue_entry(SchedulerCleanupTarget::Booking(booking));
-    }
-
-    pub fn enqueue_expired(&self, booking: SchedulerBookingDescriptor) {
-        self.enqueue_entry(SchedulerCleanupTarget::ExpiredBooking(booking));
-    }
-
-    /// Apply explicit release now. The acknowledgement covers the mutation and
-    /// capacity notification; pending admission runs asynchronously.
-    pub fn enqueue_acknowledged(&self, booking: SchedulerBookingDescriptor) -> SchedulerCleanupAck {
-        SchedulerCleanupAck {
-            response: (self.direct_release)(&booking),
-        }
-    }
-
-    pub async fn enqueue_and_wait(
-        &self,
-        booking: SchedulerBookingDescriptor,
-    ) -> Result<(), SequenceError> {
-        self.enqueue_acknowledged(booking).wait().await
-    }
-}
-
-/// A booking whose release this handle owns until `commit` hands it over.
-/// Dropping an armed handle frees the booking through the scheduler's cleanup queue.
-#[must_use]
-pub struct BookingHandle {
-    booking: SchedulerBookingDescriptor,
-    cleanup: SchedulerBookingCleanup,
-    armed: bool,
-}
-
-impl std::fmt::Debug for BookingHandle {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("BookingHandle")
-            .field("booking", &self.booking)
-            .field("armed", &self.armed)
-            .finish()
-    }
-}
-
-impl BookingHandle {
-    /// Hand the booking to a longer-lived owner; the handle stops guarding it.
-    #[must_use]
-    pub fn commit(mut self) -> SchedulerBookingDescriptor {
-        self.armed = false;
-        SchedulerBookingDescriptor {
-            request_id: std::mem::take(&mut self.booking.request_id),
-            worker: self.booking.worker,
-            attempt_id: self.booking.attempt_id,
-        }
-    }
-
-    /// Free the booking directly and record a capacity notification.
-    /// This does not wait for the actor to recheck pending admissions.
-    pub async fn release(mut self) -> Result<(), SequenceError> {
-        self.armed = false;
-        self.cleanup
-            .enqueue_acknowledged(self.booking.clone())
-            .wait()
-            .await
-    }
-}
-
-impl Drop for BookingHandle {
-    fn drop(&mut self) {
-        if self.armed {
-            self.cleanup.enqueue(self.booking.clone());
-        }
-    }
-}
-
-/// Single-owner cleanup lease for one scheduler-tracked request.
-pub struct RequestLifecycleLease {
-    cleanup: Arc<AdmissionCleanup>,
-    actor_tx: mpsc::Sender<AdmissionCommand>,
-    transfer: Option<Arc<AdmissionLifecycleTransfer>>,
-}
-
-impl std::fmt::Debug for RequestLifecycleLease {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("RequestLifecycleLease")
-            .field("transfer", &self.transfer)
-            .finish_non_exhaustive()
-    }
-}
-
-impl RequestLifecycleLease {
-    pub(crate) fn disarm(&mut self) {
-        if let Some(transfer) = self.transfer.take() {
-            transfer.disarm();
-        }
-    }
-
-    /// Hand the booking to its long-term owner: the lease stops guarding it.
-    #[must_use]
-    pub fn commit(mut self) -> Option<SchedulerBookingDescriptor> {
-        let booking = match self.transfer.as_ref().map(|transfer| transfer.state.lock()) {
-            Some(state) => match &*state {
-                AdmissionLifecycleState::Booking(booking) => Some(booking.clone()),
-                _ => None,
-            },
-            None => None,
-        };
-        self.disarm();
-        booking
-    }
-}
-
-impl Drop for RequestLifecycleLease {
-    fn drop(&mut self) {
-        let Some(transfer) = self.transfer.take() else {
-            return;
-        };
-        if !transfer.is_armed() {
-            return;
-        }
-        enqueue_cleanup_entry(
-            &self.cleanup,
-            &self.actor_tx,
-            SchedulerCleanupTarget::AdmissionLifecycle(transfer),
-        );
-    }
-}
-
 /// The actor's end of the admission channel. Commands leave the channel a batch at a time
 /// and are handed out in arrival order.
 struct CommandInbox {
@@ -1240,15 +494,9 @@ impl CommandInbox {
     }
 }
 
-struct SchedulerQueueActor<
-    P: SequencePublisher,
-    C: WorkerConfigLike,
-    Sel: WorkerSelector<C>,
-    RF: OverlapScoresRefresh,
-> {
+struct SchedulerQueueActor<P: SequencePublisher, C: WorkerConfigLike, Sel: WorkerSelector<C>> {
     commands: CommandInbox,
     pending: PolicyQueue<QueuedRequest>,
-    class_timers: ClassTimers,
     cleanup: Arc<AdmissionCleanup>,
     capacity_updates: Arc<CapacityUpdates>,
     capacity_workers: FxHashSet<WorkerWithDpRank>,
@@ -1277,8 +525,9 @@ struct SchedulerQueueActor<
     block_size: u32,
     selector: Sel,
     prefill_load_estimator: Option<Arc<dyn PrefillLoadEstimator>>,
-    overlap_scores_refresh: Option<Arc<RF>>,
-    overlap_refresh_after: Option<Duration>,
+    /// Refreshes the overlap scores of heads that waited long; `None` when the queue has no
+    /// refresher or the refresh is disabled.
+    head_refresher: Option<HeadRefresher>,
     eligibility: QueueEligibility,
     non_max_overlap_selection_observer: Arc<OnceLock<NonMaxOverlapSelectionObserver>>,
     /// Per-candidate cost capture for admitted selections, installed once by the host.
@@ -1308,9 +557,10 @@ pub struct SchedulerQueue<
     cleanup: Arc<AdmissionCleanup>,
     capacity_updates: Option<Arc<CapacityUpdates>>,
     direct_release: DirectBookingRelease,
-    /// Per class, what is parked in the pending queue and what was received and rejected.
-    /// The actor counts after a push and after a pop; reads are `Relaxed` loads.
+    /// Per class, what the actor received and rejected.
     class_counters: Arc<Vec<ClassQueueCounters>>,
+    /// Per class, what is parked in the pending queue, published by the queue itself.
+    pending_stats: Box<[Arc<SharedQueueStats>]>,
     workers_with_configs: watch::Receiver<HashMap<WorkerId, C>>,
     workers_generation: Arc<AtomicU64>,
     candidate_preparer: Arc<ArcSwapOption<CandidatePreparer>>,
@@ -1336,6 +586,8 @@ pub struct SchedulerQueue<
     actor_wake: Arc<CapacityUpdates>,
     #[allow(clippy::type_complexity)]
     // Covariant type markers, without ownership or auto-trait bounds.
+    // TODO(1.10): `RF` is only a marker since the actor holds the refresher as a trait
+    // object. Drop the parameter when `dynamo_kv_router::compat` stops re-exporting this type.
     _marker: PhantomData<fn() -> (P, C, Sel, RF)>,
 }
 
@@ -1406,6 +658,7 @@ impl<
     ) -> Self {
         let profile = Arc::new(profile);
         let pending = PolicyQueue::with_class_budget_expiry(&profile);
+        let pending_stats = pending.shared_stats();
         let queueing_enabled = profile
             .classes()
             .iter()
@@ -1462,18 +715,26 @@ impl<
             let capacity_updates = capacity_updates.clone();
             let actor_wake = Arc::clone(&actor_wake);
             let dispatch_gate = Arc::clone(&dispatch_gate);
-            Arc::new(move |booking| {
-                let outcome = slots.free_if_booking(
-                    &booking.request_id,
-                    booking.worker,
-                    booking.attempt_id,
-                    Instant::now(),
-                )?;
+            Arc::new(move |booking, release| {
+                let SchedulerBookingDescriptor {
+                    request_id,
+                    worker,
+                    attempt_id,
+                } = booking;
+                let now = Instant::now();
+                let outcome = match release {
+                    Release::Free => {
+                        slots.free_if_booking(request_id, *worker, *attempt_id, now)?
+                    }
+                    Release::Expire => {
+                        slots.expire_if_booking(request_id, *worker, *attempt_id, now)?
+                    }
+                };
                 if outcome.is_applied()
                     && let Some(updates) =
                         capacity_wake(&capacity_updates, &actor_wake, &dispatch_gate)
                 {
-                    updates.record(Some(booking.worker));
+                    updates.record(Some(*worker));
                 }
                 Ok(())
             })
@@ -1494,7 +755,6 @@ impl<
         let actor = SchedulerQueueActor {
             commands: CommandInbox::new(admission_rx),
             pending,
-            class_timers: ClassTimers::new(profile.classes().len()),
             cleanup: Arc::clone(&cleanup),
             capacity_updates: Arc::clone(&actor_wake),
             capacity_workers: FxHashSet::default(),
@@ -1513,8 +773,9 @@ impl<
             block_size,
             selector,
             prefill_load_estimator,
-            overlap_scores_refresh,
-            overlap_refresh_after,
+            head_refresher: overlap_scores_refresh.zip(overlap_refresh_after).map(
+                |(refresher, after)| HeadRefresher::new(refresher, after, Arc::clone(&actor_wake)),
+            ),
             eligibility: eligibility.clone(),
             non_max_overlap_selection_observer: Arc::clone(&non_max_overlap_selection_observer),
             selection_trace: Arc::clone(&selection_trace),
@@ -1531,6 +792,7 @@ impl<
             capacity_updates,
             direct_release,
             class_counters,
+            pending_stats,
             workers_with_configs,
             workers_generation,
             candidate_preparer,
@@ -1635,12 +897,35 @@ impl<
 
     pub async fn enqueue_admitted_with_block_hashes_and_lease(
         &self,
+        request: SchedulingRequest,
+        block_hashes: Option<Vec<LocalBlockHash>>,
+        lease: Option<Box<RequestLifecycleLease>>,
+        attempt_tx: Option<oneshot::Sender<AttemptId>>,
+        classified_request: Option<ClassifyRequest>,
+        ingress_at: Instant,
+    ) -> Option<Box<RequestLifecycleLease>> {
+        self.enqueue_with_refresh(
+            request,
+            block_hashes,
+            lease,
+            attempt_tx,
+            classified_request,
+            ingress_at,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn enqueue_with_refresh(
+        &self,
         mut request: SchedulingRequest,
         block_hashes: Option<Vec<LocalBlockHash>>,
         lease: Option<Box<RequestLifecycleLease>>,
         attempt_tx: Option<oneshot::Sender<AttemptId>>,
         classified_request: Option<ClassifyRequest>,
         ingress_at: Instant,
+        eligibility_refresh: Option<crate::types::RequestEligibilityRefresh>,
     ) -> Option<Box<RequestLifecycleLease>> {
         if self.capacity_updates.is_some()
             && lease.is_none()
@@ -1653,8 +938,17 @@ impl<
         }
 
         let queue_metadata = match classified_request {
-            Some(classified) => self.validate_classification(&mut request, classified, ingress_at),
-            None => self.default_queue_metadata(&request, ingress_at),
+            Some(classified) => self.validate_classification_with_refresh(
+                &mut request,
+                classified,
+                ingress_at,
+                eligibility_refresh.as_ref(),
+            ),
+            None => self.default_queue_metadata_with_refresh(
+                &request,
+                ingress_at,
+                eligibility_refresh.as_ref(),
+            ),
         };
         let queue_metadata = match queue_metadata {
             Ok(metadata) => metadata,
@@ -1675,10 +969,11 @@ impl<
             request.respond(Err(KvSchedulerError::SubscriberShutdown));
             return None;
         };
-        let prepared = self.prepare_candidates(&request);
+        let prepared = self.prepare_candidates(&request, eligibility_refresh.as_ref());
         let (ack_tx, ack_rx) = oneshot::channel();
         slot.send(AdmissionCommand::Enqueue {
             request,
+            eligibility_refresh,
             attempt_tx,
             // Kept only by a queue that refreshes overlap after a long wait.
             block_hashes: block_hashes
@@ -1706,27 +1001,42 @@ impl<
         ingress_at: Instant,
         worker_inputs: WorkerInputs,
     ) -> (ClassifyRequest, WorkerInputRows) {
-        self.with_queue_eligibility(request, |workers, eligibility, base| {
-            let reject_thresholds = self
-                .reject_thresholds
-                .as_ref()
-                .map(|provider| provider())
-                .unwrap_or_default();
-            classify_inputs(
-                workers,
-                request,
-                eligibility,
-                base,
-                ingress_at,
-                reject_thresholds,
-                worker_inputs,
-            )
-        })
+        self.build_classify_request_with_refresh(request, ingress_at, worker_inputs, None)
+    }
+
+    pub(crate) fn build_classify_request_with_refresh(
+        &self,
+        request: &SchedulingRequest,
+        ingress_at: Instant,
+        worker_inputs: WorkerInputs,
+        eligibility_refresh: Option<&crate::types::RequestEligibilityRefresh>,
+    ) -> (ClassifyRequest, WorkerInputRows) {
+        self.with_queue_eligibility(
+            request,
+            eligibility_refresh,
+            |workers, eligibility, base| {
+                let reject_thresholds = self
+                    .reject_thresholds
+                    .as_ref()
+                    .map(|provider| provider())
+                    .unwrap_or_default();
+                classify_inputs(
+                    workers,
+                    request,
+                    eligibility,
+                    base,
+                    ingress_at,
+                    reject_thresholds,
+                    worker_inputs,
+                )
+            },
+        )
     }
 
     fn with_queue_eligibility<R>(
         &self,
         request: &SchedulingRequest,
+        eligibility_refresh: Option<&crate::types::RequestEligibilityRefresh>,
         handle: impl FnOnce(&HashMap<WorkerId, C>, RoutingEligibility<'_>, RoutingEligibility<'_>) -> R,
     ) -> R {
         let mut full_ranks = FullRankCounts::default();
@@ -1739,24 +1049,27 @@ impl<
             self.slots
                 .record_full_worker_ranks_at(Instant::now(), &mut full_ranks);
         }
-        self.eligibility.with(
+        self.eligibility.with_refresh(
             request,
+            request.affinity_target,
             &self.workers_with_configs,
             &full_ranks,
             false,
+            eligibility_refresh,
             |workers, eligibility, base, _, _| handle(workers, eligibility, base),
         )
     }
 
-    fn default_queue_metadata(
+    fn default_queue_metadata_with_refresh(
         &self,
         request: &SchedulingRequest,
         ingress_at: Instant,
+        eligibility_refresh: Option<&crate::types::RequestEligibilityRefresh>,
     ) -> Result<QueueMetadata, KvSchedulerError> {
         let class_index = self
             .profile
             .resolve_class_index(request.policy_class.as_deref())?;
-        Ok(self.queue_metadata(request, class_index, ingress_at))
+        Ok(self.queue_metadata(request, class_index, ingress_at, eligibility_refresh))
     }
 
     fn queue_metadata(
@@ -1764,12 +1077,14 @@ impl<
         request: &SchedulingRequest,
         class_index: usize,
         ingress_at: Instant,
+        eligibility_refresh: Option<&crate::types::RequestEligibilityRefresh>,
     ) -> QueueMetadata {
-        let cached_tokens = self.with_queue_eligibility(request, |workers, eligibility, _| {
-            SchedulingContext::new(request, workers)
-                .with_eligibility(eligibility)
-                .best_cached_tokens()
-        });
+        let cached_tokens =
+            self.with_queue_eligibility(request, eligibility_refresh, |workers, eligibility, _| {
+                SchedulingContext::new(request, workers)
+                    .with_eligibility(eligibility)
+                    .best_cached_tokens()
+            });
         let snapshot = QueueSnapshot::new(request.isl_tokens, cached_tokens);
         QueueMetadata {
             class_index,
@@ -1797,6 +1112,16 @@ impl<
         request: &mut SchedulingRequest,
         classified_request: ClassifyRequest,
         ingress_at: Instant,
+    ) -> Result<QueueMetadata, KvSchedulerError> {
+        self.validate_classification_with_refresh(request, classified_request, ingress_at, None)
+    }
+
+    fn validate_classification_with_refresh(
+        &self,
+        request: &mut SchedulingRequest,
+        classified_request: ClassifyRequest,
+        ingress_at: Instant,
+        eligibility_refresh: Option<&crate::types::RequestEligibilityRefresh>,
     ) -> Result<QueueMetadata, KvSchedulerError> {
         let ClassificationOverrides {
             policy_class,
@@ -1842,44 +1167,14 @@ impl<
                 .profile
                 .resolve_class_index(request.policy_class.as_deref())?,
         };
-        let mut metadata = self.queue_metadata(request, class_index, ingress_at);
+        let mut metadata =
+            self.queue_metadata(request, class_index, ingress_at, eligibility_refresh);
         if let Some(cost) = scheduling_cost_tokens {
             metadata.snapshot.scheduling_cost_tokens = cost;
         }
         metadata.due_at = due_at;
         metadata.lane_key = lane_key;
         Ok(metadata)
-    }
-
-    pub(crate) fn new_request_lifecycle_lease(
-        &self,
-        request_id: Option<&str>,
-    ) -> Option<Box<RequestLifecycleLease>> {
-        let request_id = request_id?;
-        Some(Box::new(RequestLifecycleLease {
-            cleanup: Arc::clone(&self.cleanup),
-            actor_tx: self.admission_tx.clone(),
-            transfer: Some(Arc::new(AdmissionLifecycleTransfer::new(
-                request_id.to_string(),
-            ))),
-        }))
-    }
-
-    pub fn booking_cleanup(&self) -> SchedulerBookingCleanup {
-        SchedulerBookingCleanup {
-            cleanup: Arc::clone(&self.cleanup),
-            actor_tx: self.admission_tx.clone(),
-            direct_release: Arc::clone(&self.direct_release),
-        }
-    }
-
-    /// An armed handle for an existing booking.
-    pub(crate) fn booking_handle(&self, booking: SchedulerBookingDescriptor) -> BookingHandle {
-        BookingHandle {
-            booking,
-            cleanup: self.booking_cleanup(),
-            armed: true,
-        }
     }
 
     /// Select a worker from current scheduler state without entering admission.
@@ -1890,10 +1185,23 @@ impl<
         &self,
         request: SchedulingRequest,
     ) -> Result<AdvisorySchedulingResponse, KvSchedulerError> {
+        self.select_without_admission_with_refresh(request, None)
+            .await
+    }
+
+    pub(crate) async fn select_without_admission_with_refresh(
+        &self,
+        request: SchedulingRequest,
+        eligibility_refresh: Option<crate::types::RequestEligibilityRefresh>,
+    ) -> Result<AdvisorySchedulingResponse, KvSchedulerError> {
         request.eligibility().validate_pinned_worker_allowed()?;
 
         let (resp_tx, resp_rx) = oneshot::channel();
-        let command = AdmissionCommand::SelectWithoutAdmission { request, resp_tx };
+        let command = AdmissionCommand::SelectWithoutAdmission {
+            request,
+            eligibility_refresh,
+            resp_tx,
+        };
         if self.admission_tx.send(command).await.is_err() {
             return Err(KvSchedulerError::SubscriberShutdown);
         }
@@ -1957,26 +1265,27 @@ impl<
 
     /// Number of requests currently parked in the pending queue (lock-free).
     pub fn pending_count(&self) -> usize {
-        self.class_counters
+        self.pending_stats
             .iter()
-            .map(|counters| counters.pending_count.load(AtomicOrdering::Relaxed))
+            .map(|stats| stats.requests())
             .sum()
     }
 
     /// Sum of `isl_tokens` for requests currently parked in the pending queue (lock-free).
     pub fn pending_isl_tokens(&self) -> usize {
-        self.class_counters
+        self.pending_stats
             .iter()
-            .map(|counters| counters.pending_isl_tokens.load(AtomicOrdering::Relaxed))
+            .map(|stats| stats.raw_isl_tokens())
             .sum()
     }
 
     pub fn class_queue_stats(&self, class_index: usize) -> Option<ClassQueueStats> {
         let counters = self.class_counters.get(class_index)?;
+        let pending = self.pending_stats.get(class_index)?.load();
         Some(ClassQueueStats {
-            pending_count: counters.pending_count.load(AtomicOrdering::Relaxed),
-            pending_isl_tokens: counters.pending_isl_tokens.load(AtomicOrdering::Relaxed),
-            pending_cached_tokens: counters.pending_cached_tokens.load(AtomicOrdering::Relaxed),
+            pending_count: pending.requests,
+            pending_isl_tokens: pending.raw_isl_tokens,
+            pending_cached_tokens: pending.cached_tokens,
             received_total: counters.received_total.load(AtomicOrdering::Relaxed),
             rejected_due_time_passed_total: counters
                 .rejected_due_time_passed_total
@@ -1984,1338 +1293,6 @@ impl<
             rejected_queue_size_exceeded_total: counters
                 .rejected_queue_size_exceeded_total
                 .load(AtomicOrdering::Relaxed),
-        })
-    }
-
-    /// Build candidate rows and initial loads before the request reaches the actor.
-    fn prepare_candidates(&self, request: &SchedulingRequest) -> Option<Box<PreparedAdmission>> {
-        if request.pinned_worker.is_some() {
-            return None;
-        }
-        let preparer = self.candidate_preparer.load();
-        let preparer = preparer.as_deref()?;
-        // Load before reading the configuration: a change after this load
-        // advances the generation before the actor selects with these rows.
-        let workers_generation = self.workers_generation.load(AtomicOrdering::Acquire);
-        let (mut candidates, available_worker_ids, overloaded_worker_ids) = self.eligibility.with(
-            request,
-            &self.workers_with_configs,
-            &FullRankCounts::default(),
-            true,
-            |workers, eligibility, _, available, overloaded| {
-                let candidates = preparer.prepare(WorkerSelectionInput::configured(
-                    workers,
-                    request,
-                    eligibility,
-                    self.block_size,
-                ))?;
-                Some((candidates, available.cloned(), overloaded.cloned()))
-            },
-        )?;
-        let load = self.prepare_load(request, preparer.inputs().contains(WorkerInputs::LOAD));
-        candidates.fill_loads(request, &load.loads);
-        Some(Box::new(PreparedAdmission {
-            candidates,
-            workers_generation,
-            available_worker_ids,
-            overloaded_worker_ids,
-            load: Some(load),
-        }))
-    }
-
-    /// Project every rank's load for `request` on the caller task and judge it against the
-    /// host's reject thresholds, as the actor would with no writes of its own in between.
-    fn prepare_load(&self, request: &SchedulingRequest, overlap: bool) -> PreparedLoad {
-        let limits = reject_limits(self.reject_thresholds.as_ref());
-        // Before any rank is read: a write this count includes is visible to the pass.
-        let actor_writes = self.actor_writes.load(AtomicOrdering::Acquire);
-        let decay_now = Instant::now();
-        let (mut loads, mut full_ranks) = self.load_maps.pop().unwrap_or_default();
-        let load_table_version = self.slots.project_worker_loads_into(
-            request.token_seq.as_deref().filter(|_| overlap),
-            decay_now,
-            &mut loads,
-            reset_full_ranks(&mut full_ranks, limits),
-        );
-        PreparedLoad {
-            loads,
-            full_ranks,
-            limits,
-            actor_writes,
-            load_table_version,
-            decay_now,
-            overlap,
-            pool: Arc::clone(&self.load_maps),
-        }
-    }
-}
-
-impl<
-    P: SequencePublisher + 'static,
-    C: WorkerConfigLike + Send + Sync + 'static,
-    Sel: WorkerSelector<C> + Send + 'static,
-    RF: OverlapScoresRefresh + Send + Sync + 'static,
-> SchedulerQueueActor<P, C, Sel, RF>
-{
-    /// Runs one turn per command, capacity wake, or class timer until every sender is gone.
-    async fn run(mut self) {
-        let mut commands_since_cleanup = 0usize;
-        let capacity_updates = Arc::clone(&self.capacity_updates);
-        let mut affinity_recheck = tokio::time::interval(AFFINITY_RECHECK_INTERVAL);
-        affinity_recheck.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            self.turn_prepared.begin_turn();
-            let due_at = match (self.class_timers.next_deadline(), self.gate_recheck_at) {
-                (Some(class_due), Some(gate_due)) => Some(class_due.min(gate_due)),
-                (class_due, gate_due) => class_due.or(gate_due),
-            };
-            let has_affinity_backlog = self.pending.has_affinity_backlog();
-            let command = tokio::select! {
-                command = self.commands.next() => command,
-                _ = affinity_recheck.tick(), if has_affinity_backlog => {
-                    self.pending.recheck_affinity_lanes();
-                    self.handle_update(None, None).await;
-                    continue;
-                }
-                _ = capacity_updates.notified() => {
-                    let drain_cleanup =
-                        self.commands.is_empty() || commands_since_cleanup == 256;
-                    if drain_cleanup {
-                        commands_since_cleanup = 0;
-                    }
-                    self.handle_capacity_updates(drain_cleanup).await;
-                    continue;
-                }
-                _ = async {
-                    if let Some(due_at) = due_at {
-                        tokio::time::sleep_until(due_at).await;
-                    }
-                }, if due_at.is_some() => {
-                    // A class deadline expires its roots, which unblocks their lanes on its own;
-                    // only the gate's hold timer re-asks the lanes it holds.
-                    let gate_due = self.gate_recheck_at.is_some_and(|at| at <= Instant::now());
-                    if gate_due {
-                        self.gate_recheck_at = None;
-                    }
-                    self.handle_update(None, gate_due.then_some(RecheckScope::All)).await;
-                    continue;
-                }
-            };
-            let Some(command) = command else { break };
-            commands_since_cleanup += 1;
-            let drain_cleanup = self.commands.is_empty() || commands_since_cleanup == 256;
-            if drain_cleanup {
-                commands_since_cleanup = 0;
-            }
-            let (drain, reply) = self.apply_command(command, drain_cleanup);
-            self.drain_after_command(drain, reply).await;
-        }
-        self.drain_cleanup();
-
-        let class_counters = Arc::clone(&self.class_counters);
-        for entry in self.pending.drain() {
-            class_counters[entry.class_index()].sub(entry.snapshot());
-            let mut request = entry.into_payload().request;
-            request.respond(Err(KvSchedulerError::SubscriberShutdown));
-        }
-    }
-
-    async fn drain_after_command(&mut self, drain: Drain, reply: Option<CommandReply>) {
-        match drain {
-            Drain::None => {
-                if let Some(reply) = reply {
-                    reply.send();
-                }
-            }
-            Drain::Enqueued => self.handle_update(reply, None).await,
-            Drain::Full => self.handle_update(reply, Some(RecheckScope::All)).await,
-        }
-    }
-
-    /// Applies one command without draining: returns the drain it calls for and its reply.
-    fn apply_command(
-        &mut self,
-        command: AdmissionCommand,
-        drain_cleanup: bool,
-    ) -> (Drain, Option<CommandReply>) {
-        match command {
-            AdmissionCommand::Enqueue {
-                request,
-                attempt_tx,
-                block_hashes,
-                prepared,
-                queue_metadata,
-                lease,
-                ack_tx,
-            } => {
-                let lifecycle_transfer = lease
-                    .as_ref()
-                    .and_then(|lease| lease.transfer.as_ref().map(Arc::clone));
-                // Released entries leave before the arrival's class limits count them.
-                let cleanup_ready = drain_cleanup && self.drain_cleanup();
-                let enqueue_ready = self.handle_enqueue(
-                    request,
-                    attempt_tx,
-                    lifecycle_transfer,
-                    block_hashes,
-                    prepared,
-                    queue_metadata,
-                );
-                let drain = if cleanup_ready {
-                    Drain::Full
-                } else if enqueue_ready {
-                    Drain::Enqueued
-                } else {
-                    Drain::None
-                };
-                (drain, Some(CommandReply::Enqueue { ack_tx, lease }))
-            }
-            AdmissionCommand::SelectWithoutAdmission { request, resp_tx } => {
-                let result = self.select_without_admission_inner(request, Instant::now());
-                (
-                    Drain::full_if(drain_cleanup && self.drain_cleanup()),
-                    Some(CommandReply::SelectWithoutAdmission { resp_tx, result }),
-                )
-            }
-            AdmissionCommand::PolicyConfig { update, response } => {
-                // A cancelled or timed-out caller must not leave a queued mutation behind.
-                if !response.is_closed() {
-                    let result = match update {
-                        Some(update) => {
-                            let result = self.selector.update_runtime_config(update);
-                            if result.is_ok() {
-                                // A replacement may need fewer inputs; prepare what it reads.
-                                self.candidate_preparer
-                                    .store(self.selector.candidate_preparer().map(Arc::new));
-                            }
-                            result
-                        }
-                        None => self.selector.runtime_config(),
-                    };
-                    let _ = response.send(result);
-                }
-                (Drain::full_if(drain_cleanup && self.drain_cleanup()), None)
-            }
-            AdmissionCommand::Update { ack_tx } => {
-                if drain_cleanup {
-                    self.drain_cleanup();
-                }
-                (Drain::Full, Some(CommandReply::Update { ack_tx }))
-            }
-            AdmissionCommand::Cleanup => (Drain::full_if(self.drain_cleanup()), None),
-        }
-    }
-
-    /// Returns whether ready work may have changed: the request entered the queue or was booked,
-    /// or the expiry it ran exposed a class head.
-    fn handle_enqueue(
-        &mut self,
-        mut request: SchedulingRequest,
-        attempt_tx: Option<oneshot::Sender<AttemptId>>,
-        lifecycle_transfer: Option<Arc<AdmissionLifecycleTransfer>>,
-        block_hashes: Option<Vec<LocalBlockHash>>,
-        prepared: Option<Box<PreparedAdmission>>,
-        queue_metadata: QueueMetadata,
-    ) -> bool {
-        let class_index = queue_metadata.class_index;
-        self.class_counters[class_index]
-            .received_total
-            .fetch_add(1, AtomicOrdering::Relaxed);
-        let decay_now = Instant::now();
-        let due_at = self.pending.enforced_due_at(&queue_metadata);
-        if due_at.is_some_and(|due_at| due_at <= decay_now) {
-            self.reject_due_time_passed(class_index, &mut request);
-            return false;
-        }
-        let context = AdmissionContext {
-            class_index,
-            due_at,
-            attempt_tx,
-            lifecycle_transfer,
-        };
-        let snapshot = queue_metadata.snapshot;
-        let class = self.profile.class(class_index);
-        let mut limits_now = decay_now;
-        // With zero discovered workers every per-worker limit scales to zero and
-        // `queue_rejection` would reject with `limit: 0`. Admit directly instead
-        // so selection reports the real condition, `NoEndpoints`.
-        if self.workers_with_configs.borrow().is_empty() {
-            return self.admit_one(context, request, decay_now, prepared) == Admission::Booked;
-        }
-        // A class with any zero per-worker limit never queues: keep the direct
-        // admission semantics by admitting while a worker has prefill capacity,
-        // and otherwise fall through so `queue_rejection` produces the same
-        // limit-zero rejection the queued path always has.
-        if class.never_queues() {
-            let should_queue = class.queueing_enabled()
-                && (self.pending.has_backlog(class_index) || {
-                    let reject = (self.eligibility.exclusive && request.affinity_target.is_some())
-                        .then_some(self.reject_thresholds.as_ref())
-                        .flatten();
-                    let full_ranks =
-                        reset_full_ranks(&mut self.gate_full_ranks, reject_limits(reject));
-                    if let Some(full_ranks) = full_ranks {
-                        self.slots
-                            .record_full_worker_ranks_at(decay_now, full_ranks);
-                    }
-                    self.eligibility.with(
-                        &request,
-                        &self.workers_with_configs,
-                        &self.gate_full_ranks,
-                        false,
-                        |configs, eligibility, _, _, _| {
-                            all_eligible_workers_full(
-                                &self.slots.worker_load_reader(decay_now),
-                                configs,
-                                class.busy_thresholds,
-                                eligibility,
-                            )
-                        },
-                    )
-                });
-            if !should_queue {
-                return self.admit_one(context, request, decay_now, prepared) == Admission::Booked;
-            }
-            // The availability check and load projection can take time. Judge this request's
-            // due time, and the queued entries' below, at a fresh instant before the limits.
-            limits_now = Instant::now();
-            if due_at.is_some_and(|due_at| due_at <= limits_now) {
-                self.reject_due_time_passed(class_index, &mut request);
-                return false;
-            }
-        }
-        tracing::trace!(
-            policy_class = self.profile.class(class_index).name,
-            "ordering request"
-        );
-        let AdmissionContext {
-            attempt_tx,
-            lifecycle_transfer,
-            ..
-        } = context;
-        let placement = self.eligibility.lane(&request, queue_metadata.lane_key);
-        let queued = QueuedRequest {
-            request,
-            attempt_tx,
-            lifecycle_transfer: lifecycle_transfer.clone(),
-            enqueue_at: decay_now,
-            due_at,
-            block_hashes,
-            enqueue_turn: self.turn_prepared.turn(),
-            gate_target: Cell::new(None),
-        };
-        self.turn_prepared.stash(prepared);
-        if let Insertion::Refused { exposed } =
-            self.insert_arrival(queue_metadata, queued, limits_now)
-        {
-            return exposed;
-        }
-        if let Some(due_at) = due_at {
-            self.class_timers.arm_if_earlier(class_index, due_at);
-        }
-        if let QueueLane::Affinity(target) = placement {
-            self.pending.recheck_affinity_target(target);
-        }
-        if let Some(transfer) = lifecycle_transfer {
-            transfer.arm_pending();
-        }
-        self.class_counters[class_index].add(snapshot);
-        true
-    }
-
-    /// Inserts an arrival once the entries due by `now` have left, so the class limits do not
-    /// count them. The arrival's own due time is judged at a fresh instant right before each
-    /// insertion attempt and, ahead of its class's, after a limit refusal. A refusal stands only
-    /// once no entry of the class was due; each retry removes an existing entry and nothing joins
-    /// the class meanwhile, so this ends.
-    ///
-    /// A refused arrival is answered and counted here, or dropped uncounted when its receiver is
-    /// already closed. The caller counts a queued arrival as pending and arms its class timer.
-    fn insert_arrival(
-        &mut self,
-        queue_metadata: QueueMetadata,
-        mut queued: QueuedRequest,
-        now: Instant,
-    ) -> Insertion {
-        let class_index = queue_metadata.class_index;
-        let due_at = queued.due_at;
-        // A head that expiry exposes may be able to run, so every refusal below still reports it.
-        let mut exposed = self.expire_due_classes(now);
-        let priority_jump = queued.request.caller_hints.priority_jump;
-        let strict_priority = queued.request.caller_hints.strict_priority;
-        let placement = self
-            .eligibility
-            .lane(&queued.request, queue_metadata.lane_key);
-        let worker_count = self.workers_with_configs.borrow().len();
-        loop {
-            if due_at.is_some_and(|due_at| due_at <= Instant::now()) {
-                self.reject_due_time_passed(class_index, &mut queued.request);
-                return Insertion::Refused { exposed };
-            }
-            let (rejection, rejected) = match self.pending.enqueue_with_due_at(
-                queue_metadata,
-                worker_count,
-                priority_jump,
-                strict_priority,
-                placement,
-                queued,
-            ) {
-                Ok(()) => return Insertion::Queued,
-                Err(rejected) => rejected,
-            };
-            let mut request = rejected.request;
-            let now = Instant::now();
-            if due_at.is_some_and(|due_at| due_at <= now) {
-                self.reject_due_time_passed(class_index, &mut request);
-                return Insertion::Refused { exposed };
-            }
-            // As with a due time, a receiver already closed at this check is not counted.
-            if request.response_is_closed() {
-                return Insertion::Refused { exposed };
-            }
-            if self
-                .pending
-                .next_due_at(class_index)
-                .is_some_and(|due_at| due_at <= now)
-            {
-                exposed |= self.expire_class(class_index, now);
-                queued = QueuedRequest {
-                    request,
-                    ..rejected
-                };
-                continue;
-            }
-            self.class_counters[class_index]
-                .rejected_queue_size_exceeded_total
-                .fetch_add(1, AtomicOrdering::Relaxed);
-            request.respond(Err(KvSchedulerError::QueueRejected(rejection)));
-            return Insertion::Refused { exposed };
-        }
-    }
-
-    /// Rejects a request whose due time passed and counts it against its class. A request whose
-    /// response receiver is already closed at this check is dropped uncounted, as booking drops
-    /// it; a receiver closed after the check can still be counted.
-    fn reject_due_time_passed(&self, class_index: usize, request: &mut SchedulingRequest) {
-        if request.response_is_closed() {
-            return;
-        }
-        self.class_counters[class_index]
-            .rejected_due_time_passed_total
-            .fetch_add(1, AtomicOrdering::Relaxed);
-        request.respond(Err(KvSchedulerError::DeadlineExceeded));
-    }
-
-    /// Rejects the queued requests of every class whose timer is due at `now`. Each such class
-    /// loses its overdue entries, without a DRR charge, and rearms at its next due time. Returns
-    /// whether a class kept entries after losing one, as [`Self::expire_class`] does.
-    fn expire_due_classes(&mut self, now: Instant) -> bool {
-        let mut exposed = false;
-        while let Some(class_index) = self.class_timers.pop_due(now) {
-            exposed |= self.expire_class(class_index, now);
-        }
-        exposed
-    }
-
-    /// Rejects the class's entries that expire by `now`, without a DRR charge, and moves its
-    /// timer to its next due time. Returns whether it removed an entry and the class kept others:
-    /// a lane root may then have changed to one that can run.
-    fn expire_class(&mut self, class_index: usize, now: Instant) -> bool {
-        let expired = self.pending.take_expired(class_index, now);
-        let removed = !expired.is_empty();
-        for entry in expired {
-            self.class_counters[class_index].sub(entry.snapshot());
-            let mut request = entry.into_payload().request;
-            self.reject_due_time_passed(class_index, &mut request);
-        }
-        let due_at = self.pending.next_due_at(class_index);
-        self.class_timers.arm(class_index, due_at);
-        removed && self.pending.has_backlog(class_index)
-    }
-
-    /// Follows a removal from the class: an unarmed timer means the class had no entry that
-    /// expires, and removing one cannot change that.
-    fn rearm_class_timer(&mut self, class_index: usize) {
-        if self.class_timers.armed[class_index].is_some() {
-            let due_at = self.pending.next_due_at(class_index);
-            self.class_timers.arm(class_index, due_at);
-        }
-    }
-
-    fn drain_cleanup(&mut self) -> bool {
-        let dirty = self.cleanup.drain();
-        if dirty.is_empty() {
-            return false;
-        }
-
-        let mut made_ready = false;
-        let mut removed_ready_head = false;
-        let mut unmanaged_request_ids = HashSet::new();
-        for target in dirty {
-            // A lease dropped while its request waits names the queued entry to remove; one
-            // dropped after booking, like a handle, names the booking to release.
-            let (booking, expired) = match target {
-                SchedulerCleanupTarget::AdmissionLifecycle(transfer) => {
-                    match transfer.take_state() {
-                        AdmissionLifecycleState::Pending { request_id } => {
-                            unmanaged_request_ids.insert(request_id);
-                            continue;
-                        }
-                        AdmissionLifecycleState::Booking(booking) => (booking, false),
-                        AdmissionLifecycleState::Unarmed { .. }
-                        | AdmissionLifecycleState::Disarmed => continue,
-                    }
-                }
-                SchedulerCleanupTarget::Booking(booking) => (booking, false),
-                SchedulerCleanupTarget::ExpiredBooking(booking) => (booking, true),
-            };
-            let SchedulerBookingDescriptor {
-                request_id,
-                worker,
-                attempt_id,
-            } = &booking;
-            let now = Instant::now();
-            let result = if expired {
-                self.slots
-                    .expire_if_booking(request_id, *worker, *attempt_id, now)
-            } else {
-                self.slots
-                    .free_if_booking(request_id, *worker, *attempt_id, now)
-            };
-            match result {
-                Ok(outcome) => made_ready |= outcome.is_applied(),
-                Err(error) => tracing::error!(
-                    %request_id,
-                    ?worker,
-                    %attempt_id,
-                    expired,
-                    %error,
-                    "Failed to release scheduler booking from the cleanup queue"
-                ),
-            }
-        }
-        if !unmanaged_request_ids.is_empty() {
-            for class_index in 0..self.profile.classes().len() {
-                let (removed, class_head_removed) =
-                    self.pending.take_if_in_class(class_index, |queued| {
-                        queued
-                            .request
-                            .mode
-                            .tracked_request_id()
-                            .is_some_and(|request_id| unmanaged_request_ids.contains(request_id))
-                    });
-                removed_ready_head |= class_head_removed;
-                let lost_entries = !removed.is_empty();
-                for entry in removed {
-                    self.class_counters[class_index].sub(entry.snapshot());
-                }
-                if lost_entries {
-                    self.rearm_class_timer(class_index);
-                }
-            }
-        }
-        made_ready || (removed_ready_head && self.has_dispatchable_ready_head())
-    }
-
-    /// Whether a lane head can dispatch now. A hold this asks about still arms the gate's
-    /// recheck, so a newly exposed root is woken at its own deadline.
-    fn has_dispatchable_ready_head(&mut self) -> bool {
-        let gate = self.dispatch_gate.get().cloned();
-        self.with_dispatch_pass(gate.as_deref(), Instant::now(), |pending, pass| {
-            pending
-                .any_ready_head(|class_index, class, queued| pass.check(class_index, class, queued))
-        })
-    }
-
-    /// Runs `ask` over the pending queue with a pass that starts here: no class has a room
-    /// answer and the full ranks are not recorded yet. The earliest recheck the gate asked
-    /// for during the pass is kept.
-    fn with_dispatch_pass<R>(
-        &mut self,
-        gate: Option<&dyn DispatchGate>,
-        decay_now: Instant,
-        ask: impl FnOnce(&mut PolicyQueue<QueuedRequest>, &mut DispatchPass<'_, P, C>) -> R,
-    ) -> R {
-        let gate_recheck_at = Cell::new(self.gate_recheck_at);
-        self.class_room.clear();
-        self.class_room.resize(self.pending.class_count(), None);
-        let mut pass = DispatchPass {
-            slots: &self.slots,
-            eligibility: &self.eligibility,
-            workers: &self.workers_with_configs,
-            gate,
-            gate_recheck_at: &gate_recheck_at,
-            reject: self
-                .pending
-                .has_affinity_backlog()
-                .then_some(self.reject_thresholds.as_ref())
-                .flatten(),
-            full_ranks: &mut self.gate_full_ranks,
-            full_ranks_fresh: false,
-            class_room: &mut self.class_room,
-            decay_now,
-        };
-        let result = ask(&mut self.pending, &mut pass);
-        self.gate_recheck_at = gate_recheck_at.get();
-        result
-    }
-
-    /// Consume recorded capacity changes before draining. A worker free re-asks the lanes
-    /// waiting on that worker and every session lane blocked on capacity; a full recheck
-    /// re-asks every capacity-blocked lane. Lanes the gate holds are re-asked only when the
-    /// gate wakes the actor or its hold timer fires, since capacity alone cannot free them.
-    /// `recheck` widens the scope for the caller's own reason.
-    fn recheck_capacity_updates(&mut self, recheck: Option<RecheckScope>) {
-        let drained = self.capacity_updates.drain_into(&mut self.capacity_workers);
-        let mut scope = recheck;
-        if drained.gate_recheck {
-            scope = Some(RecheckScope::All);
-        }
-        // Consume hints even when there is no pending work.
-        if self.pending.pending_count() == 0 {
-            return;
-        }
-        let mut capacity_all = drained.full_recheck;
-        if !capacity_all && scope.is_none() {
-            // A changed worker without a config is gone: its lanes must look elsewhere.
-            let configs = self.workers_with_configs.borrow();
-            capacity_all = self
-                .capacity_workers
-                .iter()
-                .any(|&worker| worker_config_for_rank(&configs, worker).is_err());
-        }
-        if capacity_all {
-            scope = Some(scope.map_or(RecheckScope::Capacity, |scope| {
-                scope.max(RecheckScope::Capacity)
-            }));
-        }
-        match scope {
-            Some(scope) => self.pending.recheck_blocked_lanes(scope),
-            // Named workers freed: re-ask the lanes pinned or bound to them, and the session
-            // lanes, which may run on any of them.
-            None => {
-                for &worker in &self.capacity_workers {
-                    self.pending.recheck_worker(worker);
-                }
-            }
-        }
-    }
-
-    async fn handle_capacity_updates(&mut self, drain_cleanup: bool) {
-        self.expire_due_classes(Instant::now());
-        let cleanup_ready = drain_cleanup && self.drain_cleanup();
-        self.recheck_capacity_updates(cleanup_ready.then_some(RecheckScope::All));
-        if self.pending.pending_count() == 0 {
-            return;
-        }
-        self.drain_ready(None).await;
-    }
-
-    /// Drains after a change that may free blocked lanes: `recheck` names the lanes to ask
-    /// again beyond what the recorded capacity changes call for.
-    async fn handle_update(&mut self, reply: Option<CommandReply>, recheck: Option<RecheckScope>) {
-        self.expire_due_classes(Instant::now());
-        self.recheck_capacity_updates(recheck);
-        self.drain_ready(reply).await;
-    }
-
-    /// Admits ready work until no lane head can dispatch. `reply`, from the command that started
-    /// the drain, is sent before the first refresh await or when the drain ends, never held across
-    /// that await.
-    async fn drain_ready(&mut self, mut reply: Option<CommandReply>) {
-        // The gate is installed once, before the actor starts.
-        let gate = self.dispatch_gate.get().cloned();
-        // Continuation draining stays actor-local; never self-send through the
-        // bounded command channel while processing an update.
-        loop {
-            if self.pending.pending_count() == 0 {
-                break;
-            }
-            let decay_now = Instant::now();
-            // An expired head is rejected here rather than dispatched.
-            self.expire_due_classes(decay_now);
-            // Load is read after the previous admission booked, so this one sees that
-            // reservation. Frees and peer bookings from other tasks can land between
-            // two reads, as they can right after the gate.
-            let extracted = self.with_dispatch_pass(gate.as_deref(), decay_now, |pending, pass| {
-                pending.extract_next(|class_index, class, queued| {
-                    pass.check(class_index, class, queued)
-                })
-            });
-            let Some((mut candidate, charge)) = extracted else {
-                break;
-            };
-            let snapshot = candidate.snapshot();
-            let class_index = candidate.class_index();
-            self.class_counters[class_index].sub(snapshot);
-            let queued = candidate.payload_mut();
-            let mut refreshed = false;
-            let mut released = false;
-            let mut stopping = false;
-            let refreshing = should_refresh_overlap(
-                self.overlap_scores_refresh.is_some(),
-                self.overlap_refresh_after,
-                queued.block_hashes.as_deref(),
-                queued.enqueue_at,
-                decay_now,
-            );
-            if refreshing {
-                if let Some(reply) = reply.take() {
-                    reply.send();
-                }
-                // NOTE: Overlap refresh is bounded by `OVERLAP_REFRESH_TIMEOUT`. We intentionally
-                // accept load crossing the class threshold during this await: busy
-                // thresholds guide admission, not reservation. The candidate's DRR
-                // charge stays unpaid until its admission outcome is known.
-                match self.refresh_candidate(queued, decay_now).await {
-                    RefreshEnd::Finished(Some(snapshot)) => {
-                        refreshed = true;
-                        tracing::debug!(
-                            request_id = queued.request.mode.request_id().unwrap_or("unknown"),
-                            wait_ms = queued.enqueue_at.elapsed().as_millis() as u64,
-                            "refreshed overlap scores after long queue wait"
-                        );
-                        queued.request.overlap = snapshot.overlap;
-                        queued.request.kv_transfer_candidates =
-                            if queued.request.retain_kv_transfer_chain {
-                                snapshot.kv_transfer_candidates
-                            } else {
-                                None
-                            };
-                    }
-                    RefreshEnd::Finished(None) => {}
-                    end => {
-                        tracing::debug!(
-                            request_id = queued.request.mode.request_id().unwrap_or("unknown"),
-                            wait_ms = queued.enqueue_at.elapsed().as_millis() as u64,
-                            outcome = ?end,
-                            "overlap refresh ended unfinished"
-                        );
-                        released = matches!(end, RefreshEnd::Released);
-                        stopping = matches!(end, RefreshEnd::Shutdown);
-                    }
-                }
-                self.turn_prepared.drop_judged_load();
-            }
-            let mut queued = candidate.into_payload();
-            // The gate's `Go` target replaces the soft affinity target unless the caller
-            // pinned a worker; the gate learns the head left the queue once, here.
-            if let Some(gate) = &gate
-                && !released
-            {
-                let target = queued.gate_target.take();
-                if queued.request.pinned_worker.is_none()
-                    && let Some(target) = target
-                {
-                    queued.request.affinity_target = Some(target.into());
-                }
-                let policy_class = &self.profile.class(class_index).name;
-                gate.dispatched(
-                    &queued.dispatch_head(policy_class),
-                    queued.request.pinned_worker.or(target),
-                );
-            }
-            let prepared = self.turn_prepared.take_for(queued.enqueue_turn, refreshed);
-            // The due time can pass during the refresh. Admission checks it again before
-            // selection and before booking or delivery.
-            let admission = if released {
-                Admission::Refused
-            } else if refreshing && queued.due_at.is_some_and(|due_at| due_at <= Instant::now()) {
-                let mut request = queued.request;
-                self.reject_due_time_passed(class_index, &mut request);
-                Admission::Refused
-            } else {
-                tracing::trace!(
-                    policy_class = self.profile.class(class_index).name,
-                    "scheduling request from pending queue"
-                );
-                let context = AdmissionContext {
-                    class_index,
-                    due_at: queued.due_at,
-                    attempt_tx: queued.attempt_tx,
-                    lifecycle_transfer: queued.lifecycle_transfer,
-                };
-                self.admit_one(context, queued.request, Instant::now(), prepared)
-            };
-            self.pending.settle(charge, admission != Admission::Refused);
-            self.rearm_class_timer(class_index);
-            // Every sender is gone, so the actor stops next.
-            if stopping {
-                break;
-            }
-        }
-        if let Some(reply) = reply {
-            reply.send();
-        }
-    }
-
-    /// Runs the optional overlap refresh of an extracted candidate while class timers, capacity
-    /// wakes, and commands are handled, each in a new actor turn. A command applied here is
-    /// answered at once; the drain it calls for is the one that resumes. The candidate has left
-    /// its class queue, so class expiry no longer covers it: the refresh races its own due time.
-    /// That due time, its response closing, its lifecycle cleanup, shutdown, or the refresh
-    /// timeout (see [`OverlapScoresRefresh`]) ends the refresh early.
-    async fn refresh_candidate(
-        &mut self,
-        queued: &mut QueuedRequest,
-        decay_now: Instant,
-    ) -> RefreshEnd {
-        let refresher = self.overlap_scores_refresh.clone();
-        // One timeout for the whole refresh: the events handled below never restart it.
-        let refresh = tokio::time::timeout(
-            OVERLAP_REFRESH_TIMEOUT,
-            refresh_overlap(
-                refresher.as_deref(),
-                self.overlap_refresh_after,
-                queued.block_hashes.as_deref(),
-                queued.request.retain_kv_transfer_chain,
-                queued.enqueue_at,
-                decay_now,
-            ),
-        );
-        tokio::pin!(refresh);
-        let capacity_updates = Arc::clone(&self.capacity_updates);
-        let due_at = queued.due_at;
-        loop {
-            let timer = self.class_timers.next_deadline();
-            let response = &mut queued.request.resp_tx;
-            let event = tokio::select! {
-                biased;
-                refreshed = &mut refresh => {
-                    return refreshed.map_or(RefreshEnd::TimedOut, RefreshEnd::Finished);
-                }
-                _ = async {
-                    if let Some(response) = response {
-                        response.closed().await;
-                    }
-                } => return RefreshEnd::ResponseClosed,
-                _ = async {
-                    if let Some(due_at) = due_at {
-                        tokio::time::sleep_until(due_at).await;
-                    }
-                }, if due_at.is_some() => return RefreshEnd::DueTimePassed,
-                _ = async {
-                    if let Some(timer) = timer {
-                        tokio::time::sleep_until(timer).await;
-                    }
-                }, if timer.is_some() => RefreshEvent::ClassTimer,
-                _ = capacity_updates.notified() => RefreshEvent::Capacity,
-                command = self.commands.next() => match command {
-                    Some(command) => RefreshEvent::Command(command),
-                    None => return RefreshEnd::Shutdown,
-                },
-            };
-            self.turn_prepared.begin_turn();
-            match event {
-                RefreshEvent::ClassTimer => {
-                    self.expire_due_classes(Instant::now());
-                }
-                RefreshEvent::Capacity => {
-                    let cleanup_ready = self.drain_cleanup();
-                    self.recheck_capacity_updates(cleanup_ready.then_some(RecheckScope::All));
-                }
-                RefreshEvent::Command(command) => {
-                    let (drain, reply) = self.apply_command(command, true);
-                    match drain {
-                        Drain::None => {}
-                        Drain::Enqueued => self.recheck_capacity_updates(None),
-                        Drain::Full => self.recheck_capacity_updates(Some(RecheckScope::All)),
-                    }
-                    if let Some(reply) = reply {
-                        reply.send();
-                    }
-                }
-            }
-            // Cleanup may have released the candidate's own lifecycle. Its caller is gone, and a
-            // booking made now would have no owner to free it.
-            if queued
-                .lifecycle_transfer
-                .as_ref()
-                .is_some_and(|transfer| !transfer.is_armed())
-            {
-                return RefreshEnd::Released;
-            }
-        }
-    }
-
-    /// Whether a load projection counts each rank's overlap with the request's active prompts.
-    /// Finding it walks the prompt trie, and only `LOAD` rows read it; without them, only the
-    /// selected rank's is computed.
-    fn projects_overlap(&self) -> bool {
-        self.selector
-            .required_worker_inputs()
-            .contains(WorkerInputs::LOAD)
-    }
-
-    /// Refresh derived load for every request, retaining the allocation through
-    /// selection, booking, and response-field capture, including error paths. A load
-    /// the caller prepared stands in for the projection when
-    /// [`Self::adopt_prepared_load`] takes it.
-    fn with_projected_loads<R>(
-        &mut self,
-        mut request: SchedulingRequest,
-        decay_now: Instant,
-        mut prepared: Option<Box<PreparedAdmission>>,
-        handle: impl FnOnce(&Self, &mut SchedulingRequest, Option<Box<PreparedAdmission>>) -> R,
-    ) -> R {
-        let limits = reject_limits(self.reject_thresholds.as_ref());
-        let project_overlap = self.projects_overlap();
-        let mut adopted = prepared.as_deref_mut().and_then(|prepared| {
-            self.adopt_prepared_load(prepared, &request, project_overlap, limits)
-        });
-        match &mut adopted {
-            Some(load) => {
-                request.worker_loads = std::mem::take(&mut load.loads);
-                // The caller's counts are this selection's; the last pass's go to the pool.
-                std::mem::swap(&mut self.full_ranks, &mut load.full_ranks);
-            }
-            None => {
-                request.worker_loads = std::mem::take(&mut self.projected_loads);
-                // The host's reject thresholds are judged in the same pass that projects each
-                // rank's load, so selection only consults the ranks found full: no second read
-                // per rank.
-                self.slots.project_worker_loads_into(
-                    request.token_seq.as_deref().filter(|_| project_overlap),
-                    decay_now,
-                    &mut request.worker_loads,
-                    reset_full_ranks(&mut self.full_ranks, limits),
-                );
-            }
-        }
-        let result = handle(self, &mut request, prepared);
-        let loads = std::mem::take(&mut request.worker_loads);
-        match adopted {
-            // Back to the callers' pool as it drops.
-            Some(mut load) => load.loads = loads,
-            None => self.projected_loads = loads,
-        }
-        result
-    }
-
-    /// The load the caller prepared with `prepared`'s rows, with every rank this actor
-    /// wrote since re-read at the caller's instant and judged again against `limits`, and
-    /// the rows told to keep their filled loads but for those ranks. None, and the rows
-    /// fill every load at selection, when it no longer stands for the pass this actor
-    /// would run: other reject thresholds or overlap, a rank added or removed or reporting
-    /// another capacity, or more writes than the log holds or than re-reading them beats
-    /// projecting every rank.
-    fn adopt_prepared_load(
-        &mut self,
-        prepared: &mut PreparedAdmission,
-        request: &SchedulingRequest,
-        overlap: bool,
-        limits: Option<BusyThresholds>,
-    ) -> Option<PreparedLoad> {
-        let mut load = prepared.load.take()?;
-        if load.limits != limits || load.overlap != overlap {
-            return None;
-        }
-        let ranks = self.slots.written_since(load.actor_writes)?;
-        if ranks.len().saturating_mul(PREPARED_LOAD_MAX_STALE) > load.loads.len() {
-            return None;
-        }
-        self.reread_ranks.clear();
-        self.reread_ranks.extend(ranks);
-        self.reread_ranks.sort_unstable();
-        self.reread_ranks.dedup();
-        self.slots
-            .reproject_worker_loads(
-                request.token_seq.as_deref().filter(|_| overlap),
-                load.decay_now,
-                &self.reread_ranks,
-                load.load_table_version,
-                &mut load.loads,
-                limits.is_some().then_some(&mut load.full_ranks),
-            )
-            .then(|| {
-                prepared.candidates.keep_filled_loads(&self.reread_ranks);
-                load
-            })
-    }
-
-    /// The rows the caller prepared, when the actor would build the same ones now; see
-    /// [`PreparedAdmission`]. None, and the selector builds its rows, otherwise. The
-    /// configuration is judged under the selection's borrow of `workers`.
-    fn adopt_prepared_rows(
-        &self,
-        prepared: Option<Box<PreparedAdmission>>,
-        request: &SchedulingRequest,
-        workers: &watch::Ref<'_, HashMap<WorkerId, C>>,
-        available_worker_ids: Option<&Arc<WorkerIdSet>>,
-        overloaded_worker_ids: Option<&Arc<HashSet<WorkerId>>>,
-    ) -> Option<PreparedCandidates> {
-        let full_ranks_keep_rows = self.full_ranks.is_empty()
-            || (!(self.eligibility.exclusive && request.affinity_target.is_some())
-                && request.kv_transfer_candidates.is_none());
-        let prepared = prepared?;
-        // Availability and overload are each one shared snapshot until they change, so
-        // these usually compare pointers.
-        (!workers.has_changed()
-            && full_ranks_keep_rows
-            && prepared.workers_generation == self.workers_generation.load(AtomicOrdering::Relaxed)
-            && prepared.available_worker_ids.as_ref() == available_worker_ids
-            && prepared.overloaded_worker_ids.as_ref() == overloaded_worker_ids)
-            .then_some(prepared.candidates)
-    }
-
-    /// `admitted` selections may carry the installed selection trace; advisory
-    /// probes never do, so they do not pay for capture.
-    fn select_worker_for_request(
-        &self,
-        request: &SchedulingRequest,
-        admitted: bool,
-        prepared: Option<Box<PreparedAdmission>>,
-    ) -> Result<SelectedWorkerForRequest, KvSchedulerError> {
-        self.eligibility.with(
-            request,
-            &self.workers_with_configs,
-            &self.full_ranks,
-            true,
-            |workers, eligibility, _, available_worker_ids, overloaded_worker_ids| {
-                let prepared = self.adopt_prepared_rows(
-                    prepared,
-                    request,
-                    workers,
-                    available_worker_ids,
-                    overloaded_worker_ids,
-                );
-                let trace = if admitted {
-                    self.selection_trace.get().copied()
-                } else {
-                    None
-                };
-                let progress = |worker| self.slots.decode_progress_for(worker);
-                // Held for this selection, so the snapshot the policy reads borrows live counters.
-                let resident_blocks = self
-                    .resident_blocks
-                    .get()
-                    .map(ResidentBlockCountsHandle::load);
-                self.selector
-                    .select_worker_prepared(
-                        WorkerSelectionInput::configured(
-                            workers,
-                            request,
-                            eligibility,
-                            self.block_size,
-                        )
-                        .with_resident_blocks(resident_blocks.as_deref().map(|counts| &**counts))
-                        .with_decode_progress(Some(&progress)),
-                        prepared,
-                        trace,
-                    )
-                    .map(|(mut selection, selection_trace)| {
-                        // A projection without overlap counts none of the request's blocks as
-                        // new on any rank. Count them for the selected rank alone.
-                        if !self.projects_overlap()
-                            && let Some(token_seq) = request.token_seq.as_deref()
-                            && request.worker_loads.contains_key(&selection.worker)
-                        {
-                            selection.potential_decode_blocks += self
-                                .slots
-                                .additional_active_blocks(token_seq, selection.worker);
-                        }
-                        // Measure affinity selections against every eligible worker so cache
-                        // metrics still mean "best eligible worker". Explicit pins are not
-                        // widened, nor are selectors whose own filters may reject workers.
-                        let affinity_selected = request
-                            .affinity_target
-                            .is_some_and(|target| target.matches(selection.worker));
-                        let metrics_eligibility = if affinity_selected
-                            && !self.selector.applies_worker_filters()
-                        {
-                            let unconstrained = RoutingEligibility::new(
-                                request.allowed_worker_ids.as_ref(),
-                                overloaded_worker_ids.map(|ids| ids.as_ref()),
-                                None,
-                                &request.routing_constraints,
-                            )
-                            .with_available_workers(available_worker_ids.map(|ids| ids.as_ref()))
-                            .with_full_worker_ranks(&self.full_ranks);
-                            if let Some(max_raw_cached_tokens) =
-                                &mut selection.max_raw_cached_tokens
-                            {
-                                *max_raw_cached_tokens = best_eligible_raw_cached_tokens(
-                                    workers,
-                                    request,
-                                    unconstrained,
-                                    *max_raw_cached_tokens,
-                                    self.block_size,
-                                );
-                            }
-                            unconstrained
-                        } else {
-                            eligibility
-                        };
-                        let non_max_overlap_selection = if request.mode.is_tracked()
-                            && self.non_max_overlap_selection_observer.get().is_some()
-                        {
-                            non_max_overlap_selection(
-                                workers,
-                                request,
-                                metrics_eligibility,
-                                selection.worker,
-                                selection.effective_overlap_blocks,
-                            )
-                        } else {
-                            None
-                        };
-                        let config = workers
-                            .get(&selection.worker.worker_id)
-                            .expect("selected worker config must exist");
-                        let selected_worker_tiers = request
-                            .overlap
-                            .selected_worker_tiers(selection.worker, config);
-                        let worker_load = request.worker_load_for(selection.worker);
-                        let capacity = WorkerCapacity::of(config);
-                        let selected_worker_load = AdvisoryWorkerLoad {
-                            active_prefill_tokens: worker_load.active_prefill_tokens,
-                            prefill_token_capacity: capacity.prefill_budget() as usize,
-                            // TODO(rank-aware-kv-capacity): resolve the selected DP rank and preserve
-                            // capacity quality. Estimated fallbacks must not authorize load-based
-                            // admission/bypass decisions that require an exact or conservative bound.
-                            total_kv_blocks: capacity
-                                .total_kv_blocks()
-                                .map(|blocks| blocks as usize),
-                        };
-                        SelectedWorkerForRequest {
-                            selection,
-                            selection_trace,
-                            selected_worker_tiers,
-                            selected_worker_load,
-                            non_max_overlap_selection,
-                        }
-                    })
-            },
-        )
-    }
-
-    fn select_without_admission_inner(
-        &mut self,
-        request: SchedulingRequest,
-        decay_now: Instant,
-    ) -> Result<AdvisorySchedulingResponse, KvSchedulerError> {
-        self.with_projected_loads(request, decay_now, None, |actor, request, _| {
-            let selected = actor.select_worker_for_request(request, false, None)?;
-            Ok(AdvisorySchedulingResponse {
-                selected_worker_load: selected.selected_worker_load,
-                response: selected.into_response(request),
-            })
-        })
-    }
-
-    /// Run the full scheduling pipeline for a single request of the context's class:
-    /// compute projected load -> select worker -> book tracked state -> respond.
-    /// A request whose due time passes before selection, booking, or delivery is rejected
-    /// instead.
-    fn admit_one(
-        &mut self,
-        context: AdmissionContext,
-        request: SchedulingRequest,
-        decay_now: Instant,
-        prepared: Option<Box<PreparedAdmission>>,
-    ) -> Admission {
-        if prepared.is_some() {
-            self.refresh_workers_generation();
-        }
-        self.with_projected_loads(request, decay_now, prepared, |actor, request, prepared| {
-            actor.admit_one_projected(context, request, prepared)
-        })
-    }
-
-    /// Advance the generation when the configuration changed since the actor
-    /// last looked, so rows prepared against an earlier one are rebuilt.
-    fn refresh_workers_generation(&mut self) {
-        if self.workers_with_configs.borrow_and_update().has_changed() {
-            self.workers_generation
-                .fetch_add(1, AtomicOrdering::Release);
-        }
-    }
-
-    fn admit_one_projected(
-        &self,
-        context: AdmissionContext,
-        request: &mut SchedulingRequest,
-        prepared: Option<Box<PreparedAdmission>>,
-    ) -> Admission {
-        // The dispatch gate and load projection ran after the drain read the clock. Check the
-        // due time again so a failing selection cannot hide an expiry.
-        if context
-            .due_at
-            .is_some_and(|due_at| due_at <= Instant::now())
-        {
-            self.reject_due_time_passed(context.class_index, request);
-            return Admission::Refused;
-        }
-        let mut selected = match self.select_worker_for_request(request, true, prepared) {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::warn!("scheduling failed: {e}");
-                request.respond(Err(e));
-                return Admission::Refused;
-            }
-        };
-
-        let non_max_overlap_selection = selected.non_max_overlap_selection.take();
-        let response = selected.into_response(request);
-
-        if !request.mode.is_tracked() {
-            if context
-                .due_at
-                .is_some_and(|due_at| due_at <= Instant::now())
-            {
-                self.reject_due_time_passed(context.class_index, request);
-                return Admission::Refused;
-            }
-            return if request.respond(Ok(response)) {
-                Admission::Selected
-            } else {
-                Admission::Refused
-            };
-        }
-
-        let request_id = request
-            .mode
-            .tracked_request_id()
-            .expect("tracked mode always has a request ID")
-            .to_string();
-
-        let prefill_load_hint = self.prefill_load_hint_for(
-            request.isl_tokens,
-            response.cached_tokens,
-            request.track_prefill_tokens,
-        );
-
-        let sequence_request = SequenceRequest {
-            request_id,
-            token_sequence: request.token_seq.take(),
-            track_prefill_tokens: request.track_prefill_tokens,
-            expected_output_tokens: request.caller_hints.expected_output_tokens,
-            prefill_load_hint,
-            worker: response.best_worker,
-            lora_name: request
-                .accounting_attribution
-                .accounting_name(request.lora_name.take()),
-        };
-        self.book_and_respond(
-            context,
-            request,
-            sequence_request,
-            response,
-            non_max_overlap_selection,
-        )
-    }
-
-    /// A closed receiver means the actor-owned request was abandoned before
-    /// booking, so there is nothing to install. A request whose `due_at` has passed is
-    /// rejected unbooked, judged on the same instant that would stamp its booking. Otherwise
-    /// booking precedes the response: once delivery succeeds, the response channel no longer
-    /// tracks request lifetime and the caller must install its RAII cleanup owner. If
-    /// delivery loses that race, roll back the booking here.
-    fn book_and_respond(
-        &self,
-        context: AdmissionContext,
-        request: &mut SchedulingRequest,
-        sequence_request: SequenceRequest,
-        response: SchedulingResponse,
-        non_max_overlap_selection: Option<NonMaxOverlapSelection>,
-    ) -> Admission {
-        let AdmissionContext {
-            class_index,
-            due_at,
-            attempt_tx,
-            lifecycle_transfer,
-        } = context;
-        if request.response_is_closed() {
-            tracing::debug!(
-                request_id = %sequence_request.request_id,
-                "Skipping scheduler booking for cancelled request"
-            );
-            return Admission::Refused;
-        }
-
-        let admitted_at = Instant::now();
-        if due_at.is_some_and(|due_at| due_at <= admitted_at) {
-            self.reject_due_time_passed(class_index, request);
-            return Admission::Refused;
-        }
-        let request_id = sequence_request.request_id.clone();
-        let worker = sequence_request.worker;
-        let attempt_id = match self
-            .slots
-            .add_request_admitted(sequence_request, admitted_at)
-        {
-            Ok(attempt_id) => attempt_id,
-            Err(error) => {
-                tracing::warn!(%request_id, %error, "Failed to book scheduler state");
-                request.respond(Err(KvSchedulerError::BookingFailed(error.to_string())));
-                return Admission::Refused;
-            }
-        };
-        if let Some(transfer) = lifecycle_transfer {
-            transfer.arm_booking(SchedulerBookingDescriptor {
-                request_id: request_id.clone(),
-                worker,
-                attempt_id,
-            });
-        }
-        if let Some(attempt_tx) = attempt_tx {
-            let _ = attempt_tx.send(attempt_id);
-        }
-        if request.respond(Ok(response)) {
-            if let Some(selection) = non_max_overlap_selection
-                && let Some(observer) = self.non_max_overlap_selection_observer.get()
-            {
-                let observer = Arc::clone(observer);
-                let _observer_task =
-                    tokio::task::spawn_blocking(move || observer(&request_id, selection));
-            }
-            return Admission::Booked;
-        }
-
-        tracing::debug!(%request_id, "Rolling back undelivered scheduler booking");
-        if let Err(error) =
-            self.slots
-                .free_if_booking(&request_id, worker, attempt_id, Instant::now())
-        {
-            tracing::error!(%request_id, %error, "Failed to roll back scheduler booking");
-        }
-        Admission::Refused
-    }
-
-    fn prefill_load_hint_for(
-        &self,
-        isl_tokens: usize,
-        cached_tokens: usize,
-        track_prefill_tokens: bool,
-    ) -> Option<PrefillLoadHint> {
-        if !track_prefill_tokens {
-            return None;
-        }
-
-        let effective_isl = effective_prefill_tokens(isl_tokens, cached_tokens);
-        if effective_isl == 0 {
-            return None;
-        }
-        let prefix = isl_tokens - effective_isl;
-
-        let expected_prefill_duration = match &self.prefill_load_estimator {
-            Some(estimator) => match estimator.predict_prefill_duration(1, effective_isl, prefix) {
-                Ok(expected_prefill_duration) => Some(expected_prefill_duration),
-                Err(error) => {
-                    tracing::warn!(
-                        effective_isl,
-                        prefix,
-                        "failed to predict prefill duration for active load tracking: {error}"
-                    );
-                    None
-                }
-            },
-            None => None,
-        };
-
-        Some(PrefillLoadHint {
-            initial_effective_prefill_tokens: effective_isl,
-            expected_prefill_duration,
         })
     }
 }
@@ -3380,7 +1357,9 @@ mod tests {
 
     use tokio::sync::{Barrier, watch};
 
+    use super::admit::non_max_overlap_selection;
     use super::capacity::Drained;
+    use super::cleanup::AdmissionLifecycleState;
     use super::*;
 
     use crate::OverlapSignals;
@@ -3509,7 +1488,6 @@ mod tests {
                     expected_output_tokens: None,
                     prefill_load_hint: None,
                     worker,
-                    lora_name: None,
                 },
                 Instant::now(),
             )
@@ -3519,19 +1497,6 @@ mod tests {
             worker,
             attempt_id,
         }
-    }
-
-    async fn wait_freed(
-        slots: &ActiveSequencesMultiWorker<NoopSequencePublisher>,
-        booking: &SchedulerBookingDescriptor,
-    ) {
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while slots.has_booking(booking) {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("booking was freed");
     }
 
     struct DropResponseOnLoadPublisher {
@@ -4216,7 +2181,6 @@ mod tests {
     ) {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let req = SchedulingRequest {
-            accounting_attribution: Default::default(),
             mode: ScheduleMode::Tracked {
                 request_id: request_id.to_string(),
             },
@@ -4228,7 +2192,6 @@ mod tests {
             worker_loads: FxHashMap::default(),
             track_prefill_tokens: true,
             router_config_override: None,
-            lora_name: None,
             caller_hints: Default::default(),
             policy_class: None,
             session_context: None,
@@ -4369,7 +2332,6 @@ mod tests {
                         expected_output_tokens: None,
                         prefill_load_hint: None,
                         worker: target,
-                        lora_name: None,
                     },
                     decay_now(),
                 )
@@ -4453,7 +2415,7 @@ mod tests {
         let available = Arc::new(StdMutex::new(None));
         let available_provider: WorkerAvailabilityProvider = {
             let available = Arc::clone(&available);
-            Arc::new(move |_| available.lock().unwrap().clone())
+            Arc::new(move || available.lock().unwrap().clone())
         };
         let overloaded = Arc::new(StdMutex::new(None));
         let overloaded_provider: OverloadedWorkerProvider = {
@@ -4507,14 +2469,14 @@ mod tests {
     }
 
     /// The handle frees its booking exactly when it is dropped armed; `commit`
-    /// hands the booking over untouched and `release` frees it with an ack.
-    #[tokio::test(flavor = "multi_thread")]
+    /// hands the booking over untouched and `release` frees it and returns the result.
+    #[tokio::test]
     async fn booking_handle_frees_only_while_armed() {
         let (queue, slots) = make_queue(1, 16, 512, Some(0.0));
 
         let armed = book_directly(&slots, "armed");
         drop(queue.booking_handle(armed.clone()));
-        wait_freed(&slots, &armed).await;
+        assert!(!slots.has_booking(&armed), "a drop frees before it returns");
 
         let committed = book_directly(&slots, "committed");
         let handle = queue.booking_handle(committed.clone());
@@ -4523,15 +2485,12 @@ mod tests {
         assert_eq!(descriptor, committed);
         assert_eq!(descriptor.request_id.as_ptr(), request_id_ptr);
 
-        // Explicit release is immediate. The following actor barrier also
-        // proves commit did not enqueue deferred cleanup for its booking.
         let released = book_directly(&slots, "released");
         queue
             .booking_handle(released.clone())
             .release()
             .await
-            .expect("acknowledged release");
-        queue.update().await;
+            .expect("the release succeeds");
         assert!(
             !slots.has_booking(&released),
             "release frees before it returns"
@@ -4541,6 +2500,41 @@ mod tests {
             "a committed handle leaves the booking to its new owner"
         );
         slots.free(&committed.request_id, decay_now()).unwrap();
+        slots.assert_completely_drained(decay_now());
+    }
+
+    /// A release needs no actor, and neither a handle nor a cleanup keeps the actor running:
+    /// each still frees its booking once the queue is gone.
+    #[tokio::test]
+    async fn bookings_release_after_the_actor_has_stopped() {
+        let (queue, slots) = make_queue(1, 16, 512, Some(0.0));
+        let cleanup = queue.booking_cleanup();
+        let freed = book_directly(&slots, "freed");
+        let expired = book_directly(&slots, "expired");
+        let dropped = book_directly(&slots, "dropped");
+        let handle = queue.booking_handle(dropped.clone());
+        // One request fills the worker, so the next waits, and the stopping actor answers it.
+        let (active, active_rx) = make_request("active", 512);
+        queue.enqueue(active).await;
+        active_rx.await.unwrap().unwrap();
+        let (waiting, waiting_rx) = make_request("waiting", 512);
+        queue.enqueue(waiting).await;
+        assert_eq!(queue.pending_count(), 1);
+
+        drop(queue);
+        let stopped = tokio::time::timeout(Duration::from_secs(1), waiting_rx)
+            .await
+            .expect("the actor stops with a handle and a cleanup outstanding")
+            .unwrap();
+        assert!(matches!(stopped, Err(KvSchedulerError::SubscriberShutdown)));
+
+        cleanup.enqueue(freed.clone());
+        cleanup.enqueue_expired(expired.clone());
+        drop(handle);
+        for booking in [&freed, &expired, &dropped] {
+            assert!(!slots.has_booking(booking), "{}", booking.request_id);
+        }
+        slots.free(&"active".to_string(), decay_now()).unwrap();
         slots.assert_completely_drained(decay_now());
     }
 
@@ -4576,7 +2570,9 @@ mod tests {
             (Some(WorkerWithDpRank::new(9, 0).into()), 48),
         ] {
             request.affinity_target = target;
-            let metadata = queue.default_queue_metadata(&request, now).unwrap();
+            let metadata = queue
+                .default_queue_metadata_with_refresh(&request, now, None)
+                .unwrap();
             assert_eq!(metadata.snapshot.cached_tokens, cached, "{target:?}");
             assert_eq!(
                 metadata.snapshot.scheduling_cost_tokens,
@@ -4664,7 +2660,7 @@ mod tests {
         let a = WorkerWithDpRank::new(0, 0);
         let b = WorkerWithDpRank::new(1, 0);
         let overload: OverloadedWorkerProvider = Arc::new(|| Some(HashSet::from([1]).into()));
-        let available: WorkerAvailabilityProvider = Arc::new(|_| Some(HashSet::from([0]).into()));
+        let available: WorkerAvailabilityProvider = Arc::new(|| Some(HashSet::from([0]).into()));
         for (overload, available) in [(Some(overload), None), (None, Some(available))] {
             let (queue, slots) = make_queue_with_providers(2, 16, 64, overload, available);
             let (mut request, _rx) = make_request("excluded-affinity", 48);
@@ -4672,7 +2668,7 @@ mod tests {
             request.overlap.effective_cached_tokens.insert(a, 32);
             request.overlap.effective_cached_tokens.insert(b, 48);
             let metadata = queue
-                .default_queue_metadata(&request, Instant::now())
+                .default_queue_metadata_with_refresh(&request, Instant::now(), None)
                 .unwrap();
             assert_eq!(metadata.snapshot.cached_tokens, 32);
             let selection = queue.select_without_admission(request).await.unwrap();
@@ -4719,7 +2715,7 @@ mod tests {
         request.affinity_target = Some(b.into());
         request.overlap.effective_cached_tokens.insert(a, 32);
         let metadata = queue
-            .default_queue_metadata(&request, Instant::now())
+            .default_queue_metadata_with_refresh(&request, Instant::now(), None)
             .unwrap();
         assert_eq!(metadata.snapshot.cached_tokens, 32);
         assert_eq!(metadata.snapshot.scheduling_cost_tokens, 16);
@@ -4758,7 +2754,7 @@ mod tests {
                 "unavailable" => {
                     let changed = Arc::clone(&changed);
                     actor.eligibility.available =
-                        Some(Arc::new(AvailableWorkerIds::new(Arc::new(move |_| {
+                        Some(Arc::new(AvailableWorkerIds::new(Arc::new(move || {
                             Some(if changed.load(Ordering::Relaxed) {
                                 HashSet::from([0]).into()
                             } else {
@@ -4773,7 +2769,7 @@ mod tests {
             assert!(enqueue_request_into_actor(
                 &queue, &mut actor, active, None, None
             ));
-            actor.handle_update(None, None).await;
+            actor.handle_update(None);
             assert_eq!(active_rx.try_recv().unwrap().unwrap().best_worker, b);
 
             let (mut soft, mut soft_rx) = make_request("soft-b", 48);
@@ -4787,7 +2783,7 @@ mod tests {
                 assert!(enqueue_request_into_actor(
                     &queue, &mut actor, request, None, None
                 ));
-                actor.handle_update(None, None).await;
+                actor.handle_update(None);
             }
             for rx in [&mut soft_rx, &mut hard_rx, &mut ordinary_rx] {
                 assert!(matches!(
@@ -4795,9 +2791,12 @@ mod tests {
                     Err(oneshot::error::TryRecvError::Empty)
                 ));
             }
-            assert_eq!(queue.pending_count(), 3);
+            assert_eq!(actor.pending.pending_count(), 3);
             let (commands, rx) = mpsc::channel(1);
             actor.commands = CommandInbox::new(rx);
+            // The spawned actor owns its queue; its published stats stay readable here.
+            let pending = actor.pending.shared_stats();
+            let pending_count = || pending.iter().map(|stats| stats.requests()).sum::<usize>();
             let task = tokio::spawn(actor.run());
             tokio::task::yield_now().await;
 
@@ -4809,7 +2808,7 @@ mod tests {
                 probe.overlap.effective_cached_tokens.insert(a, 32);
                 assert_eq!(
                     queue
-                        .default_queue_metadata(&probe, Instant::now())
+                        .default_queue_metadata_with_refresh(&probe, Instant::now(), None)
                         .unwrap()
                         .snapshot
                         .cached_tokens,
@@ -4836,13 +2835,13 @@ mod tests {
                     ordinary_rx.try_recv(),
                     Ok(Err(KvSchedulerError::NoEndpoints))
                 ));
-                assert_eq!(queue.pending_count(), 1);
+                assert_eq!(pending_count(), 1);
             } else {
                 assert!(matches!(
                     ordinary_rx.try_recv(),
                     Err(oneshot::error::TryRecvError::Empty)
                 ));
-                assert_eq!(queue.pending_count(), 2);
+                assert_eq!(pending_count(), 2);
             }
 
             drop(commands);
@@ -4877,7 +2876,7 @@ mod tests {
             assert!(enqueue_request_into_actor(
                 &queue, &mut actor, active, None, None
             ));
-            actor.handle_update(None, None).await;
+            actor.handle_update(None);
             assert_eq!(active_rx.try_recv().unwrap().unwrap().best_worker, worker);
         }
 
@@ -4886,7 +2885,7 @@ mod tests {
         assert!(enqueue_request_into_actor(
             &queue, &mut actor, older, None, None
         ));
-        actor.handle_update(None, None).await;
+        actor.handle_update(None);
         assert!(matches!(
             older_rx.try_recv(),
             Err(oneshot::error::TryRecvError::Empty)
@@ -4895,7 +2894,7 @@ mod tests {
         // A timer observes fallback eligibility while every fallback worker is still full.
         overloaded.store(true, Ordering::Relaxed);
         actor.pending.recheck_affinity_lanes();
-        actor.handle_update(None, None).await;
+        actor.handle_update(None);
         assert!(matches!(
             older_rx.try_recv(),
             Err(oneshot::error::TryRecvError::Empty)
@@ -4905,7 +2904,7 @@ mod tests {
         actor.capacity_updates = Arc::clone(&updates);
         slots.free(&"held-a".to_owned(), Instant::now()).unwrap();
         updates.record(Some(a));
-        actor.handle_capacity_updates(false).await;
+        actor.handle_update(None);
         assert_eq!(
             older_rx
                 .try_recv()
@@ -4919,20 +2918,20 @@ mod tests {
         assert!(enqueue_request_into_actor(
             &queue, &mut actor, plain, None, None
         ));
-        actor.handle_update(None, None).await;
+        actor.handle_update(None);
         assert!(matches!(
             plain_rx.try_recv(),
             Err(oneshot::error::TryRecvError::Empty)
         ));
-        assert_eq!(queue.pending_count(), 1);
+        assert_eq!(actor.pending.pending_count(), 1);
 
         slots
             .free(&"older-soft".to_owned(), Instant::now())
             .unwrap();
         updates.record(Some(a));
-        actor.handle_capacity_updates(false).await;
+        actor.handle_update(None);
         assert_eq!(plain_rx.try_recv().unwrap().unwrap().best_worker, a);
-        assert_eq!(queue.pending_count(), 0);
+        assert_eq!(actor.pending.pending_count(), 0);
         slots
             .free(&"later-plain".to_owned(), Instant::now())
             .unwrap();
@@ -5093,7 +3092,7 @@ mod tests {
 
         let (request, response_rx) = make_request("expires-during-refresh", 64);
         let mut queue_metadata = queue
-            .default_queue_metadata(&request, Instant::now())
+            .default_queue_metadata_with_refresh(&request, Instant::now(), None)
             .unwrap();
         queue_metadata.due_at = Some(Instant::now() + Duration::from_secs(30));
         let (ack_tx, ack_rx) = oneshot::channel();
@@ -5101,6 +3100,7 @@ mod tests {
             .admission_tx
             .send(AdmissionCommand::Enqueue {
                 request,
+                eligibility_refresh: None,
                 attempt_tx: None,
                 block_hashes: Some(vec![LocalBlockHash(42)]),
                 prepared: None,
@@ -5151,8 +3151,8 @@ mod tests {
         queue.enqueue(active).await;
         active_rx.await.unwrap().unwrap();
 
-        // Two deadline-bearing entries with the same due time: FCFS pops the
-        // first into a refresh that stalls past both deadlines.
+        // Two deadline-bearing entries with the same due time: the first is held
+        // for a refresh that stalls past both deadlines.
         let ingress_at = Instant::now();
         let due_at = ingress_at + Duration::from_secs(12);
         let mut receivers = Vec::new();
@@ -5189,8 +3189,8 @@ mod tests {
         refresher.wait_for_calls(1).await;
         tokio::time::advance(Duration::from_secs(2)).await;
         refresher.release_one();
-        // Pre-arm a second release so a regression (popping the expired entry
-        // into its own refresh) fails the call-count assertion below instead
+        // Pre-arm a second release so a regression (refreshing the expired
+        // entry) fails the call-count assertion below instead
         // of hanging the test.
         refresher.release_one();
         update.await.unwrap();
@@ -5222,6 +3222,7 @@ mod tests {
                 due_at,
                 attempt_tx: None,
                 lifecycle_transfer: None,
+                eligibility_refresh: None,
             }
         }
     }
@@ -5242,12 +3243,13 @@ mod tests {
             adjust: impl FnOnce(&mut QueueMetadata, &SchedulingRequest),
         ) -> bool {
             let mut queue_metadata = self
-                .default_queue_metadata(&request, Instant::now())
+                .default_queue_metadata_with_refresh(&request, Instant::now(), None)
                 .expect("test request names a configured policy class");
             adjust(&mut queue_metadata, &request);
             let (ack_tx, ack_rx) = oneshot::channel();
             let command = AdmissionCommand::Enqueue {
                 request,
+                eligibility_refresh: None,
                 attempt_tx: None,
                 block_hashes: None,
                 prepared,
@@ -5285,6 +3287,80 @@ mod tests {
             None,
             None,
         ));
+    }
+
+    #[tokio::test]
+    async fn keyed_exclusive_affinity_head_falls_back_from_a_target_past_reject_thresholds() {
+        let a = WorkerWithDpRank::new(0, 0);
+        let b = WorkerWithDpRank::new(1, 0);
+        // A rank past 32 tokens, half its prefill budget, is over the class limit and over
+        // the host's reject threshold.
+        let (queue, _slots, _configs) = make_queue_with_profile_sender_and_reject(
+            2,
+            16,
+            64,
+            PolicyProfile::synthetic(Some(0.5), RouterQueuePolicy::Fcfs),
+            Some(Arc::new(half_budget_reject)),
+        );
+        let (mut held, held_rx) = make_request("held-a", 48);
+        held.pinned_worker = Some(a);
+        queue.enqueue(held).await;
+        assert_eq!(held_rx.await.unwrap().unwrap().best_worker, a);
+
+        // The classifier's lane key takes the head out of the affinity lanes. Its target
+        // is host-full, so it may go to the idle worker.
+        let (mut keyed, mut keyed_rx) = make_request("keyed", 16);
+        keyed.affinity_target = Some(a.into());
+        in_session(&mut keyed, "session");
+        queue.enqueue_keyed_by_session_for_test(keyed).await;
+        assert_eq!(keyed_rx.try_recv().unwrap().unwrap().best_worker, b);
+        assert_eq!(queue.pending_count(), 0);
+    }
+
+    /// A gate that sends every head to one worker.
+    struct TargetGate(WorkerWithDpRank);
+
+    impl DispatchGate for TargetGate {
+        fn check(&self, _head: &DispatchHead<'_>) -> DispatchDecision {
+            DispatchDecision::Go {
+                target: Some(self.0),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn exclusive_affinity_head_queues_on_the_gate_target_not_its_own() {
+        let a = WorkerWithDpRank::new(0, 0);
+        let b = WorkerWithDpRank::new(1, 0);
+        // The request's own target is `a` and the gate names `b`. A rank past 32 tokens,
+        // half its prefill budget, is over the class limit.
+        for full in [a, b] {
+            let (queue, _slots, _configs) = make_queue_with_profile_sender_and_reject(
+                2,
+                16,
+                64,
+                PolicyProfile::synthetic(Some(0.5), RouterQueuePolicy::Fcfs),
+                None,
+            );
+            assert!(queue.install_dispatch_gate(Arc::new(TargetGate(b))));
+            let (mut held, held_rx) = make_request("held", 48);
+            held.pinned_worker = Some(full);
+            queue.enqueue(held).await;
+            assert_eq!(held_rx.await.unwrap().unwrap().best_worker, full);
+
+            let (mut request, mut rx) = make_request("request", 16);
+            request.affinity_target = Some(a.into());
+            queue.enqueue(request).await;
+            if full == a {
+                assert_eq!(rx.try_recv().unwrap().unwrap().best_worker, b);
+            } else {
+                assert!(matches!(
+                    rx.try_recv(),
+                    Err(oneshot::error::TryRecvError::Empty)
+                ));
+                assert_eq!(queue.pending_count(), 1);
+            }
+        }
     }
 
     /// A gate that holds every head without a deadline and counts how often it is asked.
@@ -5359,7 +3435,7 @@ mod tests {
         let mut actor = actor_for_test(&queue, &slots);
         let metadata = |request: &SchedulingRequest| {
             queue
-                .default_queue_metadata(request, Instant::now())
+                .default_queue_metadata_with_refresh(request, Instant::now(), None)
                 .unwrap()
         };
 
@@ -5376,23 +3452,32 @@ mod tests {
             None,
             None,
             head_metadata,
+            None,
         );
         let (mut next, _next_rx) = make_request("next", 64);
         in_session(&mut next, "a");
         let mut next_metadata = metadata(&next);
         next_metadata.lane_key = keyed_by_session(&next);
-        actor.handle_enqueue(next, None, None, None, None, next_metadata);
-        actor.handle_update(None, Some(RecheckScope::All)).await;
+        actor.handle_enqueue(next, None, None, None, None, next_metadata, None);
+        actor.handle_update(Some(RecheckScope::All));
         assert_eq!(actor.gate_recheck_at, None);
 
         // Cancelling the head exposes `next`, which the gate now holds until a deadline.
         let until = Instant::now() + Duration::from_secs(5);
         *gate.0.lock() = Some(until);
-        actor
-            .cleanup
-            .enqueue(SchedulerCleanupTarget::AdmissionLifecycle(head_transfer));
+        actor.cleanup.enqueue(head_transfer);
         assert!(!actor.drain_cleanup());
         assert_eq!(actor.gate_recheck_at, Some(until));
+    }
+
+    impl<P: SequencePublisher, C: WorkerConfigLike, Sel: WorkerSelector<C>>
+        SchedulerQueueActor<P, C, Sel>
+    {
+        fn due_times(&self) -> Vec<Option<Instant>> {
+            (0..self.pending.class_count())
+                .map(|class_index| self.pending.next_due_at(class_index))
+                .collect()
+        }
     }
 
     // The caller drives this actor directly. Its hints are separate from the
@@ -5400,12 +3485,7 @@ mod tests {
     fn actor_for_test(
         queue: &SchedulerQueue<NoopSequencePublisher, SimpleWorkerConfig, DefaultWorkerSelector>,
         slots: &Arc<ActiveSequencesMultiWorker<NoopSequencePublisher>>,
-    ) -> SchedulerQueueActor<
-        NoopSequencePublisher,
-        SimpleWorkerConfig,
-        DefaultWorkerSelector,
-        NoopOverlapScoresRefresh,
-    > {
+    ) -> SchedulerQueueActor<NoopSequencePublisher, SimpleWorkerConfig, DefaultWorkerSelector> {
         actor_with_selector_for_test(queue, slots, DefaultWorkerSelector::new(None, "test"))
     }
 
@@ -5416,13 +3496,11 @@ mod tests {
         queue: &SchedulerQueue<NoopSequencePublisher, SimpleWorkerConfig, QueueSel>,
         slots: &Arc<ActiveSequencesMultiWorker<NoopSequencePublisher>>,
         selector: Sel,
-    ) -> SchedulerQueueActor<NoopSequencePublisher, SimpleWorkerConfig, Sel, NoopOverlapScoresRefresh>
-    {
+    ) -> SchedulerQueueActor<NoopSequencePublisher, SimpleWorkerConfig, Sel> {
         SchedulerQueueActor {
             // Commands go to the queue's own actor; this one sees a closed channel.
             commands: CommandInbox::new(mpsc::channel(1).1),
             pending: PolicyQueue::with_class_budget_expiry(&queue.profile),
-            class_timers: ClassTimers::new(queue.profile.classes().len()),
             cleanup: Arc::clone(&queue.cleanup),
             capacity_updates: Arc::new(CapacityUpdates::new()),
             capacity_workers: FxHashSet::default(),
@@ -5441,8 +3519,7 @@ mod tests {
             block_size: 16,
             selector,
             prefill_load_estimator: None,
-            overlap_scores_refresh: None::<Arc<NoopOverlapScoresRefresh>>,
-            overlap_refresh_after: None,
+            head_refresher: None,
             eligibility: queue.eligibility.clone(),
             non_max_overlap_selection_observer: Arc::clone(
                 &queue.non_max_overlap_selection_observer,
@@ -5496,7 +3573,7 @@ mod tests {
             let prepared_queue = make_prepared_queue_with(workers, 1, false, picker);
             let queue = &prepared_queue.queue;
             let (later, later_rx) = make_request("later", 64);
-            let prepared = queue.prepare_candidates(&later);
+            let prepared = queue.prepare_candidates(&later, None);
             assert!(prepared.is_some());
 
             let (earlier, earlier_rx) = make_request("earlier", 64);
@@ -5517,54 +3594,49 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn prepared_rows_see_releases_the_actor_applied_after_preparation() {
-        for expired in [false, true] {
-            // 32 workers, so the actor re-reads only the rank it wrote since the caller's pass.
-            let prepared_queue = make_prepared_queue_with(32, 1, false, Box::new(LeastLoaded));
-            let mut actor = actor_with_selector_for_test(
-                &prepared_queue.queue,
-                &prepared_queue.slots,
-                counting_policy(
-                    &prepared_queue.prepared_selections,
-                    false,
-                    Box::new(LeastLoaded),
-                ),
-            );
-            // The caller reads worker 0 while it holds a booking.
-            let held = book_directly(&prepared_queue.slots, "held");
-            let (request, mut rx) = make_request("request", 64);
-            let prepared = prepared_queue.queue.prepare_candidates(&request);
-            assert!(prepared.is_some());
+    async fn prepared_rows_see_a_release_the_actor_applied_after_preparation() {
+        // 32 workers, so the actor re-reads only the rank it wrote since the caller's pass.
+        let prepared_queue = make_prepared_queue_with(32, 1, false, Box::new(LeastLoaded));
+        let mut actor = actor_with_selector_for_test(
+            &prepared_queue.queue,
+            &prepared_queue.slots,
+            counting_policy(
+                &prepared_queue.prepared_selections,
+                false,
+                Box::new(LeastLoaded),
+            ),
+        );
+        // The caller reads worker 0 while it holds a booking.
+        let held = book_directly(&prepared_queue.slots, "held");
+        let (request, mut rx) = make_request("request", 64);
+        let prepared = prepared_queue.queue.prepare_candidates(&request, None);
+        assert!(prepared.is_some());
 
-            let target = if expired {
-                SchedulerCleanupTarget::ExpiredBooking(held)
-            } else {
-                SchedulerCleanupTarget::Booking(held)
-            };
-            actor.cleanup.enqueue(target);
-            actor.drain_cleanup();
+        // A lease dropped after the actor booked its request is the release the actor applies.
+        let transfer = Arc::new(AdmissionLifecycleTransfer::new("held".to_string()));
+        transfer.arm_booking(held);
+        actor.cleanup.enqueue(transfer);
+        actor.drain_cleanup();
 
-            // The release makes worker 0 the least loaded again, though its load was read
-            // before it.
-            let context = AdmissionContext::untracked(0, None);
-            assert_eq!(
-                actor.admit_one(context, request, Instant::now(), prepared),
-                Admission::Booked
-            );
-            assert_eq!(
-                rx.try_recv().unwrap().unwrap().best_worker,
-                WorkerWithDpRank::new(0, 0),
-                "expired: {expired}"
-            );
-            assert_eq!(prepared_queue.prepared_selections(), 1);
-        }
+        // The release makes worker 0 the least loaded again, though its load was read
+        // before it.
+        let context = AdmissionContext::untracked(0, None);
+        assert_eq!(
+            actor.admit_one(context, request, Instant::now(), prepared),
+            Admission::Booked
+        );
+        assert_eq!(
+            rx.try_recv().unwrap().unwrap().best_worker,
+            WorkerWithDpRank::new(0, 0)
+        );
+        assert_eq!(prepared_queue.prepared_selections(), 1);
     }
 
     #[tokio::test]
     async fn turn_prepared_rows_last_one_turn_and_no_refresh() {
         let prepared_queue = make_prepared_queue();
         let (request, _rx) = make_request("request", 64);
-        let prepare = || prepared_queue.queue.prepare_candidates(&request);
+        let prepare = || prepared_queue.queue.prepare_candidates(&request, None);
         let mut turn_prepared = TurnPrepared::default();
 
         // The turn that received the request takes its rows, once.
@@ -5642,7 +3714,6 @@ mod tests {
                     track_prefill_tokens: false,
                     prefill_load_hint: None,
                     worker,
-                    lora_name: None,
                 },
                 Instant::now(),
             )
@@ -5661,7 +3732,7 @@ mod tests {
             )
             .unwrap();
         let (request, mut rx) = make_request("prepared-progress", 16);
-        let prepared = queue.prepare_candidates(&request);
+        let prepared = queue.prepare_candidates(&request, None);
         assert!(prepared.is_some());
         slots
             .update_output_if_booking(
@@ -5709,7 +3780,10 @@ mod tests {
             ),
         );
         let (last, _last_rx) = make_request("last", 64);
-        let mut prepared = prepared_queue.queue.prepare_candidates(&last).unwrap();
+        let mut prepared = prepared_queue
+            .queue
+            .prepare_candidates(&last, None)
+            .unwrap();
 
         // The most commands ahead of a caller when it sends: the rest of a full channel and
         // the batch the actor took. Each books, which is one actor write.
@@ -5744,7 +3818,7 @@ mod tests {
         for change in ["configuration", "availability", "overload"] {
             let prepared_queue = make_prepared_queue();
             let (request, rx) = make_request("request", 64);
-            let prepared = prepared_queue.queue.prepare_candidates(&request);
+            let prepared = prepared_queue.queue.prepare_candidates(&request, None);
             // Each change rules worker 0 out after the rows were prepared.
             match change {
                 "configuration" => prepared_queue.cfg_tx.send_modify(|configs| {
@@ -5790,7 +3864,7 @@ mod tests {
         *prepared_queue.reject.lock().unwrap() = half_budget_reject();
         let select = |request_id: &'static str| async move {
             let (request, rx) = make_request(request_id, 16);
-            let prepared = queue.prepare_candidates(&request);
+            let prepared = queue.prepare_candidates(&request, None);
             enqueue_prepared(queue, request, prepared).await;
             rx.await.unwrap()
         };
@@ -5823,13 +3897,13 @@ mod tests {
             &prepared_queue.slots,
             counting_policy(&Arc::default(), false, Box::new(LeastLoaded)),
         );
-        let admit = |actor: &mut SchedulerQueueActor<_, _, _, _>, request, prepared| {
+        let admit = |actor: &mut SchedulerQueueActor<_, _, _>, request, prepared| {
             let context = AdmissionContext::untracked(0, None);
             actor.admit_one(context, request, Instant::now(), prepared)
         };
         // Fill a rank past its limit with a booking of this actor's.
         let mut held = Vec::new();
-        let mut fill = |actor: &mut SchedulerQueueActor<_, _, _, _>, worker_id| {
+        let mut fill = |actor: &mut SchedulerQueueActor<_, _, _>, worker_id| {
             let (mut request, rx) = make_request(&format!("held-{worker_id}"), 48);
             request.pinned_worker = Some(WorkerWithDpRank::new(worker_id, 0));
             assert_eq!(admit(actor, request, None), Admission::Booked);
@@ -5842,7 +3916,7 @@ mod tests {
             fill(&mut actor, worker_id);
         }
         let (request, mut rx) = make_request("request", 16);
-        let prepared = prepared_queue.queue.prepare_candidates(&request);
+        let prepared = prepared_queue.queue.prepare_candidates(&request, None);
         fill(&mut actor, 0);
 
         // The actor judges again the rank it wrote, in the caller's load: a pass of its
@@ -5867,13 +3941,59 @@ mod tests {
         // full, routes like any request.
         let (mut request, rx) = make_request("request", 16);
         request.affinity_target = Some(dynamo_session_affinity::WorkerAffinityTarget::new(0, None));
-        let prepared = queue.prepare_candidates(&request);
+        let prepared = queue.prepare_candidates(&request, None);
         assert!(prepared.is_some());
         enqueue_prepared(queue, request, prepared).await;
         assert_eq!(
             rx.await.unwrap().unwrap().best_worker,
             WorkerWithDpRank::new(1, 0)
         );
+        assert_eq!(prepared_queue.prepared_selections(), 0);
+    }
+
+    /// A soft target whose named rank is full stops restricting selection, though its worker
+    /// still has an idle rank.
+    #[tokio::test]
+    async fn exclusive_affinity_target_rank_is_released_once_that_rank_is_full() {
+        let prepared_queue = make_prepared_queue_with(2, 2, true, Box::new(LeastLoaded));
+        let queue = &prepared_queue.queue;
+        *prepared_queue.reject.lock().unwrap() = half_budget_reject();
+        let target = WorkerWithDpRank::new(0, 0);
+        hold_prefill(queue, "held", target, 48).await;
+
+        let (mut request, rx) = make_request("request", 16);
+        request.affinity_target = Some(dynamo_session_affinity::WorkerAffinityTarget::new(
+            target.worker_id,
+            Some(target.dp_rank),
+        ));
+        queue.enqueue(request).await;
+        let selected = tokio::time::timeout(Duration::from_secs(1), rx)
+            .await
+            .expect("selection must not wait on the full target rank")
+            .unwrap()
+            .unwrap()
+            .best_worker;
+        assert_ne!(
+            selected, target,
+            "the full target rank must not restrict selection"
+        );
+    }
+
+    #[tokio::test]
+    async fn prepared_rows_are_rebuilt_when_the_gate_changes_an_exclusive_affinity_target() {
+        let prepared_queue = make_prepared_queue_with(2, 1, true, Box::new(LeastLoaded));
+        let queue = &prepared_queue.queue;
+        let gate_target = WorkerWithDpRank::new(1, 0);
+        assert!(queue.install_dispatch_gate(Arc::new(TargetGate(gate_target))));
+
+        // Preparation held only worker 0's rows. Both workers are idle, and the gate sends
+        // the request to worker 1 in the turn it arrives.
+        let (mut request, rx) = make_request("request", 16);
+        request.affinity_target = Some(dynamo_session_affinity::WorkerAffinityTarget::new(0, None));
+        let prepared = queue.prepare_candidates(&request, None);
+        assert!(prepared.is_some());
+        enqueue_prepared(queue, request, prepared).await;
+        assert_eq!(rx.await.unwrap().unwrap().best_worker, gate_target);
         assert_eq!(prepared_queue.prepared_selections(), 0);
     }
 
@@ -5890,7 +4010,7 @@ mod tests {
             (WorkerWithDpRank::new(0, 0), 3),
             (WorkerWithDpRank::new(1, 0), 1),
         ]);
-        let prepared = queue.prepare_candidates(&request);
+        let prepared = queue.prepare_candidates(&request, None);
         enqueue_prepared(queue, request, prepared).await;
         let response = rx.await.unwrap().unwrap();
         assert_eq!(response.best_worker, WorkerWithDpRank::new(1, 0));
@@ -5911,7 +4031,7 @@ mod tests {
             ),
         );
         let (request, mut rx) = make_request("request", 64);
-        let prepared = prepared_queue.queue.prepare_candidates(&request);
+        let prepared = prepared_queue.queue.prepare_candidates(&request, None);
         assert!(prepared.is_some());
 
         // Worker 0 leaves after the actor last advanced the generation.
@@ -5970,19 +4090,19 @@ mod tests {
 
             let (active, mut active_rx) = make_request("active", 64);
             let metadata = queue
-                .default_queue_metadata(&active, Instant::now())
+                .default_queue_metadata_with_refresh(&active, Instant::now(), None)
                 .unwrap();
-            assert!(actor.handle_enqueue(active, None, None, None, None, metadata));
-            actor.handle_update(None, None).await;
+            assert!(actor.handle_enqueue(active, None, None, None, None, metadata, None));
+            actor.handle_update(None);
             assert_eq!(active_rx.try_recv().unwrap().unwrap().best_worker, worker);
 
             let (mut older, mut older_rx) = make_request("older-pinned", 64);
             older.pinned_worker = Some(worker);
             let metadata = queue
-                .default_queue_metadata(&older, Instant::now())
+                .default_queue_metadata_with_refresh(&older, Instant::now(), None)
                 .unwrap();
-            assert!(actor.handle_enqueue(older, None, None, None, None, metadata));
-            actor.handle_update(None, None).await;
+            assert!(actor.handle_enqueue(older, None, None, None, None, metadata, None));
+            actor.handle_update(None);
             assert!(older_rx.try_recv().is_err());
 
             slots.free(&"active".to_owned(), Instant::now()).unwrap();
@@ -5991,20 +4111,20 @@ mod tests {
             }
             let (later, mut later_rx) = make_request("later-shared", 64);
             let metadata = queue
-                .default_queue_metadata(&later, Instant::now())
+                .default_queue_metadata_with_refresh(&later, Instant::now(), None)
                 .unwrap();
-            assert!(actor.handle_enqueue(later, None, None, None, None, metadata));
+            assert!(actor.handle_enqueue(later, None, None, None, None, metadata, None));
             // Force enqueue processing before the capacity select branch.
-            actor.handle_update(None, None).await;
+            actor.handle_update(None);
             assert_eq!(older_rx.try_recv().unwrap().unwrap().best_worker, worker);
             assert!(later_rx.try_recv().is_err());
-            assert_eq!(queue.pending_count(), 1);
+            assert_eq!(actor.pending.pending_count(), 1);
 
             slots
                 .free(&"older-pinned".to_owned(), Instant::now())
                 .unwrap();
             updates.record(Some(worker));
-            actor.handle_capacity_updates(false).await;
+            actor.handle_update(None);
             assert_eq!(later_rx.try_recv().unwrap().unwrap().best_worker, worker);
             slots
                 .free(&"later-shared".to_owned(), Instant::now())
@@ -6015,26 +4135,43 @@ mod tests {
 
     #[tokio::test]
     async fn cleanup_progresses_with_admission_commands_and_capacity_wakes() {
-        let (queue, slots) = make_queue(1, 16, 64, Some(0.0));
-        let booking = book_directly(&slots, "abandoned");
+        let isl = 64;
+        let (queue, slots) = make_queue(1, 16, isl, Some(0.0));
+        let (first, first_rx) = make_request("first", isl);
+        queue.enqueue(first).await;
+        first_rx.await.unwrap().unwrap();
+        let (abandoned, abandoned_rx) = make_request("abandoned", isl);
+        let lease = queue
+            .new_request_lifecycle_lease(Some("abandoned"))
+            .unwrap();
+        let lease = queue
+            .enqueue_with_block_hashes_and_lease(abandoned, None, Some(lease))
+            .await
+            .unwrap();
+        assert_eq!(queue.pending_count(), 1);
         let mut permits = queue
             .admission_tx
             .reserve_many(queue.admission_tx.max_capacity())
             .await
             .unwrap();
-        // No permit is available for the destructor's explicit Cleanup command.
-        drop(queue.booking_handle(booking.clone()));
-        assert!(slots.has_booking(&booking));
+        // No permit is available for the dropped lease's Cleanup command.
+        drop(abandoned_rx);
+        drop(lease);
+        assert_eq!(queue.pending_count(), 1);
         let mut responses = Vec::new();
         for _ in 0..ADMISSION_CHANNEL_CAPACITY {
-            let (request, _rx) = make_request("probe", 64);
+            let (request, _rx) = make_request("probe", isl);
             let (resp_tx, resp_rx) = oneshot::channel();
             permits
                 .next()
                 .unwrap()
-                .send(AdmissionCommand::SelectWithoutAdmission { request, resp_tx });
+                .send(AdmissionCommand::SelectWithoutAdmission {
+                    request,
+                    eligibility_refresh: None,
+                    resp_tx,
+                });
             responses.push(resp_rx);
-            queue.capacity_changed(Some(booking.worker));
+            queue.capacity_changed(Some(WorkerWithDpRank::new(0, 0)));
         }
         tokio::time::timeout(Duration::from_secs(2), async {
             for response in responses {
@@ -6043,22 +4180,38 @@ mod tests {
         })
         .await
         .expect("admission commands must progress with capacity wakes");
-        assert!(!slots.has_booking(&booking));
+        assert_eq!(queue.pending_count(), 0);
         drop(permits);
-        slots.assert_completely_drained(Instant::now());
+        slots.free(&"first".to_owned(), decay_now()).unwrap();
+        slots.assert_completely_drained(decay_now());
     }
 
     #[tokio::test]
     async fn runtime_control_drains_cleanup_when_the_command_channel_was_full() {
-        let (queue, slots) = make_queue(1, 16, 64, Some(0.0));
-        let booking = book_directly(&slots, "abandoned");
+        let isl = 64;
+        let (queue, slots) = make_queue(1, 16, isl, Some(0.0));
+        let request_id = "abandoned";
+        let (mut request, response_rx) = make_request(request_id, isl);
+        request.mode = ScheduleMode::TrackedWithLifecycle {
+            request_id: request_id.to_string(),
+        };
+        let lease = queue.new_request_lifecycle_lease(Some(request_id)).unwrap();
+        let lease = queue
+            .enqueue_with_block_hashes_and_lease(request, None, Some(lease))
+            .await
+            .unwrap();
+        response_rx.await.unwrap().unwrap();
+        let booked =
+            || slots.any_worker_matches_active_tokens(Instant::now(), |_, tokens| tokens != 0);
         let mut permits = queue
             .admission_tx
             .reserve_many(queue.admission_tx.max_capacity())
             .await
             .unwrap();
-        drop(queue.booking_handle(booking.clone()));
-        assert!(slots.has_booking(&booking));
+        // The actor booked the request, so the dropped lease's release is the actor's, and no
+        // permit is available for its Cleanup command.
+        drop(lease);
+        assert!(booked());
         let (response, receiver) = oneshot::channel();
         permits
             .next()
@@ -6072,9 +4225,47 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(matches!(result, Err(RuntimePolicyError::Unsupported)));
-        assert!(!slots.has_booking(&booking));
+        assert!(!booked());
         drop(permits);
         slots.assert_completely_drained(Instant::now());
+    }
+
+    #[tokio::test]
+    async fn dropped_handle_frees_with_every_admission_permit_held() {
+        let isl = 64;
+        let (queue, slots) = make_queue(1, 16, isl, Some(0.0));
+        let (mut held, held_rx) = make_request("held", isl);
+        held.mode = ScheduleMode::TrackedWithLifecycle {
+            request_id: "held".to_string(),
+        };
+        let lease = queue.new_request_lifecycle_lease(Some("held")).unwrap();
+        let lease = queue
+            .enqueue_with_block_hashes_and_lease(held, None, Some(lease))
+            .await
+            .unwrap();
+        held_rx.await.unwrap().unwrap();
+        let booking = lease.commit().expect("the admitted request is booked");
+        let (waiting, waiting_rx) = make_request("waiting", isl);
+        queue.enqueue(waiting).await;
+        assert_eq!(queue.pending_count(), 1);
+        let permits = queue
+            .admission_tx
+            .reserve_many(queue.admission_tx.max_capacity())
+            .await
+            .unwrap();
+
+        // The drop releases on this task: it needs no command permit and is done on return.
+        drop(queue.booking_handle(booking.clone()));
+        assert!(!slots.has_booking(&booking));
+        // Its capacity wake reaches the actor without a permit and admits the waiting request.
+        tokio::time::timeout(Duration::from_secs(2), waiting_rx)
+            .await
+            .expect("the release must wake the capacity-blocked head")
+            .unwrap()
+            .unwrap();
+        drop(permits);
+        slots.free(&"waiting".to_owned(), decay_now()).unwrap();
+        slots.assert_completely_drained(decay_now());
     }
 
     #[tokio::test]
@@ -6116,7 +4307,7 @@ mod tests {
         request.pinned_worker = Some(stale);
         assert!(
             actor
-                .select_without_admission_inner(request, Instant::now())
+                .select_without_admission_inner_with_refresh(request, Instant::now(), None)
                 .is_err()
         );
         assert_eq!(actor.projected_loads.capacity(), capacity);
@@ -6643,7 +4834,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cleanup_frees_an_expired_booking_without_a_replica_free() {
+    async fn an_expired_release_publishes_no_replica_free() {
         for expired in [false, true] {
             let publisher = RecordingPublisher::default();
             let slots = Arc::new(ActiveSequencesMultiWorker::new(
@@ -6676,9 +4867,7 @@ mod tests {
             } else {
                 cleanup.enqueue(booking.clone());
             }
-            // The actor handles the cleanup command before the barrier's.
-            queue.admission_barrier().await.unwrap();
-
+            // The release is applied before the call returns.
             assert!(!slots.has_booking(&booking), "expired: {expired}");
             let frees = publisher
                 .0
@@ -7124,11 +5313,11 @@ mod tests {
         let (mut probe, _probe_rx) = make_request("probe", 64);
         probe.policy_class = Some("latency".to_string());
         let uncached = queue
-            .default_queue_metadata(&probe, Instant::now())
+            .default_queue_metadata_with_refresh(&probe, Instant::now(), None)
             .unwrap();
         probe.overlap.effective_cached_tokens.insert(worker, 48);
         let cached = queue
-            .default_queue_metadata(&probe, Instant::now())
+            .default_queue_metadata_with_refresh(&probe, Instant::now(), None)
             .unwrap();
         assert_eq!((uncached.class_index, cached.class_index), (1, 1));
         assert_eq!(uncached.snapshot, QueueSnapshot::new(64, 0));
@@ -7236,7 +5425,9 @@ mod tests {
 
         let (long, mut long_rx) = make_request("long", 64);
         let ingress_at = Instant::now();
-        let metadata = queue.default_queue_metadata(&long, ingress_at).unwrap();
+        let metadata = queue
+            .default_queue_metadata_with_refresh(&long, ingress_at, None)
+            .unwrap();
         // The class due time is resolved for every class, but only EDF orders by it.
         assert_eq!(metadata.due_at, None);
         assert_eq!(
@@ -7312,7 +5503,7 @@ mod tests {
         let (mut request, _rx) = make_request("timed", 16);
         let class_due_at = |request: &SchedulingRequest| {
             queue
-                .default_queue_metadata(request, ingress_at)
+                .default_queue_metadata_with_refresh(request, ingress_at, None)
                 .unwrap()
                 .class_due_at
         };
@@ -7476,7 +5667,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn edf_class_budget_expires_a_queued_request_on_its_own_timer() {
+    async fn edf_class_budget_expires_a_queued_request_at_its_due_time() {
         let profile = policy_profile(
             None,
             vec![PolicyClassConfig {
@@ -7495,7 +5686,7 @@ mod tests {
         active_rx.await.unwrap().unwrap();
 
         // The worker stays busy until 300 ms. The request arriving at 10 ms is rejected at
-        // its 110 ms due time by its class timer: nothing else wakes the actor.
+        // its 110 ms due time, which the actor sleeps until: nothing else wakes it.
         tokio::time::advance(Duration::from_millis(10)).await;
         let (expires, expires_rx) = make_request("expires", 64);
         queue.enqueue(expires).await;
@@ -7638,7 +5829,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn hard_availability_provider_filters_unpinned_and_pinned_selection() {
         let available_worker_provider: WorkerAvailabilityProvider =
-            Arc::new(|_| Some(Arc::new(HashSet::from([1]))));
+            Arc::new(|| Some(Arc::new(HashSet::from([1]))));
         let (queue, slots) =
             make_queue_with_providers(2, 16, 256, None, Some(available_worker_provider));
 
@@ -7662,21 +5853,298 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn queue_snapshot_excludes_workers_unavailable_to_the_request() {
-        let provider: WorkerAvailabilityProvider = Arc::new(|request| {
-            assert_eq!(request.lora_name.as_deref(), Some("adapter"));
-            Some(Arc::new(HashSet::from([1])))
-        });
-        let (queue, _slots) = make_queue_with_providers(2, 16, 256, None, Some(provider));
+    async fn request_refresh_cannot_widen_live_availability_caller_allow_list_or_pin() {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let provider: WorkerAvailabilityProvider =
+                Arc::new(|| Some(Arc::new(HashSet::from([1]))));
+            let (queue, slots) = make_queue_with_providers(2, 16, 256, None, Some(provider));
+            for (allowed, pinned, empty, succeeds) in [
+                (None, None, false, true),
+                (Some(HashSet::from([0])), None, false, false),
+                (None, Some(WorkerWithDpRank::new(0, 0)), false, false),
+                (None, None, true, false),
+            ] {
+                let (mut request, _) = make_request("refresh-probe", 256);
+                request.allowed_worker_ids = allowed;
+                request.pinned_worker = pinned;
+                let refresh: crate::types::RequestEligibilityRefresh = Arc::new(move |_| {
+                    Some(Arc::new(if empty {
+                        HashSet::new()
+                    } else {
+                        HashSet::from([0, 1, 99])
+                    }))
+                });
+                let result = queue
+                    .select_without_admission_with_refresh(request, Some(refresh))
+                    .await;
+                if succeeds {
+                    assert_eq!(result.unwrap().response.best_worker.worker_id, 1);
+                } else {
+                    assert!(matches!(result, Err(KvSchedulerError::NoEndpoints)));
+                }
+                slots.assert_completely_drained(decay_now());
+            }
+        })
+        .await
+        .expect("eligibility selection must finish");
+    }
+
+    #[tokio::test]
+    async fn queued_request_refresh_observes_withdrawn_eligibility_before_booking() {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let (queue, slots) = make_queue(1, 16, 64, Some(0.0));
+            let (active, active_rx) = make_request("busy", 64);
+            queue.enqueue(active).await;
+            active_rx.await.unwrap().unwrap();
+            let eligible = Arc::new(AtomicBool::new(true));
+            let refresh: crate::types::RequestEligibilityRefresh = {
+                let eligible = Arc::clone(&eligible);
+                Arc::new(move |_| {
+                    Some(Arc::new(if eligible.load(Ordering::SeqCst) {
+                        HashSet::from([0])
+                    } else {
+                        HashSet::new()
+                    }))
+                })
+            };
+            let (request, response_rx) = make_request("withdrawn", 64);
+            queue
+                .enqueue_with_refresh(
+                    request,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Instant::now(),
+                    Some(refresh),
+                )
+                .await;
+            assert_eq!(queue.pending_count(), 1);
+            eligible.store(false, Ordering::SeqCst);
+            slots
+                .mark_prefill_completed(&"busy".to_string(), decay_now())
+                .unwrap();
+            slots.free(&"busy".to_string(), decay_now()).unwrap();
+            queue.update().await;
+            assert!(matches!(
+                response_rx.await.unwrap(),
+                Err(KvSchedulerError::NoEndpoints)
+            ));
+            assert_eq!(queue.pending_count(), 0);
+            slots.assert_completely_drained(decay_now());
+        })
+        .await
+        .expect("withdrawn eligibility must reject");
+    }
+
+    #[tokio::test]
+    async fn request_refresh_keeps_caller_prepared_rows_when_eligibility_matches() {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let prepared = make_prepared_queue();
+            let refresh: crate::types::RequestEligibilityRefresh =
+                Arc::new(|_| Some(Arc::new(HashSet::from([1]))));
+            let (request, rx) = make_request("refreshed", 16);
+            prepared
+                .queue
+                .enqueue_with_refresh(
+                    request,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Instant::now(),
+                    Some(refresh),
+                )
+                .await;
+            assert_eq!(rx.await.unwrap().unwrap().best_worker.worker_id, 1);
+            assert_eq!(prepared.prepared_selections(), 1);
+            prepared
+                .slots
+                .free(&"refreshed".to_string(), decay_now())
+                .unwrap();
+            let (request, rx) = make_request("base", 16);
+            prepared.queue.enqueue(request).await;
+            rx.await.unwrap().unwrap();
+            assert_eq!(prepared.prepared_selections(), 2);
+            prepared
+                .slots
+                .free(&"base".to_string(), decay_now())
+                .unwrap();
+            prepared.slots.assert_completely_drained(decay_now());
+        })
+        .await
+        .expect("prepared eligibility selections must finish");
+    }
+
+    #[tokio::test]
+    async fn request_refresh_discards_rows_with_stale_eligibility() {
+        let prepared_queue = make_prepared_queue();
+        let mut actor = actor_with_selector_for_test(
+            &prepared_queue.queue,
+            &prepared_queue.slots,
+            counting_policy(
+                &prepared_queue.prepared_selections,
+                false,
+                Box::new(LeastLoaded),
+            ),
+        );
+        let eligible = Arc::new(AtomicU64::new(0));
+        let refresh: crate::types::RequestEligibilityRefresh = {
+            let eligible = Arc::clone(&eligible);
+            Arc::new(move |_| Some(Arc::new(HashSet::from([eligible.load(Ordering::Relaxed)]))))
+        };
+        let (request, mut rx) = make_request("refreshed", 16);
+        let prepared = prepared_queue
+            .queue
+            .prepare_candidates(&request, Some(&refresh));
+        assert!(prepared.is_some());
+        eligible.store(1, Ordering::Relaxed);
+        let context = AdmissionContext {
+            eligibility_refresh: Some(refresh),
+            ..AdmissionContext::untracked(0, None)
+        };
+        assert_eq!(
+            actor.admit_one(context, request, Instant::now(), prepared),
+            Admission::Booked
+        );
+        assert_eq!(rx.try_recv().unwrap().unwrap().best_worker.worker_id, 1);
+        assert_eq!(prepared_queue.prepared_selections(), 0);
+    }
+
+    #[tokio::test]
+    async fn request_refresh_does_not_reuse_another_heads_class_room_answer() {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let (queue, slots) = make_queue(2, 16, 64, Some(0.0));
+            let only = |id| -> crate::types::RequestEligibilityRefresh {
+                Arc::new(move |_| Some(Arc::new(HashSet::from([id]))))
+            };
+            let (mut busy, rx) = make_request("busy", 64);
+            busy.pinned_worker = Some(WorkerWithDpRank::new(1, 0));
+            queue.enqueue(busy).await;
+            rx.await.unwrap().unwrap();
+            let (waiting, mut waiting_rx) = make_request("waiting", 64);
+            let mut waiting_class = queue
+                .build_classify_request(&waiting, Instant::now(), WorkerInputs::NONE)
+                .0;
+            waiting_class.set_lane_key("waiting");
+            queue
+                .enqueue_with_refresh(
+                    waiting,
+                    None,
+                    None,
+                    None,
+                    Some(waiting_class),
+                    Instant::now(),
+                    Some(only(1)),
+                )
+                .await;
+            assert_eq!(queue.pending_count(), 1);
+            let (ready, ready_rx) = make_request("ready", 64);
+            let mut ready_class = queue
+                .build_classify_request(&ready, Instant::now(), WorkerInputs::NONE)
+                .0;
+            ready_class.set_lane_key("ready");
+            queue
+                .enqueue_with_refresh(
+                    ready,
+                    None,
+                    None,
+                    None,
+                    Some(ready_class),
+                    Instant::now(),
+                    Some(only(0)),
+                )
+                .await;
+            assert_eq!(ready_rx.await.unwrap().unwrap().best_worker.worker_id, 0);
+            assert!(matches!(
+                waiting_rx.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ));
+            slots
+                .mark_prefill_completed(&"busy".to_string(), decay_now())
+                .unwrap();
+            slots.free(&"busy".to_string(), decay_now()).unwrap();
+            queue.update().await;
+            assert_eq!(waiting_rx.await.unwrap().unwrap().best_worker.worker_id, 1);
+            free_requests(&slots, &["ready", "waiting"]);
+            slots.assert_completely_drained(decay_now());
+        })
+        .await
+        .expect("eligible lane must not remain blocked");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn request_refresh_rechecks_eligibility_after_held_overlap_refresh() {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let refresher = Arc::new(BlockingRefresher::new(RefreshedOverlap::default()));
+            let (queue, slots) = make_queue_with_blocking_refresher(
+                1,
+                16,
+                64,
+                Some(0.0),
+                Arc::clone(&refresher),
+                ADMISSION_CHANNEL_CAPACITY,
+            );
+            let (busy, busy_rx) = make_request("busy", 64);
+            queue.enqueue(busy).await;
+            busy_rx.await.unwrap().unwrap();
+            let allowed = Arc::new(AtomicBool::new(true));
+            let refresh: crate::types::RequestEligibilityRefresh = {
+                let allowed = Arc::clone(&allowed);
+                Arc::new(move |_| {
+                    Some(Arc::new(if allowed.load(Ordering::SeqCst) {
+                        HashSet::from([0])
+                    } else {
+                        HashSet::new()
+                    }))
+                })
+            };
+            let (waiting, waiting_rx) = make_request("waiting", 64);
+            queue
+                .enqueue_with_refresh(
+                    waiting,
+                    Some(vec![LocalBlockHash(42)]),
+                    None,
+                    None,
+                    None,
+                    Instant::now(),
+                    Some(refresh),
+                )
+                .await;
+            assert_eq!(queue.pending_count(), 1);
+            tokio::time::advance(Duration::from_secs(11)).await;
+            slots
+                .mark_prefill_completed(&"busy".to_string(), decay_now())
+                .unwrap();
+            slots.free(&"busy".to_string(), decay_now()).unwrap();
+            queue.update().await;
+            refresher.wait_for_calls(1).await;
+            assert_eq!(queue.pending_count(), 1);
+            allowed.store(false, Ordering::SeqCst);
+            refresher.release_one();
+            assert!(matches!(
+                waiting_rx.await.unwrap(),
+                Err(KvSchedulerError::NoEndpoints)
+            ));
+            slots.assert_completely_drained(decay_now());
+        })
+        .await
+        .expect("post-refresh eligibility must finish");
+    }
+
+    #[tokio::test]
+    async fn queue_snapshot_uses_request_eligibility_refresh() {
+        let refresh: crate::types::RequestEligibilityRefresh =
+            Arc::new(|_| Some(Arc::new(HashSet::from([1]))));
+        let (queue, _slots) = make_queue_with_providers(2, 16, 256, None, None);
         let (mut request, _response) = make_request("adapter-request", 256);
-        request.lora_name = Some("adapter".to_string());
         request.overlap.effective_cached_tokens = FxHashMap::from_iter([
             (WorkerWithDpRank::from_worker_id(0), 224),
             (WorkerWithDpRank::from_worker_id(1), 32),
         ]);
         assert_eq!(
             queue
-                .default_queue_metadata(&request, Instant::now())
+                .default_queue_metadata_with_refresh(&request, Instant::now(), Some(&refresh))
                 .unwrap()
                 .snapshot
                 .cached_tokens,
@@ -7684,7 +6152,12 @@ mod tests {
         );
         assert_eq!(
             queue
-                .build_classify_request(&request, Instant::now(), WorkerInputs::NONE)
+                .build_classify_request_with_refresh(
+                    &request,
+                    Instant::now(),
+                    WorkerInputs::NONE,
+                    Some(&refresh)
+                )
                 .0
                 .scheduling_cost_tokens(),
             224
@@ -7693,7 +6166,7 @@ mod tests {
         request.pinned_worker = Some(WorkerWithDpRank::from_worker_id(0));
         assert_eq!(
             queue
-                .default_queue_metadata(&request, Instant::now())
+                .default_queue_metadata_with_refresh(&request, Instant::now(), Some(&refresh))
                 .unwrap()
                 .snapshot
                 .cached_tokens,
@@ -7701,7 +6174,12 @@ mod tests {
         );
         assert_eq!(
             queue
-                .build_classify_request(&request, Instant::now(), WorkerInputs::NONE)
+                .build_classify_request_with_refresh(
+                    &request,
+                    Instant::now(),
+                    WorkerInputs::NONE,
+                    Some(&refresh)
+                )
                 .0
                 .scheduling_cost_tokens(),
             256
@@ -8168,8 +6646,212 @@ mod tests {
         assert_eq!(queue.pending_count(), 0);
     }
 
+    /// Books a request with `isl` prefill tokens on `worker` from outside the queue.
+    fn occupy_worker(
+        slots: &ActiveSequencesMultiWorker<NoopSequencePublisher>,
+        request_id: &str,
+        worker: WorkerWithDpRank,
+        isl: usize,
+    ) {
+        slots
+            .add_request(
+                SequenceRequest {
+                    request_id: request_id.to_string(),
+                    token_sequence: None,
+                    track_prefill_tokens: true,
+                    expected_output_tokens: None,
+                    prefill_load_hint: Some(PrefillLoadHint {
+                        initial_effective_prefill_tokens: isl,
+                        expected_prefill_duration: None,
+                    }),
+                    worker,
+                },
+                decay_now(),
+            )
+            .unwrap();
+    }
+
+    /// A head that lost its room during a refresh and waits past the threshold again
+    /// refreshes again. When that refresh times out, the request keeps the scores of the
+    /// one before, not those it was queued with.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
-    async fn selected_request_dispatches_after_refresh_if_worker_becomes_busy() {
+    async fn a_refresh_without_scores_leaves_those_of_the_refresh_before() {
+        let worker = WorkerWithDpRank::new(0, 0);
+        let refresher = Arc::new(BlockingRefresher::new(RefreshedOverlap {
+            overlap: OverlapSignals {
+                tier_overlap_blocks: Default::default(),
+                effective_overlap_blocks: FxHashMap::from_iter([(worker, 3.0)]),
+                effective_cached_tokens: FxHashMap::from_iter([(worker, 48)]),
+            },
+            kv_transfer_candidates: None,
+        }));
+        let (queue, slots) = make_queue_with_blocking_refresher(
+            1,
+            16,
+            64,
+            Some(0.0),
+            Arc::clone(&refresher),
+            ADMISSION_CHANNEL_CAPACITY,
+        );
+        let (active, active_rx) = make_request("active", 64);
+        queue.enqueue(active).await;
+        active_rx.await.unwrap().unwrap();
+        let (waiting, mut waiting_rx) = make_request("waiting", 64);
+        queue
+            .enqueue_with_block_hashes(waiting, Some(vec![LocalBlockHash(42)]))
+            .await;
+        tokio::time::advance(Duration::from_secs(11)).await;
+        free_requests(&slots, &["active"]);
+        queue.update().await;
+        assert_eq!(refresher.calls.load(Ordering::Relaxed), 1);
+
+        // Another request takes the worker during the first refresh, so the head waits.
+        occupy_worker(&slots, "occupier", worker, 64);
+        refresher.release_one();
+        queue.update().await;
+        queue.update().await;
+        assert!(matches!(
+            waiting_rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+
+        // The worker frees once the first result is past the threshold, so a second refresh
+        // starts. It is never released: at its timeout the head goes on the first result.
+        tokio::time::advance(Duration::from_secs(11)).await;
+        free_requests(&slots, &["occupier"]);
+        queue.update().await;
+        assert_eq!(refresher.calls.load(Ordering::Relaxed), 2);
+        let response = waiting_rx.await.unwrap().unwrap();
+        assert_eq!(response.cached_tokens, 48);
+        assert_eq!(refresher.calls.load(Ordering::Relaxed), 2);
+        free_requests(&slots, &["waiting"]);
+        slots.assert_completely_drained(decay_now());
+    }
+
+    /// A lane's heap holds its entries inline, and a `Vec` starts with room for four elements
+    /// only while one is at most 1,024 bytes; past that it starts with one and reallocates
+    /// on a lane's second and third requests.
+    #[test]
+    fn a_queued_entry_fits_four_to_a_lanes_first_allocation() {
+        let entry = std::mem::size_of::<dynamo_admission::PolicyQueueEntry<QueuedRequest>>();
+        assert!(entry <= 1024, "a queued entry is {entry} bytes");
+    }
+
+    /// Panics on one call, counted from 1, and answers `response` on the others.
+    struct PanicsOnCall {
+        calls: AtomicUsize,
+        panics_on: usize,
+        response: RefreshedOverlap,
+    }
+
+    #[async_trait]
+    impl OverlapScoresRefresh for PanicsOnCall {
+        async fn refresh(
+            &self,
+            _block_hashes: &[LocalBlockHash],
+            _retain_kv_transfer_chain: bool,
+        ) -> Option<RefreshedOverlap> {
+            if self.calls.fetch_add(1, Ordering::Relaxed) + 1 == self.panics_on {
+                panic!("the refresher failed");
+            }
+            Some(self.response.clone())
+        }
+    }
+
+    /// A refresh that panics still ends: its head goes on the scores it has, and the drain
+    /// goes on to the next stale head's refresh.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_refresher_that_panics_does_not_strand_its_head() {
+        let (queue, slots) = make_queue(2, 16, 64, Some(0.0));
+        let (mut actor, _) = full_actor_with_refresher(&queue, &slots, 2, Duration::from_secs(10));
+        let refresher = Arc::new(PanicsOnCall {
+            calls: AtomicUsize::new(0),
+            panics_on: 1,
+            response: RefreshedOverlap::default(),
+        });
+        actor.head_refresher = Some(HeadRefresher::new(
+            Arc::clone(&refresher) as Arc<dyn OverlapScoresRefresh>,
+            Duration::from_secs(10),
+            Arc::clone(&actor.capacity_updates),
+        ));
+        let mut responses = Vec::new();
+        for session in ["first", "second"] {
+            let (mut request, response_rx) = make_request(session, 64);
+            in_session(&mut request, session);
+            enqueue_refreshable(&queue, &mut actor, request);
+            responses.push(response_rx);
+        }
+        tokio::time::advance(Duration::from_secs(11)).await;
+        free_requests(&slots, &["active-0", "active-1"]);
+        actor.handle_update(Some(RecheckScope::Capacity));
+
+        for (calls, response_rx) in responses.iter_mut().enumerate() {
+            tokio::task::yield_now().await;
+            assert_eq!(refresher.calls.load(Ordering::Relaxed), calls + 1);
+            actor.handle_update(None);
+            response_rx.try_recv().unwrap().unwrap();
+        }
+        assert_eq!(actor.pending.pending_count(), 0);
+        free_requests(&slots, &["first", "second"]);
+        slots.assert_completely_drained(decay_now());
+    }
+
+    /// A head whose second refresh panics keeps the scores of its first: they stay with the
+    /// queued request, not on the task that unwinds.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_refresh_that_panics_leaves_the_scores_of_the_refresh_before() {
+        let worker = WorkerWithDpRank::new(0, 0);
+        let (queue, slots) = make_queue(1, 16, 64, Some(0.0));
+        let (mut actor, _) = full_actor_with_refresher(&queue, &slots, 1, Duration::from_secs(10));
+        let refresher = Arc::new(PanicsOnCall {
+            calls: AtomicUsize::new(0),
+            panics_on: 2,
+            response: RefreshedOverlap {
+                overlap: OverlapSignals {
+                    tier_overlap_blocks: Default::default(),
+                    effective_overlap_blocks: FxHashMap::from_iter([(worker, 3.0)]),
+                    effective_cached_tokens: FxHashMap::from_iter([(worker, 48)]),
+                },
+                kv_transfer_candidates: None,
+            },
+        });
+        actor.head_refresher = Some(HeadRefresher::new(
+            Arc::clone(&refresher) as Arc<dyn OverlapScoresRefresh>,
+            Duration::from_secs(10),
+            Arc::clone(&actor.capacity_updates),
+        ));
+        let (waiting, mut waiting_rx) = make_request("waiting", 64);
+        enqueue_refreshable(&queue, &mut actor, waiting);
+        tokio::time::advance(Duration::from_secs(11)).await;
+        free_requests(&slots, &["active-0"]);
+        actor.handle_update(Some(RecheckScope::Capacity));
+
+        // Another request takes the worker during the first refresh, so the head waits.
+        occupy_worker(&slots, "occupier", worker, 64);
+        tokio::task::yield_now().await;
+        assert_eq!(refresher.calls.load(Ordering::Relaxed), 1);
+        actor.handle_update(None);
+        assert!(matches!(
+            waiting_rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+
+        // The worker frees once the first result is past the threshold, and the second
+        // refresh panics.
+        tokio::time::advance(Duration::from_secs(11)).await;
+        free_requests(&slots, &["occupier"]);
+        actor.handle_update(Some(RecheckScope::Capacity));
+        tokio::task::yield_now().await;
+        assert_eq!(refresher.calls.load(Ordering::Relaxed), 2);
+        actor.handle_update(None);
+        let response = waiting_rx.try_recv().unwrap().unwrap();
+        assert_eq!(response.cached_tokens, 48);
+        free_requests(&slots, &["waiting"]);
+        slots.assert_completely_drained(decay_now());
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_refreshed_request_waits_when_its_worker_filled_during_the_refresh() {
         let block_size = 16u32;
         let isl = 64usize;
         let worker = WorkerWithDpRank::new(0, 0);
@@ -8194,7 +6876,7 @@ mod tests {
         queue.enqueue(req1).await;
         let _ = rx1.await.expect("rx1 dropped").expect("req-1 failed");
 
-        let (mut req2, rx2) = make_request("req-2", isl);
+        let (mut req2, mut rx2) = make_request("req-2", isl);
         req2.overlap
             .effective_overlap_blocks
             .insert(WorkerWithDpRank::new(0, 0), 4.0);
@@ -8224,38 +6906,37 @@ mod tests {
             })
         };
         refresher.wait_for_calls(1).await;
-        assert_eq!(
-            queue.pending_count(),
-            0,
-            "DRR-selected request must be removed before refresh"
-        );
+        // The request stays queued, and counted, while its scores refresh, and the update is
+        // answered meanwhile.
+        update.await.unwrap();
+        assert_eq!(queue.pending_count(), 1);
         assert_eq!(
             queue.class_queue_stats(0).unwrap().pending_cached_tokens,
-            0,
-            "queue counters must reflect the irrevocable dequeue"
+            64
         );
 
-        slots
-            .add_request(
-                SequenceRequest {
-                    request_id: "occupy-during-refresh".to_string(),
-                    token_sequence: None,
-                    track_prefill_tokens: true,
-                    expected_output_tokens: None,
-                    prefill_load_hint: Some(PrefillLoadHint {
-                        initial_effective_prefill_tokens: isl,
-                        expected_prefill_duration: None,
-                    }),
-                    worker,
-                    lora_name: None,
-                },
-                decay_now(),
-            )
-            .unwrap();
+        occupy_worker(&slots, "occupy-during-refresh", worker, isl);
 
+        // Another request took the worker during the refresh. The refreshed request is asked
+        // again, finds no room, and waits.
         refresher.release_one();
-        update.await.unwrap();
+        queue.update().await;
+        queue.update().await;
+        assert!(matches!(
+            rx2.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        assert_eq!(queue.pending_count(), 1);
 
+        // The worker frees within the refresh threshold: the request is admitted on the
+        // scores its refresh read, with no second refresh.
+        slots
+            .mark_prefill_completed(&"occupy-during-refresh".to_string(), decay_now())
+            .unwrap();
+        slots
+            .free(&"occupy-during-refresh".to_string(), decay_now())
+            .unwrap();
+        queue.update().await;
         let resp2 = rx2.await.expect("rx2 dropped").expect("req-2 failed");
         assert_eq!(refresher.calls.load(Ordering::Relaxed), 1);
         assert_eq!(resp2.best_worker, worker);
@@ -8263,12 +6944,10 @@ mod tests {
         assert_eq!(resp2.cached_tokens, 56);
         assert_eq!(queue.pending_count(), 0);
 
-        for request_id in ["occupy-during-refresh", "req-2"] {
-            slots
-                .mark_prefill_completed(&request_id.to_string(), decay_now())
-                .unwrap();
-            slots.free(&request_id.to_string(), decay_now()).unwrap();
-        }
+        slots
+            .mark_prefill_completed(&"req-2".to_string(), decay_now())
+            .unwrap();
+        slots.free(&"req-2".to_string(), decay_now()).unwrap();
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
@@ -8301,13 +6980,14 @@ mod tests {
         let (cancelled, cancelled_rx) = make_request("cancelled", isl);
         let lease = queue.new_request_lifecycle_lease(Some("cancelled"));
         let queue_metadata = queue
-            .default_queue_metadata(&cancelled, Instant::now())
+            .default_queue_metadata_with_refresh(&cancelled, Instant::now(), None)
             .unwrap();
         let (ack_tx, ack_rx) = oneshot::channel();
         queue
             .admission_tx
             .send(AdmissionCommand::Enqueue {
                 request: cancelled,
+                eligibility_refresh: None,
                 attempt_tx: None,
                 block_hashes: None,
                 prepared: None,
@@ -8322,14 +7002,15 @@ mod tests {
 
         // The command is applied during the refresh, which keeps running. The failed
         // acknowledgement returns the lease, whose cleanup follows the command: the waiter
-        // entered the queue and leaves it before the update behind it is answered.
+        // entered the queue and leaves it before the update behind it is answered. Only the
+        // refreshing request still waits.
         update.await.unwrap();
         queue.update().await;
-        assert_eq!(queue.pending_count(), 0);
+        assert_eq!(queue.pending_count(), 1);
         assert_eq!(class_outcomes(&queue, 0), (3, 0, 0));
         assert_eq!(refresher.calls.load(Ordering::Relaxed), 1);
 
-        // Released, the refresh admits its candidate; the cleaned-up waiter never books.
+        // Released, the refresh lets its request go; the cleaned-up waiter never books.
         refresher.release_one();
         queued_rx.await.unwrap().unwrap();
         queue.update().await;
@@ -8372,7 +7053,7 @@ mod tests {
             tokio::spawn(async move { queue.update().await })
         };
         refresher.wait_for_calls(1).await;
-        // Hold every command permit while the drain is suspended in the refresh.
+        // Hold every command permit while the head is held for its refresh.
         let permits = queue
             .admission_tx
             .reserve_many(queue.admission_tx.max_capacity())
@@ -8417,24 +7098,73 @@ mod tests {
         Sel: WorkerSelector<SimpleWorkerConfig> + Send + 'static,
         RF: OverlapScoresRefresh + Send + Sync + 'static,
     {
+        enqueue_to_class_with_refresh(queue, id, policy_class, due_at, block_hashes, None).await
+    }
+
+    async fn enqueue_to_class_with_refresh<Sel, RF>(
+        queue: &SchedulerQueue<NoopSequencePublisher, SimpleWorkerConfig, Sel, RF>,
+        id: &str,
+        policy_class: &str,
+        due_at: Option<Instant>,
+        block_hashes: Option<Vec<LocalBlockHash>>,
+        eligibility_refresh: Option<crate::types::RequestEligibilityRefresh>,
+    ) -> SchedulingResponseReceiver
+    where
+        Sel: WorkerSelector<SimpleWorkerConfig> + Send + 'static,
+        RF: OverlapScoresRefresh + Send + Sync + 'static,
+    {
         let (mut request, response_rx) = make_request(id, 64);
         request.policy_class = Some(policy_class.to_string());
         let ingress_at = Instant::now();
         let classified = due_at.map(|due_at| {
             let mut classified = queue
-                .build_classify_request(&request, ingress_at, WorkerInputs::NONE)
+                .build_classify_request_with_refresh(
+                    &request,
+                    ingress_at,
+                    WorkerInputs::NONE,
+                    eligibility_refresh.as_ref(),
+                )
                 .0;
             classified.set_due_at(due_at);
             classified
         });
         queue
-            .enqueue_admitted_with_block_hashes_and_lease(
+            .enqueue_with_refresh(
                 request,
                 block_hashes,
                 None,
                 None,
                 classified,
                 ingress_at,
+                eligibility_refresh,
+            )
+            .await;
+        response_rx
+    }
+
+    /// Enqueues a 64-token request of `policy_class` that may run on `worker_id` only.
+    async fn enqueue_on_worker<Sel, RF>(
+        queue: &SchedulerQueue<NoopSequencePublisher, SimpleWorkerConfig, Sel, RF>,
+        id: &str,
+        policy_class: &str,
+        worker_id: u64,
+        block_hashes: Option<Vec<LocalBlockHash>>,
+    ) -> SchedulingResponseReceiver
+    where
+        Sel: WorkerSelector<SimpleWorkerConfig> + Send + 'static,
+        RF: OverlapScoresRefresh + Send + Sync + 'static,
+    {
+        let (mut request, response_rx) = make_request(id, 64);
+        request.policy_class = Some(policy_class.to_string());
+        request.allowed_worker_ids = Some(HashSet::from([worker_id]));
+        queue
+            .enqueue_admitted_with_block_hashes_and_lease(
+                request,
+                block_hashes,
+                None,
+                None,
+                None,
+                Instant::now(),
             )
             .await;
         response_rx
@@ -8482,7 +7212,6 @@ mod tests {
             NoopSequencePublisher,
             SimpleWorkerConfig,
             DefaultWorkerSelector,
-            NoopOverlapScoresRefresh,
         >,
         id: &str,
         due_at: Option<Instant>,
@@ -8500,48 +7229,25 @@ mod tests {
             NoopSequencePublisher,
             SimpleWorkerConfig,
             DefaultWorkerSelector,
-            NoopOverlapScoresRefresh,
         >,
         request: SchedulingRequest,
         lifecycle_transfer: Option<Arc<AdmissionLifecycleTransfer>>,
         due_at: Option<Instant>,
     ) -> bool {
         let now = Instant::now();
-        let mut metadata = queue.default_queue_metadata(&request, now).unwrap();
+        let mut metadata = queue
+            .default_queue_metadata_with_refresh(&request, now, None)
+            .unwrap();
         metadata.due_at = due_at;
         metadata.lane_key = keyed_by_session(&request);
-        actor.handle_enqueue(request, None, lifecycle_transfer, None, None, metadata)
-    }
-
-    /// Applies an enqueue of `request` as the actor loop applies a command, with an optional
-    /// explicit deadline. Returns the drain the command calls for and its reply.
-    fn apply_enqueue_command(
-        queue: &SchedulerQueue<NoopSequencePublisher, SimpleWorkerConfig, DefaultWorkerSelector>,
-        actor: &mut SchedulerQueueActor<
-            NoopSequencePublisher,
-            SimpleWorkerConfig,
-            DefaultWorkerSelector,
-            NoopOverlapScoresRefresh,
-        >,
-        request: SchedulingRequest,
-        due_at: Option<Instant>,
-    ) -> (Drain, Option<CommandReply>) {
-        let mut queue_metadata = queue
-            .default_queue_metadata(&request, Instant::now())
-            .unwrap();
-        queue_metadata.due_at = due_at;
-        let (ack_tx, _) = oneshot::channel();
-        actor.apply_command(
-            AdmissionCommand::Enqueue {
-                request,
-                attempt_tx: None,
-                block_hashes: None,
-                prepared: None,
-                queue_metadata,
-                lease: None,
-                ack_tx,
-            },
-            true,
+        actor.handle_enqueue(
+            request,
+            None,
+            lifecycle_transfer,
+            None,
+            None,
+            metadata,
+            None,
         )
     }
 
@@ -8549,12 +7255,8 @@ mod tests {
         queue:
             Arc<SchedulerQueue<NoopSequencePublisher, SimpleWorkerConfig, DefaultWorkerSelector>>,
         slots: Arc<ActiveSequencesMultiWorker<NoopSequencePublisher>>,
-        actor: SchedulerQueueActor<
-            NoopSequencePublisher,
-            SimpleWorkerConfig,
-            DefaultWorkerSelector,
-            NoopOverlapScoresRefresh,
-        >,
+        actor:
+            SchedulerQueueActor<NoopSequencePublisher, SimpleWorkerConfig, DefaultWorkerSelector>,
         start: Instant,
         head_rx: SchedulingResponseReceiver,
         successor_rx: SchedulingResponseReceiver,
@@ -8587,7 +7289,7 @@ mod tests {
         assert!(enqueue_request_into_actor(
             &queue, &mut actor, active, None, None
         ));
-        actor.handle_update(None, Some(RecheckScope::All)).await;
+        actor.handle_update(Some(RecheckScope::All));
         active_rx.try_recv().unwrap().unwrap();
 
         let (mut head, mut head_rx) = make_request("head", 16);
@@ -8621,7 +7323,7 @@ mod tests {
             advance_clock_on_response(&mut response_rx, Duration::from_millis(2));
             overdue_rx = Some(response_rx);
         }
-        actor.handle_update(None, Some(RecheckScope::All)).await;
+        actor.handle_update(Some(RecheckScope::All));
         assert!(matches!(
             successor_rx.try_recv(),
             Err(oneshot::error::TryRecvError::Empty)
@@ -8658,7 +7360,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn class_queues_expire_on_independent_timers() {
+    async fn class_queues_expire_at_their_own_due_times() {
         let profile = policy_profile(
             Some("fast"),
             vec![
@@ -8690,12 +7392,12 @@ mod tests {
         let millis = Duration::from_millis;
         let active = enqueue_to_class(&queue, "active", "fast", None, None).await;
         active.await.unwrap().unwrap();
-        // The worker stays busy, so only the class timers wake the actor.
+        // The worker stays busy, so only the classes' due times wake the actor.
         let fast = enqueue_to_class(&queue, "fast", "fast", None, None).await;
         let medium = enqueue_to_class(&queue, "medium", "medium", None, None).await;
         let slow = enqueue_to_class(&queue, "slow", "slow", None, None).await;
         tokio::time::advance(millis(10)).await;
-        // An earlier deadline moves only the slow queue's timer.
+        // An earlier deadline moves only the slow queue's due time.
         let slow_explicit = enqueue_to_class(
             &queue,
             "slow-explicit",
@@ -8716,7 +7418,7 @@ mod tests {
         assert_eq!(rejected_after(medium_later, start).await, millis(220));
         assert_eq!(rejected_after(fast_later, start).await, millis(220));
         assert_eq!(rejected_after(slow, start).await, millis(300));
-        // An emptied queue's timer rearms when an arrival refills it.
+        // An emptied queue has a due time again when an arrival refills it.
         let refill = enqueue_to_class(&queue, "refill", "fast", None, None).await;
         assert_eq!(rejected_after(refill, start).await, millis(400));
 
@@ -8729,7 +7431,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn class_timer_follows_its_queue_head_through_cancellation_and_refill() {
+    async fn next_due_time_follows_its_queue_head_through_cancellation_and_refill() {
         let profile = policy_profile(
             None,
             vec![PolicyClassConfig {
@@ -8746,16 +7448,16 @@ mod tests {
         let at = |millis| Some(start + Duration::from_millis(millis));
         let metadata = |request: &SchedulingRequest| {
             queue
-                .default_queue_metadata(request, Instant::now())
+                .default_queue_metadata_with_refresh(request, Instant::now(), None)
                 .unwrap()
         };
 
         let (active, mut active_rx) = make_request("active", 64);
         let active_metadata = metadata(&active);
-        assert!(actor.handle_enqueue(active, None, None, None, None, active_metadata));
-        actor.handle_update(None, Some(RecheckScope::All)).await;
+        assert!(actor.handle_enqueue(active, None, None, None, None, active_metadata, None));
+        actor.handle_update(Some(RecheckScope::All));
         active_rx.try_recv().unwrap().unwrap();
-        assert_eq!(actor.class_timers.armed[0], None);
+        assert_eq!(actor.pending.next_due_at(0), None);
 
         let head_transfer = Arc::new(AdmissionLifecycleTransfer::new("head".to_string()));
         let (head, mut head_rx) = make_request("head", 64);
@@ -8766,52 +7468,50 @@ mod tests {
             Some(Arc::clone(&head_transfer)),
             None,
             None,
-            head_metadata
+            head_metadata,
+            None,
         ));
-        assert_eq!(actor.class_timers.armed[0], at(100));
+        assert_eq!(actor.pending.next_due_at(0), at(100));
         tokio::time::advance(Duration::from_millis(50)).await;
         let (later, mut later_rx) = make_request("later", 64);
         let later_metadata = metadata(&later);
-        assert!(actor.handle_enqueue(later, None, None, None, None, later_metadata));
-        assert_eq!(actor.class_timers.armed[0], at(100));
+        assert!(actor.handle_enqueue(later, None, None, None, None, later_metadata, None));
+        assert_eq!(actor.pending.next_due_at(0), at(100));
 
-        // Cancelling the head moves the timer to its successor's due time.
-        actor
-            .cleanup
-            .enqueue(SchedulerCleanupTarget::AdmissionLifecycle(head_transfer));
+        // Cancelling the head moves the class's due time to its successor's.
+        actor.cleanup.enqueue(head_transfer);
         actor.drain_cleanup();
         assert!(matches!(
             head_rx.try_recv(),
             Err(oneshot::error::TryRecvError::Closed)
         ));
-        assert_eq!(actor.class_timers.armed[0], at(150));
+        assert_eq!(actor.pending.next_due_at(0), at(150));
         // The head's old due time passes without a rejection.
         tokio::time::advance(Duration::from_millis(50)).await;
-        actor.handle_update(None, Some(RecheckScope::All)).await;
+        actor.handle_update(Some(RecheckScope::All));
         assert!(matches!(
             later_rx.try_recv(),
             Err(oneshot::error::TryRecvError::Empty)
         ));
         tokio::time::advance(Duration::from_millis(50)).await;
-        actor.handle_update(None, Some(RecheckScope::All)).await;
+        actor.handle_update(Some(RecheckScope::All));
         assert!(matches!(
             later_rx.try_recv(),
             Ok(Err(KvSchedulerError::DeadlineExceeded))
         ));
-        assert_eq!(actor.class_timers.armed[0], None);
-        assert!(actor.class_timers.by_deadline.is_empty());
+        assert_eq!(actor.pending.next_due_at(0), None);
 
         let (refill, _refill_rx) = make_request("refill", 64);
         let refill_metadata = metadata(&refill);
-        assert!(actor.handle_enqueue(refill, None, None, None, None, refill_metadata));
-        assert_eq!(actor.class_timers.armed[0], at(250));
+        assert!(actor.handle_enqueue(refill, None, None, None, None, refill_metadata, None));
+        assert_eq!(actor.pending.next_due_at(0), at(250));
         // The cancelled head was never counted as a rejection.
         assert_eq!(class_outcomes(&queue, 0), (4, 1, 0));
         slots.free(&"active".to_string(), decay_now()).unwrap();
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
-    async fn stalled_refresh_expires_its_candidate_without_release_or_drr_credit() {
+    async fn a_refreshing_head_expires_in_the_queue_while_the_drain_waits() {
         let profile = two_class_profile();
         let refresher = Arc::new(BlockingRefresher::new(RefreshedOverlap::default()));
         let (queue, slots) = make_queue_with_profile_and_blocking_refresher(
@@ -8842,19 +7542,23 @@ mod tests {
             .mark_prefill_completed(&"active".to_string(), decay_now())
             .unwrap();
         slots.free(&"active".to_string(), decay_now()).unwrap();
-        // The update is acknowledged before the drain awaits the refresh.
         queue.update().await;
         assert_eq!(refresher.calls.load(Ordering::Relaxed), 1);
+        // The first class's head is the one DRR chose, and its refresh is never released.
+        // The drain waits for it, so the second class does not take the freed worker.
+        assert!(matches!(
+            other.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
 
-        // The refresh is never released. Its candidate is rejected at its due time, which comes
-        // before the refresh timeout.
+        // Still queued, the refreshing head expires at its due time as any queued request
+        // does, before the refresh timeout. Its refresh ends with it and the drain resumes
+        // in class order.
         assert_eq!(
             rejected_after(expiring, start).await,
             Duration::from_millis(11_100)
         );
         queue.update().await;
-        // The rejected candidate spent none of its class's credit, so the same class keeps
-        // the turn: its successor takes the worker ahead of the other class.
         successor.try_recv().unwrap().unwrap();
         assert!(matches!(
             other.try_recv(),
@@ -8864,7 +7568,7 @@ mod tests {
         assert_eq!(class_outcomes(&queue, 0), (2, 1, 0));
         assert_eq!(class_outcomes(&queue, 1), (2, 0, 0));
 
-        slots.free(&"successor".to_string(), decay_now()).unwrap();
+        free_requests(&slots, &["successor"]);
         queue.update().await;
         other.try_recv().unwrap().unwrap();
         free_requests(&slots, &["other"]);
@@ -8872,7 +7576,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
-    async fn another_class_expires_while_a_candidate_refresh_stalls() {
+    async fn another_class_expires_while_a_head_refresh_stalls() {
         let profile = policy_profile(
             Some("refreshing"),
             vec![
@@ -8901,7 +7605,7 @@ mod tests {
         };
         let refresher = Arc::new(BlockingRefresher::new(refreshed));
         let (queue, slots) = make_queue_with_profile_and_blocking_refresher(
-            1,
+            2,
             16,
             64,
             profile,
@@ -8909,28 +7613,33 @@ mod tests {
             ADMISSION_CHANNEL_CAPACITY,
         );
         let start = Instant::now();
-        let active = enqueue_to_class(&queue, "active", "budgeted", None, None).await;
-        active.await.unwrap().unwrap();
-        let mut candidate = enqueue_to_class(
+        // Each request may run on one worker only, so the two classes wait on different
+        // workers.
+        for (id, worker_id) in [("active-0", 0), ("active-1", 1)] {
+            let active = enqueue_on_worker(&queue, id, "budgeted", worker_id, None).await;
+            active.await.unwrap().unwrap();
+        }
+        let mut candidate = enqueue_on_worker(
             &queue,
             "candidate",
             "refreshing",
-            None,
+            0,
             Some(vec![LocalBlockHash(42)]),
         )
         .await;
-        let budgeted = enqueue_to_class(&queue, "budgeted", "budgeted", None, None).await;
+        let budgeted = enqueue_on_worker(&queue, "budgeted", "budgeted", 1, None).await;
         tokio::time::advance(Duration::from_secs(11)).await;
+        // Only the candidate's worker frees.
         slots
-            .mark_prefill_completed(&"active".to_string(), decay_now())
+            .mark_prefill_completed(&"active-0".to_string(), decay_now())
             .unwrap();
-        slots.free(&"active".to_string(), decay_now()).unwrap();
+        slots.free(&"active-0".to_string(), decay_now()).unwrap();
         queue.update().await;
         assert_eq!(refresher.calls.load(Ordering::Relaxed), 1);
 
-        // The other queue's timer fires during the stalled refresh, before the refresh timeout.
-        // That queue rejects its own overdue request on time while the refresh keeps running, and
-        // the candidate, which has no due time, is neither expired nor admitted.
+        // The other class's due time passes during the stalled refresh, before the refresh
+        // timeout. That class rejects its own overdue request on time, and the candidate, which
+        // has no due time, is neither expired nor admitted.
         assert_eq!(
             rejected_after(budgeted, start).await,
             Duration::from_millis(11_100)
@@ -8939,13 +7648,13 @@ mod tests {
             candidate.try_recv(),
             Err(oneshot::error::TryRecvError::Empty)
         ));
-        // The same refresh, once released, admits the candidate with the refreshed scores.
+        // The refresh, once released, lets the candidate go with the refreshed scores.
         refresher.release_one();
         assert_eq!(candidate.await.unwrap().unwrap().cached_tokens, 48);
         assert_eq!(refresher.calls.load(Ordering::Relaxed), 1);
         assert_eq!(class_outcomes(&queue, 0), (1, 0, 0));
-        assert_eq!(class_outcomes(&queue, 1), (2, 1, 0));
-        free_requests(&slots, &["candidate"]);
+        assert_eq!(class_outcomes(&queue, 1), (3, 1, 0));
+        free_requests(&slots, &["candidate", "active-1"]);
         slots.assert_completely_drained(decay_now());
     }
 
@@ -8992,7 +7701,8 @@ mod tests {
         .await
         .expect("the arrival's reply waited for the refresh")
         .expect("the actor returns the arrival's lease");
-        assert_eq!(queue.pending_count(), 2);
+        // The refreshing head is still queued, with the second request and the arrival.
+        assert_eq!(queue.pending_count(), 3);
 
         // Cancelling the arrival is handled during the same refresh: its cleanup removes it from
         // the queue before the update behind it is answered.
@@ -9001,7 +7711,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(1), queue.update())
             .await
             .expect("the update reply waited for the refresh");
-        assert_eq!(queue.pending_count(), 1);
+        assert_eq!(queue.pending_count(), 2);
         assert_eq!(refresher.calls.load(Ordering::Relaxed), 1);
         let mut receivers = receivers.into_iter();
         let mut first_rx = receivers.next().unwrap();
@@ -9010,7 +7720,7 @@ mod tests {
             Err(oneshot::error::TryRecvError::Empty)
         ));
 
-        // Released, the first refresh admits its candidate, and the drain refreshes the second.
+        // Released, the first refresh lets its request go, and the drain refreshes the second.
         refresher.release_one();
         first_rx.await.unwrap().unwrap();
         refresher.wait_for_calls(2).await;
@@ -9091,7 +7801,8 @@ mod tests {
             candidate_rx.try_recv(),
             Err(oneshot::error::TryRecvError::Empty)
         ));
-        assert_eq!(queue.pending_count(), 8);
+        // The candidate is still queued, with the eight arrivals behind it.
+        assert_eq!(queue.pending_count(), 9);
 
         // Released, the refresh that ran through all of that traffic admits the candidate with
         // the refreshed scores rather than the queued ones.
@@ -9142,61 +7853,55 @@ mod tests {
                 Arc::clone(&refresher),
                 ADMISSION_CHANNEL_CAPACITY,
             );
-            // Admitting the busy requests from the second queue starts the next DRR ring at the
-            // first.
-            for id in ["active-0", "active-1"] {
-                let active = enqueue_to_class(&queue, id, "second", None, None).await;
+            // Each request may run on one worker only: the candidate on the worker its
+            // refreshed scores name, the other class's request on the other.
+            for (id, worker_id) in [("active-0", 0), ("active-1", 1)] {
+                let active = enqueue_on_worker(&queue, id, "second", worker_id, None).await;
                 active.await.unwrap().unwrap();
             }
             // Neither queued request has a due time, so only the timeout bounds the refresh.
-            let mut candidate = enqueue_to_class(
+            let mut candidate = enqueue_on_worker(
                 &queue,
                 "candidate",
                 "first",
-                None,
+                0,
                 Some(vec![LocalBlockHash(42)]),
             )
             .await;
-            let mut other = enqueue_to_class(&queue, "other", "second", None, None).await;
+            let mut other = enqueue_on_worker(&queue, "other", "second", 1, None).await;
             tokio::time::advance(Duration::from_secs(11)).await;
             free_requests(&slots, &["active-0"]);
             queue.update().await;
             let refresh_start = Instant::now();
             assert_eq!(refresher.calls.load(Ordering::Relaxed), 1);
 
-            // The other worker frees, and an update arrives every 100 ms. Each is answered while
-            // the refresh holds back both queued requests, the other class's included.
+            // The other worker frees, and an update arrives every 100 ms. Each is answered
+            // while the candidate waits for its refresh, and the drain waits with it: the
+            // other class's request stays queued although its worker is free.
             free_requests(&slots, &["active-1"]);
             for _ in 0..2 {
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 queue.update().await;
-                assert!(matches!(
-                    candidate.try_recv(),
-                    Err(oneshot::error::TryRecvError::Empty)
-                ));
-                assert!(matches!(
-                    other.try_recv(),
-                    Err(oneshot::error::TryRecvError::Empty)
-                ));
+                for response_rx in [&mut candidate, &mut other] {
+                    assert!(matches!(
+                        response_rx.try_recv(),
+                        Err(oneshot::error::TryRecvError::Empty)
+                    ));
+                }
             }
             if release {
                 refresher.release_one();
             }
-            // Dispatch held past the timeout fails here rather than waiting on.
+            // A candidate still held past the timeout fails here rather than waiting on.
             let bound = refresh_start + OVERLAP_REFRESH_TIMEOUT + Duration::from_millis(1);
             let admitted = tokio::time::timeout_at(bound, candidate)
                 .await
                 .expect("the candidate was not dispatched by the refresh timeout");
             assert_eq!(admitted.unwrap().unwrap().cached_tokens, cached_tokens);
             assert_eq!(Instant::now() - refresh_start, admitted_after);
-            // The drain goes on to the other class at once.
-            tokio::time::timeout_at(bound, other)
-                .await
-                .expect("the other class was not dispatched by the refresh timeout")
-                .unwrap()
-                .unwrap();
-            assert_eq!(Instant::now() - refresh_start, admitted_after);
             assert_eq!(refresher.calls.load(Ordering::Relaxed), 1);
+            // The drain that the refresh's end resumed also dispatched the other request.
+            other.try_recv().unwrap().unwrap();
             free_requests(&slots, &["candidate", "other"]);
             assert_eq!(queue.pending_count(), 0);
             slots.assert_completely_drained(decay_now());
@@ -9204,157 +7909,286 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
-    async fn a_command_during_a_refresh_starts_a_new_turn_for_prepared_rows() {
-        let slots = Arc::new(ActiveSequencesMultiWorker::new(
-            NoopSequencePublisher,
-            16,
-            (0..3).map(|id| (id, (0, 1))).collect(),
-            false,
-            0,
-            "test",
-        ));
-        let configs = (0..3)
-            .map(|id| {
-                let config = SimpleWorkerConfig {
-                    max_num_batched_tokens: Some(64),
-                    ..Default::default()
-                };
-                (id, config)
-            })
-            .collect();
-        let (_cfg_tx, cfg_rx) = watch::channel(configs);
-        set_worker_capacities_from_configs(&slots, &cfg_rx.borrow());
+    async fn one_refresh_runs_at_a_time() {
         let refresher = Arc::new(BlockingRefresher::new(RefreshedOverlap::default()));
-        let prepared_selections = Arc::new(AtomicUsize::new(0));
-        let queue = SchedulerQueue::new(
-            Arc::clone(&slots),
-            cfg_rx,
-            PolicyProfile::synthetic(Some(0.0), RouterQueuePolicy::Fcfs),
+        let (queue, slots) = make_queue_with_blocking_refresher(
+            4,
             16,
-            counting_policy(&prepared_selections, false, Box::new(LeastLoaded)),
-            None,
-            Some(Arc::clone(&refresher)),
-            None,
-            None,
-            None,
+            64,
+            Some(0.0),
+            Arc::clone(&refresher),
+            ADMISSION_CHANNEL_CAPACITY,
         );
-        let busy = ["active-0", "active-1", "active-2"];
-        for id in busy {
-            let (active, active_rx) = make_request(id, 64);
+        // Each worker holds one request, and one refreshable request is pinned to each: four
+        // lanes of one class.
+        let pin = |id: String, worker_id: u64| {
+            let (mut request, response_rx) = make_request(&id, 64);
+            request.pinned_worker = Some(WorkerWithDpRank::new(worker_id, 0));
+            (request, response_rx)
+        };
+        for worker_id in 0..4 {
+            let (active, active_rx) = pin(format!("active-{worker_id}"), worker_id);
             queue.enqueue(active).await;
             active_rx.await.unwrap().unwrap();
         }
-        // Each was admitted in the turn that received it, with its own rows.
-        assert_eq!(prepared_selections.load(Ordering::Relaxed), 3);
-        let (stale, stale_rx) = make_request("stale", 64);
-        queue
-            .enqueue_with_block_hashes(stale, Some(vec![LocalBlockHash(1)]))
-            .await;
+        let mut pinned = Vec::new();
+        for worker_id in 0..4 {
+            let (request, response_rx) = pin(format!("pinned-{worker_id}"), worker_id);
+            queue
+                .enqueue_with_block_hashes(request, Some(vec![LocalBlockHash(worker_id)]))
+                .await;
+            pinned.push(response_rx);
+        }
+        assert_eq!(queue.pending_count(), 4);
         tokio::time::advance(Duration::from_secs(11)).await;
-        free_requests(&slots, &busy[..2]);
 
-        // `first` may run only on worker 1, `second` only on worker 2. Enqueuing `first`
-        // drains `stale` into an overlap refresh that stalls.
-        let (mut first, first_rx) = make_request("first", 64);
-        first.allowed_worker_ids = Some(HashSet::from([1]));
-        queue.enqueue(first).await;
-        refresher.wait_for_calls(1).await;
-        // `second` arrives during the refresh and starts a new turn, so `first`, from the earlier
-        // turn, selects with neither its dropped rows nor the rows prepared for `second`.
-        let (mut second, mut second_rx) = make_request("second", 64);
-        second.allowed_worker_ids = Some(HashSet::from([2]));
-        queue.enqueue(second).await;
-        refresher.release_one();
-        assert_eq!(
-            stale_rx.await.unwrap().unwrap().best_worker,
-            WorkerWithDpRank::new(0, 0)
-        );
-        assert_eq!(
-            first_rx.await.unwrap().unwrap().best_worker,
-            WorkerWithDpRank::new(1, 0)
-        );
-        assert!(second_rx.try_recv().is_err());
-
-        // `second` stayed queued past its turn, so it rebuilds its rows too.
-        free_requests(&slots, &["active-2"]);
+        // Every worker frees at once, so each of the four stale heads has room. The head
+        // DRR chose starts its refresh and the drain waits: a second update starts no
+        // other while that one runs.
+        free_requests(&slots, &["active-0", "active-1", "active-2", "active-3"]);
         queue.update().await;
-        assert_eq!(
-            second_rx.await.unwrap().unwrap().best_worker,
-            WorkerWithDpRank::new(2, 0)
-        );
-        assert_eq!(prepared_selections.load(Ordering::Relaxed), 3);
-        free_requests(&slots, &["stale", "first", "second"]);
+        queue.update().await;
+        tokio::task::yield_now().await;
+        assert_eq!(refresher.calls.load(Ordering::Relaxed), 1);
+        assert_eq!(queue.pending_count(), 4);
+
+        // Each refresh that ends resumes the drain: its head goes and the next one starts.
+        for calls in 1..=4 {
+            refresher.wait_for_calls(calls).await;
+            assert_eq!(refresher.calls.load(Ordering::Relaxed), calls);
+            refresher.release_one();
+        }
+        for response_rx in pinned {
+            response_rx.await.unwrap().unwrap();
+        }
+        free_requests(&slots, &["pinned-0", "pinned-1", "pinned-2", "pinned-3"]);
         slots.assert_completely_drained(decay_now());
     }
 
-    #[tokio::test(flavor = "current_thread", start_paused = true)]
-    async fn an_overlap_refresh_drops_a_load_judged_against_reject_thresholds() {
-        // Sixteen ranks, so the one `stale` books does not by itself refuse `late`'s load.
-        let slots = Arc::new(ActiveSequencesMultiWorker::new(
-            NoopSequencePublisher,
-            16,
-            (0..16).map(|id| (id, (0, 1))).collect(),
-            false,
-            0,
-            "test",
+    /// A hand-driven actor that refreshes scores older than `after` through a refresher that
+    /// answers at once, with every worker held by one request.
+    fn full_actor_with_refresher(
+        queue: &SchedulerQueue<NoopSequencePublisher, SimpleWorkerConfig, DefaultWorkerSelector>,
+        slots: &Arc<ActiveSequencesMultiWorker<NoopSequencePublisher>>,
+        workers: usize,
+        after: Duration,
+    ) -> (
+        SchedulerQueueActor<NoopSequencePublisher, SimpleWorkerConfig, DefaultWorkerSelector>,
+        Arc<CountingRefresher>,
+    ) {
+        let mut actor = actor_for_test(queue, slots);
+        let refresher = Arc::new(CountingRefresher {
+            calls: AtomicUsize::new(0),
+            last_retain_kv_transfer_chain: AtomicBool::new(false),
+            response: RefreshedOverlap::default(),
+        });
+        actor.head_refresher = Some(HeadRefresher::new(
+            Arc::clone(&refresher) as Arc<dyn OverlapScoresRefresh>,
+            after,
+            Arc::clone(&actor.capacity_updates),
         ));
-        let configs = (0..16)
-            .map(|id| {
-                let config = SimpleWorkerConfig {
-                    max_num_batched_tokens: Some(64),
-                    ..Default::default()
-                };
-                (id, config)
-            })
-            .collect();
-        let (_cfg_tx, cfg_rx) = watch::channel(configs);
-        set_worker_capacities_from_configs(&slots, &cfg_rx.borrow());
+        for worker in 0..workers {
+            let (active, mut active_rx) = make_request(&format!("active-{worker}"), 64);
+            assert!(enqueue_request_into_actor(
+                queue, &mut actor, active, None, None
+            ));
+            actor.handle_update(None);
+            active_rx.try_recv().unwrap().unwrap();
+        }
+        (actor, refresher)
+    }
+
+    /// Enqueues a refreshable request into a hand-driven actor, in its session's lane if it
+    /// has a session.
+    fn enqueue_refreshable(
+        queue: &SchedulerQueue<NoopSequencePublisher, SimpleWorkerConfig, DefaultWorkerSelector>,
+        actor: &mut SchedulerQueueActor<
+            NoopSequencePublisher,
+            SimpleWorkerConfig,
+            DefaultWorkerSelector,
+        >,
+        request: SchedulingRequest,
+    ) {
+        let mut metadata = queue
+            .default_queue_metadata_with_refresh(&request, Instant::now(), None)
+            .unwrap();
+        metadata.lane_key = keyed_by_session(&request);
+        let block_hashes = Some(vec![LocalBlockHash(42)]);
+        assert!(actor.handle_enqueue(request, None, None, block_hashes, None, metadata, None));
+        actor.handle_update(None);
+    }
+
+    /// A refresh that ended gets one chance to dispatch whatever its age. With a threshold
+    /// shorter than the actor's own delay, testing the age again at once would refresh the
+    /// head forever on an idle worker.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_refresh_result_is_used_before_it_can_go_stale() {
+        let (queue, slots) = make_queue(1, 16, 64, Some(0.0));
+        let (mut actor, refresher) =
+            full_actor_with_refresher(&queue, &slots, 1, Duration::from_nanos(1));
+        let (waiting, mut waiting_rx) = make_request("waiting", 64);
+        enqueue_refreshable(&queue, &mut actor, waiting);
+        tokio::time::advance(Duration::from_millis(1)).await;
+
+        // The worker frees: the head would dispatch on stale scores, so its refresh starts.
+        free_requests(&slots, &["active-0"]);
+        actor.handle_update(Some(RecheckScope::Capacity));
+        tokio::task::yield_now().await;
+        assert_eq!(refresher.calls.load(Ordering::Relaxed), 1);
+        assert_eq!(actor.pending.pending_count(), 1);
+
+        // The result is older than the threshold by the actor's next turn, and is used.
+        tokio::time::advance(Duration::from_millis(1)).await;
+        actor.handle_update(None);
+        waiting_rx.try_recv().unwrap().unwrap();
+        assert_eq!(refresher.calls.load(Ordering::Relaxed), 1);
+        free_requests(&slots, &["waiting"]);
+        slots.assert_completely_drained(decay_now());
+    }
+
+    /// Two stale heads in session lanes have room at once. The second is not asked while
+    /// the first refreshes, and no capacity change follows: the end of the running refresh
+    /// alone must resume the drain that dispatches the first and starts the second's.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn the_next_stale_head_refreshes_when_the_running_refresh_ends() {
+        let (queue, slots) = make_queue(2, 16, 64, Some(0.0));
+        let (mut actor, refresher) =
+            full_actor_with_refresher(&queue, &slots, 2, Duration::from_secs(10));
+        let mut responses = Vec::new();
+        for session in ["first", "second"] {
+            let (mut request, response_rx) = make_request(session, 64);
+            in_session(&mut request, session);
+            enqueue_refreshable(&queue, &mut actor, request);
+            responses.push(response_rx);
+        }
+        tokio::time::advance(Duration::from_secs(11)).await;
+
+        // Both workers free at once. The first head's refresh starts and the second waits.
+        free_requests(&slots, &["active-0", "active-1"]);
+        actor.handle_update(Some(RecheckScope::Capacity));
+        tokio::task::yield_now().await;
+        assert_eq!(refresher.calls.load(Ordering::Relaxed), 1);
+        assert_eq!(actor.pending.pending_count(), 2);
+
+        // Each refresh that ends dispatches its head and starts the next head's refresh.
+        for response_rx in &mut responses {
+            actor.handle_update(None);
+            response_rx.try_recv().unwrap().unwrap();
+            tokio::task::yield_now().await;
+            assert_eq!(refresher.calls.load(Ordering::Relaxed), 2);
+        }
+        assert_eq!(actor.pending.pending_count(), 0);
+        free_requests(&slots, &["first", "second"]);
+        slots.assert_completely_drained(decay_now());
+    }
+
+    /// Nothing leaves the queue while a refresh runs, as when the actor awaited it: a request
+    /// that arrives meanwhile and outranks the refreshing head waits, although its worker is
+    /// free.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn an_arrival_that_outranks_a_refreshing_head_waits_for_the_refresh() {
         let refresher = Arc::new(BlockingRefresher::new(RefreshedOverlap::default()));
-        let reject: RejectThresholdsProvider = Arc::new(half_budget_reject);
-        let queue = SchedulerQueue::new(
-            Arc::clone(&slots),
-            cfg_rx,
-            PolicyProfile::synthetic(Some(0.0), RouterQueuePolicy::Fcfs),
+        let (queue, slots) = make_queue_with_blocking_refresher(
+            2,
             16,
-            counting_policy(&Arc::default(), false, Box::new(LeastLoaded)),
-            None,
-            Some(Arc::clone(&refresher)),
-            None,
-            None,
-            Some(reject),
+            64,
+            Some(0.0),
+            Arc::clone(&refresher),
+            ADMISSION_CHANNEL_CAPACITY,
         );
-        // Every rank is past the queue and the reject threshold, so `stale` waits.
-        for id in 0..16 {
-            let (mut active, active_rx) = make_request(&format!("active-{id}"), 64);
-            active.pinned_worker = Some(WorkerWithDpRank::new(id, 0));
+        let pin = |id: &str, worker_id: u64| {
+            let (mut request, response_rx) = make_request(id, 64);
+            request.pinned_worker = Some(WorkerWithDpRank::new(worker_id, 0));
+            (request, response_rx)
+        };
+        for worker_id in 0..2 {
+            let (active, active_rx) = pin(&format!("active-{worker_id}"), worker_id);
             queue.enqueue(active).await;
             active_rx.await.unwrap().unwrap();
         }
-        let (stale, stale_rx) = make_request("stale", 64);
+        let (refreshing, refreshing_rx) = pin("refreshing", 0);
         queue
-            .enqueue_with_block_hashes(stale, Some(vec![LocalBlockHash(1)]))
+            .enqueue_with_block_hashes(refreshing, Some(vec![LocalBlockHash(42)]))
             .await;
         tokio::time::advance(Duration::from_secs(11)).await;
-        free_requests(&slots, &["active-0"]);
+        free_requests(&slots, &["active-0", "active-1"]);
+        queue.update().await;
+        assert_eq!(refresher.calls.load(Ordering::Relaxed), 1);
 
-        // `late` may run only on worker 1, which its caller finds full. Enqueuing it drains
-        // `stale` into an overlap refresh that stalls, and worker 1 frees meanwhile.
-        let (mut late, late_rx) = make_request("late", 64);
-        late.allowed_worker_ids = Some(HashSet::from([1]));
-        queue.enqueue(late).await;
-        refresher.wait_for_calls(1).await;
-        free_requests(&slots, &["active-1"]);
+        let (mut urgent, mut urgent_rx) = pin("urgent", 1);
+        urgent.caller_hints.priority_jump = 3600.0;
+        queue.enqueue(urgent).await;
+        queue.update().await;
+        assert!(matches!(
+            urgent_rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+
         refresher.release_one();
+        urgent_rx.await.unwrap().unwrap();
+        refreshing_rx.await.unwrap().unwrap();
+        assert_eq!(refresher.calls.load(Ordering::Relaxed), 1);
+        free_requests(&slots, &["refreshing", "urgent"]);
+        slots.assert_completely_drained(decay_now());
+    }
 
-        // The actor judges worker 1 again after the refresh instead of rejecting `late`.
-        assert_eq!(
-            stale_rx.await.unwrap().unwrap().best_worker,
-            WorkerWithDpRank::new(0, 0)
+    /// Class credit decides which stale head refreshes, so weighted classes keep their shares
+    /// while every head has waited past the threshold. One worker frees at a time, and each
+    /// request costs many quanta, so only the credit tells the classes apart.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn weighted_classes_keep_their_shares_while_heads_refresh() {
+        let queueing = BusyThresholds::default().with_prefill_busy_threshold_frac(Some(0.0));
+        let profile = policy_profile(
+            Some("heavy"),
+            vec![
+                PolicyClassConfig {
+                    busy_thresholds: queueing,
+                    ..class("heavy", 3)
+                },
+                PolicyClassConfig {
+                    busy_thresholds: queueing,
+                    ..class("light", 1)
+                },
+            ],
         );
-        assert_eq!(
-            late_rx.await.unwrap().unwrap().best_worker,
-            WorkerWithDpRank::new(1, 0)
-        );
+        let (queue, slots) = make_queue_with_profile(1, 16, 64, profile);
+        let (mut actor, _refresher) =
+            full_actor_with_refresher(&queue, &slots, 1, Duration::from_secs(10));
+        let mut waiting = Vec::new();
+        for index in 0..8 {
+            for policy_class in ["heavy", "light"] {
+                let id = format!("{policy_class}-{index}");
+                let (mut request, response_rx) = make_request(&id, 64);
+                request.policy_class = Some(policy_class.to_string());
+                enqueue_refreshable(&queue, &mut actor, request);
+                waiting.push((policy_class, id, response_rx));
+            }
+        }
+        tokio::time::advance(Duration::from_secs(11)).await;
+
+        let mut running = "active-0".to_string();
+        let mut order = Vec::new();
+        while order.len() < 8 {
+            free_requests(&slots, &[&running]);
+            actor.handle_update(Some(RecheckScope::Capacity));
+            let mut turns = 0;
+            let dispatched = loop {
+                let answered = waiting
+                    .iter_mut()
+                    .position(|(_, _, response_rx)| response_rx.try_recv().is_ok());
+                if let Some(answered) = answered {
+                    break waiting.remove(answered);
+                }
+                turns += 1;
+                assert!(turns < 16, "no request dispatched after {order:?}");
+                tokio::task::yield_now().await;
+                actor.handle_update(None);
+            };
+            order.push(dispatched.0);
+            running = dispatched.1;
+        }
+        let heavy = order.iter().filter(|class| **class == "heavy").count();
+        assert_eq!(heavy, 6, "3:1 credit gives six of eight: {order:?}");
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
@@ -9409,7 +8243,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
-    async fn closed_response_abandons_a_stalled_refresh_without_booking() {
+    async fn a_closed_response_is_dropped_unbooked_once_its_refresh_ends() {
         let refresher = Arc::new(BlockingRefresher::new(RefreshedOverlap::default()));
         let (queue, slots) = make_queue_with_blocking_refresher(
             1,
@@ -9433,6 +8267,8 @@ mod tests {
         queue.update().await;
         assert_eq!(refresher.calls.load(Ordering::Relaxed), 1);
 
+        // The refresh is never released. At its timeout the head leaves the queue, where
+        // its closed response is found before booking: `next` gets the worker.
         drop(abandoned_rx);
         next_rx.await.unwrap().unwrap();
         assert_eq!(queue.pending_count(), 0);
@@ -9442,7 +8278,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
-    async fn released_lifecycle_ends_a_refresh_without_booking_or_rejection() {
+    async fn a_released_lifecycle_removes_a_refreshing_request_unbooked_and_uncounted() {
         let refresher = Arc::new(BlockingRefresher::new(RefreshedOverlap::default()));
         let (queue, slots) = make_queue_with_blocking_refresher(
             1,
@@ -9469,15 +8305,94 @@ mod tests {
         assert_eq!(refresher.calls.load(Ordering::Relaxed), 1);
 
         // The caller releases the candidate's lifecycle but keeps its receiver open. The cleanup
-        // runs during the refresh and ends it: a booking made now would have no owner. The
-        // candidate leaves unanswered and uncounted, and the free worker goes to `next`.
+        // removes the candidate from the queue while its refresh runs: a booking made later
+        // would have no owner. The candidate leaves unanswered and uncounted, and the free
+        // worker goes to `next`.
+        // `next` goes at once: the refresh ends with its request, not at its timeout.
+        let released_at = Instant::now();
         drop(lease);
         next_rx.await.unwrap().unwrap();
+        assert_eq!(Instant::now(), released_at);
         assert!(candidate_rx.await.is_err());
         assert_eq!(queue.pending_count(), 0);
         assert_eq!(refresher.calls.load(Ordering::Relaxed), 1);
         assert_eq!(class_outcomes(&queue, 0), (3, 0, 0));
         free_requests(&slots, &["next"]);
+        slots.assert_completely_drained(decay_now());
+    }
+
+    /// Dropping the queue during a refresh answers the refreshing request with the shutdown
+    /// error at once, not at the refresh's timeout.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_queue_dropped_during_a_refresh_answers_its_request_with_shutdown() {
+        let refresher = Arc::new(BlockingRefresher::new(RefreshedOverlap::default()));
+        let (queue, slots) = make_queue_with_blocking_refresher(
+            1,
+            16,
+            64,
+            Some(0.0),
+            Arc::clone(&refresher),
+            ADMISSION_CHANNEL_CAPACITY,
+        );
+        let (active, active_rx) = make_request("active", 64);
+        queue.enqueue(active).await;
+        active_rx.await.unwrap().unwrap();
+        let (refreshing, refreshing_rx) = make_request("refreshing", 64);
+        queue
+            .enqueue_with_block_hashes(refreshing, Some(vec![LocalBlockHash(42)]))
+            .await;
+        tokio::time::advance(Duration::from_secs(11)).await;
+        free_requests(&slots, &["active"]);
+        queue.update().await;
+        assert_eq!(refresher.calls.load(Ordering::Relaxed), 1);
+
+        let dropped_at = Instant::now();
+        drop(queue);
+        assert!(matches!(
+            refreshing_rx.await.unwrap(),
+            Err(KvSchedulerError::SubscriberShutdown)
+        ));
+        assert_eq!(Instant::now(), dropped_at);
+    }
+
+    /// A lease cleanup during a refresh asks for no recheck, though the refreshing head has
+    /// room: the drain waits for the refresh, and the pass that follows it asks the heads.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_cleanup_during_a_refresh_asks_for_no_recheck() {
+        let (queue, slots) = make_queue(2, 16, 64, Some(0.0));
+        let (mut actor, _) = full_actor_with_refresher(&queue, &slots, 2, Duration::from_secs(10));
+        let (mut first, mut first_rx) = make_request("first", 64);
+        in_session(&mut first, "first");
+        enqueue_refreshable(&queue, &mut actor, first);
+        let cancelled_transfer = Arc::new(AdmissionLifecycleTransfer::new("cancelled".to_string()));
+        let (mut cancelled, _cancelled_rx) = make_request("cancelled", 64);
+        in_session(&mut cancelled, "cancelled");
+        let mut metadata = queue
+            .default_queue_metadata_with_refresh(&cancelled, Instant::now(), None)
+            .unwrap();
+        metadata.lane_key = keyed_by_session(&cancelled);
+        assert!(actor.handle_enqueue(
+            cancelled,
+            None,
+            Some(Arc::clone(&cancelled_transfer)),
+            None,
+            None,
+            metadata,
+            None,
+        ));
+        tokio::time::advance(Duration::from_secs(11)).await;
+        free_requests(&slots, &["active-0", "active-1"]);
+        actor.handle_update(Some(RecheckScope::Capacity));
+        assert_eq!(actor.pending.pending_count(), 2);
+
+        actor.cleanup.enqueue(cancelled_transfer);
+        assert!(!actor.drain_cleanup());
+        assert_eq!(actor.pending.pending_count(), 1);
+
+        tokio::task::yield_now().await;
+        actor.handle_update(None);
+        first_rx.try_recv().unwrap().unwrap();
+        free_requests(&slots, &["first"]);
         slots.assert_completely_drained(decay_now());
     }
 
@@ -9498,7 +8413,7 @@ mod tests {
         let mut actor = actor_for_test(&queue, &slots);
         let start = Instant::now();
         let (_, mut active_rx) = enqueue_into_actor(&queue, &mut actor, "active", None);
-        actor.handle_update(None, Some(RecheckScope::All)).await;
+        actor.handle_update(Some(RecheckScope::All));
         active_rx.try_recv().unwrap().unwrap();
         let (queued, _expires_rx) = enqueue_into_actor(&queue, &mut actor, "expires", None);
         assert!(queued);
@@ -9527,7 +8442,7 @@ mod tests {
         tokio::time::advance(Duration::from_millis(90)).await;
         let (queued, _accepted_rx) = enqueue_into_actor(&queue, &mut actor, "accepted", None);
         assert!(queued);
-        assert_eq!(queue.pending_count(), 1);
+        assert_eq!(actor.pending.pending_count(), 1);
         assert_eq!(class_outcomes(&queue, 0), (5, 2, 1));
         slots.free(&"active".to_string(), decay_now()).unwrap();
     }
@@ -9703,7 +8618,7 @@ mod tests {
             (request, response_rx)
         };
         let (_, mut active_rx) = enqueue_into_actor(&queue, &mut actor, "active", None);
-        actor.handle_update(None, Some(RecheckScope::All)).await;
+        actor.handle_update(Some(RecheckScope::All));
         active_rx.try_recv().unwrap().unwrap();
 
         // Each class queues a head with only a class due time. A later explicit deadline
@@ -9734,22 +8649,20 @@ mod tests {
             Some(Arc::clone(&leaving_transfer)),
             at(150)
         ));
-        // A class timer arms only at a due time that its class enforces.
-        assert_eq!(actor.class_timers.armed, [at(100), at(150), at(200)]);
+        // A class reports a due time only when it enforces one.
+        assert_eq!(actor.due_times(), [at(100), at(150), at(200)]);
 
-        actor
-            .cleanup
-            .enqueue(SchedulerCleanupTarget::AdmissionLifecycle(leaving_transfer));
+        actor.cleanup.enqueue(leaving_transfer);
         actor.drain_cleanup();
         assert!(matches!(
             leaving_rx.try_recv(),
             Err(oneshot::error::TryRecvError::Closed)
         ));
-        assert_eq!(actor.class_timers.armed, [at(100), None, at(200)]);
+        assert_eq!(actor.due_times(), [at(100), None, at(200)]);
 
         // At the class budget, only the opted-in class rejects its waiting head.
         tokio::time::advance(Duration::from_millis(100)).await;
-        actor.handle_update(None, Some(RecheckScope::All)).await;
+        actor.handle_update(Some(RecheckScope::All));
         assert!(matches!(
             heads[0].try_recv(),
             Ok(Err(KvSchedulerError::DeadlineExceeded))
@@ -9762,12 +8675,12 @@ mod tests {
         }
         // The explicit deadline still expires behind the disabled class's ordering-only head.
         tokio::time::advance(Duration::from_millis(100)).await;
-        actor.handle_update(None, Some(RecheckScope::All)).await;
+        actor.handle_update(Some(RecheckScope::All));
         assert!(matches!(
             hidden_rx.try_recv(),
             Ok(Err(KvSchedulerError::DeadlineExceeded))
         ));
-        assert_eq!(actor.class_timers.armed, [None, None, None]);
+        assert_eq!(actor.due_times(), [None, None, None]);
         assert_eq!(actor.pending.pending_count(), 2);
         // Each class counts its own rejections, and none for the caller that left.
         assert_eq!(class_outcomes(&queue, 0), (1, 1, 0));
@@ -9777,7 +8690,7 @@ mod tests {
         // Freed capacity admits both heads whose class budgets only ordered them.
         free_requests(&slots, &["active"]);
         for _ in 0..2 {
-            actor.handle_update(None, Some(RecheckScope::All)).await;
+            actor.handle_update(Some(RecheckScope::All));
             let admitted = match heads[1].try_recv() {
                 Ok(response) => {
                     response.unwrap();
@@ -9904,7 +8817,7 @@ mod tests {
                     (request, response_rx)
                 };
                 let (_, mut active_rx) = enqueue_into_actor(&queue, &mut actor, "active", None);
-                actor.handle_update(None, Some(RecheckScope::All)).await;
+                actor.handle_update(Some(RecheckScope::All));
                 active_rx.try_recv().unwrap().unwrap();
 
                 // The limited class is full with an entry due at 100 ms. The other class's entry is
@@ -9965,7 +8878,7 @@ mod tests {
                             arrival_rx.as_mut().unwrap().try_recv(),
                             Err(oneshot::error::TryRecvError::Empty)
                         ));
-                        assert_eq!(actor.class_timers.armed, [at(199), None]);
+                        assert_eq!(actor.due_times(), [at(199), None]);
                         assert_eq!(class_outcomes(&queue, 0), (3, 1, 0));
                     }
                     "own-deadline-first" => {
@@ -9993,14 +8906,14 @@ mod tests {
                     }
                 }
                 if case != "takes-the-freed-slot" {
-                    // Its class timer still rejects the held entry.
-                    assert_eq!(actor.class_timers.armed, [at(100), None]);
-                    actor.handle_update(None, Some(RecheckScope::All)).await;
+                    // Its due time still rejects the held entry.
+                    assert_eq!(actor.due_times(), [at(100), None]);
+                    actor.handle_update(Some(RecheckScope::All));
                     assert!(matches!(
                         held_rx.try_recv(),
                         Ok(Err(KvSchedulerError::DeadlineExceeded))
                     ));
-                    assert_eq!(actor.class_timers.armed, [None, None]);
+                    assert_eq!(actor.due_times(), [None, None]);
                 }
             }
         }
@@ -10036,7 +8949,7 @@ mod tests {
                 (request, response_rx)
             };
             let (_, mut active_rx) = enqueue_into_actor(&queue, &mut actor, "active", None);
-            actor.handle_update(None, Some(RecheckScope::All)).await;
+            actor.handle_update(Some(RecheckScope::All));
             active_rx.try_recv().unwrap().unwrap();
 
             // 16 + 112 tokens fill the 100-token limit. Rejecting the other class's entry at
@@ -10094,7 +9007,7 @@ mod tests {
                     arrival_rx.try_recv(),
                     Err(oneshot::error::TryRecvError::Empty)
                 ));
-                assert_eq!(actor.class_timers.armed, [at(1000), None]);
+                assert_eq!(actor.due_times(), [at(1000), None]);
                 assert_eq!(class_outcomes(&queue, 0), (4, 2, 0));
             } else {
                 // Nothing else of the class was due when the limit judged again: it stands.
@@ -10106,7 +9019,7 @@ mod tests {
                     arrival_rx.try_recv(),
                     Ok(Err(KvSchedulerError::QueueRejected(_)))
                 ));
-                assert_eq!(actor.class_timers.armed, [at(500), None]);
+                assert_eq!(actor.due_times(), [at(500), None]);
                 assert_eq!(class_outcomes(&queue, 0), (4, 1, 1));
             }
         }
@@ -10168,7 +9081,7 @@ mod tests {
             } else {
                 None
             };
-            let (ready, reply) = apply_enqueue_command(&queue, &mut actor, arrival, arrival_due);
+            let ready = enqueue_request_into_actor(&queue, &mut actor, arrival, None, arrival_due);
             let clock_ms = if matches!(case, "retry" | "arrival-expired") {
                 102
             } else {
@@ -10193,15 +9106,15 @@ mod tests {
             // Refused, the arrival still reports the ready work its expiry exposed. The drain the
             // actor loop runs for that report, with no capacity event or update, admits the
             // successor.
-            assert_eq!(ready, Drain::Enqueued, "{case}");
-            actor.drain_after_command(ready, reply).await;
+            assert!(ready, "{case}");
+            actor.handle_update(None);
             assert_eq!(
                 successor_rx.try_recv().unwrap().unwrap().best_worker,
                 WorkerWithDpRank::new(1, 0),
                 "{case}"
             );
-            assert_eq!((queue.pending_count(), queue.pending_isl_tokens()), (0, 0));
-            assert_eq!(actor.class_timers.armed, [None, None], "{case}");
+            assert_eq!(actor.pending.pending_count(), 0);
+            assert_eq!(actor.due_times(), [None, None], "{case}");
             let outcomes = match case {
                 "arrival-expired" => (4, 2, 0),
                 "arrival-cancelled" => (4, 1, 0),
@@ -10221,8 +9134,8 @@ mod tests {
     }
 
     /// An arrival whose enqueue expires the root of a blocked session lane drains that lane's
-    /// next head, though no capacity change was recorded and the expiry left no class timer
-    /// armed. Otherwise the successor would wait for a capacity change or for a full recheck,
+    /// next head, though no capacity change was recorded and the expiry left the class no
+    /// due time. Otherwise the successor would wait for a capacity change or for a full recheck,
     /// which the scheduler's periodic queue update runs.
     #[tokio::test(start_paused = true)]
     async fn an_arrival_drains_the_session_lane_its_expiry_unblocked() {
@@ -10255,7 +9168,7 @@ mod tests {
             assert!(enqueue_request_into_actor(
                 &queue, &mut actor, active, None, None
             ));
-            actor.handle_update(None, Some(RecheckScope::All)).await;
+            actor.handle_update(Some(RecheckScope::All));
             active_rx.try_recv().unwrap().unwrap();
 
             // The busy worker blocks the session's lane at the head, due at 100 ms. The
@@ -10273,7 +9186,7 @@ mod tests {
             assert!(enqueue_request_into_actor(
                 &queue, &mut actor, successor, None, None
             ));
-            actor.handle_update(None, Some(RecheckScope::All)).await;
+            actor.handle_update(Some(RecheckScope::All));
             assert!(matches!(
                 successor_rx.try_recv(),
                 Err(oneshot::error::TryRecvError::Empty)
@@ -10291,7 +9204,7 @@ mod tests {
             } else {
                 make_request("arrival", 16)
             };
-            let (ready, reply) = apply_enqueue_command(&queue, &mut actor, arrival, None);
+            let ready = enqueue_request_into_actor(&queue, &mut actor, arrival, None, None);
             assert!(
                 matches!(
                     head_rx.try_recv(),
@@ -10299,12 +9212,12 @@ mod tests {
                 ),
                 "{case}"
             );
-            assert_eq!(actor.class_timers.armed, [None], "{case}");
-            assert_eq!(ready, Drain::Enqueued, "{case}");
+            assert_eq!(actor.due_times(), [None], "{case}");
+            assert!(ready, "{case}");
 
             // The drain the actor loop runs for the arrival, with no capacity event or update,
             // dispatches the successor to the worker that gained room.
-            actor.drain_after_command(ready, reply).await;
+            actor.handle_update(None);
             assert_eq!(
                 successor_rx.try_recv().unwrap().unwrap().best_worker,
                 worker,
@@ -10316,9 +9229,9 @@ mod tests {
                     arrival_rx.try_recv(),
                     Err(oneshot::error::TryRecvError::Empty)
                 ));
-                assert_eq!(queue.pending_count(), 1);
+                assert_eq!(actor.pending.pending_count(), 1);
                 free_requests(&slots, &["successor"]);
-                actor.handle_update(None, Some(RecheckScope::All)).await;
+                actor.handle_update(Some(RecheckScope::All));
                 assert_eq!(arrival_rx.try_recv().unwrap().unwrap().best_worker, worker);
                 free_requests(&slots, &["arrival"]);
             } else {
@@ -10326,7 +9239,7 @@ mod tests {
                     arrival_rx.try_recv(),
                     Ok(Err(KvSchedulerError::QueueRejected(_)))
                 ));
-                assert_eq!(queue.pending_count(), 0);
+                assert_eq!(actor.pending.pending_count(), 0);
                 free_requests(&slots, &["successor"]);
             }
             slots.assert_completely_drained(decay_now());
@@ -10380,10 +9293,11 @@ mod tests {
             let (arrival, arrival_rx) = make_request("arrival", 16);
             let mut arrival_rx = (case != "caller-left").then_some(arrival_rx);
             let arrival_due_ms = if case == "retry" { 103 } else { 101 };
-            let (ready, reply) = apply_enqueue_command(
+            let ready = enqueue_request_into_actor(
                 &queue,
                 &mut actor,
                 arrival,
+                None,
                 Some(start + Duration::from_millis(arrival_due_ms)),
             );
             let clock_ms = if case == "retry" { 104 } else { 102 };
@@ -10400,7 +9314,7 @@ mod tests {
                 "{case}"
             );
             // Before any drain, the arrival is rejected (uncounted when its caller left) and never
-            // entered the queue, its pending counts or its class timer: only the successor waits.
+            // entered the queue, its pending counts or its due times: only the successor waits.
             if let Some(arrival_rx) = arrival_rx.as_mut() {
                 assert!(
                     matches!(
@@ -10410,30 +9324,22 @@ mod tests {
                     "{case}"
                 );
             }
-            assert_eq!(
-                (queue.pending_count(), queue.pending_isl_tokens()),
-                (1, 16),
-                "{case}"
-            );
-            let stats = queue.class_queue_stats(0).unwrap();
-            assert_eq!(
-                (stats.pending_count, stats.pending_isl_tokens),
-                (1, 16),
-                "{case}"
-            );
-            assert_eq!(actor.class_timers.armed, [None, None], "{case}");
+            assert_eq!(actor.pending.pending_count(), 1, "{case}");
+            let stats = actor.pending.class_stats(0);
+            assert_eq!((stats.requests, stats.raw_isl_tokens), (1, 16), "{case}");
+            assert_eq!(actor.due_times(), [None, None], "{case}");
             let due_time_passed = if case == "caller-left" { 1 } else { 2 };
             assert_eq!(class_outcomes(&queue, 0), (4, due_time_passed, 0), "{case}");
             // The rejection still reports the head that expiry exposed, and the drain the actor
             // loop runs for that report admits the successor.
-            assert_eq!(ready, Drain::Enqueued, "{case}");
-            actor.drain_after_command(ready, reply).await;
+            assert!(ready, "{case}");
+            actor.handle_update(None);
             assert_eq!(
                 successor_rx.try_recv().unwrap().unwrap().best_worker,
                 WorkerWithDpRank::new(1, 0),
                 "{case}"
             );
-            assert_eq!((queue.pending_count(), queue.pending_isl_tokens()), (0, 0));
+            assert_eq!(actor.pending.pending_count(), 0);
             if let Some(mut overdue_rx) = overdue_rx {
                 assert!(matches!(
                     overdue_rx.try_recv(),
@@ -10453,12 +9359,10 @@ mod tests {
         // Once armed, that call for "crossing" takes 10 ms of the clock, as slow gate work or
         // preemption would. Selecting "crossing" would fail.
         let slow_gate = Arc::new(AtomicBool::new(false));
-        let available_workers: WorkerAvailabilityProvider = {
+        let refresh: crate::types::RequestEligibilityRefresh = {
             let slow_gate = Arc::clone(&slow_gate);
-            Arc::new(move |request| {
-                if request.mode.request_id() == Some("crossing")
-                    && slow_gate.swap(false, Ordering::Relaxed)
-                {
+            Arc::new(move |_| {
+                if slow_gate.swap(false, Ordering::Relaxed) {
                     advance_paused_clock(Duration::from_millis(10));
                 }
                 None
@@ -10476,18 +9380,19 @@ mod tests {
             }
         });
         let (queue, slots) =
-            make_queue_with_selector_and_availability(profile, selector, available_workers);
+            make_queue_with_selector_and_availability(profile, selector, Arc::new(|| None));
         let start = Instant::now();
         // Admitting the busy request from the second queue starts the next DRR ring at the
         // first.
         let active = enqueue_to_class(&queue, "active", "second", None, None).await;
         active.await.unwrap().unwrap();
-        let crossing = enqueue_to_class(
+        let crossing = enqueue_to_class_with_refresh(
             &queue,
             "crossing",
             "first",
             Some(start + Duration::from_secs(12)),
             None,
+            Some(refresh),
         )
         .await;
         let mut successor = enqueue_to_class(&queue, "successor", "first", None, None).await;
@@ -10617,7 +9522,7 @@ mod tests {
         let slow_check = Arc::new(AtomicBool::new(false));
         let available_workers: WorkerAvailabilityProvider = {
             let slow_check = Arc::clone(&slow_check);
-            Arc::new(move |_| {
+            Arc::new(move || {
                 if slow_check.swap(false, Ordering::Relaxed) {
                     advance_paused_clock(Duration::from_millis(200));
                 }
@@ -10668,7 +9573,7 @@ mod tests {
             limited_rx.try_recv(),
             Ok(Err(KvSchedulerError::QueueRejected(_)))
         ));
-        assert_eq!(queue.pending_count(), 0);
+        assert_eq!(actor.pending.pending_count(), 0);
         assert_eq!(class_outcomes(&queue, 0), (4, 1, 2));
         assert_eq!(class_outcomes(&queue, 1), (1, 1, 0));
 
@@ -10713,7 +9618,7 @@ mod tests {
             request
         };
         let (_, mut active_rx) = enqueue_into_actor(&queue, &mut actor, "active", None);
-        actor.handle_update(None, Some(RecheckScope::All)).await;
+        actor.handle_update(Some(RecheckScope::All));
         active_rx.try_recv().unwrap().unwrap();
 
         // Two queued requests fill the limit. One receiver is closed, and its lease cleanup is
@@ -10727,9 +9632,7 @@ mod tests {
             Some(Arc::clone(&transfer)),
             None
         ));
-        actor
-            .cleanup
-            .enqueue(SchedulerCleanupTarget::AdmissionLifecycle(transfer));
+        actor.cleanup.enqueue(transfer);
         let (queued, mut live_queued_rx) =
             enqueue_into_actor(&queue, &mut actor, "live-queued", None);
         assert!(queued);
@@ -10767,15 +9670,15 @@ mod tests {
         // At the due time the sweep removes both queued requests and counts only the one whose
         // receiver is open. The waiting cleanup then finds nothing left to remove.
         tokio::time::advance(Duration::from_millis(100)).await;
-        actor.handle_update(None, Some(RecheckScope::All)).await;
+        actor.handle_update(Some(RecheckScope::All));
         assert!(matches!(
             live_queued_rx.try_recv(),
             Ok(Err(KvSchedulerError::DeadlineExceeded))
         ));
-        assert_eq!(queue.pending_count(), 0);
+        assert_eq!(actor.pending.pending_count(), 0);
         assert_eq!(class_outcomes(&queue, 0), (7, 2, 1));
         actor.drain_cleanup();
-        assert_eq!(queue.pending_count(), 0);
+        assert_eq!(actor.pending.pending_count(), 0);
         assert_eq!(class_outcomes(&queue, 0), (7, 2, 1));
         slots.free(&"active".to_string(), decay_now()).unwrap();
         slots.assert_completely_drained(decay_now());
@@ -10812,9 +9715,9 @@ mod tests {
         queue.update().await;
         assert_eq!(refresher.calls.load(Ordering::Relaxed), 1);
 
-        // The receiver closes and the due time passes before the actor runs again, so the response
-        // closure and the candidate's own due time end the never-released refresh together. The
-        // receiver is already closed at the due-time check, so the rejection is not counted.
+        // The receiver closes and the due time passes before the actor runs again, while the
+        // refresh is never released. The candidate expires in the queue, and its receiver is
+        // already closed at the due-time check, so the rejection is not counted.
         drop(candidate_rx);
         tokio::time::advance(Duration::from_secs(2)).await;
         queue.update().await;

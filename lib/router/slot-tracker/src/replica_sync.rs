@@ -204,7 +204,6 @@ impl<P: SequencePublisher + 'static> ActiveSequencesMultiWorker<P> {
             let batch_start = Instant::now();
             let mut batch_events = 0;
             let mut exit_after_flush = false;
-            let mut yield_after_flush = false;
             let mut next_event = Some(event);
 
             loop {
@@ -219,10 +218,10 @@ impl<P: SequencePublisher + 'static> ActiveSequencesMultiWorker<P> {
                     break;
                 }
 
+                // The caps bound how long effects go unflushed.
                 if batch_events >= MAX_REPLICA_BATCH_EVENTS
                     || batch_start.elapsed() >= MAX_REPLICA_BATCH_DURATION
                 {
-                    yield_after_flush = true;
                     break;
                 }
 
@@ -246,9 +245,6 @@ impl<P: SequencePublisher + 'static> ActiveSequencesMultiWorker<P> {
             if exit_after_flush {
                 break;
             }
-            if yield_after_flush {
-                tokio::task::yield_now().await;
-            }
         }
 
         Ok(())
@@ -260,7 +256,6 @@ impl<P: SequencePublisher + 'static> ActiveSequencesMultiWorker<P> {
             worker: event_worker,
             data,
             router_id,
-            lora_name,
             origin,
         } = event;
 
@@ -309,7 +304,6 @@ impl<P: SequencePublisher + 'static> ActiveSequencesMultiWorker<P> {
                 let Ok(attempt_id) = self.request_index.try_insert_request(
                     request_id.clone(),
                     event_worker,
-                    lora_name,
                     Some(router_id),
                 ) else {
                     return;
@@ -356,8 +350,7 @@ impl<P: SequencePublisher + 'static> ActiveSequencesMultiWorker<P> {
                     (outcome.expired_request_ids, load)
                 };
                 drop(table);
-                self.request_index
-                    .remove_requests(expired_request_ids.iter());
+                self.forget_expired_requests(&expired_request_ids);
                 let prefilled_booking = (pending_event
                     == Some(PendingWorkerEvent::MarkPrefillCompleted))
                 .then(|| booking.clone());

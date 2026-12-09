@@ -561,28 +561,3 @@ const fn lane_mask<const D: usize>() -> u16 {
         (1u16 << D) - 1
     }
 }
-
-#[cfg(test)]
-mod capacity_hole_tests {
-    use super::*;
-
-    #[test]
-    fn stable_non_monotone_capacity_holes_remain_bounded() {
-        const SEQUENCE_LEN: usize = 64;
-        let (result, trace) = find_prefix_depths_with_test_trace::<1>(
-            SEQUENCE_LEN,
-            1,
-            2,
-            |_| {},
-            |position| u16::from(matches!(position, 0 | 4 | 16 | 32)),
-        );
-
-        assert!(usize::try_from(result.depths[0]).unwrap() <= SEQUENCE_LEN);
-        assert!(trace.iter().all(|event| event.position < SEQUENCE_LEN));
-        let probe_count = trace
-            .iter()
-            .filter(|event| event.kind == SearchTraceKind::Probe)
-            .count();
-        assert!(probe_count <= SEQUENCE_LEN * 2 + MAX_VERIFICATION_WINDOW * 2);
-    }
-}

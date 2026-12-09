@@ -393,7 +393,7 @@ def test_replay_engine_caps_exposes_canonical_nextn():
     assert caps.speculative_nextn == 2
 
 
-def test_replay_engine_caps_aggregates_attention_dp_capacity_and_gpu_width():
+def test_replay_engine_caps_keep_rank_limits_and_count_every_rank_gpu():
     caps = _engine_caps(
         normalize_mocker_config(
             {
@@ -418,7 +418,7 @@ def test_replay_engine_caps_aggregates_attention_dp_capacity_and_gpu_width():
         )
     )
 
-    assert caps.max_kv_tokens == 100 * 16 * 4
+    assert caps.max_kv_tokens == 100 * 16
     assert caps.num_gpu == 2 * 4
 
 

@@ -44,7 +44,11 @@ Internal responsibilities
    regression models. This is a planner-internal regression-fit path,
    distinct from delivering FPM to plugins that request
    ``observations.fpm``.
-4. **PipelineOutcome → PlannerEffects projection**:
+4. **Request flow observation**:
+   Feeds ``TickInput.request_flow`` into the shared scaling state for the
+   load gates. Planner-internal like the FPM regression path: not part of
+   ``ObservationData``, no plugin receives it.
+5. **PipelineOutcome → PlannerEffects projection**:
    Reads the orchestrator's ``final_proposal.targets``, detects "no
    change" against ``worker_counts``, applies final component minimum / GPU
    budget invariants, and projects to
@@ -593,6 +597,7 @@ class OrchestratorEngineAdapter:
         turns off, and when load scaling turns on: the throughput loop sets
         them only while load scaling runs, so a bound left from before load
         scaling went off would floor its first decisions at a stale target.
+        The state of the load gates is dropped when load scaling turns on.
         """
         load_was_running = "load_propose" in self._builtins
         throughput_was_running = "throughput_propose" in self._builtins
@@ -641,6 +646,7 @@ class OrchestratorEngineAdapter:
         # A loop restarts with its newly registered builtins, as at startup;
         # a kept loop keeps the phase its kept builtins fire at.
         if load_started:
+            self._scaling_state.reset_load_gates()
             self._last_load_loop_monotonic = self._last_tick_monotonic
         if self._config.enable_throughput_scaling and not throughput_was_running:
             self._last_throughput_loop_monotonic = self._last_tick_monotonic
@@ -934,6 +940,19 @@ class OrchestratorEngineAdapter:
                 self._clock.advance(delta)
 
         self._scaling_state.begin_tick()
+        self._scaling_state.observe_clock(tick_input.now_s)
+        flow = tick_input.request_flow
+        if flow is not None:
+            self._scaling_state.observe_request_flow(
+                tick_input.now_s if flow.end_s is None else flow.end_s,
+                flow.duration_s,
+                flow.arrivals,
+                flow.completions,
+            )
+            if flow.mean_request_duration_s is not None:
+                self._scaling_state.observe_request_duration(
+                    flow.mean_request_duration_s, flow.completions
+                )
         if tick_input.worker_counts is not None:
             self._scaling_state.observe_worker_counts(tick_input.worker_counts)
 

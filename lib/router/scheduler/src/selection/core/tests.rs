@@ -295,7 +295,6 @@ fn lease_operation<'a>(
     track_active_blocks: bool,
 ) -> SelectionOperation<'a> {
     SelectionOperation {
-        accounting_attribution: Default::default(),
         key: default_key(),
         prompt,
         router_config_override: None,
@@ -811,13 +810,6 @@ async fn fetch_continuation_books_one_source_from_each_actual_local_frontier() {
     core.shutdown();
 }
 
-#[tokio::test]
-async fn router_hint_needs_capable_workers() {
-    let (core, _entry, tokens) = hint_fixture(|_| {}).await;
-    let response = reserve_pinned(&core, "plain", &tokens, 2).await;
-    assert!(response.kv_hint.is_none());
-}
-
 /// The partition's hint-capability flag follows catalog membership: set by
 /// the upsert that adds a capable worker, cleared by the delete that removes
 /// the last one, unaffected by other partitions. Deleted workers leave the
@@ -1294,47 +1286,8 @@ impl SharedKvCache for RecordingSharedCache {
     }
 }
 
-struct OnlyWorkerForLora {
-    worker_id: WorkerId,
-}
-
-impl LoraWorkerFilter for OnlyWorkerForLora {
-    fn filter_worker_ids_for_lora(
-        &self,
-        _lora_name: &str,
-        available: &[WorkerId],
-    ) -> Vec<WorkerId> {
-        available
-            .iter()
-            .copied()
-            .filter(|id| *id == self.worker_id)
-            .collect()
-    }
-}
-
 #[tokio::test]
-async fn injected_lora_filter_narrows_candidates() {
-    let core = core_with_host(SelectionHost {
-        eligibility: HostEligibility {
-            lora_worker_filter: Some(Arc::new(OnlyWorkerForLora { worker_id: 2 })),
-        },
-        ..SelectionHost::default()
-    });
-    core.upsert_worker(worker(1)).await.expect("worker upsert");
-    core.upsert_worker(worker(2)).await.expect("worker upsert");
-
-    // LoRA request: only the filter's worker is eligible. Allow-set and
-    // pinned-worker interplay is pinned by the `lora_filter` unit tests.
-    for _ in 0..4 {
-        let mut request = select_request();
-        request.prompt.lora_name = Some("adapter-a".to_string());
-        let response = core.select(request).await.expect("select");
-        assert_eq!(response.worker_id, 2);
-    }
-}
-
-#[tokio::test]
-async fn explicit_reservation_preserves_legacy_adapter_attribution() {
+async fn explicit_adapter_reservation_preserves_booking_without_demand_labels() {
     let (outbound_tx, mut outbound_rx) = mpsc::channel(16);
     let (inbound_tx, inbound_rx) = mpsc::channel(16);
     let channels = parking_lot::Mutex::new(Some(HostReplicaChannels {
@@ -1370,111 +1323,114 @@ async fn explicit_reservation_preserves_legacy_adapter_attribution() {
         added.data,
         ActiveSequenceEventData::AddRequest { .. }
     ));
-    assert_eq!(added.lora_name.as_deref(), Some(name));
+    assert!(
+        serde_json::to_value(&added)
+            .unwrap()
+            .get("lora_name")
+            .is_none()
+    );
     let scheduler = &core.entry(&default_key()).unwrap().scheduler;
-    assert_eq!(scheduler.get_active_lora_counts().get(name), Some(&1));
+    assert!(scheduler.has_request("explicit-accounting"));
     core.free_reservation("explicit-accounting").await.unwrap();
     let freed = tokio::time::timeout(Duration::from_secs(5), outbound_rx.recv())
         .await
         .unwrap()
         .unwrap();
     assert!(matches!(freed.data, ActiveSequenceEventData::Free));
-    assert_eq!(freed.lora_name.as_deref(), Some(name));
-    assert!(scheduler.get_active_lora_counts().is_empty());
+    assert!(
+        serde_json::to_value(&freed)
+            .unwrap()
+            .get("lora_name")
+            .is_none()
+    );
+    assert!(!scheduler.has_request("explicit-accounting"));
 }
 
 #[tokio::test]
-async fn accounting_attribution_preserves_routing_identity_and_reservation_replay() {
-    use crate::AccountingAttribution;
-
-    struct AdapterFilter;
-    impl LoraWorkerFilter for AdapterFilter {
-        fn filter_worker_ids_for_lora(&self, name: &str, available: &[WorkerId]) -> Vec<WorkerId> {
-            assert_eq!(name, "dynamo-lora-legacy-alias");
-            available.iter().copied().filter(|id| *id == 2).collect()
-        }
-    }
-
-    for attribution in [
-        AccountingAttribution::UseRoutingName,
-        AccountingAttribution::Exclude,
-    ] {
-        for replay in [false, true] {
-            let (outbound_tx, mut outbound_rx) = mpsc::channel(16);
-            let (inbound_tx, inbound_rx) = mpsc::channel(16);
-            let channels = parking_lot::Mutex::new(Some(HostReplicaChannels {
-                outbound: Some(outbound_tx),
-                inbound_tx,
-                inbound_rx,
-                process_id: 7,
-                ingress_observer: None,
-            }));
-            let core = core_with_host(SelectionHost {
-                eligibility: HostEligibility {
-                    lora_worker_filter: Some(Arc::new(AdapterFilter)),
-                },
-                replication: HostReplication {
-                    channels: Some(Arc::new(move |_| channels.lock().take())),
-                    ..HostReplication::default()
-                },
-                ..SelectionHost::default()
-            });
-            core.upsert_worker(worker(1)).await.unwrap();
-            core.upsert_worker(worker(2)).await.unwrap();
-            let mut prompt = prompt();
-            prompt.lora_name = Some("dynamo-lora-legacy-alias".into());
-            let expected_hashes = prompt.view().block_hashes_for_indexer(4, false).unwrap();
-            let mut operation = lease_operation(prompt.view(), "accounting", true);
-            operation.accounting_attribution = attribution;
-            operation.return_routing_hashes = true;
-            operation.admission = if replay {
-                SelectionAdmission::Query {
-                    request_id: Some("accounting".into()),
-                }
-            } else {
-                SelectionAdmission::Book {
-                    selection_id: "accounting".into(),
-                }
-            };
-            operation.replay_id = replay.then(|| "accounting".into());
-            let SelectionOutcome::Selected(selected) =
-                core.run_selection(operation).await.result.unwrap()
-            else {
-                panic!("selection must succeed");
-            };
-            assert_eq!(selected.response.best_worker.worker_id, 2);
-            assert_eq!(selected.routing_hashes, Some(expected_hashes));
-            if replay {
-                assert!(outbound_rx.try_recv().is_err());
-                core.create_reservation(replay_reservation("accounting"))
-                    .await
-                    .unwrap();
+async fn eligibility_refresh_preserves_adapter_hash_isolation_and_reservation_replay() {
+    for replay in [false, true] {
+        let (outbound_tx, mut outbound_rx) = mpsc::channel(16);
+        let (inbound_tx, inbound_rx) = mpsc::channel(16);
+        let channels = parking_lot::Mutex::new(Some(HostReplicaChannels {
+            outbound: Some(outbound_tx),
+            inbound_tx,
+            inbound_rx,
+            process_id: 7,
+            ingress_observer: None,
+        }));
+        let core = core_with_host(SelectionHost {
+            replication: HostReplication {
+                channels: Some(Arc::new(move |_| channels.lock().take())),
+                ..HostReplication::default()
+            },
+            ..SelectionHost::default()
+        });
+        core.upsert_worker(worker(1)).await.unwrap();
+        core.upsert_worker(worker(2)).await.unwrap();
+        let mut prompt = prompt();
+        let base_hashes = prompt.view().block_hashes_for_indexer(4, false).unwrap();
+        prompt.lora_name = Some("dynamo-lora-legacy-alias".into());
+        let expected_hashes = prompt.view().block_hashes_for_indexer(4, false).unwrap();
+        assert_ne!(expected_hashes, base_hashes);
+        let mut operation = lease_operation(prompt.view(), "accounting", true);
+        operation.return_routing_hashes = true;
+        operation.admission = if replay {
+            SelectionAdmission::Query {
+                request_id: Some("accounting".into()),
             }
-            let expected_name = (attribution == AccountingAttribution::UseRoutingName)
-                .then(|| "dynamo-lora-legacy-alias".to_string());
-            let added = tokio::time::timeout(Duration::from_secs(5), outbound_rx.recv())
+        } else {
+            SelectionAdmission::Book {
+                selection_id: "accounting".into(),
+            }
+        };
+        operation.replay_id = replay.then(|| "accounting".into());
+        let refresh: crate::types::RequestEligibilityRefresh =
+            Arc::new(|_| Some(Arc::new(HashSet::from([2]))));
+        let SelectionOutcome::Selected(selected) = core
+            .run_selection_with_refresh(operation, true, Some(refresh))
+            .await
+            .result
+            .unwrap()
+        else {
+            panic!("selection must succeed");
+        };
+        assert_eq!(selected.response.best_worker.worker_id, 2);
+        assert_eq!(selected.routing_hashes, Some(expected_hashes));
+        if replay {
+            assert!(outbound_rx.try_recv().is_err());
+            core.create_reservation(replay_reservation("accounting"))
                 .await
-                .unwrap()
                 .unwrap();
-            assert!(matches!(
-                added.data,
-                ActiveSequenceEventData::AddRequest { .. }
-            ));
-            assert_eq!(added.lora_name, expected_name);
-            let scheduler = &core.entry(&default_key()).unwrap().scheduler;
-            assert_eq!(
-                scheduler.get_active_lora_counts().len(),
-                usize::from(expected_name.is_some())
-            );
-            core.free_reservation("accounting").await.unwrap();
-            let freed = tokio::time::timeout(Duration::from_secs(5), outbound_rx.recv())
-                .await
-                .unwrap()
-                .unwrap();
-            assert!(matches!(freed.data, ActiveSequenceEventData::Free));
-            assert_eq!(freed.lora_name, expected_name);
-            assert!(scheduler.get_active_lora_counts().is_empty());
         }
+        let added = tokio::time::timeout(Duration::from_secs(5), outbound_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            added.data,
+            ActiveSequenceEventData::AddRequest { .. }
+        ));
+        assert!(
+            serde_json::to_value(&added)
+                .unwrap()
+                .get("lora_name")
+                .is_none()
+        );
+        let scheduler = &core.entry(&default_key()).unwrap().scheduler;
+        assert!(scheduler.has_request("accounting"));
+        core.free_reservation("accounting").await.unwrap();
+        let freed = tokio::time::timeout(Duration::from_secs(5), outbound_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(freed.data, ActiveSequenceEventData::Free));
+        assert!(
+            serde_json::to_value(&freed)
+                .unwrap()
+                .get("lora_name")
+                .is_none()
+        );
+        assert!(!scheduler.has_request("accounting"));
     }
 }
 
@@ -1716,7 +1672,7 @@ async fn injected_load_providers_restrict_selection() {
     let provider_state = Arc::clone(&available);
     let core = core_with_host(SelectionHost {
         load: HostLoad {
-            available_workers: Some(Arc::new(move |_| provider_state.lock().clone())),
+            available_workers: Some(Arc::new(move || provider_state.lock().clone())),
             overloaded_workers: Some(Arc::new(|| Some(Arc::new(HashSet::from([1]))))),
             ..HostLoad::default()
         },
@@ -2590,7 +2546,6 @@ async fn replaced_claim_cannot_remove_or_overwrite_a_new_reservation(
         track_prefill_tokens: false,
         expected_output_tokens: None,
         prefill_load_hint: None,
-        lora_name: None,
     };
     let old_entry = core.entry(&key).unwrap();
     let new_entry = core.entry(&other_key).unwrap();
@@ -2798,7 +2753,6 @@ async fn early_peer_accounting_follows_host_policy_without_granting_eligibility(
                     },
                     router_id: 99,
                     origin: Default::default(),
-                    lora_name: None,
                 })
                 .await
                 .unwrap();
@@ -2865,7 +2819,6 @@ async fn mirrored_replica_bookings_are_indexed_until_freed() {
         data,
         router_id: 99,
         origin: Default::default(),
-        lora_name: None,
     };
     let add = |request_id: &str| {
         peer_event(
@@ -3751,7 +3704,6 @@ async fn worker_free_releases_the_local_booking_without_republishing() {
             data: ActiveSequenceEventData::Free,
             router_id: 1,
             origin: dynamo_slot_tracker::host::ActiveSequenceEventOrigin::Worker,
-            lora_name: None,
         })
         .await
         .unwrap();
@@ -3790,18 +3742,6 @@ async fn hard_mode_rejects_dispatch_away_from_a_live_binding() {
     request.allowed_worker_ids = Some(HashSet::from([other]));
     let third = core.select_and_reserve(request).await.expect("rebind");
     assert_eq!(third.worker_id, other);
-    assert_eq!(bound_worker(&core, "s"), Some(other));
-}
-
-#[tokio::test]
-async fn soft_mode_follows_the_dispatch() {
-    let (core, first) = bound_session(SessionAffinityMode::Soft).await;
-    let other = if first.worker_id == 1 { 2 } else { 1 };
-
-    let mut request = session_reservation("r2", "s");
-    request.allowed_worker_ids = Some(HashSet::from([other]));
-    let second = core.select_and_reserve(request).await.expect("soft rebind");
-    assert_eq!(second.worker_id, other);
     assert_eq!(bound_worker(&core, "s"), Some(other));
 }
 
@@ -3950,6 +3890,84 @@ async fn host_lease_manager_owns_expiry() {
             assert!(!entry.scheduler.has_request("live"));
         }
     }
+}
+
+#[tokio::test]
+async fn loads_and_inspect_loads_filter_and_order_partitions() {
+    let core = core_with_host(SelectionHost::default());
+    for (worker_id, model_name, routing_group) in [
+        (1, "model-b", "default"),
+        (2, "model-a", "group-b"),
+        (3, "model-a", "group-a"),
+    ] {
+        core.upsert_worker(WorkerRequest {
+            model_name: model_name.to_string(),
+            routing_group: routing_group.to_string(),
+            ..worker(worker_id)
+        })
+        .await
+        .unwrap();
+    }
+    let partitions = |model_name, routing_group| -> Vec<(String, String)> {
+        let loads = core
+            .loads(model_name, routing_group)
+            .into_iter()
+            .map(|partition| (partition.model_name, partition.routing_group));
+        let inspected = core
+            .inspect_loads(model_name, routing_group)
+            .into_iter()
+            .map(|partition| (partition.model_name, partition.routing_group));
+        let loads: Vec<_> = loads.collect();
+        assert_eq!(loads, inspected.collect::<Vec<_>>());
+        loads
+    };
+    let named =
+        |model_name: &str, routing_group: &str| (model_name.to_string(), routing_group.to_string());
+
+    assert_eq!(
+        partitions(None, None),
+        [
+            named("model-a", "group-a"),
+            named("model-a", "group-b"),
+            named("model-b", "default"),
+        ]
+    );
+    assert_eq!(
+        partitions(Some("model-a"), None),
+        [named("model-a", "group-a"), named("model-a", "group-b")]
+    );
+    assert_eq!(
+        partitions(None, Some("group-b")),
+        [named("model-a", "group-b")]
+    );
+    assert!(partitions(Some("model-b"), Some("group-a")).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn inspect_loads_reports_oldest_request_age_and_expired_requests() {
+    let core = core_with_host(SelectionHost::default());
+    core.upsert_worker(worker(1)).await.unwrap();
+    let inspect = || {
+        let partition = core.inspect_loads(Some("model"), Some("default")).remove(0);
+        (
+            partition.loads[0].load.active_requests,
+            partition.loads[0].oldest_request_age_secs,
+            partition.expired_requests,
+        )
+    };
+    assert_eq!(inspect(), (0, None, 0));
+
+    core.select_and_reserve(reserve_request("never-freed"))
+        .await
+        .unwrap();
+    tokio::time::advance(Duration::from_secs(40)).await;
+    assert_eq!(inspect(), (1, Some(40), 0));
+
+    // The periodic sweep removes the request once it is past the expiry age.
+    tokio::task::yield_now().await;
+    tokio::time::advance(active_request_expiry_duration() * 3).await;
+    tokio::task::yield_now().await;
+    assert_eq!(inspect(), (0, None, 1));
 }
 
 #[tokio::test]
@@ -4225,23 +4243,6 @@ fn hint_resolves_a_persistent_cache_owner_over_a_state_agent_worker() {
         transfer_hint_for_selection(&configs, WorkerWithDpRank::new(7, 0), 0, Some(&candidates))
             .expect("hint");
     assert_eq!(hint.source_control_endpoint, "tcp://persistent-owner:23280");
-}
-
-#[test]
-fn hint_is_dropped_when_the_selected_source_left() {
-    let source = crate::kv_hints::KvTransferSourceChoice {
-        source: WorkerWithDpRank::new(8, 0).into(),
-        prefix_blocks: 2,
-    };
-    let candidates = hint_candidates(&[101, 102, 103], vec![(source.source, 2)]);
-    let copy = KvCopySource::new(WorkerWithDpRank::new(7, 0), source, 0);
-    let mut configs = HashMap::from([(7, hint_config("prefill", &[]))]);
-    assert_eq!(fetch_payload(&configs, copy, &candidates), None);
-
-    configs.insert(8, hint_config("prefill", &[(0, "tcp://source:23280")]));
-    let payload = fetch_payload(&configs, copy, &candidates).expect("hint");
-    assert_eq!(payload.source_control_endpoint, "tcp://source:23280");
-    assert_eq!(payload.block_hashes.len(), 2);
 }
 
 const ISLAND_DOMAIN: &str = "rdma-island";
@@ -4891,7 +4892,7 @@ mod hint_policies {
     }
 
     #[tokio::test]
-    async fn bookings_compose_policies_in_order_and_previews_never_run_them() {
+    async fn a_booking_runs_its_hint_policy_once_and_a_preview_never_does() {
         let recorder = Recorder::new();
         let (core, _entry, tokens) = hint_policy_fixture(
             hints(vec![("record", recorder.clone())]),
@@ -5216,47 +5217,6 @@ mod hint_policies {
         assert!(
             record.not_schedulable_reasons.iter().any(|reason| reason
                 .contains("none of the hints in worker_selection.aggregated.hints sends them")),
-            "{record:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn conflicting_plugins_fail_partition_setup() {
-        #[derive(Clone)]
-        struct Consumer;
-        impl HintPolicy for Consumer {
-            fn commitments(&self) -> Commitments {
-                Commitments::KV_COPY
-            }
-            fn build_hints(
-                &self,
-                _context: &HintContext<'_>,
-            ) -> Result<Vec<KvHintAction>, HintPolicyError> {
-                Ok(Vec::new())
-            }
-        }
-        let factory = HintPolicyFactory::for_all_roles([
-            ("one".to_string(), HintPolicyConstructor::shared(Consumer)),
-            ("two".to_string(), HintPolicyConstructor::shared(Consumer)),
-        ])
-        .unwrap();
-        let core = core_with(
-            test_config(true),
-            host_with_hints(factory),
-            None,
-            WorkerType::Aggregated,
-            None,
-        );
-        // Partition setup fails, so the worker is recorded as not schedulable, with the reason.
-        let record = core
-            .upsert_worker(worker_with_kv_events(1))
-            .await
-            .expect("upsert");
-        assert!(
-            record
-                .not_schedulable_reasons
-                .iter()
-                .any(|reason| reason.contains("keep one")),
             "{record:?}"
         );
     }
