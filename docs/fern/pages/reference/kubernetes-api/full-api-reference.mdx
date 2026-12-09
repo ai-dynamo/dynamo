@@ -10,11 +10,11 @@ subtitle: Full Kubernetes CRD + operator-config API reference, generated from th
 > [!WARNING]
 > **Auto-generated from source.** This page is regenerated from the Dynamo operator CRDs by `docs/fern/scripts/gen_kubernetes_api.py` and covers **every** type across all three API packages: the deprecated `nvidia.com/v1alpha1` surface, the supported `nvidia.com/v1beta1` surface, and the operator's own `operator.config.dynamo.nvidia.com/v1alpha1` configuration. The trimmed [DGD](dynamo-graph-deployment.mdx), [DGDR](dynamo-graph-deployment-request.mdx), and [DCD](dynamo-component-deployment.mdx) references cover only user-facing `v1beta1` fields. To edit the surface, change the Go types under `deploy/operator/api/` and let CI regenerate this page.
 
-Dynamo publishes 4 Kubernetes API packages with 229 typed CRD and config sections.
+Dynamo publishes 4 Kubernetes API packages with 230 typed CRD and config sections.
 
 <CardGroup cols={3}>
 <Card title="nvidia.com/v1alpha1" href="#nvidia-com-v1alpha1">75 types</Card>
-<Card title="nvidia.com/v1beta1" href="#nvidia-com-v1beta1">80 types</Card>
+<Card title="nvidia.com/v1beta1" href="#nvidia-com-v1beta1">81 types</Card>
 <Card title="nvidia.com/v1beta2" href="#nvidia-com-v1beta2">42 types</Card>
 <Card title="operator.config.dynamo.nvidia.com/v1alpha1" href="#operator-config-dynamo-nvidia-com-v1alpha1">32 types</Card>
 </CardGroup>
@@ -1426,8 +1426,8 @@ Routers send its requests.
 **Appears in:** [DynamoPoolRelaySpec](#dynamopoolrelayspec)
 
 <ParamField path="url" type="string" required={true}>
-URL is the root of the Global Discovery Service, an absolute HTTP(S) URL with a host.
-**Validation:** Required: \&#123;\&#125;
+URL is the root of the Global Discovery Service: an absolute HTTP(S) URL with a host and no user information, such as credentials, made only of the characters that RFC 3986 allows in a URL.
+**Validation:** MaxLength: 512  Pattern: `^[-A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%]+$`  Required: \&#123;\&#125;
 </ParamField>
 
 <ParamField path="region" type="string" required={true}>
@@ -1436,7 +1436,7 @@ Region is the region that the pool registers in, in the format of the topology.k
 </ParamField>
 
 <ParamField path="frontends" type="string array">
-Frontends are the HTTP(S) URLs that Global Routers send the pool's requests to, each absolute, with a host, made only of the characters that RFC 3986 allows in a URL, and with no comma. Only a Global Discovery Service that takes pools from registrations, rather than from MCS, needs them.
+Frontends are the HTTP(S) URLs that Global Routers send the pool's requests to, each absolute, with a host and no user information, made only of the characters that RFC 3986 allows in a URL, and with no comma. Only a Global Discovery Service that takes pools from registrations, rather than from MCS, needs them.
 **Validation:** MaxItems: 16  items:MaxLength: 512  items:Pattern: `^[-A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%]+$`  Optional: \&#123;\&#125;
 </ParamField>
 </Accordion>
@@ -2375,7 +2375,7 @@ RuntimeComponentName is an explicit Dynamo runtime component identity resolved f
 </ParamField>
 
 <ParamField path="gpuPowerLimitWatts" type="integer">
-GPUPowerLimitWatts is the effective per-GPU power limit propagated to the component's Pods. Omission means no power limit is configured.
+GPUPowerLimitWatts is the per-GPU power limit from workload template annotations, when present.
 **Validation:** Minimum: 1  Optional: \&#123;\&#125;
 </ParamField>
 
@@ -2765,7 +2765,7 @@ runtimeComponentName is an explicit Dynamo runtime component identity resolved f
 </ParamField>
 
 <ParamField path="gpuPowerLimitWatts" type="integer">
-gpuPowerLimitWatts is the effective per-GPU power limit propagated to the component's Pods. Omission means no power limit is configured.
+gpuPowerLimitWatts is the per-GPU power limit from workload template annotations, when present.
 **Validation:** Minimum: 1  Optional: \&#123;\&#125;
 </ParamField>
 
@@ -3905,6 +3905,12 @@ checkpoint configures container-image snapshotting and restore for this componen
 See [ComponentCheckpointConfig](#componentcheckpointconfig).
 **Validation:** Optional: \&#123;\&#125;
 </ParamField>
+
+<ParamField path="power" type="PowerSpec">
+power configures the runtime GPU power limit for a worker in a DynamoGraphDeployment.
+See [PowerSpec](#powerspec).
+**Validation:** Optional: \&#123;\&#125;
+</ParamField>
 </Accordion>
 
 <Accordion id="v1beta1-failoverspec" title="FailoverSpec">
@@ -4428,6 +4434,19 @@ score is the DGD-level scheduler placement score aggregated from relevant schedu
 state indicates placement score reporting state. See PlacementScoreState for the semantics of each value.
 See [PlacementScoreState](#v1beta1-placementscorestate).
 **Validation:** Enum: [Reported Partial Unsupported Unknown]  Optional: \&#123;\&#125;
+</ParamField>
+</Accordion>
+
+<Accordion id="powerspec" title="PowerSpec">
+PowerSpec configures runtime GPU power management for a worker component.
+
+
+**Kind:** `type`
+**Appears in:** [ExperimentalSpec](#experimentalspec)
+
+<ParamField path="limitWattsPerGPU" type="integer" required={true}>
+limitWattsPerGPU is the requested power limit in watts per GPU.
+**Validation:** Minimum: 1  Required: \&#123;\&#125;
 </ParamField>
 </Accordion>
 

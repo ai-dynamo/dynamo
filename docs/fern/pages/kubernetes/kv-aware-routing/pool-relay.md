@@ -131,8 +131,11 @@ spec:
 ```
 
 - `url` is the root of the Global Discovery Service, and is required. The API server accepts only
-  an absolute `http` or `https` URL with a host. The Relay parses the URL again when it starts, and
-  does not start with one that it cannot parse, such as a URL with a port above 65535.
+  an absolute `http` or `https` URL with a host, of at most 512 characters, made only of the
+  characters that RFC 3986 allows in a URL. It rejects a URL with user information, such as
+  `https://user:password@discovery:8080`, so that no credentials sit in plain text in the
+  `DynamoPoolRelay` or the Relay's Pod. The Relay parses the URL again when it starts, and does not
+  start with one that it cannot parse, such as a URL with a port above 65535.
 - `region` is the region that the pool registers in, and is required. The Global Discovery Service
   lists the pool in this region in every pool discovery mode. It has the format of a Kubernetes
   label value, like the `topology.kubernetes.io/region` label: 1 to 63 letters, digits, `-`, `_`
@@ -140,11 +143,11 @@ spec:
 - `frontends` are the HTTP(S) URLs that Global Routers send the pool's requests to. Only a Global
   Discovery Service run with `--pool-discovery registrations` needs them; with MCS, it finds the
   frontends through the imported frontend Services. The API server accepts only absolute `http` and
-  `https` URLs with a host, and rejects a frontend that is listed twice, contains a comma, or has a
-  character that RFC 3986 does not allow in a URL, such as white space or a non-ASCII letter: the
-  operator joins the frontends with commas, and the Relay splits them there. Like `url`, the Relay
-  parses each frontend again when it starts, and does not start with one that it cannot parse, such
-  as a URL with a port above 65535.
+  `https` URLs with a host and without user information, and rejects a frontend that is listed
+  twice, contains a comma, or has a character that RFC 3986 does not allow in a URL, such as white
+  space or a non-ASCII letter: the operator joins the frontends with commas, and the Relay splits
+  them there. Like `url`, the Relay parses each frontend again when it starts, and does not start
+  with one that it cannot parse, such as a URL with a port above 65535.
 - `clusterId` becomes the first part of the pool name. With MCS, it must be the name that MCS gives
   this cluster (see [Export to Other Clusters with MCS](#export-to-other-clusters-with-mcs)); with a
   Global Discovery Service run with `--pool-discovery registrations` and no MCS, any stable name
@@ -155,7 +158,8 @@ spec:
   `DYN_RELAY_ROUTING_POOL_REGION`, and `DYN_RELAY_ROUTING_POOL_FRONTENDS` are reserved. Without it,
   the operator sets none of them, so a relay that sets them in its `podTemplate` keeps working. To
   move such a relay to `globalDiscovery`, remove those entries from its `podTemplate` in the same
-  change, or the relay is invalid and its Deployment and Service are removed.
+  change. While one remains, `Ready` is `False` with reason `InvalidConfiguration`, and the operator
+  applies none of the change: the running Relay and its Service stay as they were.
 - Adding, changing, or removing `globalDiscovery` restarts the Relay's Pods.
 - `Ready` reports the Relay's listeners, not its registration. The Relay's health field
   `routing_pool_unregistered_reason` says why the pool is not registered; see

@@ -930,8 +930,25 @@ navigation:
         collapsed: true
         icon: layer-group
         slug: gpu-sharing
-        path: pages/use-cases/gpu-sharing/overview.mdx
-        contents: []
+        contents:
+          - page: Overview
+            path: pages/use-cases/gpu-sharing/overview.mdx
+          - page: When to Share a GPU
+            path: pages/use-cases/gpu-sharing/when-to-share-a-gpu.mdx
+          - section: Enable and Benchmark GPU Fractions
+            collapsed: open-by-default
+            skip-slug: true
+            contents:
+              - page: Size Model's Share of a GPU
+                slug: size-model-share
+                path: pages/use-cases/gpu-sharing/size-model-share.mdx
+              - page: Set Up GPU Sharing on Kubernetes
+                slug: set-up-gpu-sharing
+                path: pages/use-cases/gpu-sharing/set-up-gpu-sharing.mdx
+              - page: Benchmark GPU Fractions
+                path: pages/use-cases/gpu-sharing/benchmark-gpu-fractions.mdx
+              - page: Fault Isolation
+                path: pages/use-cases/gpu-sharing/fault-isolation.mdx
   - tab: recipes
     layout:
       # ==================== Model Recipes ====================

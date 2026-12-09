@@ -15,6 +15,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from _routed_engine_fakes import FakeRoutedEngine as _FakeRoutedEngine
 from _routed_engine_fakes import FakeRoutedItem
+from _routed_engine_fakes import reported_tokens as _reported_tokens
 from _thinking_parity import THINKING_PARITY_CASES
 from _tool_guidance_parity import (
     TOOL_GUIDANCE_PARITY_CASES,
@@ -2057,7 +2058,6 @@ async def test_include_reasoning_false_keeps_response_parser_active(
         request_id,
         request,
         dynamo_preproc,
-        tokens,
         vllm_preproc,
         post_processors,
         *,
@@ -2432,7 +2432,7 @@ async def _capture_rendered_reasoning_processors(
     captured = {}
 
     async def capture_generate_and_stream(
-        request_id, request, dynamo_preproc, tokens, vllm_preproc, post_processors, **_
+        request_id, request, dynamo_preproc, vllm_preproc, post_processors, **_
     ):
         captured["dynamo_preproc"] = dynamo_preproc
         captured["post"] = post_processors[0]
@@ -2644,14 +2644,21 @@ async def test_generator_inner_follows_rendered_glm_reasoning_state(
 @pytest.mark.asyncio
 @pytest.mark.core
 @pytest.mark.parametrize(
-    ("parser_name", "guidance", "backend_defers_grammar"),
+    ("parser_name", "guidance", "backend_defers_grammar", "include_reasoning"),
     [
-        (parser, guidance, defers)
+        (parser, guidance, defers, False)
         for parser in ("glm45", "glm47")
         for guidance in ("named", "required", "json")
         for defers in (False, True)
     ]
-    + [("qwen3", guidance, False) for guidance in ("named", "required")],
+    + [("qwen3", guidance, False, False) for guidance in ("named", "required")]
+    # Non-GLM parsers rely on the worker grammar policy alone (DYN-5947).
+    + [
+        (parser, guidance, True, False)
+        for parser in ("deepseek_v41", "qwen3")
+        for guidance in ("named", "required")
+    ]
+    + [("deepseek_v41", "required", True, True)],
 )
 @pytest.mark.parametrize("combined_chunk", [False, True], ids=["split", "combined"])
 @pytest.mark.filterwarnings(
@@ -2664,14 +2671,16 @@ async def test_guided_json_follows_worker_grammar_scheduling(
     parser_name,
     guidance,
     backend_defers_grammar,
+    include_reasoning,
     combined_chunk,
 ):
     """Immediate and delayed worker grammars must both preserve hidden tool calls."""
+    thinking = not parser_name.startswith("glm")
     request = {
         "model": MODEL,
         "messages": [{"role": "user", "content": "Hi"}],
-        "chat_template_kwargs": {"enable_thinking": parser_name == "qwen3"},
-        "include_reasoning": False,
+        "chat_template_kwargs": {"enable_thinking": thinking, "thinking": thinking},
+        "include_reasoning": include_reasoning,
         "stream": True,
     }
     answer = '{"city":"Paris"}'
@@ -2695,7 +2704,7 @@ async def test_guided_json_follows_worker_grammar_scheduling(
         parser_name,
         backend_defers_grammar,
     )
-    if parser_name != "qwen3":
+    if parser_name.startswith("glm") or backend_defers_grammar:
         assert metadata["reasoning_ended"] is (not backend_defers_grammar)
         assert post.reasoning_is_done is (not backend_defers_grammar)
     pieces = ["plan", "</think>", answer] if backend_defers_grammar else [answer]
@@ -2714,7 +2723,8 @@ async def test_guided_json_follows_worker_grammar_scheduling(
         )
         if choice:
             deltas.append(choice["delta"])
-    assert not any(delta.get("reasoning_content") for delta in deltas)
+    reasoning = "".join(delta.get("reasoning_content") or "" for delta in deltas)
+    assert reasoning == ("plan" if include_reasoning else "")
     calls = [call for delta in deltas for call in delta.get("tool_calls", [])]
     if guidance == "json":
         assert "".join(delta.get("content", "") for delta in deltas) == answer
@@ -2918,7 +2928,6 @@ async def _run_generate(
             request_id,
             request if request is not None else {"model": MODEL},
             preproc,
-            preproc["token_ids"],
             vllm_preproc,
             post_processors,
             mm_routing_info=mm_routing_info,
@@ -2927,87 +2936,67 @@ async def _run_generate(
     ]
 
 
+def _parsed_steps(items):
+    """The parsed steps among what the processor yielded (the rest are events)."""
+    return [item for item in items if item.get("_dynamo_parsed")]
+
+
+def _step_text(steps, index=0):
+    return "".join(
+        (step.get("delta") or {}).get("content", "")
+        for step in steps
+        if step["index"] == index
+    )
+
+
 class TestRoutedEnginePath:
     @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        "stream,stream_options,intermediate_usage",
-        [
-            (True, None, False),
-            (True, {"include_usage": True}, False),
-            (True, {"include_usage": True, "continuous_usage_stats": False}, False),
-            (True, {"include_usage": False, "continuous_usage_stats": True}, False),
-            (True, {"include_usage": True, "continuous_usage_stats": True}, True),
-            (False, None, True),
-        ],
-    )
-    async def test_stream_usage_options_with_sparse_backend_metadata(
-        self, vllm_processor_module, stream, stream_options, intermediate_usage
+    async def test_steps_carry_tokens_and_the_engine_usage_reports(
+        self, vllm_processor_module
     ):
+        """Dynamo computes usage from each step's tokens and the engine's reports."""
+        reports = [
+            {
+                "prompt_tokens": 3,
+                "completion_tokens": 1,
+                "total_tokens": 4,
+                "prompt_tokens_details": {"cached_tokens": 0},
+            },
+            {
+                "prompt_tokens": 4,
+                "completion_tokens": 4,
+                "total_tokens": 8,
+                "prompt_tokens_details": {"cached_tokens": 2},
+            },
+        ]
         responses = [
-            {
-                "token_ids": [101],
-                "completion_usage": {
-                    "prompt_tokens": 3,
-                    "completion_tokens": 1,
-                    "total_tokens": 4,
-                    "prompt_tokens_details": {"cached_tokens": 0},
-                },
-            },
+            {"token_ids": [101], "completion_usage": reports[0]},
             {"token_ids": [102, 103]},
-            {
-                "token_ids": [104],
-                "completion_usage": {
-                    "prompt_tokens": 4,
-                    "completion_tokens": 4,
-                    "total_tokens": 8,
-                    "prompt_tokens_details": {"cached_tokens": 2},
-                },
-            },
+            {"token_ids": [104], "completion_usage": reports[1]},
             {"token_ids": [105]},
             {"token_ids": [], "finish_reason": "stop"},
         ]
         processor = _make_processor(vllm_processor_module, _FakeRoutedEngine(responses))
-        chunks = await _run_generate(
-            processor,
-            _base_preproc(),
-            request={
-                "model": MODEL,
-                "stream": stream,
-                "stream_options": stream_options,
-            },
-        )
+        steps = _parsed_steps(await _run_generate(processor, _base_preproc()))
 
-        assert len(chunks) == 5
-        assert ["usage" in chunk["data"] for chunk in chunks] == [
-            intermediate_usage,
-            intermediate_usage,
-            intermediate_usage,
-            intermediate_usage,
-            not stream or bool((stream_options or {}).get("include_usage")),
+        assert [step.get("token_ids", []) for step in steps] == [
+            [101],
+            [102, 103],
+            [104],
+            [105],
+            [],
         ]
-        expected_counts = [(3, 1, 0), (3, 3, 0), (4, 4, 2), (4, 5, 2), (4, 5, 2)]
-        for chunk, (prompt, completion, cached) in zip(chunks, expected_counts):
-            if "usage" in chunk["data"]:
-                usage = chunk["data"]["usage"]
-                assert usage["prompt_tokens"] == prompt
-                assert usage["completion_tokens"] == completion
-                assert usage["total_tokens"] == prompt + completion
-                assert usage["prompt_tokens_details"] == {"cached_tokens": cached}
-        assert responses[0]["completion_usage"]["completion_tokens"] == 1
+        assert [step.get("completion_usage") for step in steps] == [
+            reports[0],
+            None,
+            reports[1],
+            None,
+            None,
+        ]
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        "stream,stream_options,usage_while_held",
-        [
-            (True, None, False),
-            (True, {"include_usage": True}, False),
-            (True, {"include_usage": True, "continuous_usage_stats": True}, True),
-            # Unary responses are aggregated; usage arrives with the final chunk.
-            (False, None, False),
-        ],
-    )
     async def test_stream_usage_retains_metadata_from_suppressed_chunk(
-        self, vllm_processor_module, stream, stream_options, usage_while_held
+        self, vllm_processor_module
     ):
         class SuppressFirstDelta(_FakePostProcessor):
             def __init__(self):
@@ -3039,32 +3028,22 @@ class TestRoutedEnginePath:
         chunks = await _run_generate(
             processor,
             _base_preproc(),
-            request={
-                "model": MODEL,
-                "stream": stream,
-                "stream_options": stream_options,
-            },
             post_processors={0: SuppressFirstDelta()},
         )
-        assert len(chunks) == 2
-        if usage_while_held:
-            held = chunks[0]["data"]
-            assert held["choices"] == []
-            assert held["usage"]["completion_tokens"] == 2
-            assert held["usage"]["total_tokens"] == 5
-            assert held["usage"]["prompt_tokens_details"] == {"cached_tokens": 2}
-            assert held["llm_metrics"]["output_tokens"] == 2
-            assert "event" not in chunks[0]
-        else:
-            assert "data" not in chunks[0]
-            assert chunks[0]["event"] == "llm_metrics"
-        # The last chunk is unfinished, so only continuous or unary usage is due.
-        assert ("usage" in chunks[1]["data"]) == (usage_while_held or not stream)
-        if "usage" in chunks[1]["data"]:
-            usage = chunks[1]["data"]["usage"]
-            assert usage["completion_tokens"] == 3
-            assert usage["total_tokens"] == 6
-            assert usage["prompt_tokens_details"] == {"cached_tokens": 2}
+        # The suppressed delta's tokens and the engine's report still count.
+        assert chunks[0] == {
+            "_dynamo_parsed": True,
+            "index": 0,
+            "token_ids": [101, 102],
+            "completion_usage": {
+                "prompt_tokens": 3,
+                "completion_tokens": 2,
+                "total_tokens": 5,
+                "prompt_tokens_details": {"cached_tokens": 2},
+            },
+        }
+        assert chunks[1]["delta"] == {"content": "x"}
+        assert chunks[1]["token_ids"] == [103]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -3197,13 +3176,12 @@ class TestRoutedEnginePath:
             ),
         )
         preproc = _base_preproc()
-        chunks = [
-            item["data"]
+        steps = [
+            item
             async for item in processor._generate_and_stream(
                 "request-id",
                 {"model": MODEL, **request_options},
                 preproc,
-                preproc["token_ids"],
                 SimpleNamespace(
                     sampling_params=SimpleNamespace(n=1),
                     request_id="vllm-request",
@@ -3211,12 +3189,10 @@ class TestRoutedEnginePath:
                 ),
                 {0: _FakePostProcessor()},
             )
-            if "data" in item
         ]
 
-        assert len(chunks) == 1
-        assert chunks[0]["choices"][0]["logprobs"] is None
-        assert "prompt_logprobs" not in chunks[0]
+        assert len(steps) == 1
+        assert steps[0]["logprobs"] is None
         assert not processor.output_processor.request_states
 
     @pytest.mark.asyncio
@@ -3244,21 +3220,22 @@ class TestRoutedEnginePath:
             ),
             pytest.param(("hello STOP",), "close", id="single-close"),
             pytest.param(("hello STOP", "world"), "close", id="one-stop-close"),
+            pytest.param(
+                ("hello STOP", "world"),
+                "metadata-other-choice",
+                id="one-stop-metadata-other-choice",
+            ),
+            pytest.param(("hello STOP tail",), "empty", id="tokens-after-stop-empty"),
         ],
     )
-    @pytest.mark.parametrize("usage_mode", ["stream", "unary"])
     async def test_local_stop_preserves_late_backend_outcome(
-        self, tokenizer, texts, backend_end, usage_mode
+        self, tokenizer, texts, backend_end
     ):
         import dynamo.frontend.vllm_processor as module
 
         request = {
             "model": MODEL,
             "messages": [{"role": "user", "content": "Hello"}],
-            "stream": usage_mode == "stream",
-            "stream_options": (
-                {"include_usage": True} if usage_mode == "stream" else None
-            ),
             "prompt_logprobs": 0,
             "nvext": {"extra_fields": ["prompt_logprobs"]},
         }
@@ -3303,7 +3280,18 @@ class TestRoutedEnginePath:
             }
             for index, text in enumerate(texts)
         ]
-        output_tokens = sum(len(frame["token_ids"]) for frame in frames)
+        # vLLM drops the tokens after a stop string it matches inside a frame.
+        output_tokens = sum(
+            len(
+                tokenizer.encode(
+                    text[: text.index("STOP") + len("STOP")]
+                    if "STOP" in text
+                    else text,
+                    add_special_tokens=False,
+                )
+            )
+            for text in texts
+        )
         frames.append(
             {"token_ids": tokenizer.encode(" hidden", add_special_tokens=False)}
         )
@@ -3313,7 +3301,10 @@ class TestRoutedEnginePath:
             )
         elif backend_end != "eof":
             terminal = {"token_ids": [], "finish_reason": "length"}
-            if backend_end == "metadata":
+            if backend_end == "metadata-other-choice":
+                # The worker's report arrives on the other choice's last frame.
+                terminal["index"] = 1
+            if backend_end.startswith("metadata"):
                 terminal["engine_data"] = {"prompt_logprobs": payload}
                 terminal["completion_usage"] = {
                     "prompt_tokens": 7,
@@ -3327,20 +3318,23 @@ class TestRoutedEnginePath:
             elif backend_end == "abort":
                 terminal["finish_reason"] = "cancelled"
             frames.append(terminal)
-        if len(texts) == 2:
+        if len(texts) == 2 and backend_end != "metadata-other-choice":
             frames.append({"index": 1, "token_ids": [], "finish_reason": "length"})
         engine = _FakeRoutedEngine(frames)
         processor = _make_processor(module, engine)
         processor.output_processor = module.OutputProcessor(tokenizer, log_stats=False)
         response_stream = processor._generate_and_stream(
-            "external", request, _base_preproc(), tokens, vllm_preproc, posts
+            "external", request, _base_preproc(), vllm_preproc, posts
         )
 
+        # The stopped choice's last step waits for the worker's prompt logprobs;
+        # its tokens are reported at once.
         first = await anext(response_stream)
-        assert first["event"] == "llm_metrics"
-        assert json.loads(first["comment"][0])["output_tokens"] == len(
-            frames[0]["token_ids"]
-        )
+        assert first == {
+            "_dynamo_parsed": True,
+            "index": 0,
+            "token_ids": frames[0]["token_ids"],
+        }
         assert engine.yielded == 1
         assert len(processor.output_processor.request_states) == len(texts) - 1
         if backend_end == "close":
@@ -3351,13 +3345,12 @@ class TestRoutedEnginePath:
 
         envelopes = [first] + [item async for item in response_stream]
         assert not processor.output_processor.request_states
-        chunks = [item["data"] for item in envelopes if "data" in item]
-        choices = [choice for chunk in chunks for choice in chunk["choices"]]
+        steps = _parsed_steps(envelopes)
         if backend_end in {"error", "error-finish", "error-dict-finish", "abort"}:
             assert envelopes[-1]["event"] == "error"
             if backend_end == "error-dict-finish":
                 assert envelopes[-1]["comment"] == ["backend disconnected"]
-            assert not any(c["finish_reason"] for c in choices)
+            assert not any(step.get("finish_reason") for step in steps)
             return
         expected_frames = len(frames)
         if backend_end == "metadata" and all("STOP" in text for text in texts):
@@ -3366,61 +3359,36 @@ class TestRoutedEnginePath:
             expected_frames -= len(texts) - 1
         assert engine.yielded == expected_frames
         for index, text in enumerate(texts):
-            output = [choice for choice in choices if choice["index"] == index]
-            assert "".join(
-                c["delta"].get("content", "") for c in output
-            ) == text.replace("STOP", "")
-            assert [c["finish_reason"] for c in output if c["finish_reason"]] == [
-                "stop" if "STOP" in text else "length"
-            ]
-        if usage_mode == "stream":
-            assert all("prompt_logprobs" not in chunk for chunk in chunks)
-        else:
+            assert _step_text(steps, index) == text.partition("STOP")[0]
             assert [
-                chunk["prompt_logprobs"]
-                for chunk in chunks
-                if "prompt_logprobs" in chunk
-            ] == ([payload] if backend_end == "metadata" else [])
-        metadata = [
-            chunk["nvext"]["prompt_logprobs"] for chunk in chunks if "nvext" in chunk
-        ]
-        assert metadata == ([payload] if backend_end == "metadata" else [])
-        if backend_end == "metadata":
-            terminal_chunks = [
-                chunk
-                for chunk in chunks
-                if any(choice["finish_reason"] for choice in chunk["choices"])
-            ]
-            assert terminal_chunks
-            for chunk in terminal_chunks:
-                assert chunk["usage"] == {
-                    "prompt_tokens": 7,
-                    "completion_tokens": output_tokens,
-                    "total_tokens": 7 + output_tokens,
-                    "prompt_tokens_details": {"cached_tokens": 0},
-                    "completion_tokens_details": {"reasoning_tokens": 0},
-                }
-            assert terminal["completion_usage"]["completion_tokens"] == 999
-            assert "completion_tokens_details" not in terminal["completion_usage"]
-        metrics = [
-            item["data"]["llm_metrics"]
-            if "data" in item
-            else json.loads(item["comment"][0])
-            for item in envelopes
-            if "llm_metrics" in item.get("data", {})
-            or item.get("event") == "llm_metrics"
-        ]
-        assert sum(metric["chunk_tokens"] for metric in metrics) == output_tokens
-        assert [metric["output_tokens"] for metric in metrics] == sorted(
-            metric["output_tokens"] for metric in metrics
+                step["finish_reason"]
+                for step in steps
+                if step["index"] == index and step.get("finish_reason")
+            ] == ["stop" if "STOP" in text else "length"]
+        # The worker's late report reaches Dynamo once, as the worker sent it,
+        # on the choice whose frame carried it.
+        metadata = backend_end.startswith("metadata")
+        assert [
+            (step["index"], step["engine_data"])
+            for step in steps
+            if "engine_data" in step
+        ] == (
+            [(terminal.get("index", 0), {"prompt_logprobs": payload})]
+            if metadata
+            else []
         )
+        assert [
+            step["completion_usage"] for step in steps if "completion_usage" in step
+        ] == ([terminal["completion_usage"]] if metadata else [])
+        # A choice's reasoning tokens are counted once, on the step that ends it.
+        assert all(
+            ("reasoning_tokens" in step) == ("finish_reason" in step) for step in steps
+        )
+        # Tokens after a local stop are not reported.
+        assert _reported_tokens(steps) == output_tokens
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("count", [None, 0])
-    @pytest.mark.parametrize("include_nvext", [False, True])
-    async def test_prompt_logprobs_survive_buffered_output(
-        self, vllm_processor_module, count, include_nvext
-    ):
+    async def test_prompt_logprobs_survive_buffered_output(self, vllm_processor_module):
         payload = [None, {"17": {"logprob": -0.25, "rank": 1}}]
         processor = _make_processor(
             vllm_processor_module,
@@ -3457,42 +3425,92 @@ class TestRoutedEnginePath:
                 return choice
 
         processor.output_processor = OutputProcessor()
-        request = {"model": MODEL}
-        if count is not None:
-            request["prompt_logprobs"] = count
-        if include_nvext:
-            request["nvext"] = {"extra_fields": ["prompt_logprobs"]}
         preproc = _base_preproc()
-        chunks = [
-            item["data"]
+        steps = [
+            item
             async for item in processor._generate_and_stream(
                 "prompt-logprobs",
-                request,
+                {"model": MODEL, "prompt_logprobs": 0},
                 preproc,
-                preproc["token_ids"],
                 SimpleNamespace(
                     sampling_params=SimpleNamespace(n=1),
                     request_id="vllm-prompt-logprobs",
                 ),
                 {0: BufferedPostProcessor()},
             )
-            if "data" in item
         ]
 
-        assert len(chunks) == 1
-        assert chunks[0].get("prompt_logprobs") == (
-            payload if count is not None else None
-        )
-        assert chunks[0].get("nvext", {}).get("prompt_logprobs") == (
-            payload if include_nvext else None
-        )
-        assert "prompt_logprobs" not in chunks[0]["choices"][0]
+        # The engine data arrives before the parser releases anything; Dynamo
+        # keeps its prompt logprobs for the chunk that ends the choice.
+        assert steps[0] == {
+            "_dynamo_parsed": True,
+            "index": 0,
+            "token_ids": [101],
+            "engine_data": {"prompt_logprobs": payload},
+        }
+        assert steps[1]["delta"] == {"content": "x"}
+        assert steps[1]["finish_reason"] == "stop"
+        assert len(steps) == 2
 
     @pytest.mark.asyncio
+    async def test_local_stop_in_the_workers_last_frame_is_the_reported_stop(
+        self, tokenizer
+    ):
+        """A stop string matched in the frame that also ends the worker's stream
+        is the reported stop, and the tokens after it are not reported."""
+        import dynamo.frontend.vllm_processor as module
+
+        request = {"model": MODEL, "messages": [{"role": "user", "content": "Hello"}]}
+        sampling_params = SamplingParams(
+            max_tokens=16, stop=["STOP"], output_kind=module.RequestOutputKind.DELTA
+        )
+        tokens = tokenizer.encode("Hello", add_special_tokens=False)
+        vllm_preproc = module.EngineCoreRequest(
+            request_id="internal",
+            external_req_id="external",
+            prompt_token_ids=tokens,
+            mm_features=None,
+            sampling_params=sampling_params,
+            pooling_params=None,
+            arrival_time=0.0,
+            lora_request=None,
+            cache_salt=None,
+            data_parallel_rank=None,
+        )
+        posts = {
+            0: StreamingPostProcessor(
+                tokenizer=tokenizer,
+                request_for_sampling=prepost_module.ChatCompletionRequest.model_validate(
+                    request
+                ),
+                sampling_params=sampling_params,
+                prompt_token_ids=tokens,
+                tool_parser=None,
+                reasoning_parser_class=None,
+                chat_template_kwargs={},
+            )
+        }
+        frame_ids = tokenizer.encode("hello STOP tail", add_special_tokens=False)
+        kept_ids = tokenizer.encode("hello STOP", add_special_tokens=False)
+        engine = _FakeRoutedEngine(
+            [{"token_ids": frame_ids, "finish_reason": "eos", "stop_reason": 2}]
+        )
+        processor = _make_processor(module, engine)
+        processor.output_processor = module.OutputProcessor(tokenizer, log_stats=False)
+
+        steps = [
+            step
+            async for step in processor._generate_and_stream(
+                "external", request, _base_preproc(), vllm_preproc, posts
+            )
+        ]
+
+        assert sum((step.get("token_ids") or [] for step in steps), []) == kept_ids
+        last = steps[-1]
+        assert last["finish_reason"] == "stop"
+        assert last["stop_reason"] == "STOP"
+
     @pytest.mark.parametrize("late_prompt_logprobs", [None, "metadata", "eof"])
-    @pytest.mark.parametrize(
-        "usage_mode", ["unary", "stream", "continuous", "stream-default", "no-usage"]
-    )
     @pytest.mark.parametrize(
         "n,other_request,backend_usage,natural_finish_first",
         [
@@ -3518,10 +3536,9 @@ class TestRoutedEnginePath:
         backend_usage,
         natural_finish_first,
         late_prompt_logprobs,
-        usage_mode,
         real_vllm_processor_module,
     ):
-        """Stopped choices must not inflate usage, even when the worker sends it."""
+        """Stopped choices must not inflate the reported tokens."""
         module = real_vllm_processor_module
 
         sampling_params = SamplingParams(
@@ -3609,12 +3626,7 @@ class TestRoutedEnginePath:
             )
             for index in range(n)
         }
-        request_data = {"model": MODEL, "stream": usage_mode != "unary"}
-        if usage_mode in {"stream", "continuous", "no-usage"}:
-            request_data["stream_options"] = {
-                "include_usage": usage_mode != "no-usage",
-                "continuous_usage_stats": usage_mode != "stream",
-            }
+        request_data = {"model": MODEL}
         if late_prompt_logprobs:
             request_data.update(
                 prompt_logprobs=0,
@@ -3623,52 +3635,37 @@ class TestRoutedEnginePath:
         chunks = [
             chunk
             async for chunk in processor._generate_and_stream(
-                "local-stop", request_data, {}, [1], vllm_request, posts
+                "local-stop", request_data, {}, vllm_request, posts
             )
         ]
 
         assert routed_engine.yielded == expected_chunks
-        data = [chunk["data"] for chunk in chunks if "data" in chunk]
-        choices = [choice for frame in data for choice in frame["choices"]]
+        steps = _parsed_steps(chunks)
+        assert steps == chunks
+        assert {index: _step_text(steps, index) for index in range(n)} == (
+            {0: "hello ", 1: "other answer"} if n > 1 else {0: "hello "}
+        )
         assert {
-            index: "".join(
-                choice["delta"].get("content", "")
-                for choice in choices
-                if choice["index"] == index
-            )
-            for index in range(n)
-        } == ({0: "hello ", 1: "other answer"} if n > 1 else {0: "hello "})
-        assert {
-            choice["index"]: choice["finish_reason"]
-            for choice in choices
-            if choice["finish_reason"]
+            step["index"]: step["finish_reason"]
+            for step in steps
+            if step.get("finish_reason")
         } == ({0: "stop", 1: "length"} if n > 1 else {0: "stop"})
-        if usage_mode in {"stream-default", "no-usage"}:
-            assert all("usage" not in frame for frame in data)
-        else:
-            assert data[-1]["usage"]["completion_tokens"] == expected_tokens
-            assert data[-1]["usage"]["prompt_tokens"] == expected_prompt_tokens
-            assert (
-                data[-1]["usage"]["total_tokens"]
-                == expected_prompt_tokens + expected_tokens
-            )
-            if backend_usage:
-                assert data[-1]["usage"]["prompt_tokens_details"] == {
-                    "cached_tokens": 64
-                }
-        assert [
-            frame["nvext"]["prompt_logprobs"] for frame in data if "nvext" in frame
-        ] == ([prompt_payload] if late_prompt_logprobs == "metadata" else [])
-        metrics = [
-            chunk["data"]["llm_metrics"]
-            if "data" in chunk
-            else json.loads(chunk["comment"][0])
-            for chunk in chunks
-            if "llm_metrics" in chunk.get("data", {})
-            or chunk.get("event") == "llm_metrics"
+        assert _reported_tokens(steps) == expected_tokens
+        # The worker's reports reach Dynamo as sent: it takes the prompt count
+        # and details from them, and counts completion tokens from the steps.
+        reports = [
+            step["completion_usage"] for step in steps if "completion_usage" in step
         ]
-        assert metrics[-1]["output_tokens"] == expected_tokens
-        assert sum(metric["chunk_tokens"] for metric in metrics) == expected_tokens
+        if backend_usage:
+            assert reports[0]["prompt_tokens"] == expected_prompt_tokens
+            assert reports[0]["prompt_tokens_details"] == {"cached_tokens": 64}
+        else:
+            assert reports == []
+        assert [step["engine_data"] for step in steps if "engine_data" in step] == (
+            [{"prompt_logprobs": prompt_payload}]
+            if late_prompt_logprobs == "metadata"
+            else []
+        )
         assert set(processor.output_processor.request_states) == (
             {"unrelated"} if other_request else set()
         )
@@ -3768,7 +3765,6 @@ class TestRoutedEnginePath:
                 "request-id",
                 {"model": MODEL},
                 preproc,
-                preproc["token_ids"],
                 vllm_preproc,
                 {0: _FakePostProcessor()},
                 mm_routing_info=None,
@@ -3804,44 +3800,28 @@ class TestRoutedEnginePath:
         }
 
     @pytest.mark.asyncio
-    async def test_routed_stream_produces_openai_chunks(self, vllm_processor_module):
+    async def test_routed_stream_yields_parsed_steps(self, vllm_processor_module):
         routed_engine = _FakeRoutedEngine(
             [{"token_ids": [101], "index": 0, "finish_reason": None}]
         )
         processor = _make_processor(vllm_processor_module, routed_engine)
 
-        chunks = await _run_generate(processor, _base_preproc())
+        steps = await _run_generate(processor, _base_preproc())
 
-        assert len(chunks) == 1
-        envelope = chunks[0]
-
-        assert envelope["_dynamo_annotated"] is True
-        assert envelope["data"] == {
-            "id": "chatcmpl-request-id",
-            "choices": [
-                {
-                    "index": 0,
-                    "delta": {"content": "x"},
-                    "finish_reason": None,
-                    "logprobs": None,
-                }
-            ],
-            "created": envelope["data"]["created"],
-            "model": MODEL,
-            "object": "chat.completion.chunk",
-            "llm_metrics": {
-                "input_tokens": 3,
-                "output_tokens": 1,
-                "chunk_tokens": 1,
-            },
-        }
-
-        assert "event" not in envelope
-        assert "comment" not in envelope
+        # Dynamo builds the chunk: the step has no id, usage or metrics.
+        assert steps == [
+            {
+                "_dynamo_parsed": True,
+                "index": 0,
+                "delta": {"content": "x"},
+                "logprobs": None,
+                "token_ids": [101],
+            }
+        ]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("context_id", ["ctx-123", None])
-    async def test_routed_stream_keeps_caller_request_id(
+    async def test_routed_stream_passes_the_caller_context(
         self, vllm_processor_module, context_id
     ):
         routed_engine = _FakeRoutedEngine(
@@ -3852,66 +3832,15 @@ class TestRoutedEnginePath:
         )
         processor = _make_processor(vllm_processor_module, routed_engine)
 
-        chunks = await _run_generate(
+        steps = await _run_generate(
             processor,
             _base_preproc(),
             request_id="resolved-request",
             context=_FakeContext(context_id),
         )
 
-        assert [chunk["data"]["id"] for chunk in chunks] == [
-            "chatcmpl-resolved-request",
-            "chatcmpl-resolved-request",
-        ]
+        assert len(steps) == 2
         assert routed_engine.kwargs[0]["context"].id() == context_id
-
-    @pytest.mark.asyncio
-    async def test_routed_stream_emits_multimodal_counts(self, vllm_processor_module):
-        # The Rust postprocessor is bypassed on this path, so the processor must
-        # emit per-request multimodal content-part counts itself.
-        routed_engine = _FakeRoutedEngine(
-            [{"token_ids": [101], "index": 0, "finish_reason": None}]
-        )
-        processor = _make_processor(vllm_processor_module, routed_engine)
-
-        request = {
-            "model": MODEL,
-            "messages": [
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": "compare"},
-                        {"type": "image_url", "image_url": {"url": "http://x/a.png"}},
-                        {"type": "image_url", "image_url": {"url": "http://x/b.png"}},
-                        {"type": "video_url", "video_url": {"url": "http://x/c.mp4"}},
-                    ],
-                }
-            ],
-        }
-        preproc = _base_preproc()
-        chunks = [
-            item
-            async for item in processor._generate_and_stream(
-                "request-id",
-                request,
-                preproc,
-                preproc["token_ids"],
-                SimpleNamespace(
-                    sampling_params=SimpleNamespace(n=1),
-                    request_id="vllm-request",
-                    external_req_id=None,
-                ),
-                {0: _FakePostProcessor()},
-                mm_routing_info=None,
-                context=None,
-            )
-        ]
-
-        metrics = chunks[0]["data"]["llm_metrics"]
-        assert metrics["image_count"] == 2
-        assert metrics["video_count"] == 1
-        # audio has zero parts, so the key is omitted from the emitted metrics.
-        assert metrics.get("audio_count") is None
 
 
 OBJECT_TYPED_TOOL_REQUEST = {
@@ -4919,6 +4848,182 @@ class TestToolCallGuidedDecoding:
         assert function["name"] == "get_weather"
         assert json.loads(function["arguments"]) == {"city": "Paris"}
 
+    # poolside_v1 declines JSON guidance for forced choices, so nothing constrains
+    # the native call's name; a named choice must still expose only that tool.
+    @pytest.mark.parametrize("stream_response", [False, True], ids=["batch", "stream"])
+    @pytest.mark.parametrize(
+        "selected, generated",
+        [
+            ("get_weather", ["get_weather", "search_books"]),
+            ("get_weather", ["search_books", "get_weather", "search_books"]),
+            ("get_weather", ["search_books", "get_weather", "get_weather"]),
+            ("search_books", ["get_weather"]),
+            (None, ["search_books", "get_weather"]),
+        ],
+        ids=["selected_first", "selected_second", "dense", "none_selected", "auto"],
+    )
+    def test_named_choice_drops_other_native_tool_calls(
+        self, tokenizer, selected, generated, stream_response
+    ):
+        from openai.lib.streaming.chat import ChatCompletionStreamState
+        from openai.types.chat import ChatCompletionChunk
+        from vllm.tool_parsers.poolside_v1_tool_parser import PoolsideV1ToolParser
+
+        arguments = {"get_weather": {"city": "Paris"}, "search_books": {"query": "x"}}
+        search_tool = {
+            "type": "function",
+            "function": {
+                "name": "search_books",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"query": {"type": "string"}},
+                },
+            },
+        }
+        request = self._request(
+            tokenizer,
+            tools=[TOOL_REQUEST["tools"][0], search_tool],
+            tool_choice=(
+                {"type": "function", "function": {"name": selected}}
+                if selected
+                else "auto"
+            ),
+        )
+        parser = PoolsideV1ToolParser(tokenizer, request.tools)
+        assert not parser.supports_required_and_named
+        native_output = "".join(
+            f"<tool_call>{name}\n"
+            + "".join(
+                f"<arg_key>{key}</arg_key><arg_value>{value}</arg_value>"
+                for key, value in arguments[name].items()
+            )
+            + "</tool_call>"
+            for name in generated
+        )
+        post = StreamingPostProcessor(
+            tokenizer=tokenizer,
+            request_for_sampling=request,
+            sampling_params=SamplingParams(),
+            prompt_token_ids=[],
+            tool_parser=parser,
+            reasoning_parser_class=None,
+            chat_template_kwargs={},
+            stream_response=stream_response,
+        )
+        # Small text pieces split markers, names and arguments across chunks.
+        pieces = [native_output[i : i + 5] for i in range(0, len(native_output), 5)]
+        choices = []
+        for position, piece in enumerate(pieces):
+            choice = post.process_output(
+                SimpleNamespace(
+                    index=0,
+                    text=piece,
+                    token_ids=[],
+                    finish_reason="stop" if position == len(pieces) - 1 else None,
+                    logprobs=None,
+                )
+            )
+            if choice is not None:
+                choices.append(choice)
+
+        expected = [name for name in generated if selected in (None, name)]
+        emitted = [
+            call for choice in choices for call in choice["delta"].get("tool_calls", [])
+        ]
+        assert {call["index"] for call in emitted} == set(range(len(expected)))
+        assert all(
+            call["function"]["name"] in expected
+            for call in emitted
+            if call.get("function", {}).get("name")
+        )
+        assert not any(choice["delta"].get("content") for choice in choices)
+        assert choices[-1]["finish_reason"] == ("tool_calls" if expected else "stop")
+
+        state = ChatCompletionStreamState()
+        for choice in choices:
+            state.handle_chunk(
+                ChatCompletionChunk(
+                    id="test",
+                    created=0,
+                    model=MODEL,
+                    object="chat.completion.chunk",
+                    choices=[choice],
+                )
+            )
+        calls = state.current_completion_snapshot.choices[0].message.tool_calls or []
+        assert [call.function.name for call in calls] == expected
+        assert [json.loads(call.function.arguments) for call in calls] == [
+            arguments[name] for name in expected
+        ]
+
+    def test_named_choice_holds_arguments_sent_before_the_name(self, tokenizer):
+        def call(index, name=None, arguments=None):
+            return prepost_module.DeltaToolCall(
+                index=index,
+                id=f"call_{index}" if name else None,
+                type="function" if name else None,
+                function=prepost_module.DeltaFunctionCall(
+                    name=name, arguments=arguments
+                ),
+            )
+
+        # Each call's arguments start before its name arrives; index 1 calls
+        # another tool and must be dropped with its early fragment.
+        script = iter(
+            [
+                [call(0, arguments='{"city": ')],
+                [call(0, name="get_weather")],
+                [call(0, arguments='"Paris"}'), call(1, arguments='{"query": ')],
+                [call(1, name="search_books"), call(1, arguments='"x"}')],
+            ]
+        )
+
+        class ScriptedParser(_PassthroughStreamingToolParser):
+            def extract_tool_calls_streaming(self, **kwargs):
+                return prepost_module.DeltaMessage(tool_calls=next(script))
+
+        request = self._request(
+            tokenizer,
+            tool_choice={"type": "function", "function": {"name": "get_weather"}},
+        )
+        post = StreamingPostProcessor(
+            tokenizer=tokenizer,
+            request_for_sampling=request,
+            sampling_params=SamplingParams(),
+            prompt_token_ids=[],
+            tool_parser=ScriptedParser(tokenizer),
+            reasoning_parser_class=None,
+            chat_template_kwargs={},
+        )
+        emitted = []
+        for position in range(4):
+            choice = post.process_output(
+                SimpleNamespace(
+                    index=0,
+                    text="x",
+                    token_ids=[],
+                    finish_reason="stop" if position == 3 else None,
+                    logprobs=None,
+                )
+            )
+            if choice is not None:
+                emitted.extend(choice["delta"].get("tool_calls", []))
+
+        assert {tool_call["index"] for tool_call in emitted} == {0}
+        names = [tool_call["function"].get("name") for tool_call in emitted]
+        assert [name for name in names if name] == ["get_weather"]
+        arguments = "".join(
+            tool_call["function"].get("arguments") or "" for tool_call in emitted
+        )
+        assert json.loads(arguments) == {"city": "Paris"}
+
+    def test_drop_warning_bounds_model_generated_tool_names(self):
+        # Markup parsers take everything up to a delimiter as the name.
+        assert prepost_module._tool_name_for_log("search_books") == "'search_books'"
+        logged = prepost_module._tool_name_for_log("x" * 10_000)
+        assert len(logged) < 100
+        assert logged.endswith("(10000 chars)")
+
     def test_structural_tag_builder_error_uses_forced_json_fallback(self, tokenizer):
         class RaisingParser(_FakeStructuralTagParser):
             def get_structural_tag(self, request, *, reasoning=False):
@@ -5878,12 +5983,6 @@ class TestReasoningTokenAccounting:
             logprobs=None,
         )
 
-    @staticmethod
-    def _annotator(*posts):
-        from dynamo.frontend.vllm_processor import _ReasoningUsageAnnotator
-
-        return _ReasoningUsageAnnotator({i: p for i, p in enumerate(posts)})
-
     # -- streaming classification ------------------------------------------
 
     def test_streaming_counts_reasoning_only_not_the_answer(self, tokenizer):
@@ -5917,8 +6016,6 @@ class TestReasoningTokenAccounting:
         assert choice is None or "reasoning_content" not in (choice.get("delta") or {})
         # ...but the tokens are accounted anyway.
         assert post.reasoning_token_total == 3
-        annotated = self._annotator(post).annotate({"completion_tokens": 10})
-        assert annotated["completion_tokens_details"]["reasoning_tokens"] == 3
 
     # -- P1 #2: survive non-streaming tool buffering ------------------------
 
@@ -5933,8 +6030,6 @@ class TestReasoningTokenAccounting:
         post.process_output(self._out("</think>answer", [3], finish_reason="stop"))
 
         assert post.reasoning_token_total > 0
-        annotated = self._annotator(post).annotate({"completion_tokens": 20})
-        assert annotated["completion_tokens_details"]["reasoning_tokens"] > 0
 
     def test_non_streaming_buffering_counts_even_when_suppressed(self, tokenizer):
         """Both projections at once: buffered AND include_reasoning=false."""
@@ -6038,49 +6133,6 @@ class TestReasoningTokenAccounting:
         for tid in ids:
             post.process_output(self._out(tokenizer.decode([tid]), [tid]))
         assert post.reasoning_token_total == native == 1
-
-    # -- annotation ---------------------------------------------------------
-
-    def test_total_sums_across_choices(self, tokenizer):
-        a, b = self._post(tokenizer), self._post(tokenizer)
-        a.process_output(self._out("x", [1, 2]))
-        b.process_output(self._out("y", [3, 4, 5]))
-        assert self._annotator(a, b).total == 5
-
-    def test_annotate_fills_when_absent_and_does_not_mutate_input(self, tokenizer):
-        post = self._post(tokenizer)
-        post.process_output(self._out("x", [1, 2]))
-        usage = {"completion_tokens": 100}
-        out = self._annotator(post).annotate(usage)
-        assert out["completion_tokens_details"]["reasoning_tokens"] == 2
-        assert "completion_tokens_details" not in usage
-
-    def test_annotate_preserves_a_positive_backend_value(self, tokenizer):
-        post = self._post(tokenizer)
-        post.process_output(self._out("x", [1, 2]))
-        usage = {"completion_tokens_details": {"reasoning_tokens": 7}}
-        annotated = self._annotator(post).annotate(usage)
-        assert annotated["completion_tokens_details"]["reasoning_tokens"] == 7
-
-    def test_annotate_replaces_a_zero_backend_value(self, tokenizer):
-        post = self._post(tokenizer)
-        post.process_output(self._out("x", [1, 2]))
-        usage = {"completion_tokens_details": {"reasoning_tokens": 0}}
-        annotated = self._annotator(post).annotate(usage)
-        assert annotated["completion_tokens_details"]["reasoning_tokens"] == 2
-
-    @pytest.mark.parametrize("backend", [-1, -100, None, "7"])
-    def test_annotate_replaces_a_non_positive_backend_value(self, tokenizer, backend):
-        """Only a POSITIVE backend count is authoritative.
-
-        -1 is truthy, so a plain falsiness check preserved it and reported a
-        negative reasoning_tokens to the client.
-        """
-        post = self._post(tokenizer)
-        post.process_output(self._out("x", [1, 2]))
-        usage = {"completion_tokens_details": {"reasoning_tokens": backend}}
-        annotated = self._annotator(post).annotate(usage)
-        assert annotated["completion_tokens_details"]["reasoning_tokens"] == 2
 
 
 def test_sampling_logprobs_count_accepts_chat_bool(vllm_processor_module):
@@ -7215,6 +7267,84 @@ class TestBufferedToolPathReasoningSplit:
 
         assert content == '{"city":"Paris"}'
         assert reasoning == "Reasoning here."
+
+    @pytest.mark.parametrize("single_token_chunks", [0, 5])
+    def test_json_fallback_after_deferred_grammar_with_one_token_parser(
+        self, tokenizer, single_token_chunks
+    ):
+        """Forced-tool JSON after reasoning must not stream through hunyuan_a13b.
+
+        The worker starts the grammar after reasoning, so the reasoning parser
+        splits the output; a multi-token chunk must not reach its one-token
+        streaming split.
+        """
+        pieces = [
+            (14023, "<"),
+            (771, "think"),
+            (397, ">\n"),
+            (1000, "Reasoning"),
+            (1001, " here."),
+            (198, "\n"),
+            (524, "</"),
+            (27963, "think"),
+            (397, ">\n"),
+            (27, "<"),
+            (9399, "answer"),
+            (397, ">\n"),
+            (2000, '[{"name":"get_weather",'),
+            (2001, '"parameters":{"city":"Paris"}}]'),
+            (198, "\n"),
+            (524, "</"),
+            (9399, "answer"),
+            (29, ">"),
+        ]
+        request = SimpleNamespace(
+            include_reasoning=True,
+            tool_choice="required",
+            parallel_tool_calls=None,
+            tools=None,
+            model_fields=frozenset(),
+        )
+        post = StreamingPostProcessor(
+            tokenizer=tokenizer,
+            request_for_sampling=request,
+            sampling_params=SamplingParams(),
+            prompt_token_ids=tokenizer.encode(
+                "<|im_start|>assistant\n", add_special_tokens=False
+            ),
+            tool_parser=None,
+            reasoning_parser_class=ReasoningParserManager.get_reasoning_parser(
+                "hunyuan_a13b"
+            ),
+            chat_template_kwargs={},
+            response_reasoning_ended=False,
+            uses_dynamo_json_tool_call_fallback=True,
+            backend_defers_grammar=True,
+            tool_catalog_names=frozenset({"get_weather"}),
+        )
+        chunks = [[piece] for piece in pieces[:single_token_chunks]]
+        chunks.append(pieces[single_token_chunks:])
+        deltas = []
+        for n, chunk in enumerate(chunks):
+            choice = post.process_output(
+                SimpleNamespace(
+                    index=0,
+                    text="".join(text for _, text in chunk),
+                    token_ids=[token_id for token_id, _ in chunk],
+                    finish_reason="stop" if n == len(chunks) - 1 else None,
+                    logprobs=None,
+                )
+            )
+            if choice:
+                deltas.append(choice["delta"])
+
+        assert not any(delta.get("content") for delta in deltas)
+        assert "".join(d.get("reasoning_content") or "" for d in deltas) == (
+            "Reasoning here."
+        )
+        calls = [call for delta in deltas for call in delta.get("tool_calls", [])]
+        assert [call["function"]["name"] for call in calls] == ["get_weather"]
+        assert json.loads(calls[0]["function"]["arguments"]) == {"city": "Paris"}
 
 
 @pytest.mark.parametrize(
