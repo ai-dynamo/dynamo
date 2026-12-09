@@ -3506,7 +3506,9 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
     ):
         if return_weight_versions and not self._weight_attribution_ready:
             raise InvalidArgument("vLLM worker has no committed weight-version label")
-        attribution_epoch = self._weight_attribution_epoch
+        attribution_epoch = (
+            self._weight_attribution_epoch if return_weight_versions else None
+        )
         try:
             # Log LoRA usage for this generation (debug level to avoid log spam)
             self._log_with_lora_context(
