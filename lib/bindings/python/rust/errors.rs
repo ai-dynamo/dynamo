@@ -13,7 +13,7 @@
 
 pub use dynamo_error::http::error_class_for_http_status;
 use dynamo_preprocessor::media::{IMAGE_FETCH_FORBIDDEN_MESSAGE, IMAGE_FETCH_NOT_FOUND_MESSAGE};
-use dynamo_runtime::error::{BackendError, DynamoError, ErrorClass, ErrorReason, RetryHint};
+use dynamo_runtime::error::{BackendError, DynamoError, ErrorClass, RetryHint};
 use dynamo_runtime::protocols::annotated::Annotated;
 use pyo3::prelude::*;
 use pyo3::types::PyModule;
@@ -181,9 +181,10 @@ pub(crate) fn worker_unavailable_to_dynamo(py: Python<'_>, err: &PyErr) -> Optio
 }
 
 // Raised by a disaggregated decode worker that could not load the KV cache its
-// prefill worker staged. It is a `Disconnected` with its own reason, so the
-// frontend migrates the request and the router excludes the prefill worker
-// rather than this healthy decode worker.
+// prefill worker staged. It stays a plain `Disconnected` on the wire, so every
+// frontend migrates the request. The added retry hint lets a KV-routing
+// frontend exclude the prefill worker rather than this healthy decode worker;
+// readers that do not know the hint drop it.
 pyo3::create_exception!(dynamo._core, KvTransferFailed, Disconnected);
 
 pub(crate) fn kv_transfer_failed_to_dynamo(py: Python<'_>, err: &PyErr) -> Option<DynamoError> {
@@ -198,8 +199,8 @@ pub(crate) fn kv_transfer_failed_to_dynamo(py: Python<'_>, err: &PyErr) -> Optio
     Some(
         DynamoError::builder()
             .error_type(ErrorClass::Backend(BackendError::Disconnected))
-            .reason(ErrorReason::new(ErrorReason::KV_TRANSFER_FAILED).expect("registered reason"))
             .message(message)
+            .retry_hint(RetryHint::KvTransferFailed)
             .build(),
     )
 }

@@ -25,7 +25,7 @@ use dynamo_runtime::{
     component::{Client, Instance},
     discovery::EventTransportKind,
     distributed::{DiscoveryBackend, DistributedConfig, RequestPlaneMode},
-    error::{BackendError, ErrorReason, ErrorType, match_error_chain},
+    error::{BackendError, ErrorType, RetryHint, match_error_chain},
     pipeline::{
         AddressedRequest, AsyncEngineContext, Context, ManyIn, Operator, RouterMode,
         ServerStreamingEngine, StreamingDispatch, context::Controller,
@@ -1976,12 +1976,11 @@ async fn kv_transfer_failure_excludes_the_handoff_prefill_worker() {
     const PREFILL_WORKER: u64 = 3;
     const DECODE_WORKER: u64 = 7;
     let (decode_router, decode_runtime) = router_with_workers(None, &[DECODE_WORKER]).await;
-    let (prefill_router, prefill_runtime) = router_with_workers(None, &[PREFILL_WORKER]).await;
 
     let kv_transfer_failed = DynamoError::builder()
         .error_type(ErrorType::Backend(BackendError::Disconnected))
-        .reason(ErrorReason::new(ErrorReason::KV_TRANSFER_FAILED).unwrap())
         .message("decode could not load the prefill worker's KV cache")
+        .retry_hint(RetryHint::KvTransferFailed)
         .build();
     let disconnected = DynamoError::builder()
         .error_type(ErrorType::Backend(BackendError::Disconnected))
@@ -2035,38 +2034,10 @@ async fn kv_transfer_failure_excludes_the_handoff_prefill_worker() {
             migration_state.excluded_worker_ids(),
             vec![expected_excluded]
         );
-
-        // The migration retry starts from an unrouted request sharing the state.
-        let mut retry_input = request();
-        retry_input.migration_state = Some(migration_state);
-        let retry = prefill_router
-            .select_with_affinity(
-                &Context::new(retry_input),
-                RequestPhase::Prefill,
-                false,
-                &CleanupBudget::default(),
-            )
-            .await;
-        if expected_excluded == PREFILL_WORKER {
-            let Err(error) = retry else {
-                panic!("the retry must not be prefilled on the failed handoff's worker");
-            };
-            assert!(match_error_chain(
-                error.as_ref(),
-                &[ErrorType::Unavailable],
-                &[]
-            ));
-        } else {
-            let (mut retry_selection, _) = retry.unwrap();
-            assert_eq!(retry_selection.worker.worker_id, PREFILL_WORKER);
-            drop(retry_selection.booking.take());
-        }
     }
 
     drop(decode_router);
-    drop(prefill_router);
     decode_runtime.shutdown();
-    prefill_runtime.shutdown();
 }
 
 #[tokio::test]

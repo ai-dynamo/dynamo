@@ -31,7 +31,7 @@ use dynamo_kv_indexer::host::{
 use dynamo_kv_router::plugins::experimental::decode_progress::DECODE_PROGRESS;
 use dynamo_router_protocol::worker::WorkerWithDpRank;
 use dynamo_runtime::{
-    error::{DynamoError, ErrorReason},
+    error::{DynamoError, RetryHint},
     metrics::frontend_perf::{STAGE_DISPATCH, StageGuard},
     pipeline::OccupancyReservation,
     protocols::annotated::Annotated,
@@ -784,7 +784,7 @@ impl RequestGuard {
         let worker_id = match self.handoff_prefill_worker_id {
             Some(prefill_worker_id)
                 if error.as_ref().is_some_and(|error| {
-                    error.reason().as_str() == ErrorReason::KV_TRANSFER_FAILED
+                    error.retry_hint() == Some(RetryHint::KvTransferFailed)
                 }) =>
             {
                 prefill_worker_id
