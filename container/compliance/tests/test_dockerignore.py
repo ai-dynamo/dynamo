@@ -42,10 +42,19 @@ def _go_manifests_under_deploy() -> list[str]:
     )
 
 
+def _is_build_context_copy() -> bool:
+    # The root .dockerignore leaves out .git and container/context.yaml. Every
+    # source tree, a checkout or a source archive, has container/context.yaml.
+    return (
+        not (REPO_ROOT / ".git").exists()
+        and not (REPO_ROOT / "container" / "context.yaml").exists()
+    )
+
+
 def test_dockerignore_excludes_uncompiled_sources() -> None:
-    if (REPO_ROOT / ".git").exists():
-        # Source checkout: the rules exist, and no rule names a kept file or
-        # one of its folders.
+    if not _is_build_context_copy():
+        # Source tree: the rules exist, and no rule names a kept file or one
+        # of its folders.
         rules = {
             line.strip()
             for line in (REPO_ROOT / ".dockerignore").read_text().splitlines()
@@ -61,9 +70,9 @@ def test_dockerignore_excludes_uncompiled_sources() -> None:
                     assert name not in rules and f"{name}/" not in rules
         return
 
-    # Copy of the root build context: the root .dockerignore excludes .git,
-    # so check the files that Docker copied. A later negation, a broader
-    # pattern, or a copied .dockerignore does not change this check.
+    # Copy of the root build context: check the files that Docker copied. A
+    # later negation, a broader pattern, or a copied .dockerignore does not
+    # change this check.
     missing = [path for path in KEPT if not (REPO_ROOT / path).is_file()]
     assert not missing, f"Kept files are missing from the build context: {missing}"
     present = [path for path in EXCLUDED_DIRS if (REPO_ROOT / path).exists()]
