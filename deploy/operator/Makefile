@@ -9,7 +9,8 @@ ENVTEST_PACKAGES ?= ./internal/controller/... ./internal/webhook/defaulting ./in
 ENVTEST_ASSETS_CMD = $(ENVTEST) use $(ENVTEST_K8S_VERSION) --bin-dir $(LOCALBIN) -p path
 
 CLUSTERTEST_PACKAGES ?= ./internal/testing/clusterenv ./internal/controller/...
-CLUSTERTEST_TIMEOUT ?= 30m
+# Cover three serial 20-minute profiling waits, three 10-minute AISimulate waits, and setup/cleanup.
+CLUSTERTEST_TIMEOUT ?= 2h
 UPGRADE_TEST_PARALLELISM ?= 2
 CLUSTERTEST_KIND_NAME ?= dynamo-clustertest-v136
 CLUSTERTEST_CONTEXT = kind-$(CLUSTERTEST_KIND_NAME)
