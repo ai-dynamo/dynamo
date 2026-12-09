@@ -32,6 +32,17 @@ impl ChoiceWeightVersions {
         self.0.get_or_insert_default().insert(index, spans);
     }
 
+    pub(crate) fn insert_terminal(
+        &mut self,
+        index: u32,
+        terminal: bool,
+        spans: Option<Arc<Vec<WeightVersionSpan>>>,
+    ) {
+        if terminal && let Some(spans) = spans {
+            self.insert(index, spans);
+        }
+    }
+
     pub fn extend(&mut self, other: Self) {
         if let Some(mut other) = other.0 {
             self.0.get_or_insert_default().append(&mut other);

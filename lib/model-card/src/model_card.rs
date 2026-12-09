@@ -1596,6 +1596,13 @@ impl ModelDeploymentCard {
                     bytes_to_hash.extend_from_slice(b"\0vllm_generate_content_parts\0true");
                 }
 
+                // Attributed requests need workers that return terminal weight spans.
+                if self.runtime_config.runtime_flag_enabled(
+                    crate::local_model::runtime_config::WEIGHT_VERSION_SPANS_CAPABILITY,
+                ) {
+                    bytes_to_hash.extend_from_slice(b"\0weight_version_spans\0true");
+                }
+
                 // The Qwen video contract is resolved per cohort, not per card.
                 // Nemotron contracts still partition WorkerSets by checksum.
                 append_runtime_contract_checksum(
@@ -4193,6 +4200,25 @@ mod ownership_tests {
             true.into(),
         );
 
+        assert_eq!(missing.mdcsum(), disabled.mdcsum());
+        assert_ne!(missing.mdcsum(), enabled.mdcsum());
+    }
+
+    #[test]
+    fn weight_version_spans_isolate_opted_in_workers_only() {
+        use crate::local_model::runtime_config::WEIGHT_VERSION_SPANS_CAPABILITY;
+
+        let missing = ModelDeploymentCard::with_name_only("model");
+        let mut disabled = ModelDeploymentCard::with_name_only("model");
+        disabled
+            .runtime_config
+            .runtime_data
+            .insert(WEIGHT_VERSION_SPANS_CAPABILITY.into(), false.into());
+        let mut enabled = ModelDeploymentCard::with_name_only("model");
+        enabled
+            .runtime_config
+            .runtime_data
+            .insert(WEIGHT_VERSION_SPANS_CAPABILITY.into(), true.into());
         assert_eq!(missing.mdcsum(), disabled.mdcsum());
         assert_ne!(missing.mdcsum(), enabled.mdcsum());
     }

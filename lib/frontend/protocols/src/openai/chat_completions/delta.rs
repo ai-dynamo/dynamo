@@ -332,12 +332,11 @@ impl crate::openai::DeltaGeneratorExt<NvCreateChatCompletionStreamResponse> for 
         // Create the streaming response.
         let index = delta.index.unwrap_or(0);
         let mut stream_response = self.create_choice(index, delta.text, finish_reason, logprobs);
-        if self.return_weight_versions
-            && finish_reason.is_some()
-            && let Some(spans) = delta.weight_versions
-        {
-            stream_response.weight_versions.insert(index, spans);
-        }
+        stream_response.weight_versions.insert_terminal(
+            index,
+            self.return_weight_versions && finish_reason.is_some(),
+            delta.weight_versions,
+        );
         if self.tool_call_eos_enabled && delta.finish_reason == Some(worker::FinishReason::EoS) {
             stream_response.model_eos.push(index);
         }

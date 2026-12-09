@@ -406,12 +406,11 @@ impl crate::openai::DeltaGeneratorExt<NvCreateCompletionResponse> for DeltaGener
         // create choice
         let index = delta.index.unwrap_or(0);
         let mut response = self.create_choice(index, delta.text.clone(), finish_reason, logprobs);
-        if self.return_weight_versions
-            && finish_reason.is_some()
-            && let Some(spans) = delta.weight_versions
-        {
-            response.weight_versions.insert(index, spans);
-        }
+        response.weight_versions.insert_terminal(
+            index,
+            self.return_weight_versions && finish_reason.is_some(),
+            delta.weight_versions,
+        );
 
         // Record finish for timing/ITL accounting even when timing is not returned to the client.
         // Kept at call site because it's a side effect on the tracker — not a gating decision.
