@@ -5,7 +5,7 @@ SPDX-License-Identifier: Apache-2.0
 
 # AISimulate input schemas
 
-Each JSON file is generated from the exact pinned wheel's
+Each JSON file is generated from the selected AISim release source's
 `aisim.config.CoreRecommendationConfig.model_json_schema(mode="validation")`.
 The operator embeds only `latest.json`, which the generator refreshes together with
 the versioned snapshot and the `SchemaVersion` constant. Webhook setup compiles it
@@ -20,18 +20,19 @@ section extraction before core validation. These adapters own their detailed rul
 Python `model_validator` and `field_validator` rules absent from the JSON Schema
 remain runtime checks; do not recreate them in Go.
 
-After updating both AISimulate Python pins, install the generator dependencies and
-regenerate from the repository root:
+After updating the AISim source pin, install the generator dependencies and regenerate from the repository root. Update the Python version pins when the package version changes.
 
 ```bash
 python3 -m pip install pydantic==2.13.5 PyYAML
-python3 -m pip install --no-deps -r container/deps/requirements.aisimulate.txt
+source_dir="$(mktemp -d)/aisim"
+python3 container/deps/build_aisimulate.py --root . --source "$source_dir"
+export AISIMULATE_SOURCE_DIR="$source_dir"
 make -C deploy/operator generate-aisimulate-schema
 make -C deploy/operator check-aisimulate-schema
 ```
 
 The check compares a fresh export with `latest.json`, the versioned snapshot, and the
 version registration. Missing snapshots, changed upstream schemas, inconsistent pins,
-and an installed version different from the pin fail the check. Operator CI runs it for
+and a dirty or mismatched source checkout fail the check. Operator CI runs it for
 pin-only changes too. `make check` verifies rather than regenerating these external artifacts,
 so dependency bumpers must review and commit the schema change explicitly.

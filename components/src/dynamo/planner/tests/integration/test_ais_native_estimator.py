@@ -64,7 +64,10 @@ def _capabilities() -> EngineCapabilities:
     )
 
 
-def test_planner_uses_native_ais_for_estimates_and_capacity() -> None:
+def test_planner_uses_native_ais_for_estimates_and_capacity(
+    aisim_systems, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
     assert compile_engine
     prefill_model = PlannerEnginePerfModel(
         worker_type="prefill", config=_config(), capabilities=_capabilities()
