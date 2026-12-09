@@ -169,8 +169,11 @@ impl Indexer {
     /// a continuation of the prompt is credited before the worker's events
     /// arrive. `end` is where the routed prompt ends: see [`prompt_end`].
     ///
-    /// Call this once the recorder has accepted the decision. A rejected
-    /// decision puts no block in the overlay, so it predicts nothing.
+    /// Call this once the recorder has returned `Ok`: a decision it rejects
+    /// puts no block in the overlay and predicts nothing. `Ok` does not
+    /// prove the blocks are there. A single-threaded overlay only queues
+    /// the decision, and the concurrent one also returns `Ok` when its lane
+    /// could not apply the store; the prediction is then made without them.
     fn predict_recurrent_checkpoint(
         &self,
         worker: WorkerWithDpRank,
