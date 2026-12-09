@@ -41,6 +41,19 @@ Question branches in one request share a cache namespace and are pinned to the f
 
 ## HTTP and networking
 
+To reduce upload size for large inference requests, compress the JSON body with
+Zstandard and send it with `Content-Type: application/json` and `Content-Encoding: zstd`.
+
+```bash
+zstd -q -c request.json | curl http://localhost:8000/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -H 'Content-Encoding: zstd' \
+  --data-binary @-
+```
+
+The frontend applies `DYN_HTTP_BODY_LIMIT_MB` to both the compressed upload
+and the decompressed JSON. Requests that exceed the limit receive HTTP 413.
+
 <ParamField path="--http-host" type="string" default="0.0.0.0">
   HTTP listen address: an IPv4 or IPv6 address, with optional brackets around IPv6. `0.0.0.0`
   accepts IPv4 connections only; on IPv6-only hosts, set `::`.
@@ -132,7 +145,10 @@ The Rust HTTP server also reads these environment variables, which are not expos
 
   The wait ends when the first non-annotation backend event arrives or the window expires.
   Annotation frames, such as the request ID, do not end the wait. The frontend buffers at most 16 of
-  them; a 17th ends the wait early. For how clients see errors after the wait, see
+  them; a 17th ends the wait early. For chat completions, Responses, and Anthropic messages, a
+  chunk without output does not end the wait either: one with no content, reasoning, refusal, tool
+  call, or finish reason, such as a role-only chunk. The frontend buffers at most 16 of those too,
+  and a 17th ends the wait. For how clients see errors after the wait, see
   [Streaming errors](#streaming-errors).
 </ParamField>
 
@@ -876,8 +892,9 @@ curl -s localhost:8000/metrics | grep dynamo_frontend_inter_token_latency_second
 ### Direct engine mode
 
 In direct mode the frontend dials inference engines over their native gRPC API. The engines run with
-no Dynamo sidecar beside them, and the frontend needs no discovery service. Routing, disaggregated
-prefill and decode serving, and request migration work as they do with sidecars. For the limits, see
+no Dynamo sidecar beside them, and the frontend needs no discovery service. For SGLang engines,
+routing, disaggregated prefill and decode serving, and request migration work as they do with
+sidecars. For the limits, see
 the [sidecar support notes](https://github.com/ai-dynamo/dynamo/blob/main/lib/sidecar/SUPPORT_NOTES.md).
 
 <ParamField path="--direct" type="boolean" default="false">
@@ -890,7 +907,7 @@ the [sidecar support notes](https://github.com/ai-dynamo/dynamo/blob/main/lib/si
 </ParamField>
 
 <ParamField path="--direct-backend" type="string" default="sglang">
-  Engine family behind `--engine-url`. The only value is `sglang`: SGLang's Rust server
+  Engine family behind `--engine-url`. The default `sglang` connects to SGLang's Rust server
   (`SGLANG_RUST_SERVER=1`, v0.5.23 or later) started with `--grpc-port` and
   `--incremental-streaming-output`. SGLang defaults to cumulative output, and the frontend does not
   serve an engine that reports it.
@@ -901,14 +918,54 @@ the [sidecar support notes](https://github.com/ai-dynamo/dynamo/blob/main/lib/si
   python -m dynamo.frontend --direct --engine-url grpc://127.0.0.1:30001
   ```
 
+  The experimental `policy-scheduler` backend serves OpenPI clients at
+  `/v1/realtime/robot/openpi?model=<name>`. Each replica implements
+  `robotics.scheduler.v1.PolicyScheduler` over plaintext gRPC. Set `--model-name` to the model
+  name each replica returns from its `Describe` RPC (default `robot-policy`). New WebSocket sessions
+  select the matching replica with the shortest estimated finish time among those that
+  answer `Describe` within 50 ms of the first.
+  Keep a stateful episode on one connection. Each connection allows four outstanding
+  scheduler calls and limits incoming WebSocket messages to 16 MiB. This backend supports only
+  `--router-mode round-robin` (the default) or `random`; any other router mode fails at startup.
+
+  ```bash
+  python -m dynamo.frontend --direct --direct-backend policy-scheduler \
+    --engine-url grpc://127.0.0.1:50051 --model-name robot-policy
+  ```
+
+  The server sends MessagePack metadata first. A stock client can send an observation map
+  and receive the policy's packed action. To supply scheduling fields, send a MessagePack
+  array containing `["predict/1", request_id, robot, episode, tick, remaining_ms, observation]`.
+  Use strings for the IDs, an increasing unsigned integer for the tick, a remaining handoff
+  budget in milliseconds (or nil for the scheduler default), and a binary MessagePack
+  observation. A request with no budget, which includes every stock request, fails with
+  `deadline_exceeded` when the scheduler has not replied within 30 seconds.
+  The reply is `["result/1", request_id, status, action]`. Status is `ok`,
+  `busy`, `deadline_exceeded`, `superseded`, `invalid_argument`, or `unavailable`, and an
+  error reply has an empty action. A stock client instead receives a text frame naming the
+  status, which the OpenPI client raises as a server error. The connection stays open after
+  either error. The robot decides
+  whether the episode and ticks are still current when it applies a chunk.
+
+  The frontend forwards the `robot`, `episode`, and `tick` of a tagged request to the
+  scheduler as the client sent them, and it does not authenticate clients. One client can
+  therefore use another robot's IDs, so serve this route only to clients you trust.
+
+  The frontend checks the replicas about once a second; a check waits up to 2 seconds for a
+  replica that does not answer. When none answers three checks in a row (3 to 9 seconds), it
+  stops serving the policy and closes every open session with WebSocket code 1012. It then
+  probes again after a delay of 1 to 30 seconds and serves the policy once a replica answers.
+
   Environment variable: `DYN_DIRECT_BACKEND`
 </ParamField>
 
 <ParamField path="--engine-url" type="string" default="[]">
   gRPC endpoint of one engine, as `host:port`, `http://host:port`, or `grpc://host:port`. Repeat the
-  option to list several engines. List one URL per SGLang node: each of a data-parallel node's
-  gRPC listeners reports the whole node, so listing two of them serves the node twice. Each engine reports its own role (aggregated, prefill, or decode), model, and
-  parsers, so aggregated and disaggregated deployments are listed the same way. Requires `--direct`.
+  option to list several engines. For `sglang`, list one URL per SGLang node: each of a data-parallel node's
+  gRPC listeners reports the whole node, so listing two of them serves the node twice. Each SGLang engine reports its own role (aggregated, prefill, or decode), model, and
+  parsers, so aggregated and disaggregated deployments are listed the same way. For
+  `policy-scheduler`, list one URL per scheduler replica; together they serve one policy.
+  Requires `--direct`.
 
   Environment variable: `DYN_ENGINE_URLS` accepts whitespace-separated values. `--engine-url` on the
   command line replaces them.
