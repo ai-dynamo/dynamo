@@ -212,7 +212,7 @@ pub fn completions_selection(
     let model = catalog
         .get_model(name)
         .ok_or_else(|| ModelManagerError::ModelNotFound(name.to_string()))?;
-    select_completions(&model, |_| true)
+    select_completions(model, |_| true)
         .ok_or_else(|| model.engine_error(model.has_completions_engine()))
 }
 
@@ -234,7 +234,7 @@ pub fn completions_selection_for_capability(
             Err(model.engine_error(false))
         };
     }
-    select_completions(&model, matches_request)
+    select_completions(model, matches_request)
         .map(Some)
         .ok_or_else(|| model.engine_error(true))
 }
