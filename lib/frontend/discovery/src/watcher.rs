@@ -2561,12 +2561,13 @@ mod tests {
                     fixture._admission_tx.send_replace(vec![surviving_worker]);
                     assert_eq!(workers.worker_count(), 2);
                     let request = canonical_worker_request(card.name(), "unrendered");
-                    let error = canonical
+                    let Err(error) = canonical
                         .generate(SingleIn::new(request))
                         .now_or_never()
                         .expect("stale dispatch must fail before the transport is polled")
-                        .err()
-                        .expect("retired worker must not receive canonical requests");
+                    else {
+                        panic!("retired worker must not receive canonical requests");
+                    };
                     assert_eq!(
                         error.downcast_ref::<DynamoError>().unwrap().error_type(),
                         ErrorType::Unavailable

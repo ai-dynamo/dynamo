@@ -25,7 +25,9 @@ def test_canonical_worker_fixture_matches_python_metadata():
         / "lib/frontend/protocols/tests/data/canonical-decision-v1.json"
     )
     fixture = json.loads(fixture_path.read_text())
-    assert fixture["request"]["type"] == fixture["response"]["type"] == DECISION_WORKER_V1
+    assert (
+        fixture["request"]["type"] == fixture["response"]["type"] == DECISION_WORKER_V1
+    )
     candidates = fixture["request"]["request"]["questions"][0]["candidates"]
     assert candidates[0]["value"] is True
     assert candidates[1]["value"] == "true"
