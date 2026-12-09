@@ -246,6 +246,13 @@ impl NvExtProvider for NvCreateCompletionRequest {
         self.nvext.as_ref()
     }
 
+    /// `return_token_ids` returns the prompt ids, so the processed prompt must
+    /// be retained on the tracker. Deliberately separate from
+    /// `nvext.extra_fields`, which would also emit `nvext.prompt_token_ids`.
+    fn wants_prompt_token_ids(&self) -> bool {
+        self.common.return_token_ids == Some(true)
+    }
+
     fn raw_prompt(&self) -> Option<String> {
         if let Some(nvext) = self.nvext.as_ref()
             && let Some(use_raw_prompt) = nvext.use_raw_prompt
@@ -557,6 +564,8 @@ impl TryFrom<worker::StreamingCompletionResponse> for dynamo_protocols::types::C
             response.delta.finish_reason.map(Into::into);
 
         let choice = dynamo_protocols::types::Choice {
+            token_ids: None,
+            prompt_token_ids: None,
             text,
             index,
             logprobs,

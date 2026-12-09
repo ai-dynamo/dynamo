@@ -4293,10 +4293,12 @@ mod tests {
     fn test_into_nvresponse_from_chat_response() {
         let now = 1_726_000_000;
         let chat_resp = NvCreateChatCompletionResponse {
+            prompt_token_ids: None,
             response_events: Vec::new(),
             inner: dynamo_protocols::types::CreateChatCompletionResponse {
                 id: "chatcmpl-xyz".into(),
                 choices: vec![dynamo_protocols::types::ChatChoice {
+                    token_ids: None,
                     index: 0,
                     message: dynamo_protocols::types::ChatCompletionResponseMessage {
                         content: Some(dynamo_protocols::types::ChatCompletionMessageContent::Text(
@@ -4350,10 +4352,12 @@ mod tests {
     fn test_response_with_tool_calls() {
         let now = 1_726_000_000;
         let chat_resp = NvCreateChatCompletionResponse {
+            prompt_token_ids: None,
             response_events: Vec::new(),
             inner: dynamo_protocols::types::CreateChatCompletionResponse {
                 id: "chatcmpl-xyz".into(),
                 choices: vec![dynamo_protocols::types::ChatChoice {
+                    token_ids: None,
                     index: 0,
                     message: dynamo_protocols::types::ChatCompletionResponseMessage {
                         content: None,
@@ -4426,10 +4430,12 @@ mod tests {
     #[test]
     fn test_response_with_namespaced_tool_call() {
         let chat_resp = NvCreateChatCompletionResponse {
+            prompt_token_ids: None,
             response_events: Vec::new(),
             inner: dynamo_protocols::types::CreateChatCompletionResponse {
                 id: "chatcmpl-xyz".into(),
                 choices: vec![dynamo_protocols::types::ChatChoice {
+                    token_ids: None,
                     index: 0,
                     message: dynamo_protocols::types::ChatCompletionResponseMessage {
                         content: None,
@@ -4657,6 +4663,7 @@ mod tests {
         };
 
         let chat_resp = NvCreateChatCompletionResponse {
+            prompt_token_ids: None,
             response_events: Vec::new(),
             inner: dynamo_protocols::types::CreateChatCompletionResponse {
                 choices: vec![],
@@ -4695,6 +4702,7 @@ mod tests {
         };
 
         let chat_resp = NvCreateChatCompletionResponse {
+            prompt_token_ids: None,
             response_events: Vec::new(),
             inner: dynamo_protocols::types::CreateChatCompletionResponse {
                 choices: vec![],
@@ -4725,6 +4733,7 @@ mod tests {
         };
 
         let chat_resp = NvCreateChatCompletionResponse {
+            prompt_token_ids: None,
             response_events: Vec::new(),
             inner: dynamo_protocols::types::CreateChatCompletionResponse {
                 choices: vec![],
@@ -4752,6 +4761,7 @@ mod tests {
         };
 
         let chat_resp = NvCreateChatCompletionResponse {
+            prompt_token_ids: None,
             response_events: Vec::new(),
             inner: dynamo_protocols::types::CreateChatCompletionResponse {
                 choices: vec![],
@@ -4906,9 +4916,11 @@ mod tests {
             ChatChoice, ChatCompletionMessageContent, ChatCompletionResponseMessage, FinishReason,
         };
         NvCreateChatCompletionResponse {
+            prompt_token_ids: None,
             response_events: Vec::new(),
             inner: dynamo_protocols::types::CreateChatCompletionResponse {
                 choices: vec![ChatChoice {
+                    token_ids: None,
                     index: 0,
                     #[allow(deprecated)]
                     message: ChatCompletionResponseMessage {

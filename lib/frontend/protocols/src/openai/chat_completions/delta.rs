@@ -51,6 +51,7 @@ impl NvCreateChatCompletionRequest {
         let options = DeltaGeneratorOptions::new(
             stream_options,
             self.return_tokens_as_token_ids,
+            self.common.return_token_ids,
             enable_logprobs,
             self.nvext(),
         );
@@ -75,6 +76,18 @@ pub struct DeltaGenerator {
     should_return_prompt_logprobs: bool,
     /// Prompt logprobs may arrive before the terminal backend delta.
     prompt_logprobs: Option<worker::llm_backend::PromptLogprobs>,
+    /// Choice indices that have already carried the root `prompt_token_ids`.
+    ///
+    /// vLLM emits them once per CHOICE, not once per request: its streaming
+    /// path runs `if first_iteration: for i in range(num_choices)` and builds a
+    /// chunk carrying the prompt ids for each one. A single bool would starve
+    /// every choice after the first when n > 1.
+    emitted_prompt_token_ids: HashSet<u32>,
+    /// The engine's own prompt, for a request whose rendered prompt the
+    /// frontend cannot prove (see `OutputOptions::return_prompt_token_ids`).
+    /// The worker reports it once; later choices' first chunks read it from
+    /// here, exactly as `prompt_logprobs` is held above.
+    engine_prompt_token_ids: Option<Vec<TokenIdType>>,
 }
 
 impl DeltaGenerator {
@@ -92,6 +105,8 @@ impl DeltaGenerator {
             tool_call_eos_enabled: false,
             should_return_prompt_logprobs: false,
             prompt_logprobs: None,
+            emitted_prompt_token_ids: HashSet::new(),
+            engine_prompt_token_ids: None,
         }
     }
 
@@ -195,6 +210,7 @@ impl DeltaGenerator {
         };
 
         let choice = dynamo_protocols::types::ChatChoiceStream {
+            token_ids: None,
             index,
             delta,
             finish_reason,
@@ -206,6 +222,7 @@ impl DeltaGenerator {
         // all intermediate chunks should have usage: null
         // The final usage chunk will be sent separately with empty choices
         NvCreateChatCompletionStreamResponse {
+            prompt_token_ids: None,
             message_boundary: None,
             inner: dynamo_protocols::types::CreateChatCompletionStreamResponse {
                 id: self.state.id().to_string(),
@@ -239,6 +256,7 @@ impl DeltaGenerator {
         let usage = self.get_usage();
 
         NvCreateChatCompletionStreamResponse {
+            prompt_token_ids: None,
             message_boundary: None,
             inner: dynamo_protocols::types::CreateChatCompletionStreamResponse {
                 id: self.state.id().to_string(),
@@ -324,9 +342,56 @@ impl crate::openai::DeltaGeneratorExt<NvCreateChatCompletionStreamResponse> for 
         };
         let stop_reason = delta.stop_reason.clone();
 
+        // vLLM's `return_token_ids`. `delta.token_ids` is this chunk's delta under
+        // the DELTA output kind, which is what vLLM puts on `choices[].token_ids`
+        // -- never a running total.
+        let return_token_ids = self.state.options().return_token_ids;
+        let chunk_token_ids: Option<Vec<TokenIdType>> =
+            return_token_ids.then(|| delta.token_ids.clone());
+
         // Create the streaming response.
         let index = delta.index.unwrap_or(0);
+
+        // Prompt ids come from the request tracker, which the preprocessor filled
+        // with the PROCESSED prompt before generation began -- but only when that
+        // prompt is provably the one the engine receives. A media prompt is not:
+        // the frontend holds one placeholder per medium and the engine expands
+        // each into its feature span, so there the engine reports its own prompt
+        // and it arrives here on the FIRST chunk, which is where vLLM emits the
+        // field. Cache it: with n > 1 the later choices' first chunks need it too
+        // and the worker sends it once.
+        //
+        // Reading it off `engine_data` publishes nothing by itself -- that field
+        // only reaches a client who asked for `nvext.extra_fields=["engine_data"]`
+        // -- which is how `prompt_logprobs` below already sources a root field.
+        if return_token_ids && self.engine_prompt_token_ids.is_none() {
+            self.engine_prompt_token_ids =
+                worker::llm_backend::engine_prompt_token_ids_from_engine_data(
+                    delta.engine_data.as_deref(),
+                );
+        }
+        let root_prompt_token_ids: Option<Vec<TokenIdType>> =
+            if return_token_ids && !self.emitted_prompt_token_ids.contains(&index) {
+                self.state
+                    .tracker_ref()
+                    .engine_exact_prompt_token_ids()
+                    .map(<[TokenIdType]>::to_vec)
+                    .or_else(|| self.engine_prompt_token_ids.clone())
+            } else {
+                None
+            };
+
         let mut stream_response = self.create_choice(index, delta.text, finish_reason, logprobs);
+
+        if let Some(ids) = chunk_token_ids {
+            for choice in stream_response.inner.choices.iter_mut() {
+                choice.token_ids = Some(ids.clone());
+            }
+        }
+        if let Some(ids) = root_prompt_token_ids {
+            stream_response.prompt_token_ids = Some(ids);
+            self.emitted_prompt_token_ids.insert(index);
+        }
         if self.tool_call_eos_enabled && delta.finish_reason == Some(worker::FinishReason::EoS) {
             stream_response.model_eos.push(index);
         }
@@ -1268,6 +1333,251 @@ mod tests {
         assert!(nvext_json.get("worker_id").is_none());
         assert!(nvext_json.get("timing").is_none());
         assert!(nvext_json.get("token_ids").is_none());
+    }
+
+    fn request_with_return_token_ids() -> NvCreateChatCompletionRequest {
+        let mut request = create_test_request();
+        request.common.return_token_ids = Some(true);
+        request
+    }
+
+    /// Chat puts the generated ids on each choice and the PROMPT ids at the
+    /// response root, and streams the prompt ids on the first chunk only.
+    #[test]
+    fn test_return_token_ids_emits_choice_and_root_ids() {
+        let request = request_with_return_token_ids();
+        let mut generator = request.response_generator("req-rti-1".to_string());
+        generator
+            .tracker()
+            .set_prompt_token_ids(vec![1, 2, 3], true);
+
+        let mut output = make_backend_output_with_engine_data();
+        output.token_ids = vec![10, 11];
+        output.finish_reason = None;
+
+        let response = generator
+            .choice_from_postprocessor(output)
+            .expect("should produce a response");
+
+        assert_eq!(response.prompt_token_ids, Some(vec![1, 2, 3]));
+        assert_eq!(response.inner.choices[0].token_ids, Some(vec![10, 11]));
+    }
+
+    /// The root prompt ids ride the first chunk for a given choice and are not
+    /// repeated, or the aggregated body would carry the prompt twice.
+    #[test]
+    fn test_return_token_ids_root_prompt_ids_ride_the_first_chunk_only() {
+        let request = request_with_return_token_ids();
+        let mut generator = request.response_generator("req-rti-2".to_string());
+        generator.tracker().set_prompt_token_ids(vec![1, 2], true);
+
+        let mut first = make_backend_output_with_engine_data();
+        first.token_ids = vec![10];
+        first.finish_reason = None;
+        let first_response = generator
+            .choice_from_postprocessor(first)
+            .expect("first chunk");
+        assert_eq!(first_response.prompt_token_ids, Some(vec![1, 2]));
+
+        let mut second = make_backend_output_with_engine_data();
+        second.token_ids = vec![11];
+        let second_response = generator
+            .choice_from_postprocessor(second)
+            .expect("second chunk");
+        assert_eq!(second_response.prompt_token_ids, None);
+        assert_eq!(second_response.inner.choices[0].token_ids, Some(vec![11]));
+    }
+
+    /// Each chunk carries only its own delta, never the running total.
+    #[test]
+    fn test_return_token_ids_chunks_carry_deltas_not_cumulative() {
+        let request = request_with_return_token_ids();
+        let mut generator = request.response_generator("req-rti-3".to_string());
+
+        let mut first = make_backend_output_with_engine_data();
+        first.token_ids = vec![10, 11];
+        first.finish_reason = None;
+        let mut second = make_backend_output_with_engine_data();
+        second.token_ids = vec![12];
+
+        let a = generator.choice_from_postprocessor(first).expect("a");
+        let b = generator.choice_from_postprocessor(second).expect("b");
+        assert_eq!(a.inner.choices[0].token_ids, Some(vec![10, 11]));
+        assert_eq!(b.inner.choices[0].token_ids, Some(vec![12]));
+    }
+
+    /// Opting out leaves the response byte-identical: the fields are
+    /// `skip_serializing_if = "Option::is_none"`, so None means absent.
+    #[test]
+    fn test_without_return_token_ids_no_token_id_fields() {
+        let request = create_test_request();
+        let mut generator = request.response_generator("req-rti-4".to_string());
+        generator.tracker().set_prompt_token_ids(vec![1, 2], true);
+
+        let mut output = make_backend_output_with_engine_data();
+        output.token_ids = vec![10, 11];
+
+        let response = generator
+            .choice_from_postprocessor(output)
+            .expect("should produce a response");
+
+        assert_eq!(response.prompt_token_ids, None);
+        assert_eq!(response.inner.choices[0].token_ids, None);
+        let body = serde_json::to_value(&response).expect("serialize");
+        assert!(body.get("prompt_token_ids").is_none());
+        assert!(body["choices"][0].get("token_ids").is_none());
+    }
+
+    /// With no prompt ids retained on the tracker the generated ids still flow;
+    /// only the root field stays absent.
+    #[test]
+    fn test_return_token_ids_without_tracker_prompt_ids_still_emits_choice_ids() {
+        let request = request_with_return_token_ids();
+        let mut generator = request.response_generator("req-rti-5".to_string());
+
+        let mut output = make_backend_output_with_engine_data();
+        output.token_ids = vec![7, 8];
+
+        let response = generator
+            .choice_from_postprocessor(output)
+            .expect("should produce a response");
+        assert_eq!(response.prompt_token_ids, None);
+        assert_eq!(response.inner.choices[0].token_ids, Some(vec![7, 8]));
+    }
+
+    /// A multimodal request reaches here with an UNEXPANDED capture on the
+    /// tracker whenever the legacy `nvext` spelling was also asked for. The root
+    /// field is the engine's prompt by contract, so it must stay absent while the
+    /// generated ids still flow -- the same shape as asking for
+    /// `return_token_ids` alone on that request.
+    #[test]
+    fn test_return_token_ids_omits_root_ids_for_an_unexpanded_capture() {
+        let request = request_with_return_token_ids();
+        let mut generator = request.response_generator("req-rti-6".to_string());
+        generator
+            .tracker()
+            .set_prompt_token_ids(vec![1, 2, 3], false);
+
+        let mut output = make_backend_output_with_engine_data();
+        output.token_ids = vec![10, 11];
+
+        let response = generator
+            .choice_from_postprocessor(output)
+            .expect("should produce a response");
+
+        assert_eq!(response.prompt_token_ids, None);
+        assert_eq!(response.inner.choices[0].token_ids, Some(vec![10, 11]));
+        let body = serde_json::to_value(&response).expect("serialize");
+        assert!(body.get("prompt_token_ids").is_none());
+    }
+
+    /// A media request: the frontend's capture is not the engine's prompt, so
+    /// the root field is served from what the engine reported instead. This is
+    /// the case vLLM returns expanded and the Rust path used to omit.
+    #[test]
+    fn test_return_token_ids_root_ids_come_from_the_engine_for_media() {
+        let request = request_with_return_token_ids();
+        let mut generator = request.response_generator("req-rti-7".to_string());
+        // What the frontend rendered: one placeholder for the medium.
+        generator
+            .tracker()
+            .set_prompt_token_ids(vec![1, 2, 3], false);
+
+        let mut output = make_backend_output_with_engine_data();
+        output.token_ids = vec![10, 11];
+        // What the engine ran: the placeholder expanded to its feature span.
+        output.engine_data = Some(Box::new(serde_json::json!({
+            "engine_prompt_token_ids": [1, 9, 9, 9, 9, 3]
+        })));
+
+        let response = generator
+            .choice_from_postprocessor(output)
+            .expect("should produce a response");
+
+        assert_eq!(response.prompt_token_ids, Some(vec![1, 9, 9, 9, 9, 3]));
+        assert_ne!(response.prompt_token_ids, Some(vec![1, 2, 3]));
+        assert_eq!(response.inner.choices[0].token_ids, Some(vec![10, 11]));
+    }
+
+    /// `engine_data.prompt_token_ids` is the LEGACY nvext payload, which the
+    /// worker also fills from the request's own unexpanded prompt when the
+    /// engine reports nothing. Serving the root field from it would put an
+    /// abbreviated sequence under the vLLM-compatible name -- the same defect
+    /// the combined-flags fix removed, one layer down.
+    #[test]
+    fn test_return_token_ids_ignores_the_legacy_engine_data_prompt_ids() {
+        let request = request_with_return_token_ids();
+        let mut generator = request.response_generator("req-rti-8".to_string());
+        generator
+            .tracker()
+            .set_prompt_token_ids(vec![1, 2, 3], false);
+
+        let mut output = make_backend_output_with_engine_data();
+        output.engine_data = Some(Box::new(serde_json::json!({
+            "prompt_token_ids": [1, 2, 3]
+        })));
+
+        let response = generator
+            .choice_from_postprocessor(output)
+            .expect("should produce a response");
+
+        assert_eq!(response.prompt_token_ids, None);
+        let body = serde_json::to_value(&response).expect("serialize");
+        assert!(body.get("prompt_token_ids").is_none());
+    }
+
+    /// The worker reports the prompt once, but vLLM emits the field on the
+    /// first chunk of EVERY choice. The generator caches it so choice 1 is not
+    /// starved by choice 0 having consumed the only copy.
+    #[test]
+    fn test_engine_prompt_token_ids_are_cached_for_later_choices() {
+        let request = request_with_return_token_ids();
+        let mut generator = request.response_generator("req-rti-9".to_string());
+        generator
+            .tracker()
+            .set_prompt_token_ids(vec![1, 2, 3], false);
+
+        let mut first = make_backend_output_with_engine_data();
+        first.index = Some(0);
+        first.finish_reason = None;
+        first.engine_data = Some(Box::new(serde_json::json!({
+            "engine_prompt_token_ids": [7, 8, 9]
+        })));
+        let first_response = generator
+            .choice_from_postprocessor(first)
+            .expect("should produce a response");
+        assert_eq!(first_response.prompt_token_ids, Some(vec![7, 8, 9]));
+
+        let mut second = make_backend_output_with_engine_data();
+        second.index = Some(1);
+        second.engine_data = None;
+        let second_response = generator
+            .choice_from_postprocessor(second)
+            .expect("should produce a response");
+        assert_eq!(second_response.prompt_token_ids, Some(vec![7, 8, 9]));
+    }
+
+    /// A text request answers locally and never defers to the engine: the
+    /// frontend's rendered prompt IS the engine's there, and it is available on
+    /// chunk zero without a round trip.
+    #[test]
+    fn test_engine_exact_capture_wins_over_the_engine_report() {
+        let request = request_with_return_token_ids();
+        let mut generator = request.response_generator("req-rti-10".to_string());
+        generator
+            .tracker()
+            .set_prompt_token_ids(vec![1, 2, 3], true);
+
+        let mut output = make_backend_output_with_engine_data();
+        output.engine_data = Some(Box::new(serde_json::json!({
+            "engine_prompt_token_ids": [4, 5, 6]
+        })));
+
+        let response = generator
+            .choice_from_postprocessor(output)
+            .expect("should produce a response");
+
+        assert_eq!(response.prompt_token_ids, Some(vec![1, 2, 3]));
     }
 
     #[test]

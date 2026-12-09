@@ -68,6 +68,7 @@ fn choice(
     finish_reason: Option<FinishReason>,
 ) -> ChatChoiceStream {
     ChatChoiceStream {
+        token_ids: None,
         index: 0,
         delta: ChatCompletionStreamResponseDelta {
             content: None,
@@ -84,6 +85,7 @@ fn choice(
 
 fn chunk(choice: ChatChoiceStream) -> NvCreateChatCompletionStreamResponse {
     NvCreateChatCompletionStreamResponse {
+        prompt_token_ids: None,
         message_boundary: None,
         inner: CreateChatCompletionStreamResponse {
             id: "tool-dispatch-stream".to_string(),

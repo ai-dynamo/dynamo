@@ -25,6 +25,8 @@ pub struct DeltaGeneratorOptions {
     pub enable_logprobs: bool,
     /// When true, logprob token fields use "token_id:<id>" format instead of decoded text.
     pub return_tokens_as_token_ids: bool,
+    /// When true, emit vLLM's `token_ids` / `prompt_token_ids` response fields.
+    pub return_token_ids: bool,
     /// Determines which nvext response fields may be emitted for this request.
     pub response_fields: NvExtResponseFieldSelection,
 }
@@ -33,6 +35,7 @@ impl DeltaGeneratorOptions {
     pub fn new(
         stream_options: Option<&ChatCompletionStreamOptions>,
         return_tokens_as_token_ids: Option<bool>,
+        return_token_ids: Option<bool>,
         enable_logprobs: bool,
         nvext: Option<&NvExt>,
     ) -> Self {
@@ -43,6 +46,7 @@ impl DeltaGeneratorOptions {
             enable_logprobs,
             response_fields,
             return_tokens_as_token_ids: return_tokens_as_token_ids.unwrap_or(false),
+            return_token_ids: return_token_ids.unwrap_or(false),
         }
     }
 }

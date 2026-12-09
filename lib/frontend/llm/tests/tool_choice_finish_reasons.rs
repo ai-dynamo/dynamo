@@ -101,6 +101,7 @@ async fn apply_jail_transformation(
     tokio::pin!(output_stream);
     let out = output_stream.next().await.unwrap();
     NvCreateChatCompletionStreamResponse {
+        prompt_token_ids: None,
         message_boundary: None,
         inner: out.data.unwrap(),
         nvext: None,

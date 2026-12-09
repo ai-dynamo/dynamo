@@ -24,6 +24,7 @@ fn create_mock_response_chunk(
 ) -> Annotated<NvCreateChatCompletionStreamResponse> {
     #[allow(deprecated)]
     let choice = ChatChoiceStream {
+        token_ids: None,
         index: 0,
         delta: ChatCompletionStreamResponseDelta {
             role: Some(Role::Assistant),
@@ -38,6 +39,7 @@ fn create_mock_response_chunk(
     };
 
     let response = NvCreateChatCompletionStreamResponse {
+        prompt_token_ids: None,
         message_boundary: None,
         inner: dynamo_protocols::types::CreateChatCompletionStreamResponse {
             id: "test-id".to_string(),

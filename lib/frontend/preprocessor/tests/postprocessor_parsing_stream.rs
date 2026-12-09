@@ -482,6 +482,7 @@ fn mock_content_chunk(content: &str) -> NvCreateChatCompletionStreamResponse {
     };
     #[allow(deprecated)]
     let choice = ChatChoiceStream {
+        token_ids: None,
         index: 0,
         delta: ChatCompletionStreamResponseDelta {
             role: Some(Role::Assistant),
@@ -495,6 +496,7 @@ fn mock_content_chunk(content: &str) -> NvCreateChatCompletionStreamResponse {
         logprobs: None,
     };
     NvCreateChatCompletionStreamResponse {
+        prompt_token_ids: None,
         message_boundary: None,
         inner: CreateChatCompletionStreamResponse {
             id: "test-id".to_string(),
@@ -527,6 +529,7 @@ fn mock_multi_choice_content_chunk(
     let choices = choices
         .iter()
         .map(|(index, content)| ChatChoiceStream {
+            token_ids: None,
             index: *index,
             delta: ChatCompletionStreamResponseDelta {
                 role: Some(Role::Assistant),
@@ -542,6 +545,7 @@ fn mock_multi_choice_content_chunk(
         .collect();
 
     NvCreateChatCompletionStreamResponse {
+        prompt_token_ids: None,
         message_boundary: None,
         inner: CreateChatCompletionStreamResponse {
             id: "test-id".to_string(),
@@ -573,6 +577,7 @@ fn mock_reasoning_only_chunk(reasoning: &str) -> NvCreateChatCompletionStreamRes
     };
     #[allow(deprecated)]
     let choice = ChatChoiceStream {
+        token_ids: None,
         index: 0,
         delta: ChatCompletionStreamResponseDelta {
             role: Some(Role::Assistant),
@@ -586,6 +591,7 @@ fn mock_reasoning_only_chunk(reasoning: &str) -> NvCreateChatCompletionStreamRes
         logprobs: None,
     };
     NvCreateChatCompletionStreamResponse {
+        prompt_token_ids: None,
         message_boundary: None,
         inner: CreateChatCompletionStreamResponse {
             id: "test-id".to_string(),
@@ -612,6 +618,7 @@ fn mock_final_chunk() -> NvCreateChatCompletionStreamResponse {
     };
     #[allow(deprecated)]
     let choice = ChatChoiceStream {
+        token_ids: None,
         index: 0,
         delta: ChatCompletionStreamResponseDelta {
             role: None,
@@ -625,6 +632,7 @@ fn mock_final_chunk() -> NvCreateChatCompletionStreamResponse {
         logprobs: None,
     };
     NvCreateChatCompletionStreamResponse {
+        prompt_token_ids: None,
         message_boundary: None,
         inner: CreateChatCompletionStreamResponse {
             id: "test-id".to_string(),
@@ -651,6 +659,7 @@ fn mock_final_chunk() -> NvCreateChatCompletionStreamResponse {
 fn mock_usage_only_chunk() -> NvCreateChatCompletionStreamResponse {
     use dynamo_protocols::types::{CompletionUsage, CreateChatCompletionStreamResponse};
     NvCreateChatCompletionStreamResponse {
+        prompt_token_ids: None,
         message_boundary: None,
         inner: CreateChatCompletionStreamResponse {
             id: "test-id".to_string(),
@@ -687,6 +696,7 @@ fn mock_multi_choice_final_chunk(indices: &[u32]) -> NvCreateChatCompletionStrea
     let choices = indices
         .iter()
         .map(|index| ChatChoiceStream {
+            token_ids: None,
             index: *index,
             delta: ChatCompletionStreamResponseDelta {
                 role: None,
@@ -701,6 +711,7 @@ fn mock_multi_choice_final_chunk(indices: &[u32]) -> NvCreateChatCompletionStrea
         })
         .collect();
     NvCreateChatCompletionStreamResponse {
+        prompt_token_ids: None,
         message_boundary: None,
         inner: CreateChatCompletionStreamResponse {
             id: "test-id".to_string(),

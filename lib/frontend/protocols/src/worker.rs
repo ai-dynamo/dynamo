@@ -720,6 +720,23 @@ pub struct OutputOptions {
     /// When true, logprob token fields are returned as "token_id:`<id>`"
     /// instead of decoded text.
     pub return_tokens_as_token_ids: Option<bool>,
+
+    /// Ask the engine to report the prompt it actually received, so the
+    /// frontend can serve vLLM's `return_token_ids` root field for a request
+    /// whose prompt the frontend cannot reconstruct.
+    ///
+    /// Only a multimodal prompt needs this: the frontend renders ONE
+    /// placeholder token per medium and the engine's input processor expands
+    /// each into its full feature span, so only the engine knows the sequence
+    /// that was run. The reply rides `engine_data.engine_prompt_token_ids`,
+    /// which is Dynamo-internal and never reaches a client that did not ask
+    /// for the field.
+    ///
+    /// Omitted by older frontends, and ignored by engines that do not
+    /// implement it -- both degrade to omitting the response field rather
+    /// than to publishing a sequence that does not line up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub return_prompt_token_ids: Option<bool>,
 }
 
 // Struct for log probability information

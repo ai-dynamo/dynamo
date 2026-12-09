@@ -4096,7 +4096,10 @@ fn carries_generated_token(resp: &NvCreateChatCompletionStreamResponse) -> bool 
 
 /// Empty stream chunk produced by multi-byte token assembly (e.g. emoji).
 fn is_empty_stream_response(resp: &NvCreateChatCompletionStreamResponse) -> bool {
-    if resp.nvext.is_some() {
+    // The root `prompt_token_ids` rides a chunk that may have no choices at all;
+    // the generator clears its copy once emitted, so filtering that frame loses
+    // the prompt ids for the whole request.
+    if resp.nvext.is_some() || resp.prompt_token_ids.is_some() {
         return false;
     }
     resp.inner.usage.is_none()
@@ -4118,6 +4121,10 @@ fn is_empty_stream_response(resp: &NvCreateChatCompletionStreamResponse) -> bool
             };
             c.finish_reason.is_none()
                 && c.logprobs.is_none()
+                // `return_token_ids` payload is client-visible: a chunk can carry
+                // generated ids with an empty delta, either during multi-byte
+                // assembly or when a parser buffered the text.
+                && c.token_ids.is_none()
                 && content_empty
                 && function_call.is_none()
                 && tool_calls.is_none()
@@ -4146,13 +4153,23 @@ fn is_empty_completion_stream_response(resp: &NvCreateCompletionResponse) -> boo
     }
     resp.inner.usage.is_none()
         && resp.inner.choices.iter().all(|c| {
+            // Named exhaustively on purpose. A `..` here would sweep up the
+            // `return_token_ids` fields and let this filter drop a chunk whose
+            // only payload is token ids -- empty text, no finish reason, no
+            // logprobs is exactly what multi-byte text assembly produces.
             let Choice {
                 text,
                 index: _,
                 logprobs,
                 finish_reason,
+                token_ids,
+                prompt_token_ids,
             } = c;
-            text.is_empty() && finish_reason.is_none() && logprobs.is_none()
+            text.is_empty()
+                && finish_reason.is_none()
+                && logprobs.is_none()
+                && token_ids.is_none()
+                && prompt_token_ids.is_none()
         })
 }
 
@@ -11673,6 +11690,7 @@ mod tests {
 
         let normal_event = Annotated {
             data: Some(NvCreateChatCompletionStreamResponse {
+                prompt_token_ids: None,
                 message_boundary: None,
                 inner: CreateChatCompletionStreamResponse {
                     id: "test-id".to_string(),
@@ -12553,6 +12571,7 @@ mod tests {
         .expect("annotation construction should succeed");
         let normal_event = Annotated::<NvCreateChatCompletionStreamResponse> {
             data: Some(NvCreateChatCompletionStreamResponse {
+                prompt_token_ids: None,
                 message_boundary: None,
                 inner: CreateChatCompletionStreamResponse {
                     id: "test-id".to_string(),
@@ -12792,6 +12811,7 @@ mod tests {
         // Create a normal data event
         let normal_event = Annotated::<NvCreateChatCompletionStreamResponse> {
             data: Some(NvCreateChatCompletionStreamResponse {
+                prompt_token_ids: None,
                 message_boundary: None,
                 inner: CreateChatCompletionStreamResponse {
                     id: "test-id".to_string(),
@@ -13420,6 +13440,7 @@ mod tests {
         choices: Vec<ChatChoiceStream>,
     ) -> Annotated<NvCreateChatCompletionStreamResponse> {
         let response = NvCreateChatCompletionStreamResponse {
+            prompt_token_ids: None,
             message_boundary: None,
             inner: CreateChatCompletionStreamResponse {
                 id: "test-id".to_string(),
@@ -13481,6 +13502,7 @@ mod tests {
     ) -> ChatChoiceStream {
         #[allow(deprecated)]
         ChatChoiceStream {
+            token_ids: None,
             index,
             delta: ChatCompletionStreamResponseDelta {
                 content: None,
@@ -13534,6 +13556,7 @@ mod tests {
     ) -> ChatChoiceStream {
         #[allow(deprecated)]
         ChatChoiceStream {
+            token_ids: None,
             index,
             delta: ChatCompletionStreamResponseDelta {
                 content: None,
@@ -13657,6 +13680,7 @@ mod tests {
         };
         #[allow(deprecated)]
         let choice = ChatChoiceStream {
+            token_ids: None,
             index: 0,
             delta: ChatCompletionStreamResponseDelta {
                 content: None,
@@ -13730,6 +13754,7 @@ mod tests {
         };
         #[allow(deprecated)]
         let choice = ChatChoiceStream {
+            token_ids: None,
             index: 0,
             delta: ChatCompletionStreamResponseDelta {
                 content: None,
@@ -13767,6 +13792,7 @@ mod tests {
         };
         #[allow(deprecated)]
         let choice = ChatChoiceStream {
+            token_ids: None,
             index: 0,
             delta: ChatCompletionStreamResponseDelta {
                 content: None,
@@ -14558,6 +14584,7 @@ mod tests {
         use dynamo_protocols::types::ChatCompletionMessageContent;
         #[allow(deprecated)]
         let choice = ChatChoiceStream {
+            token_ids: None,
             index: 0,
             delta: ChatCompletionStreamResponseDelta {
                 content: content.map(|s| ChatCompletionMessageContent::Text(s.to_string())),
@@ -14571,6 +14598,7 @@ mod tests {
             logprobs: None,
         };
         NvCreateChatCompletionStreamResponse {
+            prompt_token_ids: None,
             message_boundary: None,
             inner: CreateChatCompletionStreamResponse {
                 id: "test".to_string(),
@@ -15015,6 +15043,8 @@ mod tests {
         usage: Option<dynamo_protocols::types::CompletionUsage>,
     ) -> NvCreateCompletionResponse {
         let choice = Choice {
+            token_ids: None,
+            prompt_token_ids: None,
             text: text.to_string(),
             index: 0,
             logprobs: None,

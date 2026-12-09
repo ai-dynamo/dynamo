@@ -1909,6 +1909,7 @@ pub(crate) fn fanout_llm_metrics_position(choices: &[ChatChoiceStream]) -> Optio
 pub fn empty_choice(index: u32) -> ChatChoiceStream {
     #[allow(deprecated)]
     ChatChoiceStream {
+        token_ids: None,
         index,
         delta: ChatCompletionStreamResponseDelta {
             role: None,
@@ -2436,6 +2437,13 @@ pub struct ChoiceState {
     /// The parser errored. Later chunks pass through as plain text instead of failing
     /// the request — a parser bug must not turn a served answer into a 500.
     failed: bool,
+    /// `return_token_ids` ids from inputs that produced no output yet.
+    ///
+    /// The parser is not 1:1 with its input: a marker-only chunk emits nothing,
+    /// and one input can fan out into several choices. Buffering here lets the
+    /// ids reach the next emitted choice exactly once instead of being dropped
+    /// with the swallowed chunk or duplicated across the fan-out.
+    pending_token_ids: Option<Vec<crate::types::TokenIdType>>,
     parse_error: Option<anyhow::Error>,
     /// Leading JSON document of a structured response, while open.
     structured_json: Option<StructuredJsonDocument>,
@@ -2612,6 +2620,7 @@ impl ChoiceState {
             pending_parsed_tool_calls: HashMap::new(),
             tool_emitted: false,
             failed: false,
+            pending_token_ids: None,
             parse_error: None,
             structured_json: None,
         })
@@ -3187,8 +3196,25 @@ impl ChoiceState {
         let count = deltas.len();
         let mut choices = Vec::with_capacity(count.max(1));
 
+        // Accumulate this input's ids with anything a previous swallowed input
+        // left behind; they are drained onto one emitted choice below.
+        if let Some(incoming) = original.token_ids.as_ref() {
+            self.pending_token_ids
+                .get_or_insert_with(Vec::new)
+                .extend_from_slice(incoming);
+        }
+        // The ids ride the same child that carries role/refusal/tool_calls, so a
+        // token-level consumer sees them on the chunk whose envelope opens the
+        // choice. When no child qualifies as the envelope the first one still
+        // takes them, rather than stranding them until the next input.
+        let token_ids_position = envelope_position.unwrap_or(0);
+
         for (position, delta) in deltas.into_iter().enumerate() {
             let mut choice = self.delta_to_choice(index, delta);
+            if position == token_ids_position {
+                // Exactly once: this choice carries the whole pending run.
+                choice.token_ids = self.pending_token_ids.take();
+            }
             if Some(position) == envelope_position {
                 choice.delta.role = original.delta.role;
                 choice.delta.refusal = original.delta.refusal.clone();
@@ -3242,6 +3268,7 @@ impl ChoiceState {
                 || finish_reason.is_some())
         {
             let mut choice = empty_choice(index);
+            choice.token_ids = self.pending_token_ids.take();
             choice.delta.role = original.delta.role;
             choice.delta.refusal = original.delta.refusal.clone();
             choice.delta.reasoning_content = original.delta.reasoning_content.clone();
@@ -4235,8 +4262,10 @@ fn attach_call_completion(
 
 /// Wrap one rewritten choice in a response built from `template`.
 ///
-/// Usage, nvext and metrics are cleared: they belong to the chunk that carried them,
-/// and repeating them on a synthesized chunk would double-count.
+/// Usage, nvext, metrics and the root prompt token ids are cleared: they belong to
+/// the chunk that carried them, and repeating them on a synthesized chunk would
+/// double-count. `prompt_token_ids` is emitted once per choice on the first chunk,
+/// so a synthetic terminal replaying it would deliver the prompt twice.
 fn response_with_choice(
     template: &NvCreateChatCompletionStreamResponse,
     choice: ChatChoiceStream,
@@ -4625,6 +4654,7 @@ where
                                 source_data.inner.usage = None;
                                 source_data.nvext = None;
                                 source_data.llm_metrics = None;
+                                source_data.prompt_token_ids = None;
                             }
                             record.deferred_qwen_xml_reasoning_responses.push_back(
                                 DeferredQwenXmlReasoningResponse {
@@ -5065,6 +5095,10 @@ where
                 chat.inner.usage = None;
                 chat.nvext = None;
                 chat.llm_metrics = None;
+                // The deferred source response kept this chunk's metadata,
+                // including the root prompt ids; leaving them here too would
+                // hand the same choice its prompt twice.
+                chat.prompt_token_ids = None;
                 response.id = None;
                 response.event = None;
                 response.comment = None;
@@ -5078,7 +5112,11 @@ where
             // One upstream chunk can fan out into several. Usage, nvext and annotation
             // fields stay on the last child. Token metrics stay on one reasoning child
             // when present so the downstream reasoning-usage estimator preserves the
-            // source chunk's classification without counting it twice.
+            // source chunk's classification without counting it twice. The root
+            // `prompt_token_ids` stays on the FIRST child, because vLLM emits it on a
+            // choice's first chunk; cloning the whole envelope repeated it on every
+            // child, so a first chunk that split into reasoning plus content handed the
+            // same choice its prompt twice.
             let last = emitted.len().checked_sub(1);
             let llm_metrics_position = fanout_llm_metrics_position(&emitted);
             let mut deferred_qwen_responses = deferred_qwen_responses.into_iter().peekable();
@@ -5097,6 +5135,9 @@ where
                 };
                 let is_last = Some(position) == last;
                 let mut data = chat.clone();
+                if position != 0 {
+                    data.prompt_token_ids = None;
+                }
                 data.message_boundary = phase_boundaries.get(&position).cloned();
                 if !is_last {
                     data.tool_call_completion.clear();
@@ -5302,10 +5343,12 @@ pub(crate) mod tests {
     fn chunk(text: &str, finish: bool) -> Annotated<NvCreateChatCompletionStreamResponse> {
         #[allow(deprecated)]
         let response = NvCreateChatCompletionStreamResponse {
+            prompt_token_ids: None,
             message_boundary: None,
             inner: CreateChatCompletionStreamResponse {
                 id: "test".to_string(),
                 choices: vec![ChatChoiceStream {
+                    token_ids: None,
                     index: 0,
                     delta: ChatCompletionStreamResponseDelta {
                         role: Some(Role::Assistant),
@@ -9617,6 +9660,7 @@ pub(crate) mod tests {
             index1: (&str, bool),
         ) -> Annotated<NvCreateChatCompletionStreamResponse> {
             let make = |index: u32, text: &str, finish: bool| ChatChoiceStream {
+                token_ids: None,
                 index,
                 delta: ChatCompletionStreamResponseDelta {
                     role: Some(Role::Assistant),
@@ -9631,6 +9675,7 @@ pub(crate) mod tests {
             };
             #[allow(deprecated)]
             let response = NvCreateChatCompletionStreamResponse {
+                prompt_token_ids: None,
                 message_boundary: None,
                 inner: CreateChatCompletionStreamResponse {
                     id: "test".to_string(),
@@ -10850,6 +10895,7 @@ pub(crate) mod tests {
     async fn qwen_multi_choice_queued_reasoning_emits_source_metadata_once() {
         fn choice(index: u32, content: Option<&str>, reasoning: Option<&str>) -> ChatChoiceStream {
             ChatChoiceStream {
+                token_ids: None,
                 index,
                 delta: ChatCompletionStreamResponseDelta {
                     role: Some(Role::Assistant),
@@ -11210,6 +11256,7 @@ pub(crate) mod tests {
     async fn multi_choice_interleave_finishes_each_unfinished_index_once() {
         fn choice(index: u32, text: &str, finish: bool) -> ChatChoiceStream {
             ChatChoiceStream {
+                token_ids: None,
                 index,
                 delta: ChatCompletionStreamResponseDelta {
                     role: Some(Role::Assistant),
@@ -11228,6 +11275,7 @@ pub(crate) mod tests {
         ) -> Annotated<NvCreateChatCompletionStreamResponse> {
             #[allow(deprecated)]
             let response = NvCreateChatCompletionStreamResponse {
+                prompt_token_ids: None,
                 message_boundary: None,
                 inner: CreateChatCompletionStreamResponse {
                     id: "test".to_string(),
@@ -11586,6 +11634,7 @@ pub(crate) mod tests {
             pending_parsed_tool_calls: HashMap::new(),
             tool_emitted: false,
             failed: false,
+            pending_token_ids: None,
             parse_error: None,
             structured_json: None,
         };

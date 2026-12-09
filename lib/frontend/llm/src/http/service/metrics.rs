@@ -535,6 +535,7 @@ mod tests {
         ] {
             #[allow(deprecated)]
             let choice = ChatChoiceStream {
+                token_ids: None,
                 index: 0,
                 delta: ChatCompletionStreamResponseDelta {
                     role: None,
@@ -548,6 +549,7 @@ mod tests {
                 logprobs: None,
             };
             let data = NvCreateChatCompletionStreamResponse {
+                prompt_token_ids: None,
                 message_boundary: None,
                 inner: CreateChatCompletionStreamResponse {
                     id: "test".to_string(),
@@ -583,6 +585,7 @@ mod tests {
         let mut stream_queue_guard = None;
         #[allow(deprecated)]
         let stream_choice = ChatChoiceStream {
+            token_ids: None,
             index: 0,
             delta: ChatCompletionStreamResponseDelta {
                 role: None,
@@ -596,6 +599,7 @@ mod tests {
             logprobs: None,
         };
         let stream_data = NvCreateChatCompletionStreamResponse {
+            prompt_token_ids: None,
             message_boundary: None,
             inner: CreateChatCompletionStreamResponse {
                 id: "test-stream".to_string(),
@@ -645,6 +649,7 @@ mod tests {
 
         #[allow(deprecated)]
         let choice = ChatChoiceStream {
+            token_ids: None,
             index: 0,
             delta: ChatCompletionStreamResponseDelta {
                 role: None,
@@ -658,6 +663,7 @@ mod tests {
             logprobs: None,
         };
         let data = NvCreateChatCompletionStreamResponse {
+            prompt_token_ids: None,
             message_boundary: None,
             inner: CreateChatCompletionStreamResponse {
                 id: "test".to_string(),
@@ -1357,6 +1363,7 @@ mod tests {
 
         #[allow(deprecated)]
         let choice = ChatChoiceStream {
+            token_ids: None,
             index: 0,
             delta: ChatCompletionStreamResponseDelta {
                 content: Some(ChatCompletionMessageContent::Text(content.to_string())),
@@ -1374,6 +1381,7 @@ mod tests {
             id: Some("test-id".to_string()),
             data: Some(
                 dynamo_frontend_protocols::openai::chat_completions::NvCreateChatCompletionStreamResponse {
+                    prompt_token_ids: None,
                     message_boundary: None,
                     inner: CreateChatCompletionStreamResponse {
                         id: "test-id".to_string(),
@@ -1687,12 +1695,14 @@ mod tests {
                 reasoning_content: None,
             };
             let choice = dynamo_protocols::types::ChatChoiceStream {
+                token_ids: None,
                 index: 0,
                 delta,
                 finish_reason: finish,
                 logprobs: None,
             };
             let response = NvCreateChatCompletionStreamResponse {
+                prompt_token_ids: None,
                 message_boundary: None,
                 inner: dynamo_protocols::types::CreateChatCompletionStreamResponse {
                     id: REQUEST_ID.to_string(),

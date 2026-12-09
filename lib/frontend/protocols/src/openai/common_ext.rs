@@ -45,6 +45,18 @@ pub struct CommonExt {
     #[builder(default, setter(strip_option))]
     pub include_stop_str_in_output: Option<bool>,
 
+    /// vLLM's `return_token_ids`: return the token ids alongside the generated
+    /// text. Chat puts `prompt_token_ids` at the response root and `token_ids`
+    /// on each choice; `/v1/completions` puts BOTH on each choice. In streaming,
+    /// `prompt_token_ids` rides the first chunk only and `token_ids` carries the
+    /// per-chunk delta. Matches vLLM's OpenAI server
+    /// (entrypoints/openai/{chat_completion,completion}/protocol.py).
+    ///
+    /// Flattened into both request types, so one field serves both endpoints.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[builder(default, setter(strip_option))]
+    pub return_token_ids: Option<bool>,
+
     /// Guided Decoding Options
     /// If specified, the output will be a JSON object. Can be a string, an object, or null.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -214,6 +226,7 @@ mod tests {
             prompt_logprobs: None,
             add_generation_prompt: None,
             continue_final_message: None,
+            return_token_ids: None,
         };
         assert!(common_ext.validate().is_ok());
     }
