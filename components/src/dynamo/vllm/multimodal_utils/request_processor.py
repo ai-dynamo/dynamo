@@ -1084,7 +1084,7 @@ class VllmMultimodalRequestProcessor:
                     self._injected_mm_hashes.update(
                         (mm_hash, native)
                         for mm_hash, item in zip(feature_hashes, kwargs_items)
-                        if item is not None
+                        if item is not None and mm_hash is not None
                     )
                     if (
                         len(self._injected_mm_hashes)

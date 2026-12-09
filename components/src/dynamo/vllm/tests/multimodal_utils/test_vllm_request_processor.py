@@ -2132,7 +2132,6 @@ async def test_decode_reloads_video_media():
 
 
 def _lru_engine_client(input_processor) -> SimpleNamespace:
-    """An engine client whose renderer uses vLLM's default LRU sender cache."""
     return SimpleNamespace(
         input_processor=input_processor,
         renderer=SimpleNamespace(
