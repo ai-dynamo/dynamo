@@ -550,21 +550,10 @@ pub(crate) struct EntrypointArgs {
 /// Engines the frontend dials directly over their native gRPC API (`--direct`).
 #[derive(Clone)]
 struct DirectEngines {
-    /// What `--direct-backend` resolved to when the arguments were built, so an engine type
-    /// that is not linked fails before any model is fetched.
-    backend: DirectBackend,
+    /// Factory of the engine type `--direct-backend` resolved to when the arguments were built,
+    /// so an engine type that is not linked fails before any model is fetched.
+    factory: plugins::EngineFactory,
     urls: Vec<String>,
-}
-
-/// How a `--direct` frontend builds the engines behind its URLs.
-#[derive(Clone)]
-enum DirectBackend {
-    /// One engine per URL, built by the factory of an engine type from the linked plugins.
-    Plugin(plugins::EngineFactory),
-    /// One Actions policy over every URL (`dynamo_robot_policy::direct_pool`). It pools its
-    /// replicas, which a plugin's factory, called once per URL, cannot, so it is not an
-    /// engine plugin.
-    PolicyScheduler,
 }
 
 impl std::fmt::Debug for DirectEngines {
@@ -741,10 +730,10 @@ impl EntrypointArgs {
             .unwrap_or(dynamo_runtime::pipeline::RouterMode::RoundRobin);
         let direct = direct_backend
             .map(|backend| {
-                let backend = resolve_direct_backend(&backend, direct_router_mode)
+                let factory = resolve_direct_backend(&backend, direct_router_mode)
                     .map_err(PyValueError::new_err)?;
                 Ok::<_, PyErr>(DirectEngines {
-                    backend,
+                    factory,
                     urls: engine_urls.unwrap_or_default(),
                 })
             })
@@ -934,7 +923,6 @@ fn py_engine_factory_to_callback(factory: PyEngineFactory) -> ChatEngineFactoryC
 async fn serve_direct_engines(
     drt: &dynamo_runtime::DistributedRuntime,
     direct: DirectEngines,
-    model_name: Option<String>,
     namespace: String,
     model_path: Option<String>,
 ) -> anyhow::Result<()> {
@@ -943,25 +931,13 @@ async fn serve_direct_engines(
         model_path,
     };
     let specs = direct_engine_specs(&direct.urls)?;
-    let (specs, factory) = match direct.backend {
-        DirectBackend::PolicyScheduler => {
-            dynamo_robot_policy::direct_pool(specs, options.namespace, model_name)?
-        }
-        DirectBackend::Plugin(engine) => {
-            (specs, plugins::host::direct_engine_factory(engine, options))
-        }
-    };
+    let factory = plugins::host::direct_engine_factory(direct.factory, options);
     dynamo_backend_common::direct::serve_direct_engines(drt, specs, factory).await?;
     Ok(())
 }
 
-/// The `--direct-backend` value of the policy-scheduler pool.
-const POLICY_SCHEDULER: &str = "policy-scheduler";
-
 /// The engine plugins this build links: the shipped ones, then what `catalog` registers. A
-/// catalog cannot take a shipped engine type's name, which is registered first, or
-/// `policy-scheduler`: `--direct-backend policy-scheduler` always selects the frontend's own
-/// pool, so that plugin could never be chosen.
+/// catalog cannot take a shipped engine type's name, which is registered first.
 pub(crate) fn linked_engine_plugins(
     catalog: impl FnOnce(
         &mut plugins::EnginePluginRegistry,
@@ -969,75 +945,43 @@ pub(crate) fn linked_engine_plugins(
 ) -> Result<plugins::EnginePluginRegistry, String> {
     let mut engines = dynamo_engine_plugins::default_registry();
     catalog(&mut engines).map_err(|error| error.to_string())?;
-    if engines.hosts(POLICY_SCHEDULER).is_some() {
-        return Err(format!(
-            "engine type {POLICY_SCHEDULER:?} is reserved for the frontend's own direct backend"
-        ));
-    }
     Ok(engines)
 }
 
-/// What `--direct-backend` names: the policy-scheduler pool, or the factory of an engine type
-/// from the engine plugins linked into this build. An unknown type is refused with the linked
-/// types and `policy-scheduler`, one that does not list the direct host with the hosts it
-/// supports, and an action engine with a router mode actions cannot use. [`EntrypointArgs`]
-/// resolves it when it is built, before `make_engine` runs.
+/// Resolve `--direct-backend` from the linked engine plugin registry. An unknown type is refused
+/// with the linked types, one that does not list the direct host with the hosts it supports, and
+/// an action engine with a router mode actions cannot use. [`EntrypointArgs`] resolves it when
+/// it is built, before `make_engine` runs.
 fn resolve_direct_backend(
     backend: &str,
     router_mode: dynamo_runtime::pipeline::RouterMode,
-) -> Result<DirectBackend, String> {
-    if backend == POLICY_SCHEDULER {
-        if !router_mode.supports_actions() {
-            return Err(format!(
-                "--direct-backend {backend:?} supports --router-mode round-robin, random, or least-loaded; got {}",
-                router_mode.telemetry_label()
-            ));
-        }
-        return Ok(DirectBackend::PolicyScheduler);
-    }
+) -> Result<plugins::EngineFactory, String> {
     resolve_direct_plugin_from(
         dynamo_engine_plugins::engine_plugin_registry(),
         backend,
         router_mode,
     )
-    .map(DirectBackend::Plugin)
-    .map_err(|error| match error {
-        DirectPluginError::UnknownType { name, available } => format!(
-            "--direct-backend: unknown engine type {name:?}; available: {available}, {POLICY_SCHEDULER}"
-        ),
-        DirectPluginError::Message(message) => message,
-    })
-}
-
-enum DirectPluginError {
-    UnknownType { name: String, available: String },
-    Message(String),
 }
 
 fn resolve_direct_plugin_from(
     registry: &plugins::EnginePluginRegistry,
     backend: &str,
     router_mode: dynamo_runtime::pipeline::RouterMode,
-) -> Result<plugins::EngineFactory, DirectPluginError> {
+) -> Result<plugins::EngineFactory, String> {
     let factory = registry
         .resolve(
             plugins::EngineHost::Direct,
             backend,
             &EngineParameters::empty(),
         )
-        .map_err(|error| match error {
-            plugins::EnginePluginRegistryError::UnknownType { name, available } => {
-                DirectPluginError::UnknownType { name, available }
-            }
-            other => DirectPluginError::Message(format!("--direct-backend: {other}")),
-        })?;
+        .map_err(|error| format!("--direct-backend: {error}"))?;
     if registry.kind(backend) == Some(plugins::EngineCategory::Action)
         && !router_mode.supports_actions()
     {
-        return Err(DirectPluginError::Message(format!(
+        return Err(format!(
             "--direct-backend {backend:?} supports --router-mode round-robin, random, or least-loaded; got {}",
             router_mode.telemetry_label()
-        )));
+        ));
     }
     Ok(factory)
 }
@@ -1096,7 +1040,6 @@ async fn select_engine(
                 serve_direct_engines(
                     &distributed_runtime.inner,
                     direct,
-                    args.model_name.clone(),
                     direct_namespace(args.namespace.as_deref(), args.namespace_prefix.as_deref()),
                     args.model_path
                         .as_ref()
@@ -1253,27 +1196,21 @@ mod direct_engine_tests {
     #[test]
     fn an_unknown_direct_backend_fails_with_the_linked_engine_types() {
         let rr = dynamo_runtime::pipeline::RouterMode::RoundRobin;
-        assert!(matches!(
-            resolve_direct_backend("sglang", rr),
-            Ok(DirectBackend::Plugin(_))
-        ));
-        assert!(matches!(
-            resolve_direct_backend("policy-scheduler", rr),
-            Ok(DirectBackend::PolicyScheduler)
-        ));
-        assert!(matches!(
+        assert!(resolve_direct_backend("sglang", rr).is_ok());
+        assert!(resolve_direct_backend("policy-scheduler", rr).is_ok());
+        assert!(
             resolve_direct_backend(
                 "policy-scheduler",
                 dynamo_runtime::pipeline::RouterMode::LeastLoaded,
-            ),
-            Ok(DirectBackend::PolicyScheduler)
-        ));
+            )
+            .is_ok()
+        );
         let Err(error) = resolve_direct_backend("toy", rr) else {
             panic!("an engine type that is not linked must not resolve");
         };
         assert_eq!(
             error,
-            r#"--direct-backend: unknown engine type "toy"; available: sglang, policy-scheduler"#
+            r#"--direct-backend: unknown engine type "toy"; available: policy-scheduler, sglang"#
         );
     }
 
@@ -1287,9 +1224,9 @@ mod direct_engine_tests {
                 &[plugins::EngineHost::Direct],
                 Arc::new(|_: &EngineParameters| {
                     let factory: plugins::EngineFactory = Arc::new(|_| {
-                        futures::future::ready(Err(dynamo_backend_common::error::invalid_argument(
-                            "unused",
-                        )))
+                        futures::future::ready(Err(
+                            dynamo_backend_common::error::invalid_argument("unused"),
+                        ))
                         .boxed()
                     });
                     Ok(factory)
@@ -1308,9 +1245,7 @@ mod direct_engine_tests {
             dynamo_runtime::pipeline::RouterMode::Direct,
             dynamo_runtime::pipeline::RouterMode::DeviceAwareWeighted,
         ] {
-            let Err(DirectPluginError::Message(message)) =
-                resolve_direct_plugin_from(&registry, "robot", mode)
-            else {
+            let Err(message) = resolve_direct_plugin_from(&registry, "robot", mode) else {
                 panic!("action plugin must reject {mode:?}");
             };
             assert!(
@@ -1338,18 +1273,24 @@ mod direct_engine_tests {
     }
 
     #[test]
-    fn a_catalog_adds_engine_types_but_cannot_take_a_shipped_or_reserved_name() {
+    fn a_catalog_adds_engine_types_but_cannot_take_a_shipped_name() {
         let linked = linked_engine_plugins(catalog_with("toy")).unwrap();
-        assert_eq!(linked.engine_types().collect::<Vec<_>>(), ["sglang", "toy"]);
+        assert_eq!(
+            linked.engine_types().collect::<Vec<_>>(),
+            ["policy-scheduler", "sglang", "toy"]
+        );
 
         let Err(shipped) = linked_engine_plugins(catalog_with("sglang")) else {
             panic!("a catalog must not replace a shipped engine type");
         };
         assert!(shipped.contains("already registered"), "{shipped}");
-        let Err(reserved) = linked_engine_plugins(catalog_with("policy-scheduler")) else {
-            panic!("a catalog must not take the policy-scheduler name");
+        let Err(shipped_policy) = linked_engine_plugins(catalog_with("policy-scheduler")) else {
+            panic!("a catalog must not replace policy-scheduler");
         };
-        assert!(reserved.contains("reserved"), "{reserved}");
+        assert!(
+            shipped_policy.contains("already registered"),
+            "{shipped_policy}"
+        );
     }
 
     #[test]

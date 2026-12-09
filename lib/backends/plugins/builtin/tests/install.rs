@@ -20,7 +20,10 @@ fn engine_types(registry: &EnginePluginRegistry) -> Vec<String> {
 #[test]
 fn the_first_installed_registry_is_the_one_every_caller_gets() {
     // Reading the fallback must not count as an install.
-    assert_eq!(engine_types(engine_plugin_registry()), ["sglang"]);
+    assert_eq!(
+        engine_types(engine_plugin_registry()),
+        ["policy-scheduler", "sglang"]
+    );
 
     let mut registry = default_registry();
     registry
@@ -36,7 +39,7 @@ fn the_first_installed_registry_is_the_one_every_caller_gets() {
     assert!(install_engine_plugin_registry(registry));
     assert_eq!(
         engine_types(engine_plugin_registry()),
-        ["catalog-engine", "sglang"]
+        ["catalog-engine", "policy-scheduler", "sglang"]
     );
 
     assert!(!install_engine_plugin_registry(
@@ -44,6 +47,6 @@ fn the_first_installed_registry_is_the_one_every_caller_gets() {
     ));
     assert_eq!(
         engine_types(engine_plugin_registry()),
-        ["catalog-engine", "sglang"]
+        ["catalog-engine", "policy-scheduler", "sglang"]
     );
 }
