@@ -2,10 +2,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 title: SGLang for Agentic Workloads
-subtitle: Priority scheduling and session control for multi-turn agentic serving
+subtitle: Priority scheduling and KV cache behavior for multi-turn agentic serving
 ---
 
-This guide covers SGLang-specific configuration for agentic serving with Dynamo. It explains which SGLang engine flags to enable, how Dynamo's [agent hints](../../../../additional-resources/nvidia-request-extensions-nvext.md#agent-hints) map to SGLang behavior, and how to use session control to manage KV cache for multi-turn agent conversations.
+This guide covers SGLang-specific configuration for agentic serving with Dynamo. It explains which SGLang engine flags to enable, how Dynamo's [agent hints](../../../../additional-resources/nvidia-request-extensions-nvext.md#agent-hints) map to SGLang behavior, and how to configure priority-based KV cache eviction.
 
 ## Overview
 
@@ -128,194 +128,11 @@ for chunk in response:
         print(chunk.choices[0].delta.content, end="")
 ```
 
-## Session Control for Subagent KV Isolation (Experimental)
-
-> [!WARNING]
-> Session control is experimental. The API may change.
-
-Agentic orchestrators often spawn short-lived subagents (research, code execution, planning) that accumulate KV cache, use it for a few turns, then die. Under normal radix cache behavior, this ephemeral KV pollutes the tree and competes with the lead agent's long-lived prefix for eviction.
-
-Session control solves this by holding subagent KV in dedicated **streaming session slots** outside the radix tree. Session KV is invisible to eviction, has no L2 backup overhead, and is freed deterministically on close or timeout.
-
-### How It Works
-
-```mermaid
-sequenceDiagram
-    participant Orchestrator
-    participant Router as Dynamo Router
-    participant Worker as SGLang Worker
-    participant Cache as SessionAwareCache
-
-    Note over Orchestrator: Spawn subagent
-
-    Orchestrator->>Router: session_control{session_id: "sub-1", action: open}
-    Router->>Router: Select best worker via KV overlap scoring
-    Router->>Worker: open_session("sub-1") [synchronous]
-    Worker->>Cache: Create SessionSlot for "sub-1"
-    Router->>Router: Bind affinity: sub-1 -> worker_42
-    Router->>Worker: Generate (turn 1)
-    Worker->>Cache: Turn 1: radix tree match (reuses lead agent prefix)
-    Worker-->>Router: Response
-    Router-->>Orchestrator: Response
-
-    Orchestrator->>Router: session_control{session_id: "sub-1"}
-    Router->>Router: Resolve affinity: sub-1 -> worker_42
-    Router->>Worker: Generate (turn 2, pinned to worker_42)
-    Worker->>Cache: Turn 2: O(1) restore from SessionSlot
-    Worker-->>Router: Response
-    Router-->>Orchestrator: Response
-
-    Note over Orchestrator: Subagent done
-
-    Orchestrator->>Router: session_control{session_id: "sub-1", action: close}
-    Router->>Router: Remove affinity for sub-1
-    Router->>Worker: Generate (final turn)
-    Worker-->>Router: Response
-    Router-->>Orchestrator: Response
-
-    Note over Router,Worker: On stream completion
-    Router-)Worker: close_session("sub-1") [fire-and-forget]
-    Worker->>Cache: release_session -> free KV immediately
-```
-
-Key behaviors:
-
-- **Turn 1** goes through the normal radix tree, so the subagent shares the lead agent's cached system prompt prefix.
-- **Turns 2+** skip the radix tree entirely. KV is restored from the `SessionSlot` in O(1).
-- **Session KV is invisible to eviction**. It cannot be evicted -- only freed by explicit close or inactivity timeout.
-- **Deterministic cleanup**: On close, session KV is freed immediately.
-- **Router-side affinity**: The `StickySessionRouter` maintains a `session_id -> (worker_id, dp_rank)` mapping with sliding-window TTL. Clients can use `action: "bind"` for router-only sticky routing, or `action: "open"` for SGLang streaming-session KV isolation; both route later turns to the pinned worker/rank.
-
-### Enabling Session Control
-
-Session control is request-driven. The `StickySessionRouter` activates automatically when a request carries `nvext.session_control` -- no additional frontend flags are needed beyond `--router-mode kv`. Use `action: "bind"` for router-only sticky routing without calling SGLang. On the worker side, streaming sessions must be explicitly enabled only for `action: "open"` / `action: "close"` lifecycle RPCs and session KV isolation.
-
-> [!NOTE]
-> Session control is currently supported only on the SGLang backend. vLLM and TensorRT-LLM do not yet expose the streaming session API.
-
-> [!IMPORTANT]
-> Streaming sessions require SGLang `0.5.11` or later, which includes changes from [sgl-project/sglang#21875](https://github.com/sgl-project/sglang/pull/21875) (session-aware cache, race condition fixes, session metrics).
-
-**SGLang worker** — add `--enable-streaming-session` to the worker `args:`:
-
-```yaml
-  - name: SGLangWorker
-    type: worker
-    podTemplate:
-      spec:
-        containers:
-        - name: main
-          command: [python3, -m, dynamo.sglang]
-          args:
-          - --model-path
-          - <model>
-          - --enable-streaming-session
-```
-
-| Flag                         | Description                                                                                                 |
-| ---------------------------- | ----------------------------------------------------------------------------------------------------------- |
-| `--enable-streaming-session` | Wraps the radix cache with `SessionAwareCache`, enabling streaming session slots for subagent KV isolation. |
-
-**Router** — set KV routing mode on the Frontend `args:`:
-
-```yaml
-  - name: Frontend
-    type: frontend
-    podTemplate:
-      spec:
-        containers:
-        - name: main
-          command: [python3, -m, dynamo.frontend]
-          args:
-          - --router-mode
-          - kv
-```
-
-### Request Format
-
-#### Opening a session
-
-Include `session_control` with `action: "open"` on the first request:
-
-```json
-{
-  "model": "Qwen/Qwen3-14B-FP8",
-  "messages": [
-    {
-      "role": "user",
-      "content": "Research every Federer Grand Slam final in exhaustive detail."
-    }
-  ],
-  "nvext": {
-    "session_control": {
-      "session_id": "sub-1",
-      "action": "open",
-      "timeout": 60
-    }
-  }
-}
-```
-
-| Field                        | Type      | Description                                                                   |
-| ---------------------------- | --------- | ----------------------------------------------------------------------------- |
-| `session_control.session_id` | `string`  | Unique session identifier. Present on every turn.                             |
-| `session_control.action`     | `string`  | `"bind"`, `"open"`, or `"close"`. Omit on intermediate turns.                 |
-| `session_control.timeout`    | `integer` | Inactivity timeout in seconds (default 300). Used with `action: "bind"` and `action: "open"`. |
-
-#### Subsequent turns
-
-Include `session_control` with just `session_id` (no action). The router resolves affinity automatically:
-
-```json
-{
-  "model": "Qwen/Qwen3-14B-FP8",
-  "messages": [
-    {
-      "role": "user",
-      "content": "Now compare his Wimbledon 2007 final vs Nadal to any shot in human history."
-    }
-  ],
-  "nvext": {
-    "session_control": {
-      "session_id": "sub-1"
-    }
-  }
-}
-```
-
-#### Closing a session
-
-Include `action: "close"`. The close RPC fires after generation completes:
-
-```json
-{
-  "model": "Qwen/Qwen3-14B-FP8",
-  "messages": [
-    {
-      "role": "user",
-      "content": "Write a 500-word love letter to Federer's single-handed backhand."
-    }
-  ],
-  "nvext": {
-    "session_control": {
-      "session_id": "sub-1",
-      "action": "close"
-    }
-  }
-}
-```
-
-### Limitations
-
-- **Streaming sessions only**: Sessions are opened with `streaming=True`, which means only sequential append operations are supported. Branching (`replace`), token-level rewind (`offset`), and `drop_previous_output` are not supported.
-- **Timeout is idle-based**: The timeout refreshes on every request. If a subagent pauses for a long tool call that exceeds the timeout, the session is reaped and KV is freed. The subagent must re-open the session and re-prefill.
-- **Session metrics**: Active session count (`sglang:num_streaming_sessions`) and held KV tokens (`sglang:streaming_session_held_tokens`) are exported as Prometheus gauges on the worker's metrics endpoint.
-
 ## Quickstart
 
 ### Launch Script
 
-The `agg_agent.sh` script launches a single aggregated worker with session control, sticky routing, and KV events:
+The `agg_agent.sh` script launches a Dynamo frontend with KV-aware routing and a single aggregated SGLang worker with priority-based radix eviction and KV events:
 
 ```bash
 # Default model (GLM-4.7-Flash, 2 GPUs)
@@ -331,7 +148,7 @@ The frontend listens on port 8000 (override with `DYN_HTTP_PORT`). Worker metric
 
 After launching Dynamo, follow the OpenCode tab in [Connect an Agent Harness](../../../../../use-cases/agents/agent-harnesses.mdx#configure-your-harness) to configure the provider and connect to your frontend.
 
-Dynamo reads OpenCode's `x-session-id` and `x-parent-session-id` headers as agent session metadata. To open or close an SGLang streaming session, send `nvext.session_control` as described in [Request Format](#request-format).
+Dynamo reads OpenCode's `x-session-id` and `x-parent-session-id` headers to identify the current agent session and its parent. See [Identify agent sessions](../../../../../use-cases/agents/session-ids.mdx#native-agent-headers) for how Dynamo uses these IDs.
 
 ## See Also
 
