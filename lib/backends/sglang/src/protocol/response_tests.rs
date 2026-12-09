@@ -645,10 +645,7 @@ fn transfer_abort_migrates_only_disaggregated_decode() {
         let converter =
             ResponseConverter::new(false, is_decode, false, StopConditions::default(), 4);
         let error = converter
-            .stream_error(
-                &stream_error(u32::try_from(status).unwrap(), message),
-                false,
-            )
+            .stream_error(&stream_error(status, message), false)
             .unwrap_err();
         assert_eq!(error.error_type(), ErrorType::Backend(expected));
         assert_eq!(
