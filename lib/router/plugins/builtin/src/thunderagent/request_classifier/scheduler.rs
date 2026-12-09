@@ -1289,7 +1289,6 @@ mod tests {
                 request_id: request_id.into(),
                 worker,
                 context_tokens: Some(tokens),
-                cached_tokens: None,
             },
             caps,
             now,

@@ -472,6 +472,7 @@ impl RoutingHost {
                     )
                     .await?
                 } else {
+                    guard.set_output_hashes_prompt_parent(hashes.sequence_hashes.last().copied());
                     await_with_cleanup_policy(
                         request_context.as_ref(),
                         phase,
@@ -491,6 +492,32 @@ impl RoutingHost {
                         "Failed to record routing decision"
                     );
                 }
+            } else if guard.wants_output_hashes() {
+                let parent_hash = if let Some(hashes) = selection.routing_hashes.as_ref() {
+                    hashes.sequence_hashes.last().copied()
+                } else {
+                    let routing = request.routing.as_ref();
+                    let mut tokens_with_hashes = TokensWithHashes::new(
+                        routing_parts.token_ids.to_vec(),
+                        chooser.block_size(),
+                    )
+                    .with_is_eagle(chooser.is_eagle());
+                    if let Some(infos) = routing_parts.block_mm_infos {
+                        tokens_with_hashes = tokens_with_hashes.with_mm_infos(infos.to_vec());
+                    }
+                    if let Some(lora_name) = routing.and_then(|r| r.lora_name.clone()) {
+                        tokens_with_hashes = tokens_with_hashes.with_lora_name(lora_name);
+                    }
+                    if let Some(cache_namespace) = routing.and_then(|r| r.cache_namespace.clone()) {
+                        tokens_with_hashes =
+                            tokens_with_hashes.with_cache_namespace(cache_namespace);
+                    }
+                    tokens_with_hashes
+                        .get_or_compute_seq_hashes()
+                        .last()
+                        .copied()
+                };
+                guard.set_output_hashes_prompt_parent(parent_hash);
             }
 
             if let Some(ref tracker) = request.tracker {

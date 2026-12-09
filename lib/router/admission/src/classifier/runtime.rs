@@ -15,11 +15,12 @@ use tokio_util::sync::CancellationToken;
 
 use dynamo_router_protocol::columns::WorkerInputs;
 use dynamo_router_protocol::worker::WorkerWithDpRank;
+use dynamo_tokens::SequenceHash;
 use dynamo_worker_selection::WorkerInputRows;
 
 use super::{
     AbortCause, ClassificationOverrides, ClassifyEvent, ClassifyRequest, RequestClassifier,
-    RequestClassifierError, RequestProgress, RequestProgressUpdater,
+    RequestClassifierError, RequestInputs, RequestProgress, RequestProgressUpdater,
 };
 
 /// Why classification did not produce a classified request. The kernel maps each variant
@@ -101,7 +102,7 @@ pub struct RequestClassifierRuntime {
     classifier: Arc<AsyncMutex<Box<dyn RequestClassifier>>>,
     // Read once at install so classification never takes the classifier lock to ask.
     worker_inputs: WorkerInputs,
-    wants_work_steps: bool,
+    request_inputs: RequestInputs,
     live_requests: Mutex<HashMap<String, LiveRequest>>,
     // Shared with the delivery task, which releases each terminal event once
     // `on_event` has returned for it.
@@ -124,7 +125,7 @@ impl RequestClassifierRuntime {
     pub fn new(classifier: Box<dyn RequestClassifier>, shutdown: CancellationToken) -> Arc<Self> {
         let (events, mut receiver) = mpsc::unbounded_channel();
         let worker_inputs = classifier.required_worker_inputs();
-        let wants_work_steps = classifier.wants_work_steps();
+        let request_inputs = classifier.required_request_inputs();
         let classifier = Arc::new(AsyncMutex::new(classifier));
         let pending_terminals = Arc::new(PendingTerminals::default());
         let delivery_classifier = Arc::clone(&classifier);
@@ -172,7 +173,7 @@ impl RequestClassifierRuntime {
         Arc::new(Self {
             classifier,
             worker_inputs,
-            wants_work_steps,
+            request_inputs,
             live_requests: Mutex::new(HashMap::new()),
             pending_terminals,
             events,
@@ -185,24 +186,8 @@ impl RequestClassifierRuntime {
         self.worker_inputs
     }
 
-    pub fn wants_work_steps(&self) -> bool {
-        self.wants_work_steps
-    }
-
-    /// Deliver an opt-in per-iteration engine work step to the classifier.
-    /// No-op when the classifier did not opt in via `wants_work_steps`.
-    pub fn send_work_step(&self, event: super::WorkStepEvent) {
-        if self.wants_work_steps {
-            self.send_event(ClassifyEvent::WorkStep(event));
-        }
-    }
-
-    /// Notify the classifier that work-step telemetry from `worker` had a gap.
-    /// No-op when the classifier did not opt in via `wants_work_steps`.
-    pub fn send_work_step_gap(&self, worker: WorkerWithDpRank, dropped: u64) {
-        if self.wants_work_steps && dropped > 0 {
-            self.send_event(ClassifyEvent::WorkStepGap { worker, dropped });
-        }
+    pub fn request_inputs(&self) -> RequestInputs {
+        self.request_inputs
     }
 
     /// `workers` holds the rows for the classifier's declared inputs. They are lent to
@@ -315,7 +300,6 @@ impl RequestClassifierRuntime {
             request_id: request_id.to_owned(),
             worker: None,
             context_tokens: None,
-            cached_tokens: None,
             progress_updater,
             phase: LifecyclePhase::Registered,
         })
@@ -415,7 +399,6 @@ pub struct RequestLifecycle {
     request_id: String,
     worker: Option<WorkerWithDpRank>,
     context_tokens: Option<usize>,
-    cached_tokens: Option<usize>,
     progress_updater: RequestProgressUpdater,
     phase: LifecyclePhase,
 }
@@ -494,15 +477,27 @@ impl RequestLifecycle {
         self.progress_updater.update_context_tokens(context_tokens);
     }
 
-    /// Record engine-reported cached prompt tokens (high-water mark).
-    pub fn observe_cached_tokens(&mut self, cached_tokens: usize) {
-        if self.phase == LifecyclePhase::Terminal {
+    /// The optional per-request inputs declared by the active classifier.
+    pub fn required_request_inputs(&self) -> RequestInputs {
+        self.runtime.request_inputs()
+    }
+
+    /// Append canonical KV block hashes materialized from streamed output tokens.
+    /// No-op after the lifecycle ends or when the classifier did not declare
+    /// [`RequestInputs::OUTPUT_HASHES`].
+    pub fn observe_output_sequence_hashes(
+        &mut self,
+        hashes: impl IntoIterator<Item = SequenceHash>,
+    ) {
+        if self.phase == LifecyclePhase::Terminal
+            || !self
+                .runtime
+                .request_inputs()
+                .contains(RequestInputs::OUTPUT_HASHES)
+        {
             return;
         }
-        self.cached_tokens = Some(
-            self.cached_tokens
-                .map_or(cached_tokens, |current| current.max(cached_tokens)),
-        );
+        self.progress_updater.append_output_sequence_hashes(hashes);
     }
 
     /// Write capability for this request's [`RequestProgress`], for what the host observes
@@ -527,14 +522,12 @@ impl RequestLifecycle {
         };
         self.phase = LifecyclePhase::Terminal;
         let context_tokens = self.context_tokens;
-        let cached_tokens = self.cached_tokens;
         self.runtime
             .finish_request_and_send(std::mem::take(&mut self.request_id), |request_id| {
                 ClassifyEvent::Completed {
                     request_id,
                     worker,
                     context_tokens,
-                    cached_tokens,
                 }
             });
     }
@@ -567,10 +560,7 @@ fn terminal_request_id(event: &ClassifyEvent) -> Option<String> {
         ClassifyEvent::Completed { request_id, .. } | ClassifyEvent::Aborted { request_id, .. } => {
             Some(request_id.clone())
         }
-        ClassifyEvent::Sent { .. }
-        | ClassifyEvent::Responding { .. }
-        | ClassifyEvent::WorkStep(_)
-        | ClassifyEvent::WorkStepGap { .. } => None,
+        ClassifyEvent::Sent { .. } | ClassifyEvent::Responding { .. } => None,
     }
 }
 
@@ -1067,9 +1057,7 @@ mod tests {
                 ClassifyEvent::Aborted {
                     request_id, worker, ..
                 } => Some(RecordedEvent::Aborted(request_id, worker)),
-                ClassifyEvent::Responding { .. }
-                | ClassifyEvent::WorkStep(_)
-                | ClassifyEvent::WorkStepGap { .. } => None,
+                ClassifyEvent::Responding { .. } => None,
             };
             if let Some(event) = event {
                 let _ = self.events.send(event);
@@ -1206,9 +1194,7 @@ mod tests {
                 ClassifyEvent::Aborted { request_id, .. } => {
                     let _ = self.observed.send(format!("aborted:{request_id}"));
                 }
-                ClassifyEvent::Responding { .. }
-                | ClassifyEvent::WorkStep(_)
-                | ClassifyEvent::WorkStepGap { .. } => {}
+                ClassifyEvent::Responding { .. } => {}
             }
         }
     }
@@ -1303,79 +1289,57 @@ mod tests {
                 .expect("shutdown did not release the classifier lock held by on_event");
     }
 
-    struct WorkStepObserver {
-        wants_steps: bool,
-        events: mpsc::UnboundedSender<String>,
+    struct OutputHashesClassifier {
+        inputs: RequestInputs,
+        progress: Arc<Mutex<Option<RequestProgress>>>,
     }
 
     #[async_trait]
-    impl RequestClassifier for WorkStepObserver {
-        fn wants_work_steps(&self) -> bool {
-            self.wants_steps
+    impl RequestClassifier for OutputHashesClassifier {
+        fn required_request_inputs(&self) -> RequestInputs {
+            self.inputs
         }
 
-        async fn on_event(&mut self, event: ClassifyEvent) {
-            let label = match event {
-                ClassifyEvent::Completed {
-                    request_id,
-                    cached_tokens,
-                    ..
-                } => format!("completed:{request_id}:cached={cached_tokens:?}"),
-                ClassifyEvent::WorkStep(step) => format!(
-                    "step:{}:{:?}:{}:{}:{}",
-                    step.request_id,
-                    step.phase,
-                    step.scheduled_tokens,
-                    step.computed_tokens,
-                    step.accepted
-                ),
-                ClassifyEvent::WorkStepGap { dropped, .. } => format!("gap:{dropped}"),
-                _ => return,
-            };
-            let _ = self.events.send(label);
+        fn classify(
+            &mut self,
+            request: ClassifyRequest,
+            _workers: WorkerCandidates<'_>,
+        ) -> Result<ClassifyRequest, Box<RequestClassifierError>> {
+            *self.progress.lock() = Some(request.progress().clone());
+            Ok(request)
         }
     }
 
     #[tokio::test]
-    async fn work_steps_are_opt_in_and_completed_carries_cached_tokens() {
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let runtime = RequestClassifierRuntime::new(
-            Box::new(WorkStepObserver {
-                wants_steps: true,
-                events: tx,
-            }),
-            CancellationToken::new(),
-        );
-        assert!(runtime.wants_work_steps());
+    async fn output_sequence_hashes_require_opt_in() {
+        for (inputs, expected) in [
+            (RequestInputs::NONE, Vec::<SequenceHash>::new()),
+            (RequestInputs::OUTPUT_HASHES, vec![101, 202]),
+        ] {
+            let progress = Arc::new(Mutex::new(None));
+            let runtime = RequestClassifierRuntime::new(
+                Box::new(OutputHashesClassifier {
+                    inputs,
+                    progress: Arc::clone(&progress),
+                }),
+                CancellationToken::new(),
+            );
+            assert_eq!(runtime.request_inputs(), inputs);
 
-        let worker = WorkerWithDpRank::new(1, 0);
-        let mut lifecycle = runtime.begin_request("r1").unwrap();
-        lifecycle.sent(worker);
-        runtime.send_work_step(crate::WorkStepEvent {
-            request_id: "r1".into(),
-            worker,
-            phase: crate::WorkStepPhase::Prefill,
-            scheduled_tokens: 128,
-            computed_tokens: 64,
-            accepted: true,
-            wall_time_ns: 1_000,
-        });
-        runtime.send_work_step_gap(worker, 2);
-        lifecycle.observe_context_tokens(256);
-        lifecycle.observe_cached_tokens(64);
-        lifecycle.complete();
+            let mut lifecycle = runtime.begin_request("r1").unwrap();
+            let _ = runtime
+                .classify_with(
+                    request(16, 0).with_request_id("r1"),
+                    &WorkerInputRows::empty(),
+                )
+                .await
+                .unwrap();
+            lifecycle.sent(WorkerWithDpRank::new(1, 0));
+            lifecycle.observe_output_sequence_hashes([101, 202]);
+            lifecycle.complete();
 
-        let mut seen = Vec::new();
-        for _ in 0..3 {
-            seen.push(rx.recv().await.unwrap());
+            let captured = progress.lock().clone().unwrap();
+            assert_eq!(captured.output_sequence_hashes(), expected);
         }
-        assert_eq!(
-            seen,
-            vec![
-                "step:r1:Prefill:128:64:true",
-                "gap:2",
-                "completed:r1:cached=Some(64)",
-            ]
-        );
     }
 }

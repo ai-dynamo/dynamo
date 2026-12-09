@@ -98,8 +98,8 @@ impl RequestClassifier for ContractClassifier {
         Ok(request)
     }
 
-    fn wants_work_steps(&self) -> bool {
-        true
+    fn required_request_inputs(&self) -> RequestInputs {
+        RequestInputs::OUTPUT_HASHES
     }
 
     fn dispatch_gate(&self) -> Option<Arc<dyn DispatchGate>> {
@@ -121,20 +121,10 @@ impl RequestClassifier for ContractClassifier {
     }
 }
 
-fn _assert_work_step_types_reexported(event: ClassifyEvent) {
-    match event {
-        ClassifyEvent::Completed { cached_tokens, .. } => {
-            let _: Option<usize> = cached_tokens;
-        }
-        ClassifyEvent::WorkStep(step) => {
-            let _: WorkStepEvent = step;
-            let _: WorkStepPhase = step.phase;
-        }
-        ClassifyEvent::WorkStepGap { dropped, .. } => {
-            let _: u64 = dropped;
-        }
-        _ => {}
-    }
+fn _assert_request_inputs_reexported(progress: &RequestProgress) {
+    let inputs: RequestInputs = RequestInputs::NONE | RequestInputs::OUTPUT_HASHES;
+    assert!(inputs.contains(RequestInputs::OUTPUT_HASHES));
+    let _: Vec<u64> = progress.output_sequence_hashes();
 }
 
 fn contract_provider(
