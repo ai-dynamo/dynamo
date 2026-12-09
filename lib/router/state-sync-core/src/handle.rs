@@ -34,6 +34,7 @@ where
     F: FnMut(StateSyncEvent<T>) + Send + 'static,
 {
     pub async fn run(mut self) {
+        let mut decode_errors: u64 = 0;
         loop {
             let item = tokio::select! {
                 _ = self.cancel.cancelled() => return,
@@ -49,12 +50,16 @@ where
                         item,
                     }),
                     Err(error) => {
-                        tracing::warn!(
-                            %error,
-                            topic = %self.topic,
-                            source_id = envelope.source_id,
-                            "ignoring malformed state-sync delta payload"
-                        );
+                        decode_errors += 1;
+                        if decode_errors.is_power_of_two() {
+                            tracing::warn!(
+                                %error,
+                                topic = %self.topic,
+                                source_id = envelope.source_id,
+                                decode_errors,
+                                "ignoring malformed state-sync delta payload"
+                            );
+                        }
                     }
                 },
                 InboundItem::SequenceGap { source_id, missing } => {

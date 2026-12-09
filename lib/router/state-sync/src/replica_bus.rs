@@ -47,9 +47,7 @@ impl BusTasks {
         if let Some(task) = self.publisher_task.lock().take() {
             task.abort();
         }
-        if let Some(task) = self.subscriber_task.lock().take() {
-            task.abort();
-        }
+        drop(self.subscriber_task.lock().take());
     }
 }
 
@@ -107,7 +105,7 @@ impl EventPlaneSubjectBus {
         rcvhwm: i32,
         outbound_capacity: usize,
         inbound_capacity: usize,
-    ) -> Result<Arc<Self>> {
+    ) -> Result<Self> {
         ensure!(rcvhwm > 0, "rcvhwm must be positive, got {rcvhwm}");
         let outbound_capacity = validate_capacity("outbound_capacity", outbound_capacity)?;
         let inbound_capacity = validate_capacity("inbound_capacity", inbound_capacity)?;
@@ -254,21 +252,21 @@ impl EventPlaneSubjectBus {
             subscriber_task: Mutex::new(Some(subscriber_task)),
         });
 
-        Ok(Arc::new(Self {
+        Ok(Self {
             replica_id: publisher_id,
             subject,
             outbound_tx,
             inbound_rx: Mutex::new(Some(inbound_rx)),
             dropped_inbound,
             tasks,
-        }))
+        })
     }
 
     pub async fn start_default(
         endpoint: Endpoint,
         subject: &'static str,
         rcvhwm: i32,
-    ) -> Result<Arc<Self>> {
+    ) -> Result<Self> {
         Self::start(
             endpoint,
             subject,
@@ -283,8 +281,9 @@ impl EventPlaneSubjectBus {
         self.dropped_inbound.load(Ordering::Relaxed)
     }
 
-    /// Cancels and aborts both transport tasks immediately so `EventPublisher`
-    /// unregisters from discovery without waiting for a graceful drain.
+    /// Aborts the publisher task immediately so `EventPublisher` unregisters
+    /// from discovery without waiting for a graceful drain, and cancels the
+    /// subscriber task so direct-ZMQ fan-in can run its shutdown cleanup.
     pub fn shutdown_now(&self) {
         self.tasks.shutdown_now();
         let _ = self.inbound_rx.lock().take();
@@ -321,19 +320,17 @@ impl ReplicaBus for EventPlaneSubjectBus {
                 TrySendError::Full(_) => ReplicaPublishError::Full,
                 TrySendError::Closed(_) => ReplicaPublishError::Closed,
             })
-        })
-        .with_close(move || {
-            close_tasks.shutdown_now();
         });
 
-        Ok(ReplicaChannel {
-            publisher,
-            subscriber: ReplicaSubscriber::new(rx),
-        })
+        Ok(
+            ReplicaChannel::new(publisher, ReplicaSubscriber::new(rx)).with_close(move || {
+                close_tasks.shutdown_now();
+            }),
+        )
     }
 }
 
-pub fn should_use_direct_sync(transport_kind: EventTransportKind, uses_direct: bool) -> bool {
+fn should_use_direct_sync(transport_kind: EventTransportKind, uses_direct: bool) -> bool {
     matches!(transport_kind, EventTransportKind::Zmq) && uses_direct
 }
 
@@ -490,7 +487,6 @@ mod tests {
                 assert_eq!(received.source_id, bus_a.replica_id());
                 assert_eq!(received.payload, Bytes::from_static(b"hello"));
 
-                // Publisher A must filter its own frames.
                 assert!(
                     tokio::time::timeout(Duration::from_millis(100), sub_a.recv())
                         .await

@@ -8,8 +8,8 @@
 //! typed msgpack events while keeping a single authoritative local copy of
 //! their state.
 
-pub mod bus;
-pub mod handle;
+mod bus;
+mod handle;
 
 #[cfg(test)]
 mod tests;

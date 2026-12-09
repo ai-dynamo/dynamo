@@ -126,14 +126,26 @@ async fn explicit_close_unregisters_topic_and_rejects_further_publishes() {
 }
 
 #[tokio::test]
-async fn dropping_state_sync_handle_tears_down_task_without_reference_cycle() {
+async fn dropping_raw_channel_and_double_close_preserve_reopened_registration() {
     let cluster = InMemoryReplicaCluster::new();
     let bus = cluster.add_replica();
-    let topic = "teardown_test";
+    let topic = "reopen_test";
 
-    let handle = StateSyncHandle::<TestRecord>::open(bus.as_ref(), topic, |_| {}).unwrap();
+    let raw_channel = bus.open_channel(topic).unwrap();
+    assert_eq!(cluster.topic_registrations(topic), 1);
+    drop(raw_channel);
+    assert_eq!(cluster.topic_registrations(topic), 0);
+
+    let handle_a = StateSyncHandle::<TestRecord>::open(bus.as_ref(), topic, |_| {}).unwrap();
+    handle_a.shutdown_now();
+    assert_eq!(cluster.topic_registrations(topic), 0);
+
+    let handle_b = StateSyncHandle::<TestRecord>::open(bus.as_ref(), topic, |_| {}).unwrap();
     assert_eq!(cluster.topic_registrations(topic), 1);
 
-    drop(handle);
+    drop(handle_a);
+    assert_eq!(cluster.topic_registrations(topic), 1);
+
+    drop(handle_b);
     assert_eq!(cluster.topic_registrations(topic), 0);
 }

@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use bytes::Bytes;
 #[cfg(any(test, feature = "testing"))]
 use dashmap::{DashMap, mapref::entry::Entry};
+use parking_lot::Mutex;
 use serde::{Serialize, de::DeserializeOwned};
 use thiserror::Error;
 use tokio::sync::mpsc;
@@ -72,13 +73,36 @@ pub enum ReplicaBusError {
 }
 
 type PublishFn = dyn Fn(Bytes) -> Result<(), ReplicaPublishError> + Send + Sync;
-type CloseFn = dyn Fn() + Send + Sync;
+
+struct RegistrationGuard {
+    on_close: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl RegistrationGuard {
+    fn new(on_close: impl FnOnce() + Send + 'static) -> Arc<Self> {
+        Arc::new(Self {
+            on_close: Mutex::new(Some(Box::new(on_close))),
+        })
+    }
+
+    fn close(&self) {
+        if let Some(on_close) = self.on_close.lock().take() {
+            on_close();
+        }
+    }
+}
+
+impl Drop for RegistrationGuard {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
 
 #[derive(Clone)]
 pub struct ReplicaPublisher {
     replica_id: u64,
     publish: Arc<PublishFn>,
-    close: Option<Arc<CloseFn>>,
+    guard: Option<Arc<RegistrationGuard>>,
 }
 
 impl ReplicaPublisher {
@@ -89,15 +113,15 @@ impl ReplicaPublisher {
         Self {
             replica_id,
             publish: Arc::new(publish),
-            close: None,
+            guard: None,
         }
     }
 
     pub fn with_close<C>(mut self, close: C) -> Self
     where
-        C: Fn() + Send + Sync + 'static,
+        C: FnOnce() + Send + 'static,
     {
-        self.close = Some(Arc::new(close));
+        self.guard = Some(RegistrationGuard::new(close));
         self
     }
 
@@ -115,22 +139,23 @@ impl ReplicaPublisher {
         Ok(())
     }
 
-    /// Explicitly closes the underlying channel registration even if other
-    /// publisher clones are still alive.
+    /// Explicitly closes the underlying channel registration at most once, even
+    /// if other publisher clones are still alive.
     pub fn close(&self) {
-        if let Some(close) = &self.close {
-            close();
+        if let Some(guard) = &self.guard {
+            guard.close();
         }
     }
 }
 
 pub struct ReplicaSubscriber {
     rx: mpsc::Receiver<InboundItem>,
+    _guard: Option<Arc<RegistrationGuard>>,
 }
 
 impl ReplicaSubscriber {
     pub fn new(rx: mpsc::Receiver<InboundItem>) -> Self {
-        Self { rx }
+        Self { rx, _guard: None }
     }
 
     pub async fn recv(&mut self) -> Option<InboundItem> {
@@ -144,6 +169,25 @@ pub struct ReplicaChannel {
 }
 
 impl ReplicaChannel {
+    pub fn new(publisher: ReplicaPublisher, subscriber: ReplicaSubscriber) -> Self {
+        Self {
+            publisher,
+            subscriber,
+        }
+    }
+
+    /// Attaches a shared RAII registration guard run at most once on either
+    /// [`ReplicaPublisher::close`] or when the last channel half drops.
+    pub fn with_close<C>(mut self, on_close: C) -> Self
+    where
+        C: FnOnce() + Send + 'static,
+    {
+        let guard = RegistrationGuard::new(on_close);
+        self.publisher.guard = Some(Arc::clone(&guard));
+        self.subscriber._guard = Some(guard);
+        self
+    }
+
     pub fn split(self) -> (ReplicaPublisher, ReplicaSubscriber) {
         (self.publisher, self.subscriber)
     }
@@ -244,7 +288,7 @@ impl InMemoryReplicaCluster {
         }
         if let Some(peers) = self.topics.get(topic) {
             for id in dead {
-                peers.remove(&id);
+                peers.remove_if(&id, |_, tx| tx.is_closed());
             }
         }
     }
@@ -286,20 +330,15 @@ impl ReplicaBus for InMemoryReplicaBus {
             }
             publish_cluster.broadcast(&publish_topic, replica_id, payload);
             Ok(())
-        })
-        .with_close({
-            let close_cluster = Arc::clone(&self.cluster);
-            let close_topic = topic_name;
-            let close_flag = Arc::clone(&closed);
-            move || {
-                close_flag.store(true, Ordering::Release);
-                close_cluster.unregister(&close_topic, replica_id);
-            }
         });
 
-        Ok(ReplicaChannel {
-            publisher,
-            subscriber: ReplicaSubscriber::new(rx),
-        })
+        let close_cluster = Arc::clone(&self.cluster);
+        let close_topic = topic_name;
+        Ok(
+            ReplicaChannel::new(publisher, ReplicaSubscriber::new(rx)).with_close(move || {
+                closed.store(true, Ordering::Release);
+                close_cluster.unregister(&close_topic, replica_id);
+            }),
+        )
     }
 }
