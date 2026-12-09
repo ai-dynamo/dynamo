@@ -837,6 +837,12 @@ impl ResponseConverter {
         if is_cancelled && stream_error_code(error) == CLIENT_CLOSED_REQUEST {
             return Ok(LLMEngineOutput::cancelled().with_usage(self.usage()));
         }
+        if let Some(body) = error.error.as_ref()
+            && let Some(error) =
+                kv_transfer_error_from_code(&body.message, body.code, self.is_decode)
+        {
+            return Err(error);
+        }
         Err(stream_error_to_dynamo(error))
     }
 }
@@ -969,18 +975,28 @@ pub(crate) fn terminal_failure(finish_type: &str, finish: &Value, is_decode: boo
 }
 
 pub(crate) fn kv_transfer_error(finish: &Value, is_decode: bool) -> Option<DynamoError> {
+    if finish.get("type").and_then(Value::as_str) != Some("abort") {
+        return None;
+    }
     let message = finish.get("message")?.as_str()?;
-    (is_decode
-        && finish.get("type").and_then(Value::as_str) == Some("abort")
-        && finish.get("status_code").and_then(Value::as_i64) == Some(500)
-        && message.starts_with("Decode transfer failed for request "))
-    .then(|| {
-        DynamoError::builder()
-            .error_type(ErrorType::Backend(BackendError::Disconnected))
-            .message(message)
-            .retry_hint(RetryHint::KvTransferFailed)
-            .build()
-    })
+    let code = u32::try_from(finish.get("status_code")?.as_u64()?).ok()?;
+    kv_transfer_error_from_code(message, code, is_decode)
+}
+
+pub(crate) fn kv_transfer_error_from_code(
+    message: &str,
+    code: u32,
+    is_decode: bool,
+) -> Option<DynamoError> {
+    (is_decode && code == 500 && message.starts_with("Decode transfer failed for request ")).then(
+        || {
+            DynamoError::builder()
+                .error_type(ErrorType::Backend(BackendError::Disconnected))
+                .message(message)
+                .retry_hint(RetryHint::KvTransferFailed)
+                .build()
+        },
+    )
 }
 
 /// A matched user stop token is reported; system and hidden stop tokens are not.

@@ -635,19 +635,32 @@ fn transfer_abort_migrates_only_disaggregated_decode() {
             })
             .to_string(),
         );
+        let expected = if migrates {
+            BackendError::Disconnected
+        } else if status == 400 {
+            BackendError::InvalidArgument
+        } else {
+            BackendError::Unknown
+        };
+        let converter =
+            ResponseConverter::new(false, is_decode, false, StopConditions::default(), 4);
+        let error = converter
+            .stream_error(
+                &stream_error(u32::try_from(status).unwrap(), message),
+                false,
+            )
+            .unwrap_err();
+        assert_eq!(error.error_type(), ErrorType::Backend(expected));
+        assert_eq!(
+            error.retry_hint(),
+            migrates.then_some(RetryHint::KvTransferFailed)
+        );
         for meta in [abort, raw] {
             let mut converter =
                 ResponseConverter::new(false, is_decode, false, StopConditions::default(), 4);
             let error = match converter.frame(frame(&[], meta)) {
                 Err(error) => error,
                 Ok(_) => panic!("abort must fail"),
-            };
-            let expected = if migrates {
-                BackendError::Disconnected
-            } else if status == 400 {
-                BackendError::InvalidArgument
-            } else {
-                BackendError::Unknown
             };
             assert_eq!(error.error_type(), ErrorType::Backend(expected));
             assert_eq!(

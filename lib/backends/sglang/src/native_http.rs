@@ -464,7 +464,7 @@ impl NativeHttp {
                 // whether or not this request was cancelled.
                 if let Some(error) = response.get("error") {
                     abort_guard.request_id = None;
-                    yield Err(coded_error(error));
+                    yield Err(coded_error(error, is_decode));
                     return;
                 }
                 // Prefill's raw HTTP payload is forwarded only on request.
@@ -520,7 +520,7 @@ impl NativeHttp {
 }
 
 /// An error frame's body, classified like a gRPC Generate error item.
-fn coded_error(error: &Value) -> DynamoError {
+fn coded_error(error: &Value, is_decode: bool) -> DynamoError {
     let message = error
         .get("message")
         .and_then(Value::as_str)
@@ -530,7 +530,8 @@ fn coded_error(error: &Value) -> DynamoError {
         .and_then(Value::as_u64)
         .and_then(|code| u32::try_from(code).ok())
         .unwrap_or(0);
-    engine_error(message, code)
+    protocol::kv_transfer_error_from_code(message, code, is_decode)
+        .unwrap_or_else(|| engine_error(message, code))
 }
 
 /// A failure SGLang reported with `message` and HTTP status `code`.
@@ -1127,42 +1128,55 @@ mod tests {
 
     #[tokio::test]
     async fn native_transfer_abort_migrates_only_decode() {
-        let response = json!({"meta_info": {"finish_reason": {
-            "type": "abort", "status_code": 500,
-            "message": "Decode transfer failed for request rank=0 rid=req",
-        }}});
-        for is_decode in [false, true] {
-            let (port, server) =
-                serve_once(format!("data: {response}\n\ndata: [DONE]\n\n"), "200 OK").await;
-            let mut request = native_request(false);
-            request.is_decode = is_decode;
-            let mut stream = native_http(port).generate(
-                request,
-                GenerateContext::new(dynamo_backend_common::testing::mock_context(), None),
-                CancellationToken::new(),
-            );
-            let item = tokio::time::timeout(Duration::from_secs(5), stream.next())
-                .await
-                .unwrap()
-                .unwrap();
-            if is_decode {
-                let error = item.unwrap_err();
-                assert_eq!(
-                    error.error_type(),
-                    ErrorType::Backend(BackendError::Disconnected)
-                );
-                assert_eq!(
-                    error.retry_hint(),
-                    Some(dynamo_runtime::error::RetryHint::KvTransferFailed)
-                );
+        let message = "Decode transfer failed for request rank=0 rid=req";
+        for is_error_frame in [false, true] {
+            let response = if is_error_frame {
+                json!({"error": {"message": message, "code": 500}})
             } else {
-                assert!(matches!(
-                    item.unwrap().finish_reason,
-                    Some(dynamo_backend_common::FinishReason::Error(_))
-                ));
+                json!({"meta_info": {"finish_reason": {
+                    "type": "abort", "status_code": 500, "message": message,
+                }}})
+            };
+            for is_decode in [false, true] {
+                let (port, server) =
+                    serve_once(format!("data: {response}\n\ndata: [DONE]\n\n"), "200 OK").await;
+                let mut request = native_request(false);
+                request.is_decode = is_decode;
+                let mut stream = native_http(port).generate(
+                    request,
+                    GenerateContext::new(dynamo_backend_common::testing::mock_context(), None),
+                    CancellationToken::new(),
+                );
+                let item = tokio::time::timeout(Duration::from_secs(5), stream.next())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                if is_decode {
+                    let error = item.unwrap_err();
+                    assert_eq!(
+                        error.error_type(),
+                        ErrorType::Backend(BackendError::Disconnected)
+                    );
+                    assert_eq!(
+                        error.retry_hint(),
+                        Some(dynamo_runtime::error::RetryHint::KvTransferFailed)
+                    );
+                } else if is_error_frame {
+                    let error = item.unwrap_err();
+                    assert_eq!(
+                        error.error_type(),
+                        ErrorType::Backend(BackendError::Unknown)
+                    );
+                    assert_eq!(error.retry_hint(), None);
+                } else {
+                    assert!(matches!(
+                        item.unwrap().finish_reason,
+                        Some(dynamo_backend_common::FinishReason::Error(_))
+                    ));
+                }
+                assert!(stream.next().await.is_none());
+                server.await.unwrap();
             }
-            assert!(stream.next().await.is_none());
-            server.await.unwrap();
         }
     }
 
