@@ -623,6 +623,7 @@ async fn anthropic_messages(
 
     tracing::trace!("Received Anthropic messages request: {:?}", &*request);
 
+    request.insert(dynamo_preprocessor::CLIENT_STREAMING_CONTEXT_KEY, streaming);
     let (mut orig_request, context) = request.into_parts();
     let model_for_resp = orig_request.model.clone();
 

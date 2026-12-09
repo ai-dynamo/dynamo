@@ -1825,6 +1825,8 @@ static DIM_FETCH_HTTP_CLIENT: std::sync::LazyLock<reqwest::Client> =
 
 pub const PRESERVE_OMITTED_MAX_TOKENS_CONTEXT_KEY: &str = "dynamo.llm.preserve_omitted_max_tokens";
 pub const REQUEST_PARSING_OPTIONS_CONTEXT_KEY: &str = "dynamo.llm.request_parsing_options";
+/// Client response mode before an API adapter enables internal streaming.
+pub const CLIENT_STREAMING_CONTEXT_KEY: &str = "dynamo.llm.client_streaming";
 
 const EMBEDDING_ADD_SPECIAL_TOKENS_ENV: &str = "DYN_EMBEDDING_TOKENIZATION_ADD_SPECIAL_TOKENS";
 
@@ -9226,7 +9228,13 @@ impl
 
         // Preserve original inbound streaming flag before any internal overrides
         let request_id = context.id().to_string();
-        let original_stream_flag = request.inner.stream.unwrap_or(false);
+        let original_stream_flag = context
+            .get_optional::<bool>(CLIENT_STREAMING_CONTEXT_KEY)
+            .map_err(anyhow::Error::msg)?
+            .map_or_else(
+                || request.inner.stream.unwrap_or(false),
+                |streaming| *streaming,
+            );
 
         // Build request payload handle (None if request trace is disabled / not eligible).
         // The handle snapshots the pristine request and its arrival time here;
@@ -10025,76 +10033,221 @@ mod ergo_integration_tests {
         };
         let incomplete = r#"{"name":"f","arguments":{"x":"cut"#;
         let complete = r#"{"name":"f","arguments":{"x":1}}"#;
-        for streaming in [None, Some(false), Some(true)] {
-            for framed in [false, true] {
-                let mut value = json!({
-                    "model":"ergo-fixture", "messages":[{"role":"user", "content":"go"}],
-                    "tools":[{"type":"function", "function":{"name":"f"}}],
-                    "tool_choice":"required", "chat_template_kwargs":{"thinking":false},
-                    "max_tokens":256
-                });
-                if let Some(streaming) = streaming {
-                    value["stream"] = json!(streaming);
-                }
-                let request: NvCreateChatCompletionRequest = serde_json::from_value(value).unwrap();
-                let token_ids = if framed {
-                    [
-                        ids("before"),
-                        vec![protocol.tool_call_open],
-                        ids(complete),
-                        vec![protocol.tool_call_close],
-                        ids("after"),
-                        vec![protocol.tool_call_open],
-                        ids(incomplete),
-                    ]
-                    .concat()
-                } else {
-                    ids(incomplete)
-                };
-                // Exercise generate's internal stream=true override before config
-                // creation; calling ErgoStreamConfig::prepare directly misses it.
-                let output = Operator::generate(
-                    preprocessor.as_ref(),
-                    Context::new(request),
-                    Arc::new(TokenReplayBackend { token_ids }),
-                )
-                .await
-                .unwrap();
-                let response = DeltaAggregator::apply(
-                    output,
-                    ParsingOptions::new(Some("ergo".into()), Some("ergo".into())),
-                )
-                .await
-                .unwrap();
-                let choice = &response.inner.choices[0];
-                let content = match &choice.message.content {
-                    Some(dynamo_protocols::types::ChatCompletionMessageContent::Text(text)) => {
-                        text.as_str()
+        for api in ["chat", "responses", "anthropic"] {
+            for streaming in [None, Some(false), Some(true)] {
+                for framed in [false, true] {
+                    let mut value = match api {
+                        "responses" => json!({
+                            "model":"ergo-fixture", "input":"go",
+                            "tools":[{"type":"function", "name":"f", "strict":false, "parameters":{"type":"object"}}],
+                            "tool_choice":"required", "chat_template_kwargs":{"thinking":false},
+                            "max_output_tokens":256
+                        }),
+                        "anthropic" => json!({
+                            "model":"ergo-fixture", "messages":[{"role":"user", "content":"go"}],
+                            "tools":[{"name":"f", "input_schema":{"type":"object"}}],
+                            "tool_choice":{"type":"any"}, "thinking":{"type":"disabled"},
+                            "max_tokens":256
+                        }),
+                        _ => json!({
+                            "model":"ergo-fixture", "messages":[{"role":"user", "content":"go"}],
+                            "tools":[{"type":"function", "function":{"name":"f"}}],
+                            "tool_choice":"required", "chat_template_kwargs":{"thinking":false},
+                            "max_tokens":256
+                        }),
+                    };
+                    if let Some(streaming) = streaming {
+                        value["stream"] = json!(streaming);
                     }
-                    None => "",
-                    Some(_) => panic!("text-only Ergo returned non-text content"),
-                };
-                let expected = if framed {
-                    if streaming == Some(true) {
-                        format!("beforeafter{incomplete}")
+                    let request = if api == "responses" {
+                        let request: dynamo_frontend_protocols::openai::responses::NvCreateResponse =
+                        serde_json::from_value(value).unwrap();
+                        let client_streaming = request.inner.stream.unwrap_or(false);
+                        let mut request = Context::new(request);
+                        request.insert(super::CLIENT_STREAMING_CONTEXT_KEY, client_streaming);
+                        let (request, context) = request.into_parts();
+                        let mut request =
+                            dynamo_frontend_protocols::unified::UnifiedRequest::try_from(request)
+                                .unwrap()
+                                .into_inner();
+                        request.inner.stream = Some(true);
+                        context.map(|_| request)
+                    } else if api == "anthropic" {
+                        let request: dynamo_frontend_protocols::anthropic::types::AnthropicCreateMessageRequest =
+                            serde_json::from_value(value).unwrap();
+                        let client_streaming = request.stream;
+                        let mut request = Context::new(request);
+                        request.insert(super::CLIENT_STREAMING_CONTEXT_KEY, client_streaming);
+                        let (request, context) = request.into_parts();
+                        let mut request =
+                            dynamo_frontend_protocols::unified::UnifiedRequest::try_from(request)
+                                .unwrap()
+                                .into_inner();
+                        request.normalize_reasoning_template_args().unwrap();
+                        assert_eq!(request.inner.stream, Some(true));
+                        context.map(|_| request)
                     } else {
-                        "beforeafter".into()
+                        Context::new(
+                            serde_json::from_value::<NvCreateChatCompletionRequest>(value).unwrap(),
+                        )
+                    };
+                    let token_ids = if framed {
+                        [
+                            ids("before"),
+                            vec![protocol.tool_call_open],
+                            ids(complete),
+                            vec![protocol.tool_call_close],
+                            ids("after"),
+                            vec![protocol.tool_call_open],
+                            ids(incomplete),
+                        ]
+                        .concat()
+                    } else {
+                        ids(incomplete)
+                    };
+                    // Exercise generate's internal stream=true override before config
+                    // creation; calling ErgoStreamConfig::prepare directly misses it.
+                    let output = Operator::generate(
+                        preprocessor.as_ref(),
+                        request,
+                        Arc::new(TokenReplayBackend { token_ids }),
+                    )
+                    .await
+                    .unwrap();
+                    let response = DeltaAggregator::apply(
+                        output,
+                        ParsingOptions::new(Some("ergo".into()), Some("ergo".into())),
+                    )
+                    .await
+                    .unwrap();
+                    let choice = &response.inner.choices[0];
+                    let content = match &choice.message.content {
+                        Some(dynamo_protocols::types::ChatCompletionMessageContent::Text(text)) => {
+                            text.as_str()
+                        }
+                        None => "",
+                        Some(_) => panic!("text-only Ergo returned non-text content"),
+                    };
+                    let expected = if framed {
+                        if streaming == Some(true) {
+                            format!("beforeafter{incomplete}")
+                        } else {
+                            "beforeafter".into()
+                        }
+                    } else {
+                        incomplete.into()
+                    };
+                    assert_eq!(
+                        content, expected,
+                        "api={api}, stream={streaming:?}, framed={framed}"
+                    );
+                    assert_eq!(
+                        choice.finish_reason,
+                        Some(dynamo_protocols::types::FinishReason::Length)
+                    );
+                    let calls = choice.message.tool_calls.as_deref().unwrap_or_default();
+                    assert_eq!(calls.len(), usize::from(framed));
+                    if framed {
+                        assert_eq!(calls[0].function.name, "f");
+                        assert_eq!(calls[0].function.arguments, r#"{"x":1}"#);
                     }
-                } else {
-                    incomplete.into()
-                };
-                assert_eq!(content, expected, "stream={streaming:?}, framed={framed}");
-                assert_eq!(
-                    choice.finish_reason,
-                    Some(dynamo_protocols::types::FinishReason::Length)
-                );
-                let calls = choice.message.tool_calls.as_deref().unwrap_or_default();
-                assert_eq!(calls.len(), usize::from(framed));
-                if framed {
-                    assert_eq!(calls[0].function.name, "f");
-                    assert_eq!(calls[0].function.arguments, r#"{"x":1}"#);
                 }
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn ergo_special_token_decoding_preserves_control_parsing() {
+        let (preprocessor, _dir) = preprocessor(false);
+        let protocol = super::token_stream::ergo_protocol(preprocessor.tokenizer.as_ref()).unwrap();
+        let unknown = preprocessor
+            .tokenizer
+            .token_to_id("<unk>")
+            .unwrap()
+            .unwrap();
+        let unknown_text: String = preprocessor
+            .tokenizer
+            .decode(&[unknown], false)
+            .unwrap()
+            .into();
+        assert!(!unknown_text.is_empty());
+        assert!(
+            preprocessor
+                .tokenizer
+                .decode(&[unknown], true)
+                .unwrap()
+                .as_str()
+                .is_empty()
+        );
+        let ids = |text: &str| {
+            text.bytes()
+                .map(|byte| {
+                    preprocessor
+                        .tokenizer
+                        .token_to_id(&format!("<0x{byte:02X}>"))
+                        .unwrap()
+                        .unwrap()
+                })
+                .collect::<Vec<_>>()
+        };
+        let token_ids = [
+            vec![unknown, protocol.reasoning_open],
+            ids("think"),
+            vec![protocol.reasoning_close],
+            ids("before"),
+            vec![protocol.tool_call_open],
+            ids(r#"{"name":"f","arguments":{"x":1}}"#),
+            vec![protocol.tool_call_close],
+            ids("after"),
+        ]
+        .concat();
+        for skip in [None, Some(false), Some(true)] {
+            let mut value = json!({
+                "model":"ergo-fixture", "messages":[{"role":"user", "content":"go"}],
+                "tools":[{"type":"function", "function":{"name":"f"}}],
+                "tool_choice":"required", "chat_template_kwargs":{"thinking":false},
+                "stream":true, "max_tokens":256
+            });
+            if let Some(skip) = skip {
+                value["skip_special_tokens"] = json!(skip);
+            }
+            let request: NvCreateChatCompletionRequest = serde_json::from_value(value).unwrap();
+            let output = Operator::generate(
+                preprocessor.as_ref(),
+                Context::new(request),
+                Arc::new(TokenReplayBackend {
+                    token_ids: token_ids.clone(),
+                }),
+            )
+            .await
+            .unwrap();
+            let response = DeltaAggregator::apply(
+                output,
+                ParsingOptions::new(Some("ergo".into()), Some("ergo".into())),
+            )
+            .await
+            .unwrap();
+            let choice = &response.inner.choices[0];
+            let expected = format!(
+                "{}beforeafter",
+                if skip == Some(true) {
+                    ""
+                } else {
+                    &unknown_text
+                }
+            );
+            assert_eq!(
+                choice.message.content,
+                Some(dynamo_protocols::types::ChatCompletionMessageContent::Text(
+                    expected
+                )),
+                "skip_special_tokens={skip:?}"
+            );
+            assert_eq!(choice.message.reasoning_content.as_deref(), Some("think"));
+            let calls = choice.message.tool_calls.as_ref().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].function.name, "f");
+            assert_eq!(calls[0].function.arguments, r#"{"x":1}"#);
         }
     }
 
@@ -10158,6 +10311,44 @@ mod ergo_integration_tests {
                 "{mode}"
             );
             assert!(!tag.to_string().contains("catalog_reference"), "{mode}");
+        }
+    }
+
+    #[tokio::test]
+    async fn ergo_native_null_thinking_survives_alias_normalization() {
+        let (preprocessor, _dir) = preprocessor(false);
+        let mut expected = None;
+        for thinking in [
+            json!({"thinking": false}),
+            json!({"thinking": null, "enable_thinking": true}),
+        ] {
+            let mut request: NvCreateChatCompletionRequest = serde_json::from_value(json!({
+                "model": "ergo-fixture",
+                "messages": [{"role": "user", "content": "go"}],
+                "chat_template_kwargs": thinking,
+            }))
+            .unwrap();
+            request
+                .normalize_reasoning_template_args_for_parsers(Some("ergo"), Some("ergo"))
+                .unwrap();
+            let (mut common, _, _) = preprocessor
+                .preprocess_request(&request, None)
+                .await
+                .unwrap();
+            ErgoStreamConfig::prepare(
+                preprocessor.tokenizer.clone(),
+                &request,
+                false,
+                &mut common,
+                None,
+            )
+            .unwrap();
+            assert!(!common.require_reasoning);
+            if let Some(expected) = &expected {
+                assert_eq!(&common.token_ids, expected);
+            } else {
+                expected = Some(common.token_ids);
+            }
         }
     }
 

@@ -347,7 +347,19 @@ class SglangChatEncodingBridge:
         )
         if effective_kwargs is not template_kwargs:
             request = {**request, "chat_template_kwargs": effective_kwargs}
-        if request.get("logprobs") or request.get("top_logprobs"):
+        nvext = request.get("nvext")
+        extra_fields = nvext.get("extra_fields") if isinstance(nvext, dict) else None
+        # Match the processor: streaming prompt scores require an explicit
+        # nvext.extra_fields opt-in.
+        prompt_logprobs_requested = request.get("prompt_logprobs") is not None and (
+            request.get("stream") is not True
+            or (isinstance(extra_fields, list) and "prompt_logprobs" in extra_fields)
+        )
+        if (
+            request.get("logprobs")
+            or request.get("top_logprobs")
+            or prompt_logprobs_requested
+        ):
             raise ChatEncodingBridgeError(
                 "logprobs are not supported for chat-encoding-adapter models"
             )
@@ -500,7 +512,9 @@ class AdapterStreamingPostProcessor:
         # for every forwarded ID without keeping its own decoder holdback.
         return 0
 
-    def process_output(self, engine_response: dict[str, Any]) -> dict[str, Any] | None:
+    def process_output(
+        self, engine_response: dict[str, Any]
+    ) -> dict[str, Any] | list[dict[str, Any]] | None:
         if self._finished:
             return None
         raw_ids = engine_response.get("token_ids")
@@ -542,28 +556,37 @@ class AdapterStreamingPostProcessor:
             )
             # Some adapters return a lazy iterable. Consume it before restoring
             # the previous model's context, without yielding to the event loop.
-            delta = _merge_sse_deltas(chunks)
+            deltas = _parse_sse_deltas(chunks)
         if finish_reason is not None:
             self._finished = True
             if finish_reason in ("stop", "eos") and self._has_tool_calls.get(0):
                 finish_reason = "tool_calls"
-        elif not delta:
+        elif not deltas:
             return None
+        if not deltas:
+            deltas = [{}]
         if not self._has_emitted_role:
-            delta = {"role": "assistant", **delta}
+            deltas[0] = {"role": "assistant", **deltas[0]}
             self._has_emitted_role = True
-        return {
-            "index": 0,
-            "delta": delta,
-            "finish_reason": finish_reason,
-            "logprobs": None,
-        }
+        steps = [
+            {
+                "index": 0,
+                "delta": delta,
+                "finish_reason": None,
+                "logprobs": None,
+            }
+            for delta in deltas
+        ]
+        # The processor attaches this batch's token accounting and engine
+        # metadata to the last step, after every ordered native delta.
+        steps[-1]["finish_reason"] = finish_reason
+        return steps[0] if len(steps) == 1 else steps
 
 
-def _merge_sse_deltas(chunks: Iterable[str]) -> dict[str, Any]:
-    """One OpenAI delta from the SSE frames an adapter built for one step."""
-    delta: dict[str, Any] = {}
-    tool_calls: list[dict[str, Any]] = []
+def _parse_sse_deltas(chunks: Iterable[str]) -> list[dict[str, Any]]:
+    """Keep the order of SSE deltas an adapter built for one token batch."""
+    deltas: list[dict[str, Any]] = []
+    call_count = 0
     for chunk in chunks:
         body = chunk.strip()
         if body.startswith("data:"):
@@ -575,15 +598,17 @@ def _merge_sse_deltas(chunks: Iterable[str]) -> dict[str, Any]:
             raise ChatEncodingBridgeError(str(frame["error"]))
         for choice in frame.get("choices") or []:
             part = choice.get("delta") or {}
+            delta: dict[str, Any] = {}
             for key in ("content", "reasoning_content"):
                 text = part.get(key)
                 if text:
-                    delta.setdefault(key, []).append(text)
+                    delta[key] = text
+            tool_calls: list[dict[str, Any]] = []
             for call in part.get("tool_calls") or []:
                 function = call.get("function") or {}
                 tool_calls.append(
                     {
-                        "index": call.get("index", len(tool_calls)),
+                        "index": call.get("index", call_count),
                         "id": call.get("id"),
                         "type": call.get("type") or "function",
                         "function": {
@@ -592,7 +617,9 @@ def _merge_sse_deltas(chunks: Iterable[str]) -> dict[str, Any]:
                         },
                     }
                 )
-    delta = {key: "".join(parts) for key, parts in delta.items()}
-    if tool_calls:
-        delta["tool_calls"] = tool_calls
-    return delta
+                call_count += 1
+            if tool_calls:
+                delta["tool_calls"] = tool_calls
+            if delta:
+                deltas.append(delta)
+    return deltas

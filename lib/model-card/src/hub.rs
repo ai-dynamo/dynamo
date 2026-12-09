@@ -88,7 +88,7 @@ fn has_required_model_files(dir: &Path, ignore_weights: bool) -> bool {
     // tokenizer and cannot be used on its own, so a snapshot with only
     // ``config.json`` + ``tokenizer_config.json`` would fall through to a
     // download even though the cache appears "populated".
-    let has_tokenizer = if dynamo_tokenizers::ErgoTokenizer::declared_in(dir).unwrap_or(false) {
+    let has_tokenizer = if crate::model_card::declares_ergo_tokenizer(dir).unwrap_or(false) {
         // An Ergo declaration selects the native artifact even if an HF
         // conversion is also cached. Match TokenizerKind::from_disk.
         has("tokenizer.model")

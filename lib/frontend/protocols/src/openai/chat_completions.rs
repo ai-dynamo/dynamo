@@ -182,6 +182,19 @@ impl NvCreateChatCompletionRequest {
     /// Runs once at the HTTP boundary, so every render path reads one answer.
     /// Model-specific overrides still apply later in the default preprocessor.
     pub fn normalize_reasoning_template_args(&mut self) -> anyhow::Result<()> {
+        self.normalize_reasoning_template_args_for_parsers(None, None)
+    }
+
+    /// Preserve an explicitly supplied native Ergo thinking value, including null.
+    pub fn normalize_reasoning_template_args_for_parsers(
+        &mut self,
+        tool_call_parser: Option<&str>,
+        reasoning_parser: Option<&str>,
+    ) -> anyhow::Result<()> {
+        let preserve_native_thinking = dynamo_model_card_types::parser_family::configured_family(
+            tool_call_parser,
+            reasoning_parser,
+        ) == Some("ergo");
         let thinking_mode = self
             .thinking
             .as_ref()
@@ -236,22 +249,37 @@ impl NvCreateChatCompletionRequest {
         // point: a decision left in one dialect reaches only the families that
         // read it. A bool here is the client's own, because the root `adaptive`
         // param cleared both above, so it outranks a nested mode.
-        let decided = THINKING_TOGGLES
-            .iter()
-            .find_map(|key| args.get(*key).and_then(|v| v.as_bool()))
-            .or_else(|| match mode.as_deref() {
-                // The model decides, so nothing is written.
-                Some("adaptive") => None,
-                Some("enabled") => Some(true),
-                Some("disabled") => Some(false),
-                // Only a string is a grade; anything else decides nothing.
-                _ => reasoning_effort
-                    .as_ref()
-                    .and_then(|effort| effort.as_str())
-                    .map(|effort| effort != "none"),
-            });
+        let native_thinking = preserve_native_thinking
+            .then(|| args.get("thinking").cloned())
+            .flatten();
+        let decided = if let Some(native) = &native_thinking {
+            // Invalid native values remain visible to model-specific validation.
+            match native {
+                serde_json::Value::Null => Some(false),
+                serde_json::Value::Bool(on) => Some(*on),
+                _ => None,
+            }
+        } else {
+            THINKING_TOGGLES
+                .iter()
+                .find_map(|key| args.get(*key).and_then(|v| v.as_bool()))
+                .or_else(|| match mode.as_deref() {
+                    // The model decides, so nothing is written.
+                    Some("adaptive") => None,
+                    Some("enabled") => Some(true),
+                    Some("disabled") => Some(false),
+                    // Only a string is a grade; anything else decides nothing.
+                    _ => reasoning_effort
+                        .as_ref()
+                        .and_then(|effort| effort.as_str())
+                        .map(|effort| effort != "none"),
+                })
+        };
         if let Some(on) = decided {
             set_thinking(args, on);
+        }
+        if let Some(native) = native_thinking {
+            args.insert("thinking".to_string(), native);
         }
         if let Some(effort) = reasoning_effort {
             args.insert("reasoning_effort".to_string(), effort);

@@ -530,6 +530,44 @@ def test_raw_control_ids_incremental_parser_and_terminal_once(terminal_ids):
     assert post.process_output({"token_ids": [100], "finish_reason": "stop"}) is None
 
 
+def test_native_output_preserves_text_call_text_order_in_one_chunk():
+    post = native.AdapterStreamingPostProcessor(
+        OutputAdapter(), ChatRequest(request()), context_scope=nullcontext
+    )
+    steps = post.process_output({"token_ids": [11, 10, 12], "finish_reason": "stop"})
+    assert isinstance(steps, list)
+    assert [step["delta"] for step in steps] == [
+        {"role": "assistant", "content": "11"},
+        {
+            "tool_calls": [
+                {
+                    "index": 0,
+                    "id": "call1",
+                    "type": "function",
+                    "function": {"name": "f", "arguments": '{"value":42}'},
+                }
+            ]
+        },
+        {"content": "12"},
+    ]
+    assert [step["finish_reason"] for step in steps] == [None, None, "tool_calls"]
+    assert post.process_output({"token_ids": [], "finish_reason": "stop"}) is None
+
+
+def test_native_output_preserves_empty_terminal_before_any_delta():
+    post = native.AdapterStreamingPostProcessor(
+        OutputAdapter(), ChatRequest(request()), context_scope=nullcontext
+    )
+    assert post.process_output({"token_ids": [9], "finish_reason": None}) is None
+    assert post.process_output({"token_ids": [], "finish_reason": "stop"}) == {
+        "index": 0,
+        "delta": {"role": "assistant"},
+        "finish_reason": "stop",
+        "logprobs": None,
+    }
+    assert post.process_output({"token_ids": [], "finish_reason": "stop"}) is None
+
+
 @pytest.mark.parametrize(
     "finish_reason,stop_reason,aborted,finish_type",
     [
@@ -588,7 +626,7 @@ def test_native_output_receives_terminal_stop_metadata(
 
 def test_native_output_error_is_not_silently_dropped():
     with pytest.raises(native.ChatEncodingBridgeError, match="bad adapter"):
-        native._merge_sse_deltas(['data: {"error":"bad adapter"}'])
+        native._parse_sse_deltas(['data: {"error":"bad adapter"}'])
 
 
 @pytest.mark.parametrize("pooled", [False, True])
@@ -685,6 +723,45 @@ def _processor(module, bridge, engine, *, pooled=False):
         processor.preprocess_pool = Pool()
         processor._worker_semaphore = asyncio.Semaphore(1)
     return processor
+
+
+@pytest.mark.parametrize("pooled", [False, True])
+def test_native_ordered_steps_account_tokens_and_terminal_metadata_once(
+    module_stubs, bridge, pooled
+):
+    module = _load_processor_module(module_stubs)
+    usage = {"prompt_tokens": 3, "completion_tokens": 3, "total_tokens": 6}
+    engine = FakeRoutedEngine(
+        items=[
+            {
+                "token_ids": [11, 10, 12],
+                "finish_reason": "stop",
+                "completion_usage": usage,
+                "engine_data": {"native_report": "last-only"},
+            }
+        ]
+    )
+    processor = _processor(module, bridge, engine, pooled=pooled)
+    body = {**request(), "nvext": {"extra_fields": ["completion_token_ids"]}}
+
+    async def collect():
+        return [row async for row in processor.generator(body)]
+
+    rows = asyncio.run(collect())
+    assert [row["delta"].get("content") for row in rows] == ["11", None, "12"]
+    assert rows[1]["delta"]["tool_calls"][0]["function"]["name"] == "f"
+    assert [row["delta"].get("role") for row in rows] == ["assistant", None, None]
+    for row in rows[:-1]:
+        assert "token_ids" not in row
+        assert row["completion_token_ids"] == []
+        assert "finish_reason" not in row
+        assert "completion_usage" not in row
+        assert "engine_data" not in row
+    assert rows[-1]["token_ids"] == rows[-1]["completion_token_ids"] == [11, 10, 12]
+    assert rows[-1]["finish_reason"] == "stop"
+    assert rows[-1]["completion_usage"] == usage
+    assert rows[-1]["engine_data"] == {"native_report": "last-only"}
+    assert engine.stream_released is True
 
 
 @pytest.mark.parametrize("pooled", [False, True])
@@ -792,11 +869,33 @@ def test_worker_initializer_transports_config_and_resets_model_state(
     assert module._w_chat_encoding_bridge is None
 
 
-@pytest.mark.parametrize("body", [{"n": 2}, {"logprobs": True}])
-def test_unsupported_native_options_fail_before_engine(module_stubs, bridge, body):
+@pytest.mark.parametrize("pooled", [False, True])
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"n": 2},
+        {"logprobs": True},
+        {"prompt_logprobs": 0},
+        {"prompt_logprobs": 2},
+        {"prompt_logprobs": 0, "stream": False},
+        {
+            "prompt_logprobs": 0,
+            "stream": True,
+            "nvext": {"extra_fields": ["prompt_logprobs"]},
+        },
+        {
+            "prompt_logprobs": 2,
+            "stream": True,
+            "nvext": {"extra_fields": ["prompt_logprobs"]},
+        },
+    ],
+)
+def test_unsupported_native_options_fail_before_engine(
+    module_stubs, bridge, body, pooled
+):
     module = _load_processor_module(module_stubs)
     engine = FakeRoutedEngine(items=[])
-    processor = _processor(module, bridge, engine)
+    processor = _processor(module, bridge, engine, pooled=pooled)
 
     async def collect():
         return [row async for row in processor.generator({**request(), **body})]
@@ -804,6 +903,23 @@ def test_unsupported_native_options_fail_before_engine(module_stubs, bridge, bod
     with pytest.raises(module.InvalidArgument):
         asyncio.run(collect())
     assert engine.requests == []
+
+
+@pytest.mark.parametrize("count", [0, 2])
+@pytest.mark.parametrize("extra_fields", [[], ["completion_token_ids"]])
+def test_native_stream_without_prompt_logprobs_extra_keeps_existing_behavior(
+    module_stubs, bridge, count, extra_fields
+):
+    module = _load_processor_module(module_stubs)
+    body = {
+        **request(),
+        "prompt_logprobs": count,
+        "stream": True,
+        "nvext": {"extra_fields": extra_fields},
+    }
+    pre = bridge.preprocess(body)
+    routed = module._build_bridge_preproc(body, pre, "adapter", [1])
+    assert routed["output_options"]["prompt_logprobs"] is None
 
 
 def test_interleaved_models_keep_native_validation_and_lazy_output_context(monkeypatch):

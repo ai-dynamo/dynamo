@@ -2022,9 +2022,10 @@ impl ModelDeploymentCard {
                     && (self
                         .resolved_model_info()?
                         .is_some_and(|info| info.model_type() == "ergo")
-                        || file.path().and_then(Path::parent).is_some_and(|dir| {
-                            dynamo_tokenizers::ErgoTokenizer::declared_in(dir).unwrap_or(false)
-                        })) =>
+                        || file
+                            .path()
+                            .and_then(Path::parent)
+                            .is_some_and(|dir| declares_ergo_tokenizer(dir).unwrap_or(false))) =>
             {
                 self.native_ergo_tokenizer(file)?
             }
@@ -2956,6 +2957,46 @@ impl PromptFormatterArtifact {
     }
 }
 
+/// Read only the native-tokenizer selectors; unrelated HF metadata may use JSON5.
+pub(crate) fn declares_ergo_tokenizer(directory: &Path) -> Result<bool> {
+    #[derive(Deserialize)]
+    struct Metadata {
+        model_type: Option<serde_json::Value>,
+        tokenizer_class: Option<serde_json::Value>,
+    }
+
+    let mut declared = false;
+    for name in ["config.json", "tokenizer_config.json"] {
+        let path = directory.join(name);
+        let source = match std::fs::read_to_string(&path) {
+            Ok(source) => source,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(error).with_context(|| format!("Failed reading {}", path.display()));
+            }
+        };
+        let metadata: Metadata = json_five::from_str(&source)
+            .with_context(|| format!("Invalid tokenizer metadata {}", path.display()))?;
+        declared |= match name {
+            "config.json" => {
+                metadata
+                    .model_type
+                    .as_ref()
+                    .and_then(serde_json::Value::as_str)
+                    == Some("ergo")
+            }
+            _ => {
+                metadata
+                    .tokenizer_class
+                    .as_ref()
+                    .and_then(serde_json::Value::as_str)
+                    == Some("ErgoTokenizer")
+            }
+        };
+    }
+    Ok(declared)
+}
+
 impl TokenizerKind {
     /// Discover a Mistral `tekken.json` the Rust frontend can serve (v13/v15).
     /// Other versions keep the Python chat processors as their only path.
@@ -3007,7 +3048,7 @@ impl TokenizerKind {
 
         // The .model extension is ambiguous: prefer native SentencePiece only
         // when the checkpoint explicitly declares Ergo, never by filename alone.
-        if dynamo_tokenizers::ErgoTokenizer::declared_in(directory)? {
+        if declares_ergo_tokenizer(directory)? {
             let file = probe(directory.join("tokenizer.model"))?.ok_or_else(|| {
                 anyhow::anyhow!(
                     "Ergo checkpoint {} has no tokenizer.model",
@@ -3130,6 +3171,90 @@ mod tests {
             .err()
             .unwrap();
         assert!(error.to_string().contains("has no tokenizer.model"));
+    }
+
+    #[test]
+    fn ergo_detection_preserves_json5_model_metadata() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(
+            directory.path().join("config.json"),
+            include_str!("../../frontend/llm/tests/data/sample-models/NVIDIA-Nemotron-Nano-12B-v2-Base/config.json"),
+        )
+        .unwrap();
+        std::fs::write(directory.path().join("tokenizer.json"), "{}").unwrap();
+        assert!(matches!(
+            super::TokenizerKind::from_disk(directory.path()).unwrap(),
+            Some(super::TokenizerKind::HfTokenizerJson(_))
+        ));
+
+        for (name, metadata) in [
+            ("config.json", "{model_type: 'ergo', unrelated: Infinity}"),
+            (
+                "tokenizer_config.json",
+                "{tokenizer_class: 'ErgoTokenizer', unrelated: NaN}",
+            ),
+        ] {
+            std::fs::write(directory.path().join(name), metadata).unwrap();
+            let error = super::TokenizerKind::from_disk(directory.path()).unwrap_err();
+            assert!(error.to_string().contains("has no tokenizer.model"));
+            std::fs::write(
+                directory.path().join("tokenizer.model"),
+                b"metadata-only probe",
+            )
+            .unwrap();
+            assert!(matches!(
+                super::TokenizerKind::from_disk(directory.path()).unwrap(),
+                Some(super::TokenizerKind::ErgoSentencePiece(_))
+            ));
+            std::fs::remove_file(directory.path().join("tokenizer.model")).unwrap();
+            std::fs::remove_file(directory.path().join(name)).unwrap();
+        }
+    }
+
+    #[test]
+    fn ergo_detection_ignores_non_string_selectors() {
+        for (name, key, other_name, declaration) in [
+            (
+                "config.json",
+                "model_type",
+                "tokenizer_config.json",
+                r#"{"tokenizer_class":"ErgoTokenizer"}"#,
+            ),
+            (
+                "tokenizer_config.json",
+                "tokenizer_class",
+                "config.json",
+                r#"{"model_type":"ergo"}"#,
+            ),
+        ] {
+            for value in [
+                "42",
+                "true",
+                "null",
+                "[]",
+                "{}",
+                "Infinity",
+                "{unrelated: NaN}",
+            ] {
+                let directory = tempfile::tempdir().unwrap();
+                std::fs::write(directory.path().join(name), format!("{{{key}: {value}}}")).unwrap();
+                std::fs::write(directory.path().join("tokenizer.json"), "{}").unwrap();
+                assert!(
+                    matches!(
+                        super::TokenizerKind::from_disk(directory.path()).unwrap(),
+                        Some(super::TokenizerKind::HfTokenizerJson(_))
+                    ),
+                    "{name}: {value}"
+                );
+
+                std::fs::write(directory.path().join(other_name), declaration).unwrap();
+                let error = super::TokenizerKind::from_disk(directory.path()).unwrap_err();
+                assert!(
+                    error.to_string().contains("has no tokenizer.model"),
+                    "{name}: {value}"
+                );
+            }
+        }
     }
 
     #[test]

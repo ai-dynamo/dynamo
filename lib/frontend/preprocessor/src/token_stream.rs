@@ -39,6 +39,7 @@ pub(super) struct ErgoStreamConfig {
     stops: StopConditions,
     include_stop: bool,
     no_stop_trim: bool,
+    skip_special_tokens: bool,
     starts_in_reasoning: bool,
     parse_tools: bool,
     streaming: bool,
@@ -94,6 +95,7 @@ impl ErgoStreamConfig {
                 .include_stop_str_in_output
                 .unwrap_or(false),
             no_stop_trim: common.output_options.no_stop_trim.unwrap_or(false),
+            skip_special_tokens: common.output_options.skip_special_tokens.unwrap_or(false),
             starts_in_reasoning: thinking
                 && !(request.common.continue_final_message == Some(true)
                     && matches!(
@@ -115,6 +117,8 @@ impl ErgoStreamConfig {
         // String stops belong to the frontend decoder so worker-side text
         // trimming cannot remove or resurrect a partial token's bytes.
         common.stop_conditions.stop = None;
+        // The frontend decoder applies the caller's text-decoding option while
+        // CONTROL IDs reach the parser independently of decoded worker text.
         common.output_options.skip_special_tokens = Some(false);
         common.token_id_parsing = true;
         Ok(config)
@@ -122,7 +126,7 @@ impl ErgoStreamConfig {
 
     fn choice(&self) -> Result<Choice> {
         let decoder = Decoder::new(
-            self.tokenizer.decode_stream(&[], false),
+            self.tokenizer.decode_stream(&[], self.skip_special_tokens),
             self.stops.clone(),
             self.include_stop,
             self.no_stop_trim,

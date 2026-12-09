@@ -984,6 +984,7 @@ impl DeltaAggregator {
         // non-empty content, so surface the reasoning as content. Only when no
         // content and no tool calls were produced; when content exists,
         // reasoning stays in `reasoning_content`.
+        let mut choice_zero_reasoning_moved_to_content = false;
         if parsing_options.move_reasoning_to_content_when_empty {
             for choice in aggregator.choices.values_mut() {
                 let has_tool_calls = choice
@@ -1006,6 +1007,7 @@ impl DeltaAggregator {
                         .is_some_and(|r| !r.trim().is_empty())
                 {
                     choice.text = choice.reasoning_content.take().unwrap_or_default();
+                    choice_zero_reasoning_moved_to_content |= choice.index == 0;
                 }
             }
         }
@@ -1019,6 +1021,36 @@ impl DeltaAggregator {
 
         choices.sort_by_key(|a| a.index);
 
+        let token_parsed_output =
+            aggregator.token_parsed_choices.contains(&0) && !choice_zero_reasoning_moved_to_content;
+        if token_parsed_output {
+            // Ordered token events precede aggregate policy checks. Do not let a
+            // suppressed, truncated or excess call split the Responses replay.
+            let mut remaining_calls = HashMap::new();
+            for call in choices
+                .first()
+                .filter(|choice| choice.index == 0)
+                .and_then(|choice| choice.message.tool_calls.as_ref())
+                .into_iter()
+                .flatten()
+            {
+                *remaining_calls.entry(call.id.as_str()).or_insert(0usize) += 1;
+            }
+            aggregator.response_events.retain(|event| {
+                let ResponseOutputEvent::ToolCall(id) = event else {
+                    return true;
+                };
+                let Some(remaining) = remaining_calls.get_mut(id.as_str()) else {
+                    return false;
+                };
+                if *remaining == 0 {
+                    return false;
+                }
+                *remaining -= 1;
+                true
+            });
+        }
+
         // Trailing content-less scores (the EOS) take the class of the last
         // content chunk: output text keeps them, a tool call drops them.
         if aggregator.unclassified_scores > 0 {
@@ -1031,9 +1063,9 @@ impl DeltaAggregator {
 
         // Construct the final response object.
         let response = NvCreateChatCompletionResponse {
-            // Without message phases only the score bookkeeping is kept, so a
-            // Responses projection can still drop reasoning and tool-call scores.
-            response_events: if aggregator.has_message_phases {
+            // Token-native events retain order without message phases. Other
+            // producers keep the existing score-only aggregate projection.
+            response_events: if aggregator.has_message_phases || token_parsed_output {
                 aggregator.response_events
             } else {
                 aggregator
@@ -1175,6 +1207,16 @@ mod tests {
 
     #[tokio::test]
     async fn token_parsed_choice_with_no_calls_bypasses_unary_text_parsing() {
+        if crate::test_utils::run_isolated(
+            concat!(
+                module_path!(),
+                "::token_parsed_choice_with_no_calls_bypasses_unary_text_parsing"
+            ),
+            &[(dynamo_env_names::llm::DYN_PARSER_VERSION, "2")],
+        ) {
+            return;
+        }
+
         let literal = "<think>literal thought</think><tool_call>{\"name\":\"get_weather\",\"arguments\":{}}</tool_call>";
         let mut parsed = create_test_delta(
             0,
@@ -1220,6 +1262,200 @@ mod tests {
             raw.message.reasoning_content.as_deref(),
             Some("real thought")
         );
+    }
+
+    fn responses_output_order(response: NvCreateChatCompletionResponse) -> Vec<String> {
+        use crate::openai::responses::{ResponseParams, chat_completion_to_response};
+        use dynamo_protocols::types::responses::{OutputItem, OutputMessageContent};
+
+        chat_completion_to_response(response, &ResponseParams::default(), None)
+            .unwrap()
+            .inner
+            .output
+            .into_iter()
+            .map(|item| match item {
+                OutputItem::Message(message) => {
+                    assert!(message.phase.is_none());
+                    let text: String = message
+                        .content
+                        .into_iter()
+                        .map(|part| match part {
+                            OutputMessageContent::OutputText(text) => text.text,
+                            other => panic!("unexpected message content: {other:?}"),
+                        })
+                        .collect();
+                    format!("text:{text}")
+                }
+                OutputItem::FunctionCall(call) => format!("call:{}", call.name),
+                other => panic!("unexpected response output: {other:?}"),
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn token_parsed_events_preserve_unary_responses_order_without_phases() {
+        for parsed_choice in [None, Some(0), Some(1)] {
+            let mut deltas = vec![
+                create_test_delta(0, "A", None, None, Some(-0.1), None),
+                create_test_delta(
+                    0,
+                    "",
+                    None,
+                    None,
+                    Some(-0.2),
+                    Some(r#"{"name":"get_weather","arguments":{"city":"Paris"}}"#),
+                ),
+                create_test_delta(
+                    0,
+                    "B",
+                    None,
+                    Some(dynamo_protocols::types::FinishReason::Stop),
+                    Some(-0.3),
+                    None,
+                ),
+            ];
+            if let Some(index) = parsed_choice {
+                let mut marker = create_test_delta(index, "", None, None, None, None);
+                marker
+                    .data
+                    .as_mut()
+                    .unwrap()
+                    .token_parsed_choices
+                    .push(index);
+                deltas.insert(0, marker);
+            }
+            let response = DeltaAggregator::apply(stream::iter(deltas), ParsingOptions::default())
+                .await
+                .unwrap();
+            assert_eq!(
+                response.inner.choices[0].message.content,
+                Some(ChatCompletionMessageContent::Text("AB".into()))
+            );
+            if parsed_choice == Some(0) {
+                assert_eq!(
+                    response.response_events,
+                    vec![
+                        ResponseOutputEvent::Text("A".into()),
+                        ResponseOutputEvent::Scores(1),
+                        ResponseOutputEvent::ToolCall("test_id".into()),
+                        ResponseOutputEvent::HiddenScores(1),
+                        ResponseOutputEvent::Text("B".into()),
+                        ResponseOutputEvent::Scores(1),
+                    ]
+                );
+                assert_eq!(
+                    responses_output_order(response),
+                    ["text:A", "call:get_weather", "text:B"]
+                );
+            } else {
+                assert_eq!(
+                    response.response_events,
+                    vec![
+                        ResponseOutputEvent::Scores(1),
+                        ResponseOutputEvent::HiddenScores(1),
+                        ResponseOutputEvent::Scores(1),
+                    ]
+                );
+                assert_eq!(
+                    responses_output_order(response),
+                    ["call:get_weather", "text:AB"]
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn token_parsed_ordered_replay_keeps_only_calls_surviving_aggregate_policy() {
+        for policy in ["suppress", "single", "incomplete"] {
+            let call = |index, name| {
+                let mut delta = create_test_delta(
+                    0,
+                    "",
+                    None,
+                    None,
+                    None,
+                    Some(&format!(r#"{{"name":"{name}","arguments":{{}}}}"#)),
+                );
+                let data = delta.data.as_mut().unwrap();
+                let call = &mut data.inner.choices[0].delta.tool_calls.as_mut().unwrap()[0];
+                call.index = index;
+                call.id = Some(format!("call-{index}"));
+                data.tool_call_completion
+                    .push(super::super::ToolCallCompletion {
+                        choice_index: 0,
+                        tool_index: index,
+                        complete: policy != "incomplete" || index != 0,
+                    });
+                delta
+            };
+            let mut first = create_test_delta(0, "A", None, None, None, None);
+            first.data.as_mut().unwrap().token_parsed_choices.push(0);
+            let deltas = vec![
+                first,
+                call(0, "first"),
+                create_test_delta(0, "B", None, None, None, None),
+                call(1, "second"),
+                create_test_delta(
+                    0,
+                    "C",
+                    None,
+                    Some(dynamo_protocols::types::FinishReason::Stop),
+                    None,
+                    None,
+                ),
+            ];
+            let mut options = ParsingOptions::default();
+            options.suppress_tool_calls = policy == "suppress";
+            options.parallel_tool_calls = (policy == "single").then_some(false);
+            let response = DeltaAggregator::apply(stream::iter(deltas), options)
+                .await
+                .unwrap();
+            let replayed_calls: Vec<_> = response
+                .response_events
+                .iter()
+                .filter_map(|event| match event {
+                    ResponseOutputEvent::ToolCall(id) => Some(id.as_str()),
+                    _ => None,
+                })
+                .collect();
+            match policy {
+                "suppress" => {
+                    assert!(replayed_calls.is_empty());
+                    assert_eq!(responses_output_order(response), ["text:ABC"]);
+                }
+                "single" => {
+                    assert_eq!(replayed_calls, ["call-0"]);
+                    assert_eq!(
+                        responses_output_order(response),
+                        ["text:A", "call:first", "text:BC"]
+                    );
+                }
+                "incomplete" => {
+                    assert_eq!(replayed_calls, ["call-1"]);
+                    assert_eq!(
+                        responses_output_order(response),
+                        ["text:AB", "call:second", "text:C"]
+                    );
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn token_parsed_reasoning_moved_to_content_keeps_unary_response_text() {
+        let mut delta = create_reasoning_delta(0, "", "thought");
+        delta.data.as_mut().unwrap().token_parsed_choices.push(0);
+        let response = DeltaAggregator::apply(
+            stream::iter([delta]),
+            ParsingOptions {
+                move_reasoning_to_content_when_empty: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(responses_output_order(response), ["text:thought"]);
     }
 
     /// Score counts are recorded between the message boundaries in arrival order, so a
