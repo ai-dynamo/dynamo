@@ -638,10 +638,10 @@ fn transfer_abort_migrates_only_disaggregated_decode() {
         for meta in [abort, raw] {
             let mut converter =
                 ResponseConverter::new(false, is_decode, false, StopConditions::default(), 4);
-            let error = converter
-                .frame(frame(&[], meta))
-                .err()
-                .expect("abort must fail");
+            let error = match converter.frame(frame(&[], meta)) {
+                Err(error) => error,
+                Ok(_) => panic!("abort must fail"),
+            };
             let expected = if migrates {
                 BackendError::Disconnected
             } else if status == 400 {
