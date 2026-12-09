@@ -10,6 +10,7 @@
 mod accounting;
 mod calibration;
 mod config;
+mod history;
 mod request_classifier;
 
 use std::sync::Arc;
