@@ -237,9 +237,29 @@ def owners(module: torch.nn.Module) -> Iterator[tuple[str, object]]:
             yield name, owner
 
 
+# Attributes that are not model state, by name: what vLLM records about one
+# load, or a memo that the cold path fills and serving never reads. Neither
+# snapshot describes them. Add a name only with the reason.
+_NOT_STATE = frozenset(
+    {
+        # vLLM (0.35+) direct weight reload: the cold load's checkpoint layout,
+        # read only by a later reload, which a read-only engine never does.
+        "_ckpt_modules",
+        "_ckpt_owner",
+        "_ckpt_param_names",
+        # MXFP4 on TRT-LLM: permutation indices per shape, memoized while the
+        # cold path shuffles the weights; already-shuffled weights need none.
+        "_cache_permute_indices",
+    }
+)
+
+
 def _is_cache(owner, key: str) -> bool:
-    """Whether ``key`` is a ``functools.cached_property`` value: a cache the
-    owner fills on first access, which the reader fills on its own."""
+    """Whether ``key`` is not model state: a name in ``_NOT_STATE``, or a
+    ``functools.cached_property`` value, a cache the owner fills on first
+    access, which the reader fills on its own."""
+    if key in _NOT_STATE:
+        return True
     return isinstance(getattr(type(owner), key, None), functools.cached_property)
 
 

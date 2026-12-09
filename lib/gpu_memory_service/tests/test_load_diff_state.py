@@ -120,6 +120,17 @@ def test_cached_property_values_are_not_state():
     assert state.diff(construct, state.snapshot(model)) == {}
 
 
+def test_listed_load_records_and_memos_are_not_state():
+    """vLLM's direct-reload record and the MXFP4 permute-index memo."""
+    model = torch.nn.Sequential(torch.nn.Linear(2, 2))
+    construct = state.snapshot(model)
+    model._ckpt_owner = object()
+    model._ckpt_modules = list(model.named_modules())
+    model[0]._cache_permute_indices = {(4, 2): torch.arange(4)}
+
+    assert state.diff(construct, state.snapshot(model)) == {}
+
+
 def test_apply_sets_load_time_values_and_deletions():
     published = _published(Model(), _load)
     reader = Model()
