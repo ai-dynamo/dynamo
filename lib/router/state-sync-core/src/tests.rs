@@ -1,7 +1,6 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14,221 +13,127 @@ use super::*;
 struct TestRecord {
     key: String,
     value: u64,
-    version: HlcVersion,
-    deleted: bool,
 }
 
-#[test]
-fn topic_namespacing_validates_segments() {
-    let topic = StateSyncTopic::plugin("thunderagent", "programs.v1").unwrap();
-    assert_eq!(topic.as_str(), "plugin.thunderagent.programs.v1");
-
-    assert!(matches!(
-        StateSyncTopic::plugin("", "programs"),
-        Err(ReplicaBusError::InvalidTopic(_))
-    ));
-    assert!(matches!(
-        StateSyncTopic::plugin("bad name", "programs"),
-        Err(ReplicaBusError::InvalidTopic(_))
-    ));
+#[derive(Serialize)]
+struct TestRecordRef<'a> {
+    key: &'a str,
+    value: u64,
 }
 
-#[test]
-fn hlc_clock_is_monotonic_idempotent_and_clamps_extreme_future_drift() {
-    let time = Arc::new(ManualTimeSource::new(1_000));
-    let clock =
-        HlcClock::with_time_source_and_max_drift(42, Arc::clone(&time) as Arc<dyn TimeSource>, 500);
+#[tokio::test]
+async fn state_sync_handle_delivers_deltas_filters_self_and_forwards_gaps() {
+    let cluster = InMemoryReplicaCluster::new();
+    let bus_a = cluster.add_replica();
+    let bus_b = cluster.add_replica();
+    let topic = "test_events";
 
-    let v1 = clock.tick();
-    let v2 = clock.tick();
-    assert!(v2 > v1);
-    assert_eq!((v1.physical_ms, v1.logical), (1_000, 1));
-    assert_eq!((v2.physical_ms, v2.logical), (1_000, 2));
+    let received_a: Arc<Mutex<Vec<StateSyncEvent<TestRecord>>>> = Arc::new(Mutex::new(Vec::new()));
+    let received_b: Arc<Mutex<Vec<StateSyncEvent<TestRecord>>>> = Arc::new(Mutex::new(Vec::new()));
 
-    // Within max_drift (1_000 + 500): accepted and idempotent on duplicates.
-    let remote = HlcTimestamp {
-        physical_ms: 1_400,
-        logical: 7,
-    };
-    assert!(clock.observe(remote));
-    assert_eq!(clock.current(), remote);
-    assert!(clock.observe(remote));
-    assert_eq!(clock.current(), remote);
+    let handle_a = StateSyncHandle::open(bus_a.as_ref(), topic, {
+        let received_a = Arc::clone(&received_a);
+        move |event| received_a.lock().push(event)
+    })
+    .unwrap();
+    let handle_b = StateSyncHandle::open(bus_b.as_ref(), topic, {
+        let received_b = Arc::clone(&received_b);
+        move |event| received_b.lock().push(event)
+    })
+    .unwrap();
 
-    // Beyond max_drift (1_000 + 500): rejected without poisoning local clock.
-    let skewed = HlcTimestamp {
-        physical_ms: 9_999_999,
-        logical: 0,
-    };
-    assert!(!clock.observe(skewed));
-    assert_eq!(clock.current(), remote);
+    handle_a
+        .try_emit(&TestRecord {
+            key: "s1".to_string(),
+            value: 10,
+        })
+        .unwrap();
+    handle_a
+        .try_emit_ref(&TestRecordRef {
+            key: "s2",
+            value: 20,
+        })
+        .unwrap();
+    cluster.inject_gap(topic, bus_a.replica_id(), 3);
 
-    time.set_ms(2_000);
-    let v3 = clock.tick();
-    assert_eq!((v3.physical_ms, v3.logical), (2_000, 0));
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while received_b.lock().len() < 3 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("replica B should receive both deltas and gap notice");
+
+    assert_eq!(
+        *received_b.lock(),
+        vec![
+            StateSyncEvent::Delta {
+                source_id: bus_a.replica_id(),
+                item: TestRecord {
+                    key: "s1".to_string(),
+                    value: 10,
+                },
+            },
+            StateSyncEvent::Delta {
+                source_id: bus_a.replica_id(),
+                item: TestRecord {
+                    key: "s2".to_string(),
+                    value: 20,
+                },
+            },
+            StateSyncEvent::SequenceGap {
+                source_id: bus_a.replica_id(),
+                missing: 3,
+            },
+        ]
+    );
+    assert!(received_a.lock().is_empty());
+
+    drop(handle_a);
+    drop(handle_b);
+    assert_eq!(cluster.topic_registrations(topic), 0);
 }
 
 #[test]
 fn open_without_tokio_runtime_returns_no_runtime_without_leaking_registration() {
     let cluster = InMemoryReplicaCluster::new();
-    let bus = cluster.new_replica_with_id(1);
-    let topic = StateSyncTopic::plugin("demo", "no_rt").unwrap();
+    let bus = cluster.add_replica();
+    let topic = "no_runtime";
 
-    let err =
-        StateSyncHandle::<TestRecord>::open(bus.as_ref(), topic.clone(), None, Arc::new(|_, _| {}))
-            .err()
-            .expect("open outside Tokio runtime must return NoRuntime");
-    assert_eq!(err, ReplicaBusError::NoRuntime);
-    assert!(cluster.registered_replicas(topic.as_str()).is_empty());
+    let err = StateSyncHandle::<TestRecord>::open(bus.as_ref(), topic, |_| {})
+        .err()
+        .expect("opening without a Tokio runtime must fail");
+    assert!(matches!(err, ReplicaBusError::NoRuntime));
+    assert_eq!(cluster.topic_registrations(topic), 0);
 }
 
-#[test]
-fn state_sync_handle_preserves_keyed_ops_for_kv_backends_and_recovers_gaps() {
-    let cluster = InMemoryReplicaCluster::manual();
-    let bus_a = cluster.new_replica_with_id(1);
-    let bus_b = cluster.new_replica_with_id(2);
-    let time = Arc::new(ManualTimeSource::new(10_000));
-    let topic = StateSyncTopic::plugin("demo", "sessions.v1").unwrap();
-
-    let store_a: Arc<Mutex<HashMap<String, TestRecord>>> = Arc::new(Mutex::new(HashMap::new()));
-    let store_b: Arc<Mutex<HashMap<String, TestRecord>>> = Arc::new(Mutex::new(HashMap::new()));
-
-    let snap_a = Arc::clone(&store_a);
-    let (handle_a, mut drv_a) = StateSyncHandle::<TestRecord>::open_with_driver(
-        bus_a.as_ref(),
-        topic.clone(),
-        Some(Arc::new(move || snap_a.lock().values().cloned().collect())),
-        Arc::new(|_, _| {}),
-        Arc::clone(&time) as Arc<dyn TimeSource>,
-    )
-    .unwrap();
-
-    let apply_b = Arc::clone(&store_b);
-    let (handle_b, mut drv_b) = StateSyncHandle::<TestRecord>::open_with_driver(
-        bus_b.as_ref(),
-        topic.clone(),
-        None,
-        Arc::new(move |ctx, event| match event {
-            StateSyncEvent::Delta { item, .. } => {
-                ctx.observe_version(item.version);
-                let mut map = apply_b.lock();
-                if map
-                    .get(&item.key)
-                    .is_none_or(|cur| item.version > cur.version)
-                {
-                    map.insert(item.key.clone(), item);
-                }
-            }
-            StateSyncEvent::Snapshot { items, .. } => {
-                let mut map = apply_b.lock();
-                for item in items {
-                    ctx.observe_version(item.version);
-                    if map
-                        .get(&item.key)
-                        .is_none_or(|cur| item.version > cur.version)
-                    {
-                        map.insert(item.key.clone(), item);
-                    }
-                }
-            }
-            StateSyncEvent::SequenceGap { .. } => {}
-        }),
-        Arc::clone(&time) as Arc<dyn TimeSource>,
-    )
-    .unwrap();
-
-    let ver1 = handle_a.next_version();
-    let rec1 = TestRecord {
-        key: "s1".to_string(),
-        value: 42,
-        version: ver1,
-        deleted: false,
-    };
-    store_a.lock().insert("s1".to_string(), rec1.clone());
-    handle_a
-        .try_upsert("s1", &rec1, Some(Duration::from_secs(60)))
-        .unwrap();
-
-    let ops = cluster.recorded_ops();
-    assert_eq!(ops.len(), 1);
-    assert_eq!(ops[0].2.key(), Some(b"s1".as_slice()));
-    assert_eq!(ops[0].2.ttl_ms(), Some(60_000));
-
-    // Drop the delta, then inject a SequenceGap on B -> B recovers via snapshot.
-    assert!(cluster.drop_index(0));
-    assert!(store_b.lock().is_empty());
-
-    cluster.inject_gap(topic.as_str(), 2, 1, 1);
-    drv_b.drain_pending();
-    cluster.deliver_all();
-    drv_b.drain_pending();
-    assert_eq!(store_b.lock().get("s1"), Some(&rec1));
-    assert_eq!(handle_b.clock(), ver1.timestamp());
-
-    let ver2 = handle_a.next_version();
-    let tomb = TestRecord {
-        key: "s1".to_string(),
-        value: 0,
-        version: ver2,
-        deleted: true,
-    };
-    store_a.lock().insert("s1".to_string(), tomb.clone());
-    handle_a
-        .try_delete("s1", &tomb, Some(Duration::from_secs(60)))
-        .unwrap();
-    assert!(matches!(
-        cluster.recorded_ops().last().unwrap().2,
-        ReplicaOp::Delete { .. }
-    ));
-
-    cluster.deliver_all();
-    drv_a.drain_pending();
-    drv_b.drain_pending();
-    assert_eq!(store_b.lock().get("s1"), Some(&tomb));
-
-    handle_a.shutdown_now();
-    handle_b.shutdown_now();
-    assert!(cluster.registered_replicas(topic.as_str()).is_empty());
-}
-
-#[test]
-fn explicit_close_unregisters_topic_and_rejects_further_publishes() {
+#[tokio::test]
+async fn explicit_close_unregisters_topic_and_rejects_further_publishes() {
     let cluster = InMemoryReplicaCluster::new();
-    let bus = cluster.new_replica_with_id(7);
-    let ch = bus.open_channel(ChannelSpec::new("test.close")).unwrap();
-    let (pub1, _sub) = ch.into_parts();
-    let pub2 = pub1.clone();
-    assert_eq!(cluster.registered_replicas("test.close"), vec![7]);
+    let bus = cluster.add_replica();
+    let topic = "close_test";
 
-    pub1.close();
-    assert!(cluster.registered_replicas("test.close").is_empty());
-    assert_eq!(
-        pub2.try_publish(vec![1, 2, 3]),
+    let channel = bus.open_channel(topic).unwrap();
+    let cloned_pub = channel.publisher.clone();
+    assert_eq!(cluster.topic_registrations(topic), 1);
+
+    channel.publisher.close();
+    assert_eq!(cluster.topic_registrations(topic), 0);
+    assert!(matches!(
+        cloned_pub.try_publish(Bytes::from_static(b"after-close")),
         Err(ReplicaPublishError::Closed)
-    );
-    assert_eq!(pub2.request_snapshot(), Err(ReplicaPublishError::Closed));
+    ));
 }
 
 #[tokio::test]
 async fn dropping_state_sync_handle_tears_down_task_without_reference_cycle() {
     let cluster = InMemoryReplicaCluster::new();
-    let bus = cluster.new_replica_with_id(11);
-    let topic = StateSyncTopic::plugin("demo", "drop_clean").unwrap();
+    let bus = cluster.add_replica();
+    let topic = "teardown_test";
 
-    let handle = StateSyncHandle::<TestRecord>::open(
-        bus.as_ref(),
-        topic.clone(),
-        None,
-        Arc::new(|ctx, event| {
-            if let StateSyncEvent::Delta { item, .. } = event {
-                ctx.observe_version(item.version);
-            }
-        }),
-    )
-    .unwrap();
-    assert_eq!(cluster.registered_replicas(topic.as_str()), vec![11]);
+    let handle = StateSyncHandle::<TestRecord>::open(bus.as_ref(), topic, |_| {}).unwrap();
+    assert_eq!(cluster.topic_registrations(topic), 1);
 
-    // Dropping the handle (without calling shutdown_now explicitly) must unregister cleanly.
     drop(handle);
-    assert!(cluster.registered_replicas(topic.as_str()).is_empty());
+    assert_eq!(cluster.topic_registrations(topic), 0);
 }

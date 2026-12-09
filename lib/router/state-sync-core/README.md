@@ -5,8 +5,7 @@ SPDX-License-Identifier: Apache-2.0
 
 # dynamo-state-sync-core
 
-Runtime-free leaf contract for multi-replica router state synchronization:
+Runtime-free leaf contract for best-effort multi-replica router event synchronization:
 
-- `ReplicaBus` / `ReplicaChannel` / `ReplicaOp`: synchronous topic-multiplexed SPI implemented by transport backends (`dynamo-state-sync` event plane, standalone ZMQ peer mesh, BYO stores like Redis, or `InMemoryReplicaCluster`).
-- `StateSyncHandle<T>`: thin, zero-storage user API on top of `ReplicaBus` providing namespaced topics, msgpack serialization, `HlcClock` versioning, snapshot hooks, and drop-safe task teardown while letting consumers keep one authoritative local copy of their state.
-- `HlcClock` / `HlcVersion`: Hybrid Logical Clock ordering verified by TLA+ (`specs/StateSync.tla`).
+- `ReplicaBus` / `ReplicaChannel`: synchronous topic-scoped pub/sub SPI implemented by `EventPlaneSubjectBus` in `dynamo-state-sync` (and `InMemoryReplicaCluster` under the `testing` feature).
+- `StateSyncHandle<T>`: thin, zero-storage typed wrapper on top of `ReplicaBus` providing msgpack encoding/decoding, inbound task management, and drop-safe teardown while letting consumers keep one authoritative local copy of their state.
