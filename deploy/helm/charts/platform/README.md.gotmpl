@@ -476,8 +476,7 @@ The external Grove upgrade preflight requires `v0.2.1-beta1` or later. Upgrade
 externally managed Grove and its CRDs before upgrading Dynamo. For separately
 managed KAI Scheduler, use the bundled version as the reference and retain the
 [KAI staleness setting](#v150) when using Grove's KAI backend.
-If the KAI CRD upgrade hook reports stale stored versions, finish migrating the
-affected resources to the current storage version before retrying the Helm upgrade.
+For KAI Scheduler upgrades, see the [KAI Scheduler migration guides](https://github.com/kai-scheduler/KAI-Scheduler/blob/main/docs/migrationguides/README.md).
 
 ### v1.7.0
 
