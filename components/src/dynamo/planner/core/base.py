@@ -909,7 +909,7 @@ class NativePlannerBase:
         refresh = getattr(self.environment, "refresh_live_signals", None)
         if attach is None or refresh is None:
             return
-        if not self.config.burst_scaling.needs_signals:
+        if not self.config.burst_scaling.enabled:
             attach(None)
             return
         try:

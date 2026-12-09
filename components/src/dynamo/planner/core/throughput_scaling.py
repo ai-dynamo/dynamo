@@ -360,6 +360,7 @@ class ThroughputScalingMixin:
                 # hold at the current count so the endpoint floor still applies.
                 self._warn_model_not_ready("Agg")
                 self._diag_throughput_reason = unavailable_reason
+                self._throughput_pools["decode"].sizing_rps = None
                 desired = self._num_d_workers
             elif not sla_met and self._config.throughput_require_eligible_capacity:
                 unavailable_reason = "capacity_misses_sla"
@@ -370,6 +371,7 @@ class ThroughputScalingMixin:
                     actual_itl,
                 )
                 self._diag_throughput_reason = unavailable_reason
+                self._throughput_pools["decode"].sizing_rps = None
                 desired = self._num_d_workers
             else:
                 if not sla_met:
@@ -470,6 +472,7 @@ class ThroughputScalingMixin:
         engine_rps = self._sizing_rps(capacity)
         if engine_rps <= 0:
             self._warn_model_not_ready("Prefill")
+            self._throughput_pools["prefill"].sizing_rps = None
             self._diag_throughput_reason = (
                 "model_not_ready"
                 if self._diag_throughput_metadata_available["prefill"]
@@ -486,6 +489,7 @@ class ThroughputScalingMixin:
                     capacity is not None and capacity.eligible,
                 )
                 self._diag_throughput_reason = "capacity_misses_sla"
+                self._throughput_pools["prefill"].sizing_rps = None
                 return None
             logger.warning(
                 f"Prefill TTFT SLA not met: {ttft_ms:.1f}ms > {self._config.ttft_ms:.1f}ms"
@@ -527,6 +531,7 @@ class ThroughputScalingMixin:
         engine_rps = self._sizing_rps(capacity)
         if engine_rps <= 0:
             self._warn_model_not_ready("Decode")
+            self._throughput_pools["decode"].sizing_rps = None
             self._diag_throughput_reason = (
                 "model_not_ready"
                 if self._diag_throughput_metadata_available["decode"]
@@ -543,6 +548,7 @@ class ThroughputScalingMixin:
                     capacity is not None and capacity.eligible,
                 )
                 self._diag_throughput_reason = "capacity_misses_sla"
+                self._throughput_pools["decode"].sizing_rps = None
                 return None
             logger.warning(
                 f"Decode ITL SLA not met: {itl_ms:.1f}ms > {self._config.itl_ms:.1f}ms"

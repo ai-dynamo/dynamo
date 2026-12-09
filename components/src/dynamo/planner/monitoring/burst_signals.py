@@ -4,18 +4,28 @@
 """Live feeder of ``LiveSignals``: reads the frontend series the
 ``burst_scaling`` options use from Prometheus.
 
-One range query per refresh returns the raw cumulative series (request
-counters; TTFT and input-length histograms; ``_sum`` / ``_count`` of the ITL
-and output-length histograms) at the scrape grid. The increments between two
-grid points are computed here, per series and aware of counter resets, then
-summed over the frontend pods. That is what ``increase()`` would return for a
-window of whole scrapes, without its extrapolation and without one query per
-window.
+One range query per refresh returns the raw cumulative series (the counter of
+started requests; TTFT and input-length histograms; ``_sum`` / ``_count`` of
+the ITL and output-length histograms) at the scrape grid. The increments
+between two grid points are computed here, per series and aware of counter
+resets, then summed over the frontend pods. That is what ``increase()`` would
+return for a window of whole scrapes, without its extrapolation and without
+one query per window.
 
 Grid. Grid point j is at ``origin + j * scrape_interval`` (wall clock). A
 grid point is read once it is ``lag_scrapes`` intervals old, when its sample
-has been ingested, and never again. When Prometheus cannot be read the clock
-still advances; ``LiveSignals.stale`` then makes the options stand down.
+has been ingested, and never again. The series are fed up to the newest grid
+point that holds a sample of the model. When Prometheus cannot be read, or
+returns no sample of the model, the clock still advances and nothing is fed;
+``LiveSignals.stale`` then makes the options stand down.
+
+A series never adds more than it gained since its last sample:
+
+* the first sample of a series only sets its level. What it counted before
+  (a frontend older than the Prometheus history, or one whose earlier
+  samples are gone) is not an increase of that scrape;
+* an increase between two samples more than one grid point apart (a scrape
+  or Prometheus outage) is spread evenly over the grid points in between.
 """
 
 from __future__ import annotations
@@ -26,6 +36,9 @@ from collections import Counter
 from datetime import datetime, timezone
 from typing import Any, Optional, Protocol
 
+from prometheus_api_client import PrometheusApiClientException
+from requests import RequestException
+
 from dynamo import prometheus_names
 from dynamo.planner.config.planner_config import PlannerConfig
 from dynamo.planner.core.live_signals import LiveSignals
@@ -35,16 +48,13 @@ logger = logging.getLogger(__name__)
 _FRONTEND = prometheus_names.name_prefix.FRONTEND
 _NAMES = prometheus_names.frontend_service
 STARTED = f"{_FRONTEND}_{_NAMES.REQUESTS_STARTED_TOTAL}"
-COMPLETED = f"{_FRONTEND}_{_NAMES.REQUESTS_TOTAL}"
 TTFT = f"{_FRONTEND}_{_NAMES.TIME_TO_FIRST_TOKEN_SECONDS}"
 ITL = f"{_FRONTEND}_{_NAMES.INTER_TOKEN_LATENCY_SECONDS}"
 ISL = f"{_FRONTEND}_{_NAMES.INPUT_SEQUENCE_TOKENS}"
 OSL = f"{_FRONTEND}_{_NAMES.OUTPUT_SEQUENCE_TOKENS}"
 SERIES = (
     STARTED,
-    COMPLETED,
     f"{TTFT}_bucket",
-    f"{TTFT}_sum",
     f"{TTFT}_count",
     f"{ITL}_sum",
     f"{ITL}_count",
@@ -94,13 +104,10 @@ class PrometheusSignalFeeder:
         self.signals = LiveSignals(
             scrape_interval_s=self._step,
             lag_scrapes=self._lag,
-            sla_ttft_ms=config.ttft_ms,
-            sla_itl_ms=config.itl_ms,
             max_staleness_s=cfg.max_staleness_seconds,
         )
         self._origin: Optional[float] = None  # wall time of grid point 0
-        self._fed = 0  # grid points read so far (the newest is _fed)
-        self._baseline = True  # the next read starts a new baseline
+        self._fed = 0  # newest grid point fed
         # Last value of every series and the grid point it was seen at.
         self._last: dict[_SeriesKey, tuple[float, int]] = {}
         self._warned_edges: set[str] = set()
@@ -120,27 +127,22 @@ class PrometheusSignalFeeder:
             if target - self._fed > _MAX_POINTS:
                 # Too far behind (a long outage): start over from a backfill.
                 self._fed = target - self._backfill_points
-                self._baseline = True
                 self._last.clear()
             try:
-                self._read(self._fed, target, model_name)
-            except Exception as error:  # the client raises library-specific errors
+                result = self._query(self._fed, target)
+            except (PrometheusApiClientException, RequestException) as error:
                 logger.warning(
                     "Burst-scaling signals: Prometheus range query failed: %s", error
                 )
             else:
-                self._fed = target
-                self._baseline = False
+                self._fed = self._read(result, self._fed, target, model_name)
         self.signals.advance(now_s, fed_until_s=self._fed * step)
         return self.signals
 
-    def _read(self, first: int, last: int, model_name: str) -> None:
-        """Feed bins ``first`` .. ``last - 1`` from grid points ``first`` ..
-        ``last`` (grid point ``first`` only gives the baseline when there is
-        none yet)."""
+    def _query(self, first: int, last: int) -> list[dict[str, Any]]:
         assert self._origin is not None
         step = self._step
-        result = self._client.custom_query_range(
+        return self._client.custom_query_range(
             query=series_query(self._namespace),
             start_time=datetime.fromtimestamp(
                 self._origin + first * step, tz=timezone.utc
@@ -150,6 +152,16 @@ class PrometheusSignalFeeder:
             ),
             step=f"{step:g}s",
         )
+
+    def _read(
+        self, result: list[dict[str, Any]], first: int, last: int, model_name: str
+    ) -> int:
+        """Feed the bins after grid point ``first`` from the samples at grid
+        points ``first`` .. ``last``. Returns the newest grid point fed:
+        the newest one with a sample of the model, or ``first`` when there
+        is none."""
+        assert self._origin is not None
+        step = self._step
         wanted_model = model_name.lower()
         # increments[name][le or ""][j] summed over the frontend pods
         increments: dict[str, dict[str, dict[int, float]]] = {}
@@ -168,9 +180,13 @@ class PrometheusSignalFeeder:
             points: dict[int, float] = {}
             for timestamp, raw in series.get("values") or []:
                 value = float(raw)
-                if math.isfinite(value):
-                    points[round((float(timestamp) - self._origin) / step)] = value
+                j = round((float(timestamp) - self._origin) / step)
+                if math.isfinite(value) and first <= j <= last:
+                    points[j] = value
             per_series.append((name, le, key, points))
+        newest = max(
+            (max(points) for _, _, _, points in per_series if points), default=first
+        )
         # Bucket edges of each histogram: the ``le`` set most pods agree on.
         pod_edges: dict[str, dict[tuple, set[str]]] = {}
         for name, le, key, _points in per_series:
@@ -187,36 +203,43 @@ class PrometheusSignalFeeder:
                     "edges of %s; pods with other edges are ignored",
                     name,
                 )
+        # A pod with other edges is left out of the whole histogram: its
+        # ``_count`` without its buckets would all land in the +Inf bucket.
+        rejected: dict[str, set[tuple]] = {
+            name.removesuffix("_bucket"): {
+                pod for pod, les in pods.items() if les != chosen[name]
+            }
+            for name, pods in pod_edges.items()
+        }
         for name, le, key, points in per_series:
-            if name.endswith("_bucket") and (
-                pod_edges[name][key[1][:-1]] != chosen[name]
-            ):
+            base = name.rsplit("_", 1)[0]
+            if key[1][:-1] in rejected.get(base, ()):
                 continue
             previous = self._last.get(key)
-            value_before = None if previous is None else previous[0]
-            for j in range(first, last + 1):
-                sample = points.get(j)
-                if sample is None:
+            for j in sorted(points):
+                value = points[j]
+                if previous is None:
+                    previous = self._last[key] = (value, j)  # sets the level
                     continue
-                value = sample
-                if value_before is None:
-                    # First sight. On a baseline read the first grid point
-                    # only sets the level; a series that appears later is a
-                    # new frontend pod counting from zero.
-                    increase = 0.0 if (self._baseline and j == first) else value
-                elif value < value_before:
-                    increase = value  # counter reset
-                else:
-                    increase = value - value_before
-                value_before = value
-                self._last[key] = (value, j)
-                if j > first and increase > 0:
-                    by_le = increments.setdefault(name, {}).setdefault(le, {})
-                    by_le[j] = by_le.get(j, 0.0) + increase
-        self._feed(first, last, increments, chosen)
+                value_before, j_before = previous
+                if j <= j_before:
+                    continue
+                # A counter that went down was reset to zero.
+                increase = value if value < value_before else value - value_before
+                previous = self._last[key] = (value, j)
+                if increase <= 0:
+                    continue
+                # Evenly over the grid points since the last sample; the
+                # share of those fed before this read is dropped.
+                share = increase / (j - j_before)
+                by_le = increments.setdefault(name, {}).setdefault(le, {})
+                for i in range(max(j_before, first) + 1, j + 1):
+                    by_le[i] = by_le.get(i, 0.0) + share
+        self._feed(first, newest, increments, chosen)
         horizon = last - math.ceil(_SERIES_TTL_S / step)
         for key in [key for key, (_, seen) in self._last.items() if seen < horizon]:
             del self._last[key]
+        return newest
 
     def _feed(
         self,
@@ -242,7 +265,7 @@ class PrometheusSignalFeeder:
             signals.set_edges(metric, [edge for edge, _ in finite])  # type: ignore[arg-type]
         for j in range(first + 1, last + 1):
             end_s = j * step  # closes bin j - 1
-            signals.add_counts(end_s, plain(STARTED, j), plain(COMPLETED, j))
+            signals.add_started(end_s, plain(STARTED, j))
             signals.add_mean(
                 "itl", end_s, plain(f"{ITL}_count", j), plain(f"{ITL}_sum", j)
             )
@@ -264,6 +287,4 @@ class PrometheusSignalFeeder:
                     below = max(below, cumulative)
                 per_bucket.append(max(0.0, total - below))  # the +Inf bucket
                 if total > 0:
-                    signals.add_histogram(
-                        metric, end_s, per_bucket, plain(f"{base}_sum", j)  # type: ignore[arg-type]
-                    )
+                    signals.add_histogram(metric, end_s, per_bucket)  # type: ignore[arg-type]

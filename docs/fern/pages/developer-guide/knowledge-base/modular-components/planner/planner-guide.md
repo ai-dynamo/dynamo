@@ -174,8 +174,11 @@ config without `burst_scaling` scales exactly as before.
 `load.observed_latency` comes with four guards, each on by default once the option is on:
 
 - **Feasibility.** A request whose prefill alone takes longer than `ttft_ms` on an idle engine
-  misses the target at any pool size. The performance model gives that time, and such requests do
-  not count as misses.
+  misses the target at any pool size. The Planner estimates the share of such requests from the
+  buckets of the input-length histogram, with the performance model's prefill time at each bucket
+  edge, and subtracts it from the miss share. It is an estimate over buckets, not a classification
+  of single requests. When the mean input length is itself that long, misses are counted against
+  idle prefill time + `ttft_ms` instead, so a growing queue still scales the pool.
 - **Learned capacity.** When the observed latency triggers at `n` replicas, the Planner remembers
   the request rate per replica that missed the target, and for 30 minutes a scale-down does not
   count on more than that. Without it, a performance model that overestimates
@@ -217,7 +220,8 @@ Requirements and limits:
 - The frontend's histogram buckets set what can be observed. A TTFT miss is counted from the
   largest bucket edge that is not above `ttft_ms`, so choose `ttft_ms` at or just above an edge.
 - Prometheus must scrape the frontend at `signals.scrape_interval_seconds`. When Prometheus returns
-  nothing newer than `signals.max_staleness_seconds`, the options stand down until samples arrive.
+  nothing newer than `signals.max_staleness_seconds`, the options stand down until samples arrive;
+  a utilization that `sla_feedback` calibrated stays in force meanwhile.
 - The section is fixed at startup, and a config that enables an option cannot use `retune`.
 
 | Next | Guide |

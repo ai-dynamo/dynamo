@@ -376,6 +376,7 @@ class PlannerScalingState(BurstScalingMixin, LoadScalingMixin, ThroughputScaling
             if decision.num_prefill is None and decision.num_decode is None:
                 decision = None
         self._after_load_decision(decision)
+        self._burst_settle_scale_ups(decision)
         return decision
 
     def _reconcile_dropped_load_change(self) -> None:

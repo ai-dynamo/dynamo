@@ -1482,6 +1482,16 @@ class LoadScalingMixin:
         the survivor immediately violates SLA.
         """
         if not estimates:
+            # Without an engine estimate the latency the frontend observed
+            # is the only evidence there is
+            # (burst_scaling.load.observed_latency).
+            if self._scale_up_triggered([], sla, label):
+                logger.info(
+                    "Load-based %s: observed latency above SLA, scaling up to %s",
+                    label,
+                    num_workers + 1,
+                )
+                return num_workers + 1
             self._diag_load_reason = "insufficient_data"
             return None
 
@@ -1493,7 +1503,10 @@ class LoadScalingMixin:
         if self._scale_up_triggered(estimates, sla, label):
             scope = "ALL" if all(t > sla for t in estimates) else "observed latency"
             logger.info(
-                f"Load-based {label}: {scope} above SLA, scaling up to {num_workers + 1}"
+                "Load-based %s: %s above SLA, scaling up to %s",
+                label,
+                scope,
+                num_workers + 1,
             )
             return num_workers + 1
 
@@ -1836,6 +1849,10 @@ class LoadScalingMixin:
             self._throughput_floor(pool),
             num_workers - self._config.max_throughput_scaling_replicas,
         )
+        # No further down than the recent arrival peak allows
+        # (burst_scaling.load.scale_down_floor).
+        while goal < num_workers and not self._scale_down_allowed(goal + 1, pool):
+            goal += 1
         if goal >= num_workers or self._throughput_scale_down_block(pool):
             return None
         self._throughput_down_pools.add(pool)

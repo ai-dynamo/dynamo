@@ -25,7 +25,7 @@ def _config(**fields) -> PlannerConfig:
 
 def test_everything_is_off_by_default():
     burst = _config().burst_scaling
-    assert not burst.enabled and not burst.needs_signals
+    assert not burst.enabled
     assert not burst.throughput.peak_demand and not burst.throughput.sla_feedback
     assert burst.throughput.peak_demand_window_seconds == 10.0
     assert not burst.load.scale_down_floor
@@ -51,7 +51,7 @@ def test_default_block_is_not_serialized():
 )
 def test_options_that_read_the_frontend_series(block):
     burst = _config(burst_scaling=block).burst_scaling
-    assert burst.enabled and burst.needs_signals
+    assert burst.enabled
 
 
 def test_unknown_option_is_rejected():
@@ -103,6 +103,29 @@ def test_feedback_bounds_are_ordered():
         BurstScalingConfig.model_validate(
             {"throughput": {"sla_feedback_max_utilization": 0.4}}
         )
+
+
+def test_feedback_lower_bound_is_not_above_the_resolved_upper_bound():
+    feedback = {"throughput": {"sla_feedback": True}}
+    # The upper bound defaults to throughput_target_utilization: with the
+    # default lower bound of 0.5 a miss would raise the utilization.
+    with pytest.raises(ValidationError, match="sla_feedback_min_utilization"):
+        _config(throughput_target_utilization=0.3, burst_scaling=feedback)
+    low = {"throughput": {"sla_feedback": True, "sla_feedback_min_utilization": 0.2}}
+    assert _config(throughput_target_utilization=0.3, burst_scaling=low)
+    wide = {"throughput": {"sla_feedback": True, "sla_feedback_max_utilization": 0.9}}
+    assert _config(throughput_target_utilization=0.3, burst_scaling=wide)
+    # Not checked while the feedback is off.
+    off = {"throughput": {"peak_demand": True}}
+    assert _config(throughput_target_utilization=0.3, burst_scaling=off)
+
+
+def test_other_optimization_targets_are_rejected():
+    block = {"load": {"scale_down_floor": True}}
+    for target in ("throughput", "latency"):
+        with pytest.raises(ValidationError, match="optimization_target='sla'"):
+            _config(optimization_target=target, burst_scaling=block)
+        assert not _config(optimization_target=target).burst_scaling.enabled
 
 
 def test_router_metrics_source_is_rejected():

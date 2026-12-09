@@ -524,6 +524,7 @@ planner_config = {
     "optimization_target": "sla",
     "ttft_ms": 500.0,
     "itl_ms": 50.0,
+    "enable_load_scaling": True,
     "throughput_target_utilization": 0.85,
     "burst_scaling": {
         "throughput": {"peak_demand": True},
@@ -540,6 +541,12 @@ Run the same trace with and without the section and compare SLA attainment and G
 tick record with the values the rule computed. For traces with mixed prompt lengths, set
 `burst_scaling.signals.replay_telemetry_interval_ms` to `10`: requests that complete in one
 telemetry interval enter the emulated input-length histogram at their mean length.
+
+Replay learns a request's TTFT when the request completes and dates it at the first token. With the
+default 20-second `observed_latency_window_seconds`, the TTFT of a request that decodes for more
+than 25 seconds (500 output tokens at 50 ms) is outside the window by then and never reaches
+`load.observed_latency`; a live Planner reads it one scrape after the first token. On traces with
+long outputs, replay therefore understates what `load.observed_latency` adds.
 
 ## Simulate Retune (Experimental)
 

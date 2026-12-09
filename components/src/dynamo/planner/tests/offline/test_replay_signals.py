@@ -69,7 +69,10 @@ def test_tick_counts_become_counters_and_request_shape():
     signals = feeder.signals
     # At 20 s the scrape of 15 s is the newest one read.
     assert signals.rate("started", 15.0) == pytest.approx(10.0)
-    assert signals.rate("completed", 15.0) == pytest.approx(8.0)
+    # The input length comes with the telemetry, at the first token.
+    assert signals.shape(60.0) is None
+    feeder.telemetry_callback(_sample(21.0, 21.1, [(300.0, 2.0)]))
+    feeder.observe_tick(_tick(30.0, started=50.0, done=40.0))
     assert signals.shape(60.0) == (pytest.approx(3000.0), pytest.approx(150.0))
 
 
@@ -109,8 +112,13 @@ def test_ttft_is_back_dated_to_the_first_token():
     feeder.observe_tick(_tick(25.0, started=0.0, done=0.0))
     signals = feeder.signals
     assert signals.hist("ttft", 15.0).count == 1.0  # scrapes of 5 .. 20 s
+    # The frontend observes the input length with the TTFT.
+    assert signals.hist("isl", 15.0).count == 1.0
+    assert signals.mean_isl(15.0) == pytest.approx(3000.0)
     signals.advance(30.0)
     assert signals.hist("ttft", 15.0).count == 0.0  # scrapes of 10 .. 25 s
+    assert signals.hist("isl", 15.0).count == 0.0
+    assert signals.mean_isl(15.0) is None
     # The token gaps are spread over the decode, 6.05 .. 12.05 s.
     assert signals.mean_itl_ms(15.0) == pytest.approx(40.0)
 
@@ -137,4 +145,3 @@ def test_scrape_interval_lag_and_telemetry_interval_follow_the_config():
     assert feeder.telemetry_interval_ms == 10.0
     assert feeder.signals.scrape_interval_s == 10.0
     assert feeder.signals.lag_scrapes == 2
-    assert (feeder.signals.sla_ttft_s, feeder.signals.sla_itl_s) == (0.5, 0.05)

@@ -23,8 +23,6 @@ STEP = 5.0
 
 def _signals(**kw) -> LiveSignals:
     kw.setdefault("scrape_interval_s", STEP)
-    kw.setdefault("sla_ttft_ms", 500.0)
-    kw.setdefault("sla_itl_ms", 50.0)
     return LiveSignals(**kw)
 
 
@@ -33,7 +31,7 @@ def _feed_counts(signals: LiveSignals, per_scrape: list[float]) -> float:
     now = 0.0
     for started in per_scrape:
         now += STEP
-        signals.add_counts(now, started, started)
+        signals.add_started(now, started)
     signals.advance(now)
     return now
 
@@ -134,14 +132,14 @@ def test_histogram_increments_and_edge_change():
     signals.set_edges("ttft", [0.1, 0.5, 1.0])
     for scrape in range(1, 5):
         # 6 below 0.1, 2 in (0.1, 0.5], 1 in (0.5, 1.0], 1 above.
-        signals.add_histogram("ttft", scrape * STEP, [6, 2, 1, 1], 3.0)
+        signals.add_histogram("ttft", scrape * STEP, [6, 2, 1, 1])
     signals.advance(25.0)
     hist = signals.hist("ttft", 15.0)
     assert hist is not None and hist.edges == (0.1, 0.5, 1.0)
     assert hist.count == 30 and hist.cum == (18, 24, 27)
     assert hist.miss_share(0.5) == pytest.approx(0.2)
     with pytest.raises(ValueError, match="bucket increments"):
-        signals.add_histogram("ttft", 25.0, [1, 1], 0.0)
+        signals.add_histogram("ttft", 25.0, [1, 1])
     signals.set_edges("ttft", [0.2, 0.4])
     hist = signals.hist("ttft", 15.0)
     assert hist is not None and hist.count == 0 and hist.edges == (0.2, 0.4)
@@ -167,13 +165,15 @@ def test_request_shape_is_sum_over_count():
     signals.add_mean("osl", 10.0, 30, 30 * 50.0)
     signals.advance(15.0)
     assert signals.shape(60.0) == (pytest.approx(1500.0), pytest.approx(75.0))
+    assert signals.mean_isl(60.0) == pytest.approx(1500.0)
     assert _signals().shape(60.0) is None
+    assert _signals().mean_isl(60.0) is None
 
 
 def test_only_fed_bins_are_readable_and_a_long_gap_is_stale():
     signals = _signals(max_staleness_s=30.0)
     for scrape in range(1, 7):
-        signals.add_counts(scrape * STEP, 10, 10)
+        signals.add_started(scrape * STEP, 10)
     signals.advance(35.0, fed_until_s=30.0)
     assert not signals.stale
     assert signals.increase("started", 30.0) == 60
@@ -185,6 +185,50 @@ def test_only_fed_bins_are_readable_and_a_long_gap_is_stale():
     assert signals.stale
     signals.advance(70.0, fed_until_s=65.0)
     assert not signals.stale
+
+
+def test_readable_lag_grows_while_the_feeder_is_behind():
+    signals = _signals(lag_scrapes=1)
+    signals.advance(32.0)
+    assert signals.readable_lag_s == pytest.approx(7.0)  # newest scrape read: 25 s
+    signals.advance(60.0, fed_until_s=30.0)
+    assert signals.readable_lag_s == pytest.approx(30.0)
+
+
+def test_old_scrapes_are_dropped():
+    signals = _signals(retention_s=60.0)
+    held = []
+    for scrape in range(1, 2001):
+        now = scrape * STEP
+        signals.add_started(now, 10.0)
+        signals.observe("ttft", now, 0.1)
+        signals.add_mean("itl", now, 100.0, 4.0)
+        signals.advance(now)
+        held.append(len(signals._started.rows))
+    # 12 scrapes of retention, the lag, and the chunk they are dropped in.
+    assert max(held) <= 12 + 1 + 64
+    assert (
+        len(signals._hists["ttft"].rows) == len(signals._means["itl"].rows) == held[-1]
+    )
+    # The windows inside the retention read as before.
+    assert signals.rate("started", 60.0) == pytest.approx(2.0)
+    assert signals.hist("ttft", 60.0).count == 12
+    assert signals.mean_itl_ms(60.0) == pytest.approx(40.0)
+    # An observation dated before the oldest scrape held is not kept.
+    signals.observe("ttft", 5.0, 0.1)
+    signals.add_started(5.0, 1000.0)
+    assert signals.hist("ttft", 60.0).count == 12
+
+
+def test_longest_window_asked_for_is_kept():
+    signals = _signals(retention_s=20.0)
+    assert signals.rolling_rate_stats("started", 10.0, 600.0) is None
+    for scrape in range(1, 401):
+        signals.add_started(scrape * STEP, 20.0 if scrape == 300 else 10.0)
+        signals.advance(scrape * STEP)
+    stats = signals.rolling_rate_stats("started", 10.0, 600.0)
+    # The burst of scrape 300, 100 scrapes back, is still held.
+    assert stats is not None and stats.n == 120 and stats.max == pytest.approx(3.0)
 
 
 def test_notes_are_handed_over_once():

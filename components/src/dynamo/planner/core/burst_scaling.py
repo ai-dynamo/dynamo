@@ -35,6 +35,7 @@ from dynamo.planner.config.planner_config import BurstScalingConfig
 
 if TYPE_CHECKING:
     from dynamo.planner.core.live_signals import LiveSignals
+    from dynamo.planner.core.types import ScalingDecision
 
 logger = logging.getLogger(__name__)
 
@@ -52,9 +53,7 @@ class BurstScalingMixin:
     live_signals: Optional[LiveSignals]
 
     def _burst_init(self) -> None:
-        self._burst: BurstScalingConfig = (
-            getattr(self._config, "burst_scaling", None) or BurstScalingConfig()
-        )
+        self._burst: BurstScalingConfig = self._config.burst_scaling
         # sla_feedback: utilization in force (None until the first
         # throughput tick), intervals in a row within the SLA, and planner
         # time of the last decrease.
@@ -79,14 +78,23 @@ class BurstScalingMixin:
         # and the throughput PROPOSE): stateful updates run once per time.
         self._burst_fb_tick_s: Optional[float] = None
         self._burst_demand_cache: Optional[tuple[Optional[float], float, float]] = None
-        # Feasibility: threshold -> (planner time, TTFT edge or None, share).
-        self._burst_judge_cache: dict[float, tuple[float, Optional[float], float]] = {}
-        # learned_capacity: pool -> (per-replica rate, planner time learnt).
-        self._burst_capacity: dict[str, tuple[float, float]] = {}
+        # Feasibility: (threshold, window, TTFT SLA) -> (planner time, TTFT
+        # edge or None, share).
+        self._burst_judge_cache: dict[
+            tuple[float, float, float], tuple[float, Optional[float], float]
+        ] = {}
+        # learned_capacity: pool -> [(per-replica rate, planner time learnt)],
+        # oldest first; a later entry holds a higher rate.
+        self._burst_capacity: dict[str, list[tuple[float, float]]] = {}
         # effect_check, per (pool, "ttft" | "itl"): the excess over the
         # trigger threshold, the ready count and the arrival rate when the
-        # trigger last fired; scale-ups in a row without effect; planner
-        # time the trigger is off until.
+        # trigger fired (``_burst_proposed``: on this load tick;
+        # ``_burst_pending``: for the last scale-up the load decision
+        # emitted); scale-ups in a row without effect; planner time the
+        # trigger is off until.
+        self._burst_proposed: dict[
+            tuple[str, str], tuple[float, int, Optional[float]]
+        ] = {}
         self._burst_pending: dict[
             tuple[str, str], tuple[float, int, Optional[float]]
         ] = {}
@@ -148,8 +156,13 @@ class BurstScalingMixin:
 
     def _target_utilization(self) -> float:
         """Target utilization in force: the one sla_feedback calibrated, or
-        the configured one."""
-        if self._burst.throughput.sla_feedback and self._burst_u is not None:
+        the configured one. A calibration is of the throughput loop: it
+        goes when throughput scaling is turned off."""
+        if (
+            self._burst.throughput.sla_feedback
+            and self._config.enable_throughput_scaling
+            and self._burst_u is not None
+        ):
             return self._burst_u
         return self._config.throughput_target_utilization
 
@@ -187,33 +200,47 @@ class BurstScalingMixin:
                 return None
             isl, osl, kv_hit_rate = shape
             # The queries of the throughput sizing (core/throughput_scaling.py).
+            ttft_sla_ms: Optional[float] = self._config.ttft_ms
+            itl_sla_ms: Optional[float] = self._config.itl_ms
             if self._config.mode == "agg":
                 capacity = model.find_engine_capacity_rps(
                     isl=isl,
                     osl=osl,
-                    ttft_sla_ms=self._config.ttft_ms,
-                    itl_sla_ms=self._config.itl_ms,
+                    ttft_sla_ms=ttft_sla_ms,
+                    itl_sla_ms=itl_sla_ms,
                     kv_hit_rate=kv_hit_rate,
                     accept_length=self._current_decode_accept_length(),
                 )
             elif pool == "prefill":
+                itl_sla_ms = None
                 capacity = model.find_engine_capacity_rps(
                     isl=isl,
                     osl=osl,
-                    ttft_sla_ms=self._config.ttft_ms,
+                    ttft_sla_ms=ttft_sla_ms,
                     kv_hit_rate=kv_hit_rate,
                 )
             else:
+                ttft_sla_ms = None
                 capacity = model.find_engine_capacity_rps(
                     isl=isl,
                     osl=osl,
-                    itl_sla_ms=self._config.itl_ms,
+                    itl_sla_ms=itl_sla_ms,
                     accept_length=self._current_decode_accept_length(),
                 )
         except AttributeError:
             return None  # no perf model for this pool
         if capacity is None or capacity.rps <= 0:
             return None
+        if self._config.throughput_require_eligible_capacity:
+            # As the throughput sizing: a rate that misses the SLA is not a
+            # capacity to count on.
+            sla_met = (
+                capacity.eligible
+                and (ttft_sla_ms is None or (capacity.ttft_ms or 0.0) <= ttft_sla_ms)
+                and (itl_sla_ms is None or (capacity.itl_ms or 0.0) <= itl_sla_ms)
+            )
+            if not sla_met:
+                return None
         return capacity.rps
 
     # ------------------------------------------------------------------
@@ -226,16 +253,24 @@ class BurstScalingMixin:
         name = (
             "_agg_regression" if self._config.mode == "agg" else "_prefill_regression"
         )
-        query = getattr(getattr(self, name, None), "estimate_idle_prefill_time", None)
-        if query is None:
+        # A planner holds the perf model of the pools it scales only.
+        model = getattr(self, name, None)
+        if model is None:
             return None
-        seconds = query(isl, kv_hit_rate=self._last_kv_hit_rate)
+        seconds = model.estimate_idle_prefill_time(
+            isl, kv_hit_rate=self._last_kv_hit_rate
+        )
         return None if seconds is None else seconds * 1000.0
 
-    def _burst_ttft_judge(self, threshold: float) -> tuple[Optional[float], float]:
-        """Feasibility: how the observed TTFT is judged given what the perf
-        model says a request costs on an idle engine (nothing queued, no
-        decode load): the lowest TTFT any fleet size can give it.
+    def _burst_ttft_judge(
+        self, threshold: float, window: float
+    ) -> tuple[Optional[float], float]:
+        """Feasibility: how the TTFT observed over ``window`` is judged
+        given what the perf model says a request costs on an idle engine
+        (nothing queued, no decode load): the lowest TTFT any fleet size
+        can give it. The input lengths are read over the same window: the
+        frontend observes a request's input length with its TTFT, so both
+        histograms then hold the same requests.
 
         Returns ``(edge_s, floor_share)``. The miss share is counted above
         the TTFT bucket edge ``edge_s`` (None = the default, the largest
@@ -256,28 +291,27 @@ class BurstScalingMixin:
         ``(None, 0.0)`` when the model or the series cannot say: the guard
         then changes nothing."""
         signals = self._burst_signals()
-        if signals is None or signals.sla_ttft_s is None or not signals.ttft_edges_s:
+        if signals is None or not signals.ttft_edges_s:
             return None, 0.0
         now = self._clock_now_s
-        cached = self._burst_judge_cache.get(threshold)
+        sla_ms = self._config.ttft_ms
+        cache_key = (threshold, window, sla_ms)
+        cached = self._burst_judge_cache.get(cache_key)
         if (
             cached is not None
             and now is not None
             and 0.0 <= now - cached[0] < _JUDGE_TTL_S
         ):
             return cached[1], cached[2]
-        sla_ms = signals.sla_ttft_s * 1000.0
         edges = signals.ttft_edges_s
         default_edge = max(
-            (e for e in edges if e <= signals.sla_ttft_s + 1e-9), default=0.0
+            (e for e in edges if e <= sla_ms / 1000.0 + 1e-9), default=0.0
         )
         limit_ms = threshold * (default_edge * 1000.0 if default_edge > 0 else sla_ms)
-        window = self._burst.load.request_shape_window_seconds
         edge_s: Optional[float] = None
         share = 0.0
         note: dict[str, Any] = {}
-        lengths = signals.shape(window)
-        mean_isl = lengths[0] if lengths is not None else None
+        mean_isl = signals.mean_isl(window)
         if mean_isl is None and self._burst_shape is not None:
             mean_isl = self._burst_shape[0]
         t_mean = None if mean_isl is None else self._burst_idle_ttft_ms(mean_isl)
@@ -304,22 +338,26 @@ class BurstScalingMixin:
             note["share"] = round(share, 4)
         self._burst_note("feasibility", note)
         if now is not None:
-            self._burst_judge_cache[threshold] = (now, edge_s, share)
+            self._burst_judge_cache[cache_key] = (now, edge_s, share)
         return edge_s, share
 
     def _burst_capacity_value(self, pool: str) -> Optional[float]:
-        """learned_capacity: the per-replica arrival rate learnt for
-        ``pool`` (None when off, nothing learnt, or the hold has run out)."""
+        """learned_capacity: the lowest per-replica arrival rate learnt for
+        ``pool`` whose hold has not run out (None when off or there is
+        none)."""
         c = self._burst.load
-        entry = self._burst_capacity.get(pool)
-        if not (c.observed_latency and c.learned_capacity) or entry is None:
+        entries = self._burst_capacity.get(pool)
+        if not (c.observed_latency and c.learned_capacity) or not entries:
             return None
         now = self._clock_now_s
         hold = c.learned_capacity_hold_seconds
-        if hold > 0 and now is not None and now - entry[1] >= hold:
-            del self._burst_capacity[pool]
-            return None
-        return entry[0]
+        if hold > 0 and now is not None:
+            entries = [entry for entry in entries if now - entry[1] < hold]
+            if not entries:
+                del self._burst_capacity[pool]
+                return None
+            self._burst_capacity[pool] = entries
+        return entries[0][0]
 
     def _burst_learn_capacity(self, pool: str) -> None:
         """learned_capacity: the observed latency broke the SLA with n
@@ -337,12 +375,15 @@ class BurstScalingMixin:
         )
         if stats is None or stats.max <= 0:
             return
-        capacity = c.learned_capacity_margin * stats.max / n
+        learnt = c.learned_capacity_margin * stats.max / n
         old = self._burst_capacity_value(pool)
-        if old is not None:
-            capacity = min(capacity, old)
         now = self._clock_now_s if self._clock_now_s is not None else 0.0
-        self._burst_capacity[pool] = (capacity, now)
+        # A lower rate learnt earlier stands until its own hold runs out;
+        # this one then takes over. Without a hold nothing runs out.
+        lower = [e for e in self._burst_capacity.get(pool, []) if e[0] < learnt]
+        if not lower or c.learned_capacity_hold_seconds > 0:
+            self._burst_capacity[pool] = [*lower, (learnt, now)]
+        capacity = learnt if old is None else min(learnt, old)
         logger.info(
             "Burst scaling: %s pool missed the SLA at %d replicas with a peak "
             "of %.2f req/s; counting on at most %.3f req/s per replica",
@@ -486,13 +527,16 @@ class BurstScalingMixin:
             if c.sla_feedback_max_utilization is None
             else c.sla_feedback_max_utilization
         )
-        u_min = c.sla_feedback_min_utilization
+        # Never above the upper bound: a miss must not raise the utilization.
+        u_min = min(c.sla_feedback_min_utilization, u_max)
         if self._burst_u is None:
             self._burst_u = min(u_max, max(u_min, target))
         starting = self._burst_starting_seen
         self._burst_starting_seen = False
         signals = self._burst_signals()
         if signals is None:
+            # An interval without data is not one within the SLA.
+            self._burst_fb_good = 0
             return
         window = c.sla_feedback_window_seconds or float(
             self._config.throughput_adjustment_interval_seconds
@@ -502,23 +546,21 @@ class BurstScalingMixin:
         window = max(3, math.ceil(window / step - 1e-9)) * step
         ttft = signals.hist("ttft", window)
         miss = None
-        if (
-            ttft is not None
-            and ttft.count >= c.sla_feedback_min_requests
-            and signals.sla_ttft_s is not None
-        ):
-            miss = ttft.miss_share(signals.sla_ttft_s)
+        if ttft is not None and ttft.count >= c.sla_feedback_min_requests:
+            miss = ttft.miss_share(self._config.ttft_ms / 1000.0)
         floor = None
         if c.sla_feedback_feasibility and miss is not None and ttft is not None:
             # Misses no fleet size can fix do not count against the utilization.
-            edge_s, floor = self._burst_ttft_judge(c.sla_feedback_feasibility_threshold)
+            edge_s, floor = self._burst_ttft_judge(
+                c.sla_feedback_feasibility_threshold, window
+            )
             if edge_s is not None:
                 miss = ttft.share_above(edge_s)
             miss = None if miss is None else max(0.0, miss - floor)
         itl_bad, itl_ok, itl_ms = False, True, None
-        if c.sla_feedback_itl and signals.sla_itl_s is not None:
+        if c.sla_feedback_itl:
             itl_ms = signals.mean_itl_ms(window)
-            limit_ms = c.sla_feedback_itl_threshold * signals.sla_itl_s * 1000.0
+            limit_ms = c.sla_feedback_itl_threshold * self._config.itl_ms
             itl_bad = itl_ms is not None and itl_ms > limit_ms
             itl_ok = (
                 itl_ms is not None and itl_ms < c.sla_feedback_itl_margin * limit_ms
@@ -555,8 +597,8 @@ class BurstScalingMixin:
                 "(TTFT miss share %s, mean ITL %s ms)",
                 before,
                 self._burst_u,
-                "n/a" if miss is None else f"{miss:.3f}",
-                "n/a" if itl_ms is None else f"{itl_ms:.1f}",
+                "n/a" if miss is None else round(miss, 3),
+                "n/a" if itl_ms is None else round(itl_ms, 1),
             )
         self._burst_note(
             "sla_feedback",
@@ -581,57 +623,45 @@ class BurstScalingMixin:
         frontend observed over the last window breaks the SLA."""
         c = self._burst.load
         trigger = bool(estimates) and all(t > sla for t in estimates)
-        if trigger or not c.observed_latency:
+        if not c.observed_latency:
             return trigger
+        pool = _pool_of(label)
+        kind = "ttft" if "TTFT" in label else "itl"
+        key = (pool, kind)
+        if trigger:
+            # The engines' estimates scale the pool themselves: what the
+            # last observed-latency scale-up achieved cannot be told apart.
+            self._burst_effect_forget(key, reset_strikes=False)
+            return True
         signals = self._burst_signals()
         if signals is None:
             return False
-        pool = _pool_of(label)
         window = c.observed_latency_window_seconds
         if c.observed_latency_settle and self._clock_now_s is not None:
-            settle_s = window + (signals.lag_scrapes + 1) * signals.scrape_interval_s
+            # The window must start after the change. It ends at the newest
+            # readable scrape, which is further back while the feeder is
+            # behind.
+            settle_s = window + max(
+                (signals.lag_scrapes + 1) * signals.scrape_interval_s,
+                signals.readable_lag_s,
+            )
             if self._clock_now_s - self._burst_ready_changed_s[pool] < settle_s:
                 return False
         # ``value`` > ``limit`` fires. TTFT: the observed miss share (minus
         # the share no fleet size can fix); ITL: mean ITL / SLA.
-        note: dict[str, Any]
-        if "TTFT" in label:
-            kind = "ttft"
-            hist = signals.hist("ttft", window)
-            if (
-                hist is None
-                or hist.count < c.observed_latency_min_requests
-                or signals.sla_ttft_s is None
-            ):
-                return False
-            miss = hist.miss_share(signals.sla_ttft_s)
-            if miss is None:
-                return False
-            value, limit = miss, c.observed_latency_ttft_miss_share
-            note = {"ttft_miss": round(miss, 4)}
-            if c.observed_latency_feasibility:
-                edge_s, floor = self._burst_ttft_judge(
-                    c.observed_latency_feasibility_threshold
-                )
-                if edge_s is not None:
-                    relaxed = hist.share_above(edge_s)
-                    if relaxed is None:
-                        return False
-                    miss = relaxed
-                    note = {"ttft_miss": round(miss, 4), "edge": edge_s}
-                value = miss - floor
-                note["floor"] = round(floor, 4)
-        else:
-            kind = "itl"
-            itl_ms = signals.mean_itl_ms(window)
-            if itl_ms is None or signals.sla_itl_s is None:
-                return False
-            value = itl_ms / (signals.sla_itl_s * 1000.0)
-            limit = c.observed_latency_itl_threshold
-            note = {"itl_mean": round(itl_ms, 3)}
+        observed = (
+            self._burst_observed_ttft(signals, window)
+            if kind == "ttft"
+            else self._burst_observed_itl(signals, window)
+        )
+        if observed is None:
+            # Nothing to judge in a settled window (a quiet interval): the
+            # last scale-up's episode is over.
+            self._burst_effect_forget(key, reset_strikes=True)
+            return False
+        value, limit, note = observed
         fired = value > limit
         suppressed = False
-        key = (pool, kind)
         if c.effect_check and self._burst_effect_blocked(key, value - limit, fired):
             note["blocked"] = round(self._burst_blocked_until[key], 1)
             suppressed, fired = fired, False
@@ -644,7 +674,9 @@ class BurstScalingMixin:
             if c.learned_capacity:
                 self._burst_learn_capacity(pool)
             if c.effect_check:
-                self._burst_pending[key] = (
+                # Becomes the baseline if the load decision emits the
+                # scale-up (``_burst_settle_scale_ups``).
+                self._burst_proposed[key] = (
                     value - limit,
                     self._burst_ready(pool),
                     signals.rate("started", window),
@@ -653,8 +685,77 @@ class BurstScalingMixin:
                 "Load-based %s: observed latency breaks the SLA (%s)", label, note
             )
         if fired or suppressed:
-            self._burst_note("observed_latency", note)
+            self._burst_note(f"observed_{kind}", note)
         return fired
+
+    def _burst_observed_ttft(
+        self, signals: LiveSignals, window: float
+    ) -> Optional[tuple[float, float, dict[str, Any]]]:
+        """(value, limit, note) of the TTFT trigger; None while the window
+        holds too few requests to judge."""
+        c = self._burst.load
+        hist = signals.hist("ttft", window)
+        if hist is None or hist.count < c.observed_latency_min_requests:
+            return None
+        miss = hist.miss_share(self._config.ttft_ms / 1000.0)
+        if miss is None:
+            return None
+        note: dict[str, Any] = {"ttft_miss": round(miss, 4)}
+        value = miss
+        if c.observed_latency_feasibility:
+            edge_s, floor = self._burst_ttft_judge(
+                c.observed_latency_feasibility_threshold, window
+            )
+            if edge_s is not None:
+                relaxed = hist.share_above(edge_s)
+                if relaxed is None:
+                    return None
+                miss = relaxed
+                note = {"ttft_miss": round(miss, 4), "edge": edge_s}
+            value = miss - floor
+            note["floor"] = round(floor, 4)
+        return value, c.observed_latency_ttft_miss_share, note
+
+    def _burst_observed_itl(
+        self, signals: LiveSignals, window: float
+    ) -> Optional[tuple[float, float, dict[str, Any]]]:
+        """(value, limit, note) of the ITL trigger; None while the window
+        holds no token gap."""
+        itl_ms = signals.mean_itl_ms(window)
+        if itl_ms is None:
+            return None
+        return (
+            itl_ms / self._config.itl_ms,
+            self._burst.load.observed_latency_itl_threshold,
+            {"itl_mean": round(itl_ms, 3)},
+        )
+
+    def _burst_effect_forget(self, key: tuple[str, str], reset_strikes: bool) -> None:
+        """effect_check: drop the baseline of the last scale-up once the
+        pool's ready count has moved on from it."""
+        pending = self._burst_pending.get(key)
+        if pending is None or self._burst_ready(key[0]) == pending[1]:
+            return
+        del self._burst_pending[key]
+        if reset_strikes:
+            self._burst_strikes[key] = 0
+
+    def _burst_settle_scale_ups(self, decision: Optional[ScalingDecision]) -> None:
+        """effect_check: called with the load decision of a tick. The
+        scale-ups the observed latency asked for on this tick become the
+        baseline of the effect check only when the decision emits them: one
+        held by a cooldown, a starting replica or the GPU budget adds no
+        replica whose effect could be judged."""
+        proposed, self._burst_proposed = self._burst_proposed, {}
+        for key, baseline in proposed.items():
+            if key[0] == "prefill":
+                target = None if decision is None else decision.num_prefill
+                counted = self._num_p_workers + self._pending_num_p
+            else:
+                target = None if decision is None else decision.num_decode
+                counted = self._num_d_workers + self._pending_num_d
+            if target is not None and target > counted:
+                self._burst_pending[key] = baseline
 
     def _scale_down_allowed(self, num_workers: int, pool: str) -> bool:
         """scale_down_floor: n - 1 replicas keep enough capacity for the peak

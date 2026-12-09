@@ -152,7 +152,7 @@ class PrometheusTrafficProvider(TrafficMetricsProvider):
         """Read the frontend series the ``burst_scaling`` options use up to
         now. None when no option needs them. A failed query leaves the
         series as they were; they turn stale and the options stand down."""
-        if not self.config.burst_scaling.needs_signals:
+        if not self.config.burst_scaling.enabled:
             self._signal_feeder = None
             return None
         async with self._collection_lock:

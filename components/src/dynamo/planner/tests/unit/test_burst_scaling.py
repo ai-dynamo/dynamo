@@ -5,12 +5,13 @@
 ``PlannerScalingState`` with stubbed perf models and hand-fed frontend
 series."""
 
+from types import SimpleNamespace
 from typing import Any, Optional, Sequence
 
 import pytest
 
 from dynamo.planner.core.live_signals import LiveSignals
-from dynamo.planner.core.types import WorkerCounts
+from dynamo.planner.core.types import ScalingDecision, WorkerCounts
 from dynamo.planner.tests.scaling_stubs import (
     INTERVAL_S,
     StubCapacity,
@@ -66,9 +67,7 @@ class Bench:
             lambda isl, kv_hit_rate=None: isl * 1.6e-5
         )
         st._agg_regression = self.model  # type: ignore[assignment]
-        self.signals = LiveSignals(
-            scrape_interval_s=STEP, lag_scrapes=1, sla_ttft_ms=500.0, sla_itl_ms=50.0
-        )
+        self.signals = LiveSignals(scrape_interval_s=STEP, lag_scrapes=1)
         st.live_signals = self.signals
         st._burst_observe_shape(1000.0, 100.0, None)
         self.now = 0.0
@@ -101,7 +100,7 @@ class Bench:
     ) -> None:
         self.now += STEP
         signals = self.signals
-        signals.add_counts(self.now, started, started)
+        signals.add_started(self.now, started)
         for value, count in ttft:
             signals.observe("ttft", self.now, value, count)
         for tokens, count in isl:
@@ -124,14 +123,22 @@ class Bench:
         self.st.observe_clock(self.now + STEP)
 
     def fires(
-        self, label: str = TTFT, estimates: Optional[Sequence[float]] = None
+        self,
+        label: str = TTFT,
+        estimates: Optional[Sequence[float]] = None,
+        emitted: bool = True,
     ) -> bool:
         """The scale-up test of the load loop; by default with two engines
-        that estimate a latency well inside the SLA."""
+        that estimate a latency well inside the SLA. ``emitted``: the load
+        decision of the tick adds the replica a firing trigger asks for
+        (False: a gate or the budget holds it)."""
         sla = 500.0 if "TTFT" in label else 50.0
         if estimates is None:
             estimates = (0.2 * sla, 0.2 * sla)
-        return self.st._scale_up_triggered(list(estimates), sla, label)
+        fired = self.st._scale_up_triggered(list(estimates), sla, label)
+        decision = ScalingDecision(num_decode=self.ready + 1)
+        self.st._burst_settle_scale_ups(decision if fired and emitted else None)
+        return fired
 
 
 def _observed(**options: Any) -> dict[str, Any]:
@@ -204,6 +211,43 @@ def test_observed_ttft_fires_without_an_engine_estimate():
     assert Bench(_observed()).run(6, ttft=MISS_30).fires(TTFT, [])
 
 
+def test_observed_ttft_decides_a_disagg_prefill_pool_without_an_estimate():
+    """Micro-bursts that finish between two FPM snapshots leave the prefill
+    engines without a request to estimate."""
+
+    def decision(burst: dict[str, Any]) -> tuple[Optional[int], Optional[str]]:
+        fleet = StubFleet(
+            "disagg", prefill=2, decode=2, ttft_ms=500.0, burst_scaling=burst
+        )
+        st = fleet.st
+        del st._prefill_load_decision  # the real sub-decision
+        st._prefill_regression = SimpleNamespace(  # type: ignore[assignment]
+            has_sufficient_data=lambda: True,
+            has_valid_engine_limits=lambda: True,
+            query_groups=lambda fpm_stats: [],
+        )
+        signals = st.live_signals = LiveSignals(scrape_interval_s=STEP)
+        for scrape in range(1, 7):
+            signals.add_started(scrape * STEP, 100.0)
+            for value, count in MISS_30:
+                signals.observe("ttft", scrape * STEP, value, count)
+        signals.advance(35.0)
+        st.observe_clock(35.0)
+        fpm_stats = fleet._fpms("prefill", 2, idle=False)
+        return st._prefill_load_decision(fpm_stats, 2), st._diag_load_reason
+
+    assert decision(_observed()) == (3, None)
+    assert decision({}) == (None, "insufficient_data")
+
+
+def test_observed_ttft_reads_the_sla_in_force():
+    bench = Bench(_observed()).run(6, ttft=[(0.3, 70), (0.8, 30)])
+    assert bench.fires()
+    # A runtime update of the target: 0.8 s is no miss of a 1 s TTFT.
+    bench.st._config.ttft_ms = 1000.0
+    assert not bench.fires()
+
+
 def test_observed_ttft_needs_enough_requests():
     few = [(0.1, 2), (1.0, 2)]  # 16 requests in the 20 s window
     assert not Bench(_observed()).run(6, ttft=few).fires()
@@ -214,6 +258,26 @@ def test_observed_itl_scales_up():
     assert Bench(_observed()).run(6, itl_ms=60.0).fires(ITL)
     assert not Bench(_observed()).run(6, itl_ms=54.0).fires(ITL)
     assert not Bench(_observed()).run(6, itl_ms=60.0).fires(TTFT)
+
+
+def test_observed_ttft_and_itl_are_noted_separately():
+    bench = Bench(_observed()).run(6, ttft=MISS_30, itl_ms=60.0)
+    assert bench.fires(TTFT) and bench.fires(ITL)
+    notes = bench.signals.take_notes()
+    assert notes["observed_ttft"] == {"ttft_miss": 0.3}
+    assert notes["observed_itl"] == {"itl_mean": 60.0}
+
+
+def test_observed_latency_waits_longer_while_the_feeder_is_behind():
+    bench = Bench(_observed(observed_latency_settle=True)).run(8, ttft=MISS_30)
+    bench.sync(ready=5)
+    # The range queries fail for 35 s: the clock is past one window plus the
+    # lag, but the newest window read still ends before the change.
+    clock = bench.now + STEP + 35.0
+    bench.signals.advance(clock, fed_until_s=bench.now)
+    bench.st.observe_clock(clock)
+    assert not bench.signals.stale
+    assert not bench.fires()
 
 
 def test_observed_latency_waits_for_new_replicas_to_show():
@@ -247,6 +311,16 @@ def test_feasibility_discounts_requests_no_fleet_size_can_serve_in_time():
     assert note["edge"] == 31000.0 and note["share"] == pytest.approx(0.3)
     # Without the guard the same misses scale the pool, for nothing.
     assert Bench(_observed()).run(13, ttft=MISS_30, isl=LONG_30).fires()
+
+
+def test_feasibility_reads_the_input_lengths_of_the_ttft_window():
+    # Long prompts a minute ago; the misses of the last 20 s are all short
+    # prompts, so none of them is one no fleet size can fix.
+    bench = Bench(_feasible())
+    bench.run(9, ttft=MISS_30, isl=[(1000.0, 40), (40000.0, 60)])
+    bench.run(6, ttft=MISS_30, isl=SHORT)
+    assert bench.fires()
+    assert bench.signals.take_notes()["feasibility"]["share"] == 0.0
 
 
 def test_feasibility_still_scales_for_queueing_on_top():
@@ -307,6 +381,73 @@ def test_learned_capacity_expires():
     assert bench.st._burst_capacity_value("decode") is None
 
 
+def test_learned_capacity_of_a_lower_rate_ends_with_its_own_hold():
+    bench = Bench(
+        _observed(
+            learned_capacity=True,
+            learned_capacity_hold_seconds=600.0,
+            scale_down_floor=True,
+        )
+    ).run(13, started=200.0, ttft=MISS_30)
+    assert bench.fires()  # at 65 s: 40 req/s on 4 replicas
+    bench.wait(300.0)
+    bench.run(13, started=400.0, ttft=MISS_30)
+    assert bench.fires()  # at 430 s: 80 req/s on 4 replicas
+    value = bench.st._burst_capacity_value
+    assert value("decode") == pytest.approx(0.95 * 40 / 4)
+    bench.wait(240.0)  # 670 s: the first one was learnt 605 s ago
+    assert value("decode") == pytest.approx(0.95 * 80 / 4)
+    bench.wait(360.0)
+    assert value("decode") is None
+
+
+def test_model_capacity_that_misses_the_sla_is_not_counted_on():
+    options = _observed(scale_down_floor=True, observed_latency_min_utilization=0.5)
+    bench = Bench(options, throughput_require_eligible_capacity=True)
+    bench.run(12, started=200.0)  # 40 req/s; one replica serves 20
+    assert not bench.st._scale_down_allowed(2, "decode")
+    assert bench.st._burst_backstop("decode") == 4
+    # No batch size meets the SLA: the saturated rate is not a capacity.
+    bench.model.set(20.0, eligible=False)
+    assert bench.st._scale_down_allowed(2, "decode")
+    assert bench.st._burst_backstop("decode") is None
+    relaxed = Bench(options).run(12, started=200.0)
+    relaxed.model.set(20.0, eligible=False)
+    assert not relaxed.st._scale_down_allowed(2, "decode")
+    assert relaxed.st._burst_backstop("decode") == 4
+
+
+def test_effect_check_judges_emitted_scale_ups_only():
+    bench = Bench(_observed(effect_check=True)).run(6, ttft=MISS_30)
+    # The GPU budget holds the scale-up: there is nothing to judge later.
+    assert bench.fires(emitted=False)
+    assert bench.st._burst_pending == {}
+    # Replicas an operator adds do not count against the trigger.
+    for ready in (5, 6, 7):
+        bench.sync(ready=ready)
+        bench.run(6, ttft=MISS_30)
+        assert bench.fires(emitted=False)
+
+
+def test_effect_check_starts_over_after_a_quiet_window():
+    quiet = [(0.1, 1)]  # 4 requests in the window: too few to judge
+    bench = Bench(_observed(effect_check=True)).run(6, ttft=MISS_30)
+    assert bench.fires()  # a burst at 4 replicas
+    bench.sync(ready=5)
+    bench.run(6, ttft=quiet)
+    assert not bench.fires()  # the burst is over
+    assert bench.st._burst_pending == {}
+    # The next burst is a new episode, not strike one of the last one.
+    bench.run(6, ttft=MISS_30)
+    assert bench.fires()
+    bench.sync(ready=6)
+    bench.run(6, ttft=MISS_30)
+    assert bench.fires()  # strike one
+    bench.sync(ready=7)
+    bench.run(6, ttft=MISS_30)
+    assert not bench.fires()  # strike two
+
+
 def test_effect_check_disables_a_trigger_that_does_not_help(caplog):
     bench = Bench(_observed(effect_check=True)).run(6, ttft=MISS_30)
     assert bench.fires()  # at 4 replicas
@@ -319,7 +460,7 @@ def test_effect_check_disables_a_trigger_that_does_not_help(caplog):
     with caplog.at_level("WARNING"):
         assert not bench.fires()  # strike two
     assert "did not reduce the observed TTFT SLA excess" in caplog.text
-    assert "blocked" in bench.signals.take_notes()["observed_latency"]
+    assert "blocked" in bench.signals.take_notes()["observed_ttft"]
     bench.wait(1790.0)
     assert not bench.fires()
     bench.wait(10.0)
@@ -354,7 +495,7 @@ def test_backstop_bounds_an_observed_latency_scale_up():
     bench.sync(ready=4)
     bench.run(6, started=200.0, ttft=MISS_30)
     assert not bench.fires()
-    assert bench.signals.take_notes()["observed_latency"]["top"] == 4
+    assert bench.signals.take_notes()["observed_ttft"]["top"] == 4
     # The engines' own estimates are not bounded by it.
     assert bench.fires(TTFT, [600.0, 600.0])
 
@@ -389,16 +530,34 @@ def test_scale_down_floor_holds_an_idle_pool():
         throughput_target_utilization=1.0,
     )
     fleet.models["decode"].set(20.0)
-    signals = LiveSignals(scrape_interval_s=STEP, sla_ttft_ms=500.0, sla_itl_ms=50.0)
+    signals = LiveSignals(scrape_interval_s=STEP)
     fleet.st.live_signals = signals
     fleet.st._burst_observe_shape(1000.0, 100.0, None)
     for scrape in range(1, 13):
-        signals.add_counts(scrape * STEP, 250.0, 250.0)  # 50 req/s
+        signals.add_started(scrape * STEP, 250.0)  # 50 req/s
     signals.advance(65.0)
     # Every engine is idle at the tick, yet 2 replicas serve only 40 req/s.
     assert not fleet.tick(idle=("decode",)).changed
     fleet.st.live_signals = None
     assert fleet.tick(idle=("decode",)).decision == (None, 2)
+
+
+def test_scale_down_floor_bounds_the_feedforward_step():
+    def idle_step(burst: dict[str, Any]) -> Any:
+        fleet = ThroughputFleet(
+            "agg", decode=12, throughput_mode="feedforward", burst_scaling=burst
+        )
+        fleet.models["decode"].set(2.0)
+        signals = fleet.st.live_signals = LiveSignals(scrape_interval_s=STEP)
+        for scrape in range(1, 13):
+            signals.add_started(scrape * STEP, 80.0)  # 16 req/s
+        signals.advance(65.0)
+        fleet.tick(arrivals=rps(10.0))  # the target: ceil(10 / 2) = 5
+        return fleet.tick(idle=("decode",)).decision
+
+    assert idle_step({}) == (None, 5)
+    # 16 req/s arrived a minute ago: 8 replicas of 2 req/s.
+    assert idle_step({"load": {"scale_down_floor": True}}) == (None, 8)
 
 
 # ----------------------------------------------------------------------
@@ -410,9 +569,7 @@ def _throughput_fleet(burst: dict[str, Any], **config: Any) -> ThroughputFleet:
     config.setdefault("throughput_target_utilization", 0.8)
     fleet = ThroughputFleet("agg", decode=2, burst_scaling=burst, **config)
     fleet.models["decode"].set(10.0)
-    fleet.st.live_signals = LiveSignals(
-        scrape_interval_s=STEP, sla_ttft_ms=5000.0, sla_itl_ms=50.0
-    )
+    fleet.st.live_signals = LiveSignals(scrape_interval_s=STEP)
     return fleet
 
 
@@ -430,7 +587,7 @@ def _feed_interval(
     assert signals is not None
     for i, count in enumerate(started):
         now = start_s + (i + 1) * STEP
-        signals.add_counts(now, count, count)
+        signals.add_started(now, count)
         for value, weight in ttft:
             signals.observe("ttft", now, value, weight)
         for tokens, weight in isl:
@@ -559,9 +716,6 @@ def test_sla_feedback_does_not_chase_misses_no_fleet_size_can_fix():
         fleet = _throughput_fleet(
             _feedback(sla_feedback_feasibility=feasibility), ttft_ms=500.0
         )
-        fleet.st.live_signals = LiveSignals(
-            scrape_interval_s=STEP, sla_ttft_ms=500.0, sla_itl_ms=50.0
-        )
         fleet.models["decode"].estimate_idle_prefill_time = (  # type: ignore[attr-defined]
             lambda isl, kv_hit_rate=None: isl * 1.6e-5
         )
@@ -570,3 +724,44 @@ def test_sla_feedback_does_not_chase_misses_no_fleet_size_can_fix():
     kw = dict(ttft=[(0.1, 80), (1.0, 20)], isl=[(1000.0, 80), (40000.0, 20)])
     assert _interval(fleet_with(True), 0, **kw) == 0.8
     assert _interval(fleet_with(False), 0, **kw) == pytest.approx(0.8 * 0.93)
+
+
+def test_sla_feedback_good_streak_is_broken_by_an_interval_without_series():
+    fleet = _throughput_fleet(_feedback(sla_feedback_hold_seconds=0.0))
+    signals = fleet.st.live_signals
+    assert signals is not None
+    signals.max_staleness_s = 30.0
+    low = 0.8 * 0.93
+    assert _interval(fleet, 0, ttft=BAD) == pytest.approx(low)
+    assert _interval(fleet, 1, ttft=GOOD, itl_ms=30.0) == pytest.approx(low)
+    # Prometheus does not answer during the third interval.
+    clock = 3 * INTERVAL_S + STEP
+    signals.advance(clock, fed_until_s=2 * INTERVAL_S)
+    fleet.st.observe_clock(clock)
+    fleet.st._burst_feedback_update()
+    assert signals.stale and fleet.st._target_utilization() == pytest.approx(low)
+    # One good interval after the gap is not two in a row.
+    assert _interval(fleet, 3, ttft=GOOD, itl_ms=30.0) == pytest.approx(low)
+    assert _interval(fleet, 4, ttft=GOOD, itl_ms=30.0) == pytest.approx(low + 0.02)
+
+
+def test_sla_feedback_calibration_goes_with_throughput_scaling():
+    fleet = _throughput_fleet(_feedback())
+    assert _interval(fleet, 0, ttft=BAD) == pytest.approx(0.8 * 0.93)
+    # Throughput scaling is turned off at runtime.
+    fleet.st._config.enable_throughput_scaling = False
+    assert fleet.st._target_utilization() == 0.8
+    assert fleet.st._burst_sizing_utilization() == 0.8
+
+
+def test_pool_the_throughput_loop_leaves_unsized_has_no_sizing_rate():
+    fleet = _throughput_fleet({}, throughput_require_eligible_capacity=True)
+    fleet.now = INTERVAL_S
+    fleet.tick(arrivals=rps(20.0))
+    assert fleet.pool().sizing_rps == 10.0
+    # No batch size meets the SLA any more: the pool is not sized.
+    fleet.models["decode"].set(10.0, eligible=False)
+    fleet.now = 2 * INTERVAL_S
+    fleet.tick(arrivals=rps(20.0))
+    assert fleet.throughput_reason == "capacity_misses_sla"
+    assert fleet.pool().sizing_rps is None

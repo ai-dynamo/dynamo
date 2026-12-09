@@ -7,6 +7,7 @@ from datetime import datetime
 from typing import Any, Callable, Optional
 
 import pytest
+import requests
 
 from dynamo.planner.config.planner_config import PlannerConfig
 from dynamo.planner.monitoring import burst_signals
@@ -52,7 +53,7 @@ class FakePrometheus:
         start, end = start_time.timestamp(), end_time.timestamp()
         self.queries.append((query, start, end, step))
         if self.fail:
-            raise ConnectionError("prometheus is down")
+            raise requests.ConnectionError("prometheus is down")
         out = []
         for metric, value in self.series:
             values = []
@@ -107,12 +108,10 @@ def test_one_query_selects_every_series_of_the_namespace():
 def test_counters_become_rates_from_the_first_tick():
     prom = FakePrometheus()
     prom.add(burst_signals.STARTED, _rate(4.0))
-    prom.add(burst_signals.COMPLETED, _rate(3.0))
     feeder = _feeder(prom)
     signals = feeder.refresh(T0, MODEL)
     # The lifetime count of the counter is the baseline, not an increase.
     assert signals.rate("started", 30.0) == pytest.approx(4.0)
-    assert signals.rate("completed", 10.0) == pytest.approx(3.0)
     stats = signals.rolling_rate_stats("started", 10.0, 60.0)
     assert stats is not None and stats.max == pytest.approx(4.0)
 
@@ -166,7 +165,6 @@ def test_histograms_use_the_le_labels():
     for le, per_second in zip(TTFT_LES, (6.0, 8.0, 9.0, 10.0)):
         prom.add(f"{burst_signals.TTFT}_bucket", _rate(per_second), le=le)
     prom.add(f"{burst_signals.TTFT}_count", _rate(10.0))
-    prom.add(f"{burst_signals.TTFT}_sum", _rate(3.0))
     signals = _feeder(prom).refresh(T0, MODEL)
     assert signals.ttft_edges_s == (0.1, 0.47, 1.0)
     hist = signals.hist("ttft", 30.0)
@@ -198,14 +196,18 @@ def test_pods_with_other_bucket_edges_are_ignored(caplog):
     for pod in ("frontend-0", "frontend-1"):
         for le, per_second in zip(TTFT_LES, (6.0, 8.0, 9.0, 10.0)):
             prom.add(f"{burst_signals.TTFT}_bucket", _rate(per_second), le=le, pod=pod)
+        prom.add(f"{burst_signals.TTFT}_count", _rate(10.0), pod=pod)
+    # A third pod with other edges serves 50 fast requests per second.
     for le in ("0.5", "+Inf"):
         prom.add(f"{burst_signals.TTFT}_bucket", _rate(50.0), le=le, pod="frontend-2")
-    prom.add(f"{burst_signals.TTFT}_count", _rate(20.0))
+    prom.add(f"{burst_signals.TTFT}_count", _rate(50.0), pod="frontend-2")
     with caplog.at_level("WARNING"):
         signals = _feeder(prom).refresh(T0, MODEL)
     assert "disagree on the bucket edges" in caplog.text
     hist = signals.hist("ttft", 30.0)
     assert hist is not None and hist.edges == (0.1, 0.47, 1.0)
+    # Its count is left out with its buckets: its requests are not misses.
+    assert hist.count == pytest.approx(600.0)
     assert hist.miss_share(0.5) == pytest.approx(0.2)
 
 
@@ -250,3 +252,90 @@ def test_long_outage_starts_over_from_a_backfill():
     _query, start, end, _step = prom.queries[-1]
     assert end == later - STEP and start == end - 60.0
     assert signals.rate("started", 30.0) == pytest.approx(4.0)
+
+
+def test_first_sample_of_a_series_only_sets_its_level():
+    prom = FakePrometheus()
+    # A frontend that has counted a million requests; Prometheus holds its
+    # samples of the last 30 s only (a restart, or a short retention).
+    prom.add(
+        burst_signals.STARTED,
+        lambda t: None if t < T0 - 30.0 else 1e6 + 4.0 * (t - T0),
+    )
+    feeder = _feeder(prom)
+    signals = feeder.refresh(T0, MODEL)
+    stats = signals.rolling_rate_stats("started", 10.0, 60.0)
+    assert stats is not None and stats.max == pytest.approx(4.0)
+    # The same for a pod whose series shows up on a later read.
+    prom.add(
+        burst_signals.STARTED,
+        lambda t: None if t < T0 + 20.0 else 5e5 + 1.0 * (t - T0),
+        pod="frontend-1",
+    )
+    signals = feeder.refresh(T0 + 60.0, MODEL)
+    stats = signals.rolling_rate_stats("started", 10.0, 60.0)
+    assert stats is not None and stats.max == pytest.approx(5.0)
+
+
+def test_increase_across_missing_scrapes_is_spread_over_them():
+    prom = FakePrometheus()
+    # No samples for 60 s (the scrapes failed); the frontend kept serving.
+    prom.add(
+        burst_signals.STARTED,
+        lambda t: None if T0 + 10.0 < t < T0 + 70.0 else 4.0 * (t - T0 + 1000.0),
+    )
+    feeder = _feeder(prom)
+    feeder.refresh(T0, MODEL)
+    for now in range(5, 125, 5):
+        signals = feeder.refresh(T0 + now, MODEL)
+    assert signals.increase("started", 120.0) == pytest.approx(480.0)
+    stats = signals.rolling_rate_stats("started", 10.0, 120.0)
+    # Not 240 requests in the scrape after the gap.
+    assert stats is not None and stats.max == pytest.approx(4.0)
+
+
+def test_prometheus_outage_does_not_become_a_burst():
+    prom = FakePrometheus()
+    down = (T0 + 10.0, T0 + 70.0)
+    prom.add(
+        burst_signals.STARTED,
+        lambda t: None if down[0] < t < down[1] else 4.0 * (t - T0 + 1000.0),
+    )
+    feeder = _feeder(prom, max_staleness_seconds=30.0)
+    feeder.refresh(T0, MODEL)
+    for now in range(5, 125, 5):
+        prom.fail = down[0] < T0 + now < down[1]
+        signals = feeder.refresh(T0 + now, MODEL)
+    assert not signals.stale
+    stats = signals.rolling_rate_stats("started", 10.0, 120.0)
+    assert stats is not None and stats.max == pytest.approx(4.0)
+
+
+def test_no_sample_of_the_model_is_not_zero_traffic():
+    prom = FakePrometheus()
+    # The model's series end at T0 + 10 (its frontends are gone).
+    prom.add(
+        burst_signals.STARTED,
+        lambda t: None if t > T0 + 10.0 else 4.0 * (t - T0 + 1000.0),
+    )
+    prom.add(burst_signals.STARTED, _rate(9.0), model="other", pod="frontend-9")
+    feeder = _feeder(prom, max_staleness_seconds=30.0)
+    signals = feeder.refresh(T0, MODEL)
+    signals = feeder.refresh(T0 + 30.0, MODEL)
+    assert not signals.stale
+    # Fed up to the last sample, not to the end of the query.
+    assert signals.rate("started", 30.0) == pytest.approx(4.0)
+    signals = feeder.refresh(T0 + 45.0, MODEL)
+    assert signals.stale
+
+
+def test_unexpected_error_is_raised():
+    class Broken(FakePrometheus):
+        def custom_query_range(self, *args: Any, **kw: Any) -> list[dict[str, Any]]:
+            metric = {"__name__": burst_signals.STARTED, "model": MODEL.lower()}
+            return [{"metric": metric, "values": 3}]  # not a list of samples
+
+    prom = Broken()
+    prom.add(burst_signals.STARTED, _rate(4.0))
+    with pytest.raises(TypeError):
+        _feeder(prom).refresh(T0, MODEL)

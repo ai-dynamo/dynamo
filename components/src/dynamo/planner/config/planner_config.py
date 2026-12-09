@@ -1887,9 +1887,8 @@ class BurstLoadConfig(BaseModel):
         default=60.0,
         gt=0.0,
         description=(
-            "Window of the mean input and output length (and of the "
-            "input-length histogram) used for the perf-model queries of "
-            "the load-loop options."
+            "Window of the mean input and output length used for the "
+            "perf-model capacity queries of the load-loop options."
         ),
     )
 
@@ -1905,14 +1904,21 @@ class BurstLoadConfig(BaseModel):
         ),
     )
     observed_latency_window_seconds: float = Field(default=20.0, gt=0.0)
-    observed_latency_min_requests: int = Field(default=20, ge=1)
+    observed_latency_min_requests: int = Field(
+        default=20,
+        ge=1,
+        description=(
+            "Requests the window must hold for the TTFT trigger to fire. "
+            "The ITL trigger has no request minimum."
+        ),
+    )
     observed_latency_ttft_miss_share: float = Field(default=0.10, ge=0.0, le=1.0)
     observed_latency_itl_threshold: float = Field(default=1.1, gt=0.0)
     observed_latency_settle: bool = Field(
         default=True,
         description=(
-            "Ignore the observed latency until one window after the "
-            "pool's ready replica count last changed."
+            "Ignore the observed latency until the window it reads starts "
+            "after the pool's ready replica count last changed."
         ),
     )
     observed_latency_feasibility: bool = Field(
@@ -1949,7 +1955,8 @@ class BurstLoadConfig(BaseModel):
             "the pool could not serve within the SLA. For "
             "learned_capacity_hold_seconds, scale_down_floor counts on "
             "no more than that per replica, so "
-            "the pool is not shrunk back to the size that broke the SLA."
+            "the pool is not shrunk back to the size that broke the SLA. "
+            "A lower rate learnt earlier stands until its own hold ends."
         ),
     )
     learned_capacity_margin: float = Field(default=0.95, gt=0.0, le=1.0)
@@ -1959,7 +1966,7 @@ class BurstLoadConfig(BaseModel):
     effect_check: bool = Field(
         default=True,
         description=(
-            "With observed_latency. Once the replicas of an "
+            "With observed_latency. Once the replicas of an emitted "
             "observed-latency scale-up serve, the excess over the trigger "
             "threshold must have dropped by effect_check_gain (relative), "
             "unless the arrival rate rose by more than "
@@ -1975,10 +1982,6 @@ class BurstLoadConfig(BaseModel):
 
     @property
     def enabled(self) -> bool:
-        return self.scale_down_floor or self.observed_latency
-
-    @property
-    def needs_signals(self) -> bool:
         return self.scale_down_floor or self.observed_latency
 
 
@@ -2001,18 +2004,15 @@ class BurstScalingConfig(BaseModel):
 
     @property
     def enabled(self) -> bool:
-        """False when the planner must decide exactly as without this block."""
+        """False when the planner must decide exactly as without this
+        block; nothing then reads the frontend series."""
         return self.throughput.enabled or self.load.enabled
-
-    @property
-    def needs_signals(self) -> bool:
-        return self.throughput.enabled or self.load.needs_signals
 
     @model_validator(mode="after")
     def _validate_windows(self) -> "BurstScalingConfig":
         """A window is evaluated over whole scrapes: a rate needs two
         samples, a histogram share three."""
-        if not self.needs_signals:
+        if not self.enabled:
             return self
         step = self.signals.scrape_interval_seconds
         thpt, load = self.throughput, self.load
@@ -2038,7 +2038,7 @@ class BurstScalingConfig(BaseModel):
         if load.observed_latency:
             need("load", "observed_latency_window_seconds", 3)
             need("load", "learned_capacity_window_seconds", 1)
-        if load.needs_signals or thpt.sla_feedback:
+        if load.enabled:
             need("load", "request_shape_window_seconds", 3)
         return self
 
@@ -2793,15 +2793,33 @@ class PlannerConfig(BaseModel):
                 "when mode='agg'; use min_endpoint"
             )
 
-        if (
-            self.burst_scaling.needs_signals
-            and self.throughput_metrics_source != "frontend"
-        ):
-            raise ValueError(
-                "burst_scaling reads the frontend's request counters and "
-                "latency histograms; it requires "
-                "throughput_metrics_source='frontend'"
-            )
+        if self.burst_scaling.enabled:
+            if self.optimization_target != "sla":
+                # Any other target scales on static thresholds and never
+                # reaches the options.
+                raise ValueError("burst_scaling requires optimization_target='sla'")
+            if self.throughput_metrics_source != "frontend":
+                raise ValueError(
+                    "burst_scaling reads the frontend's request counters and "
+                    "latency histograms; it requires "
+                    "throughput_metrics_source='frontend'"
+                )
+            feedback = self.burst_scaling.throughput
+            if (
+                feedback.sla_feedback
+                and feedback.sla_feedback_max_utilization is None
+                and feedback.sla_feedback_min_utilization
+                > self.throughput_target_utilization
+            ):
+                # The upper bound defaults to throughput_target_utilization;
+                # a lower bound above it would raise the utilization on a miss.
+                raise ValueError(
+                    "burst_scaling.throughput.sla_feedback_min_utilization="
+                    f"{feedback.sla_feedback_min_utilization} must be <= "
+                    "throughput_target_utilization="
+                    f"{self.throughput_target_utilization} (or set "
+                    "sla_feedback_max_utilization)"
+                )
 
         if self.burst_scaling.enabled and self.retune is not None:
             # A retune sweep scores its candidates on replays of the planner;
