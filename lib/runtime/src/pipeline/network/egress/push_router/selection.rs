@@ -175,7 +175,7 @@ where
     /// only reads that map.
     pub fn device_type_lookup(&self) -> impl Fn(u64) -> Option<DeviceType> + '_ {
         let devices = self.client.device_types();
-        move |instance_id| devices.get(&instance_id).cloned()
+        move |instance_id| devices.get(instance_id).cloned()
     }
 
     /// Snapshot workers currently eligible for a new routing decision.
