@@ -1404,9 +1404,11 @@ mod tests {
                     None,
                 ),
             ];
-            let mut options = ParsingOptions::default();
-            options.suppress_tool_calls = policy == "suppress";
-            options.parallel_tool_calls = (policy == "single").then_some(false);
+            let options = ParsingOptions {
+                suppress_tool_calls: policy == "suppress",
+                parallel_tool_calls: (policy == "single").then_some(false),
+                ..Default::default()
+            };
             let response = DeltaAggregator::apply(stream::iter(deltas), options)
                 .await
                 .unwrap();

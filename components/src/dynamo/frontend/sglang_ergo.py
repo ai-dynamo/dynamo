@@ -528,7 +528,7 @@ class AdapterStreamingPostProcessor:
                 if engine_response.get("aborted")
                 else _FINISH_TYPES.get(finish_reason, "abort")
             )
-        content = {
+        content: dict[str, Any] = {
             "output_ids": token_ids if self._incremental else self._output_ids,
             "meta_info": {
                 "id": self._response_id,
@@ -568,7 +568,7 @@ class AdapterStreamingPostProcessor:
         if not self._has_emitted_role:
             deltas[0] = {"role": "assistant", **deltas[0]}
             self._has_emitted_role = True
-        steps = [
+        steps: list[dict[str, Any]] = [
             {
                 "index": 0,
                 "delta": delta,
