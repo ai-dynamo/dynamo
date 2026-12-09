@@ -1991,7 +1991,6 @@ async fn kv_transfer_failure_excludes_the_handoff_prefill_worker() {
         (kv_transfer_failed, PREFILL_WORKER),
         (disconnected, DECODE_WORKER),
     ] {
-        // The decode leg of a remote prefill served by PREFILL_WORKER.
         let mut decode_input = request();
         decode_input.routing_mut().prefill_worker_id = Some(PREFILL_WORKER);
         let migration_state = MigrationState::default();

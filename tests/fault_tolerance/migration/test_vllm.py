@@ -680,7 +680,12 @@ def test_request_migration_vllm_prefill_lost_before_kv_load(
             # The engine core and its helpers; the Dynamo process stays
             # responsive and logs the request when it arrives.
             decode_engine = psutil.Process(decode.get_pid()).children(recursive=True)
-            prefill_procs = [psutil.Process(p.get_pid()) for p in (prefill1, prefill2)]
+            # terminate_process_tree() kills the parent before its engine
+            # children, and an engine child can still serve KV on its own.
+            prefill_trees = []
+            for worker in (prefill1, prefill2):
+                parent = psutil.Process(worker.get_pid())
+                prefill_trees.append([parent, *parent.children(recursive=True)])
 
             def prefill_dead(proc: psutil.Process) -> bool:
                 try:
@@ -691,7 +696,9 @@ def test_request_migration_vllm_prefill_lost_before_kv_load(
                     return True
 
             def prefill_killed() -> bool:
-                return any(prefill_dead(proc) for proc in prefill_procs)
+                return any(
+                    all(prefill_dead(proc) for proc in tree) for tree in prefill_trees
+                )
 
             def resume_decode_after_prefill_killed() -> None:
                 deadline = time.monotonic() + 30
