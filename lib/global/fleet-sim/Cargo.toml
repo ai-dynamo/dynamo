@@ -3,7 +3,7 @@
 
 [package]
 name = "dynamo-global-fleet-sim"
-description = "Virtual-clock fleet simulator: the Global Router over AISim-replayed pools"
+description = "Dynamo Global Router & RoutingPolicy adapters over aisim-core::fleet"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
@@ -14,15 +14,27 @@ repository.workspace = true
 name = "fleet-sim"
 path = "src/bin/fleet-sim.rs"
 
+[features]
+default = []
+aisim-python = ["aisim-core/embed-python"]
+
 [dependencies]
 dynamo-global-common = { workspace = true }
-# The production router control plane, driven on a virtual clock.
+# The production Global Router control plane, driven on aisim-core::fleet's virtual clock.
 dynamo-global-router = { workspace = true }
-# Each pool generation is one AISim replay.
+# Dynamo's KV-aware local router composition over AISim's Replayer.
+dynamo-mocker = { workspace = true }
+# Multi-pool virtual-clock fleet simulator, trace playback, and AISim telemetry capture.
 aisim-core = { workspace = true }
 
 anyhow = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 url = { workspace = true }
-uuid = { workspace = true }
+
+[dev-dependencies]
+# Writes Parquet trace fixtures; versions match aisim-core's trace reader.
+arrow-array = { version = "59", default-features = false }
+arrow-schema = { version = "59", default-features = false }
+parquet = { version = "59", default-features = false, features = ["arrow"] }
+tempfile = { workspace = true }

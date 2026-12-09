@@ -457,6 +457,188 @@ pub(in crate::replay) fn derive_decode_router_config(
     config
 }
 
+struct ObservingKvReplayComposition<O> {
+    inner: KvReplayComposition<O>,
+    observations: aisim_core::fleet::RequestObservations,
+}
+
+impl<O: ReplayEngineObservation<Batch = RouterEventBatch>> ReplayComposition
+    for ObservingKvReplayComposition<O>
+{
+    type Metadata = KvReplayMetadata;
+    type Observation = O;
+    type AggregatedPlacement = aisim_core::fleet::ObservingPlacement<KvRouterPlacement>;
+    type DisaggregatedPlacement = aisim_core::fleet::ObservingPlacement<KvRouterPlacement>;
+
+    fn validate_spec(&self, spec: &ReplaySpec) -> aisim_core::replay::ReplayResult<()> {
+        self.inner.validate_spec(spec)
+    }
+
+    fn create_aggregated_placement(
+        &mut self,
+        dp_size: u32,
+        topology: Vec<WorkerTopology>,
+    ) -> Result<Self::AggregatedPlacement> {
+        let placement = self
+            .inner
+            .create_aggregated_placement(dp_size, topology.clone())?;
+        Ok(aisim_core::fleet::ObservingPlacement::new(
+            placement,
+            &topology,
+            std::sync::Arc::clone(&self.observations),
+            true,
+        ))
+    }
+
+    fn create_disaggregated_placements(
+        &mut self,
+        prefill_dp_size: u32,
+        prefill_topology: Vec<WorkerTopology>,
+        decode_dp_size: u32,
+        decode_topology: Vec<WorkerTopology>,
+    ) -> Result<(Self::DisaggregatedPlacement, Self::DisaggregatedPlacement)> {
+        let (prefill, decode) = self.inner.create_disaggregated_placements(
+            prefill_dp_size,
+            prefill_topology.clone(),
+            decode_dp_size,
+            decode_topology.clone(),
+        )?;
+        Ok((
+            aisim_core::fleet::ObservingPlacement::new(
+                prefill,
+                &prefill_topology,
+                std::sync::Arc::clone(&self.observations),
+                false,
+            ),
+            aisim_core::fleet::ObservingPlacement::new(
+                decode,
+                &decode_topology,
+                std::sync::Arc::clone(&self.observations),
+                true,
+            ),
+        ))
+    }
+
+    fn take_scaling_policy(&mut self) -> anyhow::Result<Option<Box<dyn ReplayScalingPolicy>>> {
+        self.inner.take_scaling_policy()
+    }
+
+    fn set_determinism(
+        &mut self,
+        _determinism: ReplayDeterminism,
+    ) -> aisim_core::replay::ReplayResult<()> {
+        // Fleet replays drive Replayer via an external workload source (which
+        // requires `ReplayDeterminism::Random` on `ReplayCaptureOptions` so
+        // request UUIDs are preserved), while keeping the KV router selector
+        // deterministically seeded via `CanonicalV1`.
+        self.inner.set_determinism(ReplayDeterminism::CanonicalV1)
+    }
+}
+
+fn mocker_config_from_fleet_engine(
+    engine: &aisim_core::fleet::PoolEngineConfig,
+    worker_type: aisim_core::engine::WorkerType,
+) -> Result<MockerConfig> {
+    let parallelism = engine.parallelism.clone().unwrap_or_default();
+    let mut rank = engine.rank_config();
+    rank.worker_type = worker_type;
+    let launch = aisim_core::engine::EngineLaunchConfig {
+        engine: rank,
+        dp_size: parallelism.attention_data.max(1),
+        tensor_parallel_size: parallelism.tensor.max(1) as usize,
+        startup_time: (engine.startup_delay_ms > 0.0).then_some(engine.startup_delay_ms / 1000.0),
+        num_gpu_blocks_is_explicit: true,
+        ..aisim_core::engine::EngineLaunchConfig::default()
+    };
+    MockerConfig {
+        engine: launch,
+        ..MockerConfig::default()
+    }
+    .normalized()
+}
+
+/// Run one fleet pool generation on AISim's `Replayer` using Dynamo's KV-aware
+/// [`KvReplayComposition`] as the pool's local router, while preserving
+/// real-time `worker_id` and `reused_input_tokens` observations for streaming
+/// Parquet output.
+pub fn run_fleet_kv_pool_replay(
+    mut req: aisim_core::fleet::PoolReplayRequest,
+) -> Result<aisim_core::ReplayReport> {
+    req.spec.adapters.placement = aisim_core::replay::ProviderSpec {
+        provider: "dynamo_kv_router".into(),
+        config: serde_json::Value::Null,
+    };
+    req.spec.adapters.scaling = aisim_core::replay::ProviderSpec {
+        provider: "dynamo_planner".into(),
+        config: serde_json::Value::Null,
+    };
+
+    let mut router_config = KvRouterConfig::default();
+    if !req.engine.kv_cache.prefix_caching {
+        router_config.use_kv_events = false;
+    }
+
+    let composition = match req.engine.mode {
+        aisim_core::fleet::EngineMode::Aggregated => {
+            let args = mocker_config_from_fleet_engine(
+                &req.engine,
+                aisim_core::engine::WorkerType::Aggregated,
+            )?;
+            KvReplayComposition::aggregated(
+                args,
+                req.engine.decode_workers(),
+                Some(router_config),
+                None,
+                Some(req.scaling),
+            )
+        }
+        aisim_core::fleet::EngineMode::Disaggregated => {
+            let prefill_args = mocker_config_from_fleet_engine(
+                &req.engine,
+                aisim_core::engine::WorkerType::Prefill,
+            )?;
+            let decode_args = mocker_config_from_fleet_engine(
+                &req.engine,
+                aisim_core::engine::WorkerType::Decode,
+            )?;
+            KvReplayComposition::disaggregated(
+                prefill_args,
+                decode_args,
+                req.engine.prefill_workers(),
+                req.engine.decode_workers(),
+                Some(router_config),
+                None,
+                Some(req.scaling),
+            )
+        }
+    };
+
+    let factory = req.factory;
+    if composition.reads_engine_kv_events() {
+        let observing = ObservingKvReplayComposition {
+            inner: composition,
+            observations: req.observations,
+        };
+        Ok(
+            aisim_core::replay::Replayer::with_composition(req.spec, factory, observing)?
+                .with_capture_options(req.capture_opts)
+                .with_telemetry_observer(req.telemetry_interval_ms, req.telemetry_observer)?
+                .run_with_source(req.source)?,
+        )
+    } else {
+        let observing = ObservingKvReplayComposition {
+            inner: composition.without_engine_kv_events(),
+            observations: req.observations,
+        };
+        Ok(
+            aisim_core::replay::Replayer::with_composition(req.spec, factory, observing)?
+                .with_capture_options(req.capture_opts)
+                .with_telemetry_observer(req.telemetry_interval_ms, req.telemetry_observer)?
+                .run_with_source(req.source)?,
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

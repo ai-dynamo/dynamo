@@ -75,6 +75,7 @@ use aisim_core::replay::{
 };
 
 mod composition;
+pub use composition::run_fleet_kv_pool_replay;
 pub(in crate::replay) use composition::{KvReplayComposition, RoundRobinReplayComposition};
 
 #[derive(Clone, Copy)]

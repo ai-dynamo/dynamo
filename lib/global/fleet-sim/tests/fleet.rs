@@ -1,8 +1,20 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use dynamo_global_fleet_sim::{FleetSimConfig, FleetSimOutput, RequestRecord, run_simulation};
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::Write;
+use std::path::Path;
+use std::sync::Arc;
+
+use arrow_array::{ArrayRef, BooleanArray, Float64Array, Int64Array, RecordBatch, StringArray};
+use arrow_schema::{DataType, Field, Schema};
+use dynamo_global_fleet_sim::{
+    FLEET_TELEMETRY_SCHEMA_VERSION, FleetSimConfig, FleetSimOutput, RequestRecord, run_simulation,
+};
+use parquet::arrow::ArrowWriter;
 use serde_json::{Value, json};
+use tempfile::NamedTempFile;
 
 fn turn(input_tokens: usize, output_tokens: usize, prefix_hashes: &[u64]) -> Value {
     json!({
@@ -249,4 +261,545 @@ fn scaling_a_pool_up_relieves_queueing() {
         after < before * 0.6,
         "scaled {after} ms vs base {before} ms"
     );
+}
+
+fn virtual_pool(id: &str, vpool: &str, engine: Value, max_concurrency: Option<u64>) -> Value {
+    let mut pool = pool(id, "east", engine);
+    pool["virtual_pool_id"] = json!(vpool);
+    if let Some(cap) = max_concurrency {
+        pool["max_concurrency"] = json!(cap);
+    }
+    pool
+}
+
+fn by_request_id(output: &FleetSimOutput) -> BTreeMap<&str, &RequestRecord> {
+    output
+        .records
+        .iter()
+        .map(|r| (r.request_id.as_deref().unwrap(), r))
+        .collect()
+}
+
+/// One open-loop trace row, written identically as Parquet and as JSONL.
+struct TraceRow {
+    at_ms: f64,
+    id: &'static str,
+    tier: &'static str,
+    output_tokens: i64,
+    reasoning_effort: Option<&'static str>,
+}
+
+const TRACE: [TraceRow; 5] = [
+    TraceRow {
+        at_ms: 0.0,
+        id: "rt-0",
+        tier: "realtime",
+        output_tokens: 400,
+        reasoning_effort: None,
+    },
+    TraceRow {
+        at_ms: 1.0,
+        id: "rt-1",
+        tier: "realtime",
+        output_tokens: 400,
+        reasoning_effort: None,
+    },
+    TraceRow {
+        at_ms: 2.0,
+        id: "rt-2",
+        tier: "realtime",
+        output_tokens: 400,
+        reasoning_effort: None,
+    },
+    TraceRow {
+        at_ms: 3.0,
+        id: "think",
+        tier: "realtime",
+        output_tokens: 40,
+        reasoning_effort: Some("high"),
+    },
+    TraceRow {
+        at_ms: 4.0,
+        id: "other",
+        tier: "batch",
+        output_tokens: 40,
+        reasoning_effort: None,
+    },
+];
+
+fn write_parquet_trace(path: &Path) {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("timestamp_ms", DataType::Float64, false),
+        Field::new("request_id", DataType::Utf8, false),
+        Field::new("model", DataType::Utf8, false),
+        Field::new("org_id", DataType::Utf8, false),
+        Field::new("region", DataType::Utf8, false),
+        Field::new("sla_tier", DataType::Utf8, false),
+        Field::new("input_tokens", DataType::Int64, false),
+        Field::new("output_tokens", DataType::Int64, false),
+        Field::new("stream", DataType::Boolean, false),
+        Field::new("request_params_json", DataType::Utf8, true),
+    ]));
+    let n = TRACE.len();
+    let columns: Vec<ArrayRef> = vec![
+        Arc::new(Float64Array::from_iter_values(
+            TRACE.iter().map(|r| r.at_ms),
+        )),
+        Arc::new(StringArray::from_iter_values(TRACE.iter().map(|r| r.id))),
+        Arc::new(StringArray::from(vec!["m"; n])),
+        Arc::new(StringArray::from(vec!["org"; n])),
+        Arc::new(StringArray::from(vec!["east"; n])),
+        Arc::new(StringArray::from_iter_values(TRACE.iter().map(|r| r.tier))),
+        Arc::new(Int64Array::from(vec![512; n])),
+        Arc::new(Int64Array::from_iter_values(
+            TRACE.iter().map(|r| r.output_tokens),
+        )),
+        Arc::new(BooleanArray::from(vec![true; n])),
+        Arc::new(StringArray::from_iter(TRACE.iter().map(|r| {
+            r.reasoning_effort
+                .map(|effort| json!({ "reasoning_effort": effort }).to_string())
+        }))),
+    ];
+    let batch = RecordBatch::try_new(Arc::clone(&schema), columns).unwrap();
+    let mut writer = ArrowWriter::try_new(File::create(path).unwrap(), schema, None).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+}
+
+fn write_jsonl_trace(file: &mut File) {
+    for r in &TRACE {
+        let mut row = json!({
+            "timestamp_ms": r.at_ms,
+            "request_id": r.id,
+            "model": "m",
+            "org_id": "org",
+            "region": "east",
+            "sla_tier": r.tier,
+            "input_tokens": 512,
+            "output_tokens": r.output_tokens,
+            "stream": true,
+        });
+        if let Some(effort) = r.reasoning_effort {
+            row["request_params"] = json!({ "reasoning_effort": effort });
+        }
+        writeln!(file, "{row}").unwrap();
+    }
+}
+
+/// Realtime traffic targets a one-slot pool and spills onto the batch pool
+/// once it is saturated; a request parameter rule and the fallback both
+/// target the batch pool directly.
+fn tiered_routing_policy() -> Value {
+    json!({
+        "rules": [
+            {
+                "id": "reasoning",
+                "predicate": { "op": "param_eq", "key": "reasoning_effort", "value": "high" },
+                "target_virtual_pool": "vp-batch",
+            },
+            {
+                "id": "realtime",
+                "predicate": { "op": "sla_tier_eq", "value": "realtime" },
+                "target_virtual_pool": "vp-rt",
+                "spillover_virtual_pools": ["vp-batch"],
+            },
+        ],
+        "fallback_virtual_pool": "vp-batch",
+    })
+}
+
+#[test]
+fn parquet_and_jsonl_traces_route_through_the_policy_with_spillover() {
+    let parquet = NamedTempFile::with_suffix(".parquet").unwrap();
+    write_parquet_trace(parquet.path());
+    let mut jsonl = NamedTempFile::with_suffix(".jsonl").unwrap();
+    write_jsonl_trace(jsonl.as_file_mut());
+
+    let run_trace = |path: &Path, format: &str| {
+        let mut cfg = config(
+            vec![
+                virtual_pool("east-rt", "vp-rt", json!({ "replicas": 1 }), Some(1)),
+                virtual_pool("east-batch", "vp-batch", json!({ "replicas": 2 }), None),
+            ],
+            vec![],
+            vec![],
+            "affinity",
+        );
+        cfg["duration_ms"] = json!(0.0);
+        cfg["routing_policy"] = tiered_routing_policy();
+        cfg["trace"] = json!({ "path": path.to_str().unwrap(), "format": format });
+        run(&cfg)
+    };
+    let outputs = [
+        run_trace(parquet.path(), "parquet"),
+        run_trace(jsonl.path(), "jsonl"),
+    ];
+
+    for output in &outputs {
+        let summary = output.trace_summary.as_ref().expect("trace summary");
+        assert_eq!(summary.loaded_requests, TRACE.len());
+        assert_eq!(summary.sla_tiers.get("realtime"), Some(&4));
+
+        let records = by_request_id(output);
+        assert_eq!(records.len(), TRACE.len());
+        assert!(records.values().all(|r| r.ok), "all requests complete");
+        let route = |id: &str| {
+            let r = records[id];
+            (
+                r.pool_id.as_deref(),
+                r.virtual_pool_id.as_deref(),
+                r.matched_rule_id.as_deref(),
+                r.spilled_over,
+            )
+        };
+        assert_eq!(
+            route("rt-0"),
+            (Some("east-rt"), Some("vp-rt"), Some("realtime"), None)
+        );
+        for id in ["rt-1", "rt-2"] {
+            assert_eq!(
+                route(id),
+                (
+                    Some("east-batch"),
+                    Some("vp-batch"),
+                    Some("realtime"),
+                    Some(true)
+                ),
+                "{id} spills once east-rt is saturated"
+            );
+        }
+        assert_eq!(
+            route("think"),
+            (
+                Some("east-batch"),
+                Some("vp-batch"),
+                Some("reasoning"),
+                None
+            )
+        );
+        assert_eq!(
+            route("other"),
+            (Some("east-batch"), Some("vp-batch"), None, None)
+        );
+        assert_eq!(output.pool_peaks["east-rt"], 1);
+    }
+
+    let [parquet_out, jsonl_out] = &outputs;
+    for (a, b) in parquet_out.records.iter().zip(&jsonl_out.records) {
+        assert_eq!(a.request_id, b.request_id);
+        assert_eq!(a.pool_id, b.pool_id);
+        assert_eq!(a.ttft_ms, b.ttft_ms);
+        assert_eq!(a.e2e_ms, b.e2e_ms);
+    }
+}
+
+fn trace_request(id: &str, arrival_ms: f64, output_tokens: usize, prefix: &[u64]) -> Value {
+    json!({
+        "request_id": id,
+        "arrival_ms": arrival_ms,
+        "model": "m",
+        "client_region": "east",
+        "input_tokens": 256,
+        "output_tokens": output_tokens,
+        "prefix_hashes": prefix,
+    })
+}
+
+#[test]
+fn plan_change_drains_the_old_pool_and_records_agent_reasoning() {
+    let mut requests: Vec<Value> = (0..4)
+        .map(|i| trace_request(&format!("early-{i}"), i as f64 * 10.0, 600, &[]))
+        .collect();
+    // Dispatched in the same lockstep window as the plan change, before it.
+    requests.push(trace_request("edge", 101.0, 20, &[]));
+    requests.extend(
+        (0..4).map(|i| trace_request(&format!("late-{i}"), 500.0 + i as f64 * 10.0, 20, &[])),
+    );
+
+    let mut cfg = config(
+        vec![virtual_pool(
+            "east-a",
+            "vp-main",
+            json!({ "replicas": 1 }),
+            None,
+        )],
+        vec![],
+        vec![json!({
+            "at_ms": 102.0,
+            "type": "plan_change",
+            "actor": "planner-agent",
+            "plan_id": "plan-v2",
+            "summary": "Move vp-main onto a larger pool",
+            "reason": "Queueing on east-a",
+            "reasoning": "Two replicas halve queueing; drain east-a so no request fails.",
+            "graceful": true,
+            "metadata": { "tool": "simulate", "predicted_goodrate": 0.97 },
+            "pools": [virtual_pool("east-b", "vp-main", json!({ "replicas": 2 }), None)],
+        })],
+        "affinity",
+    );
+    cfg["duration_ms"] = json!(0.0);
+    cfg["requests"] = json!(requests);
+    cfg["capture"] = json!({ "enabled": true });
+    let output = run(&cfg);
+
+    let records = by_request_id(&output);
+    assert_eq!(records.len(), 9);
+    assert!(
+        records.values().all(|r| r.ok && r.status_code == Some(200)),
+        "graceful drain fails nothing"
+    );
+    for i in 0..4 {
+        assert_eq!(
+            records[format!("early-{i}").as_str()].pool_id.as_deref(),
+            Some("east-a")
+        );
+        assert_eq!(
+            records[format!("late-{i}").as_str()].pool_id.as_deref(),
+            Some("east-b")
+        );
+    }
+    assert_eq!(records["edge"].pool_id.as_deref(), Some("east-a"));
+
+    let old = output
+        .pool_generations
+        .iter()
+        .find(|g| g.pool_id == "east-a")
+        .unwrap();
+    assert_eq!(old.requests, 5);
+    assert_eq!(old.draining_ms, Some(102.0));
+    let last_done = ["early-0", "early-1", "early-2", "early-3", "edge"]
+        .iter()
+        .filter_map(|id| records[id].completed_at_ms)
+        .fold(0.0, f64::max);
+    let retired = old.retired_ms.expect("drained pool retires");
+    assert!(
+        retired > 102.0 && retired <= last_done + 5.0,
+        "retired at {retired}, last {last_done}"
+    );
+    let new = output
+        .pool_generations
+        .iter()
+        .find(|g| g.pool_id == "east-b")
+        .unwrap();
+    assert_eq!(
+        (new.started_ms, new.retired_ms, new.requests),
+        (102.0, None, 4)
+    );
+
+    let tel = output.telemetry.as_ref().expect("telemetry enabled");
+    let plan = tel
+        .timeline_events
+        .iter()
+        .find(|e| e.event_type == "plan_change")
+        .expect("plan_change on the timeline");
+    assert_eq!(plan.category, "agent");
+    assert_eq!(plan.at_ms, 102.0);
+    assert_eq!(plan.actor.as_deref(), Some("planner-agent"));
+    assert_eq!(plan.plan_id.as_deref(), Some("plan-v2"));
+    assert_eq!(plan.summary, "Move vp-main onto a larger pool");
+    assert_eq!(plan.reason.as_deref(), Some("Queueing on east-a"));
+    assert_eq!(
+        plan.reasoning.as_deref(),
+        Some("Two replicas halve queueing; drain east-a so no request fails.")
+    );
+    assert_eq!(plan.details["tool"], json!("simulate"));
+    assert_eq!(plan.details["added_pools"], json!(["east-b"]));
+    assert_eq!(plan.details["retired_pools"], json!(["east-a"]));
+    let ids = |key: &str| -> Vec<Value> {
+        plan.details[key]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["id"].clone())
+            .collect()
+    };
+    assert_eq!(ids("before_pools"), vec![json!("east-a")]);
+    assert_eq!(ids("after_pools"), vec![json!("east-b")]);
+    assert!(output.events.iter().any(|e| e.event_type == "plan_change"));
+}
+
+#[test]
+fn telemetry_capture_matches_the_aisim_replay_schema() {
+    let prefix: Vec<u64> = (1..=3).collect();
+    let mut cfg = config(
+        vec![virtual_pool(
+            "east-a",
+            "vp-main",
+            json!({ "replicas": 1 }),
+            None,
+        )],
+        vec![],
+        vec![json!({ "at_ms": 1000.0, "type": "pool_scale", "pool_id": "east-a", "replicas": 2 })],
+        "affinity",
+    );
+    cfg["duration_ms"] = json!(0.0);
+    cfg["requests"] = json!([
+        trace_request("cold", 0.0, 40, &prefix),
+        trace_request("warm", 500.0, 40, &prefix),
+        trace_request("after-scale-0", 3000.0, 40, &[]),
+        trace_request("after-scale-1", 3001.0, 40, &[]),
+    ]);
+    cfg["capture"] = json!({
+        "enabled": true,
+        "sample_interval_ms": 250.0,
+        "include_per_request_details": true,
+        "include_request_lifecycle": true,
+        "include_aisim_pool_captures": true,
+    });
+    let output = run(&cfg);
+
+    let records = by_request_id(&output);
+    assert!(records.values().all(|r| r.ok));
+    let (cold, warm) = (records["cold"], records["warm"]);
+    assert_eq!(cold.reused_input_tokens, Some(0));
+    assert!(
+        warm.reused_input_tokens.unwrap() > 0,
+        "warm reuses the shared prefix"
+    );
+    assert_eq!((cold.worker_id, warm.worker_id), (Some(0), Some(0)));
+    let mut scaled_workers: Vec<_> = ["after-scale-0", "after-scale-1"]
+        .iter()
+        .map(|id| records[id].worker_id.unwrap())
+        .collect();
+    scaled_workers.sort();
+    assert_eq!(scaled_workers, vec![0, 1], "scale-up adds a second worker");
+
+    let tel = output.telemetry.as_ref().expect("telemetry enabled");
+    assert_eq!(tel.schema, FLEET_TELEMETRY_SCHEMA_VERSION);
+    assert_eq!(tel.clock, "absolute_virtual_ms");
+
+    let pool = &tel.pool_telemetry["east-a"];
+    assert_eq!(pool.schema, "aisimulate.replay.telemetry.v1");
+    assert_eq!(pool.virtual_pool_id, "vp-main");
+    assert_eq!(pool.requests.len(), 4);
+    for captured in &pool.requests {
+        let id = captured.request.request_id.as_deref().unwrap();
+        assert_eq!(
+            Some(captured.request.reused_input_tokens),
+            records[id].reused_input_tokens,
+            "{id}: fleet record carries the pool's KV reuse"
+        );
+        let worker = captured
+            .request
+            .decode_worker_idx
+            .or(captured.request.prefill_worker_idx);
+        assert_eq!(worker, records[id].worker_id);
+    }
+
+    // Quiet samples report unobserved averages as null, never as zero.
+    let pool_json = serde_json::to_value(pool).unwrap();
+    let samples = pool_json["samples"].as_array().unwrap();
+    let mut quiet = 0;
+    for sample in samples {
+        assert!(sample.get("completion_feedback").is_none());
+        assert_eq!(sample["pool_id"], json!("east-a"));
+        let traffic = &sample["traffic"];
+        if traffic["completed_requests"] == json!(0) {
+            quiet += 1;
+            assert!(traffic["avg_isl"].is_null() && traffic["avg_osl"].is_null());
+        }
+        if traffic["ttft_count"] == json!(0) {
+            assert!(traffic["avg_ttft_ms"].is_null());
+        }
+    }
+    assert!(
+        quiet > 0 && quiet < samples.len(),
+        "{quiet} of {} quiet",
+        samples.len()
+    );
+
+    for id in records.keys() {
+        let events: Vec<&str> = tel
+            .lifecycle
+            .iter()
+            .filter(|e| e.request_id.as_deref() == Some(id))
+            .map(|e| e.event)
+            .collect();
+        assert_eq!(events[0], "dispatch", "{id}: {events:?}");
+        assert!(events.contains(&"first_token") && events.contains(&"causal_terminal"));
+    }
+    assert!(
+        tel.lifecycle
+            .windows(2)
+            .all(|w| w[0].ordinal < w[1].ordinal)
+    );
+
+    assert!(
+        !tel.worker_transitions.is_empty(),
+        "scale-up records worker lifecycle"
+    );
+    assert!(tel.worker_transitions.iter().all(|w| w.pool_id == "east-a"));
+    let timeline: Vec<(&str, &str)> = tel
+        .timeline_events
+        .iter()
+        .map(|e| (e.category.as_str(), e.event_type.as_str()))
+        .collect();
+    assert!(
+        timeline.contains(&("topology", "fleet_init")),
+        "{timeline:?}"
+    );
+    assert!(
+        timeline.contains(&("topology", "pool_scale")),
+        "{timeline:?}"
+    );
+    assert!(
+        tel.timeline_events
+            .windows(2)
+            .all(|w| w[0].at_ms <= w[1].at_ms)
+    );
+}
+
+#[test]
+fn kv_aware_local_router_routes_shared_prefixes_to_warm_worker() {
+    // 4-replica pool, no session_id on requests — only shared `prefix_hashes`
+    // (`input_sequence_hashes`). With Dynamo's KV-aware local router enabled by
+    // default, turns 2..5 should land on the worker that cached turn 1's prefix
+    // and achieve real KV cache reuse (`reused_input_tokens >= 192`).
+    let mut cfg = config(
+        vec![virtual_pool(
+            "east-kv",
+            "vp-kv",
+            json!({
+                "replicas": 4,
+                "kv_cache": { "block_size": 64, "prefix_caching": true }
+            }),
+            None,
+        )],
+        vec![],
+        vec![],
+        "least_in_flight",
+    );
+    cfg["duration_ms"] = json!(0.0);
+    cfg["prefix_block_tokens"] = json!(64);
+    cfg["requests"] = json!([
+        trace_request("t1", 0.0, 8, &[101, 202, 303, 401]),
+        trace_request("t2", 250.0, 8, &[101, 202, 303, 402]),
+        trace_request("t3", 500.0, 8, &[101, 202, 303, 403]),
+        trace_request("t4", 750.0, 8, &[101, 202, 303, 404]),
+    ]);
+    cfg["capture"] = json!({
+        "enabled": true,
+        "sample_interval_ms": 100.0,
+        "include_per_request_details": true
+    });
+
+    let output = run(&cfg);
+    assert_eq!(output.records.len(), 4);
+    let t1_worker = output.records[0].worker_id.expect("t1 worker_id");
+    for rec in &output.records[1..] {
+        assert_eq!(
+            rec.worker_id,
+            Some(t1_worker),
+            "expected KV-aware local router to route {:?} to warm worker {t1_worker}, got {:?}",
+            rec.request_id,
+            rec.worker_id
+        );
+        assert!(
+            rec.reused_input_tokens.unwrap_or(0) >= 192,
+            "expected >= 192 reused tokens on {:?}, got {:?}",
+            rec.request_id,
+            rec.reused_input_tokens
+        );
+    }
 }

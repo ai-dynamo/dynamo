@@ -1,40 +1,87 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Deterministic virtual-clock simulation of a multi-pool fleet.
+//! Dynamo Global Router & `RoutingPolicy` adapter crate over [`aisim_core::fleet`].
 //!
-//! The production `dynamo-global-router` control plane
-//! ([`VirtualRouterGroup`](dynamo_global_router::virtual_clock::VirtualRouterGroup),
-//! delayed Relay load reports, in-flight tracking, session affinity over a
-//! simulated store) routes closed-loop sessions across an inter-region
-//! network to pools. Each pool is an AISim replay of its engine
-//! configuration: scheduler, KV cache with prefix reuse, and timing model,
-//! with round-robin placement across its workers.
-//!
-//! A pool's replay is one *generation*. An outage ends it and fails the
-//! requests it had not finished; restoring the pool starts a new, cold
-//! one, which joins the router's candidates after the engine's startup
-//! delay. Scaling a pool changes the worker count of the running replay.
-//!
-//! [`run_simulation`] takes a [`FleetSimConfig`] and returns a
-//! [`FleetSimOutput`]; the `fleet-sim` binary does the same over JSON on
-//! stdin and stdout.
+//! `aisim-core` owns the deterministic multi-pool virtual-clock runtime,
+//! inter-region network, Parquet/JSONL real trace playback, and AISim
+//! `aisimulate.replay.telemetry.v1` telemetry capture. This crate wires
+//! Dynamo's production Global Router (`VirtualRouterGroup`,
+//! `VirtualAffinityBackend`) and arrival-time [`dynamo_global_common::RoutingPolicy`]
+//! into [`aisim_core::fleet::FleetReplayer`].
 
-mod config;
-mod engine;
-mod fleet;
-mod network;
-mod output;
-mod pool;
+pub mod adapter;
 
-pub use config::{
-    AffinityStoreConfig, FleetSimConfig, LinkConfig, PoolConfig, RoutingConfig, ScheduledEvent,
-    SessionConfig, TurnConfig,
+pub use adapter::{DynamoGlobalRouter, DynamoKvPoolRunner, DynamoRoutingPolicyAdapter};
+pub use aisim_core::fleet::{
+    AisimPoolTelemetryCapture, CapturedPoolRequest, CapturedPoolSample, EngineBackend, EngineMode,
+    EventCaptureConfig, EventExecutionRecord, FLEET_PARQUET_SCHEMA_VERSION,
+    FLEET_TELEMETRY_SCHEMA_VERSION, FleetLifecycleEvent, FleetParquetSummary,
+    FleetParquetTelemetrySummary, FleetParquetWriter, FleetPoolRunner, FleetReplayer, FleetRouter,
+    FleetRoutingPolicy, FleetSimConfig, FleetSimOutput, FleetTelemetryCapture, FleetTimelineEvent,
+    KvCacheConfig, LinkConfig, ParallelismConfig, ParquetOutputFiles, ParquetStreamCounts,
+    ParquetTraceStream, PoolConfig, PoolEngineConfig, PoolGenerationRecord, PoolPressureRecord,
+    PoolReplayRequest, PoolTelemetryMetadata, PoolWorkerLifecycleRecord, RegionStats,
+    RequestRecord, RoutingConfig, ScheduledEvent, SessionConfig, SlaTierConfig, TraceFormat,
+    TracePlaybackSummary, TraceRequestConfig, TraceSourceConfig, TurnConfig, collect_regions,
+    hardware_speedup,
 };
-pub use engine::{
-    EngineBackend, EngineMode, KvCacheConfig, ParallelismConfig, PoolEngineConfig, hardware_speedup,
-};
-pub use fleet::run_simulation;
-pub use output::{
-    EventExecutionRecord, FleetSimOutput, PoolGenerationRecord, RegionStats, RequestRecord,
-};
+
+use std::path::Path;
+use std::sync::Arc;
+
+use anyhow::{Result, bail};
+
+fn local_pool_runner(config: &FleetSimConfig) -> Result<Option<Arc<dyn FleetPoolRunner>>> {
+    match config.routing.local_router.as_str() {
+        "" | "kv_router" => Ok(Some(Arc::new(DynamoKvPoolRunner))),
+        "round_robin" => Ok(None),
+        other => bail!(
+            "unsupported routing.local_router {other:?} (expected \"kv_router\" or \"round_robin\")"
+        ),
+    }
+}
+
+/// Run a fleet simulation with Dynamo's Global Router, KV-aware Local Router
+/// (default; configurable via `routing.local_router`), and arrival-time
+/// `RoutingPolicy` adapters over [`aisim_core::fleet::FleetReplayer`].
+pub fn run_simulation(config: FleetSimConfig) -> Result<FleetSimOutput> {
+    let pool_runner = local_pool_runner(&config)?;
+    let regions = collect_regions(&config);
+    let router = DynamoGlobalRouter::new(
+        &regions,
+        config.ingress_replicas_per_region,
+        &config.routing,
+    );
+    let policy = DynamoRoutingPolicyAdapter::default();
+    FleetReplayer::new_with_pool_runner(config, router, policy, pool_runner)?.run()
+}
+
+/// Run a fleet simulation with Dynamo's Global Router, KV-aware Local Router
+/// (default; configurable via `routing.local_router`), and arrival-time
+/// `RoutingPolicy` adapters, streaming ZSTD Parquet files (`records.parquet`,
+/// `telemetry_samples.parquet`, optional `lifecycle.parquet`) and `summary.json`
+/// into `output_dir` with bounded memory.
+pub fn run_simulation_to_parquet_dir(
+    config: FleetSimConfig,
+    output_dir: impl AsRef<Path>,
+    progress_stderr: bool,
+) -> Result<FleetParquetSummary> {
+    let pool_runner = local_pool_runner(&config)?;
+    let regions = collect_regions(&config);
+    let router = DynamoGlobalRouter::new(
+        &regions,
+        config.ingress_replicas_per_region,
+        &config.routing,
+    );
+    let policy = DynamoRoutingPolicyAdapter::default();
+    FleetReplayer::new_with_parquet_sink_and_pool_runner(
+        config,
+        router,
+        policy,
+        output_dir,
+        progress_stderr,
+        pool_runner,
+    )?
+    .run_to_parquet()
+}
