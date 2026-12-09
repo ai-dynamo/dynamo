@@ -34,6 +34,9 @@ spec:
         containers:
         - name: main
           image: vllm/vllm-openai:<tag>
+          env:
+          - name: VLLM_USE_RUST_FRONTEND
+            value: '1'
           startupProbe:
             grpc:
               port: 30001
@@ -63,9 +66,14 @@ spec:
             requests:
               ephemeral-storage: 2Gi
           command:
-          - /bin/sh
-          - -c
-          - exec "$(python3 -c 'import os,vllm; print(os.path.join(os.path.dirname(vllm.__file__), "vllm-rs"))')"
-            serve Qwen/Qwen3-0.6B --host 0.0.0.0 --grpc-port 30001
-            --reasoning-parser none
+          - vllm
+          - serve
+          - Qwen/Qwen3-0.6B
+          args:
+          - --host
+          - 0.0.0.0
+          - --grpc-port
+          - '30001'
+          - --reasoning-parser
+          - none
   backendFramework: vllm

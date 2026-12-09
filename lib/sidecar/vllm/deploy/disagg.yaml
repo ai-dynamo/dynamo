@@ -67,6 +67,8 @@ spec:
             timeoutSeconds: 5
             failureThreshold: 6
           env:
+          - name: VLLM_USE_RUST_FRONTEND
+            value: '1'
           - name: VLLM_NIXL_SIDE_CHANNEL_HOST
             valueFrom:
               fieldRef:
@@ -94,8 +96,7 @@ spec:
           - -c
           args:
           - |
-            VLLM_RS="$(python3 -c 'import os,vllm; print(os.path.join(os.path.dirname(vllm.__file__), "vllm-rs"))')"
-            ulimit -l unlimited && exec "$VLLM_RS" serve Qwen/Qwen3-0.6B \
+            ulimit -l unlimited && exec vllm serve Qwen/Qwen3-0.6B \
               --host 0.0.0.0 --grpc-port 30001 --reasoning-parser none \
               --kv-transfer-config '{"kv_connector":"NixlConnector","kv_role":"kv_producer"}'
   - name: decode
@@ -148,6 +149,8 @@ spec:
             timeoutSeconds: 5
             failureThreshold: 6
           env:
+          - name: VLLM_USE_RUST_FRONTEND
+            value: '1'
           - name: VLLM_NIXL_SIDE_CHANNEL_HOST
             valueFrom:
               fieldRef:
@@ -175,8 +178,7 @@ spec:
           - -c
           args:
           - |
-            VLLM_RS="$(python3 -c 'import os,vllm; print(os.path.join(os.path.dirname(vllm.__file__), "vllm-rs"))')"
-            ulimit -l unlimited && exec "$VLLM_RS" serve Qwen/Qwen3-0.6B \
+            ulimit -l unlimited && exec vllm serve Qwen/Qwen3-0.6B \
               --host 0.0.0.0 --grpc-port 30001 --reasoning-parser none \
               --kv-transfer-config '{"kv_connector":"NixlConnector","kv_role":"kv_consumer"}'
   backendFramework: vllm
