@@ -48,8 +48,8 @@ const TEXT_SUB_CONFIGS: [&str; 4] = [
     "thinker_config",
 ];
 
-/// Model bounds for native `input_ids`. SGLang does not check input IDs
-/// against the embedding table, so the sidecar does before dispatch.
+/// Model bounds for `input_ids`. Remove this guard once the minimum supported
+/// SGLang version validates input IDs against its embedding table.
 ///
 /// The default has no `vocab_size` and accepts every ID.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -104,22 +104,17 @@ impl InputTokenLimits {
 
     /// Reject an ID at or above `vocab_size` unless it is the placeholder of
     /// a modality the request carries.
-    fn check(
-        &self,
-        request: &PreprocessedRequest,
-        payload: &Map<String, Value>,
-    ) -> Result<(), DynamoError> {
+    pub(crate) fn check(&self, token_ids: &[u32], media: [bool; 3]) -> Result<(), DynamoError> {
         let Some(vocab_size) = self.vocab_size else {
             return Ok(());
         };
         // Built only when an ID is out of range, so text requests skip it.
         let mut allowed: Option<[Option<u32>; 3]> = None;
-        for (index, &id) in request.token_ids.iter().enumerate() {
+        for (index, &id) in token_ids.iter().enumerate() {
             if id < vocab_size {
                 continue;
             }
-            let allowed =
-                allowed.get_or_insert_with(|| self.allowed_placeholders(request, payload));
+            let allowed = allowed.get_or_insert_with(|| self.allowed_placeholders(media));
             if !allowed.contains(&Some(id)) {
                 return Err(client::invalid_argument(format!(
                     "Token id {id} is out of vocabulary at input_ids[{index}]"
@@ -129,23 +124,7 @@ impl InputTokenLimits {
         Ok(())
     }
 
-    fn allowed_placeholders(
-        &self,
-        request: &PreprocessedRequest,
-        payload: &Map<String, Value>,
-    ) -> [Option<u32>; 3] {
-        // Native media travels in the opaque payload (`image_data`, ...);
-        // the frontend's multimodal map uses `image_url`, ...
-        let has = |modality: &str| {
-            payload
-                .get(&format!("{modality}_data"))
-                .is_some_and(json_is_present)
-                || request.multi_modal_data.as_ref().is_some_and(|data| {
-                    data.get(&format!("{modality}_url"))
-                        .is_some_and(|items| !items.is_empty())
-                })
-        };
-        let (image, video, audio) = (has("image"), has("video"), has("audio"));
+    fn allowed_placeholders(&self, [image, video, audio]: [bool; 3]) -> [Option<u32>; 3] {
         [
             // LLaVA-style video uses the image placeholder.
             self.image_token_id.filter(|_| image || video),
@@ -199,7 +178,11 @@ pub(crate) fn request(
         ));
     }
 
-    limits.check(request, &body)?;
+    limits.check(
+        &request.token_ids,
+        ["image_data", "video_data", "audio_data"]
+            .map(|key| body.get(key).is_some_and(json_is_present)),
+    )?;
 
     let rid = rid.to_string();
     body.insert("input_ids".into(), serde_json::json!(request.token_ids));
@@ -1860,8 +1843,7 @@ mod tests {
                 target(None, None),
                 &vocab_limits(),
             )
-            .unwrap()
-            .is_some()
+            .is_err()
         );
 
         for payload in [
@@ -1880,7 +1862,11 @@ mod tests {
                 "{error}"
             );
         }
-        // The audio placeholder is allowed with audio.
+        let video = native_with_ids(ids.clone(), json!({"video_data": ["x"]}), &vocab_limits())
+            .unwrap()
+            .unwrap();
+        assert_eq!(video.body["input_ids"], json!(ids));
+
         native_with_ids(
             vec![QWEN3_VOCAB_SIZE + 1],
             json!({"audio_data": ["x"]}),

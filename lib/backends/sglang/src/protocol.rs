@@ -12,6 +12,7 @@ use dynamo_backend_common::{
 use serde_json::{Map, Value};
 
 use crate::client;
+use crate::native_http::InputTokenLimits;
 use crate::proto as pb;
 use crate::proto::finish_reason::Kind as FinishKind;
 
@@ -50,8 +51,18 @@ pub(crate) fn build_generate_request(
     rid: &str,
     mode: DisaggregationMode,
     target: Target<'_>,
+    limits: &InputTokenLimits,
 ) -> Result<(pb::GenerateRequest, Option<Value>), DynamoError> {
     validate_request(request)?;
+    let [image_data, video_data, audio_data] = media_data(request)?;
+    limits.check(
+        &request.token_ids,
+        [
+            image_data.is_some(),
+            video_data.is_some(),
+            audio_data.is_some(),
+        ],
+    )?;
     let input_ids = request
         .token_ids
         .iter()
@@ -136,7 +147,6 @@ pub(crate) fn build_generate_request(
     };
     let routing = request.routing.as_ref();
     let disaggregated = resolve_disaggregated_params(request, mode, target)?;
-    let [image_data, video_data, audio_data] = media_data(request)?;
 
     // `routed_dp_rank` is not sent: SGLang's Rust listeners run a request on
     // their own rank, so the rank chose the listener.
