@@ -24,7 +24,10 @@ depend on is in [`../AGENTS.md`](../AGENTS.md).
   - `routing_host/kv.rs`: the KV path: preview, plan, select, track, dispatch.
   - `routing_host/kv_selection.rs`: turns a request's routing inputs into a `KvRouter` call.
   - `routing_host/hosted.rs`, `routing_host/occupancy.rs`: non-KV modes (random, round-robin,
-    load-based) and Direct mode.
+    load-based) and Direct mode. Like a KV route, a built-in route is planned (`RoutePlan`),
+    then dispatched.
+  - `routing_host/README.md`: how to drive the KV and built-in planes, and what they share.
+    Read it before adding a `RoutingHost` entry point or routing mode.
   - `routing_host/request_guard.rs`: tracks a dispatched request's progress and releases its
     booking.
   - `routing_host/cancellation.rs`: what a client disconnect cancels, and the cleanup budget.
@@ -35,9 +38,13 @@ depend on is in [`../AGENTS.md`](../AGENTS.md).
   - `handoff.rs`: keeps prefill running while decode runs and reports prefill failures.
   - `conditional_bypass.rs`: conditional disaggregation's decision to skip remote prefill.
   - `query.rs`: `reserve_prefill_worker`, the prefill-only booking used by the Runtime EPP.
+  - `stage.rs`: `PrefillRouter` as a `StageRouter`, and the plan and dispatch steps `generate`
+    is composed from.
   - `provider.rs`: `PrefillEndpointProvider`, the only way the prefill hop reaches the model
     manager: one per-worker runtime-config lookup per request (`prefill_worker_info`) and the
     `KvRouter` of the prefill worker set.
+- `stage_router.rs`: `StageRouter`, the `schedule` / `preview` / `dispatch` interface shared by
+  single-stage routers. `PrefillRouter` implements it so far.
 - `encoder_router.rs`: `EncoderRouter`, the optional encode hop for multimodal inputs.
   - `encoder_router/cleanup.rs`: releases unused outputs at their original encoder.
 - `worker_set_target.rs`: the worker set an encode or prefill hop targets, and the id its
