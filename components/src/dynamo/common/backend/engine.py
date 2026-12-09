@@ -135,6 +135,8 @@ class LlmRegistration:
     bootstrap_port: Optional[int] = None
     enable_eagle: bool = False
     max_gpu_lora_count: Optional[int] = None
+    # Tokens past each KV block that its hash covers. None follows enable_eagle.
+    hash_lookahead_tokens: Optional[int] = None
 
 
 @dataclass

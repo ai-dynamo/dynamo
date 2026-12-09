@@ -3650,6 +3650,7 @@ class backend:
             bootstrap_port: Optional[int] = None,
             enable_eagle: bool = False,
             max_gpu_lora_count: Optional[int] = None,
+            hash_lookahead_tokens: Optional[int] = None,
         ) -> None: ...
         @property
         def context_length(self) -> Optional[int]: ...
@@ -3673,6 +3674,8 @@ class backend:
         def enable_eagle(self) -> bool: ...
         @property
         def max_gpu_lora_count(self) -> Optional[int]: ...
+        @property
+        def hash_lookahead_tokens(self) -> int: ...
 
     class EngineConfig:
         def __init__(

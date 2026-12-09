@@ -302,7 +302,7 @@ pub fn registration(config: &EngineConfig) -> Value {
         "max_gpu_lora_count": llm.max_gpu_lora_count,
         "data_parallel_size": llm.data_parallel_size,
         "data_parallel_start_rank": llm.data_parallel_start_rank,
-        "enable_eagle": llm.enable_eagle,
+        "hash_lookahead_tokens": llm.hash_lookahead_tokens,
         "bootstrap_host": llm.bootstrap_host.is_some(),
         "bootstrap_port": llm.bootstrap_port.is_some(),
     })
