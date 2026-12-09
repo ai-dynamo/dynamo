@@ -13,6 +13,7 @@ pytestmark = [
     pytest.mark.gpu_0,
     pytest.mark.unit,
     pytest.mark.parallel,
+    pytest.mark.timeout(30),
 ]
 
 ACTIONS = Path(__file__).resolve().parents[2] / ".github/actions"
@@ -32,6 +33,7 @@ def run_step(script, mocks, namespace="gh-test"):
         capture_output=True,
         text=True,
         env=dict(os.environ, NAMESPACE=namespace, VCLUSTER_NAME="ci-test"),
+        timeout=10,
         check=False,
     )
 
@@ -66,6 +68,41 @@ kubectl() {
     )
     assert fallback.returncode == 0
     assert "kubectl delete statefulset" in fallback.stdout
+
+
+@pytest.mark.parametrize("helm_mode", ["works", "fails", "missing"])
+def test_shared_namespace_fallback_removes_helm_release(helm_mode):
+    step = next(
+        step
+        for step in action_steps("teardown-dynamo-operator")
+        if step["name"] == "Delete vCluster"
+    )
+    result = run_step(
+        step["run"],
+        f"HELM_MODE={helm_mode}\n"
+        """command() { [ "$2" = helm ] && [ "$HELM_MODE" != missing ]; }
+helm() {
+    [ "$HELM_MODE" != missing ] || return 127
+    echo "helm $*"
+    [ "$HELM_MODE" = works ]
+}
+kubectl() {
+    case "$1 $2" in
+        "get namespace") echo namespace/dynamo-deploy-test ;;
+        "delete secret") echo "kubectl $*" ;;
+    esac
+}
+""",
+        "dynamo-deploy-test",
+    )
+    assert result.returncode == 0, result.stderr
+    assert ("helm uninstall ci-test -n dynamo-deploy-test" in result.stdout) == (
+        helm_mode != "missing"
+    )
+    assert (
+        "kubectl delete secret -n dynamo-deploy-test -l owner=helm,name=ci-test"
+        in result.stdout
+    ) == (helm_mode != "works")
 
 
 @pytest.mark.parametrize("namespace", ["gh-test", "dynamo-deploy-test"])
