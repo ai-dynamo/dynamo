@@ -365,12 +365,37 @@ _FRAGMENTED_MOOV_WITH_SAMPLES = _box(
         (_FTYP + _box(b"moov", _box(b"mvhd"))[:-2], True),  # moov cut short
         (_FTYP + _FRAGMENTED_MOOV, True),  # fragmented, no moof
         (_FTYP + _FRAGMENTED_MOOV + _box(b"moof", b"tfhd")[:-2], True),
+        (_FRAGMENTED_MOOV, True),  # MP4 without ftyp
+        (_box(b"moov", _box(b"mvhd"))[:-2], True),
+        (_box(b"moov", _box(b"mvhd")) + _box(b"mdat", b"x"), False),
+        (_box(b"ftyp", b"avif" + bytes(4) + b"mif1") + _box(b"meta"), False),
+        (_box(b"ftyp", b"mif1" + bytes(4) + b"avif") + _box(b"meta"), False),
         (b"\x1aE\xdf\xa3....V_MPEG4/ISO/AVC....", False),  # not ISO-BMFF
         (b"", False),
     ],
 )
 def test_mp4_index_incomplete(data, incomplete):
     assert nd._mp4_index_incomplete(data) is incomplete
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        _box(b"free"),
+        _box(b"wide"),
+        _box(b"mdat"),
+        _box(b"uuid", bytes(16)),
+        (1).to_bytes(4, "big") + b"free" + (16).to_bytes(8, "big"),
+    ],
+    ids=["free", "wide", "mdat", "uuid", "extended-free"],
+)
+@pytest.mark.parametrize("ftyp", [_FTYP, b""], ids=["ftyp", "no-ftyp"])
+def test_mp4_index_incomplete_with_leading_boxes(prefix, ftyp):
+    assert nd._mp4_index_incomplete(prefix + ftyp + _FRAGMENTED_MOOV)
+    assert nd._mp4_index_incomplete(prefix + ftyp + _box(b"moov", _box(b"mvhd"))[:-2])
+    assert not nd._mp4_index_incomplete(
+        prefix + ftyp + _FRAGMENTED_MOOV + _box(b"moof") + _box(b"mdat", b"x")
+    )
 
 
 def test_decode_rejects_mp4_without_a_complete_index(monkeypatch):

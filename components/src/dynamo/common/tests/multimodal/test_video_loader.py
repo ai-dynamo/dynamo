@@ -364,7 +364,10 @@ async def test_decode_video_bytes_refuses_truncated_mp4_before_any_decoder(
     assert video_loader_module.probe_video_codec(truncated) == expected_codec
     monkeypatch.setattr(video_loader_module, "should_use_nvdec", lambda c: use_nvdec)
 
+    nvdec_calls = []
+
     def _nvdec(*a, **k):
+        nvdec_calls.append(a)
         raise AssertionError("NVDEC must not open a truncated MP4")
 
     monkeypatch.setattr(video_loader_module, "decode_video_nvdec", _nvdec)
@@ -373,6 +376,19 @@ async def test_decode_video_bytes_refuses_truncated_mp4_before_any_decoder(
     with pytest.raises(ValueError, match="truncated"):
         await VideoLoader()._decode_video_bytes(truncated, media_io)
     assert media_io.calls == []
+    assert nvdec_calls == []
+
+
+@pytest.mark.asyncio
+async def test_decode_video_bytes_keeps_avif_on_the_fallback_path(monkeypatch):
+    data = b"\x00\x00\x00\x14ftypavif\x00\x00\x00\x00mif1"
+    monkeypatch.setattr(video_loader_module, "should_use_nvdec", lambda c: False)
+    media_io = _RecordingMediaIO(np.zeros((1, 2, 2, 3), dtype=np.uint8))
+
+    result = await VideoLoader()._decode_video_bytes(data, media_io)
+
+    assert result is media_io.result
+    assert media_io.calls == [data]
 
 
 class _RecordingMediaIO:

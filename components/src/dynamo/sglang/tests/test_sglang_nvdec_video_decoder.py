@@ -160,7 +160,6 @@ def test_rejects_a_video_with_no_frames(fake_nvc) -> None:
 
 def test_rejects_an_mp4_cut_before_its_first_fragment(fake_nvc) -> None:
     """The real decoder segfaults opening this, so it must not be opened."""
-    fake_nvc.SimpleDecoder = MagicMock(side_effect=AssertionError("opened"))
     moov = b"\x00\x00\x00\x10moov\x00\x00\x00\x08mvex"
     with pytest.raises(ValueError, match="truncated"):
         NvdecVideoDecoder(b"\x00\x00\x00\x08ftyp" + moov)

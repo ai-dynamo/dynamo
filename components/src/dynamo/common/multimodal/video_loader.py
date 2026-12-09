@@ -39,7 +39,7 @@ from dynamo.common.multimodal.media_source import (
     read_local_media_bytes,
 )
 from dynamo.common.multimodal.nvdec_decoder import (
-    _mp4_index_incomplete,
+    _reject_incomplete_mp4,
     decode_video_nvdec,
     probe_video_codec,
     should_use_nvdec,
@@ -264,8 +264,7 @@ class VideoLoader:
         """
         # A cut moov can hide the codec marker. The fallback may also use
         # PyNvVideoCodec, so reject an incomplete index before choosing a decoder.
-        if _mp4_index_incomplete(content):
-            raise ValueError("MP4 is truncated before its first decodable sample")
+        await asyncio.to_thread(_reject_incomplete_mp4, content)
         codec = probe_video_codec(content)
         if should_use_nvdec(codec):
             try:

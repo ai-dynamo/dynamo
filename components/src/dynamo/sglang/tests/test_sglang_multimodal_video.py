@@ -7,7 +7,7 @@ import json
 import re
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import numpy as np
 import pytest
@@ -24,7 +24,10 @@ from dynamo.sglang.protocol import (
     SglangMultimodalRequest,
     StopConditions,
 )
-from dynamo.sglang.request_handlers.multimodal import worker_handler
+from dynamo.sglang.request_handlers.multimodal import (
+    encode_worker_handler,
+    worker_handler,
+)
 from dynamo.sglang.request_handlers.multimodal.encode_worker_handler import (
     _NVDEC_SHIM_FPS,
     Modality,
@@ -910,6 +913,37 @@ def _selective_import(present: set[str]):
         return real(name, *args, **kwargs)
 
     return fake
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_nvdec", [True, False])
+@pytest.mark.parametrize("software_available", [True, False])
+async def test_truncated_mp4_never_reaches_either_decoder(
+    monkeypatch, use_nvdec, software_available
+):
+    content = b"\x00\x00\x00\x08ftyp\x00\x00\x00\x10moov\x00\x00\x00\x08mvex"
+    monkeypatch.setattr(
+        encode_worker_handler,
+        "validate_media_url",
+        AsyncMock(side_effect=lambda u, p: u),
+    )
+    monkeypatch.setattr(
+        encode_worker_handler, "fetch_bytes", AsyncMock(return_value=content)
+    )
+    monkeypatch.setattr(encode_worker_handler, "probe_video_codec", lambda b: "h264")
+    monkeypatch.setattr(encode_worker_handler, "should_use_nvdec", lambda c: use_nvdec)
+    nvdec = MagicMock()
+    software = MagicMock(return_value=software_available)
+    monkeypatch.setattr(encode_worker_handler, "NvdecVideoDecoder", nvdec)
+    monkeypatch.setattr(
+        encode_worker_handler, "_software_video_decoder_imports", software
+    )
+
+    with pytest.raises(ValueError, match="truncated"):
+        await _bare_handler()._maybe_nvdec_decoder("https://example.com/clip.mp4")
+
+    nvdec.assert_not_called()
+    software.assert_not_called()
 
 
 @pytest.mark.asyncio

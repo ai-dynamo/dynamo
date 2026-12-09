@@ -135,6 +135,40 @@ def _moov_indexes_a_sample(moov: memoryview) -> bool:
     return False
 
 
+def _is_mp4_video(data: bytes) -> bool:
+    """Recognize MP4 headers after padding or media boxes, excluding images."""
+    offset = 0
+    while offset + 8 <= len(data):
+        size, box = struct.unpack_from(">I4s", data, offset)
+        header = 8
+        if size == 1:
+            if offset + 16 > len(data):
+                return box in (b"ftyp", b"moov", b"moof")
+            (size,) = struct.unpack_from(">Q", data, offset + 8)
+            header = 16
+        elif size == 0:
+            size = len(data) - offset
+        if box == b"ftyp":
+            return data[offset + header : offset + header + 4] not in (
+                b"avif",
+                b"avis",
+                b"mif1",
+                b"msf1",
+                b"heic",
+                b"heix",
+                b"hevc",
+                b"hevx",
+            )
+        if box in (b"moov", b"moof"):
+            return True
+        if box not in (b"free", b"wide", b"mdat", b"uuid", b"skip"):
+            return False
+        if size < header or offset + size > len(data):
+            return False
+        offset += size
+    return False
+
+
 def _mp4_index_incomplete(data: bytes) -> bool:
     """True for MP4 bytes whose index ends before any sample can be located.
 
@@ -144,10 +178,10 @@ def _mp4_index_incomplete(data: bytes) -> bool:
     kills the process while opening them (SIGSEGV, or SIGABRT from an uncaught
     C++ exception). A fragmented MP4 written without ``empty_moov`` keeps its
     first fragment's samples in ``moov`` and may have no ``moof``; it decodes.
-    Bytes that do not start with an ``ftyp`` box are not judged here and return
-    False.
+    Leading padding/media boxes and MP4s without ``ftyp`` are recognized.
+    AVIF and bytes without a recognizable MP4 header return False.
     """
-    if data[4:8] != b"ftyp":
+    if not _is_mp4_video(data):
         return False
     moov_seen = moof_seen = False
     for box, payload in _iter_mp4_boxes(memoryview(data)):
@@ -161,6 +195,12 @@ def _mp4_index_incomplete(data: bytes) -> bool:
         if moov_seen and moof_seen:
             return False
     return True
+
+
+def _reject_incomplete_mp4(data: bytes) -> None:
+    """Reject MP4 input whose index ends before its first decodable sample."""
+    if _mp4_index_incomplete(data):
+        raise ValueError("MP4 is truncated before its first decodable sample")
 
 
 def should_use_nvdec(codec: str | None) -> bool:
@@ -334,11 +374,7 @@ def decode_video_nvdec(
         gpu_id = _gpu_id()
     if num_frames < 1:
         raise ValueError(f"num_frames must be >= 1, got {num_frames}")
-    if _mp4_index_incomplete(data):
-        raise ValueError(
-            "MP4 is truncated before its first decodable sample; not opening it "
-            "on NVDEC"
-        )
+    _reject_incomplete_mp4(data)
 
     # SimpleDecoder takes a file PATH (not bytes) and reads frames lazily, so the
     # temp file must stay alive for the whole decode -- keep it inside the context.
