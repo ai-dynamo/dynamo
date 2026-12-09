@@ -334,12 +334,11 @@ mod tests {
         temp_env::async_with_vars(local_runtime_vars(), async {
             let runtime = Runtime::from_current().unwrap();
             let shutdown = CancellationToken::new();
-            let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let seen = ran.clone();
+            let (started_tx, started_rx) = tokio::sync::oneshot::channel();
             let node: dynamo_backend_common::plugins::NodeTask =
                 Box::new(move |_drt, shutdown: CancellationToken| {
                     async move {
-                        seen.store(true, std::sync::atomic::Ordering::SeqCst);
+                        let _ = started_tx.send(());
                         shutdown.cancelled().await;
                         Ok(())
                     }
@@ -347,8 +346,11 @@ mod tests {
                 });
             let stop = shutdown.clone();
             let stopper = tokio::spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-                stop.cancel();
+                let started = started_rx.await.is_ok();
+                if started {
+                    stop.cancel();
+                }
+                started
             });
             let result = tokio::time::timeout(
                 std::time::Duration::from_secs(10),
@@ -361,9 +363,9 @@ mod tests {
             )
             .await
             .expect("the node stops at shutdown");
-            stopper.await.unwrap();
+            let started = stopper.await.unwrap();
             result.unwrap();
-            assert!(ran.load(std::sync::atomic::Ordering::SeqCst));
+            assert!(started);
             runtime.shutdown();
         })
         .await;
