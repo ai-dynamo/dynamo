@@ -22,7 +22,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
 ENV GRPC_DEFAULT_SSL_ROOTS_FILE_PATH=/etc/ssl/certs/ca-certificates.crt
 
 ARG MODELEXPRESS_VERSION
-ARG MODELEXPRESS_GIT_REV
 {% if device == "cuda" %}
 ARG CUDA_MAJOR
 {% endif %}
@@ -213,7 +212,7 @@ RUN --mount=type=cache,target=/root/.cache/pip,sharing=locked \
     set -eux; \
     export PIP_CACHE_DIR=/root/.cache/pip; \
     pip install --break-system-packages --no-deps \
-        "modelexpress @ git+https://github.com/ai-dynamo/modelexpress.git@${MODELEXPRESS_GIT_REV}#subdirectory=modelexpress_client/python"; \
+        /opt/dynamo/wheelhouse/modelexpress-*.whl; \
     pip install --break-system-packages "google-crc32c>=1.5.0"; \
     python3 -c "import modelexpress.engines.sglang"
 {% endif %}

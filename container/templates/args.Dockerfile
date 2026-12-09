@@ -110,7 +110,6 @@ ARG VLLM_OMNI_REF={{ context.vllm[device_key].get("vllm_omni_ref", context.vllm.
 {% if framework in ["vllm", "sglang"] -%}
 # ModelExpress Python client for model loading (optional)
 ARG MODELEXPRESS_VERSION={{ context[framework].modelexpress_version }}
-ARG MODELEXPRESS_GIT_REV={{ context[framework].modelexpress_git_rev }}
 {%- endif -%}
 
 {% if make_efa == true %}
