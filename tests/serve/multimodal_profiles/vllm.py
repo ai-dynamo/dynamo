@@ -529,24 +529,29 @@ VLLM_MULTIMODAL_PROFILES: list[MultimodalModelProfile] = [
                                     image_url,
                                     expected_status_code=200 if stream else error_code,
                                     expected_error_code=error_code,
-                                    expected_message=message,
+                                    expected_message=stream_message
+                                    if stream
+                                    else unary_message,
                                     stream=stream,
                                 )
-                                for image_url, error_code, message in (
+                                for image_url, error_code, unary_message, stream_message in (
                                     # Port 1 is a failing input URL, not a listener.
                                     (
                                         "http://127.0.0.1:1/x.png",
                                         400,
+                                        "Bad Request",
                                         "Invalid request",
                                     ),
                                     (
                                         "http://media.invalid/x.png",
                                         400,
+                                        "Bad Request",
                                         "Invalid request",
                                     ),
                                     (
                                         "data:image/png;base64,bm90IGFuIGltYWdl",
                                         415,
+                                        "Unsupported Media Type",
                                         "Unsupported media type",
                                     ),
                                 )
