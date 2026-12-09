@@ -72,8 +72,10 @@ VLLM_MULTIMODAL_PROFILES: list[MultimodalModelProfile] = [
                     # Vanilla / baseline single-XPU multimodal smoke
                     # (HTTP-URL image, no frontend decoding). The one multimodal
                     # case the XPU PR lane runs (xpu_pre_merge, see pr-xpu.yaml).
+                    # It asserts on model output, so per tests/README.md "Flaky
+                    # Tests" it uses seed=0 with temperature=0 and in-process retry.
                     MmCase(
-                        payload=make_image_payload(["green"]),
+                        payload=make_image_payload(["green"], seed=0, max_attempts=3),
                         marks=[
                             pytest.mark.post_merge,
                             pytest.mark.xpu_1,
