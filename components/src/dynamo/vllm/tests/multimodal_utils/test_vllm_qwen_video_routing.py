@@ -71,6 +71,20 @@ class _InstanceMethodTargetProcessor:
         return True
 
 
+class _StaticTargetReadsInstanceProcessor:
+    """The worker passes an uninitialized HF processor, so this raises."""
+
+    @staticmethod
+    def _expands_only_video_token(hf_processor):
+        return hf_processor.video_token == "<|video_pad|>"
+
+
+class _StaticTargetReturnsNoneProcessor:
+    @staticmethod
+    def _expands_only_video_token(hf_processor):
+        return None
+
+
 def _serve_with(monkeypatch, processor_class):
     """Make vLLM resolve the served model to a class with this processor."""
     model_cls = type("ServedModel", (), {})
@@ -79,7 +93,8 @@ def _serve_with(monkeypatch, processor_class):
     monkeypatch.setattr(
         qwen_video_routing,
         "get_model_architecture",
-        lambda model_config: (model_cls, "Qwen3_5ForConditionalGeneration"),
+        # vLLM takes the ModelConfig. Reading hf_config pins that argument.
+        lambda model_config: (model_cls, model_config.hf_config.architectures[0]),
     )
 
 
@@ -184,8 +199,17 @@ def test_older_vllm_target_comes_from_its_own_check(
         _NoTargetProcessor,
         _StringTargetProcessor,
         _InstanceMethodTargetProcessor,
+        _StaticTargetReadsInstanceProcessor,
+        _StaticTargetReturnsNoneProcessor,
     ],
-    ids=["no_processor", "no_target", "string_target", "instance_method_target"],
+    ids=[
+        "no_processor",
+        "no_target",
+        "string_target",
+        "instance_method_target",
+        "static_target_reads_instance",
+        "static_target_returns_none",
+    ],
 )
 def test_skips_video_contract_when_vllm_reports_no_known_target(
     monkeypatch, processor_class

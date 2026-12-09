@@ -87,7 +87,9 @@ def _resolve_vllm_qwen_video_placeholder_target(
     checks the HF processor class. Returns None for any other form.
     """
     model_cls, _ = get_model_architecture(vllm_config.model_config)
-    # These are vLLM internals. A missing one means an unsupported vLLM version.
+    # These are vLLM internals. A missing one means an unsupported vLLM version,
+    # or a model implementation without vLLM's Qwen3-VL processor, such as
+    # --model-impl transformers.
     factories = getattr(model_cls, "_processor_factory", None)
     processor_class = getattr(factories, "processor", None)
     rule = getattr(processor_class, "_expands_only_video_token", None)
@@ -150,8 +152,10 @@ def _resolve_qwen_video_processor_contract(
     )
     if placeholder_target is None:
         logger.warning(
-            "Exact video-aware KV routing disabled because the installed vLLM "
-            "does not report its Qwen3 video placeholder in a known form"
+            "Exact video-aware KV routing disabled because vLLM's processor for "
+            "this model does not report its Qwen3 video placeholder in a known "
+            "form (an unsupported vLLM version, or a model implementation such "
+            "as --model-impl transformers)"
         )
         return None
     resize_mode = _resolve_qwen_video_resize_mode()
