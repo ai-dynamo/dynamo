@@ -172,6 +172,44 @@ fn token_end(s: &str) -> Option<usize> {
     }
 }
 
+/// Encode binary NULs only in tool result text. In affected strings, quote existing
+/// backslashes too, so an actual NUL and the characters `\u0000` remain distinguishable.
+pub(super) fn escape_tool_output_nuls(messages: &mut serde_json::Value) -> bool {
+    fn escape(value: &mut serde_json::Value) -> bool {
+        if let serde_json::Value::String(text) = value
+            && text.contains('\0')
+        {
+            *text = text.replace('\\', r"\\").replace('\0', r"\u0000");
+            return true;
+        }
+        false
+    }
+
+    let Some(messages) = messages.as_array_mut() else {
+        return false;
+    };
+    let mut changed = false;
+    for message in messages {
+        if message["role"] != "tool" {
+            continue;
+        }
+        if let Some(content) = message.get_mut("content") {
+            if let Some(parts) = content.as_array_mut() {
+                for part in parts {
+                    if part["type"] == "text"
+                        && let Some(text) = part.get_mut("text")
+                    {
+                        changed |= escape(text);
+                    }
+                }
+            } else {
+                changed |= escape(content);
+            }
+        }
+    }
+    changed
+}
+
 /// Parse `tool_calls[*].function.arguments` from JSON string to object before
 /// handing messages to MiniJinja. Some chat templates (e.g. GLM-5.2) call
 /// `.items()` on arguments and require a dict; the OpenAI wire format carries

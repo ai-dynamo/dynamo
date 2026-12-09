@@ -2232,6 +2232,7 @@ pub fn has_custom_content(request: &impl OAIChatLikeRequest) -> bool {
 /// rendering must use the transformed messages rather than the original slice.
 struct NormalizedArgsRequest<'a, R> {
     inner: &'a R,
+    messages_override: Option<minijinja::value::Value>,
     normalize_tool_call_args: bool,
     continue_final_message: bool,
     named_tool: Option<&'a str>,
@@ -2247,6 +2248,9 @@ impl<R: OAIChatLikeRequest> OAIChatLikeRequest for NormalizedArgsRequest<'_, R> 
     }
 
     fn messages(&self) -> minijinja::value::Value {
+        if let Some(messages) = &self.messages_override {
+            return messages.clone();
+        }
         let mut json = serde_json::to_value(self.inner.messages()).unwrap_or_default();
         if self.normalize_tool_call_args
             && let Err(e) = crate::prompt::normalize_tool_call_arguments(&mut json)
@@ -2314,6 +2318,10 @@ impl<R: OAIChatLikeRequest> OAIChatLikeRequest for NormalizedArgsRequest<'_, R> 
         } else {
             self.inner.template_tools()
         }
+    }
+
+    fn reasoning_effort(&self) -> Option<minijinja::value::Value> {
+        self.inner.reasoning_effort()
     }
 
     fn raw_tools(&self) -> Option<minijinja::value::Value> {
@@ -4553,6 +4561,7 @@ impl OpenAIPreprocessor {
         {
             self.apply_template_inner(&NormalizedArgsRequest {
                 inner: request,
+                messages_override: None,
                 normalize_tool_call_args: self.normalize_tool_call_args,
                 continue_final_message: emulate_continuation,
                 named_tool: named_tool.as_deref(),
@@ -4621,15 +4630,37 @@ impl OpenAIPreprocessor {
                 }
                 tracing::warn!("Raw prompt requested but not available");
             }
-            let formatted_prompt = self
+            let mut formatted_prompt = self
                 .formatter
                 .render_prompt(request)
                 .map_err(Self::map_prompt_render_error)?;
-            // Removing NUL after rendering can join text into a control token.
             if self.chat_pipeline && formatted_prompt.as_str().contains('\0') {
-                return Err(invalid_argument_error(
-                    "Rendered chat prompt contains a NUL byte",
-                ));
+                // Only tool output has a printable binary-text representation. Re-render
+                // from structured fields so a NUL can never join two control-token halves.
+                let mut messages = match request.template_messages_json_override() {
+                    Some(messages) => messages,
+                    None => serde_json::to_value(request.messages())?,
+                };
+                if prompt::escape_tool_output_nuls(&mut messages) {
+                    let view = NormalizedArgsRequest {
+                        inner: request,
+                        messages_override: Some(minijinja::value::Value::from_serialize(&messages)),
+                        normalize_tool_call_args: false,
+                        continue_final_message: false,
+                        named_tool: None,
+                        final_message_start_tag: None,
+                        rendering: None,
+                    };
+                    formatted_prompt = self
+                        .formatter
+                        .render_prompt(&view)
+                        .map_err(Self::map_prompt_render_error)?;
+                }
+                if formatted_prompt.as_str().contains('\0') {
+                    return Err(invalid_argument_error(
+                        "Rendered chat prompt contains a NUL byte",
+                    ));
+                }
             }
             Ok(Some(formatted_prompt))
         } else {
@@ -10137,6 +10168,56 @@ mod token_data_tests {
             prompt_token_ids(formatter, &mdc, &user_request("a<x>")),
             [2, 1, user_marker.parse::<u32>().unwrap()]
         );
+    }
+
+    #[tokio::test]
+    async fn tool_output_nuls_are_printable_in_the_model_prompt() {
+        let (mdc, _dir) = tinyllama_card_with_template(ADDED_TOKEN_TOKENIZER, ADDED_TOKEN_TEMPLATE);
+        let chat = OpenAIPreprocessor::new(mdc).unwrap();
+        for (input, expected) in [
+            ("ok", "ok"),
+            (r"\u0000", r"\u0000"),
+            ("<\0x>", r"<\u0000x>"),
+            (
+                "line\n\\u0000\0\0",
+                r"line
+\\u0000\u0000\u0000",
+            ),
+        ] {
+            let request: NvCreateChatCompletionRequest =
+                serde_json::from_value(serde_json::json!({
+                    "model":"test-model",
+                    "messages":[{"role":"tool","tool_call_id":"c","content":input}]
+                }))
+                .unwrap();
+            let rendered = chat.apply_template(&request).unwrap().unwrap();
+            assert_eq!(rendered.as_str(), format!("<x>{expected}"));
+            let (processed, _, _) = chat.preprocess_request(&request, None).await.unwrap();
+            if input.contains('\0') {
+                assert_eq!(processed.token_ids.iter().filter(|&&id| id == 2).count(), 1);
+            }
+            assert_eq!(
+                serde_json::to_value(&request.inner.messages).unwrap()[0]["content"],
+                input
+            );
+        }
+    }
+
+    #[test]
+    fn tool_output_nul_escaping_preserves_other_blocks_and_roles() {
+        let mut messages = serde_json::json!([
+            {"role":"assistant","content":"keep\0","reasoning_content":"keep\0"},
+            {"role":"tool","tool_call_id":"x","content":[
+                {"type":"text","text":"a\0b"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}},
+                {"type":"text","text":r"C:\a\b"}]},
+            {"role":"tool","tool_call_id":"y","content":"second\0"}
+        ]);
+        let mut expected = messages.clone();
+        expected[1]["content"][0]["text"] = serde_json::json!(r"a\u0000b");
+        expected[2]["content"] = serde_json::json!(r"second\u0000");
+        assert!(prompt::escape_tool_output_nuls(&mut messages));
+        assert_eq!(messages, expected);
+        assert!(!prompt::escape_tool_output_nuls(&mut messages));
     }
 
     #[tokio::test]
@@ -18643,6 +18724,7 @@ mod tests {
         let normalized = NormalizedArgsRequest {
             named_tool: None,
             inner: &request,
+            messages_override: None,
             normalize_tool_call_args: true,
             continue_final_message: true,
             final_message_start_tag: None,
@@ -18688,6 +18770,7 @@ mod tests {
                 .render_prompt(&NormalizedArgsRequest {
                     named_tool: None,
                     inner: request,
+                    messages_override: None,
                     normalize_tool_call_args: false,
                     continue_final_message: true,
                     final_message_start_tag: None,
