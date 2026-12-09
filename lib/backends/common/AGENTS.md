@@ -236,8 +236,8 @@ aggregates it when present. `usage(prompt, completion)` computes
   variant.
 
   `EngineKind` is public and `#[non_exhaustive]`: a `DirectEngineFactory`
-  returns one, so it is how an engine of any kind reaches the direct-mode
-  host. The two hosts share the enum and each serves a subset: `Worker`
+  returns an `EngineBuild` carrying one, so it is how an engine of any kind
+  reaches the direct-mode host. The two hosts share the enum and each serves a subset: `Worker`
   serves `Llm` and `Raw` (it is built with `new`, `new_raw` or `from_kind`,
   and `run` and `run_with_drt` reject a kind it does not serve), and the
   direct-mode host serves `Llm` and `Action`.
@@ -607,7 +607,7 @@ Also available: `testing::mock_context()` and
 | `snapshot_publisher.rs` | `SnapshotPublisher` — single push surface. `publish(dp_rank, ComponentSnapshot)` fans out inline to `ComponentGauges` and per-rank `WorkerMetricsPublisher`. |
 | `publisher.rs` | `setup_publishers` — constructs `KvEventPublisher`s + `SnapshotPublisher` from engine bindings; owned by `Worker` until shutdown. |
 | `worker.rs` | `Worker` — runtime lifecycle: create `DistributedRuntime`, register model (with `disaggregation_mode` adjustments), serve endpoint, orchestrate drain + cleanup. `WorkerConfig` and the public `EngineKind` live here. |
-| `direct.rs` | The direct-mode host, for a frontend that dials engines it does not run: `serve_direct_engines`, `DirectEngineFactory` (returns an `EngineKind`), `DirectEngineSpec`, `DirectEngineOptions`, `DirectDispatch`. Probes each engine until it serves, registers it under its own instance id, dispatches its requests in-process, and withdraws it on `engine_lost`. The only host of `ActionEngine`. |
+| `direct.rs` | The direct-mode host, for a frontend that dials engines it does not run: `serve_direct_engines`, `DirectEngineFactory` (returns an `EngineBuild`), `DirectEngineSpec`, `DirectEngineOptions`, `DirectDispatch`. Probes each engine until it serves, registers it under its own instance id, dispatches its requests in-process, and withdraws it on `engine_lost`. The only host of `ActionEngine`. |
 | `plugins.rs`, `plugins/host.rs` | The engine plugin API: `EnginePluginRegistry` and the provider, factory and target types a plugin registers; `plugins::host` resolves an engine type and adapts its factory to the direct host. Layout and rules: [`../plugins/AGENTS.md`](../plugins/AGENTS.md). |
 | `experimental.rs`, `experimental/` | Experimental APIs with no compatibility guarantee. `experimental.rs` only declares the submodules, one file per API. `experimental/actions.rs` holds the `ActionEngine` trait and re-exports its frame types. |
 | `adapter.rs` | `EngineAdapter` — bridges `LLMEngine` to `AsyncEngine` (token telemetry, disagg first-token, debug validator). `RawEngineAdapter` — bridges `RawEngine` to `AsyncEngine` (JSON passthrough, cancellation monitor; no token telemetry/disagg). `JsonProbeAdapter` — JSON health-check wrapper for the LLM path (the raw path is already JSON-shaped). |

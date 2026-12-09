@@ -168,7 +168,9 @@ async fn serve_each(
         .await
         .context("the sidecar started without engine workers")?;
     shutdown.cancel();
-    let mut result = first.context("an engine worker task panicked")?;
+    let mut result = first
+        .map_err(|error| anyhow::Error::new(error).context("an engine worker task panicked"))
+        .and_then(|result| result);
     while let Some(joined) = workers.join_next().await {
         match joined {
             Ok(Ok(())) => {}
@@ -262,60 +264,51 @@ mod tests {
     // process signal is clean shutdown; independent runtime failure is an error.
     #[tokio::test]
     async fn shutdown_during_bootstrap_distinguishes_signals_from_runtime_failure() {
-        temp_env::async_with_vars(
-            [
-                ("DYN_SYSTEM_PORT", None),
-                ("DYN_DISCOVERY_BACKEND", Some("mem")),
-                ("DYN_REQUEST_PLANE", Some("tcp")),
-                ("DYN_EVENT_PLANE", Some("zmq")),
-                ("NATS_SERVER", None),
-            ],
-            async {
-                for signal in [false, true] {
-                    for outcome in ["pending", "success", "error"] {
-                        let runtime = Runtime::from_current().unwrap();
-                        let shutdown = CancellationToken::new();
-                        let bootstrap = async {
-                            if signal {
-                                shutdown.cancel();
-                            }
-                            runtime.mark_shutting_down();
-                            match outcome {
-                                "pending" => std::future::pending().await,
-                                "success" => Ok(EngineBuild::one(
-                                    EngineKind::Llm(Arc::new(UnstartedEngine)),
-                                    WorkerConfig::default(),
-                                )),
-                                "error" => Err(DynamoError::msg("bootstrap failed")),
-                                _ => unreachable!(),
-                            }
-                        };
-                        let result = tokio::time::timeout(
-                            std::time::Duration::from_secs(5),
-                            run_until_shutdown(
-                                RuntimeConfig::default(),
-                                bootstrap,
-                                &runtime,
-                                shutdown.clone(),
-                            ),
-                        )
-                        .await
-                        .expect("runtime shutdown cancels metadata discovery");
+        temp_env::async_with_vars(local_runtime_vars(), async {
+            for signal in [false, true] {
+                for outcome in ["pending", "success", "error"] {
+                    let runtime = Runtime::from_current().unwrap();
+                    let shutdown = CancellationToken::new();
+                    let bootstrap = async {
                         if signal {
-                            result.expect("a process signal exits cleanly");
-                        } else {
-                            assert!(
-                                result
-                                    .unwrap_err()
-                                    .to_string()
-                                    .contains("runtime shut down")
-                            );
+                            shutdown.cancel();
                         }
-                        runtime.shutdown();
+                        runtime.mark_shutting_down();
+                        match outcome {
+                            "pending" => std::future::pending().await,
+                            "success" => Ok(EngineBuild::one(
+                                EngineKind::Llm(Arc::new(UnstartedEngine)),
+                                WorkerConfig::default(),
+                            )),
+                            "error" => Err(DynamoError::msg("bootstrap failed")),
+                            _ => unreachable!(),
+                        }
+                    };
+                    let result = tokio::time::timeout(
+                        std::time::Duration::from_secs(5),
+                        run_until_shutdown(
+                            RuntimeConfig::default(),
+                            bootstrap,
+                            &runtime,
+                            shutdown.clone(),
+                        ),
+                    )
+                    .await
+                    .expect("runtime shutdown cancels metadata discovery");
+                    if signal {
+                        result.expect("a process signal exits cleanly");
+                    } else {
+                        assert!(
+                            result
+                                .unwrap_err()
+                                .to_string()
+                                .contains("runtime shut down")
+                        );
                     }
+                    runtime.shutdown();
                 }
-            },
-        )
+            }
+        })
         .await;
     }
 

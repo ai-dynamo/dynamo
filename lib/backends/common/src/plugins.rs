@@ -14,7 +14,7 @@
 //!                          |
 //!               "name" -> EngineProvider(&EngineParameters) -> EngineFactory
 //!                                                                  |
-//!                                         EngineFactory(EngineTarget) -> (EngineKind, WorkerConfig)
+//!                                         EngineFactory(EngineTarget) -> EngineBuild
 //!                                           |                                   |
 //!                       EngineHost::Direct  |                                   |  EngineHost::Sidecar
 //!          frontend dials the engine itself (default)        a worker process beside the engine
@@ -47,23 +47,25 @@ pub mod host;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use dynamo_runtime::DistributedRuntime;
 use futures::future::BoxFuture;
 use serde::de::DeserializeOwned;
 use thiserror::Error;
-use tokio_util::sync::CancellationToken;
 
 // What a plugin's factory builds and returns.
 pub use crate::engine::{LLMEngine, RawEngine};
 pub use crate::error::{BackendError, DynamoError, ErrorType};
 pub use crate::worker::{EngineKind, WorkerConfig};
+pub use dynamo_runtime::DistributedRuntime;
+pub use tokio_util::sync::CancellationToken;
 
 /// How the engine a plugin builds is hosted. A plugin usually builds the same engine for both;
 /// the host tells it which so it can adjust what depends on the process it runs in, such as the
 /// address a peer reaches the engine's host at.
 ///
-/// A plugin registers the hosts it supports, and a host resolves only an engine type that lists
-/// it: `--direct-backend` refuses an engine type whose direct mode is not built.
+/// A plugin registers the hosts it supports: the direct host resolves only an engine type that
+/// lists [`EngineHost::Direct`], so `--direct-backend` refuses an engine type whose direct mode is
+/// not built, and [`EngineHost::Sidecar`] records that the engine's sidecar builds through this
+/// factory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum EngineHost {
@@ -91,7 +93,7 @@ pub struct EngineTarget {
     /// The direct host passes the normal form of an `--engine-url`, which the frontend has
     /// already parsed as a plaintext gRPC endpoint: `http://HOST:PORT`, or `unix:///PATH`. An
     /// engine whose native API is anything else, such as TLS or WebSockets, cannot be dialed in
-    /// direct mode yet. The sidecar host passes the address its caller gives it, unchanged.
+    /// direct mode yet. A sidecar passes the address from its own command line.
     pub url: String,
     /// The host that will run what the plugin builds.
     pub host: EngineHost,
