@@ -6,8 +6,9 @@
 from __future__ import annotations
 
 import pytest
-from aisim.legacy_cli.main import _execute_tasks, build_default_tasks
-from aisim.sdk.task_v2 import Task
+
+from dynamo.profiler.aic.cli_main import _execute_tasks, build_default_tasks
+from dynamo.profiler.aic.task_v2 import Task
 
 pytestmark = [
     pytest.mark.aiconfigurator,

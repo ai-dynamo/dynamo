@@ -9,6 +9,7 @@ import (
 	"context"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -31,7 +32,6 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/metrics"
-	"sigs.k8s.io/yaml"
 )
 
 const upgradeRoot = "testdata/upgrade"
@@ -78,6 +78,13 @@ func prepareUpgradeHistory(ctx context.Context, c client.Client) (func(context.C
 		}
 		snapshots[ns] = objects
 	}
+
+	// Seed authored origin examples too: CREATE admission would stamp today's version.
+	examples, err := environmentExamples()
+	if err != nil {
+		return nil, err
+	}
+	maps.Copy(snapshots, examples)
 	return clusterenv.PrepareHistory(ctx, c, snapshots)
 }
 
@@ -185,8 +192,7 @@ func TestClusterOperatorUpgrade(t *testing.T) {
 	require.NoError(t, err)
 	require.NotEmpty(t, historical)
 	require.NotEmpty(t, latest)
-	version, err := clusterTestOperatorVersion()
-	require.NoError(t, err)
+	version := clusterTestOperatorVersion
 
 	// Capturing also admits each latest scenario in its final historical namespace.
 	type scenario struct {
@@ -401,21 +407,6 @@ func TestClusterOperatorUpgrade(t *testing.T) {
 
 	t.Run("component-history-barrier", testUpgradeComponentHistoryBarrier)
 	t.Run("disaggregatedset-replay", testUpgradeDisaggregatedSetReplay)
+	t.Run("environment", testClusterEnvironment)
 	runUpgradeCompatibilityScenarios(t)
-}
-
-// Upgrade capture and replay use the same version source as production admission.
-func clusterTestOperatorVersion() (string, error) {
-	data, err := os.ReadFile("../../../helm/charts/platform/components/operator/Chart.yaml")
-	if err != nil {
-		return "", err
-	}
-	var chart struct{ AppVersion string }
-	if err := yaml.Unmarshal(data, &chart); err != nil {
-		return "", err
-	}
-	if chart.AppVersion == "" {
-		return "", fmt.Errorf("operator chart has no appVersion")
-	}
-	return chart.AppVersion, nil
 }

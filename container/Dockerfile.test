@@ -37,6 +37,7 @@ COPY --from=helm_binary --chmod=755 /out/helm /usr/local/bin/helm
 # of the layer rather than trading that for the version hazard.
 USER root
 RUN --mount=type=bind,source=./container/deps/requirements.test.txt,target=/tmp/requirements.test.txt \
+    --mount=type=tmpfs,target=/tmp/image-constraints \
     --mount=type=cache,target=/root/.cache/pip,sharing=locked \
     --mount=type=secret,id=pip-index-url,env=PIP_INDEX_URL \
     --mount=type=secret,id=uv-default-index,env=UV_DEFAULT_INDEX \
@@ -44,11 +45,17 @@ RUN --mount=type=bind,source=./container/deps/requirements.test.txt,target=/tmp/
     export NETRC=/run/secrets/pypi-netrc \
         UV_NO_CACHE=1 UV_GIT_LFS=1 UV_HTTP_TIMEOUT=300 UV_HTTP_RETRIES=5 && \
     export PIP_CACHE_DIR=/root/.cache/pip && \
-    if [ -n "$VIRTUAL_ENV" ]; then \
-        uv pip install \
+    # Keep the base image's huggingface-hub and protobuf; uv re-resolves over them in a venv.
+    PYTHON=python3 && \
+    if [ -n "$VIRTUAL_ENV" ]; then PYTHON="$VIRTUAL_ENV/bin/python"; fi && \
+    "$PYTHON" -c 'import importlib.metadata as m, sys; have = {(d.metadata.get("Name") or "").lower().replace("_", "-") for d in m.distributions()}; print("\n".join(f"{p}=={m.version(p)}" for p in sys.argv[1:] if p in have))' \
+        huggingface-hub protobuf > /tmp/image-constraints/constraints.txt && \
+    CONSTRAINT_ARGS="--constraint /tmp/image-constraints/constraints.txt" && \
+    if [ -n "$VIRTUAL_ENV" ] && command -v uv >/dev/null; then \
+        uv pip install ${CONSTRAINT_ARGS} \
             --requirement /tmp/requirements.test.txt; \
     else \
-        pip install --break-system-packages \
+        pip install --break-system-packages ${CONSTRAINT_ARGS} \
             --requirement /tmp/requirements.test.txt; \
     fi
 
@@ -92,7 +99,7 @@ FROM debian:bookworm-slim AS github_runner_tools
 # newer one via LD_LIBRARY_PATH and breaks its consumers — libpython needs
 # GLIBC_2.38 symbols that bookworm's 2.36 libm lacks.
 RUN set -eux; \
-    tools="bash tail tar gzip cat grep env tr head mkdir chmod mv sleep find"; \
+    tools="bash tail tar gzip cat grep env tr head mkdir chmod mv sleep find sed tee"; \
     mkdir -p /github-runner-tools/usr/local/bin /github-runner-tools/opt/dynamo/lib; \
     for tool in ${tools}; do \
         tool_path="$(command -v "${tool}")"; \
@@ -118,18 +125,43 @@ RUN find /workspace -type d -exec chmod o+w {} +
 
 USER dynamo
 
+# CI only: the planner image plus the AISim op-latency tables that its pods
+# otherwise download from Hugging Face on first use, about 4,400 files per pod.
+# The DGDR deploy tests run this image. Release and nightly builds publish the
+# planner image without the tables, and never this image.
+# The cache mount keeps the dataset on the builder, so a warm builder downloads
+# nothing. The optional hf-token secret raises the Hugging Face rate limits.
+# Usage: docker build -f container/Dockerfile.test --target planner_aisim_data --build-arg BASE_IMAGE=<planner-image> .
+FROM ${BASE_IMAGE} AS planner_aisim_data
+RUN --mount=type=bind,source=./container/deps/fetch_aisim_data.py,target=/tmp/fetch_aisim_data.py,readonly \
+    --mount=type=cache,id=aisim-data,target=/var/cache/aisim-data,uid=1000,gid=0,mode=0775,sharing=locked \
+    --mount=type=secret,id=hf-token,env=HF_TOKEN,required=false \
+    ["/opt/dynamo/venv/bin/python", "/tmp/fetch_aisim_data.py", "/var/cache/aisim-data", "/home/dynamo/.cache/aisim/data"]
+# Fail the build unless AISim, with downloads turned off, finds the tables above.
+# AISim names them after the mtimes of its spec files, and image layers keep
+# whole seconds only, so the build must see whole seconds too.
+RUN ["/opt/dynamo/venv/bin/python", "-c", "import os, pathlib; os.environ['AISIM_DATA_OFFLINE'] = '1'; from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR; fractional = [p for p in PACKAGED_SYSTEMS_DIR.rglob('*') if p.is_file() and p.stat().st_mtime_ns % 10**9]; assert not fractional, f'{len(fractional)} AISim spec files have sub-second mtimes'; shipped = set(pathlib.Path('/home/dynamo/.cache/aisim/data/systems').iterdir()); from aisim_core.data.default_systems import default_systems_path; root = pathlib.Path(default_systems_path()); assert root in shipped, f'AISim composed {root} again'"]
+
 FROM test_distroless AS test_planner
 
 # Keep Planner-only tests out of the production image. The Planner runtime
 # installs the AISimulate wheel, so its test image can execute the optional
 # Dynamo replay and Sweeper integration contracts.
 USER root
+COPY --chmod=664 --chown=dynamo:0 tests/conftest.py tests/hf_cache.py /workspace/tests/
+COPY --chmod=775 --chown=dynamo:0 tests/metrics/ /workspace/tests/metrics/
+# The parity tests use the shared runtime-service fixtures and process helpers.
+COPY --chmod=664 --chown=dynamo:0 \
+    tests/utils/collection_env_guard.py \
+    tests/utils/constants.py \
+    tests/utils/http_checks.py \
+    tests/utils/managed_process.py \
+    tests/utils/output_paths.py \
+    tests/utils/port_utils.py /workspace/tests/utils/
 COPY --chmod=775 --chown=dynamo:0 components/src/dynamo/aisimulate/tests/ /workspace/components/src/dynamo/aisimulate/tests/
 COPY --chmod=775 --chown=dynamo:0 lib/bindings/python/tests/replay/ /workspace/lib/bindings/python/tests/replay/
 COPY --chmod=664 --chown=dynamo:0 components/src/dynamo/mocker/config.py /workspace/components/src/dynamo/mocker/config.py
-# Give the isolated copy a unique basename so pytest cannot alias it with
-# another non-package `test_config.py` during whole-workspace collection.
-COPY --chmod=664 --chown=dynamo:0 components/src/dynamo/mocker/tests/unit/test_config.py /workspace/components/src/dynamo/mocker/tests/unit/test_mocker_config.py
+COPY --chmod=664 --chown=dynamo:0 components/src/dynamo/mocker/tests/unit/test_mocker_cli_config.py /workspace/components/src/dynamo/mocker/tests/unit/test_mocker_cli_config.py
 
 COPY --chmod=775 --chown=dynamo:0 \
     components/src/dynamo/replay/tests/test_agentx_g2.py \

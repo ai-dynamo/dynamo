@@ -44,7 +44,7 @@ See the [feature support matrix](../../reference/general/compatibility.mdx#featu
         ManagerNode --> HF["hf://<br/>(custom)"]
     ```
 
-    - **Rust core** (`lib/llm/src/lora/`): Downloading, caching, and validation
+    - **Rust core** (`lib/lora/`): Downloading, caching, and validation
     - **Python manager** (`components/src/dynamo/common/lora/`): Custom source support
     - **Worker handlers** (`components/src/dynamo/vllm/handlers.py` and `components/src/dynamo/sglang/request_handlers/handler_base.py`): Backend load/unload and inference integration
   </Accordion>
@@ -406,9 +406,39 @@ The following Kubernetes and local workflows use vLLM. For the aggregated SGLang
   </Step>
 </Steps>
 
+## Replace a Loaded Adapter
+
+Loading a name that is already loaded keeps the current adapter. Set `DYN_LORA_HOTSWAP_ENABLED=true` on the worker to replace it with the new `source.uri` instead. A swap waits for the adapter's in-flight requests to finish, then resets the prefix cache.
+
+Give each adapter version its own `source.uri`. The worker downloads a remote source, such as `s3://` or `hf://`, once and caches it by URI, so loading the same URI again reuses the cached copy even if the files behind it changed.
+
+RL trainers that update the adapter every step under live traffic can add `"load_inplace": true` to the load request. This is supported on vLLM workers:
+
+```json
+{
+  "lora_name": "policy",
+  "source": {"uri": "s3://my-loras/policy/step-42"},
+  "load_inplace": true
+}
+```
+
+The weights are then replaced right away, under the same LoRA ID: in-flight requests continue on the new weights, and the prefix cache is kept. vLLM keys cached prefixes by adapter name and checkpoint path, so versions loaded from different URIs never share them. The KV router matches cached blocks by adapter name only. To keep it from routing a request toward blocks from an older version, send the version as `nvext.cache_salt` in each generation request:
+
+```json
+{
+  "model": "policy",
+  "messages": [{"role": "user", "content": "Hello"}],
+  "nvext": {"cache_salt": "step-42"}
+}
+```
+
+Requests already running keep the previous checkpoint path, and vLLM reloads the adapter from it if it evicts the adapter from its CPU LoRA cache. An in-place swap therefore requires every adapter on the worker to fit in that cache (`--max-cpu-loras`, which defaults to `--max-loras`). After the swap, loading a new adapter past that limit fails until the adapter has no requests in flight.
+
 ## KV Cache-Aware LoRA Routing
 
 This section describes the validated vLLM path. KV-aware routing with SGLang LoRA remains experimental because the combined path is not end-to-end validated.
+
+For static and explicitly loaded adapters, each vLLM worker must register the adapter locally before serving it. vLLM can reload a locally registered adapter after eviction, but one worker's registration does not give another worker the adapter path. Load the adapter on every worker intended to serve it, including workers from older deployments that do not advertise the registration requirement.
 
 <AccordionGroup>
   <Accordion title="How LoRA-aware KV routing works">
@@ -423,6 +453,63 @@ This section describes the validated vLLM path. KV-aware routing with SGLang LoR
     For a local two-worker demo with KV-aware routing, run [`agg_lora_router.sh`](https://github.com/ai-dynamo/dynamo/blob/main/examples/backends/vllm/launch/lora/agg_lora_router.sh) and load the adapter on both worker system ports.
   </Accordion>
 </AccordionGroup>
+
+## Request-Time Resolution
+
+**Experimental.** Load an adapter on its first inference request with a worker-side resolver. This opt-in is separate from the load/unload API above.
+
+Use a frontend image with runtime LoRA support and an aggregated vLLM worker image that implements runtime LoRA protocol v2. Package an importable protocol-v2 resolver in the worker image. In the `DynamoGraphDeployment`, configure the variables below on the indicated services and start vLLM with `--enable-lora` and Dynamo tokenization for chat or completions.
+
+Enabling the frontend does not install a resolver or add support to an older worker image, SGLang, or a disaggregated deployment. See the [runtime LoRA RFC](https://github.com/ai-dynamo/dynamo/issues/15018) for the worker plugin contract.
+
+| Environment Variable | Set On | Default | Purpose |
+|---|---|---|---|
+| `DYN_LORA_ENABLED` | Frontend and worker | `false` | Enable LoRA serving. Set to `true` for runtime loading. |
+| `DYN_LORA_RUNTIME_LOAD_ENABLED` | Frontend and worker | `false` | Enable request-time resolution. |
+| `DYN_LORA_DOWNLOADER_PLUGIN` | Worker | Unset; required | Import reference, such as `my_resolvers:ArtifactResolver`. |
+| `DYN_LORA_ALLOWED_SCHEMES` | Worker | Unset; required | Comma-separated schemes also declared by the resolver. |
+| `DYN_LORA_PATH` | Worker | `~/.cache/dynamo_loras` | Absolute cache directory for resolved snapshots. |
+| `DYN_LORA_RESOLVE_TIMEOUT_SECONDS` | Worker | `300` | Budget in seconds for resolving an adapter and waiting for its admission. |
+| `DYN_LORA_MAX_CONCURRENT_RESOLUTIONS` | Worker | `2` | Maximum concurrent resolutions. |
+| `DYN_LORA_MAX_PENDING_RUNTIME_KEYS` | Worker | `64` | Maximum distinct pending adapter keys. |
+| `DYN_LORA_MAX_PENDING_ADMISSIONS` | Worker | vLLM `max_num_seqs`, or `256` if unset | Maximum requests waiting for adapter admission. |
+| `DYN_LORA_PENDING_ADMISSION_TIMEOUT_SECONDS` | Worker | `30` | Expiry in seconds for a pending admission with no active request owner. |
+| `DYN_LORA_MAX_RESIDENT_RUNTIME_LORAS` | Worker | vLLM `max_cpu_loras`, or `max_loras` if unset | Maximum resident runtime adapters. |
+| `DYN_LORA_MAX_DOWNLOAD_BYTES` | Worker | `10` GiB | Maximum bytes reserved for one adapter download. |
+| `DYN_LORA_MAX_CACHE_BYTES` | Worker | `100` GiB | Maximum bytes in the worker’s adapter cache. |
+| `DYN_HTTP_BACKEND_STREAM_TIMEOUT_SECS` | Frontend | Unset or `0` (disabled) | Maximum backend response inactivity in seconds. |
+
+### Request an Adapter
+
+Replace the sample source with a reference understood by your resolver and use your frontend URL. The frontend gives registered model names and aliases precedence. Otherwise it splits only the first `|` in the explicit form, then passes the source unchanged to the worker for scheme and provider validation.
+
+Name the base explicitly. In this example, the deployment serves the base as `Qwen/Qwen3-0.6B`.
+
+```bash
+curl -sS http://localhost:8000/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"Qwen/Qwen3-0.6B|custom:///example/adapter-v1","messages":[{"role":"user","content":"Explain LoRA briefly."}],"max_tokens":32}'
+```
+
+When exactly one canonical base is committed, omit the base:
+
+```bash
+curl -sS http://localhost:8000/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"custom:///example/adapter-v1","messages":[{"role":"user","content":"Explain LoRA briefly."}],"max_tokens":32}'
+```
+
+A bare request returns `400` if the frontend cannot infer a unique base. If the inferred base serves the requested API but no committed worker card for that surface advertises v2, the bare request returns the normal unknown-model `404`. Where v2 is advertised, an unrecognized name can still be a resolver input. During a rollout that removes all v2 cards, use the explicit base form to get a retryable `503` while the known base is temporarily unavailable for runtime loading.
+
+### Configure Cold-Load Timeouts
+
+- Set `DYN_LORA_RESOLVE_TIMEOUT_SECONDS` for artifact resolution and worker admission. It is not an end-to-end deadline.
+- Size client and ingress deadlines for the full cold path: resolution, download, validation, engine loading, and time to the first token.
+- If you enable `DYN_HTTP_BACKEND_STREAM_TIMEOUT_SECS`, set it above the longest expected gap with no backend response, including the wait for the first item. The transport uses the configured value from dispatch; expiry produces a response timeout and quarantines the worker. The HTTP body monitor uses twice that value as a safety net. Backend errors classified as deadline or response timeouts can also quarantine the worker.
+- Do not rely on loading annotations to extend deadlines. Before a runtime stream commits success, Dynamo waits for the first data or error event, buffers at most 16 leading annotations, and discards overflow without failing the request.
+
+> [!WARNING]
+> Frontend redaction does not guarantee source-free worker logs. The Python worker framework prints uncaught exception messages and chained causes to stderr; provider and engine logs are independently controlled. Keep sources and credentials out of those messages and local cache-path names, and restrict access to worker logs.
 
 ## Troubleshooting
 
