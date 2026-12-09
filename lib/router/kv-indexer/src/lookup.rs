@@ -1913,9 +1913,13 @@ mod tests {
         let residency = lower_tier.group_residency();
         let predicted = || {
             let mut points = Vec::new();
-            residency
-                .read_view()
-                .live_predictions(hybrid, 0, routed.len(), Instant::now(), &mut points);
+            residency.read_view().live_predictions(
+                hybrid,
+                0,
+                routed.len(),
+                Instant::now(),
+                &mut points,
+            );
             points.len()
         };
 
