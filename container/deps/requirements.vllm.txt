@@ -70,7 +70,9 @@ pillow>=13.0.0,<14
 # enforces that.
 pip==26.2.2
 plotly==7.2.0
-pyarrow<=25.0.1
+# The AISim wheel is installed with --no-deps; its data package imports pyarrow,
+# which the vllm-openai base lacks. pyarrow has no required dependencies.
+pyarrow==25.0.1
 # The upstream vllm-openai base bundles pyasn1 at an older patch release. Floor
 # it so the --no-deps install moves it to the current patch line. pyasn1 has no
 # dependencies.
