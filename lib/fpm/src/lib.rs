@@ -45,6 +45,7 @@ const FPM_TOPIC: &str = "forward-pass-metrics";
 /// missing FPM, yet still join frames relayed under its id: the gateway
 /// processes of one pod can share a worker id.
 pub const FPM_PUBLISHER_KEY: &str = "dynamo.fpm.publisher";
+
 const FPM_VERSION: i32 = 1;
 /// Matches Python `_FpmPublisherThread.HEARTBEAT_INTERVAL`.
 const IDLE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(1);
@@ -204,6 +205,7 @@ impl FpmEventRelay {
         let retry = tokio::time::sleep(Duration::ZERO);
         tokio::pin!(retry);
         let mut ready = Vec::new();
+        let mut unstampable_frames: u64 = 0;
 
         loop {
             tokio::select! {
@@ -230,9 +232,14 @@ impl FpmEventRelay {
                                     match msgpack::restamp_worker_id(&payload, worker_id) {
                                         Some(restamped) => payload = restamped.into(),
                                         None => {
-                                            tracing::warn!(
-                                                "FPM relay: frame has no worker_id to re-stamp; dropping it"
-                                            );
+                                            unstampable_frames += 1;
+                                            // 1st, 2nd, 4th, ...: visible without flooding the log.
+                                            if unstampable_frames.is_power_of_two() {
+                                                tracing::warn!(
+                                                    dropped = unstampable_frames,
+                                                    "FPM relay: frame has no worker_id to re-stamp; dropping it"
+                                                );
+                                            }
                                             continue;
                                         }
                                     }

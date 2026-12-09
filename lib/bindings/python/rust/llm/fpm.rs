@@ -618,54 +618,59 @@ struct WorkerModelCards {
 struct IndexedModelCard {
     card: String,
     index: usize,
-    dp_ranks: Option<Range<u32>>,
-    fpm_may_be_absent: bool,
+    expected: Option<ExpectedFpm>,
 }
 
-fn expected_fpm_ranks(card: &str) -> anyhow::Result<Range<u32>> {
+/// The FPM that a worker id carrying a model card is expected to relay.
+#[derive(Debug, PartialEq, Eq)]
+struct ExpectedFpm {
+    dp_ranks: Range<u32>,
+    /// The card marks its process as one that may relay no FPM, because a
+    /// sibling relays the shared engine's FPM. Such a worker id is not missing
+    /// FPM until it relays a frame. Siblings can share one worker id
+    /// (Kubernetes discovery derives it from the pod), and then the stored card
+    /// is whichever sibling registered last, so the flag cannot mean that
+    /// frames under this id are unexpected.
+    may_be_absent: bool,
+}
+
+fn expected_fpm(card: &str) -> anyhow::Result<ExpectedFpm> {
     let mut card: serde_json::Map<String, serde_json::Value> = serde_json::from_str(card)?;
     let config: ModelRuntimeConfig = match card.get_mut("runtime_config") {
         Some(config) => serde_json::from_value(config.take())?,
         None => ModelRuntimeConfig::default(),
     };
-    config
+    let dp_ranks = config
         .data_parallel_rank_range()
-        .map_err(anyhow::Error::msg)
-}
-
-/// Whether the card marks its process as one that may relay no FPM because a
-/// sibling process relays the shared engine's FPM. A worker id that carries
-/// such a card is not missing FPM until it relays a frame. Sibling processes
-/// can share one worker id (Kubernetes discovery derives it from the pod), and
-/// then the stored card is whichever sibling registered last, so the flag
-/// cannot mean that frames under this id are unexpected.
-fn fpm_may_be_absent(card: &str) -> bool {
-    serde_json::from_str::<serde_json::Value>(card)
-        .ok()
-        .and_then(|card| {
-            card.get("runtime_config")?
-                .get("runtime_data")?
-                .get(dynamo_fpm::FPM_PUBLISHER_KEY)?
-                .as_bool()
-        })
-        == Some(false)
+        .map_err(anyhow::Error::msg)?;
+    // A malformed flag must not cost the worker its DP ranks: ignore it.
+    let may_be_absent = match config.get_engine_specific::<bool>(dynamo_fpm::FPM_PUBLISHER_KEY) {
+        Ok(publisher) => publisher == Some(false),
+        Err(error) => {
+            tracing::warn!(key = dynamo_fpm::FPM_PUBLISHER_KEY, error = %error,
+                "FPM tracker: ignoring a non-boolean model-card value");
+            false
+        }
+    };
+    Ok(ExpectedFpm {
+        dp_ranks,
+        may_be_absent,
+    })
 }
 
 impl WorkerModelCards {
     fn insert(&mut self, card_id: ModelCardInstanceId, card: String) {
-        let dp_ranks = match expected_fpm_ranks(&card) {
-            Ok(ranks) => Some(ranks),
+        let expected = match expected_fpm(&card) {
+            Ok(expected) => Some(expected),
             Err(error) => {
                 tracing::warn!(worker_id = card_id.instance_id, error = %error,
                     "FPM tracker: invalid model-card runtime configuration");
                 None
             }
         };
-        let fpm_may_be_absent = fpm_may_be_absent(&card);
         if let Some(existing) = self.cards.get_mut(&card_id) {
             existing.card = card;
-            existing.dp_ranks = dp_ranks;
-            existing.fpm_may_be_absent = fpm_may_be_absent;
+            existing.expected = expected;
             return;
         }
 
@@ -679,8 +684,7 @@ impl WorkerModelCards {
             IndexedModelCard {
                 card,
                 index,
-                dp_ranks,
-                fpm_may_be_absent,
+                expected,
             },
         );
     }
@@ -712,12 +716,13 @@ impl WorkerModelCards {
     }
 
     fn selected_ranks(&self) -> Option<&Range<u32>> {
-        self.selected_entry()?.dp_ranks.as_ref()
+        Some(&self.selected_entry()?.expected.as_ref()?.dp_ranks)
     }
 
     fn selected_fpm_may_be_absent(&self) -> bool {
         self.selected_entry()
-            .is_some_and(|entry| entry.fpm_may_be_absent)
+            .and_then(|entry| entry.expected.as_ref())
+            .is_some_and(|expected| expected.may_be_absent)
     }
 
     fn selected_entry(&self) -> Option<&IndexedModelCard> {
@@ -1543,29 +1548,32 @@ mod tests {
 
     #[test]
     fn expected_ranks_use_runtime_config_defaults_and_validation() {
-        assert!(expected_fpm_ranks("[]").is_err());
-        assert_eq!(expected_fpm_ranks("{}").unwrap(), 0..1);
+        assert!(expected_fpm("[]").is_err());
+        assert_eq!(expected_fpm("{}").unwrap().dp_ranks, 0..1);
         assert_eq!(
-            expected_fpm_ranks(r#"{"runtime_config":{"unknown_future_field":true}}"#).unwrap(),
+            expected_fpm(r#"{"runtime_config":{"unknown_future_field":true}}"#)
+                .unwrap()
+                .dp_ranks,
             0..1
         );
         assert_eq!(
-            expected_fpm_ranks(
+            expected_fpm(
                 r#"{"runtime_config":{"data_parallel_start_rank":4,"data_parallel_size":2}}"#
             )
-            .unwrap(),
+            .unwrap()
+            .dp_ranks,
             4..6
         );
         for invalid in [0, 4097] {
             assert!(
-                expected_fpm_ranks(
+                expected_fpm(
                     &serde_json::json!({"runtime_config":{"data_parallel_size":invalid}})
                         .to_string()
                 )
                 .is_err()
             );
         }
-        assert!(expected_fpm_ranks(r#"{"runtime_config":{"data_parallel_size":"bad"}}"#).is_err());
+        assert!(expected_fpm(r#"{"runtime_config":{"data_parallel_size":"bad"}}"#).is_err());
     }
 
     #[test]
@@ -1611,7 +1619,12 @@ mod tests {
             serde_json::json!({ "runtime_config": runtime_config }).to_string()
         };
         insert_worker_model_card(&workers, "1".to_string(), card_id(1, None), card(None));
-        insert_worker_model_card(&workers, "2".to_string(), card_id(2, None), card(Some(false)));
+        insert_worker_model_card(
+            &workers,
+            "2".to_string(),
+            card_id(2, None),
+            card(Some(false)),
+        );
         // After registration: a frame older than its worker's card is discarded.
         let now = Instant::now();
         for rank in 0..2 {
@@ -1623,9 +1636,26 @@ mod tests {
         assert!(health.unjoined_worker_ids.is_empty());
         assert_eq!(health.missing_rank_count, 0);
 
-        assert!(!fpm_may_be_absent(&card(None)));
-        assert!(!fpm_may_be_absent(&card(Some(true))));
-        assert!(fpm_may_be_absent(&card(Some(false))));
+        assert!(!expected_fpm(&card(None)).unwrap().may_be_absent);
+        assert!(!expected_fpm(&card(Some(true))).unwrap().may_be_absent);
+        assert!(expected_fpm(&card(Some(false))).unwrap().may_be_absent);
+        // A non-boolean flag is ignored: the ranks stay expected.
+        for malformed in [
+            serde_json::json!("false"),
+            serde_json::Value::Null,
+            serde_json::json!(0),
+        ] {
+            let mut runtime_data = serde_json::Map::new();
+            runtime_data.insert(dynamo_fpm::FPM_PUBLISHER_KEY.to_string(), malformed);
+            let card = serde_json::json!({"runtime_config": {
+                "data_parallel_size": 2,
+                "runtime_data": runtime_data,
+            }})
+            .to_string();
+            let expected = expected_fpm(&card).unwrap();
+            assert!(!expected.may_be_absent);
+            assert_eq!(expected.dp_ranks, 0..2);
+        }
     }
 
     #[test]
