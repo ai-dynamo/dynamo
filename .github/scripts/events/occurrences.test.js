@@ -242,6 +242,16 @@ test('lists the whole next month once this month is over, for a stale refresh', 
   });
 });
 
+test('lists all of last month while an event from it is still running, for a stale refresh', () => {
+  const all = ['2026-11-03T17:00:00Z', '2026-11-10T17:00:00Z', '2026-11-17T17:00:00Z', '2026-12-10T17:00:00Z'].map(meeting);
+  // Nov 30 to Dec 2: UPCOMING_EVENTS[0] on Dec 1, so a stale grid opens on November.
+  all.splice(3, 0, { summary: 'Summit', start: new Date('2026-11-30T17:00:00Z'), end: new Date('2026-12-02T17:00:00Z') });
+  assert.deepEqual(days(splitUpcomingPast(all, new Date('2026-12-01T20:00:00Z'), MIN)), {
+    upcoming: ['2026-11-30', '2026-12-10'],
+    past: ['2026-11-17', '2026-11-10', '2026-11-03'],
+  });
+});
+
 test('lists the latest past month when nothing is upcoming', () => {
   const all = ['2026-10-15T17:00:00Z', '2026-11-05T17:00:00Z', '2026-11-19T17:00:00Z'].map(meeting);
   assert.deepEqual(days(splitUpcomingPast(all, new Date('2026-12-08T20:00:00Z'), MIN)), {

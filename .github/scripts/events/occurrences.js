@@ -147,11 +147,14 @@ function splitUpcomingPast(all, now, { minUpcoming, minPast }) {
   const thisMonth = `${today.year}-${today.month}`;
   const nearest = upcoming[0] || past[0];
   const gridMonth = !nearest || all.some((e) => monthOf(e) === thisMonth) ? thisMonth : monthOf(nearest);
-  const lastMonth = upcoming.length > 0 && monthOf(upcoming[0]) > gridMonth ? monthOf(upcoming[0]) : gridMonth;
+  // The stale-refresh month. An event still running from last month puts it
+  // before gridMonth.
+  const staleMonth = upcoming.length > 0 ? monthOf(upcoming[0]) : gridMonth;
+  const [firstMonth, lastMonth] = [gridMonth, staleMonth].sort();
 
   return {
     upcoming: upcoming.filter((e, i) => i < minUpcoming || monthOf(e) <= lastMonth),
-    past: past.filter((e, i) => i < minPast || monthOf(e) >= gridMonth),
+    past: past.filter((e, i) => i < minPast || monthOf(e) >= firstMonth),
   };
 }
 
