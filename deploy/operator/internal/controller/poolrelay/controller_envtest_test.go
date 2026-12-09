@@ -316,7 +316,7 @@ func TestControllerPublishesAndWithdrawsOneDGDService(t *testing.T) {
 	if err := apiClient.Create(ctx, invalidRelay); !apierrors.IsInvalid(err) {
 		t.Fatalf("expected invalid cluster ID to be rejected, got %v", err)
 	}
-	t.Log("The API server applies the globalDiscovery rules, and a block needs a region in the label-value format")
+	t.Log("The API server applies the globalDiscovery rules: a region in the label-value format, and URLs without user information")
 	for _, tc := range []struct {
 		globalDiscovery v1alpha1.DynamoPoolRelayGlobalDiscovery
 		valid           bool
@@ -328,6 +328,12 @@ func TestControllerPublishesAndWithdrawsOneDGDService(t *testing.T) {
 		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "discovery:8080", Region: "us-east-1"}, false},
 		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "https:///", Region: "us-east-1"}, false},
 		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "grpc://discovery:8080", Region: "us-east-1"}, false},
+		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/a b", Region: "us-east-1"}, false},
+		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "https://user:pw@discovery:8080", Region: "us-east-1"}, false},
+		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "HTTP://user@discovery:8080/", Region: "us-east-1"}, false},
+		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/v1/@team?owner=a@b", Region: "us-east-1"}, true},
+		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/" + strings.Repeat("a", 490), Region: "us-east-1"}, true},
+		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/" + strings.Repeat("a", 491), Region: "us-east-1"}, false},
 		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/", Region: " us-east-1"}, false},
 		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/", Region: "us-east-1\x1f"}, false},
 		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/", Region: "us east-1"}, false},
@@ -345,6 +351,8 @@ func TestControllerPublishesAndWithdrawsOneDGDService(t *testing.T) {
 		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/", Region: "us-east-1", Frontends: []string{"http://green:8000/a b"}}, false},
 		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/", Region: "us-east-1", Frontends: []string{"http://green:8000/caf\u00e9"}}, false},
 		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/", Region: "us-east-1", Frontends: []string{"http://green:8000/a;b=c?d=e&f=%20"}}, true},
+		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/", Region: "us-east-1", Frontends: []string{"http://user:pw@green:8000"}}, false},
+		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/", Region: "us-east-1", Frontends: []string{"http://green:8000/v1/@team"}}, true},
 		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/", Region: "us-east-1", Frontends: []string{"http://green:8000", "http://green:8000"}}, false},
 	} {
 		candidate := relay.DeepCopy()

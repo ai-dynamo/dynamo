@@ -52,11 +52,16 @@ type DynamoPoolRelaySpec struct {
 // Routers send its requests.
 // +kubebuilder:validation:XValidation:rule="!has(self.frontends) || self.frontends.all(f, isURL(f) && url(f).getScheme() in ['http', 'https'] && size(url(f).getHostname()) > 0)",message="each frontend must be an absolute HTTP(S) URL with a hostname",fieldPath=".frontends"
 // +kubebuilder:validation:XValidation:rule="!has(self.frontends) || self.frontends.all(f, !f.contains(','))",message="frontends must not contain a comma, which separates them in the Relay's settings",fieldPath=".frontends"
+// +kubebuilder:validation:XValidation:rule="!has(self.frontends) || self.frontends.all(f, !f.matches('^[A-Za-z][-+.A-Za-z0-9]*://[^/?#]*@'))",message="frontends must not contain user information, such as credentials",fieldPath=".frontends"
 type DynamoPoolRelayGlobalDiscovery struct {
-	// URL is the root of the Global Discovery Service, an absolute HTTP(S) URL with
-	// a host.
+	// URL is the root of the Global Discovery Service: an absolute HTTP(S) URL
+	// with a host and no user information, such as credentials, made only of the
+	// characters that RFC 3986 allows in a URL.
 	// +required
+	// +kubebuilder:validation:MaxLength=512
+	// +kubebuilder:validation:Pattern=`^[-A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%]+$`
 	// +kubebuilder:validation:XValidation:rule="isURL(self) && url(self).getScheme() in ['http', 'https'] && size(url(self).getHostname()) > 0",message="must be an absolute HTTP(S) URL with a hostname"
+	// +kubebuilder:validation:XValidation:rule="!self.matches('^[A-Za-z][-+.A-Za-z0-9]*://[^/?#]*@')",message="must not contain user information, such as credentials"
 	URL string `json:"url"`
 
 	// Region is the region that the pool registers in, in the format of the
@@ -69,9 +74,10 @@ type DynamoPoolRelayGlobalDiscovery struct {
 	Region string `json:"region"`
 
 	// Frontends are the HTTP(S) URLs that Global Routers send the pool's
-	// requests to, each absolute, with a host, made only of the characters that
-	// RFC 3986 allows in a URL, and with no comma. Only a Global Discovery Service
-	// that takes pools from registrations, rather than from MCS, needs them.
+	// requests to, each absolute, with a host and no user information, made only
+	// of the characters that RFC 3986 allows in a URL, and with no comma. Only a
+	// Global Discovery Service that takes pools from registrations, rather than
+	// from MCS, needs them.
 	// +optional
 	// +listType=set
 	// +kubebuilder:validation:MaxItems=16
