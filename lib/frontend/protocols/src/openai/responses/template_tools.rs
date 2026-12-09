@@ -24,6 +24,7 @@ pub struct ResponsesToolContext {
     pub(super) history_tool_calls: HashMap<String, Vec<HistoricalToolCall>>,
     pub(super) tool_choice_name: Option<String>,
     pub(super) selected_tools: Option<HashSet<(Option<String>, String)>>,
+    pub(super) tool_locations: Vec<ToolLocation>,
 }
 
 const BARE_TOOL_CALL_ID_PREFIX: &str = "dynamo_bare_tool_v2_";
@@ -120,21 +121,124 @@ fn search_call_id(id: Option<&str>) -> anyhow::Result<&str> {
     })
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ToolLocation {
+    input: Option<usize>,
+    tool: usize,
+    member: Option<usize>,
+}
+
+impl std::fmt::Display for ToolLocation {
+    fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(input) = self.input {
+            write!(fmt, "input[{input}].")?;
+        }
+        write!(fmt, "tools[{}]", self.tool)?;
+        if let Some(member) = self.member {
+            write!(fmt, ".tools[{member}]")?;
+        }
+        Ok(())
+    }
+}
+
+pub(super) struct LocatedTool {
+    pub(super) tool: RequestTool,
+    location: ToolLocation,
+    members: Vec<ToolLocation>,
+}
+
+impl LocatedTool {
+    fn new(tool: RequestTool, input: Option<usize>, index: usize) -> Self {
+        let location = ToolLocation {
+            input,
+            tool: index,
+            member: None,
+        };
+        Self {
+            tool,
+            location,
+            members: Vec::new(),
+        }
+    }
+}
+
+/// Match conversion order and retain the original positions of the callable tools.
+pub(super) fn callable_tool_locations(
+    tools: &[LocatedTool],
+    selected: Option<&HashSet<(Option<String>, String)>>,
+) -> Vec<ToolLocation> {
+    let selected = selected.map(|tools| {
+        tools
+            .iter()
+            .map(|(namespace, name)| (namespace.as_deref(), name.as_str()))
+            .collect::<HashSet<_>>()
+    });
+    let included = |namespace, name| {
+        selected
+            .as_ref()
+            .is_none_or(|tools| tools.contains(&(namespace, name)))
+    };
+    let mut locations = Vec::new();
+    for entry in tools {
+        match &entry.tool.inner {
+            Tool::Namespace(namespace) => {
+                locations.extend(
+                    namespace
+                        .tools
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, member)| {
+                            included(Some(namespace.name.as_str()), namespace_member_name(member))
+                        })
+                        .map(|(index, _)| {
+                            entry.members.get(index).copied().unwrap_or(ToolLocation {
+                                member: Some(index),
+                                ..entry.location
+                            })
+                        }),
+                );
+            }
+            Tool::Function(tool) if included(None, &tool.name) => locations.push(entry.location),
+            Tool::Custom(tool) if included(None, &tool.name) => locations.push(entry.location),
+            Tool::ToolSearch(_) if included(None, "tool_search") => locations.push(entry.location),
+            _ => {}
+        }
+    }
+    locations
+}
+
 pub fn effective_response_tools(request: &NvCreateResponse) -> anyhow::Result<Vec<RequestTool>> {
-    let mut tools = request.inner.tools.clone().unwrap_or_default();
-    let client_search = tools.iter().any(|tool| matches!(&tool.inner, Tool::ToolSearch(search) if search.execution == Some(ToolSearchExecutionType::Client)));
-    if tools.iter().any(|tool| matches!(&tool.inner, Tool::ToolSearch(search) if search.execution != Some(ToolSearchExecutionType::Client))) {
+    Ok(located_response_tools(request)?
+        .into_iter()
+        .map(|entry| entry.tool)
+        .collect())
+}
+
+pub(super) fn located_response_tools(
+    request: &NvCreateResponse,
+) -> anyhow::Result<Vec<LocatedTool>> {
+    let mut tools: Vec<_> = request
+        .inner
+        .tools
+        .iter()
+        .flatten()
+        .cloned()
+        .enumerate()
+        .map(|(index, tool)| LocatedTool::new(tool, None, index))
+        .collect();
+    let client_search = tools.iter().any(|tool| matches!(&tool.tool.inner, Tool::ToolSearch(search) if search.execution == Some(ToolSearchExecutionType::Client)));
+    if tools.iter().any(|tool| matches!(&tool.tool.inner, Tool::ToolSearch(search) if search.execution != Some(ToolSearchExecutionType::Client))) {
         return Err(ResponsesConversionError::UnsupportedContent("Server-executed tool search is not supported".into()).into());
     }
     let search_count = tools
         .iter()
-        .filter(|tool| matches!(&tool.inner, Tool::ToolSearch(_)))
+        .filter(|tool| matches!(&tool.tool.inner, Tool::ToolSearch(_)))
         .count();
     if search_count > 1
         || client_search
             && tools.iter().any(|tool| {
-                matches!(&tool.inner, Tool::Function(f) if f.name == "tool_search")
-                    || matches!(&tool.inner, Tool::Custom(f) if f.name == "tool_search")
+                matches!(&tool.tool.inner, Tool::Function(f) if f.name == "tool_search")
+                    || matches!(&tool.tool.inner, Tool::Custom(f) if f.name == "tool_search")
             })
     {
         return Err(ResponsesConversionError::InvalidArgument(
@@ -155,7 +259,7 @@ pub fn effective_response_tools(request: &NvCreateResponse) -> anyhow::Result<Ve
     let mut calls = std::collections::HashSet::new();
     let mut seen_calls = std::collections::HashSet::new();
     if let InputParam::Items(items) = &request.inner.input {
-        for item in items {
+        for (input_index, item) in items.iter().enumerate() {
             match item {
                 InputItem::Item(Item::ToolSearchCall(call)) => {
                     if !client_search || call.execution == Some(ToolSearchExecutionType::Server) {
@@ -184,25 +288,38 @@ pub fn effective_response_tools(request: &NvCreateResponse) -> anyhow::Result<Ve
                         )
                         .into());
                     }
-                    for loaded in &result.tools {
+                    for (tool_index, loaded) in result.tools.iter().enumerate() {
                         match &loaded.inner {
                             Tool::Function(f) if f.name != "tool_search" => {
-                                tools.retain(|tool| !matches!(&tool.inner, Tool::Function(old) if old.name == f.name) && !matches!(&tool.inner, Tool::Custom(old) if old.name == f.name));
-                                tools.push(loaded.clone());
+                                tools.retain(|tool| !matches!(&tool.tool.inner, Tool::Function(old) if old.name == f.name) && !matches!(&tool.tool.inner, Tool::Custom(old) if old.name == f.name));
+                                tools.push(LocatedTool::new(loaded.clone(), Some(input_index), tool_index));
                             }
                             Tool::Custom(f) if f.name != "tool_search" => {
-                                tools.retain(|tool| !matches!(&tool.inner, Tool::Function(old) if old.name == f.name) && !matches!(&tool.inner, Tool::Custom(old) if old.name == f.name));
-                                tools.push(loaded.clone());
+                                tools.retain(|tool| !matches!(&tool.tool.inner, Tool::Function(old) if old.name == f.name) && !matches!(&tool.tool.inner, Tool::Custom(old) if old.name == f.name));
+                                tools.push(LocatedTool::new(loaded.clone(), Some(input_index), tool_index));
                             }
                             Tool::Namespace(ns) => {
-                                if let Some(existing) = tools.iter_mut().find(|tool| matches!(&tool.inner, Tool::Namespace(old) if old.name == ns.name)) {
-                                    let Tool::Namespace(old) = &mut existing.inner else { unreachable!() };
-                                    for member in &ns.tools {
+                                if let Some(existing) = tools.iter_mut().find(|tool| matches!(&tool.tool.inner, Tool::Namespace(old) if old.name == ns.name)) {
+                                    let Tool::Namespace(old) = &mut existing.tool.inner else { unreachable!() };
+                                    if existing.members.is_empty() {
+                                        existing.members.extend((0..old.tools.len()).map(|member| ToolLocation {
+                                            member: Some(member),
+                                            ..existing.location
+                                        }));
+                                    }
+                                    for (member_index, member) in ns.tools.iter().enumerate() {
                                         let name = namespace_member_name(member);
+                                        let mut previous = old.tools.iter();
+                                        existing.members.retain(|_| previous.next().is_some_and(|old| namespace_member_name(old) != name));
                                         old.tools.retain(|old| namespace_member_name(old) != name);
                                         old.tools.push(member.clone());
+                                        existing.members.push(ToolLocation {
+                                            input: Some(input_index),
+                                            tool: tool_index,
+                                            member: Some(member_index),
+                                        });
                                     }
-                                } else { tools.push(loaded.clone()); }
+                                } else { tools.push(LocatedTool::new(loaded.clone(), Some(input_index), tool_index)); }
                             }
                             _ => return Err(ResponsesConversionError::InvalidArgument("Client tool search results must contain function, custom, or namespace tools".into()).into()),
                         }
@@ -213,7 +330,7 @@ pub fn effective_response_tools(request: &NvCreateResponse) -> anyhow::Result<Ve
         }
     }
     static ADVISORY_GRAMMAR_WARNING: std::sync::Once = std::sync::Once::new();
-    if !ADVISORY_GRAMMAR_WARNING.is_completed() && tools.iter().any(|tool| match &tool.inner {
+    if !ADVISORY_GRAMMAR_WARNING.is_completed() && tools.iter().any(|tool| match &tool.tool.inner {
         Tool::Custom(custom) => matches!(custom.format, CustomToolParamFormat::Grammar(_)),
         Tool::Namespace(namespace) => namespace.tools.iter().any(|member| matches!(
             member,
@@ -357,7 +474,7 @@ impl NvCreateChatCompletionRequest {
     /// caller-supplied namespace and leaf names independently so the ordinary
     /// Chat Completions name rules remain unchanged.
     pub(crate) fn validate_responses_tool_definitions(&self) -> anyhow::Result<()> {
-        use crate::openai::validate::{validate_tool_definition_conflicts, validate_tools};
+        use crate::openai::validate::{find_tool_definition_conflict, validate_tools};
         let Some(context) = &self.responses_tools else {
             return validate_tools(&self.inner.tools.as_deref());
         };
@@ -390,10 +507,46 @@ impl NvCreateChatCompletionRequest {
             definitions.extend(convert_template_tools(std::slice::from_ref(tool), false)?);
         }
         validate_tools(&Some(definitions.as_slice()))?;
-        validate_tool_definition_conflicts(
-            self.inner.tools.as_deref().unwrap_or_default(),
-            self.inner.tool_choice.as_ref(),
-        )
+        let tools = self.inner.tools.as_deref().unwrap_or_default();
+        if let Some((first, second)) =
+            find_tool_definition_conflict(tools, self.inner.tool_choice.as_ref())
+        {
+            let (namespace, name) = context.names.decode(&tools[second].function.name);
+            let name = qualified_name(name, namespace);
+            let locations = context
+                .tool_locations
+                .get(first)
+                .zip(context.tool_locations.get(second))
+                .map(|(first, second)| format!(" in {first} and {second}"))
+                .unwrap_or_default();
+            anyhow::bail!(
+                "Conflicting definitions for tool '{name}'{locations}: parameter schemas or strict settings differ"
+            );
+        }
+        Ok(())
+    }
+
+    /// Restore wire paths for tools moved by the Responses input compatibility layer.
+    pub fn restore_responses_tool_locations(
+        &mut self,
+        indices: &super::request_compat::ResponseToolIndices,
+    ) {
+        if let Some(context) = &mut self.responses_tools {
+            for location in &mut context.tool_locations {
+                if let Some(input) = location.input {
+                    if let Some(index) = indices.input.get(input) {
+                        location.input = Some(*index);
+                    }
+                } else if let Some((input, tool)) = location
+                    .tool
+                    .checked_sub(indices.top_level_tools)
+                    .and_then(|index| indices.hoisted_tools.get(index))
+                {
+                    location.input = Some(*input);
+                    location.tool = *tool;
+                }
+            }
+        }
     }
 
     /// Phase replay is a model capability, independent of namespace rendering.

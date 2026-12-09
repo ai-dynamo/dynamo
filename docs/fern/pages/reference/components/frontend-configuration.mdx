@@ -41,6 +41,19 @@ Question branches in one request share a cache namespace and are pinned to the f
 
 ## HTTP and networking
 
+To reduce upload size for large inference requests, compress the JSON body with
+Zstandard and send it with `Content-Type: application/json` and `Content-Encoding: zstd`.
+
+```bash
+zstd -q -c request.json | curl http://localhost:8000/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -H 'Content-Encoding: zstd' \
+  --data-binary @-
+```
+
+The frontend applies `DYN_HTTP_BODY_LIMIT_MB` to both the compressed upload
+and the decompressed JSON. Requests that exceed the limit receive HTTP 413.
+
 <ParamField path="--http-host" type="string" default="0.0.0.0">
   HTTP listen address: an IPv4 or IPv6 address, with optional brackets around IPv6. `0.0.0.0`
   accepts IPv4 connections only; on IPv6-only hosts, set `::`.

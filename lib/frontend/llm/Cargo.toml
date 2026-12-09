@@ -110,7 +110,7 @@ tokio-rustls = { workspace = true }
 # axum's WebSocket error to this crate's `tungstenite::Error` to answer an oversized frame
 # with 1009; with two tungstenite versions in the build the downcast never matches.
 tokio-tungstenite = "0.26"
-tower-http = { workspace = true }
+tower-http = { workspace = true, features = ["decompression-zstd"] }
 tower = { workspace = true }
 utoipa = { version = "5.3", features = ["axum_extras", "rc_schema", "preserve_order"] }
 # Depends on utoipa 6; openapi_docs.rs passes it only the spec URL, so utoipa 5 above is unaffected.
@@ -177,6 +177,7 @@ dynamo-bench = { path = "../../bench", default-features = false, features = [
 ] }
 # kv_router_bench replays the mocker's load sequences.
 dynamo-mocker = { workspace = true }
+zstd = "0.13"
 
 [[bin]]
 name = "generate-frontend-openapi"
