@@ -23,7 +23,6 @@ use dynamo_kv_router::config::{
     KvRouterConfig as RsKvRouterConfig, apply_deprecated_overlap_score_weight_override,
 };
 use dynamo_llm::entrypoint::EngineConfig as RsEngineConfig;
-use dynamo_llm::entrypoint::HttpFrontend;
 use dynamo_llm::entrypoint::input::Input;
 use dynamo_mocker_engine::make_mocker_engine;
 use dynamo_model_card::frontend_config::{
@@ -901,6 +900,7 @@ fn py_engine_factory_to_callback(factory: PyEngineFactory) -> ChatEngineFactoryC
 async fn serve_direct_engines(
     drt: &dynamo_runtime::DistributedRuntime,
     direct: DirectEngines,
+    model_name: Option<String>,
     namespace: String,
     model_path: Option<String>,
 ) -> anyhow::Result<()> {
@@ -908,11 +908,16 @@ async fn serve_direct_engines(
         namespace,
         model_path,
     };
-    let factory = match direct.backend.as_str() {
-        "sglang" => dynamo_sglang::direct::direct_engine_factory(options),
-        other => anyhow::bail!("--direct-backend {other} is not supported; expected sglang"),
-    };
     let specs = direct_engine_specs(&direct.urls)?;
+    let (specs, factory) = match direct.backend.as_str() {
+        "policy-scheduler" => {
+            dynamo_robot_policy::direct_pool(specs, options.namespace, model_name)?
+        }
+        "sglang" => (specs, dynamo_sglang::direct::direct_engine_factory(options)),
+        other => anyhow::bail!(
+            "--direct-backend {other} is not supported; expected sglang or policy-scheduler"
+        ),
+    };
     dynamo_backend_common::direct::serve_direct_engines(drt, specs, factory).await?;
     Ok(())
 }
@@ -971,6 +976,7 @@ async fn select_engine(
                 serve_direct_engines(
                     &distributed_runtime.inner,
                     direct,
+                    args.model_name.clone(),
                     direct_namespace(args.namespace.as_deref(), args.namespace_prefix.as_deref()),
                     args.model_path
                         .as_ref()
@@ -1072,19 +1078,11 @@ pub fn run_input<'p>(
     )
     .map_err(PyValueError::new_err)?;
     crate::future_into_py(py, async move {
-        if matches!(&input_enum, Input::Http) {
-            HttpFrontend::default()
-                .frontend_route_extensions(frontend_route_extensions)
-                .plugins(plugins)
-                .run(distributed_runtime.inner.clone(), engine_config.inner)
-                .await
-                .map_err(to_pyerr)?;
-            return Ok(());
-        }
-        dynamo_llm::entrypoint::input::run_input_with_frontend_route_extensions(
+        dynamo_llm::entrypoint::input::run_input_with_plugins_and_extensions(
             distributed_runtime.inner.clone(),
             input_enum,
             engine_config.inner,
+            plugins,
             frontend_route_extensions,
         )
         .await
@@ -1102,8 +1100,8 @@ fn validate_router_plugin_input(
         if !is_kv_routing {
             return Err("linked router plugins require --router-mode kv");
         }
-        if !matches!(input, Input::Http) {
-            return Err("linked router plugins require HTTP frontend input");
+        if matches!(input, Input::Endpoint(_)) {
+            return Err("linked router plugins require a frontend input");
         }
     }
     Ok(())
@@ -1166,13 +1164,18 @@ mod plugin_input_tests {
         let plugins = RouterPlugins::default()
             .with_worker_selection(dynamo_router_policies::default_factory());
         assert!(validate_router_plugin_input(&plugins, &Input::Http, true).is_ok());
+        assert!(validate_router_plugin_input(&plugins, &Input::Grpc, true).is_ok());
         assert_eq!(
             validate_router_plugin_input(&plugins, &Input::Http, false),
             Err("linked router plugins require --router-mode kv")
         );
         assert_eq!(
-            validate_router_plugin_input(&plugins, &Input::Grpc, true),
-            Err("linked router plugins require HTTP frontend input")
+            validate_router_plugin_input(
+                &plugins,
+                &Input::Endpoint("dyn://ns.comp.ep".to_string()),
+                true,
+            ),
+            Err("linked router plugins require a frontend input")
         );
     }
 }

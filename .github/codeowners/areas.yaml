@@ -16,6 +16,8 @@ areas:
   - lib/frontend/llm/src/entrypoint/
   - lib/frontend/llm/src/entrypoint/input.rs
   - lib/frontend/llm/src/entrypoint/input/
+  - lib/frontend/llm/src/frontend_input.rs
+  - lib/frontend/llm/src/frontend_input/
   - lib/frontend/llm/src/grpc.rs
   - lib/frontend/llm/src/grpc/
   - lib/frontend/llm/src/grpc/protos/
@@ -311,6 +313,7 @@ areas:
 - label: fault-tolerance
   github_team: '@ai-dynamo/dynamo-fault-tolerance-codeowners'
   path_globs:
+  - lib/ft-controller/
   - tests/fault_tolerance/
   - tests/fault_tolerance/cancellation/
   - tests/fault_tolerance/deploy/
@@ -1116,11 +1119,20 @@ shared:
   owners:
   - frontend
   - epp
+- glob: lib/frontend/llm/src/frontend_input/engine_config.rs
+  owners:
+  - frontend
+  - epp
 - glob: lib/model-card/src/router_config.rs
   owners:
   - runtime
   - frontend
 - glob: lib/frontend/llm/src/http/service/busy_threshold.rs
+  owners:
+  - frontend
+  - kv-memory
+  - epp
+- glob: lib/frontend/llm/src/frontend_input/busy_threshold.rs
   owners:
   - frontend
   - kv-memory
@@ -1134,6 +1146,10 @@ shared:
   - frontend
   - epp
 - glob: lib/frontend/llm/src/http/service/metrics.rs
+  owners:
+  - frontend
+  - observability
+- glob: lib/frontend/llm/src/frontend_input/metrics_reg.rs
   owners:
   - frontend
   - observability
@@ -1301,6 +1317,10 @@ shared:
 - glob: lib/sidecar/vllm/
   owners:
   - backend-vllm
+  - sidecar
+- glob: lib/backends/robot-policy/
+  owners:
+  - frontend
   - sidecar
 - glob: lib/backends/sglang/
   owners:

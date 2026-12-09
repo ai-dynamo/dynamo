@@ -325,9 +325,9 @@ For supported DGD versions and merge behavior, see
 [Generated DGD overrides](../../../../reference/kubernetes-api/dynamo-graph-deployment-request.mdx#generated-dgd-overrides).
 
 Registry credentials are namespace-scoped. The operator chart's
-`imagePullSecrets` pull the operator Pod only. A profiling Job that needs
-credentials for the operator image must receive them from its ServiceAccount or
-from `overrides.profilingJob.template.spec.imagePullSecrets` in the DGDR namespace.
+`imagePullSecrets` pull the operator Pod only. For a profiling Job, create the pull
+Secrets in the DGDR namespace and reference them through
+`overrides.profilingJob.template.spec.imagePullSecrets`.
 
 ## Profiling Method
 
@@ -681,8 +681,9 @@ spec:
 
 The profiling job also runs an `output-copier` sidecar that relays profiler status and
 writes results to the output ConfigMap. By default it uses `bitnami/kubectl:latest`.
-In air-gapped or private-registry clusters, override the sidecar image via
-`overrides.profilingJob`:
+In air-gapped or private-registry clusters, configure all profiling Jobs with
+`dynamo-operator.dgdr.outputCopierImage` in the [Helm chart](https://github.com/ai-dynamo/dynamo/blob/main/deploy/helm/charts/platform/README.md#dgdr-output-copier-image).
+To use a different image for one DGDR, override it in `overrides.profilingJob`:
 
 ```yaml
 overrides:
@@ -691,13 +692,14 @@ overrides:
       spec:
         containers:
         - name: output-copier
-          image: internal-registry/kubectl:1.29
+          image: registry.example.com/tools/kubectl:approved
 ```
 
 The replacement image must include `kubectl` and a shell at `/bin/sh` that supports
 `set -o pipefail` (for example bash; a dash-only `/bin/sh` is not sufficient), plus the
 utilities used by the sidecar script: `grep`, `awk`, `tr`, `sed`, `date`, `cat`, and
-`sleep`. If `kubectl` is missing from the image, the sidecar exits immediately with an error
+`sleep`, all executable by the non-root UID/GID 1000 the container runs as.
+If `kubectl` is missing from the image, the sidecar exits immediately with an error
 instead of polling forever, so the profiling job fails and the DGDR moves to `Failed`.
 For `output-copier`, only `image` and `resources` are merged; other fields
 (`env`, `envFrom`, `volumeMounts`, `securityContext`, `command`/`args`) are ignored so

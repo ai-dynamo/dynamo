@@ -329,6 +329,12 @@ RUN mkdir -p /opt/dynamo/venv && \
     cp -r /opt/sglang/lib/python${PYTHON_VERSION}/site-packages/. \
           /opt/dynamo/venv/lib/python${PYTHON_VERSION}/site-packages/ && \
     chmod -R g+w /opt/dynamo/venv/lib/python${PYTHON_VERSION}/site-packages/ && \
+    # The copy replaces the venv's pip package with the runtime's pinned pip,
+    # whose version can differ from the bin/pip launcher `venv` wrote (SGLang
+    # 1.0.0's Python bundles pip 26.3; the runtime pins 26.2.2, which has no
+    # `cli` entry point). Reinstall the copied version to rewrite the launcher.
+    /opt/dynamo/venv/bin/python -m pip install --no-deps --force-reinstall \
+        "pip==$(/opt/dynamo/venv/bin/python -c 'import pip; print(pip.__version__)')" && \
     cp /tmp/uv-binary /opt/dynamo/venv/bin/uv && \
     chmod +x /opt/dynamo/venv/bin/uv && \
     pip install --ignore-installed maturin[patchelf]

@@ -28,10 +28,12 @@ supported, even when `--context-length` is supplied.
 > which carries the latest gRPC server updates. Nightly builds are the
 > `nvcr.io/nvidia/tensorrt-llm/release:<version>.dev<date>` tags on
 > [NGC](https://catalog.ngc.nvidia.com/orgs/nvidia/tensorrt-llm/containers/release/-).
-> The standalone launch examples use
-> `nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc4.dev202611130009`, which includes
-> image/video URL passthrough, audio input, native KVCM2 event streaming, OpenEngine routing load support,
-> and aggregated image-aware KV routing ([NVIDIA/TensorRT-LLM#21125](https://github.com/NVIDIA/TensorRT-LLM/pull/21125)).
+> The standalone launch examples and the deployment manifests are validated with
+> `nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc6.dev202612040007`, which includes
+> [disaggregated image encoder support](https://github.com/NVIDIA/TensorRT-LLM/pull/21639).
+> Use it as the TensorRT-LLM `<tag>` in the manifests.
+> For image encoder disaggregation (E+PD and E+P+D), see the
+> [EPD launch guide](launch/epd.md).
 
 ## Support matrix
 
