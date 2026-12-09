@@ -13,14 +13,22 @@ import tool_calling_probe as probe  # noqa: E402
 import tool_calling_static_report as static_report  # noqa: E402
 
 
-def test_muse_profile_contains_74_cases_and_148_two_mode_records() -> None:
-    cases = probe.build_cases("muse_glimmer")
+def test_muse_profile_contains_75_cases_and_150_two_mode_records() -> None:
+    # The eight vision cases are built for every profile but selected only for
+    # deployments that declare vision, so they are not in the 75-case matrix.
+    cases = [
+        case
+        for case in probe.build_cases("muse_glimmer")
+        if case.required_capabilities != ("vision",)
+    ]
 
-    assert len(cases) == 74
-    assert len(cases) * 2 == 148
+    assert len(cases) == 75
+    assert len(cases) * 2 == 150
     assert len({case.case_id for case in cases}) == len(cases)
     assert sum(case.case_id.startswith("muse_") for case in cases) == 61
     assert sum(case.case_id.startswith("regression_") for case in cases) == 13
+    assert "followup_parallel_results_out_of_order" in {case.case_id for case in cases}
+    assert len(probe.build_cases("muse_glimmer")) == 83
 
 
 def test_muse_profile_never_sends_a_thinking_control() -> None:

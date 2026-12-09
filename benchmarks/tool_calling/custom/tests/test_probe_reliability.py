@@ -39,6 +39,17 @@ def qualification_case_ids(profile: str = "generic") -> tuple[str, ...]:
     )
 
 
+def capability_case_ids() -> tuple[str, ...]:
+    """Cases every profile builds but only capable deployments select."""
+
+    groups = qualification_custom_config()["capability_cases"]
+    return tuple(sorted(case_id for ids in groups.values() for case_id in ids))
+
+
+def catalog_case_ids(profile: str = "generic") -> set[str]:
+    return {*qualification_case_ids(profile), *capability_case_ids()}
+
+
 def case_by_id(cases: tuple[probe.Case, ...], case_id: str) -> probe.Case:
     return next(case for case in cases if case.case_id == case_id)
 
@@ -47,13 +58,13 @@ def error_kinds(errors: list[dict]) -> set[str]:
     return {str(item.get("kind")) for item in errors}
 
 
-def test_qualification_uses_the_same_71_generic_cases_for_inline_profiles() -> None:
+def test_qualification_uses_the_same_72_generic_cases_for_inline_profiles() -> None:
     expected_ids = qualification_generic_case_ids()
 
-    assert len(expected_ids) == 71
-    assert len(set(expected_ids)) == 71
+    assert len(expected_ids) == 72
+    assert len(set(expected_ids)) == 72
     generic_cases = probe.build_cases("generic")
-    assert {case.case_id for case in generic_cases} == set(expected_ids)
+    assert {case.case_id for case in generic_cases} == catalog_case_ids()
     assert all(case.profiles == ("generic",) for case in generic_cases)
 
     for profile in (
@@ -99,11 +110,12 @@ def test_kimi_models_resolve_by_generation() -> None:
     assert probe.model_case_profile("moonshotai/Kimi-K2.6") == "kimi_k2"
     assert probe.model_case_profile("nvidia/Kimi-K2.6-NVFP4") == "kimi_k2"
     assert probe.model_case_profile("moonshotai/Kimi-K3") == "kimi_k3"
-    # K3 adds image-identity checks; K2's customer regressions stay on kimi_k2.
-    assert {case.case_id for case in probe.build_cases("kimi_k3")} == set(
-        qualification_case_ids("kimi_k3")
+    # K2's customer regressions stay on kimi_k2. K3's image checks come from the
+    # vision capability group, which any deployment declaring vision selects.
+    assert {case.case_id for case in probe.build_cases("kimi_k3")} == (
+        catalog_case_ids("kimi_k3")
     )
-    assert len(qualification_case_ids("kimi_k3")) == 74
+    assert len(qualification_case_ids("kimi_k3")) == 72
 
 
 def test_minimax_models_resolve_by_generation() -> None:
@@ -112,10 +124,11 @@ def test_minimax_models_resolve_by_generation() -> None:
     assert probe.model_case_profile("nvidia/MiniMax-M3-NVFP4") == "minimax_m3"
     assert probe.model_case_profile("MiniMaxAI/MiniMax-M3") == "minimax_m3"
     assert probe.model_case_profile("MiniMaxAI/MiniMax-M1") == "generic"
-    # M3 has no model-specific cases yet: its profile selects exactly the
-    # generic qualification set, while M2 adds its parser-stress cases.
-    assert {case.case_id for case in probe.build_cases("minimax_m3")} == set(
-        qualification_generic_case_ids()
+    # M3 has no model-specific cases yet: its profile builds exactly the
+    # generic qualification set plus the capability-gated cases, while M2 adds
+    # its parser-stress cases.
+    assert {case.case_id for case in probe.build_cases("minimax_m3")} == (
+        catalog_case_ids("minimax_m3")
     )
     assert {case.case_id for case in probe.build_cases("minimax_m2")} > set(
         qualification_generic_case_ids()
@@ -148,8 +161,12 @@ def test_guided_answers_are_selected_only_for_customer_parser_families() -> None
 def test_qwen36_27b_resolves_to_the_complete_qwen_xml_profile() -> None:
     assert probe.model_case_profile("Qwen/Qwen3.6-27B") == "qwen3_coder_xml"
     cases = probe.build_cases("qwen3_coder_xml")
-    assert len(cases) == 75
-    assert all(not case.request_overrides for case in cases)
+    assert len(cases) == 76 + len(capability_case_ids())
+    # Capability-gated cases exercise request fields on purpose and run only
+    # when the deployment declares the capability.
+    assert all(
+        not case.request_overrides for case in cases if not case.required_capabilities
+    )
 
 
 def test_qwen_xml_profile_covers_explicit_strict_policy() -> None:

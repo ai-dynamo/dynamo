@@ -30,7 +30,7 @@ ROOT = Path(__file__).resolve().parent
 DEFAULT_PROFILES = ROOT / "profiles.json"
 SUITES = ("custom", "bfcl", "tau2")
 CUSTOM_SELECTION_FILE = "custom-case-ids.json"
-CUSTOM_GENERIC_CASE_COUNT = 71
+CUSTOM_GENERIC_CASE_COUNT = 72
 CUSTOM_MODES = ("nonstream", "stream")
 CUSTOM_ITERATIONS = 1
 DECLARATIVE_PROFILE_ROOT = ROOT.parent / "custom" / "configs" / "case_profiles"
@@ -219,8 +219,65 @@ def _complete_profile_case_ids(profile: str) -> tuple[str, ...]:
     return tuple(sorted(combined))
 
 
+def _contract_capabilities(request_contract_json: str) -> tuple[str, ...]:
+    contract = json.loads(request_contract_json or "{}")
+    if not isinstance(contract, dict):
+        raise ValueError("request contract must be an object")
+    capabilities = contract.get("capabilities") or []
+    if not isinstance(capabilities, list) or not all(
+        isinstance(value, str) and value for value in capabilities
+    ):
+        raise ValueError("request contract capabilities must be a string list")
+    return tuple(sorted(set(capabilities)))
+
+
+def _capability_groups(
+    config: Mapping[str, Any],
+    generic_case_ids: Sequence[str],
+    model_specific_groups: Mapping[str, Sequence[str]],
+) -> dict[str, tuple[str, ...]]:
+    """Case groups that run only when the deployment declares a capability.
+
+    Not every model accepts images, so cases such as tool-result images are
+    selected from the request contract's capabilities, never by model family.
+    """
+
+    raw = config.get("capability_cases") or {}
+    if not isinstance(raw, dict) or not all(
+        isinstance(capability, str) and capability for capability in raw
+    ):
+        raise ValueError("custom qualification capability_cases must be an object")
+    groups = {
+        capability: _case_id_group(case_ids, label=f"{capability} capability")
+        for capability, case_ids in raw.items()
+    }
+    seen: dict[str, str] = {}
+    for capability, case_ids in groups.items():
+        for case_id in case_ids:
+            if case_id in seen:
+                raise ValueError(
+                    f"custom qualification case {case_id} is in both the "
+                    f"{seen[case_id]} and {capability} capability groups"
+                )
+            seen[case_id] = capability
+    overlap = sorted(set(seen) & set(generic_case_ids))
+    if overlap:
+        raise ValueError(
+            "custom qualification cases cannot be both generic and "
+            "capability-gated: " + ", ".join(overlap)
+        )
+    for profile, case_ids in model_specific_groups.items():
+        overlap = sorted(set(seen) & set(case_ids))
+        if overlap:
+            raise ValueError(
+                "custom qualification cases cannot be both "
+                f"{profile} model-specific and capability-gated: " + ", ".join(overlap)
+            )
+    return groups
+
+
 def _custom_selection(
-    config: Mapping[str, Any], model: str
+    config: Mapping[str, Any], model: str, capabilities: Sequence[str] = ()
 ) -> tuple[dict[str, Any], str]:
     generic_case_ids = _case_id_group(
         config.get("generic_cases"), label="fixed generic"
@@ -248,6 +305,22 @@ def _custom_selection(
                 "custom qualification cases cannot be both generic and "
                 f"{profile} model-specific: " + ", ".join(overlap)
             )
+
+    capability_groups = _capability_groups(
+        config, generic_case_ids, model_specific_groups
+    )
+    applied_capabilities = tuple(
+        sorted(
+            capability for capability in capability_groups if capability in capabilities
+        )
+    )
+    capability_case_ids = tuple(
+        sorted(
+            case_id
+            for capability in applied_capabilities
+            for case_id in capability_groups[capability]
+        )
+    )
 
     raw_complete_profiles = config.get("complete_case_profiles") or []
     if not isinstance(raw_complete_profiles, list) or not all(
@@ -291,11 +364,19 @@ def _custom_selection(
         selected_generic_case_ids: tuple[str, ...] = ()
         model_specific_case_ids: tuple[str, ...] = ()
         complete_profile_case_ids = _complete_profile_case_ids(resolved_profile)
-        case_ids = complete_profile_case_ids
+        overlap = sorted(set(complete_profile_case_ids) & set(capability_case_ids))
+        if overlap:
+            raise ValueError(
+                f"complete case profile {resolved_profile} already lists "
+                "capability-gated cases: " + ", ".join(overlap)
+            )
+        case_ids = tuple(sorted((*complete_profile_case_ids, *capability_case_ids)))
     else:
         selected_generic_case_ids = generic_case_ids
         model_specific_case_ids = model_specific_groups.get(resolved_profile, ())
-        case_ids = tuple(sorted((*generic_case_ids, *model_specific_case_ids)))
+        case_ids = tuple(
+            sorted((*generic_case_ids, *model_specific_case_ids, *capability_case_ids))
+        )
     temperature = float(
         raw_profile_temperatures.get(resolved_profile, config["temperature"])
     )
@@ -327,6 +408,10 @@ def _custom_selection(
         "iterations": iterations,
         "temperature": temperature,
     }
+    if capability_case_ids:
+        # Only hashed when applied, so text-only selections keep their hashes.
+        hash_payload["case_groups"]["capability"] = capability_case_ids
+        hash_payload["applied_capabilities"] = applied_capabilities
     selection_hash = hashlib.sha256(
         json.dumps(hash_payload, separators=(",", ":"), sort_keys=True).encode()
     ).hexdigest()
@@ -335,6 +420,7 @@ def _custom_selection(
     complete_profile_record_count = (
         len(complete_profile_case_ids) * len(modes) * iterations
     )
+    capability_record_count = len(capability_case_ids) * len(modes) * iterations
     selection = {
         "case_profile": configured_profile,
         "resolved_case_profile": resolved_profile,
@@ -342,7 +428,9 @@ def _custom_selection(
             "generic": list(selected_generic_case_ids),
             "model_specific": list(model_specific_case_ids),
             "complete_profile": list(complete_profile_case_ids),
+            "capability": list(capability_case_ids),
         },
+        "applied_capabilities": list(applied_capabilities),
         "case_ids": list(case_ids),
         "modes": list(modes),
         "iterations": iterations,
@@ -350,13 +438,16 @@ def _custom_selection(
         "generic_case_count": len(selected_generic_case_ids),
         "model_specific_case_count": len(model_specific_case_ids),
         "complete_profile_case_count": len(complete_profile_case_ids),
+        "capability_case_count": len(capability_case_ids),
         "generic_record_count": generic_record_count,
         "model_specific_record_count": model_specific_record_count,
         "complete_profile_record_count": complete_profile_record_count,
+        "capability_record_count": capability_record_count,
         "record_count": (
             generic_record_count
             + model_specific_record_count
             + complete_profile_record_count
+            + capability_record_count
         ),
         "selection_hash": selection_hash,
     }
@@ -383,8 +474,9 @@ def _record_custom_selection(
     config: Mapping[str, Any],
     result: dict[str, Any],
     model: str,
+    capabilities: Sequence[str] = (),
 ) -> tuple[dict[str, Any], Path]:
-    selection, selection_hash = _custom_selection(config, model)
+    selection, selection_hash = _custom_selection(config, model, capabilities)
     selection_path = output_dir / CUSTOM_SELECTION_FILE
     _write_json(selection_path, selection)
     result["coverage"].update(
@@ -395,9 +487,12 @@ def _record_custom_selection(
             "generic_case_count": selection["generic_case_count"],
             "model_specific_case_count": selection["model_specific_case_count"],
             "complete_profile_case_count": selection["complete_profile_case_count"],
+            "capability_case_count": selection["capability_case_count"],
+            "applied_capabilities": selection["applied_capabilities"],
             "generic_record_count": selection["generic_record_count"],
             "model_specific_record_count": selection["model_specific_record_count"],
             "complete_profile_record_count": selection["complete_profile_record_count"],
+            "capability_record_count": selection["capability_record_count"],
             "selection_hash": selection_hash,
             "resolved_temperature": selection["temperature"],
         }
@@ -474,7 +569,11 @@ def _run_custom(
 ) -> None:
     output_dir = Path(args.output_dir)
     selection, selection_path = _record_custom_selection(
-        output_dir, config, result, args.model
+        output_dir,
+        config,
+        result,
+        args.model,
+        _contract_capabilities(args.request_contract_json),
     )
     completed = _run_command(
         _custom_command(args, config, selection),
@@ -1094,7 +1193,11 @@ def run(args: argparse.Namespace) -> int:
         if args.dry_run:
             if args.suite == "custom":
                 _selection, selection_path = _record_custom_selection(
-                    output_dir, config, result, args.model
+                    output_dir,
+                    config,
+                    result,
+                    args.model,
+                    _contract_capabilities(args.request_contract_json),
                 )
                 result["artifacts"] = {
                     "command": _redact_commands(

@@ -22,6 +22,7 @@ sys.path.insert(0, str(ROOT))
 import tool_calling_probe as probe  # noqa: E402 -- Custom also supports direct script entrypoints.
 from regression_cases import (  # noqa: E402 -- Custom also supports direct script entrypoints.
     build_regression_cases,
+    capability_regression_case_ids,
     common_regression_case_ids,
     profile_regression_case_ids,
 )
@@ -80,11 +81,42 @@ def _png_pixels(url: str) -> tuple[int, int, bytes]:
 def test_regressions_are_reachable_from_their_selection_manifests(profile):
     cases = build_regression_cases(SimpleNamespace, profile)
     actual = [case.case_id for case in cases]
-    selected = (*common_regression_case_ids(), *profile_regression_case_ids(profile))
+    capability_ids = [
+        case_id for ids in capability_regression_case_ids().values() for case_id in ids
+    ]
+    selected = (
+        *common_regression_case_ids(),
+        *profile_regression_case_ids(profile),
+        *capability_ids,
+    )
 
     assert len(actual) == len(set(actual))
     assert set(actual) == set(selected)
     assert all(case.regression_refs for case in cases)
+
+
+def test_capability_groups_match_the_qualification_manifest_and_case_gates():
+    """Vision cases run only where declared; the manifest cannot drift."""
+
+    profiles = json.loads(
+        (ROOT.parent / "e2e_verifier" / "profiles.json").read_text(encoding="utf-8")
+    )
+    manifest = profiles["profiles"]["qualification"]["custom"]["capability_cases"]
+    groups = capability_regression_case_ids()
+
+    assert {name: sorted(ids) for name, ids in groups.items()} == manifest
+    cases = _cases("generic")
+    for capability, case_ids in groups.items():
+        for case_id in case_ids:
+            assert cases[case_id].required_capabilities == (capability,), case_id
+    # No other regression case needs vision, so nothing image-dependent can be
+    # selected for a text-only deployment.
+    vision_ids = set(groups["vision"])
+    assert {
+        case.case_id
+        for case in cases.values()
+        if "vision" in getattr(case, "required_capabilities", ())
+    } == vision_ids
 
 
 @pytest.mark.parametrize("api", ["chat_completions", "responses"])
@@ -295,3 +327,121 @@ def test_media_histories_keep_call_identity_and_real_image_pixels_without_text_a
                 width, height, pixels = _png_pixels(url)
                 assert (width, height) == (96, 96)
                 assert pixels == (b"\x00" + bytes(colors[color]) * width) * height
+
+
+def test_text_results_out_of_order_run_for_every_model():
+    """The ordering path also runs for text-only models; none can skip this case."""
+
+    profiles = json.loads(
+        (ROOT.parent / "e2e_verifier" / "profiles.json").read_text(encoding="utf-8")
+    )
+    case_id = "followup_parallel_results_out_of_order"
+    assert case_id in profiles["profiles"]["qualification"]["custom"]["generic_cases"]
+    assert case_id in common_regression_case_ids()
+    for profile in ("generic", "qwen3_coder_xml", "muse_glimmer", "all"):
+        assert case_id in _cases(profile)
+
+    case = _cases("generic")[case_id]
+    assert not getattr(case, "required_capabilities", ())
+    assert "https://github.com/ai-dynamo/frontend-crates/pull/753" in (
+        case.regression_refs
+    )
+    calls = [call["id"] for call in case.messages[1]["tool_calls"]]
+    results = case.messages[2:]
+    arrived = [result["tool_call_id"] for result in results]
+    assert sorted(arrived) == sorted(calls) and arrived != calls
+    assert arrived[0] == calls[-1], "results arrive rotated, not merely reversed"
+    answer = {}
+    for result in results:
+        reference, code = result["content"].removeprefix("Reference ").split(": code ")
+        # Each result names its own reference: templates without call IDs stay fair.
+        assert result["tool_call_id"] == f"call_lookup_{reference.lower()}"
+        answer[reference] = code
+    assert answer == case.expected_json
+    assert len(set(answer.values())) == len(answer)
+
+
+_MEDIA_ORDER_IDS = {
+    "regression_tool_images_parallel_three_mixed_counts": {},
+    "regression_tool_images_out_of_order_reasoning_effort": {"reasoning_effort": "low"},
+    "regression_tool_images_out_of_order_response_format": {
+        "response_format": {"type": "json_object"}
+    },
+    "regression_tool_images_across_two_rounds": {},
+    "regression_tool_images_with_user_image": {},
+}
+
+
+def _solid_color(url: str) -> str:
+    names = {
+        (255, 0, 0): "red",
+        (0, 255, 0): "green",
+        (0, 0, 255): "blue",
+        (255, 255, 0): "yellow",
+    }
+    width, height, pixels = _png_pixels(url)
+    row = b"\x00" + pixels[1:4] * width
+    assert pixels == row * height, "image is not one solid color"
+    return names[(pixels[1], pixels[2], pixels[3])]
+
+
+def _owners(message: dict) -> dict[str, list[str]]:
+    """Read each owner label and the images after it, as a model would see them."""
+
+    parts = message["content"]
+    if not isinstance(parts, list):
+        return {}
+    owners: dict[str, list[str]] = {}
+    current = None
+    for part in parts:
+        if part["type"] == "text" and part["text"].startswith("Reference "):
+            current = part["text"].removeprefix("Reference ")[0]
+            owners[current] = []
+        elif part["type"] == "image_url":
+            assert current is not None, "an image has no owner label before it"
+            owners[current].append(_solid_color(part["image_url"]["url"]))
+    return owners
+
+
+@pytest.mark.parametrize("case_id", sorted(_MEDIA_ORDER_IDS))
+def test_media_order_cases_pair_every_image_with_its_labelled_owner(case_id):
+    """The expected answer follows from the request alone, for any model.
+
+    Every image sits after its owner's label in the owner's own message, so a
+    renderer that reorders tool results must move their images with them.
+    """
+
+    case = _cases("generic")[case_id]
+    assert case.required_capabilities == ("vision",)
+    assert case.tool_choice == "none" and case.exact_tool_calls == 0
+    assert case.expected_finish_reasons == ("stop",)
+    assert "https://github.com/ai-dynamo/frontend-crates/pull/753" in (
+        case.regression_refs
+    )
+    # Model-agnostic: no family-specific template arguments.
+    assert (getattr(case, "request_overrides", None) or {}) == _MEDIA_ORDER_IDS[case_id]
+
+    seen: dict[str, list[str]] = {}
+    images = 0
+    out_of_order_runs = 0
+    for index, message in enumerate(case.messages):
+        owners = _owners(message)
+        images += sum(len(colors) for colors in owners.values())
+        if message["role"] == "tool":
+            assert list(owners) == [
+                message["tool_call_id"].removeprefix("call_reference_").upper()
+            ]
+        assert not set(owners) & set(seen), "an owner appears twice"
+        seen.update(owners)
+        if message["role"] == "assistant" and message.get("tool_calls"):
+            calls = [call["id"] for call in message["tool_calls"]]
+            arrived = [
+                result["tool_call_id"]
+                for result in case.messages[index + 1 : index + 1 + len(calls)]
+            ]
+            assert sorted(arrived) == sorted(calls)
+            out_of_order_runs += arrived != calls
+    assert seen == case.expected_json
+    assert out_of_order_runs == 1
+    # Fits deployments that cap images per prompt at four.
+    assert images <= 4

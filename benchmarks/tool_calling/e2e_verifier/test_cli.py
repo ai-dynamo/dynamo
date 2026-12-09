@@ -12,6 +12,7 @@ from .cli import (
     DEFAULT_PROFILES,
     _bfcl_cases,
     _bfcl_counts,
+    _contract_capabilities,
     _custom_selection,
     _custom_verdict,
     _profile,
@@ -42,15 +43,15 @@ def test_qualification_profile_has_bounded_stratified_coverage() -> None:
     custom_selection, selection_hash = _custom_selection(
         profile["custom"], "google/gemma-4-31B-it"
     )
-    assert len(custom_selection["case_ids"]) == 71
-    assert len(custom_selection["case_groups"]["generic"]) == 71
+    assert len(custom_selection["case_ids"]) == 72
+    assert len(custom_selection["case_groups"]["generic"]) == 72
     assert custom_selection["case_groups"]["model_specific"] == []
     assert (
         sum(case_id.startswith("customer_") for case_id in custom_selection["case_ids"])
         == 8
     )
     assert "customer_truncated_tool_markup_hidden" in custom_selection["case_ids"]
-    assert custom_selection["record_count"] == 142
+    assert custom_selection["record_count"] == 144
     assert "exclude_cases" not in profile["custom"]
     assert profile["custom"]["modes"] == ["nonstream", "stream"]
     assert profile["custom"]["concurrency"] == 8
@@ -69,7 +70,7 @@ def test_all_public_profiles_resolve_to_the_same_qualification_budget() -> None:
 @pytest.mark.parametrize(
     ("field", "value", "message"),
     [
-        ("generic_cases", ["only-one"], "exactly 71 generic case IDs"),
+        ("generic_cases", ["only-one"], "exactly 72 generic case IDs"),
         ("modes", ["nonstream"], "modes must be nonstream,stream"),
         ("iterations", 2, "exactly 1 iteration"),
     ],
@@ -92,25 +93,25 @@ def test_custom_selection_appends_matching_model_specific_cases() -> None:
     )
 
     assert selection["resolved_case_profile"] == "kimi_k2"
-    assert len(selection["case_groups"]["generic"]) == 71
+    assert len(selection["case_groups"]["generic"]) == 72
     assert selection["case_groups"]["model_specific"] == [
         "customer_kimi_consume_prior_tool_result",
         "customer_kimi_parallel_weather_final_answer",
     ]
-    assert selection["generic_record_count"] == 142
+    assert selection["generic_record_count"] == 144
     assert selection["model_specific_record_count"] == 4
-    assert selection["record_count"] == 146
+    assert selection["record_count"] == 148
     assert len(selection_hash) == 64
 
 
 @pytest.mark.parametrize(
     ("model", "case_profile", "case_count", "record_count"),
     [
-        ("moonshotai/Kimi-K3", "kimi_k3", 74, 148),
-        ("z-ai/GLM-5.3-Flash", "glm5", 79, 158),
-        ("z-ai/GLM-4.7", "glm47", 79, 158),
-        ("MiniMaxAI/MiniMax-M2.7", "minimax_m2", 76, 152),
-        ("Qwen/Qwen3.6-35B-A3B", "qwen3_coder", 73, 146),
+        ("moonshotai/Kimi-K3", "kimi_k3", 72, 144),
+        ("z-ai/GLM-5.3-Flash", "glm5", 77, 154),
+        ("z-ai/GLM-4.7", "glm47", 77, 154),
+        ("MiniMaxAI/MiniMax-M2.7", "minimax_m2", 77, 154),
+        ("Qwen/Qwen3.6-35B-A3B", "qwen3_coder", 74, 148),
     ],
 )
 def test_family_regressions_have_bounded_qualification_matrices(
@@ -120,10 +121,10 @@ def test_family_regressions_have_bounded_qualification_matrices(
     selection, _ = _custom_selection(profile["custom"], model)
 
     assert selection["resolved_case_profile"] == case_profile
-    assert selection["generic_case_count"] == 71
+    assert selection["generic_case_count"] == 72
     assert len(selection["case_ids"]) == case_count
     assert selection["record_count"] == record_count
-    assert selection["model_specific_case_count"] == case_count - 71
+    assert selection["model_specific_case_count"] == case_count - 72
 
 
 def test_muse_uses_complete_profile_without_generic_thinking_controls() -> None:
@@ -136,15 +137,15 @@ def test_muse_uses_complete_profile_without_generic_thinking_controls() -> None:
     assert selection["resolved_case_profile"] == "muse_glimmer"
     assert selection["case_groups"]["generic"] == []
     assert selection["case_groups"]["model_specific"] == []
-    assert len(selection["case_groups"]["complete_profile"]) == 74
-    assert len(selection["case_ids"]) == 74
+    assert len(selection["case_groups"]["complete_profile"]) == 75
+    assert len(selection["case_ids"]) == 75
     assert selection["generic_case_count"] == 0
     assert selection["model_specific_case_count"] == 0
-    assert selection["complete_profile_case_count"] == 74
+    assert selection["complete_profile_case_count"] == 75
     assert selection["generic_record_count"] == 0
     assert selection["model_specific_record_count"] == 0
-    assert selection["complete_profile_record_count"] == 148
-    assert selection["record_count"] == 148
+    assert selection["complete_profile_record_count"] == 150
+    assert selection["record_count"] == 150
     assert selection["temperature"] == 1.0
     assert len(selection_hash) == 64
 
@@ -157,11 +158,11 @@ def test_qwen36_27b_uses_complete_qwen_xml_profile() -> None:
     assert selection["resolved_case_profile"] == "qwen3_coder_xml"
     assert selection["case_groups"]["generic"] == []
     assert selection["case_groups"]["model_specific"] == []
-    assert len(selection["case_groups"]["complete_profile"]) == 75
-    assert len(selection["case_ids"]) == 75
-    assert selection["complete_profile_case_count"] == 75
-    assert selection["complete_profile_record_count"] == 150
-    assert selection["record_count"] == 150
+    assert len(selection["case_groups"]["complete_profile"]) == 76
+    assert len(selection["case_ids"]) == 76
+    assert selection["complete_profile_case_count"] == 76
+    assert selection["complete_profile_record_count"] == 152
+    assert selection["record_count"] == 152
     assert selection["temperature"] == 0.0
     assert len(selection_hash) == 64
 
@@ -174,10 +175,10 @@ def test_minimax_m3_resolves_to_its_own_profile_with_generic_cases() -> None:
     )
 
     assert selection["resolved_case_profile"] == "minimax_m3"
-    assert len(selection["case_groups"]["generic"]) == 71
+    assert len(selection["case_groups"]["generic"]) == 72
     assert selection["case_groups"]["model_specific"] == []
     assert selection["case_groups"]["complete_profile"] == []
-    assert selection["record_count"] == 142
+    assert selection["record_count"] == 144
     assert len(selection_hash) == 64
 
 
@@ -193,6 +194,156 @@ def test_custom_selection_rejects_cross_group_overlap() -> None:
 
     with pytest.raises(ValueError, match="both generic and gemma4 model-specific"):
         _custom_selection(config, "google/gemma-4-31B-it")
+
+
+VISION_CASES = [
+    "regression_tool_images_across_two_rounds",
+    "regression_tool_images_in_order",
+    "regression_tool_images_multiple_per_result",
+    "regression_tool_images_out_of_order_reasoning_effort",
+    "regression_tool_images_out_of_order_response_format",
+    "regression_tool_images_parallel_three_mixed_counts",
+    "regression_tool_images_reverse_order",
+    "regression_tool_images_with_user_image",
+]
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "google/gemma-4-31B-it",
+        "z-ai/GLM-5.3-Flash",
+        "moonshotai/Kimi-K3",
+        "Qwen/Qwen3.6-35B-A3B",
+        "MiniMaxAI/MiniMax-M2.7",
+        "openai/gpt-oss-120b",
+    ],
+)
+def test_vision_cases_follow_the_declared_capability_not_the_model(model: str) -> None:
+    """Not every model accepts images: only a vision deployment selects them."""
+
+    profile, _ = _profile(DEFAULT_PROFILES, "qualification")
+    text_only, text_hash = _custom_selection(profile["custom"], model)
+    other, other_hash = _custom_selection(
+        profile["custom"], model, ("guided_reasoning_three_parsers",)
+    )
+    vision, vision_hash = _custom_selection(profile["custom"], model, ("vision",))
+
+    assert not set(VISION_CASES) & set(text_only["case_ids"])
+    assert text_only["case_groups"]["capability"] == []
+    assert text_only["applied_capabilities"] == []
+    assert (other, other_hash) == (text_only, text_hash)
+    assert vision["case_groups"]["capability"] == VISION_CASES
+    assert vision["applied_capabilities"] == ["vision"]
+    assert vision["case_ids"] == sorted((*text_only["case_ids"], *VISION_CASES))
+    assert vision["capability_record_count"] == 16
+    assert vision["record_count"] == text_only["record_count"] + 16
+    assert vision_hash != text_hash
+
+
+def test_text_only_selection_hashes_are_unchanged_by_capability_groups() -> None:
+    profile, _ = _profile(DEFAULT_PROFILES, "qualification")
+    without = {
+        key: value
+        for key, value in profile["custom"].items()
+        if key != "capability_cases"
+    }
+
+    for model in ("google/gemma-4-31B-it", "moonshotai/Kimi-K2.6"):
+        _, before = _custom_selection(without, model)
+        _, after = _custom_selection(profile["custom"], model)
+        assert after == before
+
+
+def test_complete_profiles_also_append_declared_capability_cases() -> None:
+    profile, _ = _profile(DEFAULT_PROFILES, "qualification")
+
+    text_only, _ = _custom_selection(profile["custom"], "meta-models/Muse-Glimmer-30B")
+    vision, _ = _custom_selection(
+        profile["custom"], "meta-models/Muse-Glimmer-30B", ("vision",)
+    )
+
+    assert text_only["resolved_case_profile"] == "muse_glimmer"
+    assert vision["case_groups"]["capability"] == VISION_CASES
+    assert vision["case_ids"] == sorted((*text_only["case_ids"], *VISION_CASES))
+
+
+@pytest.mark.parametrize(
+    ("group", "message"),
+    [
+        ("generic", "both generic and capability-gated"),
+        ("model_specific", "both glm5 model-specific and capability-gated"),
+    ],
+)
+def test_capability_cases_cannot_also_be_unconditional(
+    group: str, message: str
+) -> None:
+    profile, _ = _profile(DEFAULT_PROFILES, "qualification")
+    custom = profile["custom"]
+    if group == "generic":
+        config = {
+            **custom,
+            "capability_cases": {"vision": [custom["generic_cases"][0]]},
+        }
+    else:
+        config = {
+            **custom,
+            "capability_cases": {"vision": [custom["model_specific_cases"]["glm5"][0]]},
+        }
+
+    with pytest.raises(ValueError, match=message):
+        _custom_selection(config, "z-ai/GLM-5.3-Flash", ("vision",))
+
+
+@pytest.mark.parametrize(
+    ("contract", "message"),
+    [
+        ("[]", "request contract must be an object"),
+        ('{"capabilities": "vision"}', "capabilities must be a string list"),
+    ],
+)
+def test_contract_capabilities_reject_malformed_input(
+    contract: str, message: str
+) -> None:
+    with pytest.raises(ValueError, match=message):
+        _contract_capabilities(contract)
+
+
+def test_custom_dry_run_appends_declared_vision_matrix(tmp_path: Path) -> None:
+    output_dir = tmp_path / "custom-gemma4-vision"
+
+    exit_code = main(
+        [
+            "--suite",
+            "custom",
+            "--base-url",
+            "http://127.0.0.1:8000/v1",
+            "--model",
+            "google/gemma-4-31B-it",
+            "--runtime",
+            "dynamo-trtllm",
+            "--request-contract-json",
+            json.dumps(
+                {"enabled": {"enable_thinking": True}, "capabilities": ["vision"]}
+            ),
+            "--output-dir",
+            str(output_dir),
+            "--dry-run",
+        ]
+    )
+
+    assert exit_code == 0
+    result = json.loads((output_dir / "suite-result.json").read_text())
+    selection = json.loads((output_dir / "custom-case-ids.json").read_text())
+    command = result["artifacts"]["command"]
+    case_ids = command[command.index("--cases") + 1].split(",")
+    assert selection["case_ids"] == case_ids
+    assert set(VISION_CASES) <= set(case_ids)
+    assert selection["record_count"] == 160
+    assert result["coverage"]["resolved_case_count"] == 80
+    assert result["coverage"]["capability_case_count"] == 8
+    assert result["coverage"]["capability_record_count"] == 16
+    assert result["coverage"]["applied_capabilities"] == ["vision"]
 
 
 def test_bfcl_dry_run_writes_normalized_contract(tmp_path: Path) -> None:
@@ -463,16 +614,16 @@ def test_custom_dry_run_uses_realistic_qualification_matrix(tmp_path: Path) -> N
     assert command[1].endswith("benchmarks/tool_calling/custom_runner.py")
     assert "--case-profile" in command
     case_ids = command[command.index("--cases") + 1].split(",")
-    assert len(case_ids) == 71
+    assert len(case_ids) == 72
     assert "--exclude-cases" not in command
     assert command[command.index("--modes") + 1] == "nonstream,stream"
     selection = json.loads((output_dir / "custom-case-ids.json").read_text())
     assert selection["case_ids"] == case_ids
     assert selection["resolved_case_profile"] == "gemma4"
     assert selection["case_groups"]["model_specific"] == []
-    assert selection["record_count"] == 142
-    assert result["coverage"]["resolved_case_count"] == 71
-    assert result["coverage"]["generic_case_count"] == 71
+    assert selection["record_count"] == 144
+    assert result["coverage"]["resolved_case_count"] == 72
+    assert result["coverage"]["generic_case_count"] == 72
     assert result["coverage"]["model_specific_case_count"] == 0
     assert result["provenance"]["selection_hash"] == selection["selection_hash"]
 
@@ -505,11 +656,11 @@ def test_custom_dry_run_appends_model_specific_matrix(tmp_path: Path) -> None:
     case_ids = command[command.index("--cases") + 1].split(",")
     assert selection["resolved_case_profile"] == "kimi_k2"
     assert selection["case_ids"] == case_ids
-    assert len(selection["case_groups"]["generic"]) == 71
+    assert len(selection["case_groups"]["generic"]) == 72
     assert len(selection["case_groups"]["model_specific"]) == 2
-    assert selection["record_count"] == 146
-    assert result["coverage"]["resolved_case_count"] == 73
-    assert result["coverage"]["generic_case_count"] == 71
+    assert selection["record_count"] == 148
+    assert result["coverage"]["resolved_case_count"] == 74
+    assert result["coverage"]["generic_case_count"] == 72
     assert result["coverage"]["model_specific_case_count"] == 2
 
 
@@ -541,11 +692,11 @@ def test_muse_custom_dry_run_uses_complete_sampled_matrix(tmp_path: Path) -> Non
     case_ids = command[command.index("--cases") + 1].split(",")
     assert selection["resolved_case_profile"] == "muse_glimmer"
     assert selection["case_ids"] == case_ids
-    assert len(case_ids) == 74
-    assert selection["record_count"] == 148
+    assert len(case_ids) == 75
+    assert selection["record_count"] == 150
     assert command[command.index("--temperature") + 1] == "1.0"
     assert result["coverage"]["generic_case_count"] == 0
-    assert result["coverage"]["complete_profile_case_count"] == 74
+    assert result["coverage"]["complete_profile_case_count"] == 75
     assert result["coverage"]["resolved_temperature"] == 1.0
 
 
@@ -573,9 +724,9 @@ def test_custom_normalizes_the_complete_detailed_report(
                         "iterations": 1,
                     },
                     "summary": {
-                        "passed": 141,
+                        "passed": 143,
                         "failed": 1,
-                        "total": 142,
+                        "total": 144,
                         "failure_categories": {
                             "dynamo_api": 1,
                             "infrastructure": 0,
@@ -607,11 +758,11 @@ def test_custom_normalizes_the_complete_detailed_report(
     assert result["execution_status"] == "complete"
     assert result["verdict"] == "fail"
     assert result["summary"] == {
-        "passed": 141,
+        "passed": 143,
         "failed": 1,
-        "total": 142,
-        "completed": 142,
-        "score": 141 / 142,
+        "total": 144,
+        "completed": 144,
+        "score": 143 / 144,
         "failure_categories": {
             "dynamo_api": 1,
             "infrastructure": 0,
@@ -627,7 +778,7 @@ def test_custom_normalizes_the_complete_detailed_report(
         "serving_errors": 1,
     }
     assert result["coverage"]["resolved_case_profile"] == "gemma4"
-    assert result["coverage"]["resolved_case_count"] == 71
+    assert result["coverage"]["resolved_case_count"] == 72
     assert len(result["provenance"]["selection_hash"]) == 64
 
 
@@ -715,7 +866,7 @@ def test_custom_rejects_a_report_with_case_selection_drift(
                         "modes": ["nonstream", "stream"],
                         "iterations": 1,
                     },
-                    "summary": {"passed": 142, "failed": 0, "total": 142},
+                    "summary": {"passed": 144, "failed": 0, "total": 144},
                 }
             ),
             encoding="utf-8",

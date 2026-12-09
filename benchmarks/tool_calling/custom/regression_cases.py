@@ -15,7 +15,6 @@ from typing import Any, Callable
 _APIS = ("chat_completions", "responses")
 _QWEN_PROFILES = ("qwen3_coder", "qwen3_coder_xml")
 _MUSE_PROFILES = ("muse_glimmer", "muse_spark", "muse_spark_open")
-_VISION_PROFILES = ("kimi_k3", "glm5", "glm47")
 _CATALOG_TOKEN = "CATALOG_QUARTZ_73"
 _ALLOWED_REFS = (
     "https://github.com/ai-dynamo/dynamo/pull/18429",
@@ -25,6 +24,9 @@ _REGEX_REFS = ("https://github.com/ai-dynamo/dynamo/pull/17513",)
 _QWEN_REFS = ("https://github.com/ai-dynamo/frontend-crates/pull/570",)
 _MUSE_REFS = ("https://github.com/ai-dynamo/frontend-crates/pull/644",)
 _MEDIA_REFS = ("https://github.com/ai-dynamo/frontend-crates/pull/283",)
+_RESULT_ORDER_REFS = ("https://github.com/ai-dynamo/frontend-crates/pull/753",)
+_MEDIA_ORDER_REFS = (*_MEDIA_REFS, *_RESULT_ORDER_REFS)
+_RESULT_ORDER_ID = "followup_parallel_results_out_of_order"
 _QWEN_IDS = (
     "regression_qwen_auto_nonstrict_empty_arguments",
     "regression_qwen_escaped_ref_requires_arguments",
@@ -38,6 +40,11 @@ _VISION_IDS = (
     "regression_tool_images_in_order",
     "regression_tool_images_reverse_order",
     "regression_tool_images_multiple_per_result",
+    "regression_tool_images_parallel_three_mixed_counts",
+    "regression_tool_images_out_of_order_reasoning_effort",
+    "regression_tool_images_out_of_order_response_format",
+    "regression_tool_images_across_two_rounds",
+    "regression_tool_images_with_user_image",
 )
 
 
@@ -51,6 +58,7 @@ def common_regression_case_ids() -> tuple[str, ...]:
     ) + (
         "regression_auto_regex_fallback",
         "regression_nonstrict_regex_control",
+        _RESULT_ORDER_ID,
     )
 
 
@@ -58,14 +66,22 @@ def profile_regression_case_ids(profile: str) -> tuple[str, ...]:
     """Return family-only IDs; complete profiles also need the shared IDs."""
 
     if profile == "all":
-        return (*_QWEN_IDS, *_MUSE_IDS, *_VISION_IDS)
+        return (*_QWEN_IDS, *_MUSE_IDS)
     if profile in _QWEN_PROFILES:
         return _QWEN_IDS
     if profile in _MUSE_PROFILES:
         return _MUSE_IDS
-    if profile in _VISION_PROFILES:
-        return _VISION_IDS
     return ()
+
+
+def capability_regression_case_ids() -> dict[str, tuple[str, ...]]:
+    """Return IDs that every profile builds but only capable deployments select.
+
+    Not every model accepts images, so the verifier selects the vision group
+    only when the request contract declares the ``vision`` capability.
+    """
+
+    return {"vision": _VISION_IDS}
 
 
 def _function(
@@ -349,10 +365,17 @@ def _png_chunk(kind: bytes, payload: bytes) -> bytes:
     )
 
 
-@lru_cache(maxsize=3)
+_COLORS = {
+    "red": (255, 0, 0),
+    "green": (0, 255, 0),
+    "blue": (0, 0, 255),
+    "yellow": (255, 255, 0),
+}
+
+
+@lru_cache(maxsize=len(_COLORS))
 def _color_image_url(color: str) -> str:
-    colors = {"red": (255, 0, 0), "green": (0, 255, 0), "blue": (0, 0, 255)}
-    rgb = bytes(colors[color])
+    rgb = bytes(_COLORS[color])
     size = 96
     pixels = (b"\x00" + rgb * size) * size
     header = struct.pack(">IIBBBBB", size, size, 8, 2, 0, 0, 0)
@@ -433,22 +456,272 @@ def _media_identity_cases(case_factory: Callable[..., Any]) -> tuple[Any, ...]:
                 expected_json=expected,
                 required_capabilities=("vision",),
                 regression_refs=_MEDIA_REFS,
-                profiles=_VISION_PROFILES,
             )
         )
     return tuple(cases)
 
 
+def _reference_call(reference: str) -> dict[str, Any]:
+    name = reference.lower()
+    return {
+        "id": f"call_reference_{name}",
+        "type": "function",
+        "function": {"name": f"fetch_reference_{name}", "arguments": "{}"},
+    }
+
+
+def _labelled_images(reference: str, colors: list[str]) -> list[dict[str, Any]]:
+    """One text label for the owner, then its images in order."""
+
+    if not colors:
+        return [{"type": "text", "text": f"Reference {reference}: no image."}]
+    return [
+        {"type": "text", "text": f"Reference {reference}:"},
+        *(
+            {"type": "image_url", "image_url": {"url": _color_image_url(color)}}
+            for color in colors
+        ),
+    ]
+
+
+def _tool_result(reference: str, colors: list[str]) -> dict[str, Any]:
+    return {
+        "role": "tool",
+        "tool_call_id": _reference_call(reference)["id"],
+        "content": _labelled_images(reference, colors),
+    }
+
+
+def _parallel_results_case(case_factory: Callable[..., Any]) -> Any:
+    """Text-only results out of call order, for every model.
+
+    Out-of-order histories take the frontend's per-request ordering path for
+    any chat template, image or not. Each result names its reference in its
+    own text, so templates that do not render tool call IDs stay answerable;
+    a lost, duplicated or rejected result still fails.
+    """
+
+    codes = {"A": "MAPLE-58", "B": "COBALT-14", "C": "LINEN-92"}
+    calls = [
+        {
+            "id": f"call_lookup_{reference.lower()}",
+            "type": "function",
+            "function": {
+                "name": "lookup_reference",
+                "arguments": json.dumps({"reference": reference}),
+            },
+        }
+        for reference in codes
+    ]
+    results = [
+        {
+            "role": "tool",
+            "tool_call_id": f"call_lookup_{reference.lower()}",
+            "content": f"Reference {reference}: code {codes[reference]}",
+        }
+        for reference in ("C", "A", "B")
+    ]
+    return case_factory(
+        case_id=_RESULT_ORDER_ID,
+        description="three parallel text results arrive rotated; every result reaches the model",
+        messages=(
+            {
+                "role": "user",
+                "content": (
+                    "Look up references A, B and C. After all results, reply only "
+                    'with a JSON object shaped {"A":"...","B":"...","C":"..."} '
+                    "mapping each reference to its code. Match references using "
+                    "the tool call IDs."
+                ),
+            },
+            {"role": "assistant", "content": None, "tool_calls": calls},
+            *results,
+        ),
+        tools=(
+            _function(
+                "lookup_reference",
+                {
+                    "type": "object",
+                    "properties": {"reference": {"type": "string"}},
+                    "required": ["reference"],
+                },
+                description="Look up the code for one reference.",
+            ),
+        ),
+        tool_choice="auto",
+        expected_finish_reasons=("stop",),
+        expect_no_tool_calls=True,
+        min_tool_calls=0,
+        expected_json=codes,
+        regression_refs=_RESULT_ORDER_REFS,
+    )
+
+
+def _media_order_cases(case_factory: Callable[..., Any]) -> tuple[Any, ...]:
+    """Tool-result images under the conditions that broke rendered media order.
+
+    Each image's owner is named by a text label in its own message, so a
+    template that reorders tool results (GLM-5.3-Flash sorts them into call
+    order) must move the images with them. A template that drops tool-result
+    image slots fails with an engine error instead of a wrong answer.
+    """
+
+    def instructions(fetch: str, references: str) -> str:
+        shape = "{" + ",".join(f'"{reference}":[...]' for reference in references) + "}"
+        return (
+            f"{fetch} After all results, report each reference's solid image "
+            "colors in image order. Reply only with a JSON object shaped "
+            f"{shape}, using lowercase English color names and an empty list "
+            "for a reference without images. Match references using the tool "
+            "call IDs."
+        )
+
+    def calls(references: str) -> dict[str, Any]:
+        return {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [_reference_call(reference) for reference in references],
+        }
+
+    three = {"A": ["blue"], "B": [], "C": ["red", "green"]}
+    two = {"A": ["red", "green"], "B": ["blue"]}
+    scenarios: tuple[tuple[str, str, tuple[dict[str, Any], ...], dict, dict], ...] = (
+        (
+            _VISION_IDS[3],
+            "three parallel results arrive rotated with two, one and no images",
+            (
+                {
+                    "role": "user",
+                    "content": instructions("Fetch references A, B and C.", "ABC"),
+                },
+                calls("ABC"),
+                _tool_result("C", three["C"]),
+                _tool_result("A", three["A"]),
+                _tool_result("B", three["B"]),
+            ),
+            three,
+            {},
+        ),
+        (
+            _VISION_IDS[4],
+            "reversed results with reasoning_effort, which reaches the template as arguments",
+            (
+                {
+                    "role": "user",
+                    "content": instructions("Fetch references A and B.", "AB"),
+                },
+                calls("AB"),
+                _tool_result("B", two["B"]),
+                _tool_result("A", two["A"]),
+            ),
+            two,
+            # A top-level field every OpenAI client may send; the frontend turns
+            # it into chat-template arguments, so no model-specific kwargs here.
+            {"reasoning_effort": "low"},
+        ),
+        (
+            _VISION_IDS[5],
+            "out-of-order results with response_format in the template context",
+            (
+                {
+                    "role": "user",
+                    "content": instructions("Fetch references A, B and C.", "ABC"),
+                },
+                calls("ABC"),
+                _tool_result("B", three["B"]),
+                _tool_result("C", three["C"]),
+                _tool_result("A", three["A"]),
+            ),
+            three,
+            {"response_format": {"type": "json_object"}},
+        ),
+        (
+            _VISION_IDS[6],
+            "an in-order round followed by a reversed parallel round",
+            (
+                {
+                    "role": "user",
+                    "content": instructions(
+                        "Fetch reference A first, then references B and C.", "ABC"
+                    ),
+                },
+                calls("A"),
+                _tool_result("A", ["red"]),
+                calls("BC"),
+                _tool_result("C", ["green"]),
+                _tool_result("B", ["blue"]),
+            ),
+            {"A": ["red"], "B": ["blue"], "C": ["green"]},
+            {},
+        ),
+        (
+            _VISION_IDS[7],
+            "a user image precedes reversed tool-result images",
+            (
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": instructions(
+                                "The image below is reference U. Fetch references "
+                                "A and B.",
+                                "UAB",
+                            ),
+                        },
+                        *_labelled_images("U", ["yellow"]),
+                    ],
+                },
+                calls("AB"),
+                _tool_result("B", two["B"]),
+                _tool_result("A", two["A"]),
+            ),
+            {"U": ["yellow"], **two},
+            {},
+        ),
+    )
+    tools = tuple(
+        _function(f"fetch_reference_{reference}", {"type": "object", "properties": {}})
+        for reference in "abc"
+    )
+    return tuple(
+        case_factory(
+            case_id=case_id,
+            description=f"tool-result images keep their owners: {description}",
+            messages=messages,
+            tools=tools,
+            tool_choice="none",
+            expected_finish_reasons=("stop",),
+            expect_no_tool_calls=True,
+            min_tool_calls=0,
+            exact_tool_calls=0,
+            expected_json=expected,
+            required_capabilities=("vision",),
+            regression_refs=_MEDIA_ORDER_REFS,
+            **({"request_overrides": overrides} if overrides else {}),
+        )
+        for case_id, description, messages, expected, overrides in scenarios
+    )
+
+
 def build_regression_cases(
     case_factory: Callable[..., Any], profile: str = "generic"
 ) -> tuple[Any, ...]:
-    """Build shared cases and only the family regressions the profile can reach."""
+    """Build shared cases and only the family regressions the profile can reach.
 
-    cases = [*_allowed_cases(case_factory), *_regex_cases(case_factory)]
+    Vision cases are built for every profile: the verifier selects them by the
+    deployment's declared capability, not by model family.
+    """
+
+    cases = [
+        *_allowed_cases(case_factory),
+        *_regex_cases(case_factory),
+        _parallel_results_case(case_factory),
+    ]
     if profile == "all" or profile in _QWEN_PROFILES:
         cases.extend(_empty_argument_cases(case_factory))
     if profile == "all" or profile in _MUSE_PROFILES:
         cases.extend(_string_cases(case_factory))
-    if profile == "all" or profile in _VISION_PROFILES:
-        cases.extend(_media_identity_cases(case_factory))
+    cases.extend(_media_identity_cases(case_factory))
+    cases.extend(_media_order_cases(case_factory))
     return tuple(cases)

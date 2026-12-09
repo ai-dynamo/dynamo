@@ -33,7 +33,7 @@ benchmark scores.
 
 | Suite | Fixed coverage | Target |
 |---|---:|---:|
-| Custom | 71 generic cases in streaming and nonstreaming modes, plus matching model-specific cases or a complete model profile | 10–12 min |
+| Custom | 72 generic cases in streaming and nonstreaming modes, plus matching model-specific cases or a complete model profile | 10–12 min |
 | BFCL | 50 BFCL v3 cases across 8 categories | 3–5 min |
 | tau2 | 9 tasks: 3 each from airline, retail, and telecom | 10–12 min |
 
@@ -57,20 +57,29 @@ python3 -m pip install -r benchmarks/tool_calling/requirements.txt
 
 These dependencies are also declared in the benchmark and CPU-test dependencies.
 
-The shared regression definitions in `custom/regression_cases.py` add ten
-generic cases and eight distinct family cases. Complete profiles append these
-definitions too; they do not silently replace them with their original JSON
-selection.
+The shared regression definitions in `custom/regression_cases.py` add eleven
+generic cases, five distinct family cases, and eight vision cases selected by
+capability. Complete profiles append these definitions too; they do not
+silently replace them with their original JSON selection.
 
 | Regression group | Cases | Source |
 |---|---|---|
 | Allowed tool catalog and selection | `auto`/`required` catalog visibility, text-only `auto`, unknown selection; Chat and Responses | dynamo #18429, #18496 |
 | Argument schemas and framing | Automatic regex fallback and non-strict control; Qwen empty calls and escaped references; Muse decoded string lengths and delimiter data | dynamo #17513; frontend-crates #570, #644 |
-| Tool-result image identity | Seeded call history with ordered/reversed results and multiple images in one result | frontend-crates #283 |
+| Tool results out of call order | Three parallel text results arrive rotated; every result must reach the model. Runs for every model, since the frontend's per-request ordering path applies to any chat template | frontend-crates #753 |
+| Tool-result image ownership (`vision` capability) | Seeded call history with ordered/reversed results and multiple images in one result; three parallel results arriving rotated with two, one and no images; reversed results with `reasoning_effort` and with `response_format`, which reach the chat template; an in-order round followed by a reversed parallel round; a user image before reversed tool-result images | frontend-crates #283, #753 |
 
-Qualification selects 71 generic cases, 73 for Kimi K2, 74 for Kimi K3,
-79 for GLM, 76 for MiniMax M2, 73 for the inline Qwen Coder profile, 74 for
-complete Muse, and 75 for complete Qwen XML. Each case runs in both modes.
+Each image case labels every image's owner with text in the owner's own
+message and asks for the colors per owner, so it fails when a template that
+reorders tool results leaves the images behind, and when an engine rejects
+tool-result images that the template rendered no slot for. No case needs
+family-specific template arguments, and each request carries at most four
+images.
+
+Qualification selects 72 generic cases, 74 for Kimi K2, 77 for GLM, 77 for
+MiniMax M2, 74 for the inline Qwen Coder profile, 75 for complete Muse, and 76
+for complete Qwen XML. A deployment that declares `vision` adds the eight image
+cases to any of these. Each case runs in both modes.
 A model is not required to generate
 multiple calls just because parallel calls are permitted; image-order cases
 start with fixed historical call IDs.
@@ -90,8 +99,13 @@ checks; `strict:false` and patterns deliberately relaxed by automatic guidance
 are not silently promoted to strict requirements. Global schema mode `off`
 disables enforcement attribution, while retaining argument-quality checks.
 
-Vision cases require an explicit `vision` deployment capability. Pass deployment
-metadata through the existing request contract, for example:
+Not every model accepts images, so vision cases are selected by deployment
+capability rather than by model family. `capability_cases.vision` in
+`e2e_verifier/profiles.json` lists them; the verifier appends that group to any
+profile's selection, including complete profiles, only when the request
+contract declares `vision`. Text-only deployments neither select nor dispatch
+them, and their selection hashes are unchanged. Pass deployment metadata
+through the existing request contract, for example:
 
 ```json
 {
@@ -109,8 +123,9 @@ metadata through the existing request contract, for example:
 ```
 
 These fields record the deployment contract supplied by the caller; the verifier
-does not independently inspect the running image. Missing required capabilities
-produce an explicit inconclusive record without dispatch, never a passing case.
+does not independently inspect the running image. A case run directly (outside
+the verifier) without its required capability produces an explicit
+inconclusive record without dispatch, never a passing case.
 Catalog-token retrieval, exact argument copying and image understanding remain
 semantic checks. Keep deterministic Rust renderer/parser regressions alongside
 these live diagnostics when attributing a semantic failure to Dynamo.
@@ -129,7 +144,7 @@ Five additional cases in `custom/guided_output_cases.py` cover
 and the proposed fix in [#18718](https://github.com/ai-dynamo/dynamo/pull/18718).
 They exercise top-level `guided_json`, `guided_choice`, `guided_regex`,
 `guided_grammar`, and one equivalent `response_format` control. Together with
-the eighteen cases above, the regression additions contain 23 distinct cases.
+the 24 cases above, the regression additions contain 29 distinct cases.
 Only GLM and MiniMax M2 qualification profiles add these five cases, each in
 streaming and nonstreaming mode.
 
@@ -207,7 +222,7 @@ first one in the table order raised by an error of that category.
 ```mermaid
 flowchart LR
     M[Served model ID] --> P[Resolve model profile]
-    G[71 generic cases] --> S[Exact selection]
+    G[72 generic cases] --> S[Exact selection]
     P --> X[Matching model-specific cases]
     X --> S
     P --> F[Optional complete model profile]
