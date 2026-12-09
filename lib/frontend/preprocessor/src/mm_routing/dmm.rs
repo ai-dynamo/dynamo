@@ -3,33 +3,36 @@
 
 //! Image routing counts from the `dynamo-multimodal` family planners.
 
-use std::path::Path;
+use std::{path::Path, sync::Arc};
 
 use anyhow::{Context, Result, bail};
 use dynamo_multimodal::MmError;
 use dynamo_multimodal::models::glm5_next::{Glm5NextImageSpec, Glm5NextProcessor};
 use dynamo_multimodal::models::kimi_k3::KimiK3Processor;
 use dynamo_multimodal::models::kimi_k25::KimiK25Processor;
-use dynamo_multimodal::models::nemotron_vl::{NemotronVlProcessor, NemotronVlSpec};
+use dynamo_multimodal::models::nemotron_vl::{
+    NemotronVlProcessor, NemotronVlVideo, VLLM_VIDEO_MARKER,
+};
 use dynamo_multimodal::models::qwen_vl::{QwenVlMedia, QwenVlProcessor};
 use dynamo_multimodal::processor::{
-    ExpansionPart, MediaMetadata, MmFamilyProcessor, Segment, TextEncoder,
+    ExpansionPart, MediaMetadata, MmFamilyProcessor, Segment, TextEncoder, TokenLayout,
 };
 use dynamo_multimodal::registry::{ProcessorSpec, spec_from_model_dir};
 
 use dynamo_frontend_protocols::TokenIdType;
-use dynamo_tokenizers::traits::Tokenizer;
+use dynamo_tokenizers::{EncodeSegment, Encoding, traits::Tokenizer};
 
 use super::image::{ImagePromptKind, ImageRoutingRuntime};
 use super::inkling2::Inkling2Planner;
+use super::{VideoRoutingInput, VideoRoutingReplacement};
 
 enum Planner {
-    QwenVl(Box<QwenVlProcessor>),
+    /// A family that lays out images from their sizes alone.
+    Family(Box<dyn MmFamilyProcessor>),
+    /// Its layout encodes each image's size with the host tokenizer.
     KimiK3(Box<KimiK3Processor>),
-    KimiK25(Box<KimiK25Processor>),
-    Glm5Next(Box<Glm5NextProcessor>),
-    /// Each request plans with its own context budget, so this keeps the spec.
-    NemotronVl(Box<NemotronVlSpec>),
+    /// Each request plans with its own context length.
+    NemotronVl(Box<NemotronVlProcessor>),
     /// `dynamo-multimodal` has no Inkling 2 planner.
     Inkling2(Box<Inkling2Planner>),
 }
@@ -79,20 +82,16 @@ impl ImageRoutingProcessor {
         let image_token_id = TokenIdType::try_from(spec.model_facts()?.token_ids.image)
             .context("mm-routing: image token id is negative")?;
         let planner = match spec {
-            ProcessorSpec::QwenVl(spec) => Planner::QwenVl(Box::new(QwenVlProcessor::new(spec)?)),
+            ProcessorSpec::QwenVl(spec) => Planner::Family(Box::new(QwenVlProcessor::new(spec)?)),
             ProcessorSpec::KimiK3(spec) => Planner::KimiK3(Box::new(KimiK3Processor::new(spec)?)),
-            ProcessorSpec::KimiK25(spec) => {
-                Planner::KimiK25(Box::new(KimiK25Processor::new(spec)?))
-            }
+            ProcessorSpec::KimiK25(spec) => Planner::Family(Box::new(KimiK25Processor::new(spec)?)),
             // The pixel knobs of a full checkpoint select Glm5NextImage; routing needs only its planner.
             ProcessorSpec::Glm5Next(spec)
             | ProcessorSpec::Glm5NextImage(Glm5NextImageSpec { planner: spec, .. }) => {
-                Planner::Glm5Next(Box::new(Glm5NextProcessor::new(spec)?))
+                Planner::Family(Box::new(Glm5NextProcessor::new(spec)?))
             }
             ProcessorSpec::NemotronVlVllm(spec) => {
-                // Refuse an unplannable spec at startup, not on the first request.
-                NemotronVlProcessor::vllm(spec.clone())?;
-                Planner::NemotronVl(Box::new(spec))
+                Planner::NemotronVl(Box::new(NemotronVlProcessor::vllm(spec)?))
             }
             _ => bail!(
                 "mm-routing: model_id={model_id:?} resolves to a dynamo-multimodal family that routing does not plan"
@@ -126,12 +125,9 @@ impl ImageRoutingProcessor {
     pub fn count_tokens(&self, width: u32, height: u32) -> Result<usize> {
         let image = MediaMetadata::Image { width, height };
         Ok(match &self.planner {
-            Planner::QwenVl(processor) => processor.num_media_tokens(&image)?,
-            // The routing layout encodes the size header itself, so the count is
-            // the plan's pad run.
+            Planner::Family(processor) => processor.num_media_tokens(&image)?,
+            // The pad run alone: the size header is text.
             Planner::KimiK3(processor) => processor.plan(width, height)?.num_tokens,
-            Planner::KimiK25(processor) => processor.num_media_tokens(&image)?,
-            Planner::Glm5Next(processor) => processor.num_media_tokens(&image)?,
             // One image outside a request has no context budget.
             Planner::NemotronVl(_) => {
                 self.count_tokens_for_images(&[(width, height)], u32::MAX as usize)?[0]
@@ -141,14 +137,14 @@ impl ImageRoutingProcessor {
     }
 
     /// Return backend-exact image counts for one request. Nemotron shares the
-    /// remaining context budget across the image batch; other families count
-    /// each image independently.
+    /// context budget across the image batch; other families count each image
+    /// independently.
     pub fn count_tokens_for_images(
         &self,
         dimensions: &[(u32, u32)],
         max_model_len: usize,
     ) -> Result<Vec<usize>> {
-        let Planner::NemotronVl(spec) = &self.planner else {
+        let Planner::NemotronVl(processor) = &self.planner else {
             return dimensions
                 .iter()
                 .map(|&(width, height)| self.count_tokens(width, height))
@@ -157,8 +153,8 @@ impl ImageRoutingProcessor {
         if dimensions.is_empty() {
             return Ok(Vec::new());
         }
-        Ok(nemotron_vllm(spec, max_model_len)?
-            .plan_images(&[], dimensions)?
+        Ok(processor
+            .plan_images_with_context(&[], dimensions, nemotron_context(max_model_len)?)?
             .into_iter()
             .map(|plan| plan.num_image_tokens as usize)
             .collect())
@@ -171,12 +167,13 @@ impl ImageRoutingProcessor {
     }
 
     /// Each image's expansion, in prompt order, from the family's token
-    /// layout of `input_ids`.
+    /// layout of `input_ids`. `tokenizer` encodes the text of an expansion.
     pub(crate) fn image_parts(
         &self,
         input_ids: &[TokenIdType],
         dimensions: &[(u32, u32)],
         max_model_len: usize,
+        tokenizer: &dyn Tokenizer,
     ) -> Result<Vec<Vec<ImagePart>>> {
         let ids = input_ids
             .iter()
@@ -188,27 +185,20 @@ impl ImageRoutingProcessor {
             .map(|&(width, height)| MediaMetadata::Image { width, height })
             .collect();
         let layout = match &self.planner {
-            Planner::QwenVl(processor) => {
-                let items: Vec<_> = dimensions
-                    .iter()
-                    .map(|&(width, height)| QwenVlMedia::Image { width, height })
-                    .collect();
-                processor.video_layout(&ids, &items, &NoText)?
+            Planner::Family(processor) => processor.layout_from_metadata(&ids, &media)?,
+            Planner::KimiK3(processor) => {
+                processor.layout_from_metadata_with_text(&ids, &media, &ControlText(tokenizer))?
             }
-            // Kimi-K3: the frontend wraps this pad run in the size header, whose
-            // ids dynamo-multimodal reads from a table the checkpoint lacks.
-            Planner::KimiK3(_) | Planner::Inkling2(_) => {
+            Planner::NemotronVl(processor) => {
+                processor.layout_with_context(&ids, &media, nemotron_context(max_model_len)?)?
+            }
+            Planner::Inkling2(_) => {
                 return dimensions
                     .iter()
                     .map(|&(width, height)| {
                         Ok(vec![ImagePart::Features(self.count_tokens(width, height)?)])
                     })
                     .collect();
-            }
-            Planner::KimiK25(processor) => processor.layout_from_metadata(&ids, &media)?,
-            Planner::Glm5Next(processor) => processor.layout_from_metadata(&ids, &media)?,
-            Planner::NemotronVl(spec) => {
-                nemotron_vllm(spec, max_model_len)?.layout_from_metadata(&ids, &media)?
             }
         };
         let parts = layout
@@ -249,16 +239,8 @@ impl ImageRoutingProcessor {
 
 /// vLLM's native Generate path plans images with dummy "<image>" text, which
 /// Nemotron strips, so the image batch gets the whole context.
-fn nemotron_vllm(spec: &NemotronVlSpec, max_model_len: usize) -> Result<NemotronVlProcessor> {
-    anyhow::ensure!(
-        max_model_len >= 4,
-        "context length leaves no room for Nemotron image tokens"
-    );
-    Ok(NemotronVlProcessor::vllm(NemotronVlSpec {
-        max_model_len: u32::try_from(max_model_len)
-            .context("Nemotron context length exceeds u32")?,
-        ..spec.clone()
-    })?)
+fn nemotron_context(max_model_len: usize) -> Result<u32> {
+    u32::try_from(max_model_len).context("Nemotron context length exceeds u32")
 }
 
 fn image_part(part: ExpansionPart) -> Result<ImagePart> {
@@ -274,14 +256,15 @@ fn image_part(part: ExpansionPart) -> Result<ImagePart> {
     })
 }
 
-/// An image layout reads no text.
-struct NoText;
+/// Kimi-K3's size header: each control token in it encodes to its id.
+struct ControlText<'a>(&'a dyn Tokenizer);
 
-impl TextEncoder for NoText {
-    fn encode(&self, _text: &str) -> dynamo_multimodal::Result<Vec<i32>> {
-        Err(MmError::unsupported(
-            "mm-routing: an image layout encodes no text",
-        ))
+impl TextEncoder for ControlText<'_> {
+    fn encode(&self, text: &str) -> dynamo_multimodal::Result<Vec<i32>> {
+        text_ids(
+            self.0.encode_segments(&[EncodeSegment::new(text, true)]),
+            text,
+        )
     }
 }
 
@@ -338,52 +321,134 @@ impl DmmQwenVideo {
             }],
             &TokenizerText(tokenizer),
         )?;
-        let mut tokens = Vec::new();
-        for segment in layout.segments {
-            let Segment::Media { expansion, .. } = segment else {
-                bail!("mm-routing: Qwen video layout holds text outside the placeholder");
-            };
-            for part in expansion {
-                match part {
-                    ExpansionPart::Feature { id, n } => {
-                        tokens.extend(std::iter::repeat_n(id as TokenIdType, n));
-                    }
-                    ExpansionPart::Literal(ids) => {
-                        tokens.extend(ids.into_iter().map(|id| id as TokenIdType));
-                    }
-                    _ => bail!("mm-routing: unknown Qwen video expansion part"),
+        layout_tokens(layout)
+    }
+}
+
+/// vLLM's video expansion for Nemotron 3 Nano Omni, fit to the chat template.
+pub(super) struct DmmNemotronVideo {
+    processor: Box<NemotronVlProcessor>,
+    image_token_id: TokenIdType,
+    target_tokens: Vec<TokenIdType>,
+    trailing_tokens: Vec<TokenIdType>,
+    tokenizer: Arc<dyn Tokenizer>,
+}
+
+impl DmmNemotronVideo {
+    /// `pruning_rate` is the worker's `--video-pruning-rate`.
+    pub(super) fn try_new(
+        model_dir: &Path,
+        tokenizer: Arc<dyn Tokenizer>,
+        pruning_rate: f64,
+    ) -> Result<Self> {
+        let ProcessorSpec::NemotronVlVllm(mut spec) = spec_from_model_dir(model_dir)
+            .context("mm-routing: failed to resolve the Nemotron video processor configuration")?
+        else {
+            bail!("mm-routing: config.json does not resolve to a Nemotron Nano Omni processor");
+        };
+        let video = spec.video.as_mut().context(
+            "mm-routing: dynamo-multimodal resolves no Nemotron video processor for this checkpoint",
+        )?;
+        video.pruning_rate = pruning_rate;
+        let encode = |text: &str| -> Result<Vec<TokenIdType>> {
+            let ids = tokenizer.encode(text)?.token_ids().to_vec();
+            anyhow::ensure!(
+                !ids.is_empty(),
+                "mm-routing: Nemotron {text:?} tokenized to an empty sequence"
+            );
+            Ok(ids)
+        };
+        // Transformers' multimodal chat normalization emits each media marker
+        // followed by a newline. `<video>` is not an atomic Nemotron token, so
+        // that boundary changes its final token ID and is part of the target.
+        let target_tokens = encode(&format!("{}\n", video.placeholder))?;
+        let trailing_tokens = encode("\n")?;
+        Ok(Self {
+            image_token_id: TokenIdType::try_from(spec.image_token_id)
+                .context("mm-routing: Nemotron image token id is negative")?,
+            processor: Box::new(NemotronVlProcessor::vllm(spec)?),
+            target_tokens,
+            trailing_tokens,
+            tokenizer,
+        })
+    }
+
+    pub(super) fn build_replacement(
+        &self,
+        input: &VideoRoutingInput<'_>,
+    ) -> Result<VideoRoutingReplacement> {
+        let layout = self.processor.video_layout(
+            &[VLLM_VIDEO_MARKER],
+            &[NemotronVlVideo {
+                width: input.width,
+                height: input.height,
+                frame_indices: &input.frame_indices()?,
+                fps: input.source_fps,
+            }],
+            &TokenizerText(self.tokenizer.as_ref()),
+        )?;
+        let mut replacement_tokens = layout_tokens(layout)?;
+        replacement_tokens.extend_from_slice(&self.trailing_tokens);
+        Ok(VideoRoutingReplacement {
+            placeholder_token_id: self.image_token_id,
+            // vLLM expands both Nemotron images and videos with <image>. Keep
+            // the existing image-run event normalizer for mixed-version safety.
+            event_video_token_id: None,
+            target_tokens: self.target_tokens.clone(),
+            replacement_tokens,
+        })
+    }
+}
+
+/// The tokens of a layout whose prompt is one video placeholder.
+fn layout_tokens(layout: TokenLayout) -> Result<Vec<TokenIdType>> {
+    let mut tokens = Vec::new();
+    for segment in layout.segments {
+        let Segment::Media { expansion, .. } = segment else {
+            bail!("mm-routing: video layout holds text outside the placeholder");
+        };
+        for part in expansion {
+            match part {
+                ExpansionPart::Feature { id, n } => {
+                    tokens.extend(std::iter::repeat_n(id as TokenIdType, n));
                 }
+                ExpansionPart::Literal(ids) => {
+                    tokens.extend(ids.into_iter().map(|id| id as TokenIdType));
+                }
+                _ => bail!("mm-routing: unknown video expansion part"),
             }
         }
-        Ok(tokens)
     }
+    Ok(tokens)
 }
 
 struct TokenizerText<'a>(&'a dyn Tokenizer);
 
 impl TextEncoder for TokenizerText<'_> {
     fn encode(&self, text: &str) -> dynamo_multimodal::Result<Vec<i32>> {
-        let encoding = self.0.encode(text).map_err(|error| {
-            MmError::invalid_input(format!(
-                "mm-routing: failed to tokenize Qwen video timestamp {text:?}: {error}"
-            ))
-        })?;
-        encoding
-            .token_ids()
-            .iter()
-            .map(|&id| {
-                i32::try_from(id)
-                    .map_err(|_| MmError::invalid_input("mm-routing: token id exceeds i32"))
-            })
-            .collect()
+        text_ids(self.0.encode(text), text)
     }
+}
+
+fn text_ids(encoding: anyhow::Result<Encoding>, text: &str) -> dynamo_multimodal::Result<Vec<i32>> {
+    let encoding = encoding.map_err(|error| {
+        MmError::invalid_input(format!("mm-routing: failed to tokenize {text:?}: {error}"))
+    })?;
+    encoding
+        .token_ids()
+        .iter()
+        .map(|&id| {
+            i32::try_from(id)
+                .map_err(|_| MmError::invalid_input("mm-routing: token id exceeds i32"))
+        })
+        .collect()
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
     use crate::mm_routing::image::resolve_exact_routing_image_token_id;
-    use crate::mm_routing::nemotron;
+    use dynamo_tokenizers::traits::DecodeResult;
 
     fn write_json(dir: &Path, name: &str, value: &serde_json::Value) {
         std::fs::write(dir.join(name), value.to_string()).unwrap();
@@ -500,22 +565,25 @@ pub(crate) mod tests {
             dir,
             "config.json",
             &serde_json::json!({
-                "architectures": [nemotron::MODEL_TYPE],
-                "model_type": nemotron::MODEL_TYPE,
+                "architectures": ["NemotronH_Nano_Omni_Reasoning_V3"],
+                "model_type": "NemotronH_Nano_Omni_Reasoning_V3",
                 "patch_size": 16,
                 "downsample_ratio": 0.5,
                 "norm_mean": [0.48145466, 0.4578275, 0.40821073],
                 "norm_std": [0.26862954, 0.26130258, 0.27577711],
-                "img_context_token": nemotron::IMAGE_CONTEXT,
+                "img_context_token": "<image>",
                 "img_context_token_id": 18,
-                "img_start_token": nemotron::IMAGE_START,
-                "img_end_token": nemotron::IMAGE_END,
+                "img_start_token": "<img>",
+                "img_end_token": "</img>",
                 "llm_config": {"max_position_embeddings": 262144},
                 "vision_config": {
                     "args": {
                         "min_num_patches": 1024,
                         "max_num_patches": 13312
-                    }
+                    },
+                    "video_target_num_patches": 1024,
+                    "video_maintain_aspect_ratio": true,
+                    "video_temporal_patch_size": 2
                 }
             }),
         );
@@ -535,12 +603,67 @@ pub(crate) mod tests {
             dir,
             "tokenizer.json",
             &serde_json::json!({"added_tokens": [
-                {"id": 18, "content": nemotron::IMAGE_CONTEXT},
-                {"id": 19, "content": nemotron::IMAGE_START},
-                {"id": 20, "content": nemotron::IMAGE_END}
+                {"id": 18, "content": "<image>"},
+                {"id": 19, "content": "<img>"},
+                {"id": 20, "content": "</img>"}
             ]}),
         );
     }
+
+    /// Encodes plain text byte by byte at 1000 + byte. A segment that allows
+    /// special tokens also reads the Kimi-K3 and Nemotron control tokens.
+    pub(crate) struct RoutingTestTokenizer;
+
+    impl dynamo_tokenizers::traits::Encoder for RoutingTestTokenizer {
+        fn encode(&self, input: &str) -> anyhow::Result<Encoding> {
+            self.encode_segments(&[EncodeSegment::new(input, false)])
+        }
+
+        fn encode_batch(&self, inputs: &[&str]) -> anyhow::Result<Vec<Encoding>> {
+            inputs.iter().map(|input| self.encode(input)).collect()
+        }
+
+        fn encode_segments(&self, segments: &[EncodeSegment<'_>]) -> anyhow::Result<Encoding> {
+            const CONTROLS: [(&str, u32); 6] = [
+                ("<|media_begin|>", 163602),
+                ("<|media_content|>", 163603),
+                ("<|media_end|>", 163604),
+                ("<image>", 18),
+                ("<img>", 19),
+                ("</img>", 20),
+            ];
+            let mut ids = Vec::new();
+            for segment in segments {
+                let mut rest = segment.text;
+                while !rest.is_empty() {
+                    let control = CONTROLS
+                        .iter()
+                        .find(|(token, _)| segment.allow_special && rest.starts_with(token));
+                    let (id, len) = match control {
+                        Some(&(token, id)) => (id, token.len()),
+                        None => (1000 + u32::from(rest.as_bytes()[0]), 1),
+                    };
+                    ids.push(id);
+                    rest = &rest[len..];
+                }
+            }
+            Ok(Encoding::Sp(ids))
+        }
+    }
+
+    impl dynamo_tokenizers::traits::Decoder for RoutingTestTokenizer {
+        fn decode(
+            &self,
+            _token_ids: &[u32],
+            _skip_special_tokens: bool,
+        ) -> anyhow::Result<dynamo_tokenizers::traits::DecodeResult> {
+            Ok(dynamo_tokenizers::traits::DecodeResult::Complete(
+                String::new(),
+            ))
+        }
+    }
+
+    impl Tokenizer for RoutingTestTokenizer {}
 
     fn counter(dir: &Path) -> ImageRoutingProcessor {
         ImageRoutingProcessor::try_new("/models/internal-checkpoint", dir).unwrap()
@@ -870,7 +993,12 @@ pub(crate) mod tests {
             let processor = counter(dir);
             for pair in sizes.windows(2) {
                 let parts = processor
-                    .image_parts(&[7, placeholder, 8, placeholder, 9], pair, 16384)
+                    .image_parts(
+                        &[7, placeholder, 8, placeholder, 9],
+                        pair,
+                        16384,
+                        &RoutingTestTokenizer,
+                    )
                     .unwrap();
                 let expected: Vec<_> = processor
                     .count_tokens_for_images(pair, 16384)
@@ -887,7 +1015,11 @@ pub(crate) mod tests {
                     .collect();
                 assert_eq!(parts, expected, "{} {pair:?}", dir.display());
             }
-            assert!(processor.image_parts(&[7, 8], &sizes[..1], 16384).is_err());
+            assert!(
+                processor
+                    .image_parts(&[7, 8], &sizes[..1], 16384, &RoutingTestTokenizer)
+                    .is_err()
+            );
         }
     }
 
@@ -897,11 +1029,16 @@ pub(crate) mod tests {
         let processor = counter(dir.path());
         let image = [(448, 448)];
         processor
-            .image_parts(&[7, 154830, 154854, 154831, 8], &image, 4096)
+            .image_parts(
+                &[7, 154830, 154854, 154831, 8],
+                &image,
+                4096,
+                &RoutingTestTokenizer,
+            )
             .unwrap();
         assert!(
             processor
-                .image_parts(&[154854, 154855], &image, 4096)
+                .image_parts(&[154854, 154855], &image, 4096, &RoutingTestTokenizer)
                 .is_err()
         );
     }
@@ -919,5 +1056,129 @@ pub(crate) mod tests {
             resolve_exact_routing_image_token_id("custom-checkpoint", dir.path()),
             None
         );
+    }
+
+    struct NemotronVideoTokenizer;
+
+    impl dynamo_tokenizers::traits::Encoder for NemotronVideoTokenizer {
+        fn encode(&self, input: &str) -> anyhow::Result<Encoding> {
+            let ids = match input {
+                "<video>\n" => vec![1060, 24073, 1561],
+                "\n" => vec![102],
+                "Frame 1 sampled at 0.00 seconds and frame 2 sampled at 0.03 seconds: " => {
+                    vec![100]
+                }
+                "\nFrame 3 sampled at 0.07 seconds: " => vec![101],
+                _ => anyhow::bail!("unexpected tokenization input {input:?}"),
+            };
+            Ok(Encoding::Sp(ids))
+        }
+
+        fn encode_batch(&self, inputs: &[&str]) -> anyhow::Result<Vec<Encoding>> {
+            inputs.iter().map(|input| self.encode(input)).collect()
+        }
+    }
+
+    impl dynamo_tokenizers::traits::Decoder for NemotronVideoTokenizer {
+        fn decode(
+            &self,
+            _token_ids: &[TokenIdType],
+            _skip_special_tokens: bool,
+        ) -> anyhow::Result<DecodeResult> {
+            Ok(DecodeResult::Complete(String::new()))
+        }
+    }
+
+    impl Tokenizer for NemotronVideoTokenizer {}
+
+    fn video_spec(pruning_rate: f64) -> Result<DmmNemotronVideo> {
+        let dir = tempfile::tempdir().unwrap();
+        write_nemotron_omni_configs(dir.path());
+        DmmNemotronVideo::try_new(dir.path(), Arc::new(NemotronVideoTokenizer), pruning_rate)
+    }
+
+    fn frames(frame_count: usize, width: u32, height: u32) -> Vec<TokenIdType> {
+        let timestamps: Vec<_> = (0..frame_count).map(|frame| frame as f64 / 30.0).collect();
+        let input = VideoRoutingInput {
+            frame_count,
+            width,
+            height,
+            source_fps: 30.0,
+            sampled_timestamps: &timestamps,
+        };
+        video_spec(0.0)
+            .unwrap()
+            .build_replacement(&input)
+            .unwrap()
+            .replacement_tokens
+    }
+
+    #[test]
+    fn video_geometry_matches_vllm_0_28_goldens() {
+        for ((width, height), tokens) in [((512, 512), 256), ((640, 360), 252), ((3760, 1120), 232)]
+        {
+            let replacement = frames(2, width, height);
+            assert_eq!(replacement.len(), tokens + 4, "{width}x{height}");
+            assert!(replacement[2..2 + tokens].iter().all(|id| *id == 18));
+        }
+    }
+
+    #[test]
+    fn video_replacement_matches_vllm_0_28_evs_layout() {
+        let input = VideoRoutingInput {
+            frame_count: 3,
+            width: 512,
+            height: 512,
+            source_fps: 30.0,
+            sampled_timestamps: &[0.0, 1.0 / 30.0, 2.0 / 30.0],
+        };
+        let replacement = video_spec(0.5).unwrap().build_replacement(&input).unwrap();
+
+        assert_eq!(replacement.placeholder_token_id, 18);
+        assert_eq!(replacement.event_video_token_id, None);
+        assert_eq!(replacement.target_tokens, [1060, 24073, 1561]);
+        assert_eq!(replacement.replacement_tokens.len(), 263);
+        assert_eq!(replacement.replacement_tokens[0], 100);
+        assert_eq!(replacement.replacement_tokens[1], 19);
+        assert!(
+            replacement.replacement_tokens[2..258]
+                .iter()
+                .all(|id| *id == 18)
+        );
+        assert_eq!(
+            &replacement.replacement_tokens[258..],
+            &[20, 101, 19, 20, 102]
+        );
+    }
+
+    #[test]
+    fn video_replacement_without_pruning_keeps_each_tubelet() {
+        let replacement = frames(3, 512, 512);
+
+        assert_eq!(replacement.len(), 519);
+        assert_eq!(replacement.iter().filter(|id| **id == 18).count(), 512);
+    }
+
+    #[test]
+    fn rejects_unsupported_video_contract() {
+        let edits: [fn(&mut serde_json::Value); 2] = [
+            |config| config["img_end_token"] = serde_json::json!("<different>"),
+            |config| config["vision_config"]["video_target_img_size"] = serde_json::json!(512),
+        ];
+        for edit in edits {
+            let dir = tempfile::tempdir().unwrap();
+            write_nemotron_omni_configs(dir.path());
+            let path = dir.path().join("config.json");
+            let mut config: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            edit(&mut config);
+            std::fs::write(&path, config.to_string()).unwrap();
+
+            assert!(
+                DmmNemotronVideo::try_new(dir.path(), Arc::new(NemotronVideoTokenizer), 0.5)
+                    .is_err()
+            );
+        }
+        assert!(video_spec(1.0).is_err());
     }
 }

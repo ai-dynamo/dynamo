@@ -39,9 +39,6 @@ pub struct RoutingTokens {
     /// Image-placeholder token id the chat template emits per image, from the
     /// counter's planner. `None` disables MM-aware routing.
     pub image_token_id: Option<TokenIdType>,
-    /// Model-specific shape of the routing-side image prompt, derived from
-    /// the same selected vision processor used for image-token counting.
-    pub image_prompt_kind: Option<ImagePromptKind>,
     /// `bos_token` string from `tokenizer_config.json` when
     /// `add_bos_token: true`. Caller encodes via its model tokenizer to
     /// produce the routing-side prepend id. `None` for models that don't
@@ -58,7 +55,7 @@ impl RoutingTokens {
         image_token_counter_available: bool,
     ) -> Option<TokenIdType> {
         self.image_token_id
-            .filter(|_| image_token_counter_available && self.image_prompt_kind.is_some())
+            .filter(|_| image_token_counter_available)
     }
 }
 
@@ -86,14 +83,12 @@ pub fn resolve_routing_tokens(
             "resolved image-placeholder token id"
         );
     }
-    let image_prompt_kind = counter.map(ImageRoutingProcessor::routing_prompt_kind);
     let bos_token_string = tokenizer_config
         .as_ref()
         .and_then(extract_bos_token_from_tokenizer_config);
 
     RoutingTokens {
         image_token_id,
-        image_prompt_kind,
         bos_token_string,
     }
 }
@@ -172,10 +167,7 @@ mod tests {
 
     use super::*;
     use crate::mm_routing::dmm;
-    use crate::{
-        ModelDeploymentCard, NvCreateChatCompletionRequest, OpenAIPreprocessor,
-        RoutingImagePromptLayout,
-    };
+    use crate::{ModelDeploymentCard, NvCreateChatCompletionRequest, OpenAIPreprocessor};
     use dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest;
 
     #[tokio::test]
@@ -222,7 +214,6 @@ mod tests {
                 ImageRoutingProcessor::try_new("test-image-counter", model_dir.path()).unwrap(),
             );
             preprocessor.routing_image_token_id = Some(151655);
-            preprocessor.routing_image_prompt_layout = Some(RoutingImagePromptLayout::Planner);
             let mut builder = PreprocessedRequest::builder();
             builder
                 .model("test-image-counter".to_string())
@@ -260,7 +251,6 @@ mod tests {
         assert!(counter.uses_request_context_budget());
         assert_eq!(counter.routing_prompt_kind(), ImagePromptKind::Planner);
         assert_eq!(resolved.image_token_id, Some(18));
-        assert_eq!(resolved.image_prompt_kind, Some(ImagePromptKind::Planner));
         assert_eq!(
             resolve_exact_routing_image_token_id(model_id, model_dir.path()),
             Some(18)
@@ -272,7 +262,6 @@ mod tests {
                 .unwrap(),
             vec![1344, 1344, 1344]
         );
-        assert!(counter.count_tokens_for_images(&[(1920, 1080)], 3).is_err());
     }
 
     #[test]
@@ -338,7 +327,6 @@ mod tests {
             );
 
             assert_eq!(resolved.image_token_id, Some(163605));
-            assert_eq!(resolved.image_prompt_kind, Some(ImagePromptKind::KimiK3));
             assert_eq!(
                 resolve_exact_routing_image_token_id(
                     "/models/internal-checkpoint",
@@ -389,7 +377,7 @@ mod tests {
     }
 
     #[test]
-    fn exact_worker_token_requires_counter_and_prompt_layout() {
+    fn exact_worker_token_requires_counter() {
         let model_dir = dmm::tests::kimi_k3_model_dir("kimi_k3");
         let preprocessor_config = model_dir.path().join("preprocessor_config.json");
         let knobs = std::fs::read_to_string(&preprocessor_config).unwrap();

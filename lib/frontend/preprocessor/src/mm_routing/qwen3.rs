@@ -1,10 +1,10 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{borrow::Cow, path::Path, sync::Arc};
+use std::{path::Path, sync::Arc};
 
 use anyhow::{Context, Result};
-use dynamo_multimodal::registry::processor_sources;
+use dynamo_multimodal::{models::qwen_vl::SglangQwenVideoPreprocess, registry::processor_sources};
 use serde::Deserialize;
 
 use super::{
@@ -21,7 +21,7 @@ pub(super) struct Qwen3VideoRoutingSpec {
     legacy_sizing: Option<LegacyVideoSizing>,
     placeholder_target: QwenVideoPlaceholderTarget,
     runless_boundary_hash: QwenVideoRunlessBoundaryHash,
-    sglang_preprocess: Option<SglangQwenVideoPreprocessContract>,
+    sglang_preprocess: Option<SglangQwenVideoPreprocess>,
     tokenizer: Arc<dyn Tokenizer>,
 }
 
@@ -40,30 +40,31 @@ struct LegacyPixelBounds {
     longest_edge: usize,
 }
 
-struct PreparedVideoInput<'a> {
-    frame_count: usize,
+struct PreparedVideoInput {
     width: u32,
     height: u32,
     source_fps: f64,
-    sampled_timestamps: Cow<'a, [f64]>,
+    frame_indices: Vec<u64>,
 }
 
-impl SglangQwenVideoPreprocessContract {
-    fn validate(&self) -> Result<()> {
-        anyhow::ensure!(
-            self.image_factor > 0
-                && self.video_min_pixels > 0
-                && self.video_max_pixels >= self.video_min_pixels
-                && self.video_total_pixels > 0
-                && self.frame_factor > 0
-                && self.min_frames > 0
-                && self.max_frames >= self.min_frames
-                && self.fps.is_finite()
-                && self.fps > 0.0,
-            "mm-routing: invalid SGLang Qwen video preprocessing contract"
-        );
-        Ok(())
-    }
+/// SGLang's frame pick and resize, from the worker's contract.
+fn sglang_preprocess(
+    contract: SglangQwenVideoPreprocessContract,
+) -> Result<SglangQwenVideoPreprocess> {
+    let preprocess = SglangQwenVideoPreprocess {
+        fps: contract.fps,
+        min_frames: contract.min_frames as u64,
+        max_frames: contract.max_frames as u64,
+        frame_factor: contract.frame_factor as u64,
+        image_factor: contract.image_factor,
+        min_pixels: contract.video_min_pixels,
+        max_pixels: contract.video_max_pixels,
+        total_pixels: contract.video_total_pixels,
+    };
+    preprocess
+        .validate()
+        .context("mm-routing: invalid SGLang Qwen video preprocessing contract")?;
+    Ok(preprocess)
 }
 
 impl Qwen3VideoRoutingSpec {
@@ -79,9 +80,10 @@ impl Qwen3VideoRoutingSpec {
         tokenizer: Arc<dyn Tokenizer>,
         processor_contract: QwenVideoProcessorContract,
     ) -> Result<Self> {
-        if let Some(contract) = processor_contract.sglang_preprocess {
-            contract.validate()?;
-        }
+        let sglang_preprocess = processor_contract
+            .sglang_preprocess
+            .map(sglang_preprocess)
+            .transpose()?;
         let legacy = processor_contract.resize_mode == QwenVideoResizeMode::LegacyCeil;
         let video = DmmQwenVideo::try_new(model_dir, legacy)?;
         let legacy_sizing = legacy
@@ -111,7 +113,7 @@ impl Qwen3VideoRoutingSpec {
             legacy_sizing,
             placeholder_target: processor_contract.placeholder_target,
             runless_boundary_hash: processor_contract.runless_boundary_hash,
-            sglang_preprocess: processor_contract.sglang_preprocess,
+            sglang_preprocess,
             tokenizer,
         })
     }
@@ -120,12 +122,11 @@ impl Qwen3VideoRoutingSpec {
         &self,
         input: &VideoRoutingInput<'_>,
     ) -> Result<VideoRoutingReplacement> {
-        self.validate_input(input)?;
         let prepared = self.prepare_input(input)?;
         let (width, height) = match &self.legacy_sizing {
             Some(sizing) => {
                 let (height, width) = sizing.resize(
-                    prepared.frame_count,
+                    prepared.frame_indices.len(),
                     usize::try_from(prepared.height)
                         .context("mm-routing: video height exceeds usize")?,
                     usize::try_from(prepared.width)
@@ -139,22 +140,10 @@ impl Qwen3VideoRoutingSpec {
             }
             None => (prepared.width, prepared.height),
         };
-        let frame_indices = prepared
-            .sampled_timestamps
-            .iter()
-            .map(|timestamp| {
-                let frame_index = (timestamp * prepared.source_fps).round_ties_even();
-                anyhow::ensure!(
-                    frame_index.is_finite() && frame_index <= u64::MAX as f64,
-                    "mm-routing: Qwen sampled frame index is out of range"
-                );
-                Ok(frame_index as u64)
-            })
-            .collect::<Result<Vec<_>>>()?;
         let replacement_tokens = self.video.expand(
             width,
             height,
-            &frame_indices,
+            &prepared.frame_indices,
             prepared.source_fps,
             self.tokenizer.as_ref(),
         )?;
@@ -177,129 +166,42 @@ impl Qwen3VideoRoutingSpec {
         })
     }
 
-    fn prepare_input<'a>(&self, input: &VideoRoutingInput<'a>) -> Result<PreparedVideoInput<'a>> {
-        let Some(contract) = self.sglang_preprocess else {
+    fn prepare_input(&self, input: &VideoRoutingInput<'_>) -> Result<PreparedVideoInput> {
+        let frame_indices = input.frame_indices()?;
+        let Some(preprocess) = &self.sglang_preprocess else {
             return Ok(PreparedVideoInput {
-                frame_count: input.frame_count,
                 width: input.width,
                 height: input.height,
                 source_fps: input.source_fps,
-                sampled_timestamps: Cow::Borrowed(input.sampled_timestamps),
+                frame_indices,
             });
         };
 
+        // SGLang reads the sampled frames as the whole clip, at the rate their
+        // source-frame span gives.
+        let span_frames = frame_indices[input.frame_count - 1] - frame_indices[0];
         anyhow::ensure!(
-            input.frame_count >= contract.frame_factor,
-            "mm-routing: SGLang Qwen video frame count is below frame_factor"
-        );
-
-        let first_frame = (input.sampled_timestamps[0] * input.source_fps).round_ties_even();
-        let last_frame =
-            (input.sampled_timestamps[input.frame_count - 1] * input.source_fps).round_ties_even();
-        let span_frames = last_frame - first_frame;
-        anyhow::ensure!(
-            input.frame_count == 1 || span_frames > 0.0,
+            input.frame_count == 1 || span_frames > 0,
             "mm-routing: SGLang Qwen sampled video has no positive frame span"
         );
         let effective_fps = if input.frame_count > 1 {
-            (input.frame_count - 1) as f64 * input.source_fps / span_frames
+            (input.frame_count - 1) as f64 * input.source_fps / span_frames as f64
         } else {
             input.source_fps
         };
-        anyhow::ensure!(
-            effective_fps.is_finite() && effective_fps > 0.0,
-            "mm-routing: SGLang Qwen effective fps is invalid"
-        );
-
-        let min_frames = ceil_to_factor(contract.min_frames, contract.frame_factor)?;
-        let max_frames = floor_to_factor(
-            contract.max_frames.min(input.frame_count),
-            contract.frame_factor,
+        let frame_indices = preprocess.frame_indices(input.frame_count as u64, effective_fps)?;
+        let (height, width) = preprocess.resize(
+            frame_indices.len(),
+            input.height as usize,
+            input.width as usize,
         )?;
-        let requested_frames = input.frame_count as f64 / effective_fps * contract.fps;
-        // Match SGLang's min(max(requested, min_frames), max_frames) order.
-        // For a 2-3 frame clip, max_frames can be below the configured
-        // minimum and SGLang intentionally collapses the result to 2.
-        let requested_frames = requested_frames
-            .max(min_frames as f64)
-            .min(max_frames as f64)
-            .min(input.frame_count as f64);
-        let frame_count = floor_to_factor(requested_frames as usize, contract.frame_factor)?;
-        anyhow::ensure!(
-            frame_count >= contract.frame_factor && frame_count <= input.frame_count,
-            "mm-routing: SGLang Qwen selected frame count is invalid"
-        );
-
-        // Match np.linspace(0, total_frames - 1, num=frame_count, dtype=int64).
-        let sampled_timestamps = (0..frame_count)
-            .map(|index| {
-                let source_index = if frame_count == 1 {
-                    0
-                } else if index == frame_count - 1 {
-                    input.frame_count - 1
-                } else {
-                    let step = (input.frame_count - 1) as f64 / (frame_count - 1) as f64;
-                    (index as f64 * step).floor() as usize
-                };
-                source_index as f64 / effective_fps
-            })
-            .collect();
-
-        let min_pixels = contract.video_min_pixels as f64;
-        let max_pixels = (contract.video_max_pixels as f64)
-            .min(
-                contract.video_total_pixels as f64 / frame_count as f64
-                    * contract.frame_factor as f64,
-            )
-            .max((min_pixels * 1.05) as usize as f64);
-        let (height, width) = sglang_smart_resize(
-            usize::try_from(input.height).context("mm-routing: video height exceeds usize")?,
-            usize::try_from(input.width).context("mm-routing: video width exceeds usize")?,
-            contract.image_factor,
-            contract.video_min_pixels as f64,
-            max_pixels,
-        )?;
-
         Ok(PreparedVideoInput {
-            frame_count,
             width: u32::try_from(width).context("mm-routing: resized video width exceeds u32")?,
             height: u32::try_from(height)
                 .context("mm-routing: resized video height exceeds u32")?,
             source_fps: effective_fps,
-            sampled_timestamps: Cow::Owned(sampled_timestamps),
+            frame_indices,
         })
-    }
-
-    fn validate_input(&self, input: &VideoRoutingInput<'_>) -> Result<()> {
-        anyhow::ensure!(
-            input.frame_count > 0,
-            "mm-routing: Qwen video requires at least one sampled frame"
-        );
-        anyhow::ensure!(
-            input.sampled_timestamps.len() == input.frame_count,
-            "mm-routing: sampled timestamp count {} does not match frame count {}",
-            input.sampled_timestamps.len(),
-            input.frame_count
-        );
-        anyhow::ensure!(
-            input.source_fps.is_finite() && input.source_fps > 0.0,
-            "mm-routing: Qwen video source fps must be finite and positive"
-        );
-        anyhow::ensure!(
-            input
-                .sampled_timestamps
-                .iter()
-                .all(|timestamp| timestamp.is_finite() && *timestamp >= 0.0),
-            "mm-routing: Qwen sampled timestamps must be finite and non-negative"
-        );
-        anyhow::ensure!(
-            input
-                .sampled_timestamps
-                .windows(2)
-                .all(|pair| pair[0] <= pair[1]),
-            "mm-routing: Qwen sampled timestamps must be non-decreasing"
-        );
-        Ok(())
     }
 }
 
@@ -347,65 +249,6 @@ impl LegacyVideoSizing {
 
         Ok((resized_height, resized_width))
     }
-}
-
-fn ceil_to_factor(value: usize, factor: usize) -> Result<usize> {
-    anyhow::ensure!(factor > 0, "mm-routing: SGLang Qwen frame_factor is zero");
-    value
-        .checked_add(factor - 1)
-        .map(|value| value / factor * factor)
-        .context("mm-routing: SGLang Qwen frame rounding overflow")
-}
-
-fn floor_to_factor(value: usize, factor: usize) -> Result<usize> {
-    anyhow::ensure!(factor > 0, "mm-routing: SGLang Qwen frame_factor is zero");
-    Ok(value / factor * factor)
-}
-
-fn sglang_smart_resize(
-    height: usize,
-    width: usize,
-    factor: usize,
-    min_pixels: f64,
-    max_pixels: f64,
-) -> Result<(usize, usize)> {
-    anyhow::ensure!(
-        height > 0 && width > 0,
-        "mm-routing: video dimensions are zero"
-    );
-    let aspect_ratio = height.max(width) as f64 / height.min(width) as f64;
-    anyhow::ensure!(
-        aspect_ratio <= 200.0,
-        "mm-routing: SGLang Qwen video aspect ratio exceeds 200:1"
-    );
-
-    let mut resized_height =
-        ((height as f64 / factor as f64).round_ties_even() as usize * factor).max(factor);
-    let mut resized_width =
-        ((width as f64 / factor as f64).round_ties_even() as usize * factor).max(factor);
-    let resized_pixels = resized_height
-        .checked_mul(resized_width)
-        .context("mm-routing: SGLang Qwen resized area overflow")? as f64;
-    let source_pixels = height
-        .checked_mul(width)
-        .context("mm-routing: SGLang Qwen source area overflow")? as f64;
-
-    if resized_pixels > max_pixels {
-        let beta = (source_pixels / max_pixels).sqrt();
-        resized_height = (height as f64 / beta / factor as f64).floor() as usize * factor;
-        resized_width = (width as f64 / beta / factor as f64).floor() as usize * factor;
-    } else if resized_pixels < min_pixels {
-        let beta = (min_pixels / source_pixels).sqrt();
-        resized_height = (height as f64 * beta / factor as f64).ceil() as usize * factor;
-        resized_width = (width as f64 * beta / factor as f64).ceil() as usize * factor;
-    }
-
-    anyhow::ensure!(
-        resized_height > 0 && resized_width > 0,
-        "mm-routing: SGLang Qwen smart resize produced a zero dimension"
-    );
-
-    Ok((resized_height, resized_width))
 }
 
 #[cfg(test)]
@@ -588,27 +431,9 @@ mod tests {
     }
 
     #[test]
-    fn vllm_input_path_borrows_timestamps() {
-        let timestamps = [0.0, 1.0];
-        let input = VideoRoutingInput {
-            frame_count: 2,
-            width: 224,
-            height: 224,
-            source_fps: 1.0,
-            sampled_timestamps: &timestamps,
-        };
-
-        let prepared = production_geometry_spec(QwenVideoResizeMode::LegacyCeil)
-            .prepare_input(&input)
-            .unwrap();
-
-        assert!(matches!(prepared.sampled_timestamps, Cow::Borrowed(_)));
-    }
-
-    #[test]
     fn sglang_short_clips_clamp_to_available_frame_factor() {
         let mut spec = production_geometry_spec(QwenVideoResizeMode::LegacyCeil);
-        spec.sglang_preprocess = Some(sglang_preprocess_contract());
+        spec.sglang_preprocess = Some(sglang_preprocess(sglang_preprocess_contract()).unwrap());
 
         for frame_count in [2, 3] {
             let timestamps: Vec<_> = (0..frame_count).map(|index| index as f64 / 30.0).collect();
@@ -620,7 +445,7 @@ mod tests {
                 sampled_timestamps: &timestamps,
             };
 
-            assert_eq!(spec.prepare_input(&input).unwrap().frame_count, 2);
+            assert_eq!(spec.prepare_input(&input).unwrap().frame_indices.len(), 2);
         }
     }
 
@@ -635,7 +460,7 @@ mod tests {
             sampled_timestamps: &timestamps,
         };
         let mut spec = production_geometry_spec(QwenVideoResizeMode::LegacyCeil);
-        spec.sglang_preprocess = Some(sglang_preprocess_contract());
+        spec.sglang_preprocess = Some(sglang_preprocess(sglang_preprocess_contract()).unwrap());
 
         assert!(spec.prepare_input(&input).is_err());
     }
@@ -663,11 +488,6 @@ mod tests {
     }
 
     #[test]
-    fn ceil_to_factor_rejects_zero_factor() {
-        assert!(ceil_to_factor(4, 0).is_err());
-    }
-
-    #[test]
     fn reproduces_sglang_frame_sampling_and_pre_resize() {
         let timestamps: Vec<_> = (0..32).map(|index| index as f64 * 10.0 / 31.0).collect();
         let input = VideoRoutingInput {
@@ -678,24 +498,32 @@ mod tests {
             sampled_timestamps: &timestamps,
         };
         let mut spec = production_geometry_spec(QwenVideoResizeMode::LegacyCeil);
-        spec.sglang_preprocess = Some(SglangQwenVideoPreprocessContract {
-            image_factor: 28,
-            video_min_pixels: 128 * 28 * 28,
-            video_max_pixels: 768 * 28 * 28,
-            video_total_pixels: (128000.0 * 28.0 * 28.0 * 0.9) as usize,
-            frame_factor: 2,
-            fps: 2.0,
-            min_frames: 4,
-            max_frames: 768,
-        });
+        spec.sglang_preprocess = Some(
+            sglang_preprocess(SglangQwenVideoPreprocessContract {
+                image_factor: 28,
+                video_min_pixels: 128 * 28 * 28,
+                video_max_pixels: 768 * 28 * 28,
+                video_total_pixels: (128000.0 * 28.0 * 28.0 * 0.9) as usize,
+                frame_factor: 2,
+                fps: 2.0,
+                min_frames: 4,
+                max_frames: 768,
+            })
+            .unwrap(),
+        );
 
         let prepared = spec.prepare_input(&input).unwrap();
 
-        assert_eq!(prepared.frame_count, 20);
+        assert_eq!(prepared.frame_indices.len(), 20);
         assert_eq!((prepared.width, prepared.height), (392, 280));
         assert!((prepared.source_fps - 3.1).abs() < 1e-9);
-        assert_eq!(prepared.sampled_timestamps.first(), Some(&0.0));
-        assert!((prepared.sampled_timestamps.last().unwrap() - 10.0).abs() < 1e-9);
+        assert_eq!(
+            (
+                prepared.frame_indices.first(),
+                prepared.frame_indices.last()
+            ),
+            (Some(&0), Some(&31))
+        );
         assert_eq!(group_shape(&spec, &input).unwrap(), (10, 18 * 24 / 4));
     }
 
@@ -712,39 +540,27 @@ mod tests {
             sampled_timestamps: &timestamps,
         };
         let mut spec = production_geometry_spec(QwenVideoResizeMode::LegacyCeil);
-        spec.sglang_preprocess = Some(SglangQwenVideoPreprocessContract {
-            image_factor: 28,
-            video_min_pixels: 128 * 28 * 28,
-            video_max_pixels: 768 * 28 * 28,
-            video_total_pixels: (128000.0 * 28.0 * 28.0 * 0.9) as usize,
-            frame_factor: 2,
-            fps: 2.0,
-            min_frames: 4,
-            max_frames: 768,
-        });
+        spec.sglang_preprocess = Some(
+            sglang_preprocess(SglangQwenVideoPreprocessContract {
+                image_factor: 28,
+                video_min_pixels: 128 * 28 * 28,
+                video_max_pixels: 768 * 28 * 28,
+                video_total_pixels: (128000.0 * 28.0 * 28.0 * 0.9) as usize,
+                frame_factor: 2,
+                fps: 2.0,
+                min_frames: 4,
+                max_frames: 768,
+            })
+            .unwrap(),
+        );
 
         let prepared = spec.prepare_input(&input).unwrap();
-        let selected_indices: Vec<_> = prepared
-            .sampled_timestamps
-            .iter()
-            .map(|timestamp| (timestamp * prepared.source_fps).round() as usize)
-            .collect();
-
-        assert_eq!(prepared.frame_count, 34);
         assert_eq!(
-            selected_indices,
+            prepared.frame_indices,
             [
                 0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 16, 17, 19, 20, 21, 23, 24, 25, 27, 28, 29,
                 31, 32, 34, 35, 36, 38, 39, 40, 42, 43, 45,
             ]
-        );
-    }
-
-    #[test]
-    fn sglang_pre_resize_uses_ties_to_even() {
-        assert_eq!(
-            sglang_smart_resize(406, 700, 28, 100_352.0, 602_112.0).unwrap(),
-            (392, 700)
         );
     }
 
@@ -759,20 +575,23 @@ mod tests {
             sampled_timestamps: &timestamps,
         };
         let mut spec = production_geometry_spec(QwenVideoResizeMode::LegacyCeil);
-        spec.sglang_preprocess = Some(SglangQwenVideoPreprocessContract {
-            image_factor: 28,
-            video_min_pixels: 100_352,
-            video_max_pixels: 602_112,
-            video_total_pixels: 90_316_800,
-            frame_factor: 2,
-            fps: 2.0,
-            min_frames: 4,
-            max_frames: 768,
-        });
+        spec.sglang_preprocess = Some(
+            sglang_preprocess(SglangQwenVideoPreprocessContract {
+                image_factor: 28,
+                video_min_pixels: 100_352,
+                video_max_pixels: 602_112,
+                video_total_pixels: 90_316_800,
+                frame_factor: 2,
+                fps: 2.0,
+                min_frames: 4,
+                max_frames: 768,
+            })
+            .unwrap(),
+        );
 
         let prepared = spec.prepare_input(&input).unwrap();
 
-        assert_eq!(prepared.frame_count, 400);
+        assert_eq!(prepared.frame_indices.len(), 400);
         assert_eq!((prepared.height, prepared.width), (504, 896));
     }
 
@@ -954,8 +773,6 @@ mod tests {
                 serde_json::json!({}),
             );
             let processor = crate::mm_routing::VideoRoutingProcessor::try_new(
-                "/models/internal-checkpoint",
-                model_type,
                 dir.path(),
                 timestamp_tokenizer(),
                 crate::mm_routing::VideoProcessorContracts {

@@ -280,7 +280,6 @@ mod tests {
                 Some(&counter),
             );
             assert_eq!(resolved.image_token_id, Some(200054));
-            assert_eq!(resolved.image_prompt_kind, Some(ImagePromptKind::Planner));
             assert_eq!(
                 resolve_exact_routing_image_token_id("thinkingmachines/Inkling-2-Mini", dir.path()),
                 Some(200054)
