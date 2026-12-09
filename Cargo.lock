@@ -2631,6 +2631,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "dynamo-engine-catalog"
+version = "1.9.0"
+dependencies = [
+ "dynamo-backend-common",
+]
+
+[[package]]
+name = "dynamo-engine-plugins"
+version = "1.9.0"
+dependencies = [
+ "dynamo-backend-common",
+ "dynamo-sglang",
+]
+
+[[package]]
 name = "dynamo-env-names"
 version = "1.9.0"
 
@@ -4129,6 +4144,7 @@ dependencies = [
  "clap",
  "dynamo-backend-common",
  "dynamo-discovery",
+ "dynamo-engine-plugins",
  "dynamo-frontend-protocols",
  "dynamo-kv-events",
  "dynamo-kv-hashing",
