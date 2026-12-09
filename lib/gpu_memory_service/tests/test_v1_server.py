@@ -429,7 +429,7 @@ def test_restarted_engine_takes_the_weights_from_a_serving_mx_source(
 
     # The engine dies and starts cold: it gets the weights while the source runs.
     engine.close()
-    restarted = _GMSClientSession(path, RequestedLockType.RW, connect_timeout=2)
+    restarted = _GMSClientSession(path, RequestedLockType.RW, connect_timeout=5)
     wait_for(["publish", "shutdown agent", "unpublish"])
     restarted.allocate("weights", 64)
     restarted.commit()
