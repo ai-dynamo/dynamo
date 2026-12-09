@@ -722,39 +722,63 @@ impl Indexer {
     }
 
     /// Replay a dump, as recovery does once it has reset what the dump
-    /// replaces. Each event is admitted as [`Self::try_apply_event`] admits
-    /// it. The replay returns once the checkpoint lanes have applied the
-    /// dump's recurrent checkpoint events, and fails if a lane ends with one
-    /// of them queued: the caller then does not take the dump's cursor.
+    /// replaces. An attention event is admitted as [`Self::try_apply_event`]
+    /// admits it. The replay returns once the checkpoint lanes have applied
+    /// the dump's recurrent checkpoint events, and fails if a lane ends with
+    /// one of them queued: the caller then does not take the dump's cursor.
     ///
-    /// The recurrent checkpoint events are admitted first, though a dump
-    /// lists them last. A lookup reads a rank the checkpoint table does not
-    /// list as a dense worker, so the store that lists a rank goes ahead of
-    /// the rank's attention blocks. Each kind keeps its own order. A clear
-    /// resets both kinds, so with one among the events their order is kept;
-    /// a dump holds none.
+    /// A dump lists its recurrent checkpoint events last, and the replay
+    /// applies them first. A lookup reads a rank the checkpoint table does
+    /// not list as a dense worker, so the store that lists a rank goes ahead
+    /// of the rank's attention blocks. The replay queues all of them and
+    /// waits once, before the first attention event
+    /// (`CheckpointLanes::admit_replayed`). Admitted one by one, each store
+    /// that lists a rank would be waited for and would publish a registry
+    /// snapshot of its own, which a peer's dump of a whole fleet pays once
+    /// per rank.
+    ///
+    /// Events in any other order are admitted one by one, in that order: a
+    /// recurrent checkpoint event or a clear that comes before an attention
+    /// event stays before it. A dump with no recurrent checkpoint event, as
+    /// a dense fleet's is, is admitted the same way and waits for nothing.
     pub async fn replay_dump(&self, mut events: Vec<RouterEvent>) -> Result<(), KvRouterError> {
-        let owners: Vec<_> = events
+        let (Self::Single { lower_tier, .. } | Self::Concurrent { lower_tier, .. }) = self else {
+            for event in events {
+                self.try_apply_event(event).await?;
+            }
+            return Ok(());
+        };
+        let lanes = lower_tier.checkpoint_lanes();
+        // The tagged events at the end start here. A dense dump ends with
+        // an attention event, so this reads one event of it.
+        let tail = events
             .iter()
-            .filter(|event| event.kv_cache_group.is_some())
-            .filter_map(|event| event.residency_owner().ok())
-            .collect();
-        let has_clear = events
-            .iter()
-            .any(|event| matches!(event.event.data, KvCacheEventData::Cleared));
-        if !has_clear {
-            // A stable sort: the tagged events go first.
-            events.sort_by_key(|event| event.kv_cache_group.is_none());
+            .rposition(|event| event.kv_cache_group.is_none())
+            .map_or(0, |last_attention| last_attention + 1);
+        if tail == events.len() || events[..tail].iter().any(changes_checkpoints) {
+            let mut owners = Vec::new();
+            for event in events {
+                if event.kv_cache_group.is_some() {
+                    owners.extend(event.residency_owner().ok());
+                }
+                self.try_apply_event(event).await?;
+            }
+            return checkpoints_applied(lanes.applied(&owners)).await;
         }
+        let checkpoints = events.split_off(tail);
+        let resolved = checkpoints.into_iter().filter(|event| {
+            // Counted as `try_apply_event` counts it, and not queued.
+            let resolves = event.targets_primary().is_ok();
+            if !resolves {
+                lower_tier.record_unsupported_residency_event(event);
+            }
+            resolves
+        });
+        checkpoints_applied(lanes.admit_replayed(resolved)).await?;
         for event in events {
             self.try_apply_event(event).await?;
         }
-        match self {
-            Self::Single { lower_tier, .. } | Self::Concurrent { lower_tier, .. } => {
-                checkpoints_applied(lower_tier.checkpoint_lanes().applied(&owners)).await
-            }
-            Self::Remote { .. } | Self::None => Ok(()),
-        }
+        Ok(())
     }
 
     pub fn session_residency_version(&self, worker: WorkerWithDpRank) -> Option<u64> {
@@ -1115,9 +1139,10 @@ impl Indexer {
     }
 
     /// Dump every event tracked by this indexer in a form replayable by a
-    /// peer's [`Self::apply_event_routed`]: the primary device-tier dump first,
+    /// peer's [`Self::replay_dump`]: the primary device-tier dump first,
     /// then every allocated lower-tier indexer's dump with `storage_tier`
-    /// retagged to the tier it lives in.
+    /// retagged to the tier it lives in, then the recurrent checkpoint
+    /// events.
     pub async fn dump_events(&self) -> Result<Vec<RouterEvent>, KvRouterError> {
         let (primary_events, lower_tier_entries) = match self {
             Indexer::Single {
@@ -1437,10 +1462,10 @@ mod tests {
 
     /// A tagged event whose residency domain does not resolve is counted as
     /// unsupported: on the recovery ingest path, where the checkpoint lanes
-    /// do not take it first and drop it uncounted, and by a worker's own
-    /// index. Every indexer of the process counts into one total, so the two
-    /// cases run here one after the other: neither can pass on the other's
-    /// count.
+    /// do not take it first and drop it uncounted, in a replayed dump, and
+    /// by a worker's own index. Every indexer of the process counts into one
+    /// total, so the cases run here one after the other: none can pass on
+    /// another's count.
     #[tokio::test]
     async fn a_tagged_event_with_an_unresolved_domain_is_counted() {
         use crate::prelude::{
@@ -1473,6 +1498,10 @@ mod tests {
         indexer.try_apply_event(tagged.clone()).await.unwrap();
         let after_router = crate::metrics::ignored_residency_events();
         assert!(after_router > before);
+        // A replay queues the tagged events of a dump itself.
+        indexer.replay_dump(vec![tagged.clone()]).await.unwrap();
+        let after_replay = crate::metrics::ignored_residency_events();
+        assert!(after_replay > after_router);
         flush(&indexer).await;
         if let Indexer::Single { lower_tier, .. } = &indexer {
             assert!(!lower_tier.group_residency().is_active());
@@ -1485,7 +1514,7 @@ mod tests {
             16,
         );
         local.apply_event_with_buffer(tagged).await.unwrap();
-        assert!(crate::metrics::ignored_residency_events() > after_router);
+        assert!(crate::metrics::ignored_residency_events() > after_replay);
         assert!(local.dump_events().await.unwrap().is_empty());
     }
 
@@ -2395,7 +2424,10 @@ mod tests {
     /// listed, the removal waits until the primary has applied it and
     /// unlists the rank after that. A fleet with no hybrid rank has nothing
     /// to unlist: its removal is queued and returns.
-    #[tokio::test]
+    ///
+    /// The clock is paused, so a sleep or a timeout ends as soon as every
+    /// task of the test is parked, and takes no time.
+    #[tokio::test(start_paused = true)]
     async fn a_removal_waits_for_a_queue_only_primary_only_when_a_rank_is_hybrid() {
         let worker = WorkerWithDpRank::new(1, 0);
         for hybrid in [true, false] {
@@ -2433,15 +2465,20 @@ mod tests {
                 });
 
                 if hybrid {
-                    // The checkpoint lanes are free, and the rank is still
-                    // listed: the removal waits for the primary.
+                    // The removal has queued what it can. The checkpoint
+                    // lanes are free and have applied what they were
+                    // handed, and the rank is still listed: the removal
+                    // waits for the primary.
                     tokio::time::sleep(Duration::from_millis(100)).await;
-                    assert!(!removal.is_finished(), "{whole_worker}");
+                    lower_tier.checkpoint_lanes().flush().await.unwrap();
                     assert!(lower_tier.group_residency().is_hybrid(worker));
+                    assert!(!removal.is_finished(), "{whole_worker}");
                     release.send(()).unwrap();
                     removal.await.unwrap();
                     assert!(!lower_tier.group_residency().is_hybrid(worker));
                 } else {
+                    // Nothing parks this removal: a wait would end the
+                    // timeout at once.
                     let done = tokio::time::timeout(Duration::from_secs(5), removal).await;
                     done.unwrap().unwrap();
                     drop(release);
@@ -2455,7 +2492,7 @@ mod tests {
     /// attention store until the checkpoint lane has listed the rank: a
     /// lookup reads an unlisted rank as a dense worker and would credit
     /// those blocks in full. Each way an event reaches the indexer waits.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_hybrid_rank_is_listed_before_its_attention_blocks_are_indexed() {
         use crate::prelude::ResidencyOwner;
         use crate::testing::make_store_event_with_dp_rank;
@@ -2495,9 +2532,11 @@ mod tests {
                     }
                 });
 
-                // The checkpoint lane is stopped. The attention index
-                // drains, and holds nothing of the rank: the announcement
-                // is still waiting.
+                // The checkpoint lane is stopped. The clock is paused, so
+                // the sleep ends once the delivery is parked, with all it
+                // could hand over queued. The attention index drains, and
+                // holds nothing of the rank: the announcement is still
+                // waiting.
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 flush_attention(&indexer).await;
                 assert_eq!(counts.load().get(worker), None, "{threads} {ingest:?}");
@@ -2514,12 +2553,11 @@ mod tests {
     }
 
     /// Recovery replays a rank's dump and then takes the dump's cursor, so
-    /// the replay returns with the dump's recurrent checkpoints applied. For
-    /// a rank the table lists, everything is queued and the replay then
-    /// waits for the checkpoint lane. A rank the table does not list is
-    /// listed first: the replay hands over no attention block before that,
-    /// though the dump lists the attention blocks first.
-    #[tokio::test]
+    /// the replay returns with the dump's recurrent checkpoints applied. It
+    /// applies them first, though the dump lists the attention blocks first:
+    /// it hands over no attention block until the checkpoint lane has
+    /// applied them, whether the table lists the rank or not.
+    #[tokio::test(start_paused = true)]
     async fn a_replayed_dump_s_checkpoints_are_applied_when_the_replay_returns() {
         use crate::prelude::ResidencyOwner;
         use crate::testing::make_store_event_with_dp_rank;
@@ -2550,14 +2588,11 @@ mod tests {
                 async move { target.replay_dump(dump).await }
             });
 
-            // The checkpoint lane is stopped.
-            if listed {
-                wait_until(|| counts.load().get(worker) == Some(3)).await;
-            } else {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                flush_attention(&target).await;
-                assert_eq!(counts.load().get(worker), None, "{threads}");
-            }
+            // The checkpoint lane is stopped. The clock is paused, so the
+            // sleep ends once the replay is parked.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            flush_attention(&target).await;
+            assert_eq!(counts.load().get(worker), None, "{threads} {listed}");
             assert!(!replay.is_finished(), "{threads} {listed}");
             assert!(!has_checkpoint(&target, worker, 77));
 
@@ -2570,9 +2605,104 @@ mod tests {
         }
     }
 
+    /// A peer's dump lists a whole fleet. The replay queues every rank's
+    /// checkpoint stores and waits once, so the checkpoint lane lists the
+    /// ranks with one registry snapshot. Admitted one by one, the store
+    /// that lists a rank is waited for, and each rank gets a snapshot.
+    #[tokio::test(start_paused = true)]
+    async fn a_replayed_fleet_dump_lists_its_ranks_with_one_snapshot() {
+        use crate::prelude::ResidencyOwner;
+        use crate::testing::make_store_event_with_dp_rank;
+
+        let workers: Vec<WorkerWithDpRank> =
+            (1..=8).map(|id| WorkerWithDpRank::new(id, 0)).collect();
+        let source = create_indexer(16, 1);
+        for &worker in &workers {
+            let id = worker.worker_id;
+            source
+                .apply_event(make_store_event_with_dp_rank(id, &[1, 2, 3], 0))
+                .await;
+            let checkpoint = checkpoint_store(worker, &[70 + id]);
+            source.apply_event(checkpoint).await;
+        }
+        flush(&source).await;
+        let dump = source.dump_events().await.unwrap();
+
+        // One event thread, so one checkpoint lane. It is stopped, and
+        // finds every store of the dump queued when it starts again.
+        let target = create_indexer(16, 1);
+        let lower_tier = local_lower_tier(&target);
+        let table = lower_tier.group_residency();
+        let counts = target.track_resident_blocks().unwrap();
+        let held = lower_tier
+            .checkpoint_lanes()
+            .hold(ResidencyOwner::worker(workers[0]));
+        let replay = tokio::spawn({
+            let target = target.clone();
+            async move { target.replay_dump(dump).await }
+        });
+        // The clock is paused, so the sleep ends once the replay is parked.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!replay.is_finished());
+        assert!(!table.is_active());
+
+        drop(held);
+        replay.await.unwrap().unwrap();
+        for &worker in &workers {
+            assert!(table.is_hybrid(worker), "{worker:?}");
+            assert!(has_checkpoint(&target, worker, 70 + worker.worker_id));
+        }
+        // One publish: the snapshot before the current one lists no rank.
+        assert_eq!(table.replaced_snapshot_workers(), Some(0));
+        flush(&target).await;
+        for &worker in &workers {
+            assert_eq!(counts.load().get(worker), Some(3), "{worker:?}");
+        }
+    }
+
+    /// Events that are not in a dump's order are replayed in the order they
+    /// have: a recurrent checkpoint event or a clear that comes before an
+    /// attention event is applied before it.
+    #[tokio::test]
+    async fn a_replay_keeps_the_order_of_events_that_are_not_in_a_dump_s() {
+        use crate::prelude::KvCacheRemoveData;
+        use crate::testing::{make_clear_event_with_dp_rank, make_store_event_with_dp_rank};
+
+        let worker = WorkerWithDpRank::new(1, 0);
+        let attention = || make_store_event_with_dp_rank(1, &[1, 2, 3], 0);
+        let removal = |hash: u64| {
+            let mut event = checkpoint_store(worker, &[]);
+            event.event.data = KvCacheEventData::Removed(KvCacheRemoveData {
+                block_hashes: vec![ExternalSequenceBlockHash(hash)],
+            });
+            event
+        };
+
+        // A store, then its removal at the end: moved ahead of the store,
+        // the removal would find nothing and the checkpoint would stay.
+        let target = create_indexer(16, 1);
+        let events = vec![checkpoint_store(worker, &[77]), attention(), removal(77)];
+        target.replay_dump(events).await.unwrap();
+        assert!(!has_checkpoint(&target, worker, 77));
+
+        // A clear resets both kinds: moved ahead of it, the store at the
+        // end would be cleared.
+        let target = create_indexer(16, 1);
+        let counts = target.track_resident_blocks().unwrap();
+        let events = vec![
+            attention(),
+            make_clear_event_with_dp_rank(1, 0),
+            checkpoint_store(worker, &[78]),
+        ];
+        target.replay_dump(events).await.unwrap();
+        assert!(has_checkpoint(&target, worker, 78));
+        flush(&target).await;
+        assert_eq!(counts.load().get(worker), Some(0));
+    }
+
     /// A checkpoint lane that ends with a store of the dump queued fails the
     /// replay, so recovery does not take the dump's cursor.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_replayed_dump_fails_when_its_checkpoint_lane_ends() {
         use crate::prelude::ResidencyOwner;
 
@@ -2589,7 +2719,7 @@ mod tests {
             async move { target.replay_dump(dump).await }
         });
         // The store is queued behind the stopped lane, and the replay waits
-        // for it.
+        // for it. The clock is paused, so the sleep ends once it is parked.
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(!replay.is_finished());
 

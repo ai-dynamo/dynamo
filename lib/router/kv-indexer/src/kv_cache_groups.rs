@@ -2121,6 +2121,17 @@ impl KvCacheGroupResidency {
         self.owners.contains_key(&owner)
     }
 
+    /// Whether a lookup that starts now reads the owner as hybrid
+    /// ([`CheckpointReadView::capture_hybrid`]). A worker is read from the
+    /// registry snapshot: no lock, and no write to a line that the lanes
+    /// share. A worker that the registry lists is in the snapshot.
+    pub(crate) fn reads_as_hybrid(&self, owner: ResidencyOwner) -> bool {
+        match owner {
+            ResidencyOwner::Worker(worker) => self.registry.load().workers.contains_key(&worker),
+            ResidencyOwner::CacheOwner(_) => self.lists(owner),
+        }
+    }
+
     /// A hybrid worker that was just routed a prompt of `position` full blocks
     /// ending at `hash` is expected to keep a checkpoint there. The
     /// prediction lives for `ttl`, the lifetime of the predict-on-route
