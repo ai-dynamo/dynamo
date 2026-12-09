@@ -3048,6 +3048,15 @@ impl ChoiceState {
         self.message_boundaries.push(boundary);
         match delta {
             UnifiedParserEvent::MessageStart(_) | UnifiedParserEvent::MessageEnd => {}
+            // Only Kimi K3 recovery emits this today. Forget the call's pending state;
+            // fragments already streamed for it are not retracted here.
+            UnifiedParserEvent::ToolCallAbandoned { tool_index } => {
+                let parser_index = tool_index + self.tool_index_offset;
+                if let Some(index) = self.parser_tool_indices.get(&parser_index).copied() {
+                    self.pending_tool_calls.remove(&index);
+                    self.pending_parsed_tool_calls.remove(&index);
+                }
+            }
             UnifiedParserEvent::Text(text) => {
                 choice.delta.content = Some(ChatCompletionMessageContent::Text(text));
             }

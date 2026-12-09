@@ -156,7 +156,7 @@ dynamo-parsers = { version = "=12.0.2" }
 #   sparse index: curl https://index.crates.io/dy/na/dynamo-parsers-v2   (one JSON line per release; read the "vers" field)
 # TEMPORARY (DIS-3612): pinned to the Solar Open2 parser commit until a
 # dynamo-parsers-v2 release includes it; switch back to "=<version>" then.
-dynamo-parsers-v2 = { git = "https://github.com/ai-dynamo/frontend-crates", rev = "e4d38139d4d13197755fae5ab4bdf7f8d3118252" }
+dynamo-parsers-v2 = { git = "https://github.com/ai-dynamo/frontend-crates", rev = "839afcbe7318d6f7adb0c2b860c9d255415fbb67" }
 dynamo-backend-common = { path = "lib/backends/common", version = "1.9.0" }
 dynamo-fpm = { path = "lib/fpm", version = "1.9.0" }
 dynamo-kv-state-agent = { path = "lib/router/kv-state-agent", version = "1.9.0" }
