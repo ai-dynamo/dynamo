@@ -16,7 +16,7 @@ use anyhow::{Result, anyhow};
 use dynamo_frontend_protocols::TokenIdType;
 use dynamo_tokenizers::traits::Tokenizer as RuntimeTokenizer;
 
-use super::{dmm, nemotron};
+use super::{dmm, inkling2, nemotron};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImagePromptKind {
@@ -119,6 +119,12 @@ impl ImageRoutingProcessor {
         if let Some(model_type) = model_type.filter(|t| dmm::supports_model_type(t)) {
             return Ok(Self {
                 processor: Box::new(dmm::DmmImageRoutingBackend::try_new(model_type, model_dir)?),
+                model_id: model_id.to_string(),
+            });
+        }
+        if inkling2::supports_model_type(model_type) {
+            return Ok(Self {
+                processor: Box::new(inkling2::Inkling2ImageRoutingBackend::try_new(model_dir)?),
                 model_id: model_id.to_string(),
             });
         }
