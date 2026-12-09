@@ -200,9 +200,8 @@ async def test_python_async_engine_snapshots_reused_mutable_responses(tensor_ser
             client.close()
 
     async with tensor_service(model_name) as (host, port):
-        # The engine's generator runs on this test's loop, and stop_stream()
-        # blocks until the server ends the stream, which needs the generator to
-        # finish. Keep the blocking client off the loop.
+        # stop_stream() blocks until the engine's generator, which runs on this
+        # loop, ends the stream, so keep the blocking client off the loop.
         responses = await asyncio.to_thread(run_client, host, port)
 
     errors = [response for response in responses if isinstance(response, Exception)]
