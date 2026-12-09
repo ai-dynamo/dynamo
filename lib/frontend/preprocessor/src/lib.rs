@@ -6053,31 +6053,15 @@ impl OpenAIPreprocessor {
             .nvext()
             .and_then(|nvext| nvext.extra_fields.as_ref())
             .is_some_and(|fields| fields.iter().any(|field| field == "prompt_token_ids"));
-        // vLLM's `return_token_ids` needs the same sequence, but must not turn on
-        // the nvext response field that the extra_fields spelling implies.
-        //
-        // It also must not publish a sequence that disagrees with the engine's.
-        // vLLM's `prompt_token_ids` is the post-input-processor prompt, with every
-        // media placeholder already expanded; what this stage holds is the
-        // unexpanded form (see the MM-expanded-length note in
-        // `preprocess_request_with_options`). The expansion happens inside the
-        // worker, downstream of here, so this capture is marked NOT engine-exact
-        // for a media request and the root field is served instead from the
-        // engine's own report (`OutputOptions::return_prompt_token_ids` out,
-        // `engine_data.engine_prompt_token_ids` back). When no engine supplies
-        // it the field is omitted: handing back positions that silently do not
-        // line up is the one outcome a token-level consumer cannot detect.
-        //
-        // The nvext spelling is left exactly as it was: it has always reported the
-        // unexpanded sequence, and clients that ask for it by that name are relying
-        // on the shipped behaviour. The two spellings therefore disagree on a media
-        // request, which is why the capture carries whether it is engine-exact
-        // rather than leaving each reader to re-derive it. Deciding this per reader
-        // instead -- suppressing only the `return_token_ids`-ALONE case, as an
-        // earlier revision did -- made the root field's VALUE depend on an
-        // unrelated flag: asking for both spellings served the legacy unexpanded
-        // sequence under the new name, which is the one outcome a token-level
-        // consumer cannot survive.
+        // The two spellings read the same capture but accept different sequences.
+        // The nvext one keeps reporting what this stage rendered, as it always
+        // has, placeholders unexpanded. `return_token_ids` promises the prompt the
+        // engine ran, so it may only be served from an engine-exact capture; for a
+        // media request the engine reports it instead (see
+        // `wants_engine_prompt_token_ids`), and the field is omitted when no engine
+        // does. Marking the capture rather than deciding per reader is what keeps
+        // asking for BOTH spellings from serving the unexpanded sequence under the
+        // new name.
         let engine_exact = !Self::request_has_media(request);
         let return_token_ids_requested = request.wants_prompt_token_ids() && engine_exact;
         if (nvext_requested || return_token_ids_requested)
@@ -7746,7 +7730,7 @@ impl OpenAIPreprocessor {
             });
             let mut nv_chunk = Annotated {
                 data: a.data.map(|inner| NvCreateChatCompletionStreamResponse {
-                    prompt_token_ids: None,
+                    prompt_token_ids,
                     message_boundary: None,
                     inner,
                     nvext,
@@ -7903,7 +7887,7 @@ impl OpenAIPreprocessor {
                         inner.choices = choices;
                         Annotated {
                             data: Some(NvCreateChatCompletionStreamResponse {
-                                prompt_token_ids: None,
+                                prompt_token_ids,
                                 message_boundary: None,
                                 inner,
                                 nvext,
@@ -13940,6 +13924,69 @@ mod tests {
                 .find_map(|data| data.prompt_logprobs.as_deref()),
             Some(&expected)
         );
+    }
+
+    /// The jail strips every response down to the shared inner payload, so the
+    /// root `prompt_token_ids` reaches the client only if it is buffered across
+    /// the boundary and re-attached on the way out.
+    #[tokio::test]
+    async fn legacy_jail_preserves_root_prompt_token_ids() {
+        let mut chunk = terminal_chat_stream_chunk();
+        chunk.data.as_mut().unwrap().prompt_token_ids = Some(vec![7, 8, 9]);
+
+        let output = OpenAIPreprocessor::apply_tool_calling_jail(
+            None,
+            None,
+            None,
+            false,
+            false,
+            stream::iter(vec![chunk]),
+        )
+        .collect::<Vec<_>>()
+        .await;
+
+        let carried: Vec<_> = output
+            .iter()
+            .filter_map(|response| response.data.as_ref())
+            .filter_map(|data| data.prompt_token_ids.clone())
+            .collect();
+        assert_eq!(
+            carried,
+            vec![vec![7, 8, 9]],
+            "the prompt must reach the client exactly once"
+        );
+    }
+
+    /// `required` makes the jail swallow the chunk that carried the prompt. The
+    /// end-of-stream carrier then has to deliver it, or a client that asked for
+    /// it gets a response with generated ids and no prompt.
+    #[tokio::test]
+    async fn legacy_jail_delivers_swallowed_prompt_token_ids_at_eof() {
+        let mut finish = terminal_chat_stream_chunk();
+        finish.data.as_mut().unwrap().inner.choices[0]
+            .delta
+            .reasoning_content = Some("thought".to_string());
+        let mut eos = chat_stream_chunk(0, None);
+        eos.data.as_mut().unwrap().inner.choices[0].delta.content = None;
+        eos.data.as_mut().unwrap().prompt_token_ids = Some(vec![7, 8, 9]);
+
+        let output = OpenAIPreprocessor::apply_tool_calling_jail(
+            Some("hermes".to_string()),
+            Some(ChatCompletionToolChoiceOption::Required),
+            None,
+            false,
+            false,
+            stream::iter(vec![finish, eos]),
+        )
+        .collect::<Vec<_>>()
+        .await;
+
+        let carried: Vec<_> = output
+            .iter()
+            .filter_map(|response| response.data.as_ref())
+            .filter_map(|data| data.prompt_token_ids.clone())
+            .collect();
+        assert_eq!(carried, vec![vec![7, 8, 9]]);
     }
 
     /// `required` starts the jail active. With no text to flush, it swallows a contentless

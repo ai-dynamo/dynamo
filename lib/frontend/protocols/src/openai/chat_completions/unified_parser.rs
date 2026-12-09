@@ -2442,7 +2442,9 @@ pub struct ChoiceState {
     /// The parser is not 1:1 with its input: a marker-only chunk emits nothing,
     /// and one input can fan out into several choices. Buffering here lets the
     /// ids reach the next emitted choice exactly once instead of being dropped
-    /// with the swallowed chunk or duplicated across the fan-out.
+    /// with the swallowed chunk or duplicated across the fan-out. A state
+    /// discarded mid-stream hands on whatever it still holds, see
+    /// [`carry_stranded_token_ids`].
     pending_token_ids: Option<Vec<crate::types::TokenIdType>>,
     parse_error: Option<anyhow::Error>,
     /// Leading JSON document of a structured response, while open.
@@ -3212,7 +3214,6 @@ impl ChoiceState {
         for (position, delta) in deltas.into_iter().enumerate() {
             let mut choice = self.delta_to_choice(index, delta);
             if position == token_ids_position {
-                // Exactly once: this choice carries the whole pending run.
                 choice.token_ids = self.pending_token_ids.take();
             }
             if Some(position) == envelope_position {
@@ -4260,6 +4261,20 @@ fn attach_call_completion(
     }
 }
 
+/// Move ids a discarded [`ChoiceState`] still holds onto the chunk that follows.
+///
+/// `choices_for` drains the buffer onto a choice it emits, but a flush that emits
+/// none leaves it full, and an already-parsed terminal drops the state right
+/// after. The ids are a delta run for that choice, so they go in front of the
+/// next chunk's own rather than out with the state.
+fn carry_stranded_token_ids(state: &mut ChoiceState, choice: &mut ChatChoiceStream) {
+    let Some(mut stranded) = state.pending_token_ids.take() else {
+        return;
+    };
+    stranded.extend(choice.token_ids.take().into_iter().flatten());
+    choice.token_ids = Some(stranded);
+}
+
 /// Wrap one rewritten choice in a response built from `template`.
 ///
 /// Usage, nvext, metrics and the root prompt token ids are cleared: they belong to
@@ -4761,6 +4776,7 @@ where
                             }
                         }
                         record.remember_state(&state);
+                        carry_stranded_token_ids(&mut state, &mut original);
                     }
                     original.finish_reason = record.normalize_finish_reason(original.finish_reason);
                     if original.finish_reason.is_some() {
@@ -4826,6 +4842,7 @@ where
                             }
                         }
                         record.remember_state(&state);
+                        carry_stranded_token_ids(&mut state, &mut original);
                 }
 
                 let mut detected_prefill = prefill;
@@ -9073,6 +9090,53 @@ pub(crate) mod tests {
         assert_eq!(
             choices[0].delta.reasoning_content.as_deref(),
             Some("already")
+        );
+    }
+
+    /// An already-parsed terminal discards the parser state for its choice. Ids
+    /// the state was still holding for a swallowed chunk have to move onto the
+    /// chunk that follows, or the client's id sequence silently loses a run.
+    #[tokio::test]
+    async fn swallowed_ids_survive_an_already_parsed_detour() {
+        let swallowed = {
+            // A partial native call: buffered, so this chunk emits no choice, and
+            // nothing else on it forces an empty carrier.
+            let mut value = chunk("<tool_call>\n<function=get_weather>\n", false);
+            let choice = &mut value.data.as_mut().unwrap().inner.choices[0];
+            choice.delta.role = None;
+            choice.token_ids = Some(vec![11, 12]);
+            value
+        };
+        let terminal = {
+            let mut value = chunk("", true);
+            let choice = &mut value.data.as_mut().unwrap().inner.choices[0];
+            choice.delta.role = None;
+            choice.delta.content = None;
+            choice.delta.reasoning_content = Some("parsed elsewhere".to_string());
+            choice.token_ids = Some(vec![13]);
+            value
+        };
+
+        let responses = apply_stream(
+            stream::iter([swallowed, terminal]),
+            Some(weather_tools()),
+            None,
+            false,
+            UnifiedParserStartingState::None,
+            QWEN3_UNIFIED_FAMILY,
+        )
+        .collect::<Vec<_>>()
+        .await;
+
+        let ids: Vec<_> = collect_choices(&responses)
+            .iter()
+            .filter_map(|choice| choice.token_ids.clone())
+            .flatten()
+            .collect();
+        assert_eq!(
+            ids,
+            vec![11, 12, 13],
+            "a discarded state must hand on the ids it was holding"
         );
     }
 
