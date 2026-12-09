@@ -51,7 +51,7 @@ curl -s localhost:8000/v1/chat/completions \
 
 ## Deploy on Kubernetes
 
-Before applying, set the image placeholders in the manifest: `<your-registry>` and `<your-version>` to a Dynamo release of the frontend and [sidecar image](../README.md#docker), and `<tag>` to a vLLM image tag that meets the [protocol version requirements](../../../docs/fern/pages/reference/general/compatibility.mdx#sidecar-protocol-versions).
+Before applying, replace each `<tag>` in the manifest: on the Dynamo images (`dynamo-frontend`, [`dynamo-sidecar`](../README.md#docker)) with a Dynamo release, and on the vLLM image with a release that meets the [protocol version requirements](../../../docs/fern/pages/reference/general/compatibility.mdx#sidecar-protocol-versions).
 
 See [`deploy/`](deploy/) for all manifests. For example, aggregated serving:
 

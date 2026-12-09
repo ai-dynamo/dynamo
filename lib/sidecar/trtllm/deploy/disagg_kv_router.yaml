@@ -61,7 +61,7 @@ spec:
       spec:
         containers:
         - name: main
-          image: <your-registry>/dynamo-frontend:<your-version>
+          image: nvcr.io/nvidia/ai-dynamo/dynamo-frontend:<tag>
           env:
           - name: DYN_ROUTER_MODE
             value: kv
@@ -153,7 +153,7 @@ spec:
         initContainers:
         # Start the Dynamo sidecar before the engine.
         - name: runtime
-          image: <your-registry>/dynamo-sidecar:<your-version>
+          image: nvcr.io/nvidia/ai-dynamo/dynamo-sidecar:<tag>
           restartPolicy: Always
           command:
           - dynamo-trtllm-sidecar
@@ -240,7 +240,7 @@ spec:
           - /config/config.yaml
         initContainers:
         - name: runtime
-          image: <your-registry>/dynamo-sidecar:<your-version>
+          image: nvcr.io/nvidia/ai-dynamo/dynamo-sidecar:<tag>
           restartPolicy: Always
           command:
           - dynamo-trtllm-sidecar

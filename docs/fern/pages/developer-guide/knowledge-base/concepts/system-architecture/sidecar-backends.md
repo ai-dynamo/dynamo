@@ -100,7 +100,7 @@ enforce `runAsNonRoot`.
 The sidecar image is published to NGC for each release, starting with 1.6.0:
 
 ```bash
-docker pull nvcr.io/nvidia/ai-dynamo/dynamo-sidecar:<version>  # 1.6.0 or later
+docker pull nvcr.io/nvidia/ai-dynamo/dynamo-sidecar:<tag>  # 1.6.0 or later
 ```
 
 To build it from source instead, run from the repository root with the
@@ -123,13 +123,13 @@ podTemplate:
   spec:
     initContainers:
     - name: runtime
-      image: nvcr.io/nvidia/ai-dynamo/dynamo-sidecar:<version>
+      image: nvcr.io/nvidia/ai-dynamo/dynamo-sidecar:<tag>
       command: [dynamo-vllm-sidecar]
       args: [--grpc-endpoint, 127.0.0.1:30001]
       restartPolicy: Always
     containers:
     - name: main
-      image: vllm/vllm-openai:<version>
+      image: vllm/vllm-openai:<tag>
 ```
 
 For deployment examples, see the

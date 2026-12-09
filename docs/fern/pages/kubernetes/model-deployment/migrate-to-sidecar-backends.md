@@ -22,7 +22,7 @@ Before you switch, check the [sidecar support matrix](../../developer-guide/know
 
 The sidecar and engine each speak a versioned gRPC contract. For the proto version of every Dynamo and engine release, see [Sidecar Protocol Versions](../../reference/general/compatibility.mdx#sidecar-protocol-versions).
 
-The example manifests use `<your-registry>`, `<your-version>`, and `<tag>` placeholders for every image. Set them to versions that meet the requirements above.
+The example manifests pull the Dynamo images from `nvcr.io/nvidia/ai-dynamo` and leave every image tag as `<tag>`. Set the Dynamo images to a Dynamo release and the engine image to a release that meets the requirements above.
 
 ## DGD Changes
 

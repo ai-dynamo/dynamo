@@ -68,7 +68,7 @@ curl -s localhost:8000/v1/chat/completions \
 
 ## Deploy on Kubernetes
 
-Before applying, set the image placeholders in the manifest: `<your-registry>` and `<your-version>` to a Dynamo release of the frontend and [sidecar image](../README.md#docker), and `<tag>` to a SGLang image tag that meets the [protocol version requirements](../../../docs/fern/pages/reference/general/compatibility.mdx#sidecar-protocol-versions). The `hf-token-secret` references are optional; create the Secret only for gated or private models.
+Before applying, replace each `<tag>` in the manifest: on the Dynamo images (`dynamo-frontend`, [`dynamo-sidecar`](../README.md#docker)) with a Dynamo release, and on the SGLang image with a release that meets the [protocol version requirements](../../../docs/fern/pages/reference/general/compatibility.mdx#sidecar-protocol-versions). The `hf-token-secret` references are optional; create the Secret only for gated or private models.
 
 See [`deploy/`](deploy/) for all manifests. For example, aggregated serving:
 

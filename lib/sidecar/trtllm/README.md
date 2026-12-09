@@ -104,7 +104,7 @@ preserves explicit engine settings, including `guided_decoding_backend: null`.
 
 ## Deploy on Kubernetes
 
-Before applying, set the image placeholders in the manifest: `<your-registry>` and `<your-version>` to a Dynamo release of the frontend and [sidecar image](../README.md#docker) (or the `tensorrtllm-runtime` image that `agg.yaml` and `disagg.yaml` use), and `<tag>` to a TensorRT-LLM image tag that meets the [protocol version requirements](../../../docs/fern/pages/reference/general/compatibility.mdx#sidecar-protocol-versions). Keep the frontend, runtime, and operator versions compatible, and use an operator that supports the engine-primary native-sidecar layout. If you use nightly Dynamo images, whose tags are not plain versions, set `runtimeVersionOverride` on each component to the matching Dynamo version. Create the `hf-token-secret` Secret that the manifests read before applying them.
+Before applying, replace each `<tag>` in the manifest: on the Dynamo images (`dynamo-frontend`, [`dynamo-sidecar`](../README.md#docker), and `tensorrtllm-runtime`) with a Dynamo release, and on the TensorRT-LLM image with a release that meets the [protocol version requirements](../../../docs/fern/pages/reference/general/compatibility.mdx#sidecar-protocol-versions). Keep the frontend, runtime, and operator versions compatible, and use an operator that supports the engine-primary native-sidecar layout. If you use nightly Dynamo images, whose tags are not plain versions, set `runtimeVersionOverride` on each component to the matching Dynamo version. Create the `hf-token-secret` Secret that the manifests read before applying them.
 
 See [`deploy/`](deploy/) for all manifests. For example, aggregated serving:
 

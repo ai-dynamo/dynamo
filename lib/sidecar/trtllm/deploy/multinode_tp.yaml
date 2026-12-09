@@ -43,7 +43,7 @@ spec:
         containers:
         - name: main
           # Same nightly as the sidecar below. Only this pairing was tested.
-          image: <your-registry>/dynamo-frontend:<your-version>
+          image: nvcr.io/nvidia/ai-dynamo/dynamo-frontend:<tag>
           env:
           - name: DYN_ROUTER_MODE
             value: kv
@@ -59,7 +59,7 @@ spec:
           initContainers:
           - name: runtime
             # Requires OpenEngine routing discovery (ai-dynamo/dynamo#15087), which is not in the 1.6.x releases.
-            image: <your-registry>/dynamo-sidecar:<your-version>
+            image: nvcr.io/nvidia/ai-dynamo/dynamo-sidecar:<tag>
             restartPolicy: Always
             command:
             - dynamo-trtllm-sidecar
