@@ -214,6 +214,9 @@ pub enum PickError {
     /// Malformed client input (unparseable body, or a 4xx from the renderer) → 400.
     #[error("invalid request: {0}")]
     InvalidRequest(String),
+    /// The local tokenizer failed for a reason other than invalid input → 500.
+    #[error("Internal server error")]
+    TokenizationFailed,
     /// Metadata headers exceeded the frontend's entry/size limits → 431, the
     /// same status the frontend returns.
     #[error("metadata headers too large: {0}")]

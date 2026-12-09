@@ -1390,6 +1390,10 @@ impl ExtProcError {
                 status_code: StatusCode::BadRequest,
                 message: msg,
             },
+            PickError::TokenizationFailed => Self {
+                status_code: StatusCode::InternalServerError,
+                message: e.to_string(),
+            },
             PickError::MetadataHeadersTooLarge(err) => Self {
                 status_code: StatusCode::RequestHeaderFieldsTooLarge,
                 message: err.to_string(),
@@ -2131,6 +2135,13 @@ mod tests {
     fn overloaded_pick_error_maps_to_503() {
         let err = ExtProcError::from_pick_error(PickError::Overloaded);
         assert_eq!(err.status_code, StatusCode::ServiceUnavailable);
+    }
+
+    #[test]
+    fn tokenization_failed_maps_to_generic_500() {
+        let err = ExtProcError::from_pick_error(PickError::TokenizationFailed);
+        assert_eq!(err.status_code, StatusCode::InternalServerError);
+        assert_eq!(err.message, "Internal server error");
     }
 
     #[test]

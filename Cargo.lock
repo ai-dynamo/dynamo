@@ -2645,6 +2645,7 @@ dependencies = [
  "bytes",
  "dashmap",
  "dynamo-discovery",
+ "dynamo-error",
  "dynamo-frontend-protocols",
  "dynamo-kv-events",
  "dynamo-kv-router",

@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use dashmap::DashMap;
 use dynamo_discovery::ModelManager;
+use dynamo_error::{ErrorClass, http::find_canonical_error_in_chain};
 use dynamo_frontend_protocols::nvext::{NvExt, NvExtProvider, routing_constraints_to_kv};
 use dynamo_frontend_protocols::request_state::tracker::WORKER_TYPE_DECODE;
 use dynamo_frontend_protocols::types::openai::completions::NvCreateCompletionRequest;
@@ -96,6 +97,28 @@ static TOKENIZE_SLOTS: LazyLock<Arc<Semaphore>> = LazyLock::new(|| {
 #[derive(Debug, thiserror::Error)]
 #[error("tokenization was cancelled: the EPP is shutting down")]
 struct TokenizationCancelled;
+
+fn tokenization_pick_error(error: anyhow::Error) -> PickError {
+    if error.is::<TokenizationCancelled>() {
+        return PickError::TokenizerUnavailable;
+    }
+    if let Some(error) = error.downcast_ref::<serde_json::Error>() {
+        return PickError::InvalidRequest(format!("invalid request body: {error}"));
+    }
+    if let Some(canonical) = find_canonical_error_in_chain(error.as_ref())
+        && canonical.class() == ErrorClass::InvalidRequest
+    {
+        tracing::debug!(error = %error, "Request tokenization rejected invalid input");
+        return PickError::InvalidRequest(
+            canonical
+                .public_message()
+                .unwrap_or("Invalid request")
+                .to_string(),
+        );
+    }
+    tracing::error!(error = %error, "Request tokenization failed");
+    PickError::TokenizationFailed
+}
 
 /// The encoding's token ids, taking the buffer when the encoder already holds
 /// one, as the frontend's preprocessor does.
@@ -1690,13 +1713,10 @@ impl EndpointPicker for Router {
             routing_constraints,
             tokens_safe_to_inject,
             timings: tokenize_timings,
-        } = self.tokenize(body_str, &req.headers).await.map_err(|e| {
-            if e.is::<TokenizationCancelled>() {
-                PickError::TokenizerUnavailable
-            } else {
-                PickError::InvalidRequest(e.to_string())
-            }
-        })?;
+        } = self
+            .tokenize(body_str, &req.headers)
+            .await
+            .map_err(tokenization_pick_error)?;
         let policy_class = requested_policy_class(&req.headers)?;
         let reservation_id = Uuid::new_v4().to_string();
         let select_started = Instant::now();
@@ -1922,6 +1942,49 @@ mod tests {
 
     use super::*;
     use k8s_openapi::api::core::v1::Pod;
+
+    #[test]
+    fn tokenization_invalid_request_uses_only_public_message() {
+        use dynamo_error::{DynamoError, ErrorReason};
+
+        for public_message in [Some("prompt could not be tokenized"), None] {
+            let mut builder = DynamoError::builder()
+                .class(ErrorClass::InvalidRequest)
+                .reason(ErrorReason::new("request.invalid").unwrap())
+                .diagnostic("private template diagnostic");
+            if let Some(message) = public_message {
+                builder = builder.public_message(message);
+            }
+            let error = anyhow::Error::new(builder.build()).context("private caller context");
+            let PickError::InvalidRequest(message) = tokenization_pick_error(error) else {
+                panic!("invalid input must remain a client error");
+            };
+            assert_eq!(message, public_message.unwrap_or("Invalid request"));
+        }
+    }
+
+    #[test]
+    fn tokenization_fault_is_not_a_client_error() {
+        let error = anyhow::anyhow!("tokenizer vocabulary is unavailable")
+            .context("private tokenizer context");
+        assert!(matches!(
+            tokenization_pick_error(error),
+            PickError::TokenizationFailed
+        ));
+    }
+
+    #[test]
+    fn tokenization_preserves_body_errors_and_shutdown() {
+        let error = serde_json::from_str::<serde_json::Value>("{").unwrap_err();
+        assert!(matches!(
+            tokenization_pick_error(anyhow::Error::new(error).context("parse request")),
+            PickError::InvalidRequest(_)
+        ));
+        assert!(matches!(
+            tokenization_pick_error(anyhow::Error::new(TokenizationCancelled).context("shutdown")),
+            PickError::TokenizerUnavailable
+        ));
+    }
 
     #[test]
     fn global_namespace_discovery_does_not_restrict_worker_pod_labels() {
