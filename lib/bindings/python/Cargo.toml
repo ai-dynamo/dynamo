@@ -181,4 +181,4 @@ strip = false
 
 # Release-only AISim source pin for Dynamo 1.8.0.
 [patch.crates-io]
-aisim-core = { git = "https://github.com/ai-dynamo/aisim.git", rev = "18032c9d6db660dc540beb43a735e150362d45bf" }
+aisim-core = { git = "https://github.com/ai-dynamo/aisim.git", rev = "0a87348f575a7751b7e79d99d3547c68c8a9f467" }
