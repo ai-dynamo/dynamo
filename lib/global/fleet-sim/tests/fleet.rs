@@ -991,6 +991,7 @@ fn online_stepping_mcp_multi_point_asl_plan_change_budget_and_causality() {
             actor: "test-agent".to_owned(),
             progress_stderr: false,
             ignore_config_events: false,
+            ..OnlineSessionOptions::default()
         },
     )
     .expect("create OnlineFleetSession");

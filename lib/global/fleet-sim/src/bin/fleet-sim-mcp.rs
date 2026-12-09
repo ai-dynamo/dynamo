@@ -25,6 +25,7 @@ fn main() -> Result<()> {
     let mut actor = "online-agent".to_owned();
     let mut ignore_config_events = false;
     let mut progress_stderr = false;
+    let mut default_startup_delay_ms = 0.0_f64;
 
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -66,6 +67,14 @@ fn main() -> Result<()> {
             "--ignore-config-events" => {
                 ignore_config_events = true;
             }
+            "--default-startup-delay-ms" => {
+                let raw = args
+                    .next()
+                    .context("missing numeric argument after --default-startup-delay-ms")?;
+                default_startup_delay_ms = raw
+                    .parse::<f64>()
+                    .context("parse --default-startup-delay-ms as float")?;
+            }
             "--progress" => {
                 progress_stderr = true;
             }
@@ -75,6 +84,7 @@ fn main() -> Result<()> {
                      [--local-router kv_router|round_robin] \
                      [--timing-mode hybrid|silicon|empirical|sol|polynomial] \
                      [--gpu-budget '{{\"GB300\":16,\"B200\":16,\"H200\":32}}'] \
+                     [--default-startup-delay-ms <ms>] \
                      [--ignore-config-events] [--actor <name>] [--progress]\n\
                      Runs a JSON-RPC 2.0 stdio MCP server for closed-loop online multi-point fleet adaptation."
                 );
@@ -92,6 +102,7 @@ fn main() -> Result<()> {
     if let Some(mode) = local_router_override {
         config.routing.local_router = mode;
     }
+    let default_perf_model = timing_mode_override.clone();
     if let Some(mode) = timing_mode_override {
         for pool in &mut config.pools {
             pool.engine.perf_model = Some(mode.clone());
@@ -116,6 +127,8 @@ fn main() -> Result<()> {
             actor,
             progress_stderr,
             ignore_config_events,
+            default_startup_delay_ms,
+            default_perf_model,
         },
     )?;
 

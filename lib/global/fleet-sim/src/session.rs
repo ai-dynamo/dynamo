@@ -377,6 +377,12 @@ pub struct OnlineSessionOptions {
     pub progress_stderr: bool,
     /// Strip pre-baked events from `config.events` so only online agent actions fire.
     pub ignore_config_events: bool,
+    /// Optional default `startup_delay_ms` applied to dynamically added/replaced
+    /// pools in `apply_plan_change` when a pool does not specify one (> 0.0).
+    pub default_startup_delay_ms: f64,
+    /// Optional default `perf_model` (e.g. `"hybrid"`) applied to dynamic
+    /// `apply_plan_change` pools whose `engine.perf_model` is omitted.
+    pub default_perf_model: Option<String>,
 }
 
 /// Stateful closed-loop stepping session driving [`FleetReplayer`] with
@@ -389,6 +395,8 @@ pub struct OnlineFleetSession {
     gpu_budget: Option<BTreeMap<String, usize>>,
     output_dir: Option<PathBuf>,
     actor: String,
+    default_startup_delay_ms: f64,
+    default_perf_model: Option<String>,
     actions: Vec<AgentActionRecord>,
     final_summary: Option<Value>,
 }
@@ -454,6 +462,8 @@ impl OnlineFleetSession {
             gpu_budget,
             output_dir: opts.output_dir,
             actor,
+            default_startup_delay_ms: opts.default_startup_delay_ms.max(0.0),
+            default_perf_model: opts.default_perf_model,
             actions: Vec::new(),
             final_summary: None,
         })
@@ -714,7 +724,7 @@ impl OnlineFleetSession {
     #[allow(clippy::too_many_arguments)]
     pub fn apply_plan_change(
         &mut self,
-        pools: Vec<PoolConfig>,
+        mut pools: Vec<PoolConfig>,
         routing_policy: Option<Value>,
         plan_id: Option<String>,
         summary: Option<String>,
@@ -724,6 +734,16 @@ impl OnlineFleetSession {
     ) -> Result<Value> {
         if pools.is_empty() {
             bail!("plan_change requires at least one pool");
+        }
+        for p in &mut pools {
+            if self.default_startup_delay_ms > 0.0 && p.engine.startup_delay_ms <= 0.0 {
+                p.engine.startup_delay_ms = self.default_startup_delay_ms;
+            }
+            if p.engine.perf_model.is_none()
+                && let Some(ref mode) = self.default_perf_model
+            {
+                p.engine.perf_model = Some(mode.clone());
+            }
         }
         self.check_gpu_budget_for_pools(&pools)?;
 
