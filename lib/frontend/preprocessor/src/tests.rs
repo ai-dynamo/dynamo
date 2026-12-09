@@ -87,11 +87,11 @@ async fn gpt_oss_disabled_aliases_keep_reasoning_separate() {
             Some("gpt_oss"),
         );
         let batch = dynamo_frontend_protocols::openai::chat_completions::unified_parser::parse_complete_with_policy(
-                "gpt_oss", input, &dynamo_frontend_protocols::openai::GuidedToolConstraint::None, &[],
-                dynamo_frontend_protocols::openai::chat_completions::unified_parser::UnifiedRequestPolicy {
-                    reasoning_disabled, ..Default::default()
-                },
-            ).unwrap();
+            "gpt_oss", input, &dynamo_frontend_protocols::openai::GuidedToolConstraint::None, &[],
+            dynamo_frontend_protocols::openai::chat_completions::unified_parser::UnifiedRequestPolicy {
+                reasoning_disabled, ..Default::default()
+            },
+        ).unwrap();
         assert_eq!(
             (batch.text.as_str(), batch.reasoning.as_str()),
             ("answer", "private thought"),
@@ -274,11 +274,11 @@ async fn gpt_oss_structural_array_ignores_consumed_tool_recipient() {
         ));
         for body in ["{\"q\":\"he", "{\"q\":\"hello\"}"] {
             let request: NvCreateChatCompletionRequest = serde_json::from_value(serde_json::json!({
-                    "model":"test", "messages":[{"role":"assistant","content":body}],
-                    "continue_final_message":true, "add_generation_prompt":false,
-                    "tool_choice":"required", "parallel_tool_calls":true,
-                    "tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object","properties":{"q":{"type":"string"}},"required":["q"]}}}],
-                })).unwrap();
+                "model":"test", "messages":[{"role":"assistant","content":body}],
+                "continue_final_message":true, "add_generation_prompt":false,
+                "tool_choice":"required", "parallel_tool_calls":true,
+                "tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object","properties":{"q":{"type":"string"}},"required":["q"]}}}],
+            })).unwrap();
             let (_, prefill) = preprocessor.apply_template_and_prefill(&request).unwrap();
             for split in 0..=input.len() {
                 let mut common = preprocessor
@@ -404,8 +404,8 @@ fn gpt_oss_prefill_keeps_headers_quoted_in_tool_arguments() {
                 // the generated handoff must complete that call, without replaying them.
                 assert!(
                     matches!(events.as_slice(), [UnifiedParserEvent::ToolCall(call)]
-                        if call.tool_index == 0 && call.name.is_none()
-                            && call.arguments.is_empty() && call.complete),
+                    if call.tool_index == 0 && call.name.is_none()
+                        && call.arguments.is_empty() && call.complete),
                     "split={split} events={events:?}"
                 );
             }
@@ -782,16 +782,16 @@ async fn gpt_oss_continuations_keep_the_rendered_channel() {
             .filter(|enabled| *enabled)
             .map(|_| Default::default());
         let mut request: NvCreateChatCompletionRequest =
-                serde_json::from_value(serde_json::json!({
-                    "model": "test", "messages": [{"role": role, "content": "Hello", "tool_call_id": "call_0"}],
-                    "continue_final_message": true, "add_generation_prompt": false,
-                    "response_format": if structured { serde_json::json!({"type":"json_object"}) } else { serde_json::Value::Null },
-                }))
-                .unwrap();
+            serde_json::from_value(serde_json::json!({
+                "model": "test", "messages": [{"role": role, "content": "Hello", "tool_call_id": "call_0"}],
+                "continue_final_message": true, "add_generation_prompt": false,
+                "response_format": if structured { serde_json::json!({"type":"json_object"}) } else { serde_json::Value::Null },
+            }))
+            .unwrap();
         if forced.is_some() {
             request.inner.tools = Some(serde_json::from_value(serde_json::json!([
-                    {"type":"function","function":{"name":"lookup","parameters":{"type":"object","properties":{"q":{"type":"string"}},"required":["q"]}}}
-                ])).unwrap());
+                {"type":"function","function":{"name":"lookup","parameters":{"type":"object","properties":{"q":{"type":"string"}},"required":["q"]}}}
+            ])).unwrap());
             request.inner.tool_choice = Some(ChatCompletionToolChoiceOption::Required);
         }
         let prompt = preprocessor.apply_template(&request).unwrap().unwrap();
@@ -1029,15 +1029,15 @@ async fn eight_family_request_initialization() {
                     .unwrap();
                     let args = serde_json::json!({"count":2,"content":"é initialized"});
                     let payload = match &constraint {
-                            dynamo_frontend_protocols::openai::GuidedToolConstraint::GuidedJsonNamed {
-                                ..
-                            } => args.to_string(),
-                            dynamo_frontend_protocols::openai::GuidedToolConstraint::GuidedJsonRequired => {
-                                serde_json::json!([{"name":"write_file","arguments":args}])
-                                    .to_string()
-                            }
-                            _ => native.clone(),
-                        };
+                        dynamo_frontend_protocols::openai::GuidedToolConstraint::GuidedJsonNamed {
+                            ..
+                        } => args.to_string(),
+                        dynamo_frontend_protocols::openai::GuidedToolConstraint::GuidedJsonRequired => {
+                            serde_json::json!([{"name":"write_file","arguments":args}])
+                                .to_string()
+                        }
+                        _ => native.clone(),
+                    };
                     let prompt = if thinking && prefilled {
                         open
                     } else {
@@ -1248,8 +1248,8 @@ async fn unified_mistral_streams_native_calls() {
             Annotated::from_data(
                 serde_json::from_value::<NvCreateChatCompletionStreamResponse>(
                     serde_json::json!({"id":"test", "object":"chat.completion.chunk",
-                        "created":0, "model":"test", "choices":[{"index":0,
-                        "delta":delta, "finish_reason":finish_reason}]}),
+                    "created":0, "model":"test", "choices":[{"index":0,
+                    "delta":delta, "finish_reason":finish_reason}]}),
                 )
                 .unwrap(),
             )
@@ -1259,12 +1259,12 @@ async fn unified_mistral_streams_native_calls() {
             .unwrap();
         // Default options skip the batch pass, so the calls come from the stream.
         let result =
-                dynamo_frontend_protocols::openai::chat_completions::aggregator::DeltaAggregator::apply(
-                    output,
-                    dynamo_frontend_protocols::openai::ParsingOptions::default(),
-                )
-                .await
-                .unwrap();
+            dynamo_frontend_protocols::openai::chat_completions::aggregator::DeltaAggregator::apply(
+                output,
+                dynamo_frontend_protocols::openai::ParsingOptions::default(),
+            )
+            .await
+            .unwrap();
         let choice = &result.inner.choices[0];
         assert_eq!(
             choice.message.reasoning_content.as_deref(),
@@ -1351,9 +1351,9 @@ async fn gemma_prompt_channel_preserves_optional_label_ownership() {
     preprocessor.tool_call_parser = Some("gemma4".into());
     preprocessor.runtime_config.reasoning_parser = Some("gemma4".into());
     let request: NvCreateChatCompletionRequest = serde_json::from_value(
-            serde_json::json!({"model":"test","messages":[{"role":"user","content":"answer"}], "chat_template_args": {"enable_thinking": true}}),
-        )
-        .unwrap();
+        serde_json::json!({"model":"test","messages":[{"role":"user","content":"answer"}], "chat_template_args": {"enable_thinking": true}}),
+    )
+    .unwrap();
     for (prompt, raw, expected) in [
         ("<|channel>", "private<channel|>answer", "private"),
         ("<|channel>thought", "\nprivate<channel|>answer", "private"),
@@ -1799,15 +1799,15 @@ fn systemone_special_token_text_is_an_input_error() {
 fn deepseek_v41_preserves_markers_and_initializes_backend_reasoning() {
     for (tool, reasoning) in [(Some("deepseek_v41"), None), (None, Some("deepseek_v41"))] {
         assert!(
-                OpenAIPreprocessor::parser_requires_special_tokens(
-                    dynamo_frontend_protocols::openai::chat_completions::unified_parser::selected_family(
-                        tool, reasoning,
-                    ),
-                    tool,
-                    reasoning,
-                )
-                .unwrap()
-            );
+            OpenAIPreprocessor::parser_requires_special_tokens(
+                dynamo_frontend_protocols::openai::chat_completions::unified_parser::selected_family(
+                    tool, reasoning,
+                ),
+                tool,
+                reasoning,
+            )
+            .unwrap()
+        );
     }
     assert_eq!(
         OpenAIPreprocessor::prompt_injected_reasoning_ended_arg(
@@ -1870,7 +1870,7 @@ fn guided_tool_streaming_release_only_when_guided_json_and_not_rolled_back() {
     assert!(
         !OpenAIPreprocessor::guided_tool_streaming_release(true, true),
         "DYN_ENABLE_GUIDED_TOOL_STREAMING=false must fall back to buffer-to-completion \
-             even when guided JSON is installed"
+         even when guided JSON is installed"
     );
     assert!(
         !OpenAIPreprocessor::guided_tool_streaming_release(false, false),
@@ -1954,13 +1954,17 @@ async fn muse_forced_choice_preserves_calls_after_native_prompt_prefill() {
     );
     let raw = r#"[{"name":"get_weather","parameters":{"city":"Tokyo"}}]"#;
     let chunks = [
-            serde_json::json!({"id":"test", "object":"chat.completion.chunk", "created":0,
-                "model":"test", "choices":[{"index":0,"delta":{"content":raw},"finish_reason":null}]}),
-            serde_json::json!({"id":"test", "object":"chat.completion.chunk", "created":0,
-                "model":"test", "choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
-        ].into_iter().map(|chunk| Annotated::from_data(
-            serde_json::from_value::<NvCreateChatCompletionStreamResponse>(chunk).unwrap()
-        ));
+        serde_json::json!({"id":"test", "object":"chat.completion.chunk", "created":0,
+            "model":"test", "choices":[{"index":0,"delta":{"content":raw},"finish_reason":null}]}),
+        serde_json::json!({"id":"test", "object":"chat.completion.chunk", "created":0,
+            "model":"test", "choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
+    ]
+    .into_iter()
+    .map(|chunk| {
+        Annotated::from_data(
+            serde_json::from_value::<NvCreateChatCompletionStreamResponse>(chunk).unwrap(),
+        )
+    });
     let output = preprocessor
         .postprocessor_parsing_stream(stream::iter(chunks), &request, prefill, false)
         .unwrap();
@@ -2087,11 +2091,11 @@ async fn muse_prompt_prefill_follows_request_route() {
                         for split in 0..=raw.len() {
                             let input = || {
                                 [Some(&raw[..split]), Some(&raw[split..]), None].into_iter().map(|text| {
-                                        Annotated::from_data(serde_json::from_value::<NvCreateChatCompletionStreamResponse>(serde_json::json!({
-                                            "id":"test", "object":"chat.completion.chunk", "created":0, "model":"test",
-                                            "choices":[{"index":0,"delta":{"content":text},"finish_reason": if text.is_none() { Some("stop") } else { None }}]
-                                        })).unwrap())
-                                    }).collect::<Vec<_>>()
+                                    Annotated::from_data(serde_json::from_value::<NvCreateChatCompletionStreamResponse>(serde_json::json!({
+                                        "id":"test", "object":"chat.completion.chunk", "created":0, "model":"test",
+                                        "choices":[{"index":0,"delta":{"content":text},"finish_reason": if text.is_none() { Some("stop") } else { None }}]
+                                    })).unwrap())
+                                }).collect::<Vec<_>>()
                             };
                             let actual: Vec<_> = preprocessor
                                 .postprocessor_parsing_stream(
@@ -2168,8 +2172,8 @@ async fn muse_prompt_prefill_follows_request_route() {
                                 snapshot(&actual)
                             );
                             let batch = dynamo_frontend_protocols::openai::chat_completions::aggregator::DeltaAggregator::apply(
-                                    stream::iter(actual), dynamo_frontend_protocols::openai::ParsingOptions::default(),
-                                ).await.unwrap();
+                                stream::iter(actual), dynamo_frontend_protocols::openai::ParsingOptions::default(),
+                            ).await.unwrap();
                             if forced && !structural_tag {
                                 let calls =
                                     batch.inner.choices[0].message.tool_calls.as_ref().unwrap();
@@ -4226,7 +4230,87 @@ fn image_expansion_applies_placeholders_in_request_order() {
 
 #[cfg(feature = "mm-routing")]
 #[test]
-fn exact_routing_rejects_image_placeholder_count_mismatch() {
+fn generate_image_routing_needs_metadata_without_chat_preprocessing() {
+    let model_dir = mm_routing::dmm::tests::qwen3_vl_model_dir();
+    std::fs::write(
+        model_dir.path().join("config.json"),
+        serde_json::json!({
+            "architectures": ["Qwen3VLForConditionalGeneration"],
+            "model_type": "qwen3_vl",
+            "image_token_id": 151655,
+            "eos_token_id": 2,
+            "max_position_embeddings": 8192,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut card = ModelDeploymentCard::load_from_disk(model_dir.path(), None).unwrap();
+    let tokenizer_card = ModelDeploymentCard::load_from_disk(
+        "../llm/tests/data/sample-models/mock-llama-3.1-8b-instruct",
+        None,
+    )
+    .unwrap();
+    card.tokenizer = tokenizer_card.tokenizer;
+    card.kv_cache_block_size = 16;
+    card.model_type = dynamo_model_card::model_type::ModelType::Chat;
+    assert!(card.prompt_formatter.is_none());
+    assert!(card.chat_template_file.is_none());
+
+    let routing = GenerateImageRouting::try_new(&card, None).unwrap().unwrap();
+    let url = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+    let (info, hashes) = routing
+        .data_url_image_routing(&[7, 151655, 8], &[url])
+        .unwrap();
+    assert_eq!(hashes, [OpenAIPreprocessor::hash_image_url(url)]);
+    assert!(info.expanded_prompt_len > 3);
+    assert_eq!(info.routing_token_ids.len() % 16, 0);
+
+    card.tokenizer = None;
+    assert!(
+        GenerateImageRouting::try_new(&card, None)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[cfg(feature = "mm-routing")]
+#[test]
+fn generate_image_routing_rejects_unverified_kimi_structural_spans() {
+    let model_dir = mm_routing::dmm::tests::kimi_k3_model_dir("kimi_k3");
+    let counter = mm_routing::image::ImageRoutingProcessor::try_new(
+        "moonshotai/Kimi-K3",
+        Some("kimi_k3"),
+        model_dir.path(),
+    )
+    .unwrap();
+    let routing = GenerateImageRouting {
+        tokenizer: Arc::new(RoutingTestTokenizer {
+            atomic_controls: true,
+            fail_plain_text: false,
+        }),
+        counter,
+        image_token_id: 163605,
+        prompt_layout: RoutingImagePromptLayout::KimiK3 {
+            media_begin: 163602,
+            media_content: 163603,
+            media_end: 163604,
+        },
+        context_length: 8192,
+        block_size: 16,
+        dimension_policy: RoutingImageDimensionPolicy::Encoded,
+    };
+    let url = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+    assert!(
+        routing
+            .data_url_image_routing(&[7, 163605, 8], &[url])
+            .is_none(),
+        "Generate must keep token-only routing without a verified worker span contract"
+    );
+}
+
+#[cfg(feature = "mm-routing")]
+#[test]
+fn exact_image_routing_counts_and_fails_closed() {
     let model_dir = mm_routing::dmm::tests::qwen3_vl_model_dir();
     let counter = mm_routing::image::ImageRoutingProcessor::try_new(
         "Qwen/Qwen3-VL-2B-Instruct",
@@ -4264,6 +4348,101 @@ fn exact_routing_rejects_image_placeholder_count_mismatch() {
             .build_mm_exact_routing_info(&image, &[7, 10, 10, 8], None)
             .is_none(),
         "extra placeholder must fail closed at the production boundary"
+    );
+
+    let two_images = [0x1234, 0x5678].map(|mm_hash| MmRoutingEntry::Image {
+        mm_hash,
+        width: 1,
+        height: 1,
+    });
+    assert!(
+        preprocessor
+            .build_mm_exact_routing_info(&two_images, &[7, 10, 10, 8], None)
+            .is_none(),
+        "chat must reject adjacent pads too"
+    );
+    assert!(
+        preprocessor
+            .build_mm_exact_routing_info(&two_images, &[7, 10, 8, 10, 9], None)
+            .is_some(),
+        "separated chat image pads remain supported"
+    );
+
+    let routing = GenerateImageRouting {
+        tokenizer: preprocessor.tokenizer.clone(),
+        counter: preprocessor.image_token_counter.take().unwrap(),
+        image_token_id: 10,
+        prompt_layout: RoutingImagePromptLayout::RepeatedPad,
+        context_length: preprocessor.context_length as usize,
+        block_size: 16,
+        dimension_policy: RoutingImageDimensionPolicy::Encoded,
+    };
+    use base64::Engine;
+    let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+    let url = format!("data:image/png;base64,{png}");
+    let n = routing.counter.count_tokens(1, 1).unwrap();
+    let (info, mm_hashes) = routing
+        .data_url_image_routing(&[7, 10, 8], &[&url])
+        .expect("data URL image routing");
+    let mm_hash = xxhash_rust::xxh3::xxh3_64(url.as_bytes());
+    assert_eq!(mm_hashes, [mm_hash]);
+    let fill = dynamo_kv_hashing::multimodal::pad_value_for_mm_hash(mm_hash);
+    let mut expected = vec![7];
+    expected.extend(std::iter::repeat_n(fill, n));
+    expected.push(8);
+    assert_eq!(info.expanded_prompt_len, expected.len());
+    expected.resize(expected.len().div_ceil(16) * 16, 0);
+    assert_eq!(info.routing_token_ids, expected);
+
+    // A valid header must not hide a malformed base64 tail.
+    let mut bytes = base64::engine::general_purpose::STANDARD
+        .decode(png)
+        .unwrap();
+    bytes.resize(bytes.len() + 100_000, 0);
+    let long_url = format!(
+        "data:image/png;base64,{}!!!!",
+        base64::engine::general_purpose::STANDARD.encode(&bytes)
+    );
+    assert!(
+        routing
+            .data_url_image_routing(&[7, 10, 8], &[&long_url])
+            .is_none()
+    );
+
+    assert!(
+        OpenAIPreprocessor::data_url_image_dims(
+            long_url.strip_prefix("data:").unwrap(),
+            RoutingImageDimensionPolicy::Encoded,
+        )
+        .is_err(),
+        "chat image dimensions must reject a malformed base64 tail"
+    );
+
+    for (name, token_ids, url) in [
+        (
+            "malformed data URL",
+            &[7, 10, 8][..],
+            "data:image/png;base64,!!",
+        ),
+        ("remote URL", &[7, 10, 8], "https://example.com/a.png"),
+        ("missing placeholder", &[7, 8], url.as_str()),
+        ("already expanded", &[7, 10, 10, 8], url.as_str()),
+    ] {
+        assert!(
+            routing.data_url_image_routing(token_ids, &[url]).is_none(),
+            "{name}"
+        );
+    }
+    assert!(
+        routing
+            .data_url_image_routing(&[7, 10, 10, 8], &[&url, &url])
+            .is_none(),
+        "adjacent placeholders merge into one worker image run"
+    );
+    assert!(
+        routing
+            .data_url_image_routing(&[7, 10, 8, 10, 9], &[&url, &url])
+            .is_some()
     );
 }
 
@@ -4371,6 +4550,27 @@ async fn nemotron_exact_routing_uses_vllm_dummy_text_budget() {
             .is_none(),
         "missing rendered-text length must fail closed"
     );
+
+    let url = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+    let generate = GenerateImageRouting {
+        tokenizer: preprocessor.tokenizer.clone(),
+        counter: preprocessor.image_token_counter.take().unwrap(),
+        image_token_id: 18,
+        prompt_layout: preprocessor.routing_image_prompt_layout.unwrap(),
+        context_length: 4096,
+        block_size: 16,
+        dimension_policy: RoutingImageDimensionPolicy::Encoded,
+    };
+    for text_len in [4, 4000] {
+        let mut token_ids = vec![7; text_len];
+        token_ids.extend([18, 8, 18, 9, 18]);
+        assert!(
+            generate
+                .data_url_image_routing(&token_ids, &[url; 3])
+                .is_none(),
+            "Generate must fail closed without a verified text budget"
+        );
+    }
 }
 
 #[cfg(feature = "mm-routing")]
@@ -4802,8 +5002,8 @@ async fn runtime_lora_operators_preserve_requested_model_and_accept_warmup_hint(
         assert_eq!(output.inner.model, selection.requested_model);
     }
     let completion: NvCreateCompletionRequest = serde_json::from_value(serde_json::json!({
-            "model": selection.requested_model, "prompt": "hi", "nvext": {"agent_hints":{"speculative_prefill":true}}
-        })).unwrap();
+        "model": selection.requested_model, "prompt": "hi", "nvext": {"agent_hints":{"speculative_prefill":true}}
+    })).unwrap();
     let mut context = PipelineContext::new(completion);
     context.insert(RUNTIME_LORA_CONTEXT_KEY, selection.clone());
     let responses = Operator::generate(preprocessor.as_ref(), context, Arc::new(Reply))
@@ -4904,18 +5104,18 @@ fn test_parser_requires_special_tokens() {
         ) {
             let version = std::env::var(env_llm::DYN_PARSER_VERSION).unwrap();
             assert_eq!(
-                    OpenAIPreprocessor::parser_requires_special_tokens(
-                        dynamo_frontend_protocols::openai::chat_completions::unified_parser::selected_family(
-                            Some("hermes"),
-                            None,
-                        ),
+                OpenAIPreprocessor::parser_requires_special_tokens(
+                    dynamo_frontend_protocols::openai::chat_completions::unified_parser::selected_family(
                         Some("hermes"),
                         None,
-                    )
-                    .unwrap(),
-                    version != "1",
-                    "Hermes special-token requirement for DYN_PARSER_VERSION={version}"
-                );
+                    ),
+                    Some("hermes"),
+                    None,
+                )
+                .unwrap(),
+                version != "1",
+                "Hermes special-token requirement for DYN_PARSER_VERSION={version}"
+            );
             return;
         }
     }
@@ -4979,9 +5179,9 @@ fn test_parser_requires_special_tokens() {
             Some("kimi_k25"),
             true,
             "kimi_k2 + kimi_k25 paired → required \
-                 (tool-call markers `<|tool_calls_section_*|>` and reasoning \
-                  marker `</think>` are special tokens that get stripped under \
-                  the default skip_special_tokens=true)",
+             (tool-call markers `<|tool_calls_section_*|>` and reasoning \
+              marker `</think>` are special tokens that get stripped under \
+              the default skip_special_tokens=true)",
         ),
         (
             None,
@@ -5012,7 +5212,7 @@ fn test_parser_requires_special_tokens() {
             None,
             true,
             "kimi_k2 tool-call only → required \
-                 (`<|tool_calls_section_begin|>` / `<|tool_calls_section_end|>` are special)",
+             (`<|tool_calls_section_begin|>` / `<|tool_calls_section_end|>` are special)",
         ),
         (
             Some("minimax_m3"),
@@ -5031,7 +5231,7 @@ fn test_parser_requires_special_tokens() {
             None,
             true,
             "muse_glimmer tool-call only → required \
-                 (`<|start|>` / `<|message|>` / `<|eom|>` / `<|eot|>` are special)",
+             (`<|start|>` / `<|message|>` / `<|eom|>` / `<|eot|>` are special)",
         ),
         (
             None,
@@ -5049,17 +5249,17 @@ fn test_parser_requires_special_tokens() {
     ];
     for (tool, reasoning, expected, desc) in cases {
         assert_eq!(
-                OpenAIPreprocessor::parser_requires_special_tokens(
-                    dynamo_frontend_protocols::openai::chat_completions::unified_parser::selected_family(
-                        *tool, *reasoning,
-                    ),
-                    *tool,
-                    *reasoning,
-                )
-                .unwrap(),
-                *expected,
-                "FAILED: {desc}",
-            );
+            OpenAIPreprocessor::parser_requires_special_tokens(
+                dynamo_frontend_protocols::openai::chat_completions::unified_parser::selected_family(
+                    *tool, *reasoning,
+                ),
+                *tool,
+                *reasoning,
+            )
+            .unwrap(),
+            *expected,
+            "FAILED: {desc}",
+        );
     }
 }
 
@@ -5761,11 +5961,11 @@ fn test_gpt_oss_thinking_budget_preserves_supported_output_paths() {
             .unwrap();
         let preprocessor = OpenAIPreprocessor::new(mdc).unwrap();
         let request: NvCreateChatCompletionRequest = serde_json::from_value(serde_json::json!({
-                "model": "test-model",
-                "messages": [{"role": "user", "content": "hi"}],
-                "thinking_token_budget": budget,
-                "response_format": if structured { serde_json::json!({"type": "json_object"}) } else { serde_json::Value::Null },
-            })).unwrap();
+            "model": "test-model",
+            "messages": [{"role": "user", "content": "hi"}],
+            "thinking_token_budget": budget,
+            "response_format": if structured { serde_json::json!({"type": "json_object"}) } else { serde_json::Value::Null },
+        })).unwrap();
         let preprocessed = preprocessor
             .builder(&request)
             .unwrap()
@@ -5882,8 +6082,8 @@ async fn glm_generation_reasoning_follows_rendered_prompt() {
                         (serde_json::json!({"thinking_token_budget": 32}), true),
                         (
                             serde_json::json!({"tools": [{"type": "function", "function": {
-                                "name": "lookup", "parameters": {"type": "object", "properties": {}}
-                            }}], "tool_choice": "required"}),
+                            "name": "lookup", "parameters": {"type": "object", "properties": {}}
+                        }}], "tool_choice": "required"}),
                             true,
                         ),
                         (serde_json::json!({}), false),
@@ -7160,20 +7360,20 @@ fn assistant_only_request() -> NvCreateChatCompletionRequest {
 }
 
 const REQUIRES_USER_TEMPLATE: &str = "\
-        {% set ns = namespace(has_user=false) %}\
-        {% for message in messages %}\
-            {% if message['role'] == 'user' %}{% set ns.has_user = true %}{% endif %}\
-        {% endfor %}\
-        {% if not ns.has_user %}{{ raise_exception('No user query found in messages.') }}{% endif %}\
-        {{ messages[0]['content'] }}";
+    {% set ns = namespace(has_user=false) %}\
+    {% for message in messages %}\
+        {% if message['role'] == 'user' %}{% set ns.has_user = true %}{% endif %}\
+    {% endfor %}\
+    {% if not ns.has_user %}{{ raise_exception('No user query found in messages.') }}{% endif %}\
+    {{ messages[0]['content'] }}";
 
 const REQUIRES_LEADING_SYSTEM_TEMPLATE: &str = "\
-        {%- for message in messages -%}\
-            {%- if message['role'] == 'system' and not loop.first -%}\
-                {{- raise_exception('System message must be at the beginning.') -}}\
-            {%- endif -%}\
-            {{- message['role'] }}:{{ message['content'] }}\n\
-        {%- endfor -%}";
+    {%- for message in messages -%}\
+        {%- if message['role'] == 'system' and not loop.first -%}\
+            {{- raise_exception('System message must be at the beginning.') -}}\
+        {%- endif -%}\
+        {{- message['role'] }}:{{ message['content'] }}\n\
+    {%- endfor -%}";
 
 fn render_through_preprocessor(
     formatter: &dyn OAIPromptFormatter,
@@ -7262,8 +7462,8 @@ fn test_nonleading_system_message_normalized_for_strict_template() {
     assert_eq!(
         rendered.as_str(),
         "system:You are Claude Code.\
-             user:Run make test.\
-             user:Available agent types and skills."
+         user:Run make test.\
+         user:Available agent types and skills."
     );
 }
 
@@ -7540,9 +7740,9 @@ fn continue_final_message_marker_survives_rewritten_final_turn() {
 #[test]
 fn test_kimi_thinking_normalization_keeps_template_and_gates_in_sync() {
     let template: dynamo_renderer::ChatTemplate = serde_json::from_value(serde_json::json!({
-            "chat_template": "{% if thinking == true and enable_thinking == true %}<think>{% elif thinking == false and enable_thinking == false %}<chat>{% else %}<mismatch>{% endif %}"
-        }))
-        .unwrap();
+        "chat_template": "{% if thinking == true and enable_thinking == true %}<think>{% elif thinking == false and enable_thinking == false %}<chat>{% else %}<mismatch>{% endif %}"
+    }))
+    .unwrap();
     let formatter = dynamo_renderer::PromptFormatter::from_parts(
         template,
         dynamo_renderer::ContextMixins::default(),
@@ -8440,7 +8640,7 @@ async fn minimax_m3_parsing_stream_output_on(
 
     let chunk = |choices: serde_json::Value| {
         serde_json::json!({"id": "test", "object": "chat.completion.chunk",
-                "created": 0, "model": "test", "choices": choices})
+            "created": 0, "model": "test", "choices": choices})
     };
     let mut backend = backend_chunks
         .iter()
@@ -8718,8 +8918,8 @@ async fn test_minimax_m3_explicit_guidance_keeps_prompt_seeded_reasoning() {
             );
             options.reasoning_disabled = mode == "disabled";
             let response = dynamo_frontend_protocols::openai::chat_completions::aggregator::DeltaAggregator::apply_for_selected_unified_parser(
-                    stream::iter(trip.chunks.into_iter().map(Annotated::from_data)), options,
-                ).await.unwrap();
+                stream::iter(trip.chunks.into_iter().map(Annotated::from_data)), options,
+            ).await.unwrap();
             assert_eq!(
                 response.inner.choices[0]
                     .message
@@ -8787,13 +8987,13 @@ async fn test_minimax_m3_explicit_guidance_keeps_prompt_seeded_reasoning() {
                     .all(|choice| choice.finish_reason.is_none())
             );
             assert!(
-                    dynamo_frontend_protocols::openai::chat_completions::aggregator::DeltaAggregator::apply(
-                        stream::iter(output),
-                        dynamo_frontend_protocols::openai::ParsingOptions::default(),
-                    )
-                    .await
-                    .is_err()
-                );
+                dynamo_frontend_protocols::openai::chat_completions::aggregator::DeltaAggregator::apply(
+                    stream::iter(output),
+                    dynamo_frontend_protocols::openai::ParsingOptions::default(),
+                )
+                .await
+                .is_err()
+            );
         }
     }
 }
@@ -8847,11 +9047,11 @@ async fn test_minimax_m3_unopened_guidance_preserves_stream_placement() {
             assert_eq!(trip.message, ("Paris".into(), String::new()));
         }
         let trip = minimax_m3_round_trip_on(
-                template,
-                serde_json::json!({"guided_regex": "Paris|London", "chat_template_kwargs": {"thinking_mode": "adaptive"}}),
-                &["<mm:think>Plan.", "</mm:think>", "Paris"],
-                MiniMaxM3StreamEnd::Stop,
-            ).await;
+            template,
+            serde_json::json!({"guided_regex": "Paris|London", "chat_template_kwargs": {"thinking_mode": "adaptive"}}),
+            &["<mm:think>Plan.", "</mm:think>", "Paris"],
+            MiniMaxM3StreamEnd::Stop,
+        ).await;
         assert_eq!(trip.message, ("Paris".into(), "Plan.".into()));
         assert_eq!(minimax_m3_streamed_text(&trip.chunks), trip.message);
         assert_eq!(
@@ -9239,8 +9439,8 @@ async fn test_minimax_m3_end_of_stream_flush_skips_finished_choices() {
     fn chunk(choices: serde_json::Value) -> Annotated<NvCreateChatCompletionStreamResponse> {
         Annotated::from_data(
             serde_json::from_value(serde_json::json!({"id": "test",
-                    "object": "chat.completion.chunk", "created": 0, "model": "test",
-                    "choices": choices}))
+                "object": "chat.completion.chunk", "created": 0, "model": "test",
+                "choices": choices}))
             .unwrap(),
         )
     }
@@ -9719,14 +9919,14 @@ fn minimax_m3_style_template(template: MiniMaxM3Template) -> String {
     let thinking_prefix = match template {
         MiniMaxM3Template::RendersThinkingMode => {
             "{%- if thinking_mode is defined and thinking_mode == 'disabled' -%}{{- '</mm:think>' -}}\
-                 {%- elif thinking_mode is defined and thinking_mode == 'enabled' -%}{{- '<mm:think>' -}}{%- endif -%}"
+             {%- elif thinking_mode is defined and thinking_mode == 'enabled' -%}{{- '<mm:think>' -}}{%- endif -%}"
         }
         MiniMaxM3Template::IgnoresThinkingMode => "",
         MiniMaxM3Template::AlwaysOpensReasoning => "{{- '<mm:think>' -}}",
     };
     format!(
         "{{%- for message in messages -%}}{{{{- ']~b]' ~ ('ai' if message.role == 'assistant' else message.role) ~ '\\n' ~ message.content ~ '[e~[\\n' -}}}}{{%- endfor -%}}\
-             {{%- if add_generation_prompt -%}}{{{{- ']~b]ai\\n' -}}}}{thinking_prefix}{{%- endif -%}}"
+         {{%- if add_generation_prompt -%}}{{{{- ']~b]ai\\n' -}}}}{thinking_prefix}{{%- endif -%}}"
     )
 }
 
@@ -10559,7 +10759,7 @@ async fn gather_rejects_data_url_over_the_size_cap() {
         assert!(
             dynamo_error.message().contains(
                 "To raise the limit, set DYN_MM_MAX_DATA_URL_MB (in megabytes) on both \
-                     the frontend and the workers."
+                 the frontend and the workers."
             ),
             "{}",
             dynamo_error.message()
@@ -11607,13 +11807,13 @@ async fn test_stream_stop_sequence_survives_tool_parser_split() {
     use futures::StreamExt;
 
     let request: dynamo_frontend_protocols::openai::chat_completions::NvCreateChatCompletionRequest =
-            serde_json::from_value(serde_json::json!({
-                "model": "test-model",
-                "messages": [{"role": "user", "content": "hi"}],
-                "stream": true,
-                "tools": [{"type": "function", "function": {"name": "calculate"}}]
-            }))
-            .unwrap();
+        serde_json::from_value(serde_json::json!({
+            "model": "test-model",
+            "messages": [{"role": "user", "content": "hi"}],
+            "stream": true,
+            "tools": [{"type": "function", "function": {"name": "calculate"}}]
+        }))
+        .unwrap();
     for parser in ["hermes", "glm47"] {
         for text in ["hello<", "hello<tool"] {
             let mut card = ModelDeploymentCard::load_from_disk(
