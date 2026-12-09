@@ -44,7 +44,8 @@ use dynamo_runtime::pipeline::network::StreamPrologueError;
 use dynamo_runtime::pipeline::network::egress::addressed_router::pre_stream_failure_error;
 use dynamo_runtime::pipeline::{
     AddressedRequest, AsyncEngine, AsyncEngineContextProvider, Context, Error, ManyIn, ManyOut,
-    ResponseStream, SingleIn, StreamingDispatch,
+    ResponseStream, RoutingOccupancyState, SingleIn, StreamingDispatch,
+    get_or_create_routing_occupancy_state,
 };
 use dynamo_runtime::protocols::annotated::Annotated;
 use futures::future::BoxFuture;
@@ -402,6 +403,8 @@ struct DirectEngineHost {
 struct HostedEngine {
     engine: EngineKind,
     registered: Vec<DiscoveryInstance>,
+    /// Occupancy state where this engine registered an advisory load handle, if any.
+    advisory_load: Option<Arc<RoutingOccupancyState>>,
     /// Cancelled as `engine.cleanup()` starts, so the adapter reports requests
     /// the engine ends during cleanup as `EngineShutdown`, which the frontend
     /// migrates; see `EngineAdapter::with_engine_cleanup`. Nothing observes it
@@ -436,6 +439,7 @@ impl DirectEngineHost {
         };
 
         let engine_cleanup = CancellationToken::new();
+        let mut advisory_load = None;
         match &engine {
             EngineKind::Llm(llm) => {
                 let adapter = Arc::new(
@@ -448,6 +452,19 @@ impl DirectEngineHost {
                     .insert(self.instance_id, adapter);
             }
             EngineKind::Action(action) => {
+                if let Some(handle) = action.advisory_load_handle() {
+                    let component_name = config
+                        .disaggregation_mode
+                        .registration_component(&config.component);
+                    if let Ok(ns) = self.drt.namespace(&config.namespace)
+                        && let Ok(component) = ns.component(component_name)
+                    {
+                        let ep = component.endpoint(&config.endpoint);
+                        let state = get_or_create_routing_occupancy_state(&ep).await;
+                        state.register_advisory_load(self.instance_id, handle);
+                        advisory_load = Some(state);
+                    }
+                }
                 self.dispatch
                     .actions
                     .write()
@@ -459,6 +476,7 @@ impl DirectEngineHost {
         let mut hosted = HostedEngine {
             engine,
             registered: Vec::with_capacity(2),
+            advisory_load,
             engine_cleanup,
         };
         // The endpoint first, so routers built when the model card appears
@@ -490,6 +508,9 @@ impl DirectEngineHost {
             if let Err(unregister_error) = self.drt.discovery().unregister(record).await {
                 tracing::warn!(url = %self.spec.url, %unregister_error, "engine unregistration failed");
             }
+        }
+        if let Some(state) = &hosted.advisory_load {
+            state.unregister_advisory_load(self.instance_id);
         }
         // Only the map `start` put this engine in: every LLM request reads
         // `adapters`, and every session open reads `actions`.

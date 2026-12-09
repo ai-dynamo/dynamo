@@ -90,7 +90,25 @@ impl HostedWorkerPicker {
         active_requests: Option<&dyn Fn(WorkerId) -> u64>,
         request: &HostedSelectionRequest,
     ) -> Result<WorkerId, SelectionFailure> {
-        self.select_with_rows(ids, active_requests, request, &OnceCell::new())
+        self.select_with_advisory_load(ids, active_requests, None, request)
+    }
+
+    /// Pick one worker from `ids`, supplying optional active-request counts and optional
+    /// engine-reported advisory load readings.
+    pub fn select_with_advisory_load(
+        &self,
+        ids: &[WorkerId],
+        active_requests: Option<&dyn Fn(WorkerId) -> u64>,
+        advisory_load: Option<&dyn Fn(WorkerId) -> Option<u64>>,
+        request: &HostedSelectionRequest,
+    ) -> Result<WorkerId, SelectionFailure> {
+        self.select_with_rows(
+            ids,
+            active_requests,
+            advisory_load,
+            request,
+            &OnceCell::new(),
+        )
     }
 
     /// [`Self::select`], building any rows the picker asks for into `rows`.
@@ -98,6 +116,7 @@ impl HostedWorkerPicker {
         &self,
         ids: &[WorkerId],
         active_requests: Option<&dyn Fn(WorkerId) -> u64>,
+        advisory_load: Option<&dyn Fn(WorkerId) -> Option<u64>>,
         request: &HostedSelectionRequest,
         rows: &OnceCell<Vec<ScoredWorkerCandidate>>,
     ) -> Result<WorkerId, SelectionFailure> {
@@ -113,9 +132,14 @@ impl HostedWorkerPicker {
         } else {
             None
         };
+        let advisory_load = self
+            .inputs
+            .contains(WorkerInputs::ADVISORY_LOAD)
+            .then_some(advisory_load)
+            .flatten();
         let row = self.picker.pick(
             &request.selection_request(),
-            WorkerInputView::hosted(ids, rows, active_requests),
+            WorkerInputView::hosted(ids, rows, active_requests, advisory_load),
         )?;
         let Some(&worker_id) = ids.get(row) else {
             return Err(WorkerSelectionPolicyError::InvalidPickerRow {
@@ -357,7 +381,7 @@ mod tests {
 
         let rows = OnceCell::new();
         let selected = hosted(LastRowPicker)
-            .select_with_rows(&[3, 5, 9], None, &request(), &rows)
+            .select_with_rows(&[3, 5, 9], None, None, &request(), &rows)
             .unwrap();
         assert_eq!(selected, 9);
         assert!(rows.get().is_none());
@@ -383,7 +407,7 @@ mod tests {
 
         let rows = OnceCell::new();
         let selected = hosted(CandidatesPicker)
-            .select_with_rows(&[3, 5, 9], None, &request(), &rows)
+            .select_with_rows(&[3, 5, 9], None, None, &request(), &rows)
             .unwrap();
         assert_eq!(selected, 5);
         assert_eq!(rows.get().map(Vec::len), Some(3));

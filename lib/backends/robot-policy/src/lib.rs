@@ -38,9 +38,9 @@ use wire::{DescribeRequest, PolicyInfo, policy_scheduler_client::PolicyScheduler
 const COMPONENT: &str = "policy-scheduler";
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
-const HEALTH_CHECK_INTERVAL: Duration = Duration::from_secs(1);
-/// Consecutive health rounds where the replica fails to serve before it is reported lost.
-const LOST_AFTER_FAILED_ROUNDS: u32 = 3;
+const HEALTH_CHECK_INTERVAL: Duration = Duration::from_millis(250);
+/// Consecutive health rounds where the replica fails to serve before it is reported lost (~3 s).
+const LOST_AFTER_FAILED_ROUNDS: u32 = 12;
 /// How long a Predict call that carries no `remaining_ms` waits for its reply.
 const UNBUDGETED_PREDICT_TIMEOUT: Duration = Duration::from_secs(30);
 /// HTTP/2 keepalive: ping a scheduler that has sent nothing for the interval, and drop the
@@ -262,6 +262,10 @@ impl ActionEngine for PolicyReplica {
 
     async fn engine_lost(&self) -> DynamoError {
         lost_after(|| self.check()).await
+    }
+
+    fn advisory_load_handle(&self) -> Option<Arc<AtomicU64>> {
+        Some(self.estimated_finish_ms.clone())
     }
 
     async fn cleanup(&self) -> Result<(), DynamoError> {

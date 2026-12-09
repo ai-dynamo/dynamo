@@ -50,6 +50,10 @@ impl WorkerInputs {
     /// A scorer that reads it commits the selected worker to its offer: the copy becomes the
     /// booking's committed copy, which the role's `Commitments::KV_COPY` hint policy sends.
     pub const KV_COPY: Self = Self(1 << 6);
+    /// Request each worker's engine-reported advisory load (for example, an action scheduler's
+    /// estimated finish time in milliseconds). Experimental, hosted picker only: read through
+    /// `experimental::advisory_load`.
+    pub const ADVISORY_LOAD: Self = Self(1 << 7);
 
     #[inline]
     pub const fn contains(self, other: Self) -> bool {

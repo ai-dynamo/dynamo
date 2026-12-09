@@ -4,6 +4,8 @@
 //! Engines that serve robot action policies: one bidirectional stream of opaque frames per
 //! client session.
 
+use std::sync::{Arc, atomic::AtomicU64};
+
 use async_trait::async_trait;
 use dynamo_runtime::pipeline::{ManyIn, ManyOut};
 
@@ -63,6 +65,13 @@ pub trait ActionEngine: Send + Sync + 'static {
     /// [`LLMEngine::engine_lost`](crate::LLMEngine::engine_lost).
     async fn engine_lost(&self) -> DynamoError {
         std::future::pending().await
+    }
+
+    /// Optional lock-free advisory load handle (for example, estimated finish time in
+    /// milliseconds). Direct hosts register it with the endpoint's occupancy state while the
+    /// engine serves so load-aware hosted pickers can read it in O(1) without probing.
+    fn advisory_load_handle(&self) -> Option<Arc<AtomicU64>> {
+        None
     }
 
     /// Release all engine resources. Called exactly once; must be null-safe against

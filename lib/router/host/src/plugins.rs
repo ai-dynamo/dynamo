@@ -5,12 +5,18 @@
 
 use std::sync::{Arc, OnceLock};
 
+use dynamo_kv_router::config::KvRouterConfig;
 use dynamo_kv_router::plugins::RouterPluginRegistry;
-use dynamo_kv_router::plugins::host::RouterPluginRegistryHostExt;
-use dynamo_kv_router::plugins::host::RouterPlugins;
-use dynamo_kv_router::plugins::worker_selection::{WorkerInputs, WorkerSelectionPolicyFactory};
+use dynamo_kv_router::plugins::host::{
+    RouterPluginRegistryHostExt, RouterPlugins, WorkerSelectionPolicyHostExt,
+};
+use dynamo_kv_router::plugins::worker_selection::{
+    WorkerInputs, WorkerSelectionPolicyContext, WorkerSelectionPolicyFactory,
+};
+use dynamo_router_protocol::WorkerType;
+use dynamo_router_protocol::identity::RoutingPartitionRef;
 use dynamo_runtime::pipeline::{InstanceSelector, ModeSelectors, PushRouterOptions};
-use dynamo_worker_selection::host::{HostedSelectionRequest, HostedWorkerPicker};
+use dynamo_worker_selection::host::{HostedSelectionRequest, HostedWorkerPicker, SelectionConfig};
 
 use super::{KvRouter, SelectionPolicySource};
 
@@ -66,6 +72,10 @@ impl InstanceSelector for HostedInstanceSelector {
         self.0.inputs().contains(WorkerInputs::ACTIVE_REQUESTS)
     }
 
+    fn reads_advisory_load(&self) -> bool {
+        self.0.inputs().contains(WorkerInputs::ADVISORY_LOAD)
+    }
+
     fn select_instance(
         &self,
         instance_ids: &[u64],
@@ -76,6 +86,21 @@ impl InstanceSelector for HostedInstanceSelector {
         let active_requests = self.reads_active_requests().then_some(active_requests);
         self.0.select(instance_ids, active_requests, &request).ok()
     }
+
+    fn select_instance_with_advisory(
+        &self,
+        instance_ids: &[u64],
+        active_requests: &dyn Fn(u64) -> u64,
+        advisory_load: &dyn Fn(u64) -> Option<u64>,
+        preview: bool,
+    ) -> Option<u64> {
+        let request = HostedSelectionRequest::new(0).with_preview(preview);
+        let active_requests = self.reads_active_requests().then_some(active_requests);
+        let advisory_load = self.reads_advisory_load().then_some(advisory_load);
+        self.0
+            .select_with_advisory_load(instance_ids, active_requests, advisory_load, &request)
+            .ok()
+    }
 }
 
 /// `PushRouter` options that pick with the router-mode plugins.
@@ -84,6 +109,36 @@ pub fn push_router_options<T, U>() -> PushRouterOptions<T, U> {
         selectors: Some(mode_selectors()),
         ..PushRouterOptions::default()
     }
+}
+
+/// `PushRouter` options that install a configured hosted worker-selection plugin when present
+/// on `plugins` (for example, `dynamo-action-load` configured via `--router-policy-config`),
+/// falling back to [`push_router_options`] otherwise.
+pub fn push_router_options_for_policy<T, U>(
+    plugins: &RouterPluginBuilder,
+    worker_type: WorkerType,
+    kv_config: &KvRouterConfig,
+    model_name: &str,
+    namespace: &str,
+) -> anyhow::Result<PushRouterOptions<T, U>> {
+    let mut options = push_router_options::<T, U>();
+    if plugins.has_custom_worker_selection()
+        && let Some(factory) = plugins.plugins.worker_selection()
+    {
+        let policy = factory(WorkerSelectionPolicyContext::new(
+            &SelectionConfig::from(kv_config),
+            worker_type,
+            RoutingPartitionRef::new(model_name, namespace),
+        ));
+        let picker = policy.into_hosted_picker().map_err(|_| {
+            anyhow::anyhow!(
+                "configured worker-selection policy for {worker_type:?} requires KV routing"
+            )
+        })?;
+        options.selector_override =
+            Some(Arc::new(HostedInstanceSelector(picker)) as Arc<dyn InstanceSelector>);
+    }
+    Ok(options)
 }
 
 /// Carries configured plugins through the host's shared router construction.
