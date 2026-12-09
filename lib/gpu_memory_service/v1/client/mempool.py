@@ -32,6 +32,10 @@ _KV_CACHE = "kv_cache"
 _allocator_owner_lock = threading.Lock()
 _allocator_owner: object | None = None
 _allocator_initializing: object | None = None
+_in_unmanaged_region: ContextVar[bool] = ContextVar(
+    "gms_v1_in_unmanaged_region",
+    default=False,
+)
 
 
 def _reserve_allocator(owner: object) -> None:
@@ -147,7 +151,11 @@ class TorchMempoolMemoryClient:
             torch.cuda.device(self._device),
             torch.cuda.use_mem_pool(self._unmanaged_pool, device=self._device),
         ):
-            yield
+            token = _in_unmanaged_region.set(True)
+            try:
+                yield
+            finally:
+                _in_unmanaged_region.reset(token)
 
     def publish_weights(self, models: Iterable[object]) -> None:
         """Commit all model Parameters captured by preceding weight regions."""
@@ -237,10 +245,41 @@ class TorchMempoolMemoryClient:
             with (
                 torch.cuda.device(self._device),
                 torch.cuda.use_mem_pool(pool, device=self._device),
+                self._rendezvous_unmanaged(),
             ):
                 yield
         finally:
             self._active_domain.reset(token)
+
+    @contextmanager
+    def _rendezvous_unmanaged(self) -> Iterator[None]:
+        """Keep Torch symmetric-memory peer tables out of GMS memory.
+
+        Each rendezvous allocates device arrays of this process's peer
+        addresses from the active pool. GMS memory is refilled from another
+        process or recreated on restore, so they must stay process-owned.
+        """
+        c10d = getattr(torch._C, "_distributed_c10d", None)
+        symmetric_memory = getattr(c10d, "_SymmetricMemory", None)
+        if symmetric_memory is None:
+            # A Torch build without symmetric memory cannot rendezvous.
+            yield
+            return
+        descriptor = vars(symmetric_memory)["rendezvous"]
+        rendezvous = symmetric_memory.rendezvous
+
+        def rendezvous_unmanaged(*args, **kwargs):
+            # Only this thread allocates from the GMS pool.
+            if self._active_domain.get() is None or _in_unmanaged_region.get():
+                return rendezvous(*args, **kwargs)
+            with self.unmanaged_region():
+                return rendezvous(*args, **kwargs)
+
+        symmetric_memory.rendezvous = staticmethod(rendezvous_unmanaged)
+        try:
+            yield
+        finally:
+            symmetric_memory.rendezvous = descriptor
 
     def _destroy_weights_pool(self) -> None:
         gc.collect()
