@@ -215,6 +215,13 @@ def test_collects_logs_without_live_tunnel(tmp_path, monkeypatch):
             [1, 1, 1, 1, 1, 3],
             id="slow-binding-replacement",
         ),
+        pytest.param(
+            "alive",
+            [7] * 10 + [0],
+            "loopback listener unreachable",
+            [1] * 10 + [3],
+            id="replacement-ready-at-deadline",
+        ),
         pytest.param("dead", [], "process exited", [1], id="dead-process"),
         pytest.param("unknown", [0], None, [3], id="untracked-but-healthy"),
     ],
@@ -266,7 +273,18 @@ def test_watchdog_recovery(tmp_path, initial_pid, probes, restart_reason, delays
             if initial_pid != "unknown":
                 pid_file.write_text(f"{initial_forward.pid}\n")
             result = subprocess.run(
-                ["bash", str(script), str(pid_file), str(port_log), "ci-ns", "ci-vc"],
+                [
+                    "bash",
+                    "-c",
+                    'sleep() { if [[ "$1" != *.* ]]; then SECONDS=$((SECONDS + $1)); fi; '
+                    'command sleep "$@"; }; source "$@"',
+                    "_",
+                    str(script),
+                    str(pid_file),
+                    str(port_log),
+                    "ci-ns",
+                    "ci-vc",
+                ],
                 capture_output=True,
                 text=True,
                 timeout=5,

@@ -61,8 +61,6 @@ while true; do
     if [[ -n "$pf_pid" ]] && ! pid_is_alive "$pf_pid"; then
         sample_host_api &
         restart_forward "$pf_pid" "process exited"
-    elif (( startup_deadline > 0 && SECONDS >= startup_deadline )); then
-        restart_forward "$pf_pid" "replacement did not become reachable within startup grace"
     else
         probe_started_at=$(date -u +%FT%TZ)
         probe_status=0
@@ -76,7 +74,11 @@ while true; do
         if (( probe_status == 0 )); then
             failures=0
             startup_deadline=0
-        elif (( startup_deadline == 0 )); then
+        elif (( startup_deadline > 0 )); then
+            if (( SECONDS >= startup_deadline )); then
+                restart_forward "$pf_pid" "replacement did not become reachable within startup grace"
+            fi
+        else
             failures=$((failures + 1))
             liveness=unknown
             if [[ -n "$pf_pid" ]]; then
