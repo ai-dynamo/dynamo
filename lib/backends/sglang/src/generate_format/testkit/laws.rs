@@ -86,8 +86,8 @@ fn budget(p: usize, n: usize, stop: bool) -> BoxedStrategy<(Option<u32>, Value)>
         // A length finish means the budget is exactly the output.
         prop_oneof![
             Just((Some(n), Value::Null)),
-            (spare()).prop_map(move |spare| (Some(n), window(n, spare))),
-            (spare()).prop_map(move |spare| (None, preferred(n, spare))),
+            spare().prop_map(move |spare| (Some(n), window(n, spare))),
+            spare().prop_map(move |spare| (None, preferred(n, spare))),
         ]
         .boxed()
     }

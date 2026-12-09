@@ -469,13 +469,13 @@ pub(crate) fn overlay_base64_prefix(prefix: &str, target: &mut String) -> bool {
     if !is_padded_base64(prefix) || !is_padded_base64(target) {
         return false;
     }
-    let target_len = decoded_len(target);
-    if target_len == decoded_len(prefix) {
+    let (prefix_len, target_len) = (decoded_len(prefix), decoded_len(target));
+    if target_len == prefix_len {
         target.replace_range(.., prefix);
         return true;
     }
     // A longer prefix covers a token the target's sequence does not have.
-    let len = decoded_len(prefix).min(target_len);
+    let len = prefix_len.min(target_len);
     let whole = len / 3 * 4;
     // The 4-character group holding prefix's last bytes and target's next ones.
     let mut group = [0u8; 4];
