@@ -41,6 +41,33 @@ async fn checkpoints_applied(
     queued?.wait().await
 }
 
+/// Remove every rank of a worker from a single-threaded index, which only
+/// queues a removal. With `wait`, return once the index has applied it.
+async fn remove_queued_worker(indexer: &KvIndexer, worker_id: WorkerId, wait: bool) {
+    if wait {
+        if let Err(error) = indexer.remove_worker_and_wait(worker_id).await {
+            tracing::error!(worker_id, %error, "Failed to wait for a worker's removal from an index");
+        }
+    } else {
+        indexer.remove_worker(worker_id).await;
+    }
+}
+
+/// [`remove_queued_worker`] for one rank of a worker.
+async fn remove_queued_rank(indexer: &KvIndexer, worker: WorkerWithDpRank, wait: bool) {
+    let WorkerWithDpRank { worker_id, dp_rank } = worker;
+    if wait {
+        if let Err(error) = indexer
+            .remove_worker_dp_rank_and_wait(worker_id, dp_rank)
+            .await
+        {
+            tracing::error!(worker_id, dp_rank, %error, "Failed to wait for a worker rank's removal from an index");
+        }
+    } else {
+        indexer.remove_worker_dp_rank(worker_id, dp_rank).await;
+    }
+}
+
 /// How the device-tier primary is populated.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PrimaryRetention {
@@ -221,17 +248,24 @@ impl SideIndexer {
         }
     }
 
-    async fn remove_worker(&self, worker_id: WorkerId) {
+    /// Remove every rank of a worker. The thread-pool index has applied the
+    /// removal when this returns; the single-threaded one has with `wait`.
+    async fn remove_worker(&self, worker_id: WorkerId, wait: bool) {
         match self {
-            Self::KvIndexer(indexer) => indexer.remove_worker(worker_id).await,
+            Self::KvIndexer(indexer) => remove_queued_worker(indexer, worker_id, wait).await,
             Self::Concurrent(indexer) => indexer.remove_worker(worker_id).await,
         }
     }
 
-    async fn remove_worker_dp_rank(&self, worker_id: WorkerId, dp_rank: u32) {
+    /// [`Self::remove_worker`] for one rank of a worker.
+    async fn remove_worker_dp_rank(&self, worker: WorkerWithDpRank, wait: bool) {
         match self {
-            Self::KvIndexer(indexer) => indexer.remove_worker_dp_rank(worker_id, dp_rank).await,
-            Self::Concurrent(indexer) => indexer.remove_worker_dp_rank(worker_id, dp_rank).await,
+            Self::KvIndexer(indexer) => remove_queued_rank(indexer, worker, wait).await,
+            Self::Concurrent(indexer) => {
+                indexer
+                    .remove_worker_dp_rank(worker.worker_id, worker.dp_rank)
+                    .await
+            }
         }
     }
 }
@@ -310,6 +344,19 @@ impl Indexer {
             | Self::Concurrent { approx, .. }
             | Self::Remote { approx, .. } => approx.as_ref(),
             Self::None => None,
+        }
+    }
+
+    /// Whether the checkpoint table lists an owner as hybrid.
+    fn lists_hybrid_owners(&self) -> bool {
+        match self {
+            Self::Single { lower_tier, .. } | Self::Concurrent { lower_tier, .. } => {
+                lower_tier.group_residency().is_active()
+            }
+            Self::Remote {
+                recurrent_layouts, ..
+            } => recurrent_layouts.is_active(),
+            Self::None => false,
         }
     }
 
@@ -674,25 +721,32 @@ impl Indexer {
         Ok(())
     }
 
-    /// Replay a dump, as recovery does once it has reset the rank that the
-    /// dump replaces. Each event is admitted as [`Self::try_apply_event`]
-    /// admits it. The replay returns once the checkpoint lanes have applied
-    /// the dump's recurrent checkpoint stores, and fails if a lane ends with
-    /// one of them queued: the caller then does not take the dump's cursor.
+    /// Replay a dump, as recovery does once it has reset what the dump
+    /// replaces. Each event is admitted as [`Self::try_apply_event`] admits
+    /// it. The replay returns once the checkpoint lanes have applied the
+    /// dump's recurrent checkpoint events, and fails if a lane ends with one
+    /// of them queued: the caller then does not take the dump's cursor.
     ///
-    /// The recurrent checkpoint stores are admitted first, though a dump
+    /// The recurrent checkpoint events are admitted first, though a dump
     /// lists them last. A lookup reads a rank the checkpoint table does not
     /// list as a dense worker, so the store that lists a rank goes ahead of
-    /// the rank's attention blocks.
-    pub async fn replay_dump(&self, events: Vec<RouterEvent>) -> Result<(), KvRouterError> {
-        let (checkpoints, attention): (Vec<_>, Vec<_>) = events
-            .into_iter()
-            .partition(|event| event.kv_cache_group.is_some());
-        let owners: Vec<_> = checkpoints
+    /// the rank's attention blocks. Each kind keeps its own order. A clear
+    /// resets both kinds, so with one among the events their order is kept;
+    /// a dump holds none.
+    pub async fn replay_dump(&self, mut events: Vec<RouterEvent>) -> Result<(), KvRouterError> {
+        let owners: Vec<_> = events
             .iter()
+            .filter(|event| event.kv_cache_group.is_some())
             .filter_map(|event| event.residency_owner().ok())
             .collect();
-        for event in checkpoints.into_iter().chain(attention) {
+        let has_clear = events
+            .iter()
+            .any(|event| matches!(event.event.data, KvCacheEventData::Cleared));
+        if !has_clear {
+            // A stable sort: the tagged events go first.
+            events.sort_by_key(|event| event.kv_cache_group.is_none());
+        }
+        for event in events {
             self.try_apply_event(event).await?;
         }
         match self {
@@ -857,9 +911,15 @@ impl Indexer {
     /// worker, so a hybrid rank that was unlisted first would be credited
     /// with the whole attention prefix it still had. Listed, it is credited
     /// no further than its checkpoints while its attention blocks go.
+    ///
+    /// A thread-pool index has applied a removal when it returns. A
+    /// single-threaded one only queues it, so the removal waits for it when
+    /// the table lists a hybrid rank. A fleet without one has no layout to
+    /// unlist and waits for nothing.
     pub async fn remove_worker(&self, worker_id: WorkerId) {
+        let hybrid = self.lists_hybrid_owners();
         if let Some(side) = self.approx() {
-            side.remove_worker(worker_id).await;
+            side.remove_worker(worker_id, hybrid).await;
         }
         match self {
             Indexer::Single {
@@ -870,12 +930,7 @@ impl Indexer {
                 for indexer in lower_tier.all() {
                     indexer.remove_worker(worker_id).await;
                 }
-                primary.remove_worker(worker_id).await;
-                // This primary only queues a removal; the other indexes
-                // have applied theirs when they return.
-                if let Err(error) = primary.flush_and_wait().await {
-                    tracing::error!(worker_id, %error, "Failed to wait for a worker's removal from the primary index");
-                }
+                remove_queued_worker(primary, worker_id, hybrid).await;
             }
             Indexer::Concurrent {
                 primary,
@@ -909,8 +964,10 @@ impl Indexer {
     /// Remove one rank of a worker from the local indexes, in the order
     /// [`Self::remove_worker`] keeps: the recurrent layout goes last.
     pub async fn remove_worker_dp_rank(&self, worker_id: WorkerId, dp_rank: u32) {
+        let worker = WorkerWithDpRank::new(worker_id, dp_rank);
+        let hybrid = self.lists_hybrid_owners();
         if let Some(side) = self.approx() {
-            side.remove_worker_dp_rank(worker_id, dp_rank).await;
+            side.remove_worker_dp_rank(worker, hybrid).await;
         }
         match self {
             Indexer::Single {
@@ -921,12 +978,7 @@ impl Indexer {
                 for indexer in lower_tier.all() {
                     indexer.remove_worker_dp_rank(worker_id, dp_rank).await;
                 }
-                primary.remove_worker_dp_rank(worker_id, dp_rank).await;
-                // This primary only queues a removal; the other indexes
-                // have applied theirs when they return.
-                if let Err(error) = primary.flush_and_wait().await {
-                    tracing::error!(worker_id, dp_rank, %error, "Failed to wait for a worker rank's removal from the primary index");
-                }
+                remove_queued_rank(primary, worker, hybrid).await;
             }
             Indexer::Concurrent {
                 primary,
@@ -966,16 +1018,7 @@ impl Indexer {
     /// Device-tier overlap scores, including side-indexer credit. Tier-aware
     /// callers should use [`Self::find_tiered_matches`].
     pub async fn find_matches(&self, hashes: Vec<LocalBlockHash>) -> Result<OverlapScores> {
-        let hybrid_active = match self {
-            Self::Single { lower_tier, .. } | Self::Concurrent { lower_tier, .. } => {
-                lower_tier.group_residency().is_active()
-            }
-            Self::Remote {
-                recurrent_layouts, ..
-            } => recurrent_layouts.is_active(),
-            Self::None => false,
-        };
-        if hybrid_active {
+        if self.lists_hybrid_owners() {
             return Ok(self.find_match_details(hashes).await?.overlap_scores);
         }
         let Some(side) = self.approx() else {
@@ -2277,11 +2320,11 @@ mod tests {
     fn has_checkpoint(indexer: &Indexer, worker: WorkerWithDpRank, hash: u64) -> bool {
         let table = local_lower_tier(indexer).group_residency();
         let mut held = false;
-        table.device_records().visit(
-            ExternalSequenceBlockHash(hash),
-            u64::MAX,
-            |workers| held = workers.contains(&worker),
-        );
+        table
+            .device_records()
+            .visit(ExternalSequenceBlockHash(hash), u64::MAX, |workers| {
+                held = workers.contains(&worker)
+            });
         held
     }
 
@@ -2345,6 +2388,65 @@ mod tests {
             drop(held);
             removal.await.unwrap();
             assert!(!lower_tier.group_residency().is_hybrid(worker));
+        }
+    }
+
+    /// A single-threaded primary only queues a removal. With a hybrid rank
+    /// listed, the removal waits until the primary has applied it and
+    /// unlists the rank after that. A fleet with no hybrid rank has nothing
+    /// to unlist: its removal is queued and returns.
+    #[tokio::test]
+    async fn a_removal_waits_for_a_queue_only_primary_only_when_a_rank_is_hybrid() {
+        let worker = WorkerWithDpRank::new(1, 0);
+        for hybrid in [true, false] {
+            for whole_worker in [false, true] {
+                // The primary's thread applies nothing until it is released.
+                let (primary, release) = KvIndexer::new_parked(
+                    CancellationToken::new(),
+                    16,
+                    Arc::new(KvIndexerMetrics::new_unregistered()),
+                    None,
+                );
+                let indexer = Indexer::Single {
+                    primary,
+                    lower_tier: LowerTierIndexers::new(1, 16),
+                    approx: None,
+                    primary_records_routing_decisions: false,
+                    session_updates: None,
+                };
+                let lower_tier = local_lower_tier(&indexer);
+                if hybrid {
+                    indexer.declare_recurrent_layout(worker);
+                    lower_tier.checkpoint_lanes().flush().await.unwrap();
+                }
+                let removal = tokio::spawn({
+                    let indexer = indexer.clone();
+                    async move {
+                        if whole_worker {
+                            indexer.remove_worker(worker.worker_id).await;
+                        } else {
+                            indexer
+                                .remove_worker_dp_rank(worker.worker_id, worker.dp_rank)
+                                .await;
+                        }
+                    }
+                });
+
+                if hybrid {
+                    // The checkpoint lanes are free, and the rank is still
+                    // listed: the removal waits for the primary.
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    assert!(!removal.is_finished(), "{whole_worker}");
+                    assert!(lower_tier.group_residency().is_hybrid(worker));
+                    release.send(()).unwrap();
+                    removal.await.unwrap();
+                    assert!(!lower_tier.group_residency().is_hybrid(worker));
+                } else {
+                    let done = tokio::time::timeout(Duration::from_secs(5), removal).await;
+                    done.unwrap().unwrap();
+                    drop(release);
+                }
+            }
         }
     }
 

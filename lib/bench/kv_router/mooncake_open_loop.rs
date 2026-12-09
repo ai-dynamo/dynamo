@@ -996,14 +996,16 @@ fn enqueue_event<T: SyncIndexer>(
 }
 
 /// Send one checkpoint event through the router's ingest call. The call queues a tagged store
-/// or removal for the checkpoint table and waits for nothing, so it completes on its first
-/// poll and the issuer thread needs no executor.
+/// or removal for the checkpoint table. It waits for nothing when the table lists the event's
+/// owner, which [`PreparedOpenLoopTrial::declare_hybrid_fleet`] has seen to, so it completes
+/// on its first poll and the issuer thread needs no executor.
 fn admit_checkpoint_event(router: &Indexer, event: RouterEvent) -> Result<(), ()> {
     let mut admitted = std::pin::pin!(router.try_apply_event(event));
     let mut polled = std::task::Context::from_waker(std::task::Waker::noop());
     match admitted.as_mut().poll(&mut polled) {
         std::task::Poll::Ready(admitted) => admitted.map_err(|_| ()),
-        // Only a clear waits, and the corpus has no tagged clear.
+        // A clear waits, and so does the store of an owner the table does not list. The
+        // corpus has no tagged clear, and the fleet is declared before the run.
         std::task::Poll::Pending => Err(()),
     }
 }

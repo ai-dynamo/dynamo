@@ -193,11 +193,15 @@ enum MutationRequest {
         event: RouterEvent,
         resp: oneshot::Sender<bool>,
     },
+    /// Remove every rank of a worker. `resp` is `Some` for a removal that is
+    /// waited for (`remove_worker_and_wait`).
     RemoveWorker {
         worker_id: WorkerId,
+        resp: Option<oneshot::Sender<()>>,
     },
-    /// Remove one rank. `resp` is `Some` for acknowledged resets
-    /// (`reset_worker_dp_rank_and_wait`) and `None` for fire-and-forget removal.
+    /// Remove one rank. `resp` is `Some` for acknowledged resets and removals
+    /// (`reset_worker_dp_rank_and_wait`, `remove_worker_dp_rank_and_wait`) and
+    /// `None` for fire-and-forget removal.
     RemoveWorkerDpRank {
         worker_id: WorkerId,
         dp_rank: DpRank,
@@ -317,12 +321,15 @@ fn apply_mutation(
         MutationRequest::EventWithAck { event, resp } => {
             let _ = resp.send(apply_event_with_counters(trie, event, counters));
         }
-        MutationRequest::RemoveWorker { worker_id } => {
+        MutationRequest::RemoveWorker { worker_id, resp } => {
             apply_queued_routing_decisions(trie, routing_rx, prune_manager, event_id_counter);
             approximate_lru_lane.forget_worker(worker_id);
             trie.remove_worker(worker_id);
             if let Some(pm) = prune_manager {
                 pm.remove_worker(worker_id);
+            }
+            if let Some(resp) = resp {
+                let _ = resp.send(());
             }
         }
         MutationRequest::RemoveWorkerDpRank {
@@ -471,7 +478,7 @@ impl KvIndexer {
     /// afterwards in FIFO order from a real backlog. Only enqueue-only calls are safe while
     /// parked; `flush` or `find_matches` would deadlock.
     #[cfg(test)]
-    fn new_parked(
+    pub(crate) fn new_parked(
         token: CancellationToken,
         kv_block_size: u32,
         metrics: Arc<KvIndexerMetrics>,
@@ -787,6 +794,53 @@ impl KvIndexer {
         }
     }
 
+    /// Remove every rank of a worker and return once the removal is applied.
+    /// It takes the queue that [`KvIndexerInterface::remove_worker`] takes,
+    /// behind the events accepted before it.
+    pub(crate) async fn remove_worker_and_wait(
+        &self,
+        worker_id: WorkerId,
+    ) -> Result<(), KvRouterError> {
+        let (resp_tx, resp_rx) = oneshot::channel();
+        let removal = MutationRequest::RemoveWorker {
+            worker_id,
+            resp: Some(resp_tx),
+        };
+        self.removal_applied(removal, resp_rx).await
+    }
+
+    /// [`Self::remove_worker_and_wait`] for one rank of a worker. It takes
+    /// the queue that [`KvIndexerInterface::remove_worker_dp_rank`] takes,
+    /// with every retention policy.
+    pub(crate) async fn remove_worker_dp_rank_and_wait(
+        &self,
+        worker_id: WorkerId,
+        dp_rank: DpRank,
+    ) -> Result<(), KvRouterError> {
+        let (resp_tx, resp_rx) = oneshot::channel();
+        let removal = MutationRequest::RemoveWorkerDpRank {
+            worker_id,
+            dp_rank,
+            resp: Some(resp_tx),
+        };
+        self.removal_applied(removal, resp_rx).await
+    }
+
+    /// Queue a removal and wait for the index's thread to apply it.
+    async fn removal_applied(
+        &self,
+        removal: MutationRequest,
+        applied: oneshot::Receiver<()>,
+    ) -> Result<(), KvRouterError> {
+        self.mutation_tx
+            .send(removal)
+            .await
+            .map_err(|_| KvRouterError::IndexerOffline)?;
+        applied
+            .await
+            .map_err(|_| KvRouterError::IndexerDroppedRequest)
+    }
+
     /// Wait until all mutations accepted before this call have been applied.
     pub async fn flush_and_wait(&self) -> Result<usize, KvRouterError> {
         if let Some(approximate_lru) = &self.approximate_lru {
@@ -966,7 +1020,10 @@ impl KvIndexerInterface for KvIndexer {
 
     async fn remove_worker(&self, worker: WorkerId) {
         self.mutation_tx
-            .send(MutationRequest::RemoveWorker { worker_id: worker })
+            .send(MutationRequest::RemoveWorker {
+                worker_id: worker,
+                resp: None,
+            })
             .await
             .unwrap();
     }

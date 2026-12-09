@@ -23,8 +23,8 @@
 //! lists a rank is therefore applied before the task delivers the rank's
 //! attention blocks (`CheckpointLanes::admit`), and a removal unlists the
 //! rank after its attention blocks are gone (`Indexer::remove_worker`). A
-//! dump lists its checkpoint stores last, so its replay delivers them first
-//! (`Indexer::replay_dump`).
+//! dump lists its checkpoint stores last, so a recovery that replays one
+//! into a serving router delivers them first (`Indexer::replay_dump`).
 //!
 //! The lanes start with the first tagged event or declared owner. A fleet
 //! without hybrid workers starts none and queues nothing: its table stays
@@ -231,7 +231,8 @@ impl CheckpointLanes {
     /// owner as hybrid. Until then a lookup reads the owner's attention
     /// blocks as a dense worker's, so the caller waits before it delivers
     /// them. The barrier is empty for any other event: an owner waits once,
-    /// for the store that announces it, and not at all if it was declared.
+    /// for the store that announces it, and not at all once a declaration
+    /// has listed it.
     pub(crate) fn admit(
         &self,
         event: RouterEvent,
