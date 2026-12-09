@@ -1569,9 +1569,8 @@ func dgdrRunPublisherArgs(run *nvidiacomv1beta2.DynamoGraphDeploymentRun, snapsh
 	}
 }
 
-// dgdrRunSweeperEnv returns the sweeper's environment: the Hugging Face token and the AISimulate
-// data cache that run names, or none when it names neither. A read-only cache forbids downloads.
-// run must not be nil.
+// dgdrRunSweeperEnv returns the Hugging Face token and data cache environment that run names;
+// a read-only cache forbids downloads. run must not be nil.
 func dgdrRunSweeperEnv(run *nvidiacomv1beta2.DynamoGraphDeploymentRun) []corev1.EnvVar {
 	if run.Spec.AISim == nil {
 		return nil
