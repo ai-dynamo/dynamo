@@ -2232,7 +2232,7 @@ pub fn has_custom_content(request: &impl OAIChatLikeRequest) -> bool {
 /// rendering must use the transformed messages rather than the original slice.
 struct NormalizedArgsRequest<'a, R> {
     inner: &'a R,
-    messages_override: Option<minijinja::value::Value>,
+    messages_override: Option<serde_json::Value>,
     normalize_tool_call_args: bool,
     continue_final_message: bool,
     named_tool: Option<&'a str>,
@@ -2249,7 +2249,7 @@ impl<R: OAIChatLikeRequest> OAIChatLikeRequest for NormalizedArgsRequest<'_, R> 
 
     fn messages(&self) -> minijinja::value::Value {
         if let Some(messages) = &self.messages_override {
-            return messages.clone();
+            return minijinja::value::Value::from_serialize(messages);
         }
         let mut json = serde_json::to_value(self.inner.messages()).unwrap_or_default();
         if self.normalize_tool_call_args
@@ -2273,6 +2273,10 @@ impl<R: OAIChatLikeRequest> OAIChatLikeRequest for NormalizedArgsRequest<'_, R> 
             );
         }
         minijinja::value::Value::from_serialize(&json)
+    }
+
+    fn template_messages_json_override(&self) -> Option<serde_json::Value> {
+        self.messages_override.clone()
     }
 
     fn tools(&self) -> Option<minijinja::value::Value> {
@@ -4654,7 +4658,7 @@ impl OpenAIPreprocessor {
                 }
                 let view = NormalizedArgsRequest {
                     inner: request,
-                    messages_override: Some(minijinja::value::Value::from_serialize(messages)),
+                    messages_override: Some(messages),
                     normalize_tool_call_args: false,
                     continue_final_message: false,
                     named_tool: None,
@@ -10223,6 +10227,28 @@ mod token_data_tests {
             Some(ErrorType::InvalidArgument)
         );
         assert!(format!("{error:#}").contains("NUL"));
+    }
+
+    #[test]
+    fn tool_output_nul_retry_preserves_responses_history_phase() {
+        use dynamo_frontend_protocols::openai::responses::NvCreateResponse;
+        let response: NvCreateResponse = serde_json::from_value(serde_json::json!({
+            "model":"test-model", "input":[
+                {"type":"message","id":"msg_1","role":"assistant","status":"completed",
+                 "phase":"commentary","content":[{"type":"output_text","text":"Earlier.","annotations":[]}]},
+                {"type":"function_call","call_id":"c","name":"lookup","arguments":"{}"},
+                {"type":"function_call_output","call_id":"c","output":"a\0b"}
+            ]
+        })).unwrap();
+        let mut chat: NvCreateChatCompletionRequest = response.try_into().unwrap();
+        chat.normalize_responses_history_phases(true);
+        let template =
+            "{% for m in messages %}{{ m.recipient|default('none') }}:{{ m.content }};{% endfor %}";
+        let (mdc, _dir) = tinyllama_card_with_template(ADDED_TOKEN_TOKENIZER, template);
+        let pre = OpenAIPreprocessor::new(mdc).unwrap();
+        let prompt = pre.apply_template(&chat).unwrap().unwrap();
+        assert!(prompt.as_str().contains("commentary:Earlier."));
+        assert!(prompt.as_str().contains(r"a\u0000b"));
     }
 
     #[test]

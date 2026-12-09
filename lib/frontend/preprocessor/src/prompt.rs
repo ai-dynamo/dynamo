@@ -175,16 +175,14 @@ fn token_end(s: &str) -> Option<usize> {
 /// Encode binary NULs only in tool result text. In affected strings, quote existing
 /// backslashes too, so an actual NUL and the characters `\u0000` remain distinguishable.
 pub(super) fn escape_tool_output_nuls(messages: &mut serde_json::Value) -> Result<bool> {
-    fn escape(value: &mut serde_json::Value) -> Result<bool> {
-        let serde_json::Value::String(text) = value else {
-            return Ok(false);
-        };
+    use serde_json::Value;
+
+    fn escape(text: &mut String) -> Result<bool> {
         if !text.contains('\0') {
             return Ok(false);
         }
 
-        // Reserve once before changing the string. If it does not fit, the
-        // original NUL remains visible to the rendered-prompt validation.
+        // Quote existing backslashes and reserve the expanded byte length in one allocation.
         let size = text.bytes().try_fold(text.len(), |size, byte| {
             size.checked_add(match byte {
                 0 => 5,
@@ -213,18 +211,18 @@ pub(super) fn escape_tool_output_nuls(messages: &mut serde_json::Value) -> Resul
         if message["role"] != "tool" {
             continue;
         }
-        if let Some(content) = message.get_mut("content") {
-            if let Some(parts) = content.as_array_mut() {
+        match message.get_mut("content") {
+            Some(Value::String(text)) => changed |= escape(text)?,
+            Some(Value::Array(parts)) => {
                 for part in parts {
                     if part["type"] == "text"
-                        && let Some(text) = part.get_mut("text")
+                        && let Some(Value::String(text)) = part.get_mut("text")
                     {
                         changed |= escape(text)?;
                     }
                 }
-            } else {
-                changed |= escape(content)?;
             }
+            _ => {}
         }
     }
     Ok(changed)

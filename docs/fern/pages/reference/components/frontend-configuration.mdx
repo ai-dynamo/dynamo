@@ -1314,8 +1314,8 @@ or `on`, case-insensitive.
 
 ### NUL characters in tool output
 
-If a tool result contains a NUL character, the Rust chat preprocessor shows it to the
-model as the six printable characters `\u0000`. It doubles existing backslashes in
+If rendering a tool result would leave a NUL in the chat prompt, the Rust chat preprocessor
+shows that character to the model as the six printable characters `\u0000`. It doubles existing backslashes in
 the affected text string. Other text and image blocks retain their original contents.
 This behavior applies with either control-token setting. The frontend rejects a NUL
 that remains in the rendered chat prompt before tokenization.
