@@ -1,0 +1,274 @@
+# SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.17.3
+    helm.sh/resource-policy: keep
+  name: dynamogpusettings.nvidia.com
+spec:
+  group: nvidia.com
+  names:
+    kind: DynamoGPUSettings
+    listKind: DynamoGPUSettingsList
+    plural: dynamogpusettings
+    shortNames:
+      - dgpuset
+    singular: dynamogpusettings
+  scope: Namespaced
+  versions:
+    - additionalPrinterColumns:
+        - jsonPath: .spec.controller
+          name: Controller
+          type: string
+        - jsonPath: .spec.decisionNumber
+          name: Decision
+          type: integer
+        - jsonPath: .spec.default.powerLimitWatts
+          name: Default-Watts
+          type: integer
+        - jsonPath: .metadata.creationTimestamp
+          name: Age
+          type: date
+      name: v1alpha1
+      schema:
+        openAPIV3Schema:
+          description: |-
+            DynamoGPUSettings carries one power controller's GPU settings for one pool of Pods in its
+            namespace; the power limit is the only setting in this version. The controller writes it, and
+            Kubernetes RBAC decides who may. power-agent, on each GPU node it serves, applies the settings
+            to the GPUs of the selected Pods whose nvidia.com/dynamo-power-controller label names the
+            controller, and publishes each GPU's result on its /metrics, so this resource has no status.
+            This version defines the API only: power-agent does not act on it yet.
+          properties:
+            apiVersion:
+              description: |-
+                APIVersion defines the versioned schema of this representation of an object.
+                Servers should convert recognized schemas to the latest internal value, and
+                may reject unrecognized values.
+                More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+              type: string
+            kind:
+              description: |-
+                Kind is a string value representing the REST resource this object represents.
+                Servers may infer this from the endpoint the client submits requests to.
+                Cannot be updated.
+                In CamelCase.
+                More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+              type: string
+            metadata:
+              type: object
+            spec:
+              description: |-
+                DynamoGPUSettingsSpec holds one power controller's GPU settings for one pool of Pods.
+                A GPU takes each setting from its gpus entry, else from its Pod's pods entry, else from default.
+                The power limit is the only setting in this version.
+              properties:
+                controller:
+                  description: |-
+                    Controller names the power controller that writes these settings. power-agent applies them
+                    only to Pods in this namespace whose nvidia.com/dynamo-power-controller label has this
+                    value. It cannot change after the object is created.
+                  maxLength: 63
+                  minLength: 1
+                  pattern: ^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$
+                  type: string
+                  x-kubernetes-validations:
+                    - message: controller is immutable
+                      rule: self == oldSelf
+                decisionNumber:
+                  description: |-
+                    DecisionNumber counts the controller's decisions within one powerControllerTerm. The
+                    controller raises it with every write, including a write that only renews the object
+                    without changing a setting, and power-agent reports the number it applied. The API server
+                    refuses a write that lowers it within the same term, but does not check that a write raises
+                    it; a higher term may start it again at 1.
+                  format: int64
+                  minimum: 1
+                  type: integer
+                default:
+                  description: |-
+                    Default holds the settings for every GPU of a selected Pod that has no pods entry, such as a
+                    replacement Pod. power-agent applies them within seconds of the kubelet giving such a Pod its
+                    GPUs; until then, the Pod's GPUs keep their current limit.
+                  properties:
+                    powerLimitWatts:
+                      description: |-
+                        PowerLimitWatts is the GPU's power limit, in watts. power-agent still refuses a value
+                        outside the GPU's own allowed range.
+                      format: int32
+                      maximum: 10000
+                      minimum: 1
+                      type: integer
+                  required:
+                    - powerLimitWatts
+                  type: object
+                fallback:
+                  description: Fallback holds the settings that power-agent applies when the controller stops renewing this object.
+                  properties:
+                    afterSeconds:
+                      description: |-
+                        AfterSeconds is how long power-agent waits for a newer decision before it applies
+                        these settings to every GPU this object covers. The lower bound keeps a short API or watch
+                        delay from starting the fallback; the upper bound is one day.
+                      format: int32
+                      maximum: 86400
+                      minimum: 30
+                      type: integer
+                    powerLimitWatts:
+                      description: |-
+                        PowerLimitWatts is the GPU's power limit, in watts. power-agent still refuses a value
+                        outside the GPU's own allowed range.
+                      format: int32
+                      maximum: 10000
+                      minimum: 1
+                      type: integer
+                  required:
+                    - afterSeconds
+                    - powerLimitWatts
+                  type: object
+                gpus:
+                  description: |-
+                    GPUs sets the settings of one GPU, named by its UUID. It overrides the pods entry of the Pod
+                    that holds the GPU. An entry for a GPU that no selected Pod holds has no effect.
+                  items:
+                    description: DynamoGPUSettingsGPU holds the settings for one GPU.
+                    properties:
+                      gpuUUID:
+                        description: |-
+                          GPUUUID is the GPU's UUID as NVML and power-agent report it, for example
+                          GPU-0b0a5d5a-ec0b-c0f1-d3e4-1234567890ab.
+                        maxLength: 40
+                        pattern: ^GPU-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$
+                        type: string
+                      powerLimitWatts:
+                        description: |-
+                          PowerLimitWatts is the GPU's power limit, in watts. power-agent still refuses a value
+                          outside the GPU's own allowed range.
+                        format: int32
+                        maximum: 10000
+                        minimum: 1
+                        type: integer
+                    required:
+                      - gpuUUID
+                      - powerLimitWatts
+                    type: object
+                  maxItems: 4096
+                  type: array
+                  x-kubernetes-list-map-keys:
+                    - gpuUUID
+                  x-kubernetes-list-type: map
+                podSelector:
+                  description: |-
+                    PodSelector selects the pool's Pods in this namespace, for example by the
+                    nvidia.com/dynamo-graph-deployment-name and nvidia.com/dynamo-component labels.
+                    It must name at least one label or expression, because an empty selector selects every Pod.
+                    Each expression uses In or NotIn with values, or Exists or DoesNotExist without values.
+                  properties:
+                    matchExpressions:
+                      description: matchExpressions is a list of label selector requirements. The requirements are ANDed.
+                      items:
+                        description: |-
+                          A label selector requirement is a selector that contains values, a key, and an operator that
+                          relates the key and values.
+                        properties:
+                          key:
+                            description: key is the label key that the selector applies to.
+                            type: string
+                          operator:
+                            description: |-
+                              operator represents a key's relationship to a set of values.
+                              Valid operators are In, NotIn, Exists and DoesNotExist.
+                            type: string
+                          values:
+                            description: |-
+                              values is an array of string values. If the operator is In or NotIn,
+                              the values array must be non-empty. If the operator is Exists or DoesNotExist,
+                              the values array must be empty. This array is replaced during a strategic
+                              merge patch.
+                            items:
+                              type: string
+                            type: array
+                            x-kubernetes-list-type: atomic
+                        required:
+                          - key
+                          - operator
+                        type: object
+                      type: array
+                      x-kubernetes-list-type: atomic
+                    matchLabels:
+                      additionalProperties:
+                        type: string
+                      description: |-
+                        matchLabels is a map of {key,value} pairs. A single {key,value} in the matchLabels
+                        map is equivalent to an element of matchExpressions, whose key field is "key", the
+                        operator is "In", and the values array contains only "value". The requirements are ANDed.
+                      type: object
+                  type: object
+                  x-kubernetes-map-type: atomic
+                  x-kubernetes-validations:
+                    - message: podSelector must select by at least one label
+                      rule: (has(self.matchLabels) && size(self.matchLabels) > 0) || (has(self.matchExpressions) && size(self.matchExpressions) > 0)
+                    - message: podSelector expressions must use In or NotIn with values, or Exists or DoesNotExist without values
+                      rule: '!has(self.matchExpressions) || self.matchExpressions.all(e, e.operator in [''In'', ''NotIn'', ''Exists'', ''DoesNotExist''] && ((e.operator in [''In'', ''NotIn'']) == (has(e.values) && size(e.values) > 0)))'
+                pods:
+                  description: |-
+                    Pods sets the settings for every GPU of a named Pod. An entry for a Pod that podSelector
+                    does not select has no effect.
+                  items:
+                    description: DynamoGPUSettingsPod holds the settings for every GPU of one Pod.
+                    properties:
+                      podName:
+                        description: PodName is the name of a Pod in this namespace.
+                        maxLength: 253
+                        minLength: 1
+                        pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                        type: string
+                      powerLimitWatts:
+                        description: |-
+                          PowerLimitWatts is the GPU's power limit, in watts. power-agent still refuses a value
+                          outside the GPU's own allowed range.
+                        format: int32
+                        maximum: 10000
+                        minimum: 1
+                        type: integer
+                    required:
+                      - podName
+                      - powerLimitWatts
+                    type: object
+                  maxItems: 2048
+                  type: array
+                  x-kubernetes-list-map-keys:
+                    - podName
+                  x-kubernetes-list-type: map
+                powerControllerTerm:
+                  default: 0
+                  description: |-
+                    PowerControllerTerm is the leadership term of the controller copy that writes this object.
+                    A controller that runs more than one copy copies it from its leader-election Lease's
+                    leaseTransitions, never from this object, and a new leader writes before anything else;
+                    the API server then refuses every write from a former leader, whose term is lower. A
+                    controller that runs one copy leaves it at 0. A newer decision has a higher term, or the
+                    same term and a higher decisionNumber.
+                  format: int64
+                  minimum: 0
+                  type: integer
+              required:
+                - controller
+                - decisionNumber
+                - default
+                - fallback
+                - podSelector
+              type: object
+              x-kubernetes-validations:
+                - message: powerControllerTerm must not decrease, and decisionNumber must not decrease within the same term
+                  rule: self.powerControllerTerm > oldSelf.powerControllerTerm || (self.powerControllerTerm == oldSelf.powerControllerTerm && self.decisionNumber >= oldSelf.decisionNumber)
+          required:
+            - spec
+          type: object
+      served: true
+      storage: true
+      subresources: {}
