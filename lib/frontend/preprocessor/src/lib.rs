@@ -4653,7 +4653,7 @@ impl OpenAIPreprocessor {
                 } else {
                     serde_json::to_value(request.messages()).map_err(|_| reject_nul())?
                 };
-                if !prompt::escape_tool_output_nuls(&mut messages).map_err(|_| reject_nul())? {
+                if !prompt::escape_tool_output_nuls(&mut messages)? {
                     return Err(reject_nul());
                 }
                 let view = NormalizedArgsRequest {
