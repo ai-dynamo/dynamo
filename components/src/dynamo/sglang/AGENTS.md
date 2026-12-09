@@ -20,11 +20,16 @@ exactly one SGLang release: the one it pins. The pattern:
 3. If `_compat.py` becomes trivial re-exports, inline the imports and delete the file.
 
 The XPU image is bumped in its own PR and may lag the CUDA pin. Keep only the
-fallbacks it needs, mark them "XPU only", and delete them in the XPU bump.
+fallbacks it needs, inline at the call site with the comment "XPU only: keep until
+the XPU SGLang version is bumped to 1.0.0", and delete them in the XPU bump.
+
+Workarounds for bugs in the pinned release live next to their only caller, name the
+upstream fix, and are deleted by the bump that picks it up (for example
+`keep_dynamo_root_logging` in `main.py`).
 
 **When you encounter a new SGLang API breakage**: adapt `_compat.py` to the pinned
-release. Do not scatter try/except blocks across component files. Do not version-check
-with `sglang.__version__`.
+release. Do not add fallbacks for older releases beyond the XPU exception above. Do not
+version-check with `sglang.__version__`.
 
 **When you bump SGLang**: the frontend joins native `/generate` responses (streamed
 chunks into one unary response, prefill's prompt-side outputs into decode's) with rules
@@ -444,7 +449,7 @@ Checklist for adding a new worker (e.g., a new modality or serving mode):
 
 ```text
 sglang/
-  _compat.py               # SGLang version compat shim (signature probing for async_generate kwargs)
+  _compat.py               # SGLang API adapters for the pinned release + async_generate kwarg probing
   agent_session.py         # agent_context session ids -> async_generate kwargs
   __main__.py              # Entry point
   main.py                  # Worker dispatch

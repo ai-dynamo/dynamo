@@ -41,6 +41,7 @@ from sglang.srt.arg_groups.overrides import declare_resolution
 from sglang.srt.arg_groups.overrides import model_config_of as sglang_model_config_of
 from sglang.srt.arg_groups.overrides import use_mla_backend as sglang_use_mla_backend
 from sglang.srt.configs.model_config import is_deepseek_dsa as sglang_is_dsa_model
+from sglang.srt.parser.template_detection import detect_reasoning_pattern
 from sglang.srt.runtime_context import get_platform as sglang_get_platform
 from sglang.srt.runtime_context import publish as _sglang_publish
 from sglang.srt.utils.server_args_config_parser import ConfigArgumentMerger
@@ -305,12 +306,10 @@ def filter_supported_async_generate_kwargs(
 ) -> dict[str, Any]:
     """Return only async_generate kwargs accepted by this SGLang engine.
 
-    Both supported CUDA releases accept Dynamo's optional kwargs. The separately
-    pinned XPU image still uses SGLang 0.5.11, which predates ``mm_hashes`` and
-    ``require_reasoning``. Keep the compatibility boundary narrow: callers
-    decide which kwargs are optional, and this helper only drops those optional
-    kwargs when the installed engine cannot accept them. Remove this filtering
-    when the XPU SGLang pin is upgraded to 0.5.16+.
+    SGLang 1.0.0 and the XPU image's 0.5.23 accept all of Dynamo's optional
+    kwargs except ``parent_session_id``, which neither declares. Callers decide
+    which kwargs are optional; this helper drops those the installed engine
+    cannot accept.
     """
     async_generate = engine.async_generate
     signature_source = getattr(async_generate, "__func__", async_generate)
@@ -417,8 +416,8 @@ def cache_salt_kwargs(engine: Any, cache_salt: str | None) -> dict[str, Any]:
     """Preserve cache isolation, rejecting salts an older engine cannot honor."""
     if not cache_salt:
         return {}
-    # SGLang 0.5.11 in the XPU image lacks cache_salt. Remove this check when
-    # the XPU pin supports the explicit cache_salt argument (0.5.18+).
+    # SGLang 1.0.0 and XPU 0.5.23 both accept cache_salt; this check only
+    # rejects engines that would silently drop it.
     kwargs = filter_supported_async_generate_kwargs(engine, {"cache_salt": cache_salt})
     if "cache_salt" not in kwargs:
         raise ValueError("cache_salt is not supported by the installed SGLang engine")
@@ -504,8 +503,8 @@ def require_reasoning_kwargs(
         {"require_reasoning": require_reasoning},
     )
     if require_reasoning and "require_reasoning" not in kwargs:
-        # The XPU SGLang 0.5.11 pin predates ``require_reasoning``. Keep
-        # non-budget requests compatible until that pin is upgraded to 0.5.16+.
+        # SGLang 1.0.0 and XPU 0.5.23 both accept require_reasoning; this
+        # only covers engines that do not.
         if thinking_budget_requested:
             raise InvalidArgument(
                 "thinking_token_budget requires an SGLang engine that supports "
@@ -525,6 +524,23 @@ def supports_require_reasoning(engine: Any) -> bool:
     )
 
 
+@lru_cache(maxsize=16)
+def template_always_reasons(template: str) -> bool:
+    _, config = detect_reasoning_pattern(template)
+    return config is not None and config.special_case == "always"
+
+
+def supports_full_assistant_ebnf() -> bool:
+    """Return whether SGLang applies EBNF to the complete assistant turn."""
+    try:
+        sampling_params = importlib.import_module(
+            "sglang.srt.sampling.sampling_params"
+        ).SamplingParams
+        return "ebnf_full_assistant" in inspect.signature(sampling_params).parameters
+    except (ImportError, AttributeError, TypeError, ValueError):
+        return False
+
+
 __all__ = [
     "ConfigArgumentMerger",
     "add_sglang_cli_compat",
@@ -541,6 +557,8 @@ __all__ = [
     "sglang_default_mla_attention_backend",
     "sglang_uses_mla_backend",
     "supports_require_reasoning",
+    "supports_full_assistant_ebnf",
+    "template_always_reasons",
     "supports_external_mm_hashes",
     "sglang_uses_engine_owned_mm_identity",
     "sglang_has_wide_mm_pad_values",
