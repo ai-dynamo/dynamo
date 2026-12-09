@@ -1300,6 +1300,34 @@ async fn sglang_stalled_server_info_does_not_hold_up_startup() {
     }
 }
 
+/// The HTTP peer reports `language_only: false`, as an engine without the
+/// encoder handoff does.
+#[tokio::test]
+async fn sglang_route_to_encoder_refuses_an_engine_that_is_not_language_only() {
+    bounded("route-to-encoder startup refusal", async {
+        let mut fixture =
+            sglang_fixture::Fixture::start_http(Controller::default(), FixtureConfig::default())
+                .await;
+        let endpoint =
+            dynamo_backend_common::transport::GrpcEndpoint::parse(&fixture.endpoint(), "test")
+                .unwrap();
+        let mut options = dynamo_sglang::SglangEngineOptions::new(endpoint);
+        options.worker.route_to_encoder = true;
+        let (engine, _) = dynamo_sglang::SglangEngine::connect(options).await.unwrap();
+        let error = engine.start(0).await.unwrap_err();
+        assert_eq!(
+            error.error_type(),
+            ErrorType::Backend(BackendError::InvalidArgument)
+        );
+        assert!(
+            error.to_string().contains("--route-to-encoder requires"),
+            "{error}"
+        );
+        finish(&mut fixture, &engine).await;
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn sglang_http_cancellation_and_drop_abort_only_the_target() {
     bounded("HTTP cancellation phases and recovery", async {

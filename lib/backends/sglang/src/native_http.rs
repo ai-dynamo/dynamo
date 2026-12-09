@@ -338,9 +338,15 @@ impl NativeHttp {
         }
     }
 
-    /// Refuses a `--language-only` engine: SGLang's Rust server (through v1.0.0) never calls
-    /// its encoder (sgl-project/sglang#48705). Warns and continues if `/server_info` is unreadable.
-    pub(crate) async fn refuse_language_only(&self, deadline: Instant) -> Result<(), DynamoError> {
+    /// Checks the engine's `--language-only` against the sidecar's `--route-to-encoder`. An
+    /// engine takes an encoder handoff only when it is language-only, and a language-only engine
+    /// is served no other way: SGLang's Rust server (through v1.0.0) never calls its encoder
+    /// (sgl-project/sglang#48705). Warns and continues if `/server_info` is unreadable.
+    pub(crate) async fn check_language_only(
+        &self,
+        route_to_encoder: bool,
+        deadline: Instant,
+    ) -> Result<(), DynamoError> {
         let deadline = deadline.min(Instant::now() + Duration::from_secs(5));
         let endpoint = self.endpoint.with_path("/server_info");
         let info = async {
@@ -363,16 +369,24 @@ impl NativeHttp {
                 return Ok(());
             }
         };
-        if info.get("language_only").and_then(Value::as_bool) != Some(true) {
-            return Ok(());
+        let language_only = info.get("language_only").and_then(Value::as_bool) == Some(true);
+        match (language_only, route_to_encoder) {
+            (true, true) | (false, false) => Ok(()),
+            (false, true) => Err(client::invalid_argument(
+                "--route-to-encoder requires an SGLang engine started with --language-only and \
+                 SGLANG_ENABLE_EXTERNAL_ENCODER_HANDOFF=1: this engine encodes media itself and \
+                 takes no encoder handoff",
+            )),
+            (true, false) => Err(client::invalid_argument(
+                "the SGLang engine was started with --language-only, which the SGLang sidecar \
+                 serves only with --route-to-encoder. SGLang's native E/PD (--encoder-urls) is not \
+                 supported: through v1.0.0, SGLang's Rust server encodes images locally in that \
+                 mode and never calls the encoder (sgl-project/sglang#48705). Start the sidecar \
+                 with --route-to-encoder to use Dynamo encode workers, remove --language-only and \
+                 --encoder-urls to serve multimodal requests aggregated, or use the in-process \
+                 dynamo.sglang E/PD workers",
+            )),
         }
-        Err(client::invalid_argument(
-            "the SGLang engine was started with --language-only (native E/PD with --encoder-urls), \
-             which the SGLang sidecar does not support: SGLang's Rust server encodes images locally \
-             in this mode and never calls the encoder (sgl-project/sglang#48705). Remove \
-             --language-only and --encoder-urls to serve multimodal requests aggregated, or use the \
-             in-process dynamo.sglang E/PD workers",
-        ))
     }
 
     async fn open(self, body: Value) -> Result<Response, DynamoError> {
@@ -1080,24 +1094,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn startup_refuses_a_language_only_engine() {
-        for language_only in [true, false] {
+    async fn startup_checks_language_only_against_route_to_encoder() {
+        for (language_only, route_to_encoder, refusal) in [
+            (false, false, None),
+            (true, true, None),
+            (true, false, Some("was started with --language-only")),
+            (false, true, Some("--route-to-encoder requires")),
+        ] {
             let body = json!({"language_only": language_only}).to_string();
             let (port, server) = serve_once(body, "200 OK").await;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
             let result = native_http(port)
-                .refuse_language_only(tokio::time::Instant::now() + Duration::from_secs(30))
+                .check_language_only(route_to_encoder, deadline)
                 .await;
             server.await.unwrap();
-            if !language_only {
+            let Some(refusal) = refusal else {
                 result.unwrap();
                 continue;
-            }
+            };
             let error = result.unwrap_err();
             assert_eq!(
                 error.error_type(),
                 ErrorType::Backend(BackendError::InvalidArgument)
             );
-            assert!(error.to_string().contains("--language-only"), "{error}");
+            assert!(error.to_string().contains(refusal), "{error}");
         }
     }
 

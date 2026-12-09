@@ -482,10 +482,10 @@ impl SglangEngine {
             );
             return Ok(None);
         }
-        let refusals = native
+        let checks = native
             .iter()
-            .map(|http| http.refuse_language_only(deadline));
-        futures::future::try_join_all(refusals).await?;
+            .map(|http| http.check_language_only(self.route_to_encoder, deadline));
+        futures::future::try_join_all(checks).await?;
         Ok(Some(native))
     }
 }
