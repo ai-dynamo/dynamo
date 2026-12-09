@@ -85,6 +85,12 @@ impl StageRouter for PrefillRouter {
     /// Nothing is booked for a request `generate` would reject first: one
     /// whose releasable encoder export outlived its client, or whose LoRA
     /// policy does not allow a prefill stage.
+    ///
+    /// Selection runs on the context of the request passed in, so stopping
+    /// that context cancels it. `generate` selects on the prefill leg's own
+    /// context instead, which the client cannot stop. A caller that holds an
+    /// encoder export that must be consumed has to pass a request its client
+    /// cannot stop, or the export is lost when the client stops mid-selection.
     async fn schedule(&self, request: &SingleIn<PreprocessedRequest>) -> Result<PrefillPlan> {
         EncoderHandoff::for_request(request).check_cancellation(request.controller())?;
         let Some(binding) = self.binding_for_request(request)? else {
@@ -121,14 +127,30 @@ impl StageRouter for PrefillRouter {
         plan: PrefillPlan,
     ) -> Result<PrefillDispatched> {
         let handoff = EncoderHandoff::for_request(&request);
-        let session_affinity = request
-            .get_optional::<SessionAffinityId>(SESSION_AFFINITY_CONTEXT_KEY)
-            .map_err(|message| anyhow::anyhow!("invalid session affinity context: {message}"))?;
-        let (req, context) = request.into_parts();
-        handoff.check_cancellation(context.controller())?;
-        let prefill_request = prefill_leg(req, &context, session_affinity)?;
-        self.dispatch_prefill(prefill_request, plan, handoff, None)
-            .await
+        let prefill_request = (|| {
+            let session_affinity = request
+                .get_optional::<SessionAffinityId>(SESSION_AFFINITY_CONTEXT_KEY)
+                .map_err(|message| {
+                    anyhow::anyhow!("invalid session affinity context: {message}")
+                })?;
+            let (req, context) = request.into_parts();
+            handoff.check_cancellation(context.controller())?;
+            prefill_leg(req, &context, session_affinity)
+        })();
+        match prefill_request {
+            Ok(prefill_request) => {
+                self.dispatch_prefill(prefill_request, plan, handoff, None)
+                    .await
+            }
+            // Nothing was sent: give the booked worker back and wait for the
+            // release, rather than leaving it to the plan's drop.
+            Err(error) => {
+                if let PrefillPlan::Booked { route, .. } = plan {
+                    route.abort(Some(&error)).await;
+                }
+                Err(error)
+            }
+        }
     }
 }
 
