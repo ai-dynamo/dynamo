@@ -585,6 +585,33 @@ mod tests {
         rt.shutdown();
     }
 
+    /// A least-loaded router answers `device_aware_weighted()` from its own counters, as on
+    /// `main`, and a device-aware router answers `least_loaded()`.
+    #[tokio::test]
+    async fn occupancy_routers_serve_each_others_mode() {
+        let (router, _worker, rt) = cache_router(
+            "test_least_loaded_serves_device_aware",
+            RouterMode::LeastLoaded,
+            0,
+        )
+        .await;
+        let selected = router
+            .select_by(RouterMode::DeviceAwareWeighted, &42)
+            .unwrap();
+        assert!(selected.permit.is_some());
+        rt.shutdown();
+
+        let (router, _worker, rt) = cache_router(
+            "test_device_aware_serves_least_loaded",
+            RouterMode::DeviceAwareWeighted,
+            0,
+        )
+        .await;
+        let selected = router.select_by(RouterMode::LeastLoaded, &42).unwrap();
+        assert!(selected.permit.is_some());
+        rt.shutdown();
+    }
+
     #[tokio::test]
     async fn device_aware_peek_returns_available_worker_select_stays_none() {
         let (router, _worker, rt) =

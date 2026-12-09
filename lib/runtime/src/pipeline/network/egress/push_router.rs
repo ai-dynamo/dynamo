@@ -166,7 +166,9 @@ impl RouterMode {
 }
 
 /// The selectors a router keeps: its configured mode's, required when that mode picks with
-/// one, and round-robin's and random's when the caller provides them.
+/// one, and round-robin's and random's when the caller provides them. An occupancy mode also
+/// keeps the other occupancy mode's, so a least-loaded router answers `device_aware_weighted()`
+/// and a device-aware router answers `least_loaded()` from the same counters.
 fn resolve_selectors(
     router_mode: RouterMode,
     selectors: Option<&ModeSelectors>,
@@ -183,13 +185,21 @@ fn resolve_selectors(
         );
         return Ok(Vec::new());
     };
-    let mut resolved = Vec::with_capacity(3);
+    let mut resolved = Vec::with_capacity(4);
     if router_mode.picks_with_selector() {
         let selector = selectors(router_mode)
             .ok_or_else(|| anyhow::anyhow!("no instance selector for {router_mode:?} routing"))?;
         resolved.push((router_mode, selector));
     }
-    for mode in [RouterMode::RoundRobin, RouterMode::Random] {
+    let occupancy_modes: &[RouterMode] = if router_mode.requires_occupancy() {
+        &[RouterMode::LeastLoaded, RouterMode::DeviceAwareWeighted]
+    } else {
+        &[]
+    };
+    for &mode in occupancy_modes
+        .iter()
+        .chain(&[RouterMode::RoundRobin, RouterMode::Random])
+    {
         if mode != router_mode
             && let Some(selector) = selectors(mode)
         {
@@ -415,6 +425,16 @@ mod tests {
         assert_eq!(
             modes(resolve_selectors(RouterMode::LeastLoaded, Some(&selectors)).unwrap()),
             [
+                RouterMode::LeastLoaded,
+                RouterMode::DeviceAwareWeighted,
+                RouterMode::RoundRobin,
+                RouterMode::Random
+            ]
+        );
+        assert_eq!(
+            modes(resolve_selectors(RouterMode::DeviceAwareWeighted, Some(&selectors)).unwrap()),
+            [
+                RouterMode::DeviceAwareWeighted,
                 RouterMode::LeastLoaded,
                 RouterMode::RoundRobin,
                 RouterMode::Random
