@@ -17,22 +17,18 @@ source "$SCRIPT_DIR/common.sh"
 model="${MODEL:-Qwen/Qwen2.5-VL-3B-Instruct}"
 encoders=1
 tp=1
-encoder_tp=
 single_gpu=false
-packed=false
 served_model_name=
 engine_args=()
 while (($#)); do
     case "$1" in
         --model|--model-path) model="${2:?missing model}"; shift 2 ;;
         --tp-size) tp="${2:?missing tensor parallel size}"; shift 2 ;;
-        --encoder-tp-size) encoder_tp="${2:?missing encoder tensor parallel size}"; shift 2 ;;
         --encoders) encoders="${2:?missing number of encoders}"; shift 2 ;;
         --split-pd)
             echo "--split-pd is not supported: an external encoder needs an aggregated language worker." >&2
             exit 2 ;;
-        --colocate) packed=true; shift ;;
-        --single-gpu) packed=true; single_gpu=true; shift ;;
+        --single-gpu) single_gpu=true; shift ;;
         --)
             shift
             while (($#)); do
@@ -52,15 +48,14 @@ while (($#)); do
             ;;
         -h|--help)
             cat <<'HELP'
-Usage: disagg_multimodal_e_pd.sh [--model MODEL] [--encoders N] [--tp-size N] [--encoder-tp-size N] [--colocate | --single-gpu] [-- SGLANG_OPTIONS...]
+Usage: disagg_multimodal_e_pd.sh [--model MODEL] [--encoders N] [--tp-size N] [--single-gpu] [-- SGLANG_OPTIONS...]
 
 Starts Dynamo, N independently registered native encoder/sidecar pairs, and
 one aggregated native language engine/sidecar. Split prefill/decode with an
 external encoder is not supported. --tp-size sets the TP degree for all roles.
---encoder-tp-size overrides it for E. By default each role takes its own
-contiguous group from CUDA_VISIBLE_DEVICES, encoders first, then PD.
---colocate shares the first visible group across all roles, bounds token pools,
-and disables CUDA graphs. --single-gpu selects colocation with TP=1.
+By default each role takes its own contiguous group from
+CUDA_VISIBLE_DEVICES, encoders first, then PD. --single-gpu puts all roles on
+the first visible GPU with TP=1, bounds token pools, and disables CUDA graphs.
 
 Each encoder is SGLang's HTTP encoder (--encoder-only). The language worker is
 SGLang's Rust server with SGLANG_ENABLE_EXTERNAL_ENCODER_HANDOFF=1. Embeddings
@@ -79,13 +74,9 @@ HELP
     esac
 done
 [[ "$encoders" =~ ^[1-9][0-9]*$ ]] || { echo "--encoders needs a positive integer" >&2; exit 2; }
-encoder_tp=${encoder_tp:-$tp}
-if ! [[ "$tp" =~ ^[1-9][0-9]*$ && "$encoder_tp" =~ ^[1-9][0-9]*$ ]]; then
-    echo "--tp-size and --encoder-tp-size need positive integers" >&2
-    exit 2
-fi
-if $single_gpu && (( tp > 1 || encoder_tp > 1 )); then
-    echo "--single-gpu requires TP=1. Use --colocate to share a TP group." >&2
+[[ "$tp" =~ ^[1-9][0-9]*$ ]] || { echo "--tp-size needs a positive integer" >&2; exit 2; }
+if $single_gpu && (( tp > 1 )); then
+    echo "--single-gpu requires TP=1." >&2
     exit 2
 fi
 
@@ -101,8 +92,8 @@ if [[ -v CUDA_VISIBLE_DEVICES && -z "$CUDA_VISIBLE_DEVICES" ]]; then
 fi
 IFS=',' read -r -a devices <<< "${CUDA_VISIBLE_DEVICES:-}"
 roles=$(( encoders + 1 ))
-needed_gpus=$((encoders * encoder_tp + tp))
-if $packed; then needed_gpus=$((encoder_tp > tp ? encoder_tp : tp)); fi
+needed_gpus=$((roles * tp))
+if $single_gpu; then needed_gpus=1; fi
 if (( ${#devices[@]} == 0 )); then
     for ((i=0; i<needed_gpus; i++)); do devices+=("$i"); done
 elif (( ${#devices[@]} < needed_gpus )); then
@@ -115,7 +106,7 @@ GPU_MEM_ARGS="$(build_sglang_gpu_mem_args)"
 read -r -a mem_args <<< "$GPU_MEM_ARGS"
 lang_args=(--language-only --incremental-streaming-output
     --context-length "$MAX_MODEL_LEN" --max-running-requests "${MAX_CONCURRENT_SEQS:-2}")
-if $packed; then
+if $single_gpu; then
     lang_args+=(--disable-decode-cuda-graph --disable-prefill-cuda-graph --disable-flashinfer-autotune)
     if ((${#mem_args[@]} == 0)); then mem_args=(--max-total-tokens "$(( 2 * MAX_MODEL_LEN ))"); fi
 fi
@@ -127,16 +118,14 @@ print_launch_banner --multimodal "SGLang native sidecars ($encoders encoders, ag
 
 offset=0
 for ((i=1; i<=roles; i++)); do
-    role_tp=$tp
-    if ((i <= encoders)); then role_tp=$encoder_tp; fi
-    group=("${devices[@]:offset:role_tp}")
+    group=("${devices[@]:offset:tp}")
     # Preserve the caller's device order and identifiers (ordinals or GPU UUIDs).
     gpu=$(IFS=,; echo "${group[*]}")
-    if ! $packed; then offset=$((offset + role_tp)); fi
+    if ! $single_gpu; then offset=$((offset + tp)); fi
     http_port=$(dyn_port DYN_ENGINE_HTTP_PORT "$i" "$((30000 + 3*i))")
     nccl_port=$(dyn_port DYN_NCCL_PORT "$i" "$((29500 + i))")
     system_port=$(dyn_port DYN_SYSTEM_PORT "$i" "$((8080 + i))")
-    args=(--model-path "$model" --host "$host" --tp-size "$role_tp" --dp-size 1
+    args=(--model-path "$model" --host "$host" --tp-size "$tp" --dp-size 1
         --encoder-transfer-backend zmq_to_scheduler --nccl-port "$nccl_port" "${engine_args[@]}")
     if ((i <= encoders)); then
         # The unmodified HTTP encoder. Its sidecar has no gRPC service to dial:

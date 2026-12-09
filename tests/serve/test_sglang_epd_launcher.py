@@ -26,21 +26,12 @@ LAUNCHER = (
     [
         (["--single-gpu"], "GPU-X", ["GPU-X", "GPU-X"]),
         (
-            ["--tp-size", "4", "--colocate"],
-            "6,3,2,5",
-            ["6,3,2,5", "6,3,2,5"],
+            ["--tp-size", "2", "--encoders", "2"],
+            "6,4,3,8,1,9",
+            ["6,4", "3,8", "1,9"],
         ),
-        (
-            ["--tp-size", "2", "--encoder-tp-size", "1", "--encoders", "2"],
-            "6,4,3,8",
-            ["6", "4", "3,8"],
-        ),
-        (
-            ["--encoder-tp-size", "1", "--", "--tensor-parallel-size=2"],
-            None,
-            ["0", "1,2"],
-        ),
-        (["--tp-size", "4", "--colocate"], "0,1", []),
+        (["--", "--tensor-parallel-size=2"], None, ["0,1", "2,3"]),
+        (["--tp-size", "2"], "0,1", []),
     ],
 )
 def test_epd_gpu_placement(tmp_path, options, devices, groups):
