@@ -21,6 +21,10 @@ Upgrading? Pick the version you run today to see the dependency migration and th
 
 ## v1.8.0 - Upcoming
 
+<span className="dynref-badge dynref-badge--amber">Deprecated</span> **The `tcp` default response plane** ([#20271](https://github.com/ai-dynamo/dynamo/pull/20271)). Dynamo v2.0.0 makes `velo` the default response plane. In v1.8 and v1.9, a frontend or worker started with neither `--response-plane` nor `DYN_RESPONSE_PLANE` set still uses `tcp` and logs a warning at startup. A process with any `DYN_TCP_TLS_*` path set or `DYN_TCP_TLS_INSECURE` true stays on `tcp` after the change, because Velo has no TLS, and does not warn.
+
+  > **Migrate:** To keep `tcp`, set `DYN_RESPONSE_PLANE=tcp` (or pass `--response-plane tcp`) on frontends and workers. To switch before v2.0.0, set `DYN_RESPONSE_PLANE=velo` (or pass `--response-plane velo`) on both.
+
 <span className="dynref-badge dynref-badge--amber">Deprecated</span> **Anthropic Messages API enablement options** ([#20025](https://github.com/ai-dynamo/dynamo/pull/20025)). The frontend serves the Anthropic Messages API by default for chat models. The `DYN_ENABLE_ANTHROPIC_API` environment variable, `--enable-anthropic-api` and `--no-enable-anthropic-api` flags, and `EntrypointArgs(enable_anthropic_api=...)` Python keyword are accepted for compatibility but have no effect in v1.8. Setting `DYN_ENABLE_ANTHROPIC_API=0` no longer disables the API. These options warn on use and are scheduled for removal in v1.9.
 
   > **Migrate:** Unset `DYN_ENABLE_ANTHROPIC_API` and remove the flags or keyword from launch commands and Python callers. No replacement setting is needed.

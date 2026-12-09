@@ -45,7 +45,7 @@ async def test_diffusion_without_budget_keeps_existing_generation(n, expected_ch
     handler._get_input_param = Mock(return_value={"input_ids": [1]})
     handler._build_sampling_params = Mock(return_value={"max_new_tokens": 8, "n": n})
 
-    async def stream(generator, context, *, num_choices):
+    async def stream(generator, context, *, num_choices, nvtx_stages):
         assert num_choices == expected_choices
         yield {"token_ids": [2]}
 
