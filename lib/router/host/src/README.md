@@ -236,6 +236,12 @@ released by `KvRouter::free`, not by a handle. `KvRouter::add_request` uses it.
 
 For a registered adapter, each accepted decode or aggregated booking owns one `LoraDemandLease`, transferred with the booking into its request-lease record. Free, cancellation, expiry, and retry cleanup release that attempt's demand even if another handle still references the record. Retry or migration re-bookings count new arrivals: these are accepted bookings, not unique client requests. Queries, rejected or abandoned selections before booking, prefill bookings, base-model requests, and runtime-v2 adapters do not contribute demand.
 
+A host that books but never sends ends the plan instead of dispatching it:
+`RoutePlan::into_booking` moves the cleanup into a `RouteBooking`, which releases it on
+`release()` or drop; `RoutePlan::detach_booking` detaches the local lease
+(`RequestAttemptLease::detach`), making it reachable by request id, so `KvRouter::free` or
+expiry releases it as for `register_detached`.
+
 Booking descriptors carry the attempt id, so late cleanup from an old attempt cannot release a
 newer booking that reused the same request id and worker.
 
