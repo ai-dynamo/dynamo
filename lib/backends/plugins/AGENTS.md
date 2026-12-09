@@ -36,7 +36,7 @@ serve_direct_engines (the default)          Worker: event-plane KV events and me
 
 `lib/backends/sglang/src/plugin.rs` is the reference. SGLang lists `Direct` only: its sidecar builds the engine itself, and lists `Sidecar` once its flags map to parameters.
 
-The frontend installs the shipped engine types and the image's catalog when the Python extension is imported (`dynamo_engine_plugins::install_engine_plugin_registry`), beside its router plugins, and resolves `--direct-backend` from that registry. One value is not an engine type: `policy-scheduler` pools every `--engine-url` into one policy (`dynamo_robot_policy::direct_pool`), which a factory called once per URL cannot build, so the frontend builds it itself. Hosts pass no engine parameters from the command line yet: `EngineParameters` is in the provider signature so a host can add them without breaking plugins.
+The frontend installs the shipped engine types and the image's catalog when the Python extension is imported (`dynamo_engine_plugins::install_engine_plugin_registry`), beside its router plugins, and resolves `--direct-backend` from that registry. One value is not an engine type: `policy-scheduler` pools every `--engine-url` into one policy (`dynamo_robot_policy::direct_pool`), which a factory called once per URL cannot build, so the frontend builds it itself. That name is reserved: a build whose plugins register it fails when the Python extension is imported. Hosts pass no engine parameters from the command line yet: `EngineParameters` is in the provider signature so a host can add them without breaking plugins.
 
 ## Rules
 

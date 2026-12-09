@@ -395,6 +395,7 @@ fn register_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     #[cfg(feature = "custom-engine")]
     dynamo_engine_catalog::register(&mut engines)
         .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+    llm::entrypoint::check_reserved_engine_types(&engines).map_err(PyRuntimeError::new_err)?;
     if !dynamo_engine_plugins::install_engine_plugin_registry(engines) {
         return Err(PyRuntimeError::new_err(
             "engine plugin registry already installed",

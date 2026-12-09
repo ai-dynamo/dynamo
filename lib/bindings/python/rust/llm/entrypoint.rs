@@ -952,6 +952,20 @@ async fn serve_direct_engines(
 /// The `--direct-backend` value of the policy-scheduler pool.
 const POLICY_SCHEDULER: &str = "policy-scheduler";
 
+/// Refuse a build whose engine plugins include a type named `policy-scheduler`:
+/// `--direct-backend policy-scheduler` always selects the frontend's own pool, so that plugin
+/// could never be chosen.
+pub(crate) fn check_reserved_engine_types(
+    registry: &plugins::EnginePluginRegistry,
+) -> Result<(), String> {
+    if registry.hosts(POLICY_SCHEDULER).is_some() {
+        return Err(format!(
+            "engine type {POLICY_SCHEDULER:?} is reserved for the frontend's own direct backend"
+        ));
+    }
+    Ok(())
+}
+
 /// What `--direct-backend` names: the policy-scheduler pool, or the factory of an engine type
 /// from the engine plugins linked into this build. An unknown type is refused with the linked
 /// types and `policy-scheduler`, and one that does not list the direct host with the hosts it
@@ -1200,6 +1214,23 @@ mod direct_engine_tests {
         );
         assert!(error.contains("sglang"), "{error}");
         assert!(error.ends_with(", policy-scheduler"), "{error}");
+    }
+
+    #[test]
+    fn a_linked_engine_type_cannot_take_the_policy_scheduler_name() {
+        let mut registry = dynamo_engine_plugins::default_registry();
+        assert!(check_reserved_engine_types(&registry).is_ok());
+        registry
+            .register(
+                "policy-scheduler",
+                &[plugins::EngineHost::Direct],
+                Arc::new(|_: &EngineParameters| {
+                    Err(plugins::EngineProviderError::new("not built in this test"))
+                }),
+            )
+            .unwrap();
+        let error = check_reserved_engine_types(&registry).unwrap_err();
+        assert!(error.contains("reserved"), "{error}");
     }
 
     #[test]
