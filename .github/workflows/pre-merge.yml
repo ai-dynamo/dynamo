@@ -480,11 +480,14 @@ jobs:
     - name: Verify Code Formatting
       working-directory: ${{ matrix.dir }}
       run: cargo fmt -- --check
-    - name: Install and Run cargo-deny
+    - name: Install cargo-deny
+      uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f  # v2.90.18
+      with:
+        tool: cargo-deny@0.19.0
+        fallback: none
+    - name: Run cargo-deny
       working-directory: ${{ matrix.dir }}
-      run: |
-        cargo-deny --version || cargo install cargo-deny@0.19.0
-        cargo-deny -L error --all-features check licenses bans --config ${{ github.workspace }}/deny.toml
+      run: cargo-deny -L error --all-features check licenses bans --config ${{ github.workspace }}/deny.toml
     # Placed after fmt and cargo-deny so only the test steps are wrapped: the
     # action exports RUSTC_WORKSPACE_WRAPPER, which applies to later steps only.
     # Skipped on fork pull requests, where secrets.DD_API_KEY is unavailable.
@@ -557,11 +560,14 @@ jobs:
         lfs: true
     - name: Set up Rust CI
       uses: ./.github/actions/setup-rust-ci
+    - name: Install cargo-hack
+      uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f  # v2.90.18
+      with:
+        tool: cargo-hack@0.6.45
+        fallback: none
     - name: Check isolated kv-router feature builds
       # Workspace feature unification hides these; check each feature on its own.
-      run: |
-        cargo-hack --version || cargo install cargo-hack@0.6.45 --locked
-        cargo hack check --locked -p dynamo-kv-router --each-feature --all-targets
+      run: cargo hack check --locked -p dynamo-kv-router --each-feature --all-targets
     # Placed after cargo hack check so only the test and bench steps are wrapped:
     # the action exports RUSTC_WORKSPACE_WRAPPER, which applies to later steps only.
     # Skipped on fork pull requests, where secrets.DD_API_KEY is unavailable.
@@ -636,16 +642,13 @@ jobs:
     - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
       with:
         lfs: true
-    - name: Verify Cargo lock file is in sync
-      working-directory: ${{ matrix.dir }}
-      run: cargo metadata --locked --format-version 1
     - name: Set up Rust CI
       uses: ./.github/actions/setup-rust-ci
       with:
         components: clippy
     - name: Run Clippy Checks
       working-directory: ${{ matrix.dir }}
-      run: cargo clippy --no-deps --all-targets -- -D warnings
+      run: cargo clippy --locked --no-deps --all-targets -- -D warnings
     - name: Run Python bindings AIS feature clippy
       if: matrix.dir == 'lib/bindings/python'
       working-directory: ${{ matrix.dir }}
@@ -688,8 +691,11 @@ jobs:
 
         cargo clippy --locked --no-deps -p dynamo-llm --no-default-features \
           --features kv-router-stress --bench kv_router_bench -- -D warnings
-    - name: Install and Run cargo-machete
+    - name: Install cargo-machete
+      uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f  # v2.90.18
+      with:
+        tool: cargo-machete@0.9.1
+        fallback: none
+    - name: Run cargo-machete
       working-directory: ${{ matrix.dir }}
-      run: |
-        cargo-machete --version || cargo install cargo-machete@0.9.1
-        cargo machete
+      run: cargo machete
