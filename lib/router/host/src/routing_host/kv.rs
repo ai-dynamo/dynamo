@@ -157,7 +157,7 @@ impl RoutingHost {
                         ));
                     }
                     if crate::migration::is_migratable(error.as_ref())
-                        && crate::routing_policy::execution_requirements(request).allows_replay
+                        && crate::lora_routing::allows_replay(request)
                         && let Some(state) = request.migration_state.as_ref()
                     {
                         lifecycle.prepare_retry();

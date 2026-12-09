@@ -1,0 +1,42 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "dynamo-robot-policy"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+description = "Experimental direct-mode action engine for gRPC policy schedulers"
+
+[package.metadata.cargo-machete]
+# Used by the protobuf code that tonic-build generates in OUT_DIR.
+ignored = ["prost"]
+
+[dependencies]
+async-stream.workspace = true
+async-trait.workspace = true
+bytes.workspace = true
+dynamo-backend-common.workspace = true
+dynamo-runtime.workspace = true
+futures.workspace = true
+prost.workspace = true
+rmp.workspace = true
+rmp-serde.workspace = true
+serde.workspace = true
+serde_bytes.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tonic.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[build-dependencies]
+tonic-build.workspace = true
+
+[dev-dependencies]
+hyper-util = { workspace = true, features = ["tokio"] }
+tokio-stream = { workspace = true, features = ["net"] }
+tower.workspace = true

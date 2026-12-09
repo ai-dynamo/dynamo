@@ -542,6 +542,9 @@ rust:
   # changes.
   - 'lib/bindings/python/codegen/templates/prometheus_names.py.template'
   - 'lib/bindings/python/src/dynamo/prometheus_names.py'
+  # Compiled into the sidecar testkit's schema-release parity test
+  # (lib/sidecar/testkit/tests/trtllm_encoder.rs).
+  - 'lib/sidecar/trtllm/launch/disagg_multimodal_e_pd.sh'
   # Router crate files. Their markdown docs do not need the Rust jobs.
   - 'lib/router/**'
   - '!lib/router/**/*.md'

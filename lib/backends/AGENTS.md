@@ -14,6 +14,7 @@ Each engine crate here holds what Dynamo knows about one engine: the engine that
 | `vllm/` | `dynamo-vllm` | `VllmEngine` for vLLM's native gRPC server, and vLLM's `/generate` format |
 | `trtllm/` | `dynamo-trtllm` | `TrtllmEngine` for TensorRT-LLM's OpenEngine gRPC server, and `TrtllmNode` for a multi-node engine's leader and followers |
 | `lpx/` | `dynamo-lpx` | `LpxEngine` for the LPX engines' OpenEngine gRPC servers |
+| `robot-policy/` | `dynamo-robot-policy` | Experimental. `Policy`, an `ActionEngine` over a pool of gRPC policy schedulers (`robotics.scheduler.v1.PolicyScheduler`), the factory a direct-mode frontend builds it with (`direct_pool`), and its OpenPI frame translation |
 | `triton/` | `dynamo-triton` | Engines for NVIDIA Triton Inference Server's KServe v2 gRPC and HTTP APIs: `TritonModelEngine` for tensor models, and the classify and embeddings engines |
 
 In an engine crate, the engine is the code that translates between Dynamo and the engine's native API: discovery, transport, and request and response conversion. The sidecar crate in `lib/sidecar/<engine>` holds the command line and the launcher, and hosts the engine in a Dynamo worker.

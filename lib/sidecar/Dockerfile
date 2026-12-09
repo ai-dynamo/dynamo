@@ -23,9 +23,10 @@ ARG TARGETARCH
 
 # Superset of the build dependencies required by all sidecar crates:
 # aws-lc-sys/ring need cmake and a C toolchain (plus perl); bindgen needs
-# libclang; tonic-build (build.rs) needs protoc, and libprotobuf-dev supplies
-# the well-known protos the engine .proto files import. utoipa-swagger-ui
-# downloads its pinned web asset through the system curl binary.
+# libclang; tonic-build in the build scripts of dynamo-llm, modelexpress-common
+# and etcd-client needs protoc, with libprotobuf-dev for the well-known protos.
+# utoipa-swagger-ui downloads its pinned web asset through the system curl
+# binary.
 RUN apt-get update && apt-get install -y --no-install-recommends \
         build-essential \
         ca-certificates \
@@ -263,6 +264,18 @@ COPY --from=licenses /legal/ /
 # daemon (see shared-build-sidecar.yml). Not used for any shipped image.
 FROM scratch AS sidecar-binaries
 COPY --from=sidecar-builder /out/bin/ /
+
+# ---- CI-only: mocker parity tests --------------------------------------------
+# Each binary runs inside its engine's upstream image; see
+# lib/mocker/servers/parity/run.py.
+FROM builder-base AS mocker-parity-test-builder
+ARG TARGETARCH
+RUN --mount=type=cache,id=dynamo-sidecar-cargo-registry-${TARGETARCH},target=/usr/local/cargo/registry,sharing=private \
+    --mount=type=cache,id=dynamo-sidecar-cargo-git-${TARGETARCH},target=/usr/local/cargo/git,sharing=private \
+    bash lib/mocker/servers/parity/build.sh
+
+FROM scratch AS mocker-parity-tests
+COPY --from=mocker-parity-test-builder /out/tests/ /
 
 # ---- shipped runtime ---------------------------------------------------------
 FROM runtime-base AS runtime

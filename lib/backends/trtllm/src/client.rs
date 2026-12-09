@@ -3,6 +3,10 @@
 
 //! Thin client for TensorRT-LLM's OpenEngine gRPC services (`openengine.v1`).
 
+use prost_types_v14 as prost_types;
+use tonic_health_v14 as tonic_health;
+use tonic_v14 as tonic;
+
 use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::sync::Arc;
@@ -13,8 +17,9 @@ use sha2::Sha256;
 use tokio::time::{Instant, sleep_until, timeout_at};
 
 use dynamo_backend_common::error::connection_timeout;
+use dynamo_backend_common::transport::v14::{GrpcChannelPool, is_broken_stream};
 use dynamo_backend_common::transport::{
-    DEFAULT_MAX_GRPC_MESSAGE_SIZE, GrpcChannelPool, GrpcEndpoint, GrpcTransportConfig,
+    DEFAULT_MAX_GRPC_MESSAGE_SIZE, GrpcEndpoint, GrpcTransportConfig,
 };
 use dynamo_backend_common::{BackendError, DynamoError, ErrorType};
 use tonic::transport::Channel;
@@ -24,9 +29,8 @@ use tonic_health::pb::{HealthCheckRequest, health_client::HealthClient};
 pub(crate) use dynamo_backend_common::error::{
     engine_shutdown, invalid_argument, stream_incomplete,
 };
-pub(crate) use dynamo_backend_common::transport::{
-    cancelled, status_to_dynamo, stream_status_to_dynamo,
-};
+pub(crate) use dynamo_backend_common::transport::cancelled;
+pub(crate) use dynamo_backend_common::transport::v14::{status_to_dynamo, stream_status_to_dynamo};
 
 use crate::convert::TokenIdsPrompt;
 use crate::proto as pb;
@@ -47,7 +51,7 @@ pub async fn generate_stream(
     channel: Channel,
     request: tonic::Request<pb::GenerateRequest>,
 ) -> Result<tonic::Response<tonic::Streaming<pb::GenerateResponse>>, tonic::Status> {
-    dynamo_backend_common::transport::generate_stream::<TokenIdsPrompt, _>(
+    dynamo_backend_common::transport::v14::generate_stream::<TokenIdsPrompt, _>(
         channel,
         request,
         "/openengine.v1.Inference/Generate",
@@ -465,7 +469,7 @@ impl TrtllmClient {
                         && (matches!(
                             status.code(),
                             tonic::Code::Unavailable | tonic::Code::DeadlineExceeded
-                        ) || dynamo_backend_common::transport::is_broken_stream(&status)) =>
+                        ) || is_broken_stream(&status)) =>
                 {
                     attempt += 1;
                     sleep_until((Instant::now() + ENCODER_RELEASE_RETRY_DELAY).min(deadline)).await;
