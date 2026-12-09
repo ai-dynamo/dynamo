@@ -240,6 +240,17 @@ func TestDynamoGPUSettingsSchema(t *testing.T) {
 			},
 		},
 		{
+			name: "an empty Pod name is refused",
+			test: admissionTestCase{
+				object: func() *nvidiacomv1alpha1.DynamoGPUSettings {
+					settings := gpuSettingsForAdmission()
+					settings.Spec.Pods[0].PodName = ""
+					return settings
+				}(),
+				wantSchemaError: `spec.pods[0].podName: Invalid value: "": spec.pods[0].podName in body should be at least 1 chars long`,
+			},
+		},
+		{
 			name: "a GPU UUID in upper case is refused",
 			test: admissionTestCase{
 				object: func() *nvidiacomv1alpha1.DynamoGPUSettings {
@@ -248,6 +259,17 @@ func TestDynamoGPUSettingsSchema(t *testing.T) {
 					return settings
 				}(),
 				wantSchemaError: `spec.gpus[0].gpuUUID: Invalid value: "GPU-0B0A5D5A-EC0B-C0F1-D3E4-1234567890AB": spec.gpus[0].gpuUUID in body should match '^GPU-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'`,
+			},
+		},
+		{
+			name: "a GPU UUID longer than 40 characters is refused",
+			test: admissionTestCase{
+				object: func() *nvidiacomv1alpha1.DynamoGPUSettings {
+					settings := gpuSettingsForAdmission()
+					settings.Spec.GPUs[0].GPUUUID = gpuSettingsTestGPU + "0"
+					return settings
+				}(),
+				wantSchemaError: `spec.gpus[0].gpuUUID: Too long: may not be longer than 40`,
 			},
 		},
 		{
@@ -340,6 +362,17 @@ func TestDynamoGPUSettingsSchema(t *testing.T) {
 					return settings
 				}(),
 				wantSchemaError: `spec.controller: Too long: may not be longer than 63`,
+			},
+		},
+		{
+			name: "an empty controller name is refused",
+			test: admissionTestCase{
+				object: func() *nvidiacomv1alpha1.DynamoGPUSettings {
+					settings := gpuSettingsForAdmission()
+					settings.Spec.Controller = ""
+					return settings
+				}(),
+				wantSchemaError: `spec.controller: Invalid value: "": spec.controller in body should be at least 1 chars long`,
 			},
 		},
 		{
