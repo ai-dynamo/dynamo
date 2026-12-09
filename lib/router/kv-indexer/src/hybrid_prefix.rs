@@ -44,9 +44,13 @@ struct DeviceWorkerState {
     predicted_from: Option<usize>,
     /// The Device score a predicted checkpoint lifted the worker to, past
     /// its confirmed checkpoint; zero without one. Device credits the blocks
-    /// up to it, so a lower tier's hits count from it.
-    predicted_to: usize,
+    /// up to it, so a lower tier's hits count from it. It is a block count,
+    /// as the score is, and `u32` holds it in the padding after `is_hybrid`.
+    predicted_to: u32,
 }
+
+// A lookup keeps one per candidate.
+const _: () = assert!(std::mem::size_of::<DeviceWorkerState>() == 56);
 
 impl DeviceWorkerState {
     fn new(is_hybrid: bool) -> Self {
@@ -828,7 +832,7 @@ impl HybridPrefixEvaluator {
             }
             let cap = point.position;
             if predicted_point {
-                self.worker_state(*worker).predicted_to = cap;
+                self.worker_state(*worker).predicted_to = cap as u32;
             }
             *blocks = (*blocks).min(cap as u32);
             // A predicted checkpoint is named by the router's own sequence
@@ -859,7 +863,7 @@ impl HybridPrefixEvaluator {
                 // The blocks a predicted checkpoint credits on Device are
                 // not credited again as this tier's hits.
                 let walked_from = next.start_pos.saturating_sub(*hits);
-                let start = walked_from.max(state.predicted_to);
+                let start = walked_from.max(state.predicted_to as usize);
                 let end = next.start_pos.min(cap);
                 *hits = end.saturating_sub(start);
                 if end != next.start_pos || end == 0 {
