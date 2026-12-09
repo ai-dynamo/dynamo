@@ -278,7 +278,14 @@ fn fresh_fpm_snapshot(
         if unjoined {
             health.unjoined_worker_ids.push(worker.key().clone());
         }
-        if matches!(worker.lifecycle, FpmWorkerLifecycle::Active { .. }) {
+        let relays_fpm = expected.is_some_and(|ranks| {
+            worker
+                .ranks
+                .keys()
+                .any(|&rank| u32::try_from(rank).is_ok_and(|rank| ranks.contains(&rank)))
+        });
+        let may_skip = worker.model_cards.selected_fpm_may_be_absent() && !relays_fpm;
+        if matches!(worker.lifecycle, FpmWorkerLifecycle::Active { .. }) && !may_skip {
             health.missing_rank_count +=
                 expected.map_or(1, |ranks| ranks.len().saturating_sub(fresh.len()));
         }
@@ -612,6 +619,7 @@ struct IndexedModelCard {
     card: String,
     index: usize,
     dp_ranks: Option<Range<u32>>,
+    fpm_may_be_absent: bool,
 }
 
 fn expected_fpm_ranks(card: &str) -> anyhow::Result<Range<u32>> {
@@ -620,14 +628,27 @@ fn expected_fpm_ranks(card: &str) -> anyhow::Result<Range<u32>> {
         Some(config) => serde_json::from_value(config.take())?,
         None => ModelRuntimeConfig::default(),
     };
-    let ranks = config
+    config
         .data_parallel_rank_range()
-        .map_err(anyhow::Error::msg)?;
-    // Another process publishes this engine's FPM: expect no rank from here.
-    if config.get_engine_specific::<bool>(dynamo_fpm::FPM_PUBLISHER_KEY)? == Some(false) {
-        return Ok(ranks.start..ranks.start);
-    }
-    Ok(ranks)
+        .map_err(anyhow::Error::msg)
+}
+
+/// Whether the card marks its process as one that may relay no FPM because a
+/// sibling process relays the shared engine's FPM. A worker id that carries
+/// such a card is not missing FPM until it relays a frame. Sibling processes
+/// can share one worker id (Kubernetes discovery derives it from the pod), and
+/// then the stored card is whichever sibling registered last, so the flag
+/// cannot mean that frames under this id are unexpected.
+fn fpm_may_be_absent(card: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(card)
+        .ok()
+        .and_then(|card| {
+            card.get("runtime_config")?
+                .get("runtime_data")?
+                .get(dynamo_fpm::FPM_PUBLISHER_KEY)?
+                .as_bool()
+        })
+        == Some(false)
 }
 
 impl WorkerModelCards {
@@ -640,9 +661,11 @@ impl WorkerModelCards {
                 None
             }
         };
+        let fpm_may_be_absent = fpm_may_be_absent(&card);
         if let Some(existing) = self.cards.get_mut(&card_id) {
             existing.card = card;
             existing.dp_ranks = dp_ranks;
+            existing.fpm_may_be_absent = fpm_may_be_absent;
             return;
         }
 
@@ -657,6 +680,7 @@ impl WorkerModelCards {
                 card,
                 index,
                 dp_ranks,
+                fpm_may_be_absent,
             },
         );
     }
@@ -689,6 +713,11 @@ impl WorkerModelCards {
 
     fn selected_ranks(&self) -> Option<&Range<u32>> {
         self.selected_entry()?.dp_ranks.as_ref()
+    }
+
+    fn selected_fpm_may_be_absent(&self) -> bool {
+        self.selected_entry()
+            .is_some_and(|entry| entry.fpm_may_be_absent)
     }
 
     fn selected_entry(&self) -> Option<&IndexedModelCard> {
@@ -1594,8 +1623,45 @@ mod tests {
         assert!(health.unjoined_worker_ids.is_empty());
         assert_eq!(health.missing_rank_count, 0);
 
-        assert_eq!(expected_fpm_ranks(&card(Some(true))).unwrap(), 0..2);
-        assert!(expected_fpm_ranks(&card(Some(false))).unwrap().is_empty());
+        assert!(!fpm_may_be_absent(&card(None)));
+        assert!(!fpm_may_be_absent(&card(Some(true))));
+        assert!(fpm_may_be_absent(&card(Some(false))));
+    }
+
+    #[test]
+    fn gateway_siblings_sharing_one_worker_id_still_join_fpm() {
+        // Kubernetes discovery gives every gateway process of a pod the same
+        // worker id, so the stored card can be a non-relaying sibling's. The
+        // frames child 0 relays under that id must still join, and a rank
+        // that then goes quiet is missing.
+        let workers = DashMap::new();
+        let mut runtime_data = serde_json::Map::new();
+        runtime_data.insert(dynamo_fpm::FPM_PUBLISHER_KEY.to_string(), false.into());
+        let card = serde_json::json!({"runtime_config": {
+            "data_parallel_size": 2,
+            "runtime_data": runtime_data,
+        }})
+        .to_string();
+        insert_worker_model_card(&workers, "1".to_string(), card_id(1, None), card);
+        let now = Instant::now();
+
+        let health = fresh_fpm_snapshot(&workers, now, Duration::from_secs(1));
+        assert!(health.snapshot.is_empty());
+        assert_eq!(health.missing_rank_count, 0);
+
+        record_fpm(&workers, ("1".to_string(), 0), None, vec![1], now);
+        let health = fresh_fpm_snapshot(&workers, now, Duration::from_secs(1));
+        assert_eq!(
+            health.snapshot,
+            HashMap::from([(("1".to_string(), 0), vec![1])])
+        );
+        assert!(health.unjoined_worker_ids.is_empty());
+        assert_eq!(health.missing_rank_count, 1);
+
+        record_fpm(&workers, ("1".to_string(), 1), None, vec![2], now);
+        let health = fresh_fpm_snapshot(&workers, now, Duration::from_secs(1));
+        assert_eq!(health.snapshot.len(), 2);
+        assert_eq!(health.missing_rank_count, 0);
     }
 
     fn card_id(instance_id: u64, model_suffix: Option<&str>) -> ModelCardInstanceId {

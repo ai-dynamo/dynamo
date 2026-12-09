@@ -41,7 +41,9 @@ const FPM_TOPIC: &str = "forward-pass-metrics";
 /// Model-card runtime-data key a worker sets to `false` when another process
 /// publishes the forward pass metrics of its engine under that process's
 /// identity, as in the SGLang multi-process gateway, where one child relays
-/// the shared schedulers' metrics. Consumers then expect no FPM from it.
+/// the shared schedulers' metrics. Consumers then do not report the worker as
+/// missing FPM, yet still join frames relayed under its id: the gateway
+/// processes of one pod can share a worker id.
 pub const FPM_PUBLISHER_KEY: &str = "dynamo.fpm.publisher";
 const FPM_VERSION: i32 = 1;
 /// Matches Python `_FpmPublisherThread.HEARTBEAT_INTERVAL`.

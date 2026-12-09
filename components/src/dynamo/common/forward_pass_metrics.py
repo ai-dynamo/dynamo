@@ -46,7 +46,9 @@ FPM_VERSION: int = 1
 
 # Model-card runtime-data key a worker sets to ``False`` when another process
 # publishes its engine's FPM (the SGLang gateway, where child 0 relays the shared
-# schedulers' metrics). Must match ``dynamo_fpm::FPM_PUBLISHER_KEY``.
+# schedulers' metrics). Consumers then do not count it as missing FPM, but still
+# join frames under its id, which siblings can share (Kubernetes discovery).
+# Must match ``dynamo_fpm::FPM_PUBLISHER_KEY``.
 FPM_PUBLISHER_KEY: str = "dynamo.fpm.publisher"
 
 
