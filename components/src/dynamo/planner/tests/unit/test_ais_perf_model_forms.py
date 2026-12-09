@@ -21,6 +21,7 @@ import yaml
 from aisim_core.sdk import ForwardPassPerfModelConfig
 from pydantic import ValidationError
 
+from dynamo._internal.ais import resolve_config_systems_paths
 from dynamo.common import ais_perf_model
 from dynamo.common.configuration.groups.ais_perf_args import parse_ais_perf_config
 from dynamo.llm import AisPerfConfig
@@ -213,9 +214,11 @@ def test_shared_local_interpolation_needs_no_op_latency_data(
     assert normalized["estimation_mode"] == "fpm_interpolation"
     assert normalized["estimator_config"] == written["estimator_config"]
     assert normalized["systems_paths"] == (
-        [str(Path.cwd())] if "." in systems_paths else []
+        [str(Path.cwd()) if entry == "." else entry for entry in systems_paths]
     )
     assert list(request.systems_paths) == systems_paths
+    if all(entry == "default" for entry in systems_paths):
+        assert resolve_config_systems_paths(normalized)["systems_paths"] == []
 
 
 @pytest.mark.parametrize("worker_type", ["prefill", "decode", "aggregated"])

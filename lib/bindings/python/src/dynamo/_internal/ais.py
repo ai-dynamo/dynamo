@@ -8,6 +8,12 @@ from __future__ import annotations
 import logging
 import math
 import os
+from collections.abc import Mapping
+from dataclasses import replace
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from aisim_core.sdk import ForwardPassPerfModelConfig
 
 logger = logging.getLogger(__name__)
 
@@ -22,6 +28,37 @@ DEFAULT_BACKEND_VERSIONS = {
     "trtllm": "current",
 }
 DEFAULT_STATIC_STRIDE = 32
+
+
+def config_to_dict(config: ForwardPassPerfModelConfig) -> dict[str, Any]:
+    """Validate explicit roots while preserving ordered default-root entries."""
+    payload = config.to_dict(resolve_systems_paths=False)
+    roots = []
+    for entry in config.systems_paths:
+        if isinstance(entry, str) and entry.lower() == "default":
+            roots.append("default")
+        else:
+            roots.extend(
+                replace(config, systems_paths=(entry,)).to_dict()["systems_paths"]
+            )
+    payload["systems_paths"] = roots
+    return payload
+
+
+def resolve_config_systems_paths(config: Mapping[str, Any]) -> dict[str, Any]:
+    """Resolve authored default roots when constructing an estimator."""
+    roots = config.get("systems_paths", ())
+    defaults = [
+        isinstance(entry, str) and entry.lower() == "default" for entry in roots
+    ]
+    if not any(defaults):
+        return dict(config)
+    if all(defaults):
+        # Empty roots let native selection load the default only if needed.
+        return {**config, "systems_paths": []}
+    from aisim_core.sdk import ForwardPassPerfModelConfig
+
+    return ForwardPassPerfModelConfig(**config).to_dict()
 
 
 def resolve_backend_version(backend_name: str, backend_version: str | None) -> str:
@@ -120,13 +157,20 @@ class AisSession:
     """
 
     def __init__(self, config, *, worker_type: str | None = None):
-        from aisim_core.sdk import RustForwardPassPerfModel
+        from aisim_core.sdk import ForwardPassPerfModelConfig, RustForwardPassPerfModel
 
         if os.environ.get("DYNAMO_AIS_DISABLE_COMPILED_ENGINE"):
             raise ValueError(
                 "AIS perf modeling requires the compiled canonical estimator"
             )
-        payload = config.to_dict() if hasattr(config, "to_dict") else dict(config)
+        payload = (
+            config_to_dict(config)
+            if isinstance(config, ForwardPassPerfModelConfig)
+            else config.to_dict()
+            if hasattr(config, "to_dict")
+            else dict(config)
+        )
+        payload = resolve_config_systems_paths(payload)
         if worker_type is not None and payload.get("worker_type") != worker_type:
             raise ValueError(
                 "config.worker_type conflicts with the requested worker role"
@@ -205,8 +249,16 @@ def create_session(config, *, worker_type: str | None = None) -> AisSession:
 def estimate_canonical_num_gpu_blocks(config, **scheduler_options) -> int:
     """Estimate capacity from the exact resolved canonical estimator identity."""
     from aisim.capacity import materialize_aic_num_gpu_blocks
+    from aisim_core.sdk import ForwardPassPerfModelConfig
 
-    payload = config.to_dict() if hasattr(config, "to_dict") else dict(config)
+    payload = (
+        config_to_dict(config)
+        if isinstance(config, ForwardPassPerfModelConfig)
+        else config.to_dict()
+        if hasattr(config, "to_dict")
+        else dict(config)
+    )
+    payload = resolve_config_systems_paths(payload)
     payload.setdefault("estimation_mode", "auto")
     payload.setdefault("fallback_policy", "deny")
     lowered = materialize_aic_num_gpu_blocks(

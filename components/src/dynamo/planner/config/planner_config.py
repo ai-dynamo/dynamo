@@ -173,6 +173,9 @@ def ais_perf_model_role_config(
         # expanding schema or discard an unrecognized input field.
         request = ForwardPassPerfModelConfig(**written)
         payload = config_to_dict(request)
+        payload["systems_paths"] = [
+            entry for entry in payload["systems_paths"] if entry != "default"
+        ]
         # AISimulate exposes native APIs lazily through module __getattr__.
         cast(Any, RustForwardPassPerfModel).normalize_config(json.dumps(payload))
         # Keep authored roots portable and controls explicit; to_dict()

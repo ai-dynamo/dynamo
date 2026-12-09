@@ -125,7 +125,7 @@ pub(super) fn normalize_ais_perf_config(
         config_class.call((), Some(mapping.cast::<pyo3::types::PyDict>()?))?
     };
     let normalized = py
-        .import("dynamo.common.ais_perf_model")?
+        .import("dynamo._internal.ais")?
         .call_method1("config_to_dict", (canonical,))?;
     Ok(pythonize::depythonize(&normalized)?)
 }

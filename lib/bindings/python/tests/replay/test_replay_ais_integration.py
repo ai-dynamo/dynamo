@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import subprocess
+import sys
 
 import pytest
 
@@ -56,6 +58,38 @@ def _engine_args(worker_type: str | None = None):
             }
         }
     )
+
+
+def test_ais_perf_config_does_not_require_component_distribution(monkeypatch, tmp_path):
+    monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path))
+    monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import sys
+
+class RuntimeOnly:
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname == "dynamo.common" or fullname.startswith("dynamo.common."):
+            raise ModuleNotFoundError(fullname)
+
+sys.meta_path.insert(0, RuntimeOnly())
+from dynamo.llm import AisPerfConfig
+
+config = AisPerfConfig(config={
+    "model": "test-model", "system": "test-system", "backend": "vllm",
+    "worker_type": "prefill", "systems_paths": ["default"],
+})
+assert config.to_dict()["systems_paths"] == ["default"]
+""",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
 
 
 def test_real_ais_memory_estimates_gpu_blocks() -> None:
@@ -126,8 +160,11 @@ def test_disaggregated_replay_uses_native_ais_engine() -> None:
     "input_kind,policy",
     [("mapping", "off"), ("json", "balanced"), ("external_json", None)],
 )
+@pytest.mark.parametrize(
+    "roots", [["default"], ["default", "custom"], ["custom", "default"]]
+)
 def test_canonical_python_presets_survive_mocker_round_trip_and_replay(
-    input_kind, policy
+    input_kind, policy, roots, tmp_path
 ) -> None:
     from aisim_core.sdk import ForwardPassPerfModelConfig
 
@@ -142,12 +179,14 @@ def test_canonical_python_presets_survive_mocker_round_trip_and_replay(
         "worker_type": "aggregated",
         "estimation_mode": "op_level",
         "transfer_policy": policy,
-        "systems_paths": ["default"],
+        "systems_paths": [
+            str(tmp_path) if root == "custom" else root for root in roots
+        ],
     }
     expected = ForwardPassPerfModelConfig(**{**payload, "systems_paths": []}).to_dict(
         resolve_systems_paths=False
     )
-    expected["systems_paths"] = []
+    expected["systems_paths"] = payload["systems_paths"]
     assert AisPerfConfig(payload).to_dict() == expected
     raw = {
         "engine": {

@@ -21,6 +21,7 @@ from typing import Any, Callable, Literal, Optional
 import msgspec
 from aisim_core.sdk import RustForwardPassPerfModel as AISForwardPassPerfModel
 
+from dynamo._internal.ais import resolve_config_systems_paths
 from dynamo.common.forward_pass_metrics import (
     FPM_VERSION,
     ForwardPassMetrics,
@@ -322,7 +323,9 @@ class AISCoreEnginePerfModel:
     ) -> AISCoreEnginePerfModel:
         if ais_config["worker_type"] != worker_type:
             raise ValueError("AIS worker_type must match the Planner deployment role")
-        model = AISForwardPassPerfModel.best_available(ais_config)
+        model = AISForwardPassPerfModel.best_available(
+            resolve_config_systems_paths(ais_config)
+        )
         return cls(
             model=model,
             worker_type=worker_type,

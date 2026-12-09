@@ -21,12 +21,13 @@ import os
 import shutil
 import tempfile
 from collections.abc import Mapping
-from dataclasses import replace
 from typing import TYPE_CHECKING, Any, cast
+
+from dynamo._internal.ais import config_to_dict as config_to_dict
+from dynamo._internal.ais import resolve_config_systems_paths
 
 if TYPE_CHECKING:
     from aisim_core.ais_perf_model import AisPerfModelDocument
-    from aisim_core.sdk import ForwardPassPerfModelConfig
 
 AIS_PERF_MODEL_ENV = "DYN_AIS_PERF_MODEL"
 ROUTER_WORKER_TYPE_ENV = "DYN_ROUTER_PREFILL_LOAD_WORKER_TYPE"
@@ -215,20 +216,6 @@ def normalized_config(resolved: Mapping[str, Any]) -> dict[str, Any]:
     return config_to_dict(config)
 
 
-def config_to_dict(config: ForwardPassPerfModelConfig) -> dict[str, Any]:
-    """Normalize explicit roots; leave the default dataset for estimator creation."""
-    named_roots = tuple(
-        entry
-        for entry in config.systems_paths
-        if not (isinstance(entry, str) and entry.lower() == "default")
-    )
-    payload = replace(config, systems_paths=named_roots).to_dict(
-        resolve_systems_paths=bool(named_roots)
-    )
-    payload["systems_paths"] = list(payload["systems_paths"])
-    return payload
-
-
 def save_tuned_state_snapshot(
     config: Mapping[str, Any],
     iterations: list[list[dict[str, Any]]],
@@ -244,7 +231,9 @@ def save_tuned_state_snapshot(
     A workload that has observations but no usable fit, and a model without
     any observation, are a ``ValueError``; nothing is saved then.
     """
-    model = _sdk().RustForwardPassPerfModel.best_available(dict(config))
+    model = _sdk().RustForwardPassPerfModel.best_available(
+        resolve_config_systems_paths(config)
+    )
     model.tune_with_fpms(iterations)
     stores = model.readiness_report()["stores"]
     unready = [
