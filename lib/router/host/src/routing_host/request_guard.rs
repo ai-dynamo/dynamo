@@ -834,6 +834,9 @@ impl RequestGuard {
         hashes: RoutingDecisionHashes,
     ) -> Result<(), dynamo_kv_indexer::host::KvRouterError> {
         let parent_hash = hashes.sequence_hashes.last().copied();
+        if let Some(output_hashes) = self.output_hashes.as_mut() {
+            output_hashes.set_prompt_parent(parent_hash);
+        }
         let private_blocks = self
             .output_hashes
             .as_ref()
@@ -848,9 +851,6 @@ impl RequestGuard {
                 self.output_hashes = None;
                 return Ok(());
             }
-        }
-        if let Some(output_hashes) = self.output_hashes.as_mut() {
-            output_hashes.set_prompt_parent(parent_hash);
         }
         Ok(())
     }
