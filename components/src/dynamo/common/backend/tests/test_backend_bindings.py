@@ -119,15 +119,32 @@ def test_llm_registration_preserves_legacy_positional_arguments():
     assert extended.max_gpu_lora_count == 8
 
 
-@pytest.mark.parametrize("kwargs", [{}, {"enable_eagle": True}])
+@pytest.mark.parametrize(
+    ("kwargs", "lookahead_tokens"),
+    [
+        ({}, 0),
+        ({"enable_eagle": True}, 1),
+        ({"hash_lookahead_tokens": 3}, 3),
+        ({"enable_eagle": True, "hash_lookahead_tokens": 1}, 1),
+    ],
+)
 @pytest.mark.unified
-def test_llm_registration_dataclass_matches_binding(kwargs):
+def test_llm_registration_dataclass_matches_binding(kwargs, lookahead_tokens):
     registration = LlmRegistration(**kwargs)
     cfg = backend.EngineConfig(
         model="eagle-model",
         llm=backend.LlmRegistration(**asdict(registration)),
     )
-    assert cfg.llm.enable_eagle is kwargs.get("enable_eagle", False)
+    assert cfg.llm.hash_lookahead_tokens == lookahead_tokens
+    assert cfg.llm.enable_eagle is (lookahead_tokens == 1)
+
+
+@pytest.mark.unified
+def test_llm_registration_rejects_conflicting_lookahead():
+    with pytest.raises(
+        ValueError, match="enable_eagle=True means hash_lookahead_tokens=1"
+    ):
+        backend.LlmRegistration(enable_eagle=True, hash_lookahead_tokens=3)
 
 
 def test_worker_config_minimum_args():
