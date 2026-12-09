@@ -651,19 +651,44 @@ async fn schedule_books_nothing_for_a_releasable_export_whose_client_stopped() {
 
 #[tokio::test]
 async fn trait_preview_keeps_a_must_consume_export_on_remote_prefill() {
+    use crate::prefill_router::stage::PrefillPreview;
     use crate::stage_router::StageRouter;
 
-    let router = conditional_router(false);
-    router.set_test_binding(Some(local_prefill_binding("preview-must-consume").await));
-    // No release capability in the context, so the export must be consumed.
-    let mut request = inference_request();
-    request.encoder_result = Some(serde_json::json!({"opaque": "handoff"}));
+    // The fixture's policy keeps every request local, so only the export
+    // rules can send one to remote prefill.
+    let fixture = ConditionalFixture::new("preview-must-consume").await;
+    fixture
+        .router
+        .set_test_binding(Some(fixture.binding(false)));
+    fixture
+        .router
+        .set_target(Some(WorkerSetTarget::Legacy(fixture.endpoint.clone())));
+    let request = |releasable: bool| {
+        let mut request = SingleIn::new(inference_request());
+        request.encoder_result = Some(serde_json::json!({"opaque": "handoff"}));
+        if releasable {
+            request.insert(
+                ENCODER_RESULT_RELEASE_SUPPORTED,
+                EncoderResultReleaseSupported(true),
+            );
+        }
+        request
+    };
 
-    let preview = router.preview(&SingleIn::new(request)).await.unwrap();
+    // An export the encoder can release may stay on the decode worker.
+    let PrefillPreview::LocalDecode(decision) =
+        fixture.router.preview(&request(true)).await.unwrap()
+    else {
+        panic!("a releasable export must be allowed to stay local");
+    };
+    decision.plan.abort(None).await;
+
+    // Without the release capability the export must be consumed.
     assert!(matches!(
-        preview,
-        crate::prefill_router::stage::PrefillPreview::RemotePrefill
+        fixture.router.preview(&request(false)).await.unwrap(),
+        PrefillPreview::RemotePrefill
     ));
+    fixture.runtime.shutdown();
 }
 
 #[tokio::test]
