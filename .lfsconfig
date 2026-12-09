@@ -1,0 +1,5 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+[lfs]
+	fetchexclude = recipes/nemotron-3.5-super-vl-120b-a12b/perf/traces/swe-bench-pro-trace.tar.gz
