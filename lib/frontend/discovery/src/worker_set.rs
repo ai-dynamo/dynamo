@@ -33,7 +33,7 @@ use crate::types::{
 };
 use crate::{allocator::AllocatorTrimOnDrop, chat_input::ChatInputPolicy};
 use dynamo_model_card::model_card::ModelDeploymentCard;
-use dynamo_preprocessor::OpenAIPreprocessor;
+use dynamo_preprocessor::{GenerateImageRouting, OpenAIPreprocessor};
 use dynamo_router_host::{
     EncoderRouter,
     prefill_router::PrefillRouterLifecycle,
@@ -227,6 +227,8 @@ pub struct WorkerSet {
     /// Cached tokenizer and prompt formatter for the System One API.
     pub(crate) systemone_preprocessor: Option<Arc<OpenAIPreprocessor>>,
 
+    pub(crate) image_routing: Option<Arc<GenerateImageRouting>>,
+
     /// Owns load monitoring for routed surfaces that do not use `RoutingHost`.
     load_context: Option<Arc<RoutingLoadContext>>,
 
@@ -293,6 +295,7 @@ impl WorkerSet {
             action_engine: None,
             generate_engine: None,
             systemone_preprocessor: None,
+            image_routing: None,
             load_context: None,
             load_thresholds: None,
             prefill_router: None,
@@ -737,6 +740,7 @@ impl WorkerSet {
             action_engine: None,
             generate_engine,
             systemone_preprocessor: None,
+            image_routing: None,
             load_context: self.load_context.clone(),
             load_thresholds: self.load_thresholds.clone(),
             prefill_router: self.prefill_router.clone(),
