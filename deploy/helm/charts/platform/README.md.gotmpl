@@ -218,9 +218,9 @@ this upgrade. Step 2 removes it before the upgrade, and step 5 creates it again.
 
 #### Dependency compatibility
 
-##### AISimulate 0.15.0.dev202611230000000114
+##### AISimulate 0.15.0.dev202612010000000115
 
-**Change:** Dynamo now pins AISimulate `0.15.0.dev202611230000000114`, replacing
+**Change:** Dynamo now pins AISimulate `0.15.0.dev202612010000000115`, replacing
 `0.15.0.dev202611130000000104`. Planner, the DGDR profiler, and mocker workers run the AISimulate
 that their image installs. On `b200_sxm`, `b300_sxm`, `gb200`, `gb300`, `h100_sxm`, `h200_sxm`,
 `l40s`, and `rtx_pro_6000_server`, the new release accepts these backend versions:
@@ -237,6 +237,14 @@ execution profile loads only when the pinned release compiles the same engine as
 the profile, so profiles generated with the old pin can fail to load, although both releases use
 engine spec schema version 30.
 
+The new release no longer packages its operation-latency tables. The first process in a container
+that needs them downloads them from the public Hugging Face dataset `ai-dynamo/aisim-data`, at the
+revision the release pins, into `AISIM_DATA_CACHE` (default `~/.cache/aisim/data`), and verifies their
+hashes. The download is about 250 MiB, and the tables that the process then writes next to it take
+about 250 MiB more. Later processes that share the cache make no network call. Without the tables,
+a process that cannot reach `huggingface.co`, or that runs with `HF_HUB_OFFLINE=1`, fails with
+`MissingDataError`.
+
 **Affected:**
 
 - Planner configurations whose `ais_perf_model` entries set a `backend_version` that the new
@@ -244,6 +252,10 @@ engine spec schema version 30.
 - Planner configurations that load an execution-profile dataset generated with the old pin. Loading
   can fail with `compiled baseline differs from the profile basis`.
 - Mocker workers whose `--ais-perf-model` sets a version that the new release no longer accepts.
+- Planner, DGDR profiler, and mocker Pods that use an AISimulate performance model, and frontend
+  and standalone router Pods that run with `--router-prefill-load-model ais`, when they cannot
+  reach `huggingface.co` or set `HF_HUB_OFFLINE=1`. Every `deploy-v1beta1*.template.yaml` under
+  `recipes/templates/` sets `HF_HUB_OFFLINE=1` on every component.
 
 **Action:**
 
@@ -265,12 +277,25 @@ engine spec schema version 30.
    This field selects AISimulate performance data. It does not upgrade the inference engine. The
    new release has no data for the versions that it no longer accepts. If your workers keep such a
    version, select the accepted version that is closest to it.
+3. Where those Pods cannot reach `huggingface.co` or set `HF_HUB_OFFLINE=1`, download the dataset
+   revision that the release pins on a host that can, mount it into the Pods, and set
+   `AISIM_OP_LATENCY_LOCAL` to that directory. `aisim data fetch --category op-latency` downloads
+   that revision into `AISIM_DATA_CACHE`, under `ai-dynamo__aisim-data/<commit>`, and
+   `aisim_core.data.default_systems.op_latency_pin()` returns the repository and the commit.
+   `AISIM_DATA_CACHE` must still be writable. To keep the download across Pod restarts elsewhere,
+   point `AISIM_DATA_CACHE` at a persistent volume.
 
 **Existing deployments:** A running DGD keeps the AISimulate version of the images that it names
 until you change those images. An operator upgrade alone moves new profiling work to the new pin:
 v1beta2 Runs, and v1beta1 Requests created without `spec.image`, use
 `dynamo-operator.controllerManager.manager.dgdrDefaultImage`, or `dynamo-planner:<chart appVersion>`
 when that value is empty. v1beta1 Requests that set `spec.image` keep that image.
+
+##### Grove prerequisite for upgrades from 1.8.x
+
+The external Grove upgrade preflight requires Grove `v0.2.1-beta1` or later. If
+your 1.8.x installation uses an older external Grove version, upgrade Grove and
+its CRDs before upgrading Dynamo. See the [Grove and KAI Scheduler upgrade notes](#grove-and-kai-scheduler).
 
 ### v1.8.0
 
@@ -441,6 +466,18 @@ with `experimental.checkpoint` enabled, or a worker with `experimental.failover`
 
 **Action:** None. To change the backend framework of a DGD, set the annotation and change
 `spec.backendFramework` together with the worker launcher command.
+
+#### Dependency compatibility
+
+##### Grove and KAI Scheduler
+
+Dynamo 1.8.0 bundles Grove `v0.2.1-beta1` and KAI Scheduler `v0.19.1`.
+The external Grove upgrade preflight requires `v0.2.1-beta1` or later. Upgrade
+externally managed Grove and its CRDs before upgrading Dynamo. For separately
+managed KAI Scheduler, use the bundled version as the reference and retain the
+[KAI staleness setting](#v150) when using Grove's KAI backend.
+If the KAI CRD upgrade hook reports stale stored versions, finish migrating the
+affected resources to the current storage version before retrying the Helm upgrade.
 
 ### v1.7.0
 
@@ -1044,6 +1081,42 @@ rejects custom `webhook.namespaceSelector` values.
 
 {{ template "chart.valuesSection" . }}
 
+### DGDR Output-Copier Image
+
+The v1beta1 DGDR profiling Job's `output-copier` sidecar relays profiler status and writes
+results to a ConfigMap. Configure it with `dynamo-operator.dgdr.outputCopierImage`.
+Omitting the value or setting it to `""` keeps the default `bitnami/kubectl:latest`.
+To use a private registry or another kubectl image, set a complete image reference:
+
+```yaml
+dynamo-operator:
+  dgdr:
+    outputCopierImage: registry.example.com/tools/kubectl:approved
+```
+
+Replace the example reference with your image's repository and tag or digest. If you pin by digest
+and mirror the image, copy the full manifest list so the multi-architecture digest stays the same;
+otherwise use the digest your registry reports for the copy. With the [standalone operator chart](components/operator/README.md#installation),
+use `dgdr.outputCopierImage`. Both set `OperatorConfiguration.dgdr.outputCopierImage`.
+
+Custom images must provide `/bin/sh` with `set -o pipefail` support (for example bash),
+`kubectl`, and `date`, `grep`, `awk`, `tr`, `sed`, `cat`, and `sleep`, all usable by the
+non-root UID/GID 1000 the container runs as. Choose a kubectl version compatible with your
+Kubernetes API server.
+
+For authenticated registries, create pull Secrets in the DGDR namespace and reference them through
+`spec.overrides.profilingJob.template.spec.imagePullSecrets`. The chart's `imagePullSecrets` apply
+only to the operator Pod. See the [profiler guide](https://github.com/ai-dynamo/dynamo/blob/main/docs/fern/pages/developer-guide/knowledge-base/modular-components/profiler/profiler-guide.md).
+
+A per-request `spec.overrides.profilingJob.template.spec.containers` entry named `output-copier`
+takes precedence. Only `image` and `resources` are merged for that container; other fields remain
+controller-owned.
+
+The profiling Job is created when profiling starts, and an existing Job keeps its image. To use a
+new image after profiling has started, create a new DGDR or delete and recreate the existing DGDR.
+This setting applies to v1beta1 profiling Jobs only. DGDR v1beta2 Runs use the operator image for
+their publisher, so they need no separate image.
+
 ### LPX Integration
 
 LPX is experimental and may change incompatibly. Enable it with `dynamo-operator.lpx.enabled=true`.
@@ -1113,6 +1186,8 @@ For **production environments**, Kai Scheduler and Grove should be installed sep
 | 1.5.x           | >= v0.17.0    | >= v0.1.0-alpha.13 |
 | 1.6.x           | >= v0.17.0    | >= v0.1.0-alpha.14 |
 | 1.7.x           | >= v0.17.0    | >= v0.2.0-beta1 |
+| 1.8.x           | v0.19.1       | >= v0.2.1-beta1 |
+| 1.9.x           | v0.19.1       | >= v0.2.1-beta1 |
 
 Upgrade Grove in lockstep with Dynamo while Grove APIs are not stable. See the
 [v1.4.0 upgrade notes](#v140) for the topology API transition and the
@@ -1149,7 +1224,7 @@ global:
 > This setting changes only the scheduler name in Dynamo's pod templates. It does not
 > rename or reconfigure KAI or Grove. Before using a custom name, confirm that your Grove
 > version maps that name to its KAI backend and that the scheduler reads Grove's PodGroups
-> and queue metadata. The bundled Grove `v0.2.0-beta1` KAI profile is named `kai-scheduler`
+> and queue metadata. The bundled Grove KAI profile is named `kai-scheduler`
 > and does not support a custom name. Changing this value alone does not enable Run:ai.
 > Custom KAI scheduler identity support is tracked in
 > [Grove PR #962](https://github.com/ai-dynamo/grove/pull/962); verify release availability
