@@ -1068,8 +1068,9 @@ fields inside nested objects.
 For text-only conversations served by the Rust chat processor, set
 `truncation: "auto"` to allow Dynamo to drop older turns when the rendered
 prompt and the requested `max_output_tokens` exceed the model's token budget.
-Dynamo retains the leading instructions and the final user turn. If you omit
-`max_output_tokens`, Dynamo leaves room for at least one output token.
+Dynamo retains the leading instructions, the last user message, and any plain
+assistant text that follows it. If you omit `max_output_tokens`, Dynamo leaves
+room for at least one output token.
 
 The model must publish a token budget with frontend prompt overflow checks
 enabled (`reject_prompt_overflow=true`). SGLang's `allow_auto_truncate`

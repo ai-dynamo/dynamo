@@ -9083,8 +9083,19 @@ impl
                 reject_total_overflow: true,
                 ..budget
             });
+        let check_cancelled = || {
+            if context.controller().is_killed() {
+                Err(DynamoError::builder()
+                    .error_type(ErrorType::Cancelled)
+                    .message("Request cancelled during preprocessing")
+                    .build())
+            } else {
+                Ok(())
+            }
+        };
         let mut older_turns = None;
         let (mut common_request, annotations, prompt_injected_reasoning, image_tokens) = loop {
+            check_cancelled()?;
             let result = self
                 .preprocess_request_with_options(
                     &request,
@@ -9096,6 +9107,7 @@ impl
                 )
                 .instrument(preprocessing.clone())
                 .await;
+            check_cancelled()?;
             let cutoffs = || responses_truncation::older_text_turns(&request).map(Vec::into_iter);
             let result = result.and_then(|render| {
                 if let Some(budget) = output_reservation.as_ref()
@@ -9208,9 +9220,6 @@ impl
             response_generator.update_isl(isl);
         }
 
-        // repack the common completion request
-        let common_request = context.map(|_| common_request);
-
         // create a stream of annotations this will be prepend to the response stream
         let annotations: Vec<Annotated<NvCreateChatCompletionStreamResponse>> = annotations
             .into_iter()
@@ -9220,6 +9229,8 @@ impl
         drop(preprocessing);
 
         // forward the common completion request to the next operator
+        check_cancelled()?;
+        let common_request = context.map(|_| common_request);
         let response_stream = next.generate(common_request).await?;
         // Extract context once
         let context = response_stream.context();
@@ -17171,7 +17182,7 @@ mod tests {
         let (mdc, _model_dir) = token_data_tests::tinyllama_card_with_template(
             r#"{"version":"1.0","pre_tokenizer":{"type":"WhitespaceSplit"},
                 "model":{"type":"WordLevel","unk_token":"[UNK]",
-                         "vocab":{"[UNK]":0,"instructions":1,"latest":2,"old":3,"answer":4}}}"#,
+                         "vocab":{"[UNK]":0,"instructions":1,"latest":2,"old":3,"answer":4,"tail":5}}}"#,
             "{% for m in messages %}{{ m.content }} {% endfor %}",
         );
         let response_request = |input| {
@@ -17184,22 +17195,42 @@ mod tests {
             .unwrap();
             NvCreateChatCompletionRequest::try_from(request).unwrap()
         };
-        let request = response_request(serde_json::json!([
+        let input = serde_json::json!([
             {"role": "user", "content": "old"},
             {"role": "assistant", "content": "answer"},
             {"role": "user", "content": "old"},
             {"role": "assistant", "content": "answer"},
             {"role": "user", "content": "latest"}
-        ]));
+        ]);
+        let request = response_request(input.clone());
+        let mut phased_input = input.clone();
+        phased_input[1]["phase"] = serde_json::json!("commentary");
+        let phased_request = response_request(phased_input);
+        let mut assistant_tail_input = input;
+        assistant_tail_input
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({"role": "assistant", "content": "tail"}));
+        let assistant_tail_request = response_request(assistant_tail_input);
         let full_prompt: &[u32] = &[1, 3, 4, 3, 4, 2];
         let retained_prompt: &[u32] = &[1, 2];
-        for (prompt_overflow, total_overflow, auto, max_output, expected_prompt) in [
-            (true, true, false, 8, None),
-            (true, true, true, 8, Some(retained_prompt)),
-            (true, false, false, 8, Some(full_prompt)),
-            (true, false, true, 8, Some(retained_prompt)),
-            (true, false, true, 9, None),
-            (false, false, true, 8, Some(full_prompt)),
+        let retained_with_assistant: &[u32] = &[1, 2, 5];
+        for (request, prompt_overflow, total_overflow, auto, max_output, expected_prompt) in [
+            (&request, true, true, false, 8, None),
+            (&request, true, true, true, 8, Some(retained_prompt)),
+            (&request, true, false, false, 8, Some(full_prompt)),
+            (&request, true, false, true, 8, Some(retained_prompt)),
+            (&request, true, false, true, 9, None),
+            (&request, false, false, true, 8, Some(full_prompt)),
+            (&phased_request, true, true, true, 8, None),
+            (
+                &assistant_tail_request,
+                true,
+                true,
+                true,
+                7,
+                Some(retained_with_assistant),
+            ),
         ] {
             let mut mdc = mdc.clone();
             mdc.runtime_config
@@ -17260,6 +17291,87 @@ mod tests {
                 );
                 assert!(requests.is_empty());
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn responses_auto_truncation_stops_after_cancelled_encode() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CancellingTokenizer {
+            context: Arc<dyn AsyncEngineContext>,
+            encodes: AtomicUsize,
+        }
+
+        impl dynamo_tokenizers::traits::Encoder for CancellingTokenizer {
+            fn encode(&self, input: &str) -> anyhow::Result<Encoding> {
+                self.encodes.fetch_add(1, Ordering::Relaxed);
+                self.context.kill();
+                Ok(Encoding::Sp(vec![0; input.split_whitespace().count()]))
+            }
+
+            fn encode_batch(&self, inputs: &[&str]) -> anyhow::Result<Vec<Encoding>> {
+                inputs.iter().map(|input| self.encode(input)).collect()
+            }
+        }
+
+        impl dynamo_tokenizers::traits::Decoder for CancellingTokenizer {
+            fn decode(
+                &self,
+                _: &[TokenIdType],
+                _: bool,
+            ) -> anyhow::Result<dynamo_tokenizers::traits::DecodeResult> {
+                panic!("cancelled preprocessing must not decode")
+            }
+        }
+
+        impl Tokenizer for CancellingTokenizer {}
+
+        let (mdc, _model_dir) = token_data_tests::tinyllama_card_with_template(
+            r#"{"version":"1.0","pre_tokenizer":{"type":"WhitespaceSplit"},
+                "model":{"type":"WordLevel","unk_token":"[UNK]","vocab":{"[UNK]":0}}}"#,
+            "{% for m in messages %}{{ m.content }} {% endfor %}",
+        );
+        // The full prompt needs three tokens. Cover both a would-be retry and a
+        // would-be dispatch when the first render fits.
+        for max_completion_tokens in [8, 7] {
+            let mut mdc = mdc.clone();
+            mdc.runtime_config
+                .set_engine_specific(TOKEN_BUDGET_RUNTIME_KEY, token_budget(10, true, true))
+                .unwrap();
+            let Ok(mut preprocessor) = Arc::try_unwrap(OpenAIPreprocessor::new(mdc).unwrap())
+            else {
+                panic!("test preprocessor unexpectedly shared");
+            };
+            let request: NvCreateChatCompletionRequest =
+                serde_json::from_value(serde_json::json!({
+                    "model": "test-model",
+                    "messages": [
+                        {"role": "user", "content": "old question"},
+                        {"role": "user", "content": "latest"}
+                    ],
+                    "max_completion_tokens": max_completion_tokens
+                }))
+                .unwrap();
+            let mut context = PipelineContext::new(request);
+            context.insert(
+                responses_truncation::RESPONSES_AUTO_TRUNCATION_CONTEXT_KEY,
+                true,
+            );
+            let tokenizer = Arc::new(CancellingTokenizer {
+                context: context.context(),
+                encodes: AtomicUsize::new(0),
+            });
+            preprocessor.tokenizer = tokenizer.clone();
+
+            let backend = Arc::new(PromptRecordingBackend::default());
+            let result = Operator::generate(&preprocessor, context, backend.clone()).await;
+            let Err(error) = result else {
+                panic!("request cancelled during encode must return an error");
+            };
+            assert!(dynamo_runtime::error::request_was_cancelled(error.as_ref()));
+            assert_eq!(tokenizer.encodes.load(Ordering::Relaxed), 1);
+            assert!(backend.requests.lock().unwrap().is_empty());
         }
     }
 

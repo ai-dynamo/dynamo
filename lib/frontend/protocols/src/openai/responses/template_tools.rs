@@ -26,6 +26,13 @@ pub struct ResponsesToolContext {
     pub(super) selected_tools: Option<HashSet<(Option<String>, String)>>,
 }
 
+impl ResponsesToolContext {
+    /// Includes original phases when the renderer uses coalesced legacy history.
+    pub fn has_history_phases(&self) -> bool {
+        self.phase_history.is_some() || !self.history_phases.is_empty()
+    }
+}
+
 const BARE_TOOL_CALL_ID_PREFIX: &str = "dynamo_bare_tool_v2_";
 const LEGACY_BARE_TOOL_CALL_ID_PREFIX: &str = "dynamo_kimi_bare_v2_";
 

@@ -26,9 +26,10 @@ pub(super) fn older_text_turns(
         .as_ref()
         .is_some_and(|tools| !tools.is_empty())
         || request.chat_template_tools.is_some()
-        || request.responses_tools.as_ref().is_some_and(|tools| {
-            !tools.declared_tools.is_empty() || !tools.history_phases.is_empty()
-        })
+        || request
+            .responses_tools
+            .as_ref()
+            .is_some_and(|tools| !tools.declared_tools.is_empty() || tools.has_history_phases())
         || request
             .nvext
             .as_ref()
@@ -38,9 +39,6 @@ pub(super) fn older_text_turns(
     }
 
     let messages = &request.inner.messages;
-    if !matches!(messages.last(), Some(Message::User(_))) {
-        return None;
-    }
     let prefix = messages
         .iter()
         .take_while(|message| matches!(message, Message::System(_) | Message::Developer(_)))
@@ -71,9 +69,7 @@ pub(super) fn older_text_turns(
         }
     }
 
-    let Some((&first, remaining)) = starts.split_first() else {
-        return Some(Vec::new());
-    };
+    let (&first, remaining) = starts.split_first()?;
     let Some(&last) = remaining.last() else {
         return Some(Vec::new());
     };
