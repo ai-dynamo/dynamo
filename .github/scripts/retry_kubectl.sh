@@ -5,7 +5,7 @@
 # Retry idempotent kubectl operations while the vCluster watchdog restores its
 # tunnel. Use -f <file>, not stdin, so every attempt receives the same manifest.
 retry_kubectl() (
-    local error_log attempt status
+    local error_log attempt status delay
     local transport_error='unexpected EOF|connection refused|connection reset|i/o timeout|TLS handshake timeout|context deadline exceeded|Client\.Timeout'
     error_log=$(mktemp)
     trap 'rm -f "$error_log"' EXIT
@@ -22,7 +22,9 @@ retry_kubectl() (
             "$error_log"; then
             return "$status"
         fi
-        echo "vCluster connection lost; retrying in 5s ($attempt/3)" >&2
-        sleep 5
+        # Allow the watchdog's probe and replacement startup grace to finish.
+        delay=$((attempt * 5))
+        echo "vCluster connection lost; retrying in ${delay}s ($attempt/3)" >&2
+        sleep "$delay"
     done
 )

@@ -125,7 +125,7 @@ def test_stops_after_three_retries(kubectl_stub, monkeypatch):
 
     assert result.returncode == 7
     assert len(json.loads((kubectl_stub / "calls.json").read_text())) == 4
-    assert (kubectl_stub / "delays").read_text() == "5\n5\n5\n"
+    assert (kubectl_stub / "delays").read_text() == "5\n10\n15\n"
 
 
 @pytest.mark.parametrize(
