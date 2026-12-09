@@ -247,16 +247,6 @@ pub type RequestClassifierError = dyn Error + Send + Sync + 'static;
 /// router or the worker path, not by the classifier.
 pub type AbortCause = dyn Error + Send + Sync + 'static;
 
-/// Request lifecycle events, delivered to [`RequestClassifier::on_event`] one
-/// at a time in lifecycle order. A terminal event can arrive without a prior
-/// `Sent`: an attempt that recorded a worker via selection but was never
-/// dispatched still ends with `Completed`.
-///
-/// Delivery is asynchronous, but a re-registered request id is not classified
-/// until the previous lifecycle's terminal event has been delivered, so a
-/// plugin keying state by request id observes each lifecycle's `classify` and
-/// events in order and never receives a stale terminal event after the id's
-/// next `classify`.
 /// Optional per-request inputs a [`RequestClassifier`] declares.
 ///
 /// The host reads [`RequestClassifier::required_request_inputs`] once at install and
@@ -268,9 +258,13 @@ pub struct RequestInputs(u8);
 impl RequestInputs {
     /// Request no optional per-request inputs.
     pub const NONE: Self = Self(0);
-    /// Request canonical KV block hashes (`SequenceHash`) materialized from streamed output
-    /// tokens (continuing the prompt's [`ClassifyRequest::sequence_hashes`] chain), readable
-    /// from [`RequestProgress::output_sequence_hashes`].
+    /// Request canonical public-routing KV block hashes (`SequenceHash`) materialized from
+    /// streamed output tokens for choice 0 (`index == 0`), continuing the prompt's canonical
+    /// routing hash chain, readable from [`RequestProgress::output_sequence_hashes`].
+    ///
+    /// Note: when tracking hashes differ from canonical routing hashes (e.g., keyed tracking
+    /// hashes or disaggregated decode where tracking reuse is disabled), prompt
+    /// [`ClassifyRequest::sequence_hashes`] may not match this domain.
     pub const OUTPUT_HASHES: Self = Self(1 << 0);
 
     #[inline]
@@ -298,6 +292,16 @@ impl std::ops::BitOr for RequestInputs {
     }
 }
 
+/// Request lifecycle events, delivered to [`RequestClassifier::on_event`] one
+/// at a time in lifecycle order. A terminal event can arrive without a prior
+/// `Sent`: an attempt that recorded a worker via selection but was never
+/// dispatched still ends with `Completed`.
+///
+/// Delivery is asynchronous, but a re-registered request id is not classified
+/// until the previous lifecycle's terminal event has been delivered, so a
+/// plugin keying state by request id observes each lifecycle's `classify` and
+/// events in order and never receives a stale terminal event after the id's
+/// next `classify`.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum ClassifyEvent {

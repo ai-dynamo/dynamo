@@ -285,7 +285,10 @@ impl RequestClassifierRuntime {
                 ));
             }
             std::collections::hash_map::Entry::Vacant(entry) => {
-                let (progress, progress_updater) = RequestProgress::new(0);
+                let (progress, progress_updater) = RequestProgress::new_with_output_hashes(
+                    0,
+                    self.request_inputs.contains(RequestInputs::OUTPUT_HASHES),
+                );
                 entry.insert(LiveRequest {
                     generation: NEXT_LIFECYCLE_GENERATION.fetch_add(1, Ordering::Relaxed),
                     overrides: None,
