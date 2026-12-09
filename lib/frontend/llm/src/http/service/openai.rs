@@ -572,7 +572,7 @@ fn is_classified_error(error: &DynamoError) -> bool {
 /// a transport or unclassified wrapper defers to a more specific cause, such
 /// as a worker's typed pre-stream refusal behind `transport.cannot_connect`.
 /// Every other outer error, a cancellation included, is used as is.
-fn stream_event_error(error: &DynamoError) -> &DynamoError {
+pub(super) fn stream_event_error(error: &DynamoError) -> &DynamoError {
     match error.reason().as_str() {
         "transport.cannot_connect" | "runtime.unclassified" => {
             find_canonical_error_in_chain(error).unwrap_or(error)
@@ -3452,6 +3452,7 @@ pub(super) fn set_stream_semantic_error<T>(
         .error
         .as_ref()
         .filter(|_| event.event.as_deref() == Some("error"))
+        .map(stream_event_error)
     else {
         return false;
     };
@@ -3523,8 +3524,9 @@ fn extract_backend_error_if_present<T: serde::Serialize>(
     {
         let semantic = event.error.as_ref().map(stream_event_error);
 
-        // Classify only this event's error, not its causes. An inner invalid
-        // argument must not override an outer unavailable or internal error.
+        // `semantic` may use a cause behind a transport or unclassified
+        // wrapper. The legacy invalid-argument check reads only the outer
+        // error, so an inner invalid argument does not turn it into a 400.
         let invalid_argument = event
             .error
             .as_ref()
@@ -9190,6 +9192,10 @@ mod tests {
                 expected_type,
                 "{outer_reason}"
             );
+            // A committed stream records the event through the error signal.
+            let signal = StreamErrorSignal::default();
+            assert!(set_stream_semantic_error(&event, &signal));
+            assert_eq!(signal.error_type(), Some(expected_type), "{outer_reason}");
             assert!(!response.1.message.contains("private"));
         }
     }

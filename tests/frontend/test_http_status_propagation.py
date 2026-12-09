@@ -42,7 +42,7 @@ OVERLOAD_STATUS = 529
 # (`REQUEST_PATH_OVERLOAD_COOLDOWN`); waiting it out sends the next case to the worker.
 OVERLOAD_LEASE_WAIT_S = 1.5
 # A pre-stream rejection outside the request-scoped classes marks the worker
-# down for `DYN_RUNTIME_INHIBITED_DURATION_SECS` (default 5 s).
+# down for `DYN_RUNTIME_INHIBITED_DURATION_SECS`, which the fixture pins to 5 s.
 INHIBIT_WAIT_S = 5.5
 
 pytestmark = [
@@ -94,7 +94,10 @@ def services(
         request,
         frontend_port=frontend_port,
         extra_args=["--discovery-backend", "etcd", "--request-plane", "tcp"],
-        extra_env={"DYN_MM_ALLOW_INTERNAL": "0"},
+        extra_env={
+            "DYN_MM_ALLOW_INTERNAL": "0",
+            "DYN_RUNTIME_INHIBITED_DURATION_SECS": "5",
+        },
         terminate_all_matching_process_names=False,
     ):
         with _WorkerProcess(request, frontend_port=frontend_port):
