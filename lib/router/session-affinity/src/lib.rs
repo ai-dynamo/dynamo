@@ -277,9 +277,8 @@ struct Inner {
     entry_count: AtomicUsize,
     next_revision: AtomicU64,
     next_sequence: AtomicU64,
-    writer_id: AtomicU64,
     cancel: CancellationToken,
-    replica: OnceLock<Arc<dyn AffinityReplicaSink>>,
+    replica: OnceLock<(u64, Arc<dyn AffinityReplicaSink>)>,
     #[cfg(any(test, feature = "testing"))]
     reaper_started: Arc<Notify>,
     #[cfg(any(test, feature = "testing"))]
@@ -403,7 +402,6 @@ impl SessionAffinity {
                     .unwrap_or_default()
                     .as_nanos() as u64,
             ),
-            writer_id: AtomicU64::new(0),
             cancel: CancellationToken::new(),
             replica: OnceLock::new(),
             #[cfg(any(test, feature = "testing"))]
@@ -499,12 +497,7 @@ impl SessionAffinity {
     /// Install the replica sink and this replica's writer id. Returns `false`
     /// when a sink is already installed.
     pub fn enable_replication(&self, writer_id: u64, sink: Arc<dyn AffinityReplicaSink>) -> bool {
-        // Record the id only for the sink that actually got installed.
-        let installed = self.inner.replica.set(sink).is_ok();
-        if installed {
-            self.inner.writer_id.store(writer_id, Ordering::Relaxed);
-        }
-        installed
+        self.inner.replica.set((writer_id, sink)).is_ok()
     }
 
     /// Synchronously attach this table to a [`ReplicaBus`] through [`StateSyncHandle`].
@@ -519,6 +512,9 @@ impl SessionAffinity {
         topic: impl Into<String>,
         accept_worker: WorkerAcceptFn,
     ) -> Result<Option<SessionAffinityReplicaHandle>, ReplicaBusError> {
+        if self.inner.replica.get().is_some() {
+            return Ok(None);
+        }
         let weak_for_recv = self.downgrade();
         let on_event = move |event: StateSyncEvent<SessionAffinityUpdate>| {
             let Some(table) = weak_for_recv.upgrade() else {
@@ -895,7 +891,7 @@ impl Inner {
         target: AffinityTarget,
         version: AffinityVersion,
     ) {
-        if let Some(replica) = self.replica.get() {
+        if let Some((_, replica)) = self.replica.get() {
             replica.publish(session_id, target, version);
         }
     }
@@ -903,7 +899,7 @@ impl Inner {
     fn next_version(&self) -> AffinityVersion {
         AffinityVersion {
             sequence: self.next_sequence.fetch_add(1, Ordering::Relaxed),
-            writer_id: self.writer_id.load(Ordering::Relaxed),
+            writer_id: self.replica.get().map_or(0, |(writer_id, _)| *writer_id),
         }
     }
 
