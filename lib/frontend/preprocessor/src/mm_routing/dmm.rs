@@ -10,6 +10,7 @@ use dynamo_multimodal::MmError;
 use dynamo_multimodal::models::glm5_next::{Glm5NextImageSpec, Glm5NextProcessor};
 use dynamo_multimodal::models::kimi_k3::KimiK3Processor;
 use dynamo_multimodal::models::kimi_k25::KimiK25Processor;
+use dynamo_multimodal::models::nemotron_shortcut::NemotronShortcutProcessor;
 use dynamo_multimodal::models::nemotron_vl::{NemotronVlProcessor, NemotronVlSpec};
 use dynamo_multimodal::models::qwen_vl::{QwenVlMedia, QwenVlProcessor};
 use dynamo_multimodal::processor::{
@@ -32,6 +33,12 @@ enum Planner {
     NemotronVl(Box<NemotronVlSpec>),
     /// `dynamo-multimodal` has no Inkling 2 planner.
     Inkling2(Box<Inkling2Planner>),
+    /// Row breaks split each image into one feature run per row.
+    NemotronShortcut {
+        processor: Box<NemotronShortcutProcessor>,
+        /// Whether `config.json` gives the vLLM worker a video token id.
+        worker_video_id: bool,
+    },
 }
 
 /// Maps image dimensions to model-visible token counts with the checkpoint's
@@ -94,6 +101,17 @@ impl ImageRoutingProcessor {
                 NemotronVlProcessor::vllm(spec.clone())?;
                 Planner::NemotronVl(Box::new(spec))
             }
+            ProcessorSpec::NemotronShortcut(spec) => {
+                // components/src/dynamo/vllm/main.py:_resolve_video_token_id
+                // reads these fields of hf_config.
+                let config = super::config::read_json(model_dir, "config.json")?;
+                Planner::NemotronShortcut {
+                    processor: Box::new(NemotronShortcutProcessor::new(spec)?),
+                    worker_video_id: ["video_token_id", "video_token_index"]
+                        .iter()
+                        .any(|field| config.get(*field).is_some_and(|id| !id.is_null())),
+                }
+            }
             _ => bail!(
                 "mm-routing: model_id={model_id:?} resolves to a dynamo-multimodal family that routing does not plan"
             ),
@@ -132,6 +150,7 @@ impl ImageRoutingProcessor {
             Planner::KimiK3(processor) => processor.plan(width, height)?.num_tokens,
             Planner::KimiK25(processor) => processor.num_media_tokens(&image)?,
             Planner::Glm5Next(processor) => processor.num_media_tokens(&image)?,
+            Planner::NemotronShortcut { processor, .. } => processor.num_media_tokens(&image)?,
             // One image outside a request has no context budget.
             Planner::NemotronVl(_) => {
                 self.count_tokens_for_images(&[(width, height)], u32::MAX as usize)?[0]
@@ -207,6 +226,9 @@ impl ImageRoutingProcessor {
             }
             Planner::KimiK25(processor) => processor.layout_from_metadata(&ids, &media)?,
             Planner::Glm5Next(processor) => processor.layout_from_metadata(&ids, &media)?,
+            Planner::NemotronShortcut { processor, .. } => {
+                processor.layout_from_metadata(&ids, &media)?
+            }
             Planner::NemotronVl(spec) => {
                 nemotron_vllm(spec, max_model_len)?.layout_from_metadata(&ids, &media)?
             }
@@ -229,11 +251,35 @@ impl ImageRoutingProcessor {
         Ok(parts)
     }
 
-    /// Return the backend-exact prompt shape of the planner's family.
-    pub fn routing_prompt_kind(&self) -> ImagePromptKind {
-        match self.planner {
+    /// Return the backend-exact prompt shape of the planner's family, or
+    /// `None` when the worker's KV events cannot be matched exactly.
+    pub fn routing_prompt_kind(&self) -> Option<ImagePromptKind> {
+        Some(match self.planner {
             Planner::KimiK3(_) => ImagePromptKind::KimiK3,
+            // With a video id, the worker hashes with the exact run mapper,
+            // which keeps no row-break block.
+            Planner::NemotronShortcut {
+                worker_video_id: true,
+                ..
+            } => return None,
             _ => ImagePromptKind::Planner,
+        })
+    }
+
+    /// Whether one image can hold several feature runs. The worker then gives
+    /// each run of a block the next object's hash, which the router mirrors.
+    pub(crate) fn splits_images_into_runs(&self) -> bool {
+        matches!(self.planner, Planner::NemotronShortcut { .. })
+    }
+
+    /// Whether the worker loads images with their EXIF orientation applied;
+    /// `vllm` is true on a vLLM runtime.
+    pub(crate) fn worker_applies_exif_orientation(&self, vllm: bool) -> bool {
+        match self.planner {
+            Planner::KimiK3(_) => vllm,
+            // vLLM and SGLang load these images with their EXIF orientation applied.
+            Planner::NemotronShortcut { .. } => true,
+            _ => false,
         }
     }
 
@@ -598,7 +644,7 @@ pub(crate) mod tests {
             assert!(processor.count_tokens(1, 255).is_err(), "{model_type}");
             assert_eq!(
                 processor.routing_prompt_kind(),
-                ImagePromptKind::Planner,
+                Some(ImagePromptKind::Planner),
                 "{model_type}"
             );
             assert_eq!(
@@ -714,7 +760,10 @@ pub(crate) mod tests {
         ] {
             assert_eq!(processor.count_tokens(w, h).unwrap(), expected, "{w}x{h}");
         }
-        assert_eq!(processor.routing_prompt_kind(), ImagePromptKind::Planner);
+        assert_eq!(
+            processor.routing_prompt_kind(),
+            Some(ImagePromptKind::Planner)
+        );
         assert_eq!(
             resolve_exact_routing_image_token_id("/models/internal-checkpoint", dir.path()),
             Some(163605)
@@ -785,7 +834,10 @@ pub(crate) mod tests {
         }
         // transformers refuses an aspect ratio over 200.
         assert!(processor.count_tokens(1, 255).is_err());
-        assert_eq!(processor.routing_prompt_kind(), ImagePromptKind::Planner);
+        assert_eq!(
+            processor.routing_prompt_kind(),
+            Some(ImagePromptKind::Planner)
+        );
         assert_eq!(
             resolve_exact_routing_image_token_id("/models/internal-checkpoint", dir.path()),
             Some(151655)
@@ -822,7 +874,10 @@ pub(crate) mod tests {
         ] {
             assert_eq!(processor.count_tokens(w, h).unwrap(), expected);
         }
-        assert_eq!(processor.routing_prompt_kind(), ImagePromptKind::Planner);
+        assert_eq!(
+            processor.routing_prompt_kind(),
+            Some(ImagePromptKind::Planner)
+        );
         assert_eq!(
             resolve_exact_routing_image_token_id("custom-checkpoint", dir.path()),
             Some(154854)
@@ -849,6 +904,96 @@ pub(crate) mod tests {
                     .is_err()
             );
         }
+    }
+
+    /// Nemotron Shortcut: `processor_config.json` as shipped; `config.json` and
+    /// `tokenizer.json` trimmed to the keys the planner reads.
+    pub(crate) fn nemotron_shortcut_model_dir() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let clip_mean = serde_json::json!([0.48145466, 0.4578275, 0.40821073]);
+        let clip_std = serde_json::json!([0.26862954, 0.26130258, 0.27577711]);
+        write_json(
+            dir.path(),
+            "config.json",
+            &serde_json::json!({
+                "model_type": "nemotron4", "image_token_id": 18, "spatial_merge_size": 2,
+                "vision_config": {"model_type": "pixtral", "patch_size": 14}
+            }),
+        );
+        write_json(
+            dir.path(),
+            "processor_config.json",
+            &serde_json::json!({
+                "processor_class": "Nemotron4Processor",
+                "image_token": "<nemo:img>",
+                "image_break_token": "<nemo:img_break>",
+                "image_end_token": "<nemo:/img>",
+                "patch_size": 14, "spatial_merge_size": 2, "video_temporal_patch_size": 2,
+                "image_processor": {
+                    "image_processor_type": "Nemotron4ImageProcessor",
+                    "do_convert_rgb": true, "do_normalize": true, "do_rescale": true,
+                    "do_resize": true, "resample": 4, "rescale_factor": 0.00392156862745098,
+                    "image_mean": clip_mean, "image_std": clip_std,
+                    "patch_size": {"height": 28, "width": 28},
+                    "size": {"longest_edge": 2048}
+                }
+            }),
+        );
+        write_json(
+            dir.path(),
+            "tokenizer.json",
+            &serde_json::json!({
+                "added_tokens": [
+                    {"id": 18, "content": "<nemo:img>"},
+                    {"id": 19, "content": "<nemo:/img>"},
+                    {"id": 20, "content": "<nemo:img_break>"}
+                ],
+                "model": {"type": "BPE"}
+            }),
+        );
+        dir
+    }
+
+    #[test]
+    fn nemotron_shortcut_plans_row_break_images() {
+        let dir = nemotron_shortcut_model_dir();
+        let processor = counter(dir.path());
+        // 100x60 rounds up to 112x84: 3 rows of 4, each closed by a break or the end.
+        assert_eq!(processor.count_tokens(100, 60).unwrap(), 15);
+        let row = |close| [ImagePart::Features(4), ImagePart::Tokens(vec![close])];
+        assert_eq!(
+            processor.image_parts(&[18], &[(100, 60)], 16384).unwrap(),
+            vec![[row(20), row(20), row(19)].concat()]
+        );
+        assert!(processor.splits_images_into_runs());
+        assert_eq!(
+            processor.routing_prompt_kind(),
+            Some(ImagePromptKind::Planner)
+        );
+        assert_eq!(
+            resolve_exact_routing_image_token_id("custom-checkpoint", dir.path()),
+            Some(18)
+        );
+        // EXIF orientation 6 swaps the sides: vLLM counts 24x40, not 40x24.
+        assert_eq!(processor.count_tokens(40, 24).unwrap(), 3);
+        assert_eq!(processor.count_tokens(24, 40).unwrap(), 4);
+    }
+
+    #[test]
+    fn nemotron_shortcut_routes_only_without_a_worker_video_token_id() {
+        let dir = nemotron_shortcut_model_dir();
+        let config = dir.path().join("config.json");
+        let mut value: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+        value["video_token_id"] = serde_json::json!(21);
+        write_json(dir.path(), "config.json", &value);
+        let processor = counter(dir.path());
+        assert_eq!(processor.count_tokens(100, 60).unwrap(), 15);
+        assert_eq!(processor.routing_prompt_kind(), None);
+        assert_eq!(
+            resolve_exact_routing_image_token_id("custom-checkpoint", dir.path()),
+            None
+        );
     }
 
     #[test]

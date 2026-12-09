@@ -86,7 +86,7 @@ pub fn resolve_routing_tokens(
             "resolved image-placeholder token id"
         );
     }
-    let image_prompt_kind = counter.map(ImageRoutingProcessor::routing_prompt_kind);
+    let image_prompt_kind = counter.and_then(ImageRoutingProcessor::routing_prompt_kind);
     let bos_token_string = tokenizer_config
         .as_ref()
         .and_then(extract_bos_token_from_tokenizer_config);
@@ -258,7 +258,10 @@ mod tests {
         let resolved = resolve_routing_tokens(model_id, model_dir.path(), Some(&counter));
 
         assert!(counter.uses_request_context_budget());
-        assert_eq!(counter.routing_prompt_kind(), ImagePromptKind::Planner);
+        assert_eq!(
+            counter.routing_prompt_kind(),
+            Some(ImagePromptKind::Planner)
+        );
         assert_eq!(resolved.image_token_id, Some(18));
         assert_eq!(resolved.image_prompt_kind, Some(ImagePromptKind::Planner));
         assert_eq!(
@@ -330,7 +333,7 @@ mod tests {
                 ImageRoutingProcessor::try_new("/models/internal-checkpoint", model_dir.path())
                     .unwrap();
 
-            assert_eq!(counter.routing_prompt_kind(), ImagePromptKind::KimiK3);
+            assert_eq!(counter.routing_prompt_kind(), Some(ImagePromptKind::KimiK3));
             let resolved = resolve_routing_tokens(
                 "/models/internal-checkpoint",
                 model_dir.path(),

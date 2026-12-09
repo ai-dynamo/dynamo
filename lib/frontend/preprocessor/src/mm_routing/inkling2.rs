@@ -272,7 +272,10 @@ mod tests {
             ] {
                 assert_eq!(counter.count_tokens(w, h).unwrap(), expected);
             }
-            assert_eq!(counter.routing_prompt_kind(), ImagePromptKind::Planner);
+            assert_eq!(
+                counter.routing_prompt_kind(),
+                Some(ImagePromptKind::Planner)
+            );
 
             let resolved = resolve_routing_tokens(
                 "thinkingmachines/Inkling-2-Mini",

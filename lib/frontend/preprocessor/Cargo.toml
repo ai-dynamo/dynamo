@@ -115,7 +115,7 @@ ndarray = { version = "0.16" }
 # Metadata-only image and video planners for mm_routing; routing needs no
 # parallel pixel processing. Pinned exactly: token counts can change between
 # releases, so re-check a bump against the engines.
-dynamo-multimodal = { version = "=0.2.41", default-features = false, optional = true }
+dynamo-multimodal = { git = "https://github.com/milesial/frontend-crates", rev = "3da3abdf6bf56c25e55dbd8fe9384b045a177035", default-features = false, optional = true }
 
 [dev-dependencies]
 dynamo-admission = { workspace = true }

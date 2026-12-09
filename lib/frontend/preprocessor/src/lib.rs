@@ -1277,11 +1277,12 @@ fn runtime_has_vllm_generate_capability(
 fn routing_image_dimension_policy(
     runtime_config: &dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig,
     frontend_decoding: bool,
-    prompt_layout: Option<RoutingImagePromptLayout>,
+    counter: Option<&mm_routing::image::ImageRoutingProcessor>,
 ) -> RoutingImageDimensionPolicy {
-    if runtime_has_vllm_generate_capability(runtime_config)
-        && !frontend_decoding
-        && matches!(prompt_layout, Some(RoutingImagePromptLayout::KimiK3 { .. }))
+    // Keyed on the family, not the routing layout: counting runs without one.
+    let vllm = runtime_has_vllm_generate_capability(runtime_config);
+    if !frontend_decoding
+        && counter.is_some_and(|counter| counter.worker_applies_exif_orientation(vllm))
     {
         RoutingImageDimensionPolicy::ExifTransposed
     } else {
@@ -1409,6 +1410,7 @@ fn append_image_parts(expanded: &mut Vec<TokenIdType>, parts: &[ImagePart], fill
 /// KV-event identity contract determines whether to keep those canonical
 /// tokens or fall back to worker tokens plus MM metadata.
 #[cfg(feature = "mm-routing")]
+#[allow(clippy::too_many_arguments)]
 fn apply_tracked_mm_replacements(
     routing_prepend_bos: Option<TokenIdType>,
     replacements: &[TrackedMmRoutingReplacement],
@@ -1417,6 +1419,7 @@ fn apply_tracked_mm_replacements(
     image_token_id: Option<TokenIdType>,
     video_token_id: Option<TokenIdType>,
     kv_event_mm_identity: mm_routing::KvEventMmIdentity,
+    images_split_into_runs: bool,
 ) -> Result<(
     Vec<TokenIdType>,
     usize,
@@ -1500,6 +1503,19 @@ fn apply_tracked_mm_replacements(
     let padded_len = expanded_prompt_len.div_ceil(block_size) * block_size;
     worker_tokens.resize(padded_len, 0);
     routing_tokens.resize(padded_len, 0);
+    // The worker gives each image run of a block the next object's hash, so an
+    // image split into several runs (row breaks) can take a later image's hash
+    // in a shared block. Those blocks hash as the worker normalizes them.
+    let mirror_image_runs = images_split_into_runs && video_token_id.is_none();
+    let block_mm_info = |mm_hashes: Vec<u64>| BlockExtraInfo {
+        mm_objects: mm_hashes
+            .into_iter()
+            .map(|mm_hash| BlockMmObjectInfo {
+                mm_hash,
+                offsets: Vec::new(),
+            })
+            .collect(),
+    };
 
     let mut block_mm_infos = vec![None; padded_len / block_size];
     for (block_index, block_start) in (0..padded_len).step_by(block_size).enumerate() {
@@ -1517,19 +1533,26 @@ fn apply_tracked_mm_replacements(
         let routing_block = &mut routing_tokens[block_start..block_end];
         let normalized = if video_token_id.is_some() {
             normalize_mm_placeholder_runs(worker_block, image_token_id, video_token_id, &mm_hashes)
-                .map(|(tokens, _)| tokens)
         } else if let Some(image_token_id) = image_token_id
             && worker_block.contains(&image_token_id)
         {
             // This mirrors the legacy worker event path used by models such
             // as Nemotron, whose image and video embeddings share <image>.
             normalize_mm_token_runs(worker_block, image_token_id, &mm_hashes)
-                .map(|(tokens, _)| tokens)
         } else {
             None
         };
         match normalized {
-            Some(normalized) => {
+            // With fewer runs than images, the worker's run-order hash drops an
+            // image's identity. MM metadata keeps this canonical block from
+            // matching that hash.
+            Some((_, runs)) if mirror_image_runs && runs < mm_hashes.len() => {
+                block_mm_infos[block_index] = Some(block_mm_info(mm_hashes));
+            }
+            Some((normalized, _)) if mirror_image_runs => {
+                routing_block.copy_from_slice(&normalized)
+            }
+            Some((normalized, _)) => {
                 anyhow::ensure!(
                     normalized == routing_block,
                     "frontend MM replacement differs from KV-event normalization"
@@ -1542,15 +1565,7 @@ fn apply_tracked_mm_replacements(
             }
             None => {
                 routing_block.copy_from_slice(worker_block);
-                block_mm_infos[block_index] = Some(BlockExtraInfo {
-                    mm_objects: mm_hashes
-                        .into_iter()
-                        .map(|mm_hash| BlockMmObjectInfo {
-                            mm_hash,
-                            offsets: Vec::new(),
-                        })
-                        .collect(),
-                });
+                block_mm_infos[block_index] = Some(block_mm_info(mm_hashes));
             }
         }
     }
@@ -1668,6 +1683,11 @@ impl ImageRoutingInputs<'_> {
         if matches!(self.prompt_layout, RoutingImagePromptLayout::KimiK3 { .. }) {
             return None;
         }
+        // This image-only projection has no per-block normalization for images
+        // split into several feature runs.
+        if self.counter.splits_images_into_runs() {
+            return None;
+        }
         let placeholder_count = token_ids
             .iter()
             .filter(|&&token_id| token_id == self.image_token_id)
@@ -1772,6 +1792,8 @@ impl GenerateImageRouting {
             let tokenizer = tokenizer.map_or_else(|| mdc.tokenizer(), Ok)?;
             let tokenizer: Arc<dyn Tokenizer> = (*tokenizer).clone();
             let prompt_layout = resolve_routing_image_prompt_layout(tokenizer.as_ref(), kind)?;
+            let dimension_policy =
+                routing_image_dimension_policy(&mdc.runtime_config, false, Some(&counter));
             Ok(Some(Arc::new(Self {
                 tokenizer,
                 counter,
@@ -1779,11 +1801,7 @@ impl GenerateImageRouting {
                 prompt_layout,
                 context_length: mdc.effective_context_length() as usize,
                 block_size: mdc.kv_cache_block_size as usize,
-                dimension_policy: routing_image_dimension_policy(
-                    &mdc.runtime_config,
-                    false,
-                    Some(prompt_layout),
-                ),
+                dimension_policy,
             })))
         }
     }
@@ -3639,7 +3657,7 @@ impl OpenAIPreprocessor {
         let routing_image_dimension_policy = routing_image_dimension_policy(
             &runtime_config,
             media_loader.is_some(),
-            routing_image_prompt_layout,
+            image_token_counter.as_ref(),
         );
 
         // Force the dim-fetch HTTP client to build at startup for any
@@ -5292,7 +5310,15 @@ impl OpenAIPreprocessor {
                 MmRoutingEntry::Video { .. } => None,
             })
             .collect();
-        let (mut expanded, expanded_prompt_len, block_mm_infos) = if images.len() == entries.len() {
+        // The image-only path has no per-block normalization, so images split
+        // into several feature runs take the tracked path.
+        let images_split_into_runs = self
+            .image_token_counter
+            .as_ref()
+            .is_some_and(mm_routing::image::ImageRoutingProcessor::splits_images_into_runs);
+        let (mut expanded, expanded_prompt_len, block_mm_infos) = if images.len() == entries.len()
+            && !images_split_into_runs
+        {
             let (expanded, expanded_prompt_len) = ImageRoutingInputs {
                 tokenizer: self.tokenizer.as_ref(),
                 counter: self.image_token_counter.as_ref()?,
@@ -5325,7 +5351,7 @@ impl OpenAIPreprocessor {
                 } => *event_video_token_id,
                 MmRoutingEntry::Image { .. } => None,
             });
-            if video_token_id.is_none() && entries.len() != 1 {
+            if images.len() != entries.len() && video_token_id.is_none() && entries.len() != 1 {
                 tracing::debug!(
                     target: "mm_routing",
                     "shared image/video placeholders support one video-only object; skipping exact routing for this media layout"
@@ -5415,6 +5441,7 @@ impl OpenAIPreprocessor {
                 image_token_id,
                 video_token_id,
                 kv_event_mm_identity,
+                images_split_into_runs,
             ) {
                 Ok(expanded) => expanded,
                 Err(error) => {
@@ -15196,6 +15223,151 @@ mod tests {
         );
     }
 
+    /// A Nemotron Shortcut routing preprocessor with 16-token blocks. Keep the
+    /// directory alive while the preprocessor is in use.
+    #[cfg(feature = "mm-routing")]
+    fn row_break_preprocessor() -> (tempfile::TempDir, OpenAIPreprocessor) {
+        let model_dir = mm_routing::dmm::tests::nemotron_shortcut_model_dir();
+        let counter = mm_routing::image::ImageRoutingProcessor::try_new(
+            "nemotron-shortcut",
+            model_dir.path(),
+        )
+        .unwrap();
+        let mut preprocessor = super::extra_args_media_copy_tests::test_preprocessor();
+        preprocessor.image_token_counter = Some(counter);
+        preprocessor.routing_image_token_id = Some(18);
+        preprocessor.routing_image_prompt_layout = Some(RoutingImagePromptLayout::Planner);
+        preprocessor.kv_cache_block_size = 16;
+        (model_dir, preprocessor)
+    }
+
+    /// The worker's KV-event hash of one 16-token block that vLLM reports with
+    /// `objects`.
+    #[cfg(feature = "mm-routing")]
+    fn row_break_worker_hash(
+        tokens: &[TokenIdType],
+        objects: &[u64],
+    ) -> dynamo_kv_hashing::LocalBlockHash {
+        use dynamo_kv_events::zmq_wire::{StoredBlockOptions, create_stored_block_from_parts};
+        use dynamo_kv_hashing::multimodal::{BlockExtraInfo, BlockMmObjectInfo};
+
+        let info = BlockExtraInfo {
+            mm_objects: (objects.iter())
+                .map(|&mm_hash| BlockMmObjectInfo {
+                    mm_hash,
+                    offsets: Vec::new(),
+                })
+                .collect(),
+        };
+        let options = StoredBlockOptions {
+            mm_extra_info: Some(info),
+            image_token_id: Some(18),
+            ..Default::default()
+        };
+        create_stored_block_from_parts(16, 0, tokens, options).tokens_hash
+    }
+
+    #[cfg(feature = "mm-routing")]
+    fn row_break_router_hashes(
+        routing: &dynamo_frontend_protocols::worker::preprocessor::MmRoutingInfo,
+    ) -> Vec<dynamo_kv_hashing::LocalBlockHash> {
+        use dynamo_kv_hashing::routing::{BlockHashOptions, compute_block_hash_for_seq};
+
+        compute_block_hash_for_seq(
+            &routing.routing_token_ids,
+            16,
+            BlockHashOptions {
+                block_mm_infos: Some(&routing.block_mm_infos),
+                ..Default::default()
+            },
+        )
+    }
+
+    #[cfg(feature = "mm-routing")]
+    #[test]
+    fn row_break_images_hash_like_worker_kv_events() {
+        let (_model_dir, preprocessor) = row_break_preprocessor();
+        // Two 100x60 images: 3 rows of 4 image ids, closed by 20, 20 and 19.
+        let entries = [41, 42].map(|mm_hash| MmRoutingEntry::Image {
+            mm_hash,
+            width: 100,
+            height: 60,
+        });
+        let prompt = [1, 2, 3, 4, 5, 6, 7, 8, 18, 18, 9];
+        let routing = preprocessor
+            .build_mm_exact_routing_info(&entries, &prompt)
+            .expect("row-break images route exactly");
+        assert_eq!(routing.expanded_prompt_len, 8 + 2 * 15 + 1);
+
+        // The worker's prompt and, per block, the images vLLM reports in it.
+        // Block 1 holds two runs of image 41 and two of image 42.
+        let image = [[18; 4].as_slice(), &[20], &[18; 4], &[20], &[18; 4], &[19]].concat();
+        let worker_tokens = [&prompt[..8], &image, &image, &[9]].concat();
+        let router_hashes = row_break_router_hashes(&routing);
+        for (block, objects) in [[41].as_slice(), &[41, 42]].into_iter().enumerate() {
+            let tokens = &worker_tokens[block * 16..(block + 1) * 16];
+            let worker_hash = row_break_worker_hash(tokens, objects);
+            assert_eq!(router_hashes[block], worker_hash, "block {block}");
+        }
+
+        // The Generate projection has no per-block normalization.
+        let generate = ImageRoutingInputs {
+            tokenizer: preprocessor.tokenizer.as_ref(),
+            counter: preprocessor.image_token_counter.as_ref().unwrap(),
+            image_token_id: 18,
+            prompt_layout: RoutingImagePromptLayout::Planner,
+            prepend_bos: None,
+            context_length: 4096,
+            block_size: 16,
+            dimension_policy: RoutingImageDimensionPolicy::Encoded,
+        };
+        assert!(
+            generate
+                .data_url_image_routing(&prompt[..9], &["data:,"])
+                .is_none()
+        );
+    }
+
+    /// A block that opens on image A's end id and holds one run of image B has
+    /// fewer runs than images. The worker's run-order hash gives B's run A's
+    /// pad, so that hash is the same for any B and the router must not match it.
+    #[cfg(feature = "mm-routing")]
+    #[test]
+    fn row_break_block_with_fewer_runs_than_images_does_not_match_worker() {
+        let (_model_dir, preprocessor) = row_break_preprocessor();
+        // 100x20 images are one row of 4 image ids closed by 19. After 12 text
+        // ids, block 1 opens on image A's 19 and holds all of image B.
+        let text: Vec<TokenIdType> = (1..=12).collect();
+        let prompt = [&text[..], &[18, 18], &[30; 10]].concat();
+        let route = |mm_hashes: [u64; 2]| {
+            let entries = mm_hashes.map(|mm_hash| MmRoutingEntry::Image {
+                mm_hash,
+                width: 100,
+                height: 20,
+            });
+            let routing = preprocessor
+                .build_mm_exact_routing_info(&entries, &prompt)
+                .expect("row-break images route exactly");
+            assert_eq!(routing.expanded_prompt_len, 32);
+            row_break_router_hashes(&routing)
+        };
+        let (a_b, a_c, a_a) = (route([41, 42]), route([41, 43]), route([41, 41]));
+        assert_eq!(a_b[0], a_c[0]);
+        assert_ne!(a_b[1], a_c[1]);
+        assert_ne!(a_b[1], a_a[1]);
+
+        let image = [18, 18, 18, 18, 19];
+        let worker_tokens = [&text[..], &image, &image, &[30; 10]].concat();
+        let (block_0, block_1) = (&worker_tokens[..16], &worker_tokens[16..]);
+        assert_eq!(a_b[0], row_break_worker_hash(block_0, &[41]));
+        // The worker's hash is the same whatever B is, so it must not match.
+        assert_eq!(
+            row_break_worker_hash(block_1, &[41, 42]),
+            row_break_worker_hash(block_1, &[41, 43])
+        );
+        assert_ne!(a_b[1], row_break_worker_hash(block_1, &[41, 42]));
+    }
+
     #[cfg(feature = "mm-routing")]
     #[test]
     fn nemotron_exact_routing_uses_vllm_dummy_text_budget() {
@@ -21579,50 +21751,50 @@ mod tests {
 
     #[cfg(feature = "mm-routing")]
     #[test]
-    fn exif_dimension_policy_is_limited_to_kimi_k3_vllm_url_passthrough() {
+    fn exif_dimension_policy_follows_the_worker_image_loader() {
+        use RoutingImageDimensionPolicy::{Encoded, ExifTransposed};
         use dynamo_model_card::local_model::runtime_config::{
             ModelRuntimeConfig, SGLANG_GENERATE_CAPABILITY, VLLM_INFERENCE_V1_GENERATE_CAPABILITY,
         };
+        use mm_routing::dmm::tests::{
+            kimi_k3_model_dir, nemotron_shortcut_model_dir, qwen3_vl_model_dir,
+        };
+        use mm_routing::image::ImageRoutingProcessor;
 
-        let kimi_k3 = Some(RoutingImagePromptLayout::KimiK3 {
-            media_begin: 1,
-            media_content: 2,
-            media_end: 3,
-        });
-        let mut runtime_config = ModelRuntimeConfig::default();
-        assert_eq!(
-            routing_image_dimension_policy(&runtime_config, false, kimi_k3),
-            RoutingImageDimensionPolicy::Encoded
-        );
-
+        let counter =
+            |dir: tempfile::TempDir| ImageRoutingProcessor::try_new("model", dir.path()).unwrap();
+        let kimi_k3 = counter(kimi_k3_model_dir("kimi_k3"));
+        let qwen = counter(qwen3_vl_model_dir());
+        let shortcut = counter(nemotron_shortcut_model_dir());
+        let default_config = ModelRuntimeConfig::default();
         let mut sglang_config = ModelRuntimeConfig::default();
         sglang_config
             .set_engine_specific(SGLANG_GENERATE_CAPABILITY, true)
             .unwrap();
-        assert_eq!(
-            routing_image_dimension_policy(&sglang_config, false, kimi_k3),
-            RoutingImageDimensionPolicy::Encoded
-        );
-
-        runtime_config
+        let mut vllm_config = ModelRuntimeConfig::default();
+        vllm_config
             .set_engine_specific(VLLM_INFERENCE_V1_GENERATE_CAPABILITY, true)
             .unwrap();
-        assert_eq!(
-            routing_image_dimension_policy(&runtime_config, false, kimi_k3),
-            RoutingImageDimensionPolicy::ExifTransposed
-        );
-        assert_eq!(
-            routing_image_dimension_policy(&runtime_config, true, kimi_k3),
-            RoutingImageDimensionPolicy::Encoded
-        );
-        assert_eq!(
-            routing_image_dimension_policy(
-                &runtime_config,
-                false,
-                Some(RoutingImagePromptLayout::Planner),
-            ),
-            RoutingImageDimensionPolicy::Encoded
-        );
+
+        // Kimi K3 rotates on vLLM only; Nemotron Shortcut on every runtime.
+        for (config, kimi_k3_policy) in [
+            (&default_config, Encoded),
+            (&sglang_config, Encoded),
+            (&vllm_config, ExifTransposed),
+        ] {
+            let policy = |counter| routing_image_dimension_policy(config, false, counter);
+            assert_eq!(policy(Some(&kimi_k3)), kimi_k3_policy);
+            assert_eq!(policy(Some(&shortcut)), ExifTransposed);
+            assert_eq!(policy(Some(&qwen)), Encoded);
+            assert_eq!(policy(None), Encoded);
+        }
+        // Frontend-decoded images carry their own size.
+        for counter in [&kimi_k3, &shortcut] {
+            assert_eq!(
+                routing_image_dimension_policy(&vllm_config, true, Some(counter)),
+                Encoded
+            );
+        }
     }
 
     #[cfg(all(feature = "mm-routing", feature = "media-ffmpeg"))]
@@ -21788,6 +21960,7 @@ mod tests {
             Some(99),
             Some(video_token_id),
             mm_routing::KvEventMmIdentity::MmMetadata,
+            false,
         )
         .unwrap();
 
@@ -21821,6 +21994,7 @@ mod tests {
             Some(99),
             Some(video_token_id),
             mm_routing::KvEventMmIdentity::PadValueTokens,
+            false,
         )
         .unwrap();
 
@@ -21849,6 +22023,7 @@ mod tests {
             Some(99),
             Some(video_token_id),
             mm_routing::KvEventMmIdentity::PadValueTokens,
+            false,
         )
         .unwrap_err();
 
@@ -21900,6 +22075,7 @@ mod tests {
             Some(image_token_id),
             Some(video_token_id),
             mm_routing::KvEventMmIdentity::MmMetadata,
+            false,
         )
         .unwrap();
 
@@ -21961,6 +22137,7 @@ mod tests {
             Some(image_token_id),
             Some(video_token_id),
             mm_routing::KvEventMmIdentity::PadValueTokens,
+            false,
         )
         .unwrap();
 
@@ -22001,6 +22178,7 @@ mod tests {
             Some(image_token_id),
             Some(video_token_id),
             mm_routing::KvEventMmIdentity::MmMetadata,
+            false,
         )
         .unwrap();
 
@@ -22044,6 +22222,7 @@ mod tests {
                     Some(10),
                     Some(20),
                     mm_routing::KvEventMmIdentity::MmMetadata,
+                    false,
                 )
                 .is_err(),
                 "invalid target sequence {token_ids:?} must fail closed"
@@ -22073,6 +22252,7 @@ mod tests {
             Some(18),
             None,
             mm_routing::KvEventMmIdentity::MmMetadata,
+            false,
         )
         .unwrap();
 
