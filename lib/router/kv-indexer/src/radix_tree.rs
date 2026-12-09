@@ -3,7 +3,6 @@
 
 //! Single-threaded compressed radix tree for KV cache routing.
 
-use std::sync::Arc;
 use std::{
     cell::RefCell,
     collections::VecDeque,
@@ -13,6 +12,7 @@ use std::{
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 
 use super::compressed_radix::{NodeState, append_dump_events};
+use super::edge_index::EdgeIndex;
 use super::{
     EventWarningKind, MatchDetails, PreBoundEventCounters, ResidentBlockCountsHandle,
     ResidentBlockTracker,
@@ -87,7 +87,6 @@ impl RadixBlock {
 pub struct RadixTree {
     root: SharedRadixBlock,
     lookup: FxHashMap<WorkerWithDpRank, WorkerLookup>,
-    lifecycle: super::HashLifecycle,
     /// Live per-rank block counts, once a policy reads them.
     resident_blocks: Option<ResidentBlockTracker>,
 }
@@ -120,17 +119,10 @@ impl Drop for RadixTree {
 }
 
 impl RadixTree {
-    pub fn new_with_delegate(delegate: Arc<dyn super::KvIndexerDelegate>) -> Self {
-        let mut backend = Self::new();
-        backend.lifecycle = super::HashLifecycle::new(delegate);
-        backend
-    }
-
     pub fn new() -> Self {
         Self {
             root: Rc::new(RefCell::new(RadixBlock::root())),
             lookup: FxHashMap::default(),
-            lifecycle: super::HashLifecycle::default(),
             resident_blocks: None,
         }
     }
@@ -348,13 +340,12 @@ impl RadixTree {
                 };
                 let parent_pos = {
                     let node_ref = node.borrow();
-                    let Some(&pos) = node_ref.state.edge_index.get(&parent_hash) else {
+                    let Some(pos) = node_ref.state.position(parent_hash) else {
                         self.log_missing_parent(worker, event_id, &store);
                         return Err(KvCacheEventError::ParentBlockNotFound);
                     };
                     if !node_ref.state.covers_pos(worker, pos) {
                         self.lookup.get_mut(&worker).unwrap().remove(&parent_hash);
-                        self.lifecycle.remove(worker, parent_hash);
                         self.log_missing_parent(worker, event_id, &store);
                         return Err(KvCacheEventError::ParentBlockNotFound);
                     }
@@ -522,9 +513,8 @@ impl RadixTree {
 
             let suffix_edge = node_ref.state.edge.split_off(pos);
             let suffix_first_local = suffix_edge[0].0;
-            for &(_, hash) in &suffix_edge {
-                node_ref.state.edge_index.remove(&hash);
-            }
+            let state = &mut node_ref.state;
+            state.edge_index.truncate(&state.edge);
 
             let mut suffix_full = FxHashSet::with_capacity_and_hasher(
                 node_ref.state.full_edge_workers.len(),
@@ -553,7 +543,7 @@ impl RadixTree {
 
             let suffix = Rc::new(RefCell::new(RadixBlock {
                 state: NodeState {
-                    edge_index: NodeState::edge_index_for(&suffix_edge),
+                    edge_index: EdgeIndex::build(&suffix_edge),
                     edge: suffix_edge,
                     worker_cutoffs: suffix_cutoffs,
                     full_edge_workers: suffix_full,
@@ -615,7 +605,6 @@ impl RadixTree {
                 Some(existing) if Rc::ptr_eq(&existing, node) => {}
                 _ => changed = true,
             }
-            self.lifecycle.insert(worker, block.block_hash);
         }
         changed
     }
@@ -672,7 +661,7 @@ impl RadixTree {
 
             let (min_pos, min_hash) = {
                 let node_ref = node.borrow();
-                let Some(&first_pos) = node_ref.state.edge_index.get(&block_hash) else {
+                let Some(first_pos) = node_ref.state.position(block_hash) else {
                     drop(node_ref);
                     lookup.insert(block_hash, node);
                     first_error.get_or_insert(KvCacheEventError::BlockNotFound);
@@ -688,8 +677,7 @@ impl RadixTree {
                         if !Rc::ptr_eq(&node, candidate_node) {
                             break;
                         }
-                        let Some(&candidate_pos) = node_ref.state.edge_index.get(&candidate_hash)
-                        else {
+                        let Some(candidate_pos) = node_ref.state.position(candidate_hash) else {
                             break;
                         };
                         if !node_ref.state.covers_pos(worker, candidate_pos) {
@@ -719,7 +707,6 @@ impl RadixTree {
             RadixBlock::prune_unreachable(&node);
             for &stale_hash in &outcome.stale_hashes {
                 lookup.remove(&stale_hash);
-                self.lifecycle.remove(worker, stale_hash);
             }
             eagerly_removed.extend_from_slice(&outcome.stale_hashes);
         }
@@ -739,11 +726,6 @@ impl RadixTree {
             let Some((worker_key, blocks)) = self.lookup.remove_entry(&worker) else {
                 continue;
             };
-            if self.lifecycle.is_enabled() {
-                for &hash in blocks.keys() {
-                    self.lifecycle.remove(worker, hash);
-                }
-            }
             let mut seen = FxHashSet::default();
             for node in blocks.into_values() {
                 if !seen.insert(Rc::as_ptr(&node)) {
@@ -779,11 +761,6 @@ impl RadixTree {
         let Some(blocks) = self.lookup.remove(&worker) else {
             return;
         };
-        if self.lifecycle.is_enabled() {
-            for &hash in blocks.keys() {
-                self.lifecycle.remove(worker, hash);
-            }
-        }
         let mut seen = FxHashSet::default();
         for node in blocks.into_values() {
             if !seen.insert(Rc::as_ptr(&node)) {

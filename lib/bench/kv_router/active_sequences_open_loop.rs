@@ -514,7 +514,6 @@ pub(crate) fn prepare_active_sequences_trial(
                         }),
                     }),
                     worker: WorkerWithDpRank::from_worker_id(operation.worker_id),
-                    lora_name: None,
                 })
             }
             ActiveOperationKind::PrefillComplete => {
@@ -572,7 +571,6 @@ enum CompletionFailure {
     WorkerNotFound,
     DuplicateRequest,
     RequestNotFound,
-    ReplicaSyncPublishFailed,
     InvalidRequestIndex,
 }
 
@@ -582,7 +580,6 @@ impl CompletionFailure {
             SequenceError::WorkerNotFound { .. } => Self::WorkerNotFound,
             SequenceError::DuplicateRequest { .. } => Self::DuplicateRequest,
             SequenceError::RequestNotFound { .. } => Self::RequestNotFound,
-            SequenceError::ReplicaSyncPublishFailed(_) => Self::ReplicaSyncPublishFailed,
         }
     }
 }
@@ -679,10 +676,11 @@ fn execute_payload(
         LanePayload::ProjectAndAdd(request) => {
             let (project_finished_ns, projection_count, projection_inspected, projection_digest) =
                 PROJECTIONS.with_borrow_mut(|projections| {
-                    sequences.bench_project_worker_loads_into(
+                    sequences.project_worker_loads_into(
                         request.token_sequence.as_deref(),
                         decay_now,
                         projections,
+                        None,
                     );
                     let project_finished_ns = clock.now_ns();
                     // Digest after the projection timestamp so it forces materialization
@@ -1154,8 +1152,7 @@ pub(crate) async fn run_active_sequences_trial(
         && sequences
             .active_request_counts()
             .values()
-            .all(|&count| count == 0)
-        && sequences.get_active_lora_counts().is_empty();
+            .all(|&count| count == 0);
     let all_lane_methods_succeeded = lane_results.iter().all(|result| {
         result.failure == LaneFailure::None
             && result.completions[..result.written]
@@ -1654,7 +1651,6 @@ mod tests {
                 expected_prefill_duration: None,
             }),
             worker: WorkerWithDpRank::from_worker_id(0),
-            lora_name: None,
         }
     }
 
