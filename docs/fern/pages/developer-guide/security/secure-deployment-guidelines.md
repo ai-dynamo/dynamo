@@ -259,6 +259,47 @@ privileges.
   validate values taken from a request before using them in security-sensitive
   operations such as outbound network requests, file paths, or deserialization.
 
+### Hugging Face credentials
+
+For gated or private models, create a Kubernetes Secret named `hf-token-secret` with
+key `HF_TOKEN` in the workload namespace. Use a read-only token scoped to the
+repositories the workload needs. Set `NAMESPACE` to the workload namespace and
+prepare a file containing the token without a trailing newline.
+
+```bash
+kubectl create secret generic hf-token-secret \
+  --namespace "$NAMESPACE" \
+  --from-file=HF_TOKEN=/path/to/token
+```
+
+For a hand-authored deployment, set `HF_TOKEN` on each container that downloads
+models, tokenizers, or simulation data. Reference the single Secret key so other
+keys stay out of the container environment. Set `optional: true` for workloads
+that can also run without credentials.
+
+```yaml
+env:
+  - name: HF_TOKEN
+    valueFrom:
+      secretKeyRef:
+        name: hf-token-secret
+        key: HF_TOKEN
+        optional: true
+```
+
+New [DGDR v1beta2 searches](../../kubernetes/auto-deployment/dgdr-v1beta2.md#authenticate-to-hugging-face)
+use this optional key reference in the AISimulate container and in generated
+Candidate containers whose templates use the conventional Secret. The Run publisher
+only needs its Kubernetes identity. Older profiling Jobs and some deployment
+templates require the Secret to exist even when the model is public.
+
+Treat permission to create or update a DynamoGraphDeployment (DGD) or
+DynamoGraphDeploymentRequest (DGDR) as workload-creation authority in its namespace.
+As with Deployments and Jobs, a principal with that authority can cause Pods to
+use namespace Secrets. Use namespaces to separate workloads with different trust
+levels, and enforce Pod policies on the resulting Pods. See
+[Kubernetes RBAC good practices](https://kubernetes.io/docs/concepts/security/rbac-good-practices/#workload-creation).
+
 ## Running with Least Privilege
 
 ### Kubernetes deployments
