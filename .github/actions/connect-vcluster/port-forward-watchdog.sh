@@ -26,6 +26,7 @@ sample_host_api() {
 
 restart_forward() {
     local pid="$1" reason="$2" attempt
+    failures=0
     printf '[%s] Watchdog restarting vCluster API port-forward: pid=%s reason=%s\n' \
         "$(date -u +%FT%TZ)" "${pid:-unknown}" "$reason"
     if pid_is_alive "$pid"; then
@@ -60,7 +61,7 @@ while true; do
     else
         probe_started_at=$(date -u +%FT%TZ)
         probe_status=0
-        probe=$(curl -sk --connect-timeout 1 --max-time 2 -o /dev/null \
+        probe=$(curl -sk --noproxy 127.0.0.1 --connect-timeout 1 --max-time 2 -o /dev/null \
             -w 'http=%{http_code} connect_s=%{time_connect} tls_s=%{time_appconnect} first_byte_s=%{time_starttransfer} total_s=%{time_total}' \
             https://127.0.0.1:8443/healthz) || probe_status=$?
         if (( probe_status == 0 )); then
@@ -78,10 +79,17 @@ while true; do
             fi
             if [[ "$liveness" == dead ]]; then
                 restart_forward "$pf_pid" "process exited during probe"
+            elif (( probe_status == 7 )); then
+                restart_forward "$pf_pid" "loopback listener unreachable"
             elif (( failures >= failure_limit )); then
                 restart_forward "$pf_pid" "consecutive probe failures"
             fi
         fi
     fi
-    sleep 5 || break
+    # Leave time for the replacement to bind before retry_kubectl's fourth attempt.
+    if (( failures > 0 )); then
+        sleep 1 || break
+    else
+        sleep 3 || break
+    fi
 done

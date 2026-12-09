@@ -187,18 +187,31 @@ def test_collects_logs_without_live_tunnel(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "initial_pid,probes,restart_reason",
+    "initial_pid,probes,restart_reason,delays",
     [
-        pytest.param("alive", [28, 0], None, id="one-slow-probe"),
-        pytest.param("alive", [28, 28, 0, 28, 28], None, id="success-resets-count"),
+        pytest.param("alive", [28, 0], None, [1, 3], id="one-slow-probe"),
         pytest.param(
-            "alive", [28, 7, 28], "consecutive probe failures", id="repeated-failure"
+            "alive",
+            [28, 28, 0, 28, 28],
+            None,
+            [1, 1, 3, 1, 1],
+            id="success-resets-count",
         ),
-        pytest.param("dead", [], "process exited", id="dead-process"),
-        pytest.param("unknown", [0], None, id="untracked-but-healthy"),
+        pytest.param(
+            "alive",
+            [28, 28, 28],
+            "consecutive probe failures",
+            [1, 1, 3],
+            id="repeated-failure",
+        ),
+        pytest.param(
+            "alive", [7], "loopback listener unreachable", [3], id="listener-gone"
+        ),
+        pytest.param("dead", [], "process exited", [3], id="dead-process"),
+        pytest.param("unknown", [0], None, [3], id="untracked-but-healthy"),
     ],
 )
-def test_watchdog_recovery(tmp_path, initial_pid, probes, restart_reason):
+def test_watchdog_recovery(tmp_path, initial_pid, probes, restart_reason, delays):
     script = (
         Path(__file__).resolve().parents[2]
         / ".github/actions/connect-vcluster/port-forward-watchdog.sh"
@@ -223,7 +236,8 @@ def test_watchdog_recovery(tmp_path, initial_pid, probes, restart_reason):
             'echo "$*"\n'
         ),
         "sleep": (
-            '[ "$1" = 5 ] || exec /bin/sleep "$1"\n'
+            'case "$1" in 1|3) ;; *) exec /bin/sleep "$1";; esac\n'
+            'echo "$1" >> "$STATE/delays"\n'
             'read -r ticks < "$STATE/ticks-left"\n'
             'echo "$((ticks - 1))" > "$STATE/ticks-left"\n'
             '[ "$ticks" -gt 1 ]\n'
@@ -255,6 +269,9 @@ def test_watchdog_recovery(tmp_path, initial_pid, probes, restart_reason):
             )
             assert result.returncode == 0, result.stderr
             assert (tmp_path / "probes").read_text() == ""
+            assert (tmp_path / "delays").read_text().splitlines() == list(
+                map(str, delays)
+            )
             if restart_reason:
                 assert initial_forward.wait(timeout=2) is not None
                 assert pid_file.read_text().strip() != str(initial_forward.pid)
@@ -272,7 +289,7 @@ def test_watchdog_recovery(tmp_path, initial_pid, probes, restart_reason):
                     f"pid={initial_forward.pid} liveness=alive failures=1/3"
                     in result.stdout
                 )
-            if 28 in probes or initial_pid == "dead":
+            if any(probes) or initial_pid == "dead":
                 assert "Host API sample: exit=0 total_ms=" in result.stdout
         finally:
             initial_forward.terminate()
