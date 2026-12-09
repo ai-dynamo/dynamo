@@ -1726,6 +1726,9 @@ impl RequestPlaneClient for TcpRequestClient {
                 if response.starts_with(ACK_REQUEST_TOO_LARGE_PREFIX.as_bytes())
                     || response.starts_with(LEGACY_ACK_REQUEST_TOO_LARGE_PREFIX.as_bytes())
                 {
+                    // The worker closes after this ACK. Retire the socket before EOF arrives.
+                    conn.healthy.store(false, Ordering::Relaxed);
+                    conn.writer_notify.notify_one();
                     self.stats.errors.fetch_add(1, Ordering::Relaxed);
                     TCP_ERRORS_TOTAL.inc();
                     let reply = String::from_utf8_lossy(&response).into_owned();
@@ -1944,18 +1947,29 @@ mod tests {
     }
 
     async fn assert_worker_size_rejection_maps_to_invalid_argument(reply: String) {
-        use crate::pipeline::network::codec::TcpResponseMessage;
+        use crate::pipeline::network::codec::{TcpResponseMessage, ZeroCopyTcpDecoder};
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
+        let server = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
-            let mut buf = [0u8; 1024];
-            let _ = stream.read(&mut buf).await.unwrap();
+            ZeroCopyTcpDecoder::new()
+                .read_message(&mut stream)
+                .await
+                .unwrap();
             let encoded = TcpResponseMessage::new(Bytes::from(reply))
                 .encode()
                 .unwrap();
             stream.write_all(&encoded).await.unwrap();
+
+            // Hold the old socket open so EOF cannot retire it before the follow-up.
+            let (mut replacement, _) = listener.accept().await.unwrap();
+            ZeroCopyTcpDecoder::new()
+                .read_message(&mut replacement)
+                .await
+                .unwrap();
+            let ack = TcpResponseMessage::empty().encode().unwrap();
+            replacement.write_all(&ack).await.unwrap();
         });
 
         let client = TcpRequestClient::new().unwrap();
@@ -1983,6 +1997,17 @@ mod tests {
         let stats = client.stats();
         assert_eq!(stats.errors, 1);
         assert_eq!(stats.responses_received, 0);
+
+        let response = client
+            .send_request(
+                format!("{addr}/generate"),
+                Bytes::from_static(b"follow-up"),
+                Headers::new(),
+            )
+            .await
+            .expect("the follow-up should use a fresh connection");
+        assert!(response.is_empty());
+        server.await.unwrap();
     }
 
     #[tokio::test]
