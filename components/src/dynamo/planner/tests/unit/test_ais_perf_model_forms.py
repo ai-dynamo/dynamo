@@ -8,8 +8,10 @@ form is one perf model config or a list of configs with one ``worker_type``
 each.
 """
 
+import hashlib
 import json
 import re
+import shutil
 import sys
 from dataclasses import fields
 from pathlib import Path
@@ -21,7 +23,7 @@ import yaml
 from aisim_core.sdk import ForwardPassPerfModelConfig
 from pydantic import ValidationError
 
-from dynamo._internal.ais import resolve_config_systems_paths
+from dynamo._internal.ais import create_perf_model, resolve_config_systems_paths
 from dynamo.common import ais_perf_model
 from dynamo.common.configuration.groups.ais_perf_args import parse_ais_perf_config
 from dynamo.llm import AisPerfConfig
@@ -217,8 +219,153 @@ def test_shared_local_interpolation_needs_no_op_latency_data(
         [str(Path.cwd()) if entry == "." else entry for entry in systems_paths]
     )
     assert list(request.systems_paths) == systems_paths
-    if all(entry == "default" for entry in systems_paths):
-        assert resolve_config_systems_paths(normalized)["systems_paths"] == []
+
+
+def _local_interpolation_config(tmp_path):
+    import aisim_core
+    from aisim_core.sdk import config as sdk_config
+    from aisim_core.sdk import models
+    from aisim_core.sdk.operations.fpm_forward import _CELL_MATCH_COLUMNS
+
+    root = tmp_path / "systems"
+    root.mkdir()
+    shutil.copy(
+        Path(aisim_core.__file__).parent / "systems" / "h200_sxm.yaml",
+        root / "h200_sxm.yaml",
+    )
+    model_name = "Qwen/Qwen3-0.6B"
+    model = models.get_model(
+        model_name, sdk_config.ModelConfig(forward_model="fpm"), "vllm"
+    )
+    identity = dict(
+        zip(_CELL_MATCH_COLUMNS, model.context_ops[0]._match_identity, strict=True)
+    )
+    for name in ("tp", "pp", "dp", "moe_tp", "moe_ep", "cp"):
+        identity[name] = int(identity[name])
+    for name in ("enable_wideep", "enable_eplb"):
+        identity[name] = identity[name] == "True"
+    parquet_path = tmp_path / "fpm_forward_perf.parquet"
+    rows = [
+        {
+            **identity,
+            "cell_id": f"local-{phase}",
+            "model_path": model_name,
+            "system": "h200_sxm",
+            "backend": "vllm",
+            "backend_version": "0.24.0",
+            "weight_quantization": identity["gemm_quant_mode"],
+            "workload_kind": phase,
+            "batch_size": 1,
+            "total_prefill_tokens": 512 if phase == "prefill" else 0,
+            "total_kv_read_tokens": 0 if phase == "prefill" else 512,
+            "partition_policy": "balanced_v1",
+            "latency_ms": 2.0,
+        }
+        for phase in ("prefill", "decode")
+    ]
+    pq.write_table(pa.Table.from_pylist(rows), parquet_path)
+    parquet_path.with_suffix(".metadata.json").write_text(
+        json.dumps(
+            {
+                "schema_name": "aic_fpm_forward_perf",
+                "schema_version": 6,
+                "coordinate_system": "iteration_totals_balanced_v1",
+                "measurement_policy": "dynamo_native_single_sample_v1",
+                "row_count": len(rows),
+                "parquet_sha256": hashlib.sha256(parquet_path.read_bytes()).hexdigest(),
+                "system": "h200_sxm",
+                "backend": "vllm",
+                "backend_version": "0.24.0",
+            }
+        )
+    )
+    return root, {
+        "model": model_name,
+        "system": "h200_sxm",
+        "backend": "vllm",
+        "backend_version": "0.24.0",
+        "worker_type": "aggregated",
+        "database_mode": "SILICON",
+        "estimation_mode": "fpm_interpolation",
+        "fallback_policy": "deny",
+        "estimator_config": {
+            "fpm_interpolation": {"fpm_parquet_path": str(parquet_path)}
+        },
+    }
+
+
+@pytest.mark.parametrize("default_position", [0, 1, 2])
+def test_mixed_roots_predict_from_local_interpolation_without_default_data(
+    no_op_latency_data, tmp_path, default_position
+):
+    root, written = _local_interpolation_config(tmp_path)
+    other_root = tmp_path / "other-systems"
+    shutil.copytree(root, other_root)
+    roots = [str(root), str(other_root)]
+    roots.insert(default_position, "default")
+    written["systems_paths"] = roots
+
+    assert resolve_config_systems_paths(written)["systems_paths"] == [
+        str(root),
+        str(other_root),
+    ]
+    estimator = create_perf_model(written)
+    try:
+        assert estimator.diagnostics()["readiness"] == "ready"
+        assert estimator.diagnostics()["provenance"]["selected_systems_root"] == str(
+            root
+        )
+        assert (
+            estimator.estimate_forward_pass_time_ms(
+                {
+                    "scheduled_requests": {
+                        "num_decode_requests": 1,
+                        "sum_decode_kv_tokens": 512,
+                    }
+                }
+            )
+            == 2.0
+        )
+    finally:
+        estimator.close()
+    assert written["systems_paths"] == roots
+
+
+def test_explicit_default_predicts_with_ready_root_despite_environment_override(
+    no_op_latency_data, tmp_path, monkeypatch
+):
+    from aisim_core.data import default_systems
+
+    root, written = _local_interpolation_config(tmp_path)
+    environment_root = tmp_path / "empty-environment-root"
+    environment_root.mkdir()
+    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(environment_root))
+    monkeypatch.setattr(default_systems, "default_systems_path", lambda: str(root))
+    monkeypatch.setattr(
+        default_systems, "resolved_default_systems_path", lambda: str(root)
+    )
+    written["systems_paths"] = ["default"]
+
+    assert resolve_config_systems_paths(written)["systems_paths"] == [str(root)]
+    estimator = create_perf_model(written)
+    try:
+        assert estimator.diagnostics()["readiness"] == "ready"
+        assert estimator.diagnostics()["provenance"]["selected_systems_root"] == str(
+            root
+        )
+        assert (
+            estimator.estimate_forward_pass_time_ms(
+                {
+                    "scheduled_requests": {
+                        "num_decode_requests": 1,
+                        "sum_decode_kv_tokens": 512,
+                    }
+                }
+            )
+            == 2.0
+        )
+    finally:
+        estimator.close()
 
 
 @pytest.mark.parametrize("worker_type", ["prefill", "decode", "aggregated"])

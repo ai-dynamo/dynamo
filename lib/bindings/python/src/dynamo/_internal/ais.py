@@ -45,20 +45,81 @@ def config_to_dict(config: ForwardPassPerfModelConfig) -> dict[str, Any]:
     return payload
 
 
+def op_data_errors() -> tuple[type[Exception], ...]:
+    """Fetch and transport failures that can make operation data unavailable."""
+    from importlib import import_module
+
+    from aisim_core.data.fetch import DataFetchError
+
+    errors = [DataFetchError]
+    for module_name in ("httpx", "httpx2"):
+        try:
+            module = import_module(module_name)
+        except ImportError:
+            continue
+        errors.append(module.TransportError)
+    return tuple(errors)
+
+
 def resolve_config_systems_paths(config: Mapping[str, Any]) -> dict[str, Any]:
-    """Resolve authored default roots when constructing an estimator."""
-    roots = config.get("systems_paths", ())
-    defaults = [
-        isinstance(entry, str) and entry.lower() == "default" for entry in roots
-    ]
-    if not any(defaults):
-        return config if isinstance(config, dict) else dict(config)
-    if all(defaults):
-        # Empty roots let native selection load the default only if needed.
-        return {**config, "systems_paths": []}
+    """Resolve native roots once, allowing local roots when a default is unavailable."""
     from aisim_core.sdk import ForwardPassPerfModelConfig
 
-    return ForwardPassPerfModelConfig(**config).to_dict()
+    request = ForwardPassPerfModelConfig(**config)
+    roots = request.systems_paths
+    if not roots:
+        return request.to_dict()
+    resolved = []
+    missing_default = None
+    for entry in roots:
+        try:
+            resolved.extend(
+                replace(request, systems_paths=(entry,)).to_dict()["systems_paths"]
+            )
+        except op_data_errors() as error:
+            if not isinstance(entry, str) or entry.lower() != "default":
+                raise
+            missing_default = error
+    if not resolved and missing_default is not None:
+        raise missing_default
+    return {
+        **request.to_dict(resolve_systems_paths=False),
+        "systems_paths": list(dict.fromkeys(resolved)),
+    }
+
+
+def create_perf_model(config, *, best_available=None):
+    """Keep authored default tokens in typed input to the canonical SDK."""
+    from aisim_core.sdk import ForwardPassPerfModelConfig, RustForwardPassPerfModel
+
+    construct = best_available or RustForwardPassPerfModel.best_available
+    roots = (
+        config.systems_paths
+        if isinstance(config, ForwardPassPerfModelConfig)
+        else config.get("systems_paths", ())
+    )
+    local_roots = [
+        entry
+        for entry in roots
+        if not isinstance(entry, str) or entry.lower() != "default"
+    ]
+    if len(local_roots) == len(roots):
+        return construct(config)
+    request = (
+        config
+        if isinstance(config, ForwardPassPerfModelConfig)
+        else ForwardPassPerfModelConfig(**config)
+    )
+    try:
+        return construct(request)
+    except op_data_errors():
+        if (
+            os.environ.get("AISIM_DATASET")
+            or os.environ.get("AISIM_DATA_LOCAL")
+            or not local_roots
+        ):
+            raise
+        return construct(replace(request, systems_paths=tuple(local_roots)))
 
 
 def resolve_backend_version(backend_name: str, backend_version: str | None) -> str:
@@ -157,7 +218,7 @@ class AisSession:
     """
 
     def __init__(self, config, *, worker_type: str | None = None):
-        from aisim_core.sdk import ForwardPassPerfModelConfig, RustForwardPassPerfModel
+        from aisim_core.sdk import ForwardPassPerfModelConfig
 
         if os.environ.get("DYNAMO_AIS_DISABLE_COMPILED_ENGINE"):
             raise ValueError(
@@ -170,7 +231,6 @@ class AisSession:
             if hasattr(config, "to_dict")
             else dict(config)
         )
-        payload = resolve_config_systems_paths(payload)
         if worker_type is not None and payload.get("worker_type") != worker_type:
             raise ValueError(
                 "config.worker_type conflicts with the requested worker role"
@@ -181,7 +241,7 @@ class AisSession:
             self._nextn = int(
                 speculation.get("params", {}).get("num_speculative_tokens", 0)
             )
-        self._estimator = RustForwardPassPerfModel.best_available(payload)
+        self._estimator = create_perf_model(payload)
         diagnostics = self._estimator.diagnostics()
         provenance = diagnostics.get("provenance") or {}
         self.config = provenance.get("config", payload)

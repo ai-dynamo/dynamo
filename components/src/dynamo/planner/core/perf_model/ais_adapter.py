@@ -14,16 +14,17 @@ from __future__ import annotations
 import json
 import logging
 import math
+import os
 from copy import deepcopy
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, Optional
 
-from aisim_core.data.fetch import DataFetchError
 from aisim_core.datasets import prepare_execution_profile
 from aisim_core.sdk import ForwardPassPerfModelConfig
 
+from dynamo._internal.ais import op_data_errors
 from dynamo.common.ais_perf_model import engine_perf_config
 from dynamo.common.forward_pass_metrics import (
     FPM_VERSION,
@@ -50,16 +51,7 @@ logger = logging.getLogger(__name__)
 _ENGINE_MODEL_EXCEPTIONS = (RuntimeError, ValueError, TypeError)
 _ENGINE_MODEL_INIT_EXCEPTIONS = (ImportError, RuntimeError)
 
-# AISimulate wraps most download failures in DataFetchError, but a transport
-# error from huggingface_hub's HTTP client, such as a dropped connection,
-# reaches the Planner unwrapped. Both mean the op-latency data is missing.
-_OP_DATA_ERRORS: tuple[type[Exception], ...]
-try:
-    from httpx2 import TransportError as _HubTransportError
-except ImportError:  # no Hub client is installed, so no Hub transfer can fail
-    _OP_DATA_ERRORS = (DataFetchError,)
-else:
-    _OP_DATA_ERRORS = (DataFetchError, _HubTransportError)
+_OP_DATA_ERRORS = op_data_errors()
 
 DEFAULT_MAX_NUM_BATCHED_TOKENS = 8192
 DEFAULT_MAX_NUM_SEQS = 512
@@ -192,6 +184,7 @@ class PlannerEnginePerfModel:
         # Set when the fallback estimator refuses the config, so the error
         # below does not advise a fallback_policy the config already has.
         fallback_refusal: Optional[ValueError] = None
+        fallback_data_unavailable = False
         try:
             ais_config = self._build_ais_config()
             try:
@@ -217,6 +210,9 @@ class PlannerEnginePerfModel:
                 }
                 try:
                     self._engine_model = self._best_available(fallback_config, limits)
+                except _OP_DATA_ERRORS:
+                    fallback_data_unavailable = True
+                    raise
                 except ValueError as fallback_error:
                     # Some configs, such as ngram speculation, need op-level
                     # timing; report the missing data rather than this.
@@ -231,7 +227,12 @@ class PlannerEnginePerfModel:
             )
             self._engine_model_key = model_key
         except _OP_DATA_ERRORS as e:
-            if fallback_refusal is None:
+            if fallback_data_unavailable:
+                fallback_advice = (
+                    "; the fpm_regression fallback also could not load the "
+                    "configured dataset"
+                )
+            elif fallback_refusal is None:
                 fallback_advice = (
                     ", or set fallback_policy: allow to use an estimator that "
                     "needs no op-latency data"
@@ -241,6 +242,13 @@ class PlannerEnginePerfModel:
                     "; the fpm_regression fallback, which needs no op-latency "
                     f"data, cannot serve this config: {fallback_refusal}"
                 )
+            for setting in ("AISIM_DATASET", "AISIM_DATA_LOCAL"):
+                if os.environ.get(setting):
+                    fallback_advice += (
+                        f"; {setting}={os.environ[setting]} remains authoritative "
+                        "for every estimator; populate that dataset in AISIM_DATA_CACHE "
+                        "or provide its local copy with AISIM_DATA_LOCAL"
+                    )
             logger.error(
                 "Failed to initialize AIS engine perf model for %s: the AISimulate "
                 "op-latency data could not be loaded. The perf model stays "

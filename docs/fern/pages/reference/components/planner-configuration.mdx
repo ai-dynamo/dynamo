@@ -213,6 +213,9 @@ When `optimization_target` is `throughput`, `latency`, or `load`, the Planner fo
     `fpm_regression`. With an explicit mode and `fallback_policy: deny`, or when `fpm_regression` cannot serve the
     config, the perf model stays unavailable. To provide the data, pre-seed `AISIM_DATA_CACHE`, set
     `AISIM_OP_LATENCY_LOCAL` to a local copy of the dataset, or set `systems_paths` to existing directories.
+    An explicit `AISIM_DATASET` or `AISIM_DATA_LOCAL` pin remains authoritative for every estimator, including
+    `fpm_regression`. If that dataset is unavailable, populate it in `AISIM_DATA_CACHE` or provide its local copy
+    with `AISIM_DATA_LOCAL`; changing `fallback_policy` does not bypass the pin.
   </ParamField>
   <ParamField path="systems_paths" type="list[string]" default="[]">
     Key of a config. Ordered performance-data roots. The SDK resolves its packaged root when unset.
