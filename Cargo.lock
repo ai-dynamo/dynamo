@@ -2789,6 +2789,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "dynamo-ft-controller"
+version = "1.9.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum 0.8.4",
+ "clap",
+ "futures",
+ "humantime",
+ "libc",
+ "rand 0.9.4",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.18",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "dynamo-generate-format"
 version = "1.9.0"
 dependencies = [
