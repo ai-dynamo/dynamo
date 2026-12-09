@@ -1,0 +1,122 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Unit tests for rendering UUID-only image slots from peer embedding caches."""
+
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+import torch
+
+from dynamo.llm.exceptions import InvalidArgument
+from dynamo.vllm.multimodal_utils.uuid_peer_cache import (
+    fresh_processor_grids,
+    render_peer_prompt,
+)
+
+pytestmark = [
+    pytest.mark.pre_merge,
+    pytest.mark.vllm,
+    pytest.mark.gpu_0,
+    pytest.mark.multimodal,
+]
+
+PIXELS_GRID = [1, 4, 4]
+
+
+def _item(grid: list[int]) -> dict[str, Any]:
+    return {"image_grid_thw": SimpleNamespace(data=torch.tensor([grid]))}
+
+
+class FakeRenderer:
+    """Renders pixel images to a fixed grid and metadata items to their own grid."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[dict[str, Any], bool]] = []
+
+    async def render_cmpl_async(
+        self, prompts: list[dict[str, Any]], skip_mm_cache: bool = False
+    ) -> list[dict[str, Any]]:
+        (prompt,) = prompts
+        self.calls.append((prompt, skip_mm_cache))
+        images = prompt["multi_modal_data"]["image"]
+        if isinstance(images, dict):
+            grids = images["image_grid_thw"].tolist()
+            items = [_item(grid) for grid in grids]
+            hashes = [f"meta-{index}" for index in range(len(grids))]
+        else:
+            items = [_item(PIXELS_GRID) for _ in images]
+            uuids = prompt["multi_modal_uuids"]["image"]
+            hashes = [f"local-{uuid}" for uuid in uuids]
+        return [{"mm_kwargs": {"image": items}, "mm_hashes": {"image": hashes}}]
+
+
+def _engine(renderer: FakeRenderer) -> Any:
+    hf_config = SimpleNamespace(image_token_id=151655)
+    vllm_config = SimpleNamespace(model_config=SimpleNamespace(hf_config=hf_config))
+    return SimpleNamespace(renderer=renderer, vllm_config=vllm_config)
+
+
+def _prompt(images: list[Any], uuids: list[str]) -> dict[str, Any]:
+    return {
+        "prompt_token_ids": [1, 2, 3],
+        "multi_modal_data": {"image": images},
+        "multi_modal_uuids": {"image": uuids},
+    }
+
+
+def _peer(uuid: str, mm_hash: str, host: str = "127.0.0.1") -> dict[str, Any]:
+    return {
+        "uuid": uuid,
+        "mm_hash": mm_hash,
+        "local": False,
+        "transfer": {
+            "metadata": {"image_grid_thw": [1, 2, 2]},
+            "peer_host": host,
+            "peer_port": 9000,
+            "size_bytes": 1024,
+            "shape": [1, 128],
+        },
+    }
+
+
+@pytest.mark.asyncio
+async def test_mixed_fresh_local_and_peer_slots() -> None:
+    renderer = FakeRenderer()
+    prompt = _prompt(["pixels", None, None], ["fresh", "local", "old"])
+    refs = [
+        None,
+        {"uuid": "local", "local": True, "image_grid_thw": [1, 6, 6]},
+        _peer("old", "peer-hash"),
+    ]
+
+    rendered, transfer = await render_peer_prompt(_engine(renderer), prompt, refs)
+
+    assert list(transfer) == ["peer-hash"]
+    assert rendered["mm_hashes"]["image"] == ["local-fresh", "local-local", "peer-hash"]
+    # The peer slot keeps the metadata-only item; local slots keep the renderer's.
+    grids = [
+        item["image_grid_thw"].data.flatten().tolist()
+        for item in rendered["mm_kwargs"]["image"]
+    ]
+    assert grids == [PIXELS_GRID, PIXELS_GRID, [1, 2, 2]]
+    assert renderer.calls[-1][1] is True
+
+
+@pytest.mark.asyncio
+async def test_rejects_mismatched_or_remote_references() -> None:
+    engine = _engine(FakeRenderer())
+    prompt = _prompt([None], ["old"])
+    with pytest.raises(InvalidArgument, match="does not match"):
+        await render_peer_prompt(engine, prompt, [_peer("other", "h")])
+    with pytest.raises(InvalidArgument, match="local peer"):
+        await render_peer_prompt(engine, prompt, [_peer("old", "h", host="10.0.0.2")])
+    with pytest.raises(InvalidArgument, match="image order"):
+        await render_peer_prompt(engine, prompt, [])
+
+
+def test_fresh_processor_grids_report_only_pixel_slots() -> None:
+    prompt = _prompt(["pixels", None], ["fresh", "old"])
+    rendered = {"mm_kwargs": {"image": [_item([1, 4, 4]), _item([1, 2, 2])]}}
+    assert fresh_processor_grids(prompt, rendered) == [[1, 4, 4], None]

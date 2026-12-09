@@ -3817,6 +3817,7 @@ dependencies = [
  "dynamo-worker-selection",
  "futures",
  "lru",
+ "moka",
  "parking_lot",
  "prometheus",
  "rand 0.9.4",

@@ -38,6 +38,7 @@ import torch
 from vllm import PoolingParams
 from vllm.config import ModelConfig
 from vllm.entrypoints.serve.utils.api_utils import get_max_tokens
+from vllm.exceptions import RetryableRequestError, VLLMValidationError
 from vllm.inputs import EmbedsPrompt, TextPrompt, TokensPrompt
 from vllm.lora.request import LoRARequest
 from vllm.outputs import RequestOutput
@@ -103,6 +104,7 @@ from dynamo.llm.exceptions import (
     EngineShutdown,
     InvalidArgument,
     WorkerOverloaded,
+    WorkerUnavailable,
 )
 from dynamo.runtime import Client
 from dynamo.runtime.logging import configure_dynamo_logging
@@ -146,6 +148,7 @@ from .multimodal_utils.request_processor import (
     MultimodalTransferError,
     VllmMultimodalRequestProcessor,
 )
+from .multimodal_utils.uuid_peer_cache import fresh_processor_grids, render_peer_prompt
 from .state_agent import state_agent_settings
 
 configure_dynamo_logging()
@@ -3426,6 +3429,8 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
         artifact_session=None,
         emit_routed_experts=True,
         nvtx_stages=_nvtx.NO_STAGES,
+        report_peer_cache=False,
+        peer_fresh_grids=None,
     ):
         try:
             # Log LoRA usage for this generation (debug level to avoid log spam)
@@ -3540,10 +3545,31 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
                         if finish_reason
                         else None
                     )
+                    if (
+                        report_peer_cache
+                        and normalized_finish_reason == "error"
+                        and not total_output_tokens
+                        and (sampling_params.extra_args or {}).get("ec_transfer_params")
+                    ):
+                        normalized_finish_reason = (
+                            "error: Screenshot embedding unavailable; resend image data"
+                        )
                     failed_artifact_terminal = normalized_finish_reason in (
                         "cancelled",
                         "error",
                     ) or (normalized_finish_reason or "").startswith("error:")
+                    if (
+                        peer_fresh_grids
+                        and token_ids
+                        and total_output_tokens == len(token_ids)
+                        and normalized_finish_reason is None
+                    ):
+                        out.setdefault("engine_data", {})["uuid_peer_cache"] = {
+                            "sources": {},
+                            "grids": peer_fresh_grids,
+                            "prompt_tokens": usage_metadata[0],
+                            "cached_tokens": usage_metadata[1],
+                        }
                     if artifact_session is not None and not failed_artifact_terminal:
                         await artifact_session.observe_async(
                             output, res.prompt_token_ids
@@ -3606,6 +3632,13 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
                             engine_data = out.setdefault("engine_data", {})
                             if isinstance(engine_data, dict):
                                 engine_data["kv_transfer_params"] = kv_transfer_params
+                        if report_peer_cache and not failed_artifact_terminal:
+                            sources = getattr(res, "ec_transfer_params", None)
+                            out.setdefault("engine_data", {})["uuid_peer_cache"] = {
+                                "sources": sources or {},
+                                "prompt_tokens": usage_metadata[0],
+                                "cached_tokens": usage_metadata[1],
+                            }
                         # Emit the EFFECTIVE trim offset: clamp the requested
                         # routed_experts_prompt_start to the prompt length. vLLM
                         # clamps the returned routing rows the same way, so an
@@ -4043,7 +4076,23 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                     mm_uuids=mm_uuids,
                 )
 
-        _apply_nvext_cache_salt(request, prompt)
+        peer_refs = request.get("uuid_peer_cache")
+        if peer_refs is not None and (
+            os.environ.get("DYN_UUID_PEER_CACHE") != "1"
+            or mode != DisaggregationMode.AGGREGATED
+            or has_external_encoder_result
+        ):
+            raise InvalidArgument("UUID peer cache is disabled for this worker")
+        original_prompt = prompt
+        uuid_transfer_params = None
+        if peer_refs:
+            if request.get("lora_name") or mm_processor_kwargs:
+                raise InvalidArgument(
+                    "UUID peer cache requires fixed Qwen vision settings"
+                )
+            prompt, uuid_transfer_params = await render_peer_prompt(
+                self.engine_client, original_prompt, peer_refs
+            )
 
         # Build sampling params from request
         sampling_params = (
@@ -4058,6 +4107,28 @@ class DecodeWorkerHandler(BaseWorkerHandler):
             )
         )
         self._validate_structural_tag_backend(sampling_params)
+
+        peer_fresh_grids = None
+        if peer_refs is not None and sampling_params.max_tokens != 1:
+            images = (original_prompt.get("multi_modal_data") or {}).get("image")
+            has_pixels = (
+                any(image is not None for image in images)
+                if isinstance(images, list)
+                else images is not None
+            )
+            if has_pixels:
+                if "type" not in prompt:
+                    (prompt,) = await self.engine_client.renderer.render_cmpl_async(
+                        [original_prompt]
+                    )
+                peer_fresh_grids = fresh_processor_grids(original_prompt, prompt)
+        _apply_nvext_cache_salt(request, prompt)
+
+        if uuid_transfer_params is not None:
+            sampling_params.extra_args = {
+                **(sampling_params.extra_args or {}),
+                "ec_transfer_params": uuid_transfer_params,
+            }
 
         if kv_params is not None:
             _update_kv_transfer_params(sampling_params, kv_params)
@@ -4243,6 +4314,8 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                         kv_hints=kv_hints,
                         artifact_session=artifact_session,
                         nvtx_stages=nvtx_stages,
+                        report_peer_cache=peer_refs is not None,
+                        peer_fresh_grids=peer_fresh_grids,
                         emit_routed_experts=(
                             artifact_session is None
                             or want_engine_data
@@ -4279,6 +4352,14 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                             ] = response_placeholders
                             response_placeholders = None
                         yield tok
+                except VLLMValidationError as exc:
+                    if uuid_transfer_params is None:
+                        raise
+                    raise InvalidArgument(str(exc)) from exc
+                except RetryableRequestError as exc:
+                    if uuid_transfer_params is None:
+                        raise
+                    raise WorkerUnavailable(str(exc)) from exc
                 except EngineDeadError as e:
                     logger.error(f"vLLM EngineDeadError: {e}")
                     logger.warning("Initiating Dynamo Runtime shutdown.")

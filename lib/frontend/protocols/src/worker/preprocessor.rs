@@ -516,6 +516,13 @@ pub struct PreprocessedRequest {
     )]
     pub encoder_result: Option<serde_json::Value>,
 
+    /// Router-chosen embedding sources for UUID-only image slots, one entry per
+    /// `image_url` slot (`null` for a slot with pixels). An empty array asks an
+    /// aggregated worker to report its CPU embedding cache sources instead.
+    #[builder(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uuid_peer_cache: Option<serde_json::Value>,
+
     /// Directional link to a predecessor worker's `engine.generate` span.
     /// Set by `PrefillRouter` on the decode side (prefill→decode handoff)
     /// and by the migration `RetryManager` on retry attempts. Framework-
@@ -1460,6 +1467,29 @@ mod tests {
             !json.as_object().unwrap().contains_key("encoder_result"),
             "encoder_result must be absent from wire when None; got {json}"
         );
+    }
+
+    /// An older peer omits `uuid_peer_cache`; a newer one round-trips it and
+    /// omits it when unset.
+    #[test]
+    fn uuid_peer_cache_is_optional_on_the_wire() {
+        let req = PreprocessedRequest::builder()
+            .model("test/model".to_string())
+            .token_ids(vec![1, 2, 3])
+            .stop_conditions(StopConditions::default())
+            .sampling_options(SamplingOptions::default())
+            .output_options(OutputOptions::default())
+            .build()
+            .unwrap();
+        let mut json = serde_json::to_value(&req).unwrap();
+        assert!(!json.as_object().unwrap().contains_key("uuid_peer_cache"));
+        let old: PreprocessedRequest = serde_json::from_value(json.clone()).unwrap();
+        assert!(old.uuid_peer_cache.is_none());
+
+        let refs = serde_json::json!([null, {"uuid": "a", "local": true}]);
+        json["uuid_peer_cache"] = refs.clone();
+        let back: PreprocessedRequest = serde_json::from_value(json).unwrap();
+        assert_eq!(back.uuid_peer_cache, Some(refs));
     }
 
     #[test]
