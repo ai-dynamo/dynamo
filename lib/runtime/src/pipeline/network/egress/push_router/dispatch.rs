@@ -77,13 +77,8 @@ where
             load = selected.load,
             "Selected worker"
         );
-        self.dispatch_selected(
-            selected.instance_id,
-            request,
-            selected.reservation,
-            prepare,
-        )
-        .await
+        self.dispatch_selected(selected.instance_id, request, selected.reservation, prepare)
+            .await
     }
 
     /// Issue a request to exactly one endpoint without transport fallback.
