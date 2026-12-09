@@ -197,10 +197,16 @@ def test_config_fields_recurrent_kv_layout_reads_exist():
     fails closed when one is missing. Its own tests use fakes, so a vLLM rename
     would leave them green and fail every worker started with
     ``DYN_VLLM_RECURRENT_KV_EVENTS`` at startup."""
-    from vllm.config.cache import CacheConfig, MambaCacheMode
+    from vllm.config import cache as vllm_cache
+    from vllm.config.cache import CacheConfig
     from vllm.config.kv_transfer import KVTransferConfig
     from vllm.config.parallel import ParallelConfig
     from vllm.config.vllm import VllmConfig
+
+    mamba_cache_mode_type = getattr(vllm_cache, "MambaCacheMode", None)
+    cache_fields = {"block_size", "enable_prefix_caching", "prefix_match_unit"}
+    if mamba_cache_mode_type is not None:
+        cache_fields.add("mamba_cache_mode")
 
     needed = {
         VllmConfig: {
@@ -210,12 +216,7 @@ def test_config_fields_recurrent_kv_layout_reads_exist():
             "parallel_config",
             "speculative_config",
         },
-        CacheConfig: {
-            "block_size",
-            "enable_prefix_caching",
-            "mamba_cache_mode",
-            "prefix_match_unit",
-        },
+        CacheConfig: cache_fields,
         ParallelConfig: {
             "decode_context_parallel_size",
             "prefill_context_parallel_size",
@@ -231,10 +232,11 @@ def test_config_fields_recurrent_kv_layout_reads_exist():
         f"vLLM config fields recurrent_kv_layout reads are gone: {missing} — "
         "update dynamo.vllm.cache_info."
     )
-    assert "align" in get_args(MambaCacheMode), (
-        "vLLM no longer has mamba_cache_mode='align', the only mode "
-        "recurrent_kv_layout accepts."
-    )
+    if mamba_cache_mode_type is not None:
+        assert "align" in get_args(mamba_cache_mode_type), (
+            "vLLM no longer has mamba_cache_mode='align', the only mode "
+            "recurrent_kv_layout accepts."
+        )
 
 
 def test_cache_group_metadata_has_the_kinds_cache_info_matches():

@@ -154,10 +154,19 @@ logger = logging.getLogger(__name__)
 _FULL_VOCAB_LOGPROBS_SENTINEL = 2**32 - 1
 
 
-@functools.lru_cache(maxsize=None)
-def _build_tok_params_accepts_default(cls: type) -> bool:
+_BUILD_TOK_PARAMS_ACCEPTS_DEFAULT: dict[type[Any], bool] = {}
+
+
+def _build_tok_params_accepts_default(cls: type[Any]) -> bool:
     """Return whether ``cls.build_tok_params`` accepts ``default_tok_params`` (vLLM 0.35+)."""
-    return "default_tok_params" in inspect.signature(cls.build_tok_params).parameters
+    accepted = _BUILD_TOK_PARAMS_ACCEPTS_DEFAULT.get(cls)
+    if accepted is None:
+        accepted = (
+            "default_tok_params"
+            in inspect.signature(getattr(cls, "build_tok_params")).parameters
+        )
+        _BUILD_TOK_PARAMS_ACCEPTS_DEFAULT[cls] = accepted
+    return accepted
 
 
 # Marker set by the Rust conditional-disagg bypass path. When present on a

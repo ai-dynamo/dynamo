@@ -25,6 +25,9 @@ cryptography>=50.0.0
 # requires, at an older patch release. Pin it so the --no-deps install moves it
 # to the current patch release. dnspython has no required dependencies.
 dnspython==2.9.2
+# Direct runtime dependency for video encoding in dynamo.common.utils.video_utils
+# (previously pulled in transitively via vllm-omni).
+imageio==2.38.2
 imageio-ffmpeg>=0.6.0  # binary skipped per --no-binary directive at top of file
 # vLLM 0.35.0 bundles 0.5.7.post1 (pre-LMCache#6457, reads removed resumed_req_ids);
 # 0.5.8 fixes LMCacheMPConnector on vLLM 0.34+ and ships working cp314 cuda_ops.
