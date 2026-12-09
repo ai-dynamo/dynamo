@@ -492,11 +492,13 @@ enum BusReplicaKind {
             ActiveSequenceEventBatch,
         >,
     ),
-    Singleton(dynamo_state_sync_core::StateSyncHandle<ActiveSequenceEvent>),
+    Singleton(
+        dynamo_state_sync_core::BatchedStateSyncHandle<ActiveSequenceEvent, ActiveSequenceEvent>,
+    ),
 }
 
 /// Guard owning the [`crate::replica_bus::EventPlaneSubjectBus`] and typed
-/// handle created by [`host_replica_channels_via_bus`].
+/// handle started by [`BusReplicaIngress::start`].
 pub struct BusReplicaHandle {
     bus: crate::replica_bus::EventPlaneSubjectBus,
     handle: BusReplicaKind,
@@ -518,145 +520,210 @@ impl Drop for BusReplicaHandle {
     }
 }
 
+/// Two-phase ingress starter for [`host_replica_channels_via_bus`], matching
+/// [`ReplicaIngress::start`]: callers wire all downstream consumers before
+/// starting transport delivery, and receive-only startup errors warn and
+/// continue with response-side cleanup.
+pub struct BusReplicaIngress {
+    endpoint: Endpoint,
+    publishes_outbound: bool,
+    outbound_rx: Option<mpsc::Receiver<ActiveSequenceEvent>>,
+    inbound_tx: mpsc::Sender<ActiveSequenceEvent>,
+    cancellation_token: CancellationToken,
+}
+
+impl BusReplicaIngress {
+    pub async fn start(self) -> Result<Option<BusReplicaHandle>> {
+        let transport_kind = self.endpoint.drt().default_event_transport_kind();
+        let direct = direct_zmq::DirectZmqSequenceConfig::from_env();
+        let use_direct = direct.should_use_direct(transport_kind);
+
+        let (metrics, fan_in_observer) = if use_direct {
+            let m = crate::metrics::ActiveSequenceZmqIngressMetrics::from_component(
+                self.endpoint.component(),
+            );
+            let obs_metrics = m.clone();
+            let observer: crate::replica_bus::FanInObserverFn =
+                std::sync::Arc::new(move |observation| match observation.event {
+                    crate::direct_zmq_fan_in::FanInEvent::SourceStarted => {
+                        obs_metrics.source_started()
+                    }
+                    crate::direct_zmq_fan_in::FanInEvent::SourceStopped => {
+                        obs_metrics.source_stopped()
+                    }
+                    crate::direct_zmq_fan_in::FanInEvent::Disconnected
+                    | crate::direct_zmq_fan_in::FanInEvent::DiscoveryReset => {}
+                    crate::direct_zmq_fan_in::FanInEvent::Reconnect => {
+                        obs_metrics.record_reconnect()
+                    }
+                    crate::direct_zmq_fan_in::FanInEvent::Replacement => {
+                        obs_metrics.record_replacement()
+                    }
+                    crate::direct_zmq_fan_in::FanInEvent::EnvelopeDecodeError => {
+                        obs_metrics.record_envelope_decode_error()
+                    }
+                    crate::direct_zmq_fan_in::FanInEvent::IdentityMismatch => {
+                        obs_metrics.record_identity_error()
+                    }
+                    crate::direct_zmq_fan_in::FanInEvent::SequenceGap { missing } => {
+                        obs_metrics.record_gap(missing)
+                    }
+                    crate::direct_zmq_fan_in::FanInEvent::OutOfOrder => {
+                        obs_metrics.record_out_of_order()
+                    }
+                    crate::direct_zmq_fan_in::FanInEvent::ForcedAbort => {
+                        obs_metrics.record_forced_abort()
+                    }
+                });
+            (Some(m), Some(observer))
+        } else {
+            (None, None)
+        };
+
+        let bus_result = crate::replica_bus::EventPlaneSubjectBus::start_with_config(
+            self.endpoint,
+            ACTIVE_SEQUENCES_SUBJECT,
+            crate::replica_bus::EventPlaneBusConfig {
+                rcvhwm: direct.rcvhwm,
+                outbound_capacity: dynamo_state_sync_core::DEFAULT_CHANNEL_CAPACITY,
+                inbound_capacity: dynamo_state_sync_core::DEFAULT_CHANNEL_CAPACITY,
+                publishes_outbound: self.publishes_outbound,
+                direct_zmq_enabled: use_direct,
+                cancel: Some(self.cancellation_token),
+                fan_in_observer,
+            },
+        )
+        .await;
+
+        let bus = match bus_result {
+            Ok(bus) => bus,
+            Err(error) if !self.publishes_outbound => {
+                tracing::warn!(
+                    %error,
+                    "active-sequence event ingress unavailable; continuing with response-side cleanup"
+                );
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
+
+        let forward_tx = self.inbound_tx;
+        let handle = match active_sequence_event_wire_format(transport_kind) {
+            ActiveSequenceEventWireFormat::Batch => {
+                let policy = dynamo_state_sync_core::BatchPolicy::new(
+                    MAX_REPLICA_BATCH_EVENTS,
+                    MAX_REPLICA_BATCH_DURATION,
+                    REPLICA_EVENT_CHANNEL_CAPACITY,
+                );
+                let h = dynamo_state_sync_core::BatchedStateSyncHandle::<
+                    ActiveSequenceEvent,
+                    ActiveSequenceEventBatch,
+                >::open_with_receiver(
+                    &bus,
+                    ACTIVE_SEQUENCES_SUBJECT,
+                    policy,
+                    self.outbound_rx,
+                    |events, buf| {
+                        dynamo_state_sync_core::encode_msgpack_into(
+                            buf,
+                            &ActiveSequenceEventBatchRef { events },
+                        )
+                    },
+                    move |event| match event {
+                        dynamo_state_sync_core::BatchedStateSyncEvent::Batch { batch, .. } => {
+                            if batch.events.len() > MAX_REPLICA_BATCH_EVENTS {
+                                if let Some(m) = &metrics {
+                                    m.record_payload_decode_error();
+                                }
+                                return;
+                            }
+                            for item in batch.events {
+                                if forward_tx.try_send(item).is_err()
+                                    && let Some(m) = &metrics
+                                {
+                                    m.record_dropped_event();
+                                }
+                            }
+                        }
+                        dynamo_state_sync_core::BatchedStateSyncEvent::DecodeError { .. } => {
+                            if let Some(m) = &metrics {
+                                m.record_payload_decode_error();
+                            }
+                        }
+                        dynamo_state_sync_core::BatchedStateSyncEvent::SequenceGap { .. } => {}
+                    },
+                )?;
+                BusReplicaKind::Batch(h)
+            }
+            ActiveSequenceEventWireFormat::Singleton => {
+                let policy = dynamo_state_sync_core::BatchPolicy::new(
+                    1,
+                    std::time::Duration::ZERO,
+                    REPLICA_EVENT_CHANNEL_CAPACITY,
+                );
+                let h = dynamo_state_sync_core::BatchedStateSyncHandle::<
+                    ActiveSequenceEvent,
+                    ActiveSequenceEvent,
+                >::open_with_receiver(
+                    &bus,
+                    ACTIVE_SEQUENCES_SUBJECT,
+                    policy,
+                    self.outbound_rx,
+                    |events, buf| dynamo_state_sync_core::encode_msgpack_into(buf, &events[0]),
+                    move |event| match event {
+                        dynamo_state_sync_core::BatchedStateSyncEvent::Batch { batch, .. } => {
+                            if forward_tx.try_send(batch).is_err()
+                                && let Some(m) = &metrics
+                            {
+                                m.record_dropped_event();
+                            }
+                        }
+                        dynamo_state_sync_core::BatchedStateSyncEvent::DecodeError { .. } => {
+                            if let Some(m) = &metrics {
+                                m.record_payload_decode_error();
+                            }
+                        }
+                        dynamo_state_sync_core::BatchedStateSyncEvent::SequenceGap { .. } => {}
+                    },
+                )?;
+                BusReplicaKind::Singleton(h)
+            }
+        };
+
+        Ok(Some(BusReplicaHandle { bus, handle }))
+    }
+}
+
 /// Active-sequence replica-sync channels over
 /// [`crate::replica_bus::EventPlaneSubjectBus`] +
-/// [`dynamo_state_sync_core::BatchedStateSyncHandle`] (ZMQ) /
-/// [`dynamo_state_sync_core::StateSyncHandle`] (NATS), preserving exact N-2
-/// wire formats, rollback env vars, `publishes_outbound == false` silence, and
-/// all `ActiveSequenceZmqIngressMetrics` counters.
-pub async fn host_replica_channels_via_bus(
+/// [`dynamo_state_sync_core::BatchedStateSyncHandle`], preserving exact N-2
+/// wire formats (ZMQ batch vs NATS singleton), two-phase deferred ingress
+/// startup, non-fatal receive-only startup, `DYN_ROUTER_ACTIVE_SEQUENCE_DIRECT_ZMQ`
+/// rollback, and direct-ZMQ `ActiveSequenceZmqIngressMetrics`.
+pub fn host_replica_channels_via_bus(
     endpoint: &Endpoint,
     router_id: u64,
     publishes_outbound: bool,
     cancellation_token: CancellationToken,
-) -> Result<(
+) -> (
     dynamo_scheduler::host::HostReplicaChannels,
-    BusReplicaHandle,
-)> {
-    let transport_kind = endpoint.drt().default_event_transport_kind();
-    let direct = direct_zmq::DirectZmqSequenceConfig::from_env();
-    let metrics =
-        crate::metrics::ActiveSequenceZmqIngressMetrics::from_component(endpoint.component());
-    let obs_metrics = metrics.clone();
-    let fan_in_observer: crate::replica_bus::FanInObserverFn =
-        std::sync::Arc::new(move |observation| match observation.event {
-            crate::direct_zmq_fan_in::FanInEvent::SourceStarted => obs_metrics.source_started(),
-            crate::direct_zmq_fan_in::FanInEvent::SourceStopped => obs_metrics.source_stopped(),
-            crate::direct_zmq_fan_in::FanInEvent::Disconnected
-            | crate::direct_zmq_fan_in::FanInEvent::DiscoveryReset => {}
-            crate::direct_zmq_fan_in::FanInEvent::Reconnect => obs_metrics.record_reconnect(),
-            crate::direct_zmq_fan_in::FanInEvent::Replacement => obs_metrics.record_replacement(),
-            crate::direct_zmq_fan_in::FanInEvent::EnvelopeDecodeError => {
-                obs_metrics.record_envelope_decode_error()
-            }
-            crate::direct_zmq_fan_in::FanInEvent::IdentityMismatch => {
-                obs_metrics.record_identity_error()
-            }
-            crate::direct_zmq_fan_in::FanInEvent::SequenceGap { missing } => {
-                obs_metrics.record_gap(missing)
-            }
-            crate::direct_zmq_fan_in::FanInEvent::OutOfOrder => obs_metrics.record_out_of_order(),
-            crate::direct_zmq_fan_in::FanInEvent::ForcedAbort => obs_metrics.record_forced_abort(),
-        });
-
-    let bus = crate::replica_bus::EventPlaneSubjectBus::start_with_config(
-        endpoint.clone(),
-        ACTIVE_SEQUENCES_SUBJECT,
-        crate::replica_bus::EventPlaneBusConfig {
-            rcvhwm: direct.rcvhwm,
-            outbound_capacity: dynamo_state_sync_core::DEFAULT_CHANNEL_CAPACITY,
-            inbound_capacity: dynamo_state_sync_core::DEFAULT_CHANNEL_CAPACITY,
-            publishes_outbound,
-            direct_zmq_enabled: direct.should_use_direct(transport_kind),
-            cancel: Some(cancellation_token.clone()),
-            fan_in_observer: Some(fan_in_observer),
-        },
-    )
-    .await?;
-
-    let (inbound_tx, inbound_rx) = mpsc::channel(REPLICA_EVENT_CHANNEL_CAPACITY);
-    let forward_tx = inbound_tx.clone();
-
-    let (outbound, handle) = match active_sequence_event_wire_format(transport_kind) {
-        ActiveSequenceEventWireFormat::Batch => {
-            let policy = dynamo_state_sync_core::BatchPolicy::new(
-                MAX_REPLICA_BATCH_EVENTS,
-                MAX_REPLICA_BATCH_DURATION,
-                REPLICA_EVENT_CHANNEL_CAPACITY,
-            );
-            let h = dynamo_state_sync_core::BatchedStateSyncHandle::<
-                ActiveSequenceEvent,
-                ActiveSequenceEventBatch,
-            >::open(
-                &bus,
-                ACTIVE_SEQUENCES_SUBJECT,
-                policy,
-                publishes_outbound,
-                |events, buf| {
-                    dynamo_state_sync_core::encode_msgpack_into(
-                        buf,
-                        &ActiveSequenceEventBatchRef { events },
-                    )
-                },
-                move |event| match event {
-                    dynamo_state_sync_core::BatchedStateSyncEvent::Batch { batch, .. } => {
-                        if batch.events.len() > MAX_REPLICA_BATCH_EVENTS {
-                            metrics.record_payload_decode_error();
-                            return;
-                        }
-                        for item in batch.events {
-                            if forward_tx.try_send(item).is_err() {
-                                metrics.record_dropped_event();
-                            }
-                        }
-                    }
-                    dynamo_state_sync_core::BatchedStateSyncEvent::DecodeError { .. } => {
-                        metrics.record_payload_decode_error();
-                    }
-                    dynamo_state_sync_core::BatchedStateSyncEvent::SequenceGap { .. } => {}
-                },
-            )?;
-            let outbound = h.outbound_sender();
-            (outbound, BusReplicaKind::Batch(h))
-        }
-        ActiveSequenceEventWireFormat::Singleton => {
-            let h = dynamo_state_sync_core::StateSyncHandle::<ActiveSequenceEvent>::open(
-                &bus,
-                ACTIVE_SEQUENCES_SUBJECT,
-                move |event| {
-                    if let dynamo_state_sync_core::StateSyncEvent::Delta { item, .. } = event
-                        && forward_tx.try_send(item).is_err()
-                    {
-                        metrics.record_dropped_event();
-                    }
-                },
-            )?;
-            let outbound = if publishes_outbound {
-                let (tx, mut rx) =
-                    mpsc::channel::<ActiveSequenceEvent>(REPLICA_EVENT_CHANNEL_CAPACITY);
-                let pub_handle = h.clone();
-                let pub_cancel = cancellation_token;
-                tokio::spawn(async move {
-                    loop {
-                        let ev = tokio::select! {
-                            _ = pub_cancel.cancelled() => break,
-                            ev = rx.recv() => match ev {
-                                Some(ev) => ev,
-                                None => break,
-                            },
-                        };
-                        let _ = pub_handle.try_emit(&ev);
-                    }
-                });
-                Some(tx)
-            } else {
-                None
-            };
-            (outbound, BusReplicaKind::Singleton(h))
-        }
+    BusReplicaIngress,
+) {
+    let (outbound, outbound_rx) = if publishes_outbound {
+        let (tx, rx) = mpsc::channel(REPLICA_EVENT_CHANNEL_CAPACITY);
+        (Some(tx), Some(rx))
+    } else {
+        (None, None)
     };
-
-    Ok((
+    let (inbound_tx, inbound_rx) = mpsc::channel(REPLICA_EVENT_CHANNEL_CAPACITY);
+    let ingress = BusReplicaIngress {
+        endpoint: endpoint.clone(),
+        publishes_outbound,
+        outbound_rx,
+        inbound_tx: inbound_tx.clone(),
+        cancellation_token,
+    };
+    (
         dynamo_scheduler::host::HostReplicaChannels {
             outbound,
             inbound_tx,
@@ -664,8 +731,8 @@ pub async fn host_replica_channels_via_bus(
             process_id: router_id,
             ingress_observer: None,
         },
-        BusReplicaHandle { bus, handle },
-    ))
+        ingress,
+    )
 }
 
 #[cfg(test)]
@@ -1160,10 +1227,15 @@ mod tests {
                 let (mut legacy_ch, legacy_ingress) =
                     host_replica_channels(&endpoint, 1, true, cancel.clone()).await?;
                 legacy_ingress.start().await;
-                let (mut bus_ch, bus_handle) =
-                    host_replica_channels_via_bus(&endpoint, 2, true, cancel.clone()).await?;
-                let (recv_only_ch, recv_only_handle) =
-                    host_replica_channels_via_bus(&endpoint, 3, false, cancel.clone()).await?;
+                let (mut bus_ch, bus_ingress) =
+                    host_replica_channels_via_bus(&endpoint, 2, true, cancel.clone());
+                let bus_handle = bus_ingress.start().await?.expect("publishing bus started");
+                let (mut recv_only_ch, recv_only_ingress) =
+                    host_replica_channels_via_bus(&endpoint, 3, false, cancel.clone());
+                let recv_only_handle = recv_only_ingress
+                    .start()
+                    .await?
+                    .expect("receive-only bus started");
                 assert!(recv_only_ch.outbound.is_none());
 
                 let query = dynamo_runtime::discovery::DiscoveryQuery::EventChannels(
@@ -1172,7 +1244,7 @@ mod tests {
                         ACTIVE_SEQUENCES_SUBJECT,
                     ),
                 );
-                let registered = distributed.discovery().list(query).await?;
+                let registered = distributed.discovery().list(query.clone()).await?;
                 assert_eq!(
                     registered.len(),
                     2,
@@ -1183,393 +1255,81 @@ mod tests {
                 let bus_out = bus_ch.outbound.as_ref().unwrap();
 
                 tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                    loop {
+                    let mut bus_saw_legacy = false;
+                    let mut recv_only_saw_legacy = false;
+                    while !bus_saw_legacy || !recv_only_saw_legacy {
                         let _ = legacy_out.try_send(add_event("from-legacy"));
-                        if let Ok(Some(ev)) = tokio::time::timeout(
-                            std::time::Duration::from_millis(25),
-                            bus_ch.inbound_rx.recv(),
-                        )
-                        .await
+                        if !bus_saw_legacy
+                            && let Ok(Some(ev)) = tokio::time::timeout(
+                                std::time::Duration::from_millis(25),
+                                bus_ch.inbound_rx.recv(),
+                            )
+                            .await
+                            && ev.request_id == "from-legacy"
                         {
-                            if ev.request_id == "from-legacy" {
-                                break;
-                            }
+                            bus_saw_legacy = true;
+                        }
+                        if !recv_only_saw_legacy
+                            && let Ok(Some(ev)) = tokio::time::timeout(
+                                std::time::Duration::from_millis(25),
+                                recv_only_ch.inbound_rx.recv(),
+                            )
+                            .await
+                            && ev.request_id == "from-legacy"
+                        {
+                            recv_only_saw_legacy = true;
                         }
                     }
                 })
                 .await
-                .expect("bus_batched should decode batches from legacy host_replica_channels");
+                .expect("publishing and receive-only buses should decode legacy batches");
 
                 tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                    loop {
+                    let mut legacy_saw_bus = false;
+                    let mut recv_only_saw_bus = false;
+                    while !legacy_saw_bus || !recv_only_saw_bus {
                         let _ = bus_out.try_send(mark_event("from-bus"));
-                        if let Ok(Some(ev)) = tokio::time::timeout(
-                            std::time::Duration::from_millis(25),
-                            legacy_ch.inbound_rx.recv(),
-                        )
-                        .await
+                        if !legacy_saw_bus
+                            && let Ok(Some(ev)) = tokio::time::timeout(
+                                std::time::Duration::from_millis(25),
+                                legacy_ch.inbound_rx.recv(),
+                            )
+                            .await
+                            && ev.request_id == "from-bus"
                         {
-                            if ev.request_id == "from-bus" {
-                                break;
-                            }
+                            legacy_saw_bus = true;
+                        }
+                        if !recv_only_saw_bus
+                            && let Ok(Some(ev)) = tokio::time::timeout(
+                                std::time::Duration::from_millis(25),
+                                recv_only_ch.inbound_rx.recv(),
+                            )
+                            .await
+                            && ev.request_id == "from-bus"
+                        {
+                            recv_only_saw_bus = true;
                         }
                     }
                 })
                 .await
-                .expect("legacy host_replica_channels should decode batches from bus_batched");
+                .expect("legacy and receive-only channels should decode bus batches");
+
+                drop(bus_handle);
+                tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    while distributed.discovery().list(query.clone()).await?.len() != 1 {
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                    Ok::<_, anyhow::Error>(())
+                })
+                .await
+                .expect("dropping bus_handle must unregister its EventPublisher from discovery")?;
 
                 drop(recv_only_handle);
-                drop(bus_handle);
                 cancel.cancel();
                 distributed.shutdown();
                 Ok(())
             },
         )
         .await
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-    #[ignore]
-    async fn bench_active_sequence_scale() -> Result<()> {
-        use std::time::{Duration, Instant as StdInstant};
-
-        let arm = std::env::var("BENCH_ARM").unwrap_or_else(|_| "baseline".to_string());
-        let use_bus = match arm.as_str() {
-            "baseline" => false,
-            "bus_batched" => true,
-            other => anyhow::bail!("unknown BENCH_ARM={other}"),
-        };
-
-        let runtime = dynamo_runtime::Runtime::from_current()?;
-        let distributed = dynamo_runtime::DistributedRuntime::new(
-            runtime,
-            dynamo_runtime::distributed::DistributedConfig::process_local(),
-        )
-        .await?;
-        let endpoint = distributed
-            .namespace(format!("seq-bench-{}", uuid::Uuid::new_v4()))?
-            .component("workers")?
-            .endpoint("generate");
-        let cancel = CancellationToken::new();
-
-        let mut bus_handles = Vec::new();
-        let (ch_a, mut ch_b) = if use_bus {
-            let (a, ha) = host_replica_channels_via_bus(&endpoint, 1, true, cancel.clone()).await?;
-            let (b, hb) =
-                host_replica_channels_via_bus(&endpoint, 2, false, cancel.clone()).await?;
-            bus_handles.push(ha);
-            bus_handles.push(hb);
-            (a, b)
-        } else {
-            let (a, _ia) = host_replica_channels(&endpoint, 1, true, cancel.clone()).await?;
-            let (b, ib) = host_replica_channels(&endpoint, 2, false, cancel.clone()).await?;
-            ib.start().await;
-            (a, b)
-        };
-
-        let out_a = ch_a.outbound.clone().unwrap();
-
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                let _ = out_a.try_send(free_event("warmup"));
-                if let Ok(Some(ev)) =
-                    tokio::time::timeout(Duration::from_millis(20), ch_b.inbound_rx.recv()).await
-                {
-                    if ev.request_id == "warmup" {
-                        break;
-                    }
-                }
-            }
-        })
-        .await
-        .expect("zmq link warmed");
-        tokio::time::sleep(Duration::from_millis(25)).await;
-        while ch_b.inbound_rx.try_recv().is_ok() {}
-
-        fn pct(sorted: &[u64], p: f64) -> u64 {
-            let idx = (((sorted.len() - 1) as f64) * p).round() as usize;
-            sorted[idx.min(sorted.len() - 1)]
-        }
-
-        // Workload 1: Sparse 1-event E2E latency (300 sequential events).
-        const E2E_N: usize = 300;
-        let mut e2e_ns = Vec::with_capacity(E2E_N);
-        for i in 0..E2E_N {
-            let rid = format!("e2e-{i}");
-            let t0 = StdInstant::now();
-            out_a.try_send(add_event(&rid)).unwrap();
-            loop {
-                let ev = tokio::time::timeout(Duration::from_secs(2), ch_b.inbound_rx.recv())
-                    .await
-                    .expect("e2e timeout")
-                    .expect("channel open");
-                if ev.request_id == rid {
-                    break;
-                }
-            }
-            e2e_ns.push(t0.elapsed().as_nanos() as u64);
-        }
-        e2e_ns.sort_unstable();
-
-        // Workload 2: 100k LLM request lifecycles = 300k events with EOF sentinel.
-        const LIFE_REQS: usize = 100_000;
-        const LIFE_EVENTS: usize = LIFE_REQS * 3;
-        let blocks_32: Vec<u64> = (0..32u64).collect();
-        let recv_task = tokio::spawn(async move {
-            let mut count = 0usize;
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-            while let Ok(Some(ev)) = tokio::time::timeout_at(deadline, ch_b.inbound_rx.recv()).await
-            {
-                if ev.request_id == "eof-life" {
-                    break;
-                }
-                if ev.request_id.starts_with("req-") {
-                    count += 1;
-                }
-            }
-            (count, ch_b)
-        });
-
-        let mut enq_ns = Vec::with_capacity(LIFE_REQS);
-        let life_start = StdInstant::now();
-        for i in 0..LIFE_REQS {
-            let rid = format!("req-{i}");
-            let worker = WorkerWithDpRank::new((i % 8) as u64, 0);
-            let ev_add = ActiveSequenceEvent {
-                request_id: rid.clone(),
-                worker,
-                data: ActiveSequenceEventData::AddRequest {
-                    token_sequence: Some(blocks_32.clone()),
-                    track_prefill_tokens: true,
-                    expected_output_tokens: Some(128),
-                    prefill_load_hint: None,
-                },
-                router_id: 1,
-                origin: Default::default(),
-            };
-            let ev_mark = ActiveSequenceEvent {
-                request_id: rid.clone(),
-                worker,
-                data: ActiveSequenceEventData::MarkPrefillCompleted,
-                router_id: 1,
-                origin: Default::default(),
-            };
-            let ev_free = ActiveSequenceEvent {
-                request_id: rid,
-                worker,
-                data: ActiveSequenceEventData::Free,
-                router_id: 1,
-                origin: Default::default(),
-            };
-            while out_a.capacity() < 8 {
-                tokio::task::yield_now().await;
-            }
-            let t0 = StdInstant::now();
-            out_a.try_send(ev_add).unwrap();
-            out_a.try_send(ev_mark).unwrap();
-            out_a.try_send(ev_free).unwrap();
-            enq_ns.push(t0.elapsed().as_nanos() as u64);
-        }
-        let enq_elapsed = life_start.elapsed();
-        while out_a.capacity() < 2 {
-            tokio::task::yield_now().await;
-        }
-        out_a.try_send(free_event("eof-life")).unwrap();
-        let (life_recv, mut ch_b) = recv_task.await.unwrap();
-        let life_elapsed = life_start.elapsed();
-        enq_ns.sort_unstable();
-        let enq_ev_s = (LIFE_EVENTS as f64) / enq_elapsed.as_secs_f64();
-        let life_ev_s = (life_recv as f64) / life_elapsed.as_secs_f64();
-
-        // Workload 3: Heavy KV block stream (50,000 AddRequests x 128 blocks = ~50 MB) with EOF.
-        const HEAVY_N: usize = 50_000;
-        let blocks_128: Vec<u64> = (0..128u64).collect();
-        let recv_heavy = tokio::spawn(async move {
-            let mut count = 0usize;
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-            while let Ok(Some(ev)) = tokio::time::timeout_at(deadline, ch_b.inbound_rx.recv()).await
-            {
-                if ev.request_id == "eof-heavy" {
-                    break;
-                }
-                if ev.request_id.starts_with("hv-") {
-                    count += 1;
-                }
-            }
-            (count, ch_b)
-        });
-        let heavy_start = StdInstant::now();
-        for i in 0..HEAVY_N {
-            let ev = ActiveSequenceEvent {
-                request_id: format!("hv-{i}"),
-                worker: WorkerWithDpRank::new((i % 8) as u64, 0),
-                data: ActiveSequenceEventData::AddRequest {
-                    token_sequence: Some(blocks_128.clone()),
-                    track_prefill_tokens: true,
-                    expected_output_tokens: Some(256),
-                    prefill_load_hint: None,
-                },
-                router_id: 1,
-                origin: Default::default(),
-            };
-            while out_a.capacity() < 4 {
-                tokio::task::yield_now().await;
-            }
-            out_a.try_send(ev).unwrap();
-        }
-        while out_a.capacity() < 2 {
-            tokio::task::yield_now().await;
-        }
-        out_a.try_send(free_event("eof-heavy")).unwrap();
-        let (heavy_recv, ch_b) = recv_heavy.await.unwrap();
-        let heavy_elapsed = heavy_start.elapsed();
-        let heavy_ev_s = (heavy_recv as f64) / heavy_elapsed.as_secs_f64();
-        let heavy_mb_s =
-            ((heavy_recv * 128 * 8) as f64 / (1024.0 * 1024.0)) / heavy_elapsed.as_secs_f64();
-
-        // Tear down W1-W3 sockets & tasks completely before W4.
-        drop(out_a);
-        drop(ch_a);
-        drop(ch_b);
-        drop(bus_handles);
-        cancel.cancel();
-
-        // Workload 4: Symmetric 4-to-1 fan-in (exact 4 pure PUBs -> 1 receive-only SUB on both arms).
-        let endpoint_fan = distributed
-            .namespace(format!("seq-fanin-{}", uuid::Uuid::new_v4()))?
-            .component("workers")?
-            .endpoint("generate");
-        let cancel_fan = CancellationToken::new();
-        let mut fan_bus_handles = Vec::new();
-        let mut fan_senders = Vec::new();
-        let mut fan_rx = if use_bus {
-            let (rx_ch, h) =
-                host_replica_channels_via_bus(&endpoint_fan, 100, false, cancel_fan.clone())
-                    .await?;
-            fan_bus_handles.push(h);
-            for rid in 1..=4u64 {
-                let (p_ch, hp) =
-                    host_replica_channels_via_bus(&endpoint_fan, rid, true, cancel_fan.clone())
-                        .await?;
-                fan_senders.push(p_ch.outbound.unwrap());
-                fan_bus_handles.push(hp);
-            }
-            rx_ch.inbound_rx
-        } else {
-            let (rx_ch, ing) =
-                host_replica_channels(&endpoint_fan, 100, false, cancel_fan.clone()).await?;
-            ing.start().await;
-            for rid in 1..=4u64 {
-                let (p_ch, ing_p) =
-                    host_replica_channels(&endpoint_fan, rid, true, cancel_fan.clone()).await?;
-                ing_p.start().await;
-                fan_senders.push(p_ch.outbound.unwrap());
-            }
-            rx_ch.inbound_rx
-        };
-
-        let mut seen = [false; 4];
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while !seen.iter().all(|&s| s) {
-                for (idx, tx) in fan_senders.iter().enumerate() {
-                    if !seen[idx] {
-                        let _ = tx.try_send(free_event(format!("fw-{idx}")));
-                    }
-                }
-                if let Ok(Some(ev)) =
-                    tokio::time::timeout(Duration::from_millis(20), fan_rx.recv()).await
-                {
-                    if let Some(rest) = ev.request_id.strip_prefix("fw-") {
-                        if let Ok(idx) = rest.parse::<usize>() {
-                            if idx < 4 {
-                                seen[idx] = true;
-                            }
-                        }
-                    }
-                }
-            }
-        })
-        .await
-        .expect("4-to-1 fan-in warmed");
-        tokio::time::sleep(Duration::from_millis(30)).await;
-        while fan_rx.try_recv().is_ok() {}
-
-        const FAN_PER_PUB: usize = 20_000;
-        const FAN_TOTAL: usize = FAN_PER_PUB * 4;
-        let fan_recv_task = tokio::spawn(async move {
-            let mut count = 0usize;
-            let mut eofs = 0usize;
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-            while eofs < 4 {
-                match tokio::time::timeout_at(deadline, fan_rx.recv()).await {
-                    Ok(Some(ev)) if ev.request_id.starts_with("eof-f") => eofs += 1,
-                    Ok(Some(ev)) if ev.request_id.starts_with('f') => count += 1,
-                    Ok(Some(_)) => {}
-                    _ => break,
-                }
-            }
-            count
-        });
-
-        let fan_start = StdInstant::now();
-        let mut pub_tasks = Vec::new();
-        for (idx, tx) in fan_senders.into_iter().enumerate() {
-            pub_tasks.push(tokio::spawn(async move {
-                let blocks: Vec<u64> = (0..16u64).collect();
-                for i in 0..FAN_PER_PUB {
-                    while tx.capacity() < 4 {
-                        tokio::task::yield_now().await;
-                    }
-                    tx.try_send(ActiveSequenceEvent {
-                        request_id: format!("f{idx}-{i}"),
-                        worker: WorkerWithDpRank::new((i % 8) as u64, 0),
-                        data: ActiveSequenceEventData::AddRequest {
-                            token_sequence: Some(blocks.clone()),
-                            track_prefill_tokens: true,
-                            expected_output_tokens: Some(64),
-                            prefill_load_hint: None,
-                        },
-                        router_id: (idx + 1) as u64,
-                        origin: Default::default(),
-                    })
-                    .unwrap();
-                }
-                while tx.capacity() < 2 {
-                    tokio::task::yield_now().await;
-                }
-                tx.try_send(free_event(format!("eof-f{idx}"))).unwrap();
-            }));
-        }
-        for t in pub_tasks {
-            t.await.unwrap();
-        }
-        let fan_recv = fan_recv_task.await.unwrap();
-        let fan_elapsed = fan_start.elapsed();
-        let fan_ev_s = (fan_recv as f64) / fan_elapsed.as_secs_f64();
-
-        println!(
-            "SEQ_BENCH arm={arm} e2e_p50_us={:.1} e2e_p95_us={:.1} e2e_p99_us={:.1} enq3_p50_ns={} enq3_p99_ns={} enq_ev_s={:.1} life_recv={}/{} life_ev_s={:.1} heavy_recv={}/{} heavy_ev_s={:.1} heavy_mb_s={:.1} fanin_recv={}/{} fanin_ev_s={:.1}",
-            pct(&e2e_ns, 0.50) as f64 / 1_000.0,
-            pct(&e2e_ns, 0.95) as f64 / 1_000.0,
-            pct(&e2e_ns, 0.99) as f64 / 1_000.0,
-            pct(&enq_ns, 0.50),
-            pct(&enq_ns, 0.99),
-            enq_ev_s,
-            life_recv,
-            LIFE_EVENTS,
-            life_ev_s,
-            heavy_recv,
-            HEAVY_N,
-            heavy_ev_s,
-            heavy_mb_s,
-            fan_recv,
-            FAN_TOTAL,
-            fan_ev_s,
-        );
-
-        drop(fan_bus_handles);
-        cancel_fan.cancel();
-        distributed.shutdown();
-        Ok(())
     }
 }

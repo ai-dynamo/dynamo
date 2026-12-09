@@ -20,7 +20,6 @@ use super::bus::{
 };
 
 const MAX_RETAINED_SCRATCH_BYTES: usize = 64 * 1024;
-const FINAL_FLUSH_TIMEOUT: Duration = Duration::from_millis(50);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BatchPolicy {
@@ -129,6 +128,13 @@ fn dispatch_batched_inbound<B, F>(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BatchStop {
+    Continue,
+    Disconnected,
+    Cancelled,
+}
+
 async fn collect_batch<T>(
     first: T,
     events: &mut Vec<T>,
@@ -137,20 +143,19 @@ async fn collect_batch<T>(
     max_duration: Duration,
     mut flush_timer: Pin<&mut Sleep>,
     cancel: &CancellationToken,
-) -> bool {
+) -> BatchStop {
     events.clear();
     events.push(first);
 
-    // Fast path: drain already-queued events without resetting the flush timer.
     while events.len() < max_events {
         match rx.try_recv() {
             Ok(ev) => events.push(ev),
             Err(mpsc::error::TryRecvError::Empty) => break,
-            Err(mpsc::error::TryRecvError::Disconnected) => return true,
+            Err(mpsc::error::TryRecvError::Disconnected) => return BatchStop::Disconnected,
         }
     }
     if events.len() >= max_events || max_duration.is_zero() {
-        return false;
+        return BatchStop::Continue;
     }
 
     flush_timer.as_mut().reset(Instant::now() + max_duration);
@@ -158,7 +163,7 @@ async fn collect_batch<T>(
     while events.len() < max_events {
         tokio::select! {
             biased;
-            _ = cancel.cancelled() => return true,
+            _ = cancel.cancelled() => return BatchStop::Cancelled,
             _ = &mut flush_timer => break,
             ev = rx.recv() => match ev {
                 Some(ev) => {
@@ -167,16 +172,18 @@ async fn collect_batch<T>(
                         match rx.try_recv() {
                             Ok(next) => events.push(next),
                             Err(mpsc::error::TryRecvError::Empty) => break,
-                            Err(mpsc::error::TryRecvError::Disconnected) => return true,
+                            Err(mpsc::error::TryRecvError::Disconnected) => {
+                                return BatchStop::Disconnected;
+                            }
                         }
                     }
                 }
-                None => return true,
+                None => return BatchStop::Disconnected,
             },
         }
     }
 
-    false
+    BatchStop::Continue
 }
 
 enum BatchPublisher {
@@ -202,15 +209,19 @@ async fn run_batcher<T, E>(
     let flush_timer = tokio::time::sleep(Duration::ZERO);
     tokio::pin!(flush_timer);
 
+    let mut cancelled = false;
     loop {
         let first = tokio::select! {
-            _ = cancel.cancelled() => break,
+            _ = cancel.cancelled() => {
+                cancelled = true;
+                break;
+            }
             ev = event_rx.recv() => match ev {
                 Some(ev) => ev,
                 None => break,
             },
         };
-        let stop_after_flush = collect_batch(
+        let stop = collect_batch(
             first,
             &mut events,
             &mut event_rx,
@@ -220,44 +231,51 @@ async fn run_batcher<T, E>(
             &cancel,
         )
         .await;
+        if stop == BatchStop::Cancelled {
+            cancelled = true;
+            break;
+        }
 
         scratch.clear();
         match encode_batch(&events, &mut scratch) {
             Ok(()) => match &publisher {
                 BatchPublisher::Async(async_pub) => {
-                    let send_result = if stop_after_flush {
-                        tokio::time::timeout(FINAL_FLUSH_TIMEOUT, async_pub.publish_bytes(&scratch))
-                            .await
-                            .unwrap_or(Err(ReplicaPublishError::Closed))
-                    } else {
-                        tokio::select! {
-                            _ = cancel.cancelled() => break,
-                            res = async_pub.publish_bytes(&scratch) => res,
+                    let send_result = tokio::select! {
+                        _ = cancel.cancelled() => {
+                            cancelled = true;
+                            break;
                         }
+                        res = async_pub.publish_bytes(&scratch) => res,
                     };
-                    if let Err(error) = send_result {
-                        dropped_batches += 1;
-                        if dropped_batches.is_power_of_two() {
-                            tracing::warn!(
-                                %error,
-                                %topic,
-                                dropped_batches,
-                                "failed to publish batched state-sync frame"
-                            );
+                    match send_result {
+                        Ok(()) | Err(ReplicaPublishError::Closed) => {}
+                        Err(error) => {
+                            dropped_batches += 1;
+                            if dropped_batches.is_power_of_two() {
+                                tracing::warn!(
+                                    %error,
+                                    %topic,
+                                    dropped_batches,
+                                    "failed to publish batched state-sync frame"
+                                );
+                            }
                         }
                     }
                 }
                 BatchPublisher::Sync(sync_pub) => {
                     let payload = bytes::Bytes::copy_from_slice(&scratch);
-                    if let Err(error) = sync_pub.try_publish(payload) {
-                        dropped_batches += 1;
-                        if dropped_batches.is_power_of_two() {
-                            tracing::warn!(
-                                %error,
-                                %topic,
-                                dropped_batches,
-                                "failed to publish batched state-sync frame"
-                            );
+                    match sync_pub.try_publish(payload) {
+                        Ok(()) | Err(ReplicaPublishError::Closed) => {}
+                        Err(error) => {
+                            dropped_batches += 1;
+                            if dropped_batches.is_power_of_two() {
+                                tracing::warn!(
+                                    %error,
+                                    %topic,
+                                    dropped_batches,
+                                    "failed to publish batched state-sync frame"
+                                );
+                            }
                         }
                     }
                 }
@@ -283,9 +301,13 @@ async fn run_batcher<T, E>(
             scratch.shrink_to(MAX_RETAINED_SCRATCH_BYTES);
         }
 
-        if stop_after_flush {
+        if stop == BatchStop::Disconnected {
             break;
         }
+    }
+
+    if cancelled && let BatchPublisher::Async(async_pub) = &publisher {
+        async_pub.close();
     }
 }
 
@@ -322,6 +344,34 @@ where
         topic: impl Into<String>,
         policy: BatchPolicy,
         publishes_outbound: bool,
+        encode_batch: E,
+        on_event: F,
+    ) -> Result<Self, ReplicaBusError>
+    where
+        R: ReplicaBus + ?Sized,
+        E: Fn(&[T], &mut Vec<u8>) -> Result<(), rmp_serde::encode::Error> + Send + 'static,
+        F: Fn(BatchedStateSyncEvent<B>) + Send + Sync + 'static,
+    {
+        let (outbound_tx, outbound_rx) = if publishes_outbound {
+            let (tx, rx) = mpsc::channel(policy.outbound_event_capacity.max(1));
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
+        let mut handle =
+            Self::open_with_receiver(bus, topic, policy, outbound_rx, encode_batch, on_event)?;
+        handle.outbound_tx = outbound_tx;
+        Ok(handle)
+    }
+
+    /// Opens a batched handle consuming outbound events from a caller-owned
+    /// `mpsc::Receiver<T>` (supporting two-phase channel creation / deferred
+    /// ingress startup). Pass `None` for receive-only handles.
+    pub fn open_with_receiver<R, E, F>(
+        bus: &R,
+        topic: impl Into<String>,
+        policy: BatchPolicy,
+        outbound_rx: Option<mpsc::Receiver<T>>,
         encode_batch: E,
         on_event: F,
     ) -> Result<Self, ReplicaBusError>
@@ -395,23 +445,19 @@ where
             )
         };
 
-        let (outbound_tx, batcher_task) = if publishes_outbound {
-            let (tx, rx) = mpsc::channel(policy.outbound_event_capacity.max(1));
-            let task = rt.spawn(run_batcher(
+        let batcher_task = outbound_rx.map(|rx| {
+            rt.spawn(run_batcher(
                 batch_publisher,
                 rx,
                 policy,
                 encode_batch,
                 topic_name.clone(),
                 cancel.clone(),
-            ));
-            (Some(tx), Some(task))
-        } else {
-            (None, None)
-        };
+            ))
+        });
 
         Ok(Self {
-            outbound_tx,
+            outbound_tx: None,
             inner: Arc::new(BatchedInner {
                 replica_id: bus.replica_id(),
                 topic: topic_name,

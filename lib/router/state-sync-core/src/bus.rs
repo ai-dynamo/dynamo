@@ -31,14 +31,7 @@ pub fn encode_msgpack_into<T: Serialize>(
 pub(crate) fn encode_msgpack_named<T: Serialize>(
     value: &T,
 ) -> Result<Bytes, rmp_serde::encode::Error> {
-    encode_msgpack_named_with_capacity(value, DEFAULT_MSGPACK_ENCODE_CAPACITY)
-}
-
-pub(crate) fn encode_msgpack_named_with_capacity<T: Serialize>(
-    value: &T,
-    capacity: usize,
-) -> Result<Bytes, rmp_serde::encode::Error> {
-    let mut buf = Vec::with_capacity(capacity);
+    let mut buf = Vec::with_capacity(DEFAULT_MSGPACK_ENCODE_CAPACITY);
     rmp_serde::encode::write_named(&mut buf, value)?;
     Ok(Bytes::from(buf))
 }
@@ -67,6 +60,8 @@ pub enum ReplicaPublishError {
     Full,
     #[error("replica channel is closed")]
     Closed,
+    #[error("replica transport publish failed: {0}")]
+    Transport(String),
 }
 
 #[derive(Debug, Error)]
@@ -182,14 +177,6 @@ impl ReplicaPublisher {
 
     pub fn try_publish_msgpack<T: Serialize>(&self, value: &T) -> Result<(), ReplicaMessageError> {
         (self.publish_with)(&mut || encode_msgpack_named(value))
-    }
-
-    pub fn try_publish_msgpack_with_capacity<T: Serialize>(
-        &self,
-        value: &T,
-        capacity_hint: usize,
-    ) -> Result<(), ReplicaMessageError> {
-        (self.publish_with)(&mut || encode_msgpack_named_with_capacity(value, capacity_hint))
     }
 
     /// Explicitly closes the underlying channel registration at most once, even

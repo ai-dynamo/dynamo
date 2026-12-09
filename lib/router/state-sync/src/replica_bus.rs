@@ -244,7 +244,7 @@ impl AsyncReplicaPublisher for AsyncEventPlanePublisher {
                     subject = self.subject,
                     "failed to publish best-effort replica batch"
                 );
-                ReplicaPublishError::Closed
+                ReplicaPublishError::Transport(error.to_string())
             })
         })
     }
@@ -254,6 +254,12 @@ impl AsyncReplicaPublisher for AsyncEventPlanePublisher {
     }
 
     fn close(&self) {
+        self.tasks.shutdown_now();
+    }
+}
+
+impl Drop for AsyncEventPlanePublisher {
+    fn drop(&mut self) {
         self.tasks.shutdown_now();
     }
 }
@@ -444,7 +450,7 @@ impl EventPlaneSubjectBus {
         });
 
         Ok(Self {
-            replica_id: publisher_id.unwrap_or(0),
+            replica_id: publisher_id.unwrap_or_else(|| rand::random::<u64>() | 1),
             subject,
             outbound_capacity,
             inbound_capacity,
@@ -500,14 +506,14 @@ impl EventPlaneSubjectBus {
         let publisher_task = rt.spawn(async move {
             loop {
                 let payload = tokio::select! {
-                    _ = publisher_cancel.cancelled() => return,
-                    payload = outbound_rx.recv() => payload,
-                };
-                let Some(payload) = payload else {
-                    return;
+                    _ = publisher_cancel.cancelled() => break,
+                    payload = outbound_rx.recv() => match payload {
+                        Some(payload) => payload,
+                        None => break,
+                    },
                 };
                 let Some(publisher) = publisher_slot.load_full() else {
-                    return;
+                    break;
                 };
                 if let Err(error) = publisher.publish_bytes_ref(payload.as_ref()).await {
                     tracing::trace!(
@@ -517,6 +523,7 @@ impl EventPlaneSubjectBus {
                     );
                 }
             }
+            publisher_slot.store(None);
         });
         *task_slot = Some(publisher_task);
         drop(task_slot);
