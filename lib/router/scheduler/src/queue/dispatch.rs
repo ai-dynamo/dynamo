@@ -5,13 +5,12 @@
 
 use super::*;
 
-/// Whether a head's eligible ranks are the class's: no pin, caller allow-list, LoRA, or
+/// Whether a head's eligible ranks are the class's: no pin, caller allow-list, or
 /// required taint. Such heads share one room answer per class unless an exclusive selector
 /// narrows them to an affinity target.
 fn unconstrained(request: &SchedulingRequest) -> bool {
     request.pinned_worker.is_none()
         && request.allowed_worker_ids.is_none()
-        && request.lora_name.is_none()
         && !request.routing_constraints.has_hard_constraints()
 }
 
@@ -79,7 +78,8 @@ impl<P: SequencePublisher + 'static, C: WorkerConfigLike> DispatchPass<'_, P, C>
         let request = &queued.request;
         let target = queued.affinity_target();
         let has_exclusive_target = self.eligibility.exclusive && target.is_some();
-        let shared_answer = !has_exclusive_target && unconstrained(request);
+        let shared_answer =
+            !has_exclusive_target && queued.eligibility_refresh.is_none() && unconstrained(request);
         if shared_answer && let Some(room) = self.class_room[class_index] {
             return if room {
                 LaneCheck::Dispatch
@@ -95,12 +95,13 @@ impl<P: SequencePublisher + 'static, C: WorkerConfigLike> DispatchPass<'_, P, C>
             }
             self.full_ranks_fresh = true;
         }
-        let check = self.eligibility.with(
+        let check = self.eligibility.with_refresh(
             request,
             target,
             self.workers,
             self.full_ranks,
             false,
+            queued.eligibility_refresh.as_ref(),
             |configs, routing, _, _, _| {
                 if !all_eligible_workers_full(
                     &self.slots.worker_load_reader(self.decay_now),
@@ -113,7 +114,7 @@ impl<P: SequencePublisher + 'static, C: WorkerConfigLike> DispatchPass<'_, P, C>
                     && request.pinned_worker.is_none()
                     && !routing.has_affinity_target()
                 {
-                    // `QueueEligibility::with` keeps an exclusive target only while it is
+                    // `QueueEligibility::with_refresh` keeps an exclusive target only while it is
                     // eligible. It is gone: the head may go anywhere with room, so it
                     // competes on every pass.
                     LaneCheck::Blocked(BlockReason::Fallback)
@@ -327,6 +328,7 @@ impl<
                 due_at: queued.due_at,
                 attempt_tx: queued.attempt_tx,
                 lifecycle_transfer: queued.lifecycle_transfer,
+                eligibility_refresh: queued.eligibility_refresh,
             };
             // Admission checks the due time again before selection and before booking or
             // delivery.

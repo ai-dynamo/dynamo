@@ -93,6 +93,39 @@ With or without `context`, `routed_engine.generate` checks the engine's token bu
 length of `token_ids` and the request's `max_tokens` after completion. A request that does not
 fit raises `RoutedEngineError`, which the Frontend returns as a context-length error.
 
+### What a processor yields
+
+A processor can yield finished OpenAI chat completion chunks, which the Frontend sends on as they
+are. It can instead yield parsed steps and let Dynamo build the chunks: the id, the role, usage,
+the finish reason, `nvext` and the Frontend's metrics. The built-in `vllm` and `sglang` processors
+do this. A stream is one or the other from its first item on; an item of the other kind after
+that is an error. Yield parsed steps only after `routed_engine.generate` returns: Dynamo reads
+the prompt length when the first one arrives.
+
+A parsed step is a dict tagged `_dynamo_parsed`:
+
+```python
+yield {
+    "_dynamo_parsed": True,
+    "index": 0,                      # the choice
+    "delta": {"content": "Hello"},   # content, reasoning_content, refusal, tool_calls
+    "token_ids": [9906],             # the generated tokens this step accounts for
+    "finish_reason": "stop",         # only on the step that ends the choice
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `index` | The choice this step belongs to. A step without one belongs to choice `0`. |
+| `delta` | The `content`, `reasoning_content`, `refusal` and `tool_calls` parsed in this step. Omit it for a step that only accounts for tokens. |
+| `token_ids` | The generated tokens the step accounts for. Dynamo counts them as completion tokens, so report each token once, and leave out tokens that follow a stop the processor matched. |
+| `finish_reason` | The engine's `finish_reason` for the choice, or `"stop"` when the processor matched a stop itself. Dynamo reports `tool_calls` for a choice that called a tool and then stopped. |
+| `stop_reason` | The stop string or token ID that ended the choice. |
+| `logprobs` | The OpenAI `logprobs` object for the tokens behind `delta`. |
+| `completion_usage`, `engine_data` | The engine's own values from the item the step was parsed from. Dynamo reads the prompt token count, cached tokens and prompt logprobs from them. |
+| `reasoning_tokens` | The choice's running count of reasoning tokens, when the processor's parser counts them. Sending it with the step that ends the choice is enough. |
+| `completion_token_ids` | The IDs to return as `nvext.completion_token_ids` with this step, when they differ from `token_ids`. |
+
 ## Register and run it
 
 For an installable package, register the provider under the `dynamo.frontend.chat_processors`
@@ -127,10 +160,7 @@ An exception your engine raises becomes the HTTP error response:
 
 - Raise `dynamo.llm.exceptions.InvalidArgument(message)` to reject a request with HTTP 400 and
   show `message` to the client.
-- Raise `dynamo.llm.HttpError(code, message)` for another status. The client gets that status for
-  a 4xx, 503 or 529, and 500 for any other 5xx. Only a fixed set of safe media messages, such as
-  the [image-download advice](../../../../reference/components/frontend-configuration.mdx#streaming-errors),
-  is returned verbatim. Other messages are logged and replaced with generic text for the status.
+- Raise `dynamo.llm.HttpError(code, message)` for another status. The client receives a 4xx, 503, 504, or the configured overload status (529 by default) unchanged. Other 5xx errors return 500. Only a fixed set of safe messages, such as the [image-download advice](../../../../reference/components/frontend-configuration.mdx#streaming-errors), is returned verbatim. Other messages are logged and replaced with generic text for the status.
 - A worker's error reaches your engine from `routed_engine` as `InvalidArgument` for a rejected
   request, and as `dynamo.llm.exceptions.RoutedEngineError`, a `ValueError`, for any other
   classified error. Re-raise it unchanged, or let it escape, to retain the worker's classification

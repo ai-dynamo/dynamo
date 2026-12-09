@@ -202,9 +202,9 @@ Use this object as the value of `tool_choice`. Every selected name must occur
 in the declared catalog. Dynamo uses the full catalog for prompt rendering and
 the selected tools for tool-call constraints. If the model returns a call
 outside the subset, Dynamo returns an error before exposing that call to the
-client, including during streaming. Use the standard SSE tool-call deltas
-with this option. Dynamo omits the optional early `tool_call_dispatch` event
-for requests with an allowlist.
+client, including during streaming. With `--enable-streaming-tool-dispatch`,
+Dynamo can also emit `tool_call_dispatch` for complete, allowlisted function
+calls. The standard SSE tool-call deltas still arrive in order.
 
 ## Strict Function Schemas
 

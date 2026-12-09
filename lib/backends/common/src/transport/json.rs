@@ -11,11 +11,12 @@
 //! `what` names the payload in error messages; `peer` names the engine whose
 //! response failed to decode.
 //!
-//! The engines do not agree on a protobuf version -- vLLM and SGLang generate
-//! against prost 0.14 while TensorRT-LLM and LPX are on 0.13 -- and the two
-//! `prost_types::Struct` types are unrelated. Rather than keep a copy of the
-//! codec per version, [`json_codec`] emits it once per `prost_types` path, the
-//! same shape `status::status_to_dynamo_v14` uses for the equivalent problem.
+//! The workspace carries two protobuf versions -- the vLLM, SGLang,
+//! TensorRT-LLM and LPX contracts are generated against prost 0.14, while
+//! other bindings stay on 0.13 -- and the two `prost_types::Struct` types are
+//! unrelated. Rather than keep a copy of the codec per version, [`json_codec`]
+//! emits it once per `prost_types` path, the same shape
+//! `status::status_to_dynamo_v14` uses for the equivalent problem.
 
 /// Emits the `Struct` <-> JSON codec against one `prost_types` crate.
 macro_rules! json_codec {
@@ -156,7 +157,7 @@ macro_rules! json_codec {
     };
 }
 
-/// The codec for sidecars generated against prost 0.13.
+/// The codec for bindings generated against prost 0.13.
 mod v13 {
     json_codec!(::prost_types);
 }
