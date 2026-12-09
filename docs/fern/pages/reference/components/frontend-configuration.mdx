@@ -212,7 +212,7 @@ router. See [Router Guide](../../developer-guide/knowledge-base/modular-componen
   Environment variable: `DYN_ROUTER_SESSION_AFFINITY_TTL_SECS`
 </ParamField>
 
-<ParamField path="--router-session-affinity-max-entries" type="integer" default="65536">
+<ParamField path="--router-session-affinity-max-entries" type="integer" default="131072">
   Maximum number of sessions each affinity table holds at once; must be at least `1`. A frontend
   keeps one table per worker set it routes to. A request that would start a new session past the
   limit fails as resource exhausted (HTTP 529 by default) until an idle session expires. Replica
@@ -907,10 +907,11 @@ the [sidecar support notes](https://github.com/ai-dynamo/dynamo/blob/main/lib/si
 </ParamField>
 
 <ParamField path="--direct-backend" type="string" default="sglang">
-  Engine family behind `--engine-url`. The default `sglang` connects to SGLang's Rust server
-  (`SGLANG_RUST_SERVER=1`, v0.5.23 or later) started with `--grpc-port` and
+  Engine type behind `--engine-url`: one of the engine plugins linked into the build, or the
+  experimental `policy-scheduler` described below. The default `sglang` connects to SGLang's Rust
+  server (`SGLANG_RUST_SERVER=1`, v0.5.23 or later) started with `--grpc-port` and
   `--incremental-streaming-output`. SGLang defaults to cumulative output, and the frontend does not
-  serve an engine that reports it.
+  serve an engine that reports it. An unknown type fails startup with the list of accepted ones.
 
   ```bash
   SGLANG_RUST_SERVER=1 python -m sglang.launch_server --model-path Qwen/Qwen3-0.6B \
@@ -1059,9 +1060,9 @@ allocator. `DYN_FRONTEND_JEMALLOC` is no longer read.
 
 jemalloc cannot be turned off at runtime. To use the system allocator, for example to heap-profile
 Rust allocations with a preloaded jemalloc, build without the default `jemalloc` feature and
-re-enable the other defaults (currently `custom-policy`):
-`maturin build --no-default-features --features custom-policy`. musl and Windows (MSVC) builds
-always use the system allocator.
+re-enable the other defaults (currently `custom-policy` and `custom-engine`):
+`maturin build --no-default-features --features custom-policy,custom-engine`. musl and Windows
+(MSVC) builds always use the system allocator.
 
 | Option | Value | Effect |
 |---|---|---|
