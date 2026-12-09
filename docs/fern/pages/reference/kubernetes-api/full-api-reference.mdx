@@ -870,7 +870,7 @@ Controller names the power controller that writes these settings. power-agent ap
 </ParamField>
 
 <ParamField path="podSelector" type="LabelSelector" required={true}>
-PodSelector selects the pool's Pods in this namespace, for example by the nvidia.com/dynamo-graph-deployment-name and nvidia.com/dynamo-component labels. It must name at least one label or expression, because an empty selector selects every Pod.
+PodSelector selects the pool's Pods in this namespace, for example by the nvidia.com/dynamo-graph-deployment-name and nvidia.com/dynamo-component labels. It must name at least one label or expression, because an empty selector selects every Pod. Each expression uses In or NotIn with values, or Exists or DoesNotExist without values.
 See [LabelSelector](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#labelselector-v1-meta).
 **Validation:** Required: \&#123;\&#125;
 </ParamField>
@@ -881,7 +881,7 @@ PowerControllerTerm is the leadership term of the controller copy that writes th
 </ParamField>
 
 <ParamField path="decisionNumber" type="integer" required={true}>
-DecisionNumber counts the controller's decisions within one powerControllerTerm. The controller raises it with every write, including a write that only renews the object without changing a setting, and power-agent reports the number it applied. The API server refuses a write that lowers it within the same term; a higher term may start it again at 1.
+DecisionNumber counts the controller's decisions within one powerControllerTerm. The controller raises it with every write, including a write that only renews the object without changing a setting, and power-agent reports the number it applied. The API server refuses a write that lowers it within the same term, but does not check that a write raises it; a higher term may start it again at 1.
 **Validation:** Minimum: 1  Required: \&#123;\&#125;
 </ParamField>
 

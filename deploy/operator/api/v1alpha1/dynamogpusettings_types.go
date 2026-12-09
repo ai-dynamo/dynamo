@@ -27,8 +27,10 @@ type DynamoGPUSettingsSpec struct {
 	// PodSelector selects the pool's Pods in this namespace, for example by the
 	// nvidia.com/dynamo-graph-deployment-name and nvidia.com/dynamo-component labels.
 	// It must name at least one label or expression, because an empty selector selects every Pod.
+	// Each expression uses In or NotIn with values, or Exists or DoesNotExist without values.
 	// +required
 	// +kubebuilder:validation:XValidation:rule="(has(self.matchLabels) && size(self.matchLabels) > 0) || (has(self.matchExpressions) && size(self.matchExpressions) > 0)",message="podSelector must select by at least one label"
+	// +kubebuilder:validation:XValidation:rule="!has(self.matchExpressions) || self.matchExpressions.all(e, e.operator in ['In', 'NotIn', 'Exists', 'DoesNotExist'] && ((e.operator in ['In', 'NotIn']) == (has(e.values) && size(e.values) > 0)))",message="podSelector expressions must use In or NotIn with values, or Exists or DoesNotExist without values"
 	PodSelector metav1.LabelSelector `json:"podSelector"`
 
 	// PowerControllerTerm is the leadership term of the controller copy that writes this object.
@@ -45,7 +47,8 @@ type DynamoGPUSettingsSpec struct {
 	// DecisionNumber counts the controller's decisions within one powerControllerTerm. The
 	// controller raises it with every write, including a write that only renews the object
 	// without changing a setting, and power-agent reports the number it applied. The API server
-	// refuses a write that lowers it within the same term; a higher term may start it again at 1.
+	// refuses a write that lowers it within the same term, but does not check that a write raises
+	// it; a higher term may start it again at 1.
 	// +required
 	// +kubebuilder:validation:Minimum=1
 	DecisionNumber int64 `json:"decisionNumber"`

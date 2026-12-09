@@ -84,7 +84,8 @@ spec:
                     DecisionNumber counts the controller's decisions within one powerControllerTerm. The
                     controller raises it with every write, including a write that only renews the object
                     without changing a setting, and power-agent reports the number it applied. The API server
-                    refuses a write that lowers it within the same term; a higher term may start it again at 1.
+                    refuses a write that lowers it within the same term, but does not check that a write raises
+                    it; a higher term may start it again at 1.
                   format: int64
                   minimum: 1
                   type: integer
@@ -165,6 +166,7 @@ spec:
                     PodSelector selects the pool's Pods in this namespace, for example by the
                     nvidia.com/dynamo-graph-deployment-name and nvidia.com/dynamo-component labels.
                     It must name at least one label or expression, because an empty selector selects every Pod.
+                    Each expression uses In or NotIn with values, or Exists or DoesNotExist without values.
                   properties:
                     matchExpressions:
                       description: matchExpressions is a list of label selector requirements. The requirements are ANDed.
@@ -210,6 +212,8 @@ spec:
                   x-kubernetes-validations:
                     - message: podSelector must select by at least one label
                       rule: (has(self.matchLabels) && size(self.matchLabels) > 0) || (has(self.matchExpressions) && size(self.matchExpressions) > 0)
+                    - message: podSelector expressions must use In or NotIn with values, or Exists or DoesNotExist without values
+                      rule: '!has(self.matchExpressions) || self.matchExpressions.all(e, e.operator in [''In'', ''NotIn'', ''Exists'', ''DoesNotExist''] && ((e.operator in [''In'', ''NotIn'']) == (has(e.values) && size(e.values) > 0)))'
                 pods:
                   description: |-
                     Pods sets the settings for every GPU of a named Pod. An entry for a Pod that podSelector

@@ -25,7 +25,10 @@ import (
 	sigsyaml "sigs.k8s.io/yaml"
 )
 
-const gpuSettingsTestGPU = "GPU-0b0a5d5a-ec0b-c0f1-d3e4-1234567890ab"
+const (
+	gpuSettingsTestGPU                 = "GPU-0b0a5d5a-ec0b-c0f1-d3e4-1234567890ab"
+	gpuSettingsSelectorExpressionError = "podSelector expressions must use In or NotIn with values, or Exists or DoesNotExist without values"
+)
 
 func TestDynamoGPUSettingsSchema(t *testing.T) {
 	tests := []struct {
@@ -184,6 +187,55 @@ func TestDynamoGPUSettingsSchema(t *testing.T) {
 				}}}
 				return settings
 			}()},
+		},
+		{
+			name: "a podSelector Exists expression without values is accepted",
+			test: admissionTestCase{object: func() *nvidiacomv1alpha1.DynamoGPUSettings {
+				settings := gpuSettingsForAdmission()
+				settings.Spec.PodSelector = metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{{
+					Key: "nvidia.com/dynamo-graph-deployment-name", Operator: metav1.LabelSelectorOpExists,
+				}}}
+				return settings
+			}()},
+		},
+		{
+			name: "a podSelector expression with an unknown operator is refused",
+			test: admissionTestCase{
+				object: func() *nvidiacomv1alpha1.DynamoGPUSettings {
+					settings := gpuSettingsForAdmission()
+					settings.Spec.PodSelector = metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{{
+						Key: "nvidia.com/dynamo-graph-deployment-name", Operator: "Bogus", Values: []string{"llama"},
+					}}}
+					return settings
+				}(),
+				wantCELError: `spec.podSelector: Invalid value: ` + gpuSettingsSelectorExpressionError,
+			},
+		},
+		{
+			name: "a podSelector In expression without values is refused",
+			test: admissionTestCase{
+				object: func() *nvidiacomv1alpha1.DynamoGPUSettings {
+					settings := gpuSettingsForAdmission()
+					settings.Spec.PodSelector = metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{{
+						Key: "nvidia.com/dynamo-graph-deployment-name", Operator: metav1.LabelSelectorOpIn,
+					}}}
+					return settings
+				}(),
+				wantCELError: `spec.podSelector: Invalid value: ` + gpuSettingsSelectorExpressionError,
+			},
+		},
+		{
+			name: "a podSelector Exists expression with values is refused",
+			test: admissionTestCase{
+				object: func() *nvidiacomv1alpha1.DynamoGPUSettings {
+					settings := gpuSettingsForAdmission()
+					settings.Spec.PodSelector = metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{{
+						Key: "nvidia.com/dynamo-graph-deployment-name", Operator: metav1.LabelSelectorOpExists, Values: []string{"llama"},
+					}}}
+					return settings
+				}(),
+				wantCELError: `spec.podSelector: Invalid value: ` + gpuSettingsSelectorExpressionError,
+			},
 		},
 		{
 			name: "a controller name with a slash is refused",
