@@ -261,9 +261,11 @@ requires new snapshots after the upgrade.
 **Affected:** Deployments that use Snapshot for worker startup.
 
 **Action:** Upgrade external Snapshot installations to 0.3.2 or later before
-upgrading Dynamo. With the bundled chart, use `--reset-then-reuse-values`
-and migrate any custom Snapshot timeout keys. Recreate explicitly referenced
-snapshots and update their `checkpointRef`. See the [Snapshot upgrade guide](https://github.com/ai-dynamo/dynamo/blob/main/docs/fern/pages/kubernetes/model-deployment/model-loading/snapshot.mdx#upgrade-from-snapshot-020).
+upgrading Dynamo. With the bundled chart, use `--reset-then-reuse-values` if
+you used the default Snapshot timeouts. For custom 0.2.0 timeouts, export the
+release's user values, rename the legacy keys, and upgrade with
+`--reset-values -f platform-overrides.yaml`. Update worker images to the matching Dynamo release.
+Recreate explicitly referenced snapshots and update their `checkpointRef`. See the [Snapshot upgrade guide](https://github.com/ai-dynamo/dynamo/blob/main/docs/fern/pages/kubernetes/model-deployment/model-loading/snapshot.mdx#upgrade-from-snapshot-020).
 
 **Existing deployments:** Dynamo takes new automatic snapshots. During capture,
 `WaitForCheckpoint` components have zero serving workers and `Immediate`
