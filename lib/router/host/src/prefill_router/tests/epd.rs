@@ -692,6 +692,53 @@ async fn trait_preview_keeps_a_must_consume_export_on_remote_prefill() {
 }
 
 #[tokio::test]
+async fn direct_prefill_binding_rejects_a_request_conditional_disagg_would_keep_local() {
+    // The fixture's policy keeps every request local.
+    let fixture = ConditionalFixture::new("direct-prefill-conditional").await;
+    let kv_binding = fixture.binding(false);
+    fixture.router.set_test_binding(Some(kv_binding.clone()));
+    fixture
+        .router
+        .set_target(Some(WorkerSetTarget::Legacy(fixture.endpoint.clone())));
+    let downstream = Arc::new(QueryOnlyDecodeHost::default());
+
+    // Control: under a KV prefill binding the request stays on decode.
+    fixture
+        .router
+        .generate(SingleIn::new(inference_request()), downstream.clone())
+        .await
+        .unwrap();
+    assert_eq!(fixture.dispatch.phases.lock().len(), 1);
+
+    // Under a Direct prefill binding the external router decides instead, so
+    // the same request, naming no prefill worker, fails before the
+    // conditional decision runs.
+    fixture
+        .router
+        .set_test_binding(Some(Arc::new(PrefillBinding {
+            target_id: kv_binding.target_id.clone(),
+            endpoint_id: kv_binding.endpoint_id.clone(),
+            router: kv_binding.router.clone(),
+            prefill_router_mode: RouterMode::Direct,
+            encoder_result_requires_prefill: false,
+        })));
+    let Err(error) = fixture
+        .router
+        .generate(SingleIn::new(inference_request()), downstream.clone())
+        .await
+    else {
+        panic!("a Direct prefill binding must reject a request without a prefill worker");
+    };
+    assert!(
+        error.to_string().contains("Prefill worker ID required"),
+        "{error:#}"
+    );
+    assert_eq!(fixture.dispatch.phases.lock().len(), 1);
+    assert_eq!(downstream.requests.load(Ordering::Relaxed), 0);
+    fixture.runtime.shutdown();
+}
+
+#[tokio::test]
 async fn releasable_handoff_can_bypass_prefill() {
     let fixture = ConditionalFixture::new("encoder-bypass-controls").await;
     fixture

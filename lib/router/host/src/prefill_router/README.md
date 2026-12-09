@@ -297,6 +297,23 @@ The EPP sends the reserved worker as `x-dynamo-prefill-instance-id` (and
 requires that preselected worker and returns an error without it. A request
 with a preselected prefill worker also skips conditional disaggregation.
 
+Together these mean the frontend's own conditional disaggregation is not
+supported under a Direct prefill binding: the request either names a prefill
+worker, which skips it, or names none and is rejected before it runs. That is
+intended. In Direct mode the external router picks both workers, so the choice
+between remote prefill and keeping a request on its decode worker belongs to
+the EPP. Guarded by
+`direct_prefill_binding_rejects_a_request_conditional_disagg_would_keep_local`.
+
+Not built yet: the EPP making that choice. When it keeps a request local it
+names no prefill worker and marks the request
+`x-dynamo-routing-mode: aggregated`, as it already does when it falls back to
+aggregated routing. The Direct-mode check in `generate` should read that mode
+and, for such a request, skip prefill handling and continue the way the
+conditional-disaggregation branch does: add the bypass marker, set the Decode
+phase, and dispatch to decode. The two branches could then be one. Nothing in
+the frontend reads the header today, so the request is rejected.
+
 ### Known gap: errors fall back to aggregated
 
 `reserve_prefill_worker` returns `PrefillError::NotActivated` for both
