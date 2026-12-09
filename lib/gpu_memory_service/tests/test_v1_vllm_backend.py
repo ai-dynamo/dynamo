@@ -10,7 +10,12 @@ if not HAS_GMS:
     pytest.skip("gpu_memory_service is required", allow_module_level=True)
 if not HAS_TORCH:
     pytest.skip("torch is required", allow_module_level=True)
-pytest.importorskip("vllm")
+# Guard on the module this test needs, not on "vllm": in the runtime image
+# "vllm" can resolve to Dynamo's own components/src/dynamo/vllm package, so
+# importorskip("vllm") passes and the real vLLM import then fails collection.
+pytest.importorskip(
+    "vllm.device_allocator.sleep_mode_backend", reason="vLLM is required"
+)
 
 from gpu_memory_service.v1.integrations.vllm.backend import (  # noqa: E402
     GMSV1SleepModeBackend,
