@@ -1,9 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::sync::{LazyLock, Mutex, PoisonError};
-
-use rustc_hash::FxHashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use dynamo_kv_hashing::compute_hash_v2;
 use dynamo_kv_hashing::multimodal::{
@@ -156,7 +154,7 @@ fn encode_unmapped_keys(
             }
             ExtraKeyItem::Bool(value) => write_fixed(out, FoldKey::Bool, [u8::from(*value)]),
             ExtraKeyItem::Opaque(key) => {
-                record_opaque_fold(key);
+                warn_unrecognized_key(key);
                 write_fixed(out, FoldKey::Opaque, key.digest.to_le_bytes());
             }
             ExtraKeyItem::HashWithSignedOffset(_)
@@ -189,46 +187,20 @@ pub(super) fn fold_block_seed(base_seed: u64, digest: u64) -> u64 {
     compute_hash_v2(&bytes, FOLD_DOMAIN)
 }
 
-/// Distinct opaque-key tags counted on their own; later tags share one count.
-const MAX_OPAQUE_TAGS: usize = 64;
-const OTHER_OPAQUE_TAGS: &str = "<other>";
+/// Keys of an unrecognized shape decoded in this process.
+static UNRECOGNIZED_KEYS: AtomicU64 = AtomicU64::new(0);
 
-static OPAQUE_FOLDS: LazyLock<Mutex<FxHashMap<String, u64>>> = LazyLock::new(Default::default);
-
-/// Count a folded opaque key by its tag, and warn on each power-of-two count so
-/// a steady stream of one unknown shape logs a handful of times.
-fn record_opaque_fold(key: &OpaqueExtraKey) {
-    let (tag, count) = count_opaque_fold(
-        &mut OPAQUE_FOLDS.lock().unwrap_or_else(PoisonError::into_inner),
-        &key.tag,
-    );
+/// Warn on each power-of-two count, so a steady stream of unknown keys logs a
+/// handful of times.
+fn warn_unrecognized_key(key: &OpaqueExtraKey) {
+    let count = UNRECOGNIZED_KEYS.fetch_add(1, Ordering::Relaxed) + 1;
     if count.is_power_of_two() {
         tracing::warn!(
-            tag,
+            tag = key.tag.as_str(),
             count,
-            "Folding an unrecognized KV event extra key: no request can match the block that carries it"
+            "Unrecognized KV event extra key: blocks that carry it do not match requests"
         );
     }
-}
-
-/// Bump the count of `tag`, or the shared count once `MAX_OPAQUE_TAGS` tags have their own.
-fn count_opaque_fold<'a>(counts: &mut FxHashMap<String, u64>, tag: &'a str) -> (&'a str, u64) {
-    let tag = if counts.len() < MAX_OPAQUE_TAGS || counts.contains_key(tag) {
-        tag
-    } else {
-        OTHER_OPAQUE_TAGS
-    };
-    let count = match counts.get_mut(tag) {
-        Some(count) => {
-            *count += 1;
-            *count
-        }
-        None => {
-            counts.insert(tag.to_owned(), 1);
-            1
-        }
-    };
-    (tag, count)
 }
 
 /// Convert vLLM BlockStored extra_keys to block-level MM infos.
@@ -437,38 +409,16 @@ mod tests {
     }
 
     #[test]
-    fn opaque_folds_are_counted_by_tag() {
+    fn unrecognized_keys_are_counted() {
         let keys: Vec<Option<Vec<ExtraKeyItem>>> = rmp_serde::from_slice(
             &rmp_serde::to_vec(&serde_json::json!([[["fold-count-test", "x"]], null])).unwrap(),
         )
         .unwrap();
-        let count = || {
-            OPAQUE_FOLDS
-                .lock()
-                .unwrap()
-                .get("fold-count-test")
-                .copied()
-                .unwrap_or(0)
-        };
-        let before = count();
+        let before = UNRECOGNIZED_KEYS.load(Ordering::Relaxed);
         for _ in 0..3 {
             assert!(unmapped_extra_key_folds(Some(&keys), 2, None, None).is_some());
         }
-        assert_eq!(count(), before + 3);
-
-        let mut counts = FxHashMap::default();
-        for tag in 0..MAX_OPAQUE_TAGS {
-            assert_eq!(count_opaque_fold(&mut counts, &tag.to_string()).1, 1);
-        }
-        assert_eq!(count_opaque_fold(&mut counts, "0"), ("0", 2));
-        assert_eq!(
-            count_opaque_fold(&mut counts, "late"),
-            (OTHER_OPAQUE_TAGS, 1)
-        );
-        assert_eq!(
-            count_opaque_fold(&mut counts, "later"),
-            (OTHER_OPAQUE_TAGS, 2)
-        );
-        assert_eq!(counts.len(), MAX_OPAQUE_TAGS + 1);
+        // Other tests decode unrecognized keys concurrently.
+        assert!(UNRECOGNIZED_KEYS.load(Ordering::Relaxed) >= before + 3);
     }
 }

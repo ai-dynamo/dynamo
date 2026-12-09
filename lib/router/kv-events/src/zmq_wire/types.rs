@@ -364,11 +364,11 @@ impl<'de> DeserializeSeed<'de> for Text {
 pub struct OpaqueExtraKey {
     pub(super) digest: u64,
     /// The first element of a sequence when it is a string, as in vLLM's tagged keys;
-    /// otherwise the kind of value. Used to count these keys.
+    /// otherwise the kind of value. Logged with the count of these keys.
     pub(super) tag: String,
 }
 
-/// Longest tag kept for counting; longer tags are cut at a character boundary.
+/// Longest tag kept for logging; longer tags are cut at a character boundary.
 const MAX_OPAQUE_TAG_LEN: usize = 64;
 
 impl<'de> Deserialize<'de> for OpaqueExtraKey {
