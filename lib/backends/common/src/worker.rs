@@ -3805,7 +3805,13 @@ mod handoff_and_lifecycle_tests {
             fn reads_active_requests(&self) -> bool {
                 false
             }
-            fn select_instance(&self, ids: &[u64], _: &dyn Fn(u64) -> u64, _: bool) -> Option<u64> {
+            fn select_instance(
+                &self,
+                ids: &[u64],
+                _: &dyn Fn(u64) -> u64,
+                _: &dyn Fn(u64) -> Option<dynamo_runtime::component::DeviceType>,
+                _: bool,
+            ) -> Option<u64> {
                 assert_eq!(ids.len(), 1);
                 ids.first().copied()
             }

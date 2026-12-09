@@ -18,7 +18,6 @@ use crate::{
     traits::DistributedRuntimeProvider,
 };
 
-mod device_aware;
 mod dispatch;
 mod fault_detection;
 mod occupancy;
@@ -29,7 +28,6 @@ mod test_support;
 mod transport;
 mod watchers;
 
-pub use device_aware::DeviceAwareSelection;
 pub use pinned_route::PinnedRoute;
 
 use fault_detection::{response_inactivity_timeout, response_stream_establish_timeout};
@@ -102,7 +100,7 @@ where
     occupancy_state: Option<Arc<RoutingOccupancyState>>,
 
     /// Optional cache index for direct multimodal embedding cache lookups.
-    /// Currently consumed by `RouterMode::DeviceAwareWeighted`.
+    /// Read only by `RouterMode::DeviceAwareWeighted`, before its selector runs.
     multimodal_cache_indexer: Option<Arc<dyn MultimodalCacheIndex>>,
 
     /// Optional typed request extractor for multimodal embedding cache keys.
@@ -160,7 +158,10 @@ impl RouterMode {
     /// Whether this mode picks with an [`InstanceSelector`] passed in
     /// [`PushRouterOptions::selectors`].
     pub const fn picks_with_selector(self) -> bool {
-        matches!(self, Self::RoundRobin | Self::Random | Self::LeastLoaded)
+        matches!(
+            self,
+            Self::RoundRobin | Self::Random | Self::LeastLoaded | Self::DeviceAwareWeighted
+        )
     }
 }
 

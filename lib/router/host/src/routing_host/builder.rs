@@ -233,7 +233,6 @@ impl PolicyInputs {
                 }
                 let policy = match mode {
                     RouterMode::Direct => RoutingPolicy::Direct,
-                    RouterMode::DeviceAwareWeighted => RoutingPolicy::DeviceAwareWeighted,
                     mode => RoutingPolicy::Hosted(hosted_picker(mode)?),
                 };
                 Ok(Self::Builtin {
@@ -252,6 +251,7 @@ fn routing_mode_policy_type(mode: RouterMode) -> Option<&'static str> {
         RouterMode::RoundRobin => Some(router_modes::ROUND_ROBIN),
         RouterMode::Random => Some(router_modes::RANDOM),
         RouterMode::LeastLoaded => Some(router_modes::LEAST_LOADED),
+        RouterMode::DeviceAwareWeighted => Some(router_modes::DEVICE_AWARE_WEIGHTED),
         _ => None,
     }
 }

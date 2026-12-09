@@ -193,7 +193,7 @@ async fn builtin_host_constructs_only_declared_capabilities() {
     let mut guard: RequestGuard = RequestGuard::new_builtin(
         Arc::clone(&host.request_metrics),
         selection.worker_id,
-        Some(selection.reservation),
+        selection.reservation,
         None,
         &request(),
     );
