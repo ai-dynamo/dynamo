@@ -731,7 +731,7 @@ jobs:
       inline_compliance: true
       artifact_retention_days: '7'
       build_timeout_minutes: 60
-      # The DGDR deploy tests run the -aisim-data image; see planner-copy-to-acr.
+      # The DGDR deploy tests (see planner-copy-to-acr) and operator-integration run the -aisim-data image.
       aisim_data_image: ${{ needs.changed-files.outputs.operator == 'true' || needs.changed-files.outputs.dgdr == 'true' }}
       # OSRB CSV diff baseline: the target branch selects the rule, while the
       # merge-base pins PR->main diffs to the PR's fork point.
@@ -759,7 +759,8 @@ jobs:
     permissions:
       contents: read
     env:
-      DYNAMO_CLUSTERTEST_PROFILER_IMAGE: ${{ vars.ECR_REGISTRY }}/${{ vars.ECR_REPOSITORY }}:${{ github.sha }}-${{ needs.planner-build.outputs.target_tag_plain }}
+      # The -aisim-data image adds the AISim op-latency tables, so the DGDR Jobs in these tests do not download them from Hugging Face.
+      DYNAMO_CLUSTERTEST_PROFILER_IMAGE: ${{ vars.ECR_REGISTRY }}/${{ vars.ECR_REPOSITORY }}:${{ github.sha }}-${{ needs.planner-build.outputs.target_tag_plain }}-aisim-data
       DYNAMO_CLUSTERTEST_OPERATOR_IMAGE: ${{ vars.ECR_REGISTRY }}/${{ vars.ECR_REPOSITORY }}:${{ needs.operator.outputs.operator_default_tag }}
     steps:
       - name: Checkout code
