@@ -14,6 +14,10 @@ repository.workspace = true
 name = "fleet-sim"
 path = "src/bin/fleet-sim.rs"
 
+[[bin]]
+name = "fleet-sim-mcp"
+path = "src/bin/fleet-sim-mcp.rs"
+
 [features]
 default = []
 aisim-python = ["aisim-core/embed-python"]

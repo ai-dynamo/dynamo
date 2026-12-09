@@ -11,6 +11,8 @@
 //! into [`aisim_core::fleet::FleetReplayer`].
 
 pub mod adapter;
+pub mod mcp;
+pub mod session;
 
 pub use adapter::{
     DynamoGlobalRouter, DynamoKvPoolRunner, DynamoRoutingPolicyAdapter, SharedSelectorBridge,
@@ -19,15 +21,20 @@ pub use adapter::{
 pub use aisim_core::fleet::{
     AisimPoolTelemetryCapture, CapturedPoolRequest, CapturedPoolSample, EngineBackend, EngineMode,
     EventCaptureConfig, EventExecutionRecord, FLEET_PARQUET_SCHEMA_VERSION,
-    FLEET_TELEMETRY_SCHEMA_VERSION, FleetLifecycleEvent, FleetParquetSummary,
-    FleetParquetTelemetrySummary, FleetParquetWriter, FleetPoolRunner, FleetReplayer, FleetRouter,
-    FleetRoutingPolicy, FleetSimConfig, FleetSimOutput, FleetTelemetryCapture, FleetTimelineEvent,
-    KvCacheConfig, LinkConfig, ParallelismConfig, ParquetOutputFiles, ParquetStreamCounts,
-    ParquetTraceStream, PoolConfig, PoolEngineConfig, PoolGenerationRecord, PoolPressureRecord,
-    PoolReplayRequest, PoolTelemetryMetadata, PoolWorkerLifecycleRecord, RegionStats,
-    RequestRecord, RoutingConfig, ScheduledEvent, SessionConfig, SlaTierConfig, TraceFormat,
-    TracePlaybackSummary, TraceRequestConfig, TraceSourceConfig, TurnConfig, collect_regions,
-    hardware_speedup,
+    FLEET_TELEMETRY_SCHEMA_VERSION, FleetCausalStats, FleetLifecycleEvent, FleetParquetSummary,
+    FleetParquetTelemetrySummary, FleetParquetWriter, FleetPoolRunner, FleetPoolSnapshot,
+    FleetPoolStatus, FleetReplayer, FleetRouter, FleetRoutingPolicy, FleetSimConfig,
+    FleetSimOutput, FleetStepOutcome, FleetTelemetryCapture, FleetTimelineEvent, KvCacheConfig,
+    LinkConfig, ParallelismConfig, ParquetOutputFiles, ParquetStreamCounts, ParquetTraceStream,
+    PoolConfig, PoolEngineConfig, PoolGenerationRecord, PoolPressureRecord, PoolReplayRequest,
+    PoolTelemetryMetadata, PoolWorkerLifecycleRecord, RegionStats, RequestRecord, RoutingConfig,
+    ScheduledEvent, SessionConfig, SlaTierConfig, TraceFormat, TracePlaybackSummary,
+    TraceRequestConfig, TraceSourceConfig, TurnConfig, collect_regions, hardware_speedup,
+};
+pub use mcp::{FleetSimMcpServer, MCP_PROTOCOL_VERSION};
+pub use session::{
+    AgentActionRecord, LatencyQuantiles, MetricBucketSummary, OnlineFleetSession,
+    OnlineSessionOptions,
 };
 
 use std::path::Path;
@@ -35,7 +42,7 @@ use std::sync::Arc;
 
 use anyhow::{Result, bail};
 
-fn local_pool_runner(config: &FleetSimConfig) -> Result<Option<Arc<dyn FleetPoolRunner>>> {
+pub(crate) fn local_pool_runner(config: &FleetSimConfig) -> Result<Option<Arc<dyn FleetPoolRunner>>> {
     match config.routing.local_router.as_str() {
         "" | "kv_router" => Ok(Some(Arc::new(DynamoKvPoolRunner))),
         "round_robin" => Ok(None),

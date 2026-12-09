@@ -909,3 +909,272 @@ fn asl_selector_inside_routing_policy_document_runs_in_fleet_sim() {
     assert_eq!(records["r0"].pool_id.as_deref(), Some("east-b"));
     assert_eq!(records["r1"].pool_id.as_deref(), Some("east-b"));
 }
+
+#[test]
+fn online_stepping_mcp_multi_point_asl_plan_change_budget_and_causality() {
+    use std::collections::BTreeMap;
+    use std::io::Cursor;
+
+    use dynamo_global_fleet_sim::{
+        FleetSimConfig, FleetSimMcpServer, OnlineFleetSession, OnlineSessionOptions,
+    };
+
+    let mut cfg_val = config(
+        vec![
+            virtual_pool(
+                "east-a",
+                "vp-a",
+                json!({ "hardware": "H200", "replicas": 2 }),
+                Some(8),
+            ),
+            virtual_pool(
+                "east-b",
+                "vp-b",
+                json!({ "hardware": "B200", "replicas": 1 }),
+                Some(8),
+            ),
+        ],
+        vec![],
+        vec![],
+        "affinity",
+    );
+    cfg_val["duration_ms"] = json!(0.0);
+    cfg_val["sla_tiers"] = json!([
+        { "tier": "realtime", "max_ttft_ms": 2000.0, "max_tpot_ms": 100.0, "target_goodrate": 0.95 },
+        { "tier": "interactive", "max_ttft_ms": 5000.0, "max_tpot_ms": 100.0, "target_goodrate": 0.90 }
+    ]);
+    cfg_val["routing_policy"] = json!({
+        "expr": "if(pool.vp == 'vp-a', pool.load, pool.load + 10.0)",
+        "selection": { "mode": "arg_min" }
+    });
+    cfg_val["requests"] = json!([
+        {
+            "request_id": "w1-0",
+            "arrival_ms": 10.0,
+            "model": "m",
+            "client_region": "east",
+            "sla_tier": "realtime",
+            "input_tokens": 512,
+            "output_tokens": 16,
+            "prefix_hashes": []
+        },
+        {
+            "request_id": "w2-0",
+            "arrival_ms": 1000.0,
+            "model": "m",
+            "client_region": "east",
+            "sla_tier": "realtime",
+            "input_tokens": 512,
+            "output_tokens": 16,
+            "prefix_hashes": []
+        },
+        {
+            "request_id": "w3-0",
+            "arrival_ms": 2000.0,
+            "model": "m",
+            "client_region": "east",
+            "sla_tier": "interactive",
+            "input_tokens": 512,
+            "output_tokens": 16,
+            "prefix_hashes": []
+        }
+    ]);
+
+    let cfg: FleetSimConfig = serde_json::from_value(cfg_val).expect("parse FleetSimConfig");
+    let out_dir = tempfile::tempdir().expect("tempdir");
+    let budget = BTreeMap::from([("H200".to_owned(), 2usize), ("B200".to_owned(), 2usize)]);
+    let session = OnlineFleetSession::new(
+        cfg,
+        OnlineSessionOptions {
+            output_dir: Some(out_dir.path().to_path_buf()),
+            gpu_budget: Some(budget),
+            actor: "test-agent".to_owned(),
+            progress_stderr: false,
+            ignore_config_events: false,
+        },
+    )
+    .expect("create OnlineFleetSession");
+
+    let mut server = FleetSimMcpServer::new(session);
+
+    let call = |srv: &mut FleetSimMcpServer, id: u64, method: &str, params: serde_json::Value| {
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        });
+        let reply = srv
+            .handle_message(&req.to_string())
+            .expect("expected response");
+        serde_json::from_str::<serde_json::Value>(&reply).expect("valid JSON-RPC response")
+    };
+
+    // 1. Handshake & tool listing.
+    let init = call(&mut server, 1, "initialize", json!({}));
+    assert_eq!(init["result"]["serverInfo"]["name"], "fleet-sim-mcp");
+    let list = call(&mut server, 2, "tools/list", json!({}));
+    let tools = list["result"]["tools"].as_array().expect("tools array");
+    assert_eq!(tools.len(), 8);
+
+    // Notification returns None.
+    assert!(
+        server
+            .handle_message(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+            .is_none()
+    );
+
+    // 2. Advance to t = 500ms: strict causality — ONLY w1-0 observed (never w2-0 @ 1000ms or w3-0 @ 2000ms).
+    let step1 = call(
+        &mut server,
+        3,
+        "tools/call",
+        json!({ "name": "advance_to", "arguments": { "until_ms": 500.0 } }),
+    );
+    assert_eq!(step1["result"]["isError"], false);
+    let s1 = &step1["result"]["structuredContent"];
+    assert_eq!(s1["step"]["completed_total"], 1);
+    assert_eq!(s1["window_metrics"]["by_pool"]["east-a"]["completed"], 1);
+    assert!(s1["window_metrics"]["by_pool"].get("east-b").is_none());
+
+    // 3. Dry-run validate_asl: catches unknown virtual pool & reports static inputs cleanly.
+    let bad_val = call(
+        &mut server,
+        4,
+        "tools/call",
+        json!({
+            "name": "validate_asl",
+            "arguments": {
+                "policy": { "expr": "if(pool.vp == 'vp-missing', 0.0, 1.0)" }
+            }
+        }),
+    );
+    assert_eq!(bad_val["result"]["structuredContent"]["valid"], false);
+    assert_eq!(
+        bad_val["result"]["structuredContent"]["unknown_virtual_pools"],
+        json!(["vp-missing"])
+    );
+
+    let good_val = call(
+        &mut server,
+        5,
+        "tools/call",
+        json!({
+            "name": "validate_asl",
+            "arguments": {
+                "policy": { "expr": "if(pool.vp == 'vp-b', pool.load, pool.load + 10.0)" }
+            }
+        }),
+    );
+    assert_eq!(good_val["result"]["structuredContent"]["valid"], true);
+    assert_eq!(
+        good_val["result"]["structuredContent"]["inputs"]["reads_affinity"],
+        false
+    );
+
+    // 4. Intervention #1 at t = 500ms: hot-swap ASL routing policy to prefer vp-b.
+    let swap = call(
+        &mut server,
+        6,
+        "tools/call",
+        json!({
+            "name": "apply_routing_update",
+            "arguments": {
+                "policy": {
+                    "expr": "if(pool.vp == 'vp-b', pool.load, pool.load + 10.0)",
+                    "selection": { "mode": "arg_min" }
+                },
+                "reason": "shift traffic from vp-a to vp-b"
+            }
+        }),
+    );
+    assert_eq!(swap["result"]["isError"], false);
+
+    // Advance to t = 1500ms: w2-0 (@ 1000ms) routes to east-b under the new ASL!
+    let step2 = call(
+        &mut server,
+        7,
+        "tools/call",
+        json!({ "name": "advance_to", "arguments": { "until_ms": 1500.0 } }),
+    );
+    assert_eq!(step2["result"]["isError"], false);
+    let s2 = &step2["result"]["structuredContent"];
+    assert_eq!(s2["step"]["completed_total"], 2);
+    assert_eq!(s2["window_metrics"]["by_pool"]["east-b"]["completed"], 1);
+
+    // 5. GPU budget enforcement: scaling east-b (B200) to 4 GPUs (> budget 2) is rejected!
+    let over_budget = call(
+        &mut server,
+        8,
+        "tools/call",
+        json!({
+            "name": "scale_pool",
+            "arguments": { "pool_id": "east-b", "replicas": 4 }
+        }),
+    );
+    assert_eq!(over_budget["result"]["isError"], true);
+    assert!(
+        over_budget["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("GPU budget exceeded")
+    );
+
+    // 6. Intervention #2 at t = 1500ms: within-budget plan_change replacing pools with `fast-b200` + ASL.
+    let plan = call(
+        &mut server,
+        9,
+        "tools/call",
+        json!({
+            "name": "apply_plan_change",
+            "arguments": {
+                "plan_id": "plan-v2",
+                "summary": "consolidate onto 2x B200 fast pool",
+                "pools": [
+                    {
+                        "id": "fast-b200",
+                        "virtual_pool_id": "vp-fast",
+                        "region": "east",
+                        "model": "m",
+                        "engine": { "hardware": "B200", "replicas": 2 }
+                    }
+                ],
+                "routing_policy": {
+                    "expr": "if(pool.vp == 'vp-fast', pool.load, reject)",
+                    "selection": { "mode": "arg_min" }
+                }
+            }
+        }),
+    );
+    assert_eq!(plan["result"]["isError"], false);
+    assert_eq!(plan["result"]["structuredContent"]["gpu_usage_by_sku"]["B200"], 2);
+
+    // 7. Finish via serve_io to verify stdio framing & Parquet + agent_actions.jsonl artifacts.
+    let finish_req = json!({
+        "jsonrpc": "2.0",
+        "id": 10,
+        "method": "tools/call",
+        "params": { "name": "finish", "arguments": {} }
+    });
+    let mut out_buf = Vec::new();
+    server
+        .serve_io(
+            Cursor::new(format!("{finish_req}\n").into_bytes()),
+            &mut out_buf,
+        )
+        .expect("serve_io finish");
+    let finish_resp: serde_json::Value =
+        serde_json::from_slice(&out_buf).expect("parse finish response");
+    assert_eq!(finish_resp["result"]["isError"], false);
+    let fin = &finish_resp["result"]["structuredContent"];
+    assert_eq!(fin["mode"], "parquet");
+    assert_eq!(fin["actions_taken"], 2);
+    assert_eq!(fin["cumulative_metrics"]["overall"]["completed"], 3);
+    assert_eq!(
+        fin["cumulative_metrics"]["by_pool"]["fast-b200"]["completed"],
+        1
+    );
+    assert!(out_dir.path().join("records.parquet").exists());
+    assert!(out_dir.path().join("summary.json").exists());
+    assert!(out_dir.path().join("agent_actions.jsonl").exists());
+}
