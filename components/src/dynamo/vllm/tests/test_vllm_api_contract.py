@@ -26,6 +26,7 @@ from __future__ import annotations
 import dataclasses
 import importlib
 import inspect
+import json
 from typing import get_args
 
 import pytest
@@ -254,4 +255,81 @@ def test_cache_group_metadata_has_the_kinds_cache_info_matches():
     assert not missing, (
         f"vLLM KVCacheSpecKind no longer has {sorted(missing)} — "
         "update dynamo.vllm.cache_info."
+    )
+
+
+def test_qwen_video_placeholder_target_matches_vllm(monkeypatch):
+    """The frontend predicts vLLM's Qwen3 video prompt from the placeholder that
+    the worker publishes. With Transformers 5.25 or newer, vLLM 0.35 replaces
+    the chat template's whole ``<|vision_start|><|video_pad|><|vision_end|>``,
+    while vLLM 0.34 replaced only ``<|video_pad|>``. A worker that kept the 0.34
+    rule published ``bare_video_token`` on vLLM 0.35, and the router then matched
+    no KV block of a frontend-decoded video. This test reads the video targets
+    from vLLM's own prompt updates."""
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    import transformers
+    from vllm.model_executor.models import qwen3_vl
+
+    from dynamo.vllm.multimodal_utils.models import qwen_video_routing
+
+    vision_start, video_pad, vision_end = 151652, 151656, 151653
+    hf_processor = object.__new__(transformers.Qwen3VLProcessor)
+    hf_processor.image_token_id = 151655
+    processor = object.__new__(qwen3_vl.Qwen3VLMultiModalProcessor)
+    processor.info = SimpleNamespace(
+        get_hf_processor=lambda **_: hf_processor,
+        get_image_processor=lambda **_: SimpleNamespace(merge_size=2),
+        get_tokenizer=lambda: None,
+        get_hf_config=lambda: SimpleNamespace(
+            video_token_id=video_pad,
+            vision_start_token_id=vision_start,
+            vision_end_token_id=vision_end,
+        ),
+    )
+    updates = processor._get_prompt_updates(None, {}, None)
+    video_targets = [
+        tuple(update.target) for update in updates if update.modality == "video"
+    ]
+    # vLLM tries the targets in order, so the first one decides the layout of a
+    # prompt that contains the chat template's wrapper.
+    expected = {
+        (vision_start, video_pad, vision_end): (
+            qwen_video_routing.QWEN_VIDEO_TARGET_WRAPPED
+        ),
+        (video_pad,): qwen_video_routing.QWEN_VIDEO_TARGET_BARE,
+    }[video_targets[0]]
+
+    monkeypatch.setattr(
+        qwen_video_routing,
+        "get_model_architecture",
+        lambda model_config: (
+            qwen3_vl.Qwen3VLForConditionalGeneration,
+            "Qwen3VLForConditionalGeneration",
+        ),
+    )
+    runtime_config = SimpleNamespace(set_engine_specific=Mock())
+    vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(
+                model_type="qwen3_vl",
+                architectures=["Qwen3VLForConditionalGeneration"],
+            ),
+            multimodal_config=SimpleNamespace(
+                mm_processor_kwargs=None,
+                get_video_pruning_spec=lambda: None,
+            ),
+        )
+    )
+    qwen_video_routing.publish_vllm_qwen_video_processor_contract(
+        runtime_config, vllm_config
+    )
+    runtime_config.set_engine_specific.assert_called_once()
+    key, payload = runtime_config.set_engine_specific.call_args.args
+    assert key == qwen_video_routing.VLLM_QWEN_VIDEO_PROCESSOR_CONTRACT_RUNTIME_KEY
+    published = json.loads(payload)["placeholder_target"]
+    assert published == expected, (
+        f"vLLM's first video target is {video_targets[0]}, so it replaces the "
+        f"{expected} placeholder, but the worker publishes {published}."
     )

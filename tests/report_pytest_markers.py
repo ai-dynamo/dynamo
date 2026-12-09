@@ -286,6 +286,8 @@ STUB_MODULES = [
     "vllm.logprobs",
     "vllm.lora",
     "vllm.lora.request",
+    "vllm.model_executor",
+    "vllm.model_executor.model_loader",
     "vllm.multimodal",
     "vllm.multimodal.cache",
     "vllm.multimodal.image",
