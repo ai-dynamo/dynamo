@@ -17,7 +17,6 @@ pytestmark = [
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
-# Folders that the root .dockerignore removes from the build context.
 EXCLUDED_DIRS = (
     "deploy/global-discovery-mcs",
     "deploy/helm/charts/platform/tests/upgrade-preflight/helm-upgrade",
@@ -53,8 +52,6 @@ def _is_build_context_copy() -> bool:
 
 def test_dockerignore_excludes_uncompiled_sources() -> None:
     if not _is_build_context_copy():
-        # Source tree: the rules exist, and no rule names a kept file or one
-        # of its folders.
         rules = {
             line.strip()
             for line in (REPO_ROOT / ".dockerignore").read_text().splitlines()
