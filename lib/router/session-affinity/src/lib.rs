@@ -122,31 +122,7 @@ pub trait AffinityReplicaSink: Send + Sync {
     fn publish(&self, session_id: &str, target: AffinityTarget, version: AffinityVersion);
 }
 
-/// Wire payload for replicated session-affinity bindings.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SessionAffinityUpdate {
-    pub session_id: String,
-    pub worker_id: u64,
-    pub dp_rank: Option<u32>,
-    pub sequence: u64,
-    pub writer_id: u64,
-}
-
-impl SessionAffinityUpdate {
-    pub fn target(&self) -> AffinityTarget {
-        AffinityTarget::new(self.worker_id, self.dp_rank)
-    }
-
-    pub fn version(&self) -> AffinityVersion {
-        AffinityVersion {
-            sequence: self.sequence,
-            writer_id: self.writer_id,
-        }
-    }
-}
-
-/// Predicate controlling whether a replicated worker ID is currently known locally.
-pub type WorkerAcceptFn = Arc<dyn Fn(u64) -> bool + Send + Sync>;
+use crate::wire::{SessionAffinityUpdate, SessionAffinityUpdateRef};
 
 /// Owns the [`StateSyncHandle`] attached to a [`SessionAffinity`] table.
 pub struct SessionAffinityReplicaHandle {
@@ -154,7 +130,7 @@ pub struct SessionAffinityReplicaHandle {
 }
 
 impl SessionAffinityReplicaHandle {
-    pub fn shutdown_now(&mut self) {
+    pub fn shutdown_now(&self) {
         self.handle.shutdown_now();
     }
 }
@@ -163,15 +139,6 @@ impl Drop for SessionAffinityReplicaHandle {
     fn drop(&mut self) {
         self.shutdown_now();
     }
-}
-
-#[derive(Serialize)]
-struct SessionAffinityUpdateRef<'a> {
-    session_id: &'a str,
-    worker_id: u64,
-    dp_rank: Option<u32>,
-    sequence: u64,
-    writer_id: u64,
 }
 
 struct HandleAffinitySink {
@@ -510,7 +477,7 @@ impl SessionAffinity {
         &self,
         bus: &dyn ReplicaBus,
         topic: impl Into<String>,
-        accept_worker: WorkerAcceptFn,
+        accept_worker: impl Fn(WorkerId) -> bool + Send + Sync + 'static,
     ) -> Result<Option<SessionAffinityReplicaHandle>, ReplicaBusError> {
         if self.inner.replica.get().is_some() {
             return Ok(None);
@@ -1305,7 +1272,7 @@ pub fn validate_dispatch_target(
 
 fn apply_bus_update(
     table: &SessionAffinity,
-    accept_worker: &WorkerAcceptFn,
+    accept_worker: &(impl Fn(WorkerId) -> bool + ?Sized),
     update: SessionAffinityUpdate,
 ) {
     table.observe_replica_sequence(update.sequence);
@@ -1707,11 +1674,11 @@ mod tests {
         let table_a = table();
         let table_b = table();
         let _handle_a = table_a
-            .attach_replica_bus(bus_a.as_ref(), topic, Arc::new(|_| true))
+            .attach_replica_bus(bus_a.as_ref(), topic, |_| true)
             .unwrap()
             .expect("attach A");
         let _handle_b = table_b
-            .attach_replica_bus(bus_b.as_ref(), topic, Arc::new(|worker_id| worker_id == 2))
+            .attach_replica_bus(bus_b.as_ref(), topic, |worker_id| worker_id == 2)
             .unwrap()
             .expect("attach B");
 
@@ -1749,5 +1716,54 @@ mod tests {
 
         drop(lease_a);
         drop(lease_unknown);
+    }
+
+    #[tokio::test]
+    async fn handle_affinity_sink_drops_full_and_closed_updates_without_panicking() {
+        use dynamo_state_sync_core::{
+            ReplicaChannel, ReplicaPublishError, ReplicaPublisher, ReplicaSubscriber,
+        };
+        use std::sync::atomic::AtomicBool;
+
+        struct RejectingBus {
+            closed: AtomicBool,
+        }
+
+        impl ReplicaBus for RejectingBus {
+            fn replica_id(&self) -> u64 {
+                77
+            }
+
+            fn open_channel(&self, _topic: &str) -> Result<ReplicaChannel, ReplicaBusError> {
+                let (_tx, rx) = tokio::sync::mpsc::channel(1);
+                let closed = self.closed.load(Ordering::Relaxed);
+                let publisher = ReplicaPublisher::new(77, move |_| {
+                    Err(if closed {
+                        ReplicaPublishError::Closed
+                    } else {
+                        ReplicaPublishError::Full
+                    })
+                });
+                Ok(ReplicaChannel::new(publisher, ReplicaSubscriber::new(rx)))
+            }
+        }
+
+        for closed in [false, true] {
+            let bus = RejectingBus {
+                closed: AtomicBool::new(closed),
+            };
+            let t = table();
+            let _handle = t
+                .attach_replica_bus(&bus, "session_affinity_events", |_| true)
+                .unwrap()
+                .expect("attach rejecting bus");
+            let init = initialize(&t);
+            let lease = init.commit(AffinityTarget::new(2, Some(0))).unwrap();
+            drop(lease);
+            assert_eq!(
+                t.query_target("s", None).unwrap(),
+                Some(AffinityTarget::new(2, Some(0)))
+            );
+        }
     }
 }

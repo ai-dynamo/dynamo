@@ -3855,7 +3855,6 @@ dependencies = [
  "dynamo-session-affinity",
  "dynamo-slot-tracker",
  "dynamo-state-sync",
- "dynamo-state-sync-core",
  "dynamo-telemetry",
  "dynamo-tokenizers",
  "dynamo-worker-selection",
