@@ -39,6 +39,7 @@ _ROUTER_SETTINGS = (
     "disk_cache_hit_weight",
     "use_kv_events",
     "router_replica_sync",
+    "wait_for_recovery",
     "router_track_active_blocks",
     "router_track_output_blocks",
     "router_assume_kv_reuse",
@@ -185,6 +186,7 @@ class KvRouterConfigBase(ConfigBase):
     router_temperature: float
     use_kv_events: bool
     router_replica_sync: bool
+    wait_for_recovery: bool
     router_track_active_blocks: bool
     router_track_output_blocks: bool
     router_assume_kv_reuse: bool
@@ -471,6 +473,19 @@ class KvRouterArgGroup(ArgGroup):
             ),
             arg_type=float,
             env=self.env,
+        )
+        add_negatable_bool_argument(
+            g,
+            flag_name="--wait-for-recovery",
+            env_var="DYN_ROUTER_WAIT_FOR_RECOVERY",
+            default=False,
+            dest="wait_for_recovery",
+            env=self.env,
+            help=(
+                "KV Router: Wait for recovery attempts from all recoverable worker ranks "
+                "before serving, for up to 600 seconds. "
+                "This is independent of the initial worker-discovery wait."
+            ),
         )
         add_negatable_bool_argument(
             g,
