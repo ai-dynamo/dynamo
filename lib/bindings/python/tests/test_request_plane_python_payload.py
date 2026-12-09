@@ -6,7 +6,7 @@ import contextlib
 
 import pytest
 
-from dynamo._core import InvalidArgument
+from dynamo._core import InvalidArgument, RouterMode
 
 pytestmark = [
     pytest.mark.gpu_0,
@@ -50,7 +50,8 @@ async def _generate(request, context):
 
 
 @pytest.fixture
-async def request_plane_client(runtime):
+async def request_plane_client(runtime, request):
+    """A client of the test endpoint, in the indirect param's `RouterMode` if any."""
     endpoint = runtime.endpoint("direct-python-msgpack.backend.generate")
     health_payload = {
         "kind": "normal",
@@ -60,7 +61,7 @@ async def request_plane_client(runtime):
     server_task = asyncio.ensure_future(
         endpoint.serve_endpoint(_generate, health_check_payload=health_payload)
     )
-    client = await endpoint.client()
+    client = await endpoint.client(router_mode=getattr(request, "param", None))
     try:
         await client.wait_for_instances()
         yield client
@@ -155,3 +156,69 @@ async def test_python_request_plane_plain_annotated_error_and_malformed_frames(
         with pytest.raises(error_type, match=message):
             async for _ in stream:
                 pass
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize("request_plane", ["tcp"], indirect=True)
+@pytest.mark.parametrize(
+    "request_plane_client",
+    [RouterMode.DeviceAwareWeighted],
+    ids=["device_aware_weighted_router"],
+    indirect=True,
+)
+async def test_every_client_routing_strategy(request_plane_client):
+    """Each routing method shares one request bridge. Pin, per method, the context
+    metadata, the annotated default, error mapping, and the `direct` destination.
+    `device_aware_weighted` needs a client built in that router mode, which the
+    other methods also serve."""
+    from dynamo.runtime import Context
+
+    client = request_plane_client
+    instance_id = client.instance_ids()[0]
+    payload = {"text": "hello", "tokens": [1, 2]}
+    routes = {
+        "round_robin": client.round_robin,
+        "random": client.random,
+        "device_aware_weighted": client.device_aware_weighted,
+        "direct": lambda request, **kwargs: client.direct(
+            request, instance_id, **kwargs
+        ),
+    }
+    for name, route in routes.items():
+        context = Context()
+        context.metadata["route"] = name
+        request = {
+            "kind": "normal",
+            "payload": payload,
+            "expected_metadata": {"route": name},
+        }
+        responses = [
+            response async for response in await route(request, context=context)
+        ]
+        assert [response.data() for response in responses] == [
+            payload,
+            {"annotated": payload},
+        ], name
+
+        request = {"kind": "normal", "payload": payload}
+        for annotated in (False, None):
+            responses = [
+                response async for response in await route(request, annotated=annotated)
+            ]
+            assert responses == [payload, {"annotated": payload}], (name, annotated)
+
+        stream = await route({"kind": "error"})
+        with pytest.raises(InvalidArgument, match="Invalid request"):
+            async for _ in stream:
+                pass
+
+    with pytest.raises(
+        Exception, match=f"instance_id={instance_id + 1} not found"
+    ) as exc_info:
+        await client.direct({"kind": "normal", "payload": payload}, instance_id + 1)
+    assert type(exc_info.value) is Exception
+
+    # The request converts at the call, before anything is awaited.
+    with pytest.raises(TypeError, match="unsupported type object"):
+        client.round_robin(object())
