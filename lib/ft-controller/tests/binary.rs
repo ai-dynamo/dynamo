@@ -29,7 +29,6 @@ fn base_args(world: &str, fake: &FakeWorld, ranks: &[u32]) -> Vec<String> {
         ("--wake-after", "100ms"),
         ("--wake-max-gap", "400ms"),
         ("--wake-timeout", "250ms"),
-        ("--checkin-timeout", "300ms"),
         ("--recovery-deadline", "5s"),
         ("--store-port-base", "40000"),
     ] {

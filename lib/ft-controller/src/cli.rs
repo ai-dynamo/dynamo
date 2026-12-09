@@ -88,26 +88,23 @@ pub struct Cli {
     #[arg(long, value_parser = humantime::parse_duration, default_value = "2s")]
     pub wake_timeout: Duration,
 
-    /// vLLM's round check-in timeout (10 s in 0.34.0). A round that no
-    /// survivor has taken up after this counts as lost, and a new round with
-    /// a new request id may follow.
-    #[arg(long, value_parser = humantime::parse_duration, default_value = "10s")]
-    pub checkin_timeout: Duration,
-
     /// Recovery rounds per incident before escalating.
     #[arg(long, default_value_t = 3)]
     pub max_rounds: u32,
 
-    /// Give up on a round that has not settled after this. Default: a round
-    /// may run until the recovery deadline.
+    /// Escalate when a round has not ended this long after it was sent: an
+    /// order a survivor has not taken up may still start, and one still in
+    /// flight has not ended, so no new round can safely follow. Default: a
+    /// round may run until the recovery deadline.
     #[arg(long, value_parser = humantime::parse_duration)]
     pub round_timeout: Option<Duration>,
 
     /// Escalate when the world is not recovered this long after the first
-    /// survivor fault, which is when vLLM's own recovery clock starts. Keep
-    /// it under vLLM's engine_recovery_timeout_sec (120 s). A fault that
-    /// clears before any round, with no rank that reported dead, stops it;
-    /// the next fault starts it again.
+    /// survivor fault, which is when vLLM's own recovery clock starts. A
+    /// rank that reports dead is no survivor, even if it reported a fault
+    /// first. Keep it under vLLM's engine_recovery_timeout_sec (120 s). A
+    /// fault that clears before any round, with no rank that reported dead,
+    /// stops it; the next fault starts it again.
     #[arg(long, value_parser = humantime::parse_duration, default_value = "110s")]
     pub recovery_deadline: Duration,
 
@@ -213,7 +210,6 @@ impl Cli {
             ("--wake-after", self.wake_after),
             ("--wake-max-gap", self.wake_max_gap),
             ("--wake-timeout", self.wake_timeout),
-            ("--checkin-timeout", self.checkin_timeout),
             ("--recovery-deadline", self.recovery_deadline),
             ("--escalate-timeout", self.escalate_timeout),
         ];
@@ -243,7 +239,6 @@ impl Cli {
                 unreachable_grace: self.unreachable_grace,
                 wake_after: self.wake_after,
                 wake_max_gap: self.wake_max_gap,
-                checkin_timeout: self.checkin_timeout,
                 max_rounds: self.max_rounds,
                 recovery_deadline: self.recovery_deadline,
             },
@@ -384,7 +379,6 @@ mod tests {
         assert_eq!(settings.poll_interval, Duration::from_millis(500));
         assert_eq!(settings.policy.unreachable_grace, Duration::from_secs(10));
         assert_eq!(settings.policy.wake_max_gap, Duration::from_secs(30));
-        assert_eq!(settings.policy.checkin_timeout, Duration::from_secs(10));
         assert_eq!(settings.policy.recovery_deadline, Duration::from_secs(110));
         assert_eq!(settings.round_timeout, None, "rounds run to the deadline");
         assert_eq!(settings.store_port_base, 29650);
@@ -523,6 +517,8 @@ mod tests {
         assert!(parse(&["--rank", "0=http://a:1", "--unreachable-grace", "ten"]).is_err());
         // Replaced by --unreachable-grace.
         assert!(parse(&["--rank", "0=http://a:1", "--dead-after", "10s"]).is_err());
+        // Removed: a new round follows only once every survivor's order ended.
+        assert!(parse(&["--rank", "0=http://a:1", "--checkin-timeout", "10s"]).is_err());
         assert!(parse(&[]).is_err(), "at least one --rank is required");
         // --state-dir is required unless --dry-run.
         assert!(Cli::try_parse_from(["x", "--world", "w", "--rank", "0=http://a:1"]).is_err());

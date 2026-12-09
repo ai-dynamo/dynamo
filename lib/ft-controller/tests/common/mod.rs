@@ -10,6 +10,8 @@
 //! - The front end keeps `ft_state`, `last_ft_request_id` and `ft_error` for
 //!   the last order. Every status the engine pushes replaces that entry and
 //!   drops them, so after a successful round only `healthy` is left.
+//! - The front end answers an order (202) before its recovery task takes it
+//!   up, which may happen late ([`FakeWorld::delay_next_order`]).
 //! - An order to an engine that is not `unhealthy` fails (`ft_state` failed,
 //!   reason in `ft_error`). An order while another one is in flight at the
 //!   same front end is rejected without any change to the status.
@@ -18,6 +20,11 @@
 //!   deleted. A check-in timeout, an invalid order or a store that cannot be
 //!   rebuilt fails the round and leaves the engine `unhealthy`. Only a failed
 //!   vote after check-in ends a scale_down with the engine `dead`.
+//! - An engine that takes its order up after the others gave the round up
+//!   passes check-in on their stale keys, then waits in the group rebuild,
+//!   where they take no part. vLLM waits there up to 1800 s by default, past
+//!   the engine's own 120 s recovery clock; the fake fails the vote after
+//!   `recovery_delay` instead, a short stand-in for that wait.
 //! - Only a scale_down that removes the store's host (the lowest live rank)
 //!   rebuilds the store, on the round's `dp_master_ip` and `dp_store_port`.
 //! - While an elastic-EP resize runs, and once a rank is retired, vLLM's
@@ -28,8 +35,9 @@
 //! Every controller mistake the fake can see (a reused request id, an order
 //! to a rank that is not a survivor or is unreachable, an order that removes
 //! a rank whose front end never reported `dead`, orders that differ between
-//! ranks, a missing store address, an order while another is in flight) is
-//! recorded in [`FakeWorld::violations`].
+//! ranks, a missing store address, an order while another is in flight or
+//! while an earlier order may still start) is recorded in
+//! [`FakeWorld::violations`].
 
 #![allow(dead_code)]
 
@@ -167,6 +175,11 @@ struct Engine {
     die_on_order: bool,
     /// The next order is lost before it reaches the engine.
     drop_next_order: bool,
+    /// The front end takes the next order up this long after answering it.
+    delay_next_order: Option<Duration>,
+    /// An order the front end answered but has not taken up yet: it may
+    /// still start.
+    pending: Option<String>,
     /// Every request id this rank received, across world restarts.
     request_ids: BTreeSet<String>,
     polls: u64,
@@ -184,6 +197,8 @@ impl Engine {
             exit_after_dead: false,
             die_on_order: false,
             drop_next_order: false,
+            delay_next_order: None,
+            pending: None,
             request_ids: BTreeSet::new(),
             polls: 0,
         }
@@ -221,6 +236,12 @@ struct World {
     faulted: bool,
     /// Check-ins per request id. Never deleted, like vLLM's keys.
     checkins: HashMap<String, BTreeSet<u32>>,
+    /// When each rank's part of a round failed in `run_round` (an invalid
+    /// order, a store that cannot be rebuilt, a check-in timeout or a failed
+    /// vote), per request id. The refusals in `World::start` (an engine that
+    /// is not `unhealthy`, `die_on_order`) are not recorded. A member that
+    /// gave a round up takes no part in its group rebuild.
+    failed: HashMap<String, BTreeMap<u32, Instant>>,
     first_order: HashMap<String, (String, Value)>,
     orders: Vec<Order>,
     wakes: Vec<Wake>,
@@ -256,6 +277,7 @@ impl FakeWorld {
             engines: (0..ranks).map(|rank| (rank, Engine::new())).collect(),
             faulted: false,
             checkins: HashMap::new(),
+            failed: HashMap::new(),
             first_order: HashMap::new(),
             orders: Vec::new(),
             wakes: Vec::new(),
@@ -361,6 +383,8 @@ impl FakeWorld {
             engine.exit_after_dead = false;
             engine.die_on_order = false;
             engine.drop_next_order = false;
+            engine.delay_next_order = None;
+            engine.pending = None;
         }
     }
 
@@ -382,6 +406,19 @@ impl FakeWorld {
     /// the engine never sees the order.
     pub fn drop_next_order(&self, rank: u32) {
         self.engine(rank, |engine| engine.drop_next_order = true);
+    }
+
+    /// The rank's front end answers its next order at once (202), but takes
+    /// it up only `delay` later: vLLM's recovery task runs after the answer.
+    pub fn delay_next_order(&self, rank: u32, delay: Duration) {
+        self.engine(rank, |engine| engine.delay_next_order = Some(delay));
+    }
+
+    /// When the rank's part of round `request_id` failed in `run_round`, if
+    /// it did. A refusal when the order was taken up (`World::start`) is not
+    /// recorded, so it gives `None`.
+    pub fn failed_at(&self, rank: u32, request_id: &str) -> Option<Instant> {
+        self.lock().failed.get(request_id)?.get(&rank).copied()
     }
 
     pub fn orders(&self) -> Vec<Order> {
@@ -552,21 +589,44 @@ async fn apply(State(front): State<Front>, Json(body): Json<Value>) -> StatusCod
     {
         return StatusCode::BAD_REQUEST;
     }
-    let accepted = front
+    let take = front
         .world
         .lock()
         .unwrap()
         .receive(rank, &request_id, &instruction, &params);
-    if accepted {
-        tokio::spawn(run_round(
-            front.world.clone(),
-            rank,
-            request_id,
-            instruction,
-            params,
-        ));
+    match take {
+        Take::Now => {
+            tokio::spawn(run_round(
+                front.world.clone(),
+                rank,
+                request_id,
+                instruction,
+                params,
+            ));
+        }
+        Take::Later(delay) => {
+            let world = front.world.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(delay).await;
+                let started = world.lock().unwrap().start(rank, &request_id, &instruction);
+                if started {
+                    run_round(world, rank, request_id, instruction, params).await;
+                }
+            });
+        }
+        Take::Never => {}
     }
     StatusCode::ACCEPTED
+}
+
+/// When the front end's recovery task takes an order up.
+enum Take {
+    /// At once, and the engine works on it.
+    Now,
+    /// This long after the 202 answer.
+    Later(Duration),
+    /// Never: the order was lost, or rejected at once.
+    Never,
 }
 
 fn removed_ranks(params: &Value) -> BTreeSet<u32> {
@@ -600,10 +660,12 @@ impl World {
         self.members.first().copied()
     }
 
-    /// Records an order, checks it for controller mistakes and applies the
-    /// front end's rules. True when the engine starts working on it.
-    fn receive(&mut self, rank: u32, id: &str, instruction: &str, params: &Value) -> bool {
-        let dropped = std::mem::take(&mut self.engines.get_mut(&rank).unwrap().drop_next_order);
+    /// Records an order as its front end receives it and checks it for
+    /// controller mistakes. Returns when the front end takes it up.
+    fn receive(&mut self, rank: u32, id: &str, instruction: &str, params: &Value) -> Take {
+        let engine = self.engines.get_mut(&rank).unwrap();
+        let dropped = std::mem::take(&mut engine.drop_next_order);
+        let delay = engine.delay_next_order.take();
         self.orders.push(Order {
             rank,
             request_id: id.to_string(),
@@ -663,15 +725,41 @@ impl World {
             self.violations.push(format!(
                 "order {id} sent to rank {rank} while round {other} is in flight there"
             ));
-            return false;
+            return Take::Never;
+        }
+        // Either order may now start first, and both rounds race here.
+        if let Some(other) = self.engines[&rank].pending.clone() {
+            self.violations.push(format!(
+                "order {id} sent to rank {rank} while its order of round {other} may still start"
+            ));
         }
         if dropped {
+            return Take::Never;
+        }
+        if let Some(delay) = delay {
+            self.engines.get_mut(&rank).unwrap().pending = Some(id.to_string());
+            return Take::Later(delay);
+        }
+        if self.start(rank, id, instruction) {
+            Take::Now
+        } else {
+            Take::Never
+        }
+    }
+
+    /// The front end takes the order up (vLLM's `handle_fault`), then the
+    /// engine (`handle_command`). True when the engine starts working on it.
+    fn start(&mut self, rank: u32, id: &str, instruction: &str) -> bool {
+        let engine = self.engines.get_mut(&rank).unwrap();
+        if engine.pending.as_deref() == Some(id) {
+            engine.pending = None;
+        }
+        // vLLM's rules: the front end rejects the order while another one is
+        // in flight, without touching the status; otherwise it marks it in
+        // flight, and the engine takes it only from `unhealthy`.
+        if engine.in_flight().is_some() {
             return false;
         }
-
-        // vLLM's rules: the front end marks the order in flight, then the
-        // engine takes it only from `unhealthy`.
-        let engine = self.engines.get_mut(&rank).unwrap();
         if engine.die_on_order {
             engine.push(Status::Dead);
             engine.set_ft(
@@ -693,8 +781,14 @@ impl World {
         true
     }
 
-    /// The order failed before the vote: the engine stays as it is.
+    /// The engine's part of round `id` failed: the front end records it, and
+    /// the engine's status stays as it is.
     fn fail(&mut self, rank: u32, id: &str, error: String) {
+        self.failed
+            .entry(id.to_string())
+            .or_default()
+            .entry(rank)
+            .or_insert_with(Instant::now);
         self.engines
             .get_mut(&rank)
             .unwrap()
@@ -788,8 +882,15 @@ async fn run_round(world: Shared, rank: u32, id: String, instruction: String, pa
 
     tokio::time::sleep(timing.recovery_delay).await;
     let mut world = world.lock().unwrap();
-    // Every survivor votes on the outcome over the rebuilt group.
-    if expected.iter().any(|&member| world.is_gone(member)) {
+    // Every survivor votes on the outcome over the rebuilt group. A member
+    // that is gone, or that gave the round up before this engine checked in
+    // (on stale keys; vLLM then waits in the rebuild, see the module doc),
+    // takes no part in the rebuild, so the vote fails.
+    let member_gave_up = world
+        .failed
+        .get(&id)
+        .is_some_and(|failed| failed.keys().any(|member| expected.contains(member)));
+    if member_gave_up || expected.iter().any(|&member| world.is_gone(member)) {
         if scale_down {
             // Terminal: vLLM requires a full restart.
             world.engines.get_mut(&rank).unwrap().push(Status::Dead);
@@ -820,7 +921,6 @@ pub fn settings(world: &str) -> Settings {
             unreachable_grace: ms(400),
             wake_after: ms(100),
             wake_max_gap: ms(400),
-            checkin_timeout: ms(300),
             max_rounds: 3,
             recovery_deadline: Duration::from_secs(5),
         },

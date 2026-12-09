@@ -52,7 +52,9 @@ pub struct RoundRecord {
     /// round's survivors and store no longer describe it.
     #[serde(default)]
     pub escalated: bool,
-    /// The controller saw this round recover the world. The record is
+    /// A controller saw the world recover after this round: the controller
+    /// that sent it, or a restarted controller that saw every member healthy
+    /// (the round took effect, or the world was restarted). The record is
     /// written before the orders go out, so until then the engines may still
     /// count the removed ranks as members.
     #[serde(default)]

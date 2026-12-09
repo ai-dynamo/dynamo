@@ -43,9 +43,10 @@ pub const ESCALATED_EXIT_CODE: u8 = 3;
 pub const MAX_DURATION: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// The world contradicts the controller's configuration: for example a front
-/// end serves another rank's engine, or a `--rank` names a rank the last
-/// round removed. Restarting the world would not help; the configuration
-/// must be fixed. The binary exits with code 2.
+/// end serves another rank's engine, or `--rank` does not list exactly the
+/// survivors of the last round, unless an escalation followed that round.
+/// Restarting the world would not help; the configuration must be fixed. The
+/// binary exits with code 2.
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
 pub struct ConfigError(pub String);
@@ -56,8 +57,9 @@ pub struct Settings {
     pub world: String,
     pub poll_interval: Duration,
     pub policy: Policy,
-    /// Give up on one round after this. `None`: a round may run until the
-    /// incident's recovery deadline.
+    /// Longest time one round may run; a round that has not ended by then
+    /// escalates. `None`: a round may run until the incident's recovery
+    /// deadline.
     pub round_timeout: Option<Duration>,
     /// Send `{"abort": true}` with retry rounds. vLLM 0.34.0 ignores it.
     pub retry_abort: bool,
@@ -84,7 +86,6 @@ impl Settings {
             ),
             ("policy.wake_after", Some(self.policy.wake_after)),
             ("policy.wake_max_gap", Some(self.policy.wake_max_gap)),
-            ("policy.checkin_timeout", Some(self.policy.checkin_timeout)),
             (
                 "policy.recovery_deadline",
                 Some(self.policy.recovery_deadline),
@@ -342,18 +343,43 @@ impl Controller {
             // runs with all its ranks and its original store again.
             return Ok(store);
         }
-        let gone: Vec<u32> = self
+        // Every round goes to the --rank list, and vLLM's check-in waits for
+        // every survivor: a survivor left out would never get an order, so
+        // no round could recover the world.
+        let extra: Vec<u32> = self
             .ranks
             .keys()
             .copied()
             .filter(|rank| !record.survivors.contains(rank))
             .collect();
-        if !gone.is_empty() {
+        let missing: Vec<u32> = record
+            .survivors
+            .iter()
+            .copied()
+            .filter(|rank| !self.ranks.contains_key(rank))
+            .collect();
+        if !extra.is_empty() || !missing.is_empty() {
+            let mut wrong = Vec::new();
+            if !extra.is_empty() {
+                wrong.push(format!(
+                    "lists ranks {extra:?}, which are not survivors of that round"
+                ));
+            }
+            if !missing.is_empty() {
+                wrong.push(format!(
+                    "leaves out members {missing:?}, which every round must reach"
+                ));
+            }
             return Err(ConfigError(format!(
-                "--rank lists ranks {gone:?}, which are not members of world {} any more: its last round {} (recorded {}) left survivors {:?}. \
-                 Drop them from --rank. If the world was restarted with all its ranks since, delete its round record ({}.round.json in --state-dir) first; \
+                "the last round {} of world {} (recorded {}) left survivors {:?}, and --rank must list exactly those, but it {}. \
+                 If the world was restarted since, delete its round record ({}.round.json in --state-dir) first; \
                  if that round never recovered the world, restart the whole world and delete the record",
-                record.world, record.request_id, record.sent_at, record.survivors, record.world
+                record.request_id,
+                record.world,
+                record.sent_at,
+                record.survivors,
+                wrong.join(", and "),
+                record.world
             )));
         }
         // After a store round, every round must carry a store address.
@@ -893,7 +919,7 @@ impl Runner {
                     rank,
                     %request_id,
                     %error,
-                    "order may not have arrived; it is not resent"
+                    "order may not have arrived; it is not resent, and no new round follows until every survivor's order of this round has ended"
                 ),
             }
         }
@@ -1037,13 +1063,39 @@ impl Runner {
 
     /// Every member is healthy, so the last round of an earlier controller
     /// took effect (or the world was restarted): rounds may follow again.
+    /// The round record says so too, as after a recovery this controller saw,
+    /// so a controller restarted during a later fault sends rounds instead of
+    /// escalating. A dry run writes nothing.
     fn confirm_last_round(&mut self) {
-        if let Some(last) = self.unconfirmed.take() {
-            info!(
+        let Some(last) = self.unconfirmed.take() else {
+            return;
+        };
+        info!(
+            phase = "watch",
+            request_id = %last.request_id,
+            removed = ?last.removed,
+            "every rank is healthy, so the last round took effect"
+        );
+        if self.settings.dry_run {
+            return;
+        }
+        let marked = match self.rounds.last() {
+            Ok(Some(record)) if record.request_id == last.request_id && !record.recovered => {
+                self.rounds.save(&RoundRecord {
+                    recovered: true,
+                    ..record
+                })
+            }
+            // Already marked, or another round's record: leave it alone.
+            Ok(_) => Ok(()),
+            Err(error) => Err(error),
+        };
+        if let Err(error) = marked {
+            error!(
                 phase = "watch",
                 request_id = %last.request_id,
-                removed = ?last.removed,
-                "every rank is healthy, so the last round took effect"
+                error = %format!("{error:#}"),
+                "cannot mark the round record as recovered; a restarted controller escalates instead of sending a round until it sees every rank healthy"
             );
         }
     }
@@ -1126,7 +1178,6 @@ mod tests {
                 unreachable_grace: 10 * S,
                 wake_after: 2 * S,
                 wake_max_gap: 30 * S,
-                checkin_timeout: 10 * S,
                 max_rounds: 3,
                 recovery_deadline: 110 * S,
             },

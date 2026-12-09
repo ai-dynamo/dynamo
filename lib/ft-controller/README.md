@@ -43,7 +43,9 @@ controller polls once per `--call-timeout`.
 3. **Start the clock.** The recovery deadline (`--recovery-deadline`) runs
    from the first survivor that reports anything but `healthy`, the moment
    vLLM's own recovery clock (`engine_recovery_timeout_sec`, 120 s) starts.
-   An unreachable rank never starts it. While no survivor reports a fault,
+   An unreachable rank never starts it, and neither does a rank that
+   reports `dead`, even if it reported `diagnosing` or `unhealthy` on its
+   way: it is no survivor. While no survivor reports a fault,
    for example because the controller lost contact with some ranks or with
    all of them, nothing escalates: the controller keeps waking healthy
    survivors and, once the incident has lasted `--recovery-deadline`
@@ -88,18 +90,22 @@ controller polls once per `--call-timeout`.
    instruction and request id go to every survivor at once
    (`POST {base}/v1/fault_tolerance/apply`), each exactly once.
 7. **Judge.** Polling continues until every survivor is `healthy` again
-   (recovered), the round fails in a way that allows another round (every
-   survivor is `unhealthy` and idle again: an order was refused or failed,
-   or no survivor took the round up within `--checkin-timeout` because the
-   orders were lost), or something fatal happens. A round may run until the
-   recovery deadline; `--round-timeout` caps it. The round's end is fixed
-   before it is recorded (the record's `not_after`), and the round is timed
-   from when the orders go out: a slow disk can shorten a round, never
-   extend it, and a round whose end passes while it is recorded is not
-   sent.
+   (recovered), every survivor's order has ended without success (failed:
+   its front end refused the order, or the survivor reports that it failed
+   this round), or something fatal happens. vLLM answers an order before
+   its recovery task starts, so a survivor that is still `unhealthy` and
+   idle may start its order at any time: the controller keeps waiting, and
+   never sends a new round while any part of the round can still start. A
+   round may run until the recovery deadline; `--round-timeout` caps it. A
+   round that has not ended by then escalates, even when no survivor took
+   it up. The round's end is fixed before it is recorded (the record's
+   `not_after`), and the round is timed from when the orders go out: a slow
+   disk can shorten a round, never extend it, and a round whose end passes
+   while it is recorded is not sent.
 8. **Recovered:** the removed ranks leave the membership and the controller
    keeps watching. **Failed:** a new round with a new request id, within
-   `--max-rounds` and the deadline. **Fatal:** escalate.
+   the deadline; once `--max-rounds` rounds have failed, the controller
+   escalates at once, whatever the survivors report. **Fatal:** escalate.
 
 The controller escalates when no survivor is left (every rank reported
 `dead`), vLLM reports a fault while a rank has been unreachable for
@@ -107,10 +113,13 @@ The controller escalates when no survivor is left (every rank reported
 stays unreachable for `--unreachable-grace`), the evidence conflicts (a rank
 that reported `dead` answers again; a round recovers some survivors and
 fails on others; a survivor works on, or finished, a round this controller
-did not send), the round budget is spent, the recovery deadline passes, a
-round cannot be recorded or its end passes while it is recorded (it is then
-never sent), or, after a restart, a round is due while no controller saw the
-last round that removed ranks recover the world (see Restarts).
+did not send), a round has not ended when its time runs out (an order a
+survivor has not taken up may still start, and one still in flight has not
+ended, so no new round can safely follow), the round budget is spent, the
+recovery deadline passes, a round cannot be recorded or its end passes
+while it is recorded (it is then never sent), or, after a restart, a round
+is due while no controller saw the last round that removed ranks recover
+the world (see Restarts).
 
 ## vLLM prerequisites
 
@@ -160,7 +169,10 @@ The GPU world must be set up as follows, or recovery cannot work:
   shows in the status: `ft_state` `failed`, the reason in `ft_error` (for
   example `status is HEALTHY`). A second order while one is in flight at the
   same front end is rejected without any change to the status, so the
-  controller never sends one: it waits until the round has settled.
+  controller never sends one: it waits until the round has ended.
+- The front end answers an order (202) before its recovery task takes it
+  up. Until a survivor shows the order (`ft_state` `recovering`, or
+  `failed` with the round's `last_ft_request_id`), it may still start.
 - The front end keeps `ft_state`, `last_ft_request_id` and `ft_error` only
   until the engine pushes a new status. After a successful round a survivor
   reports plain `healthy`.
@@ -177,9 +189,17 @@ The GPU world must be set up as follows, or recovery cannot work:
   store round takes the next one.
 - A check-in timeout or an invalid order (for example a missing store
   address) fails the round before the survivors vote, and they stay
-  `unhealthy` with `ft_state` `failed`, so a new round may follow. A failure
-  after check-in fails the vote: a `retry` leaves the survivors `unhealthy`,
-  but a `scale_down` turns them `dead` (vLLM requires a full restart).
+  `unhealthy` with `ft_state` `failed`, so a new round may follow once every
+  survivor's order has ended. A failure after check-in fails the vote: a
+  `retry` leaves the survivors `unhealthy`, but a `scale_down` turns them
+  `dead` (vLLM requires a full restart). A survivor that takes its order up
+  after the others timed out passes check-in on their keys, then waits in
+  the group rebuild for ranks that gave the round up. With vLLM's default
+  timeouts that wait lasts up to 1800 s (the DP store's timeout; only the
+  lowest live rank gives up sooner, with a short
+  `cpu_distributed_timeout_seconds`), longer than the survivor's own 120 s
+  recovery clock. So it reports `recovering`, and the round escalates when
+  its time runs out. A lost order ends the same way.
 - vLLM never kills another rank's process. A survivor that is not healthy
   again `engine_recovery_timeout_sec` (120 s by default) after its own fault
   exits. Keep `--recovery-deadline` below that.
@@ -218,9 +238,8 @@ and so on.
 | `--wake-after` | `2s` | Wake survivors still healthy this long after the fault |
 | `--wake-max-gap` | `30s` | Longest gap between two wakes of one rank |
 | `--wake-timeout` | `2s` | Timeout of a wake request |
-| `--checkin-timeout` | `10s` | vLLM's check-in timeout; a round no survivor took up after this is lost |
 | `--max-rounds` | `3` | Rounds per incident before escalating |
-| `--round-timeout` | none | Give up on a round after this; by default it may run until the recovery deadline |
+| `--round-timeout` | none | Escalate if a round has not ended after this; by default it may run until the recovery deadline |
 | `--recovery-deadline` | `110s` | Escalate if not recovered this long after the first survivor fault |
 | `--retry-abort` | off | Send `{"abort": true}` with retry rounds (vLLM 0.34.0 ignores it) |
 | `--state-dir DIR` | required unless `--dry-run` | Epoch and last round record |
@@ -247,20 +266,22 @@ at most one day.
   filesystem cannot sync directories, in case an earlier start stopped
   before it could. The record is written before any
   order is sent; a round that cannot be recorded is not sent and the
-  controller escalates. Once the round recovers the world, `recovered` is
-  set.
+  controller escalates. Once the round recovers the world, or a restarted
+  controller sees every rank healthy (see Restarts), `recovered` is set.
 - **Restarts.** A restarted controller starts a new epoch and continues the
   store port sequence after `next_store_port`, so ports never repeat while
   the record is kept. If the last round was not followed by an escalation,
-  the world runs with that round's survivors: `--rank` may list only
-  those (anything else exits with code 2 and names the ranks), and if that
-  round carried a store address, every later round carries one too. The
-  record is written before the orders go out. So if that round removed
-  ranks and the controller stopped before the round recovered the world
-  (`recovered` is false), the removal may not have been applied: the
-  engines may still count the removed ranks as members. A restarted
-  controller then escalates instead of sending a round, until it has seen
-  every rank healthy, which shows that the round took effect. After an
+  the world runs with that round's survivors: `--rank` must list exactly
+  those, because every round must reach every survivor (anything else
+  exits with code 2 and names the listed ranks that are not survivors and
+  the survivors left out), and if that round carried a store address,
+  every later round carries one too. The record is written before the
+  orders go out. So if that round removed ranks and the controller stopped
+  before the round recovered the world (`recovered` is false), the removal
+  may not have been applied: the engines may still count the removed ranks
+  as members. A restarted controller then escalates instead of sending a
+  round, until it has seen every rank healthy, which shows that the round
+  took effect; it then sets `recovered` (a dry run writes nothing). After an
   escalation (`escalated` is true) the supervisor restarts the whole world,
   so any `--rank` list is accepted and the store is back on the lowest rank.
   To protect a world that was restarted some other way, delete
@@ -282,7 +303,8 @@ at most one day.
 - **Exit codes.** 0 after SIGINT or SIGTERM, 1 when the controller itself
   fails (for example an unreadable state directory), 2 for bad arguments or
   a world that contradicts them (an engine id that is not its rank, a
-  `--rank` the last round removed), 3 after an escalation. A dry run never
+  `--rank` list that is not exactly the last round's survivors unless an
+  escalation followed that round), 3 after an escalation. A dry run never
   exits with code 3.
 - **Recovery summary.** After each recovery the controller prints one line
   on stdout:
@@ -351,8 +373,10 @@ controller over real HTTP against a fake vLLM front end per rank (axum). The
 fake follows vLLM 0.34.0: the status machine, the check-in rule (scaled down
 from 10 s), failures before the vote that leave survivors `unhealthy`, status
 pushes that replace the front end's entry, the rejection of a second order
-in flight, store rebuilds, idle engines, lost orders, lost contact, and the
-503 answers of vLLM's elastic-EP resize gate. It records every controller
-mistake it can see, including an order that removes a rank whose front end
-never reported `dead`. `tests/binary.rs` runs the binary itself. Timeouts
+in flight, store rebuilds, idle engines, lost orders, orders taken up late
+(after the 202 answer), lost contact, and the 503 answers of vLLM's
+elastic-EP resize gate. It records every controller mistake it can see,
+including an order that removes a rank whose front end never reported
+`dead`, and an order sent while an earlier one may still start.
+`tests/binary.rs` runs the binary itself. Timeouts
 are scaled down to milliseconds, so the whole suite runs in a few seconds.
