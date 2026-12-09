@@ -71,7 +71,6 @@ impl TritonEngineOptions {
     }
 }
 
-/// What options that name neither endpoint are refused with.
 pub(crate) fn no_endpoint() -> DynamoError {
     invalid_argument(
         "at least one of `grpc_endpoint` and `http_endpoint` is required (`--grpc` and `--http` on the sidecar)",
