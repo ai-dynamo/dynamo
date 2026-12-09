@@ -39,10 +39,10 @@ name, or omit the field if the default runtime provides GPU support.
 
 The multi-GPU example uses tensor and expert parallelism across eight GPUs.
 Both examples are adapted from [Snapshot's framework recipes](https://github.com/ai-dynamo/snapshot/pull/456).
-Dynamo retains the KV cache during TensorRT-LLM capture; the GLM configuration
-limits its allocation to 10% of free GPU memory. The standalone recipe instead
-releases KV before capture, so its artifact sizes and restore timings do not
-apply to this adaptation.
+Dynamo puts the TensorRT-LLM KV cache to sleep before capture and wakes it
+after restore. The GLM configuration allocates 10% of free GPU memory to the
+cache. DeepSeek V4.1 Flash requires the CSA2 cache manager, which does not
+support KV cache sleep in TensorRT-LLM 1.4.0rc5.
 
 Set `RELEASE_VERSION` to your chosen published [Dynamo release](https://github.com/ai-dynamo/dynamo/releases),
 without the leading `v`. Use the same value for the
@@ -85,7 +85,9 @@ before capturing, especially if you retain multiple artifacts.
 For a test installation, enable the bundled Snapshot chart and the Dynamo
 integration together. The platform chart selects the matching Snapshot version;
 no separate Snapshot version is needed. For an external Snapshot installation,
-upgrade Snapshot to 0.3.2 or later before upgrading Dynamo.
+upgrade Snapshot to 0.3.2 or later before upgrading Dynamo. For bundled
+Snapshot 0.2.0 installations with custom timeouts, follow the
+[upgrade procedure](#upgrade-from-snapshot-020) before running Helm.
 
 ```bash
 helm upgrade --install dynamo-platform \
@@ -108,11 +110,7 @@ For an existing platform release, use its name, namespace, and version.
 `--reset-then-reuse-values`, which needs Helm v3.14 or later, preserves the
 settings you set and takes the chart defaults from the new version. Plain
 `--reuse-values` would carry over the previous chart's defaults, including
-Snapshot timeout keys that newer Snapshot charts refuse. If you set
-`snapshot.config.checkpoint.checkpointTimeoutSeconds` or
-`snapshot.config.restore.restoreTimeoutSeconds` yourself, rename them to
-`snapshot.config.checkpoint.timeoutSeconds` and
-`snapshot.config.restore.timeoutSeconds`. The Snapshot chart creates an RWX
+Snapshot timeout keys that newer Snapshot charts refuse. The Snapshot chart creates an RWX
 artifact PVC; use `snapshot.storage.pvc` values to customize its size or reuse an
 existing claim. See [Snapshot storage configuration](https://github.com/ai-dynamo/snapshot/blob/main/docs/operate/configure-storage.md).
 
@@ -252,10 +250,31 @@ for reuse and retention rules.
 
 ## Upgrade from Snapshot 0.2.0
 
+If you explicitly set either Snapshot timeout in a bundled 0.2.0 installation,
+export the release's user-supplied values before upgrading. Use your platform
+release name and namespace.
+
+```bash
+helm get values dynamo-platform -n "$PLATFORM_NAMESPACE" -o yaml > platform-overrides.yaml
+```
+
+In the exported file, rename each legacy key that is present and keep its value.
+
+| Legacy key | New key |
+| --- | --- |
+| `snapshot.config.checkpoint.checkpointTimeoutSeconds` | `snapshot.config.checkpoint.timeoutSeconds` |
+| `snapshot.config.restore.restoreTimeoutSeconds` | `snapshot.config.restore.timeoutSeconds` |
+
+Run the platform upgrade command above with `--reset-values -f platform-overrides.yaml`
+in place of `--reset-then-reuse-values`. This loads the new chart defaults and
+your edited overrides. Reusing the old release values would reintroduce the
+legacy keys, which Snapshot 0.3.2 rejects.
+
 The 0.3 series requires checkpoints to record security labels before restoring
 into a container with an AppArmor or SELinux profile. Snapshot 0.2.0 did not
 record these labels. The Dynamo operator requires new snapshots after the
-upgrade to Snapshot 0.3.2.
+upgrade to Snapshot 0.3.2. Update the worker images in existing DGDs to the
+matching Dynamo release so new captures include the restore environment reader.
 
 - Automatic captures are taken again after the operator upgrade. Until the new
   capture is ready, a component with `startupPolicy: WaitForCheckpoint` has zero
