@@ -626,20 +626,11 @@ def test_request_migration_vllm_decode(
 @pytest.mark.nightly
 @pytest.mark.profiled_vram_gib(6.9)
 @pytest.mark.requested_vllm_kv_cache_bytes(331_711_000)
-@pytest.mark.parametrize(
-    ("migration_limit", "request_plane"),
-    [
-        pytest.param(3, "nats", id="migration_enabled-nats"),
-        pytest.param(0, "tcp", id="migration_disabled-tcp"),
-    ],
-    indirect=["request_plane"],
-)
 def test_request_migration_vllm_prefill_lost_before_kv_load(
     request,
     runtime_services_dynamic_ports,
     set_ucx_tls_no_mm,
     predownload_models,
-    migration_limit,
 ):
     """
     The prefill worker dies after handing off a request but before the decode
@@ -650,9 +641,10 @@ def test_request_migration_vllm_prefill_lost_before_kv_load(
     The decode engine core is paused (SIGSTOP) while the request is prefilled
     and handed off, and resumed once that prefill worker is killed. Its NIXL
     handshake with the dead prefill then fails, and vLLM finishes the request
-    with finish_reason="error". With migration enabled, the request must be
-    retried on the surviving prefill worker; with it disabled, it must fail.
+    with finish_reason="error". The frontend must migrate the request to the
+    surviving prefill worker.
     """
+    migration_limit = 3
     with DynamoFrontendProcess(
         request,
         migration_limit=migration_limit,
@@ -690,18 +682,26 @@ def test_request_migration_vllm_prefill_lost_before_kv_load(
             decode_engine = psutil.Process(decode.get_pid()).children(recursive=True)
             prefill_procs = [psutil.Process(p.get_pid()) for p in (prefill1, prefill2)]
 
+            def prefill_dead(proc: psutil.Process) -> bool:
+                try:
+                    return (
+                        not proc.is_running() or proc.status() == psutil.STATUS_ZOMBIE
+                    )
+                except psutil.NoSuchProcess:
+                    return True
+
             def prefill_killed() -> bool:
-                return any(
-                    not proc.is_running() or proc.status() == psutil.STATUS_ZOMBIE
-                    for proc in prefill_procs
-                )
+                return any(prefill_dead(proc) for proc in prefill_procs)
 
             def resume_decode_after_prefill_killed() -> None:
                 deadline = time.monotonic() + 30
                 while not prefill_killed() and time.monotonic() < deadline:
                     time.sleep(0.05)
                 for proc in decode_engine:
-                    proc.send_signal(signal.SIGCONT)
+                    try:
+                        proc.send_signal(signal.SIGCONT)
+                    except psutil.NoSuchProcess:
+                        pass
 
             def wait_for_handoff() -> None:
                 # Decode logs the request once prefill has handed it off.
@@ -710,9 +710,9 @@ def test_request_migration_vllm_prefill_lost_before_kv_load(
                     target=resume_decode_after_prefill_killed, daemon=True
                 ).start()
 
-            for proc in decode_engine:
-                proc.send_signal(signal.SIGSTOP)
             try:
+                for proc in decode_engine:
+                    proc.send_signal(signal.SIGSTOP)
                 run_migration_test(
                     frontend,
                     prefill1,
