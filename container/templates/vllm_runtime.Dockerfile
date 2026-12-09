@@ -562,6 +562,12 @@ RUN --mount=type=bind,source=./container/deps/requirements.vllm.txt,target=/tmp/
     rm -rf /opt/uv/cache
 {% endif %}
 
+{% if target not in ("dev", "local-dev") %}
+# AISim is installed with --no-deps; catch missing CLI and simulation dependencies.
+RUN aisimulate --version && \
+    {{ python_executable }} -c 'import dynamo.replay.simulation'
+{% endif %}
+
 # Remove the vLLM source tree shipped in the base image to avoid pytest
 # collection conflicts (duplicate conftest plugin registration) and stale
 # tool scripts referencing files not present in Dynamo's build context.

@@ -26,7 +26,10 @@ cryptography>=50.0.0
 # requires, at an older patch release. Pin it so the --no-deps install moves it
 # to the current patch release. dnspython has no required dependencies.
 dnspython==2.9.2
+durationpy==0.12
 imageio-ffmpeg>=0.6.0  # binary skipped per --no-binary directive at top of file
+# Dynamo is installed with --no-deps; its simulation stack imports kubernetes.
+kubernetes==32.0.1
 # Held at 0.5.6: 0.5.7.post1 moved the in-process adapter that vLLM's
 # LMCacheConnectorV1 imports and 0.5.8rc1 removed it. The CUDA image adapts 0.5.6
 # to vLLM 0.34 with deps/vllm/patch_lmcache.py; revisit both when an LMCache
@@ -46,8 +49,12 @@ lmcache==0.5.6
 # libcudart.so.12, so the floor has to name the CUDA 13 distribution. CUDA
 # only: stripped for the XPU and CPU images in vllm_runtime.Dockerfile.
 mooncake-transfer-engine-cuda13>=0.3.14,<0.4
+# AISim's data and plotting imports need these packages even for offline replay.
+narwhals==2.29.0
+oauthlib==4.0.1
 # The Dynamo wheel is installed with --no-deps, so list artifact dependencies here.
 opendal==0.47.10
+pandas<=3.0.6
 # The upstream vllm-openai image bundles pillow at an older release;
 # floor it so the --no-deps install moves it to the current release line.
 pillow>=13.0.0,<14
@@ -62,6 +69,8 @@ pillow>=13.0.0,<14
 # and the runtime templates; tests/dependencies/test_pynvvideocodec_spec.py
 # enforces that.
 pip==26.2.2
+plotly==7.2.0
+pyarrow<=25.0.1
 # The upstream vllm-openai base bundles pyasn1 at an older patch release. Floor
 # it so the --no-deps install moves it to the current patch line. pyasn1 has no
 # dependencies.
@@ -76,9 +85,11 @@ PyNvVideoCodec==2.2.4
 # Dynamo installs with --no-deps, so declare the shared image-cache client
 # explicitly instead of relying on LMCache's unbounded transitive dependency.
 redis>=6.2.0,<9.0.0
+requests-oauthlib==2.0.0
 # The upstream vllm-openai base installs uv as a Python distribution. Nothing on
 # the runtime path imports it; refresh it to the current release line. uv has no
 # dependencies.
 uv>=0.13.5,<0.14
+websocket-client==1.9.2
 yarl>=1.25.1,<2.0
 zstandard==0.25.0
