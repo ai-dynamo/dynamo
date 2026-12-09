@@ -690,8 +690,24 @@ async fn watch_hosted_policies(
     urls: &[&str],
     policy: impl Fn(&str) -> Arc<dyn ActionEngine> + Send + Sync + 'static,
 ) -> (DistributedRuntime, Arc<ModelManager>) {
+    watch_hosted_policies_with_router(namespace, urls, RouterConfig::default(), policy).await
+}
+
+async fn watch_hosted_policies_with_router(
+    namespace: &str,
+    urls: &[&str],
+    router_config: RouterConfig,
+    policy: impl Fn(&str) -> Arc<dyn ActionEngine> + Send + Sync + 'static,
+) -> (DistributedRuntime, Arc<ModelManager>) {
     let manager = Arc::new(ModelManager::new());
-    let drt = watch_hosted_policies_in(manager.clone(), namespace, urls, policy).await;
+    let drt = watch_hosted_policies_in_with_router(
+        manager.clone(),
+        namespace,
+        urls,
+        router_config,
+        policy,
+    )
+    .await;
     (drt, manager)
 }
 
@@ -700,6 +716,17 @@ async fn watch_hosted_policies_in(
     manager: Arc<ModelManager>,
     namespace: &str,
     urls: &[&str],
+    policy: impl Fn(&str) -> Arc<dyn ActionEngine> + Send + Sync + 'static,
+) -> DistributedRuntime {
+    watch_hosted_policies_in_with_router(manager, namespace, urls, RouterConfig::default(), policy)
+        .await
+}
+
+async fn watch_hosted_policies_in_with_router(
+    manager: Arc<ModelManager>,
+    namespace: &str,
+    urls: &[&str],
+    router_config: RouterConfig,
     policy: impl Fn(&str) -> Arc<dyn ActionEngine> + Send + Sync + 'static,
 ) -> DistributedRuntime {
     let runtime = Runtime::from_current().unwrap();
@@ -727,7 +754,7 @@ async fn watch_hosted_policies_in(
     let watcher = Arc::new(ModelWatcher::new(
         drt.clone(),
         manager,
-        RouterConfig::default(),
+        router_config,
         0,
         None,
         None,
@@ -778,7 +805,7 @@ async fn an_action_policy_is_served_through_the_router_the_watcher_builds() {
                 Some(Ok(session)) => break session,
                 // The router's own error for "not yet" has no type to match.
                 Some(Err(error)) => assert!(
-                    error.to_string().contains("no instances available"),
+                    error.to_string().contains("No workers available"),
                     "{error}"
                 ),
                 None => {}
@@ -951,4 +978,137 @@ async fn the_router_keeps_routing_to_a_hosted_policy_that_cancels_a_session() {
         sessions_sent_to_a_refusing_policy("direct-action-cancelled", BackendError::Cancelled, 8)
             .await;
     assert!(sent > 0, "the policy must stay in rotation");
+}
+
+struct NamedEchoPolicy {
+    label: &'static str,
+}
+
+#[async_trait]
+impl ActionEngine for NamedEchoPolicy {
+    async fn start(&self, _worker_id: u64) -> Result<EngineConfig, DynamoError> {
+        Ok(EngineConfig {
+            model: "policy".to_string(),
+            ..EngineConfig::default()
+        })
+    }
+
+    async fn generate(
+        &self,
+        frames: ManyIn<ActionFrame>,
+    ) -> Result<ManyOut<ActionResponse>, DynamoError> {
+        let context = frames.context();
+        let (frames, _) = frames.into_parts();
+        let frames = frames.take().expect("a session's frames are taken once");
+        let label = self.label;
+        let out = futures::stream::once(futures::future::ready(ActionResponse::from_data(
+            ActionFrame::text(label),
+        )))
+        .chain(frames.map(ActionResponse::from_data));
+        Ok(ResponseStream::new(Box::pin(out), context))
+    }
+
+    async fn cleanup(&self) -> Result<(), DynamoError> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn least_loaded_routes_action_sessions_to_idle_policy_until_active_session_closes() {
+    let router_config = RouterConfig {
+        router_mode: dynamo_runtime::pipeline::RouterMode::LeastLoaded,
+        ..RouterConfig::default()
+    };
+    let (drt, manager) = watch_hosted_policies_with_router(
+        "direct-action-least-loaded",
+        &[A, B],
+        router_config,
+        |url| {
+            Arc::new(NamedEchoPolicy {
+                label: if url == A { "A" } else { "B" },
+            })
+        },
+    )
+    .await;
+
+    let open = |manager: &Arc<ModelManager>| {
+        let manager = manager.clone();
+        async move {
+            let (tx, rx) = tokio::sync::mpsc::channel::<ActionFrame>(4);
+            let policy = manager.select_action_engine(None).ok()?;
+            let input = Context::new(RequestStream::new(Box::pin(
+                tokio_stream::wrappers::ReceiverStream::new(rx),
+            )));
+            match policy.generate(input).await {
+                Ok(mut stream) => {
+                    let hello = stream.next().await.unwrap().0.data.unwrap();
+                    let label = String::from_utf8(hello.data.to_vec()).unwrap();
+                    Some((label, tx, stream))
+                }
+                Err(_) => None,
+            }
+        }
+    };
+
+    // Wait until both replicas are admitted so least-loaded sees both.
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if drt
+                .discovery()
+                .list(DiscoveryQuery::Endpoint {
+                    namespace: "direct-action-least-loaded".to_string(),
+                    component: "backend".to_string(),
+                    endpoint: "generate".to_string(),
+                })
+                .await
+                .unwrap()
+                .len()
+                == 2
+                && manager.select_action_engine(None).is_ok()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("both direct action policies must register");
+
+    let (first_label, tx1, mut s1) = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if let Some(session) = open(&manager).await {
+                break session;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("first session must open");
+
+    // Exchange frames on session 1 so occupancy stays held across the session, not just handshake.
+    tx1.send(ActionFrame::text("ping")).await.unwrap();
+    let echoed = s1.next().await.unwrap().0.data.unwrap();
+    assert_eq!(echoed.data.as_ref(), b"ping");
+
+    // While session 1 is open, session 2 must land on the other replica.
+    let (second_label, tx2, s2) = open(&manager).await.expect("second session must open");
+    assert_ne!(
+        first_label, second_label,
+        "least-loaded must place the second session on the idle replica"
+    );
+
+    // Dropping session 2 frees `second_label`, so session 3 must pick `second_label` again.
+    drop(tx2);
+    drop(s2);
+    let (third_label, tx3, s3) = open(&manager).await.expect("third session must open");
+    assert_eq!(
+        third_label, second_label,
+        "after session 2 closes, least-loaded must reuse the newly idle replica"
+    );
+
+    drop(tx1);
+    drop(s1);
+    drop(tx3);
+    drop(s3);
+    drt.shutdown();
 }

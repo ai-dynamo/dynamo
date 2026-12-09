@@ -105,8 +105,10 @@ def test_an_unknown_direct_backend_fails_when_the_entrypoint_args_are_built() ->
     )
 
 
-@pytest.mark.parametrize("router_mode", [[], ["--router-mode", "random"]])
-def test_policy_scheduler_accepts_round_robin_and_random(
+@pytest.mark.parametrize(
+    "router_mode", [[], ["--router-mode", "random"], ["--router-mode", "least-loaded"]]
+)
+def test_policy_scheduler_accepts_supported_router_modes(
     router_mode: list[str],
 ) -> None:
     config = parse_frontend_config(
@@ -120,13 +122,13 @@ def test_policy_scheduler_accepts_round_robin_and_random(
         ]
     )
     assert config.direct_backend == "policy-scheduler"
-    assert config.router_mode in ("round-robin", "random")
+    assert config.router_mode in ("round-robin", "random", "least-loaded")
 
 
 def test_policy_scheduler_rejects_other_router_modes() -> None:
     with pytest.raises(
         ValueError,
-        match="policy-scheduler supports --router-mode round-robin or random",
+        match="policy-scheduler supports --router-mode round-robin, random, or least-loaded",
     ):
         parse_frontend_config(
             [
