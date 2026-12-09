@@ -2918,6 +2918,7 @@ async def _run_generate(
         sampling_params=SimpleNamespace(n=1),
         request_id="vllm-request",
         external_req_id=None,
+        prompt_token_ids=[1, 2, 3],
     )
     if post_processors is None:
         post_processors = {0: _FakePostProcessor()}
@@ -3044,6 +3045,49 @@ class TestRoutedEnginePath:
         }
         assert chunks[1]["delta"] == {"content": "x"}
         assert chunks[1]["token_ids"] == [103]
+
+    @pytest.mark.asyncio
+    async def test_return_token_ids_reports_the_engine_prompt_once(
+        self, vllm_processor_module
+    ):
+        """The prompt rides the first step and no other.
+
+        Dynamo does not tokenize on this path, so without this the response has
+        no prompt to report at all. It keeps the first value it is given, and
+        repeating the prompt on every chunk would put the whole sequence on the
+        wire once per token.
+        """
+        processor = _make_processor(
+            vllm_processor_module,
+            _FakeRoutedEngine(
+                [
+                    {"token_ids": [101]},
+                    {"token_ids": [102]},
+                    {"token_ids": [], "finish_reason": "stop"},
+                ]
+            ),
+        )
+        steps = _parsed_steps(
+            await _run_generate(
+                processor,
+                _base_preproc(),
+                request={"model": MODEL, "return_token_ids": True},
+            )
+        )
+        assert steps, "the processor yielded no parsed step"
+        assert steps[0]["prompt_token_ids"] == [1, 2, 3]
+        assert all("prompt_token_ids" not in step for step in steps[1:])
+
+    @pytest.mark.asyncio
+    async def test_no_prompt_token_ids_without_opt_in(self, vllm_processor_module):
+        """A request that did not ask carries no prompt, as before."""
+        processor = _make_processor(
+            vllm_processor_module,
+            _FakeRoutedEngine([{"token_ids": [101], "finish_reason": "stop"}]),
+        )
+        steps = _parsed_steps(await _run_generate(processor, _base_preproc()))
+        assert steps, "the processor yielded no parsed step"
+        assert all("prompt_token_ids" not in step for step in steps)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
