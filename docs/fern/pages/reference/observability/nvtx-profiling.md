@@ -135,12 +135,14 @@ dynamo.request rid=<rid>[ trace=<trace-id>][ xrid=<x-request-id>][ engine_rid=<e
 Which attributes appear depends on whether the process has trace context. A process has trace
 context when OpenTelemetry export is on or when it logs JSONL (`DYN_LOGGING_CONSOLE_FORMAT=jsonl`, or
 the legacy `DYN_LOGGING_JSONL=1`). Without export, Dynamo still generates trace ids locally; it does
-not send them to a collector.
+not send them to a collector. Each row is the setting of the process that emits the mark. A worker
+reads `trace` and `xrid` from the request headers whatever its own setting, but the frontend sends
+them only when the frontend has trace context.
 
 | | Frontend identity mark | Worker identity mark |
 |---|---|---|
-| Trace context on | `trace` from the client's `traceparent`, else the trace id the frontend generated; `xrid` when the client sent one | `trace` and `xrid`, propagated from the frontend, when the frontend also has trace context |
-| Trace context off | `trace` only when the client sent a `traceparent`; `xrid` when the client sent one | Neither |
+| Trace context on | `trace` from the client's `traceparent`, else the trace id the frontend generated; `xrid` when the client sent one | `trace` and `xrid` from the frontend, when the frontend sent them; otherwise `trace` is a trace id the worker generated, which matches no frontend span |
+| Trace context off | `trace` only when the client sent a `traceparent`; `xrid` when the client sent one | `trace` and `xrid` from the frontend, when the frontend sent them; otherwise neither |
 
 When the span already has a trace id (an inbound `traceparent`), its identity mark comes just
 before its range. Otherwise the mark waits until the span is first exited, so that it can carry the
