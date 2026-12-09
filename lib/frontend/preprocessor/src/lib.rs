@@ -4637,25 +4637,33 @@ impl OpenAIPreprocessor {
             if self.chat_pipeline && formatted_prompt.as_str().contains('\0') {
                 // Only tool output has a printable binary-text representation. Re-render
                 // from structured fields so a NUL can never join two control-token halves.
-                let mut messages = match request.template_messages_json_override() {
-                    Some(messages) => messages,
-                    None => serde_json::to_value(request.messages())?,
+                drop(formatted_prompt);
+                let mut messages = if let Some(messages) = request.template_messages_json_override()
+                {
+                    messages
+                } else if let Some(messages) = request.typed_messages() {
+                    dynamo_protocols::types::chat_messages_for_function_template(messages)?
+                } else {
+                    serde_json::to_value(request.messages())?
                 };
-                if prompt::escape_tool_output_nuls(&mut messages) {
-                    let view = NormalizedArgsRequest {
-                        inner: request,
-                        messages_override: Some(minijinja::value::Value::from_serialize(&messages)),
-                        normalize_tool_call_args: false,
-                        continue_final_message: false,
-                        named_tool: None,
-                        final_message_start_tag: None,
-                        rendering: None,
-                    };
-                    formatted_prompt = self
-                        .formatter
-                        .render_prompt(&view)
-                        .map_err(Self::map_prompt_render_error)?;
+                if !prompt::escape_tool_output_nuls(&mut messages) {
+                    return Err(invalid_argument_error(
+                        "Rendered chat prompt contains a NUL byte",
+                    ));
                 }
+                let view = NormalizedArgsRequest {
+                    inner: request,
+                    messages_override: Some(minijinja::value::Value::from_serialize(messages)),
+                    normalize_tool_call_args: false,
+                    continue_final_message: false,
+                    named_tool: None,
+                    final_message_start_tag: None,
+                    rendering: None,
+                };
+                formatted_prompt = self
+                    .formatter
+                    .render_prompt(&view)
+                    .map_err(Self::map_prompt_render_error)?;
                 if formatted_prompt.as_str().contains('\0') {
                     return Err(invalid_argument_error(
                         "Rendered chat prompt contains a NUL byte",

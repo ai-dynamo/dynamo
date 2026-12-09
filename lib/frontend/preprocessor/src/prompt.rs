@@ -183,7 +183,19 @@ pub(super) fn escape_tool_output_nuls(messages: &mut serde_json::Value) -> bool 
             return false;
         }
 
-        let mut printable = String::with_capacity(text.len());
+        // Reserve once before changing the string. If it does not fit, the
+        // original NUL remains visible to the rendered-prompt validation.
+        let size = text.bytes().try_fold(text.len(), |size, byte| {
+            size.checked_add(match byte {
+                0 => 5,
+                b'\\' => 1,
+                _ => 0,
+            })
+        });
+        let mut printable = String::new();
+        if size.is_none_or(|size| printable.try_reserve_exact(size).is_err()) {
+            return false;
+        }
         let mut start = 0;
         for (at, matched) in text.match_indices(['\\', '\0']) {
             printable.push_str(&text[start..at]);
