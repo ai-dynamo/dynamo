@@ -362,9 +362,10 @@ class FrontendConfig(RouterConfigBase, KvRouterConfigBase, AisPerfConfigBase):
             if self.direct_backend == "policy-scheduler" and self.router_mode not in (
                 "round-robin",
                 "random",
+                "least-loaded",
             ):
                 raise ValueError(
-                    "policy-scheduler supports --router-mode round-robin or random"
+                    "policy-scheduler supports --router-mode round-robin, random, or least-loaded"
                 )
             # Direct engines are registered in the frontend's own discovery.
             self.discovery_backend = "mem"
