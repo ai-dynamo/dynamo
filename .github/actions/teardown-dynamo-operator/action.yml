@@ -99,16 +99,13 @@ runs:
         if ! command -v vcluster >/dev/null || \
           ! timeout --kill-after=10s 5m vcluster delete "${VCLUSTER_NAME}" --namespace "${NAMESPACE}" 2>&1; then
           echo "::warning::vcluster delete unavailable or failed; falling back to Helm and kubectl"
+          release_cleanup_failed=false
           if ! command -v helm >/dev/null || \
             ! helm uninstall "${VCLUSTER_NAME}" -n "${NAMESPACE}" --ignore-not-found --timeout 2m; then
             if ! kubectl delete secret -n "${NAMESPACE}" \
               -l "owner=helm,name=${VCLUSTER_NAME}" \
               --ignore-not-found --timeout=30s --request-timeout=30s; then
-              if [ "${NAMESPACE}" = "dynamo-deploy-test" ]; then
-                echo "::error::Could not remove Helm release ${VCLUSTER_NAME} in ${NAMESPACE}"
-                exit 1
-              fi
-              echo "::warning::Could not remove Helm release ${VCLUSTER_NAME}; proceeding to namespace deletion"
+              release_cleanup_failed=true
             fi
           fi
           kubectl delete statefulset "${VCLUSTER_NAME}" \
@@ -118,6 +115,13 @@ runs:
             -n "${NAMESPACE}" \
             -l "release=${VCLUSTER_NAME}" \
             --ignore-not-found --wait=false --request-timeout=30s 2>&1 || true
+          if [ "${release_cleanup_failed}" = true ]; then
+            if [ "${NAMESPACE}" = "dynamo-deploy-test" ]; then
+              echo "::error::Could not remove Helm release ${VCLUSTER_NAME} in ${NAMESPACE}"
+              exit 1
+            fi
+            echo "::warning::Could not remove Helm release ${VCLUSTER_NAME}; proceeding to namespace deletion"
+          fi
         fi
 
         kubectl wait "statefulset/${VCLUSTER_NAME}" -n "${NAMESPACE}" \

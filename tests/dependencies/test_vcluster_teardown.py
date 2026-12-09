@@ -70,8 +70,11 @@ kubectl() {
     assert "kubectl delete statefulset" in fallback.stdout
 
 
-@pytest.mark.parametrize("helm_mode", ["works", "fails", "missing"])
-def test_shared_namespace_fallback_removes_helm_release(helm_mode):
+@pytest.mark.parametrize(
+    ("helm_mode", "secret_status"),
+    [("works", 0), ("fails", 0), ("missing", 0), ("missing", 1)],
+)
+def test_shared_namespace_fallback_removes_helm_release(helm_mode, secret_status):
     step = next(
         step
         for step in action_steps("teardown-dynamo-operator")
@@ -79,7 +82,7 @@ def test_shared_namespace_fallback_removes_helm_release(helm_mode):
     )
     result = run_step(
         step["run"],
-        f"HELM_MODE={helm_mode}\n"
+        f"HELM_MODE={helm_mode}\nSECRET_STATUS={secret_status}\n"
         """command() { [ "$2" = helm ] && [ "$HELM_MODE" != missing ]; }
 helm() {
     [ "$HELM_MODE" != missing ] || return 127
@@ -89,13 +92,15 @@ helm() {
 kubectl() {
     case "$1 $2" in
         "get namespace") echo namespace/dynamo-deploy-test ;;
-        "delete secret") echo "kubectl $*" ;;
+        "delete secret") echo "kubectl $*"; return "$SECRET_STATUS" ;;
+        "delete statefulset") echo "kubectl $*" ;;
     esac
 }
 """,
         "dynamo-deploy-test",
     )
-    assert result.returncode == 0, result.stderr
+    assert result.returncode == secret_status, result.stderr
+    assert "kubectl delete statefulset ci-test" in result.stdout
     assert ("helm uninstall ci-test -n dynamo-deploy-test" in result.stdout) == (
         helm_mode != "missing"
     )
