@@ -42,7 +42,6 @@ spec:
             capabilities:
               add:
               - IPC_LOCK
-              - SYS_RESOURCE
           startupProbe:
             grpc:
               port: 30001
@@ -92,13 +91,18 @@ spec:
               rdma/ib: '1'
               ephemeral-storage: 2Gi
           command:
-          - /bin/sh
-          - -c
+          - vllm
+          - serve
+          - Qwen/Qwen3-0.6B
           args:
-          - |
-            ulimit -l unlimited && exec vllm serve Qwen/Qwen3-0.6B \
-              --host 0.0.0.0 --grpc-port 30001 --reasoning-parser none \
-              --kv-transfer-config '{"kv_connector":"NixlConnector","kv_role":"kv_producer"}'
+          - --host
+          - 0.0.0.0
+          - --grpc-port
+          - '30001'
+          - --reasoning-parser
+          - none
+          - --kv-transfer-config
+          - '{"kv_connector":"NixlConnector","kv_role":"kv_producer"}'
   - name: decode
     type: decode
     replicas: 1
@@ -124,7 +128,6 @@ spec:
             capabilities:
               add:
               - IPC_LOCK
-              - SYS_RESOURCE
           startupProbe:
             grpc:
               port: 30001
@@ -174,11 +177,16 @@ spec:
               rdma/ib: '1'
               ephemeral-storage: 2Gi
           command:
-          - /bin/sh
-          - -c
+          - vllm
+          - serve
+          - Qwen/Qwen3-0.6B
           args:
-          - |
-            ulimit -l unlimited && exec vllm serve Qwen/Qwen3-0.6B \
-              --host 0.0.0.0 --grpc-port 30001 --reasoning-parser none \
-              --kv-transfer-config '{"kv_connector":"NixlConnector","kv_role":"kv_consumer"}'
+          - --host
+          - 0.0.0.0
+          - --grpc-port
+          - '30001'
+          - --reasoning-parser
+          - none
+          - --kv-transfer-config
+          - '{"kv_connector":"NixlConnector","kv_role":"kv_consumer"}'
   backendFramework: vllm
