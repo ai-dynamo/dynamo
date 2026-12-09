@@ -3,6 +3,7 @@
 
 use std::path::Path;
 
+use aisim_core::replay::{TrafficBuildOptions, TrafficSpec, build_traffic};
 use anyhow::{Result, bail};
 use dynamo_kv_router::config::KvRouterConfig;
 
@@ -16,7 +17,10 @@ use super::{
     ReplayWorkerArtifacts, SlaThresholds, TraceSimulationReport,
 };
 use crate::common::protocols::{DirectRequest, MockerConfig};
-use crate::loadgen::{AgenticTrace, Trace, TraceFileFormat, load_weka_agentic_graph};
+use crate::engine_adapter::replay_role_config;
+use crate::loadgen::{
+    AgenticTrace, Trace, TraceFileFormat, WekaResolvedTimestampBasis, load_weka_agentic_graph,
+};
 use crate::scheduler::RouterEventVisibility;
 
 /// Replay artifact KV-event timestamp visibility override.
@@ -36,6 +40,105 @@ impl From<ReplayKvEventVisibility> for RouterEventVisibility {
             ReplayKvEventVisibility::PassEnd => Self::PassEnd,
         }
     }
+}
+
+/// The workers one offline replay runs.
+pub enum OfflineReplayTarget {
+    Aggregated {
+        args: Box<MockerConfig>,
+        num_workers: usize,
+    },
+    Disaggregated(Box<OfflineDisaggReplayConfig>),
+}
+
+/// Replays offline the workload AISim's traffic builder makes from `traffic`.
+///
+/// The traffic carries its cap on the requests in flight; a `kv_capacity_fraction` load is sized
+/// from the workers' KV capacity. `max_sim_time_ms` overrides the traffic's own, for agentic
+/// input, whose traffic cannot carry one. Returns the report and, for Weka input, the timestamp
+/// basis the trace resolved to.
+#[allow(clippy::too_many_arguments)]
+pub fn simulate_offline_traffic(
+    target: OfflineReplayTarget,
+    router_config: Option<KvRouterConfig>,
+    prefill_load_estimator: Option<ReplayPrefillLoadEstimator>,
+    traffic: TrafficSpec,
+    router_mode: ReplayRouterMode,
+    record_per_request: bool,
+    max_sim_time_ms: Option<f64>,
+    sla: SlaThresholds,
+    observers: super::ReplayRuntimeObservers,
+) -> Result<(TraceSimulationReport, Option<WekaResolvedTimestampBasis>)> {
+    let super::ReplayRuntimeObservers {
+        scaling_policy,
+        telemetry,
+    } = observers;
+    let target = match target {
+        OfflineReplayTarget::Aggregated { args, num_workers } => {
+            let args = Box::new(args.normalized()?);
+            validate_offline_replay_args(&args)?;
+            OfflineReplayTarget::Aggregated { args, num_workers }
+        }
+        OfflineReplayTarget::Disaggregated(config) => {
+            let config = Box::new(config.normalized()?);
+            validate_offline_disagg_replay_args(&config)?;
+            OfflineReplayTarget::Disaggregated(config)
+        }
+    };
+    // As AISim's engine stack: the load is sized from the aggregated or the decode workers,
+    // and prompts are hashed at the aggregated or the prefill block size.
+    let (capacity_args, replicas, block_size) = match &target {
+        OfflineReplayTarget::Aggregated { args, num_workers } => {
+            (args.as_ref(), *num_workers, args.block_size)
+        }
+        OfflineReplayTarget::Disaggregated(config) => (
+            &config.decode_args,
+            config.num_decode_workers,
+            config.prefill_args.block_size,
+        ),
+    };
+    let options = TrafficBuildOptions::new(block_size)
+        .with_kv_capacity(replay_role_config(capacity_args)?, replicas);
+    let options = match router_mode {
+        // Round robin never reads prefix overlap.
+        ReplayRouterMode::RoundRobin => options.without_replay_hashes(),
+        ReplayRouterMode::KvRouter => options,
+    };
+    let max_sim_time_ms = max_sim_time_ms.or(traffic.max_sim_time_ms());
+    let built = build_traffic(traffic, &options)?;
+    let max_in_flight = built.max_in_flight;
+    let report = match target {
+        OfflineReplayTarget::Aggregated { args, num_workers } => {
+            crate::replay::offline::run_aggregated(
+                *args,
+                router_config,
+                prefill_load_estimator,
+                built.input,
+                num_workers,
+                max_in_flight,
+                router_mode,
+                record_per_request,
+                max_sim_time_ms,
+                sla,
+                scaling_policy,
+                telemetry,
+            )?
+        }
+        OfflineReplayTarget::Disaggregated(config) => crate::replay::offline::run_disaggregated(
+            *config,
+            router_config,
+            prefill_load_estimator,
+            built.input,
+            max_in_flight,
+            router_mode,
+            record_per_request,
+            max_sim_time_ms,
+            sla,
+            scaling_policy,
+            telemetry,
+        )?,
+    };
+    Ok((report, built.weka_nested_timestamp_basis))
 }
 
 fn load_trace_from_file(
@@ -440,344 +543,6 @@ pub fn generate_trace_worker_artifacts_offline_with_kv_event_visibility(
     )
 }
 
-pub fn simulate_trace_file(
-    args: MockerConfig,
-    trace_path: &Path,
-    trace_block_size: usize,
-    num_workers: usize,
-    arrival_speedup_ratio: f64,
-) -> Result<TraceSimulationReport> {
-    simulate_trace_file_with_router_mode(
-        args,
-        None,
-        None,
-        trace_path,
-        trace_block_size,
-        num_workers,
-        arrival_speedup_ratio,
-        ReplayRouterMode::RoundRobin,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn simulate_trace_file_with_router_mode(
-    args: MockerConfig,
-    router_config: Option<KvRouterConfig>,
-    prefill_load_estimator: Option<ReplayPrefillLoadEstimator>,
-    trace_path: &Path,
-    trace_block_size: usize,
-    num_workers: usize,
-    arrival_speedup_ratio: f64,
-    router_mode: ReplayRouterMode,
-) -> Result<TraceSimulationReport> {
-    simulate_trace_file_with_router_mode_and_format(
-        args,
-        router_config,
-        prefill_load_estimator,
-        trace_path,
-        trace_block_size,
-        num_workers,
-        arrival_speedup_ratio,
-        router_mode,
-        TraceFileFormat::Mooncake,
-        0.0,
-        0,
-        false,
-        None,
-        SlaThresholds::default(),
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn simulate_trace_file_with_router_mode_and_format(
-    args: MockerConfig,
-    router_config: Option<KvRouterConfig>,
-    prefill_load_estimator: Option<ReplayPrefillLoadEstimator>,
-    trace_path: &Path,
-    trace_block_size: usize,
-    num_workers: usize,
-    arrival_speedup_ratio: f64,
-    router_mode: ReplayRouterMode,
-    trace_format: TraceFileFormat,
-    trace_shared_prefix_ratio: f64,
-    trace_num_prefix_groups: usize,
-    record_per_request: bool,
-    max_sim_time_ms: Option<f64>,
-    sla: SlaThresholds,
-) -> Result<TraceSimulationReport> {
-    simulate_trace_file_with_router_mode_and_format_and_runtime_observers(
-        args,
-        router_config,
-        prefill_load_estimator,
-        trace_path,
-        trace_block_size,
-        num_workers,
-        arrival_speedup_ratio,
-        router_mode,
-        trace_format,
-        trace_shared_prefix_ratio,
-        trace_num_prefix_groups,
-        record_per_request,
-        max_sim_time_ms,
-        None,
-        sla,
-        super::ReplayRuntimeObservers::default(),
-    )
-}
-
-#[doc(hidden)]
-#[allow(clippy::too_many_arguments)]
-pub fn simulate_trace_file_with_router_mode_and_format_and_runtime_observers(
-    args: MockerConfig,
-    router_config: Option<KvRouterConfig>,
-    prefill_load_estimator: Option<ReplayPrefillLoadEstimator>,
-    trace_path: &Path,
-    trace_block_size: usize,
-    num_workers: usize,
-    arrival_speedup_ratio: f64,
-    router_mode: ReplayRouterMode,
-    trace_format: TraceFileFormat,
-    trace_shared_prefix_ratio: f64,
-    trace_num_prefix_groups: usize,
-    record_per_request: bool,
-    max_sim_time_ms: Option<f64>,
-    agentic_lanes: Option<usize>,
-    sla: SlaThresholds,
-    observers: super::ReplayRuntimeObservers,
-) -> Result<TraceSimulationReport> {
-    let super::ReplayRuntimeObservers {
-        scaling_policy,
-        telemetry,
-    } = observers;
-    let args = args.normalized()?;
-    validate_offline_replay_args(&args)?;
-    if is_agentic_trace_format(trace_format) {
-        let trace = load_agentic_trace_from_file(
-            trace_path,
-            trace_block_size,
-            trace_format,
-            arrival_speedup_ratio,
-        )?;
-        return crate::replay::offline::simulate_agentic_trace_workload(
-            args,
-            router_config,
-            prefill_load_estimator,
-            trace,
-            num_workers,
-            router_mode,
-            record_per_request,
-            max_sim_time_ms,
-            agentic_lanes,
-            super::AgenticReplayOptions::default(),
-            sla,
-            scaling_policy,
-            telemetry,
-        );
-    }
-    if trace_format == TraceFileFormat::AppliedComputeAgentic {
-        bail!(
-            "applied_compute_agentic trace format requires replay_concurrency because source traces do not contain first-turn timestamps"
-        );
-    }
-    let trace = load_trace_from_file(
-        trace_path,
-        trace_block_size,
-        trace_format,
-        trace_shared_prefix_ratio,
-        trace_num_prefix_groups,
-    )?
-    .normalize_session_starts()?
-    .speed_up_timing(arrival_speedup_ratio)?;
-    let report = if let Some(requests) = single_turn_trace_requests(trace_format, &trace)? {
-        crate::replay::offline::simulate_trace_with_scaling_policy(
-            args,
-            router_config,
-            prefill_load_estimator,
-            requests,
-            num_workers,
-            1.0,
-            router_mode,
-            record_per_request,
-            max_sim_time_ms,
-            sla,
-            scaling_policy,
-            telemetry,
-        )?
-    } else {
-        crate::replay::offline::simulate_trace_workload_with_scaling_policy(
-            args,
-            router_config,
-            prefill_load_estimator,
-            trace,
-            num_workers,
-            router_mode,
-            trace_accumulates_session_deltas(trace_format),
-            true,
-            record_per_request,
-            max_sim_time_ms,
-            sla,
-            scaling_policy,
-            telemetry,
-        )?
-    };
-    Ok(report)
-}
-
-pub fn simulate_trace_file_disagg_with_router_mode(
-    config: OfflineDisaggReplayConfig,
-    router_config: Option<KvRouterConfig>,
-    prefill_load_estimator: Option<ReplayPrefillLoadEstimator>,
-    trace_path: &Path,
-    trace_block_size: usize,
-    arrival_speedup_ratio: f64,
-    router_mode: ReplayRouterMode,
-) -> Result<TraceSimulationReport> {
-    simulate_trace_file_disagg_with_router_mode_and_format(
-        config,
-        router_config,
-        prefill_load_estimator,
-        trace_path,
-        trace_block_size,
-        arrival_speedup_ratio,
-        router_mode,
-        TraceFileFormat::Mooncake,
-        0.0,
-        0,
-        false,
-        None,
-        SlaThresholds::default(),
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn simulate_trace_file_disagg_with_router_mode_and_format(
-    config: OfflineDisaggReplayConfig,
-    router_config: Option<KvRouterConfig>,
-    prefill_load_estimator: Option<ReplayPrefillLoadEstimator>,
-    trace_path: &Path,
-    trace_block_size: usize,
-    arrival_speedup_ratio: f64,
-    router_mode: ReplayRouterMode,
-    trace_format: TraceFileFormat,
-    trace_shared_prefix_ratio: f64,
-    trace_num_prefix_groups: usize,
-    record_per_request: bool,
-    max_sim_time_ms: Option<f64>,
-    sla: SlaThresholds,
-) -> Result<TraceSimulationReport> {
-    simulate_trace_file_disagg_with_router_mode_and_format_and_runtime_observers(
-        config,
-        router_config,
-        prefill_load_estimator,
-        trace_path,
-        trace_block_size,
-        arrival_speedup_ratio,
-        router_mode,
-        trace_format,
-        trace_shared_prefix_ratio,
-        trace_num_prefix_groups,
-        record_per_request,
-        max_sim_time_ms,
-        None,
-        sla,
-        super::ReplayRuntimeObservers::default(),
-    )
-}
-
-#[doc(hidden)]
-#[allow(clippy::too_many_arguments)]
-pub fn simulate_trace_file_disagg_with_router_mode_and_format_and_runtime_observers(
-    config: OfflineDisaggReplayConfig,
-    router_config: Option<KvRouterConfig>,
-    prefill_load_estimator: Option<ReplayPrefillLoadEstimator>,
-    trace_path: &Path,
-    trace_block_size: usize,
-    arrival_speedup_ratio: f64,
-    router_mode: ReplayRouterMode,
-    trace_format: TraceFileFormat,
-    trace_shared_prefix_ratio: f64,
-    trace_num_prefix_groups: usize,
-    record_per_request: bool,
-    max_sim_time_ms: Option<f64>,
-    agentic_lanes: Option<usize>,
-    sla: SlaThresholds,
-    observers: super::ReplayRuntimeObservers,
-) -> Result<TraceSimulationReport> {
-    let super::ReplayRuntimeObservers {
-        scaling_policy,
-        telemetry,
-    } = observers;
-    let config = config.normalized()?;
-    validate_offline_disagg_replay_args(&config)?;
-    if is_agentic_trace_format(trace_format) {
-        let trace = load_agentic_trace_from_file(
-            trace_path,
-            trace_block_size,
-            trace_format,
-            arrival_speedup_ratio,
-        )?;
-        return crate::replay::offline::simulate_agentic_trace_workload_disagg(
-            config,
-            router_config,
-            prefill_load_estimator,
-            trace,
-            router_mode,
-            record_per_request,
-            max_sim_time_ms,
-            agentic_lanes,
-            super::AgenticReplayOptions::default(),
-            sla,
-            scaling_policy,
-            telemetry,
-        );
-    }
-    if trace_format == TraceFileFormat::AppliedComputeAgentic {
-        bail!(
-            "applied_compute_agentic trace format requires replay_concurrency because source traces do not contain first-turn timestamps"
-        );
-    }
-    let trace = load_trace_from_file(
-        trace_path,
-        trace_block_size,
-        trace_format,
-        trace_shared_prefix_ratio,
-        trace_num_prefix_groups,
-    )?
-    .normalize_session_starts()?
-    .speed_up_timing(arrival_speedup_ratio)?;
-    let report = if let Some(requests) = single_turn_trace_requests(trace_format, &trace)? {
-        crate::replay::offline::simulate_trace_disagg_with_scaling_policy(
-            config,
-            router_config,
-            prefill_load_estimator,
-            requests,
-            1.0,
-            router_mode,
-            record_per_request,
-            max_sim_time_ms,
-            sla,
-            scaling_policy,
-            telemetry,
-        )?
-    } else {
-        crate::replay::offline::simulate_trace_workload_disagg_with_scaling_policy(
-            config,
-            router_config,
-            prefill_load_estimator,
-            trace,
-            router_mode,
-            trace_accumulates_session_deltas(trace_format),
-            true,
-            record_per_request,
-            max_sim_time_ms,
-            sla,
-            scaling_policy,
-            telemetry,
-        )?
-    };
-    Ok(report)
-}
-
 pub fn simulate_trace_live_file(
     args: MockerConfig,
     trace_path: &Path,
@@ -1142,264 +907,6 @@ pub fn simulate_trace_live_requests_with_router_mode_and_options(
         requests,
         arrival_speedup_ratio,
     )
-}
-
-pub fn simulate_concurrency_file(
-    args: MockerConfig,
-    trace_path: &Path,
-    trace_block_size: usize,
-    max_in_flight: usize,
-    num_workers: usize,
-) -> Result<TraceSimulationReport> {
-    simulate_concurrency_file_with_router_mode(
-        args,
-        None,
-        None,
-        trace_path,
-        trace_block_size,
-        max_in_flight,
-        num_workers,
-        ReplayRouterMode::RoundRobin,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn simulate_concurrency_file_with_router_mode(
-    args: MockerConfig,
-    router_config: Option<KvRouterConfig>,
-    prefill_load_estimator: Option<ReplayPrefillLoadEstimator>,
-    trace_path: &Path,
-    trace_block_size: usize,
-    max_in_flight: usize,
-    num_workers: usize,
-    router_mode: ReplayRouterMode,
-) -> Result<TraceSimulationReport> {
-    simulate_concurrency_file_with_router_mode_and_format(
-        args,
-        router_config,
-        prefill_load_estimator,
-        trace_path,
-        trace_block_size,
-        max_in_flight,
-        num_workers,
-        router_mode,
-        TraceFileFormat::Mooncake,
-        0.0,
-        0,
-        false,
-        None,
-        SlaThresholds::default(),
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn simulate_concurrency_file_with_router_mode_and_format(
-    args: MockerConfig,
-    router_config: Option<KvRouterConfig>,
-    prefill_load_estimator: Option<ReplayPrefillLoadEstimator>,
-    trace_path: &Path,
-    trace_block_size: usize,
-    max_in_flight: usize,
-    num_workers: usize,
-    router_mode: ReplayRouterMode,
-    trace_format: TraceFileFormat,
-    trace_shared_prefix_ratio: f64,
-    trace_num_prefix_groups: usize,
-    record_per_request: bool,
-    max_sim_time_ms: Option<f64>,
-    sla: SlaThresholds,
-) -> Result<TraceSimulationReport> {
-    simulate_concurrency_file_with_router_mode_and_format_and_runtime_observers(
-        args,
-        router_config,
-        prefill_load_estimator,
-        trace_path,
-        trace_block_size,
-        max_in_flight,
-        num_workers,
-        router_mode,
-        trace_format,
-        trace_shared_prefix_ratio,
-        trace_num_prefix_groups,
-        record_per_request,
-        max_sim_time_ms,
-        sla,
-        super::ReplayRuntimeObservers::default(),
-    )
-}
-
-#[doc(hidden)]
-#[allow(clippy::too_many_arguments)]
-pub fn simulate_concurrency_file_with_router_mode_and_format_and_runtime_observers(
-    args: MockerConfig,
-    router_config: Option<KvRouterConfig>,
-    prefill_load_estimator: Option<ReplayPrefillLoadEstimator>,
-    trace_path: &Path,
-    trace_block_size: usize,
-    max_in_flight: usize,
-    num_workers: usize,
-    router_mode: ReplayRouterMode,
-    trace_format: TraceFileFormat,
-    trace_shared_prefix_ratio: f64,
-    trace_num_prefix_groups: usize,
-    record_per_request: bool,
-    max_sim_time_ms: Option<f64>,
-    sla: SlaThresholds,
-    observers: super::ReplayRuntimeObservers,
-) -> Result<TraceSimulationReport> {
-    let super::ReplayRuntimeObservers {
-        scaling_policy,
-        telemetry,
-    } = observers;
-    let args = args.normalized()?;
-    validate_offline_replay_args(&args)?;
-    // TODO(aisimulate): enforce request-level max_in_flight for Workload inputs;
-    // agentic_lanes limits plays and is not a substitute for a request cap.
-    if is_agentic_trace_format(trace_format) {
-        bail!(
-            "{} trace format is not supported with replay_concurrency",
-            trace_format.as_str()
-        );
-    }
-    let trace = load_trace_from_file(
-        trace_path,
-        trace_block_size,
-        trace_format,
-        trace_shared_prefix_ratio,
-        trace_num_prefix_groups,
-    )?;
-    let report = crate::replay::offline::simulate_concurrency_workload_with_scaling_policy(
-        args,
-        router_config,
-        prefill_load_estimator,
-        trace,
-        max_in_flight,
-        num_workers,
-        router_mode,
-        trace_accumulates_session_deltas(trace_format),
-        record_per_request,
-        max_sim_time_ms,
-        sla,
-        scaling_policy,
-        telemetry,
-    )?;
-    Ok(report)
-}
-
-pub fn simulate_concurrency_file_disagg_with_router_mode(
-    config: OfflineDisaggReplayConfig,
-    router_config: Option<KvRouterConfig>,
-    prefill_load_estimator: Option<ReplayPrefillLoadEstimator>,
-    trace_path: &Path,
-    trace_block_size: usize,
-    max_in_flight: usize,
-    router_mode: ReplayRouterMode,
-) -> Result<TraceSimulationReport> {
-    simulate_concurrency_file_disagg_with_router_mode_and_format(
-        config,
-        router_config,
-        prefill_load_estimator,
-        trace_path,
-        trace_block_size,
-        max_in_flight,
-        router_mode,
-        TraceFileFormat::Mooncake,
-        0.0,
-        0,
-        false,
-        None,
-        SlaThresholds::default(),
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn simulate_concurrency_file_disagg_with_router_mode_and_format(
-    config: OfflineDisaggReplayConfig,
-    router_config: Option<KvRouterConfig>,
-    prefill_load_estimator: Option<ReplayPrefillLoadEstimator>,
-    trace_path: &Path,
-    trace_block_size: usize,
-    max_in_flight: usize,
-    router_mode: ReplayRouterMode,
-    trace_format: TraceFileFormat,
-    trace_shared_prefix_ratio: f64,
-    trace_num_prefix_groups: usize,
-    record_per_request: bool,
-    max_sim_time_ms: Option<f64>,
-    sla: SlaThresholds,
-) -> Result<TraceSimulationReport> {
-    simulate_concurrency_file_disagg_with_router_mode_and_format_and_runtime_observers(
-        config,
-        router_config,
-        prefill_load_estimator,
-        trace_path,
-        trace_block_size,
-        max_in_flight,
-        router_mode,
-        trace_format,
-        trace_shared_prefix_ratio,
-        trace_num_prefix_groups,
-        record_per_request,
-        max_sim_time_ms,
-        sla,
-        super::ReplayRuntimeObservers::default(),
-    )
-}
-
-#[doc(hidden)]
-#[allow(clippy::too_many_arguments)]
-pub fn simulate_concurrency_file_disagg_with_router_mode_and_format_and_runtime_observers(
-    config: OfflineDisaggReplayConfig,
-    router_config: Option<KvRouterConfig>,
-    prefill_load_estimator: Option<ReplayPrefillLoadEstimator>,
-    trace_path: &Path,
-    trace_block_size: usize,
-    max_in_flight: usize,
-    router_mode: ReplayRouterMode,
-    trace_format: TraceFileFormat,
-    trace_shared_prefix_ratio: f64,
-    trace_num_prefix_groups: usize,
-    record_per_request: bool,
-    max_sim_time_ms: Option<f64>,
-    sla: SlaThresholds,
-    observers: super::ReplayRuntimeObservers,
-) -> Result<TraceSimulationReport> {
-    let super::ReplayRuntimeObservers {
-        scaling_policy,
-        telemetry,
-    } = observers;
-    let config = config.normalized()?;
-    validate_offline_disagg_replay_args(&config)?;
-    // TODO(aisimulate): enforce request-level max_in_flight for Workload inputs;
-    // agentic_lanes limits plays and is not a substitute for a request cap.
-    if is_agentic_trace_format(trace_format) {
-        bail!(
-            "{} trace format is not supported with replay_concurrency",
-            trace_format.as_str()
-        );
-    }
-    let trace = load_trace_from_file(
-        trace_path,
-        trace_block_size,
-        trace_format,
-        trace_shared_prefix_ratio,
-        trace_num_prefix_groups,
-    )?;
-    let report = crate::replay::offline::simulate_concurrency_workload_disagg_with_scaling_policy(
-        config,
-        router_config,
-        prefill_load_estimator,
-        trace,
-        max_in_flight,
-        router_mode,
-        trace_accumulates_session_deltas(trace_format),
-        record_per_request,
-        max_sim_time_ms,
-        sla,
-        scaling_policy,
-        telemetry,
-    )?;
-    Ok(report)
 }
 
 pub fn simulate_concurrency_live_file(
@@ -1797,6 +1304,7 @@ fn simulate_trace_workload_with_router_mode_and_options(
         trace,
         num_workers,
         router_mode,
+        /* accumulate_session_deltas */ false,
         record_per_request,
         max_sim_time_ms,
         sla,
@@ -1813,6 +1321,7 @@ pub fn simulate_trace_workload_with_router_mode_and_options_and_runtime_observer
     trace: Trace,
     num_workers: usize,
     router_mode: ReplayRouterMode,
+    accumulate_session_deltas: bool,
     record_per_request: bool,
     max_sim_time_ms: Option<f64>,
     sla: SlaThresholds,
@@ -1831,87 +1340,7 @@ pub fn simulate_trace_workload_with_router_mode_and_options_and_runtime_observer
         trace,
         num_workers,
         router_mode,
-        false,
-        true,
-        record_per_request,
-        max_sim_time_ms,
-        sla,
-        scaling_policy,
-        telemetry,
-    )?;
-    Ok(report)
-}
-
-pub fn simulate_trace_workload_disagg_with_router_mode(
-    config: OfflineDisaggReplayConfig,
-    router_config: Option<KvRouterConfig>,
-    prefill_load_estimator: Option<ReplayPrefillLoadEstimator>,
-    trace: Trace,
-    router_mode: ReplayRouterMode,
-    sla: SlaThresholds,
-) -> Result<TraceSimulationReport> {
-    simulate_trace_workload_disagg_with_router_mode_and_options(
-        config,
-        router_config,
-        prefill_load_estimator,
-        trace,
-        router_mode,
-        false,
-        None,
-        sla,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn simulate_trace_workload_disagg_with_router_mode_and_options(
-    config: OfflineDisaggReplayConfig,
-    router_config: Option<KvRouterConfig>,
-    prefill_load_estimator: Option<ReplayPrefillLoadEstimator>,
-    trace: Trace,
-    router_mode: ReplayRouterMode,
-    record_per_request: bool,
-    max_sim_time_ms: Option<f64>,
-    sla: SlaThresholds,
-) -> Result<TraceSimulationReport> {
-    simulate_trace_workload_disagg_with_router_mode_and_options_and_runtime_observers(
-        config,
-        router_config,
-        prefill_load_estimator,
-        trace,
-        router_mode,
-        record_per_request,
-        max_sim_time_ms,
-        sla,
-        super::ReplayRuntimeObservers::default(),
-    )
-}
-
-#[doc(hidden)]
-#[allow(clippy::too_many_arguments)]
-pub fn simulate_trace_workload_disagg_with_router_mode_and_options_and_runtime_observers(
-    config: OfflineDisaggReplayConfig,
-    router_config: Option<KvRouterConfig>,
-    prefill_load_estimator: Option<ReplayPrefillLoadEstimator>,
-    trace: Trace,
-    router_mode: ReplayRouterMode,
-    record_per_request: bool,
-    max_sim_time_ms: Option<f64>,
-    sla: SlaThresholds,
-    observers: super::ReplayRuntimeObservers,
-) -> Result<TraceSimulationReport> {
-    let super::ReplayRuntimeObservers {
-        scaling_policy,
-        telemetry,
-    } = observers;
-    let config = config.normalized()?;
-    validate_offline_disagg_replay_args(&config)?;
-    let report = crate::replay::offline::simulate_trace_workload_disagg_with_scaling_policy(
-        config,
-        router_config,
-        prefill_load_estimator,
-        trace,
-        router_mode,
-        false,
+        accumulate_session_deltas,
         true,
         record_per_request,
         max_sim_time_ms,
@@ -2048,6 +1477,7 @@ pub fn simulate_concurrency_workload_with_router_mode_and_options(
         max_in_flight,
         num_workers,
         router_mode,
+        /* accumulate_session_deltas */ false,
         record_per_request,
         max_sim_time_ms,
         sla,
@@ -2065,6 +1495,7 @@ pub fn simulate_concurrency_workload_with_router_mode_and_options_and_runtime_ob
     max_in_flight: usize,
     num_workers: usize,
     router_mode: ReplayRouterMode,
+    accumulate_session_deltas: bool,
     record_per_request: bool,
     max_sim_time_ms: Option<f64>,
     sla: SlaThresholds,
@@ -2084,345 +1515,9 @@ pub fn simulate_concurrency_workload_with_router_mode_and_options_and_runtime_ob
         max_in_flight,
         num_workers,
         router_mode,
-        false,
+        accumulate_session_deltas,
         record_per_request,
         max_sim_time_ms,
-        sla,
-        scaling_policy,
-        telemetry,
-    )
-}
-
-pub fn simulate_concurrency_workload_disagg_with_router_mode(
-    config: OfflineDisaggReplayConfig,
-    router_config: Option<KvRouterConfig>,
-    prefill_load_estimator: Option<ReplayPrefillLoadEstimator>,
-    trace: Trace,
-    max_in_flight: usize,
-    router_mode: ReplayRouterMode,
-    sla: SlaThresholds,
-) -> Result<TraceSimulationReport> {
-    simulate_concurrency_workload_disagg_with_router_mode_and_options(
-        config,
-        router_config,
-        prefill_load_estimator,
-        trace,
-        max_in_flight,
-        router_mode,
-        false,
-        None,
-        sla,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn simulate_concurrency_workload_disagg_with_router_mode_and_options(
-    config: OfflineDisaggReplayConfig,
-    router_config: Option<KvRouterConfig>,
-    prefill_load_estimator: Option<ReplayPrefillLoadEstimator>,
-    trace: Trace,
-    max_in_flight: usize,
-    router_mode: ReplayRouterMode,
-    record_per_request: bool,
-    max_sim_time_ms: Option<f64>,
-    sla: SlaThresholds,
-) -> Result<TraceSimulationReport> {
-    simulate_concurrency_workload_disagg_with_router_mode_and_options_and_runtime_observers(
-        config,
-        router_config,
-        prefill_load_estimator,
-        trace,
-        max_in_flight,
-        router_mode,
-        record_per_request,
-        max_sim_time_ms,
-        sla,
-        super::ReplayRuntimeObservers::default(),
-    )
-}
-
-#[doc(hidden)]
-#[allow(clippy::too_many_arguments)]
-pub fn simulate_concurrency_workload_disagg_with_router_mode_and_options_and_runtime_observers(
-    config: OfflineDisaggReplayConfig,
-    router_config: Option<KvRouterConfig>,
-    prefill_load_estimator: Option<ReplayPrefillLoadEstimator>,
-    trace: Trace,
-    max_in_flight: usize,
-    router_mode: ReplayRouterMode,
-    record_per_request: bool,
-    max_sim_time_ms: Option<f64>,
-    sla: SlaThresholds,
-    observers: super::ReplayRuntimeObservers,
-) -> Result<TraceSimulationReport> {
-    let super::ReplayRuntimeObservers {
-        scaling_policy,
-        telemetry,
-    } = observers;
-    let config = config.normalized()?;
-    validate_offline_disagg_replay_args(&config)?;
-    crate::replay::offline::simulate_concurrency_workload_disagg_with_scaling_policy(
-        config,
-        router_config,
-        prefill_load_estimator,
-        trace,
-        max_in_flight,
-        router_mode,
-        false,
-        record_per_request,
-        max_sim_time_ms,
-        sla,
-        scaling_policy,
-        telemetry,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn simulate_agentic_trace_workload_with_router_mode(
-    args: MockerConfig,
-    router_config: Option<KvRouterConfig>,
-    prefill_load_estimator: Option<ReplayPrefillLoadEstimator>,
-    trace: AgenticTrace,
-    num_workers: usize,
-    router_mode: ReplayRouterMode,
-    record_per_request: bool,
-    max_sim_time_ms: Option<f64>,
-    agentic_lanes: Option<usize>,
-    sla: SlaThresholds,
-) -> Result<TraceSimulationReport> {
-    simulate_agentic_trace_workload_with_router_mode_and_telemetry(
-        args,
-        router_config,
-        prefill_load_estimator,
-        trace,
-        num_workers,
-        router_mode,
-        record_per_request,
-        max_sim_time_ms,
-        agentic_lanes,
-        sla,
-        None,
-    )
-}
-
-#[doc(hidden)]
-#[allow(clippy::too_many_arguments)]
-pub fn simulate_agentic_trace_workload_with_router_mode_and_telemetry(
-    args: MockerConfig,
-    router_config: Option<KvRouterConfig>,
-    prefill_load_estimator: Option<ReplayPrefillLoadEstimator>,
-    trace: AgenticTrace,
-    num_workers: usize,
-    router_mode: ReplayRouterMode,
-    record_per_request: bool,
-    max_sim_time_ms: Option<f64>,
-    agentic_lanes: Option<usize>,
-    sla: SlaThresholds,
-    telemetry: Option<super::ReplayTelemetryOptions>,
-) -> Result<TraceSimulationReport> {
-    simulate_agentic_trace_workload_with_router_mode_and_runtime_observers(
-        args,
-        router_config,
-        prefill_load_estimator,
-        trace,
-        num_workers,
-        router_mode,
-        record_per_request,
-        max_sim_time_ms,
-        agentic_lanes,
-        sla,
-        super::ReplayRuntimeObservers {
-            scaling_policy: None,
-            telemetry,
-        },
-    )
-}
-
-#[doc(hidden)]
-#[allow(clippy::too_many_arguments)]
-pub fn simulate_agentic_trace_workload_with_router_mode_and_runtime_observers(
-    args: MockerConfig,
-    router_config: Option<KvRouterConfig>,
-    prefill_load_estimator: Option<ReplayPrefillLoadEstimator>,
-    trace: AgenticTrace,
-    num_workers: usize,
-    router_mode: ReplayRouterMode,
-    record_per_request: bool,
-    max_sim_time_ms: Option<f64>,
-    agentic_lanes: Option<usize>,
-    sla: SlaThresholds,
-    observers: super::ReplayRuntimeObservers,
-) -> Result<TraceSimulationReport> {
-    simulate_agentic_trace_workload_with_options(
-        args,
-        router_config,
-        prefill_load_estimator,
-        trace,
-        num_workers,
-        router_mode,
-        record_per_request,
-        max_sim_time_ms,
-        agentic_lanes,
-        sla,
-        observers,
-        super::AgenticReplayOptions::default(),
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn simulate_agentic_trace_workload_with_options(
-    args: MockerConfig,
-    router_config: Option<KvRouterConfig>,
-    prefill_load_estimator: Option<ReplayPrefillLoadEstimator>,
-    trace: AgenticTrace,
-    num_workers: usize,
-    router_mode: ReplayRouterMode,
-    record_per_request: bool,
-    max_sim_time_ms: Option<f64>,
-    agentic_lanes: Option<usize>,
-    sla: SlaThresholds,
-    observers: super::ReplayRuntimeObservers,
-    agentic_options: super::AgenticReplayOptions,
-) -> Result<TraceSimulationReport> {
-    let super::ReplayRuntimeObservers {
-        scaling_policy,
-        telemetry,
-    } = observers;
-    let args = args.normalized()?;
-    validate_offline_replay_args(&args)?;
-    crate::replay::offline::simulate_agentic_trace_workload(
-        args,
-        router_config,
-        prefill_load_estimator,
-        trace,
-        num_workers,
-        router_mode,
-        record_per_request,
-        max_sim_time_ms,
-        agentic_lanes,
-        agentic_options,
-        sla,
-        scaling_policy,
-        telemetry,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn simulate_agentic_trace_workload_disagg_with_router_mode(
-    config: OfflineDisaggReplayConfig,
-    router_config: Option<KvRouterConfig>,
-    prefill_load_estimator: Option<ReplayPrefillLoadEstimator>,
-    trace: AgenticTrace,
-    router_mode: ReplayRouterMode,
-    record_per_request: bool,
-    max_sim_time_ms: Option<f64>,
-    agentic_lanes: Option<usize>,
-    sla: SlaThresholds,
-) -> Result<TraceSimulationReport> {
-    simulate_agentic_trace_workload_disagg_with_router_mode_and_telemetry(
-        config,
-        router_config,
-        prefill_load_estimator,
-        trace,
-        router_mode,
-        record_per_request,
-        max_sim_time_ms,
-        agentic_lanes,
-        sla,
-        None,
-    )
-}
-
-#[doc(hidden)]
-#[allow(clippy::too_many_arguments)]
-pub fn simulate_agentic_trace_workload_disagg_with_router_mode_and_telemetry(
-    config: OfflineDisaggReplayConfig,
-    router_config: Option<KvRouterConfig>,
-    prefill_load_estimator: Option<ReplayPrefillLoadEstimator>,
-    trace: AgenticTrace,
-    router_mode: ReplayRouterMode,
-    record_per_request: bool,
-    max_sim_time_ms: Option<f64>,
-    agentic_lanes: Option<usize>,
-    sla: SlaThresholds,
-    telemetry: Option<super::ReplayTelemetryOptions>,
-) -> Result<TraceSimulationReport> {
-    simulate_agentic_trace_workload_disagg_with_router_mode_and_runtime_observers(
-        config,
-        router_config,
-        prefill_load_estimator,
-        trace,
-        router_mode,
-        record_per_request,
-        max_sim_time_ms,
-        agentic_lanes,
-        sla,
-        super::ReplayRuntimeObservers {
-            scaling_policy: None,
-            telemetry,
-        },
-    )
-}
-
-#[doc(hidden)]
-#[allow(clippy::too_many_arguments)]
-pub fn simulate_agentic_trace_workload_disagg_with_router_mode_and_runtime_observers(
-    config: OfflineDisaggReplayConfig,
-    router_config: Option<KvRouterConfig>,
-    prefill_load_estimator: Option<ReplayPrefillLoadEstimator>,
-    trace: AgenticTrace,
-    router_mode: ReplayRouterMode,
-    record_per_request: bool,
-    max_sim_time_ms: Option<f64>,
-    agentic_lanes: Option<usize>,
-    sla: SlaThresholds,
-    observers: super::ReplayRuntimeObservers,
-) -> Result<TraceSimulationReport> {
-    simulate_agentic_trace_workload_disagg_with_options(
-        config,
-        router_config,
-        prefill_load_estimator,
-        trace,
-        router_mode,
-        record_per_request,
-        max_sim_time_ms,
-        agentic_lanes,
-        sla,
-        observers,
-        super::AgenticReplayOptions::default(),
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn simulate_agentic_trace_workload_disagg_with_options(
-    config: OfflineDisaggReplayConfig,
-    router_config: Option<KvRouterConfig>,
-    prefill_load_estimator: Option<ReplayPrefillLoadEstimator>,
-    trace: AgenticTrace,
-    router_mode: ReplayRouterMode,
-    record_per_request: bool,
-    max_sim_time_ms: Option<f64>,
-    agentic_lanes: Option<usize>,
-    sla: SlaThresholds,
-    observers: super::ReplayRuntimeObservers,
-    agentic_options: super::AgenticReplayOptions,
-) -> Result<TraceSimulationReport> {
-    let super::ReplayRuntimeObservers {
-        scaling_policy,
-        telemetry,
-    } = observers;
-    let config = config.normalized()?;
-    validate_offline_disagg_replay_args(&config)?;
-    crate::replay::offline::simulate_agentic_trace_workload_disagg(
-        config,
-        router_config,
-        prefill_load_estimator,
-        trace,
-        router_mode,
-        record_per_request,
-        max_sim_time_ms,
-        agentic_lanes,
-        agentic_options,
         sla,
         scaling_policy,
         telemetry,
@@ -2538,11 +1633,11 @@ mod tests {
     use crate::common::protocols::{EngineType, NativeHostOffloadConfig, WorkerType};
     use crate::loadgen::{SessionTrace, TurnTrace};
     use crate::replay::ReplayRuntimeObservers;
-    use aisimulate_core::replay::{
+    use aisim_core::replay::{
         ForwardPassSnapshot, ReplayRequestPool, ReplayScalingDecision, ReplayScalingPolicy,
         ReplayScalingSnapshot,
     };
-    use aisimulate_core::replay::{PerRequestRecord, PerRequestRoutingRecord};
+    use aisim_core::replay::{PerRequestRecord, PerRequestRoutingRecord};
     use rstest::rstest;
     use std::cell::RefCell;
     use std::collections::BTreeSet;
@@ -2672,6 +1767,80 @@ mod tests {
             report.per_request[0].session_id.as_deref(),
             Some("authored-session")
         );
+    }
+
+    /// A hybrid engine with an explicit `prefix_match_unit` cannot export engine KV events, so it
+    /// replays, aggregated and disaggregated, behind a KV router that does not read them.
+    #[test]
+    fn hybrid_prefix_match_unit_replays_behind_a_router_without_kv_events() {
+        let hybrid = |worker_type: WorkerType| {
+            MockerConfig::from_value(serde_json::json!({
+                "engine": {
+                    "worker_type": worker_type,
+                    "block_size": 64,
+                    "num_gpu_blocks": 64,
+                    "kv_cache_bytes_per_token": 16,
+                    "state_cache": {"bytes_per_request": 1500},
+                    "prefix_match_unit": 64,
+                    "max_num_seqs": 4,
+                    "max_num_batched_tokens": 256,
+                },
+            }))
+            .unwrap()
+        };
+        let router = || {
+            Some(KvRouterConfig {
+                use_kv_events: false,
+                ..KvRouterConfig::default()
+            })
+        };
+        let requests = || {
+            (1..=2)
+                .map(|uuid| DirectRequest {
+                    tokens: (0..128).collect(),
+                    max_output_tokens: 2,
+                    uuid: Some(Uuid::from_u128(uuid)),
+                    arrival_timestamp_ms: Some(0.0),
+                    ..DirectRequest::default()
+                })
+                .collect()
+        };
+        let aggregated = crate::replay::offline::simulate_trace_with_scaling_policy(
+            hybrid(WorkerType::Aggregated),
+            router(),
+            None,
+            requests(),
+            2,
+            1.0,
+            ReplayRouterMode::KvRouter,
+            true,
+            None,
+            SlaThresholds::default(),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(aggregated.per_request.len(), 2);
+        let disaggregated = crate::replay::offline::simulate_trace_disagg_with_scaling_policy(
+            OfflineDisaggReplayConfig {
+                prefill_args: hybrid(WorkerType::Prefill),
+                decode_args: hybrid(WorkerType::Decode),
+                num_prefill_workers: 1,
+                num_decode_workers: 1,
+            },
+            router(),
+            None,
+            requests(),
+            1.0,
+            ReplayRouterMode::KvRouter,
+            true,
+            None,
+            SlaThresholds::default(),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(disaggregated.per_request.len(), 2);
     }
 
     #[test]
@@ -2976,13 +2145,65 @@ mod tests {
         assert_eq!(concurrency_report.request_counts.completed_requests, 8);
     }
 
+    #[rstest]
+    fn offline_traffic_sizes_a_kv_capacity_load_from_the_workers(
+        #[values(false, true)] disaggregated: bool,
+        #[values(ReplayRouterMode::RoundRobin, ReplayRouterMode::KvRouter)]
+        router_mode: ReplayRouterMode,
+    ) {
+        // Two workers of 128 four-token blocks hold 64 requests of 12 + 8 / 2 tokens, so an
+        // eighth of that capacity is a concurrency of 8, and the stop is twice the concurrency.
+        let traffic: TrafficSpec = serde_json::from_value(serde_json::json!({
+            "source_type": "synthetic",
+            "load_type": "kv_capacity_fraction",
+            "kv_load_ratio": 0.125,
+            "isl": 12,
+            "osl": 8,
+            "num_request_ratio": 2.0,
+        }))
+        .unwrap();
+        let target = if disaggregated {
+            let mut config = disagg_test_config();
+            // The decode pool sizes the load.
+            config.decode_args.num_gpu_blocks = 128;
+            config.num_decode_workers = 2;
+            OfflineReplayTarget::Disaggregated(Box::new(config))
+        } else {
+            OfflineReplayTarget::Aggregated {
+                args: Box::new(replay_test_args()),
+                num_workers: 2,
+            }
+        };
+        let (report, weka_basis) = simulate_offline_traffic(
+            target,
+            None,
+            None,
+            traffic,
+            router_mode,
+            true,
+            None,
+            SlaThresholds::default(),
+            ReplayRuntimeObservers::default(),
+        )
+        .unwrap();
+        assert_eq!(report.request_counts.completed_requests, 16);
+        assert!(weka_basis.is_none());
+        assert_eq!(report.per_request.len(), 16);
+        assert!(
+            report
+                .per_request
+                .iter()
+                .all(|request| request.input_length == 12 && request.output_length == 8)
+        );
+    }
+
     #[test]
     fn offline_replay_delegates_invalid_topology_to_aisimulate() {
         let assert_invalid_spec = |error: anyhow::Error, message: &str| {
             assert!(
                 matches!(
-                    error.downcast_ref::<aisimulate_core::replay::ReplayError>(),
-                    Some(aisimulate_core::replay::ReplayError::InvalidSpec(_))
+                    error.downcast_ref::<aisim_core::replay::ReplayError>(),
+                    Some(aisim_core::replay::ReplayError::InvalidSpec(_))
                 ),
                 "expected native AISimulate validation, got {error:#}"
             );
@@ -3064,6 +2285,11 @@ mod tests {
         }
     }
 
+    /// The smallest pool in which an SGLang destination accepts the 8-token prompt of the
+    /// handoff conformance fixture: its 2 blocks plus 128 blocks for the 512 decode tokens
+    /// SGLang reserves per handoff by default.
+    const HANDOFF_CONFORMANCE_POOL_BLOCKS: usize = 130;
+
     #[rstest]
     fn offline_handoff_conformance_supports_native_backends(
         #[values(EngineType::Vllm, EngineType::Sglang, EngineType::Trtllm)] engine_type: EngineType,
@@ -3073,10 +2299,45 @@ mod tests {
         )]
         transfer_timing: crate::common::protocols::KvTransferTimingMode,
     ) {
-        crate::replay::run_offline_handoff_conformance(engine_type, transfer_timing)
-            .unwrap()
-            .validate()
-            .unwrap();
+        crate::replay::run_offline_handoff_conformance(
+            engine_type,
+            transfer_timing,
+            HANDOFF_CONFORMANCE_POOL_BLOCKS,
+        )
+        .unwrap()
+        .validate()
+        .unwrap();
+    }
+
+    #[rstest]
+    fn offline_handoff_conformance_runs_the_default_sglang_decode_reservation(
+        #[values(
+            crate::common::protocols::KvTransferTimingMode::FullPrompt,
+            crate::common::protocols::KvTransferTimingMode::DestinationMissing
+        )]
+        transfer_timing: crate::common::protocols::KvTransferTimingMode,
+    ) {
+        // One block below the fixture's pool the prompt and the 512 reserved decode tokens
+        // no longer fit. An SGLang destination then refuses the handoff, unless the
+        // fixture lowers the reservation.
+        let one_block_short = HANDOFF_CONFORMANCE_POOL_BLOCKS - 1;
+        assert!(
+            crate::replay::run_offline_handoff_conformance(
+                EngineType::Sglang,
+                transfer_timing,
+                one_block_short,
+            )
+            .is_err()
+        );
+        // vLLM reserves nothing, so the smaller pool alone does not stop a handoff.
+        crate::replay::run_offline_handoff_conformance(
+            EngineType::Vllm,
+            transfer_timing,
+            one_block_short,
+        )
+        .unwrap()
+        .validate()
+        .unwrap();
     }
 
     const PREFILL_DP_SIZE: u32 = 2;
@@ -3095,7 +2356,8 @@ mod tests {
                     "backend": engine_type,
                     "worker_type": worker_type,
                     "block_size": 4,
-                    "num_gpu_blocks": 64,
+                    // Large enough for the 512 decode tokens SGLang reserves per handoff.
+                    "num_gpu_blocks": 256,
                     "speedup_ratio": 1000.0
                 }
             }))
@@ -3146,9 +2408,18 @@ mod tests {
         requests: Vec<DirectRequest>,
         num_workers: usize,
     ) -> TraceSimulationReport {
+        replay_with_router_config(args, None, requests, num_workers)
+    }
+
+    fn replay_with_router_config(
+        args: MockerConfig,
+        router_config: Option<KvRouterConfig>,
+        requests: Vec<DirectRequest>,
+        num_workers: usize,
+    ) -> TraceSimulationReport {
         simulate_trace_requests_with_router_mode_and_runtime_observers(
             args,
-            None,
+            router_config,
             None,
             requests,
             num_workers,
@@ -3269,6 +2540,140 @@ mod tests {
         assert_eq!(repeat_route.reported_overlap_tokens, Some(8));
     }
 
+    /// `evicted_prefix_requests` on ranks whose G2 and KVCR-owned memory each
+    /// hold one prompt: C pushes A out of G1 and both on A's worker, and KVCR
+    /// writes A to that rank's disk.
+    #[test]
+    fn kvcr_disk_residency_routes_repeat_to_the_owning_worker() {
+        let mut args = host_offload_args(Some(
+            NativeHostOffloadConfig::new(2).with_bandwidths(0.0, 0.0),
+        ));
+        args.engine.kvcr = Some(
+            serde_json::from_value(serde_json::json!({
+                "local_g2": {"num_blocks": 2, "copy_bandwidth_gbps": 0.0},
+                "g3": {
+                    "num_blocks": 8,
+                    "latency_to_first_byte_ms": 0.0,
+                    "read_bandwidth_gbps": 0.0,
+                    "write_bandwidth_gbps": 0.0
+                }
+            }))
+            .unwrap(),
+        );
+        // Host credit is off, so only the Disk events of A's worker can score the repeat.
+        let router_config = KvRouterConfig {
+            host_cache_hit_weight: 0.0,
+            disk_cache_hit_weight: 1.0,
+            ..KvRouterConfig::default()
+        };
+        let report =
+            replay_with_router_config(args, Some(router_config), evicted_prefix_requests(), 2);
+        assert_eq!(report.request_counts.completed_requests, 4);
+        let repeat_route = route(&report, 4);
+        assert_eq!(
+            repeat_route.logical_worker_id,
+            route(&report, 1).logical_worker_id
+        );
+        assert_eq!(repeat_route.selected_overlap_blocks, Some(2));
+    }
+
+    /// Six one-second-apart copies of one 10-token prompt (two complete
+    /// 4-token blocks), in the cache namespaces `a, a, b, none, none, c`.
+    fn cache_salt_requests() -> Vec<DirectRequest> {
+        [Some("a"), Some("a"), Some("b"), None, None, Some("c")]
+            .into_iter()
+            .enumerate()
+            .map(|(index, cache_salt)| DirectRequest {
+                cache_salt: cache_salt.map(str::to_owned),
+                ..prompt_request(index as u128 + 1, 1, index as f64 * 1_000.0, 1)
+            })
+            .collect()
+    }
+
+    fn cache_salt_args(worker_type: WorkerType) -> MockerConfig {
+        MockerConfig::from_value(serde_json::json!({
+            "engine": {
+                "backend": EngineType::Sglang,
+                "worker_type": worker_type,
+                "block_size": 4,
+                "num_gpu_blocks": 512,
+                "speedup_ratio": 1000.0
+            }
+        }))
+        .unwrap()
+    }
+
+    /// Asserts, for each of `cache_salt_requests`, the best and the selected
+    /// overlap in blocks that the KV router of `pool` saw, and the prompt
+    /// tokens the engine reused at admission.
+    fn assert_cache_salt_namespaces(report: &TraceSimulationReport, pool: ReplayRequestPool) {
+        assert_eq!(report.request_counts.completed_requests, 6);
+        let observed = (1..=6)
+            .map(|id| {
+                let record = record(report, id);
+                let route = record
+                    .routing_history
+                    .iter()
+                    .find(|route| route.pool == pool)
+                    .expect("request was routed in the pool");
+                (
+                    route.best_available_overlap_blocks,
+                    route.selected_overlap_blocks,
+                    record.first_admission_reused_input_tokens,
+                )
+            })
+            .collect::<Vec<_>>();
+        let cold = (Some(0), Some(0), 0);
+        let warm = (Some(2), Some(2), 8);
+        assert_eq!(
+            observed,
+            [
+                cold, // a: first use of the namespace
+                warm, // a: same salt
+                cold, // b: a's blocks are another namespace
+                cold, // unsalted: no salted block is visible
+                warm, // unsalted: as before cache salts existed
+                cold, // c: the unsalted blocks are another namespace
+            ]
+        );
+    }
+
+    /// The SGLang engine hashes a salted prompt in its own cache namespace and
+    /// publishes those hashes. A request list reaches the KV router without
+    /// precomputed hashes, so the router has to derive the same identities.
+    #[test]
+    fn offline_kv_router_sees_engine_cache_salt_namespaces() {
+        let report = replay_with_records(
+            cache_salt_args(WorkerType::Aggregated),
+            cache_salt_requests(),
+            1,
+        );
+        assert_cache_salt_namespaces(&report, ReplayRequestPool::Agg);
+    }
+
+    /// The prefill pool's router indexes its engines' KV events the same way.
+    #[test]
+    fn offline_disagg_prefill_router_sees_engine_cache_salt_namespaces() {
+        let report = simulate_trace_requests_disagg_with_router_mode_and_runtime_observers(
+            OfflineDisaggReplayConfig {
+                prefill_args: cache_salt_args(WorkerType::Prefill),
+                decode_args: cache_salt_args(WorkerType::Decode),
+                num_prefill_workers: 1,
+                num_decode_workers: 1,
+            },
+            None,
+            None,
+            cache_salt_requests(),
+            1.0,
+            ReplayRouterMode::KvRouter,
+            true,
+            SlaThresholds::default(),
+            ReplayRuntimeObservers::default(),
+        )
+        .unwrap();
+        assert_cache_salt_namespaces(&report, ReplayRequestPool::Prefill);
+    }
+
     fn attention_dp_requests(count: u32, spacing_ms: f64) -> Vec<DirectRequest> {
         (0..count)
             .map(|index| DirectRequest {
@@ -3344,8 +2749,8 @@ mod tests {
             // reject it earlier using a second backend support matrix.
             let error = result.unwrap_err();
             assert!(matches!(
-                error.downcast_ref::<aisimulate_core::replay::ReplayError>(),
-                Some(aisimulate_core::replay::ReplayError::Invariant(_))
+                error.downcast_ref::<aisim_core::replay::ReplayError>(),
+                Some(aisim_core::replay::ReplayError::Invariant(_))
             ));
             assert!(error.to_string().contains("matching backend engine types"));
             return;
@@ -3487,7 +2892,49 @@ mod tests {
     }
 
     #[test]
-    fn one_worker_sglang_impossible_request_returns_dead_end_error() {
+    fn disagg_sglang_fails_a_handoff_into_a_pool_smaller_than_its_decode_reservation() {
+        // 131 blocks of 4 tokens: one block short of a 16-token prompt plus the
+        // 512 decode tokens that an SGLang destination reserves for each handoff
+        // by default.
+        let role_args = |worker_type: WorkerType| {
+            MockerConfig::from_value(serde_json::json!({
+                "engine": {
+                    "backend": EngineType::Sglang,
+                    "worker_type": worker_type,
+                    "block_size": 4,
+                    "num_gpu_blocks": 131,
+                    "speedup_ratio": 1000.0
+                }
+            }))
+            .unwrap()
+        };
+        let report = simulate_trace_requests_disagg_with_router_mode_and_runtime_observers(
+            OfflineDisaggReplayConfig {
+                prefill_args: role_args(WorkerType::Prefill),
+                decode_args: role_args(WorkerType::Decode),
+                num_prefill_workers: 1,
+                num_decode_workers: 1,
+            },
+            None,
+            None,
+            attention_dp_requests(2, 10.0),
+            1.0,
+            ReplayRouterMode::RoundRobin,
+            true,
+            SlaThresholds::default(),
+            ReplayRuntimeObservers::default(),
+        )
+        .unwrap();
+
+        assert_eq!(report.request_counts.completed_requests, 0);
+        assert_eq!(report.per_request.len(), 2);
+        assert!(report.per_request.iter().all(|record| {
+            record.terminal_status == aisim_core::replay::ReplayTerminalStatus::Failed
+        }));
+    }
+
+    #[test]
+    fn one_worker_sglang_rejects_a_request_that_cannot_fit() {
         let args = MockerConfig::from_value(serde_json::json!({
             "engine": {
                 "backend": EngineType::Sglang,
@@ -3510,7 +2957,9 @@ mod tests {
             ..Default::default()
         };
 
-        let err = simulate_trace_requests_with_router_mode(
+        // SGLang refuses the request at admission, so the replay ends instead
+        // of stalling on a request that can never run.
+        let report = simulate_trace_requests_with_router_mode_and_runtime_observers(
             args,
             None,
             None,
@@ -3518,13 +2967,18 @@ mod tests {
             1,
             1.0,
             ReplayRouterMode::RoundRobin,
+            true,
             SlaThresholds::default(),
+            ReplayRuntimeObservers::default(),
         )
-        .unwrap_err();
+        .unwrap();
 
+        assert_eq!(report.request_counts.num_requests, 1);
+        assert_eq!(report.request_counts.completed_requests, 0);
+        assert_eq!(report.per_request.len(), 1);
         assert_eq!(
-            err.to_string(),
-            "replay invariant violated: offline replay detected an effect-free zero-duration pass with 1 in-flight requests remaining"
+            report.per_request[0].terminal_status,
+            aisim_core::replay::ReplayTerminalStatus::Rejected
         );
     }
 
@@ -3595,17 +3049,30 @@ mod tests {
             if engine_type == EngineType::Sglang {
                 args.sglang.chunked_prefill_size = 64;
             }
-            let report = simulate_agentic_trace_workload_with_router_mode(
-                args,
+            let traffic: TrafficSpec = serde_json::from_value(serde_json::json!({
+                "source_type": "trace",
+                "load_type": "trace_timestamps",
+                "trace_paths": [file.path()],
+                "trace_format": "agentic_mooncake",
+                "trace_block_size": 4,
+                "arrival_speedup_ratio": 2.0,
+                "agentic_lanes": 1,
+                "execution_model": "model",
+            }))
+            .unwrap();
+            let (report, _) = simulate_offline_traffic(
+                OfflineReplayTarget::Aggregated {
+                    args: Box::new(args),
+                    num_workers: 1,
+                },
                 None,
                 None,
-                trace.clone(),
-                1,
+                traffic,
                 ReplayRouterMode::RoundRobin,
                 true,
                 None,
-                Some(1),
                 SlaThresholds::default(),
+                ReplayRuntimeObservers::default(),
             )
             .unwrap();
             assert_eq!(report.request_counts.completed_requests, 2);

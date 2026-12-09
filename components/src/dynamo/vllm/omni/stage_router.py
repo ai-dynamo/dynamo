@@ -29,6 +29,10 @@ from dynamo.vllm.omni.output_formatter import (
     OutputFormatter,
     _normalize_image_output_options,
 )
+from dynamo.vllm.omni.request_validation import (
+    json_schema_stage_index,
+    output_modalities_for_request,
+)
 from dynamo.vllm.omni.stage_worker import (
     _connector_key,
     _ensure_stage_connectors,
@@ -113,9 +117,17 @@ class OmniStageRouter:
         request: dict,
         context,  # noqa: ARG002 — context unused; router generates its own request_id
     ) -> AsyncGenerator[dict, None]:
+        """Run the request through each stage and format the final output."""
+        json_schema_stage_index(
+            request,
+            self.stage_configs,
+            staged=True,
+            output_modalities=self.config.output_modalities,
+        )
         request_id = str(uuid.uuid4())
         parsed_request, request_type = parse_request_type(
-            request, self.config.output_modalities
+            request,
+            output_modalities_for_request(request, self.config.output_modalities),
         )
         image_output_format = None
         if request_type == RequestType.IMAGE_GENERATION:
@@ -199,6 +211,8 @@ class OmniStageRouter:
             fmt_ctx["fps"] = nvext["fps"]
         if nvext.get("speed") is not None:
             fmt_ctx["speed"] = nvext["speed"]
+        if nvext.get("num_inference_steps") is not None:
+            fmt_ctx["num_inference_steps"] = nvext["num_inference_steps"]
         # If the request type is AUDIO_GENERATION,
         # we need to normalize the data_source and response_format to
         # align with other modalities.

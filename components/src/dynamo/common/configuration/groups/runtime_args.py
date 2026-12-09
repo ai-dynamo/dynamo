@@ -28,6 +28,11 @@ logger = logging.getLogger(__name__)
 # limit; it outranks the legacy DYN_ENGINE_REQUEST_LIMIT alias.
 _ENGINE_REQUEST_LIMIT_ENV = "DYN_BACKEND_ADMISSION_ENGINE_REQUEST_LIMIT"
 _FPM_TRACE_VALUES = {"1", "0", "true", "false", "on", "off", "yes", "no"}
+
+# Parser selectors that still work but are scheduled for removal, mapped to the
+# name to configure instead. `muse` predates Muse Spark Open and selects only
+# Muse Glimmer; the frontend emits the matching warning at model registration.
+_DEPRECATED_PARSER_ALIASES: dict[str, str] = {"muse": "muse_glimmer"}
 _fpm_trace_invalid_warning_emitted = False
 
 
@@ -65,7 +70,7 @@ class DynamoRuntimeConfig(ConfigBase):
     kv_state_endpoint: Optional[str] = None
     discovery_backend: str
     request_plane: str
-    response_plane: str = "tcp"
+    response_plane: Optional[str] = None
     event_plane: Optional[str] = None
     fpm_trace: bool = False
     connector: list[str]
@@ -96,8 +101,9 @@ class DynamoRuntimeConfig(ConfigBase):
     # rank. None leaves the gate on its environment settings, unlimited by
     # default; validate() exports a set value, which the gate reads from the
     # process environment when it is created (see
-    # lib/llm/src/admission_gate.rs).
+    # lib/backends/common/src/admission_gate.rs).
     engine_request_limit: Optional[int] = None
+    max_output_tokens: Optional[int] = None
     tcp_tls_cert_path: Optional[str] = None
     tcp_tls_key_path: Optional[str] = None
     tcp_tls_ca_cert_path: Optional[str] = None
@@ -115,6 +121,21 @@ class DynamoRuntimeConfig(ConfigBase):
     def validate(self) -> None:
         self.namespace = get_worker_namespace(self.namespace)
         self.structural_tag = resolve_structural_tag_config(self)
+        for flag, value in (
+            ("--dyn-tool-call-parser", self.dyn_tool_call_parser),
+            ("--dyn-reasoning-parser", self.dyn_reasoning_parser),
+        ):
+            replacement = _DEPRECATED_PARSER_ALIASES.get(value or "")
+            if replacement is not None:
+                logger.warning(
+                    "%s=%s is a deprecated alias of %s and will be removed in a "
+                    "future release; configure %s instead. Muse Spark Open is a "
+                    "different parser: muse_spark_open.",
+                    flag,
+                    value,
+                    replacement,
+                    replacement,
+                )
 
         # The Rust FPM sink reads this setting from the process environment.
         # Canonicalize the resolved CLI/env value before the runtime or backend
@@ -141,6 +162,9 @@ class DynamoRuntimeConfig(ConfigBase):
 
         self._validate_output_modalities()
 
+        if self.max_output_tokens is not None and self.max_output_tokens <= 0:
+            raise ValueError("--max-output-tokens must be a positive integer")
+
         # Fail at startup on an invalid DYN_MM_* value, not on every request.
         # Imported here: dynamo.common.http imports this configuration package.
         from dynamo.common.http.url_validator import UrlValidationPolicy
@@ -156,7 +180,8 @@ class DynamoRuntimeConfig(ConfigBase):
             # the canonical one, which the gate reads ahead of the legacy alias.
             os.environ[_ENGINE_REQUEST_LIMIT_ENV] = str(self.engine_request_limit)
 
-        os.environ["DYN_RESPONSE_PLANE"] = self.response_plane
+        if self.response_plane is not None:
+            os.environ["DYN_RESPONSE_PLANE"] = self.response_plane
 
         # Propagate TCP TLS CLI flags to env vars so the Rust runtime picks them up.
         if self.tcp_tls_cert_path:
@@ -270,8 +295,12 @@ class DynamoRuntimeArgGroup(ArgGroup):
             g,
             flag_name="--response-plane",
             env_var="DYN_RESPONSE_PLANE",
-            default="tcp",
-            help="Select the response transport. Frontend and workers must match.",
+            default=None,
+            help=(
+                "Select the response transport. Frontend and workers must match. "
+                "When unset, the runtime uses tcp. velo has no TLS, so it falls "
+                "back to tcp while any DYN_TCP_TLS_* setting is present."
+            ),
             choices=["tcp", "quic", "velo"],
         )
         add_argument(
@@ -389,7 +418,8 @@ class DynamoRuntimeArgGroup(ArgGroup):
             help="Comma-separated list of endpoint types to enable. Options: "
             "'chat', 'completions', or 'none'. Use 'completions' for models "
             "without chat templates. Use 'none' for topology-only workers "
-            "fronted by another Dynamo service.",
+            "fronted by another Dynamo service. vLLM also accepts 'realtime' "
+            "for /v1/realtime, served with the other types by one engine.",
         )
 
         add_argument(
@@ -470,6 +500,17 @@ class DynamoRuntimeArgGroup(ArgGroup):
             f"env var: {_ENGINE_REQUEST_LIMIT_ENV} (legacy alias: "
             "DYN_ENGINE_REQUEST_LIMIT) | default: unlimited; backend admission "
             "control stays disabled unless an engine limit is set",
+        )
+
+        add_argument(
+            g,
+            flag_name="--max-output-tokens",
+            env_var="DYN_OUTPUT_TOKEN_LIMIT",
+            default=None,
+            arg_type=int,
+            help="Worker-side output token ceiling for vLLM, SGLang, and "
+            "TensorRT-LLM. Smaller client budgets are honored; larger budgets "
+            "are clamped. Disabled by default.",
         )
 
         add_argument(
