@@ -230,9 +230,14 @@ fn media_data(request: &PreprocessedRequest) -> Result<[Option<pb::MediaInput>; 
         .map(video_sampling)
         .transpose()?
         .unwrap_or_default();
+    let video = if sampling == VideoSampling::default() {
+        media_input(video_data, pb::media_item::Value::Source)
+    } else {
+        media_input(video_data, |url| sampling.media_ref(url))
+    };
     Ok([
         media_input(image_data, pb::media_item::Value::Source),
-        media_input(video_data, |url| sampling.item(url)),
+        video,
         media_input(audio_data, pb::media_item::Value::Source),
     ])
 }
@@ -260,8 +265,11 @@ const MEDIA_IO_KWARGS_FORMAT: &str = "SGLang's Generate RPC takes media_io_kwarg
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct MediaIoKwargs {
+    // Parsed only to refuse image and audio options, which the RPC cannot carry.
+    #[allow(dead_code)]
     image: Option<NoOptions>,
     video: Option<VideoSampling>,
+    #[allow(dead_code)]
     audio: Option<NoOptions>,
 }
 
@@ -280,10 +288,7 @@ struct VideoSampling {
 }
 
 impl VideoSampling {
-    fn item(&self, url: String) -> pb::media_item::Value {
-        if *self == Self::default() {
-            return pb::media_item::Value::Source(url);
-        }
+    fn media_ref(&self, url: String) -> pb::media_item::Value {
         pb::media_item::Value::Ref(pb::MediaRef {
             url,
             fps: self.fps,
@@ -298,27 +303,23 @@ impl VideoSampling {
 
 // SGLang checks the values and how they combine; only keys and types are checked here.
 fn video_sampling(kwargs: &Value) -> Result<VideoSampling, DynamoError> {
-    // Serde also reads a JSON array into a struct, by field position.
-    let parsed = if kwargs.as_object().is_some_and(|modalities| {
-        modalities
-            .values()
-            .all(|options| options.is_object() || options.is_null())
-    }) {
-        MediaIoKwargs::deserialize(kwargs).map_err(|error| error.to_string())
-    } else {
-        Err("expected an object of per-modality objects or nulls".to_string())
-    };
-    let MediaIoKwargs {
-        image: None | Some(NoOptions {}),
-        video,
-        audio: None | Some(NoOptions {}),
-    } = parsed.map_err(|error| {
+    let invalid = |error: String| {
         DynamoError::builder()
             .error_type(ErrorType::Backend(BackendError::InvalidArgument))
             .message(format!("invalid media_io_kwargs: {error}"))
             .public_message(MEDIA_IO_KWARGS_FORMAT)
             .build()
-    })?;
+    };
+    // Serde also reads a JSON array into a struct, by field position.
+    let shaped = matches!(kwargs, Value::Object(modalities)
+        if modalities.values().all(|options| options.is_object() || options.is_null()));
+    if !shaped {
+        return Err(invalid(
+            "expected an object of per-modality objects or nulls".to_string(),
+        ));
+    }
+    let MediaIoKwargs { video, .. } =
+        MediaIoKwargs::deserialize(kwargs).map_err(|error| invalid(error.to_string()))?;
     Ok(video.unwrap_or_default())
 }
 
