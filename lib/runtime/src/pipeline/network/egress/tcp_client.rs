@@ -1360,7 +1360,6 @@ impl HostPool {
         ))
     }
 
-    /// Count a completed dial and record whether it failed.
     fn record_dial(&self, failed: bool) {
         let _ = self
             .dial_outcome
