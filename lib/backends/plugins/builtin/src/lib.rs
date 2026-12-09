@@ -31,14 +31,15 @@ pub fn engine_plugin_registry() -> &'static EnginePluginRegistry {
         .unwrap_or_else(|| SHIPPED.get_or_init(default_registry))
 }
 
-/// Register the engine types Dynamo ships. A later catalog that reuses one of these names fails
-/// registration rather than replacing it.
+/// Register the engine types Dynamo ships for a host that resolves them by name. A later catalog
+/// that reuses one of these names fails registration rather than replacing it.
+///
+/// An engine type whose only host is its own sidecar (`lpx`, `triton`, `trtllm`, `vllm`) is not
+/// listed: its sidecar calls its plugin's factory itself, and listing it here would link its
+/// engine crate into the frontend, which cannot serve it. List it once it supports
+/// `EngineHost::Direct`.
 pub fn register(registry: &mut EnginePluginRegistry) -> Result<(), EnginePluginRegistryError> {
-    dynamo_lpx::plugin::register(registry)?;
     dynamo_sglang::plugin::register(registry)?;
-    dynamo_triton::plugin::register(registry)?;
-    dynamo_trtllm::plugin::register(registry)?;
-    dynamo_vllm::plugin::register(registry)?;
     Ok(())
 }
 
@@ -61,21 +62,16 @@ mod tests {
             .engine_types()
             .map(str::to_owned)
             .collect();
-        assert_eq!(types, ["lpx", "sglang", "triton", "trtllm", "vllm"]);
+        assert_eq!(types, ["sglang"]);
     }
 
     #[test]
-    fn sglang_ships_for_both_hosts_and_the_others_for_the_sidecar() {
+    fn sglang_ships_for_both_hosts() {
         let registry = default_registry();
+        assert_eq!(registry.engine_types().collect::<Vec<_>>(), ["sglang"]);
         assert_eq!(
             registry.hosts("sglang"),
             Some(&[EngineHost::Direct, EngineHost::Sidecar][..])
         );
-        for sidecar_only in ["lpx", "triton", "trtllm", "vllm"] {
-            assert_eq!(
-                registry.hosts(sidecar_only),
-                Some(&[EngineHost::Sidecar][..])
-            );
-        }
     }
 }

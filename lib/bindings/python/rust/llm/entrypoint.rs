@@ -1215,7 +1215,7 @@ mod direct_engine_tests {
         };
         assert_eq!(
             error,
-            r#"--direct-backend: unknown engine type "toy"; available: lpx, sglang, triton, trtllm, vllm, policy-scheduler"#
+            r#"--direct-backend: unknown engine type "toy"; available: sglang, policy-scheduler"#
         );
     }
 
@@ -1238,10 +1238,7 @@ mod direct_engine_tests {
     #[test]
     fn a_catalog_adds_engine_types_but_cannot_take_a_shipped_or_reserved_name() {
         let linked = linked_engine_plugins(catalog_with("toy")).unwrap();
-        assert_eq!(
-            linked.engine_types().collect::<Vec<_>>(),
-            ["lpx", "sglang", "toy", "triton", "trtllm", "vllm"]
-        );
+        assert_eq!(linked.engine_types().collect::<Vec<_>>(), ["sglang", "toy"]);
 
         let Err(shipped) = linked_engine_plugins(catalog_with("sglang")) else {
             panic!("a catalog must not replace a shipped engine type");

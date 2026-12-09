@@ -2642,11 +2642,7 @@ name = "dynamo-engine-plugins"
 version = "1.9.0"
 dependencies = [
  "dynamo-backend-common",
- "dynamo-lpx",
  "dynamo-sglang",
- "dynamo-triton",
- "dynamo-trtllm",
- "dynamo-vllm",
 ]
 
 [[package]]
