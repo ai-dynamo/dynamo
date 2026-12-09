@@ -1073,12 +1073,14 @@ struct HostPool {
     connecting: AtomicBool,
     /// Wake CAS losers when a connect attempt completes (success or failure)
     connect_notify: tokio::sync::Notify,
-    /// Unix millis of the most recent dial to `addr` if it failed, or 0 if it
-    /// succeeded. CAS losers never dial, so on retry exhaustion a recent failure
+    /// `connect_clock_ms()` at the most recent dial to `addr` if it failed, or 0
+    /// if it succeeded. CAS losers never dial, so on retry exhaustion a recent failure
     /// tells an unreachable address apart from local contention, which must not
     /// quarantine a healthy worker. An old failure is ignored, because the
     /// worker may have recovered while the gate owner waited for a permit.
     last_connect_failure_ms: AtomicU64,
+    /// Monotonic base for `last_connect_failure_ms`
+    connect_epoch: tokio::time::Instant,
     /// Maximum connections for this host
     max_connections: usize,
     /// Target address
@@ -1102,6 +1104,7 @@ impl HostPool {
             connecting: AtomicBool::new(false),
             connect_notify: tokio::sync::Notify::new(),
             last_connect_failure_ms: AtomicU64::new(0),
+            connect_epoch: tokio::time::Instant::now(),
             max_connections: config.pool_size,
             addr,
             connect_timeout: config.connect_timeout,
@@ -1248,7 +1251,7 @@ impl HostPool {
                 // Record the outcome before opening the gate so a waiter that
                 // exhausts its retries right after sees this dial's result.
                 let failure_ms = if connect_result.is_err() {
-                    current_time_ms().max(1)
+                    self.connect_clock_ms()
                 } else {
                     0
                 };
@@ -1372,7 +1375,13 @@ impl HostPool {
         }
         let window_ms = (self.connect_timeout.as_millis() as u64)
             .saturating_mul(MAX_CONNECT_RETRIES as u64 + 1);
-        current_time_ms().saturating_sub(failed_at) <= window_ms
+        self.connect_clock_ms().saturating_sub(failed_at) <= window_ms
+    }
+
+    /// Monotonic millis since the pool was created, starting at 1 so 0 can mean
+    /// "no failure".
+    fn connect_clock_ms(&self) -> u64 {
+        self.connect_epoch.elapsed().as_millis() as u64 + 1
     }
 }
 
@@ -2076,7 +2085,7 @@ mod tests {
     /// A CAS loser that exhausts its connect retries after another task's dial
     /// to the address failed must report `CannotConnect`, so the router can
     /// quarantine the worker and migrate the request.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_connect_retry_exhaustion_after_failed_dial_is_cannot_connect() {
         let pool = HostPool::new(
             "127.0.0.1:1".parse().unwrap(),
@@ -2092,7 +2101,7 @@ mod tests {
         let (result, ()) = tokio::join!(pool.get_connection(&limiter), async {
             tokio::time::sleep(Duration::from_millis(125)).await;
             pool.last_connect_failure_ms
-                .store(current_time_ms(), Ordering::Release);
+                .store(pool.connect_clock_ms(), Ordering::Release);
         });
         let err = match result {
             Ok(_) => panic!("expected connect retry exhaustion"),
@@ -2148,7 +2157,7 @@ mod tests {
     /// A dial failure older than the retry window is stale: the worker may have
     /// recovered while the gate owner waited for a global connect permit, so
     /// retry exhaustion must be `Unavailable`, not `CannotConnect`.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_connect_retry_exhaustion_after_stale_failed_dial_is_unavailable() {
         let pool = HostPool::new(
             "127.0.0.1:1".parse().unwrap(),
@@ -2160,7 +2169,8 @@ mod tests {
         // Another task holds the connect gate, and the last dial failed long ago.
         pool.connecting.store(true, Ordering::Release);
         pool.last_connect_failure_ms
-            .store(current_time_ms() - 60_000, Ordering::Release);
+            .store(pool.connect_clock_ms(), Ordering::Release);
+        tokio::time::sleep(Duration::from_secs(60)).await;
 
         let err = match pool.get_connection(&tokio::sync::Semaphore::new(1)).await {
             Ok(_) => panic!("expected connect retry exhaustion"),
