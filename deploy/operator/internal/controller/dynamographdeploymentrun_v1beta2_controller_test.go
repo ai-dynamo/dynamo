@@ -1283,7 +1283,7 @@ func TestValidateDGDRRunJobExecutionBindsTheTraceMount(t *testing.T) {
 
 func TestV1beta2RunControllerPassesTheTokenAndDataCacheToTheSweeperOnly(t *testing.T) {
 	token := corev1.EnvVar{Name: "HF_TOKEN", ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{
-		LocalObjectReference: corev1.LocalObjectReference{Name: "hf-search-token"}, Key: "token",
+		Name: "hf-search-token", Key: "token",
 	}}}
 	cacheDir := corev1.EnvVar{Name: "AISIM_DATA_CACHE", Value: "/var/cache/aisim"}
 	offline := corev1.EnvVar{Name: "AISIM_DATA_OFFLINE", Value: "1"}
@@ -1352,9 +1352,9 @@ func TestV1beta2RunControllerPassesTheTokenAndDataCacheToTheSweeperOnly(t *testi
 			if !reflect.DeepEqual(cacheMounts, []corev1.VolumeMount{*tt.wantCache}) {
 				t.Fatalf("sweeper data cache mounts = %#v, want exactly %#v", cacheMounts, *tt.wantCache)
 			}
-			wantVolume := corev1.Volume{Name: dgdrRunDataCacheVolume, VolumeSource: corev1.VolumeSource{
+			wantVolume := corev1.Volume{Name: dgdrRunDataCacheVolume,
 				PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "aisim-cache", ReadOnly: tt.wantCache.ReadOnly},
-			}}
+			}
 			if !found || !reflect.DeepEqual(volume, wantVolume) {
 				t.Fatalf("data cache volume = %#v, want %#v", volume, wantVolume)
 			}

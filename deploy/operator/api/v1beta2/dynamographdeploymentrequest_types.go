@@ -400,7 +400,7 @@ type SecretKeyReference struct {
 	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`
 	Name string `json:"name"`
 
-	// Key is the key within the Secret.
+	// Key is the key within the Secret. It must not be "." or start with "..".
 	// +required
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=253
@@ -430,11 +430,13 @@ type AISimDataCachePVCSource struct {
 	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`
 	ClaimName string `json:"claimName"`
 
-	// ReadOnly mounts the claim read-only and sets AISIM_DATA_OFFLINE=1, so AISimulate makes no
-	// download and fails when the cache lacks data it needs. The claim must already hold the data
-	// that the operator's configured planner image composes; seed it with that same image. When
-	// false, the default, AISimulate reads what the cache holds, downloads only what it lacks, and
-	// writes the result back for later Runs.
+	// ReadOnly mounts the claim read-only and sets AISIM_DATA_OFFLINE=1, so AISimulate downloads no
+	// operation data and fails when the cache lacks operation data it needs. A model whose
+	// configuration is not bundled with AISimulate still needs Hugging Face Hub access to fetch
+	// that configuration. The claim must already hold the operation data that the operator's
+	// configured planner image composes; seed it with that same image. When false, the default,
+	// AISimulate reads what the cache holds, downloads only what it lacks, and writes the result
+	// back for later Runs.
 	// +optional
 	ReadOnly bool `json:"readOnly,omitempty"`
 }

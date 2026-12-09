@@ -3402,7 +3402,7 @@ _Appears in:_
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
 | `claimName` _string_ | ClaimName is the PersistentVolumeClaim that holds the cache. |  | MaxLength: 253 <br />MinLength: 1 <br />Pattern: `^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$` <br />Required: \{\} <br /> |
-| `readOnly` _boolean_ | ReadOnly mounts the claim read-only and sets AISIM_DATA_OFFLINE=1, so AISimulate makes no<br />download and fails when the cache lacks data it needs. The claim must already hold the data<br />that the operator's configured planner image composes; seed it with that same image. When<br />false, the default, AISimulate reads what the cache holds, downloads only what it lacks, and<br />writes the result back for later Runs. |  | Optional: \{\} <br /> |
+| `readOnly` _boolean_ | ReadOnly mounts the claim read-only and sets AISIM_DATA_OFFLINE=1, so AISimulate downloads no<br />operation data and fails when the cache lacks operation data it needs. A model whose<br />configuration is not bundled with AISimulate still needs Hugging Face Hub access to fetch<br />that configuration. The claim must already hold the operation data that the operator's<br />configured planner image composes; seed it with that same image. When false, the default,<br />AISimulate reads what the cache holds, downloads only what it lacks, and writes the result<br />back for later Runs. |  | Optional: \{\} <br /> |
 
 
 #### AISimDataCacheSpec
@@ -4109,7 +4109,7 @@ _Appears in:_
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
 | `name` _string_ | Name is the Secret name. |  | MaxLength: 253 <br />MinLength: 1 <br />Pattern: `^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$` <br />Required: \{\} <br /> |
-| `key` _string_ | Key is the key within the Secret. |  | MaxLength: 253 <br />MinLength: 1 <br />Pattern: `^[-._a-zA-Z0-9]+$` <br />Required: \{\} <br /> |
+| `key` _string_ | Key is the key within the Secret. It must not be "." or start with "..". |  | MaxLength: 253 <br />MinLength: 1 <br />Pattern: `^[-._a-zA-Z0-9]+$` <br />Required: \{\} <br /> |
 
 
 #### StaticLoadSpec

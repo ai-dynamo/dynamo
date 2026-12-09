@@ -1578,8 +1578,8 @@ func dgdrRunSweeperEnv(run *nvidiacomv1beta2.DynamoGraphDeploymentRun) []corev1.
 	var env []corev1.EnvVar
 	if token := run.Spec.AISim.HuggingFaceToken; token != nil {
 		env = append(env, corev1.EnvVar{Name: "HF_TOKEN", ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{
-			LocalObjectReference: corev1.LocalObjectReference{Name: token.Name},
-			Key:                  token.Key,
+			Name: token.Name,
+			Key:  token.Key,
 		}}})
 	}
 	if source := dgdrRunDataCache(run); source != nil {

@@ -4893,7 +4893,7 @@ ClaimName is the PersistentVolumeClaim that holds the cache.
 </ParamField>
 
 <ParamField path="readOnly" type="boolean">
-ReadOnly mounts the claim read-only and sets AISIM_DATA_OFFLINE=1, so AISimulate makes no download and fails when the cache lacks data it needs. The claim must already hold the data that the operator's configured planner image composes; seed it with that same image. When false, the default, AISimulate reads what the cache holds, downloads only what it lacks, and writes the result back for later Runs.
+ReadOnly mounts the claim read-only and sets AISIM_DATA_OFFLINE=1, so AISimulate downloads no operation data and fails when the cache lacks operation data it needs. A model whose configuration is not bundled with AISimulate still needs Hugging Face Hub access to fetch that configuration. The claim must already hold the operation data that the operator's configured planner image composes; seed it with that same image. When false, the default, AISimulate reads what the cache holds, downloads only what it lacks, and writes the result back for later Runs.
 **Validation:** Optional: \&#123;\&#125;
 </ParamField>
 </Accordion>
@@ -5885,7 +5885,7 @@ Name is the Secret name.
 </ParamField>
 
 <ParamField path="key" type="string" required={true}>
-Key is the key within the Secret.
+Key is the key within the Secret. It must not be "." or start with "..".
 **Validation:** MaxLength: 253  MinLength: 1  Pattern: `^[-._a-zA-Z0-9]+$`  Required: \&#123;\&#125;
 </ParamField>
 </Accordion>
