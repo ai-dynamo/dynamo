@@ -248,6 +248,16 @@ ZMQ event plane select an IPv6 address automatically when the host has no usable
 address.
 </Note>
 
+<ParamField path="DYN_EVENT_PLANE_KEY_PATH" type="string" default="null">
+  Path to a file holding exactly 32 raw bytes, such as `openssl rand -out event-plane.key 32`
+  writes. When set, Dynamo encrypts and authenticates ZMQ event frames with the key, and
+  subscribers drop frames that are not encrypted with it. Set the same key on every component on
+  the event plane. A missing key file, or one that is not exactly 32 bytes, fails startup, whichever
+  event plane is used. An empty value is treated as unset. The key does not encrypt NATS traffic;
+  use NATS TLS for that. See
+  [ZMQ event plane encryption](tls-configuration.mdx#zmq-event-plane-encryption).
+</ParamField>
+
 <ParamField path="DYN_ZMQ_IO_THREADS" type="integer" default="4">
   Number of libzmq background I/O threads in the process-wide event-plane context. All event-plane
   PUB/SUB sockets in a frontend or worker process share this context. This setting does not change

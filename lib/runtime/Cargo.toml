@@ -73,6 +73,7 @@ quinn = { workspace = true }
 rand = { workspace = true }
 rcgen = { workspace = true }
 reqwest = { workspace = true }
+ring = { version = "0.17" }
 rmp-serde = { workspace = true }
 rustc-hash = "2.1.1"
 serde = { workspace = true }

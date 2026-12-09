@@ -12,7 +12,8 @@
 //! - Frame 0: Topic (string) - for ZMQ subscription filtering
 //! - Frame 1: publisher_id (8 bytes, u64 big-endian) - for fast deduplication
 //! - Frame 2: sequence (8 bytes, u64 big-endian) - for fast deduplication
-//! - Frame 3: Binary frame (5-byte header + EventEnvelope payload)
+//! - Frame 3: Binary frame (5-byte header + EventEnvelope payload), or a sealed frame
+//!   when `DYN_EVENT_PLANE_KEY_PATH` is set (see `seal.rs`)
 
 use anyhow::{Context as _, Result, anyhow};
 use async_stream::stream;
@@ -78,6 +79,7 @@ const PROCESS_FD_LIMIT_GUIDANCE: &str = "The process reached its file-descriptor
 
 use super::codec::{Codec, MsgpackCodec};
 use super::frame::Frame;
+use super::seal::{Sealer, Unsealer};
 use super::transport::{EventTransportRx, EventTransportTx, WireStream};
 use crate::discovery::EventTransportKind;
 use crate::transports::zmq::ipv6_option_for;
@@ -186,6 +188,7 @@ impl AsRef<[u8]> for ZmqMessageOwner {
 pub struct ZmqPubTransport {
     socket: Arc<Mutex<Publish>>,
     topic: String,
+    sealer: Option<Sealer>,
 }
 
 impl ZmqPubTransport {
@@ -196,6 +199,7 @@ impl ZmqPubTransport {
     ///
     /// Returns the transport and the actual bound endpoint.
     pub async fn bind(endpoint: &str, topic: &str) -> Result<(Self, String)> {
+        let sealer = Sealer::configured(topic)?;
         let bind_endpoint = if endpoint.starts_with("tcp://") && endpoint.ends_with(":0") {
             format!("{}*", &endpoint[..endpoint.len() - 1])
         } else {
@@ -221,6 +225,7 @@ impl ZmqPubTransport {
             Self {
                 socket: Arc::new(Mutex::new(socket)),
                 topic: topic.to_string(),
+                sealer,
             },
             actual_endpoint,
         ))
@@ -232,6 +237,7 @@ impl ZmqPubTransport {
 
     /// Connect to single broker XSUB endpoint (broker mode)
     pub async fn connect(xsub_endpoint: &str, topic: &str) -> Result<Self> {
+        let sealer = Sealer::configured(topic)?;
         let ctx = shared_zmq_context()?;
         let socket = connect_tmq_socket(configure_publish_builder(publish(&ctx)), xsub_endpoint)?;
 
@@ -245,11 +251,13 @@ impl ZmqPubTransport {
         Ok(Self {
             socket: Arc::new(Mutex::new(socket)),
             topic: topic.to_string(),
+            sealer,
         })
     }
 
     /// Connect to multiple broker XSUB endpoints (HA mode)
     pub async fn connect_multiple(xsub_endpoints: &[String], topic: &str) -> Result<Self> {
+        let sealer = Sealer::configured(topic)?;
         let mut endpoints = xsub_endpoints.iter();
         let Some(first_endpoint) = endpoints.next() else {
             anyhow::bail!("Cannot connect to zero endpoints");
@@ -273,6 +281,7 @@ impl ZmqPubTransport {
         Ok(Self {
             socket: Arc::new(Mutex::new(socket)),
             topic: topic.to_string(),
+            sealer,
         })
     }
 }
@@ -283,12 +292,15 @@ impl EventTransportTx for ZmqPubTransport {
         let codec = MsgpackCodec;
         let (publisher_id, sequence) = codec.decode_envelope_identity(&envelope_bytes)?;
 
-        let frame = Frame::new(envelope_bytes);
+        let frame = match &self.sealer {
+            Some(sealer) => sealer.seal(publisher_id, sequence, &envelope_bytes)?,
+            None => Frame::new(envelope_bytes).encode().to_vec(),
+        };
         let frames = vec![
             self.topic.as_bytes().to_vec(),
             publisher_id.to_be_bytes().to_vec(),
             sequence.to_be_bytes().to_vec(),
-            frame.encode().to_vec(),
+            frame,
         ];
 
         self.socket
@@ -329,16 +341,19 @@ pub type ZmqWireStream =
 pub struct DynamicZmqSubSocket {
     socket: Subscribe,
     expected_topic: Vec<u8>,
+    unsealer: Unsealer,
 }
 
 impl DynamicZmqSubSocket {
     /// Connect a new SUB socket with an explicit receive high-water mark.
     pub fn connect_with_rcvhwm(endpoint: &str, topic: &str, rcvhwm: i32) -> Result<Self> {
+        let unsealer = Unsealer::configured()?;
         let socket = ZmqSubTransport::connect_socket_with_rcvhwm(endpoint, topic, rcvhwm)?;
         tracing::info!(endpoint, topic, rcvhwm, "Dynamic ZMQ SUB socket connected");
         Ok(Self {
             socket,
             expected_topic: topic.as_bytes().to_vec(),
+            unsealer,
         })
     }
 
@@ -379,8 +394,9 @@ impl DynamicZmqSubSocket {
                 Ok(frames) => frames,
                 Err(error) => return Some(Err(error.into())),
             };
-            match decode_multipart(frames, &self.expected_topic) {
-                Ok(message) => return Some(Ok(message)),
+            match decode_multipart(frames, &self.expected_topic, &mut self.unsealer) {
+                Ok(Some(message)) => return Some(Ok(message)),
+                Ok(None) => {}
                 Err(error) => {
                     tracing::warn!(%error, "Dropping malformed dynamic ZMQ message");
                 }
@@ -507,6 +523,7 @@ impl ZmqSubTransport {
 
     /// Create a new ZMQ subscriber by connecting to a single endpoint.
     pub async fn connect(endpoint: &str, topic: &str) -> Result<Self> {
+        let unsealer = Unsealer::configured()?;
         let socket = Self::connect_socket(endpoint, topic)?;
 
         tracing::info!(
@@ -517,7 +534,7 @@ impl ZmqSubTransport {
         );
 
         let (broadcast_tx, _) = broadcast::channel(1024);
-        let pump_handle = Self::start_socket_pump(socket, broadcast_tx.clone());
+        let pump_handle = Self::start_socket_pump(socket, broadcast_tx.clone(), unsealer);
 
         Ok(Self {
             broadcast_tx,
@@ -540,6 +557,7 @@ impl ZmqSubTransport {
         topic: &str,
         rcvhwm: i32,
     ) -> Result<ZmqWireStream> {
+        let unsealer = Unsealer::configured()?;
         let socket = Self::connect_socket_with_rcvhwm(endpoint, topic, rcvhwm)?;
         tracing::info!(
             endpoint,
@@ -547,7 +565,7 @@ impl ZmqSubTransport {
             rcvhwm,
             "ZMQ single-consumer stream connected"
         );
-        Self::single_consumer_stream(socket, topic)
+        Self::single_consumer_stream(socket, topic, unsealer)
     }
 
     /// Connect one consumer directly to multiple ZMQ endpoints.
@@ -564,6 +582,7 @@ impl ZmqSubTransport {
         };
 
         let endpoint_count = endpoints.len();
+        let unsealer = Unsealer::configured()?;
         let socket = Self::connect_socket(first_endpoint, topic)?;
         for endpoint in endpoint_iter {
             connect_zmq_socket(&socket, endpoint)?;
@@ -576,10 +595,14 @@ impl ZmqSubTransport {
             "ZMQ single-consumer stream connected to multiple endpoints"
         );
         tracing::debug!(?endpoints, topic, "ZMQ single-consumer stream endpoints");
-        Self::single_consumer_stream(socket, topic)
+        Self::single_consumer_stream(socket, topic, unsealer)
     }
 
-    fn single_consumer_stream(mut socket: Subscribe, topic: &str) -> Result<ZmqWireStream> {
+    fn single_consumer_stream(
+        mut socket: Subscribe,
+        topic: &str,
+        mut unsealer: Unsealer,
+    ) -> Result<ZmqWireStream> {
         let expected_topic = topic.as_bytes().to_vec();
 
         let stream = stream! {
@@ -592,8 +615,9 @@ impl ZmqSubTransport {
                     }
                 };
 
-                match decode_multipart(frames, &expected_topic) {
-                    Ok(message) => yield Ok(message),
+                match decode_multipart(frames, &expected_topic, &mut unsealer) {
+                    Ok(Some(message)) => yield Ok(message),
+                    Ok(None) => {}
                     Err(error) => {
                         tracing::warn!(%error, "Dropping malformed ZMQ message");
                     }
@@ -621,6 +645,7 @@ impl ZmqSubTransport {
             anyhow::bail!("Cannot connect to zero endpoints");
         };
 
+        let unsealer = Unsealer::configured()?;
         let ctx = shared_zmq_context()?;
         let socket =
             connect_tmq_socket(configure_subscribe_builder(subscribe(&ctx)), first_endpoint)?
@@ -639,7 +664,7 @@ impl ZmqSubTransport {
         );
 
         let (broadcast_tx, _) = broadcast::channel(1024);
-        let pump_handle = Self::start_socket_pump(socket, broadcast_tx.clone());
+        let pump_handle = Self::start_socket_pump(socket, broadcast_tx.clone(), unsealer);
 
         Ok(Self {
             broadcast_tx,
@@ -650,6 +675,7 @@ impl ZmqSubTransport {
     fn start_socket_pump(
         mut socket: Subscribe,
         broadcast_tx: broadcast::Sender<Bytes>,
+        mut unsealer: Unsealer,
     ) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
             loop {
@@ -666,8 +692,8 @@ impl ZmqSubTransport {
                     }
                 };
 
-                match decode_multipart(frames, &[]) {
-                    Ok(message) => {
+                match decode_multipart(frames, &[], &mut unsealer) {
+                    Ok(Some(message)) => {
                         tracing::trace!(
                             publisher_id = message.publisher_id,
                             sequence = message.sequence,
@@ -675,6 +701,7 @@ impl ZmqSubTransport {
                         );
                         let _ = broadcast_tx.send(message.payload);
                     }
+                    Ok(None) => {}
                     Err(error) => {
                         tracing::warn!(error = %error, "Failed to decode ZMQ frame in socket pump");
                     }
@@ -686,7 +713,13 @@ impl ZmqSubTransport {
     }
 }
 
-fn decode_multipart(mut frames: Multipart, expected_topic: &[u8]) -> Result<ZmqWireMessage> {
+/// Decode one event message; `None` when the event-plane key check drops it, which the
+/// unsealer reports.
+fn decode_multipart(
+    mut frames: Multipart,
+    expected_topic: &[u8],
+    unsealer: &mut Unsealer,
+) -> Result<Option<ZmqWireMessage>> {
     if frames.len() != 4 {
         anyhow::bail!("unexpected ZMQ multipart frame count: {}", frames.len());
     }
@@ -716,14 +749,21 @@ fn decode_multipart(mut frames: Multipart, expected_topic: &[u8]) -> Result<ZmqW
     let frame_message = frames
         .pop_back()
         .ok_or_else(|| anyhow!("ZMQ multipart message has no payload frame"))?;
-    let frame_bytes = Bytes::from_owner(ZmqMessageOwner(frame_message));
-    let frame = Frame::decode(frame_bytes)?;
+    let payload = if unsealer.needs_open(&frame_message) {
+        let Some(payload) = unsealer.open(&frame_message, &frames[0], publisher_id, sequence)
+        else {
+            return Ok(None);
+        };
+        payload
+    } else {
+        Frame::decode(Bytes::from_owner(ZmqMessageOwner(frame_message)))?.payload
+    };
 
-    Ok(ZmqWireMessage {
+    Ok(Some(ZmqWireMessage {
         publisher_id,
         sequence,
-        payload: frame.payload,
-    })
+        payload,
+    }))
 }
 
 #[async_trait]
@@ -778,6 +818,7 @@ mod tests {
     }
 
     use super::*;
+    use crate::transports::event_plane::seal::{EventPlaneKey, test_key};
     use crate::transports::event_plane::{EventEnvelope, MsgpackCodec};
     use std::collections::HashSet;
     use tokio::time::{Duration, timeout};
@@ -1412,5 +1453,160 @@ mod tests {
         assert_eq!(decoded.publisher_id, sentinel.publisher_id);
         assert_eq!(decoded.sequence, sentinel.sequence);
         assert_eq!(decoded.payload, sentinel.payload);
+    }
+
+    async fn connected_stream(
+        publisher: &ZmqPubTransport,
+        endpoint: &str,
+        key: Option<&'static EventPlaneKey>,
+    ) -> ZmqWireStream {
+        let topic = publisher.topic();
+        let mut socket = ZmqSubTransport::connect_socket(endpoint, topic).unwrap();
+        // Two-part probes are malformed, so every decoding stream drops the ones still queued.
+        let probe = vec![topic.as_bytes().to_vec(), b"probe".to_vec()];
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while timeout(Duration::from_millis(25), socket.next())
+            .await
+            .is_err()
+        {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "subscriber never connected"
+            );
+            send_raw(publisher, probe.clone()).await;
+        }
+        ZmqSubTransport::single_consumer_stream(socket, topic, Unsealer::new(key)).unwrap()
+    }
+
+    async fn next_sequence(stream: &mut ZmqWireStream) -> u64 {
+        let message = timeout(Duration::from_secs(2), stream.next())
+            .await
+            .expect("timeout waiting for an event")
+            .unwrap()
+            .unwrap();
+        let envelope = MsgpackCodec.decode_envelope(&message.payload).unwrap();
+        assert_eq!(envelope.sequence, message.sequence);
+        message.sequence
+    }
+
+    #[tokio::test]
+    async fn sealed_events_reach_only_subscribers_with_the_key() {
+        let topic = "sealed-events";
+        let (key, other_key) = (test_key(1), test_key(2));
+        let (mut publisher, endpoint) = ZmqPubTransport::bind("tcp://127.0.0.1:0", topic)
+            .await
+            .unwrap();
+        let mut keyed = connected_stream(&publisher, &endpoint, Some(key)).await;
+        let mut keyless = connected_stream(&publisher, &endpoint, None).await;
+        let mut wrong_key = connected_stream(&publisher, &endpoint, Some(other_key)).await;
+
+        // ZMQ keeps each connection's order, so the first event a stream yields shows
+        // that every event published before it was dropped.
+        for (sequence, sealing_key) in [
+            (1, Some(key)),
+            (2, Some(key)),
+            (3, None),
+            (4, Some(other_key)),
+            (5, Some(key)),
+        ] {
+            publisher.sealer = sealing_key.map(|key| key.sealer(topic.as_bytes()).unwrap());
+            publisher
+                .publish(topic, encoded_event(topic, 7, sequence))
+                .await
+                .unwrap();
+        }
+
+        for expected in [1, 2, 5] {
+            assert_eq!(next_sequence(&mut keyed).await, expected);
+        }
+        assert_eq!(next_sequence(&mut keyless).await, 3);
+        assert_eq!(next_sequence(&mut wrong_key).await, 4);
+    }
+
+    #[tokio::test]
+    async fn runtime_rejects_bad_key_files_and_transports_seal_under_a_good_one() {
+        use crate::config::environment_names::event_plane::DYN_EVENT_PLANE_KEY_PATH;
+        use crate::{DistributedRuntime, Runtime, distributed::DistributedConfig};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("event-plane.key");
+        if crate::test_utils::run_isolated(
+            concat!(
+                module_path!(),
+                "::runtime_rejects_bad_key_files_and_transports_seal_under_a_good_one"
+            ),
+            &[(DYN_EVENT_PLANE_KEY_PATH, path.to_str().unwrap())],
+        ) {
+            return;
+        }
+        let path = std::env::var_os(DYN_EVENT_PLANE_KEY_PATH).unwrap();
+        let new_runtime = || {
+            DistributedRuntime::new(
+                Runtime::from_current().unwrap(),
+                DistributedConfig::process_local(),
+            )
+        };
+
+        for contents in [None, Some(&[3_u8; 31][..]), Some(&[3_u8; 33][..])] {
+            if let Some(contents) = contents {
+                std::fs::write(&path, contents).unwrap();
+            }
+            let error = new_runtime()
+                .await
+                .expect_err("a bad key file was accepted");
+            assert!(format!("{error:#}").contains(DYN_EVENT_PLANE_KEY_PATH));
+        }
+
+        std::fs::write(&path, [3_u8; 32]).unwrap();
+        let _runtime = new_runtime().await.unwrap();
+        let topic = "configured-key";
+        let (publisher, endpoint) = ZmqPubTransport::bind("tcp://127.0.0.1:0", topic)
+            .await
+            .unwrap();
+        let mut keyless = connected_stream(&publisher, &endpoint, None).await;
+        let subscriber = ZmqSubTransport::connect(&endpoint, topic).await.unwrap();
+        let mut events = subscriber.subscribe(topic).await.unwrap();
+        let mut single = ZmqSubTransport::connect_single_consumer(&endpoint, topic)
+            .await
+            .unwrap();
+        // Both subscribers keep only frames sealed under the key; publish until each has one.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let wait = Duration::from_millis(25);
+        let (mut payload, mut message) = (None, None);
+        while payload.is_none() || message.is_none() {
+            assert!(tokio::time::Instant::now() < deadline, "no event arrived");
+            publisher
+                .publish(topic, encoded_event(topic, 7, 1))
+                .await
+                .unwrap();
+            if payload.is_none() {
+                payload = timeout(wait, events.next())
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(Result::unwrap);
+            }
+            if message.is_none() {
+                message = timeout(wait, single.next())
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(Result::unwrap);
+            }
+        }
+        let payload = payload.unwrap();
+        assert_eq!(MsgpackCodec.decode_envelope(&payload).unwrap().sequence, 1);
+        assert_eq!(message.unwrap().sequence, 1);
+
+        // An unsealed frame after them is the first event the keyless subscriber yields.
+        let plain = Frame::new(encoded_event(topic, 7, 2)).encode().to_vec();
+        let frames = vec![
+            topic.as_bytes().to_vec(),
+            7_u64.to_be_bytes().to_vec(),
+            2_u64.to_be_bytes().to_vec(),
+            plain,
+        ];
+        send_raw(&publisher, frames).await;
+        assert_eq!(next_sequence(&mut keyless).await, 2);
     }
 }

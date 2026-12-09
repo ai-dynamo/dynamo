@@ -13,6 +13,9 @@ use thiserror::Error;
 /// Frame protocol version
 pub const FRAME_VERSION: u8 = 1;
 
+/// Version of a frame whose payload is encrypted with the event-plane key (see `seal.rs`).
+pub const SEALED_FRAME_VERSION: u8 = 2;
+
 /// Fixed header size in bytes
 pub const FRAME_HEADER_SIZE: usize = 5;
 
