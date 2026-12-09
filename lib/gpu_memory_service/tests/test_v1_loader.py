@@ -265,7 +265,9 @@ def test_mx_source_stops_advertising_before_releasing_its_weights(
     session = SimpleNamespace(close=lambda: events.append("close session"))
     monkeypatch.setattr(torch.cuda, "set_device", lambda _device: None)
     monkeypatch.setattr(mx_source, "get_vmm", lambda: vmm)
-    monkeypatch.setattr(mx_source, "_GMSClientSession", lambda *_args: session)
+    monkeypatch.setattr(
+        mx_source, "_GMSClientSession", lambda *_args, **_kwargs: session
+    )
     monkeypatch.setattr(mx_source, "_verify_session_device", lambda *_args: None)
     monkeypatch.setattr(
         mx_source,
@@ -301,6 +303,36 @@ def test_mx_source_stops_advertising_before_releasing_its_weights(
         "unmap",
         "close session",
     ]
+
+
+@pytest.mark.skipif(
+    importlib.util.find_spec("modelexpress") is None or not HAS_TORCH,
+    reason="modelexpress and torch required",
+)
+def test_mx_source_waits_for_the_commit_until_stopped(monkeypatch):
+    import threading
+
+    stop = threading.Event()
+    requested = []
+
+    def not_committed(_path, lock_type, **_kwargs):
+        requested.append(lock_type)
+        if len(requested) == 3:
+            stop.set()
+        raise ConnectionError("Timed out waiting for GMS handshake or lock admission")
+
+    vmm = SimpleNamespace(
+        ensure_initialized=lambda: None,
+        runtime_set_device=lambda _device: None,
+        get_allocation_granularity=lambda _device: 2**21,
+    )
+    monkeypatch.setattr(torch.cuda, "set_device", lambda _device: None)
+    monkeypatch.setattr(mx_source, "get_vmm", lambda: vmm)
+    monkeypatch.setattr(mx_source, "_GMSClientSession", not_committed)
+
+    mx_source.serve("/tmp/gms.sock", 0, 0, {}, stop)
+
+    assert requested == [mx_source.RequestedLockType.RO] * 3
 
 
 @pytest.mark.skipif(

@@ -35,6 +35,28 @@ from gpu_memory_service.v1.snapshot.weight_artifact import (
 
 logger = logging.getLogger(__name__)
 
+_ADMISSION_POLL_SECONDS = 5.0
+
+
+def _wait_for_commit(
+    socket_path: str, stop: threading.Event
+) -> _GMSClientSession | None:
+    """Take a read-only lease once the weights are committed.
+
+    Returns None when stopped first. Each wait is short so a stop is seen.
+    """
+    while True:
+        try:
+            return _GMSClientSession(
+                socket_path,
+                RequestedLockType.RO,
+                admission_timeout=_ADMISSION_POLL_SECONDS,
+            )
+        except ConnectionError:
+            # No sidecar socket yet, or the weights are not committed yet.
+            if stop.is_set():
+                return None
+
 
 def serve(
     socket_path: str,
@@ -52,8 +74,10 @@ def serve(
     vmm.runtime_set_device(device)
     torch.cuda.set_device(device)
     granularity = int(vmm.get_allocation_granularity(device))
+    session = _wait_for_commit(socket_path, stop)
+    if session is None:
+        return
     with _Cleanup() as resources:
-        session = _GMSClientSession(socket_path, RequestedLockType.RO)
         resources.callback(session.close)
         _verify_session_device(session, device)
         records = _list_allocations(session)

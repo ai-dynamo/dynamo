@@ -30,6 +30,7 @@ from gpu_memory_service.v1.protocol import (
 )
 from gpu_memory_service.v1.server import rpc as rpc_module
 from gpu_memory_service.v1.server.rpc import GMSRPCServer, GMSServerMemoryManager
+from gpu_memory_service.v1.snapshot import mx_source
 
 pytestmark = [pytest.mark.pre_merge, pytest.mark.integration, pytest.mark.gpu_0]
 
@@ -279,3 +280,37 @@ def test_sessions_commit_share_prioritize_writer_and_release_on_disconnect(
     ):
         thread.join(timeout=5)
         assert not thread.is_alive()
+
+
+@pytest.mark.timeout(10)
+def test_mx_source_takes_its_lease_when_the_weights_are_committed(
+    tmp_path, monkeypatch, serve
+) -> None:
+    path = str(tmp_path / "gms.sock")
+    serve(path, FakeVMM(granularity=64))
+    writer = _GMSClientSession(path, RequestedLockType.RW)
+    writer.allocate("weights", 64)
+    monkeypatch.setattr(mx_source, "_ADMISSION_POLL_SECONDS", 0.05)
+    result: list[_GMSClientSession | None] = []
+    leased = threading.Event()
+
+    def wait_for_commit() -> None:
+        result.append(mx_source._wait_for_commit(path, threading.Event()))
+        leased.set()
+
+    thread = threading.Thread(target=wait_for_commit, daemon=True)
+    thread.start()
+
+    # Several admission waits lapse while the writer is still loading.
+    assert not leased.wait(0.3)
+    writer.commit()
+    assert leased.wait(5)
+    source = result.pop()
+    assert source is not None
+    assert source.lock_type is GrantedLockType.RO
+    os.close(source.export("weights"))
+
+    source.close()
+    writer.close()
+    thread.join(timeout=5)
+    assert not thread.is_alive()
