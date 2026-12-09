@@ -76,7 +76,7 @@ impl ResponsePlaneMode {
         Ok(*RESPONSE_PLANE_MODE.get_or_init(|| {
             if Self::default_change_applies(value.as_deref(), &tls_settings) {
                 tracing::warn!(
-                    "The default response plane changes from tcp to velo in Dynamo v1.10. \
+                    "The default response plane changes from tcp to velo in Dynamo v2.0.0. \
                      {DYN_RESPONSE_PLANE} is unset, so this process uses tcp. To keep tcp, \
                      set {DYN_RESPONSE_PLANE}=tcp (or --response-plane tcp) on frontends and \
                      workers; to switch now, set it to velo on both."
@@ -86,7 +86,7 @@ impl ResponsePlaneMode {
         }))
     }
 
-    /// Whether this process uses the tcp default that becomes velo in v1.10.
+    /// Whether this process uses the tcp default that becomes velo in v2.0.0.
     /// Under TLS the new default falls back to tcp, so nothing changes there.
     fn default_change_applies(value: Option<&str>, tls_settings: &[&str]) -> bool {
         value.is_none() && tls_settings.is_empty()
