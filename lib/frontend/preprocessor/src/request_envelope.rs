@@ -335,6 +335,7 @@ impl RequestScope {
     /// Give `request` the fields its processor left unset. A value the processor set is kept.
     /// Every field is named below, so a new one does not compile until it has an owner.
     pub(crate) fn complete_request(&self, request: &mut PreprocessedRequest) {
+        let processor_salt = request.cache_salt().map(str::to_owned);
         let PreprocessedRequest {
             // Filled here when unset.
             agent_context,
@@ -405,13 +406,6 @@ impl RequestScope {
 
         // The router and the worker must use one cache salt, so a salt the processor set in
         // either place goes to both. The client's fills both below when it set neither.
-        let processor_salt = routing
-            .as_ref()
-            .and_then(|routing| routing.cache_namespace.clone())
-            .or_else(|| {
-                let salt = extra_args.as_ref()?.get("nvext")?.get("cache_salt")?;
-                salt.as_str().map(str::to_owned)
-            });
         if let Some(salt) = processor_salt {
             routing.get_or_insert_default().cache_namespace = Some(salt.clone());
             if let Some(nvext) = extra_args_group(extra_args, "nvext") {

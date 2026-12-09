@@ -55,6 +55,44 @@ impl PublisherHandles {
     }
 }
 
+/// The listener configuration of one engine-declared source, or the engine's
+/// hook for a pushed one.
+fn source_config(
+    source: KvEventSource,
+) -> (
+    Option<KvEventSourceConfig>,
+    Option<crate::engine::OnPublisherReady>,
+) {
+    let dp_rank = source.dp_rank();
+    match source {
+        KvEventSource::Zmq {
+            endpoint,
+            topic,
+            image_token_id,
+            heartbeat_timeout,
+            idempotent_stores,
+            engine_owned_mm_identity,
+            ..
+        } => (
+            Some(KvEventSourceConfig::Zmq {
+                endpoint,
+                topic,
+                image_token_id,
+                video_token_id: None,
+                expected_rank: Some(dp_rank),
+                liveness: heartbeat_timeout.map(|timeout| (dp_rank, timeout)),
+                engine_owned_mm_identity,
+                mm_request_cache_scope: false,
+                idempotent_stores,
+                recurrent_groups: None,
+                recovery: None,
+            }),
+            None,
+        ),
+        KvEventSource::Push { on_ready, .. } => (None, Some(on_ready)),
+    }
+}
+
 // Sync — `KvEventPublisher::new_with_local_indexer` doesn't await. The
 // snapshot router-publisher construction below is async because
 // `create_endpoint` does.
@@ -68,32 +106,7 @@ fn setup_kv_publishers(
     let mut publishers = Vec::with_capacity(sources.len());
     for source in sources {
         let dp_rank = source.dp_rank();
-        let (source_config, on_ready) = match source {
-            KvEventSource::Zmq {
-                endpoint,
-                topic,
-                image_token_id,
-                heartbeat_timeout,
-                idempotent_stores,
-                ..
-            } => (
-                Some(KvEventSourceConfig::Zmq {
-                    endpoint,
-                    topic,
-                    image_token_id,
-                    video_token_id: None,
-                    expected_rank: Some(dp_rank),
-                    liveness: heartbeat_timeout.map(|timeout| (dp_rank, timeout)),
-                    engine_owned_mm_identity: false,
-                    mm_request_cache_scope: false,
-                    idempotent_stores,
-                    recurrent_groups: None,
-                    recovery: None,
-                }),
-                None,
-            ),
-            KvEventSource::Push { on_ready, .. } => (None, Some(on_ready)),
-        };
+        let (source_config, on_ready) = source_config(source);
         let publisher = KvEventPublisher::new_with_local_indexer_at(
             endpoint.clone(),
             kv_state_endpoint.clone(),
@@ -204,4 +217,41 @@ pub(crate) async fn setup_publishers(
         snapshot_publisher,
         first_token_source,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zmq_sources_pass_their_multimodal_identity_to_the_listener() {
+        for engine_owned in [false, true] {
+            let (config, on_ready) = source_config(KvEventSource::Zmq {
+                endpoint: "tcp://127.0.0.1:5557".into(),
+                topic: String::new(),
+                dp_rank: 2,
+                image_token_id: None,
+                heartbeat_timeout: None,
+                idempotent_stores: true,
+                engine_owned_mm_identity: engine_owned,
+            });
+            assert!(on_ready.is_none());
+            let Some(KvEventSourceConfig::Zmq {
+                engine_owned_mm_identity,
+                mm_request_cache_scope,
+                idempotent_stores,
+                expected_rank,
+                ..
+            }) = config
+            else {
+                panic!("a ZMQ source configures a ZMQ listener");
+            };
+            assert_eq!(
+                (engine_owned_mm_identity, mm_request_cache_scope),
+                (engine_owned, false)
+            );
+            assert!(idempotent_stores);
+            assert_eq!(expected_rank, Some(2));
+        }
+    }
 }

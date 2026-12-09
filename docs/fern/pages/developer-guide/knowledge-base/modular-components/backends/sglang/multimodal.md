@@ -140,7 +140,7 @@ PY
 
 `True` identifies a wide-token build and requires the flag above. `False` identifies a legacy build. The result depends on the SGLang build, not the selected model.
 
-The [SGLang sidecar](sidecar.md) cannot inspect the engine build and leaves the flag disabled. It excludes values that do not fit in 32 bits, but does not provide the full multimodal exclusion behavior above or routing-label translation. Media-aware routing on wide-token builds is not supported through the sidecar.
+The [SGLang sidecar](sidecar.md) requires SGLang's Rust server (v0.5.23 or later), and every such build uses wide placeholders, so the sidecar always sets the flag. The sidecar does not translate routing labels yet. With an SGLang build containing #52703 and #54426 (see [Routing Labels](#routing-labels)), media requests route on the text before their first image; with an older build they get no predicted overlap.
 
 ### Routing Labels
 
