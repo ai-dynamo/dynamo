@@ -191,9 +191,11 @@ Chat template kwargs that the frontend applies
 under each request's own kwargs, for every discovered model
 </ParamField>
 <ParamField path="direct_backend" type="Optional[str]">
-Engine family the frontend dials directly ("sglang" or "policy-scheduler"); set
-only in --direct mode, where the dynamic engine serves the external
-engines listed in engine_urls instead of discovered workers
+Engine type the frontend dials directly: a linked engine
+plugin, such as "sglang", or "policy-scheduler"; set only in --direct
+mode, where the dynamic engine serves the external engines listed in
+engine_urls instead of discovered workers. An unknown type, or one
+that does not support direct mode, raises ValueError
 </ParamField>
 <ParamField path="engine_urls" type="Optional[List[str]]">
 Engine gRPC endpoints in --direct mode: one per SGLang node,
@@ -2690,7 +2692,7 @@ A policy-class queue cap rejected the request.
 from dynamo.llm import RouterQueueLimitExceeded
 ```
 
-[`lib/bindings/python/src/dynamo/_core.pyi#L3396`](https://github.com/ai-dynamo/dynamo/blob/main/lib/bindings/python/src/dynamo/_core.pyi#L3396)
+[`lib/bindings/python/src/dynamo/_core.pyi#L3398`](https://github.com/ai-dynamo/dynamo/blob/main/lib/bindings/python/src/dynamo/_core.pyi#L3398)
 </Accordion>
 
 <Accordion id="api-dynamo-core-routingconstraints" title="RoutingConstraints (class)">
@@ -3104,7 +3106,7 @@ The worker temporarily cannot admit another request.
 from dynamo.llm import WorkerOverloaded
 ```
 
-[`lib/bindings/python/src/dynamo/_core.pyi#L3444`](https://github.com/ai-dynamo/dynamo/blob/main/lib/bindings/python/src/dynamo/_core.pyi#L3444)
+[`lib/bindings/python/src/dynamo/_core.pyi#L3446`](https://github.com/ai-dynamo/dynamo/blob/main/lib/bindings/python/src/dynamo/_core.pyi#L3446)
 </Accordion>
 
 <Accordion id="api-dynamo-core-workersequenceeventpublisher" title="WorkerSequenceEventPublisher (class)">
