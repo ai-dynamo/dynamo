@@ -55,6 +55,10 @@ inputs:
     description: 'Target device (cuda, xpu, cpu)'
     required: false
     default: 'cuda'
+  framework:
+    description: 'Framework under test (vllm, sglang, ...). Appended to the pytest container name so parallel jobs of a reusable workflow do not collide.'
+    required: false
+    default: ''
 
 runs:
   using: "composite"
@@ -119,7 +123,7 @@ runs:
       shell: bash
       env:
         NUM_CPUS: ${{ inputs.cpu_limit }}
-        CONTAINER_ID: test_${{ github.run_id }}_${{ github.run_attempt }}_${{ github.job }}
+        CONTAINER_ID: test_${{ github.run_id }}_${{ github.run_attempt }}_${{ github.job }}_${{ inputs.framework }}
         PYTEST_XML_FILE: pytest_test_report.xml
         HF_HOME: /runner/_work/_temp
         HF_TOKEN: ${{ inputs.hf_token }}
@@ -203,7 +207,7 @@ runs:
       if: inputs.dind_as_sidecar == 'true'
       shell: bash
       env:
-        CONTAINER_ID: test_${{ github.run_id }}_${{ github.run_attempt }}_${{ github.job }}
+        CONTAINER_ID: test_${{ github.run_id }}_${{ github.run_attempt }}_${{ github.job }}_${{ inputs.framework }}
         PYTEST_XML_FILE: pytest_test_report.xml
         HF_HOME: /models
         HF_TOKEN: ${{ inputs.hf_token }}
