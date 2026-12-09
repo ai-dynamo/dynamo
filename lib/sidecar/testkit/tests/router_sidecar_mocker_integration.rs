@@ -8,8 +8,8 @@ use dynamo_backend_common::{BackendError, DisaggregationMode, FinishReason, LLME
 use dynamo_discovery::ModelManager;
 use dynamo_frontend_protocols::worker::preprocessor::RoutingHints;
 use dynamo_model_card::model_card::TokenizerKind;
-use dynamo_router_host::PrefillRouter;
 use dynamo_router_host::session_affinity::SessionAffinityMode;
+use dynamo_router_host::{PrefillRouter, RouteRequest, stage_router::StageRouter};
 use dynamo_router_protocol::worker_type::WorkerType;
 use dynamo_runtime::pipeline::{AsyncEngine, AsyncEngineContextProvider, Operator, RouterMode};
 use dynamo_sidecar_testkit::{
@@ -935,25 +935,46 @@ async fn engine_loss_withdraws_worker_and_fails_the_process() {
     );
 }
 
+/// A route request made only of an id and prompt tokens.
+struct TokenRouteRequest {
+    context: Arc<dyn dynamo_runtime::pipeline::AsyncEngineContext>,
+    token_ids: Vec<u32>,
+}
+
+impl TokenRouteRequest {
+    fn new(id: &str, token_ids: &[u32]) -> Self {
+        Self {
+            context: Arc::new(dynamo_runtime::pipeline::context::Controller::new(
+                id.to_string(),
+            )),
+            token_ids: token_ids.to_vec(),
+        }
+    }
+}
+
+impl RouteRequest for TokenRouteRequest {
+    fn engine_context(&self) -> Arc<dyn dynamo_runtime::pipeline::AsyncEngineContext> {
+        Arc::clone(&self.context)
+    }
+
+    fn routing_tokens(
+        &self,
+    ) -> (
+        &[u32],
+        Option<&[Option<dynamo_router_host::route_request::BlockExtraInfo>]>,
+    ) {
+        (&self.token_ids, None)
+    }
+}
+
 async fn ready(router: &PrefillRouter) {
+    let request = TokenRouteRequest::new("ready", &[11, 22, 33, 44]);
     bounded("real PrefillRouter availability", async {
         loop {
-            if let Ok(reservation) = router
-                .reserve_prefill_worker(
-                    "ready",
-                    &[11, 22, 33, 44],
-                    None,
-                    None,
-                    None,
-                    0.0,
-                    0,
-                    None,
-                    None,
-                    Default::default(),
-                )
-                .await
+            if let Ok(plan) = router.schedule(&request).await
+                && let Some(route) = plan.into_route()
             {
-                reservation.release().await.unwrap();
+                route.abort(None).await;
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;

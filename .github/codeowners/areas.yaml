@@ -1168,7 +1168,7 @@ shared:
   owners:
   - router
   - epp
-- glob: lib/router/host/src/prefill_router/query.rs
+- glob: lib/router/host/src/prefill_router/schedule_tests.rs
   owners:
   - router
   - epp

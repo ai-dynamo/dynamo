@@ -77,7 +77,7 @@ pub mod route_request;
 mod routing_host;
 pub(crate) use routing_host::hosted_picker;
 pub(crate) use routing_host::hosted_request;
-pub(crate) mod stage_router;
+pub mod stage_router;
 pub mod worker_set_target;
 
 pub mod lora_routing;
@@ -599,6 +599,7 @@ impl AdmittedBooking {
         (self.handle.commit(), self.demand)
     }
 
+    #[cfg(test)]
     pub(crate) async fn release(self) -> Result<(), SequenceError> {
         drop(self.demand);
         self.handle.release().await

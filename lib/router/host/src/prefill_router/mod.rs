@@ -49,12 +49,13 @@ mod cancellation;
 mod conditional_bypass;
 mod handoff;
 mod provider;
-mod query;
+#[cfg(test)]
+mod schedule_tests;
 mod stage;
 use activation::ActivationSnapshot;
 use handoff::PrefillTask;
 pub use provider::{PrefillEndpointProvider, PrefillKvRouterArgs, PrefillWorkerInfo};
-pub use query::PrefillReservation;
+pub use stage::PrefillPlan;
 use stage::{
     PrefillDispatched, PrefillPreview, require_direct_prefill_worker, strip_client_bypass_marker,
 };
@@ -310,7 +311,9 @@ pub struct PrefillRouter {
     activation_task_state: Arc<()>,
 }
 
-pub(crate) struct PrefillBinding {
+/// The prefill worker set a `PrefillRouter` currently routes to. Opaque
+/// outside this module.
+pub struct PrefillBinding {
     target_id: WorkerSetTargetId,
     endpoint_id: EndpointId,
     router: Arc<RoutingHost>,
