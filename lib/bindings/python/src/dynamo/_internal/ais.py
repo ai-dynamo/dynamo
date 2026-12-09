@@ -63,12 +63,14 @@ def op_data_errors() -> tuple[type[Exception], ...]:
 
 def resolve_config_systems_paths(config: Mapping[str, Any]) -> dict[str, Any]:
     """Resolve native roots once, allowing local roots when a default is unavailable."""
+    roots = config.get("systems_paths", ())
+    if not any(
+        isinstance(entry, str) and entry.lower() == "default" for entry in roots
+    ):
+        return config if isinstance(config, dict) else dict(config)
     from aisim_core.sdk import ForwardPassPerfModelConfig
 
     request = ForwardPassPerfModelConfig(**config)
-    roots = request.systems_paths
-    if not roots:
-        return request.to_dict()
     resolved = []
     missing_default = None
     for entry in roots:

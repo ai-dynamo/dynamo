@@ -295,10 +295,12 @@ def _local_interpolation_config(tmp_path):
 
 
 @pytest.mark.parametrize("default_position", [0, 1, 2])
+@pytest.mark.parametrize("estimation_mode", ["auto", "fpm_interpolation"])
 def test_mixed_roots_predict_from_local_interpolation_without_default_data(
-    no_op_latency_data, tmp_path, default_position
+    no_op_latency_data, tmp_path, default_position, estimation_mode
 ):
     root, written = _local_interpolation_config(tmp_path)
+    written["estimation_mode"] = estimation_mode
     other_root = tmp_path / "other-systems"
     shutil.copytree(root, other_root)
     roots = [str(root), str(other_root)]

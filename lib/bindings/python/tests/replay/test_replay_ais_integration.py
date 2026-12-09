@@ -188,12 +188,7 @@ def test_canonical_python_presets_survive_mocker_round_trip_and_replay(
     )
     expected["systems_paths"] = payload["systems_paths"]
     assert AisPerfConfig(payload).to_dict() == expected
-    expected_launch = ForwardPassPerfModelConfig(
-        **{
-            **payload,
-            "systems_paths": payload["systems_paths"] if "custom" in roots else [],
-        }
-    ).to_dict(resolve_systems_paths="custom" in roots)
+    expected_launch = ForwardPassPerfModelConfig(**payload).to_dict()
     expected_launch["systems_paths"] = list(expected_launch["systems_paths"])
     raw = {
         "engine": {
@@ -216,6 +211,55 @@ def test_canonical_python_presets_survive_mocker_round_trip_and_replay(
     ).summary
     assert report["num_requests"] == 1
     assert report["mean_ttft_ms"] > 0
+    assert report["mean_tpot_ms"] > 0
+
+
+@pytest.mark.parametrize("normalize_first", [False, True])
+def test_explicit_default_replay_ignores_environment_override(
+    monkeypatch, tmp_path, normalize_first
+) -> None:
+    from aisim_core.sdk import ForwardPassPerfModelConfig
+
+    from dynamo._core import run_mocker_synthetic_trace_replay
+    from dynamo.mocker.config import normalize_mocker_config
+
+    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    payload = {
+        "model": AIS_MODEL,
+        "system": AIS_SYSTEM,
+        "backend": "vllm",
+        "backend_version": AIS_BACKEND_VERSION,
+        "worker_type": "aggregated",
+        "estimation_mode": "op_level",
+        "systems_paths": ["default"],
+    }
+    expected_roots = ForwardPassPerfModelConfig(**payload).to_dict()["systems_paths"]
+    raw = {
+        "engine": {
+            "num_gpu_blocks": 1000,
+            "timing_model": {"type": "external", "provider": "ais", "config": payload},
+        }
+    }
+    baseline = run_mocker_synthetic_trace_replay(
+        128, 2, 1, extra_engine_args=raw, replay_concurrency=1
+    ).summary
+    empty_root = tmp_path / "empty-environment-root"
+    empty_root.mkdir()
+    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(empty_root))
+    normalized = normalize_mocker_config(raw)
+    assert normalized["engine"]["timing_model"]["config"]["systems_paths"] == list(
+        expected_roots
+    )
+    report = run_mocker_synthetic_trace_replay(
+        128,
+        2,
+        1,
+        extra_engine_args=normalized if normalize_first else raw,
+        replay_concurrency=1,
+    ).summary
+    assert report["num_requests"] == 1
+    assert report["mean_ttft_ms"] == baseline["mean_ttft_ms"]
+    assert report["mean_tpot_ms"] == baseline["mean_tpot_ms"]
     assert report["mean_tpot_ms"] > 0
 
 
