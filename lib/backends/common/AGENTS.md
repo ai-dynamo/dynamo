@@ -280,7 +280,13 @@ aggregates it when present. `usage(prompt, completion)` computes
   (`dynamo_runtime::error`), the workspace-wide standardized error.
   Engine-originated failures use `ErrorType::Backend(BackendError::X)`
   where `BackendError` is the runtime's nested category enum. No custom
-  error types inside backend-common.
+  error types inside backend-common, with one exception: the engine plugin
+  API (`plugins.rs`). Registering an engine type and resolving it at
+  startup return `EnginePluginRegistryError` and `EngineProviderError`, as
+  the router plugin registry does, so that a host can tell an unknown
+  engine type from one that does not support it. They never reach a
+  request: each host turns them into its own startup error. A plugin's
+  factory and its engine return `DynamoError` like any other engine.
 
 ## Disaggregated Serving
 
