@@ -20,9 +20,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use dashmap::{DashMap, mapref::entry::Entry};
 use dynamo_router_protocol::worker::{DpRank, WorkerId, WorkerWithDpRank};
-use dynamo_state_sync_core::{
-    ReplicaBus, ReplicaBusError, StateSyncEvent, StateSyncHandle, StateSyncTopic,
-};
+use dynamo_state_sync_core::{ReplicaBus, ReplicaBusError, StateSyncEvent, StateSyncHandle};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 use tokio::sync::futures::OwnedNotified;
@@ -178,7 +176,6 @@ struct SessionAffinityUpdateRef<'a> {
 
 struct HandleAffinitySink {
     handle: StateSyncHandle<SessionAffinityUpdate>,
-    ttl: Duration,
 }
 
 impl AffinityReplicaSink for HandleAffinitySink {
@@ -190,10 +187,7 @@ impl AffinityReplicaSink for HandleAffinitySink {
             sequence: version.sequence,
             writer_id: version.writer_id,
         };
-        if let Err(error) =
-            self.handle
-                .try_upsert_ref(session_id.as_bytes(), &update, Some(self.ttl))
-        {
+        if let Err(error) = self.handle.try_emit_ref(&update) {
             tracing::trace!(
                 worker_id = target.worker_id,
                 dp_rank = ?target.dp_rank,
@@ -516,83 +510,43 @@ impl SessionAffinity {
     /// Synchronously attach this table to a [`ReplicaBus`] through [`StateSyncHandle`].
     ///
     /// Preserves all local session-affinity semantics: advances the Lamport clock
-    /// before checking `accept_worker`, ignores `Initializing` entries, refreshes
-    /// TTL on equal/newer matching updates, and serves/consumes peer snapshots of
-    /// live bindings. Returns `Ok(None)` when replication is already enabled.
+    /// before checking `accept_worker`, ignores `Initializing` entries, and refreshes
+    /// TTL on equal/newer matching updates. Returns `Ok(None)` when replication is
+    /// already enabled.
     pub fn attach_replica_bus(
         &self,
         bus: &dyn ReplicaBus,
-        topic: StateSyncTopic,
+        topic: impl Into<String>,
         accept_worker: WorkerAcceptFn,
     ) -> Result<Option<SessionAffinityReplicaHandle>, ReplicaBusError> {
-        let weak_for_snap = self.downgrade();
-        let snapshot_provider = Arc::new(move || {
-            weak_for_snap
-                .upgrade()
-                .map(|table| table.live_updates())
-                .unwrap_or_default()
-        });
-
         let weak_for_recv = self.downgrade();
-        let on_event = Arc::new(
-            move |_ctx: &_, event: StateSyncEvent<SessionAffinityUpdate>| {
-                let Some(table) = weak_for_recv.upgrade() else {
-                    return;
-                };
-                match event {
-                    StateSyncEvent::Delta { item, .. } => {
-                        apply_bus_update(&table, &accept_worker, item);
-                    }
-                    StateSyncEvent::Snapshot { items, .. } => {
-                        for item in items {
-                            apply_bus_update(&table, &accept_worker, item);
-                        }
-                    }
-                    StateSyncEvent::SequenceGap { source_id, missing } => {
-                        tracing::warn!(
-                            publisher_id = source_id,
-                            missing,
-                            "session affinity replica source skipped envelopes"
-                        );
-                    }
+        let on_event = move |event: StateSyncEvent<SessionAffinityUpdate>| {
+            let Some(table) = weak_for_recv.upgrade() else {
+                return;
+            };
+            match event {
+                StateSyncEvent::Delta { item, .. } => {
+                    apply_bus_update(&table, &accept_worker, item);
                 }
-            },
-        );
+                StateSyncEvent::SequenceGap { source_id, missing } => {
+                    tracing::warn!(
+                        publisher_id = source_id,
+                        missing,
+                        "session affinity replica source skipped envelopes"
+                    );
+                }
+            }
+        };
 
-        let handle = StateSyncHandle::open(bus, topic, Some(snapshot_provider), on_event)?;
+        let handle = StateSyncHandle::open(bus, topic, on_event)?;
         let sink = Arc::new(HandleAffinitySink {
             handle: handle.clone(),
-            ttl: self.inner.ttl,
         });
         if !self.enable_replication(bus.replica_id(), sink) {
             handle.shutdown_now();
             return Ok(None);
         }
         Ok(Some(SessionAffinityReplicaHandle { handle }))
-    }
-
-    fn live_updates(&self) -> Vec<SessionAffinityUpdate> {
-        let now = self.inner.now();
-        self.inner
-            .entries
-            .iter()
-            .filter_map(|entry| match entry.value() {
-                AffinityEntry::Bound {
-                    target,
-                    version,
-                    active_leases,
-                    idle_deadline,
-                    ..
-                } if *active_leases > 0 || *idle_deadline > now => Some(SessionAffinityUpdate {
-                    session_id: entry.key().clone(),
-                    worker_id: target.worker_id,
-                    dp_rank: target.dp_rank,
-                    sequence: version.sequence,
-                    writer_id: version.writer_id,
-                }),
-                _ => None,
-            })
-            .collect()
     }
 
     pub fn ttl(&self) -> Duration {
@@ -1746,26 +1700,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn replica_bus_syncs_bindings_filters_unknown_workers_and_recovers_late_joiner() {
+    async fn replica_bus_syncs_bindings_and_filters_unknown_workers() {
         use dynamo_state_sync_core::InMemoryReplicaCluster;
 
         let cluster = InMemoryReplicaCluster::new();
-        let bus_a = cluster.new_replica_with_id(101);
-        let bus_b = cluster.new_replica_with_id(102);
-        let topic = StateSyncTopic::system("session_affinity_events");
+        let bus_a = cluster.add_replica_with_id(101);
+        let bus_b = cluster.add_replica_with_id(102);
+        let topic = "session_affinity_events";
 
         let table_a = table();
         let table_b = table();
         let _handle_a = table_a
-            .attach_replica_bus(bus_a.as_ref(), topic.clone(), Arc::new(|_| true))
+            .attach_replica_bus(bus_a.as_ref(), topic, Arc::new(|_| true))
             .unwrap()
             .expect("attach A");
         let _handle_b = table_b
-            .attach_replica_bus(
-                bus_b.as_ref(),
-                topic.clone(),
-                Arc::new(|worker_id| worker_id == 2),
-            )
+            .attach_replica_bus(bus_b.as_ref(), topic, Arc::new(|worker_id| worker_id == 2))
             .unwrap()
             .expect("attach B");
 
@@ -1800,22 +1750,6 @@ mod tests {
         .expect("B clock should advance past rejected worker update");
         assert!(table_b.peek_sequence() > bumped_seq);
         assert_eq!(table_b.query_target("unknown-s", None).unwrap(), None);
-
-        // Late-joining replica C recovers live bindings via snapshot.
-        let bus_c = cluster.new_replica_with_id(103);
-        let table_c = table();
-        let _handle_c = table_c
-            .attach_replica_bus(bus_c.as_ref(), topic, Arc::new(|_| true))
-            .unwrap()
-            .expect("attach C");
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while table_c.query_target("s", None).unwrap() != Some(AffinityTarget::new(2, Some(1)))
-            {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("late joiner C should recover binding via snapshot");
 
         drop(lease_a);
         drop(lease_unknown);

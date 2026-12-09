@@ -12,7 +12,7 @@ use dynamo_session_affinity::host::{AffinityReplicaSink, AffinityTarget, Affinit
 use dynamo_session_affinity::host::{
     SessionAffinity, SessionAffinityReplicaHandle, WorkerAcceptFn,
 };
-use dynamo_state_sync::{core::StateSyncTopic, replica_bus::EventPlaneSubjectBus};
+use dynamo_state_sync::replica_bus::EventPlaneSubjectBus;
 #[cfg(test)]
 use tokio::sync::mpsc;
 
@@ -49,7 +49,7 @@ impl AffinityReplicaSink for TestUpdateSender {
 }
 
 pub(super) struct ReplicaSyncRuntime {
-    bus: Option<EventPlaneSubjectBus>,
+    bus: Option<Arc<EventPlaneSubjectBus>>,
     handle: Option<SessionAffinityReplicaHandle>,
     #[cfg(test)]
     test_sender: Option<TestUpdateSender>,
@@ -76,11 +76,7 @@ impl ReplicaSyncRuntime {
         });
 
         let Some(handle) = table
-            .attach_replica_bus(
-                &bus,
-                StateSyncTopic::system(SESSION_AFFINITY_SUBJECT),
-                accept_worker,
-            )
+            .attach_replica_bus(bus.as_ref(), SESSION_AFFINITY_SUBJECT, accept_worker)
             .context("attach session affinity table to replica bus")?
         else {
             bus.shutdown_now();
@@ -158,7 +154,8 @@ mod tests {
         distributed::DistributedConfig,
     };
     use dynamo_session_affinity::host::Hold;
-    use dynamo_state_sync::{core::InMemoryReplicaCluster, replica_bus::should_use_direct_sync};
+    use dynamo_state_sync::replica_bus::should_use_direct_sync;
+    use dynamo_state_sync_core::InMemoryReplicaCluster;
     use std::time::Duration;
 
     #[test]
@@ -203,8 +200,8 @@ mod tests {
     #[tokio::test]
     async fn rejected_worker_update_still_advances_replica_clock() {
         let cluster = InMemoryReplicaCluster::new();
-        let bus_a = cluster.new_replica_with_id(9);
-        let bus_b = cluster.new_replica_with_id(7);
+        let bus_a = cluster.add_replica_with_id(9);
+        let bus_b = cluster.add_replica_with_id(7);
 
         let coord_a = AffinityCoordinator::new(
             Duration::from_secs(10),
@@ -219,13 +216,16 @@ mod tests {
 
         let table_a = coord_a.table_for_test().upgrade().unwrap();
         let table_b = coord_b.table_for_test().upgrade().unwrap();
-        let topic = StateSyncTopic::system(SESSION_AFFINITY_SUBJECT);
         let _handle_a = table_a
-            .attach_replica_bus(bus_a.as_ref(), topic.clone(), Arc::new(|_| true))
+            .attach_replica_bus(bus_a.as_ref(), SESSION_AFFINITY_SUBJECT, Arc::new(|_| true))
             .unwrap()
             .unwrap();
         let _handle_b = table_b
-            .attach_replica_bus(bus_b.as_ref(), topic, Arc::new(|_| false))
+            .attach_replica_bus(
+                bus_b.as_ref(),
+                SESSION_AFFINITY_SUBJECT,
+                Arc::new(|_| false),
+            )
             .unwrap()
             .unwrap();
 
