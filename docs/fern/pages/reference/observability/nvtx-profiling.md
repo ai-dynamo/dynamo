@@ -198,7 +198,7 @@ only when `DYN_LIFECYCLE_TRACE_ENABLED=1` is set on that process.
 | `frontend.http.chat.handler` | Range | The `/v1/chat/completions` handler, until it returns the response or the stream |
 | `frontend.http.chat.validate` | Range | Request normalization and field validation, including `engine_lookup` |
 | `frontend.http.chat.engine_lookup` | Range | Resolving the model to an engine and its parsing options |
-| `frontend.http.chat.generate` | Range | Preprocessing, routing, and the handoff to the worker, until the response stream opens. In disaggregated serving, this includes the whole prefill leg. |
+| `frontend.http.chat.generate` | Range | Preprocessing, routing, and the handoff to the worker, until the response stream opens. In disaggregated serving, it includes dispatching the prefill leg and handing off to decode. When the prefill worker returns its result after prefill, the range includes prefill. When it returns bootstrap information first, as SGLang does, Dynamo dispatches decode right away and prefill can still be running when the range ends. |
 | `frontend.http.chat.sse_chunk` | Range | Converting one streamed chunk to a server-sent event (SSE) |
 | `frontend.http.chat.aggregate` | Range | Folding the stream into one response on the non-streaming path, including waits on the worker |
 | `frontend.http.completions.*` | Range | The same stages for `/v1/completions`, without `validate` |
