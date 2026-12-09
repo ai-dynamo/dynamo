@@ -232,11 +232,11 @@ struct Args {
         required_if_eq_any = MCS_VALUES
     )]
     router_port_name: Option<String>,
-    /// A pool cluster's region as `<cluster>=<region>`, where the cluster is
-    /// its name in MCS. Repeat it for each cluster. A slice's
-    /// `topology.kubernetes.io/region` label comes first, then with `karmada`
-    /// a member Cluster's `spec.region`; a cluster with no region is listed
-    /// with its name as the region.
+    /// A pool cluster's region as `<cluster>=<region>`, by the cluster's name in
+    /// MCS; repeat it for each cluster. A slice's `topology.kubernetes.io/region`
+    /// label comes first. With `karmada`, a member `Cluster`'s `spec.region` wins
+    /// over this flag, with a warning, so correct a wrong one on the `Cluster`.
+    /// A cluster with no region is listed with its name as the region.
     #[arg(long = "cluster-region", value_parser = parse_cluster_region, help_heading = WITH_MCS)]
     cluster_regions: Vec<(String, PoolLocation)>,
 }
@@ -854,12 +854,6 @@ mod tests {
             &["--registration-storage", "dynamodb"],
             &["--heartbeat-interval-secs", "5"],
             &["--lease-duration-secs", "30"],
-            &[
-                "--registration-storage",
-                "dynamodb",
-                "--dynamodb-table",
-                "pools",
-            ],
             &["--dynamodb-table", "pools"],
             &["--lease-skew-secs", "3"],
         ] {

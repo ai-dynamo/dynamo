@@ -17,8 +17,8 @@
 //!
 //! - `GET /pools`: the pools a Global Router routes to. `complete` is false
 //!   with registrations for a lease after a start or a store outage, and with
-//!   MCS while its watch fails, while it lists none, and for a minute after it
-//!   fills again; a pool that leaves stays listed for a minute. Callers remove
+//!   MCS while its watch fails and for a minute after it empties or fills
+//!   again; a pool that leaves stays listed for a minute. Callers remove
 //!   pools only on a complete list ([`crate::pool_discovery`]).
 //!
 //! - `GET /healthz`: readiness. OK once the backend has answered, which with

@@ -474,24 +474,36 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_router_list_that_is_empty_or_refilling_is_partial() {
+    async fn a_router_list_is_partial_for_a_while_after_it_empties_or_refills() {
         // PoolRelays keep the routers they know while the list is partial, so
         // an MCS implementation that drops imports for a while, and imports
-        // them again one by one, cuts no stream.
+        // them again one by one, cuts no stream. After the hold, an empty list
+        // is complete, so PoolRelays stop dialing routers that scaled to zero.
         let complete = |cache: &SliceCache<ReplicaIndex>| {
             cache.snapshot().unwrap().completeness == Completeness::Exact
+        };
+        let router = || {
+            slice(
+                "ohio",
+                "a1b2c",
+                &[("10.42.0.5", Some(true), Some("global-router-0"))],
+            )
         };
         let cache = cache();
         sync(&cache, Vec::new());
         assert!(!complete(&cache));
-        cache.apply(watcher::Event::Apply(slice(
-            "ohio",
-            "a1b2c",
-            &[("10.42.0.5", Some(true), Some("global-router-0"))],
-        )));
+        cache.apply(watcher::Event::Apply(router()));
         assert!(!complete(&cache));
         tokio::time::advance(REMOVAL_HOLD).await;
         assert!(complete(&cache));
+
+        // The last router leaves.
+        cache.apply(watcher::Event::Delete(router()));
+        assert!(!complete(&cache));
+        tokio::time::advance(REMOVAL_HOLD).await;
+        cache.recheck();
+        assert!(complete(&cache));
+        assert!(served(&cache).is_empty());
     }
 
     #[tokio::test(start_paused = true)]

@@ -8,7 +8,9 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::{RelayGatedPoolCatalog, RelayPoolState, RelaySourceKey, RelayStreamGuard};
+use crate::{
+    RelayGatedPoolCatalog, RelayPoolState, RelaySourceKey, RelayStreamGuard, RelayViewMetrics,
+};
 use dynamo_global_common::grpc::pool_view_frame::Event;
 use dynamo_global_common::grpc::pool_view_receiver_server::{
     PoolViewReceiver, PoolViewReceiverServer,
@@ -112,17 +114,24 @@ impl UnlistedPools {
     }
 }
 
-/// Logs when discovery lists PoolRelays for `pool`, but not `relay`, the
-/// address that a stream for it comes from. Returns whether it logged.
-fn log_unlisted_relay(
+/// Counts in `metrics` when discovery lists PoolRelays for `pool`, but not
+/// `relay`, the address that a stream for it comes from. Logs that unless
+/// `logged`, then sets it. Returns whether it logged.
+fn check_relay(
     catalog: &RelayGatedPoolCatalog,
+    metrics: &RelayViewMetrics,
     key: &PoolKey,
     pool: &PoolId,
     relay: IpAddr,
+    logged: &mut bool,
 ) -> bool {
     let Some(listed) = catalog.relay_mismatch(pool, relay) else {
         return false;
     };
+    metrics.address_mismatch();
+    if std::mem::replace(logged, true) {
+        return false;
+    }
     let listed: Vec<_> = listed.iter().map(IpAddr::to_string).collect();
     tracing::warn!(
         pool = %key,
@@ -145,6 +154,7 @@ fn log_unlisted_relay(
 struct ReceiverService {
     catalog: Arc<RelayGatedPoolCatalog>,
     unlisted: UnlistedPools,
+    metrics: RelayViewMetrics,
     shutdown: CancellationToken,
 }
 
@@ -183,9 +193,15 @@ impl PoolViewReceiver for ReceiverService {
                 _ = self.shutdown.cancelled() => return Err(Status::unavailable("receiver shutting down")),
                 _ = listed_check.tick() => {
                     self.unlisted.check(&self.catalog, &hello.pool_key, &pool);
-                    if let Some(relay) = relay && !relay_logged {
-                        relay_logged =
-                            log_unlisted_relay(&self.catalog, &hello.pool_key, &pool, relay);
+                    if let Some(relay) = relay {
+                        check_relay(
+                            &self.catalog,
+                            &self.metrics,
+                            &hello.pool_key,
+                            &pool,
+                            relay,
+                            &mut relay_logged,
+                        );
                     }
                     continue;
                 }
@@ -275,15 +291,18 @@ fn apply_frame(
     Ok(())
 }
 
-/// Serve trusted-network Relay streams alongside the HTTP frontend.
+/// Serve trusted-network Relay streams alongside the HTTP frontend, counting
+/// in `metrics` what their checks find.
 pub async fn serve_relay_views(
     listener: TcpListener,
     catalog: Arc<RelayGatedPoolCatalog>,
+    metrics: RelayViewMetrics,
     shutdown: CancellationToken,
 ) -> Result<(), tonic::transport::Error> {
     let service = PoolViewReceiverServer::new(ReceiverService {
         catalog,
         unlisted: UnlistedPools::default(),
+        metrics,
         shutdown: shutdown.clone(),
     })
     .max_decoding_message_size(MAX_POOL_VIEW_FRAME_BYTES)
@@ -300,7 +319,7 @@ pub async fn serve_relay_views(
 mod tests {
     use super::*;
     use crate::discovery::RelayAddresses;
-    use crate::{DiscoveredPools, PoolSnapshot};
+    use crate::{DiscoveredPools, Metrics, PoolSnapshot};
     use dynamo_global_router::Pool;
     use std::net::SocketAddr;
     use tokio::sync::watch;
@@ -327,7 +346,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_relay_that_discovery_does_not_list_for_its_pool_is_logged() {
+    async fn a_relay_that_discovery_does_not_list_for_its_pool_is_counted_and_logged_once() {
         let key = PoolKey::new("east", "dynamo", "mocker").unwrap();
         let pool = V1PoolIdDeriver.derive(&key);
         let listed = Pool::new(&key, "", "us-east-2", Vec::new());
@@ -341,14 +360,30 @@ mod tests {
             relays: listed_relays,
         };
         let catalog = RelayGatedPoolCatalog::for_discovery(discovered, cancel.clone(), None);
-        // Whether `catalog` logs a stream for the pool from `peer`.
-        let logged = |catalog: &RelayGatedPoolCatalog, peer: &str| {
-            let relay = peer.parse::<SocketAddr>().unwrap().ip();
-            log_unlisted_relay(catalog, &key, &pool, relay)
+        let metrics = Metrics::new(None, Arc::default());
+        let relay_views = metrics.relay_views();
+        // The counter as `/metrics` shows it.
+        let mismatches = || {
+            let text = metrics.render(&PoolSnapshot::default()).unwrap();
+            text.lines()
+                .find_map(|line| {
+                    line.strip_prefix("dynamo_global_frontend_relay_address_mismatches_total ")
+                })
+                .map(str::to_owned)
         };
+        // Whether checking a stream for the pool from `peer` logs it.
+        let check = |catalog: &RelayGatedPoolCatalog, peer: &str, logged: &mut bool| {
+            let relay = peer.parse::<SocketAddr>().unwrap().ip();
+            check_relay(catalog, &relay_views, &key, &pool, relay, logged)
+        };
+        assert_eq!(mismatches().as_deref(), Some("0"));
 
-        // A Relay in another cluster whose cluster ID names this pool's cluster.
-        assert!(logged(&catalog, "10.44.0.9:40000"));
+        // A Relay in another cluster whose cluster ID names this pool's
+        // cluster: every check counts it, and only the first logs it.
+        let mut logged = false;
+        assert!(check(&catalog, "10.44.0.9:40000", &mut logged));
+        assert!(!check(&catalog, "10.44.0.9:40000", &mut logged));
+        assert_eq!(mismatches().as_deref(), Some("2"));
         // The pool's Relay, over either family, and over IPv4 as a dual-stack
         // socket shows it.
         for peer in [
@@ -356,14 +391,15 @@ mod tests {
             "[fd00::5]:40000",
             "[::ffff:10.42.0.5]:40000",
         ] {
-            assert!(!logged(&catalog, peer));
+            assert!(!check(&catalog, peer, &mut false));
         }
         // Nothing to compare with: discovery lists no Relays for the pool, or
         // the pools come from elsewhere.
         relays.send_replace(Arc::default());
-        assert!(!logged(&catalog, "10.44.0.9:40000"));
+        assert!(!check(&catalog, "10.44.0.9:40000", &mut false));
         let configured = RelayGatedPoolCatalog::new(candidates, cancel.clone());
-        assert!(!logged(&configured, "10.44.0.9:40000"));
+        assert!(!check(&configured, "10.44.0.9:40000", &mut false));
+        assert_eq!(mismatches().as_deref(), Some("2"));
         cancel.cancel();
     }
 

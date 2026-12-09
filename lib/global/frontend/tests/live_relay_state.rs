@@ -8,7 +8,7 @@ use std::time::Duration;
 use axum::{Json, Router, http::StatusCode, response::IntoResponse, routing::get};
 use dynamo_global_common::{PoolIdDeriver, PoolKey, PoolsResponse, V1PoolIdDeriver, grpc};
 use dynamo_global_discovery_client::GlobalDiscoveryClient;
-use dynamo_global_frontend::{RelayGatedPoolCatalog, discover_pools, serve_relay_views};
+use dynamo_global_frontend::{Metrics, RelayGatedPoolCatalog, discover_pools, serve_relay_views};
 use dynamo_global_router::{InFlightTracker, PoolSignals};
 use dynamo_pool_relay::wan::grpc::protocol as relay;
 use grpc::pool_view_frame::Event;
@@ -219,7 +219,13 @@ async fn cached_discovery_does_not_keep_a_disconnected_relay_routable() {
     let current = catalog.subscribe();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let receiver = tokio::spawn(serve_relay_views(listener, catalog, cancel.clone()));
+    let relay_views = Metrics::new(None, Arc::default()).relay_views();
+    let receiver = tokio::spawn(serve_relay_views(
+        listener,
+        catalog,
+        relay_views,
+        cancel.clone(),
+    ));
     let (sender, task) = publisher(address, state(true, 1, 1, 1)).await;
     // The listing names no model: the Relay's ready model and its alias do.
     until(|| {
@@ -473,6 +479,7 @@ async fn shared_state_contract(router_initiated: bool) {
         server = AbortOnDropHandle::new(tokio::spawn(serve_relay_views(
             listener,
             catalog.clone(),
+            Metrics::new(None, Arc::default()).relay_views(),
             cancel.clone(),
         )));
         let (sender, task) = publisher(address, initial).await;

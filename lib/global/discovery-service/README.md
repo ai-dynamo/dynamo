@@ -28,8 +28,9 @@ through `POST /routers`.
   registrations: `POST /pools` answers 501, and `GET /routers` tells Pool Relays not to call it. A pool
   or router that leaves stays listed for a minute. If MCS deleted its EndpointSlices one at a time
   within a minute, with no update or relist in between, it stays listed as it was before the first
-  deletion. A list is partial while the MCS watch keeps failing, while it is empty, and for a minute
-  after it fills again, so readers keep what an MCS implementation drops for a while.
+  deletion. A list is partial while the MCS watch keeps failing, and for a minute after it empties
+  or fills again, so readers keep what an MCS implementation drops for a while. After that minute,
+  an empty list is complete, so readers drop the last pool or router once it is gone.
 
 ## Router self-registration
 

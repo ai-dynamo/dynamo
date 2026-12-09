@@ -57,10 +57,12 @@ Relays' state streams, so a Pool Relay's `--cluster-id` must be the MCS cluster 
 cluster name: a stream names its pool by that key. Two minutes after a stream opens, and every two
 minutes after that, a Global Router checks that the service lists the stream's pool, and logs a warning
 once for a pool that it does not. It also checks that the pool's relay identities include the address
-the stream comes from, and logs a warning once for a stream from another address, as when a Pool
-Relay's `--cluster-id` names another cluster. These modes assume a trusted network on which pod
-addresses are reachable between clusters. Network address translation or a proxy between Pool Relays
-and routers hides the Pool Relays' addresses, so every stream then gets that warning. On EKS, the VPC
+the stream comes from. For a stream from another address, as when a Pool Relay's `--cluster-id` names
+another cluster, it logs a warning once and counts each such check in
+`dynamo_global_frontend_relay_address_mismatches_total`. These modes assume a trusted network on which
+pod addresses are reachable between clusters. Network address translation or a proxy between Pool
+Relays and routers hides the Pool Relays' addresses, so every stream then gets that warning, and the
+counter keeps rising. On EKS, the VPC
 CNI translates pods' IPv4 addresses for traffic that leaves the VPC, unless
 `AWS_VPC_K8S_CNI_EXTERNALSNAT` is `true` or `AWS_VPC_K8S_CNI_EXCLUDE_SNAT_CIDRS` lists the routers'
 address ranges. Every stream also gets the warning with an MCS implementation that imports a Service's
@@ -99,8 +101,9 @@ namespaces that exist in the cluster, or that they are set to watch.
 An MCS implementation can drop a healthy cluster's imports for a while, as when its registry restarts or
 the cluster's lease lapses, and then import them again one by one; an empty list looks like one whose
 imports all went. So a pool or router replica that leaves stays listed for a minute, and a list is
-partial while it is empty and for a minute after it fills again, as after the service starts. Readers
-keep what a partial list leaves out. An implementation that drops a cluster's imports deletes their
+partial for a minute after it empties or fills again, as after the service starts. After that minute,
+an empty list is complete, so readers drop the last pool or replica once it is gone. Readers keep what
+a partial list leaves out. An implementation that drops a cluster's imports deletes their
 EndpointSlices one at a time. A pool or replica that leaves within a minute of the first of these
 deletions that changed it stays listed as it was before that deletion, unless an EndpointSlice update
 changed it or the service relisted EndpointSlices in between. An implementation that takes longer
@@ -241,7 +244,7 @@ registrations.
 | Field | Meaning |
 | --- | --- |
 | `pools[].relay_identities` | The addresses of the pool's Ready Pool Relay pods, such as `ip:10.43.66.175`, as its imported EndpointSlices list them; Submariner's Lighthouse lists the Pool Relay Service's IP instead. A Global Router logs a warning for a state stream for the pool from another address. Empty in `registrations` mode, where routers do not check. |
-| `complete` | `true` when the service believes it lists every live pool; `false` when the list may be missing some. It is not an authoritative inventory: with `dynamodb`, an item that cannot be decoded is logged and left out, and another region's writes arrive by replication. With either store it is `false` until one lease has passed after the service starts: a `memory` store has only the registrations it received, and while a rollout moves the service to a DynamoDB table, Pool Relays may still register with the old replicas. With `dynamodb` it is also `false` while the table cannot be reached, and for one lease after, since Pool Relays could not renew meanwhile; and with a Global Table, while a pool from another region is listed past its lease (see `--dynamodb-replication-grace-secs`). In `karmada` and `mcs` modes, it is `false` from the first MCS watch error that comes a minute or more after the first error of a run until three minutes pass without one, while the list is empty, and for a minute after it fills again, as after the service starts. A pool that leaves stays listed for a minute. |
+| `complete` | `true` when the service believes it lists every live pool; `false` when the list may be missing some. It is not an authoritative inventory: with `dynamodb`, an item that cannot be decoded is logged and left out, and another region's writes arrive by replication. With either store it is `false` until one lease has passed after the service starts: a `memory` store has only the registrations it received, and while a rollout moves the service to a DynamoDB table, Pool Relays may still register with the old replicas. With `dynamodb` it is also `false` while the table cannot be reached, and for one lease after, since Pool Relays could not renew meanwhile; and with a Global Table, while a pool from another region is listed past its lease (see `--dynamodb-replication-grace-secs`). In `karmada` and `mcs` modes, it is `false` from the first MCS watch error that comes a minute or more after the first error of a run until three minutes pass without one, and for a minute after the list empties or fills again, as after the service starts. A pool that leaves stays listed for a minute. |
 
 ### `GET /routers`
 
@@ -255,8 +258,8 @@ registrations.
 
 With `complete: false`, merge the response with known replicas and retain missing ones. Only a
 complete response removes missing replicas. With `karmada` and `mcs`, a replica that leaves stays
-listed for a minute, and a router list is also partial while it is empty and for a minute after it fills
-again. Clients accept older services without this field as complete. Upgrade Pool Relays before enabling router self-registration, because older clients
+listed for a minute, and a router list is also partial for a minute after it empties or fills again.
+Clients accept older services without this field as complete. Upgrade Pool Relays before enabling router self-registration, because older clients
 ignore `complete`.
 
 `accepts_pool_registrations` is `false` with `karmada` and `mcs`, which take no registrations. A Pool

@@ -281,6 +281,7 @@ async fn run() -> Result<()> {
         .build()
         .context("build the pool HTTP client")?;
     let mut metrics = Metrics::new(args.region.clone(), in_flight.clone());
+    let relay_metrics = metrics.relay_views();
     let app = if let Some(policy) = selection_core_policy {
         let selection_core = Arc::new(SelectionCoreSelector::new(policy, in_flight.clone()).await?);
         // Serve the pools the core has applied, from the first snapshot on,
@@ -370,7 +371,8 @@ async fn run() -> Result<()> {
             Ok::<(), anyhow::Error>(())
         };
         let relay = async {
-            let result = serve_relay_views(relay_listener, catalog, shutdown.clone()).await;
+            let result =
+                serve_relay_views(relay_listener, catalog, relay_metrics, shutdown.clone()).await;
             shutdown.cancel();
             result.context("serve Relay views")
         };

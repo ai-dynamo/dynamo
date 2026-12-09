@@ -23,7 +23,7 @@ mod round_trip;
 
 pub use catalog::PoolSnapshot;
 pub use discovery::{DiscoveredPools, discover_pools};
-pub use metrics::{Metrics, affinity_store_ms};
+pub use metrics::{Metrics, RelayViewMetrics, affinity_store_ms};
 pub use proxy::{app, app_with_selection_core, serve};
 pub use relay::follow_relays;
 pub use relay_receiver::serve_relay_views;

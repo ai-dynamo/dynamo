@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use crate::pool_discovery::{
     Directory, DiscoveryError, PoolListing, Snapshot, WatchEvent, WatchStream,
@@ -32,6 +32,10 @@ use super::regions::ClusterRegions;
 pub struct McsPoolDirectory {
     slices: SliceDirectory<PoolIndex>,
     regions: Arc<ClusterRegions>,
+    /// Set by the first watch. A watch can start before the clusters' regions
+    /// are first read, placing pools without them, so watchers get a `Resync`
+    /// once they are read.
+    regions_resync: OnceLock<()>,
 }
 
 /// The Service in front of a pool's frontends, named `<DGD name><suffix>`
@@ -90,6 +94,7 @@ impl McsPoolDirectory {
                 },
             ),
             regions: Arc::new(regions),
+            regions_resync: OnceLock::new(),
         })
     }
 
@@ -124,6 +129,11 @@ impl Directory<PoolListing, PoolKey> for McsPoolDirectory {
         let events = self
             .with_regions(self.slices.list_and_watch(cancel_token))
             .await?;
+        self.regions_resync.get_or_init(|| {
+            if let Some(read) = self.regions.pending_read() {
+                self.slices.resync_after(read);
+            }
+        });
         let regions = Arc::clone(&self.regions);
         Ok(Box::pin(events.map(move |event| {
             event.map(|event| match event {
@@ -693,6 +703,41 @@ mod tests {
         let regions = tokio::time::timeout(Duration::from_secs(30), placed)
             .await
             .expect("a list never took the region read late");
+        assert_eq!(regions["west"], "us-west-2");
+    }
+
+    #[tokio::test]
+    async fn regions_read_late_reach_watchers() {
+        // As above, for a watch that starts before Karmada's clusters are
+        // read: no pool changes, so only a `Resync` can bring their regions.
+        let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let clusters = Clusters::Listed {
+            items: serde_json::json!([karmada_cluster("east", "us-east-2")]),
+            ready: Arc::clone(&ready),
+        };
+        let (client, _) = fake_api(Some(&three_clusters()), clusters).await;
+        let regions = ClusterRegions::new(configured_regions(), Some(client.clone()));
+        let pools = directory(client, regions);
+        let mut watch = pools.list_and_watch(None).await.unwrap();
+        // One `Upserted` per pool, then a `Resync` with them all.
+        let first = loop {
+            match watch.next().await {
+                Some(Ok(WatchEvent::Upserted(_))) => {}
+                Some(Ok(WatchEvent::Resync(snapshot))) => break regions_of(snapshot),
+                other => panic!("expected the pools, got {other:?}"),
+            }
+        };
+        assert_eq!(first["east"], "eu-west-9");
+
+        ready.store(true, std::sync::atomic::Ordering::SeqCst);
+        let resync = tokio::time::timeout(Duration::from_secs(30), watch.next())
+            .await
+            .expect("the watch never took the region read late");
+        let Some(Ok(WatchEvent::Resync(snapshot))) = resync else {
+            panic!("expected Resync, got {resync:?}");
+        };
+        let regions = regions_of(snapshot);
+        assert_eq!(regions["east"], "us-east-2");
         assert_eq!(regions["west"], "us-west-2");
     }
 
@@ -1294,8 +1339,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_pool_that_loses_its_frontend_slice_is_listed_without_frontends() {
+    #[tokio::test(start_paused = true)]
+    async fn a_pool_that_loses_its_frontend_slice_is_listed_without_frontends() {
         let cache = cache();
         let frontend = frontend_slice("west", "mocker", &[("10.43.0.2", true)]);
         sync(
@@ -1306,17 +1351,29 @@ mod tests {
             ],
         );
         let before = listing(&cache, &key("west", "mocker")).expect("live pool");
-        let mut events = cache.events.subscribe();
+        let mut next_event = cache.item_events();
 
         // The frontend Service's export was removed. Its Ready PoolRelay
         // keeps the pool live.
         cache.apply(watcher::Event::Delete(frontend));
-        let Ok(WatchEvent::Upserted(after)) = events.try_recv() else {
+        let Some(WatchEvent::Upserted(after)) = next_event() else {
             panic!("expected the pool without frontends");
         };
         assert!(after.frontends.is_empty());
         assert_eq!(after.relay_identities, before.relay_identities);
-        assert!(events.try_recv().is_err());
+
+        // The list drops them at once too. The deletion pinned the pool as it
+        // was before, but a pin is used only if the pool leaves within the
+        // hold, so the frontends do not come back while the pool is live.
+        let live = std::slice::from_ref(&after);
+        assert_eq!(cache.snapshot().unwrap().items, live);
+        tokio::time::advance(REMOVAL_HOLD / 2).await;
+        cache.recheck();
+        assert_eq!(cache.snapshot().unwrap().items, live);
+        tokio::time::advance(REMOVAL_HOLD / 2).await;
+        cache.recheck();
+        assert_eq!(cache.snapshot().unwrap().items, live);
+        assert!(next_event().is_none());
     }
 
     #[test]
@@ -1772,11 +1829,11 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_list_is_partial_while_empty_and_while_it_refills() {
+    async fn a_list_is_partial_for_a_while_after_it_empties_or_refills() {
         // An MCS implementation that dropped every import, as during an outage
         // of its store, looks the same as no pools at all, and it imports them
         // again one by one. It may also still be importing when this replica
-        // starts.
+        // starts. After the hold, an empty list is complete.
         let cache = cache();
         let west = || slice("west", "mocker", "a1b2c", &[("10.43.0.1", true)]);
         let ohio = || slice("ohio", "mocker", "d3e4f", &[("10.42.0.1", true)]);
@@ -1786,13 +1843,17 @@ mod tests {
         tokio::time::advance(REMOVAL_HOLD).await;
         assert_eq!(complete_list(&cache), ["ohio", "west"]);
 
-        // Every import goes away for longer than the hold.
+        // Every import goes away. The list is partial for the hold, and then
+        // complete and empty, so routers drop the pools that are gone.
         cache.apply(watcher::Event::Delete(west()));
         cache.apply(watcher::Event::Delete(ohio()));
         assert_eq!(completeness(&cache), Completeness::Estimated);
-        tokio::time::advance(REMOVAL_HOLD * 2).await;
+        tokio::time::advance(REMOVAL_HOLD / 2).await;
         cache.recheck();
-        assert!(cache.snapshot().unwrap().items.is_empty());
+        assert_eq!(completeness(&cache), Completeness::Estimated);
+        tokio::time::advance(REMOVAL_HOLD / 2).await;
+        cache.recheck();
+        assert!(complete_list(&cache).is_empty());
 
         // The first import back does not make a complete list of one pool.
         cache.apply(watcher::Event::Apply(west()));
@@ -1802,6 +1863,59 @@ mod tests {
         assert_eq!(completeness(&cache), Completeness::Estimated);
         tokio::time::advance(REMOVAL_HOLD / 2).await;
         assert_eq!(complete_list(&cache), ["ohio", "west"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_watch_completes_a_list_that_stays_empty() {
+        // No watch event comes, so only the loop's timer can end the hold of
+        // a first sync that found no pools.
+        let cache = cache();
+        sync(&cache, Vec::new());
+        assert_eq!(completeness(&cache), Completeness::Estimated);
+        let mut events = cache.events.subscribe();
+        let (_slices, watch) = futures::channel::mpsc::unbounded();
+        let stop = CancellationToken::new();
+        let following = tokio::spawn({
+            let (cache, stop) = (Arc::clone(&cache), stop.clone());
+            async move { follow(watch, "test", &cache, &stop).await }
+        });
+        tokio::time::advance(REMOVAL_HOLD).await;
+        let resync = tokio::time::timeout(Duration::from_secs(1), events.recv()).await;
+        let Ok(Ok(WatchEvent::Resync(snapshot))) = resync else {
+            panic!("expected Resync");
+        };
+        assert_eq!(snapshot.completeness, Completeness::Exact);
+        assert!(snapshot.items.is_empty());
+        stop.cancel();
+        following.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn watchers_get_a_resync_once_a_signal_comes() {
+        // As when Karmada's clusters are first read after watches started, so
+        // that watchers can place the pools in their regions.
+        let cache = cache();
+        sync(
+            &cache,
+            vec![slice("west", "mocker", "a1b2c", &[("10.43.0.1", true)])],
+        );
+        let mut events = cache.events.subscribe();
+        let (signal, signalled) = tokio::sync::oneshot::channel::<()>();
+        cache.resync_after(
+            async move {
+                let _ = signalled.await;
+            },
+            CancellationToken::new(),
+        );
+        // The task runs, but sends nothing before the signal.
+        tokio::task::yield_now().await;
+        assert!(events.try_recv().is_err());
+        signal.send(()).unwrap();
+        let resync = tokio::time::timeout(Duration::from_secs(1), events.recv()).await;
+        let Ok(Ok(WatchEvent::Resync(snapshot))) = resync else {
+            panic!("expected Resync");
+        };
+        assert_eq!(snapshot.items, cache.snapshot().unwrap().items);
     }
 
     #[tokio::test(start_paused = true)]

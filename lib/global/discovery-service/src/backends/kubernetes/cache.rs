@@ -38,7 +38,7 @@ pub(super) const STALE_AFTER: Duration = Duration::from_secs(60);
 pub(super) const RECOVERED_AFTER: Duration = Duration::from_secs(180);
 
 /// How long a pool or router that leaves stays listed, and how long the view
-/// stays `Estimated` after it refills from empty. An MCS implementation can
+/// stays `Estimated` after it empties or refills. An MCS implementation can
 /// drop healthy clusters' imports for a while, as when its registry restarts
 /// or a cluster's lease lapses, and then imports them again one by one.
 pub(super) const REMOVAL_HOLD: Duration = Duration::from_secs(60);
@@ -155,6 +155,9 @@ pub(super) struct CacheState<I: SliceIndex> {
     /// When the index last went from empty to listing something, until
     /// [`REMOVAL_HOLD`] after.
     refilled_at: Option<Instant>,
+    /// When the index last went from listing something to empty, or the first
+    /// list found it empty, until [`REMOVAL_HOLD`] after.
+    emptied_at: Option<Instant>,
     /// Items that left the index less than [`REMOVAL_HOLD`] ago, still listed.
     departed: HashMap<I::Key, Held<I::Item>>,
     /// When each item in `departed` left, oldest first. An entry is skipped
@@ -185,6 +188,7 @@ impl<I: SliceIndex> Default for CacheState<I> {
             synced: false,
             failures: None,
             refilled_at: None,
+            emptied_at: None,
             departed: HashMap::new(),
             departures: VecDeque::new(),
             pinned: HashMap::new(),
@@ -196,14 +200,15 @@ impl<I: SliceIndex> Default for CacheState<I> {
 }
 
 impl<I: SliceIndex> CacheState<I> {
-    /// `Estimated` while the watch keeps failing, while nothing is listed, and
-    /// for [`REMOVAL_HOLD`] after the index refills from empty, as at the
-    /// first sync: an MCS implementation that dropped every import looks the
-    /// same as no pools or routers at all, and imports them again one by one.
+    /// `Estimated` while the watch keeps failing, and for [`REMOVAL_HOLD`]
+    /// after the index empties or refills, as at the first sync: an MCS
+    /// implementation that dropped every import looks the same as no pools or
+    /// routers at all. An index that stays empty is `Exact` after the hold, so
+    /// readers drop the last pool or router once it is gone.
     fn completeness(&self, now: Instant) -> Completeness {
         let stale = self.failures.is_some_and(|failures| failures.stale(now));
-        let refilling = self.refilled_at.is_some_and(|at| now < at + REMOVAL_HOLD);
-        if stale || refilling || self.index.is_empty() {
+        let held = |since: Option<Instant>| since.is_some_and(|at| now < at + REMOVAL_HOLD);
+        if stale || held(self.refilled_at) || held(self.emptied_at) {
             Completeness::Estimated
         } else {
             Completeness::Exact
@@ -429,6 +434,7 @@ impl<I: SliceIndex> SliceCache<I> {
             state.failures = None;
         }
         let was_empty = state.index.is_empty();
+        let was_synced = state.synced;
         let relisted = matches!(event, watcher::Event::InitDone);
         let mut events = match event {
             watcher::Event::Init => {
@@ -464,8 +470,12 @@ impl<I: SliceIndex> SliceCache<I> {
                 state.publish(changes, SliceEvent::Deleted, now)
             }
         };
-        if was_empty && !state.index.is_empty() {
+        let is_empty = state.index.is_empty();
+        if was_empty && !is_empty {
             state.refilled_at = Some(now);
+            state.emptied_at = None;
+        } else if is_empty && state.synced && (!was_empty || !was_synced) {
+            state.emptied_at = Some(now);
         }
         if relisted {
             // A relist tells watchers everything.
@@ -518,6 +528,9 @@ impl<I: SliceIndex> SliceCache<I> {
         if state.refilled_at.is_some_and(|at| now >= at + REMOVAL_HOLD) {
             state.refilled_at = None;
         }
+        if state.emptied_at.is_some_and(|at| now >= at + REMOVAL_HOLD) {
+            state.emptied_at = None;
+        }
         let mut events = state.expire(now);
         events.extend(state.resync_if_changed(now));
         for event in events {
@@ -534,8 +547,41 @@ impl<I: SliceIndex> SliceCache<I> {
             .failures
             .map(|failures| failures.last + RECOVERED_AFTER);
         let refilled = state.refilled_at.map(|at| at + REMOVAL_HOLD);
+        let emptied = state.emptied_at.map(|at| at + REMOVAL_HOLD);
         let departed = state.departures.front().map(|(at, _)| *at + REMOVAL_HOLD);
-        [quiet, refilled, departed].into_iter().flatten().min()
+        [quiet, refilled, emptied, departed]
+            .into_iter()
+            .flatten()
+            .min()
+    }
+
+    /// Sends every watcher a `Resync` once `signal` resolves, unless `stop`
+    /// is cancelled first. Called from `Directory` methods, which run in a
+    /// Tokio runtime.
+    pub(super) fn resync_after(
+        self: &Arc<Self>,
+        signal: impl Future<Output = ()> + Send + 'static,
+        stop: CancellationToken,
+    ) {
+        let cache = Arc::clone(self);
+        tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                () = stop.cancelled() => {}
+                () = signal => cache.resync_watchers(),
+            }
+        });
+    }
+
+    /// Sends every watcher a `Resync` if the first list has completed; until
+    /// then, watchers wait for that list.
+    fn resync_watchers(&self) {
+        let now = Instant::now();
+        let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        if let Some(event) = state.resync(now) {
+            // No subscribers is not an error.
+            let _ = self.events.send(event);
+        }
     }
 
     /// A watch stream that starts at the first full listing and ends when
@@ -697,6 +743,12 @@ impl<I: SliceIndex> SliceDirectory<I> {
                 self.stop.clone(),
             ));
         });
+    }
+
+    /// Sends every watcher a `Resync` once `signal` resolves, unless the
+    /// directory is dropped first.
+    pub(super) fn resync_after(&self, signal: impl Future<Output = ()> + Send + 'static) {
+        self.cache.resync_after(signal, self.stop.clone());
     }
 }
 

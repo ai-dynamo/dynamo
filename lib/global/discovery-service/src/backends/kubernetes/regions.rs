@@ -10,7 +10,7 @@ use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use dynamo_global_common::PoolLocation;
-use futures::StreamExt;
+use futures::{FutureExt, StreamExt};
 use kube::api::{ApiResource, DynamicObject, GroupVersionKind};
 use kube::runtime::reflector::{self, Store, store::Writer};
 use kube::runtime::watcher;
@@ -24,6 +24,7 @@ use crate::pool_discovery::PoolListing;
 /// How long after the region watch starts lists wait for Karmada's clusters to
 /// be read, so a replica that just started does not list its pools under a
 /// stand-in region. Short, since readiness and `GET /pools` wait for it too.
+/// Watchers that start without the regions get a `Resync` once they are read.
 pub(super) const FIRST_READ_WAIT: Duration = Duration::from_secs(3);
 
 /// How long before an API server that serves no Karmada `Cluster` objects is
@@ -65,6 +66,24 @@ impl ClusterRegions {
         if let Some(karmada) = &self.karmada {
             karmada.first_read().await;
         }
+    }
+
+    /// Resolves once Karmada's clusters have first been read, however long
+    /// that takes. `None` without Karmada, or once they have been read. Have
+    /// one such future wait at a time: kube's store wakes only the last one
+    /// polled.
+    pub(super) fn pending_read(&self) -> Option<impl Future<Output = ()> + Send + 'static> {
+        let karmada = self.karmada.as_ref()?;
+        karmada.ensure_watching();
+        let store = karmada.store.clone();
+        let mut read = Box::pin(async move {
+            // An error means the watch ended, so no read will come.
+            if store.wait_until_ready().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        });
+        // One poll tells whether they have been read already.
+        read.as_mut().now_or_never().is_none().then_some(read)
     }
 
     /// Gives each listing whose slices named no region (an empty one) its
@@ -424,5 +443,29 @@ mod tests {
         assert_eq!(listings[1].location.region, "us-east-2");
         assert_eq!(listings[2].location.region, "west");
         assert_eq!(listings[2].location.availability_zone, None);
+    }
+
+    #[tokio::test]
+    async fn pending_read_resolves_once_the_clusters_are_first_listed() {
+        assert!(
+            ClusterRegions::new(HashMap::new(), None)
+                .pending_read()
+                .is_none()
+        );
+        let config = kube::Config::new("http://127.0.0.1:1".parse().unwrap());
+        let karmada = KarmadaRegions::new(Client::try_from(config).unwrap());
+        let mut writer = karmada.writer.lock().unwrap().take().unwrap();
+        let regions = ClusterRegions {
+            karmada: Some(karmada),
+            ..ClusterRegions::new(HashMap::new(), None)
+        };
+        let mut read = std::pin::pin!(regions.pending_read().unwrap());
+        // As the region watch applies a list: it starts, and ends at `InitDone`.
+        writer.apply_watcher_event(&watcher::Event::Init);
+        assert!(read.as_mut().now_or_never().is_none());
+        writer.apply_watcher_event(&watcher::Event::InitDone);
+        assert!(read.as_mut().now_or_never().is_some());
+        // Once they have been read, there is nothing to wait for.
+        assert!(regions.pending_read().is_none());
     }
 }

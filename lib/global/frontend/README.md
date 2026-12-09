@@ -286,8 +286,9 @@ named `dynamo_global_frontend_*`: requests per pool by response status,
 `no_response` when the pool sends no response, or `cancelled` when the client
 leaves before the pool's response headers arrive; requests answered without a
 pool; time to first byte and duration per pool; requests in flight per
-pool; and the time to select a pool. With `--router-policy affinity` it also
-serves:
+pool; the time to select a pool; and `relay_address_mismatches_total`, checks
+that found a Relay stream from an address Global Discovery does not list among
+its pool's Relays. With `--router-policy affinity` it also serves:
 
 - `overhead_affinity_store_ms`, the time each session request spent in affinity
   storage, named and bucketed like the local router's

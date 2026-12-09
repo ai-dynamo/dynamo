@@ -48,6 +48,8 @@ pub struct Metrics {
     /// Present only with `--router-policy affinity`.
     affinity: Option<AffinityCounters>,
     selection: Histogram,
+    /// Handed to the Relay view receiver, which counts in it.
+    relay_views: RelayViewMetrics,
     /// A scrape resets and refills the gauges, so scrapes must not overlap.
     scrape: Mutex<()>,
 }
@@ -268,6 +270,19 @@ impl Metrics {
                 .buckets(prometheus::exponential_buckets(0.01, 3.0, 17).expect("valid buckets")),
             ),
         );
+        // Registered in every mode, so an alert on it works from the first
+        // scrape. Only the Relay view receiver counts in it.
+        let relay_views = RelayViewMetrics {
+            address_mismatches: register(
+                &registry,
+                IntCounter::new(
+                    name("relay_address_mismatches_total"),
+                    "Checks, two minutes after a Relay stream opens and every two \
+                     minutes after that, that found the stream coming from an address \
+                     that discovery does not list among its pool's Relays",
+                ),
+            ),
+        };
         Self {
             registry,
             region,
@@ -280,8 +295,15 @@ impl Metrics {
             in_flight,
             affinity: None,
             selection,
+            relay_views,
             scrape: Mutex::new(()),
         }
+    }
+
+    /// What [`serve_relay_views`](crate::serve_relay_views) counts, for these
+    /// metrics to export.
+    pub fn relay_views(&self) -> RelayViewMetrics {
+        self.relay_views.clone()
     }
 
     /// Exports the affinity path's metrics, including the degraded path:
@@ -447,6 +469,20 @@ impl ResponseMetrics {
 impl Drop for ResponseMetrics {
     fn drop(&mut self) {
         self.duration.observe(self.received.elapsed().as_secs_f64());
+    }
+}
+
+/// What the Relay view receiver counts, from [`Metrics::relay_views`].
+#[derive(Clone, Debug)]
+pub struct RelayViewMetrics {
+    address_mismatches: IntCounter,
+}
+
+impl RelayViewMetrics {
+    /// Counts a check that found a Relay stream coming from an address that
+    /// discovery does not list among its pool's Relays.
+    pub(crate) fn address_mismatch(&self) {
+        self.address_mismatches.inc();
     }
 }
 

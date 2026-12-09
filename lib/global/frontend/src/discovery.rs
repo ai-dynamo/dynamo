@@ -106,7 +106,6 @@ fn snapshot(listings: &HashMap<PoolKey, PoolListing>) -> (PoolSnapshot, RelayAdd
     (PoolSnapshot::new(pools), relays)
 }
 
-/// Sends `next`, unless it is what watchers have.
 fn publish<T: PartialEq>(sender: &watch::Sender<Arc<T>>, next: T) {
     sender.send_if_modified(|current| {
         if **current == next {
