@@ -907,11 +907,12 @@ the [sidecar support notes](https://github.com/ai-dynamo/dynamo/blob/main/lib/si
 </ParamField>
 
 <ParamField path="--direct-backend" type="string" default="sglang">
-  Engine type behind `--engine-url`: one of the engine plugins linked into the build, or the
-  experimental `policy-scheduler` described below. The default `sglang` connects to SGLang's Rust
-  server (`SGLANG_RUST_SERVER=1`, v0.5.23 or later) started with `--grpc-port` and
-  `--incremental-streaming-output`. SGLang defaults to cumulative output, and the frontend does not
-  serve an engine that reports it. An unknown type fails startup with the list of accepted ones.
+  Engine type behind `--engine-url`: one of the engine plugins linked into the build. Dynamo ships
+  `sglang` and the experimental `policy-scheduler` described below. The default `sglang` connects
+  to SGLang's Rust server (`SGLANG_RUST_SERVER=1`, v0.5.23 or later) started with `--grpc-port`
+  and `--incremental-streaming-output`. SGLang defaults to cumulative output, and the frontend
+  does not serve an engine that reports it. An unknown type fails startup with the list of
+  accepted ones.
 
   ```bash
   SGLANG_RUST_SERVER=1 python -m sglang.launch_server --model-path Qwen/Qwen3-0.6B \
@@ -919,19 +920,17 @@ the [sidecar support notes](https://github.com/ai-dynamo/dynamo/blob/main/lib/si
   python -m dynamo.frontend --direct --engine-url grpc://127.0.0.1:30001
   ```
 
-  The experimental `policy-scheduler` backend serves OpenPI clients at
-  `/v1/realtime/robot/openpi?model=<name>`. Each replica implements
-  `robotics.scheduler.v1.PolicyScheduler` over plaintext gRPC. Set `--model-name` to the model
-  name each replica returns from its `Describe` RPC (default `robot-policy`). New WebSocket sessions
-  select the matching replica with the shortest estimated finish time among those that
-  answer `Describe` within 50 ms of the first.
-  Keep a stateful episode on one connection. Each connection allows four outstanding
-  scheduler calls and limits incoming WebSocket messages to 16 MiB. This backend supports only
-  `--router-mode round-robin` (the default) or `random`; any other router mode fails at startup.
+  The experimental `policy-scheduler` plugin serves OpenPI clients at
+  `/v1/realtime/robot/openpi?model=<name>`. Each `--engine-url` is one replica implementing
+  `robotics.scheduler.v1.PolicyScheduler` over plaintext gRPC and registers under the model name
+  it returns from its `Describe` RPC. Keep a stateful episode on one connection. Each connection
+  allows four outstanding scheduler calls and limits incoming WebSocket messages to 16 MiB. This
+  backend supports `--router-mode round-robin` (the default), `random`, or `least-loaded`; any
+  other router mode fails at startup.
 
   ```bash
   python -m dynamo.frontend --direct --direct-backend policy-scheduler \
-    --engine-url grpc://127.0.0.1:50051 --model-name robot-policy
+    --engine-url grpc://127.0.0.1:50051 --router-mode least-loaded
   ```
 
   The server sends MessagePack metadata first. A stock client can send an observation map
@@ -952,10 +951,10 @@ the [sidecar support notes](https://github.com/ai-dynamo/dynamo/blob/main/lib/si
   scheduler as the client sent them, and it does not authenticate clients. One client can
   therefore use another robot's IDs, so serve this route only to clients you trust.
 
-  The frontend checks the replicas about once a second; a check waits up to 2 seconds for a
-  replica that does not answer. When none answers three checks in a row (3 to 9 seconds), it
-  stops serving the policy and closes every open session with WebSocket code 1012. It then
-  probes again after a delay of 1 to 30 seconds and serves the policy once a replica answers.
+  The frontend checks each replica about once a second; a check waits up to 2 seconds for a
+  replica that does not answer. When a replica fails three checks in a row (3 to 9 seconds), the
+  frontend withdraws that replica and closes its open sessions with WebSocket code 1012. It then
+  probes that replica again after a delay of 1 to 30 seconds and serves it again once it answers.
 
   Environment variable: `DYN_DIRECT_BACKEND`
 </ParamField>
@@ -965,7 +964,8 @@ the [sidecar support notes](https://github.com/ai-dynamo/dynamo/blob/main/lib/si
   option to list several engines. For `sglang`, list one URL per SGLang node: each of a data-parallel node's
   gRPC listeners reports the whole node, so listing two of them serves the node twice. Each SGLang engine reports its own role (aggregated, prefill, or decode), model, and
   parsers, so aggregated and disaggregated deployments are listed the same way. For
-  `policy-scheduler`, list one URL per scheduler replica; together they serve one policy.
+  `policy-scheduler`, list one URL per scheduler replica; each replica registers its own endpoint
+  under the model name it reports from `Describe`.
   Requires `--direct`.
 
   Environment variable: `DYN_ENGINE_URLS` accepts whitespace-separated values. `--engine-url` on the

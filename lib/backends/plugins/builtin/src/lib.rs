@@ -34,6 +34,7 @@ pub fn engine_plugin_registry() -> &'static EnginePluginRegistry {
 /// Register the engine types Dynamo ships. A later catalog that reuses one of these names fails
 /// registration rather than replacing it.
 pub fn register(registry: &mut EnginePluginRegistry) -> Result<(), EnginePluginRegistryError> {
+    dynamo_robot_policy::plugin::register(registry)?;
     dynamo_sglang::plugin::register(registry)?;
     Ok(())
 }
@@ -57,13 +58,20 @@ mod tests {
             .engine_types()
             .map(str::to_owned)
             .collect();
-        assert_eq!(types, ["sglang"]);
+        assert_eq!(types, ["policy-scheduler", "sglang"]);
     }
 
     #[test]
-    fn sglang_ships_for_the_direct_host_only() {
+    fn shipped_plugins_register_for_the_direct_host_only() {
         let registry = default_registry();
-        assert_eq!(registry.engine_types().collect::<Vec<_>>(), ["sglang"]);
+        assert_eq!(
+            registry.engine_types().collect::<Vec<_>>(),
+            ["policy-scheduler", "sglang"]
+        );
+        assert_eq!(
+            registry.hosts("policy-scheduler"),
+            Some(&[EngineHost::Direct][..])
+        );
         assert_eq!(registry.hosts("sglang"), Some(&[EngineHost::Direct][..]));
     }
 }

@@ -10,21 +10,20 @@ use std::{
 };
 
 mod openpi;
+pub mod plugin;
 
 use bytes::Bytes;
 use dynamo_backend_common::{
-    DynamoError, EngineConfig, EngineKind, ModelInput, WorkerConfig,
-    direct::{DirectEngineFactory, DirectEngineOptions, DirectEngineSpec},
+    DynamoError, EngineConfig,
     error::{cannot_connect, engine_shutdown, invalid_argument},
     experimental::actions::{ActionEngine, ActionFrame, ActionFrameKind, ActionResponse},
-    plugins::EngineBuild,
     transport::{GrpcEndpoint, lazy_channel},
 };
 use dynamo_runtime::{
     engine::{AsyncEngineContextProvider, ResponseStream},
     pipeline::{ManyIn, ManyOut},
 };
-use futures::{FutureExt, StreamExt};
+use futures::StreamExt;
 use openpi::PolicyRequest;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
@@ -35,8 +34,6 @@ mod wire {
     tonic::include_proto!("robotics.scheduler.v1");
 }
 use wire::{DescribeRequest, PolicyInfo, policy_scheduler_client::PolicySchedulerClient};
-
-const COMPONENT: &str = "policy-scheduler";
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const HEALTH_CHECK_INTERVAL: Duration = Duration::from_secs(1);
@@ -217,33 +214,6 @@ where
             }
         }
     }
-}
-
-/// Build one [`ActionEngine`] per listed gRPC policy-scheduler endpoint.
-///
-/// Each replica registers its own Actions card under its reported model name and joins the
-/// same `WorkerSet`, so the frontend's router (`round-robin`, `random`, or `least-loaded`)
-/// handles session placement and discovery handles per-replica withdrawal and recovery.
-pub fn direct_engine_factory(options: DirectEngineOptions) -> DirectEngineFactory {
-    Arc::new(move |spec: &DirectEngineSpec| {
-        let options = options.clone();
-        let url = spec.url.clone();
-        async move {
-            let endpoint = GrpcEndpoint::parse(&url, "--engine-url")?;
-            let replica = PolicyReplica::connect(&endpoint)?;
-            let mut config = WorkerConfig {
-                component: COMPONENT.into(),
-                model_input: ModelInput::Text,
-                ..WorkerConfig::default()
-            };
-            options.apply(&mut config);
-            Ok(EngineBuild::one(
-                EngineKind::Action(Arc::new(replica)),
-                config,
-            ))
-        }
-        .boxed()
-    })
 }
 
 #[async_trait::async_trait]

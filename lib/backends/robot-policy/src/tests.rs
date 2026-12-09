@@ -152,15 +152,29 @@ fn down() -> Client {
 }
 
 #[tokio::test]
-async fn direct_engine_factory_builds_per_url_action_engine_and_serves_metadata() {
+async fn plugin_registers_and_builds_per_url_action_engine_and_serves_metadata() {
+    use dynamo_backend_common::{
+        EngineKind, ModelInput, WorkerConfig,
+        plugins::{EngineBuild, EngineHost, EnginePluginRegistry, EngineTarget},
+    };
+
+    let mut registry = EnginePluginRegistry::default();
+    plugin::register(&mut registry).unwrap();
+    assert_eq!(
+        registry.hosts(plugin::ENGINE_TYPE),
+        Some(&[EngineHost::Direct][..])
+    );
+
     let server = spawn_server(b"meta-a", 12).await;
-    let factory = direct_engine_factory(DirectEngineOptions {
-        namespace: "robotics".to_string(),
-        model_path: None,
-    });
-    let build = factory(&DirectEngineSpec {
-        url: server.url.clone(),
-    })
+    let factory = plugin::engine_factory();
+    let build = factory(EngineTarget::new(
+        server.url.clone(),
+        EngineHost::Direct,
+        WorkerConfig {
+            namespace: "robotics".to_string(),
+            ..WorkerConfig::default()
+        },
+    ))
     .await
     .unwrap();
     let EngineBuild::Engines(mut engines) = build else {
@@ -169,7 +183,7 @@ async fn direct_engine_factory_builds_per_url_action_engine_and_serves_metadata(
     assert_eq!(engines.len(), 1);
     let (kind, config) = engines.pop().unwrap();
     assert_eq!(config.namespace, "robotics");
-    assert_eq!(config.component, COMPONENT);
+    assert_eq!(config.component, plugin::ENGINE_TYPE);
     assert_eq!(config.model_input, ModelInput::Text);
     let EngineKind::Action(engine) = kind else {
         panic!("policy-scheduler must build an Action engine");

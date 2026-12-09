@@ -3317,7 +3317,7 @@ class EntrypointArgs:
             default_chat_template_kwargs: Chat template kwargs that the frontend applies
                 under each request's own kwargs, for every discovered model
             direct_backend: Engine type the frontend dials directly: a linked engine
-                plugin, such as "sglang", or "policy-scheduler"; set only in --direct
+                plugin, such as "sglang" or "policy-scheduler"; set only in --direct
                 mode, where the dynamic engine serves the external engines listed in
                 engine_urls instead of discovered workers. An unknown type, or one
                 that does not support direct mode, raises ValueError
