@@ -53,6 +53,11 @@ func (w *clientWriter) PrepareCandidate(
 		LastTransitionTime: metav1.Now(),
 	}
 
+	// Resolve renderer-provided credentials before applying user overrides.
+	if err := setCandidateHuggingFaceToken(dgd); err != nil {
+		return candidate, err
+	}
+
 	// The same immutable override applies independently to every selected backend and topology.
 	hasOverride := run.Spec.Overrides != nil && run.Spec.Overrides.DGD != nil
 	if hasOverride {

@@ -205,6 +205,23 @@ func TestV1beta2RunControllerCreatesOneIsolatedAISimulateJob(t *testing.T) {
 	assertDGDRRunJobIsolation(t, job, run, f.reconciler.PlannerImage, f.reconciler.OperatorImage)
 	assertDGDRRunInput(t, f.client, job)
 	assertDGDRRunSupportResources(t, f.client, job, run)
+
+	t.Log("The sweeper receives only the optional Hugging Face key")
+	sweeper := containerNamed(t, job.Spec.Template.Spec.Containers, dgdrRunSweeperContainer)
+	wantEnv := []corev1.EnvVar{{
+		Name: "HF_TOKEN",
+		ValueFrom: &corev1.EnvVarSource{
+			SecretKeyRef: &corev1.SecretKeySelector{
+				Name:     "hf-token-secret",
+				Key:      "HF_TOKEN",
+				Optional: new(true),
+			},
+		},
+	}}
+	if !reflect.DeepEqual(sweeper.Env, wantEnv) || len(sweeper.EnvFrom) != 0 {
+		t.Fatalf("sweeper Env/EnvFrom = %#v/%#v, want %#v and no EnvFrom", sweeper.Env, sweeper.EnvFrom, wantEnv)
+	}
+
 	stored := f.run()
 	assertDGDRRunPendingStatus(t, stored, job.Name)
 	assertDGDRRunStatusInputMatchesConfigMap(t, f.client, stored, job)
@@ -859,6 +876,30 @@ func TestV1beta2RunControllerRejectsJobExecutionSkew(t *testing.T) {
 	}
 }
 
+func TestDGDRRunJobPreservesExecutionWithoutDefaultHuggingFaceToken(t *testing.T) {
+	run := dgdrRunForTest(t, map[string]any{})
+	f := newDGDRRunFixture(t, run)
+	f.reconcile()
+	job := f.job()
+	configMap := &corev1.ConfigMap{}
+	if err := f.client.Get(t.Context(), client.ObjectKeyFromObject(job), configMap); err != nil {
+		t.Fatalf("get execution ConfigMap: %v", err)
+	}
+
+	t.Log("Read an execution frozen before the default Hugging Face key was added")
+	delete(configMap.Data, dgdrRunDefaultHFTokenKey)
+	execution, err := dgdrRunExecutionFromConfigMap(configMap)
+	if err != nil {
+		t.Fatalf("decode legacy execution: %v", err)
+	}
+
+	t.Log("The operator can still validate its original Job without environment bindings")
+	job.Spec.Template.Spec.Containers[0].Env = nil
+	if err := validateDGDRRunJobExecution(job, run, configMap.Name, execution); err != nil {
+		t.Fatalf("validate legacy Job: %v", err)
+	}
+}
+
 func TestValidateDGDRRunJobExecutionRejectsImmutableBindingSkew(t *testing.T) {
 	run := dgdrRunForTest(t, map[string]any{})
 	f := newDGDRRunFixture(t, run)
@@ -1071,6 +1112,13 @@ func TestValidateDGDRRunJobExecutionRejectsImmutableBindingSkew(t *testing.T) {
 				job.Spec.Template.Spec.Containers[0].Command = []string{"python"}
 			},
 			wantErr: "planner command or arguments differ",
+		},
+		{
+			name: "missing optional Hugging Face reference",
+			mutate: func(job *batchv1.Job) {
+				job.Spec.Template.Spec.Containers[0].Env = nil
+			},
+			wantErr: "planner environment differs",
 		},
 		{
 			name: "planner environment secret",

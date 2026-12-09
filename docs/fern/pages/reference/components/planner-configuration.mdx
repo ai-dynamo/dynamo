@@ -891,7 +891,7 @@ The Planner runs the builtin plugin pipeline by default. `scheduling` controls p
       Window phase. Window `k` is `[phase_seconds + k × interval_seconds, phase_seconds + (k+1) × interval_seconds)` in epoch seconds, so a restarted Planner continues the same windows. Must be 0 or greater.
     </ParamField>
     <ParamField path="model" type="string" required={true}>
-      Hugging Face repository id the workers serve, written as each Request's `spec.model.name`. The Run Job has no Hugging Face credentials or model mount, so it must be a public repository that AISimulate can resolve.
+      Hugging Face repository ID the workers serve, written as each Request's `spec.model.name`. AISimulate must be able to resolve the repository. For gated repositories, set up the [Hugging Face Secret](../../kubernetes/auto-deployment/dgdr-v1beta2.md#authenticate-to-hugging-face) in the DGD namespace. The Run Job has no model mount.
     </ParamField>
     <ParamField path="sku" type="string" required={true}>
       GPU SKU, written as each Request's `spec.hardware.gpu.sku`.

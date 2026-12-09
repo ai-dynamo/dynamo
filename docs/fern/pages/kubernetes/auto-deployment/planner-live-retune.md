@@ -100,8 +100,9 @@ This applies to all DGDR trace Runs, not only those the Planner creates.
 - **Run Job scheduling.** The namespace needs a LimitRange for the Run Jobs, and the operator
   must discover GPUs, through DCGM or GPU discovery with labeled nodes. See
   [Auto Deploy with DGDR](auto-deploy-with-dgdr.md#prerequisites).
-- **A public model.** The Run Job has no Hugging Face credentials and no model mount, so
-  `retune.dgdr.model` must be a public Hugging Face repository id that AISimulate can resolve.
+- **A model that AISimulate can resolve.** Set `retune.dgdr.model` to a Hugging Face repository ID.
+  For gated repositories, provision the [Hugging Face Secret](dgdr-v1beta2.md#authenticate-to-hugging-face)
+  in the DGD namespace. The Run Job has no model mount.
 - **A ReadWriteMany claim** in the DGD namespace, dedicated to traces and writable by the user
   the frontend and Planner containers run as. The operator does not provision the claim. The
   Planner writes each window file with mode `0644`, so the Run Job, which reads it as UID 1000
@@ -599,7 +600,7 @@ The Planner exports these on `metric_reporting_prometheus_port`:
 | Missing or unsupported Planner launch binding | P4/P10 cannot resolve the operator-provided settings; inspecting launch flags cannot replace the binding |
 | Router overrides hidden in environment values, variable references, shell scripts, or image entrypoints | The remaining direct-flag checks do not reconstruct effective runtime configuration |
 | Raising `overlap_score_credit` on a frontend that starts it at 0: an omitted credit then searches only 0, and a written positive value fails P4 | A live router rejects a positive credit after starting at 0 |
-| Private, fine-tuned or local-path models | The Run Job has no Hugging Face credentials or model mount |
+| Local-path models or models that AISimulate cannot resolve | The Run Job has no model mount and must resolve the model by its Hugging Face repository ID |
 | Several frontends without router replica sync | AISimulate simulates one router |
 | EPP or Gateway API Inference Extension frontends, `frontendSidecar`, TLS frontends | No `/router_policy` there, different addressing, or certificates |
 | Run Job resources, deadline and tolerations | Fixed by the DGDR Run Job |

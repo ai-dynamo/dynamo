@@ -96,7 +96,8 @@ kubectl create secret generic hf-token-secret \
   --dry-run=client -o yaml | kubectl apply -f -
 ```
 
-    For a gated or private model, replace the empty value with your Hugging Face token.
+    For a gated or private model, follow [Hugging Face credentials](../../developer-guide/security/secure-deployment-guidelines.md#hugging-face-credentials)
+    to create the Secret with a token.
   </Step>
 
   <Step title="Deploy Qwen3 0.6B">
