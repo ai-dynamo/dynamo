@@ -52,7 +52,7 @@ def resolve_config_systems_paths(config: Mapping[str, Any]) -> dict[str, Any]:
         isinstance(entry, str) and entry.lower() == "default" for entry in roots
     ]
     if not any(defaults):
-        return dict(config)
+        return config if isinstance(config, dict) else dict(config)
     if all(defaults):
         # Empty roots let native selection load the default only if needed.
         return {**config, "systems_paths": []}
