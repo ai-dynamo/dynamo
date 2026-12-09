@@ -34,9 +34,8 @@ imageio>=2.37.0
 imageio-ffmpeg>=0.6.0  # binary skipped per --no-binary directive at top of file
 jupyter-server>=2.21.0,<3
 jupyterlab>=4.6.4,<5
-# Declared by ai-dynamo, which is installed with --no-deps. `aisimulate predict
-# --stack dynamo` imports it through dynamo.planner. The base image ships its
-# other dependencies but not durationpy, oauthlib or requests-oauthlib.
+# Declared by ai-dynamo (installed with --no-deps); `aisimulate predict --stack dynamo`
+# imports it via dynamo.planner. The base image lacks durationpy, oauthlib, requests-oauthlib.
 kubernetes>=32.0.1,<33.0.0
 mistune>=3.3.0  # JupyterLab stack; see note above jupyter-server
 # Required by ai_dynamo_runtime + gpu_memory_service. Upstream tensorrt-llm/release
