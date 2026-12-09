@@ -412,20 +412,26 @@ fn describe_weight_version_spans(document: &mut serde_json::Value) -> Result<(),
     use serde_json::json;
     use utoipa::PartialSchema;
 
-    let schema = json!({
-        "description": "Complete generated-token weight version spans. Present only on the final chunk of an opted-in choice.",
+    let mut schema = json!({
         "type": "array",
         "items": WeightVersionSpan::schema(),
     });
 
     let schemas = &mut document["components"]["schemas"];
-    for choice in [
-        "dynamo_protocols.chat.ChatChoice",
-        "dynamo_protocols.chat.ChatChoiceStream",
+    for (choice, description) in [
+        (
+            "dynamo_protocols.chat.ChatChoice",
+            "Complete generated-token weight version spans for an opted-in choice.",
+        ),
+        (
+            "dynamo_protocols.chat.ChatChoiceStream",
+            "Complete generated-token weight version spans, present only on the final chunk of an opted-in choice.",
+        ),
     ] {
         let properties = schemas[choice]["properties"]
             .as_object_mut()
             .ok_or_else(|| format!("missing choice properties for {choice}"))?;
+        schema["description"] = json!(description);
         properties.insert("weight_versions".into(), schema.clone());
     }
 
@@ -434,10 +440,14 @@ fn describe_weight_version_spans(document: &mut serde_json::Value) -> Result<(),
     let completion = schemas[NvCreateCompletionResponse::name().as_ref()]
         .as_object_mut()
         .ok_or("missing completion response schema")?;
-    completion.entry("properties").or_insert_with(|| json!({}))["choices"] = json!({
-        "type": "array",
-        "items": { "type": "object", "properties": { "weight_versions": schema } }
-    });
+    let properties = completion.entry("properties").or_insert_with(|| json!({}));
+    if properties.get("choices").is_none() {
+        properties["choices"] = json!({"type": "array", "items": {"type": "object"}});
+    }
+    schema["description"] = json!(
+        "Complete generated-token weight version spans for an opted-in choice. In a stream, present only on its final chunk."
+    );
+    properties["choices"]["items"]["properties"]["weight_versions"] = schema;
     Ok(())
 }
 

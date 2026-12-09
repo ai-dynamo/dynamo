@@ -47,12 +47,20 @@ fn document(field: ReasoningField) -> Value {
 fn completion_schemas_describe_weight_versions_per_choice() {
     let spec = document(ReasoningField::DEFAULT);
     let schemas = &spec["components"]["schemas"];
+    let unary = &schemas["dynamo_protocols.chat.ChatChoice"];
+    let streaming = &schemas["dynamo_protocols.chat.ChatChoiceStream"];
     let text = &schemas["NvCreateCompletionResponse"]["properties"]["choices"]["items"];
-    for choice in [
-        &schemas["dynamo_protocols.chat.ChatChoice"],
-        &schemas["dynamo_protocols.chat.ChatChoiceStream"],
-        text,
-    ] {
+    assert_eq!(
+        unary["properties"]["weight_versions"]["description"],
+        "Complete generated-token weight version spans for an opted-in choice."
+    );
+    assert!(
+        streaming["properties"]["weight_versions"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("final chunk")
+    );
+    for choice in [unary, streaming, text] {
         let spans = &choice["properties"]["weight_versions"];
         assert_eq!(spans["type"], "array");
         assert_eq!(spans["items"]["properties"]["version"]["type"], "string");
