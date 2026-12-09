@@ -13,6 +13,7 @@
 
 pub mod affinity;
 mod load;
+pub mod policy;
 mod pool;
 mod selection_core;
 mod selector;
@@ -20,6 +21,7 @@ mod signals;
 
 pub use affinity::AffinitySelector;
 pub use load::{InFlightGuard, InFlightTracker};
+pub use policy::PolicySelector;
 pub use pool::Pool;
 pub use selection_core::{SelectionCorePolicy, SelectionCoreSelector};
 pub use selector::{

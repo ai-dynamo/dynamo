@@ -12,7 +12,8 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 /// An opaque routing identity. Callers must not parse its representation.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(transparent)]
 pub struct PoolId(String);
 
@@ -37,7 +38,12 @@ impl fmt::Display for PoolId {
 /// containing the DGD, not the Dynamo runtime namespace derived by the
 /// operator. In JSON it is `{"cluster_id", "namespace", "dgd_name"}`, and
 /// reading it checks each field as [`PoolKey::new`] does.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(
+    feature = "schemars",
+    derive(schemars::JsonSchema),
+    schemars(with = "PoolKeyFields")
+)]
 #[serde(try_from = "PoolKeyFields", into = "PoolKeyFields")]
 pub struct PoolKey {
     cluster_id: String,
@@ -46,6 +52,7 @@ pub struct PoolKey {
 }
 
 #[derive(Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 struct PoolKeyFields {
     cluster_id: String,
     namespace: String,
@@ -154,6 +161,7 @@ impl PoolIdDeriver for V1PoolIdDeriver {
 
 /// The cluster a pool runs in is [`PoolKey::cluster_id`], not a field here.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct PoolLocation {
     pub region: String,
     pub availability_zone: Option<String>,
