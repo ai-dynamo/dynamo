@@ -254,6 +254,31 @@ def test_long_outage_starts_over_from_a_backfill():
     assert signals.rate("started", 30.0) == pytest.approx(4.0)
 
 
+def test_long_outage_stays_stale_until_a_query_reads_samples():
+    prom = FakePrometheus()
+    prom.add(burst_signals.STARTED, _rate(4.0))
+    # A backfill shorter than max_staleness_seconds: starting over must not
+    # move the series forward before a query has read samples.
+    feeder = _feeder(prom, backfill_seconds=0.0, max_staleness_seconds=30.0)
+    signals = feeder.refresh(T0, MODEL)
+    later = T0 + 5 * 3600.0
+    prom.fail = True
+    feeder.refresh(later, MODEL)
+    assert signals.stale
+    # Prometheus answers, without a sample of the model.
+    prom.fail = False
+    series, prom.series = prom.series, []
+    feeder.refresh(later + 5.0, MODEL)
+    assert signals.stale
+    prom.series = series
+    feeder.refresh(later + 10.0, MODEL)
+    assert not signals.stale
+    # The first sample after the outage sets the level only.
+    assert not signals.increase("started", 30.0)
+    feeder.refresh(later + 20.0, MODEL)
+    assert signals.rate("started", 10.0) == pytest.approx(4.0)
+
+
 def test_first_sample_of_a_series_only_sets_its_level():
     prom = FakePrometheus()
     # A frontend that has counted a million requests; Prometheus holds its

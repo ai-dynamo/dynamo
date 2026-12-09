@@ -124,18 +124,22 @@ class PrometheusSignalFeeder:
         now_s = now_wall_s - self._origin
         target = math.floor(now_s / step + 1e-9) - self._lag
         if model_name is not None and target > self._fed:
-            if target - self._fed > _MAX_POINTS:
-                # Too far behind (a long outage): start over from a backfill.
-                self._fed = target - self._backfill_points
-                self._last.clear()
+            # Too far behind (a long outage): start over from a backfill.
+            restart = target - self._fed > _MAX_POINTS
+            first = target - self._backfill_points if restart else self._fed
             try:
-                result = self._query(self._fed, target)
+                result = self._query(first, target)
             except (PrometheusApiClientException, RequestException) as error:
                 logger.warning(
                     "Burst-scaling signals: Prometheus range query failed: %s", error
                 )
             else:
-                self._fed = self._read(result, self._fed, target, model_name)
+                if restart:
+                    self._last.clear()
+                newest = self._read(result, first, target, model_name)
+                # Nothing read leaves the series where they were: stale.
+                if newest is not None:
+                    self._fed = newest
         self.signals.advance(now_s, fed_until_s=self._fed * step)
         return self.signals
 
@@ -155,11 +159,10 @@ class PrometheusSignalFeeder:
 
     def _read(
         self, result: list[dict[str, Any]], first: int, last: int, model_name: str
-    ) -> int:
+    ) -> Optional[int]:
         """Feed the bins after grid point ``first`` from the samples at grid
-        points ``first`` .. ``last``. Returns the newest grid point fed:
-        the newest one with a sample of the model, or ``first`` when there
-        is none."""
+        points ``first`` .. ``last``. Returns the newest grid point fed, the
+        newest one with a sample of the model; None when there is none."""
         assert self._origin is not None
         step = self._step
         wanted_model = model_name.lower()
@@ -184,9 +187,8 @@ class PrometheusSignalFeeder:
                 if math.isfinite(value) and first <= j <= last:
                     points[j] = value
             per_series.append((name, le, key, points))
-        newest = max(
-            (max(points) for _, _, _, points in per_series if points), default=first
-        )
+        sampled = [max(points) for _, _, _, points in per_series if points]
+        newest = max(sampled, default=first)
         # Bucket edges of each histogram: the ``le`` set most pods agree on.
         pod_edges: dict[str, dict[tuple, set[str]]] = {}
         for name, le, key, _points in per_series:
@@ -239,7 +241,7 @@ class PrometheusSignalFeeder:
         horizon = last - math.ceil(_SERIES_TTL_S / step)
         for key in [key for key, (_, seen) in self._last.items() if seen < horizon]:
             del self._last[key]
-        return newest
+        return newest if sampled else None
 
     def _feed(
         self,
