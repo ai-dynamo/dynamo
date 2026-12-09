@@ -8034,6 +8034,8 @@ impl OpenAIPreprocessor {
                     !Self::deepseek_renderer_reasoning_enabled(chat_template_args.as_ref(), true)
                 }
                 ReasoningControl::Request => thinking == Some(false),
+                // Preserve channel separation when a newer policy is not understood.
+                _ => false,
             };
         }
         Self::is_reasoning_disabled_by_request(reasoning_parser, chat_template_args.as_ref())
