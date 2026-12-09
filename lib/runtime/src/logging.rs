@@ -2166,6 +2166,7 @@ pub mod tests {
     use serde_json::Value;
     use std::fs::File;
     use std::io::{BufRead, BufReader};
+    use std::process::Command;
     use stdio_override::*;
     use tempfile::NamedTempFile;
 
@@ -3004,25 +3005,22 @@ pub mod tests {
         Ok(())
     }
 
+    fn test_subprocess(name: &str) -> Command {
+        let mut command =
+            Command::new(std::env::current_exe().expect("Failed to find the test executable"));
+        command.args([name, "--exact", "--nocapture"]);
+        command
+    }
+
     #[test]
     fn test_otlp_export_works_without_json_logging() {
-        use std::process::Command;
-
-        let output = Command::new("cargo")
-            .args([
-                "test",
-                "-p",
-                "dynamo-runtime",
-                "logging::tests::test_otlp_export_without_json_logging_subprocess",
-                "--",
-                "--exact",
-                "--nocapture",
-            ])
-            .env("OTEL_EXPORT_ENABLED", "1")
-            .env_remove("DYN_LOGGING_CONSOLE_FORMAT")
-            .env_remove("DYN_LOGGING_JSONL")
-            .output()
-            .expect("Failed to execute subprocess test");
+        let output =
+            test_subprocess("logging::tests::test_otlp_export_without_json_logging_subprocess")
+                .env("OTEL_EXPORT_ENABLED", "1")
+                .env_remove("DYN_LOGGING_CONSOLE_FORMAT")
+                .env_remove("DYN_LOGGING_JSONL")
+                .output()
+                .expect("Failed to execute subprocess test");
 
         let stderr = String::from_utf8_lossy(&output.stderr);
         if !output.status.success() {
@@ -3064,8 +3062,6 @@ pub mod tests {
     /// signals by `test_otlp_export_works_without_json_logging`.
     #[test]
     fn otlp_signal_exporters_select_traces_and_logs_independently() {
-        use std::process::Command;
-
         // (OTEL_EXPORT_ENABLED, OTEL_TRACES_EXPORTER, OTEL_LOGS_EXPORTER,
         //  OTEL_EXPORTER_OTLP_TRACES_ENDPOINT, expected stderr lines)
         let cases: [(_, _, _, Option<&str>, &[&str]); 4] = [
@@ -3108,17 +3104,8 @@ pub mod tests {
         ];
 
         for (legacy, traces, logs, traces_endpoint, expected) in cases {
-            let mut command = Command::new("cargo");
+            let mut command = test_subprocess("logging::tests::otlp_signal_exporters_subprocess");
             command
-                .args([
-                    "test",
-                    "-p",
-                    "dynamo-runtime",
-                    "logging::tests::otlp_signal_exporters_subprocess",
-                    "--",
-                    "--exact",
-                    "--nocapture",
-                ])
                 .env("DYN_TEST_OTLP_SIGNAL_CHILD", "1")
                 // JSONL keeps trace context on when every exporter is off, so the
                 // status line is still logged.
@@ -3173,7 +3160,6 @@ pub mod tests {
 
     #[test]
     fn otlp_sync_init_connects_without_ambient_runtime() {
-        use std::process::Command;
         use std::time::Duration;
 
         // Both settings — JSONL=1 + OTEL=1 is the combo that used to panic.
@@ -3192,16 +3178,7 @@ pub mod tests {
             });
 
             // (c) Re-run as a fresh subprocess, running ONLY the child test.
-            let output = Command::new("cargo")
-                .args([
-                    "test",
-                    "-p",
-                    "dynamo-runtime",
-                    "logging::tests::otlp_sync_init_connects_subprocess",
-                    "--",
-                    "--exact",
-                    "--nocapture",
-                ])
+            let output = test_subprocess("logging::tests::otlp_sync_init_connects_subprocess")
                 .env("OTEL_EXPORT_ENABLED", "1")
                 .env("DYN_LOGGING_JSONL", jsonl)
                 .env("OTEL_EXPORTER_OTLP_ENDPOINT", format!("http://{addr}"))
@@ -3328,27 +3305,17 @@ pub mod tests {
 
     #[test]
     fn test_readable_console_with_otel_export() {
-        use std::process::Command;
-
-        let output = Command::new("cargo")
-            .args([
-                "test",
-                "-p",
-                "dynamo-runtime",
-                "logging::tests::test_readable_console_with_otel_export_subprocess",
-                "--",
-                "--exact",
-                "--nocapture",
-            ])
-            .env("DYN_TEST_LOGGING_READABLE_OTEL", "1")
-            .env("DYN_LOGGING_CONSOLE_FORMAT", "readable")
-            .env("DYN_LOGGING_JSONL", "1")
-            .env("OTEL_EXPORT_ENABLED", "1")
-            .env("DYN_LOG", "info")
-            .env("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", DEFAULT_OTLP_ENDPOINT)
-            .env("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", DEFAULT_OTLP_ENDPOINT)
-            .output()
-            .expect("Failed to execute subprocess test");
+        let output =
+            test_subprocess("logging::tests::test_readable_console_with_otel_export_subprocess")
+                .env("DYN_TEST_LOGGING_READABLE_OTEL", "1")
+                .env("DYN_LOGGING_CONSOLE_FORMAT", "readable")
+                .env("DYN_LOGGING_JSONL", "1")
+                .env("OTEL_EXPORT_ENABLED", "1")
+                .env("DYN_LOG", "info")
+                .env("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", DEFAULT_OTLP_ENDPOINT)
+                .env("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", DEFAULT_OTLP_ENDPOINT)
+                .output()
+                .expect("Failed to execute subprocess test");
 
         if !output.status.success() {
             eprintln!(
@@ -3403,8 +3370,6 @@ pub mod tests {
 
     #[test]
     fn test_tokio_console_respects_console_format() {
-        use std::process::Command;
-
         let output = Command::new("cargo")
             .args([
                 "test",
@@ -3469,25 +3434,16 @@ pub mod tests {
 
     #[test]
     fn test_readable_console_preserves_legacy_trace_context() {
-        use std::process::Command;
-
-        let output = Command::new("cargo")
-            .args([
-                "test",
-                "-p",
-                "dynamo-runtime",
-                "logging::tests::test_readable_console_preserves_legacy_trace_context_subprocess",
-                "--",
-                "--exact",
-                "--nocapture",
-            ])
-            .env("DYN_TEST_LOGGING_READABLE_LEGACY_TRACE", "1")
-            .env("DYN_LOGGING_CONSOLE_FORMAT", "readable")
-            .env("DYN_LOGGING_JSONL", "1")
-            .env_remove("OTEL_EXPORT_ENABLED")
-            .env("DYN_LOG", "info")
-            .output()
-            .expect("Failed to execute subprocess test");
+        let output = test_subprocess(
+            "logging::tests::test_readable_console_preserves_legacy_trace_context_subprocess",
+        )
+        .env("DYN_TEST_LOGGING_READABLE_LEGACY_TRACE", "1")
+        .env("DYN_LOGGING_CONSOLE_FORMAT", "readable")
+        .env("DYN_LOGGING_JSONL", "1")
+        .env_remove("OTEL_EXPORT_ENABLED")
+        .env("DYN_LOG", "info")
+        .output()
+        .expect("Failed to execute subprocess test");
 
         if !output.status.success() {
             eprintln!(
@@ -3562,19 +3518,7 @@ pub mod tests {
     /// interference from other tests that may have initialized logging first.
     #[test]
     fn test_span_events() {
-        use std::process::Command;
-
-        // Run cargo test for the subprocess test with specific env vars
-        let output = Command::new("cargo")
-            .args([
-                "test",
-                "-p",
-                "dynamo-runtime",
-                "logging::tests::test_span_events_subprocess",
-                "--",
-                "--exact",
-                "--nocapture",
-            ])
+        let output = test_subprocess("logging::tests::test_span_events_subprocess")
             .env("DYN_LOGGING_CONSOLE_FORMAT", "jsonl")
             .env("DYN_LOGGING_JSONL", "1")
             .env("DYN_LOGGING_SPAN_EVENTS", "1")
