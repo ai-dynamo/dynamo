@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
-use super::{PushRouter, RouterMode, occupancy::OccupancyPermit};
+use super::{PushRouter, RouterMode};
 use crate::{
     component::{DeviceType, Instance},
     engine::Data,
@@ -173,8 +173,8 @@ where
             .select_and_admit_device_aware(&selection.candidates, selection.context)
             .ok_or_else(|| self.empty_free_pool_error(&routing_instances))?;
         let instance_id = decision.target.worker_id;
-        let permit = counter
-            .map(|counter| OccupancyPermit::from_counter(state.clone(), instance_id, counter));
+        let reservation = counter
+            .map(|counter| OccupancyReservation::from_counter(state.clone(), instance_id, counter));
         let is_cpu = selection.candidates.iter().any(|candidate| {
             candidate.target.worker_id == instance_id && candidate.device == RouteDevice::Cpu
         });
@@ -190,7 +190,7 @@ where
             "Selected worker"
         );
 
-        self.dispatch_selected(instance_id, request, permit, prepare)
+        self.dispatch_selected(instance_id, request, reservation, prepare)
             .await
     }
 

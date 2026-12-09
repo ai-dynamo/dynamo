@@ -5,14 +5,14 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use super::{PushRouter, RouterMode, occupancy::OccupancyPermit};
+use super::{PushRouter, RouterMode};
 use crate::{
     component::RoutingInstances,
     engine::Data,
     error::{DynamoError, ErrorType},
     pipeline::error::PipelineError,
     protocols::maybe_error::MaybeError,
-    routing_policy::{InstanceSelector, RoutingOccupancyState},
+    routing_policy::{InstanceSelector, OccupancyReservation, RoutingOccupancyState},
 };
 
 /// One instance picked by an [`InstanceSelector`], booked when the selector reads load.
@@ -20,7 +20,7 @@ pub(super) struct SelectedInstance {
     pub(super) instance_id: u64,
     pub(super) candidate_count: usize,
     pub(super) load: Option<u64>,
-    pub(super) permit: Option<OccupancyPermit>,
+    pub(super) reservation: Option<OccupancyReservation>,
 }
 
 impl<T, U> PushRouter<T, U>
@@ -85,7 +85,7 @@ where
                 instance_id,
                 candidate_count: candidates.len(),
                 load: None,
-                permit: None,
+                reservation: None,
             });
         }
         let state = self.occupancy_state()?;
@@ -98,9 +98,7 @@ where
             instance_id: selection.worker_id(),
             candidate_count: selection.candidate_count(),
             load: Some(selection.load()),
-            permit: Some(OccupancyPermit::from_reservation(
-                selection.into_reservation(),
-            )),
+            reservation: Some(selection.into_reservation()),
         })
     }
 

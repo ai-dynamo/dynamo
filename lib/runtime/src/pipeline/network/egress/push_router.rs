@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     component::Client,
     engine::Data,
-    pipeline::StreamingDispatch,
+    pipeline::{AddressedPushRouter, StreamingDispatch},
     protocols::maybe_error::MaybeError,
     routing_policy::{
         InstanceSelector, ModeSelectors, RoutingOccupancyState,
@@ -33,7 +33,7 @@ pub use device_aware::DeviceAwareSelection;
 pub use pinned_route::PinnedRoute;
 
 use fault_detection::{response_inactivity_timeout, response_stream_establish_timeout};
-use transport::{TransportDispatch, addressed_router};
+use transport::TransportDispatch;
 use watchers::{spawn_instance_removal_watcher, spawn_multimodal_cache_cleanup_watcher};
 
 /// Trait for monitoring worker load and determining overload state.
@@ -272,7 +272,7 @@ where
         let addressed: Arc<dyn StreamingDispatch<T, U>> = match dispatch {
             Some(dispatch) => dispatch,
             None => Arc::new(TransportDispatch {
-                request_plane: addressed_router(&client.endpoint).await?,
+                request_plane: AddressedPushRouter::from_runtime_provider(&client.endpoint).await?,
                 drt: client.endpoint.drt().clone(),
                 direct: std::sync::OnceLock::new(),
             }),
