@@ -490,6 +490,11 @@ pub fn classify_request(
     request
 }
 
+/// Attach prompt canonical sequence hashes to a test [`ClassifyRequest`].
+pub fn with_sequence_hashes(request: ClassifyRequest, hashes: &[u64]) -> ClassifyRequest {
+    request.with_sequence_hashes(Some(hashes))
+}
+
 /// A progress reading fixed at `context_tokens`, as `ClassifyRequest::progress` returns one
 /// for a request the router has not updated.
 pub fn request_progress(context_tokens: usize) -> RequestProgress {
