@@ -24,12 +24,6 @@ pub(super) struct OccupancyPermit {
 }
 
 impl OccupancyPermit {
-    pub(super) fn acquire(state: Arc<RoutingOccupancyState>, instance_id: u64) -> Self {
-        Self {
-            reservation: Some(state.reserve(instance_id)),
-        }
-    }
-
     pub(super) fn from_counter(
         state: Arc<RoutingOccupancyState>,
         instance_id: u64,
@@ -223,7 +217,7 @@ mod tests {
         state.retain(&[]);
         assert_eq!(state.load(7), 1);
         state.retain(&[7]);
-        let new_permit = OccupancyPermit::acquire(state.clone(), 7);
+        let new_permit = OccupancyPermit::from_reservation(state.reserve(7));
         assert_eq!(state.load(7), 2);
 
         drop(old_permit);
@@ -241,7 +235,7 @@ mod tests {
         let state = Arc::new(RoutingOccupancyState::default());
         let mut permits = Vec::new();
         for selected in [1, 2, 1, 2, 1] {
-            permits.push(OccupancyPermit::acquire(state.clone(), selected));
+            permits.push(OccupancyPermit::from_reservation(state.reserve(selected)));
         }
 
         let total = state.load(1) + state.load(2);

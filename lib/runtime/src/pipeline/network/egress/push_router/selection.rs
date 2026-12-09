@@ -162,7 +162,7 @@ where
     /// Select the next worker according to the routing mode.
     /// Increments round-robin counter if applicable.
     /// Returns None for modes that require request lifecycle tracking or explicit routing hints.
-    pub fn select_next_worker(&self) -> Option<u64> {
+    pub(super) fn select_next_worker(&self) -> Option<u64> {
         match self.router_mode {
             RouterMode::KV => {
                 panic!(
@@ -228,40 +228,6 @@ where
             .as_deref()
             .map(|state| state.load(worker_id))
             .unwrap_or(0)
-    }
-
-    pub(super) async fn select_exact_target(
-        &self,
-        request: &T,
-        pinned_worker: Option<u64>,
-    ) -> anyhow::Result<(u64, Option<OccupancyPermit>)> {
-        if let Some(instance_id) = pinned_worker {
-            let routing_instances = self.client.routing_instances();
-            if !routing_instances.routable_ids().contains(&instance_id) {
-                return Err(anyhow::anyhow!(
-                    "instance_id={instance_id} not found for endpoint {}",
-                    self.client.endpoint.id()
-                ));
-            }
-            let permit = self
-                .occupancy_state
-                .clone()
-                .map(|state| OccupancyPermit::acquire(state, instance_id));
-            return Ok((instance_id, permit));
-        }
-
-        match self.router_mode {
-            RouterMode::DeviceAwareWeighted => self.select_device_aware_exact(request),
-            RouterMode::Direct => Err(anyhow::anyhow!(
-                "Worker ID required for exact dispatch in Direct routing mode"
-            )),
-            RouterMode::KV => Err(anyhow::anyhow!(
-                "select_and_dispatch_exact cannot select workers in KV routing mode"
-            )),
-            mode => self
-                .select_by(mode)
-                .map(|selected| (selected.instance_id, selected.permit)),
-        }
     }
 
     pub(super) fn occupancy_state(&self) -> anyhow::Result<Arc<RoutingOccupancyState>> {

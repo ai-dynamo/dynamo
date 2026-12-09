@@ -114,7 +114,7 @@ where
     _phantom: PhantomData<(T, U)>,
 }
 
-#[derive(Default, Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RouterMode {
     #[default]
@@ -145,21 +145,21 @@ impl RouterMode {
     }
 
     pub fn is_kv_routing(&self) -> bool {
-        *self == RouterMode::KV
+        *self == Self::KV
     }
 
     pub fn is_direct_routing(&self) -> bool {
-        *self == RouterMode::Direct
+        *self == Self::Direct
     }
 
     /// Whether this mode admits requests against host-owned occupancy counters.
-    pub const fn requires_occupancy(self) -> bool {
+    const fn requires_occupancy(self) -> bool {
         matches!(self, Self::LeastLoaded | Self::DeviceAwareWeighted)
     }
 
     /// Whether this mode picks with an [`InstanceSelector`] passed in
     /// [`PushRouterOptions::selectors`].
-    pub const fn picks_with_selector(self) -> bool {
+    const fn picks_with_selector(self) -> bool {
         matches!(self, Self::RoundRobin | Self::Random | Self::LeastLoaded)
     }
 }
@@ -249,48 +249,6 @@ where
         Self::from_client_with_options(client, router_mode, PushRouterOptions::default()).await
     }
 
-    /// Create a new PushRouter with fault detection disabled.
-    ///
-    /// Unlike `from_client`, this router will not call `report_instance_down` on
-    /// transient errors, and `direct()` uses the raw discovery instance list instead
-    /// of the filtered avail list. Use for recovery/query paths.
-    pub async fn from_client_no_fault_detection(
-        client: Client,
-        router_mode: RouterMode,
-    ) -> anyhow::Result<Self> {
-        Self::from_client_with_options(
-            client,
-            router_mode,
-            PushRouterOptions {
-                fault_detection: false,
-                ..PushRouterOptions::default()
-            },
-        )
-        .await
-    }
-
-    /// Create a new PushRouter with an optional worker load monitor.
-    ///
-    /// The rejection path is gated by `fault_detection_enabled` (true here);
-    /// durable overload detection is driven by the monitor through
-    /// `client.set_overloaded_instances(...)`. Worker responses can also create
-    /// bounded request-path overload leases.
-    pub async fn from_client_with_monitor(
-        client: Client,
-        router_mode: RouterMode,
-        worker_monitor: Option<Arc<dyn WorkerLoadMonitor>>,
-    ) -> anyhow::Result<Self> {
-        Self::from_client_with_options(
-            client,
-            router_mode,
-            PushRouterOptions {
-                worker_monitor,
-                ..PushRouterOptions::default()
-            },
-        )
-        .await
-    }
-
     /// Create a new PushRouter from `client` with the given optional capabilities.
     /// A caller-supplied `dispatch` replaces the default final hop;
     /// fault detection stays on, so its `ErrorType` mapping drives report-down,
@@ -349,7 +307,7 @@ where
                 client.endpoint.drt().primary_token(),
             );
         }
-        Ok(PushRouter {
+        Ok(Self {
             client,
             addressed,
             router_mode,
@@ -442,16 +400,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn named_constructors_set_fault_detection_as_advertised() {
+    async fn fault_detection_defaults_on_and_can_be_disabled() {
         let (client, rt) = options_test_client("test_options_fault_detection").await;
         let default =
             PushRouter::<u64, TestResponse>::from_client(client.clone(), RouterMode::Direct)
                 .await
                 .unwrap();
         assert!(default.fault_detection_enabled);
-        let recovery = PushRouter::<u64, TestResponse>::from_client_no_fault_detection(
+        let recovery = PushRouter::<u64, TestResponse>::from_client_with_options(
             client,
             RouterMode::Direct,
+            PushRouterOptions {
+                fault_detection: false,
+                ..PushRouterOptions::default()
+            },
         )
         .await
         .unwrap();

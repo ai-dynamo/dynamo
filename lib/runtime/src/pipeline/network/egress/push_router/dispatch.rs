@@ -46,11 +46,6 @@ where
         self.dispatch_by(RouterMode::Random, request).await
     }
 
-    /// Issue a request to the instance with the fewest requests in flight.
-    pub async fn least_loaded(&self, request: SingleIn<T>) -> anyhow::Result<ManyOut<U>> {
-        self.dispatch_by(RouterMode::LeastLoaded, request).await
-    }
-
     async fn dispatch_by(
         &self,
         mode: RouterMode,
@@ -99,25 +94,13 @@ where
             .await
     }
 
-    /// Dispatch to a selected endpoint with transport fallback.
+    /// Dispatch to a selected endpoint with transport fallback, preparing the request after
+    /// transport resolution and returning the preparation metadata alongside the response stream.
     ///
     /// Unlike [`Self::direct`], if the selected instance disappears between selection and
     /// dispatch, this method may reselect another worker. When `allowed_fallback` is `Some`,
     /// reselection is constrained to that set; callers that pre-narrowed the candidates (e.g.
     /// LoRA replica-set filtering) use it to prevent fallback to an arbitrary worker.
-    pub async fn direct_within(
-        &self,
-        request: SingleIn<T>,
-        instance_id: u64,
-        allowed_fallback: Option<&HashSet<u64>>,
-    ) -> anyhow::Result<ManyOut<U>> {
-        self.direct_within_prepared(request, instance_id, allowed_fallback, |_, _| Ok(()))
-            .await
-            .map(|(_, stream)| stream)
-    }
-
-    /// Like [`Self::direct_within`], but prepares the request after transport resolution and
-    /// returns the preparation metadata alongside the response stream.
     pub async fn direct_within_prepared<M, F>(
         &self,
         request: SingleIn<T>,
@@ -128,9 +111,7 @@ where
     where
         F: FnOnce(&mut T, u64) -> anyhow::Result<M>,
     {
-        let fallback = allowed_fallback
-            .map(TransportFallback::Within)
-            .unwrap_or(TransportFallback::Allow);
+        let fallback = allowed_fallback.map_or(TransportFallback::Allow, TransportFallback::Within);
         self.direct_prepared_with_fallback(instance_id, request, fallback, prepare)
             .await
     }
@@ -265,29 +246,6 @@ where
         .await
     }
 
-    /// Select and book one worker, prepare the request for that exact worker,
-    /// then dispatch without reselection or transport fallback.
-    pub async fn select_and_dispatch_exact<M, F>(
-        &self,
-        mut request: SingleIn<T>,
-        pinned_worker: Option<u64>,
-        prepare: F,
-    ) -> anyhow::Result<(M, ManyOut<U>)>
-    where
-        F: FnOnce(&mut T, u64) -> anyhow::Result<M>,
-    {
-        let (instance_id, permit) = self
-            .select_exact_target(request.content(), pinned_worker)
-            .await?;
-        let metadata = prepare(&mut request, instance_id)?;
-        let stream = self.dispatch_exact(request, instance_id).await?;
-        let stream = match permit {
-            Some(permit) => permit.into_tracked_stream(stream),
-            None => stream,
-        };
-        Ok((metadata, stream))
-    }
-
     /// Select a worker using the configured routing mode, prepare the request with the worker
     /// that survives transport resolution, then dispatch with normal fallback behavior.
     pub async fn select_and_dispatch<M, F>(
@@ -370,16 +328,6 @@ where
         };
         Ok((metadata, stream))
     }
-
-    /*
-    pub async fn r#static(&self, request: SingleIn<T>) -> anyhow::Result<ManyOut<U>> {
-        let subject = self.client.endpoint.subject();
-        tracing::debug!("static got subject: {subject}");
-        let request = request.map(|req| AddressedRequest::new(req, subject));
-        tracing::debug!("router generate");
-        self.addressed.generate(request).await
-    }
-    */
 
     async fn generate_with_fault_detection(
         &self,
@@ -798,76 +746,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn exact_selection_releases_occupancy_when_preparation_fails() {
-        let rt = Runtime::from_current().unwrap();
-        let drt = DistributedRuntime::new(rt.clone(), DistributedConfig::process_local())
-            .await
-            .unwrap();
-        let ns = drt
-            .namespace("test_exact_prepare_failure".to_string())
-            .unwrap();
-        let component = ns.component("test_component".to_string()).unwrap();
-        let endpoint = component.endpoint("test_endpoint".to_string());
-        let client = endpoint.client().await.unwrap();
-        endpoint.register_endpoint_instance().await.unwrap();
-        let worker_id = client.wait_for_instances().await.unwrap()[0].id();
-
-        let router = PushRouter::<u64, TestResponse>::for_test(client, RouterMode::LeastLoaded)
-            .await
-            .unwrap();
-        let state = router.occupancy_state.clone().unwrap();
-        let result = router
-            .select_and_dispatch_exact(SingleIn::new(42), None, |_, _| {
-                Err::<(), _>(anyhow::anyhow!("metadata preparation failed"))
-            })
-            .await;
-
-        assert!(result.is_err());
-        assert_eq!(
-            state.load(worker_id),
-            0,
-            "preparation failure must release the selected worker"
-        );
-        rt.shutdown();
-    }
-
-    #[tokio::test]
-    async fn exact_dispatch_revalidates_overload_after_preparation() {
-        let rt = Runtime::from_current().unwrap();
-        let drt = DistributedRuntime::new(rt.clone(), DistributedConfig::process_local())
-            .await
-            .unwrap();
-        let ns = drt
-            .namespace("test_exact_overload_revalidation".to_string())
-            .unwrap();
-        let component = ns.component("test_component".to_string()).unwrap();
-        let endpoint = component.endpoint("test_endpoint".to_string());
-        let client = endpoint.client().await.unwrap();
-        endpoint.register_endpoint_instance().await.unwrap();
-        let worker_id = client.wait_for_instances().await.unwrap()[0].id();
-
-        let router =
-            PushRouter::<u64, TestResponse>::for_test(client.clone(), RouterMode::LeastLoaded)
-                .await
-                .unwrap();
-        let state = router.occupancy_state.clone().unwrap();
-        let result = router
-            .select_and_dispatch_exact(SingleIn::new(42), Some(worker_id), |_, worker_id| {
-                client.set_overloaded_instances(&[worker_id]);
-                Ok(())
-            })
-            .await;
-
-        assert!(result.is_err());
-        assert_eq!(
-            state.load(worker_id),
-            0,
-            "validation failure must release the selected worker"
-        );
-        rt.shutdown();
-    }
-
-    #[tokio::test]
     async fn selected_overloaded_worker_is_rejected_before_dispatch() {
         const TEST_RECONCILE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
 
@@ -946,7 +824,7 @@ mod tests {
             .unwrap();
         let allowed = HashSet::from([worker_id]);
         let error = router
-            .direct_within(SingleIn::new(42), worker_id, Some(&allowed))
+            .direct_within_prepared(SingleIn::new(42), worker_id, Some(&allowed), |_, _| Ok(()))
             .await
             .unwrap_err();
 

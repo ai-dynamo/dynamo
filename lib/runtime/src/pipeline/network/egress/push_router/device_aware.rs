@@ -230,26 +230,6 @@ where
             .map(|decision| decision.target.worker_id)
     }
 
-    pub(super) fn select_device_aware_exact(
-        &self,
-        request: &T,
-    ) -> anyhow::Result<(u64, Option<OccupancyPermit>)> {
-        let state = self.occupancy_state()?;
-        let routing_instances = self.client.routing_instances();
-        let instance_ids = routing_instances.free_ids();
-        if instance_ids.is_empty() {
-            return Err(self.empty_free_pool_error(&routing_instances));
-        }
-        let selection = self.device_aware_candidates(request, instance_ids);
-        let (decision, counter) = state
-            .select_and_admit_device_aware(&selection.candidates, selection.context)
-            .ok_or_else(|| self.empty_free_pool_error(&routing_instances))?;
-        let instance_id = decision.target.worker_id;
-        let permit =
-            counter.map(|counter| OccupancyPermit::from_counter(state, instance_id, counter));
-        Ok((instance_id, permit))
-    }
-
     fn device_aware_candidates(&self, request: &T, instance_ids: &[u64]) -> DeviceAwareCandidates {
         let device_type_map = self
             .client
