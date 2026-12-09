@@ -342,7 +342,7 @@ These throughput figures force DSpark's acceptance length to the value measured 
 | `agg-gb300-agentx` | 4x GB300 | Aggregated, 2x DEP2 | 1180 | 4,504.7 |
 | `disagg-gb300-agentx` | 4x GB300 | 1P1D | 1250 | 5,117.5 |
 
-Disaggregated is ahead per GPU on all three GPUs. On GB300 it is the recommended target: 13.6% more per GPU on the same four GPUs, with decode at 83 instead of 64 tok/s/user. On B200 (+4.5%) and H200 (+2.3%) the gain needs seven and four times the GPUs of the aggregated target, so aggregated stays the default there; choose disaggregated when one deployment must carry thousands of concurrent sessions.
+Disaggregated is ahead per GPU on all three GPUs. On GB300 it is the recommended target: 13.6% more per GPU on the same four GPUs, with decode at 83 instead of 64 tok/s/user. On H200, four aggregated replicas on the same 16 GPUs reach 483.3 tok/s/GPU at 53.6 tok/s/user (TTFT p50 582 ms, concurrency 512), so the disaggregated target is 10.5% ahead; on its own 600-session workload, those 16 aggregated GPUs drop to 45.4 tok/s/user. On B200 the disaggregated target is 4.5% ahead of one aggregated replica; on an earlier nightly, seven aggregated replicas matched one replica per GPU. The disaggregated targets need four (H200) and seven (B200) times the GPUs of one aggregated replica, so aggregated stays the simpler default when a deployment that large is hard to schedule; choose disaggregated when one deployment must carry thousands of concurrent sessions.
 
 ## Notes
 
