@@ -50,6 +50,17 @@ logger = logging.getLogger(__name__)
 _ENGINE_MODEL_EXCEPTIONS = (RuntimeError, ValueError, TypeError)
 _ENGINE_MODEL_INIT_EXCEPTIONS = (ImportError, RuntimeError)
 
+# AISimulate wraps most download failures in DataFetchError, but a transport
+# error from huggingface_hub's HTTP client, such as a dropped connection,
+# reaches the Planner unwrapped. Both mean the op-latency data is missing.
+_OP_DATA_ERRORS: tuple[type[Exception], ...]
+try:
+    from httpx2 import TransportError as _HubTransportError
+except ImportError:  # no Hub client is installed, so no Hub transfer can fail
+    _OP_DATA_ERRORS = (DataFetchError,)
+else:
+    _OP_DATA_ERRORS = (DataFetchError, _HubTransportError)
+
 DEFAULT_MAX_NUM_BATCHED_TOKENS = 8192
 DEFAULT_MAX_NUM_SEQS = 512
 DEFAULT_MAX_KV_TOKENS = 2_000_000
@@ -185,7 +196,7 @@ class PlannerEnginePerfModel:
             ais_config = self._build_ais_config()
             try:
                 self._engine_model = self._best_available(ais_config, limits)
-            except DataFetchError as e:
+            except _OP_DATA_ERRORS as e:
                 # AISimulate never applies fallback_policy to missing data, so
                 # the Planner applies it: fpm_regression reads no op data.
                 if not _falls_back_without_op_data(ais_config):
@@ -219,7 +230,7 @@ class PlannerEnginePerfModel:
                 diagnostics.get("readiness", "unknown"),
             )
             self._engine_model_key = model_key
-        except DataFetchError as e:
+        except _OP_DATA_ERRORS as e:
             if fallback_refusal is None:
                 fallback_advice = (
                     ", or set fallback_policy: allow to use an estimator that "

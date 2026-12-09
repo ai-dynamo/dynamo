@@ -4,6 +4,7 @@
 """Unit tests for Planner's AISimulate performance-model adapter."""
 
 import pytest
+from aisim_core.data.fetch import HfTransport
 
 try:
     from dynamo.common.forward_pass_metrics import (
@@ -764,3 +765,48 @@ def test_missing_op_latency_data_without_fallback_reports_recovery(
     assert "op-latency data ai-dynamo/aisim-data@" in caplog.text
     assert "To recover, pre-seed AISIM_DATA_CACHE" in caplog.text
     assert advice in caplog.text
+
+
+@pytest.mark.parametrize(
+    "settings,expected_source",
+    [
+        pytest.param(
+            {"estimation_mode": "op_level", "fallback_policy": "allow"},
+            "fallback_regression",
+            id="allow",
+        ),
+        pytest.param(
+            {"estimation_mode": "op_level", "fallback_policy": "deny"},
+            None,
+            id="deny",
+        ),
+    ],
+)
+def test_hub_disconnect_is_handled_as_missing_op_latency_data(
+    no_op_latency_data, monkeypatch, caplog, settings, expected_source
+):
+    httpx2 = pytest.importorskip("httpx2")
+
+    def disconnect(*args, **kwargs):
+        raise httpx2.RemoteProtocolError(
+            "Server disconnected without sending a response."
+        )
+
+    # Allow the download, and drop the connection before any byte arrives.
+    monkeypatch.delenv("AISIM_DATA_OFFLINE")
+    monkeypatch.setattr(HfTransport, "file_size", lambda *args, **kwargs: None)
+    monkeypatch.setattr(HfTransport, "open_file", disconnect)
+
+    model = PlannerEnginePerfModel(
+        worker_type="decode",
+        config=_decode_sla_config(**settings),
+        capabilities=_caps(),
+    )
+
+    if expected_source is None:
+        assert model._engine_model is None
+        assert "To recover, pre-seed AISIM_DATA_CACHE" in caplog.text
+    else:
+        assert model._engine_diagnostics()["source"] == expected_source
+        assert "falling back to estimation_mode=fpm_regression" in caplog.text
+    assert "Server disconnected" in caplog.text
