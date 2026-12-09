@@ -59,9 +59,7 @@ def _sample(
 
 def test_no_feeder_unless_an_option_reads_the_series():
     assert ReplaySignalFeeder.create(_config()) is None
-    share_only = {"load": {"scale_up_engine_share": 0.5}}
-    assert ReplaySignalFeeder.create(_config(share_only)) is None
-    assert ReplaySignalFeeder.create(_config({"load": {"demand_step": True}}))
+    assert ReplaySignalFeeder.create(_config({"load": {"scale_down_floor": True}}))
 
 
 def test_tick_counts_become_counters_and_request_shape():
@@ -133,7 +131,7 @@ def test_scrape_interval_lag_and_telemetry_interval_follow_the_config():
         "lag_scrapes": 2,
         "replay_telemetry_interval_ms": 10.0,
     }
-    load = {"demand_step": True, "demand_step_window_seconds": 20.0}
+    load = {"scale_down_floor": True, "scale_down_floor_window_seconds": 20.0}
     feeder = ReplaySignalFeeder.create(_config({"signals": signals, "load": load}))
     assert feeder is not None
     assert feeder.telemetry_interval_ms == 10.0

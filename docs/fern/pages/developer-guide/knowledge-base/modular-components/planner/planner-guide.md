@@ -170,8 +170,6 @@ config without `burst_scaling` scales exactly as before.
 | The performance model overestimates what a replica sustains within the SLA | `throughput.sla_feedback` | The utilization that throughput sizing plans for is lowered while the frontend observes misses |
 | The load loop scales a pool down between bursts and the next burst misses the SLA | `load.scale_down_floor` | A scale-down is refused unless the smaller pool still serves the recent peak rate |
 | Observed TTFT or ITL misses the SLA while the engines' estimates stay below it | `load.observed_latency` | The observed latency triggers a scale-up too |
-| A step in the request rate is answered one replica at a time | `load.demand_step` | A triggered scale-up is sized for the request rate and the queued requests |
-| A scale-up waits until every engine is overloaded | `load.scale_up_engine_share` | A share of the engines is enough to trigger |
 
 `load.observed_latency` comes with four guards, each on by default once the option is on:
 
@@ -179,8 +177,8 @@ config without `burst_scaling` scales exactly as before.
   misses the target at any pool size. The performance model gives that time, and such requests do
   not count as misses.
 - **Learned capacity.** When the observed latency triggers at `n` replicas, the Planner remembers
-  the request rate per replica that missed the target, and for 30 minutes neither a scale-down nor
-  a sized scale-up counts on more than that. Without it, a performance model that overestimates
+  the request rate per replica that missed the target, and for 30 minutes a scale-down does not
+  count on more than that. Without it, a performance model that overestimates
   the capacity makes the pool oscillate: the observed latency scales it up, and the scale-down
   check returns it to the size that missed.
 - **Effect check.** When two scale-ups in a row do not reduce the observed excess, the trigger is
@@ -204,8 +202,6 @@ burst_scaling:
   load:
     scale_down_floor: true
     observed_latency: true
-    demand_step: true
-    scale_up_engine_share: 0.5
 ```
 
 The options trade GPUs for SLA attainment: they add replicas for the peaks, and the learned
@@ -216,8 +212,8 @@ them to see both sides before you enable them; see
 Requirements and limits:
 
 - `optimization_target: sla`, `throughput_metrics_source: frontend`, and a performance model for
-  the options that need a per-replica capacity (`demand_step`, `scale_down_floor`, the feasibility
-  guard, and the upper bound). Without the capacity those options stand down one by one.
+  the options that need a per-replica capacity (`scale_down_floor`, the feasibility guard, and the
+  upper bound). Without the capacity those options stand down one by one.
 - The frontend's histogram buckets set what can be observed. A TTFT miss is counted from the
   largest bucket edge that is not above `ttft_ms`, so choose `ttft_ms` at or just above an edge.
 - Prometheus must scrape the frontend at `signals.scrape_interval_seconds`. When Prometheus returns

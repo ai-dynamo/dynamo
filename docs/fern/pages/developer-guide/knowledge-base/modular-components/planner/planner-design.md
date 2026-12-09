@@ -506,12 +506,11 @@ which the config validation enforces for every enabled option.
 
 ### Load Loop
 
-The load loop's [scaling decision](#scaling-decisions) has three points that the options replace:
+The load loop's [scaling decision](#scaling-decisions) has two points that the options replace:
 
 | Decision | Without options | With options |
 |---|---|---|
-| Scale up? | Every engine's estimate is above the target | `scale_up_engine_share` of the engines are, or `observed_latency` fires |
-| To how many replicas? | Current + 1 | `demand_step`: `ceil((rate + queued / clear time) / per-replica capacity)`, between +1 and `+demand_step_max` |
+| Scale up? | Every engine's estimate is above the target | That, or `observed_latency` fires |
 | Scale down allowed? | Yes, subject to the [gates](#scale-down-gates-and-cooldown) | `scale_down_floor`: only if one replica fewer still serves the recent peak rate |
 
 The per-replica capacity is the modeled capacity times `sizing_utilization`, and no more than a
@@ -530,8 +529,8 @@ window after the pool's ready count last changed. Its guards:
   the mean input length is itself that long, misses are counted above the first TTFT bucket edge
   at or above idle prefill time + `ttft_ms`. The verdict is reused for 30 seconds.
 - **Learned capacity.** A trigger at `n` ready replicas records `margin × peak rate / n` per pool
-  for `learned_capacity_hold_seconds`. `demand_step` and `scale_down_floor` use the smaller of it
-  and the modeled capacity.
+  for `learned_capacity_hold_seconds`. `scale_down_floor` uses the smaller of it and the modeled
+  capacity.
 - **Effect check.** A trigger records its excess over the threshold. When the added replicas
   serve, an excess that dropped by less than `effect_check_gain` at an unchanged request rate is a
   strike; `effect_check_strikes` strikes disable the trigger for that pool and latency.
@@ -539,15 +538,17 @@ window after the pool's ready count last changed. Its guards:
   observed_latency_min_utilization))` replicas.
 
 Replay records what the rules computed on a tick under `burst_scaling` in that tick's record:
-the peak demand, the calibrated utilization, the trigger's observed values, the sized step, and a
-refused scale-down.
+the peak demand, the calibrated utilization, the trigger's observed values, and a refused
+scale-down.
 
 ### Not Included
 
 Two rules that helped in replay need inputs a live Planner does not have yet, and are not part of
 `burst_scaling`: aggregating the engines' queue over the forward passes of an interval, and
 counting requests that are admitted but not yet scheduled. Both need the interval's FPM frames
-instead of the latest snapshot.
+instead of the latest snapshot. Two more were left out to keep the option set small: a scale-up
+sized for the request rate instead of one replica, and a scale-up trigger on a share of the
+engines instead of all of them. On their own they changed little in replay.
 
 ## Retune (Experimental)
 

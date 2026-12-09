@@ -60,7 +60,9 @@ def _provider(config: PlannerConfig):
 
 @pytest.mark.asyncio
 async def test_provider_reads_the_series_with_one_feeder():
-    provider, prom, client_patch = _provider(_config({"load": {"demand_step": True}}))
+    provider, prom, client_patch = _provider(
+        _config({"load": {"scale_down_floor": True}})
+    )
     prom.custom_query_range.return_value = []
     try:
         first = await provider.refresh_live_signals()

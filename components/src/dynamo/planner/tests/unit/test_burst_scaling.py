@@ -9,9 +9,8 @@ from typing import Any, Optional, Sequence
 
 import pytest
 
-from dynamo.common.forward_pass_metrics import ForwardPassMetrics, QueuedRequestMetrics
 from dynamo.planner.core.live_signals import LiveSignals
-from dynamo.planner.core.types import FpmObservations, WorkerCounts
+from dynamo.planner.core.types import WorkerCounts
 from dynamo.planner.tests.scaling_stubs import (
     INTERVAL_S,
     StubCapacity,
@@ -151,7 +150,6 @@ def test_all_off_decides_as_without_the_options():
     assert not bench.fires(TTFT, [600.0, 400.0])
     assert bench.fires(TTFT, [600.0, 600.0])
     assert not bench.fires(TTFT, [])
-    assert st._scale_up_target(4, TTFT) == 5
     assert st._scale_down_allowed(4, "decode")
     assert st._target_utilization() == 1.0
     assert st._burst_demand(3.0) == 3.0
@@ -166,14 +164,12 @@ def test_options_stand_down_without_series():
             "throughput": {"peak_demand": True},
             "load": {
                 "observed_latency": True,
-                "demand_step": True,
                 "scale_down_floor": True,
             },
         }
     )
     bench.st.live_signals = None
     assert not bench.fires()
-    assert bench.st._scale_up_target(4, TTFT) == 5
     assert bench.st._scale_down_allowed(4, "decode")
     assert bench.st._burst_demand(3.0) == 3.0
 
@@ -194,16 +190,6 @@ def test_options_stand_down_on_stale_series():
 # ----------------------------------------------------------------------
 # Load loop: trigger
 # ----------------------------------------------------------------------
-
-
-def test_engine_share_scales_up_when_enough_engines_are_over_the_sla():
-    bench = Bench({"load": {"scale_up_engine_share": 0.5}})
-    assert bench.fires(TTFT, [600.0, 400.0])
-    assert not bench.fires(TTFT, [600.0, 400.0, 400.0])
-    assert not bench.fires(TTFT, [400.0, 400.0])
-    any_engine = Bench({"load": {"scale_up_engine_share": 0.0}})
-    assert any_engine.fires(TTFT, [600.0, 400.0, 400.0])
-    assert not any_engine.fires(TTFT, [400.0, 400.0])
 
 
 def test_observed_ttft_misses_scale_up_whatever_the_engines_estimate():
@@ -291,14 +277,13 @@ def test_feasibility_changes_nothing_when_the_model_cannot_say():
 
 
 def test_learned_capacity_keeps_the_pool_from_shrinking_back():
-    options = dict(scale_down_floor=True, demand_step=True)
+    options = dict(scale_down_floor=True)
     bench = Bench(_observed(learned_capacity=True, **options))
     bench.run(13, started=200.0, ttft=MISS_30)  # 40 req/s on 4 replicas
     assert bench.st._scale_down_allowed(4, "decode")  # 3 * 20 >= 40 by the model
     assert bench.fires()
     assert bench.st._burst_capacity_value("decode") == pytest.approx(0.95 * 40 / 4)
     # The model's 20 req/s per replica was seen to fail at 10: 9.5 it is.
-    assert bench.st._scale_up_target(4, TTFT) == 5  # ceil(40 / 9.5)
     assert not bench.st._scale_down_allowed(4, "decode")
     assert not bench.st._scale_down_allowed(5, "decode")  # 4 * 9.5 < 40
     assert bench.st._scale_down_allowed(6, "decode")
@@ -362,11 +347,10 @@ def test_effect_check_is_inconclusive_when_the_load_rose():
 
 
 def test_backstop_bounds_an_observed_latency_scale_up():
-    options = _observed(observed_latency_min_utilization=0.5, demand_step=True)
+    options = _observed(observed_latency_min_utilization=0.5)
     # Peak 40 req/s, 20 req/s per replica: at most ceil(40 / 10) = 4 replicas.
     bench = Bench(options, ready=3).run(13, started=200.0, ttft=MISS_30)
     assert bench.fires()
-    assert bench.st._scale_up_target(3, TTFT) == 4
     bench.sync(ready=4)
     bench.run(6, started=200.0, ttft=MISS_30)
     assert not bench.fires()
@@ -376,41 +360,8 @@ def test_backstop_bounds_an_observed_latency_scale_up():
 
 
 # ----------------------------------------------------------------------
-# Load loop: step and floor
+# Load loop: floor
 # ----------------------------------------------------------------------
-
-
-def _queued(requests: int) -> FpmObservations:
-    frame = ForwardPassMetrics(
-        worker_id="w0",
-        queued_requests=QueuedRequestMetrics(num_prefill_requests=requests),
-    )
-    return FpmObservations(decode={("w0", 0): frame})
-
-
-def test_demand_step_sizes_the_scale_up_for_the_arrival_rate():
-    bench = Bench({"load": {"demand_step": True}}, ready=2)
-    assert bench.st._scale_up_target(2, TTFT) == 3  # no rate yet
-    bench.run(4, started=500.0)  # 100 req/s, 20 req/s per replica
-    assert bench.st._scale_up_target(2, TTFT) == 5
-    bench.st._load_fpm_observations = _queued(300)  # + 300 / 30 s
-    assert bench.st._scale_up_target(2, TTFT) == 6
-    assert bench.st._scale_up_target(7, TTFT) == 8  # never less than one more
-    bench.run(4, started=5000.0)
-    assert bench.st._scale_up_target(2, TTFT) == 6  # at most 4 more
-
-
-def test_demand_step_counts_on_the_sizing_utilization():
-    bench = Bench(
-        {"load": {"demand_step": True, "sizing_utilization": 0.8}}, ready=2
-    ).run(4, started=250.0)
-    assert bench.st._scale_up_target(2, TTFT) == 4  # ceil(50 / 16)
-
-
-def test_demand_step_without_capacity_adds_one_replica():
-    bench = Bench({"load": {"demand_step": True}}, ready=2, capacity=None)
-    bench.run(4, started=500.0)
-    assert bench.st._scale_up_target(2, TTFT) == 3
 
 
 def test_scale_down_floor_keeps_capacity_for_the_recent_peak():

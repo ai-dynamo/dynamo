@@ -448,7 +448,7 @@ The next four fields gate the decisions of load-based scaling, and the fifth sel
 **Experimental.** The options were developed and compared in planner-in-the-loop replay. On a live Planner the Prometheus reader is covered by unit tests only; run with [`advisory: true`](#advisory-mode) first.
 </Warning>
 
-All options except `load.scale_up_engine_share` read the frontend's request counters and latency histograms from Prometheus, once per scrape. They require `optimization_target: sla` to have any effect, `throughput_metrics_source: frontend`, and a config without `retune`. The Planner reads the section at startup: the runtime configuration API rejects it and retune does not search it. Each sub-section rejects unknown fields.
+All options read the frontend's request counters and latency histograms from Prometheus, once per scrape. They require `optimization_target: sla` to have any effect, `throughput_metrics_source: frontend`, and a config without `retune`. The Planner reads the section at startup: the runtime configuration API rejects it and retune does not search it. Each sub-section rejects unknown fields.
 
 <ParamField path="burst_scaling.signals" type="BurstSignalsConfig">
   How the options read the frontend series.
@@ -552,23 +552,8 @@ All options except `load.scale_up_engine_share` read the frontend's request coun
 </ParamField>
 
 <Indent>
-  <ParamField path="scale_up_engine_share" type="number" default="1.0">
-    Scale a pool up when at least this share of its engines estimate a latency above the target. `1.0` requires every engine, as without the option. A lower value, such as `0.5`, reacts while the router still spreads a burst unevenly. With `0`, one engine is enough. This option reads no Prometheus series.
-  </ParamField>
-  <ParamField path="demand_step" type="boolean" default="false">
-    Size a triggered scale-up for the demand instead of adding one replica: target = `ceil((request rate over demand_step_window_seconds + queued requests / demand_step_clear_seconds) / per-replica capacity)`, at least one and at most `demand_step_max` replicas above the current count. The per-replica capacity is the modeled capacity times `sizing_utilization`. The modeled capacity is the request rate the last throughput tick sized the pool with or, when the throughput loop has not sized the pool, the performance model's rate for the mean request shape of the last `request_shape_window_seconds`. Without a modeled capacity the scale-up adds one replica.
-  </ParamField>
-  <ParamField path="demand_step_window_seconds" type="number" default="15.0">
-    Window of the request rate `demand_step` sizes for.
-  </ParamField>
-  <ParamField path="demand_step_clear_seconds" type="number" default="30.0">
-    Time in which the step should clear the requests that are queued on the engines.
-  </ParamField>
-  <ParamField path="demand_step_max" type="integer" default="4">
-    Most replicas one scale-up adds.
-  </ParamField>
   <ParamField path="scale_down_floor" type="boolean" default="false">
-    Refuse a load-based scale-down from `n` to `n - 1` replicas unless `n - 1` replicas still serve the peak of the recent request rate: the `scale_down_floor_quantile` of the rate over rolling windows of `scale_down_floor_window_seconds` within the last `scale_down_floor_history_seconds`. The per-replica capacity is the one `demand_step` uses. Without it the scale-down is allowed.
+    Refuse a load-based scale-down from `n` to `n - 1` replicas unless `n - 1` replicas still serve the peak of the recent request rate: the `scale_down_floor_quantile` of the rate over rolling windows of `scale_down_floor_window_seconds` within the last `scale_down_floor_history_seconds`. The per-replica capacity is the modeled capacity times `sizing_utilization`. The modeled capacity is the request rate the last throughput tick sized the pool with or, when the throughput loop has not sized the pool, the performance model's rate for the mean request shape of the last `request_shape_window_seconds`. Without a modeled capacity the scale-down is allowed.
   </ParamField>
   <ParamField path="scale_down_floor_window_seconds" type="number" default="10.0">
     Window of the rolling request rate.
@@ -580,7 +565,7 @@ All options except `load.scale_up_engine_share` read the frontend's request coun
     Quantile of the rolling rates that is used as the peak. `1.0` is the maximum.
   </ParamField>
   <ParamField path="sizing_utilization" type="number" default="null">
-    Share of the modeled per-replica capacity that `demand_step` and `scale_down_floor` count on. `null` uses `throughput_target_utilization`, or the value `throughput.sla_feedback` calibrated. Greater than `0`, at most `1.5`.
+    Share of the modeled per-replica capacity that `scale_down_floor` counts on. `null` uses `throughput_target_utilization`, or the value `throughput.sla_feedback` calibrated. Greater than `0`, at most `1.5`.
   </ParamField>
   <ParamField path="request_shape_window_seconds" type="number" default="60.0">
     Window of the mean input and output length, and of the input-length histogram, that the load-loop options pass to the performance model.
@@ -615,7 +600,7 @@ All options except `load.scale_up_engine_share` read the frontend's request coun
     Upper bound of an observed-latency scale-up: the trigger does not take a pool above `ceil(peak request rate / (modeled per-replica capacity × this value))`, with the peak that `scale_down_floor` uses. `null` removes the bound.
   </ParamField>
   <ParamField path="learned_capacity" type="boolean" default="true">
-    Acts with `observed_latency`. When the trigger fires at `n` ready replicas, the Planner remembers `learned_capacity_margin × (peak request rate of the last learned_capacity_window_seconds) / n` as a per-replica rate the pool did not serve within the targets, or keeps a lower rate it already learned. For `learned_capacity_hold_seconds`, `demand_step` and `scale_down_floor` count on no more than that rate per replica, so the pool is not shrunk back to the size that missed the target.
+    Acts with `observed_latency`. When the trigger fires at `n` ready replicas, the Planner remembers `learned_capacity_margin × (peak request rate of the last learned_capacity_window_seconds) / n` as a per-replica rate the pool did not serve within the targets, or keeps a lower rate it already learned. For `learned_capacity_hold_seconds`, `scale_down_floor` counts on no more than that rate per replica, so the pool is not shrunk back to the size that missed the target.
   </ParamField>
   <ParamField path="learned_capacity_margin" type="number" default="0.95">
     Share of the failed per-replica rate that is kept as the learned capacity.

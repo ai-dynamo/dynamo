@@ -6,7 +6,7 @@
 
 Mixin of ``PlannerScalingState``, ahead of the load and throughput mixins:
 it overrides their decision hooks (``_scale_up_triggered``,
-``_scale_up_target``, ``_scale_down_allowed``, ``_target_utilization``).
+``_scale_down_allowed``, ``_target_utilization``).
 Every method returns what the planner does without it while its option is
 off, so an all-off config decides exactly as before. The only inputs are what a live planner has: the frontend series
 in ``self.live_signals`` (see ``core/live_signals.py``), the latest FPM
@@ -16,9 +16,7 @@ Throughput loop (``burst_scaling.throughput``)
   peak_demand    ``_burst_demand``           demand = max(predicted, peak rate)
   sla_feedback   ``_burst_feedback_update``  utilization from observed misses
 Load loop (``burst_scaling.load``)
-  scale_up_engine_share  ``_scale_up_triggered``  share of engines over SLA
   observed_latency       ``_scale_up_triggered``  frontend latency trigger
-  demand_step            ``_scale_up_target``       demand-sized scale-up
   scale_down_floor       ``_scale_down_allowed``      arrival-aware scale-down
 Guards of observed_latency / sla_feedback
   feasibility       ``_burst_ttft_judge``     misses no fleet size can fix
@@ -94,9 +92,6 @@ class BurstScalingMixin:
         ] = {}
         self._burst_strikes: dict[tuple[str, str], int] = {}
         self._burst_blocked_until: dict[tuple[str, str], float] = {}
-        # Pool whose scale-up was triggered by the observed latency (not by
-        # an engine estimate) on the evaluation in progress.
-        self._burst_observed_fired: Optional[str] = None
 
     # ------------------------------------------------------------------
     # Shared helpers
@@ -582,18 +577,10 @@ class BurstScalingMixin:
         self, estimates: list[float], sla: float, label: str
     ) -> bool:
         """Scale-up test of the load loop. Without options: every engine's
-        estimate is above the SLA. scale_up_engine_share: the share of
-        engines above it is at least that. observed_latency: or the latency
-        the frontend observed over the last window breaks the SLA."""
+        estimate is above the SLA. observed_latency: or the latency the
+        frontend observed over the last window breaks the SLA."""
         c = self._burst.load
-        self._burst_observed_fired = None
-        over = sum(1 for t in estimates if t > sla)
-        if not estimates:
-            trigger = False
-        elif c.scale_up_engine_share >= 1.0:
-            trigger = over == len(estimates)
-        else:
-            trigger = over > 0 and over / len(estimates) >= c.scale_up_engine_share
+        trigger = bool(estimates) and all(t > sla for t in estimates)
         if trigger or not c.observed_latency:
             return trigger
         signals = self._burst_signals()
@@ -654,7 +641,6 @@ class BurstScalingMixin:
                 note["top"] = top
                 suppressed, fired = True, False
         if fired:
-            self._burst_observed_fired = pool
             if c.learned_capacity:
                 self._burst_learn_capacity(pool)
             if c.effect_check:
@@ -669,56 +655,6 @@ class BurstScalingMixin:
         if fired or suppressed:
             self._burst_note("observed_latency", note)
         return fired
-
-    def _scale_up_target(self, num_workers: int, label: str) -> int:
-        """demand_step: replica count of a triggered scale-up (n + 1 without)."""
-        c = self._burst.load
-        signals = self._burst_signals()
-        if not c.demand_step or signals is None:
-            return num_workers + 1
-        pool = _pool_of(label)
-        rate = signals.rate("started", c.demand_step_window_seconds)
-        engine_rps = self._burst_engine_rps(pool)
-        capacity = self._burst_capacity_value(pool)
-        if rate is None or (engine_rps is None and capacity is None):
-            return num_workers + 1
-        obs = self._load_fpm_observations
-        frames = (obs.prefill if pool == "prefill" else obs.decode) or {}
-        if pool == "decode" and self._config.mode != "agg":
-            backlog = sum(
-                f.queued_requests.num_decode_requests for f in frames.values()
-            )
-        else:
-            backlog = sum(
-                f.queued_requests.num_prefill_requests for f in frames.values()
-            )
-        u = self._burst_sizing_utilization()
-        demand = rate + backlog / c.demand_step_clear_seconds
-        if capacity is None:
-            assert engine_rps is not None
-            target = math.ceil(demand / (engine_rps * u) - 1e-9)
-        else:
-            # Never size with more per replica than was seen to fail.
-            per_replica = (
-                capacity if engine_rps is None else min(engine_rps * u, capacity)
-            )
-            target = math.ceil(demand / per_replica - 1e-9)
-        result = max(num_workers + 1, min(target, num_workers + c.demand_step_max))
-        if self._burst_observed_fired == pool:
-            top = self._burst_backstop(pool)
-            if top is not None:
-                result = max(num_workers + 1, min(result, top))
-        self._burst_note(
-            "step_" + pool,
-            {
-                "rate": round(rate, 2),
-                "queued": backlog,
-                "rps": None if engine_rps is None else round(engine_rps, 3),
-                "to": result,
-                **({} if capacity is None else {"cap": round(capacity, 3)}),
-            },
-        )
-        return result
 
     def _scale_down_allowed(self, num_workers: int, pool: str) -> bool:
         """scale_down_floor: n - 1 replicas keep enough capacity for the peak

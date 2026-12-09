@@ -28,8 +28,6 @@ def test_everything_is_off_by_default():
     assert not burst.enabled and not burst.needs_signals
     assert not burst.throughput.peak_demand and not burst.throughput.sla_feedback
     assert burst.throughput.peak_demand_window_seconds == 10.0
-    assert burst.load.scale_up_engine_share == 1.0
-    assert not burst.load.demand_step
     assert not burst.load.scale_down_floor
     assert not burst.load.observed_latency
 
@@ -42,19 +40,11 @@ def test_default_block_is_not_serialized():
     assert PlannerConfig.model_validate(dumped).burst_scaling.throughput.peak_demand
 
 
-def test_engine_share_alone_needs_no_frontend_series():
-    burst = _config(
-        burst_scaling={"load": {"scale_up_engine_share": 0.5}}
-    ).burst_scaling
-    assert burst.enabled and not burst.needs_signals
-
-
 @pytest.mark.parametrize(
     "block",
     [
         {"throughput": {"peak_demand": True}},
         {"throughput": {"sla_feedback": True}},
-        {"load": {"demand_step": True}},
         {"load": {"scale_down_floor": True}},
         {"load": {"observed_latency": True}},
     ],
@@ -122,10 +112,7 @@ def test_router_metrics_source_is_rejected():
             burst_scaling={"throughput": {"peak_demand": True}},
         )
     # Nothing reads the frontend series: any source will do.
-    _config(
-        throughput_metrics_source="router",
-        burst_scaling={"load": {"scale_up_engine_share": 0.5}},
-    )
+    assert not _config(throughput_metrics_source="router").burst_scaling.enabled
 
 
 def test_retune_is_rejected_while_an_option_is_on():
@@ -140,13 +127,15 @@ def test_runtime_update_keeps_the_section_as_written():
     plain = candidate_config(_config(), {"min_endpoint": 2})
     assert plain.min_endpoint == 2 and not plain.burst_scaling.enabled
 
-    burst = {"load": {"scale_down_floor": True, "scale_up_engine_share": 0.5}}
+    burst = {"load": {"scale_down_floor": True, "scale_down_floor_quantile": 0.9}}
     updated = candidate_config(_config(burst_scaling=burst), {"min_endpoint": 2})
     assert updated.min_endpoint == 2
     assert updated.burst_scaling.load.scale_down_floor
-    assert updated.burst_scaling.load.scale_up_engine_share == 0.5
+    assert updated.burst_scaling.load.scale_down_floor_quantile == 0.9
 
 
 def test_runtime_update_cannot_change_the_section():
     with pytest.raises(ValueError, match="burst_scaling"):
-        candidate_config(_config(), {"burst_scaling": {"load": {"demand_step": True}}})
+        candidate_config(
+            _config(), {"burst_scaling": {"load": {"scale_down_floor": True}}}
+        )

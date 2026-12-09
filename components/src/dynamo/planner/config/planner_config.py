@@ -1858,35 +1858,6 @@ class BurstLoadConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    scale_up_engine_share: float = Field(
-        default=1.0,
-        ge=0.0,
-        le=1.0,
-        description=(
-            "Scale up when at least this share of the engines estimate a "
-            "latency above the SLA. 1.0 = every engine (the default "
-            "behaviour); 0 = any engine."
-        ),
-    )
-
-    demand_step: bool = Field(
-        default=False,
-        description=(
-            "Size a triggered scale-up for the demand instead of adding one "
-            "replica: target = ceil((arrival rate over "
-            "demand_step_window_seconds + queued requests / "
-            "demand_step_clear_seconds) / per-replica capacity), at least "
-            "one and at most demand_step_max replicas more."
-        ),
-    )
-    demand_step_window_seconds: float = Field(default=15.0, gt=0.0)
-    demand_step_clear_seconds: float = Field(
-        default=30.0,
-        gt=0.0,
-        description="Time in which the step should clear the queued requests.",
-    )
-    demand_step_max: int = Field(default=4, ge=1)
-
     scale_down_floor: bool = Field(
         default=False,
         description=(
@@ -1907,7 +1878,7 @@ class BurstLoadConfig(BaseModel):
         le=1.5,
         description=(
             "Share of the perf model's per-replica capacity that "
-            "demand_step and scale_down_floor count on. None = "
+            "scale_down_floor counts on. None = "
             "throughput_target_utilization (or the value sla_feedback "
             "calibrated)."
         ),
@@ -1976,8 +1947,8 @@ class BurstLoadConfig(BaseModel):
             "* (peak arrival rate of the last "
             "learned_capacity_window_seconds) / n as a per-replica rate "
             "the pool could not serve within the SLA. For "
-            "learned_capacity_hold_seconds, demand_step and "
-            "scale_down_floor count on no more than that per replica, so "
+            "learned_capacity_hold_seconds, scale_down_floor counts on "
+            "no more than that per replica, so "
             "the pool is not shrunk back to the size that broke the SLA."
         ),
     )
@@ -2004,16 +1975,11 @@ class BurstLoadConfig(BaseModel):
 
     @property
     def enabled(self) -> bool:
-        return (
-            self.scale_up_engine_share < 1.0
-            or self.demand_step
-            or self.scale_down_floor
-            or self.observed_latency
-        )
+        return self.scale_down_floor or self.observed_latency
 
     @property
     def needs_signals(self) -> bool:
-        return self.demand_step or self.scale_down_floor or self.observed_latency
+        return self.scale_down_floor or self.observed_latency
 
 
 class BurstScalingConfig(BaseModel):
@@ -2066,8 +2032,6 @@ class BurstScalingConfig(BaseModel):
             need("throughput", "peak_demand_history_seconds", 1)
         if thpt.sla_feedback and thpt.sla_feedback_window_seconds is not None:
             need("throughput", "sla_feedback_window_seconds", 3)
-        if load.demand_step:
-            need("load", "demand_step_window_seconds", 2)
         if load.scale_down_floor or load.observed_latency:
             need("load", "scale_down_floor_window_seconds", 2)
             need("load", "scale_down_floor_history_seconds", 1)

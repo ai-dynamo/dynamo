@@ -134,10 +134,6 @@ class LoadScalingMixin:
         """Every engine estimates a latency above the SLA."""
         return bool(estimates) and all(t > sla for t in estimates)
 
-    def _scale_up_target(self, num_workers: int, label: str) -> int:
-        """Replica count of a triggered scale-up."""
-        return num_workers + 1
-
     def _scale_down_allowed(self, num_workers: int, pool: str) -> bool:
         """A scale-down the latency checks allow may go ahead."""
         return True
@@ -995,7 +991,7 @@ class LoadScalingMixin:
             # is the only TTFT evidence there is
             # (burst_scaling.load.observed_latency).
             if self._scale_up_triggered([], self._config.ttft_ms, "agg TTFT"):
-                return self._scale_up_target(num_workers, "agg TTFT")
+                return num_workers + 1
             # Hold the pool while TTFT is unknown; a missing sub-decision
             # would allow decode alone to authorize shrinking the shared pool.
             self._diag_load_reason = "scale_down_refused_consolidation"
@@ -1495,12 +1491,11 @@ class LoadScalingMixin:
         )
 
         if self._scale_up_triggered(estimates, sla, label):
-            target = self._scale_up_target(num_workers, label)
-            scope = "ALL" if all(t > sla for t in estimates) else "trigger"
+            scope = "ALL" if all(t > sla for t in estimates) else "observed latency"
             logger.info(
-                f"Load-based {label}: {scope} above SLA, scaling up to {target}"
+                f"Load-based {label}: {scope} above SLA, scaling up to {num_workers + 1}"
             )
-            return target
+            return num_workers + 1
 
         if can_scale_down and self._scale_down_allowed(
             num_workers, "prefill" if label.startswith("prefill") else "decode"
