@@ -1,9 +1,6 @@
 package dynamo
 
 import (
-	"context"
-	"crypto/sha256"
-	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -12,41 +9,14 @@ import (
 	commonconsts "github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/features/compatibility"
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
-	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
 
-const MPISSHKeyAnnotation = "nvidia.com/mpi-ssh-key"
-
-// ErrMPISSHKeyPending means serving rendering must wait for the key's Secret watch.
-var ErrMPISSHKeyPending = errors.New("waiting for MPI SSH key")
-
-// ResolveMPISSHKeyMarker reads the public key so recreating a Secret changes every serving template.
-// reader must be non-nil and observe the DGD's namespace.
-func ResolveMPISSHKeyMarker(ctx context.Context, reader client.Reader, namespace string, dgdUID types.UID) (string, error) {
-	name := MPISSHSecretName(dgdUID)
-	identity := &corev1.Secret{}
-	if err := reader.Get(ctx, client.ObjectKey{Namespace: namespace, Name: name}, identity); err != nil {
-		if apierrors.IsNotFound(err) {
-			return "", fmt.Errorf("%w: %s/%s", ErrMPISSHKeyPending, namespace, name)
-		}
-		return "", fmt.Errorf("read MPI SSH Secret %s/%s: %w", namespace, name, err)
-	}
-
-	// Only a public key controlled by this graph may identify its rendered workloads.
-	owner := metav1.GetControllerOf(identity)
-	if owner == nil || owner.Kind != "DynamoGraphDeployment" || owner.UID != dgdUID || len(identity.Data["private.key.pub"]) == 0 {
-		return "", fmt.Errorf("MPI SSH Secret %s/%s has no DGD-owned public key", namespace, name)
-	}
-	return fmt.Sprintf("%s/%x", name, sha256.Sum256(identity.Data["private.key.pub"])), nil
-}
-
 type TRTLLMBackend struct {
 	MpiRunSecretName    string
+	MPISSHSecretName    string
 	roleLaunchOwnership roleLaunchOwnership
 	environment         *podEnvironment
 }
@@ -54,32 +24,6 @@ type TRTLLMBackend struct {
 // MPISSHSecretName names the Secret holding one DGD's MPI SSH key pair.
 func MPISSHSecretName(dgdUID types.UID) string {
 	return "mpi-ssh-" + string(dgdUID)
-}
-
-// RepointMPISSHSecret changes shared MPI Secret references in a rendered Pod.
-// The caller owns podSpec. Authored items, modes, mounts and unrelated Secrets stay intact.
-func RepointMPISSHSecret(podSpec *corev1.PodSpec, dgdUID types.UID, annotations map[string]string, sharedName string) bool {
-	if dgdUID == "" || !compatibility.TRTLLMPerDGDMPISSHKey.Enabled(annotations) {
-		return false
-	}
-	changed := false
-	for i := range podSpec.Volumes {
-		volume := &podSpec.Volumes[i]
-		if volume.Secret != nil && volume.Secret.SecretName == sharedName {
-			volume.Secret.SecretName = MPISSHSecretName(dgdUID)
-			changed = true
-		}
-		if volume.Projected != nil {
-			for j := range volume.Projected.Sources {
-				source := volume.Projected.Sources[j].Secret
-				if source != nil && source.Name == sharedName {
-					source.Name = MPISSHSecretName(dgdUID)
-					changed = true
-				}
-			}
-		}
-	}
-	return changed
 }
 
 // UpdateContainer configures the container for TRT-LLM multinode deployments.
@@ -154,10 +98,15 @@ func (b *TRTLLMBackend) UpdateContainer(container *corev1.Container, numberOfNod
 func (b *TRTLLMBackend) UpdatePodSpec(podSpec *corev1.PodSpec, numberOfNodes int32, role Role, component *v1beta1.DynamoComponentDeploymentSharedSpec, serviceName string, multinodeDeployer MultinodeDeployer) {
 	// Add SSH keypair volume for TRTLLM multinode deployments
 	if numberOfNodes > 1 {
+		// Keep the volume name while selecting the graph's key for generated Pods.
+		secretName := b.MpiRunSecretName
+		if b.MPISSHSecretName != "" {
+			secretName = b.MPISSHSecretName
+		}
 		sshVolume := corev1.Volume{
 			Name: b.MpiRunSecretName,
 			Secret: &corev1.SecretVolumeSource{
-				SecretName:  b.MpiRunSecretName,
+				SecretName:  secretName,
 				DefaultMode: new(int32(0644)),
 			},
 		}

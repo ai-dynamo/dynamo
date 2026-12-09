@@ -9,7 +9,6 @@ import (
 	commonconsts "github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 )
 
@@ -455,6 +454,7 @@ func validateProbeDetails(t *testing.T, actual, expected *corev1.Probe) {
 func TestTRTLLMBackend_UpdatePodSpec(t *testing.T) {
 	tests := []struct {
 		name                string
+		selectedSecretName  string
 		numberOfNodes       int32
 		role                Role
 		multinodeDeployer   MultinodeDeployer
@@ -490,6 +490,27 @@ func TestTRTLLMBackend_UpdatePodSpec(t *testing.T) {
 			shouldHaveSSHVolume: true,
 		},
 		{
+			name:                "Multinode leader uses the selected graph key",
+			selectedSecretName:  "mpi-ssh-graph",
+			numberOfNodes:       2,
+			role:                RoleLeader,
+			multinodeDeployer:   &GroveMultinodeDeployer{},
+			expectedVolumeCount: 1,
+			shouldHaveSSHVolume: true,
+		},
+		{
+			name:               "Multinode worker preserves an authored Secret volume",
+			selectedSecretName: "mpi-ssh-graph",
+			numberOfNodes:      2,
+			role:               RoleWorker,
+			multinodeDeployer:  &LWSMultinodeDeployer{},
+			initialVolumes: []corev1.Volume{
+				{Name: "authored", Secret: &corev1.SecretVolumeSource{SecretName: mpiRunSecretName, Items: []corev1.KeyToPath{{Key: "known_hosts", Path: "known_hosts"}}}},
+			},
+			expectedVolumeCount: 2,
+			shouldHaveSSHVolume: true,
+		},
+		{
 			name:              "Multinode with existing volumes",
 			numberOfNodes:     2,
 			role:              RoleLeader,
@@ -506,6 +527,7 @@ func TestTRTLLMBackend_UpdatePodSpec(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			backend := &TRTLLMBackend{
 				MpiRunSecretName: mpiRunSecretName,
+				MPISSHSecretName: tt.selectedSecretName,
 			}
 			podSpec := &corev1.PodSpec{
 				Volumes: tt.initialVolumes,
@@ -518,8 +540,16 @@ func TestTRTLLMBackend_UpdatePodSpec(t *testing.T) {
 			}
 			component := &v1alpha1.DynamoComponentDeploymentSharedSpec{}
 
-			// Call UpdatePodSpec
+			t.Log("Generate the MPI volume without changing the authored volumes")
 			backend.UpdatePodSpec(podSpec, tt.numberOfNodes, tt.role, betaComponent(t, component), "test-service", tt.multinodeDeployer)
+
+			for i, volume := range tt.initialVolumes {
+				require.Equal(t, volume, podSpec.Volumes[i])
+			}
+			expectedSecretName := mpiRunSecretName
+			if tt.selectedSecretName != "" {
+				expectedSecretName = tt.selectedSecretName
+			}
 
 			// Check volume count
 			if len(podSpec.Volumes) != tt.expectedVolumeCount {
@@ -535,8 +565,8 @@ func TestTRTLLMBackend_UpdatePodSpec(t *testing.T) {
 					if volume.VolumeSource.Secret == nil {
 						t.Errorf("UpdatePodSpec() SSH volume should use Secret volume source")
 					} else {
-						if volume.VolumeSource.Secret.SecretName != mpiRunSecretName {
-							t.Errorf("UpdatePodSpec() SSH volume secret name = %s, want %s", volume.VolumeSource.Secret.SecretName, mpiRunSecretName)
+						if volume.VolumeSource.Secret.SecretName != expectedSecretName {
+							t.Errorf("UpdatePodSpec() SSH volume secret name = %s, want %s", volume.VolumeSource.Secret.SecretName, expectedSecretName)
 						}
 						if volume.VolumeSource.Secret.DefaultMode == nil || *volume.VolumeSource.Secret.DefaultMode != 0644 {
 							t.Errorf("UpdatePodSpec() SSH volume should have DefaultMode 0644")
@@ -1015,42 +1045,6 @@ func TestTRTLLMBackend_UpdateContainer_UseAsCompilationCache(t *testing.T) {
 					t.Errorf("Expected no environment variable changes, but env count changed from %d to %d", originalEnvCount, len(container.Env))
 				}
 			}
-		})
-	}
-}
-
-func TestRepointMPISSHSecret(t *testing.T) {
-	for _, tc := range []struct {
-		name    string
-		uid     types.UID
-		origin  string
-		changed bool
-	}{
-		{name: "new graph", uid: "graph-uid", origin: "1.8.0", changed: true},
-		{name: "operator 1.7 graph", uid: "graph-uid", origin: "1.7.0"},
-		{name: "unversioned graph", uid: "graph-uid"},
-		{name: "standalone component", origin: "1.8.0"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Log("Render plain, projected and unrelated Secret sources with authored items and modes")
-			pod := &corev1.PodSpec{Volumes: []corev1.Volume{
-				{Name: "plain", Secret: &corev1.SecretVolumeSource{SecretName: "shared", DefaultMode: new(int32(0644)), Items: []corev1.KeyToPath{{Key: "private.key", Path: "key", Mode: new(int32(0600))}}}},
-				{Name: "projected", Projected: &corev1.ProjectedVolumeSource{DefaultMode: new(int32(0440)), Sources: []corev1.VolumeProjection{
-					{Secret: &corev1.SecretProjection{Name: "shared", Items: []corev1.KeyToPath{{Key: "private.key.pub", Path: "public"}}}},
-					{Secret: &corev1.SecretProjection{Name: "custom"}},
-				}}},
-				{Name: "custom", Secret: &corev1.SecretVolumeSource{SecretName: "custom"}},
-			}}
-			expected := pod.DeepCopy()
-			if tc.changed {
-				expected.Volumes[0].Secret.SecretName = "mpi-ssh-graph-uid"
-				expected.Volumes[1].Projected.Sources[0].Secret.Name = "mpi-ssh-graph-uid"
-			}
-
-			t.Log("Only an eligible graph changes shared names; authored fields stay intact")
-			changed := RepointMPISSHSecret(pod, tc.uid, map[string]string{commonconsts.KubeAnnotationDynamoOperatorOriginVersion: tc.origin}, "shared")
-			require.Equal(t, tc.changed, changed)
-			require.Equal(t, expected, pod)
 		})
 	}
 }

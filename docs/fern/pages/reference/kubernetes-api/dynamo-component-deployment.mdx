@@ -38,14 +38,12 @@ spec:
 ## MPI SSH Key Selection
 
 Graph-owned DCDs select their parent graph from the controller owner UID. For
-inherited PodTemplate origins `1.8.0` and newer, rendered plain and projected
-references to the configured shared MPI SSH Secret use `mpi-ssh-<DGD UID>`.
-Selected keys, file modes, and mounts remain unchanged. Older graph-owned DCDs
-and standalone DCDs retain the shared Secret and their authored references.
+inherited PodTemplate origins `1.8.0` and newer, operator-generated TensorRT-LLM
+multinode volumes use the graph's `mpi-ssh-<DGD UID>` Secret. The volume name,
+mount path, and `0644` mode stay unchanged. Authored native sidecar volumes,
+older graph-owned DCDs, and standalone DCDs keep their existing references.
 
-Key creation and deletion wake graph-owned DCDs even when their specs do not
-change. While the key is absent from the cache, a DCD reports `Available=False`
-with reason `WaitingForMPISSHKey`. See the [DGD MPI SSH key contract](dynamo-graph-deployment.mdx#mpi-ssh-key-selection).
+See the [DGD MPI SSH key contract](dynamo-graph-deployment.mdx#mpi-ssh-key-selection).
 
 ## Spec reference
 

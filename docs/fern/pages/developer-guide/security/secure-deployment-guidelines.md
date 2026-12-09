@@ -304,34 +304,27 @@ whatever the certificate's validity period.
 
 ## TensorRT-LLM Multinode MPI SSH Key
 
-For DGDs recorded as created by operator 1.8.0 or newer, rendered serving Pods that reference the
-configured shared MPI SSH Secret instead use `mpi-ssh-<DGD UID>` in the DGD's
-namespace. This includes the TensorRT-LLM leader and worker volumes that the
-operator adds, and plain or projected Secret volumes authored in native sidecar
-templates. Other Secret references, volume mounts, file modes and selected keys
-stay as written. SnapshotJob Pods retain their authored Secret references.
+For DGDs recorded as created by operator `1.8.0` or newer, operator-generated
+TensorRT-LLM leader and worker volumes use `mpi-ssh-<DGD UID>` in the DGD's
+namespace. Each eligible DGD owns an immutable Secret with its own
+`private.key` and `private.key.pub`. The volume name, `/ssh-pk` mount path, and
+`0644` mode stay unchanged; launch scripts copy the keys into `$HOME/.ssh`
+and set their permissions before use.
+
+Authored native sidecar volumes, selected keys, modes, and mounts remain as
+written. This includes references to the configured shared MPI SSH Secret.
+SnapshotJob Pods also retain their authored references.
 
 The recorded version comes from the operator chart's `appVersion`. While that
-value is `1.7.0`, DGDs created by builds from `main` or `release/1.8.0` are
-recorded as `1.7.0` and keep the shared key.
+value is `1.7.0`, newly created DGDs keep the shared key. DGDs recorded before
+`1.8.0` and standalone DCDs retain existing shared-key behavior. Legacy
+multinode graphs still receive the namespace copy, including when their
+containers reference it through environment variables.
 
-The DGD owns the immutable Secret, which holds its own `private.key` and
-`private.key.pub`. The operator creates it only when a component uses MPI SSH.
-TensorRT-LLM's generated volumes keep mode `0644`; the launch script copies the
-keys into `$HOME/.ssh` and sets their permissions before SSH uses them.
-
-- The key is not rotated during the DGD's life. To rotate it, delete and recreate
-  the DGD. The new DGD has a new UID and Secret name; garbage collection removes
-  the old Secret through its owner reference. If the Secret is deleted during
-  the DGD's life, the next reconcile creates a new key. Serving templates record
-  the Secret name and public-key hash so both role templates update to the
-  replacement key. Pod replacement follows the workload's update strategy.
-- DGDs created by an operator older than 1.8.0 keep their shared MPI SSH Secret,
-  so an operator upgrade does not restart their Pods. Standalone DCDs also keep
-  the shared Secret and their authored volumes.
-- The operator copies the shared Secret into a namespace only when a workload
-  still references it, including authored SnapshotJob volumes.
-- In workload namespaces, do not grant tenants Secret read, Pod exec or Pod update.
+To rotate or recover a deleted key, delete and recreate the DGD. Its new UID
+gives it a new Secret name and key, and garbage collection removes the old
+owned Secret. The operator records initial key creation before rendering
+workloads and refuses to replace a lost key under the same name.
 
 ## Reporting a Vulnerability
 

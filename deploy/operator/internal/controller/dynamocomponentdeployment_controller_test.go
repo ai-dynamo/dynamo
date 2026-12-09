@@ -3680,10 +3680,10 @@ func TestRenderMultinodePodTemplateSpecs_TRTLLMMPISSHSecret(t *testing.T) {
 			mode:       0o400,
 		},
 		{
-			name:       "native sidecar DGD child repoints its authored shared Secret",
+			name:       "native sidecar DGD child keeps its authored shared Secret",
 			owners:     []metav1.OwnerReference{{APIVersion: "nvidia.com/v1beta1", Kind: "DynamoGraphDeployment", Name: "graph", UID: "uid-graph", Controller: new(true)}},
-			authored:   &corev1.Volume{Name: "mpi-run-ssh-secret", Secret: &corev1.SecretVolumeSource{SecretName: "mpi-run-ssh-secret", DefaultMode: new(int32(0o644))}},
-			secretName: "mpi-ssh-uid-graph",
+			authored:   &corev1.Volume{Name: "mpi-run-ssh-secret", Secret: &corev1.SecretVolumeSource{SecretName: "mpi-run-ssh-secret", DefaultMode: new(int32(0o644)), Items: []corev1.KeyToPath{{Key: "known_hosts", Path: "known_hosts"}}}},
+			secretName: "mpi-run-ssh-secret",
 			mode:       0o644,
 		},
 		{
@@ -3777,12 +3777,8 @@ func TestRenderMultinodePodTemplateSpecs_TRTLLMMPISSHSecret(t *testing.T) {
 				require.NotNil(t, volume)
 				require.Equal(t, tc.secretName, volume.Secret.SecretName)
 				require.Equal(t, tc.mode, *volume.Secret.DefaultMode)
-				if tc.secretName == identity.Name {
-					marker, err := dynamo.ResolveMPISSHKeyMarker(t.Context(), reconciler.Client, identity.Namespace, "uid-graph")
-					require.NoError(t, err)
-					require.Equal(t, marker, template.Annotations[dynamo.MPISSHKeyAnnotation])
-				} else {
-					require.NotContains(t, template.Annotations, dynamo.MPISSHKeyAnnotation)
+				if tc.authored != nil {
+					require.Equal(t, tc.authored.Secret, volume.Secret)
 				}
 			}
 		})

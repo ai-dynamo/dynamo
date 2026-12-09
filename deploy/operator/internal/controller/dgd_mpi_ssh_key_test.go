@@ -5,9 +5,6 @@ package controller
 
 import (
 	"bytes"
-	"context"
-	"crypto/sha256"
-	"fmt"
 	"testing"
 
 	configv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/config/v1alpha1"
@@ -23,7 +20,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
@@ -165,26 +161,6 @@ func TestDGDReconcileGivesEachTRTLLMMultinodeDGDItsOwnMPISSHKey(t *testing.T) {
 		require.NotEmpty(t, mounted.Data["private.key"])
 		require.NotEmpty(t, mounted.Data["private.key.pub"])
 		require.True(t, apierrors.IsNotFound(reconciler.Get(t.Context(), client.ObjectKey{Namespace: dgd.Namespace, Name: mpiSSHTestSecretName}, &corev1.Secret{})))
-
-		t.Log("The serving cliques identify the current public key")
-		before := &grovev1alpha1.PodCliqueSet{}
-		require.NoError(t, reconciler.Get(t.Context(), client.ObjectKey{Namespace: dgd.Namespace, Name: dynamo.PCSNameForDGD(dgd, nil)}, before))
-		marker := fmt.Sprintf("%s/%x", mounted.Name, sha256.Sum256(mounted.Data["private.key.pub"]))
-		for _, clique := range before.Spec.Template.Cliques {
-			require.Equal(t, marker, clique.Annotations[dynamo.MPISSHKeyAnnotation])
-		}
-
-		t.Log("Recreate the Secret and reconcile to update both templates together")
-		require.NoError(t, reconciler.Delete(t.Context(), mounted))
-		reconcileMPISSHTestDGD(t, reconciler, dgd)
-		after := &grovev1alpha1.PodCliqueSet{}
-		require.NoError(t, reconciler.Get(t.Context(), client.ObjectKeyFromObject(before), after))
-		newKey := mountedMPISSHSecret(t, reconciler.Client, dgd)
-		newMarker := fmt.Sprintf("%s/%x", newKey.Name, sha256.Sum256(newKey.Data["private.key.pub"]))
-		require.NotEqual(t, marker, newMarker)
-		for _, clique := range after.Spec.Template.Cliques {
-			require.Equal(t, newMarker, clique.Annotations[dynamo.MPISSHKeyAnnotation])
-		}
 	})
 
 	t.Run("recreated_dgd_gets_a_new_key_pair", func(t *testing.T) {
@@ -270,103 +246,59 @@ func TestDGDReconcileGivesEachTRTLLMMultinodeDGDItsOwnMPISSHKey(t *testing.T) {
 			err := reconciler.Get(t.Context(), client.ObjectKey{Namespace: dgd.Namespace, Name: dynamo.MPISSHSecretName(dgd.UID)}, &corev1.Secret{})
 			require.True(t, apierrors.IsNotFound(err))
 			err = reconciler.Get(t.Context(), client.ObjectKey{Namespace: dgd.Namespace, Name: mpiSSHTestSecretName}, &corev1.Secret{})
-			require.True(t, apierrors.IsNotFound(err))
+			require.NoError(t, err)
 		})
 	}
 }
 
 func TestDGDMPISSHSecretForAuthoredVolume(t *testing.T) {
-	for _, tc := range []struct {
-		name       string
-		secretName string
-		origin     string
-		checkpoint *v1beta1.ComponentCheckpointConfig
-		wantSecret bool
-		wantShared bool
-	}{
-		{name: "authored shared reference", secretName: mpiSSHTestSecretName, origin: mpiSSHTestOriginVersion, wantSecret: true},
-		{name: "legacy authored shared reference", secretName: mpiSSHTestSecretName, origin: "1.7.0", wantShared: true},
-		{name: "authored custom reference", secretName: "custom-ssh", origin: mpiSSHTestOriginVersion},
-		{name: "automatic snapshot retains shared reference", secretName: mpiSSHTestSecretName, origin: mpiSSHTestOriginVersion, checkpoint: &v1beta1.ComponentCheckpointConfig{Enabled: true}, wantSecret: true, wantShared: true},
-		{name: "explicit snapshot uses no authored capture volume", secretName: mpiSSHTestSecretName, origin: mpiSSHTestOriginVersion, checkpoint: &v1beta1.ComponentCheckpointConfig{Enabled: true, CheckpointRef: new("existing")}, wantSecret: true},
-		{
-			name: "snapshot override needs shared reference", secretName: "custom-ssh", origin: mpiSSHTestOriginVersion, wantShared: true,
-			checkpoint: &v1beta1.ComponentCheckpointConfig{Enabled: true, Job: &v1beta1.ComponentCheckpointJobConfig{PodTemplate: &corev1.PodTemplateSpec{Spec: corev1.PodSpec{Volumes: []corev1.Volume{{Name: "ssh", Secret: &corev1.SecretVolumeSource{SecretName: mpiSSHTestSecretName}}}}}}},
-		},
-		{
-			name: "snapshot override replaces shared reference", secretName: mpiSSHTestSecretName, origin: mpiSSHTestOriginVersion, wantSecret: true,
-			checkpoint: &v1beta1.ComponentCheckpointConfig{Enabled: true, Job: &v1beta1.ComponentCheckpointJobConfig{PodTemplate: &corev1.PodTemplateSpec{Spec: corev1.PodSpec{Volumes: []corev1.Volume{{Name: "ssh", Secret: &corev1.SecretVolumeSource{SecretName: "custom-ssh"}}}}}}},
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Log("Create a single-node graph with an authored projected SSH volume")
-			dgd := newMPISSHTestDGD("team-a", "graph", "uid-a", tc.origin)
-			component := &dgd.Spec.Components[0]
-			component.Multinode = nil
-			if tc.checkpoint != nil {
-				component.Experimental = &v1beta1.ExperimentalSpec{Checkpoint: tc.checkpoint}
-			}
-			component.PodTemplate.Spec.Volumes = []corev1.Volume{{Name: "ssh", Projected: &corev1.ProjectedVolumeSource{Sources: []corev1.VolumeProjection{{Secret: &corev1.SecretProjection{Name: tc.secretName}}}}}}
-			reconciler := newMPISSHTestReconciler(t, dgd)
+	for _, origin := range []string{"1.7.0", "1.8.0"} {
+		for _, reference := range []string{"volume", "env", "envFrom"} {
+			t.Run(origin+"_"+reference, func(t *testing.T) {
+				t.Log("Create a native sidecar graph with an authored shared Secret dependency")
+				dgd := newMPISSHTestDGD("team-a", "graph", "uid-a", origin)
+				pod := &dgd.Spec.Components[0].PodTemplate.Spec
+				pod.InitContainers = []corev1.Container{{Name: commonconsts.RuntimeContainerName, Image: "sidecar", RestartPolicy: new(corev1.ContainerRestartPolicyAlways)}}
+				switch reference {
+				case "volume":
+					pod.Volumes = []corev1.Volume{{Name: "ssh", Secret: &corev1.SecretVolumeSource{SecretName: mpiSSHTestSecretName, Items: []corev1.KeyToPath{{Key: "known_hosts", Path: "known_hosts"}}}}}
+				case "env":
+					pod.Containers[0].Env = []corev1.EnvVar{{Name: "MPI_KEY", ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{LocalObjectReference: corev1.LocalObjectReference{Name: mpiSSHTestSecretName}, Key: "private.key"}}}}
+				case "envFrom":
+					pod.Containers[0].EnvFrom = []corev1.EnvFromSource{{SecretRef: &corev1.SecretEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: mpiSSHTestSecretName}}}}
+				}
+				before := dgd.Spec.DeepCopy()
+				reconciler := newMPISSHTestReconciler(t, dgd)
+				sshKeys := newDGDSSHKeysReconciler(reconciler.Client, reconciler.Client, mpiSSHTestSecretName, reconciler.SSHKeyManager)
 
-			t.Log("Create a graph key only for the shared reference, without changing the authored template")
-			before := component.DeepCopy()
-			sshKeys := newDGDSSHKeysReconciler(reconciler.Client, reconciler.Client, mpiSSHTestSecretName, reconciler.SSHKeyManager)
-			require.NoError(t, sshKeys.Reconcile(t.Context(), dgd))
-			require.Equal(t, before, component)
-			mounted := &corev1.Secret{}
-			err := reconciler.Get(t.Context(), client.ObjectKey{Namespace: dgd.Namespace, Name: dynamo.MPISSHSecretName(dgd.UID)}, mounted)
-			if tc.wantSecret {
-				require.NoError(t, err)
-				require.True(t, metav1.IsControlledBy(mounted, dgd))
-			} else {
-				require.True(t, apierrors.IsNotFound(err))
-			}
-			err = reconciler.Get(t.Context(), client.ObjectKey{Namespace: dgd.Namespace, Name: mpiSSHTestSecretName}, &corev1.Secret{})
-			if tc.wantShared {
-				require.NoError(t, err)
-			} else {
-				require.True(t, apierrors.IsNotFound(err))
-			}
-		})
+				t.Log("Replicate the shared key without creating a graph key or changing authored references")
+				require.NoError(t, sshKeys.Reconcile(t.Context(), dgd))
+				require.Equal(t, before, &dgd.Spec)
+				require.NoError(t, reconciler.Get(t.Context(), client.ObjectKey{Namespace: dgd.Namespace, Name: mpiSSHTestSecretName}, &corev1.Secret{}))
+				require.True(t, apierrors.IsNotFound(reconciler.Get(t.Context(), client.ObjectKey{Namespace: dgd.Namespace, Name: dynamo.MPISSHSecretName(dgd.UID)}, &corev1.Secret{})))
+			})
+		}
 	}
 }
 
-func TestMapMPISSHSecretToDCDRequests(t *testing.T) {
-	t.Log("Create graph children, an earlier graph's child, and unrelated components")
-	owner := metav1.OwnerReference{APIVersion: "nvidia.com/v1beta1", Kind: "DynamoGraphDeployment", Name: "graph", UID: "current", Controller: new(true)}
-	child := &v1beta1.DynamoComponentDeployment{
-		Name: "worker", Namespace: "team-a", OwnerReferences: []metav1.OwnerReference{owner},
-		Labels: map[string]string{commonconsts.KubeLabelDynamoGraphDeploymentName: "graph"},
-	}
-	older := child.DeepCopy()
-	older.Name = "older-worker"
-	older.OwnerReferences[0].UID = "earlier"
-	standalone := child.DeepCopy()
-	standalone.Name = "standalone"
-	standalone.OwnerReferences = nil
-	elsewhere := child.DeepCopy()
-	elsewhere.Namespace = "team-b"
-	scheme := newDynamoGraphDeploymentControllerTestScheme(t)
-	r := &DynamoComponentDeploymentReconciler{Client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(child, older, standalone, elsewhere).Build()}
+func TestDGDMPISSHSecretDeletionRequiresDGDRecreation(t *testing.T) {
+	t.Log("Provision a graph key and persist its creation before rendering workloads")
+	dgd := newMPISSHTestDGD("team-a", "graph", "uid-a", mpiSSHTestOriginVersion)
+	reconciler := newMPISSHTestReconciler(t, dgd)
+	sshKeys := newDGDSSHKeysReconciler(reconciler.Client, reconciler.Client, mpiSSHTestSecretName, reconciler.SSHKeyManager)
+	require.NoError(t, sshKeys.Reconcile(t.Context(), dgd))
+	require.Equal(t, "true", dgd.Annotations[mpiSSHKeyCreatedAnnotation])
+	persisted := &v1beta1.DynamoGraphDeployment{}
+	require.NoError(t, reconciler.Get(t.Context(), client.ObjectKeyFromObject(dgd), persisted))
+	require.Equal(t, "true", persisted.Annotations[mpiSSHKeyCreatedAnnotation])
 
-	for _, tc := range []struct {
-		name       string
-		secretName string
-		apiVersion string
-		want       []ctrl.Request
-	}{
-		{name: "replacement key refreshes only current graph children", secretName: "mpi-ssh-current", apiVersion: "nvidia.com/v1beta1", want: []ctrl.Request{{Namespace: "team-a", Name: "worker"}}},
-		{name: "other graph-owned Secret is ignored", secretName: "other", apiVersion: "nvidia.com/v1beta1"},
-		{name: "other API group is ignored", secretName: "mpi-ssh-current", apiVersion: "example.com/v1"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Log("Map the key event to components that must render their key marker again")
-			identity := &corev1.Secret{Name: tc.secretName, Namespace: "team-a", OwnerReferences: []metav1.OwnerReference{owner}}
-			identity.OwnerReferences[0].APIVersion = tc.apiVersion
-			require.Equal(t, tc.want, r.mapMPISSHSecretToDCDRequests(t.Context(), identity))
-		})
-	}
+	t.Log("Delete the key and refuse to publish a replacement under the same name")
+	identity := &corev1.Secret{}
+	key := client.ObjectKey{Namespace: dgd.Namespace, Name: dynamo.MPISSHSecretName(dgd.UID)}
+	require.NoError(t, reconciler.Get(t.Context(), key, identity))
+	require.NoError(t, reconciler.Delete(t.Context(), identity))
+	require.ErrorContains(t, sshKeys.Reconcile(t.Context(), persisted), "recreate the DGD")
+	require.True(t, apierrors.IsNotFound(reconciler.Get(t.Context(), key, &corev1.Secret{})))
 }
 
 func TestDGDMPISSHSecretForInheritedBackend(t *testing.T) {
@@ -377,9 +309,9 @@ func TestDGDMPISSHSecretForInheritedBackend(t *testing.T) {
 	}{
 		{provider: commonconsts.WorkloadProviderComponent, origin: "1.7.0", want: mpiSSHTestSecretName},
 		{provider: commonconsts.WorkloadProviderComponent, origin: "1.8.0", want: "mpi-ssh-uid-a"},
-		{provider: commonconsts.WorkloadProviderGrove, origin: "1.7.0"},
+		{provider: commonconsts.WorkloadProviderGrove, origin: "1.7.0", want: mpiSSHTestSecretName},
 		{provider: commonconsts.WorkloadProviderGrove, origin: "1.8.0", want: "mpi-ssh-uid-a"},
-		{provider: commonconsts.WorkloadProviderDisaggregatedSet, origin: "1.7.0"},
+		{provider: commonconsts.WorkloadProviderDisaggregatedSet, origin: "1.7.0", want: mpiSSHTestSecretName},
 		{provider: commonconsts.WorkloadProviderDisaggregatedSet, origin: "1.8.0", want: "mpi-ssh-uid-a"},
 	} {
 		t.Run(tc.provider+"_"+tc.origin, func(t *testing.T) {
@@ -413,44 +345,6 @@ func TestDGDMPISSHSecretForInheritedBackend(t *testing.T) {
 			}
 		})
 	}
-}
-
-func TestDGDWaitsForMPISSHKeyCacheVisibility(t *testing.T) {
-	t.Log("Keep an owned key on the API server while the serving cache cannot see it")
-	dgd := newMPISSHTestDGD("team-a", "graph", "uid-a", mpiSSHTestOriginVersion)
-	dgd.Generation = 2
-	dgd.Status.ObservedGeneration = 1
-	identity := &corev1.Secret{
-		Name: "mpi-ssh-uid-a", Namespace: "team-a",
-		OwnerReferences: []metav1.OwnerReference{{APIVersion: "nvidia.com/v1beta1", Kind: "DynamoGraphDeployment", Name: dgd.Name, UID: dgd.UID, Controller: new(true)}},
-		Data:            map[string][]byte{"private.key.pub": []byte("public-key")},
-	}
-	reconciler := newMPISSHTestReconciler(t, dgd, identity)
-	apiClient := reconciler.Client.(client.WithWatch)
-	reconciler.APIReader = apiClient
-	reconciler.Client = interceptor.NewClient(apiClient, interceptor.Funcs{
-		Get: func(ctx context.Context, cached client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-			if _, isSecret := obj.(*corev1.Secret); isSecret && key.Name == identity.Name {
-				return apierrors.NewNotFound(corev1.Resource("secrets"), key.Name)
-			}
-			return cached.Get(ctx, key, obj, opts...)
-		},
-	})
-
-	t.Log("Rendering waits without reporting failure or acknowledging the unrendered generation")
-	result, err := reconciler.newGroveProgram().Reconcile(t.Context(), workloadProgramRequest{DGD: dgd})
-	require.NoError(t, err)
-	require.Equal(t, v1beta1.DGDStatePending, result.Status.State)
-	require.Equal(t, int64(1), result.Status.ObservedGeneration)
-	ready := meta.FindStatusCondition(result.Status.Conditions, "Ready")
-	require.NotNil(t, ready)
-	require.Equal(t, "WaitingForMPISSHKey", ready.Reason)
-
-	t.Log("Once the cache sees the key, the same graph renders both serving roles")
-	reconciler.Client = apiClient
-	_, err = reconciler.newGroveProgram().Reconcile(t.Context(), workloadProgramRequest{DGD: dgd})
-	require.NoError(t, err)
-	require.Len(t, mpiSSHVolumes(t, apiClient, dgd), 2)
 }
 
 func TestDGDMPISSHSecretLegacyMixedGroveBackends(t *testing.T) {

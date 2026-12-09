@@ -51,25 +51,21 @@ spec:
 ## MPI SSH Key Selection
 
 DGDs recorded as created by operator `1.8.0` or newer use an immutable
-`mpi-ssh-<DGD UID>` Secret in their namespace for rendered serving Pods that
-reference the configured shared MPI SSH Secret. This includes the generated
-TensorRT-LLM multinode volumes and plain or projected references in authored
-templates. The operator changes the Secret name and preserves selected keys,
-file modes, and volume mounts. Custom Secret references and SnapshotJob volumes
-remain as authored.
+`mpi-ssh-<DGD UID>` Secret in their namespace for operator-generated
+TensorRT-LLM multinode volumes. The volume name, mount path, and `0644` mode
+stay unchanged. Authored native sidecar volumes and SnapshotJob references
+remain as written.
 
-Older DGDs retain the shared Secret. The recorded origin comes from the chart's
-`appVersion`; while it remains `1.7.0`, newly created DGDs also retain the shared
-key. Recreating a DGD gives it a new UID and key, and garbage collection removes
-the old owned Secret.
+Older DGDs retain the shared Secret and namespace replication, including
+references from environment variables. The recorded origin comes from the
+chart's `appVersion`; while it remains `1.7.0`, newly created DGDs also retain
+the shared key.
 
-Secret create and delete events wake the graph and its child DCDs. Rendered
-serving templates include the Secret name and public-key hash so a replacement
-key changes both role templates. When Grove or DisaggregatedSet rendering waits
-for a key absent from the cache, the graph reports `Pending` with `Ready=False`
-and reason `WaitingForMPISSHKey`. DCD rendering, including component-provider
-children, reports `Available=False` with that reason on the DCD. The Secret
-watch resumes rendering when the key becomes visible.
+The key is created once during the DGD's lifetime. If it is deleted, recreate
+the DGD to recover. The new DGD gets a new UID, Secret name, and key; garbage
+collection removes the old owned Secret. The operator records initial key
+creation before rendering workloads and does not replace a lost key under
+its old name.
 
 ## Grove multinode restart cascade (opt-in)
 

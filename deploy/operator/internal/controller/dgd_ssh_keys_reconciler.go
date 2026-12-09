@@ -20,7 +20,6 @@ package controller
 import (
 	"context"
 	"fmt"
-	"strings"
 
 	nvidiacomv1beta1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	commonconsts "github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
@@ -34,6 +33,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
+
+const mpiSSHKeyCreatedAnnotation = "nvidia.com/mpi-ssh-key-created"
 
 // dgdSSHKeysReconciler owns multinode MPI SSH key material: the shared namespace
 // replica and, for gated DGDs, the DGD's own key pair.
@@ -60,7 +61,15 @@ func (r *dgdSSHKeysReconciler) Reconcile(
 		return nil
 	}
 
-	// Authored volumes and injected backend volumes determine which keys are needed.
+	// Preserve namespace replication for every legacy multinode graph, including authored dependencies.
+	if !compatibility.TRTLLMPerDGDMPISSHKey.Enabled(dgd.Annotations) {
+		if !dgd.HasAnyMultinodeComponent() {
+			return nil
+		}
+		return r.manager.EnsureAndReplicate(ctx, dgd.Namespace)
+	}
+
+	// Generated and authored workloads can coexist; authored references keep the shared replica.
 	graphKey, sharedKey, err := r.requiredSecrets(dgd)
 	if err != nil {
 		return err
@@ -77,12 +86,21 @@ func (r *dgdSSHKeysReconciler) Reconcile(
 		log.FromContext(ctx).Error(err, "Failed to ensure the DGD's MPI SSH key secret", "namespace", dgd.Namespace)
 		return fmt.Errorf("failed to ensure the DGD's MPI SSH key secret: %w", err)
 	}
+
+	// Record provisioning before any workload is rendered so a lost key is never replaced by name.
+	if dgd.Annotations[mpiSSHKeyCreatedAnnotation] == "" {
+		if dgd.Annotations == nil {
+			dgd.Annotations = make(map[string]string)
+		}
+		dgd.Annotations[mpiSSHKeyCreatedAnnotation] = "true"
+		return r.client.Update(ctx, dgd)
+	}
 	return nil
 }
 
-// requiredSecrets follows serving volumes and the authored volumes retained by automatic snapshots.
+// requiredSecrets limits graph keys to generated TRT-LLM multinode volumes.
 func (r *dgdSSHKeysReconciler) requiredSecrets(dgd *nvidiacomv1beta1.DynamoGraphDeployment) (graphKey, sharedKey bool, err error) {
-	// Keep legacy Grove key selection per component until graph-wide inheritance is enabled.
+	// Backend selection must match the serving path's inheritance rules.
 	graphBackendFramework := dgd.Spec.BackendFramework
 	if dgd.Annotations[commonconsts.KubeAnnotationWorkloadProvider] != commonconsts.WorkloadProviderGrove || compatibility.GraphWideBackendInheritance.Enabled(dgd.Annotations) {
 		graphBackendFramework, err = dynamo.BackendFrameworkForGeneratedDCDs(dgd)
@@ -90,7 +108,6 @@ func (r *dgdSSHKeysReconciler) requiredSecrets(dgd *nvidiacomv1beta1.DynamoGraph
 			return false, false, err
 		}
 	}
-	gated := compatibility.TRTLLMPerDGDMPISSHKey.Enabled(dgd.Annotations)
 	for i := range dgd.Spec.Components {
 		component := &dgd.Spec.Components[i]
 		if component.ManagedByExternalController() {
@@ -101,39 +118,29 @@ func (r *dgdSSHKeysReconciler) requiredSecrets(dgd *nvidiacomv1beta1.DynamoGraph
 			return false, false, err
 		}
 
-		// Generated TRT-LLM volumes use the shared key only when the gate leaves them alone.
-		if backend == dynamo.BackendFrameworkTRTLLM && component.GetNumberOfNodes() > 1 && dynamo.GetComponentDynamoSidecar(component) == nil {
-			graphKey = graphKey || gated
-			sharedKey = sharedKey || !gated
+		// Only generated MPI volumes select the graph key.
+		if component.GetNumberOfNodes() > 1 {
+			if backend == dynamo.BackendFrameworkTRTLLM && dynamo.GetComponentDynamoSidecar(component) == nil {
+				graphKey = true
+			} else {
+				sharedKey = true
+			}
 		}
 
-		// Repoint a copy so legacy authored references still request the shared replica.
+		// Authored dependencies retain their configured shared Secret.
 		for _, template := range dynamo.ComponentPodTemplates(component) {
-			pod := template.Spec.DeepCopy()
-			graphKey = dynamo.RepointMPISSHSecret(pod, dgd.UID, dgd.Annotations, r.sharedName) || graphKey
-			sharedKey = podReferencesMPISSHSecret(pod, r.sharedName) || sharedKey
+			sharedKey = podReferencesMPISSHSecret(&template.Spec, r.sharedName) || sharedKey
 		}
 
-		// Automatic snapshots retain the leader/common template's authored Secret names.
-		if checkpoint := dynamo.GetCheckpoint(component); checkpoint != nil && (checkpoint.CheckpointRef == nil || strings.TrimSpace(*checkpoint.CheckpointRef) == "") {
-			effective, err := dynamo.EffectiveComponentForRole(component, dynamo.RoleLeader)
-			if err != nil {
-				return false, false, err
-			}
-			pod := &corev1.PodSpec{}
-			if effective.PodTemplate != nil {
-				pod = effective.PodTemplate.Spec.DeepCopy()
-			}
-			if checkpoint.Job != nil && checkpoint.Job.PodTemplate != nil {
-				pod.Volumes = mergeNamedSlice(pod.Volumes, checkpoint.Job.PodTemplate.Spec.Volumes, func(v corev1.Volume) string { return v.Name })
-			}
-			sharedKey = podReferencesMPISSHSecret(pod, r.sharedName) || sharedKey
+		// Snapshot overrides retain their authored shared Secret dependencies.
+		if checkpoint := dynamo.GetCheckpoint(component); checkpoint != nil && checkpoint.Job != nil && checkpoint.Job.PodTemplate != nil {
+			sharedKey = podReferencesMPISSHSecret(&checkpoint.Job.PodTemplate.Spec, r.sharedName) || sharedKey
 		}
 	}
 	return graphKey, sharedKey, nil
 }
 
-// podReferencesMPISSHSecret also finds references inside projected volumes.
+// podReferencesMPISSHSecret includes authored volume and environment dependencies.
 func podReferencesMPISSHSecret(pod *corev1.PodSpec, name string) bool {
 	for _, volume := range pod.Volumes {
 		if volume.Secret != nil && volume.Secret.SecretName == name {
@@ -142,6 +149,22 @@ func podReferencesMPISSHSecret(pod *corev1.PodSpec, name string) bool {
 		if volume.Projected != nil {
 			for _, source := range volume.Projected.Sources {
 				if source.Secret != nil && source.Secret.Name == name {
+					return true
+				}
+			}
+		}
+	}
+
+	// Both ordinary and init containers can consume the shared key through environment variables.
+	for _, containers := range [][]corev1.Container{pod.Containers, pod.InitContainers} {
+		for _, container := range containers {
+			for _, env := range container.Env {
+				if env.ValueFrom != nil && env.ValueFrom.SecretKeyRef != nil && env.ValueFrom.SecretKeyRef.Name == name {
+					return true
+				}
+			}
+			for _, env := range container.EnvFrom {
+				if env.SecretRef != nil && env.SecretRef.Name == name {
 					return true
 				}
 			}
@@ -163,6 +186,10 @@ func (r *dgdSSHKeysReconciler) ensureDGDSecret(ctx context.Context, dgd *nvidiac
 	}
 	if !apierrors.IsNotFound(err) {
 		return err
+	}
+
+	if dgd.Annotations[mpiSSHKeyCreatedAnnotation] != "" {
+		return fmt.Errorf("MPI SSH key %s is missing; recreate the DGD to provision a new key", key)
 	}
 
 	// Generate a new key pair under the shared Secret's key names, so the launch scripts are unchanged.
