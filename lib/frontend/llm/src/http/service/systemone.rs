@@ -785,7 +785,7 @@ async fn run_branch(
     let stream = run_until_killed(parent_context.as_ref(), engine.generate(context))
         .await
         .ok_or_else(DispatchError::cancelled)?
-        .map_err(|cause| backend_error::classify(cause.as_ref()))?;
+        .map_err(|cause| backend_error::classify(cause.as_ref(), StatusCode::BAD_REQUEST))?;
     let stream_context = stream.context();
     parent_context.link_child(stream_context.clone());
     if parent_context.is_killed() {
@@ -849,11 +849,7 @@ fn bind_native(
 }
 
 fn stream_error(cause: dynamo_runtime::error::DynamoError) -> DispatchError {
-    if cause.class() == dynamo_runtime::error::ErrorClass::BackendProtocol {
-        DispatchError::malformed("invalid native scoring stream")
-    } else {
-        backend_error::classify(&cause)
-    }
+    backend_error::classify_stream(cause, StatusCode::BAD_REQUEST)
 }
 
 fn accept_frame(

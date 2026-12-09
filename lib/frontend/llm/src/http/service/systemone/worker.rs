@@ -40,10 +40,11 @@ pub(super) async fn execute(
         child.kill();
         return Err(DispatchError::cancelled());
     }
+    let invalid_request_status = StatusCode::UNPROCESSABLE_ENTITY;
     let mut stream = run_until_killed(parent.as_ref(), engine.generate(context))
         .await
         .ok_or_else(DispatchError::cancelled)?
-        .map_err(|cause| backend_error::classify(cause.as_ref()))?;
+        .map_err(|cause| backend_error::classify(cause.as_ref(), invalid_request_status))?;
     let stream_context = stream.context();
     if !Arc::ptr_eq(&child, &stream_context) {
         parent.link_child(stream_context.clone());
@@ -61,7 +62,10 @@ pub(super) async fn execute(
             .await
             .ok_or_else(DispatchError::cancelled)?;
         let Some(frame) = frame else { break };
-        let Some(output) = frame.into_data().map_err(stream_error)? else {
+        let Some(output) = frame
+            .into_data()
+            .map_err(|cause| backend_error::classify_stream(cause, invalid_request_status))?
+        else {
             continue;
         };
         if result.replace(output).is_some() {

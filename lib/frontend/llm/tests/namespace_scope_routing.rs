@@ -12,6 +12,7 @@ use std::time::Duration;
 use anyhow::Result;
 use dynamo_decisions::{Distribution, QuestionKind, QuestionOutcome, Usage};
 use dynamo_discovery::{ModelManager, ModelWatcher};
+use dynamo_error::{DynamoError, ErrorClass, MaybeError};
 use dynamo_frontend_protocols::Annotated;
 use dynamo_frontend_protocols::openai::chat_completions::{
     NvCreateChatCompletionRequest, NvCreateChatCompletionStreamResponse,
@@ -280,15 +281,17 @@ impl Frontend {
     }
 
     async fn post(&self, route: &str, request: &Value) -> (StatusCode, Value) {
-        let response = self
-            .client
+        let response = self.post_response(route, request).await;
+        (response.status(), response.json().await.unwrap())
+    }
+
+    async fn post_response(&self, route: &str, request: &Value) -> reqwest::Response {
+        self.client
             .post(format!("{}/v1/{route}", self.base_url))
             .json(request)
             .send()
             .await
-            .unwrap();
-        let status = response.status();
-        (status, response.json().await.unwrap())
+            .unwrap()
     }
 
     async fn assert_origin(&self, model: &str, origin: &str) {
@@ -403,12 +406,26 @@ impl
     ) -> Result<ManyOut<Annotated<DecisionWorkerResponse>>> {
         self.0.fetch_add(1, Ordering::Relaxed);
         assert_eq!(request.request.model, "decision-model");
-        assert_eq!(request.request.input, "evidence");
         assert!(request.max_input_tokens > 10);
         let [question] = request.request.questions.as_slice() else {
             panic!("only admitted single-question requests should reach the worker");
         };
         assert_eq!(question.kind, QuestionKind::Predicate);
+        let input = request.request.input.as_str().expect("expected text input");
+        if matches!(input, "reject before stream" | "reject in stream") {
+            let error = DynamoError::builder()
+                .class(ErrorClass::InvalidRequest)
+                .diagnostic("private worker input validation detail")
+                .build();
+            if input == "reject before stream" {
+                return Err(error.into());
+            }
+            return Ok(ResponseStream::new(
+                Box::pin(futures::stream::iter([Annotated::from_err(error)])),
+                request.context(),
+            ));
+        }
+        assert_eq!(input, "evidence");
         let result = DecisionWorkerResponse {
             protocol: CanonicalDecisionProtocol::V1,
             outcomes: vec![WorkerDecisionOutcome {
@@ -502,6 +519,37 @@ async fn both_decision_apis_reach_the_canonical_worker_over_tcp() {
         assert_eq!(body.pointer(probability_path), Some(&json!(0.75)));
         assert_eq!(body["usage"]["output_tokens"], 7);
 
+        let (input_field, expected_error) = if route == "systemone" {
+            (
+                "state",
+                json!({"detail":[{
+                    "loc":["body"], "msg":"Invalid request", "type":"invalid_request_error"
+                }]}),
+            )
+        } else {
+            (
+                "input",
+                json!({"error":{
+                    "message":"Invalid request", "type":"invalid_request_error",
+                    "param":null, "code":"invalid_request_error"
+                }}),
+            )
+        };
+        for input in ["reject before stream", "reject in stream"] {
+            request[input_field] = json!(input);
+            let calls = handler.0.load(Ordering::Relaxed);
+            let response = frontend.post_response(route, &request).await;
+            assert_eq!(handler.0.load(Ordering::Relaxed), calls + 1);
+            assert_eq!(response.status(), error_status, "{route}: {input}");
+            let headers = response.headers();
+            assert!(uuid::Uuid::parse_str(headers["x-request-id"].to_str().unwrap()).is_ok());
+            assert_eq!(headers["x-typesafe-request-id"], headers["x-request-id"]);
+            assert_eq!(headers["x-dynamo-systemone-version"], "1");
+            assert!(!headers.contains_key("retry-after"));
+            assert_eq!(response.json::<Value>().await.unwrap(), expected_error);
+        }
+
+        request[input_field] = json!("evidence");
         let calls = handler.0.load(Ordering::Relaxed);
         request["questions"] = over_limit;
         let (status, body) = frontend.post(route, &request).await;
@@ -512,7 +560,7 @@ async fn both_decision_apis_reach_the_canonical_worker_over_tcp() {
         );
         assert_eq!(handler.0.load(Ordering::Relaxed), calls);
     }
-    assert_eq!(handler.0.load(Ordering::Relaxed), 2);
+    assert_eq!(handler.0.load(Ordering::Relaxed), 6);
 
     worker.shutdown().await;
     frontend.shutdown().await;

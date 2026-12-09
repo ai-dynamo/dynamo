@@ -156,21 +156,24 @@ async fn admitted_worker_removal_during_fanout_does_not_reroute_siblings() {
 }
 
 #[test]
-fn canonical_backend_errors_preserve_client_error_classification() {
+fn backend_error_status_override_applies_only_to_invalid_requests() {
     use dynamo_runtime::error::{DynamoError, ErrorClass};
-    for (class, expected) in [
-        (ErrorClass::InvalidRequest, StatusCode::BAD_REQUEST),
-        (ErrorClass::NotFound, StatusCode::NOT_FOUND),
-    ] {
-        let cause = DynamoError::builder().class(class).build();
-        assert_eq!(
-            super::super::backend_error::classify(&cause).status,
-            expected
-        );
+    for invalid_request_status in [StatusCode::BAD_REQUEST, StatusCode::UNPROCESSABLE_ENTITY] {
+        for (class, expected) in [
+            (ErrorClass::InvalidRequest, invalid_request_status),
+            (ErrorClass::NotFound, StatusCode::NOT_FOUND),
+            (ErrorClass::Internal, StatusCode::INTERNAL_SERVER_ERROR),
+            (ErrorClass::Cancelled, StatusCode::from_u16(499).unwrap()),
+            (
+                ErrorClass::CapacityExhausted,
+                dynamo_error::http::overload_status_code(),
+            ),
+        ] {
+            let cause = DynamoError::builder().class(class).build();
+            assert_eq!(
+                super::super::backend_error::classify(&cause, invalid_request_status).status,
+                expected
+            );
+        }
     }
-    let cause = DynamoError::builder().class(ErrorClass::Internal).build();
-    assert_eq!(
-        super::super::backend_error::classify(&cause).status,
-        StatusCode::INTERNAL_SERVER_ERROR
-    );
 }
