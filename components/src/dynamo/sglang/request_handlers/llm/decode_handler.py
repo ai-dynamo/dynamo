@@ -19,6 +19,7 @@ from dynamo.common.metadata_upload import MetadataUploader
 from dynamo.common.multimodal.image_loader import (
     ImageLoader,
     image_cache_scope_from_request,
+    keep_image_mode,
 )
 from dynamo.common.multimodal.video_loader import VideoLoader
 from dynamo.common.output_token_limit import cap_sglang_output_tokens
@@ -587,7 +588,10 @@ class DecodeWorkerHandler(BaseWorkerHandler):
         self._video_loader: Optional[VideoLoader] = None
         if self._enable_frontend_decoding:
             # Lazy-inits a NIXL connector internally for Decoded variants.
-            self._image_loader = ImageLoader(enable_frontend_decoding=True)
+            # SGLang applies each model's alpha policy to PIL images, as it does for URLs.
+            self._image_loader = ImageLoader(
+                enable_frontend_decoding=True, to_rgb=keep_image_mode
+            )
             self._video_loader = VideoLoader(enable_frontend_decoding=True)
         self._mm_hashes_supported: bool = self._resolve_mm_hashes_supported(self.engine)
         # Without these, requests that leave top_k/top_p unset sample the full

@@ -42,6 +42,7 @@ from dynamo.common.multimodal.image_loader import (
     URL_VARIANT_KEY,
     ImageLoader,
     image_cache_scope_from_request,
+    keep_image_mode,
     read_decoded_media_via_nixl,
 )
 from dynamo.common.multimodal.shared_image_cache import (
@@ -889,6 +890,16 @@ async def test_to_rgb_receives_alpha_on_every_path(source: str) -> None:
 
     assert seen == [("RGBA", (0, 0, 0, 0))]
     assert image.getpixel((1, 0)) == (1, 2, 3)
+
+
+@pytest.mark.parametrize("source", ["data", "http", "decoded"])
+async def test_keep_image_mode_passes_alpha_through(source: str) -> None:
+    """keep_image_mode hands the RGBA image to the engine, which applies its own alpha policy."""
+    loader = ImageLoader(url_policy=_permissive_policy(), to_rgb=keep_image_mode)
+    image = await _load_rgba(loader, source)
+
+    assert image.mode == "RGBA"
+    assert (image.getpixel((0, 0)), image.getpixel((1, 0))) == _RGBA_PIXELS
 
 
 async def test_per_call_to_rgb_bypasses_the_in_process_cache(

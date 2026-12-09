@@ -157,6 +157,11 @@ def _pillow_rgb(image: Image.Image) -> Image.Image:
     return image.convert("RGB")
 
 
+def keep_image_mode(image: Image.Image) -> Image.Image:
+    """Return the image unconverted, for an engine that applies its own alpha policy."""
+    return image
+
+
 def inkling2_rgb(image: Image.Image) -> Image.Image:
     """Composite transparency onto an 8x8 gray checkerboard without EXIF rotation."""
     if not image.has_transparency_data:
@@ -211,8 +216,9 @@ class ImageLoader:
             to_rgb: Converts a decoded image to RGB. The default drops alpha, as
                 Pillow's ``convert("RGB")`` does. A backend whose own loader treats
                 transparency differently passes that conversion. It must return an
-                RGB image and be safe to call from a worker thread. Frontend-decoded
-                arrays that are already RGB skip it.
+                RGB image, or the image as is (``keep_image_mode``) when the engine
+                converts it, and be safe to call from a worker thread.
+                Frontend-decoded arrays that are already RGB skip it.
         """
         self._http_timeout = http_timeout
         self._cache_size = cache_size

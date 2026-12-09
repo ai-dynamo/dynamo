@@ -201,17 +201,9 @@ impl VideoRoutingProcessor {
         tokenizer: Arc<dyn Tokenizer>,
         contracts: VideoProcessorContracts,
     ) -> Result<Option<Self>> {
-        let model = if qwen3::supports_model_type(model_type) {
-            SupportedVideoModel::Qwen3(qwen3::Qwen3VideoRoutingSpec::from_model_dir(
-                model_id,
-                model_type,
-                model_dir,
-                tokenizer,
-                contracts
-                    .qwen
-                    .context("mm-routing: Qwen video worker contract is missing")?,
-            )?)
-        } else if nemotron::supports_model_type(Some(model_type)) {
+        // A worker publishes a Qwen contract only for a Qwen video processor;
+        // `dynamo-multimodal` then decides whether it can plan the checkpoint.
+        let model = if model_type == nemotron::MODEL_TYPE {
             SupportedVideoModel::Nemotron(nemotron::NemotronVideoRoutingSpec::from_model_dir(
                 model_id,
                 model_type,
@@ -220,6 +212,10 @@ impl VideoRoutingProcessor {
                 contracts
                     .nemotron
                     .context("mm-routing: Nemotron video worker contract is missing")?,
+            )?)
+        } else if let Some(contract) = contracts.qwen {
+            SupportedVideoModel::Qwen3(qwen3::Qwen3VideoRoutingSpec::from_model_dir(
+                model_dir, tokenizer, contract,
             )?)
         } else {
             return Ok(None);

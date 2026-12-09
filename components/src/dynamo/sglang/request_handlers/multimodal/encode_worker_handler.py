@@ -41,6 +41,7 @@ from dynamo.common.multimodal.image_loader import (
     URL_VARIANT_KEY,
     image_cache_scope_from_request,
     image_cache_session_scoped_from_env,
+    keep_image_mode,
     scope_image_cache_key,
 )
 from dynamo.common.multimodal.media_descriptor import decoded_content_hash_key
@@ -287,7 +288,8 @@ class MultimodalEncodeWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, s
         self._decoded_content_hash_warning_emitted = False
         self._session_scoped_cache = image_cache_session_scoped_from_env()
         self._image_loader: Optional[ImageLoader] = (
-            ImageLoader(enable_frontend_decoding=True)
+            # SGLang applies each model's alpha policy to PIL images, as it does for URLs.
+            ImageLoader(enable_frontend_decoding=True, to_rgb=keep_image_mode)
             if config.dynamo_args.frontend_decoding
             else None
         )
