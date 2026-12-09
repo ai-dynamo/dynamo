@@ -263,7 +263,7 @@ largest weighted overlap when that overlap covers more than 50% of the request's
 | `max_idle_secs` | `14400` | Seconds a session binding may go unused before it is dropped. Must be greater than `0`. |
 | `eviction_interval_secs` | `60` | Minimum seconds between sweeps for idle bindings. |
 
-Each worker pool keeps its own bindings, so prefill and decode stages bind sessions independently. The table holds at most 65,536 bindings and ignores session IDs longer than 256 bytes; requests that cannot be bound go to the least-loaded worker.
+Each worker pool keeps its own bindings, so prefill and decode stages bind sessions independently. The table holds at most 131,072 bindings and ignores session IDs longer than 256 bytes. Requests that cannot be bound go to the least-loaded worker.
 
 #### Override the Selection
 
@@ -504,7 +504,7 @@ without the TTL option provides session identity but does not enable router affi
 
 Each session holds one entry in an affinity table until it has been idle for the TTL. A
 frontend keeps one table per worker set it routes to, including the prefill set in
-disaggregated serving, and each table holds at most `65536` entries by default. A request that
+disaggregated serving, and each table holds at most 131,072 entries by default. A request that
 would start a new session past that limit fails as resource exhausted (HTTP 529 by default)
 until an idle session expires. To admit more concurrent sessions, such as one per
 reinforcement-learning rollout, set `--router-session-affinity-max-entries` or
