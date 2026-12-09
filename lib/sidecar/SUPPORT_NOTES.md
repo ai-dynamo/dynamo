@@ -22,7 +22,7 @@ If an output stream closes early without an error, the sidecar treats the closur
 
 ## SGLang
 
-The standard gRPC generation path requires one completion per request (`n=1`). It accepts image, video, and audio input as `http://`, `https://`, or `data:` URLs. The sidecar does not accept per-request `mm_processor_kwargs` or separate encoder handoffs. The sidecar provides basic structured output. It supports fewer constraint controls than the in-process backend.
+The standard gRPC generation path requires one completion per request (`n=1`). It accepts image, video, and audio input as `http://`, `https://`, or `data:` URLs. The sidecar does not accept per-request `mm_processor_kwargs` or separate encoder handoffs. Per-request `media_io_kwargs` accept only video sampling: `fps`, `num_frames`, `min_frames`, `max_frames`, and `max_tokens_per_frame`. The sidecar sends them with each video to SGLang, which checks the values. SGLang 1.0.0 applies video sampling, and v0.5.23 ignores it. SGLang applies the frame sampling when its Rust server processes the model's video itself, as for Qwen3-VL, and refuses `max_tokens_per_frame` there with a 400. Models that use SGLang's Python multimodal processor ignore these fields. The sidecar provides basic structured output. It supports fewer constraint controls than the in-process backend.
 
 Multimodal disaggregated serving is untested. Media-aware KV routing on wide-token SGLang builds is not supported. See the [multimodal compatibility limits](../../docs/fern/pages/developer-guide/knowledge-base/modular-components/backends/sglang/multimodal.md#wide-token-sglang-builds).
 
@@ -55,7 +55,7 @@ See the [shared operational limits](#operational-limits) for migration rules, ob
 
 ## Direct mode
 
-In direct mode (`python -m dynamo.frontend --direct --engine-url HOST:PORT`) the frontend runs the engine code the sidecar uses (`dynamo-sglang`) itself and dials each engine, so that engine's sidecar limits apply. Direct mode supports SGLang's Rust server only, and adds these limits:
+In direct mode (`python -m dynamo.frontend --direct --engine-url HOST:PORT`) the frontend runs the engine code the sidecar uses (`dynamo-sglang`) itself and dials each engine, so that engine's sidecar limits apply. Of the engines with a sidecar, direct mode supports SGLang's Rust server only, and adds the limits below. It also serves the experimental `policy-scheduler` backend, which has no sidecar; the [frontend configuration reference](../../docs/fern/pages/reference/components/frontend-configuration.mdx#direct-engine-mode) describes it.
 
 - The frontend subscribes to each engine's ZMQ KV-event publisher itself. When an engine reports a publisher on a loopback address and its `--engine-url` names a host that is neither a loopback nor an unspecified address (`0.0.0.0`, `[::]`), the frontend subscribes at the `--engine-url` host, on the publisher's port. So for an engine on another host, bind the publisher on an address that port is reachable at from the frontend, such as `tcp://*:PORT`. A publisher bound on `tcp://127.0.0.1:PORT` is reached only when its engine is listed by a loopback or unspecified address (`0.0.0.0`, `[::]`) or a Unix socket: an engine on the frontend's own host that is listed by its routable address has the publisher looked for at that address, where it does not listen. A publisher on `ipc://` is reached only when the frontend is on the engine's host.
 - The frontend subscribes to every topic on a publisher's socket, not only the engine's topic.
