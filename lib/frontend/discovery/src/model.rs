@@ -24,7 +24,7 @@ use dynamo_model_card::local_model::runtime_config::{
 use dynamo_model_card::model_card::ModelDeploymentCard;
 use dynamo_model_card::model_type::ModelType;
 use dynamo_model_card::router_config::LoadThresholdConfig;
-use dynamo_preprocessor::OpenAIPreprocessor;
+use dynamo_preprocessor::{GenerateImageRouting, OpenAIPreprocessor};
 
 use crate::types::experimental::actions::ActionBidirectionalEngine;
 use crate::types::{
@@ -101,6 +101,7 @@ pub struct GenerateEngineSelection {
     /// The worker set takes media only as an encoder result, so the format
     /// routes the request's media through the set's encoder.
     pub requires_encoder_result: bool,
+    pub image_routing: Option<Arc<GenerateImageRouting>>,
     /// What the worker set advertises to its `/generate` format.
     pub engine_info: serde_json::Value,
 }
@@ -888,6 +889,7 @@ impl Model {
                         .supports_runtime_capability(VLLM_GENERATE_CONTENT_PARTS_CAPABILITY),
                     requires_encoder_result: EncoderPolicy::from_card(ws.card())
                         == EncoderPolicy::EncoderRequired,
+                    image_routing: ws.image_routing.clone(),
                     engine_info: ws
                         .card()
                         .runtime_config

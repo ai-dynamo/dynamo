@@ -21,7 +21,9 @@ use axum::response::{IntoResponse, Response};
 use dynamo_error::DynamoError;
 use serde_json::{Value, json};
 
+use dynamo_frontend_protocols::TokenIdType;
 use dynamo_frontend_protocols::worker::llm_backend::{LLMEngineOutput, PreprocessedRequest};
+use dynamo_frontend_protocols::worker::preprocessor::MmRoutingInfo;
 
 mod error;
 pub use error::{ErrorPhase, WorkerError};
@@ -134,6 +136,30 @@ pub struct Worker<'a> {
     /// The workers advertise `REQUIRES_ENCODER_RESULT`: they take media only
     /// as the result of the worker set's encoder.
     pub requires_encoder_result: bool,
+    /// Exact KV routing for raw images; `None` when the frontend has none for
+    /// this worker set.
+    pub image_routing: Option<&'a dyn ImageRouting>,
+}
+
+/// Exact KV routing for a prompt with one placeholder token per image.
+pub trait ImageRouting: Send + Sync {
+    /// Project `token_ids` and their inline `data:` images in prompt order.
+    /// `None` when exact routing is unavailable; the request then keeps
+    /// token-only routing.
+    fn project(
+        &self,
+        token_ids: &[TokenIdType],
+        data_urls: &[&str],
+    ) -> Option<ImageRoutingProjection>;
+}
+
+/// Request-side routing for the images of one prompt.
+pub struct ImageRoutingProjection {
+    pub info: MmRoutingInfo,
+    /// One routing hash per image, in prompt order. The worker takes them as
+    /// the images' cache identities (`extra_args.mm_hashes`), so its KV events
+    /// carry the same identities.
+    pub mm_hashes: Vec<u64>,
 }
 
 /// A started client request.

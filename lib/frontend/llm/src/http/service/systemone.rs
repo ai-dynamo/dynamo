@@ -747,6 +747,7 @@ fn bind_native(
         tower_connector_lora_enabled: false,
         supports_content_parts: false,
         requires_encoder_result: false,
+        image_routing: None,
     })
     .map_err(|error| anyhow::anyhow!(error.message))
 }
