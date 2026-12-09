@@ -568,10 +568,8 @@ fn is_classified_error(error: &DynamoError) -> bool {
         )
 }
 
-/// The error a stream error event is classified by. As for an `Err` result,
-/// a transport or unclassified wrapper defers to a more specific cause, such
-/// as a worker's typed pre-stream refusal behind `transport.cannot_connect`.
-/// Every other outer error, a cancellation included, is used as is.
+/// The error a stream error event is classified by: the canonical cause behind a
+/// transport or unclassified wrapper, otherwise the outer error itself.
 pub(super) fn stream_event_error(error: &DynamoError) -> &DynamoError {
     match error.reason().as_str() {
         "transport.cannot_connect" | "runtime.unclassified" => {
@@ -3524,9 +3522,8 @@ fn extract_backend_error_if_present<T: serde::Serialize>(
     {
         let semantic = event.error.as_ref().map(stream_event_error);
 
-        // `semantic` may use a cause behind a transport or unclassified
-        // wrapper. The legacy invalid-argument check reads only the outer
-        // error, so an inner invalid argument does not turn it into a 400.
+        // Read only the outer error here, so an inner invalid argument behind
+        // a wrapper does not turn the response into a 400.
         let invalid_argument = event
             .error
             .as_ref()
