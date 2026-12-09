@@ -79,7 +79,8 @@ repos:
     - id: operator-upgrade-history
       name: Check operator upgrade history version and provenance
       entry: python3 deploy/operator/hack/generate_upgrade_fixtures.py --check
-      language: system
+      language: python
+      additional_dependencies: [PyYAML==6.0.3]
       files: ^(deploy/helm/charts/platform/components/operator/Chart\.yaml|deploy/operator/(hack/.*upgrade.*|internal/controller/testdata/upgrade/.*))$
       pass_filenames: false
     - id: sync-site-css

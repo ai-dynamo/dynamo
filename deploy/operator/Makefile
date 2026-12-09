@@ -742,7 +742,7 @@ clustertest-upgrade-multinode-capture: kind kubectl ## Capture legacy multinode 
 
 clustertest-upgrade-multinode-capture-in-cluster:
 	@test -n "$${DYNAMO_CLUSTERTEST_CONTEXT:-}" || { echo "DYNAMO_CLUSTERTEST_CONTEXT is required"; exit 1; }
-	python3 hack/capture_multinode_history.py $(or $(UPGRADE_CAPTURE_PROGRAM),component) --existing-cluster --output "$(UPGRADE_CAPTURE_OUTPUT)"
+	KUBECTL="$(KUBECTL)" python3 hack/capture_multinode_history.py $(or $(UPGRADE_CAPTURE_PROGRAM),component) --existing-cluster --output "$(UPGRADE_CAPTURE_OUTPUT)"
 
 .PHONY: clustertest-upgrade-fixtures-regen clustertest-upgrade-fixtures-regen-in-cluster
 clustertest-upgrade-fixtures-regen: kind kubectl ## Capture a pinned release tree in a fresh exclusive Kind cluster.

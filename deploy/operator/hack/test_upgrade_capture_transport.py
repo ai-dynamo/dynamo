@@ -127,10 +127,6 @@ class CaptureTransportTest(unittest.TestCase):
                 self.assertEqual(
                     str(kind).lower(), first["UPGRADE_CAPTURE_KIND_TRANSPORT"]
                 )
-                nested = dict(first, USE_EXISTING_CLUSTER="true")
-                self.assertEqual(
-                    str(kind).lower(), nested["UPGRADE_CAPTURE_KIND_TRANSPORT"]
-                )
                 provenance = json.loads((destination / "provenance.json").read_text())
                 self.assertEqual(
                     "kind" if kind else "envtest", provenance["captureMode"]
