@@ -31,8 +31,7 @@ enum FoldKey {
     Opaque = 6,
     TaggedSalt = 7,
     TaggedLoraName = 8,
-    TaggedLoraPath = 9,
-    Misaligned = 10,
+    Misaligned = 9,
 }
 
 /// Extract a vLLM cache salt from `extra_keys` when a producer does not emit
@@ -72,11 +71,11 @@ pub fn extra_keys_to_cache_namespace(
 ///
 /// Mapped, and not folded: the first occurrence of the event's LoRA name in each
 /// block, and in the first block the first Dynamo salt tag naming the event's
-/// namespace, both bare or tagged; bare marked multimodal hashes. Left as
-/// before, bare or tagged: multimodal `(identifier, offset)` keys, so token-only
-/// multimodal requests still match native identifiers, and raw binary keys,
-/// which `mark_first_raw_key_block` excludes. Every other key is folded in
-/// producer order, including the path of a tagged LoRA key, and an `extra_keys`
+/// namespace, both bare or tagged; bare marked multimodal hashes. A tagged LoRA
+/// key maps by its name alone. Left as before, bare or tagged: multimodal
+/// `(identifier, offset)` keys, so token-only multimodal requests still match
+/// native identifiers, and raw binary keys, which `mark_first_raw_key_block`
+/// excludes. Every other key is folded in producer order, and an `extra_keys`
 /// list whose length differs from the block count folds every block.
 ///
 /// Returns `None` when no block folds, otherwise one digest per block, 0 where
@@ -140,14 +139,13 @@ fn encode_unmapped_keys(
                     write_text(out, FoldKey::TaggedSalt, salt);
                 }
             }
-            ExtraKeyItem::Tagged(TaggedExtraKey::Lora { name, path }) => {
+            // The path is ignored: requests do not carry it, and untagged events drop it.
+            ExtraKeyItem::Tagged(TaggedExtraKey::Lora { name, .. }) => {
                 if unmatched_lora == Some(name.as_str()) {
                     unmatched_lora = None;
                 } else {
                     write_text(out, FoldKey::TaggedLoraName, name);
                 }
-                // Requests name the adapter but not its path, which vLLM hashes.
-                write_text(out, FoldKey::TaggedLoraPath, path);
             }
             ExtraKeyItem::Signed(value) => write_fixed(out, FoldKey::Signed, value.to_le_bytes()),
             ExtraKeyItem::Unsigned(value) => {
@@ -370,16 +368,18 @@ mod tests {
             block_fold(vec![ExtraKeyItem::Signed(7)]),
             0xce6e_1f35_2c95_603c
         );
-        assert_eq!(
-            block_fold(vec![ExtraKeyItem::Tagged(TaggedExtraKey::Lora {
-                name: "adapter-a".to_string(),
-                path: "/a".to_string(),
-            })]),
-            0x51dd_970d_f901_b7f5
-        );
+        for path in ["/a", "/b"] {
+            assert_eq!(
+                block_fold(vec![ExtraKeyItem::Tagged(TaggedExtraKey::Lora {
+                    name: "adapter-a".to_string(),
+                    path: path.to_string(),
+                })]),
+                0x7b59_6b8f_a860_373a
+            );
+        }
         assert_eq!(
             unmapped_extra_key_folds(Some(&[None]), 2, None, None),
-            Some(vec![0x7634_103d_a23d_2f7d; 2])
+            Some(vec![0x5b14_25ed_c4bb_1160; 2])
         );
         assert_eq!(fold_block_seed(1337, 42), 0x1e83_f139_5aa3_1106);
     }
@@ -405,10 +405,6 @@ mod tests {
                 name: "7".to_string(),
                 path: String::new(),
             }),
-            ExtraKeyItem::Tagged(TaggedExtraKey::Lora {
-                name: String::new(),
-                path: "7".to_string(),
-            }),
             ExtraKeyItem::Opaque(OpaqueExtraKey {
                 digest: 7,
                 tag: "fold-unit-tests".to_string(),
@@ -418,7 +414,7 @@ mod tests {
             .into_iter()
             .map(|key| block_fold(vec![key]))
             .collect();
-        assert_eq!(digests.len(), 9);
+        assert_eq!(digests.len(), 8);
         assert!(!digests.contains(&0));
 
         // Misalignment folds every block, and the counts separate the digests.

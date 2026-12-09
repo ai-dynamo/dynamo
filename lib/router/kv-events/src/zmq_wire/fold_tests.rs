@@ -660,14 +660,6 @@ fn reachable_blocks_are_text_prefixes_of_16431_eligibility() {
                 .flatten()
                 .any(|key| is_native_mm(&key))
         });
-        let lora_path = chain.iter().any(|store| {
-            decoded_keys(store)
-                .into_iter()
-                .flatten()
-                .flatten()
-                .flatten()
-                .any(|key| matches!(key, ExtraKeyItem::Tagged(TaggedExtraKey::Lora { .. })))
-        });
         let misaligned = chain.iter().any(|store| {
             store
                 .extra_keys
@@ -692,9 +684,8 @@ fn reachable_blocks_are_text_prefixes_of_16431_eligibility() {
                 );
                 best = best.max(reached);
             }
-            // The fold trusts no block of a misaligned list, nor a block whose tagged LoRA
-            // key carries the path vLLM hashes; the bit saw neither.
-            let expected = if misaligned || lora_path { 0 } else { allowed };
+            // The fold trusts no block of a misaligned list, which the bit never saw.
+            let expected = if misaligned { 0 } else { allowed };
             assert_eq!(best, expected, "{name} ({form:?})");
         }
     }
@@ -746,6 +737,10 @@ fn decoded_folds_mark_the_blocks_with_unmapped_keys() {
                 None,
                 None,
             ]),
+        ),
+        (
+            "tagged LoRA",
+            keys(every_block(block([json!(["lora", "adapter-a", "/a"])]))).lora("adapter-a"),
         ),
         (
             "tagged multimodal keys",
@@ -860,8 +855,8 @@ fn decoded_folds_mark_the_blocks_with_unmapped_keys() {
             [true, false, false],
         ),
         (
-            "tagged LoRA path",
-            keys(every_block(block([json!(["lora", "adapter-a", "/a"])]))).lora("adapter-a"),
+            "tagged LoRA without the event's LoRA name",
+            keys(every_block(block([json!(["lora", "adapter-a", "/a"])]))),
             [true, true, true],
         ),
         (
@@ -993,31 +988,32 @@ fn tagged_keys_hash_like_their_untagged_forms() {
     }
 }
 
-/// vLLM hashes a LoRA adapter's path, which requests do not carry: an adapter
-/// name pointed at a new path never shares a block hash with the old one.
+/// vLLM hashes a LoRA adapter's path, which requests do not carry and untagged
+/// events drop. A tagged LoRA key maps by its name, as the untagged key does.
 #[test]
-fn tagged_lora_path_folds_every_block() {
-    let store = |name: &str, path: &str| {
-        let keys = block([json!(["lora", name, path])]);
+fn tagged_lora_keys_map_by_name() {
+    let tagged = |name: &str, path: &str| {
         Store::root()
             .lora("adapter-a")
-            .keys(vec![keys.clone(), keys.clone(), keys])
+            .keys(vec![block([json!(["lora", name, path])]); 3])
     };
+    let untagged = Store::root()
+        .lora("adapter-a")
+        .keys(vec![block([json!("adapter-a")]); 3]);
+    let tokens = Store::root().tokens;
+    let expected = request(&tokens, Some("adapter-a"), None);
     for form in FORMS {
-        let first = index_one(&store("adapter-a", "/adapters/a/v1"), form);
-        let repointed = index_one(&store("adapter-a", "/adapters/a/v2"), form);
-        let other_name = index_one(&store("adapter-b", "/adapters/a/v1"), form);
-        let tokens = Store::root().tokens;
-        for block in 0..3 {
-            assert_ne!(first[block], repointed[block], "{form:?}");
-            assert_ne!(first[block], other_name[block], "{form:?}");
+        assert_eq!(index_one(&untagged, form), expected, "{form:?}");
+        for path in ["/adapters/a/v1", "/adapters/a/v2"] {
+            let indexed = index_one(&tagged("adapter-a", path), form);
+            assert_eq!(indexed, expected, "{path} ({form:?})");
         }
+        let other_name = index_one(&tagged("adapter-b", "/adapters/a/v1"), form);
         for (lora_name, namespace) in request_variants() {
-            assert_ne!(
-                first[0],
-                request(&tokens, lora_name, namespace)[0],
-                "{form:?}"
-            );
+            let hashes = request(&tokens, lora_name, namespace);
+            for (indexed, requested) in other_name.iter().zip(&hashes) {
+                assert_ne!(indexed, requested, "{lora_name:?} {namespace:?} ({form:?})");
+            }
         }
     }
 }
