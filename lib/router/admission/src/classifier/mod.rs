@@ -247,51 +247,6 @@ pub type RequestClassifierError = dyn Error + Send + Sync + 'static;
 /// router or the worker path, not by the classifier.
 pub type AbortCause = dyn Error + Send + Sync + 'static;
 
-/// Optional per-request inputs a [`RequestClassifier`] declares.
-///
-/// The host reads [`RequestClassifier::required_request_inputs`] once at install and
-/// collects only the declared inputs, so classifiers that leave them unset pay zero
-/// overhead.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct RequestInputs(u8);
-
-impl RequestInputs {
-    /// Request no optional per-request inputs.
-    pub const NONE: Self = Self(0);
-    /// Request canonical public-routing KV block hashes (`SequenceHash`) materialized from
-    /// streamed output tokens for choice 0 (`index == 0`), continuing the prompt's canonical
-    /// routing hash chain, readable from [`RequestProgress::output_sequence_hashes`].
-    ///
-    /// Note: when tracking hashes differ from canonical routing hashes (e.g., keyed tracking
-    /// hashes or disaggregated decode where tracking reuse is disabled), prompt
-    /// [`ClassifyRequest::sequence_hashes`] may not match this domain.
-    pub const OUTPUT_HASHES: Self = Self(1 << 0);
-
-    #[inline]
-    pub const fn contains(self, other: Self) -> bool {
-        self.0 & other.0 == other.0
-    }
-
-    #[inline]
-    pub const fn is_empty(self) -> bool {
-        self.0 == 0
-    }
-
-    #[inline]
-    pub fn without(self, other: Self) -> Self {
-        Self(self.0 & !other.0)
-    }
-}
-
-impl std::ops::BitOr for RequestInputs {
-    type Output = Self;
-
-    #[inline]
-    fn bitor(self, rhs: Self) -> Self::Output {
-        Self(self.0 | rhs.0)
-    }
-}
-
 /// Request lifecycle events, delivered to [`RequestClassifier::on_event`] one
 /// at a time in lifecycle order. A terminal event can arrive without a prior
 /// `Sent`: an attempt that recorded a worker via selection but was never
@@ -371,14 +326,6 @@ pub trait RequestClassifier: Send + 'static {
     }
 
     async fn on_event(&mut self, _event: ClassifyEvent) {}
-
-    /// Declare optional per-request inputs the host should capture for this classifier.
-    ///
-    /// Read once at install. Defaults to [`RequestInputs::NONE`] so deployments pay zero
-    /// overhead when the active classifier does not request them.
-    fn required_request_inputs(&self) -> RequestInputs {
-        RequestInputs::NONE
-    }
 
     /// The classifier's dispatch gate, read once at install. With a gate installed, the router
     /// asks it about each queue head before dispatch and keeps a held head queued. Key the lane

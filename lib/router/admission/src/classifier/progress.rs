@@ -4,9 +4,6 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
-use dynamo_tokens::SequenceHash;
-use parking_lot::Mutex;
-
 const REPLY_UNKNOWN: u8 = 0;
 // A later non-stop outcome can disqualify a stop from short retention.
 const REPLY_SINGLE_CHOICE_STOP: u8 = 1;
@@ -17,14 +14,10 @@ const REPLY_TOOL_CALL: u8 = 3;
 struct Observed {
     context_tokens: AtomicUsize,
     reply_end: AtomicU8,
-    /// Canonical KV block hashes materialized from streamed output tokens when the
-    /// classifier declares [`super::RequestInputs::OUTPUT_HASHES`]. `None` otherwise
-    /// so non-opt-in requests pay no mutex or heap allocation.
-    output_sequence_hashes: Option<Box<Mutex<Vec<SequenceHash>>>>,
 }
 
-/// Shared view of what the host has observed for one request: its latest logical
-/// context, how its reply ended, and any opted-in per-request inputs.
+/// Lock-free access to what the host has observed for one request: its latest logical
+/// context and how its reply ended.
 #[derive(Debug, Clone)]
 pub struct RequestProgress {
     observed: Arc<Observed>,
@@ -41,17 +34,9 @@ pub struct RequestProgressUpdater {
 
 impl RequestProgress {
     pub(crate) fn new(initial_context_tokens: usize) -> (Self, RequestProgressUpdater) {
-        Self::new_with_output_hashes(initial_context_tokens, false)
-    }
-
-    pub(crate) fn new_with_output_hashes(
-        initial_context_tokens: usize,
-        track_output_hashes: bool,
-    ) -> (Self, RequestProgressUpdater) {
         let observed = Arc::new(Observed {
             context_tokens: AtomicUsize::new(initial_context_tokens),
             reply_end: AtomicU8::new(REPLY_UNKNOWN),
-            output_sequence_hashes: track_output_hashes.then(|| Box::new(Mutex::new(Vec::new()))),
         });
         (
             Self {
@@ -99,18 +84,6 @@ impl RequestProgress {
             reply_end => Some(reply_end == REPLY_SINGLE_CHOICE_STOP),
         }
     }
-
-    /// Canonical public-routing KV block hashes materialized from streamed output tokens
-    /// for choice 0 (`index == 0`), continuing the prompt's canonical routing hash chain.
-    ///
-    /// Populated only when the classifier declares [`super::RequestInputs::OUTPUT_HASHES`];
-    /// empty otherwise. Other choices (`n > 1`) are omitted.
-    pub fn output_sequence_hashes(&self) -> Vec<SequenceHash> {
-        self.observed
-            .output_sequence_hashes
-            .as_deref()
-            .map_or_else(Vec::new, |hashes| hashes.lock().clone())
-    }
 }
 
 impl RequestProgressUpdater {
@@ -151,12 +124,5 @@ impl RequestProgressUpdater {
             Ordering::Relaxed,
             Ordering::Relaxed,
         );
-    }
-
-    /// Append canonical KV block hashes materialized from streamed output tokens.
-    pub fn append_output_sequence_hashes(&self, hashes: impl IntoIterator<Item = SequenceHash>) {
-        if let Some(slot) = self.observed.output_sequence_hashes.as_deref() {
-            slot.lock().extend(hashes);
-        }
     }
 }

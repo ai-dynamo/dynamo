@@ -98,10 +98,6 @@ impl RequestClassifier for ContractClassifier {
         Ok(request)
     }
 
-    fn required_request_inputs(&self) -> RequestInputs {
-        RequestInputs::OUTPUT_HASHES
-    }
-
     fn dispatch_gate(&self) -> Option<Arc<dyn DispatchGate>> {
         struct Open;
         impl DispatchGate for Open {
@@ -119,12 +115,6 @@ impl RequestClassifier for ContractClassifier {
         }
         Some(Arc::new(Open))
     }
-}
-
-fn _assert_request_inputs_reexported(progress: &RequestProgress) {
-    let inputs: RequestInputs = RequestInputs::NONE | RequestInputs::OUTPUT_HASHES;
-    assert!(inputs.contains(RequestInputs::OUTPUT_HASHES));
-    let _: Vec<u64> = progress.output_sequence_hashes();
 }
 
 fn contract_provider(

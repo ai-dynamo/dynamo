@@ -15,12 +15,11 @@ use tokio_util::sync::CancellationToken;
 
 use dynamo_router_protocol::columns::WorkerInputs;
 use dynamo_router_protocol::worker::WorkerWithDpRank;
-use dynamo_tokens::SequenceHash;
 use dynamo_worker_selection::WorkerInputRows;
 
 use super::{
     AbortCause, ClassificationOverrides, ClassifyEvent, ClassifyRequest, RequestClassifier,
-    RequestClassifierError, RequestInputs, RequestProgress, RequestProgressUpdater,
+    RequestClassifierError, RequestProgress, RequestProgressUpdater,
 };
 
 /// Why classification did not produce a classified request. The kernel maps each variant
@@ -102,7 +101,6 @@ pub struct RequestClassifierRuntime {
     classifier: Arc<AsyncMutex<Box<dyn RequestClassifier>>>,
     // Read once at install so classification never takes the classifier lock to ask.
     worker_inputs: WorkerInputs,
-    request_inputs: RequestInputs,
     live_requests: Mutex<HashMap<String, LiveRequest>>,
     // Shared with the delivery task, which releases each terminal event once
     // `on_event` has returned for it.
@@ -125,7 +123,6 @@ impl RequestClassifierRuntime {
     pub fn new(classifier: Box<dyn RequestClassifier>, shutdown: CancellationToken) -> Arc<Self> {
         let (events, mut receiver) = mpsc::unbounded_channel();
         let worker_inputs = classifier.required_worker_inputs();
-        let request_inputs = classifier.required_request_inputs();
         let classifier = Arc::new(AsyncMutex::new(classifier));
         let pending_terminals = Arc::new(PendingTerminals::default());
         let delivery_classifier = Arc::clone(&classifier);
@@ -173,7 +170,6 @@ impl RequestClassifierRuntime {
         Arc::new(Self {
             classifier,
             worker_inputs,
-            request_inputs,
             live_requests: Mutex::new(HashMap::new()),
             pending_terminals,
             events,
@@ -184,10 +180,6 @@ impl RequestClassifierRuntime {
 
     pub fn worker_inputs(&self) -> WorkerInputs {
         self.worker_inputs
-    }
-
-    pub fn request_inputs(&self) -> RequestInputs {
-        self.request_inputs
     }
 
     /// `workers` holds the rows for the classifier's declared inputs. They are lent to
@@ -285,10 +277,7 @@ impl RequestClassifierRuntime {
                 ));
             }
             std::collections::hash_map::Entry::Vacant(entry) => {
-                let (progress, progress_updater) = RequestProgress::new_with_output_hashes(
-                    0,
-                    self.request_inputs.contains(RequestInputs::OUTPUT_HASHES),
-                );
+                let (progress, progress_updater) = RequestProgress::new(0);
                 entry.insert(LiveRequest {
                     generation: NEXT_LIFECYCLE_GENERATION.fetch_add(1, Ordering::Relaxed),
                     overrides: None,
@@ -478,29 +467,6 @@ impl RequestLifecycle {
                 .map_or(context_tokens, |current| current.max(context_tokens)),
         );
         self.progress_updater.update_context_tokens(context_tokens);
-    }
-
-    /// The optional per-request inputs declared by the active classifier.
-    pub fn required_request_inputs(&self) -> RequestInputs {
-        self.runtime.request_inputs()
-    }
-
-    /// Append canonical KV block hashes materialized from streamed output tokens.
-    /// No-op after the lifecycle ends or when the classifier did not declare
-    /// [`RequestInputs::OUTPUT_HASHES`].
-    pub fn observe_output_sequence_hashes(
-        &mut self,
-        hashes: impl IntoIterator<Item = SequenceHash>,
-    ) {
-        if self.phase == LifecyclePhase::Terminal
-            || !self
-                .runtime
-                .request_inputs()
-                .contains(RequestInputs::OUTPUT_HASHES)
-        {
-            return;
-        }
-        self.progress_updater.append_output_sequence_hashes(hashes);
     }
 
     /// Write capability for this request's [`RequestProgress`], for what the host observes
@@ -1055,7 +1021,6 @@ mod tests {
                     request_id,
                     worker,
                     context_tokens,
-                    ..
                 } => Some(RecordedEvent::Completed(request_id, worker, context_tokens)),
                 ClassifyEvent::Aborted {
                     request_id, worker, ..
@@ -1290,59 +1255,5 @@ mod tests {
             tokio::time::timeout(std::time::Duration::from_secs(5), runtime.classifier.lock())
                 .await
                 .expect("shutdown did not release the classifier lock held by on_event");
-    }
-
-    struct OutputHashesClassifier {
-        inputs: RequestInputs,
-        progress: Arc<Mutex<Option<RequestProgress>>>,
-    }
-
-    #[async_trait]
-    impl RequestClassifier for OutputHashesClassifier {
-        fn required_request_inputs(&self) -> RequestInputs {
-            self.inputs
-        }
-
-        fn classify(
-            &mut self,
-            request: ClassifyRequest,
-            _workers: WorkerCandidates<'_>,
-        ) -> Result<ClassifyRequest, Box<RequestClassifierError>> {
-            *self.progress.lock() = Some(request.progress().clone());
-            Ok(request)
-        }
-    }
-
-    #[tokio::test]
-    async fn output_sequence_hashes_require_opt_in() {
-        for (inputs, expected) in [
-            (RequestInputs::NONE, Vec::<SequenceHash>::new()),
-            (RequestInputs::OUTPUT_HASHES, vec![101, 202]),
-        ] {
-            let progress = Arc::new(Mutex::new(None));
-            let runtime = RequestClassifierRuntime::new(
-                Box::new(OutputHashesClassifier {
-                    inputs,
-                    progress: Arc::clone(&progress),
-                }),
-                CancellationToken::new(),
-            );
-            assert_eq!(runtime.request_inputs(), inputs);
-
-            let mut lifecycle = runtime.begin_request("r1").unwrap();
-            let _ = runtime
-                .classify_with(
-                    request(16, 0).with_request_id("r1"),
-                    &WorkerInputRows::empty(),
-                )
-                .await
-                .unwrap();
-            lifecycle.sent(WorkerWithDpRank::new(1, 0));
-            lifecycle.observe_output_sequence_hashes([101, 202]);
-            lifecycle.complete();
-
-            let captured = progress.lock().clone().unwrap();
-            assert_eq!(captured.output_sequence_hashes(), expected);
-        }
     }
 }
