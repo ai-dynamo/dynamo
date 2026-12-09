@@ -188,7 +188,15 @@ Driver already installed? Read across from your version — each cell is the new
 | SGLang | Rust server (`SGLANG_RUST_SERVER=1`) | `sglang.api.v1` | [`sglang-api-types`](https://crates.io/crates/sglang-api-types) |
 | TensorRT-LLM | OpenEngine | `openengine.v1` | [`openengine`](https://crates.io/crates/openengine) |
 
-The proto crates are versioned independently of engine releases and follow [semantic versioning](https://semver.org/). Because protobuf ignores unknown fields, a sidecar can serve an engine on an older or newer proto version. A feature added in a newer proto works only when both sides have it. The vLLM sidecar reads the engine's `ServerInfo.proto_version` and rejects a request that needs a newer schema than the engine reports; for example, `max_thinking_tokens` needs `vllm-proto` 0.6.0 or later. The TensorRT-LLM sidecar reads `ServerInfo.schema_release` the same way before it enables encoder routing.
+The proto crates are versioned independently of engine releases and follow [semantic versioning](https://semver.org/). Because protobuf ignores unknown fields, a sidecar can serve an engine on an older or newer proto version. A feature added in a newer proto works only when both sides have it. The TensorRT-LLM sidecar reads the engine's `ServerInfo.schema_release` before it enables encoder routing.
+
+The vLLM sidecar works with any engine that serves `vllm-proto` 0.1.0 or later. Some features need a newer engine:
+
+| `vllm-proto` | Adds |
+|---|---|
+| 0.1.0 | Aggregated and disaggregated serving, KV events, and single-node DP |
+| 0.3.0 | Multinode DP: the engine reports `data_parallel_size_local`, so each sidecar registers only the DP ranks its node hosts |
+| 0.6.0 | The engine reports `proto_version`. The sidecar needs it before it sends the reasoning gate, `max_thinking_tokens`, forbidden token sequences, or explicit zero sampling values. On an older engine, start `vllm-rs` with `--reasoning-parser none`; requests that set these controls are rejected |
 
 Proto version built into each Dynamo sidecar:
 

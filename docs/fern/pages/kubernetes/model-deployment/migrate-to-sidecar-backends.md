@@ -16,7 +16,7 @@ Before you switch, check the [sidecar support matrix](../../developer-guide/know
 | Dynamo operator and platform chart | 1.6.0 or later; 1.7.0 or later for multinode TP and DP |
 | Dynamo frontend and sidecar images | `dynamo-frontend` and `dynamo-sidecar`, 1.6.0 or later |
 | Kubernetes | 1.29 or later, for native sidecar containers |
-| vLLM | v0.33.0 or later, whose `vllm-rs` serves `vllm-proto` 0.6.0 |
+| vLLM | Any release whose `vllm-rs` serves `vllm-proto` 0.1.0 or later. Multinode DP needs 0.3.0 (vLLM v0.31.0 or later), and some request controls need 0.6.0; see [Sidecar Protocol Versions](../../reference/general/compatibility.mdx#sidecar-protocol-versions) |
 | SGLang | v0.5.23 or later with `SGLANG_RUST_SERVER=1` for the `main` (1.8.0) sidecar; v0.5.16 to v0.5.22 for the 1.6.x and 1.7.x sidecars |
 | TensorRT-LLM | A 1.4.0 release candidate or nightly with OpenEngine gRPC; KV-aware routing needs `1.4.0a0.dev202610180820` or later |
 
@@ -45,7 +45,7 @@ Engine commands, with gRPC on port 30001:
 | SGLang | `python3 -m sglang.launch_server --model-path <model> --grpc-port 30001 --incremental-streaming-output`, with `SGLANG_RUST_SERVER=1` set |
 | TensorRT-LLM | `python3 -m tensorrt_llm.commands.serve <model> --grpc --grpc-protocol openengine --port 30001` |
 
-The SGLang sidecar refuses to register an engine started without `--incremental-streaming-output`. If requests set `max_thinking_tokens`, also start SGLang with `--enable-strict-thinking`; without it, the engine rejects those requests.
+`vllm serve` starts the `vllm-rs` gRPC server from vLLM v0.32.0; on an older release, run `vllm-rs serve` with the same flags. The SGLang sidecar refuses to register an engine started without `--incremental-streaming-output`. If requests set `max_thinking_tokens`, also start SGLang with `--enable-strict-thinking`; without it, the engine rejects those requests.
 
 ## Where Flags Go
 
