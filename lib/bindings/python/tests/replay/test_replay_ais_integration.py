@@ -147,6 +147,7 @@ def test_canonical_python_presets_survive_mocker_round_trip_and_replay(
     expected = ForwardPassPerfModelConfig(**{**payload, "systems_paths": []}).to_dict(
         resolve_systems_paths=False
     )
+    expected["systems_paths"] = []
     assert AisPerfConfig(payload).to_dict() == expected
     raw = {
         "engine": {

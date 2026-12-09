@@ -204,6 +204,7 @@ def test_shared_local_interpolation_needs_no_op_latency_data(
     request = ForwardPassPerfModelConfig(**written)
 
     normalized = ais_perf_model.normalized_config(written)
+    assert json.loads(json.dumps(normalized)) == normalized
     assert AisPerfConfig(config=written).to_dict() == normalized
     bound = AisPerfConfig(config=request)
     assert bound.to_dict() == normalized

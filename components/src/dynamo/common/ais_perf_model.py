@@ -222,9 +222,11 @@ def config_to_dict(config: ForwardPassPerfModelConfig) -> dict[str, Any]:
         for entry in config.systems_paths
         if not (isinstance(entry, str) and entry.lower() == "default")
     )
-    return replace(config, systems_paths=named_roots).to_dict(
+    payload = replace(config, systems_paths=named_roots).to_dict(
         resolve_systems_paths=bool(named_roots)
     )
+    payload["systems_paths"] = list(payload["systems_paths"])
+    return payload
 
 
 def save_tuned_state_snapshot(
