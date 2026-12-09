@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Validate successive history or capture a pinned release operator."""
+"""Validate history with the stdlib; capture and YAML export also require PyYAML."""
 
 import argparse
 import hashlib
@@ -13,8 +13,6 @@ import shutil
 import subprocess
 import tempfile
 from pathlib import Path
-
-import yaml
 
 OPERATOR = Path(__file__).resolve().parents[1]
 ROOT = OPERATOR.parents[1]
@@ -186,6 +184,7 @@ def service_allocation(spec):
 
 def preserve_service_ips(captured_text, predecessor_text):
     """Restore only allocator-owned scalar values; retain every other YAML byte."""
+    import yaml
 
     def without_ips(spec):
         return {
@@ -578,6 +577,8 @@ def bind_latest_variables(value):
 
 
 def write_golden(path, objects, latest=False):
+    import yaml
+
     # Go also recognizes exponent-only and leading-zero decimal worker hashes as numbers.
     # Quote those strings so generated goldens retain their Kubernetes string type.
     class GoldenDumper(yaml.SafeDumper):
@@ -603,6 +604,8 @@ def write_golden(path, objects, latest=False):
 
 
 def regenerate(release_tag=None, candidate_sha=None, candidate_output=None):
+    import yaml
+
     current, reconciled = check()
     if minor(current) == minor(reconciled):
         raise ValueError(
