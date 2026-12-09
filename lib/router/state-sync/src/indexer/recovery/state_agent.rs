@@ -53,6 +53,7 @@ use crate::{
     membership::{KvSourceMembershipView, KvSourceMembershipWatch, KvSourceStatus},
 };
 
+use super::startup::{Attempt, Source, StartupRecovery};
 use super::{
     RuntimeWorkerQueryTransport, recovery_lane::RecoveryLane, worker_query_state::RankState,
 };
@@ -155,6 +156,7 @@ impl LiveIngest {
 
 #[derive(Clone)]
 struct OwnerRecoveryPlan {
+    startup_attempt: Option<Attempt>,
     owner: CacheOwnerId,
     source: KvStateSourceAdvertisement,
     attachment: Option<KvStateAttachmentAdvertisement>,
@@ -578,6 +580,7 @@ pub(crate) async fn start_state_agent_router(
     membership: KvSourceMembershipWatch,
     expected_block_size: u32,
     cancellation_token: CancellationToken,
+    startup_recovery: Option<StartupRecovery>,
 ) -> Result<KvStateRouterHandle> {
     let endpoint = membership
         .borrow()
@@ -630,6 +633,7 @@ pub(crate) async fn start_state_agent_router(
             fence,
             fenced_rx,
             cancellation_token,
+            startup_recovery,
         )
         .await;
         let _ = completion_tx.send(());
@@ -773,6 +777,7 @@ async fn run_state_agent_router(
     fence: SharedFence,
     mut fenced_rx: mpsc::UnboundedReceiver<Affected>,
     cancel: CancellationToken,
+    startup_recovery: Option<StartupRecovery>,
 ) {
     let mut attachment_stream: Option<DiscoveryStream> = None;
     let mut ingest_task: Option<tokio::task::JoinHandle<()>> = None;
@@ -910,7 +915,11 @@ async fn run_state_agent_router(
                 let publisher_id = result.publisher_id();
                 let retry_fence = result.retry_fence();
                 recovery_lane.finish((owner, result.schedule_generation()));
-                if let Err(error) = finish_owner_recovery(
+                let startup_attempt = match result.as_ref() {
+                    OwnerRecoveryResult::Initial { plan, .. }
+                    | OwnerRecoveryResult::PostStatus { plan, .. } => plan.startup_attempt.clone(),
+                };
+                let completion = finish_owner_recovery(
                     *result,
                     &indexer,
                     transport.as_ref(),
@@ -923,8 +932,13 @@ async fn run_state_agent_router(
                     &recovery_tx,
                     &fence,
                 )
-                .await
+                .await;
+                if !matches!(&completion, Ok(false))
+                    && let Some(attempt) = startup_attempt
                 {
+                    attempt.finish();
+                }
+                if let Err(error) = completion {
                     fail_owner_recovery(owner, publisher_id, &mut runtime).await;
                     tracing::warn!(%owner, %error, "KV state-source recovery completion failed closed");
                 }
@@ -1068,6 +1082,7 @@ async fn run_state_agent_router(
             &fence,
             &owners,
             schedule_generation,
+            startup_recovery.as_ref(),
         )
         .await
         {
@@ -1456,6 +1471,7 @@ async fn schedule_state_sources(
     fence: &SharedFence,
     owners: &HashSet<CacheOwnerId>,
     schedule_generation: u64,
+    startup_recovery: Option<&StartupRecovery>,
 ) -> Result<()> {
     let revisions: HashMap<_, _> = {
         let fence = fence.lock().await;
@@ -1744,6 +1760,16 @@ async fn schedule_state_sources(
             transport.clone(),
             status_permits.clone(),
             OwnerRecoveryPlan {
+                startup_attempt: startup_recovery.and_then(|gate| {
+                    gate.register(
+                        recognized_worker?,
+                        Source {
+                            publisher_id: source.publisher_id,
+                            attachment_generation: expected_generation,
+                            versioned: true,
+                        },
+                    )
+                }),
                 owner,
                 source: source.clone(),
                 attachment: attachment.cloned(),
@@ -1938,21 +1964,21 @@ async fn finish_owner_recovery(
     lane: &Arc<RecoveryLane<(CacheOwnerId, u64)>>,
     tx: &mpsc::UnboundedSender<OwnerRecoveryResult>,
     fence: &SharedFence,
-) -> Result<()> {
+) -> Result<bool> {
     let plan = match &result {
         OwnerRecoveryResult::Initial { plan, .. }
         | OwnerRecoveryResult::PostStatus { plan, .. } => plan,
     };
     let revision = fence.lock().await.revision(&plan.owner);
     if !owner_recovery_is_current(plan, membership, sources, attachments, revision) {
-        return Ok(());
+        return Ok(false);
     }
     let Some(ingest) = runtime
         .get(&plan.owner)
         .filter(|state| state.publisher_id == Some(plan.source.publisher_id))
         .and_then(|state| state.ingest.clone())
     else {
-        return Ok(());
+        return Ok(false);
     };
     if ingest
         .lock()
@@ -1961,7 +1987,7 @@ async fn finish_owner_recovery(
         .as_ref()
         .is_none_or(|tail| tail.schedule_generation != plan.schedule_generation)
     {
-        return Ok(());
+        return Ok(false);
     }
     match result {
         OwnerRecoveryResult::Initial {
@@ -1974,7 +2000,7 @@ async fn finish_owner_recovery(
                 Err(error) => {
                     fail_owner_recovery(plan.owner, plan.source.publisher_id, runtime).await;
                     tracing::warn!(owner = %plan.owner, %error, "KV state-agent status handshake failed");
-                    return Ok(());
+                    return Ok(true);
                 }
             };
             let recovered_cursor = if let Some(recovery) = recovery {
@@ -1983,7 +2009,7 @@ async fn finish_owner_recovery(
                     Err(error) => {
                         fail_owner_recovery(plan.owner, plan.source.publisher_id, runtime).await;
                         tracing::warn!(owner = %plan.owner, %error, "KV state-agent recovery query failed");
-                        return Ok(());
+                        return Ok(true);
                     }
                 };
                 if plan.recovery_required
@@ -2018,7 +2044,7 @@ async fn finish_owner_recovery(
                     plan,
                     recovered_cursor,
                 );
-                return Ok(());
+                return Ok(false);
             } else {
                 apply_recovery_tail(indexer, &plan, plan.previous_cursor, &ingest, true).await?
             };
@@ -2034,7 +2060,7 @@ async fn finish_owner_recovery(
                 Err(error) => {
                     fail_owner_recovery(plan.owner, plan.source.publisher_id, runtime).await;
                     tracing::warn!(owner = %plan.owner, %error, "KV state-agent post-recovery status check failed");
-                    return Ok(());
+                    return Ok(true);
                 }
             };
             let recovered_cursor =
@@ -2043,7 +2069,7 @@ async fn finish_owner_recovery(
         }
     }
     fence.lock().await.commit(indexer, runtime);
-    Ok(())
+    Ok(true)
 }
 
 fn owner_recovery_is_current(
@@ -2694,6 +2720,7 @@ mod tests {
             protocol_version: source.protocol_version,
         };
         let plan = OwnerRecoveryPlan {
+            startup_attempt: None,
             owner,
             source,
             attachment: Some(attachment),
@@ -3303,6 +3330,7 @@ mod tests {
         assert!(primary.dump_events().await.unwrap().is_empty());
 
         let plan = OwnerRecoveryPlan {
+            startup_attempt: None,
             owner,
             source: source_advertisement(owner),
             attachment: Some(attachment_advertisement(owner, 7)),
