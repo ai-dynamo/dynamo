@@ -74,7 +74,8 @@ the tokens. The router maps what a request can reproduce: the event's LoRA name,
 the cache namespace as a `dynamo-cache-salt:` tag in the first block, and marked
 multimodal hashes. Multimodal `(identifier, offset)` pairs and raw `bin` keys
 keep their own handling: native identifiers hash as their placeholder tokens,
-and a raw key excludes its block and the blocks after it.
+and a raw key excludes its block and the blocks after it. A list of integers
+from 0 to 255, or an empty list, decodes as a raw key.
 
 Any other key folds into its block's hash seed, so no request reproduces that
 block's local hash: an untagged salt, an unmatched string, a number or boolean,

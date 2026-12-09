@@ -1089,6 +1089,28 @@ fn unknown_key_shapes_decode_and_keep_the_batch() {
     }
 }
 
+/// A list of integers from 0 to 255, or an empty list, decodes as a raw `bin`
+/// key, as before this change, so it excludes its block rather than folding it.
+#[test]
+fn byte_lists_decode_as_raw_keys() {
+    for shape in [json!([1, 2, 3]), json!([])] {
+        let bytes = to_vec(&shape).unwrap();
+        assert!(
+            matches!(from_slice(&bytes).unwrap(), ExtraKeyItem::Bytes(_)),
+            "{shape}"
+        );
+        assert!(
+            matches!(from_slice(&bytes).unwrap(), PreFoldExtraKeyItem::Bytes(_)),
+            "{shape}"
+        );
+    }
+    let wide = to_vec(&json!([1, 256])).unwrap();
+    assert!(matches!(
+        from_slice(&wide).unwrap(),
+        ExtraKeyItem::Opaque(_)
+    ));
+}
+
 #[test]
 fn opaque_keys_hash_by_value_and_report_their_tag() {
     fn opaque(bytes: &[u8]) -> OpaqueExtraKey {
