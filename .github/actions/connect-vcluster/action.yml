@@ -37,6 +37,9 @@ runs:
       env:
         VCLUSTER_NAME: ${{ inputs.vcluster_name }}
         NAMESPACE: ${{ inputs.vcluster_namespace }}
+        # Scripts come from the action's own checkout; the workspace may hold
+        # an older ref.
+        ACTION_PATH: ${{ github.action_path }}
       run: |
         echo "::group::Port-forward and generate vCluster kubeconfig"
         set -e
@@ -150,10 +153,6 @@ runs:
           sleep $((attempt * 2))
         done
 
-        echo "Verifying vCluster connectivity..."
-        kubectl --kubeconfig="${KUBECONFIG_PATH}" \
-          --request-timeout=15s get ns
-
         if [ ! -f "${WATCHDOG_PID_FILE}" ] || ! kill -0 "$(cat "${WATCHDOG_PID_FILE}")" 2>/dev/null; then
           nohup bash -c '
             set +e
@@ -185,9 +184,27 @@ runs:
           echo "Started vCluster API port-forward watchdog; log: ${WATCHDOG_LOG}"
         fi
 
+        # The watchdog above restores the port-forward while this check runs.
+        bash "${ACTION_PATH}/../../scripts/wait_for_stable_vcluster_api.sh" "${KUBECONFIG_PATH}"
+
+        # /readyz can answer without credentials; listing namespaces cannot.
+        echo "Verifying vCluster access with the new kubeconfig..."
+        source "${ACTION_PATH}/../../scripts/retry_kubectl.sh"
+        retry_kubectl --kubeconfig="${KUBECONFIG_PATH}" get ns
+
         KUBECONFIG_B64=$(base64 < "${KUBECONFIG_PATH}" | tr -d '\n')
         # Masked before export: the value carries a vCluster client certificate,
         # and every consumer interpolates it into a shell script.
         echo "::add-mask::${KUBECONFIG_B64}"
         echo "kubeconfig_base64=${KUBECONFIG_B64}" >> $GITHUB_OUTPUT
         echo "::endgroup::"
+
+    - name: Show port-forward logs on failure
+      if: failure()
+      shell: bash
+      run: |
+        for log_name in .vcluster-port-forward.log .vcluster-port-forward-watchdog.log; do
+          echo "::group::Last 100 lines of ${log_name}"
+          tail -n 100 "${GITHUB_WORKSPACE}/${log_name}" 2>&1 || true
+          echo "::endgroup::"
+        done

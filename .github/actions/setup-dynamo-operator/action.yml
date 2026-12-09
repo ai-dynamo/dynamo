@@ -139,15 +139,21 @@ runs:
       env:
         NAMESPACE: ${{ steps.resolve-names.outputs.namespace }}
         NAMESPACE_SUFFIX: ${{ steps.resolve-names.outputs.namespace_suffix }}
+        # Scripts come from the action's own checkout; the workspace may hold
+        # an older ref.
+        ACTION_PATH: ${{ github.action_path }}
       run: |
         echo "::group::Create host namespace $NAMESPACE"
         set -euo pipefail
+        source "${ACTION_PATH}/../../scripts/retry_kubectl.sh"
         set -x
         # Client-side apply is a GET followed by a POST, so concurrent callers
         # both create and the loser fails. Server-side apply is one atomic
         # create-or-update request.
-        kubectl create namespace "${NAMESPACE}" --dry-run=client -o yaml \
-          | kubectl apply --server-side --force-conflicts --field-manager=ci-setup -f -
+        NAMESPACE_MANIFEST="$(mktemp)"
+        kubectl create namespace "${NAMESPACE}" --dry-run=client -o yaml > "${NAMESPACE_MANIFEST}"
+        retry_kubectl apply --server-side --force-conflicts --field-manager=ci-setup \
+          -f "${NAMESPACE_MANIFEST}"
         LABELS=(
           ngc-api=enabled
           nvcr-imagepull=enabled
@@ -162,7 +168,7 @@ runs:
             LABELS+=(dynamo.github/cleanup-key="${NAMESPACE_SUFFIX}")
           fi
         fi
-        kubectl label namespaces "${NAMESPACE}" "${LABELS[@]}" --overwrite
+        retry_kubectl label namespaces "${NAMESPACE}" "${LABELS[@]}" --overwrite
         echo "::endgroup::"
 
     - name: Delete existing vCluster for this run
@@ -208,8 +214,10 @@ runs:
       shell: bash
       env:
         INPUT_PRIORITY_CLASS: ${{ inputs.vcluster_host_priority_class }}
+        ACTION_PATH: ${{ github.action_path }}
       run: |
         echo "::group::Resolve vCluster host priority class"
+        source "${ACTION_PATH}/../../scripts/retry_kubectl.sh"
         PRIORITY_CLASS="${INPUT_PRIORITY_CLASS}"
         CURRENT_CONTEXT="${KUBE_CONTEXT:-}"
         if [ -z "${CURRENT_CONTEXT}" ]; then
@@ -224,7 +232,7 @@ runs:
         fi
 
         if [ -n "${PRIORITY_CLASS}" ]; then
-          kubectl get priorityclass "${PRIORITY_CLASS}" >/dev/null
+          retry_kubectl get priorityclass "${PRIORITY_CLASS}" >/dev/null
           echo "Using host PriorityClass for vCluster synced pods: ${PRIORITY_CLASS}"
         else
           echo "No host PriorityClass override for vCluster synced pods."
@@ -348,9 +356,12 @@ runs:
       env:
         VCLUSTER_NAME: ${{ steps.resolve-names.outputs.vcluster_name }}
         NAMESPACE: ${{ steps.resolve-names.outputs.namespace }}
+        RESET_EXISTING: ${{ inputs.reset_existing }}
+        ACTION_PATH: ${{ github.action_path }}
       run: |
         echo "::group::Install vCluster HostPath Mapper"
         set -euo pipefail
+        source "${ACTION_PATH}/../../scripts/retry_kubectl.sh"
 
         HPM_VALUES="$(mktemp)"
         cat > "${HPM_VALUES}" <<'EOF'
@@ -363,8 +374,16 @@ runs:
         # helm reads release history before writing it, so concurrent callers
         # both choose install and the loser collides. The rollout wait below
         # synchronizes on whichever caller won.
+        # There is one vcluster-hpm release per host namespace, and the shared
+        # dynamo-deploy-test namespace has other writers even for a
+        # reset_existing caller.
+        HPM_RESET_PENDING="${RESET_EXISTING}"
+        if [[ "${NAMESPACE}" == "dynamo-deploy-test" ]]; then
+          HPM_RESET_PENDING=false
+        fi
         HPM_LOG="$(mktemp)"
-        if ! helm upgrade --install vcluster-hpm vcluster-hpm \
+        if ! retry_helm --reset-pending="${HPM_RESET_PENDING}" vcluster-hpm "${NAMESPACE}" -- \
+             upgrade --install vcluster-hpm vcluster-hpm \
              --repo https://charts.loft.sh \
              --namespace "${NAMESPACE}" \
              --wait \
@@ -398,15 +417,20 @@ runs:
       shell: bash
       env:
         HF_TOKEN: ${{ inputs.hf_token }}
+        ACTION_PATH: ${{ github.action_path }}
       run: |
         echo "::group::Create HF token secret inside vCluster"
         set -euo pipefail
+        source "${ACTION_PATH}/../../scripts/retry_kubectl.sh"
+        SECRET_MANIFEST="$(mktemp)"
+        chmod 600 "${SECRET_MANIFEST}"
+        trap 'rm -f "${SECRET_MANIFEST}"' EXIT
         kubectl --kubeconfig=${{ github.workspace }}/.kubeconfig-vcluster \
           create secret generic hf-token-secret \
           --from-literal=HF_TOKEN="${HF_TOKEN}" \
-          -n default --dry-run=client -o yaml \
-          | kubectl --kubeconfig=${{ github.workspace }}/.kubeconfig-vcluster \
-              apply --server-side --force-conflicts --field-manager=ci-setup -f -
+          -n default --dry-run=client -o yaml > "${SECRET_MANIFEST}"
+        retry_kubectl --kubeconfig=${{ github.workspace }}/.kubeconfig-vcluster \
+          apply --server-side --force-conflicts --field-manager=ci-setup -f "${SECRET_MANIFEST}"
         echo "::endgroup::"
 
     - name: Create shared model cache PV/PVC
@@ -416,13 +440,15 @@ runs:
         CACHE_SERVER: ${{ inputs.model_cache_server }}
         CACHE_PATH: ${{ inputs.model_cache_path }}
         PVC_NAME: ${{ inputs.model_cache_pvc }}
+        ACTION_PATH: ${{ github.action_path }}
       run: |
         echo "::group::Create shared model cache PV/PVC inside vCluster"
         set -euo pipefail
+        source "${ACTION_PATH}/../../scripts/retry_kubectl.sh"
         # Static PV + bound PVC in the default namespace; deploy tests reference
         # the PVC by name via --model-cache-pvc. Capacity is nominal (not enforced).
-        kubectl --kubeconfig=${{ github.workspace }}/.kubeconfig-vcluster \
-          apply --server-side --force-conflicts --field-manager=ci-setup -f - <<EOF
+        CACHE_MANIFEST="$(mktemp)"
+        cat > "${CACHE_MANIFEST}" <<EOF
         apiVersion: v1
         kind: PersistentVolume
         metadata:
@@ -451,6 +477,8 @@ runs:
             requests:
               storage: 1024Gi
         EOF
+        retry_kubectl --kubeconfig=${{ github.workspace }}/.kubeconfig-vcluster \
+          apply --server-side --force-conflicts --field-manager=ci-setup -f "${CACHE_MANIFEST}"
         echo "::endgroup::"
 
     - name: Login to Docker Hub for Helm
@@ -472,14 +500,17 @@ runs:
       env:
         # Keep in lockstep with .github/actions/setup-snapshot-agent/action.yml.
         SNAPSHOT_CHART_VERSION: 0.2.0
+        ACTION_PATH: ${{ github.action_path }}
       run: |
         echo "::group::Install snapshot CRDs before operator start"
         set -euo pipefail
+        source "${ACTION_PATH}/../../scripts/retry_kubectl.sh"
         VKUBECONFIG="${{ github.workspace }}/.kubeconfig-vcluster"
+        CRD_MANIFEST="$(mktemp)"
         helm show crds oci://ghcr.io/ai-dynamo/snapshot/snapshot \
-          --version "${SNAPSHOT_CHART_VERSION}" \
-          | kubectl --kubeconfig="${VKUBECONFIG}" \
-              apply --server-side --force-conflicts --field-manager=ci-setup -f -
+          --version "${SNAPSHOT_CHART_VERSION}" > "${CRD_MANIFEST}"
+        retry_kubectl --kubeconfig="${VKUBECONFIG}" \
+          apply --server-side --force-conflicts --field-manager=ci-setup -f "${CRD_MANIFEST}"
         kubectl --kubeconfig="${VKUBECONFIG}" wait --for=condition=established \
           crd/podsnapshots.nvidia.com \
           crd/podsnapshotcontents.nvidia.com \
@@ -495,9 +526,12 @@ runs:
         OPERATOR_TAG: ${{ inputs.operator_tag }}
         CHECKPOINT_ENABLED: ${{ inputs.checkpoint_enabled }}
         PLANNER_IMAGE: ${{ inputs.planner_image }}
+        RESET_EXISTING: ${{ inputs.reset_existing }}
+        ACTION_PATH: ${{ github.action_path }}
       run: |
         echo "::group::Install Dynamo platform via Helm (inside vCluster)"
         set -euo pipefail
+        source "${ACTION_PATH}/../../scripts/retry_kubectl.sh"
         set -x
         helm repo add bitnami https://charts.bitnami.com/bitnami
         cd deploy/helm/charts/platform/
@@ -533,9 +567,12 @@ runs:
 
         # helm reads release history before writing it, so concurrent bootstrap
         # callers both choose install and the loser collides on the same release.
+        # Only a reset_existing caller owns the release, so only it may clean a
+        # pending revision.
         HELM_LOG="$(mktemp)"
         if ! KUBECONFIG=${{ github.workspace }}/.kubeconfig-vcluster \
-             helm upgrade --install dynamo-platform . --namespace default \
+             retry_helm --reset-pending="${RESET_EXISTING}" dynamo-platform default -- \
+             upgrade --install dynamo-platform . --namespace default \
                "${IMAGE_ARGS[@]}" \
                --set dynamo-operator.gpuDiscovery.enabled=false \
                "${CHECKPOINT_HELM_ARGS[@]}" \
@@ -836,6 +873,12 @@ runs:
         VKUBECONFIG=${{ github.workspace }}/.kubeconfig-vcluster
 
         echo "### VCLUSTER OPERATOR DEPLOYMENT FAILED" | tee -a $GITHUB_STEP_SUMMARY
+
+        for log_name in .vcluster-port-forward.log .vcluster-port-forward-watchdog.log; do
+          echo "::group::Last 100 lines of ${log_name}"
+          tail -n 100 "${{ github.workspace }}/${log_name}" 2>&1 || true
+          echo "::endgroup::"
+        done
 
         echo "::group::Pod status (host namespace)"
         kubectl get pods -n ${NAMESPACE} -o wide 2>&1 || true

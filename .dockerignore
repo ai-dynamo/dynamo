@@ -25,8 +25,8 @@
 **/*.libtorch_model_store/*
 **/.git
 **/.github
-# Test images exercise these scripts without copying the rest of the GitHub
-# metadata into every Docker build context.
+# Test images exercise these scripts and actions without copying the rest of
+# the GitHub metadata into every Docker build context.
 !.github
 .github/*
 !.github/scripts
@@ -34,7 +34,19 @@
 !.github/scripts/apply_dev_version.py
 !.github/scripts/helm_chart_version.py
 !.github/scripts/retry_kubectl.sh
+!.github/scripts/wait_for_stable_vcluster_api.sh
 !.github/scripts/collect_vcluster_diagnostics.sh
+!.github/actions
+.github/actions/*
+!.github/actions/connect-vcluster
+.github/actions/connect-vcluster/*
+!.github/actions/connect-vcluster/action.yml
+!.github/actions/setup-dynamo-operator
+.github/actions/setup-dynamo-operator/*
+!.github/actions/setup-dynamo-operator/action.yml
+!.github/actions/setup-snapshot-agent
+.github/actions/setup-snapshot-agent/*
+!.github/actions/setup-snapshot-agent/action.yml
 **/*backup*/
 .dockerignore
 **/target/*

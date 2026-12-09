@@ -74,7 +74,15 @@ COPY --chmod=755 --chown=dynamo:0 \
     .github/scripts/apply_dev_version.py \
     .github/scripts/helm_chart_version.py \
     .github/scripts/retry_kubectl.sh \
+    .github/scripts/wait_for_stable_vcluster_api.sh \
     .github/scripts/collect_vcluster_diagnostics.sh /workspace/.github/scripts/
+# The vCluster retry tests run steps of these actions against fake kubectl and helm.
+COPY --chmod=755 --chown=dynamo:0 .github/actions/connect-vcluster/action.yml \
+    /workspace/.github/actions/connect-vcluster/
+COPY --chmod=755 --chown=dynamo:0 .github/actions/setup-dynamo-operator/action.yml \
+    /workspace/.github/actions/setup-dynamo-operator/
+COPY --chmod=755 --chown=dynamo:0 .github/actions/setup-snapshot-agent/action.yml \
+    /workspace/.github/actions/setup-snapshot-agent/
 # Required: blocks dynamo.vllm/sglang from shadowing the installed packages.
 COPY --chmod=664 --chown=dynamo:0 conftest.py /workspace/conftest.py
 COPY --chmod=775 --chown=dynamo:0 benchmarks/ /workspace/benchmarks/
