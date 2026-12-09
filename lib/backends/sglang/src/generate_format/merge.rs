@@ -181,12 +181,14 @@ fn take_encoder_media(
     if !nonempty("image_data") && !nonempty("video_data") && !nonempty("audio_data") {
         return Ok(None);
     }
-    // SGLang's per-request media options. The encoder is not given them.
+    // SGLang's per-request media options, which the encoder is not given, and
+    // the caller's media hashes, which SGLang ignores beside an encoder handoff.
     for field in [
         "images_config",
         "video_config",
         "mm_processor_kwargs",
         "modalities",
+        "mm_hashes",
     ] {
         if body.get(field).is_some_and(|v| !v.is_null()) {
             return Err(ClientError::new(format!(
@@ -223,9 +225,15 @@ fn take_encoder_media(
                 }
                 items.push(MultimodalData::RawUrl(source));
             } else {
-                let url = source
+                let url: url::Url = source
                     .parse()
                     .map_err(|_| ClientError::new(format!("invalid URL in {field}")))?;
+                // The parser also reads `DATA:` as a data URL.
+                if url.scheme() == "data" && source.len() > max_data_url {
+                    return Err(ClientError::new(format!(
+                        "{field} exceeds DYN_MM_MAX_DATA_URL_MB"
+                    )));
+                }
                 policy
                     .check_if_url_allowed(&url)
                     .map_err(|err| ClientError::new(err.to_string()))?;

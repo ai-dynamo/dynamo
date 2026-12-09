@@ -5,12 +5,19 @@
 //! encoder result its language workers forward to SGLang.
 //!
 //! The encode worker sends the encoder one `/encode` request per modality,
-//! under request IDs `{request_id}_local_part_{index}`. `/encode` answers only
-//! after the embedding reached a language worker, so the encode terminal is
-//! yielded while those requests are still open. The language worker then
-//! registers its receive address with the encoder under the same request ID.
+//! under request IDs `{rid}_local_part_{index}`. The rid is the encode's own,
+//! the Dynamo request ID plus a random suffix: SGLang and its encoder tell
+//! two requests apart by ID only, and a retry of a request encodes again.
+//! `/encode` answers only after the embedding reached a language worker, so
+//! the encode terminal is yielded while those requests are still open. The
+//! language worker then runs the generation under that rid, and SGLang
+//! registers its receive address with the encoder under it.
+//!
 //! Dynamo's encoder router releases an encode whose request never reached a
-//! language worker, which aborts the open requests.
+//! language worker. The release closes this worker's open `/encode` requests.
+//! SGLang's encoder has no cancel request, so the release does not revoke
+//! the encode there: the encoder keeps the embedding until its own send
+//! timeout (`SGLANG_ENCODER_SEND_TIMEOUT`).
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -35,6 +42,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
 use crate::client;
+use crate::listeners::dispatch_rid;
 use crate::native_http::{self, NativeHttp};
 use crate::protocol;
 
@@ -49,6 +57,10 @@ const ENCODE_TIMEOUT: Duration = Duration::from_secs(200);
 /// `/health` runs a dummy encode on an idle encoder, so it is polled less
 /// often than a language worker's metadata RPC.
 const HEALTH_POLL_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Above the 30 s the native encoder gives that dummy encode, so its own
+/// answer arrives first.
+const HEALTH_POLL_TIMEOUT: Duration = Duration::from_secs(35);
 
 /// Mark a `--route-to-encoder` language worker as unable to encode media
 /// itself: SGLang then takes media only through an encoder.
@@ -102,11 +114,13 @@ pub(crate) struct Part {
 struct Descriptor {
     /// Where the language worker reaches the encoder, as `http://host:port`.
     encoder_url: String,
-    /// The ID the parts were encoded under, which SGLang must get as `rid`.
+    /// The request the parts were encoded for.
     request_id: String,
-    /// Tells this encode from a later one under the same request ID: a retry
-    /// encodes again, and the release of the first must not abort the second.
-    token: u64,
+    /// This encode's own suffix. The parts were encoded under the rid these
+    /// two make ([`dispatch_rid`]), which SGLang must get as `rid`. A retry
+    /// encodes again under another, and the release of the first must not
+    /// close the second.
+    token: u32,
     /// In part-index order.
     parts: Vec<Part>,
 }
@@ -166,13 +180,14 @@ fn media_counts(request: &PreprocessedRequest) -> Result<[usize; 3], DynamoError
     Ok(Modality::ALL.map(|m| media.get(m.media_key()).map_or(0, Vec::len)))
 }
 
-/// Check what a language worker received for `request_id`. `required` is
+/// Check what a language worker received for `request_id`, and return the
+/// rid suffix of its encode when it has one. `required` is
 /// `--route-to-encoder`: SGLang then takes media only through an encoder.
 pub(crate) fn validate_consumer(
     request: &PreprocessedRequest,
     request_id: &str,
     required: bool,
-) -> Result<(), DynamoError> {
+) -> Result<Option<u32>, DynamoError> {
     if let Some(result) = &request.encoder_result {
         if !required {
             return Err(client::invalid_request(
@@ -192,6 +207,7 @@ pub(crate) fn validate_consumer(
                 "encoder_result does not match the request's media counts",
             ));
         }
+        return Ok(Some(descriptor.token));
     } else if required
         && (request
             .multi_modal_data
@@ -226,7 +242,7 @@ pub(crate) fn validate_consumer(
             "multimodal request requires a successful Dynamo encoder_result",
         ));
     }
-    Ok(())
+    Ok(None)
 }
 
 /// The native encoder's `/encode` body.
@@ -243,10 +259,10 @@ struct EncodeRequest {
 }
 
 /// One encode request per modality the request carries, numbered in
-/// [`Modality::ALL`] order, and the parts they announce.
+/// [`Modality::ALL`] order under `rid`, and the parts they announce.
 fn encode_requests(
     request: PreprocessedRequest,
-    request_id: &str,
+    rid: &str,
 ) -> Result<(Vec<Part>, Vec<EncodeRequest>), DynamoError> {
     let counts = media_counts(&request)?;
     if counts == [0; 3] || request.encoder_result.is_some() {
@@ -282,7 +298,7 @@ fn encode_requests(
             mm_items,
             num_parts,
             part_idx,
-            req_id: format!("{request_id}_local_part_{part_idx}"),
+            req_id: format!("{rid}_local_part_{part_idx}"),
             modality: modality.native(),
             prefill_host: None,
             embedding_port: None,
@@ -315,11 +331,11 @@ fn advertised_url(raw: &str) -> Result<String, DynamoError> {
 }
 
 /// Each running encode's token and task, by request ID.
-type Inflight = Arc<Mutex<HashMap<String, (u64, AbortHandle)>>>;
+type Inflight = Arc<Mutex<HashMap<String, (u32, AbortHandle)>>>;
 
 /// Each critical section is one map operation, so a poisoned lock is still
 /// safe to use.
-fn lock(inflight: &Inflight) -> MutexGuard<'_, HashMap<String, (u64, AbortHandle)>> {
+fn lock(inflight: &Inflight) -> MutexGuard<'_, HashMap<String, (u32, AbortHandle)>> {
     inflight.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -327,7 +343,7 @@ fn lock(inflight: &Inflight) -> MutexGuard<'_, HashMap<String, (u64, AbortHandle
 struct Entry {
     inflight: Inflight,
     request_id: String,
-    token: u64,
+    token: u32,
 }
 
 impl Drop for Entry {
@@ -376,7 +392,8 @@ pub(crate) struct Encoder {
     advertised: String,
     http: reqwest::Client,
     inflight: Inflight,
-    next_token: AtomicU64,
+    /// How many encodes the encoder has answered with success.
+    finished: Arc<AtomicU64>,
     /// [`ENCODE_FAILURE_GRACE`], unless a test sets another.
     failure_grace: Duration,
 }
@@ -404,7 +421,7 @@ impl Encoder {
             endpoint: HttpEndpoint::parse(endpoint.as_str(), "--grpc-endpoint")?,
             http,
             inflight: Inflight::default(),
-            next_token: AtomicU64::new(0),
+            finished: Arc::default(),
             failure_grace: ENCODE_FAILURE_GRACE,
         })
     }
@@ -432,15 +449,9 @@ impl Encoder {
 
     /// Polls `/health` and resolves with the reason once the encoder cannot be
     /// reached, or once [`client::SERVING_POLL_FAILURES`] polls in a row fail
-    /// otherwise or, with no encode in progress, time out.
-    pub(crate) fn watch_serving(
-        &self,
-        attempt_timeout: Duration,
-    ) -> impl Future<Output = String> + Send + 'static {
-        self.watch_health(
-            HEALTH_POLL_INTERVAL,
-            attempt_timeout.min(client::SERVING_POLL_TIMEOUT),
-        )
+    /// otherwise or, with no encode finished since the poll before, time out.
+    pub(crate) fn watch_serving(&self) -> impl Future<Output = String> + Send + 'static {
+        self.watch_health(HEALTH_POLL_INTERVAL, HEALTH_POLL_TIMEOUT)
     }
 
     fn watch_health(
@@ -450,17 +461,19 @@ impl Encoder {
     ) -> impl Future<Output = String> + Send + 'static {
         let http = self.http.clone();
         let health = self.endpoint.with_path("/health");
-        let inflight = self.inflight.clone();
+        let finished = self.finished.clone();
         async move {
             let mut failures = 0;
+            let mut seen = finished.load(Ordering::Relaxed);
             loop {
                 tokio::time::sleep(interval).await;
                 let poll = http.get(health.clone()).send();
                 let answer = tokio::time::timeout(poll_timeout, poll).await;
-                // `/health` waits its turn behind the encodes in progress, so a
-                // busy encoder is not a lost one. An encoder that is stuck fails
-                // those encodes, and is then polled while idle.
-                let busy = !lock(&inflight).is_empty();
+                // `/health` waits its turn behind the encodes that run the
+                // model, so a late answer does not count while encodes still
+                // finish. A stuck encoder finishes none, however many wait.
+                let now = finished.load(Ordering::Relaxed);
+                let encoding = std::mem::replace(&mut seen, now) != now;
                 let failure = match answer {
                     Ok(Ok(response)) if response.status().is_success() => {
                         failures = 0;
@@ -469,7 +482,7 @@ impl Encoder {
                     Ok(Ok(response)) => format!("/health returned HTTP {}", response.status()),
                     Ok(Err(error)) if error.is_connect() => return format!("/health: {error}"),
                     Ok(Err(error)) => format!("/health: {error}"),
-                    Err(_) if busy => continue,
+                    Err(_) if encoding => continue,
                     Err(_) => format!("/health did not answer in {poll_timeout:?}"),
                 };
                 failures += 1;
@@ -496,8 +509,8 @@ impl Encoder {
             return Ok(self.probe());
         }
         let request_id = ctx.id().to_string();
-        let (parts, requests) = encode_requests(request, &request_id)?;
-        let token = self.next_token.fetch_add(1, Ordering::Relaxed);
+        let token = rand::random::<u32>();
+        let (parts, requests) = encode_requests(request, &dispatch_rid(&request_id, token))?;
         let descriptor = Descriptor {
             encoder_url: self.advertised.clone(),
             request_id: request_id.clone(),
@@ -512,6 +525,7 @@ impl Encoder {
         let http = self.http.clone();
         let url = self.endpoint.with_path("/encode");
         let inflight = self.inflight.clone();
+        let finished = self.finished.clone();
         let failure_grace = self.failure_grace;
         Ok(Box::pin(async_stream::try_stream! {
             if stop.is_cancelled() || ctx.is_stopped() {
@@ -519,7 +533,7 @@ impl Encoder {
                 return;
             }
             let (task, mut ended) =
-                spawn_encode(&inflight, token, &request_id, http, url, requests);
+                spawn_encode(&inflight, finished, token, &request_id, http, url, requests);
             let mut task = AbortUnlessYielded(Some(task));
             let early = tokio::select! {
                 biased;
@@ -559,10 +573,11 @@ impl Encoder {
         }))
     }
 
-    /// Abort the encode a cancelled or rejected request left running. The
-    /// release names the encode by its descriptor: it runs under an ID of its
-    /// own. Releasing an encode that already ended, or that a retry of the
-    /// request replaced, is a no-op.
+    /// Close the `/encode` requests of the encode a cancelled or rejected
+    /// request left running. The encoder cannot be told to drop the encode
+    /// itself. The release names the encode by its descriptor: it runs under
+    /// an ID of its own. Releasing an encode that already ended, or that a
+    /// retry of the request replaced, is a no-op.
     fn release(
         &self,
         request: &PreprocessedRequest,
@@ -632,7 +647,8 @@ fn acknowledgement() -> LLMEngineOutput {
 /// outcome while it still listens; a later failure is logged.
 fn spawn_encode(
     inflight: &Inflight,
-    token: u64,
+    finished: Arc<AtomicU64>,
+    token: u32,
     request_id: &str,
     http: reqwest::Client,
     url: url::Url,
@@ -652,6 +668,9 @@ fn spawn_encode(
             .into_iter()
             .map(|request| post_part(http.clone(), url.clone(), request));
         let result = futures::future::try_join_all(posts).await.map(|_| ());
+        if result.is_ok() {
+            finished.fetch_add(1, Ordering::Relaxed);
+        }
         let request_id = entry.request_id.clone();
         drop(entry);
         if let Err(Err(error)) = ended_tx.send(result) {
@@ -661,7 +680,8 @@ fn spawn_encode(
     let task = tokio::spawn(encode.in_current_span()).abort_handle();
     let earlier = running.insert(request_id.to_string(), (token, task.clone()));
     drop(running);
-    // The encoder keys its work by request ID, so a repeat replaces the earlier encode.
+    // A repeat is a retry, which encodes under a rid of its own. The attempt
+    // it replaces is over, so its requests are closed.
     if let Some((_, earlier)) = earlier {
         earlier.abort();
     }
@@ -774,7 +794,7 @@ mod tests {
     }
 
     #[test]
-    fn parts_are_numbered_image_video_audio_under_the_request_id() {
+    fn parts_are_numbered_image_video_audio_under_the_rid() {
         let clip = "https://example.test/a.mp4";
         let sound = "https://example.test/a.wav";
         let mixed = request(&[
@@ -836,7 +856,8 @@ mod tests {
 
         let parts = json!([{"modality": "image", "items": 2}, {"modality": "audio", "items": 1}]);
         req.encoder_result = Some(descriptor("public", parts.clone()));
-        validate_consumer(&req, "public", true).unwrap();
+        // The generation runs under the rid of its encode.
+        assert_eq!(validate_consumer(&req, "public", true).unwrap(), Some(0));
         assert!(validate_consumer(&req, "other", true).is_err());
         // Without --route-to-encoder SGLang would ignore the handoff.
         assert!(validate_consumer(&req, "public", false).is_err());
@@ -864,7 +885,10 @@ mod tests {
         validate_consumer(&req, "public", true).unwrap();
 
         // Text requests need no encoder.
-        validate_consumer(&request(&[]), "public", true).unwrap();
+        assert_eq!(
+            validate_consumer(&request(&[]), "public", true).unwrap(),
+            None
+        );
         // Native /generate envelopes may carry media without canonical media slots.
         let mut native = request(&[]);
         native.multi_modal_data = None;
@@ -1008,12 +1032,14 @@ mod tests {
         let terminal = stream.next().await.unwrap().unwrap();
         assert_eq!(terminal.finish_reason, Some(FinishReason::Stop));
         let result = *terminal.encoder_result.unwrap();
+        // Drawn at random for each encode.
+        let token = result["token"].as_u64().unwrap();
         assert_eq!(
             result,
             json!({
                 "encoder_url": format!("http://{address}"),
                 "request_id": request_id,
-                "token": 0,
+                "token": token,
                 "parts": [{"modality": "image", "items": 1}]
             })
         );
@@ -1053,9 +1079,9 @@ mod tests {
         assert_eq!(ack.finish_reason, Some(FinishReason::Stop));
         assert!(lock(&encoder.inflight).contains_key(&request_id));
         // So does the release of an earlier encode of this request: a retry
-        // encodes again under the same ID before that release arrives.
+        // encodes again before that release arrives.
         let mut earlier = result.clone();
-        earlier["token"] = json!(7);
+        earlier["token"] = json!(token ^ 1);
         let mut acknowledged = release(earlier).unwrap();
         let ack = acknowledged.next().await.unwrap().unwrap();
         assert_eq!(ack.finish_reason, Some(FinishReason::Stop));
@@ -1072,23 +1098,47 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_encoder_busy_with_encodes_is_not_lost_for_a_late_health_answer() {
+    async fn a_late_health_answer_counts_unless_encodes_still_finish() {
         // `/health` never answers, as when it waits behind an encode.
         let encoder = encoder_at(&fake_encoder(None).await);
-        let encode = tokio::spawn(std::future::pending::<()>()).abort_handle();
-        lock(&encoder.inflight).insert("request".into(), (0, encode));
+        let finished = encoder.finished.clone();
+        let traffic = tokio::spawn(async move {
+            loop {
+                finished.fetch_add(1, Ordering::Relaxed);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
         let watch = encoder.watch_health(Duration::from_millis(10), Duration::from_millis(50));
         let mut lost = std::pin::pin!(watch);
-        // Long enough for the three polls that an idle encoder is lost after.
+        // Long enough for the three polls that a stuck encoder is lost after.
         let busy = tokio::time::timeout(Duration::from_millis(300), &mut lost).await;
-        assert!(busy.is_err(), "lost while encoding: {busy:?}");
+        assert!(busy.is_err(), "lost while encodes finish: {busy:?}");
 
-        // An idle encoder answers `/health` itself, so silence then counts.
-        lock(&encoder.inflight).clear();
+        // A stuck encoder finishes none, though an encode is in progress.
+        traffic.abort();
+        let encode = tokio::spawn(std::future::pending::<()>()).abort_handle();
+        lock(&encoder.inflight).insert("request".into(), (0, encode));
         let reason = tokio::time::timeout(Duration::from_secs(10), lost)
             .await
-            .expect("an idle encoder that stays silent is lost");
+            .expect("an encoder that stays silent and finishes no encode is lost");
         assert!(reason.contains("polls in a row failed"), "{reason}");
+    }
+
+    #[tokio::test]
+    async fn an_encode_the_encoder_answers_counts_as_finished() {
+        let reply = "HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+        let encoder = patient(encoder_at(&fake_encoder(Some(reply.into())).await));
+        let ctx = GenerateContext::new(mock_context(), None);
+        let mut stream = encoder
+            .encode(
+                request(&[("image_url", &[IMAGE])]),
+                ctx,
+                CancellationToken::new(),
+            )
+            .unwrap();
+        let terminal = stream.next().await.unwrap().unwrap();
+        assert!(terminal.encoder_result.is_some());
+        assert_eq!(encoder.finished.load(Ordering::Relaxed), 1);
     }
 
     #[tokio::test]

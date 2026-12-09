@@ -417,9 +417,10 @@ async fn refusal(
     }
 }
 
-/// An encode worker starts the native encoder's `/encode` under the request
-/// ID and describes it. A `--route-to-encoder` language worker takes media
-/// only with that description, and SGLang generates from it.
+/// An encode worker starts the native encoder's `/encode` under a rid of the
+/// encode's own and describes it. A `--route-to-encoder` language worker
+/// takes media only with that description, and SGLang generates from it
+/// under that rid.
 #[tokio::test]
 async fn a_language_worker_generates_from_an_encode_workers_result() {
     dynamo_sidecar_testkit::bounded(
@@ -469,12 +470,15 @@ async fn encode_then_generate() {
     assert_eq!(terminal.finish_reason, Some(FinishReason::Stop));
     assert!(terminal.token_ids.is_empty());
     let result = *terminal.encoder_result.clone().unwrap();
+    // Drawn at random for each encode, so that a retry has a rid of its own.
+    let token = result["token"].as_u64().unwrap();
+    let rid = format!("{}-{token:08x}", context.id());
     assert_eq!(
         result,
         serde_json::json!({
             "encoder_url": format!("http://{}", encoder.address),
             "request_id": context.id(),
-            "token": 0,
+            "token": token,
             "parts": [{"modality": "image", "items": 1}],
         })
     );
@@ -485,10 +489,7 @@ async fn encode_then_generate() {
         .unwrap()
         .clone();
     assert_eq!(encodes.len(), 1);
-    assert_eq!(
-        encodes[0]["req_id"],
-        format!("{}_local_part_0", context.id())
-    );
+    assert_eq!(encodes[0]["req_id"], format!("{rid}_local_part_0"));
     assert_eq!(encodes[0]["modality"], "IMAGE");
 
     // A result of another request is refused before SGLang sees it.
@@ -509,14 +510,14 @@ async fn encode_then_generate() {
         Some(FinishReason::Length)
     );
     // SGLang registers with the encoder under its rid, so the rid must be the
-    // request ID the parts were addressed to. The Mocker derives its tokens
-    // from the rid it received.
+    // one the parts were addressed to. The Mocker derives its tokens from the
+    // rid it received.
     let tokens: Vec<u32> = generated
         .iter()
         .flat_map(|output| output.token_ids.iter().copied())
         .collect();
     let seed = server.service.config().seed;
-    let expected = dynamo_mocker::live::deterministic_output_tokens(seed, context.id(), 3);
+    let expected = dynamo_mocker::live::deterministic_output_tokens(seed, &rid, 3);
     assert_eq!(tokens, expected);
     assert_eq!(server.service.active_request_count(), 0);
 

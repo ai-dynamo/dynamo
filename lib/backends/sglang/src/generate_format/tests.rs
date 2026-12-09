@@ -166,13 +166,13 @@ fn bind_native(body: &Value, requires_encoder_result: bool) -> Result<Bound, Cli
 }
 
 #[test]
-fn encoder_generate_projects_ordered_images_and_retains_token_ids_and_hashes() {
+fn encoder_generate_projects_ordered_images_and_retains_token_ids() {
     let first = "data:image/png;base64,AQ==";
     let second = "data:image/jpeg;base64,Ag==";
     let ids = [11, 151655, 12, 151655, 13];
     let req = bind_native(
         &json!({
-            "input_ids": ids, "image_data": [first, second], "mm_hashes": ["A", "B"],
+            "input_ids": ids, "image_data": [first, second],
             "sampling_params": {"max_new_tokens": 5}, "rid": "original"
         }),
         true,
@@ -186,7 +186,6 @@ fn encoder_generate_projects_ordered_images_and_retains_token_ids_and_hashes() {
     );
     let payload = &req.extra_args.as_ref().unwrap()[crate::generate_format::PAYLOAD_KEY];
     assert!(payload.get("image_data").is_none());
-    assert_eq!(payload["mm_hashes"], json!(["A", "B"]));
     assert_eq!(payload["sampling_params"]["max_new_tokens"], 5);
     // One image as rendered by moonshotai/Kimi-VL-A3B-Instruct.
     let kimi_media_ids = [163602, 4017, 163603, 163605, 163604];
@@ -230,10 +229,39 @@ fn encoder_generate_rejects_invalid_sources_and_processor_overrides() {
         json!({"video_data": image, "video_config":{"fps":2}}),
         json!({"image_data": image, "mm_processor_kwargs":{"size":42}}),
         json!({"image_data": image, "modalities":["image"]}),
+        // SGLang would ignore the hashes beside the encoder handoff.
+        json!({"image_data": image, "mm_hashes":["ab"]}),
     ] {
         let mut body = fields;
         body["input_ids"] = json!([1]);
         assert!(bind_native(&body, true).is_err(), "{body}");
+    }
+}
+
+#[test]
+fn encoder_generate_caps_data_urls_whatever_the_case_of_their_scheme() {
+    let small = "DATA:image/png;base64,AQ==";
+    let bound = bind_native(&json!({"input_ids": [1], "image_data": small}), true).unwrap();
+    assert_eq!(
+        bound.request.multi_modal_data.unwrap()["image_url"].len(),
+        1
+    );
+
+    // Just over the default cap of DYN_MM_MAX_DATA_URL_MB.
+    let payload = "A".repeat(16 * 1024 * 1024);
+    for scheme in ["data:", "DATA:", " Data:"] {
+        let body = json!({
+            "input_ids": [1],
+            "image_data": format!("{scheme}image/png;base64,{payload}"),
+        });
+        let Err(error) = bind_native(&body, true) else {
+            panic!("an oversized {scheme:?} URL was accepted");
+        };
+        assert!(
+            error.message.contains("DYN_MM_MAX_DATA_URL_MB"),
+            "{scheme:?}: {}",
+            error.message
+        );
     }
 }
 
@@ -245,7 +273,6 @@ fn encoder_video_preserves_clip_order_and_interleaved_prompt() {
     let body = json!({
         "input_ids": [7, 151656, 8, 151655, 9, 151656],
         "video_data": [clip, clip2], "image_data": image,
-        "mm_hashes": ["a1","a2","a3"],
     });
     let req = bind_native(&body, true).unwrap().request;
     assert_eq!(req.token_ids.as_slice(), [7, 151656, 8, 151655, 9, 151656]);
@@ -256,7 +283,6 @@ fn encoder_video_preserves_clip_order_and_interleaved_prompt() {
         })
     );
     let native = &req.extra_args.unwrap()[crate::generate_format::PAYLOAD_KEY];
-    assert_eq!(native["mm_hashes"], body["mm_hashes"]);
     assert!(native.get("video_data").is_none() && native.get("image_data").is_none());
     assert!(bind_native(&json!({"input_ids":[151656], "video_data":clip}), true).is_ok());
     assert!(

@@ -497,7 +497,7 @@ impl LLMEngine for SglangEngine {
             NativeService::Language(table) => table,
             NativeService::Encoder(encoder) => {
                 let config = encoder.start(&self.transport).await?;
-                self.monitor(encoder.watch_serving(self.transport.connect_attempt_timeout));
+                self.monitor(encoder.watch_serving());
                 return Ok(config);
             }
         };
@@ -599,17 +599,16 @@ impl LLMEngine for SglangEngine {
             .state
             .get()
             .ok_or_else(|| client::engine_shutdown("generate called before start"))?;
-        encoder::validate_consumer(&request, ctx.id(), self.route_to_encoder)?;
+        let encode = encoder::validate_consumer(&request, ctx.id(), self.route_to_encoder)?;
         let mode = self.disaggregation_mode;
         let listeners = &state.listeners;
         let dispatch = listeners.select(&request, mode)?;
         let listener = &listeners.listeners[dispatch.index];
-        let dispatched = if request.encoder_result.is_some() {
-            // The encoder addressed its parts to the request ID, and SGLang
-            // registers with it under the rid.
-            listeners.dispatch_public(ctx.inner_arc(), dispatch.index)
-        } else {
-            listeners.dispatch(ctx.inner_arc(), dispatch.index)
+        let dispatched = match encode {
+            // The encode worker addressed its parts to this rid, and SGLang
+            // registers with the encoder under its rid.
+            Some(suffix) => listeners.dispatch_as(ctx.inner_arc(), dispatch.index, suffix),
+            None => listeners.dispatch(ctx.inner_arc(), dispatch.index),
         };
         tracing::debug!(
             request_id = %ctx.id(),
