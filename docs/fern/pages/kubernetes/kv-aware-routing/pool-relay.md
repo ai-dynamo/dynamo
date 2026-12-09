@@ -155,7 +155,8 @@ spec:
   `DYN_RELAY_ROUTING_POOL_REGION`, and `DYN_RELAY_ROUTING_POOL_FRONTENDS` are reserved. Without it,
   the operator sets none of them, so a relay that sets them in its `podTemplate` keeps working. To
   move such a relay to `globalDiscovery`, remove those entries from its `podTemplate` in the same
-  change, or the relay is invalid and its Deployment and Service are removed.
+  change. While one remains, `Ready` is `False` with reason `InvalidConfiguration`, and the operator
+  applies none of the change: the running Relay and its Service stay as they were.
 - Adding, changing, or removing `globalDiscovery` restarts the Relay's Pods.
 - `Ready` reports the Relay's listeners, not its registration. The Relay's health field
   `routing_pool_unregistered_reason` says why the pool is not registered; see
